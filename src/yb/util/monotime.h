@@ -76,6 +76,7 @@ class MonoDelta {
   bool Equals(const MonoDelta &rhs) const;
   bool IsNegative() const;
   bool IsPositive() const;
+  std::string ToPrettyString() const;
   std::string ToString() const;
   double ToSeconds() const;
   double ToMinutes() const;
