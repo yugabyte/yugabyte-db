@@ -3709,6 +3709,9 @@ Status CatalogManager::GetCDCStream(
       stream_lock->pb.has_allow_tables_without_primary_key() &&
       stream_lock->pb.allow_tables_without_primary_key());
 
+  stream_info->set_xcluster_use_target_applied_filter(
+      stream_lock->pb.xcluster_use_target_applied_filter());
+
   return Status::OK();
 }
 
@@ -3885,6 +3888,8 @@ Status CatalogManager::ListCDCStreams(
     stream->set_allow_tables_without_primary_key(
         ltm->pb.has_allow_tables_without_primary_key() &&
         ltm->pb.allow_tables_without_primary_key());
+
+    stream->set_xcluster_use_target_applied_filter(ltm->pb.xcluster_use_target_applied_filter());
   }
   return Status::OK();
 }
@@ -3943,7 +3948,9 @@ Status CatalogManager::UpdateCDCStreams(
           MasterError(MasterErrorPB::OBJECT_NOT_FOUND));
     }
     auto& pb = stream_lock.mutable_data()->pb;
+    const bool preserve_use_target_applied_filter = pb.xcluster_use_target_applied_filter();
     pb.CopyFrom(entry);
+    pb.set_xcluster_use_target_applied_filter(preserve_use_target_applied_filter);
 
     for (auto it = pb.mutable_options()->begin(); it != pb.mutable_options()->end(); ++it) {
       if (it->key() == cdc::kStreamState) {

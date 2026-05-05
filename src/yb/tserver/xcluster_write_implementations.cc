@@ -354,6 +354,8 @@ class XClusterWriteImplementation : public XClusterWriteInterface {
     auto write_request = std::make_unique<WriteRequestPB>();
     write_request->set_tablet_id(tablet_id);
     write_request->set_external_hybrid_time(record.time());
+    // Set on all consumer writes, but only used for producer filters on automatic mode.
+    write_request->set_xcluster_target_applied(true);
     return records_.emplace(tablet_id, TabletRequest{.request = std::move(write_request)})
         .first->second;
   }
