@@ -47,12 +47,14 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
 
   private Provider defaultProvider;
   private ArgumentCaptor<List<String>> commandCaptor;
+  private ArgumentCaptor<ShellProcessContext> shellProcessContextCaptor;
 
   @Before
   public void setUp() {
     defaultProvider = ModelFactory.awsProvider(ModelFactory.testCustomer());
     AccessKey.create(defaultProvider.getUuid(), "akc", new AccessKey.KeyInfo());
     commandCaptor = ArgumentCaptor.forClass(List.class);
+    shellProcessContextCaptor = ArgumentCaptor.forClass(ShellProcessContext.class);
     when(nodeAgentClient.maybeGetAndUpgrade(any())).thenReturn(Optional.empty());
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.ssh2Enabled))).thenReturn(false);
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.devopsCommandTimeout)))
@@ -60,6 +62,47 @@ public class NodeUniverseManagerTest extends FakeDBApplication {
     when(mockConfGetter.getConfForScope(
             any(Provider.class), eq(ProviderConfKeys.remoteTmpDirectory)))
         .thenReturn("/tmp");
+  }
+
+  @Test
+  public void testRunYsqlBatchCommandsDisablesCommandLogging() {
+    Universe universe =
+        ModelFactory.createFromConfig(defaultProvider, "slow-query-test", "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    String sensitiveQuery = "SELECT query, calls FROM pg_stat_statements WHERE query LIKE '%ssn%'";
+
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "ok"));
+
+    nodeUniverseManager.runYsqlBatchCommands(
+        node, universe, "postgres", List.of(sensitiveQuery), 180L, false, false, false);
+
+    verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
+    ShellProcessContext context = shellProcessContextCaptor.getValue();
+    assertFalse(context.isLogCmdOutput());
+    assertTrue(context.getRedactedVals().containsValue(Util.REDACTED_YSQL_QUERY));
+    assertTrue(
+        context.getRedactedVals().keySet().stream()
+            .anyMatch(val -> val.contains("pg_stat_statements")));
+  }
+
+  @Test
+  public void testRunYsqlBatchCommandsLogsCommandByDefault() {
+    Universe universe =
+        ModelFactory.createFromConfig(defaultProvider, "slow-query-test-2", "r1-az1-1-1");
+    NodeDetails node = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+    String query = "SELECT 1";
+
+    when(shellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+        .thenReturn(ShellResponse.create(0, "ok"));
+
+    nodeUniverseManager.runYsqlBatchCommands(
+        node, universe, "postgres", List.of(query), 180L, false, false, true);
+
+    verify(shellProcessHandler).run(commandCaptor.capture(), shellProcessContextCaptor.capture());
+    ShellProcessContext context = shellProcessContextCaptor.getValue();
+    assertTrue(context.isLogCmdOutput());
+    assertTrue(context.getRedactedVals().isEmpty());
   }
 
   @Test
