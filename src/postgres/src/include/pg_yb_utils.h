@@ -1992,6 +1992,8 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 
+extern void YbSetParallelFetchLimits(YbcPgExecParameters *exec_params);
+
 /*
  * The yb_xcluster_ddl_replication extension and its tables. The extension
  * creates its tables in a schema of the same name. The master's copies are in
