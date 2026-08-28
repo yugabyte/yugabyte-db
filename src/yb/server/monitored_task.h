@@ -109,7 +109,8 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kXClusterWalAnchorDeletion)
   (kMarkNonConcurrentIndexDone)
   (kPublicationVerification)
-  (kUpdateIndexBackfillOrderingGeneration));
+  (kUpdateIndexBackfillOrderingGeneration)
+  (kVerifyUniqueIndexTablet));
 
 class MonitoredTask : public std::enable_shared_from_this<MonitoredTask> {
  public:

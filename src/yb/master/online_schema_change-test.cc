@@ -590,19 +590,21 @@ TEST_F(OnlineSchemaChangeTest, StartIsIdempotentAndOneJobPerSource) {
 TEST_F(OnlineSchemaChangeTest, SplitsAreRefusedWhileTheJobCopies) {
   auto& split_manager = mini_master_->master()->tablet_split_manager();
   ASSERT_FALSE(RefusedForOnlineSchemaChangeBackfill(
-      split_manager.ValidateSplitCandidateTable(source_table_)));
+      split_manager.ValidateSplitCandidateTable(source_table_, /* indexed_table= */ nullptr)));
 
   for (const auto state : {State::COMPUTING_READ_TIME, State::IN_PROGRESS}) {
     SetDurableJob([state](OnlineSchemaChangeJobPB* job) { job->set_state(state); });
     for (const auto ignore_disabled : {IgnoreDisabledList::kFalse, IgnoreDisabledList::kTrue}) {
-      auto status = split_manager.ValidateSplitCandidateTable(source_table_, ignore_disabled);
+      auto status = split_manager.ValidateSplitCandidateTable(
+          source_table_, /* indexed_table= */ nullptr, ignore_disabled);
       ASSERT_TRUE(RefusedForOnlineSchemaChangeBackfill(status))
           << State::State_Name(state) << ": " << status;
     }
   }
   for (const auto state : {State::SUCCESS, State::FAILED, State::CANCELLED}) {
     SetDurableJob([state](OnlineSchemaChangeJobPB* job) { job->set_state(state); });
-    auto status = split_manager.ValidateSplitCandidateTable(source_table_);
+    auto status = split_manager.ValidateSplitCandidateTable(
+        source_table_, /* indexed_table= */ nullptr);
     ASSERT_FALSE(RefusedForOnlineSchemaChangeBackfill(status))
         << State::State_Name(state) << ": " << status;
   }
