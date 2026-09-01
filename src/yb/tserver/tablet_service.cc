@@ -915,6 +915,7 @@ void TabletServiceAdminImpl::VerifyUniqueIndexTablet(
   }
   auto* participant = tablet.tablet->transaction_participant();
   if (participant) {
+    SCOPED_WAIT_STATUS(UniqueIndexVerify_ResolveIntents);
     const auto resolve_status =
         participant->ResolveIntents(verify_upper_ht, deadline, tablet::WaitForApply::kTrue);
     if (!resolve_status.ok()) {
@@ -923,6 +924,7 @@ void TabletServiceAdminImpl::VerifyUniqueIndexTablet(
     }
   }
 
+  SCOPED_WAIT_STATUS(UniqueIndexVerify_Scan);
   const auto result = tablet.tablet->VerifyUniqueIndex(*req, deadline);
   if (!result.ok()) {
     respond_scan_error(result.status());
