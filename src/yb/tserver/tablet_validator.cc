@@ -39,6 +39,7 @@
 
 #include "yb/qlexpr/index.h"
 
+#include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
@@ -714,13 +715,28 @@ void TabletMetadataValidator::Impl::TriggerMetadataUpdate(
             !(index_update.backfill_done || index_update.backfill_failed)) {
           continue;
         }
+        // The release record must carry the marked-write watermark for the downgrade fence,
+        // which only the running tablet knows; skip this round if it is not available and
+        // heal on a later validator cycle.
+        const auto tablet = (*result)->shared_tablet_maybe_null();
+        if (!tablet) {
+          LOG_WITH_PREFIX(INFO) << "Tablet " << index_tablet_id
+                                << ": deferring ordering-generation release until the tablet "
+                                << "is running (marked-write watermark unavailable)";
+          break;
+        }
         LOG_WITH_PREFIX(INFO) << "Tablet " << index_tablet_id
                               << ": releasing index-backfill ordering generation for "
                               << generation.table_id << " (backfill confirmed complete)";
-        auto release_status = tablet_meta->set_index_backfill_ordering_generation({});
+        tablet::IndexBackfillOrderingGeneration released;
+        released.released_marked_write_watermark = tablet->max_marked_write_op_index();
+        auto release_status = tablet_meta->set_index_backfill_ordering_generation(released);
         LOG_IF_WITH_PREFIX(WARNING, !release_status.ok())
             << "Tablet " << index_tablet_id << " ordering-generation release failed: "
             << release_status;
+        if (release_status.ok()) {
+          tablet->ScheduleIndexBackfillReleaseFlush();
+        }
         break;
       }
     }
