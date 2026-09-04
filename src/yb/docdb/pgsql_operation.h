@@ -79,7 +79,12 @@ class PgsqlWriteOperation :
   // Insert, update, delete, and colocated truncate operations.
   Status ApplyInsert(
       const DocOperationApplyData& data, IsUpsert is_upsert = IsUpsert::kFalse);
-  Status ApplyUpdate(const DocOperationApplyData& data);
+  Status ApplyUpdate(
+      const DocOperationApplyData& data, const dockv::PgTableRow* preread_row = nullptr);
+  // A pushed-down INSERT ... ON CONFLICT DO UPDATE skips ExecUpdate, so PostgreSQL only sends one
+  // whose assignments are safe to apply as is. Rejects a request that breaks that contract, so a
+  // PostgreSQL-side bug fails the statement instead of corrupting data.
+  Status VerifyOnConflictUpdateRequest() const;
   Status ApplyDelete(const DocOperationApplyData& data, const bool is_persist_needed);
   Status ApplyTruncateColocated(const DocOperationApplyData& data);
   Status ApplyFetchSequence(const DocOperationApplyData& data);

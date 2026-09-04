@@ -2353,6 +2353,7 @@ bool		yb_enable_create_with_table_oid = false;
 int			yb_index_state_flags_update_delay = 1000;
 bool		yb_enable_expression_pushdown = true;
 bool		yb_enable_ioc_do_nothing_pushdown = false;
+bool		yb_enable_ioc_do_update_pushdown = false;
 bool		yb_enable_distinct_pushdown = true;
 bool		yb_enable_index_aggregate_pushdown = true;
 bool		yb_enable_primary_key_decode_from_index = false;
@@ -9438,7 +9439,7 @@ YbIsIocPushdownEnabled(OnConflictAction action)
 		case ONCONFLICT_NOTHING:
 			return yb_enable_ioc_do_nothing_pushdown;
 		case ONCONFLICT_UPDATE:
-			return false;
+			return yb_enable_ioc_do_update_pushdown;
 		default:
 			return false;
 	}

@@ -1,17 +1,18 @@
 --
--- INSERT ... ON CONFLICT DO NOTHING pushdown
+-- INSERT ... ON CONFLICT pushdown
 --
 -- For eligible single-row inserts, DocDB resolves the conflict as part of the
--- write and avoids a separate conflict-check read.  Most tests below check the
--- path using the storage read count:
+-- write and avoids a separate conflict-check read.  For DO UPDATE, the same
+-- write also applies the SET list to the conflicting row.  Most tests below
+-- check the path using the storage read count:
 --   pushdown: no storage reads
 --   fallback: one or more storage reads
 --
--- ioc_plan() is used when the storage read count cannot distinguish the paths.
+-- ioc_plan() checks the path with EXPLAIN, without running the statement.
 -- Keep this test independent of yb_insert_on_conflict_read_batch_size because
 -- it runs as part of the existing INSERT ON CONFLICT schedule.
--- Pushdown is enabled for the whole file; individual sections turn it off when
--- exercising the fallback path.
+-- DO NOTHING and DO UPDATE pushdown are enabled for the whole file.  Sections
+-- that exercise the fallback path turn the switch off and back on.
 
 -- Execute cmd and identify the path from its storage read count.
 CREATE FUNCTION ioc_pushdown(cmd text) RETURNS text
@@ -98,6 +99,7 @@ END;
 $$;
 
 SET yb_enable_ioc_do_nothing_pushdown = on;
+SET yb_enable_ioc_do_update_pushdown = on;
 
 --- Basic
 CREATE TABLE pd_basic (id int PRIMARY KEY, val int);
@@ -172,18 +174,6 @@ SELECT ioc_pushdown($$INSERT INTO pd_ins_select SELECT 1, 99 ON CONFLICT (id) DO
 SELECT * FROM pd_ins_select ORDER BY id;
 
 --- Unsupported cases
-
--- DO UPDATE.
-CREATE TABLE pd_do_update (id int PRIMARY KEY, val int);
-INSERT INTO pd_do_update VALUES (1, 10);
-SELECT ioc_pushdown($$INSERT INTO pd_do_update VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET val = excluded.val$$);
-SELECT * FROM pd_do_update ORDER BY id;   -- updated to (1,20): DO UPDATE still works via fallback
-SELECT ioc_plan($$INSERT INTO pd_do_update VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET val = 21$$);
-SELECT ioc_plan($$INSERT INTO pd_do_update VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET val = pd_do_update.val + 1 WHERE pd_do_update.val > 0$$);
-SELECT ioc_plan($$INSERT INTO pd_do_update VALUES (1, 0) ON CONFLICT ON CONSTRAINT pd_do_update_pkey DO UPDATE SET val = 23 RETURNING id, val$$);
-SELECT ioc_pushdown($$INSERT INTO pd_do_update VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET val = pd_do_update.val + 1 WHERE pd_do_update.val > 0$$);
-INSERT INTO pd_do_update VALUES (1, 0) ON CONFLICT ON CONSTRAINT pd_do_update_pkey DO UPDATE SET val = 23 RETURNING id, val;
-SELECT * FROM pd_do_update ORDER BY id;
 
 -- Secondary index.
 CREATE TABLE pd_sec_idx (id int PRIMARY KEY, val int);
@@ -527,6 +517,285 @@ DEALLOCATE pd_plan_cache_ioc_p;
 DEALLOCATE pd_plan_cache_ins_p;
 DEALLOCATE pd_plan_cache_upd_p;
 SET yb_test_planner_custom_plan_threshold TO DEFAULT;
+
+--- DO UPDATE
+-- This part checks which DO UPDATE statements push down.  The results of
+-- pushed-down statements are checked in yb.orig.insert_on_conflict, which every
+-- runner runs with and without pushdown.
+
+--- DO UPDATE: outcomes and accounting
+CREATE TABLE pu_basic (id int PRIMARY KEY, v int, w text);
+INSERT INTO pu_basic VALUES (1, 10, 'a');
+-- Insert a new row, then update a conflicting one.
+SELECT ioc_pushdown($$INSERT INTO pu_basic VALUES (2, 20, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_pushdown($$INSERT INTO pu_basic VALUES (1, 11, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT * FROM pu_basic ORDER BY id;
+
+-- Each action has its own switch.
+SET yb_enable_ioc_do_update_pushdown = off;
+SELECT ioc_pushdown($$INSERT INTO pu_basic VALUES (1, 12, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SET yb_enable_ioc_do_update_pushdown = on;
+SET yb_enable_ioc_do_nothing_pushdown = off;
+SELECT ioc_pushdown($$INSERT INTO pu_basic VALUES (1, 13, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SET yb_enable_ioc_do_nothing_pushdown = on;
+
+-- The affected-row count and the tuple counts for an insert and an update.
+SELECT ins_count($$INSERT INTO pu_basic VALUES (3, 30, 'c') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$) AS n;  -- 1
+SELECT ins_count($$INSERT INTO pu_basic VALUES (3, 31, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$) AS n;  -- 1
+SELECT ioc_tuples($$INSERT INTO pu_basic VALUES (4, 40, 'd') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_tuples($$INSERT INTO pu_basic VALUES (4, 41, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+
+-- A data-modifying CTE.  It does not set the command tag, so its update must
+-- not add to the statement's row count.
+SELECT ioc_pushdown($$WITH u AS (INSERT INTO pu_basic VALUES (4, 42, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *) SELECT * FROM u$$);
+SELECT ins_count($$WITH u AS (INSERT INTO pu_basic VALUES (4, 43, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *) SELECT * FROM u$$) AS n;  -- 1
+
+-- An eligible autocommit DO UPDATE uses the single-shard fast path, both to
+-- insert and to update.
+SELECT ioc_txn($$INSERT INTO pu_basic VALUES (5, 50, 'e') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_txn($$INSERT INTO pu_basic VALUES (5, 51, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_txn($$INSERT INTO pu_basic VALUES (5, 52, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *$$);
+SELECT * FROM pu_basic WHERE id = 5;
+-- A DO UPDATE that falls back at execution time reads the conflicting row in
+-- a separate request, so it uses a distributed transaction.  Only the
+-- executor checks NOT NULL.
+CREATE TABLE pu_fast (id int PRIMARY KEY, nn int NOT NULL);
+SELECT ioc_txn($$INSERT INTO pu_fast VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET nn = NULL$$);
+SELECT * FROM pu_fast;
+
+--- DO UPDATE: SET lists that push down
+CREATE TABLE pu_set (id int PRIMARY KEY, v int, v2 int, w text);
+INSERT INTO pu_set VALUES (1, 10, 100, 'a');
+-- Constants, including NULL into a nullable column.
+SELECT ioc_pushdown($$INSERT INTO pu_set VALUES (1, 0, 0, 'z') ON CONFLICT (id) DO UPDATE SET v = 5$$);
+SELECT ioc_pushdown($$INSERT INTO pu_set VALUES (1, 0, 0, 'z') ON CONFLICT (id) DO UPDATE SET w = NULL$$);
+-- The proposed row's value for the same column, and for another column.
+SELECT ioc_pushdown($$INSERT INTO pu_set VALUES (1, 11, 111, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_pushdown($$INSERT INTO pu_set VALUES (1, 12, 112, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v2$$);
+-- Several assignments, and RETURNING.
+SELECT ioc_pushdown($$INSERT INTO pu_set VALUES (1, 13, 113, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v, w = 'x'$$);
+SELECT ioc_plan($$INSERT INTO pu_set VALUES (1, 14, 114, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *$$);
+
+-- A binary-compatible cast (RelabelType).  A NOT NULL target pushes down only
+-- from a NOT NULL source.
+CREATE TABLE pu_relabel (id int PRIMARY KEY, o oid, i int,
+                         o_nn oid NOT NULL, i_nn int NOT NULL);
+INSERT INTO pu_relabel VALUES (1, 10, 20, 30, 40);
+SELECT ioc_pushdown($$INSERT INTO pu_relabel VALUES (1, 0, 5, 0, 7) ON CONFLICT (id) DO UPDATE SET o = excluded.i$$);
+SELECT ioc_pushdown($$INSERT INTO pu_relabel VALUES (1, 0, 5, 0, 7) ON CONFLICT (id) DO UPDATE SET o_nn = excluded.i_nn$$);
+SELECT ioc_plan($$INSERT INTO pu_relabel VALUES (1, 0, 5, 0, 7) ON CONFLICT (id) DO UPDATE SET o_nn = excluded.i$$);  -- fallback: i is nullable
+
+-- A text column with a non-C collation.
+CREATE TABLE pu_coll (id int PRIMARY KEY, w text COLLATE "en-US-x-icu");
+INSERT INTO pu_coll VALUES (1, 'a');
+SELECT ioc_pushdown($$INSERT INTO pu_coll VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET w = excluded.w$$);
+
+-- A leaf partition named as the target; its primary key does not contain the
+-- partition key.  Assigning the partition key falls back.
+CREATE TABLE pu_root (id int, pk int, v int) PARTITION BY RANGE (pk);
+CREATE TABLE pu_leaf PARTITION OF pu_root (PRIMARY KEY (id)) FOR VALUES FROM (0) TO (10);
+INSERT INTO pu_leaf VALUES (1, 5, 10);
+SELECT ioc_pushdown($$INSERT INTO pu_leaf VALUES (1, 5, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_leaf VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET pk = 6$$);
+
+--- DO UPDATE: statements that fall back
+-- Unless a comment says otherwise, each statement below falls back.
+
+-- Assigning a primary key column.
+CREATE TABLE pu_key (id int PRIMARY KEY, v int);
+CREATE TABLE pu_key2 (a int, b int, v int, PRIMARY KEY (a, b));
+CREATE TABLE pu_key_only (a int, b int, PRIMARY KEY (a, b));
+SELECT ioc_plan($$INSERT INTO pu_key VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET id = 2$$);
+SELECT ioc_plan($$INSERT INTO pu_key VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET id = excluded.id$$);
+SELECT ioc_plan($$INSERT INTO pu_key2 VALUES (1, 1, 0) ON CONFLICT (a, b) DO UPDATE SET b = 9$$);
+SELECT ioc_plan($$INSERT INTO pu_key_only VALUES (1, 1) ON CONFLICT (a, b) DO UPDATE SET b = excluded.b$$);
+
+-- A partitioned table as the target.
+CREATE TABLE pu_part (id int, v int, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+CREATE TABLE pu_part_lo PARTITION OF pu_part FOR VALUES FROM (0) TO (10);
+SELECT ioc_plan($$INSERT INTO pu_part VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+
+-- A secondary index, a unique-index arbiter, a partial-index arbiter, and a
+-- table without a primary key.
+CREATE TABLE pu_idx (id int PRIMARY KEY, v int);
+CREATE INDEX pu_idx_v ON pu_idx (v);
+CREATE TABLE pu_uniq (id int PRIMARY KEY, u int UNIQUE, v int);
+CREATE TABLE pu_partial (id int PRIMARY KEY, u int, v int);
+CREATE UNIQUE INDEX pu_partial_u ON pu_partial (u) WHERE u > 0;
+CREATE TABLE pu_no_pk (id int UNIQUE, v int);
+SELECT ioc_plan($$INSERT INTO pu_idx VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_uniq VALUES (1, 1, 11) ON CONFLICT (u) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_partial VALUES (1, 1, 11) ON CONFLICT (u) WHERE u > 0 DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_no_pk VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+
+-- Row triggers on UPDATE and INSERT, a statement trigger, a table with a
+-- foreign key, and a table referenced by one.
+CREATE FUNCTION pu_trig_fn() RETURNS trigger LANGUAGE plpgsql AS
+  $$ BEGIN RETURN NEW; END; $$;
+CREATE TABLE pu_trig_bu (id int PRIMARY KEY, v int);
+CREATE TRIGGER pu_trig_bu BEFORE UPDATE ON pu_trig_bu FOR EACH ROW EXECUTE FUNCTION pu_trig_fn();
+CREATE TABLE pu_trig_au (id int PRIMARY KEY, v int);
+CREATE TRIGGER pu_trig_au AFTER UPDATE ON pu_trig_au FOR EACH ROW EXECUTE FUNCTION pu_trig_fn();
+CREATE TABLE pu_trig_bi (id int PRIMARY KEY, v int);
+CREATE TRIGGER pu_trig_bi BEFORE INSERT ON pu_trig_bi FOR EACH ROW EXECUTE FUNCTION pu_trig_fn();
+CREATE TABLE pu_trig_as (id int PRIMARY KEY, v int);
+CREATE TRIGGER pu_trig_as AFTER INSERT ON pu_trig_as FOR EACH STATEMENT EXECUTE FUNCTION pu_trig_fn();
+CREATE TABLE pu_fk_parent (id int PRIMARY KEY, v int);
+CREATE TABLE pu_fk_child (id int PRIMARY KEY, pid int REFERENCES pu_fk_parent, v int);
+SELECT ioc_plan($$INSERT INTO pu_trig_bu VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_trig_au VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_trig_bi VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_trig_as VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_fk_child VALUES (1, 1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_fk_parent VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+
+-- Row-level security policies for a role other than the table owner.
+CREATE TABLE pu_rls (id int PRIMARY KEY, v int);
+ALTER TABLE pu_rls ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pu_rls_policy ON pu_rls FOR ALL USING (true) WITH CHECK (v > 0);
+CREATE USER pu_rls_user;
+GRANT SELECT, INSERT, UPDATE ON pu_rls TO pu_rls_user;
+SET ROLE pu_rls_user;
+SELECT ioc_plan($$INSERT INTO pu_rls VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+RESET ROLE;
+REVOKE ALL ON pu_rls FROM pu_rls_user;
+DROP USER pu_rls_user;
+
+-- NOT NULL target columns.  A NULL constant or a source that may be NULL falls
+-- back; a non-null constant or a NOT NULL source pushes down.
+CREATE TABLE pu_nn (id int PRIMARY KEY, nn int NOT NULL, nn2 int NOT NULL, n int);
+INSERT INTO pu_nn VALUES (1, 10, 100, NULL);
+SELECT ioc_plan($$INSERT INTO pu_nn VALUES (1, 0, 0, 0) ON CONFLICT (id) DO UPDATE SET nn = NULL$$);
+SELECT ioc_plan($$INSERT INTO pu_nn VALUES (1, 0, 0, 7) ON CONFLICT (id) DO UPDATE SET nn = excluded.n$$);
+SELECT ioc_pushdown($$INSERT INTO pu_nn VALUES (1, 0, 300, 0) ON CONFLICT (id) DO UPDATE SET nn = excluded.nn2$$);  -- pushdown
+SELECT ioc_pushdown($$INSERT INTO pu_nn VALUES (1, 0, 0, 0) ON CONFLICT (id) DO UPDATE SET nn = 5$$);  -- pushdown
+
+-- CHECK constraints.  A CHECK that reads a SET column, a NOT VALID CHECK, a
+-- CHECK that calls a mutable function, and a whole-row CHECK fall back.  A
+-- validated, immutable CHECK on other columns pushes down.
+CREATE TABLE pu_chk (id int PRIMARY KEY, v int CHECK (v > 0), x int);
+CREATE TABLE pu_chk_nv (id int PRIMARY KEY, v int, w int);
+ALTER TABLE pu_chk_nv ADD CONSTRAINT pu_chk_nv_w CHECK (w > 0) NOT VALID;
+CREATE TABLE pu_chk_now (id int PRIMARY KEY, v int, ts timestamptz CHECK (ts < now() + interval '1 day'));
+CREATE TABLE pu_wr (id int PRIMARY KEY, v int, CHECK (pu_wr IS NOT NULL));
+SELECT ioc_plan($$INSERT INTO pu_chk VALUES (1, 1, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_chk_nv VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_chk_now VALUES (1, 1, '2000-01-01') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_wr VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = NULL$$);
+INSERT INTO pu_chk VALUES (1, 10, 0);
+SELECT ioc_pushdown($$INSERT INTO pu_chk VALUES (1, 1, 12) ON CONFLICT (id) DO UPDATE SET x = excluded.x$$);  -- pushdown
+
+-- Generated columns.  One that depends on a SET column falls back; one that
+-- does not pushes down.  The rewriter removes SET g = DEFAULT, which leaves no
+-- assignment.
+CREATE TABLE pu_gen (id int PRIMARY KEY, v int, w int, g int GENERATED ALWAYS AS (v * 2) STORED);
+INSERT INTO pu_gen (id, v, w) VALUES (1, 10, 100);
+SELECT ioc_plan($$INSERT INTO pu_gen (id, v, w) VALUES (1, 11, 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_pushdown($$INSERT INTO pu_gen (id, v, w) VALUES (1, 0, 101) ON CONFLICT (id) DO UPDATE SET w = excluded.w$$);  -- pushdown
+SELECT ioc_plan($$INSERT INTO pu_gen (id, v, w) VALUES (1, 0, 0) ON CONFLICT (id) DO UPDATE SET g = DEFAULT$$);
+
+-- SET expressions other than a constant or a proposed-row column.
+CREATE TABLE pu_expr (id int PRIMARY KEY, v int, w text, ts timestamptz, f float8);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET v = pu_expr.v$$);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v + 1$$);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET w = upper(excluded.w)$$);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET ts = now()$$);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET f = random()$$);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET v = (SELECT 1)$$);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET w = excluded::text$$);
+SELECT ioc_plan($$INSERT INTO pu_expr VALUES (1, 11, 'b') ON CONFLICT (id) DO UPDATE SET (v, w) = (SELECT excluded.v, excluded.w)$$);
+CREATE SEQUENCE pu_seq;
+CREATE TABLE pu_seq_t (id int PRIMARY KEY, v int DEFAULT nextval('pu_seq'));
+SELECT ioc_plan($$INSERT INTO pu_seq_t VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET v = DEFAULT$$);
+
+-- Casts that are not a RelabelType: a length coercion, a char(n) coercion that
+-- pads, int to bigint, a cast through text I/O, an array coercion, and a
+-- domain with a constraint.
+CREATE DOMAIN pu_pos_int AS int CHECK (VALUE > 0);
+CREATE TABLE pu_cast (id int PRIMARY KEY, vc5 varchar(5), t text, c10 char(10),
+                      c5 char(5), b bigint, i int, ta text[], va varchar[],
+                      d pu_pos_int);
+SELECT ioc_plan($$INSERT INTO pu_cast (id, t) VALUES (1, 'abc') ON CONFLICT (id) DO UPDATE SET vc5 = excluded.t$$);
+SELECT ioc_plan($$INSERT INTO pu_cast (id, c5) VALUES (1, 'xy') ON CONFLICT (id) DO UPDATE SET c10 = excluded.c5$$);
+SELECT ioc_plan($$INSERT INTO pu_cast (id, i) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET b = excluded.i$$);
+SELECT ioc_plan($$INSERT INTO pu_cast (id, i) VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET t = excluded.i::text$$);
+SELECT ioc_plan($$INSERT INTO pu_cast (id, va) VALUES (1, '{s,t}') ON CONFLICT (id) DO UPDATE SET ta = excluded.va$$);
+SELECT ioc_plan($$INSERT INTO pu_cast (id, i) VALUES (1, 8) ON CONFLICT (id) DO UPDATE SET d = excluded.i$$);
+SELECT ioc_plan($$INSERT INTO pu_cast (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET d = 5$$);
+
+-- A parameter in the SET list is a constant in a custom plan, which pushes
+-- down, and a Param in a generic plan.
+CREATE TABLE pu_param (id int PRIMARY KEY, v int);
+INSERT INTO pu_param VALUES (1, 10);
+PREPARE pu_param_p (int, int) AS
+  INSERT INTO pu_param VALUES ($1, 0) ON CONFLICT (id) DO UPDATE SET v = $2;
+SET plan_cache_mode = force_generic_plan;
+SELECT ioc_plan($$EXECUTE pu_param_p (1, 11)$$);
+SET plan_cache_mode = force_custom_plan;
+SELECT ioc_pushdown($$EXECUTE pu_param_p (1, 12)$$);  -- pushdown
+RESET plan_cache_mode;
+DEALLOCATE pu_param_p;
+
+-- Sources that can produce more than one row, and DO UPDATE ... WHERE.
+CREATE TABLE pu_src (id int PRIMARY KEY, v int);
+CREATE TABLE pu_src_tab (id int, v int);
+SELECT ioc_plan($$INSERT INTO pu_src VALUES (1, 11), (2, 20) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_src VALUES (generate_series(1, 2), 0) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_src SELECT id, v FROM pu_src_tab ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$WITH w AS (INSERT INTO pu_src_tab VALUES (4, 40) RETURNING id, v)
+  INSERT INTO pu_src SELECT id, v FROM w ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+SELECT ioc_plan($$INSERT INTO pu_src VALUES (1, 13) ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE pu_src.v > 0$$);
+
+-- Temporary table.
+CREATE TEMP TABLE pu_temp (id int PRIMARY KEY, v int);
+SELECT ioc_plan($$INSERT INTO pu_temp VALUES (1, 11) ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+
+-- Upsert mode does not change DO UPDATE.
+SET yb_enable_upsert_mode = on;
+SELECT ioc_pushdown($$INSERT INTO pu_basic VALUES (1, 15, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);  -- pushdown
+RESET yb_enable_upsert_mode;
+
+-- With read batching, single-row inserts push down and multi-row inserts use
+-- the batched path.
+SET yb_insert_on_conflict_read_batch_size = 2;
+SELECT ioc_pushdown($$INSERT INTO pu_basic VALUES (1, 16, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);  -- pushdown
+SELECT ioc_plan($$INSERT INTO pu_basic VALUES (1, 17, 'z'), (6, 60, 'f') ON CONFLICT (id) DO UPDATE SET v = excluded.v$$);
+RESET yb_insert_on_conflict_read_batch_size;
+
+--- DO UPDATE: cached plans and DDL
+-- The switch and the relation checks are evaluated on every execution of a
+-- generic plan.
+SET plan_cache_mode = force_generic_plan;
+CREATE TABLE pu_prep (id int PRIMARY KEY, v int, w int);
+INSERT INTO pu_prep VALUES (1, 10, 100);
+PREPARE pu_prep_p (int, int) AS
+  INSERT INTO pu_prep VALUES ($1, 1, $2) ON CONFLICT (id) DO UPDATE SET v = excluded.w;
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 11)$$);
+-- The switch.
+SET yb_enable_ioc_do_update_pushdown = off;
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 12)$$);
+SET yb_enable_ioc_do_update_pushdown = on;
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 13)$$);
+-- An index.
+CREATE INDEX pu_prep_w_idx ON pu_prep (w);
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 14)$$);
+DROP INDEX pu_prep_w_idx;
+-- A CHECK on the SET column.
+ALTER TABLE pu_prep ADD CONSTRAINT pu_prep_v_chk CHECK (v > 0);
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 15)$$);
+ALTER TABLE pu_prep DROP CONSTRAINT pu_prep_v_chk;
+-- NOT NULL on the SET column, whose source is nullable.
+ALTER TABLE pu_prep ALTER COLUMN v SET NOT NULL;
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 16)$$);
+ALTER TABLE pu_prep ALTER COLUMN v DROP NOT NULL;
+-- A trigger.
+CREATE TRIGGER pu_prep_trig BEFORE UPDATE ON pu_prep FOR EACH ROW EXECUTE FUNCTION pu_trig_fn();
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 17)$$);
+DROP TRIGGER pu_prep_trig ON pu_prep;
+-- With all of them dropped, the statement pushes down again.
+SELECT ioc_pushdown($$EXECUTE pu_prep_p (1, 18)$$);
+DEALLOCATE pu_prep_p;
+RESET plan_cache_mode;
 
 --- Cleanup
 DROP FUNCTION ioc_pushdown(text);

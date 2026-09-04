@@ -94,8 +94,7 @@ static void YbUpdateComputeForeignKeyColumnReferences(const Relation rel,
  *
  * Full list of the conditions we check here:
  *  - there is only one target table;
- *  - ON CONFLICT is not used, except for DO NOTHING when IOC pushdown is
- *    possible;
+ *  - ON CONFLICT is not used, except when IOC pushdown is possible;
  *  - there is no init plan;
  *  - there is only one source plan, which is a simple form of Result;
  *  - all expressions in the Result's target list and in the returning list are
@@ -106,7 +105,7 @@ static void YbUpdateComputeForeignKeyColumnReferences(const Relation rel,
  *  - is a single-plan execution;
  *  - target table has no triggers to fire;
  *  - target table has no indexes to update;
- *  - ON CONFLICT DO NOTHING uses IOC pushdown.
+ *  - ON CONFLICT uses IOC pushdown.
  * And if all are true we will execute this op as a single-row transaction
  * rather than a distributed transaction.
  */
@@ -123,10 +122,13 @@ ModifyTableIsSingleRowWrite(ModifyTable *modifyTable)
 	if (list_length(modifyTable->resultRelations) != 1)
 		return false;
 
-	/* ON CONFLICT clause may require another write request */
+	/*
+	 * Without IOC pushdown, ON CONFLICT reads the conflicting row in a
+	 * separate request.  The pushdown checks admit no expression that could
+	 * access DocDB.
+	 */
 	if (modifyTable->onConflictAction != ONCONFLICT_NONE &&
-		!(modifyTable->onConflictAction == ONCONFLICT_NOTHING &&
-		  modifyTable->ybInsertOnConflictPushdownPossible))
+		!modifyTable->ybInsertOnConflictPushdownPossible)
 		return false;
 
 	/* Init plan execution would require request(s) to DocDB */
@@ -207,13 +209,99 @@ YbIocDoNothingPushdownPossible(ModifyTable *node)
 }
 
 /*
- * Check the requirements specific to DO UPDATE pushdown.  This action is not
- * supported yet.
+ * Strip RelabelType nodes from a SET expression.  A RelabelType is a
+ * binary-compatible cast, such as int to oid.  It does not change the value,
+ * so the value under it is exactly what ExecUpdate would store.  A cast that
+ * can change or reject the value, such as varchar(10) to varchar(5) or a
+ * domain with constraints, is a different node type and falls back.
+ *
+ * The planner and the executor both strip through this function, so they
+ * see the same SET entries.
+ */
+Expr *
+YbIocStripRelabel(Expr *expr)
+{
+	while (IsA(expr, RelabelType))
+		expr = ((RelabelType *) expr)->arg;
+
+	return expr;
+}
+
+/*
+ * Only a Const or a user column of the excluded row can be pushed down.
+ *
+ * PostgreSQL evaluates the SET list only after it finds a conflict.  With
+ * pushdown, we evaluate it before sending the request, so it runs even when
+ * there is no conflict.  That is safe here, because reading a Const or an
+ * excluded column cannot fail or have side effects.  A column of the
+ * existing row also falls back, because only DocDB has that row.
+ *
+ * TODO(#39958): Push down an external parameter ($n) under a generic plan.
+ * A custom plan already pushes down, because it replaces $n with a Const.
+ */
+static bool
+YbIocSetExprIsPushable(ModifyTable *node, Expr *expr)
+{
+	expr = YbIocStripRelabel(expr);
+
+	if (IsA(expr, Const))
+		return true;
+
+	if (IsA(expr, Var))
+	{
+		Var *var = castNode(Var, expr);
+
+		return var->varno == node->exclRelRTI && var->varlevelsup == 0 &&
+			var->varattno > 0;
+	}
+	return false;
+}
+
+/*
+ * Plan-time checks for DO UPDATE pushdown.  The checks that need the opened
+ * relation are in YbIocDoUpdateCapableRel.
+ *
+ * Like DO NOTHING, the source must produce at most one row.  pggate returns
+ * one outcome per statement.  Also, with more rows, the statement could
+ * update the same row twice, and PostgreSQL must raise an error for that.
+ *
+ * WITH CHECK OPTIONs fall back, because view and RLS checks on update need
+ * the existing or the updated row.
+ *
+ * A resjunk SET entry comes from SET (...) = (SELECT ...), which we cannot
+ * push down.  Rejecting it also keeps onConflictSet and onConflictCols the
+ * same length, which the executor relies on.
  */
 static bool
 YbIocDoUpdatePushdownPossible(ModifyTable *node)
 {
-	return false;
+	Plan *source = outerPlan(&node->plan);
+	ListCell *lc;
+
+	if (!IsA(source, Result) || outerPlan(source))
+		return false;
+
+	if (list_length(node->arbiterIndexes) != 1)
+		return false;
+
+	if (node->onConflictWhere != NULL)
+		return false;
+
+	if (node->withCheckOptionLists != NIL)
+		return false;
+
+	foreach(lc, node->onConflictSet)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (tle->resjunk)
+			return false;
+
+		if (!YbIocSetExprIsPushable(node, tle->expr))
+			return false;
+	}
+
+	return true;
 }
 
 /*
