@@ -1694,8 +1694,13 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
             response_->set_skipped(true);
             return Status::OK();
           case PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_UPDATE:
-            return STATUS(NotSupported,
-              "INSERT ON CONFLICT DO UPDATE pushdown is not yet supported");
+            // table_row is the conflicting row. It was read with the same projection() that
+            // ApplyUpdate uses, so ApplyUpdate can update it without reading it again.
+            RETURN_NOT_OK(VerifyOnConflictUpdateRequest());
+            RETURN_NOT_OK(ApplyUpdate(data, &table_row));
+            response_->set_on_conflict_outcome(
+                PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_UPDATED);
+            return Status::OK();
         }
         FATAL_INVALID_PB_ENUM_VALUE(
           PgsqlWriteRequestPB::PgsqlOnConflictAction, request_.on_conflict_action());
@@ -1806,7 +1811,11 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
     }
   }
 
-  RETURN_NOT_OK(PopulateResultSet(nullptr));
+  // DO UPDATE targets describe the row after the update, so they are populated only for the
+  // UPDATED outcome. PostgreSQL computes RETURNING for an inserted row itself.
+  if (request_.on_conflict_action() != PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_UPDATE) {
+    RETURN_NOT_OK(PopulateResultSet(nullptr));
+  }
 
   if (request_.on_conflict_action() != PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NONE) {
     response_->set_on_conflict_outcome(PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_INSERTED);
@@ -1877,10 +1886,33 @@ Status PgsqlWriteOperation::DoUpdateColumn(
       data.read_operation_data, request_.stmt_id());
 }
 
-Status PgsqlWriteOperation::ApplyUpdate(const DocOperationApplyData& data) {
+Status PgsqlWriteOperation::VerifyOnConflictUpdateRequest() const {
+  // With no assignments, ApplyUpdate writes nothing, yet the response would report UPDATED.
+  SCHECK(!request_.column_new_values().empty(), InvalidArgument,
+         "ON CONFLICT DO UPDATE pushdown requires at least one assignment");
+  const auto& schema = doc_read_context_->schema();
+  for (const auto& column_value : request_.column_new_values()) {
+    const ColumnId column_id(column_value.column_id());
+    // An update cannot move the row to another key, and UpdateColumn only DCHECKs this.
+    SCHECK(!schema.is_key_column(column_id), InvalidArgument,
+           "ON CONFLICT DO UPDATE pushdown assigns key column $0", column_id);
+    // UpdateColumn stores each RETURNING value in a row built from projection(), and
+    // PgTableRow::SetValue does not check that the column is in it.
+    SCHECK(request_.targets().empty() ||
+               projection().ColumnIdxById(column_id) != dockv::ReaderProjection::kNotFoundIndex,
+           InvalidArgument,
+           "ON CONFLICT DO UPDATE pushdown column $0 is missing from the projection", column_id);
+  }
+  return Status::OK();
+}
+
+Status PgsqlWriteOperation::ApplyUpdate(
+    const DocOperationApplyData& data, const dockv::PgTableRow* preread_row) {
   dockv::PgTableRow table_row(projection());
 
-  if (!VERIFY_RESULT(ReadRow(data, &table_row))) {
+  if (preread_row) {
+    table_row = *preread_row;
+  } else if (!VERIFY_RESULT(ReadRow(data, &table_row))) {
     // Row not found.
     response_->set_skipped(true);
     return Status::OK();
@@ -1893,15 +1925,18 @@ Status PgsqlWriteOperation::ApplyUpdate(const DocOperationApplyData& data) {
   // skipped is set to false if this operation produces some data to write.
   bool skipped = true;
 
-  // This function is invoked by three different callers:
+  // This function is invoked by four different callers:
   // 1. Main table updates: requests have the YBCTID column field populated.
   // 2. Secondary index updates: requests do not have the YBCTID column field populated.
   //      The tuple identifier is constructed from partition and range key columns.
   // 3. Sequence updates: requests are similar to secondary index updates. These updates are sent
   //      by calling pggate directly, without going through the PostgreSQL layer.
+  // 4. INSERT ... ON CONFLICT DO UPDATE: ApplyInsert passes the conflicting row as preread_row.
+  //      This is never a sequence update.
   // Since we cannot distinguish between (2) and (3), we make use of the table ID to determine the
   // type of UPDATE to be performed. Sequence updates are always on the PG sequences data table.
   bool is_sequence_update =
+      !preread_row &&
       GetPgsqlTableId(kPgSequencesDataDatabaseOid, kPgSequencesDataTableOid) == request_.table_id();
 
   if (!is_sequence_update) {

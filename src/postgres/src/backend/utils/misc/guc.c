@@ -3238,6 +3238,22 @@ static struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"yb_enable_ioc_do_update_pushdown", PGC_USERSET, QUERY_TUNING_METHOD,
+			gettext_noop("Push INSERT ... ON CONFLICT DO UPDATE conflict resolution down to DocDB."),
+			NULL,
+		},
+		&yb_enable_ioc_do_update_pushdown,
+		/*
+		 * Gated by the yb_enable_ioc_do_update_pushdown preview flag in
+		 * pg_wrapper.cc. TODO: before enabling by default, add an infra
+		 * AutoFlag that pushdown also requires.  During a rolling upgrade,
+		 * a tserver on the old version cannot handle the request.
+		 */
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_allow_prehashed_passwords", PGC_SUSET, CONN_AUTH_AUTH,
 			gettext_noop("Allows a role to be given an already-hashed password."),
 			gettext_noop("A pre-hashed password cannot be inspected, so no password policy "

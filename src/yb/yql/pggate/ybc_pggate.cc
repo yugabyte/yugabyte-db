@@ -1647,6 +1647,19 @@ YbcStatus YBCPgDmlExecWriteOp(YbcPgStatement handle, int32_t *rows_affected_coun
   return ToYBCStatus(pgapi->DmlExecWriteOp(handle, rows_affected_count));
 }
 
+// YBCPgDmlGetOnConflictOutcome below casts between these two enums.
+static_assert(static_cast<int>(YB_PG_ON_CONFLICT_OUTCOME_UNKNOWN) ==
+              static_cast<int>(PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_UNKNOWN),
+              "ON CONFLICT outcome UNKNOWN does not match");
+static_assert(static_cast<int>(YB_PG_ON_CONFLICT_OUTCOME_INSERTED) ==
+              static_cast<int>(PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_INSERTED),
+              "ON CONFLICT outcome INSERTED does not match");
+static_assert(static_cast<int>(YB_PG_ON_CONFLICT_OUTCOME_UPDATED) ==
+              static_cast<int>(PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_UPDATED),
+              "ON CONFLICT outcome UPDATED does not match");
+static_assert(static_cast<int>(YB_PG_ON_CONFLICT_OUTCOME_SKIPPED) ==
+              static_cast<int>(PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_SKIPPED),
+              "ON CONFLICT outcome SKIPPED does not match");
 YbcStatus YBCPgDmlGetOnConflictOutcome(YbcPgStatement handle, YbcPgOnConflictOutcome *outcome) {
   auto pb_outcome = PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_UNKNOWN;
   auto* status = ToYBCStatus(pgapi->DmlGetOnConflictOutcome(handle, &pb_outcome));
