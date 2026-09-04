@@ -128,10 +128,10 @@ extern void YBCExecuteInsertForDb(Oid dboid,
 
 extern void YBCApplyWriteStmt(YbcPgStatement handle, Relation relation);
 
-extern bool YBCExecuteIocPushdown(Relation rel,
-								  TupleTableSlot *slot,
-								  EState *estate,
-								  OnConflictAction onConflictAction);
+extern YbcPgOnConflictOutcome YBCExecuteIocPushdown(ResultRelInfo *resultRelInfo,
+													TupleTableSlot *slot,
+													EState *estate,
+													ModifyTable *node);
 
 /*
  * Execute the insert outside of a transaction.
