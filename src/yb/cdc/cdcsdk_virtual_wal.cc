@@ -234,7 +234,8 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     std::unordered_set<TableId> table_list,
     const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
-    const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables) {
+    const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
+    const std::unordered_set<uint32_t>& parent_table_oids) {
   DCHECK_EQ(publication_table_list_.size(), 0);
   LOG_WITH_PREFIX(INFO) << "Publication table list: " << AsString(table_list);
   auto slot_entry_opt = VERIFY_RESULT(cdc_service_->cdc_state_table_->TryFetchEntry(
@@ -265,16 +266,19 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
   if (detect_publication_changes_implicitly_) {
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
+    parent_table_oids_ = std::move(parent_table_oids);
 
     // Add the PG catalog tables to the table_list.
     auto namespace_id = stream->GetNamespaceId();
     pg_database_oid_ = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
     pg_class_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgClassTableOid);
     pg_publication_rel_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationRelOid);
+    pg_inherits_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgInheritsOid);
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
     table_list.emplace(pg_class_table_id_);
     table_list.emplace(pg_publication_rel_table_id_);
+    table_list.emplace(pg_inherits_table_id_);
     table_list.emplace(pg_replication_origin_table_id_);
     table_list.emplace(pg_publication_table_id_);
     if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
@@ -285,8 +289,8 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
                         << (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl
                                 ? ", pg_attribute"
                                 : "")
-                        << ", pg_publication_rel, pg_replication_origin and pg_publication to the "
-                           "polling list.";
+                        << ", pg_publication_rel, pg_inherits, pg_replication_origin and "
+                           "pg_publication to the polling list.";
   }
 
   if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
@@ -1739,9 +1743,15 @@ void CDCSDKVirtualWAL::UpdateOidToRelfilenodeMap(
 Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     const std::unordered_set<TableId>& new_tables,
     const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
-    const CoarseTimePoint deadline) {
+    const CoarseTimePoint deadline,
+    const std::unordered_set<uint32_t>& parent_table_oids) {
   std::unordered_set<TableId> tables_to_be_added;
   std::unordered_set<TableId> tables_to_be_removed;
+
+  // Refresh the parent table OIDs so that the pg_inherits filter in DeterminePubRefreshFromMaster
+  // reflects the latest published partitioned tables (e.g. after ALTER PUBLICATION ADD TABLE adds
+  // a new partitioned table).
+  parent_table_oids_ = parent_table_oids;
 
   for (auto table_id : new_tables) {
     if (!publication_table_list_.contains(table_id)) {
@@ -1931,7 +1941,8 @@ std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {
 
 bool CDCSDKVirtualWAL::IsCatalogTableEligibleForCDC(const TableId& table_id) const {
   return table_id == pg_class_table_id_ || table_id == pg_publication_rel_table_id_ ||
-         table_id == pg_replication_origin_table_id_ || table_id == pg_publication_table_id_ ||
+         table_id == pg_inherits_table_id_ || table_id == pg_replication_origin_table_id_ ||
+         table_id == pg_publication_table_id_ ||
          (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
           table_id == pg_attribute_table_id_);
 }
@@ -2004,11 +2015,74 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
     }
 
     return true;
-  } else if (table_id == pg_replication_origin_table_id_) {
+  } else if (table_id == pg_inherits_table_id_) {
     if (record->row_message().op() != RowMessage_Op_INSERT &&
         record->row_message().op() != RowMessage_Op_DELETE) {
       return false;
     }
+
+    const bool is_delete = record->row_message().op() == RowMessage_Op_DELETE;
+    // DETACH only ships key columns; read inhrelid from the old tuple first.
+    auto inhrelid = GetPgCatalogUint32Column(
+        record->row_message(), "inhrelid", !is_delete /* use_new_tuple */);
+    if (!inhrelid) {
+      inhrelid = GetPgCatalogUint32Column(
+          record->row_message(), "inhrelid", is_delete /* use_new_tuple */);
+    }
+    auto inhparent = GetPgCatalogUint32Column(
+        record->row_message(), "inhparent", true /* use_new_tuple */);
+
+    if (is_delete) {
+      if (!inhrelid) {
+        LOG_WITH_PREFIX(INFO)
+            << "Partition hierarchy change detected in pg_inherits (DETACH) "
+            << "but inhrelid was missing; triggering a publication refresh"
+            << ", record commit_time: " << record_info.first->GetCommitTime();
+        return true;
+      }
+      // ALL TABLES / empty parent list (old walsender): keep the conservative refresh.
+      if (!pub_all_tables_ && !parent_table_oids_.empty()) {
+        const bool detached_tracked_parent = parent_table_oids_.contains(*inhrelid);
+        const bool detached_polled_leaf =
+            publication_table_list_.contains(GetPgsqlTableId(pg_database_oid_, *inhrelid));
+        if (!detached_tracked_parent && !detached_polled_leaf) {
+          VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits DETACH for inhrelid: " << *inhrelid
+                              << " (not a published parent or polled leaf)";
+          return false;
+        }
+      }
+      LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits (DETACH)"
+                            << ", will trigger a publication refresh"
+                            << ", record commit_time: " << record_info.first->GetCommitTime()
+                            << ", inhrelid: " << *inhrelid;
+      return true;
+    }
+
+    // Missing value columns: fail open and refresh rather than drop an ATTACH.
+    if (!inhrelid || !inhparent) {
+      LOG_WITH_PREFIX(INFO)
+          << "Partition hierarchy change detected in pg_inherits (ATTACH/CREATE) "
+          << "but inhrelid/inhparent was missing; triggering a publication refresh"
+          << ", record commit_time: " << record_info.first->GetCommitTime();
+      return true;
+    }
+
+    // Only trigger a publication refresh if the parent table is one of the published partitioned
+    // tables. For ALL TABLES publications, all partitioned tables are relevant.
+    if (!pub_all_tables_ && !parent_table_oids_.empty() &&
+        !parent_table_oids_.contains(*inhparent)) {
+      VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits change for inhparent: " << *inhparent
+                          << ", inhrelid: " << *inhrelid << " (parent not in publication)";
+      return false;
+    }
+
+    LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits (ATTACH/CREATE)"
+                          << ", will trigger a publication refresh"
+                          << ", record commit_time: " << record_info.first->GetCommitTime()
+                          << ", inhrelid: " << *inhrelid
+                          << ", inhparent: " << *inhparent;
+    return true;
+  } else if (table_id == pg_replication_origin_table_id_) {
     return true;
   } else if (table_id == pg_publication_table_id_) {
     if (record->row_message().op() != RowMessage_Op_UPDATE) {
@@ -2031,16 +2105,17 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
   }
 
   // We should only receive records corresponding to pg_class, pg_attribute (when detecting DDL
-  // from catalog DML), pg_publication_rel, pg_replication_origin and pg_publication tables. Only
-  // possibility of reaching here is when a DDL record is sent from sys catalog tablet, for ex:
-  // when a new slot is created, the existing slot sees the CHANGE_METADATA_OP used for setting
-  // retention barriers and sends a DDL record.
+  // from catalog DML), pg_publication_rel, pg_inherits, pg_replication_origin and pg_publication
+  // tables. Only possibility of reaching here is when a DDL record is sent from sys catalog tablet,
+  // for ex: when a new slot is created, the existing slot sees the CHANGE_METADATA_OP used for
+  // setting retention barriers and sends a DDL record.
   LOG_IF(DFATAL, record->row_message().op() != RowMessage_Op_DDL)
       << "Records from an unexpected table: " << table_id
       << " received from sys catalog tablet in virtual WAL."
       << " pg_class_table_id_ = " << pg_class_table_id_
       << " pg_attribute_table_id_ = " << pg_attribute_table_id_
       << " pg_publication_rel_table_id_ = " << pg_publication_rel_table_id_
+      << " pg_inherits_table_id_ = " << pg_inherits_table_id_
       << " pg_replication_origin_table_id_ = " << pg_replication_origin_table_id_
       << " pg_publication_table_id_ = " << pg_publication_table_id_;
   return false;

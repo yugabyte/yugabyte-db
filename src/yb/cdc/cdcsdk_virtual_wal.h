@@ -57,7 +57,8 @@ class CDCSDKVirtualWAL {
       std::unordered_set<TableId> table_list,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
-      const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables);
+      const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
+      const std::unordered_set<uint32_t>& parent_table_oids);
 
   Status GetConsistentChangesInternal(
       GetConsistentChangesResponsePB* resp, const HostPort hostport,
@@ -71,7 +72,8 @@ class CDCSDKVirtualWAL {
   Status UpdatePublicationTableListInternal(
       const std::unordered_set<TableId>& new_tables,
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
-      const CoarseTimePoint deadline);
+      const CoarseTimePoint deadline,
+      const std::unordered_set<uint32_t>& parent_table_oids);
 
   xrepl::StreamId GetStreamId();
 
@@ -390,6 +392,15 @@ class CDCSDKVirtualWAL {
 
   // The table ID of pg_publication catalog table for the database on which virtual WAL is polling.
   TableId pg_publication_table_id_;
+
+  // The table ID of pg_inherits catalog table for the database on which virtual WAL is polling.
+  // Used to detect partition attach/detach operations.
+  TableId pg_inherits_table_id_;
+
+  // OIDs of partitioned (parent) tables in the publication. Passed from walsender during InitVWAL.
+  // Used to filter pg_inherits changes so that only ATTACH/DETACH of partitions belonging to
+  // published partitioned tables trigger a publication refresh.
+  std::unordered_set<uint32_t> parent_table_oids_;
 
   // The PG database OID for the namespace on which this virtual WAL is polling.
   uint32_t pg_database_oid_ = 0;

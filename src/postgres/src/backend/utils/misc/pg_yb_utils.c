@@ -150,6 +150,7 @@
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
+#include "utils/yb_inheritscache.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
@@ -9069,6 +9070,14 @@ YBCUpdateYbReadTimeAndInvalidateRelcache(uint64_t read_time_ht)
 	assign_yb_read_time(read_time, NULL);
 	YBCPgResetHistoricalReadContext();
 	YbRelationCacheInvalidate();
+	/*
+	 * YbRelationCacheInvalidate does not fire relcache callbacks, so the
+	 * YbPgInheritsCache (which relies on a relcache callback for invalidation)
+	 * must be explicitly invalidated. Without this, find_inheritance_children
+	 * returns stale cached results when resolving partition hierarchies at the
+	 * new read time (e.g. during publication refresh after ATTACH PARTITION).
+	 */
+	YbPgInheritsCacheInvalidate(InvalidOid);
 }
 
 void
@@ -9119,6 +9128,8 @@ YBCResetYbReadTimeAndInvalidateRelcache()
 {
 	assign_yb_read_time("0", NULL);
 	YbRelationCacheInvalidate();
+	/* See YBCUpdateYbReadTimeAndInvalidateRelcache for rationale. */
+	YbPgInheritsCacheInvalidate(InvalidOid);
 }
 
 uint64_t

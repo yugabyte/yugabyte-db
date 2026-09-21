@@ -4943,6 +4943,7 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
     table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgAttributeTableOid));
   }
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
+  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
   return table_ids;
@@ -5618,6 +5619,7 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   bool pub_all_tables = false;
   std::unordered_set<uint32_t> publications_list;
+  std::unordered_set<uint32_t> parent_table_oids;
   if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
     for (const auto& publication : req->publication_oid()) {
       publications_list.insert(publication);
@@ -5625,6 +5627,10 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
     if (req->has_pub_all_tables()) {
       pub_all_tables = req->pub_all_tables();
+    }
+
+    for (const auto& parent_oid : req->parent_table_oid()) {
+      parent_table_oids.insert(parent_oid);
     }
   }
 
@@ -5648,7 +5654,7 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   Status s = virtual_wal->InitVirtualWALInternal(
       table_list, oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      std::move(slot_hash_range), publications_list, pub_all_tables);
+      std::move(slot_hash_range), publications_list, pub_all_tables, parent_table_oids);
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);
@@ -5936,8 +5942,14 @@ void CDCServiceImpl::UpdatePublicationTableList(
     }
   }
 
+  std::unordered_set<uint32_t> parent_table_oids;
+  for (const auto& parent_oid : req->parent_table_oid()) {
+    parent_table_oids.insert(parent_oid);
+  }
+
   Status s = virtual_wal->UpdatePublicationTableListInternal(
-      new_table_list, new_oid_to_relfilenode, hostport, GetDeadline(context, client()));
+      new_table_list, new_oid_to_relfilenode, hostport, GetDeadline(context, client()),
+      parent_table_oids);
   if (!s.ok()) {
     std::string error_msg =
         Format("UpdatePublicationTableList failed for stream_id: $0", stream_id);

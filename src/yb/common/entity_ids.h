@@ -70,6 +70,9 @@ static const uint32_t kPgPublicationRelOid = 6106;
 // Hardcoded for pg_replication_origin (in pg_replication_origin.h).
 static const uint32_t kPgReplicationOriginOid = 6000;
 
+// Hardcoded for pg_inherits (in pg_inherits.h).
+static const uint32_t kPgInheritsOid = 2611;
+
 extern const TableId kPgProcTableId;
 extern const TableId kPgYbCatalogVersionTableId;
 extern const TableId kPgYbCatalogVersionTableIdPriorVersion;

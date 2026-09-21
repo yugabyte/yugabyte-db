@@ -1298,13 +1298,16 @@ pg_get_publication_tables(PG_FUNCTION_ARGS)
 }
 
 List *
-yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables)
+yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
+							  List **yb_parent_table_oids)
 {
 	/* hash table for O(1) rel_oid lookup */
 	HTAB	   *seen_tables;
 	HASHCTL		ctl;
 	List	   *tables = NIL;
 	ListCell   *lc;
+
+	*yb_parent_table_oids = NIL;
 
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(Oid);
@@ -1326,10 +1329,52 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables)
 		if (has_alltables)
 			pub_tables = GetAllTablesPublicationRelations(pub->pubviaroot);
 		else
+		{
+			/*
+			 * VWAL polls tablets that hold rows. Those are always leaves,
+			 * even when publish_via_partition_root is true (that option only
+			 * affects the relation identity on emitted records).
+			 */
 			pub_tables = GetPublicationRelations(pub->oid,
-												 pub->pubviaroot ?
-												 PUBLICATION_PART_ROOT :
 												 PUBLICATION_PART_LEAF);
+
+			/*
+			 * Collect every partitioned table in published trees under the root, including
+			 * intermediate parents. VWAL matches pg_inherits.inhparent against
+			 * this set; that column is the immediate parent, not the
+			 * published root. Collect when pubviaroot is true so that ATTACH
+			 * under those trees is not treated as "every inherit in the DB".
+			 */
+			{
+				List	   *root_tables;
+				ListCell   *lc_root;
+
+				root_tables = GetPublicationRelations(pub->oid,
+													  PUBLICATION_PART_ROOT);
+				foreach(lc_root, root_tables)
+				{
+					Oid			rel_oid = lfirst_oid(lc_root);
+					List	   *inhoids;
+					ListCell   *lc_inh;
+
+					if (get_rel_relkind(rel_oid) != RELKIND_PARTITIONED_TABLE)
+						continue;
+
+					inhoids = find_all_inheritors(rel_oid, NoLock, NULL);
+					foreach(lc_inh, inhoids)
+					{
+						Oid			inhoid = lfirst_oid(lc_inh);
+
+						if (get_rel_relkind(inhoid) == RELKIND_PARTITIONED_TABLE)
+							*yb_parent_table_oids =
+								list_append_unique_oid(*yb_parent_table_oids,
+													   inhoid);
+					}
+					list_free(inhoids);
+				}
+				list_free(root_tables);
+			}
+		}
 
 		foreach(lc_tables, pub_tables)
 		{
