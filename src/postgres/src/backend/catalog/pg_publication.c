@@ -1331,49 +1331,13 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 		else
 		{
 			/*
-			 * VWAL polls tablets that hold rows. Those are always leaves,
-			 * even when publish_via_partition_root is true (that option only
-			 * affects the relation identity on emitted records).
+			 * One walk of the published trees: leaves for VWAL polling,
+			 * partitioned tables (including mid-level parents) for the
+			 * pg_inherits filter. publish_via_partition_root only affects
+			 * record identity, not which tablets we poll.
 			 */
 			pub_tables = GetPublicationRelations(pub->oid,
-												 PUBLICATION_PART_LEAF);
-
-			/*
-			 * Collect every partitioned table in published trees under the root, including
-			 * intermediate parents. VWAL matches pg_inherits.inhparent against
-			 * this set; that column is the immediate parent, not the
-			 * published root. Collect when pubviaroot is true so that ATTACH
-			 * under those trees is not treated as "every inherit in the DB".
-			 */
-			{
-				List	   *root_tables;
-				ListCell   *lc_root;
-
-				root_tables = GetPublicationRelations(pub->oid,
-													  PUBLICATION_PART_ROOT);
-				foreach(lc_root, root_tables)
-				{
-					Oid			rel_oid = lfirst_oid(lc_root);
-					List	   *inhoids;
-					ListCell   *lc_inh;
-
-					if (get_rel_relkind(rel_oid) != RELKIND_PARTITIONED_TABLE)
-						continue;
-
-					inhoids = find_all_inheritors(rel_oid, NoLock, NULL);
-					foreach(lc_inh, inhoids)
-					{
-						Oid			inhoid = lfirst_oid(lc_inh);
-
-						if (get_rel_relkind(inhoid) == RELKIND_PARTITIONED_TABLE)
-							*yb_parent_table_oids =
-								list_append_unique_oid(*yb_parent_table_oids,
-													   inhoid);
-					}
-					list_free(inhoids);
-				}
-				list_free(root_tables);
-			}
+												 PUBLICATION_PART_ALL);
 		}
 
 		foreach(lc_tables, pub_tables)
@@ -1382,7 +1346,13 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 			bool		found;
 
 			hash_search(seen_tables, &rel, HASH_ENTER, &found);
-			if (!found)
+			if (found)
+				continue;
+
+			if (!has_alltables &&
+				get_rel_relkind(rel) == RELKIND_PARTITIONED_TABLE)
+				*yb_parent_table_oids = lappend_oid(*yb_parent_table_oids, rel);
+			else
 				tables = lappend_oid(tables, rel);
 		}
 

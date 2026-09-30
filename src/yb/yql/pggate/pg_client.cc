@@ -1855,6 +1855,7 @@ class PgClient::Impl : public BigDataFetcher {
       for (const auto& parent_oid : parent_table_oids) {
         req.add_parent_table_oid(parent_oid);
       }
+      req.set_parent_table_oids_computed(true);
     }
 
     if (FLAGS_ysql_yb_enable_consistent_replication_from_hash_range) {
@@ -1905,8 +1906,11 @@ class PgClient::Impl : public BigDataFetcher {
       }
     }
 
-    for (const auto& parent_oid : parent_table_oids) {
-      req.add_parent_table_oid(parent_oid);
+    if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
+      for (const auto& parent_oid : parent_table_oids) {
+        req.add_parent_table_oid(parent_oid);
+      }
+      req.set_parent_table_oids_computed(true);
     }
 
     cdc::UpdatePublicationTableListResponsePB resp;

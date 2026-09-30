@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/lexical_cast.hpp>
@@ -5620,6 +5621,7 @@ void CDCServiceImpl::InitVirtualWALForCDC(
   bool pub_all_tables = false;
   std::unordered_set<uint32_t> publications_list;
   std::unordered_set<uint32_t> parent_table_oids;
+  bool parent_table_oids_computed = false;
   if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
     for (const auto& publication : req->publication_oid()) {
       publications_list.insert(publication);
@@ -5632,6 +5634,7 @@ void CDCServiceImpl::InitVirtualWALForCDC(
     for (const auto& parent_oid : req->parent_table_oid()) {
       parent_table_oids.insert(parent_oid);
     }
+    parent_table_oids_computed = req->parent_table_oids_computed();
   }
 
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode;
@@ -5654,7 +5657,8 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   Status s = virtual_wal->InitVirtualWALInternal(
       table_list, oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      std::move(slot_hash_range), publications_list, pub_all_tables, parent_table_oids);
+      std::move(slot_hash_range), publications_list, pub_all_tables, parent_table_oids,
+      parent_table_oids_computed);
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);
@@ -5946,10 +5950,14 @@ void CDCServiceImpl::UpdatePublicationTableList(
   for (const auto& parent_oid : req->parent_table_oid()) {
     parent_table_oids.insert(parent_oid);
   }
+  std::optional<bool> parent_table_oids_computed;
+  if (req->has_parent_table_oids_computed()) {
+    parent_table_oids_computed = req->parent_table_oids_computed();
+  }
 
   Status s = virtual_wal->UpdatePublicationTableListInternal(
       new_table_list, new_oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      parent_table_oids);
+      parent_table_oids, parent_table_oids_computed);
   if (!s.ok()) {
     std::string error_msg =
         Format("UpdatePublicationTableList failed for stream_id: $0", stream_id);

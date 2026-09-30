@@ -58,7 +58,7 @@ class CDCSDKVirtualWAL {
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
       const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
-      const std::unordered_set<uint32_t>& parent_table_oids);
+      const std::unordered_set<uint32_t>& parent_table_oids, bool parent_table_oids_computed);
 
   Status GetConsistentChangesInternal(
       GetConsistentChangesResponsePB* resp, const HostPort hostport,
@@ -73,7 +73,8 @@ class CDCSDKVirtualWAL {
       const std::unordered_set<TableId>& new_tables,
       const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline,
-      const std::unordered_set<uint32_t>& parent_table_oids);
+      const std::unordered_set<uint32_t>& parent_table_oids,
+      std::optional<bool> parent_table_oids_computed);
 
   xrepl::StreamId GetStreamId();
 
@@ -227,6 +228,10 @@ class CDCSDKVirtualWAL {
       const RecordInfo& record_info, bool* explicit_alter_publication_detected);
 
   bool IsCatalogTableEligibleForCDC(const TableId& table_id) const;
+
+  // publication_table_list_ is keyed by DocDB table id (relfilenode), while pg_inherits /
+  // pg_class records carry the relation OID. After a table rewrite those differ.
+  TableId GetPublicationTableIdForPgOid(uint32_t pg_oid) const;
 
   bool IsDmlOnPgCatalogTableForDetectingDDL(
       const std::shared_ptr<CDCSDKProtoRecordPB>& record) const;
@@ -401,6 +406,9 @@ class CDCSDKVirtualWAL {
   // Used to filter pg_inherits changes so that only ATTACH/DETACH of partitions belonging to
   // published partitioned tables trigger a publication refresh.
   std::unordered_set<uint32_t> parent_table_oids_;
+
+  // True when parent_table_oids_ was populated by a walsender that knows the field (even if empty).
+  bool parent_table_oids_computed_ = false;
 
   // The PG database OID for the namespace on which this virtual WAL is polling.
   uint32_t pg_database_oid_ = 0;

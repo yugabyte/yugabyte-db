@@ -235,7 +235,7 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
     const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
-    const std::unordered_set<uint32_t>& parent_table_oids) {
+    const std::unordered_set<uint32_t>& parent_table_oids, bool parent_table_oids_computed) {
   DCHECK_EQ(publication_table_list_.size(), 0);
   LOG_WITH_PREFIX(INFO) << "Publication table list: " << AsString(table_list);
   auto slot_entry_opt = VERIFY_RESULT(cdc_service_->cdc_state_table_->TryFetchEntry(
@@ -267,6 +267,7 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
     parent_table_oids_ = std::move(parent_table_oids);
+    parent_table_oids_computed_ = parent_table_oids_computed;
 
     // Add the PG catalog tables to the table_list.
     auto namespace_id = stream->GetNamespaceId();
@@ -276,21 +277,42 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     pg_inherits_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgInheritsOid);
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
-    table_list.emplace(pg_class_table_id_);
-    table_list.emplace(pg_publication_rel_table_id_);
-    table_list.emplace(pg_inherits_table_id_);
-    table_list.emplace(pg_replication_origin_table_id_);
-    table_list.emplace(pg_publication_table_id_);
+
+    // Only poll catalog tables already present on the stream. Existing slots created before a
+    // catalog table was added to stream metadata would otherwise fail GetTabletListToPollForCDC
+    // (TABLE_NOT_FOUND) and never start. After master adds the table, reconnect the slot to poll it.
+    const auto stream_table_id_vec = stream->GetTableIds();
+    std::unordered_set<TableId> stream_tables(
+        stream_table_id_vec.begin(), stream_table_id_vec.end());
+    auto maybe_add_catalog_table = [&](const TableId& catalog_table_id) {
+      if (stream_tables.contains(catalog_table_id)) {
+        table_list.emplace(catalog_table_id);
+      } else {
+        LOG_WITH_PREFIX(INFO) << "Skipping catalog table " << catalog_table_id
+                              << " not present in stream metadata";
+      }
+    };
+
+    maybe_add_catalog_table(pg_class_table_id_);
+    maybe_add_catalog_table(pg_publication_rel_table_id_);
+    maybe_add_catalog_table(pg_replication_origin_table_id_);
+    maybe_add_catalog_table(pg_publication_table_id_);
     if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
       pg_attribute_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgAttributeTableOid);
-      table_list.emplace(pg_attribute_table_id_);
+      maybe_add_catalog_table(pg_attribute_table_id_);
     }
-    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class"
+    // Old walsender (parent_table_oids_computed_ false) did not poll pg_inherits. ALL TABLES does
+    // not need inherit-driven refresh.
+    if (parent_table_oids_computed_ && !pub_all_tables_) {
+      maybe_add_catalog_table(pg_inherits_table_id_);
+    }
+
+    VLOG_WITH_PREFIX(1) << "Catalog tables considered for polling: pg_class"
                         << (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl
                                 ? ", pg_attribute"
                                 : "")
-                        << ", pg_publication_rel, pg_inherits, pg_replication_origin and "
-                           "pg_publication to the polling list.";
+                        << ", pg_publication_rel, pg_replication_origin, pg_publication"
+                        << (parent_table_oids_computed_ && !pub_all_tables_ ? ", pg_inherits" : "");
   }
 
   if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
@@ -1744,7 +1766,8 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     const std::unordered_set<TableId>& new_tables,
     const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline,
-    const std::unordered_set<uint32_t>& parent_table_oids) {
+    const std::unordered_set<uint32_t>& parent_table_oids,
+    std::optional<bool> parent_table_oids_computed) {
   std::unordered_set<TableId> tables_to_be_added;
   std::unordered_set<TableId> tables_to_be_removed;
 
@@ -1752,6 +1775,9 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
   // reflects the latest published partitioned tables (e.g. after ALTER PUBLICATION ADD TABLE adds
   // a new partitioned table).
   parent_table_oids_ = parent_table_oids;
+  if (parent_table_oids_computed.has_value()) {
+    parent_table_oids_computed_ = *parent_table_oids_computed;
+  }
 
   for (auto table_id : new_tables) {
     if (!publication_table_list_.contains(table_id)) {
@@ -1947,6 +1973,12 @@ bool CDCSDKVirtualWAL::IsCatalogTableEligibleForCDC(const TableId& table_id) con
           table_id == pg_attribute_table_id_);
 }
 
+TableId CDCSDKVirtualWAL::GetPublicationTableIdForPgOid(uint32_t pg_oid) const {
+  auto it = oid_to_relfilenode_.find(pg_oid);
+  const uint32_t docdb_oid = (it != oid_to_relfilenode_.end()) ? it->second : pg_oid;
+  return GetPgsqlTableId(pg_database_oid_, docdb_oid);
+}
+
 bool CDCSDKVirtualWAL::IsDmlOnPgCatalogTableForDetectingDDL(
     const std::shared_ptr<CDCSDKProtoRecordPB>& record) const {
   if (!FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
@@ -1963,7 +1995,7 @@ bool CDCSDKVirtualWAL::IsDmlOnPgCatalogTableForDetectingDDL(
     // With packed-row, an UPDATE is reported as an INSERT.
     if (row_message.op() == RowMessage_Op_INSERT) {
       auto oid = GetPgCatalogUint32Column(row_message, "oid", /* use_new_tuple */ true);
-      return oid && publication_table_list_.contains(GetPgsqlTableId(pg_database_oid_, *oid));
+      return oid && publication_table_list_.contains(GetPublicationTableIdForPgOid(*oid));
     }
     return false;
   }
@@ -2016,6 +2048,13 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
 
     return true;
   } else if (table_id == pg_inherits_table_id_) {
+    // FOR ALL TABLES already includes every user table. ATTACH/DETACH do not change that set;
+    // CREATE TABLE ... PARTITION OF is handled via pg_class INSERT (relkind 'r').
+    // Uncomputed parent_table_oids matches pre-change behavior: do not refresh from pg_inherits.
+    if (pub_all_tables_ || !parent_table_oids_computed_) {
+      return false;
+    }
+
     if (record->row_message().op() != RowMessage_Op_INSERT &&
         record->row_message().op() != RowMessage_Op_DELETE) {
       return false;
@@ -2040,16 +2079,15 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
             << ", record commit_time: " << record_info.first->GetCommitTime();
         return true;
       }
-      // ALL TABLES / empty parent list (old walsender): keep the conservative refresh.
-      if (!pub_all_tables_ && !parent_table_oids_.empty()) {
-        const bool detached_tracked_parent = parent_table_oids_.contains(*inhrelid);
-        const bool detached_polled_leaf =
-            publication_table_list_.contains(GetPgsqlTableId(pg_database_oid_, *inhrelid));
-        if (!detached_tracked_parent && !detached_polled_leaf) {
-          VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits DETACH for inhrelid: " << *inhrelid
-                              << " (not a published parent or polled leaf)";
-          return false;
-        }
+      // Computed parent set (possibly empty): only refresh if this child is a published parent or
+      // a polled leaf.
+      const bool detached_tracked_parent = parent_table_oids_.contains(*inhrelid);
+      const bool detached_polled_leaf =
+          publication_table_list_.contains(GetPublicationTableIdForPgOid(*inhrelid));
+      if (!detached_tracked_parent && !detached_polled_leaf) {
+        VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits DETACH for inhrelid: " << *inhrelid
+                            << " (not a published parent or polled leaf)";
+        return false;
       }
       LOG_WITH_PREFIX(INFO) << "Partition hierarchy change detected in pg_inherits (DETACH)"
                             << ", will trigger a publication refresh"
@@ -2068,9 +2106,8 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
     }
 
     // Only trigger a publication refresh if the parent table is one of the published partitioned
-    // tables. For ALL TABLES publications, all partitioned tables are relevant.
-    if (!pub_all_tables_ && !parent_table_oids_.empty() &&
-        !parent_table_oids_.contains(*inhparent)) {
+    // tables.
+    if (!parent_table_oids_.contains(*inhparent)) {
       VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits change for inhparent: " << *inhparent
                           << ", inhrelid: " << *inhrelid << " (parent not in publication)";
       return false;
@@ -2169,7 +2206,7 @@ Result<std::optional<uint32_t>> CDCSDKVirtualWAL::GetPublishedTableOidFromPgCata
     auto attrelid = GetPgCatalogUint32Column(row_message, "attrelid", use_new_tuple);
     RSTATUS_DCHECK(attrelid, IllegalState, "attrelid not found in pg_attribute record");
 
-    const auto affected_table_id = GetPgsqlTableId(pg_database_oid_, *attrelid);
+    const auto affected_table_id = GetPublicationTableIdForPgOid(*attrelid);
     if (!publication_table_list_.contains(affected_table_id)) {
       VLOG_WITH_PREFIX(2) << "Ignoring pg_attribute change for unpublished table oid " << *attrelid;
       return std::nullopt;
@@ -2188,7 +2225,7 @@ Result<std::optional<uint32_t>> CDCSDKVirtualWAL::GetPublishedTableOidFromPgCata
       return std::nullopt;
     }
 
-    const auto affected_table_id = GetPgsqlTableId(pg_database_oid_, *oid);
+    const auto affected_table_id = GetPublicationTableIdForPgOid(*oid);
     if (!publication_table_list_.contains(affected_table_id)) {
       VLOG_WITH_PREFIX(2) << "Ignoring pg_class change for unpublished table oid " << *oid;
       return std::nullopt;

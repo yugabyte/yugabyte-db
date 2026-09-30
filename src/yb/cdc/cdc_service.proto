@@ -184,6 +184,10 @@ message InitVirtualWALForCDCRequestPB {
   // OIDs of partitioned (parent) tables in the publication. Used by VWAL to filter pg_inherits
   // changes and only trigger publication refreshes for relevant partition hierarchy modifications.
   repeated uint32 parent_table_oid = 10;
+  // True when the walsender populated parent_table_oid (possibly empty). Distinguishes a
+  // computed empty set (no partitioned tables in the publication) from an old walsender that
+  // omitted the field.
+  optional bool parent_table_oids_computed = 11;
 }
 
 message InitVirtualWALForCDCResponsePB {
@@ -260,6 +264,7 @@ message UpdatePublicationTableListRequestPB {
   // OIDs of partitioned (parent) tables in the publication. Used by VWAL to filter pg_inherits
   // changes and only trigger publication refreshes for relevant partition hierarchy modifications.
   repeated uint32 parent_table_oid = 6;
+  optional bool parent_table_oids_computed = 7;
 }
 
 message UpdatePublicationTableListResponsePB {
