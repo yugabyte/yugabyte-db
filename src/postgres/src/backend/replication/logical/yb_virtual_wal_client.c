@@ -1139,7 +1139,11 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 															HASH_FIND,
 															NULL);
 
-		Assert(value);
+		if (value == NULL)
+			ereport(ERROR,
+					(errmsg("replica identity for table %u was not found",
+							table_oids[i])));
+
 		if (value->identity_type == YBC_YB_REPLICA_IDENTITY_CHANGE)
 			ereport(ERROR,
 					(errmsg("replica identity CHANGE (for table: %u) is not supported for output "

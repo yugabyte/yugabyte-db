@@ -136,6 +136,7 @@ namespace {
 DEFINE_GET_PG_CATALOG_COLUMN(uint32_t, uint32, Uint32)
 // Protobuf represents int8 as int32.
 DEFINE_GET_PG_CATALOG_COLUMN(int32_t, int8, Int8)
+DEFINE_GET_PG_CATALOG_COLUMN(bool, bool, Bool)
 
 #undef DEFINE_GET_PG_CATALOG_COLUMN
 
@@ -266,7 +267,8 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
   if (detect_publication_changes_implicitly_) {
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
-    parent_table_oids_ = std::move(parent_table_oids);
+    // parent_table_oids is a const reference; std::move would still copy.
+    parent_table_oids_ = parent_table_oids;
     parent_table_oids_computed_ = parent_table_oids_computed;
 
     // Add the PG catalog tables to the table_list.
@@ -280,7 +282,8 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
 
     // Only poll catalog tables already present on the stream. Existing slots created before a
     // catalog table was added to stream metadata would otherwise fail GetTabletListToPollForCDC
-    // (TABLE_NOT_FOUND) and never start. After master adds the table, reconnect the slot to poll it.
+    // (TABLE_NOT_FOUND) and never start. After master adds the table, reconnect the slot to poll
+    // it.
     const auto stream_table_id_vec = stream->GetTableIds();
     std::unordered_set<TableId> stream_tables(
         stream_table_id_vec.begin(), stream_table_id_vec.end());
@@ -414,7 +417,7 @@ Status CDCSDKVirtualWAL::ValidateTabletListCoverage(
 
 Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
     const TableId table_id, const HostPort hostport, const CoarseTimePoint deadline,
-    const TabletId& parent_tablet_id) {
+    const TabletId& parent_tablet_id, uint64_t min_safe_hybrid_time) {
   GetTabletListToPollForCDCRequestPB req;
   GetTabletListToPollForCDCResponsePB resp;
   auto table_info = req.mutable_table_info();
@@ -531,7 +534,7 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
       GetChangesRequestInfo info;
       info.from_op_id = OpId::FromPB(checkpoint);
       info.write_id = checkpoint.write_id();
-      info.safe_hybrid_time = checkpoint.snapshot_time();
+      info.safe_hybrid_time = std::max(checkpoint.snapshot_time(), min_safe_hybrid_time);
       info.wal_segment_index = 0;
       info.max_index_in_sort_window = 0;
       tablet_next_req_map_[tablet_id] = info;
@@ -712,11 +715,16 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
   // We will poll only a maximum of 'FLAGS_cdcsdk_vwal_tablets_to_poll_batch_size' empty tablet
   // queues. If there are more than that, then their ids will be stored in 'empty_tablet_queues'.
   std::vector<TabletId> empty_tablet_queues;
+  std::vector<TabletId> empty_tablets_pending_drop;
   for (const auto& tablet_queue : tablet_queues_) {
     auto tablet_id = tablet_queue.first;
     auto records_queue = tablet_queue.second;
 
     if (records_queue.empty()) {
+      if (tablets_pending_drop_from_poll_.contains(tablet_id)) {
+        empty_tablets_pending_drop.push_back(tablet_id);
+        continue;
+      }
       if (tablet_id == kPublicationRefreshTabletID) {
         if (detect_publication_changes_implicitly_) {
           // Delete the empty pub refresh tablet queue, since it will be no longer used. Ideally we
@@ -737,6 +745,10 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       }
     }
   }
+  for (const auto& tablet_id : empty_tablets_pending_drop) {
+    EraseTabletPollingState(tablet_id);
+    tablets_pending_drop_from_poll_.erase(tablet_id);
+  }
   if (!tablet_to_poll_list.empty()) {
     auto curr_time_micros = GetCurrentTimeMicros();
     RETURN_NOT_OK(GetChangesInternal(tablet_to_poll_list, hostport, deadline));
@@ -751,6 +763,9 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
     for (const auto& entry : tablet_queues_) {
       auto s = AddRecordToVirtualWalPriorityQueue(entry.first, &sorted_records);
       if (!s.ok()) {
+        if (tablets_pending_drop_from_poll_.contains(entry.first)) {
+          continue;
+        }
         VLOG_WITH_PREFIX(1) << "Couldnt add entries to the VirtualWAL Queue for stream_id: "
                             << stream_id_ << " and tablet_id: " << entry.first;
         RETURN_NOT_OK(s.CloneAndReplaceCode(Status::Code::kTryAgain));
@@ -1288,6 +1303,14 @@ Status CDCSDKVirtualWAL::AddRecordToVirtualWalPriorityQueue(
         continue;
       }
 
+      if (ShouldSkipRecordForPublicationCutoff(tablet_id, *unique_id, record)) {
+        VLOG_WITH_PREFIX(3) << "Skipping record after publication list change at "
+                            << last_pub_refresh_time << " for tablet_id: " << tablet_id
+                            << ". The unique id for filtered record: " << unique_id->ToString();
+        tablet_queue->pop();
+        continue;
+      }
+
       sorted_records->push({tablet_id, {unique_id, record}});
       break;
     } else {
@@ -1346,6 +1369,9 @@ Result<TabletRecordInfoPair> CDCSDKVirtualWAL::FindConsistentRecord(
   // Add next record from the tablet queue if available.
   auto s = AddRecordToVirtualWalPriorityQueue(tablet_id, sorted_records);
   if (!s.ok()) {
+    if (tablets_pending_drop_from_poll_.contains(tablet_id)) {
+      return tablet_record_info_pair;
+    }
     empty_tablet_queues->push_back(tablet_id);
   }
 
@@ -1718,6 +1744,56 @@ Status CDCSDKVirtualWAL::PushPublicationRefreshRecord(
   return Status::OK();
 }
 
+bool CDCSDKVirtualWAL::ShouldSkipRecordForPublicationCutoff(
+    const TabletId& tablet_id, const CDCSDKUniqueRecordID& unique_id,
+    const std::shared_ptr<CDCSDKProtoRecordPB>& record) const {
+  if (last_pub_refresh_time == 0 || unique_id.GetCommitTime() <= last_pub_refresh_time) {
+    return false;
+  }
+  if (!record->has_row_message()) {
+    return tablets_pending_drop_from_poll_.contains(tablet_id);
+  }
+  const auto& table_id = record->row_message().table_id();
+  if (table_id.empty()) {
+    return tablets_pending_drop_from_poll_.contains(tablet_id);
+  }
+  if (IsCatalogTableEligibleForCDC(table_id)) {
+    return false;
+  }
+  return !publication_table_list_.contains(table_id);
+}
+
+void CDCSDKVirtualWAL::FilterTabletQueueForPubRefreshCutoff(const TabletId& tablet_id) {
+  if (!tablet_queues_.contains(tablet_id) || last_pub_refresh_time == 0) {
+    return;
+  }
+  auto& tablet_queue = tablet_queues_[tablet_id];
+  std::queue<std::shared_ptr<CDCSDKProtoRecordPB>> kept;
+  while (!tablet_queue.empty()) {
+    auto record = tablet_queue.front();
+    tablet_queue.pop();
+    if (CDCSDKUniqueRecordID::CanFormUniqueRecordId(/*is_publication_refresh_record=*/false,
+                                                    record)) {
+      CDCSDKUniqueRecordID unique_id(/*publication_refresh_record=*/false, record);
+      if (ShouldSkipRecordForPublicationCutoff(tablet_id, unique_id, record)) {
+        continue;
+      }
+    }
+    kept.push(std::move(record));
+  }
+  tablet_queue = std::move(kept);
+}
+
+void CDCSDKVirtualWAL::EraseTabletPollingState(const TabletId& tablet_id) {
+  tablet_id_to_table_id_map_.erase(tablet_id);
+  tablet_next_req_map_.erase(tablet_id);
+  tablet_queues_.erase(tablet_id);
+  tablet_last_sent_req_map_.erase(tablet_id);
+  for (auto& entry : commit_meta_and_last_req_map_) {
+    entry.second.last_sent_req_for_begin_map.erase(tablet_id);
+  }
+}
+
 std::vector<TabletId> CDCSDKVirtualWAL::GetTabletsForTable(const TableId& table_id) {
   std::vector<TabletId> tablet_ids;
   for (const auto& entry : tablet_id_to_table_id_map_) {
@@ -1800,8 +1876,10 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     // that is yet to be added to the stream will cause it to fail.
     RETURN_NOT_OK(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
-      // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_
-      auto s = GetTabletListAndCheckpoint(table_id, hostport, deadline);
+      // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_.
+      // Start GetChanges at the inherit/ALTER commit HT so pre-attach WAL is not streamed.
+      auto s = GetTabletListAndCheckpoint(
+          table_id, hostport, deadline, /*parent_tablet_id=*/"", last_pub_refresh_time);
       if (!s.ok()) {
         LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
             Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
@@ -1826,27 +1904,22 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
         }
 
         if (!all_tables_deleted_for_tablet) {
-          break;
+          continue;
         }
 
-        tablet_id_to_table_id_map_.erase(tablet);
-        if (tablet_next_req_map_.contains(tablet)) {
-          tablet_next_req_map_.erase(tablet);
+        if (last_pub_refresh_time == 0) {
+          EraseTabletPollingState(tablet);
+          continue;
         }
 
-        if (tablet_queues_.contains(tablet)) {
-          tablet_queues_.erase(tablet);
+        // Mark before filtering so BEGIN/COMMIT after the inherit HT are dropped too.
+        tablets_pending_drop_from_poll_.insert(tablet);
+        FilterTabletQueueForPubRefreshCutoff(tablet);
+        if (tablet_queues_.contains(tablet) && !tablet_queues_[tablet].empty()) {
+          continue;
         }
-
-        if (tablet_last_sent_req_map_.contains(tablet)) {
-          tablet_last_sent_req_map_.erase(tablet);
-        }
-
-        for (auto& entry : commit_meta_and_last_req_map_) {
-          if (entry.second.last_sent_req_for_begin_map.contains(tablet)) {
-            entry.second.last_sent_req_for_begin_map.erase(tablet);
-          }
-        }
+        EraseTabletPollingState(tablet);
+        tablets_pending_drop_from_poll_.erase(tablet);
       }
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " removed from the polling list";
     }
@@ -2055,23 +2128,41 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
       return false;
     }
 
-    if (record->row_message().op() != RowMessage_Op_INSERT &&
-        record->row_message().op() != RowMessage_Op_DELETE) {
+    const auto op = record->row_message().op();
+    const bool is_delete = op == RowMessage_Op_DELETE;
+    const bool is_insert = op == RowMessage_Op_INSERT;
+    const bool is_update = op == RowMessage_Op_UPDATE;
+    if (!is_insert && !is_delete && !is_update) {
       return false;
     }
 
-    const bool is_delete = record->row_message().op() == RowMessage_Op_DELETE;
-    // DETACH only ships key columns; read inhrelid from the old tuple first.
+    // DETACH PARTITION CONCURRENTLY's first transaction UPDATEs inhdetachpending. That is when
+    // find_inheritance_children stops returning the partition; the pg_inherits DELETE comes later.
+    if (is_update) {
+      auto pending = GetPgCatalogBoolColumn(
+          record->row_message(), "inhdetachpending", true /* use_new_tuple */);
+      if (!pending || !*pending) {
+        return false;
+      }
+    }
+
+    // INSERT carries values on the new tuple. DELETE ships only key columns on the old tuple.
+    // The concurrent-detach UPDATE carries inhdetachpending on the new tuple; inhrelid may be only
+    // on the old tuple, as a key column.
     auto inhrelid = GetPgCatalogUint32Column(
         record->row_message(), "inhrelid", !is_delete /* use_new_tuple */);
-    if (!inhrelid) {
+    if (!inhrelid && is_update) {
       inhrelid = GetPgCatalogUint32Column(
-          record->row_message(), "inhrelid", is_delete /* use_new_tuple */);
+          record->row_message(), "inhrelid", false /* use_new_tuple */);
     }
     auto inhparent = GetPgCatalogUint32Column(
-        record->row_message(), "inhparent", true /* use_new_tuple */);
+        record->row_message(), "inhparent", !is_delete /* use_new_tuple */);
+    if (!inhparent && is_update) {
+      inhparent = GetPgCatalogUint32Column(
+          record->row_message(), "inhparent", false /* use_new_tuple */);
+    }
 
-    if (is_delete) {
+    if (is_delete || is_update) {
       if (!inhrelid) {
         LOG_WITH_PREFIX(INFO)
             << "Partition hierarchy change detected in pg_inherits (DETACH) "

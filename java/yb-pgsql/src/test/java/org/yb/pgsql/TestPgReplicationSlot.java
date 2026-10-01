@@ -7259,7 +7259,13 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_attach VALUES (1, 'before_attach')");
     }
-    assertTrue(containsInsert(receiveUntilInserts(stream, 1), "1", "before_attach"));
+    List<PgOutputMessage> beforeAttach = receiveThroughInsert(stream, "1", "before_attach");
+    assertEquals(
+        Arrays.asList(
+            relationMessage("pt_attach_p1", 'c'),
+            insertMessage("1", "before_attach")),
+        relationAndInsertMessages(beforeAttach));
+    assertFalse(containsRelation(beforeAttach, "pt_attach"));
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_attach_p2 (a int primary key, b text)");
@@ -7270,7 +7276,14 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_attach VALUES (100, 'after_attach')");
     }
-    assertTrue(containsInsert(receiveUntilInserts(stream, 1), "100", "after_attach"));
+    List<PgOutputMessage> afterAttach = receiveThroughInsert(stream, "100", "after_attach");
+    assertEquals(
+        Arrays.asList(
+            relationMessage("pt_attach_p2", 'c'),
+            insertMessage("100", "after_attach")),
+        relationAndInsertMessages(afterAttach));
+    assertFalse(containsRelation(afterAttach, "pt_attach"));
+    assertFalse(containsRelation(afterAttach, "pt_attach_p1"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_attach_slot");
@@ -7318,9 +7331,12 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       stmt.execute("INSERT INTO pt_detach VALUES (2, 'after_detach')");
     }
 
-    List<PgOutputMessage> afterDetach = receiveUntilInserts(stream, 1);
+    // detached_row is inserted first. If the detached partition were still polled, that insert
+    // would appear in this window, ahead of after_detach.
+    List<PgOutputMessage> afterDetach = receiveThroughInsert(stream, "2", "after_detach");
     assertTrue(containsInsert(afterDetach, "2", "after_detach"));
     assertFalse(containsInsert(afterDetach, "150", "detached_row"));
+    assertFalse(containsRelation(afterDetach, "pt_detach_p2"));
     stream.close();
     replConnection.dropReplicationSlot("test_detach_slot");
     conn.close();
@@ -7416,9 +7432,13 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       stmt.execute("INSERT INTO pt_ndet VALUES (11, 2, 'still_attached')");
     }
 
-    List<PgOutputMessage> afterDetach = receiveUntilInserts(stream, 1);
+    // detached_subtree is inserted first. If the detached mid-level parent were still polled, that
+    // insert would appear in this window, ahead of still_attached.
+    List<PgOutputMessage> afterDetach = receiveThroughInsert(
+        stream, "11", "2", "still_attached");
     assertTrue(containsInsert(afterDetach, "11", "2", "still_attached"));
     assertFalse(containsInsert(afterDetach, "1", "2", "detached_subtree"));
+    assertFalse(containsRelation(afterDetach, "pt_ndet_y0_p1"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_ndet_slot");
@@ -7454,7 +7474,13 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_via VALUES (1, 'before_via_attach')");
     }
-    assertTrue(containsInsert(receiveUntilInserts(stream, 1), "1", "before_via_attach"));
+    List<PgOutputMessage> beforeAttach = receiveThroughInsert(stream, "1", "before_via_attach");
+    assertEquals(
+        Arrays.asList(
+            relationMessage("pt_via", 'c'),
+            insertMessage("1", "before_via_attach")),
+        relationAndInsertMessages(beforeAttach));
+    assertFalse(containsRelation(beforeAttach, "pt_via_p1"));
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_via_p2 (a int primary key, b text)");
@@ -7462,15 +7488,145 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           + "FOR VALUES FROM (100) TO (200)");
       stmt.execute("INSERT INTO pt_via VALUES (100, 'after_via_attach')");
     }
-    assertTrue(containsInsert(receiveUntilInserts(stream, 1), "100", "after_via_attach"));
+    List<PgOutputMessage> afterAttach = receiveThroughInsert(stream, "100", "after_via_attach");
+    assertEquals(
+        Arrays.asList(
+            relationMessage("pt_via", 'c'),
+            insertMessage("100", "after_via_attach")),
+        relationAndInsertMessages(afterAttach));
+    assertFalse(containsRelation(afterAttach, "pt_via_p2"));
+    assertFalse(containsRelation(afterAttach, "pt_via_p1"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_via_slot");
     conn.close();
   }
 
+  @Test
+  public void testPartitionedTablePublishViaPartitionRootAttachPgoutput() throws Exception {
+    setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
+        false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_via_pg (a int primary key, b text) "
+          + "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_via_pg_p1 PARTITION OF pt_via_pg "
+          + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("ALTER TABLE pt_via_pg REPLICA IDENTITY DEFAULT");
+      stmt.execute("ALTER TABLE pt_via_pg_p1 REPLICA IDENTITY DEFAULT");
+      stmt.execute("CREATE PUBLICATION pub_via_pg FOR TABLE pt_via_pg "
+          + "WITH (publish_via_partition_root = true)");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_via_pg_slot", PG_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = replConnection.replicationStream()
+        .logical()
+        .withSlotName("test_via_pg_slot")
+        .withStartPosition(LogSequenceNumber.valueOf(0L))
+        .withSlotOption("proto_version", 1)
+        .withSlotOption("publication_names", "pub_via_pg")
+        .start();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_via_pg VALUES (1, 'before_via_pg_attach')");
+    }
+    List<PgOutputMessage> beforeAttach =
+        receiveThroughInsert(stream, "1", "before_via_pg_attach");
+    assertEquals(
+        Arrays.asList(
+            relationMessage("pt_via_pg", 'd'),
+            insertMessage("1", "before_via_pg_attach")),
+        relationAndInsertMessages(beforeAttach));
+    assertFalse(containsRelation(beforeAttach, "pt_via_pg_p1"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_via_pg_p2 (a int primary key, b text)");
+      stmt.execute("ALTER TABLE pt_via_pg_p2 REPLICA IDENTITY DEFAULT");
+      stmt.execute("ALTER TABLE pt_via_pg ATTACH PARTITION pt_via_pg_p2 "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("INSERT INTO pt_via_pg VALUES (100, 'after_via_pg_attach')");
+    }
+    List<PgOutputMessage> afterAttach =
+        receiveThroughInsert(stream, "100", "after_via_pg_attach");
+    assertEquals(
+        Arrays.asList(
+            relationMessage("pt_via_pg", 'd'),
+            insertMessage("100", "after_via_pg_attach")),
+        relationAndInsertMessages(afterAttach));
+    assertFalse(containsRelation(afterAttach, "pt_via_pg_p2"));
+    assertFalse(containsRelation(afterAttach, "pt_via_pg_p1"));
+
+    stream.close();
+    replConnection.dropReplicationSlot("test_via_pg_slot");
+    conn.close();
+  }
+
   private static boolean containsInsert(List<PgOutputMessage> messages, String... columns) {
     return messages.contains(PgOutputInsertMessage.Create(columns));
+  }
+
+  private static boolean containsRelation(List<PgOutputMessage> messages, String name) {
+    for (PgOutputMessage message : messages) {
+      if (message instanceof PgOutputRelationMessage
+          && name.equals(((PgOutputRelationMessage) message).name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static PgOutputRelationMessage relationMessage(String name, char replicaIdentity) {
+    return PgOutputRelationMessage.CreateForComparison("public", name, replicaIdentity,
+        Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+            PgOutputRelationMessageColumn.CreateForComparison("b", 25)));
+  }
+
+  private static PgOutputInsertMessage insertMessage(String... columns) {
+    return PgOutputInsertMessage.Create(columns);
+  }
+
+  /**
+   * RELATION and INSERT messages only. Pins relation identity independently of BEGIN/COMMIT LSNs
+   * and of extra TYPE messages.
+   */
+  private static List<PgOutputMessage> relationAndInsertMessages(List<PgOutputMessage> messages) {
+    List<PgOutputMessage> filtered = new ArrayList<>();
+    for (PgOutputMessage message : messages) {
+      if (message instanceof PgOutputRelationMessage
+          || message.messageType() == PgOutputMessageType.INSERT) {
+        filtered.add(message);
+      }
+    }
+    return filtered;
+  }
+
+  /**
+   * Read until the insert with {@code columns} is seen, then drain anything already queued.
+   * Inserts committed before that row are included, so a leaked earlier row fails the caller's
+   * assertions instead of being dropped by stopping at the first insert.
+   */
+  private List<PgOutputMessage> receiveThroughInsert(PGReplicationStream stream, String... columns)
+      throws Exception {
+    List<PgOutputMessage> result = new ArrayList<>();
+    PgOutputInsertMessage expected = PgOutputInsertMessage.Create(columns);
+    while (true) {
+      PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(stream.read());
+      result.add(message);
+      LOG.info("Row = {}", message);
+      if (message.equals(expected)) {
+        break;
+      }
+    }
+    ByteBuffer pending;
+    while ((pending = stream.readPending()) != null) {
+      PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(pending);
+      result.add(message);
+      LOG.info("Row = {}", message);
+    }
+    return result;
   }
 
   private List<PgOutputMessage> receiveUntilInserts(PGReplicationStream stream, int insertCount)

@@ -1327,7 +1327,15 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 		bool		has_alltables = pub->alltables;
 
 		if (has_alltables)
-			pub_tables = GetAllTablesPublicationRelations(pub->pubviaroot);
+		{
+			/*
+			 * publish_via_partition_root changes the relation identity on
+			 * emitted records, not which tablets VWAL polls. Passing true
+			 * would also return partitioned roots, which have no DocDB
+			 * tablets.
+			 */
+			pub_tables = GetAllTablesPublicationRelations(false);
+		}
 		else
 		{
 			/*
@@ -1338,6 +1346,14 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 			 */
 			pub_tables = GetPublicationRelations(pub->oid,
 												 PUBLICATION_PART_ALL);
+			/*
+			 * Same membership as pg_get_publication_tables: FOR TABLES IN
+			 * SCHEMA plus FOR TABLE. PART_ALL expands partitioned tables so
+			 * we can split leaves vs parents below.
+			 */
+			pub_tables = list_concat(pub_tables,
+									 GetAllSchemaPublicationRelations(pub->oid,
+																	  PUBLICATION_PART_ALL));
 		}
 
 		foreach(lc_tables, pub_tables)
@@ -1349,9 +1365,18 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 			if (found)
 				continue;
 
-			if (!has_alltables &&
-				get_rel_relkind(rel) == RELKIND_PARTITIONED_TABLE)
-				*yb_parent_table_oids = lappend_oid(*yb_parent_table_oids, rel);
+			if (get_rel_relkind(rel) == RELKIND_PARTITIONED_TABLE)
+			{
+				/*
+				 * Partitioned tables are not polled. Explicit publications
+				 * still need their OIDs so VWAL can filter pg_inherits.
+				 * FOR ALL TABLES does not: ATTACH/DETACH cannot change that
+				 * published set.
+				 */
+				if (!has_alltables)
+					*yb_parent_table_oids = lappend_oid(*yb_parent_table_oids,
+													   rel);
+			}
 			else
 				tables = lappend_oid(tables, rel);
 		}

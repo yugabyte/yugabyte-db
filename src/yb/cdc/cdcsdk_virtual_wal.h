@@ -140,7 +140,15 @@ class CDCSDKVirtualWAL {
 
   Status GetTabletListAndCheckpoint(
       const TableId table_id, const HostPort hostport, const CoarseTimePoint deadline,
-      const TabletId& parent_tablet_id = "");
+      const TabletId& parent_tablet_id = "", uint64_t min_safe_hybrid_time = 0);
+
+  void FilterTabletQueueForPubRefreshCutoff(const TabletId& tablet_id);
+
+  void EraseTabletPollingState(const TabletId& tablet_id);
+
+  bool ShouldSkipRecordForPublicationCutoff(
+      const TabletId& tablet_id, const CDCSDKUniqueRecordID& unique_id,
+      const std::shared_ptr<CDCSDKProtoRecordPB>& record) const;
 
   Status UpdateTabletMapsOnSplit(
       const TabletId& parent_tablet_id,
@@ -266,6 +274,10 @@ class CDCSDKVirtualWAL {
   std::string log_prefix_;
 
   std::unordered_set<TableId> publication_table_list_;
+
+  // Tablets of tables dropped from the publication. Keep queued records at or before
+  // last_pub_refresh_time (inherit/ALTER commit); do not poll for later WAL.
+  std::unordered_set<TabletId> tablets_pending_drop_from_poll_;
 
   // The primary requirement of this map is to efficiently retrieve the table_id of a tablet
   // whenever we plan to call GetTabletListToPoll on a tablet to get children tablets when it is

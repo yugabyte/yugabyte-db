@@ -2879,9 +2879,10 @@ Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     // - If the tablet is colocated, we check the replica identities of this tablet's tables which
     // are present in the stream metadata's replica identity map.
     // - If the tablet is sys catalog, we check the replica identities of only tables
-    // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication' and optionally
-    // 'pg_attribute' (when ysql_yb_enable_replication_slot_transactional_ddl is enabled) residing
-    // in it. If before image is active for any such tables then we should return true.
+    // 'pg_publication_rel', 'pg_class', 'pg_inherits', 'pg_replication_origin', 'pg_publication'
+    // and optionally 'pg_attribute' (when ysql_yb_enable_replication_slot_transactional_ddl is
+    // enabled) residing in it. If before image is active for any such tables then we should
+    // return true.
     if (is_colocated_tablet || is_sys_catalog_tablet) {
       auto table_ids = tablet_peer->tablet_metadata()->GetAllColocatedTables();
       bool replica_identity_found_for_any_table = false;
