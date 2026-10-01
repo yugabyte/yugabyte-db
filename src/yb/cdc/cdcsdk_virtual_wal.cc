@@ -2211,6 +2211,10 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
                           << ", inhparent: " << *inhparent;
     return true;
   } else if (table_id == pg_replication_origin_table_id_) {
+    if (record->row_message().op() != RowMessage_Op_INSERT &&
+        record->row_message().op() != RowMessage_Op_DELETE) {
+      return false;
+    }
     return true;
   } else if (table_id == pg_publication_table_id_) {
     if (record->row_message().op() != RowMessage_Op_UPDATE) {
