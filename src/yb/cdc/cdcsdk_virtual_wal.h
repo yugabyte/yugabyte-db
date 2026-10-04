@@ -146,9 +146,7 @@ class CDCSDKVirtualWAL {
 
   void EraseTabletPollingState(const TabletId& tablet_id);
 
-  bool ShouldSkipRecordForPublicationCutoff(
-      const TabletId& tablet_id, const CDCSDKUniqueRecordID& unique_id,
-      const std::shared_ptr<CDCSDKProtoRecordPB>& record) const;
+  bool ShouldSkipRecordForPublicationCutoff(const TabletId& tablet_id, uint64_t commit_time) const;
 
   Status UpdateTabletMapsOnSplit(
       const TabletId& parent_tablet_id,

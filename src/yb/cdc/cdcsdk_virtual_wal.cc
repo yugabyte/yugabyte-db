@@ -1303,7 +1303,7 @@ Status CDCSDKVirtualWAL::AddRecordToVirtualWalPriorityQueue(
         continue;
       }
 
-      if (ShouldSkipRecordForPublicationCutoff(tablet_id, *unique_id, record)) {
+      if (ShouldSkipRecordForPublicationCutoff(tablet_id, unique_id->GetCommitTime())) {
         VLOG_WITH_PREFIX(3) << "Skipping record after publication list change at "
                             << last_pub_refresh_time << " for tablet_id: " << tablet_id
                             << ". The unique id for filtered record: " << unique_id->ToString();
@@ -1745,22 +1745,11 @@ Status CDCSDKVirtualWAL::PushPublicationRefreshRecord(
 }
 
 bool CDCSDKVirtualWAL::ShouldSkipRecordForPublicationCutoff(
-    const TabletId& tablet_id, const CDCSDKUniqueRecordID& unique_id,
-    const std::shared_ptr<CDCSDKProtoRecordPB>& record) const {
-  if (last_pub_refresh_time == 0 || unique_id.GetCommitTime() <= last_pub_refresh_time) {
-    return false;
-  }
-  if (!record->has_row_message()) {
-    return tablets_pending_drop_from_poll_.contains(tablet_id);
-  }
-  const auto& table_id = record->row_message().table_id();
-  if (table_id.empty()) {
-    return tablets_pending_drop_from_poll_.contains(tablet_id);
-  }
-  if (IsCatalogTableEligibleForCDC(table_id)) {
-    return false;
-  }
-  return !publication_table_list_.contains(table_id);
+    const TabletId& tablet_id, uint64_t commit_time) const {
+  // Only tablets whose every table left the publication are cut off here. Shared (colocated)
+  // tablets keep shipping rows of unpublished tables; the walsender filters them by publication.
+  return last_pub_refresh_time != 0 && commit_time > last_pub_refresh_time &&
+         tablets_pending_drop_from_poll_.contains(tablet_id);
 }
 
 void CDCSDKVirtualWAL::FilterTabletQueueForPubRefreshCutoff(const TabletId& tablet_id) {
@@ -1775,7 +1764,7 @@ void CDCSDKVirtualWAL::FilterTabletQueueForPubRefreshCutoff(const TabletId& tabl
     if (CDCSDKUniqueRecordID::CanFormUniqueRecordId(/*is_publication_refresh_record=*/false,
                                                     record)) {
       CDCSDKUniqueRecordID unique_id(/*publication_refresh_record=*/false, record);
-      if (ShouldSkipRecordForPublicationCutoff(tablet_id, unique_id, record)) {
+      if (ShouldSkipRecordForPublicationCutoff(tablet_id, unique_id.GetCommitTime())) {
         continue;
       }
     }
@@ -1877,9 +1866,12 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     RETURN_NOT_OK(ValidateTablesToBeAddedPresentInStream(tables_to_be_added, deadline));
     for (auto table_id : tables_to_be_added) {
       // Initialize the tablet_queues_, tablet_id_to_table_id_map_, and tablet_next_req_map_.
-      // Start GetChanges at the inherit/ALTER commit HT so pre-attach WAL is not streamed.
+      // Start GetChanges just before the inherit/ALTER commit HT so pre-attach WAL is not
+      // streamed. GetChanges drops commits <= safe_hybrid_time, and DMLs after the DDL in the same
+      // transaction share its commit HT, so they must stay above the cutoff.
       auto s = GetTabletListAndCheckpoint(
-          table_id, hostport, deadline, /*parent_tablet_id=*/"", last_pub_refresh_time);
+          table_id, hostport, deadline, /*parent_tablet_id=*/"",
+          last_pub_refresh_time > 0 ? last_pub_refresh_time - 1 : 0);
       if (!s.ok()) {
         LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
             Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
@@ -2135,6 +2127,12 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
     if (!is_insert && !is_delete && !is_update) {
       return false;
     }
+
+    // The walsender caches per-relation publish state (pgoutput's RelationSyncCache, and
+    // relispartition in the catcache). On colocated tablets it has already seen rows of a
+    // standalone table and cached it as unpublished, so ATTACH must take the explicit-ALTER path,
+    // which resets those caches.
+    *explicit_alter_publication_detected = true;
 
     // DETACH PARTITION CONCURRENTLY's first transaction UPDATEs inhdetachpending. That is when
     // find_inheritance_children stops returning the partition; the pg_inherits DELETE comes later.

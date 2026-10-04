@@ -7618,6 +7618,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
         Arrays.asList(
             relationMessage("pt_col_p2", 'c'),
             insertMessage("101", "after_attach"),
+            relationMessage("pt_col_p1", 'c'),
             insertMessage("2", "marker")),
         relationAndInsertMessages(afterAttach));
 
