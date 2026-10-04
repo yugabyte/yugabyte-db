@@ -84,6 +84,7 @@ typedef struct {
   const bool*     TEST_cdcsdk_enable_publication_scoped_replication_slots;
   const uint64_t* ysql_catalog_prefetch_row_limit;
   const uint64_t* ysql_catalog_prefetch_size_limit;
+  const bool*     ysql_catalog_prefetch_minimize_index_scans;
   const bool*     ysql_enable_startup_client_connection_check;
   const uint32_t* pg_cache_response_trust_auth_lifetime_limit_ms;
 } YbcPgGFlagsAccessor;
