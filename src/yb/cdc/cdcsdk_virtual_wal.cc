@@ -10,6 +10,7 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
 #include <optional>
 #include <string>
 
@@ -280,42 +281,40 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
     pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
 
-    // Only poll catalog tables already present on the stream. Existing slots created before a
-    // catalog table was added to stream metadata would otherwise fail GetTabletListToPollForCDC
-    // (TABLE_NOT_FOUND) and never start. After master adds the table, reconnect the slot to poll
-    // it.
-    const auto stream_table_id_vec = stream->GetTableIds();
-    std::unordered_set<TableId> stream_tables(
-        stream_table_id_vec.begin(), stream_table_id_vec.end());
-    auto maybe_add_catalog_table = [&](const TableId& catalog_table_id) {
-      if (stream_tables.contains(catalog_table_id)) {
-        table_list.emplace(catalog_table_id);
-      } else {
-        LOG_WITH_PREFIX(INFO) << "Skipping catalog table " << catalog_table_id
-                              << " not present in stream metadata";
-      }
-    };
-
-    maybe_add_catalog_table(pg_class_table_id_);
-    maybe_add_catalog_table(pg_publication_rel_table_id_);
-    maybe_add_catalog_table(pg_replication_origin_table_id_);
-    maybe_add_catalog_table(pg_publication_table_id_);
+    table_list.emplace(pg_class_table_id_);
+    table_list.emplace(pg_publication_rel_table_id_);
+    table_list.emplace(pg_replication_origin_table_id_);
+    table_list.emplace(pg_publication_table_id_);
     if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
       pg_attribute_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgAttributeTableOid);
-      maybe_add_catalog_table(pg_attribute_table_id_);
-    }
-    // Old walsender (parent_table_oids_computed_ false) did not poll pg_inherits. ALL TABLES does
-    // not need inherit-driven refresh.
-    if (parent_table_oids_computed_ && !pub_all_tables_) {
-      maybe_add_catalog_table(pg_inherits_table_id_);
+      table_list.emplace(pg_attribute_table_id_);
     }
 
-    VLOG_WITH_PREFIX(1) << "Catalog tables considered for polling: pg_class"
+    // Old walsender (parent_table_oids_computed_ false) does not send parent OIDs, and ALL TABLES
+    // does not need inherit-driven refresh. pg_inherits may also be absent from the stream until
+    // master backfills it (gated by cdcsdk_stream_pg_inherits_for_partition_changes); polling a
+    // table missing from the stream fails GetTabletListToPollForCDC, so the slot would not start.
+    bool poll_pg_inherits = false;
+    if (parent_table_oids_computed_ && !pub_all_tables_) {
+      const auto stream_table_ids = stream->GetTableIds();
+      poll_pg_inherits =
+          std::ranges::find(stream_table_ids, pg_inherits_table_id_) != stream_table_ids.end();
+      if (poll_pg_inherits) {
+        table_list.emplace(pg_inherits_table_id_);
+      } else {
+        LOG_WITH_PREFIX(INFO) << "pg_inherits is not in stream metadata yet; partition "
+                              << "ATTACH/DETACH will be detected after it is added and the slot "
+                              << "reconnects";
+      }
+    }
+
+    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class"
                         << (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl
                                 ? ", pg_attribute"
                                 : "")
                         << ", pg_publication_rel, pg_replication_origin, pg_publication"
-                        << (parent_table_oids_computed_ && !pub_all_tables_ ? ", pg_inherits" : "");
+                        << (poll_pg_inherits ? ", pg_inherits" : "")
+                        << " to the polling list.";
   }
 
   if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
@@ -1869,13 +1868,28 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
       // Start GetChanges just before the inherit/ALTER commit HT so pre-attach WAL is not
       // streamed. GetChanges drops commits <= safe_hybrid_time, and DMLs after the DDL in the same
       // transaction share its commit HT, so they must stay above the cutoff.
+      const uint64_t min_safe_hybrid_time =
+          last_pub_refresh_time > 0 ? last_pub_refresh_time - 1 : 0;
       auto s = GetTabletListAndCheckpoint(
-          table_id, hostport, deadline, /*parent_tablet_id=*/"",
-          last_pub_refresh_time > 0 ? last_pub_refresh_time - 1 : 0);
+          table_id, hostport, deadline, /*parent_tablet_id=*/"", min_safe_hybrid_time);
       if (!s.ok()) {
         LOG_WITH_PREFIX(WARNING) << s.CloneAndPrepend(
             Format("Error fetching tablet list & checkpoints for table_id: $0", table_id));
         RETURN_NOT_OK(s);
+      }
+      // A table removed and re-added before its tablet queue drained (DETACH then ATTACH, or
+      // DROP/ADD TABLE) still has its old polling state, which GetTabletListAndCheckpoint keeps.
+      // Un-park it, or it is erased once the queue empties; and skip what was committed while the
+      // table was out of the publication.
+      for (const auto& tablet_id : GetTabletsForTable(table_id)) {
+        if (!tablets_pending_drop_from_poll_.erase(tablet_id)) {
+          continue;
+        }
+        auto next_req_it = tablet_next_req_map_.find(tablet_id);
+        if (next_req_it != tablet_next_req_map_.end()) {
+          next_req_it->second.safe_hybrid_time =
+              std::max(next_req_it->second.safe_hybrid_time, min_safe_hybrid_time);
+        }
       }
       publication_table_list_.insert(table_id);
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " added to polling list";

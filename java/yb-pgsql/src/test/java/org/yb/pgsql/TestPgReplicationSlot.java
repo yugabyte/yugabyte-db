@@ -43,6 +43,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -7259,13 +7260,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_attach VALUES (1, 'before_attach')");
     }
-    List<PgOutputMessage> beforeAttach = receiveThroughInsert(stream, "1", "before_attach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_attach_p1", 'c'),
-            insertMessage("1", "before_attach")),
-        relationAndInsertMessages(beforeAttach));
-    assertFalse(containsRelation(beforeAttach, "pt_attach"));
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_attach"));
+    assertEquals(relationMessage("pt_attach_p1", 'c'),
+        relationForInsert(streamed, "1", "before_attach"));
+    assertFalse(containsRelation(streamed, "pt_attach"));
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_attach_p2 (a int primary key, b text)");
@@ -7276,14 +7275,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_attach VALUES (100, 'after_attach')");
     }
-    List<PgOutputMessage> afterAttach = receiveThroughInsert(stream, "100", "after_attach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_attach_p2", 'c'),
-            insertMessage("100", "after_attach")),
-        relationAndInsertMessages(afterAttach));
-    assertFalse(containsRelation(afterAttach, "pt_attach"));
-    assertFalse(containsRelation(afterAttach, "pt_attach_p1"));
+    streamed.addAll(receiveThroughInsert(stream, "100", "after_attach"));
+    assertEquals(relationMessage("pt_attach_p2", 'c'),
+        relationForInsert(streamed, "100", "after_attach"));
+    assertFalse(containsRelation(streamed, "pt_attach"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_attach_slot");
@@ -7474,13 +7469,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_via VALUES (1, 'before_via_attach')");
     }
-    List<PgOutputMessage> beforeAttach = receiveThroughInsert(stream, "1", "before_via_attach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_via", 'c'),
-            insertMessage("1", "before_via_attach")),
-        relationAndInsertMessages(beforeAttach));
-    assertFalse(containsRelation(beforeAttach, "pt_via_p1"));
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_via_attach"));
+    assertEquals(relationMessage("pt_via", 'c'),
+        relationForInsert(streamed, "1", "before_via_attach"));
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_via_p2 (a int primary key, b text)");
@@ -7488,14 +7480,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           + "FOR VALUES FROM (100) TO (200)");
       stmt.execute("INSERT INTO pt_via VALUES (100, 'after_via_attach')");
     }
-    List<PgOutputMessage> afterAttach = receiveThroughInsert(stream, "100", "after_via_attach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_via", 'c'),
-            insertMessage("100", "after_via_attach")),
-        relationAndInsertMessages(afterAttach));
-    assertFalse(containsRelation(afterAttach, "pt_via_p2"));
-    assertFalse(containsRelation(afterAttach, "pt_via_p1"));
+    streamed.addAll(receiveThroughInsert(stream, "100", "after_via_attach"));
+    assertEquals(relationMessage("pt_via", 'c'),
+        relationForInsert(streamed, "100", "after_via_attach"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_via_slot");
@@ -7533,14 +7520,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_via_pg VALUES (1, 'before_via_pg_attach')");
     }
-    List<PgOutputMessage> beforeAttach =
-        receiveThroughInsert(stream, "1", "before_via_pg_attach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_via_pg", 'd'),
-            insertMessage("1", "before_via_pg_attach")),
-        relationAndInsertMessages(beforeAttach));
-    assertFalse(containsRelation(beforeAttach, "pt_via_pg_p1"));
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_via_pg_attach"));
+    assertEquals(relationMessage("pt_via_pg", 'd'),
+        relationForInsert(streamed, "1", "before_via_pg_attach"));
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE pt_via_pg_p2 (a int primary key, b text)");
@@ -7549,15 +7532,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           + "FOR VALUES FROM (100) TO (200)");
       stmt.execute("INSERT INTO pt_via_pg VALUES (100, 'after_via_pg_attach')");
     }
-    List<PgOutputMessage> afterAttach =
-        receiveThroughInsert(stream, "100", "after_via_pg_attach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_via_pg", 'd'),
-            insertMessage("100", "after_via_pg_attach")),
-        relationAndInsertMessages(afterAttach));
-    assertFalse(containsRelation(afterAttach, "pt_via_pg_p2"));
-    assertFalse(containsRelation(afterAttach, "pt_via_pg_p1"));
+    streamed.addAll(receiveThroughInsert(stream, "100", "after_via_pg_attach"));
+    assertEquals(relationMessage("pt_via_pg", 'd'),
+        relationForInsert(streamed, "100", "after_via_pg_attach"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_via_pg_slot");
@@ -7604,8 +7581,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       stmt.execute("INSERT INTO pt_col VALUES (1, 'before_attach')");
       stmt.execute("COMMIT");
     }
-    List<PgOutputMessage> beforeAttach = receiveThroughInsert(stream, "1", "before_attach");
-    assertFalse(containsInsert(beforeAttach, "100", "standalone"));
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_attach"));
+    assertFalse(containsInsert(streamed, "100", "standalone"));
 
     try (Statement stmt = colConn.createStatement()) {
       stmt.execute("ALTER TABLE pt_col ATTACH PARTITION pt_col_p2 "
@@ -7613,14 +7591,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       stmt.execute("INSERT INTO pt_col VALUES (101, 'after_attach')");
       stmt.execute("INSERT INTO pt_col VALUES (2, 'marker')");
     }
-    List<PgOutputMessage> afterAttach = receiveThroughInsert(stream, "2", "marker");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_col_p2", 'c'),
-            insertMessage("101", "after_attach"),
-            relationMessage("pt_col_p1", 'c'),
-            insertMessage("2", "marker")),
-        relationAndInsertMessages(afterAttach));
+    streamed.addAll(receiveThroughInsert(stream, "2", "marker"));
+    assertEquals(relationMessage("pt_col_p2", 'c'),
+        relationForInsert(streamed, "101", "after_attach"));
+    assertEquals(relationMessage("pt_col_p1", 'c'), relationForInsert(streamed, "2", "marker"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_attach_col_slot");
@@ -7659,23 +7633,17 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO pt_md VALUES (1, 'before_detach')");
     }
-    List<PgOutputMessage> beforeDetach = receiveThroughInsert(stream, "1", "before_detach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_md", 'c'),
-            insertMessage("1", "before_detach")),
-        relationAndInsertMessages(beforeDetach));
+    List<PgOutputMessage> streamed =
+        new ArrayList<>(receiveThroughInsert(stream, "1", "before_detach"));
+    assertEquals(relationMessage("pt_md", 'c'), relationForInsert(streamed, "1", "before_detach"));
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("ALTER TABLE pt_md DETACH PARTITION pt_md_p1");
       stmt.execute("INSERT INTO pt_md_p1 VALUES (2, 'after_detach')");
     }
-    List<PgOutputMessage> afterDetach = receiveThroughInsert(stream, "2", "after_detach");
-    assertEquals(
-        Arrays.asList(
-            relationMessage("pt_md_p1", 'c'),
-            insertMessage("2", "after_detach")),
-        relationAndInsertMessages(afterDetach));
+    streamed.addAll(receiveThroughInsert(stream, "2", "after_detach"));
+    assertEquals(relationMessage("pt_md_p1", 'c'),
+        relationForInsert(streamed, "2", "after_detach"));
 
     stream.close();
     replConnection.dropReplicationSlot("test_md_slot");
@@ -7702,23 +7670,29 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             PgOutputRelationMessageColumn.CreateForComparison("b", 25)));
   }
 
-  private static PgOutputInsertMessage insertMessage(String... columns) {
-    return PgOutputInsertMessage.Create(columns);
-  }
-
   /**
-   * RELATION and INSERT messages only. Pins relation identity independently of BEGIN/COMMIT LSNs
-   * and of extra TYPE messages.
+   * The RELATION an INSERT belongs to, resolved by relation OID as pgoutput consumers do. Scans in
+   * stream order, so pass every message received on the stream so far: pgoutput sends a RELATION
+   * only once per relation until its cache entry is invalidated, and under
+   * publish_via_partition_root it also sends the leaf's RELATION, which the INSERT does not use.
    */
-  private static List<PgOutputMessage> relationAndInsertMessages(List<PgOutputMessage> messages) {
-    List<PgOutputMessage> filtered = new ArrayList<>();
+  private static PgOutputRelationMessage relationForInsert(
+      List<PgOutputMessage> messages, String... columns) {
+    PgOutputInsertMessage expected = PgOutputInsertMessage.Create(columns);
+    Map<Integer, PgOutputRelationMessage> relationsByOid = new HashMap<>();
     for (PgOutputMessage message : messages) {
-      if (message instanceof PgOutputRelationMessage
-          || message.messageType() == PgOutputMessageType.INSERT) {
-        filtered.add(message);
+      if (message instanceof PgOutputRelationMessage) {
+        PgOutputRelationMessage relation = (PgOutputRelationMessage) message;
+        relationsByOid.put(relation.oid, relation);
+      } else if (message.equals(expected)) {
+        PgOutputRelationMessage relation =
+            relationsByOid.get(((PgOutputInsertMessage) message).oid);
+        assertNotNull("No RELATION received for " + message, relation);
+        return relation;
       }
     }
-    return filtered;
+    fail("INSERT not received: " + expected);
+    return null;
   }
 
   /**

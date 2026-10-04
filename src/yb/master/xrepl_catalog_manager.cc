@@ -135,6 +135,12 @@ DEFINE_RUNTIME_AUTO_bool(cdc_pg_create_grpc_stream, kLocalPersisted, false, true
     "Allow creation of gRPC CDC streams via the YSQL replication slot interface using the yb_grpc "
     "plugin name. Also gates the post-upgrade backfill of legacy gRPC streams.");
 
+DEFINE_RUNTIME_AUTO_bool(cdcsdk_stream_pg_inherits_for_partition_changes, kLocalPersisted, false,
+    true,
+    "Add pg_inherits to logical replication streams (at creation and on master load) so the "
+    "virtual WAL can detect partition ATTACH/DETACH. Older virtual WALs do not recognize "
+    "pg_inherits rows.");
+
 DEFINE_test_flag(bool, cdcsdk_disable_deleted_stream_cleanup, false,
                  "When enabled, cleanup of deleted CDCSDK streams will be skipped.");
 
@@ -652,8 +658,8 @@ std::string CDCStreamInfosAsString(const std::vector<CDCStreamInfoPointer>& cdc_
 
 bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
   return table_oid == kPgClassTableOid || table_oid == kPgPublicationRelOid ||
-         table_oid == kPgInheritsOid || table_oid == kPgReplicationOriginOid ||
-         table_oid == kPgPublicationOid ||
+         (FLAGS_cdcsdk_stream_pg_inherits_for_partition_changes && table_oid == kPgInheritsOid) ||
+         table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
          (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
           table_oid == kPgAttributeTableOid);
 }
@@ -1212,7 +1218,9 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
       table_ids.push_back(GetPgsqlTableId(database_oid, kPgAttributeTableOid));
     }
     table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
-    table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsOid));
+    if (FLAGS_cdcsdk_stream_pg_inherits_for_partition_changes) {
+      table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsOid));
+    }
     table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
     table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationOid));
     VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class"

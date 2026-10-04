@@ -758,13 +758,7 @@ maybe_send_schema(LogicalDecodingContext *ctx,
 		RelationClose(ancestor);
 	}
 
-	/*
-	 * YB: skip the leaf RELATION when publishing as an ancestor so the last
-	 * name on the wire is the root (publish_via_partition_root).
-	 */
-	if (!IsYugaByteEnabled() ||
-		relentry->publish_as_relid == RelationGetRelid(relation))
-		send_relation_and_attrs(relation, xid, ctx, relentry->columns);
+	send_relation_and_attrs(relation, xid, ctx, relentry->columns);
 
 	if (in_streaming)
 		set_schema_sent_in_streamed_txn(relentry, topxid);
