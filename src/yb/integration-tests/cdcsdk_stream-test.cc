@@ -38,6 +38,7 @@
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 DECLARE_bool(cdc_enable_implicit_checkpointing);
+DECLARE_bool(cdcsdk_stream_pg_inherits_for_partition_changes);
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
 DECLARE_uint64(cdc_intent_retention_ms);
 
@@ -272,6 +273,35 @@ TEST_F(CDCSDKStreamTest, CreateCDCSDKStreamImplicit) {
 
   auto db_stream_id = ASSERT_RESULT(CreateDBStream(CDCCheckpointType::IMPLICIT));
   ASSERT_NE(0, db_stream_id.size());
+}
+
+// Promoting the pg_inherits AutoFlag on a running cluster adds pg_inherits to existing streams
+// without a master leader reload.
+TEST_F(CDCSDKStreamTest, PgInheritsAddedToExistingStreamOnFlagPromotion) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_stream_pg_inherits_for_partition_changes) = false;
+  ASSERT_OK(SetUpWithParams(1, 1, false));
+
+  auto namespace_id = ASSERT_RESULT(GetNamespaceId(test_namespace_name));
+  auto pg_database_oid = ASSERT_RESULT(GetPgsqlDatabaseOid(namespace_id));
+  const auto pg_inherits_table_id = GetPgsqlTableId(pg_database_oid, kPgInheritsOid);
+
+  auto db_stream_id = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  auto stream_has_pg_inherits = [&]() -> Result<bool> {
+    auto resp = VERIFY_RESULT(GetDBStreamInfo(db_stream_id));
+    SCHECK(!resp.has_error(), IllegalState, resp.error().ShortDebugString());
+    for (const auto& table_info : resp.table_info()) {
+      if (table_info.table_id() == pg_inherits_table_id) {
+        return true;
+      }
+    }
+    return false;
+  };
+  ASSERT_FALSE(ASSERT_RESULT(stream_has_pg_inherits()));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_stream_pg_inherits_for_partition_changes) = true;
+  ASSERT_OK(WaitFor(
+      stream_has_pg_inherits, MonoDelta::FromSeconds(60),
+      "Timed out waiting for pg_inherits to be added to the existing stream"));
 }
 
 TEST_F(CDCSDKStreamTest, CreateCDCSDKStreamExplicit) {

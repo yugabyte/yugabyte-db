@@ -7503,6 +7503,83 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALPubRefreshCutsResponseOnA
   ASSERT_TRUE(saw_remaining_commit);
 }
 
+// A table dropped from and re-added to the publication before its tablet drains must resume:
+// rows committed while it was out are skipped, rows after the re-add (already fetched into the
+// tablet queue while it was parked) still ship.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALTableReaddedBeforeTabletDrains) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
+      true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_max_consistent_records) = 100;
+
+  ASSERT_OK(SetUpWithParams(1, 1, false, true));
+  auto table_1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1", 1));
+  auto table_2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2", 1));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION test_pub FOR TABLE test1, test2"));
+  auto pub_oid = ASSERT_RESULT(
+      conn.FetchRow<pgwrapper::PGOid>("SELECT oid FROM pg_publication WHERE pubname = 'test_pub'"));
+
+  xrepl::StreamId stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {table_1.table_id(), table_2.table_id()}, kVWALSessionId1,
+      nullptr /* slot_hash_range */, false /* include_oid_to_relfilenode */, kRpcTimeout,
+      {pub_oid}, false /* pub_all_tables */));
+
+  // The test2 row in the DROP transaction shares the cutoff HT, so test2's tablet is parked with
+  // a record left to ship rather than erased at the drop.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION test_pub DROP TABLE test2"));
+  ASSERT_OK(conn.Execute("INSERT INTO test2 VALUES (1, 10)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(conn.Execute("INSERT INTO test2 VALUES (2, 20)"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION test_pub ADD TABLE test2"));
+  ASSERT_OK(conn.Execute("INSERT INTO test2 VALUES (3, 30)"));
+  ASSERT_OK(conn.Execute("INSERT INTO test1 VALUES (1, 10)"));
+
+  std::set<int32_t> test2_keys;
+  bool saw_test1_insert = false;
+  auto consume = [&](const GetConsistentChangesResponsePB& resp) {
+    for (const auto& record : resp.cdc_sdk_proto_records()) {
+      const auto& row_message = record.row_message();
+      if (row_message.op() != RowMessage_Op_INSERT) {
+        continue;
+      }
+      if (row_message.table() == "test2") {
+        test2_keys.insert(row_message.new_tuple()[0].pg_ql_value().int32_value());
+      } else if (row_message.table() == "test1") {
+        saw_test1_insert = true;
+      }
+    }
+  };
+  auto wait_for_refresh = [&](const std::string& description) -> Status {
+    return WaitFor(
+        [&]() -> Result<bool> {
+          auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+          consume(resp);
+          return resp.has_needs_publication_table_list_refresh() &&
+                 resp.needs_publication_table_list_refresh();
+        },
+        MonoDelta::FromSeconds(60), description);
+  };
+
+  ASSERT_OK(wait_for_refresh("Timed out waiting for refresh after DROP TABLE"));
+  ASSERT_OK(UpdatePublicationTableList(stream_id, {table_1.table_id()}));
+  ASSERT_OK(wait_for_refresh("Timed out waiting for refresh after ADD TABLE"));
+  ASSERT_OK(UpdatePublicationTableList(stream_id, {table_1.table_id(), table_2.table_id()}));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        consume(VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id)));
+        return saw_test1_insert && test2_keys.contains(3);
+      },
+      MonoDelta::FromSeconds(60), "Timed out waiting for rows after re-adding test2"));
+
+  ASSERT_FALSE(test2_keys.contains(2)) << "Row committed while test2 was unpublished was shipped";
+}
+
 // Verifies that CREATE TABLE under a FOR ALL TABLES publication mid-txn ends the response at the
 // publication refresh signal, without shipping DMLs that follow the create in the same txn.
 TEST_F(

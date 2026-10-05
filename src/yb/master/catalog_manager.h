@@ -1683,6 +1683,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
   Status FindCDCSDKStreamsForAddedTables(TableStreamIdsMap* table_to_unprocessed_streams_map);
 
+  // Queue pg_inherits for addition to existing implicit-publication streams. The stream loader
+  // does this on master load; this covers promoting the AutoFlag on a running master.
+  Status QueuePgInheritsForExistingCDCSDKStreams() EXCLUDES(mutex_);
+
   // Find all CDCSDK streams that contain non eligible tables like indexes, mat views etc. in
   // their metadata.
   Status FindCDCSDKStreamsForNonEligibleTables(

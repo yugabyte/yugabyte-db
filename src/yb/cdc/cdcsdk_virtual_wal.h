@@ -142,11 +142,14 @@ class CDCSDKVirtualWAL {
       const TableId table_id, const HostPort hostport, const CoarseTimePoint deadline,
       const TabletId& parent_tablet_id = "", uint64_t min_safe_hybrid_time = 0);
 
-  void FilterTabletQueueForPubRefreshCutoff(const TabletId& tablet_id);
-
   void EraseTabletPollingState(const TabletId& tablet_id);
 
-  bool ShouldSkipRecordForPublicationCutoff(const TabletId& tablet_id, uint64_t commit_time) const;
+  // True if the tablet is parked for drop and has nothing left at or before its cutoff.
+  bool IsPendingDropDrained(const TabletId& tablet_id) const;
+
+  // True if commit_time falls in a window during which the tablet's tables were out of the
+  // publication. Drops windows the tablet has moved past.
+  bool SkipRecordInUnpublishedWindow(const TabletId& tablet_id, uint64_t commit_time);
 
   Status UpdateTabletMapsOnSplit(
       const TabletId& parent_tablet_id,
@@ -273,9 +276,15 @@ class CDCSDKVirtualWAL {
 
   std::unordered_set<TableId> publication_table_list_;
 
-  // Tablets of tables dropped from the publication. Keep queued records at or before
-  // last_pub_refresh_time (inherit/ALTER commit); do not poll for later WAL.
-  std::unordered_set<TabletId> tablets_pending_drop_from_poll_;
+  // Tablets whose every table left the publication, mapped to the refresh commit HT of that
+  // change. Records at or before the cutoff still ship; later records stay queued (not discarded)
+  // so the tablet can resume if it is re-added before it drains. Not polled; erased once drained.
+  std::unordered_map<TabletId, uint64_t> tablets_pending_drop_from_poll_;
+
+  // Re-added tablets: (removal HT, re-add HT - 1] windows, in commit order, whose records are
+  // skipped because the tablet's tables were out of the publication then.
+  std::unordered_map<TabletId, std::vector<std::pair<uint64_t, uint64_t>>>
+      tablet_unpublished_windows_;
 
   // The primary requirement of this map is to efficiently retrieve the table_id of a tablet
   // whenever we plan to call GetTabletListToPoll on a tablet to get children tablets when it is

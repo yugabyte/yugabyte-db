@@ -29,6 +29,9 @@ class CdcsdkManager : public CdcsdkManagerIf {
 
  private:
   CatalogManager& catalog_manager_;
+
+  // Set once pg_inherits has been queued for existing streams after the AutoFlag is promoted.
+  bool pg_inherits_backfill_queued_ = false;
 };
 
 }  // namespace yb::master

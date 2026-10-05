@@ -900,6 +900,26 @@ Status CatalogManager::AddNewTableToCDCDKStreamsMetadata(
   return Status::OK();
 }
 
+Status CatalogManager::QueuePgInheritsForExistingCDCSDKStreams() {
+  std::unordered_set<NamespaceId> namespace_ids;
+  {
+    SharedLock lock(mutex_);
+    for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
+      if (!stream_info->namespace_id().empty() &&
+          stream_info->DetectPublicationChangesImplicitly()) {
+        namespace_ids.insert(stream_info->namespace_id());
+      }
+    }
+  }
+  // FindCDCSDKStreamsForAddedTables skips streams that already have the table.
+  for (const auto& ns_id : namespace_ids) {
+    auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(ns_id));
+    RETURN_NOT_OK(AddNewTableToCDCDKStreamsMetadata(
+        GetPgsqlTableId(database_oid, kPgInheritsOid), ns_id));
+  }
+  return Status::OK();
+}
+
 std::vector<CDCStreamInfoPtr> CatalogManager::GetXReplStreamsForTable(
     const TableId& table_id, const cdc::CDCRequestSource cdc_request_source) const {
   std::vector<CDCStreamInfoPtr> streams;
