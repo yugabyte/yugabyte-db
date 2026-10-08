@@ -143,6 +143,11 @@ DEFINE_RUNTIME_bool(send_leader_blacklisted_tservers_on_heartbeat, true,
     "on the heartbeat response.");
 TAG_FLAG(send_leader_blacklisted_tservers_on_heartbeat, advanced);
 
+DEFINE_RUNTIME_bool(send_blacklisted_tservers_on_heartbeat, true,
+    "When set, the master will send the list of blacklisted tservers that host no tablets "
+    "on the heartbeat response, so tservers can stop routing to their stale cached replicas.");
+TAG_FLAG(send_blacklisted_tservers_on_heartbeat, advanced);
+
 DEFINE_test_flag(bool, hinted_leader_election_for_existing_tablets, false,
     "Force hinted leader elections for existing tablets too. For tests that do restarts and "
     "expect fast leader elections.");
@@ -621,6 +626,28 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       } else {
         LOG(WARNING) << "Could not get leader blacklist for heartbeat response: "
                      << leader_blacklist.status().ToUserMessage();
+      }
+    }
+
+    // Unlike the leader-blacklist hint above, this is recomputed and sent on every heartbeat
+    // while the condition holds rather than once: a lost response, a master failover, or a
+    // recipient that was unresponsive at the time all self-heal on the next heartbeat, with no
+    // master-side state to persist. Unresponsive descriptors are included so the hint keeps
+    // flowing after the drained tserver is shut down, until it is removed from the registry.
+    if (FLAGS_send_blacklisted_tservers_on_heartbeat) {
+      auto blacklist = catalog_manager_->BlacklistSetFromPB();
+      if (blacklist) {
+        for (const auto& desc : server_->ts_manager()->GetAllDescriptors()) {
+          // A descriptor registered from a Raft config that never heartbeated has a default
+          // live-replica count of 0, which says nothing about what it hosts.
+          if (desc->LastHeartbeatTime() && desc->num_live_replicas() == 0 &&
+              IsBlacklisted(desc->GetRegistration(), *blacklist)) {
+            resp->add_blacklisted_tservers_with_no_tablets(desc->permanent_uuid());
+          }
+        }
+      } else {
+        LOG(WARNING) << "Could not get server blacklist for heartbeat response: "
+                     << blacklist.status().ToUserMessage();
       }
     }
 
