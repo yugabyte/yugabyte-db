@@ -133,8 +133,8 @@ DEFINE_RUNTIME_bool(use_create_table_leader_hint, true,
     "be leader initially on tablet creation.");
 
 DEFINE_RUNTIME_bool(send_leader_blacklisted_tservers_on_heartbeat, true,
-    "When set, the master will send the list of leader-blacklisted tservers with no leaders "
-    "on the heartbeat response.");
+    "When set, the master will send the list of leader-blacklisted tservers with no leaders, "
+    "and the list of all currently leader-blacklisted tservers, on the heartbeat response.");
 TAG_FLAG(send_leader_blacklisted_tservers_on_heartbeat, advanced);
 
 DEFINE_test_flag(bool, hinted_leader_election_for_existing_tablets, false,
@@ -590,21 +590,32 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       }
     }
 
-    uint32_t leader_drain_version = ts_desc->pending_leader_drain_notification();
-    if (leader_drain_version && FLAGS_send_leader_blacklisted_tservers_on_heartbeat) {
+    if (FLAGS_send_leader_blacklisted_tservers_on_heartbeat) {
       auto leader_blacklist = catalog_manager_->BlacklistSetFromPB(/*leader_blacklist=*/true);
       if (leader_blacklist) {
-        auto leaders_drained = !std::any_of(descs.begin(), descs.end(), [&](const auto& desc) {
-          return IsBlacklisted(desc->GetRegistration(), *leader_blacklist) &&
-                 desc->leader_count() != 0;
-        });
-        if (leaders_drained) {
-          for (const auto& desc : descs) {
-            if (IsBlacklisted(desc->GetRegistration(), *leader_blacklist)) {
-              resp->add_leader_blacklisted_tservers_with_no_leaders(desc->permanent_uuid());
+        if (!leader_blacklist->empty()) {
+          // A blacklisted tserver that is already down for maintenance must stay excluded until it
+          // is taken off the blacklist, not until the master declares it dead.
+          for (const auto& desc : server_->ts_manager()->GetAllDescriptors()) {
+            if (desc->IsBlacklisted(*leader_blacklist)) {
+              resp->add_leader_blacklisted_tservers(desc->permanent_uuid());
             }
           }
-          ts_desc->exchg_pending_leader_drain_notification(leader_drain_version, 0);
+        }
+
+        uint32_t leader_drain_version = ts_desc->pending_leader_drain_notification();
+        if (leader_drain_version) {
+          auto leaders_drained = !std::any_of(descs.begin(), descs.end(), [&](const auto& desc) {
+            return desc->IsBlacklisted(*leader_blacklist) && desc->leader_count() != 0;
+          });
+          if (leaders_drained) {
+            for (const auto& desc : descs) {
+              if (desc->IsBlacklisted(*leader_blacklist)) {
+                resp->add_leader_blacklisted_tservers_with_no_leaders(desc->permanent_uuid());
+              }
+            }
+            ts_desc->exchg_pending_leader_drain_notification(leader_drain_version, 0);
+          }
         }
       } else {
         LOG(WARNING) << "Could not get leader blacklist for heartbeat response: "
