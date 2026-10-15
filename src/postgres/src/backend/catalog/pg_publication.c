@@ -1299,7 +1299,7 @@ pg_get_publication_tables(PG_FUNCTION_ARGS)
 
 List *
 yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
-							  List **yb_partitioned_table_oids)
+							  List **yb_parent_table_oids)
 {
 	/* hash table for O(1) rel_oid lookup */
 	HTAB	   *seen_tables;
@@ -1307,7 +1307,7 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 	List	   *tables = NIL;
 	ListCell   *lc;
 
-	*yb_partitioned_table_oids = NIL;
+	*yb_parent_table_oids = NIL;
 
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(Oid);
@@ -1364,7 +1364,7 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 				 * published set.
 				 */
 				if (!has_alltables)
-					*yb_partitioned_table_oids = lappend_oid(*yb_partitioned_table_oids,
+					*yb_parent_table_oids = lappend_oid(*yb_parent_table_oids,
 													   rel);
 			}
 			else

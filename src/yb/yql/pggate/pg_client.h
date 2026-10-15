@@ -359,7 +359,7 @@ class PgClient {
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
       const std::vector<PgOid>& publication_oids, bool pub_all_tables,
-      const std::vector<PgOid>& partitioned_table_oids);
+      const std::vector<PgOid>& parent_table_oids);
 
   Result<cdc::GetLagMetricsResponsePB> GetLagMetrics(
       const std::string& stream_id, int64_t* lag_metric);
@@ -367,7 +367,7 @@ class PgClient {
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
-      const std::vector<PgOid>& partitioned_table_oids);
+      const std::vector<PgOid>& parent_table_oids);
 
   Result<cdc::DestroyVirtualWALForCDCResponsePB> DestroyVirtualWALForCDC();
 

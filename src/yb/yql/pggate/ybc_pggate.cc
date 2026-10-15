@@ -2885,7 +2885,7 @@ YbcStatus YBCPgInitVirtualWalForCDC(
     const char *stream_id, const YbcPgOid database_oid, YbcPgOid *relations, YbcPgOid *relfilenodes,
     size_t num_relations, const YbcReplicationSlotHashRange *slot_hash_range, uint64_t active_pid,
     YbcPgOid *publications, size_t num_publications, bool yb_is_pub_all_tables,
-    YbcPgOid *partitioned_table_oids, size_t num_partitioned_table_oids) {
+    YbcPgOid *parent_table_oids, size_t num_parent_table_oids) {
   std::vector<PgObjectId> tables;
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode;
   tables.reserve(num_relations);
@@ -2903,15 +2903,15 @@ YbcStatus YBCPgInitVirtualWalForCDC(
     publications_oid_list.push_back(std::move(publications[i]));
   }
 
-  std::vector<PgOid> partitioned_oid_list;
-  partitioned_oid_list.reserve(num_partitioned_table_oids);
-  for (size_t i = 0; i < num_partitioned_table_oids; i++) {
-    partitioned_oid_list.push_back(partitioned_table_oids[i]);
+  std::vector<PgOid> parent_oid_list;
+  parent_oid_list.reserve(num_parent_table_oids);
+  for (size_t i = 0; i < num_parent_table_oids; i++) {
+    parent_oid_list.push_back(parent_table_oids[i]);
   }
 
   const auto result = pgapi->InitVirtualWALForCDC(
       std::string(stream_id), tables, oid_to_relfilenode, slot_hash_range, active_pid,
-      publications_oid_list, yb_is_pub_all_tables, partitioned_oid_list);
+      publications_oid_list, yb_is_pub_all_tables, parent_oid_list);
   if (!result.ok()) {
     return ToYBCStatus(result.status());
   }
@@ -2929,7 +2929,7 @@ YbcStatus YBCPgGetLagMetrics(const char* stream_id, int64_t* lag_metric) {
 
 YbcStatus YBCPgUpdatePublicationTableList(
     const char* stream_id, const YbcPgOid database_oid, YbcPgOid* relations, YbcPgOid* relfilenodes,
-    size_t num_relations, YbcPgOid* partitioned_table_oids, size_t num_partitioned_table_oids) {
+    size_t num_relations, YbcPgOid* parent_table_oids, size_t num_parent_table_oids) {
   std::vector<PgObjectId> tables;
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode;
   tables.reserve(num_relations);
@@ -2940,14 +2940,14 @@ YbcStatus YBCPgUpdatePublicationTableList(
     oid_to_relfilenode[relations[i]] = relfilenodes[i];
   }
 
-  std::vector<PgOid> partitioned_oid_list;
-  partitioned_oid_list.reserve(num_partitioned_table_oids);
-  for (size_t i = 0; i < num_partitioned_table_oids; i++) {
-    partitioned_oid_list.push_back(partitioned_table_oids[i]);
+  std::vector<PgOid> parent_oid_list;
+  parent_oid_list.reserve(num_parent_table_oids);
+  for (size_t i = 0; i < num_parent_table_oids; i++) {
+    parent_oid_list.push_back(parent_table_oids[i]);
   }
 
   const auto result = pgapi->UpdatePublicationTableList(
-      std::string(stream_id), tables, oid_to_relfilenode, partitioned_oid_list);
+      std::string(stream_id), tables, oid_to_relfilenode, parent_oid_list);
   if (!result.ok()) {
     return ToYBCStatus(result.status());
   }
