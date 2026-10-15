@@ -1038,7 +1038,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   public void setFlagsForDynamicTablesTest(Map<String, String> tserverFlags,
       Map<String, String> masterFlags, Boolean usePubRefresh, Boolean streamTablesWithoutPrimaryKey)
       throws Exception {
-    tserverFlags.put("allowed_preview_flags_csv", "enable_table_rewrite_for_cdcsdk_table");
+    tserverFlags.put("allowed_preview_flags_csv",
+        "enable_table_rewrite_for_cdcsdk_table,ysql_yb_enable_cdc_dynamic_partition_tables");
+    tserverFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
     tserverFlags.put(
         "ysql_yb_enable_implicit_dynamic_tables_logical_replication",
         "" + !usePubRefresh);
@@ -1048,7 +1050,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     tserverFlags.put(
         "enable_table_rewrite_for_cdcsdk_table", "true");
 
-    masterFlags.put("allowed_preview_flags_csv", "enable_table_rewrite_for_cdcsdk_table");
+    masterFlags.put("allowed_preview_flags_csv",
+        "enable_table_rewrite_for_cdcsdk_table,ysql_yb_enable_cdc_dynamic_partition_tables");
+    masterFlags.put("ysql_yb_enable_cdc_dynamic_partition_tables", "true");
     masterFlags.put(
         "ysql_yb_enable_implicit_dynamic_tables_logical_replication",
         "" + !usePubRefresh);
@@ -7230,6 +7234,45 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     stream.close();
     replConnection.dropReplicationSlot("test_partition_slot");
     conn.close();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE pt_one_leaf (a int primary key, b text) "
+          + "PARTITION BY RANGE (a)");
+      stmt.execute("CREATE TABLE pt_one_leaf_p1 PARTITION OF pt_one_leaf "
+          + "FOR VALUES FROM (1) TO (100)");
+      stmt.execute("CREATE TABLE pt_one_leaf_p2 PARTITION OF pt_one_leaf "
+          + "FOR VALUES FROM (100) TO (200)");
+      stmt.execute("CREATE PUBLICATION pub_one_leaf FOR TABLE pt_one_leaf_p1");
+    }
+
+    Connection leafConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection leafRepl =
+        leafConn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(leafRepl, "test_one_leaf_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream leafStream = leafRepl.replicationStream()
+        .logical()
+        .withSlotName("test_one_leaf_slot")
+        .withStartPosition(LogSequenceNumber.valueOf(0L))
+        .withSlotOption("proto_version", 1)
+        .withSlotOption("publication_names", "pub_one_leaf")
+        .start();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_one_leaf_p1 VALUES (1, 'published_leaf')");
+    }
+    assertTrue(containsInsert(receiveUntilInserts(leafStream, 1), "1", "published_leaf"));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO pt_one_leaf_p2 VALUES (100, 'unpublished_sibling')");
+      stmt.execute("INSERT INTO pt_one_leaf_p1 VALUES (2, 'marker')");
+    }
+    List<PgOutputMessage> leafOnly = receiveThroughInsert(leafStream, "2", "marker");
+    assertFalse(containsInsert(leafOnly, "100", "unpublished_sibling"));
+
+    leafStream.close();
+    leafRepl.dropReplicationSlot("test_one_leaf_slot");
+    leafConn.close();
   }
 
   @Test
@@ -7695,6 +7738,28 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     return null;
   }
 
+  private static final long REPLICATION_READ_TIMEOUT_MS = 60_000;
+
+  /**
+   * Non-blocking poll so a missing inherit refresh fails the test instead of hanging
+   * {@code stream.read()}.
+   */
+  private PgOutputMessage readNextReplicationMessage(
+      PGReplicationStream stream, long deadlineMs, List<PgOutputMessage> soFar, String waitFor)
+      throws Exception {
+    while (System.currentTimeMillis() < deadlineMs) {
+      ByteBuffer buf = stream.readPending();
+      if (buf != null) {
+        PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(buf);
+        LOG.info("Row = {}", message);
+        return message;
+      }
+      Thread.sleep(50);
+    }
+    fail("Timed out waiting for " + waitFor + "; got " + soFar);
+    return null;
+  }
+
   /**
    * Read until the insert with {@code columns} is seen, then drain anything already queued.
    * Inserts committed before that row are included, so a leaked earlier row fails the caller's
@@ -7704,10 +7769,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       throws Exception {
     List<PgOutputMessage> result = new ArrayList<>();
     PgOutputInsertMessage expected = PgOutputInsertMessage.Create(columns);
+    long deadlineMs = System.currentTimeMillis() + REPLICATION_READ_TIMEOUT_MS;
     while (true) {
-      PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(stream.read());
+      PgOutputMessage message = readNextReplicationMessage(
+          stream, deadlineMs, result, "INSERT " + expected);
       result.add(message);
-      LOG.info("Row = {}", message);
       if (message.equals(expected)) {
         break;
       }
@@ -7725,10 +7791,11 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       throws Exception {
     List<PgOutputMessage> result = new ArrayList<>();
     int seen = 0;
+    long deadlineMs = System.currentTimeMillis() + REPLICATION_READ_TIMEOUT_MS;
     while (seen < insertCount) {
-      PgOutputMessage message = PgOutputMessageDecoder.DecodeBytes(stream.read());
+      PgOutputMessage message = readNextReplicationMessage(
+          stream, deadlineMs, result, insertCount + " INSERT(s)");
       result.add(message);
-      LOG.info("Row = {}", message);
       if (message.messageType() == PgOutputMessageType.INSERT) {
         seen++;
       }

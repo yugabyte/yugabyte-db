@@ -28,7 +28,6 @@ DEFINE_test_flag(bool, cdcsdk_skip_processing_unqualified_tables, false,
     "cdcsdk streams.");
 
 DECLARE_bool(cdcsdk_enable_dynamic_table_addition_with_table_cleanup);
-DECLARE_bool(cdcsdk_stream_pg_inherits_for_partition_changes);
 
 namespace yb::master {
 
@@ -41,16 +40,6 @@ CdcsdkManager::CdcsdkManager(
 CdcsdkManager::~CdcsdkManager() = default;
 
 void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
-  if (!pg_inherits_backfill_queued_ && FLAGS_cdcsdk_stream_pg_inherits_for_partition_changes) {
-    auto s = catalog_manager_.QueuePgInheritsForExistingCDCSDKStreams();
-    if (s.ok()) {
-      pg_inherits_backfill_queued_ = true;
-    } else {
-      YB_LOG_EVERY_N(WARNING, 10) << "Failed to queue pg_inherits for existing CDCSDK streams: "
-                                  << s.ToString();
-    }
-  }
-
   if (!FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) {
     // Find if there have been any new tables added to any namespace with an active cdcsdk
     // stream.

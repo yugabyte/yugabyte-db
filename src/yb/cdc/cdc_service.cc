@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
-#include <optional>
+
 
 #include <boost/algorithm/string.hpp>
 #include <boost/lexical_cast.hpp>
@@ -185,6 +185,10 @@ DEFINE_test_flag(bool, cdcsdk_skip_stream_active_check, false,
                  "When enabled, GetChanges will skip checking if stream is active as well as skip "
                  "updating the active time.");
 
+DEFINE_test_flag(string, cdcsdk_fail_getchanges_once_for_tablet, "",
+    "If set to a tablet id, the next GetChanges for that tablet fails with INVALID_REQUEST once. "
+    "Used by Debezium connector integration tests.");
+
 DEFINE_RUNTIME_uint32(xcluster_checkpoint_max_staleness_secs, 300,
     "The maximum interval in seconds that the xcluster checkpoint map can go without being "
     "refreshed. If the map is not refreshed within this interval, it is considered stale, "
@@ -275,6 +279,8 @@ DECLARE_bool(cdcsdk_enable_dynamic_table_addition_with_table_cleanup);
 DECLARE_bool(ysql_yb_enable_consistent_replication_from_hash_range);
 
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
+
+DECLARE_bool(ysql_yb_enable_cdc_dynamic_partition_tables);
 
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 
@@ -1658,6 +1664,17 @@ void CDCServiceImpl::GetChanges(
       CDCErrorPB::INVALID_REQUEST,
       context);
 
+  if (!FLAGS_TEST_cdcsdk_fail_getchanges_once_for_tablet.empty() &&
+      req->tablet_id() == FLAGS_TEST_cdcsdk_fail_getchanges_once_for_tablet) {
+    google::SetCommandLineOption("TEST_cdcsdk_fail_getchanges_once_for_tablet", "");
+    RPC_STATUS_RETURN_ERROR(
+        STATUS(InvalidArgument,
+               Format("Injected one-time GetChanges failure for tablet $0", req->tablet_id())),
+        resp->mutable_error(),
+        CDCErrorPB::INVALID_REQUEST,
+        context);
+  }
+
   ash::WaitStateInfo::UpdateCurrentTabletId(req->tablet_id());
 
   auto stream_id = RPC_VERIFY_STRING_TO_STREAM_ID(
@@ -2879,7 +2896,7 @@ Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     // - If the tablet is colocated, we check the replica identities of this tablet's tables which
     // are present in the stream metadata's replica identity map.
     // - If the tablet is sys catalog, we check the replica identities of only tables
-    // 'pg_publication_rel', 'pg_class', 'pg_inherits', 'pg_replication_origin', 'pg_publication'
+    // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication', 'pg_inherits'
     // and optionally 'pg_attribute' (when ysql_yb_enable_replication_slot_transactional_ddl is
     // enabled) residing in it. If before image is active for any such tables then we should
     // return true.
@@ -4945,9 +4962,9 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
     table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgAttributeTableOid));
   }
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
-  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
+  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
   return table_ids;
 }
 
@@ -5621,8 +5638,8 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   bool pub_all_tables = false;
   std::unordered_set<uint32_t> publications_list;
-  std::unordered_set<uint32_t> parent_table_oids;
-  bool parent_table_oids_computed = false;
+  std::unordered_set<uint32_t> partitioned_table_oids;
+  bool partitioned_table_oids_known = false;
   if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
     for (const auto& publication : req->publication_oid()) {
       publications_list.insert(publication);
@@ -5631,11 +5648,13 @@ void CDCServiceImpl::InitVirtualWALForCDC(
     if (req->has_pub_all_tables()) {
       pub_all_tables = req->pub_all_tables();
     }
+  }
 
-    for (const auto& parent_oid : req->parent_table_oid()) {
-      parent_table_oids.insert(parent_oid);
+  if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+    for (const auto& parent_oid : req->partitioned_table_oid()) {
+      partitioned_table_oids.insert(parent_oid);
     }
-    parent_table_oids_computed = req->parent_table_oids_computed();
+    partitioned_table_oids_known = req->partitioned_table_oids_known();
   }
 
   std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode;
@@ -5658,8 +5677,8 @@ void CDCServiceImpl::InitVirtualWALForCDC(
 
   Status s = virtual_wal->InitVirtualWALInternal(
       table_list, oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      std::move(slot_hash_range), publications_list, pub_all_tables, parent_table_oids,
-      parent_table_oids_computed);
+      std::move(slot_hash_range), publications_list, pub_all_tables, partitioned_table_oids,
+      partitioned_table_oids_known);
   if (!s.ok()) {
     {
       std::lock_guard l(mutex_);
@@ -5947,18 +5966,20 @@ void CDCServiceImpl::UpdatePublicationTableList(
     }
   }
 
-  std::unordered_set<uint32_t> parent_table_oids;
-  for (const auto& parent_oid : req->parent_table_oid()) {
-    parent_table_oids.insert(parent_oid);
-  }
-  std::optional<bool> parent_table_oids_computed;
-  if (req->has_parent_table_oids_computed()) {
-    parent_table_oids_computed = req->parent_table_oids_computed();
+  std::unordered_set<uint32_t> partitioned_table_oids;
+  std::optional<bool> partitioned_table_oids_known;
+  if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+    for (const auto& parent_oid : req->partitioned_table_oid()) {
+      partitioned_table_oids.insert(parent_oid);
+    }
+    if (req->has_partitioned_table_oids_known()) {
+      partitioned_table_oids_known = req->partitioned_table_oids_known();
+    }
   }
 
   Status s = virtual_wal->UpdatePublicationTableListInternal(
       new_table_list, new_oid_to_relfilenode, hostport, GetDeadline(context, client()),
-      parent_table_oids, parent_table_oids_computed);
+      partitioned_table_oids, partitioned_table_oids_known);
   if (!s.ok()) {
     std::string error_msg =
         Format("UpdatePublicationTableList failed for stream_id: $0", stream_id);

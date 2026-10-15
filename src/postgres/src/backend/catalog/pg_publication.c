@@ -1299,7 +1299,7 @@ pg_get_publication_tables(PG_FUNCTION_ARGS)
 
 List *
 yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
-							  List **yb_parent_table_oids)
+							  List **yb_partitioned_table_oids)
 {
 	/* hash table for O(1) rel_oid lookup */
 	HTAB	   *seen_tables;
@@ -1307,7 +1307,7 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 	List	   *tables = NIL;
 	ListCell   *lc;
 
-	*yb_parent_table_oids = NIL;
+	*yb_partitioned_table_oids = NIL;
 
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(Oid);
@@ -1328,28 +1328,18 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 
 		if (has_alltables)
 		{
-			/*
-			 * publish_via_partition_root changes the relation identity on
-			 * emitted records, not which tablets VWAL polls. Passing true
-			 * would also return partitioned roots, which have no DocDB
-			 * tablets.
-			 */
-			pub_tables = GetAllTablesPublicationRelations(false);
+			/* VWAL polls leaves; publish_via_partition_root is not used for membership. */
+			pub_tables = GetAllTablesPublicationRelations(false); /* pubviaroot */
 		}
 		else
 		{
-			/*
-			 * One walk of the published trees: leaves for VWAL polling,
-			 * partitioned tables (including mid-level parents) for the
-			 * pg_inherits filter. publish_via_partition_root only affects
-			 * record identity, not which tablets we poll.
-			 */
 			pub_tables = GetPublicationRelations(pub->oid,
 												 PUBLICATION_PART_ALL);
 			/*
-			 * Same membership as pg_get_publication_tables: FOR TABLES IN
-			 * SCHEMA plus FOR TABLE. PART_ALL expands partitioned tables so
-			 * we can split leaves vs parents below.
+			 * FOR TABLE plus FOR TABLES IN SCHEMA. PART_ALL expands only when
+			 * a published rel is a partitioned parent; a published leaf stays
+			 * a single OID. Expansion collects parent OIDs for pg_inherits as
+			 * well as leaves to poll (split below).
 			 */
 			pub_tables = list_concat(pub_tables,
 									 GetAllSchemaPublicationRelations(pub->oid,
@@ -1374,7 +1364,7 @@ yb_pg_get_publications_tables(List *publications, bool *yb_is_pub_all_tables,
 				 * published set.
 				 */
 				if (!has_alltables)
-					*yb_parent_table_oids = lappend_oid(*yb_parent_table_oids,
+					*yb_partitioned_table_oids = lappend_oid(*yb_partitioned_table_oids,
 													   rel);
 			}
 			else

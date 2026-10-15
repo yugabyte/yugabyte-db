@@ -148,14 +148,14 @@ extern void
 									const YbcReplicationSlotHashRange *slot_hash_range,
 									uint64_t active_pid, Oid *publications,
 									size_t numpublications, bool yb_is_pub_all_tables,
-									Oid *parent_table_oids,
-									size_t num_parent_table_oids);
+									Oid *partitioned_table_oids,
+									size_t num_partitioned_table_oids);
 
 extern void YBCUpdatePublicationTableList(const char *stream_id,
 										  Oid *relations,
 										  size_t numrelations,
-										  Oid *parent_table_oids,
-										  size_t num_parent_table_oids);
+										  Oid *partitioned_table_oids,
+										  size_t num_partitioned_table_oids);
 
 extern void YBCDestroyVirtualWalForCDC();
 

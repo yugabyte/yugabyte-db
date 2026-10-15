@@ -2371,8 +2371,8 @@ YBCInitVirtualWalForCDC(const char *stream_id, Oid *relations,
 						uint64_t active_pid,
 						Oid *publications, size_t numpublications,
 						bool yb_is_pub_all_tables,
-						Oid *parent_table_oids,
-						size_t num_parent_table_oids)
+						Oid *partitioned_table_oids,
+						size_t num_partitioned_table_oids)
 {
 	Assert(MyDatabaseId);
 
@@ -2385,8 +2385,8 @@ YBCInitVirtualWalForCDC(const char *stream_id, Oid *relations,
 											 relfilenodes, numrelations,
 											 slot_hash_range, active_pid, publications,
 											 numpublications, yb_is_pub_all_tables,
-											 parent_table_oids,
-											 num_parent_table_oids));
+											 partitioned_table_oids,
+											 num_partitioned_table_oids));
 
 	pfree(relfilenodes);
 }
@@ -2400,8 +2400,8 @@ YBCGetLagMetrics(const char *stream_id, int64_t *lag_metric)
 void
 YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 							  size_t numrelations,
-							  Oid *parent_table_oids,
-							  size_t num_parent_table_oids)
+							  Oid *partitioned_table_oids,
+							  size_t num_partitioned_table_oids)
 {
 	Assert(MyDatabaseId);
 
@@ -2413,8 +2413,8 @@ YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 	HandleYBStatus(YBCPgUpdatePublicationTableList(stream_id, MyDatabaseId,
 												   relations, relfilenodes,
 												   numrelations,
-												   parent_table_oids,
-												   num_parent_table_oids));
+												   partitioned_table_oids,
+												   num_partitioned_table_oids));
 
 	pfree(relfilenodes);
 }

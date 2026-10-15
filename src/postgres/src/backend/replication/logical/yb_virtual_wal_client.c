@@ -38,6 +38,7 @@
 #include "utils/memutils.h"
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
+#include "utils/yb_inheritscache.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 
 static MemoryContext virtual_wal_context = NULL;
@@ -107,11 +108,11 @@ static List *unacked_transactions = NIL;
 static YbcReplicationSlotHashRange *slot_hash_range = NULL;
 
 static List *YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
-						  List **yb_parent_table_oids);
+						  List **yb_partitioned_table_oids);
 static List *YBCGetTablesWithRetryIfNeeded(List *publication_names,
 										   bool *yb_is_pub_all_tables,
 										   bool *skip_setting_yb_read_time,
-										   List **yb_parent_table_oids);
+										   List **yb_partitioned_table_oids);
 static void YBCRemoveTablesWithoutPrimaryKeyIfNotAllowedBySlot(List **tables);
 
 static void InitVirtualWal(List *publication_names,
@@ -245,22 +246,29 @@ YBCDestroyVirtualWal()
 
 static List *
 YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
-			 List **yb_parent_table_oids)
+			 List **yb_partitioned_table_oids)
 {
 	List	   *yb_publications;
 	List	   *tables;
 
 	Assert(IsTransactionState());
 
-	*yb_parent_table_oids = NIL;
+	*yb_partitioned_table_oids = NIL;
 
 	if (publication_names != NIL)
 	{
+		/*
+		 * Membership uses find_all_inheritors. Snapshot / relcache
+		 * invalidation does not clear YbPgInheritsCache, so drop it here
+		 * instead of on every yb_read_time change.
+		 */
+		YbPgInheritsCacheInvalidate(InvalidOid);
+
 		yb_publications =
 			YBGetPublicationsByNames(publication_names, false /* missing_ok */ );
 
 		tables = yb_pg_get_publications_tables(yb_publications, yb_is_pub_all_tables,
-											   yb_parent_table_oids);
+											   yb_partitioned_table_oids);
 		list_free(yb_publications);
 	}
 	else
@@ -280,7 +288,7 @@ YBCGetTables(List *publication_names, bool *yb_is_pub_all_tables,
 static List *
 YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_tables,
 							  bool *skip_setting_yb_read_time,
-							  List **yb_parent_table_oids)
+							  List **yb_partitioned_table_oids)
 {
 	List	   *tables;
 	MemoryContext caller_context = CurrentMemoryContext;
@@ -288,7 +296,7 @@ YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_table
 	PG_TRY();
 	{
 		tables = YBCGetTables(publication_names, yb_is_pub_all_tables,
-							  yb_parent_table_oids);
+							  yb_partitioned_table_oids);
 	}
 	PG_CATCH();
 	{
@@ -312,7 +320,7 @@ YBCGetTablesWithRetryIfNeeded(List *publication_names, bool *yb_is_pub_all_table
 			*skip_setting_yb_read_time = true;
 
 		tables = YBCGetTables(publication_names, yb_is_pub_all_tables,
-							  yb_parent_table_oids);
+							  yb_partitioned_table_oids);
 	}
 	PG_END_TRY();
 
@@ -385,8 +393,8 @@ InitVirtualWal(List *publication_names,
 	List	   *tables;
 	Oid		   *table_oids;
 	Oid		   *yb_publication_oids;
-	List	   *yb_parent_table_oids;
-	Oid		   *parent_table_oid_array;
+	List	   *yb_partitioned_table_oids;
+	Oid		   *partitioned_table_oids;
 	bool		yb_is_pub_all_tables = false;
 	bool		skip_setting_yb_read_time = false;
 
@@ -428,7 +436,7 @@ InitVirtualWal(List *publication_names,
 	 */
 	tables = YBCGetTablesWithRetryIfNeeded(publication_names, &yb_is_pub_all_tables,
 										   &skip_setting_yb_read_time,
-										   &yb_parent_table_oids);
+										   &yb_partitioned_table_oids);
 
 	yb_publication_oids = YBGetPublicationOidsByNames(publication_names);
 	if (yb_enable_consistent_replication_from_hash_range &&
@@ -444,7 +452,7 @@ InitVirtualWal(List *publication_names,
 							 "and use a new slot.")));
 	}
 	table_oids = YBCGetTableOids(tables);
-	parent_table_oid_array = YBCGetTableOids(yb_parent_table_oids);
+	partitioned_table_oids = YBCGetTableOids(yb_partitioned_table_oids);
 
 	/*
 	 * Throw an error if the plugin being used is pgoutput and there exist a
@@ -455,8 +463,8 @@ InitVirtualWal(List *publication_names,
 	YBCInitVirtualWalForCDC(MyReplicationSlot->data.yb_stream_id, table_oids,
 							list_length(tables), slot_hash_range, MyProcPid,
 							yb_publication_oids, list_length(publication_names),
-							yb_is_pub_all_tables, parent_table_oid_array,
-							list_length(yb_parent_table_oids));
+							yb_is_pub_all_tables, partitioned_table_oids,
+							list_length(yb_partitioned_table_oids));
 
 	if (!MyReplicationSlot->data.yb_detect_publication_changes_implicitly &&
 		!skip_setting_yb_read_time)
@@ -470,8 +478,8 @@ InitVirtualWal(List *publication_names,
 	pfree(table_oids);
 	list_free(tables);
 	pfree(yb_publication_oids);
-	pfree(parent_table_oid_array);
-	list_free(yb_parent_table_oids);
+	pfree(partitioned_table_oids);
+	list_free(yb_partitioned_table_oids);
 }
 
 static const YbcPgTypeEntity *
@@ -530,6 +538,8 @@ YBCReadRecord(List *publication_names)
 	YbVirtualWalRecord *record = NULL;
 	List	   *tables;
 	Oid		   *table_oids;
+	List	   *yb_partitioned_table_oids;
+	Oid		   *partitioned_table_oids;
 	bool		yb_is_pub_all_tables = false;
 
 	elog(DEBUG4, "YBCReadRecord");
@@ -575,32 +585,26 @@ YBCReadRecord(List *publication_names)
 			 * If yb_ignore_read_time_in_walsender is set then try to fetch the tables
 			 * in publication as of now upon retry.
 			 */
-			{
-				List	   *yb_parent_table_oids;
-				Oid		   *parent_table_oid_array;
+			tables = YBCGetTablesWithRetryIfNeeded(publication_names,
+													 &yb_is_pub_all_tables,
+													 NULL,
+													 &yb_partitioned_table_oids);
 
-				tables = YBCGetTablesWithRetryIfNeeded(publication_names,
-													   &yb_is_pub_all_tables,
-													   NULL,
-													   &yb_parent_table_oids);
+			table_oids = YBCGetTableOids(tables);
+			partitioned_table_oids = YBCGetTableOids(yb_partitioned_table_oids);
 
-				table_oids = YBCGetTableOids(tables);
-				parent_table_oid_array = YBCGetTableOids(yb_parent_table_oids);
-
-				YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
-											  table_oids, list_length(tables),
-											  parent_table_oid_array,
-											  list_length(yb_parent_table_oids));
-
-				pfree(parent_table_oid_array);
-				list_free(yb_parent_table_oids);
-			}
+			YBCUpdatePublicationTableList(MyReplicationSlot->data.yb_stream_id,
+										  table_oids, list_length(tables),
+										  partitioned_table_oids,
+										  list_length(yb_partitioned_table_oids));
 
 			/* Refresh the replica identities. */
 			YBCRefreshReplicaIdentities(table_oids, list_length(tables));
 
 			pfree(table_oids);
 			list_free(tables);
+			pfree(partitioned_table_oids);
+			list_free(yb_partitioned_table_oids);
 
 			if (!is_in_txn)
 				AbortCurrentTransaction();
@@ -1139,10 +1143,7 @@ ValidateReplicaIdentities(Oid *table_oids, int num_tables)
 															HASH_FIND,
 															NULL);
 
-		if (value == NULL)
-			ereport(ERROR,
-					(errmsg("replica identity for table %u was not found",
-							table_oids[i])));
+		Assert(value);
 
 		if (value->identity_type == YBC_YB_REPLICA_IDENTITY_CHANGE)
 			ereport(ERROR,

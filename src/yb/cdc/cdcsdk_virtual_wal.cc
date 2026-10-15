@@ -236,7 +236,7 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
     const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
-    const std::unordered_set<uint32_t>& parent_table_oids, bool parent_table_oids_computed) {
+    const std::unordered_set<uint32_t>& partitioned_table_oids, bool partitioned_table_oids_known) {
   DCHECK_EQ(publication_table_list_.size(), 0);
   LOG_WITH_PREFIX(INFO) << "Publication table list: " << AsString(table_list);
   auto slot_entry_opt = VERIFY_RESULT(cdc_service_->cdc_state_table_->TryFetchEntry(
@@ -267,9 +267,9 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
   if (detect_publication_changes_implicitly_) {
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
-    // parent_table_oids is a const reference; std::move would still copy.
-    parent_table_oids_ = parent_table_oids;
-    parent_table_oids_computed_ = parent_table_oids_computed;
+    // partitioned_table_oids is a const reference; std::move would still copy.
+    partitioned_table_oids_ = partitioned_table_oids;
+    partitioned_table_oids_known_ = partitioned_table_oids_known;
 
     // Add the PG catalog tables to the table_list.
     auto namespace_id = stream->GetNamespaceId();
@@ -289,21 +289,20 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
       table_list.emplace(pg_attribute_table_id_);
     }
 
-    // Old walsender (parent_table_oids_computed_ false) does not send parent OIDs, and ALL TABLES
-    // does not need inherit-driven refresh. pg_inherits may also be absent from the stream until
-    // master backfills it (gated by cdcsdk_stream_pg_inherits_for_partition_changes); polling a
-    // table missing from the stream fails GetTabletListToPollForCDC, so the slot would not start.
+    // Old walsender (partitioned_table_oids_known_ false) does not send parent OIDs, and ALL TABLES
+    // does not need inherit-driven refresh. Streams created before this change do not include
+    // pg_inherits; polling a table missing from the stream fails GetTabletListToPollForCDC.
     bool poll_pg_inherits = false;
-    if (parent_table_oids_computed_ && !pub_all_tables_) {
+    if (partitioned_table_oids_known_ && !pub_all_tables_) {
       const auto stream_table_ids = stream->GetTableIds();
       poll_pg_inherits =
           std::ranges::find(stream_table_ids, pg_inherits_table_id_) != stream_table_ids.end();
       if (poll_pg_inherits) {
         table_list.emplace(pg_inherits_table_id_);
       } else {
-        LOG_WITH_PREFIX(INFO) << "pg_inherits is not in stream metadata yet; partition "
-                              << "ATTACH/DETACH will be detected after it is added and the slot "
-                              << "reconnects";
+        LOG_WITH_PREFIX(INFO)
+            << "pg_inherits is not in stream metadata; partition ATTACH/DETACH will not "
+            << "be detected for this stream";
       }
     }
 
@@ -1860,17 +1859,17 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
     const std::unordered_set<TableId>& new_tables,
     const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline,
-    const std::unordered_set<uint32_t>& parent_table_oids,
-    std::optional<bool> parent_table_oids_computed) {
+    const std::unordered_set<uint32_t>& partitioned_table_oids,
+    std::optional<bool> partitioned_table_oids_known) {
   std::unordered_set<TableId> tables_to_be_added;
   std::unordered_set<TableId> tables_to_be_removed;
 
   // Refresh the parent table OIDs so that the pg_inherits filter in DeterminePubRefreshFromMaster
   // reflects the latest published partitioned tables (e.g. after ALTER PUBLICATION ADD TABLE adds
   // a new partitioned table).
-  parent_table_oids_ = parent_table_oids;
-  if (parent_table_oids_computed.has_value()) {
-    parent_table_oids_computed_ = *parent_table_oids_computed;
+  partitioned_table_oids_ = partitioned_table_oids;
+  if (partitioned_table_oids_known.has_value()) {
+    partitioned_table_oids_known_ = *partitioned_table_oids_known;
   }
 
   for (auto table_id : new_tables) {
@@ -2156,8 +2155,9 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
   } else if (table_id == pg_inherits_table_id_) {
     // FOR ALL TABLES already includes every user table. ATTACH/DETACH do not change that set;
     // CREATE TABLE ... PARTITION OF is handled via pg_class INSERT (relkind 'r').
-    // Uncomputed parent_table_oids matches pre-change behavior: do not refresh from pg_inherits.
-    if (pub_all_tables_ || !parent_table_oids_computed_) {
+    // Old walsender (partitioned_table_oids_known_ false) matches pre-change behavior: do not
+    // refresh from pg_inherits.
+    if (pub_all_tables_ || !partitioned_table_oids_known_) {
       return false;
     }
 
@@ -2193,7 +2193,7 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
       }
       // Computed parent set (possibly empty): only refresh if this child is a published parent or
       // a polled leaf.
-      const bool detached_tracked_parent = parent_table_oids_.contains(*inhrelid);
+      const bool detached_tracked_parent = partitioned_table_oids_.contains(*inhrelid);
       const bool detached_polled_leaf =
           publication_table_list_.contains(GetPublicationTableIdForPgOid(*inhrelid));
       if (!detached_tracked_parent && !detached_polled_leaf) {
@@ -2219,7 +2219,7 @@ bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
 
     // Only trigger a publication refresh if the parent table is one of the published partitioned
     // tables.
-    if (!parent_table_oids_.contains(*inhparent)) {
+    if (!partitioned_table_oids_.contains(*inhparent)) {
       VLOG_WITH_PREFIX(1) << "Ignoring pg_inherits change for inhparent: " << *inhparent
                           << ", inhrelid: " << *inhrelid << " (parent not in publication)";
       return false;

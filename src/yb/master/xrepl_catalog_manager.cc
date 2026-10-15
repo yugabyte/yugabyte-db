@@ -135,12 +135,6 @@ DEFINE_RUNTIME_AUTO_bool(cdc_pg_create_grpc_stream, kLocalPersisted, false, true
     "Allow creation of gRPC CDC streams via the YSQL replication slot interface using the yb_grpc "
     "plugin name. Also gates the post-upgrade backfill of legacy gRPC streams.");
 
-DEFINE_RUNTIME_AUTO_bool(cdcsdk_stream_pg_inherits_for_partition_changes, kLocalPersisted, false,
-    true,
-    "Add pg_inherits to logical replication streams (at creation and on master load) so the "
-    "virtual WAL can detect partition ATTACH/DETACH. Older virtual WALs do not recognize "
-    "pg_inherits rows.");
-
 DEFINE_test_flag(bool, cdcsdk_disable_deleted_stream_cleanup, false,
                  "When enabled, cleanup of deleted CDCSDK streams will be skipped.");
 
@@ -658,7 +652,7 @@ std::string CDCStreamInfosAsString(const std::vector<CDCStreamInfoPointer>& cdc_
 
 bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
   return table_oid == kPgClassTableOid || table_oid == kPgPublicationRelOid ||
-         (FLAGS_cdcsdk_stream_pg_inherits_for_partition_changes && table_oid == kPgInheritsOid) ||
+         table_oid == kPgInheritsOid ||
          table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
          (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
           table_oid == kPgAttributeTableOid);
@@ -897,26 +891,6 @@ Status CatalogManager::AddNewTableToCDCDKStreamsMetadata(
           << ", to namespace_to_cdcsdk_unprocessed_table_map_ to be processed by CDC streams";
   namespace_to_cdcsdk_unprocessed_table_map_[ns_id].insert(table_id);
 
-  return Status::OK();
-}
-
-Status CatalogManager::QueuePgInheritsForExistingCDCSDKStreams() {
-  std::unordered_set<NamespaceId> namespace_ids;
-  {
-    SharedLock lock(mutex_);
-    for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
-      if (!stream_info->namespace_id().empty() &&
-          stream_info->DetectPublicationChangesImplicitly()) {
-        namespace_ids.insert(stream_info->namespace_id());
-      }
-    }
-  }
-  // FindCDCSDKStreamsForAddedTables skips streams that already have the table.
-  for (const auto& ns_id : namespace_ids) {
-    auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(ns_id));
-    RETURN_NOT_OK(AddNewTableToCDCDKStreamsMetadata(
-        GetPgsqlTableId(database_oid, kPgInheritsOid), ns_id));
-  }
   return Status::OK();
 }
 
@@ -1238,9 +1212,7 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
       table_ids.push_back(GetPgsqlTableId(database_oid, kPgAttributeTableOid));
     }
     table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
-    if (FLAGS_cdcsdk_stream_pg_inherits_for_partition_changes) {
-      table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsOid));
-    }
+    table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsOid));
     table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
     table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationOid));
     VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class"
