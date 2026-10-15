@@ -58,7 +58,8 @@ class CDCSDKVirtualWAL {
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
       const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables,
-      const std::unordered_set<uint32_t>& partitioned_table_oids, bool partitioned_table_oids_known);
+      const std::unordered_set<uint32_t>& partitioned_table_oids,
+      bool partitioned_table_oids_known);
 
   Status GetConsistentChangesInternal(
       GetConsistentChangesResponsePB* resp, const HostPort hostport,
@@ -426,7 +427,8 @@ class CDCSDKVirtualWAL {
   // published partitioned tables trigger a publication refresh.
   std::unordered_set<uint32_t> partitioned_table_oids_;
 
-  // True when partitioned_table_oids_ was populated by a walsender that knows the field (even if empty).
+  // True when partitioned_table_oids_ was populated by a walsender that knows the field
+  // (even if empty).
   bool partitioned_table_oids_known_ = false;
 
   // The PG database OID for the namespace on which this virtual WAL is polling.
