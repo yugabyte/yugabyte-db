@@ -921,28 +921,26 @@ INSERT INTO t_domain_text SELECT i, i::text FROM generate_series(1, 10) i;
 --------------------------------------------------------------------------------
  Index Scan using t_domain_int_i_idx on t_domain_int (actual rows=1.00 loops=1)
    Index Cond: ((i)::integer = 1)
-   Rows Removed by Index Recheck: 9
    Storage Table Read Requests: 1
-   Storage Table Read Ops: 3
-   Storage Table Rows Scanned: 10
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
    Storage Index Read Requests: 1
    Storage Index Read Ops: 1
-   Storage Index Rows Scanned: 10
-(9 rows)
+   Storage Index Rows Scanned: 1
+(8 rows)
 
 :explain_analyze SELECT * FROM t_domain_text WHERE t = '1';
                                     QUERY PLAN                                    
 ----------------------------------------------------------------------------------
  Index Scan using t_domain_text_t_idx on t_domain_text (actual rows=1.00 loops=1)
    Index Cond: ((t)::text = '1'::text)
-   Rows Removed by Index Recheck: 9
    Storage Table Read Requests: 1
-   Storage Table Read Ops: 3
-   Storage Table Rows Scanned: 10
+   Storage Table Read Ops: 1
+   Storage Table Rows Scanned: 1
    Storage Index Read Requests: 1
    Storage Index Read Ops: 1
-   Storage Index Rows Scanned: 10
-(9 rows)
+   Storage Index Rows Scanned: 1
+(8 rows)
 
 DROP TABLE t_domain_int, t_domain_text;
 DROP DOMAIN positive_int, non_empty_text;

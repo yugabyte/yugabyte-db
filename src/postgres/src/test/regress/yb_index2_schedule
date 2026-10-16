@@ -7,6 +7,7 @@ test: yb.orig.create_index_update_reltuples
 test: yb.orig.reindex
 test: yb.orig.secondary_index_scan
 test: yb.orig.index_recheck
+test: yb.orig.index_recheck_domain
 test: yb.orig.index_only_scan_decoded_pk
 test: yb.orig.index_opclass
 
