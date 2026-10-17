@@ -206,6 +206,7 @@ DECLARE_uint64(cdc_intent_retention_ms);
 DECLARE_uint32(cdcsdk_tablet_not_of_interest_timeout_secs);
 DECLARE_bool(cdcsdk_enable_dynamic_table_addition_with_table_cleanup);
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
+DECLARE_bool(ysql_yb_enable_cdc_dynamic_partition_tables);
 DECLARE_bool(ysql_yb_cdcsdk_stream_tables_without_primary_key);
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 DECLARE_bool(TEST_ysql_yb_enable_replication_slot_transactional_ddl);
@@ -656,6 +657,14 @@ bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
          table_oid == kPgReplicationOriginOid || table_oid == kPgPublicationOid ||
          (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
           table_oid == kPgAttributeTableOid);
+}
+
+// pg_inherits is create-time only. Keep it eligible (so new streams are not stripped) but never
+// queue it as a "missing" table on existing streams — that would mutate metadata on master load
+// and DFATAL an old VWAL during rolling upgrade.
+bool IsPgInheritsCatalogTable(const TableInfo::ReadLock& lock, const TableId& table_id) {
+  auto pg_oid = lock->GetPgTableOid(table_id);
+  return pg_oid.ok() && *pg_oid == kPgInheritsOid;
 }
 
 ReplicationSlotName MakeGrpcSlotName(const xrepl::StreamId& stream_id) {
@@ -1201,9 +1210,10 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
   }
 
   // We add the pg_class, pg_attribute (when detecting DDL from catalog DML), pg_publication_rel,
-  // pg_inherits, pg_replication_origin and pg_publication catalog tables to the stream metadata as
-  // we will poll them to detect publication, replication origin, partition attach/detach, and
-  // table schema changes. This will not be done for gRPC streams.
+  // pg_replication_origin and pg_publication catalog tables to the stream metadata as we will poll
+  // them to detect publication, replication origin, and table schema changes. pg_inherits is only
+  // added when the preview partition-table flag is on so preview-off streams match pre-change
+  // membership. This will not be done for gRPC streams.
   if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication &&
       FLAGS_cdc_enable_dynamic_schema_changes && is_logical_replication_stream_req) {
     auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
@@ -1212,15 +1222,19 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
       table_ids.push_back(GetPgsqlTableId(database_oid, kPgAttributeTableOid));
     }
     table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
-    table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsOid));
+    if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+      table_ids.push_back(GetPgsqlTableId(database_oid, kPgInheritsOid));
+    }
     table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
     table_ids.push_back(GetPgsqlTableId(database_oid, kPgPublicationOid));
     VLOG_WITH_FUNC(1) << "Added the catalog tables pg_class"
                       << (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl
                               ? ", pg_attribute"
                               : "")
-                      << ", pg_publication_rel, pg_inherits, pg_replication_origin and "
-                      << "pg_publication to the stream metadata tables list.";
+                      << ", pg_publication_rel"
+                      << (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables ? ", pg_inherits" : "")
+                      << ", pg_replication_origin and pg_publication to the stream metadata "
+                      << "tables list.";
   }
 
   VLOG_WITH_FUNC(1) << Format("Creating CDCSDK stream for $0 tables", table_ids.size());
@@ -2340,10 +2354,12 @@ Status CatalogManager::FindCDCSDKStreamsForAddedTables(
           continue;
         }
 
+        auto table_lock = table->LockForRead();
         if (!IsTableEligibleForCDCSDKStream(
-                table, table->LockForRead(), /*check_schema=*/true,
+                table, table_lock, /*check_schema=*/true,
                 stream_info->IsTablesWithoutPrimaryKeyAllowed(),
-                stream_info->DetectPublicationChangesImplicitly())) {
+                stream_info->DetectPublicationChangesImplicitly()) ||
+            IsPgInheritsCatalogTable(table_lock, table->id())) {
           continue;
         }
 
@@ -2401,6 +2417,9 @@ void CatalogManager::FindAllTablesMissingInCDCSDKStream(
   // unqualified table list, we add the table id to 'cdcsdk_unprocessed_tables'.
   for (const auto& table_info : eligible_tables_info) {
     auto ltm = table_info->LockForRead();
+    if (IsPgInheritsCatalogTable(ltm, table_info->id())) {
+      continue;
+    }
     if (!stream_qualified_table_ids.contains(table_info->id()) &&
         !stream_unqualified_table_ids.contains(table_info->id())) {
       LOG(INFO) << "Found unprocessed table: " << table_info->id()

@@ -185,10 +185,6 @@ DEFINE_test_flag(bool, cdcsdk_skip_stream_active_check, false,
                  "When enabled, GetChanges will skip checking if stream is active as well as skip "
                  "updating the active time.");
 
-DEFINE_test_flag(string, cdcsdk_fail_getchanges_once_for_tablet, "",
-    "If set to a tablet id, the next GetChanges for that tablet fails with INVALID_REQUEST once. "
-    "Used by Debezium connector integration tests.");
-
 DEFINE_RUNTIME_uint32(xcluster_checkpoint_max_staleness_secs, 300,
     "The maximum interval in seconds that the xcluster checkpoint map can go without being "
     "refreshed. If the map is not refreshed within this interval, it is considered stale, "
@@ -1664,17 +1660,6 @@ void CDCServiceImpl::GetChanges(
       CDCErrorPB::INVALID_REQUEST,
       context);
 
-  if (!FLAGS_TEST_cdcsdk_fail_getchanges_once_for_tablet.empty() &&
-      req->tablet_id() == FLAGS_TEST_cdcsdk_fail_getchanges_once_for_tablet) {
-    google::SetCommandLineOption("TEST_cdcsdk_fail_getchanges_once_for_tablet", "");
-    RPC_STATUS_RETURN_ERROR(
-        STATUS(InvalidArgument,
-               Format("Injected one-time GetChanges failure for tablet $0", req->tablet_id())),
-        resp->mutable_error(),
-        CDCErrorPB::INVALID_REQUEST,
-        context);
-  }
-
   ash::WaitStateInfo::UpdateCurrentTabletId(req->tablet_id());
 
   auto stream_id = RPC_VERIFY_STRING_TO_STREAM_ID(
@@ -2896,10 +2881,10 @@ Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     // - If the tablet is colocated, we check the replica identities of this tablet's tables which
     // are present in the stream metadata's replica identity map.
     // - If the tablet is sys catalog, we check the replica identities of only tables
-    // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication', 'pg_inherits'
-    // and optionally 'pg_attribute' (when ysql_yb_enable_replication_slot_transactional_ddl is
-    // enabled) residing in it. If before image is active for any such tables then we should
-    // return true.
+    // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication',
+    // 'pg_inherits' (when ysql_yb_enable_cdc_dynamic_partition_tables is enabled), and optionally
+    // 'pg_attribute' (when ysql_yb_enable_replication_slot_transactional_ddl is enabled) residing
+    // in it. If before image is active for any such tables then we should return true.
     if (is_colocated_tablet || is_sys_catalog_tablet) {
       auto table_ids = tablet_peer->tablet_metadata()->GetAllColocatedTables();
       bool replica_identity_found_for_any_table = false;
@@ -4964,7 +4949,9 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
-  table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
+  if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+    table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
+  }
   return table_ids;
 }
 

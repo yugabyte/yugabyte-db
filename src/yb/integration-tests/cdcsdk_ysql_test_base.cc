@@ -38,6 +38,7 @@
 #include "yb/util/test_thread_holder.h"
 
 DECLARE_bool(cdc_write_post_apply_metadata);
+DECLARE_bool(ysql_yb_enable_cdc_dynamic_partition_tables);
 
 namespace yb {
 namespace cdc {
@@ -2626,7 +2627,9 @@ void CDCSDKYsqlTest::VerifyTablesInStreamMetadata(
                 Format("SELECT oid FROM pg_database WHERE datname = '$0'", test_namespace_name)));
             all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgClassTableOid));
             all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
-            all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
+            if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+              all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
+            }
             all_expected_table_ids.insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
             all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
           }
@@ -2686,7 +2689,9 @@ void CDCSDKYsqlTest::VerifyTablesAndStateInStreamMetadata(
               Format("SELECT oid FROM pg_database WHERE datname = '$0'", test_namespace_name)));
           all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgClassTableOid));
           all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
-          all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
+          if (FLAGS_ysql_yb_enable_cdc_dynamic_partition_tables) {
+            all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
+          }
           all_expected_table_ids.insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
           all_expected_table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
         }

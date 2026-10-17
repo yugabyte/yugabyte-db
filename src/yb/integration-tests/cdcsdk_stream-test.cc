@@ -147,7 +147,6 @@ class CDCSDKStreamTest : public CDCSDKTestBase {
     auto pg_database_oid = ASSERT_RESULT(GetPgsqlDatabaseOid(namespace_id));
     table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgClassTableOid));
     table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
-    table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
     table_ids.insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
     table_ids.insert(GetPgsqlTableId(pg_database_oid, kPgPublicationOid));
 
@@ -232,7 +231,6 @@ class CDCSDKStreamTest : public CDCSDKTestBase {
     tables_expected_in_stream_metadata.insert(GetPgsqlTableId(pg_database_oid, kPgClassTableOid));
     tables_expected_in_stream_metadata.insert(
         GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
-    tables_expected_in_stream_metadata.insert(GetPgsqlTableId(pg_database_oid, kPgInheritsOid));
     tables_expected_in_stream_metadata.insert(
         GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
     tables_expected_in_stream_metadata.insert(
