@@ -660,7 +660,7 @@ bool IsCatalogTableEligibleForCDC(uint32_t table_oid) {
 }
 
 // pg_inherits is create-time only. Keep it eligible (so new streams are not stripped) but never
-// queue it as a "missing" table on existing streams — that would mutate metadata on master load
+// queue it as a "missing" table on existing streams -- that would mutate metadata on master load
 // and DFATAL an old VWAL during rolling upgrade.
 bool IsPgInheritsCatalogTable(const TableInfo::ReadLock& lock, const TableId& table_id) {
   auto pg_oid = lock->GetPgTableOid(table_id);
