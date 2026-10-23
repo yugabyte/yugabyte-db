@@ -267,18 +267,63 @@ resolve_azure_data_disk() {
   AZURE_DATA_DISK=${AZURE_DATA_DISK_CANDIDATES[0]}
 }
 
+# Resolve an fstab source field (a device path or a UUID=/LABEL=/PARTUUID=/
+# PARTLABEL= tag) to its canonical device path. Prints nothing when it cannot
+# be resolved.
+resolve_fstab_source() {
+  local source=$1
+  local link=""
+
+  case "$source" in
+    UUID=*) link="$DEV_ROOT/disk/by-uuid/${source#UUID=}" ;;
+    LABEL=*) link="$DEV_ROOT/disk/by-label/${source#LABEL=}" ;;
+    PARTUUID=*) link="$DEV_ROOT/disk/by-partuuid/${source#PARTUUID=}" ;;
+    PARTLABEL=*) link="$DEV_ROOT/disk/by-partlabel/${source#PARTLABEL=}" ;;
+    /*) link=$source ;;
+    *) return 0 ;;
+  esac
+  readlink -e -- "$link" 2>/dev/null || true
+}
+
+# True when an fstab source names the given canonical device or filesystem UUID.
+# The UUID string match covers the window where /dev/disk/by-uuid has not been
+# populated yet for a freshly created filesystem.
+fstab_source_is_device() {
+  local source=$1
+  local canonical_device=$2
+  local device_uuid=$3
+  local resolved=""
+
+  if [[ -n "$device_uuid" && "${source,,}" == "uuid=${device_uuid,,}" ]]; then
+    return 0
+  fi
+  [[ -n "$canonical_device" ]] || return 1
+  resolved=$(resolve_fstab_source "$source")
+  [[ -n "$resolved" && "$resolved" == "$canonical_device" ]]
+}
+
 # Atomically replace the fstab entry for a YBA-managed mount path. This keeps
 # the persisted UUID in sync after a disk replacement or filesystem creation
 # instead of allowing a direct mount to mask a stale reboot configuration.
+#
+# When device_path is given, entries that name the same device under any other
+# mount path are removed too. The caller has already established that the
+# device is YBA's, and a second entry for it would mount the same filesystem
+# twice on every boot. cloud-init does exactly that on Xen EC2 instances
+# launched from an AMI with an ephemeral0 mapping: its "/dev/xvdb /mnt" line
+# resolves to the EBS data volume YBA attached.
 replace_fstab_mount_entry() {
   local fstab_path=$1
   local mount_path=$2
   local device_uuid=$3
   local file_system=$4
   local fs_options=$5
+  local device_path=${6:-}
   local marker="#$mount_path"
   local temp_fstab=""
   local existing_fstab_entries=0
+  local canonical_device=""
+  local line="" source="" target=""
 
   if [[ ! -f "$fstab_path" || -z "$device_uuid" ]]; then
     echo >&2 "Cannot update $fstab_path for $mount_path without a filesystem UUID."
@@ -293,17 +338,33 @@ replace_fstab_mount_entry() {
     echo >&2 "Refusing to replace a non-YBA fstab entry for $mount_path."
     return 1
   fi
+  if [[ -n "$device_path" ]]; then
+    canonical_device=$(readlink -e -- "$device_path" 2>/dev/null || true)
+  fi
   temp_fstab=$(mktemp "${fstab_path}.ynp.XXXXXX") || return 1
 
-  if ! awk -v marker="$marker" -v mount_path="$mount_path" '
-      $0 == marker { next }
-      /^[[:space:]]*#/ { print; next }
-      NF >= 2 && $2 == mount_path { next }
-      { print }
-    ' "$fstab_path" > "$temp_fstab"; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$marker" ]]; then
+      continue
+    fi
+    if [[ "$line" =~ ^[[:space:]]*# ]]; then
+      printf '%s\n' "$line"
+      continue
+    fi
+    read -r source target _ <<< "$line"
+    if [[ -n "$target" && "$target" == "$mount_path" ]]; then
+      continue
+    fi
+    if [[ -n "$target" ]] && \
+       fstab_source_is_device "$source" "$canonical_device" "$device_uuid"; then
+      echo >&2 "Removing fstab entry '$source $target': it names the device mounted at $mount_path."
+      continue
+    fi
+    printf '%s\n' "$line"
+  done < "$fstab_path" > "$temp_fstab" || {
     rm -f -- "$temp_fstab"
     return 1
-  fi
+  }
 
   printf '#%s\nUUID=%s %s %s %s 0 2\n' \
     "$mount_path" "$device_uuid" "$mount_path" "$file_system" "$fs_options" \

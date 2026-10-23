@@ -230,6 +230,33 @@ get_device_paths_from_uuid_mapping() {
   get_device_paths_from_uuid_mapping_rv=( "${device_paths[@]}" )
 }
 
+# Every mount point of a device and its partitions. lsblk's MOUNTPOINT column reports at most
+# one target per device, so a filesystem mounted twice would be only half visible through it.
+list_device_mount_points() {
+  local device_path=$1
+  local kname=""
+  while IFS= read -r kname; do
+    [[ -n "$kname" ]] || continue
+    findmnt -rn -o TARGET -S "$DEV_ROOT/$kname" 2>/dev/null || true
+  done < <(lsblk -nr -o KNAME "$device_path" 2>/dev/null) | sort -u
+}
+
+# A device YBA has claimed may also be mounted outside its mount list by a stale fstab entry,
+# e.g. cloud-init's "ephemeral0 -> /mnt" line. Unmount those so the fstab rewrite leaves the
+# filesystem mounted exactly once.
+unmount_foreign_mount_points() {
+  local device_path=$1
+  local target=""
+  while IFS= read -r target; do
+    [[ -n "$target" ]] || continue
+    if [[ " ${mounts[*]} " =~ [[:space:]]"${target}"[[:space:]] ]]; then
+      continue
+    fi
+    echo "Unmounting $device_path from $target, which is not a YBA mount path"
+    umount -- "$target"
+  done < <(list_device_mount_points "$device_path")
+}
+
 # Mount each device path onto the corresponding mount path from the mounts array (same order).
 # Pass device paths as: mount_drives "${device_paths[@]}"
 # Optional first flag --no-format skips mkfs (for remounting preserved disks after OS upgrade).
@@ -288,12 +315,13 @@ mount_drives() {
 
     mkdir -p "$mount_path"
     chmod 777 "$mount_path"
+    unmount_foreign_mount_points "$device_path"
 
     device_uuid=$(/sbin/blkid -o value -s UUID -c /dev/null $device_path)
     echo "device uuid = $device_uuid"
     echo "Updating the UUID entry for $mount_path in fstab..."
     replace_fstab_mount_entry \
-      "$FSTAB_PATH" "$mount_path" "$device_uuid" "$file_system" "$fs_opts"
+      "$FSTAB_PATH" "$mount_path" "$device_uuid" "$file_system" "$fs_opts" "$device_path"
     echo "checking actual path"
     already_mounted=false
     # Sometimes link does not exist at the time of checking
@@ -448,29 +476,36 @@ mount_drives() {
       exit 1
     fi
 
-    # In aws we cannot clearly identify whether disk is provided with ami or added by yba
-    # So if we see that disk is already mounted to some mount point that is not managed by yba
-    # then we skip it
+    # In aws we cannot clearly identify whether disk is provided with ami or added by yba.
+    # So if we see that disk is mounted only at mount points not managed by yba, we skip it.
+    # A disk mounted at one of yba's paths is yba's even if a stale fstab entry also mounted
+    # it elsewhere; mount_drives removes that duplicate.
     declare -g active_mount_points
-    active_mount_points=$(lsblk -o MOUNTPOINT -nr "$device_path" | grep -v '^$' || true)
+    active_mount_points=$(list_device_mount_points "$device_path")
     if ! [[ -z "$active_mount_points" ]]; then
       declare -g mount_points_arr=(${active_mount_points})
+      managed_mount_point=""
+      foreign_mount_point=""
       for value in "${mount_points_arr[@]}"
       do
         if [[ $CLOUD_TYPE == "azu" && "$value" != "${mounts[$eph_idx]}" ]]; then
           echo >&2 "$device_path is mounted at $value, expected ${mounts[$eph_idx]} for Azure LUN ${AZURE_DEVICE_LUNS[$eph_idx]}."
           exit 1
-        elif [[ $CLOUD_TYPE != "azu" ]] && \
-             ! [[ " ${mounts[*]} " =~ [[:space:]]${value}[[:space:]] ]]; then
-          echo "$device_path is mounted at $value, which is not expected to be managed by yba"
-          # Only the AWS NVMe device path follows the loop index, so only there does another
-          # iteration probe another device. Elsewhere it would probe this one again, forever.
-          if [[ $CLOUD_TYPE == "aws" && "$DRIVE_SCHEME" == "nvme" ]]; then
-            max_iterations=$((max_iterations+1))
-          fi
-          continue 2
+        elif [[ " ${mounts[*]} " =~ [[:space:]]"${value}"[[:space:]] ]]; then
+          managed_mount_point=$value
+        else
+          foreign_mount_point=$value
         fi
       done
+      if [[ -n "$foreign_mount_point" && -z "$managed_mount_point" ]]; then
+        echo "$device_path is mounted at $foreign_mount_point, which is not expected to be managed by yba"
+        # Only the AWS NVMe device path follows the loop index, so only there does another
+        # iteration probe another device. Elsewhere it would probe this one again, forever.
+        if [[ $CLOUD_TYPE == "aws" && "$DRIVE_SCHEME" == "nvme" ]]; then
+          max_iterations=$((max_iterations+1))
+        fi
+        continue
+      fi
     fi
 
     # Test that the device actually exists since you can request more ephemeral drives than are

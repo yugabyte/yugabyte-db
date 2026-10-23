@@ -420,6 +420,98 @@ replace_fstab_mount_entry "$2" /mnt/d0 current-uuid xfs defaults,noatime,nofail
 	}
 }
 
+// cloud-init's ephemeral0 line ("/dev/xvdb /mnt") names the data volume by device path under a
+// mount path YBA does not manage. Entries for the same device must go regardless of how the
+// device is spelled, while entries for other devices must stay.
+func TestReplaceFstabMountEntryRemovesEntriesForSameDevice(t *testing.T) {
+	requireGNUUserland(t)
+	helperPath := filepath.Join(
+		mountEphemeralDrivesModulePath(t),
+		"templates",
+		"azure_disk_utils.sh.j2",
+	)
+	tempDir := t.TempDir()
+	devRoot := filepath.Join(tempDir, "dev")
+	dataDisk := filepath.Join(devRoot, "xvdb")
+	otherDisk := filepath.Join(devRoot, "xvdc")
+	writeTestFile(t, dataDisk, "")
+	writeTestFile(t, otherDisk, "")
+	for link, target := range map[string]string{
+		filepath.Join(devRoot, "disk", "by-uuid", "current-uuid"): "../../xvdb",
+		filepath.Join(devRoot, "disk", "by-id", "data-disk-id"):   "../../xvdb",
+		filepath.Join(devRoot, "disk", "by-label", "scratch"):     "../../xvdb",
+		filepath.Join(devRoot, "disk", "by-uuid", "other-uuid"):   "../../xvdc",
+	} {
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatalf("create directory for %s: %v", link, err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("create symlink %s: %v", link, err)
+		}
+	}
+	byIDLink := filepath.Join(devRoot, "disk", "by-id", "data-disk-id")
+	fstabPath := filepath.Join(tempDir, "fstab")
+	writeTestFile(
+		t,
+		fstabPath,
+		"UUID=root / xfs defaults 0 1\n"+
+			dataDisk+" /mnt auto defaults,nofail,comment=cloudconfig 0 2\n"+
+			byIDLink+" /mnt/by-id xfs defaults 0 2\n"+
+			"LABEL=scratch /mnt/by-label xfs defaults 0 2\n"+
+			"UUID=CURRENT-UUID /mnt/by-uuid xfs defaults 0 2\n"+
+			"UUID=other-uuid /mnt/other xfs defaults 0 2\n"+
+			otherDisk+" /mnt/other-path xfs defaults 0 2\n",
+	)
+
+	script := `
+set -euo pipefail
+source "$1"
+DEV_ROOT=$2
+replace_fstab_mount_entry "$3" /mnt/d0 current-uuid xfs defaults,noatime,nofail "$4"
+`
+	output, err := exec.Command(
+		"bash",
+		"-c",
+		script,
+		"fstab-device-test",
+		helperPath,
+		devRoot,
+		fstabPath,
+		dataDisk,
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("replace fstab entry: %v\n%s", err, output)
+	}
+
+	contentBytes, err := os.ReadFile(fstabPath)
+	if err != nil {
+		t.Fatalf("read updated fstab: %v", err)
+	}
+	content := string(contentBytes)
+	expectedEntry := "UUID=current-uuid /mnt/d0 xfs defaults,noatime,nofail 0 2"
+	if strings.Count(content, "#/mnt/d0") != 1 ||
+		strings.Count(content, expectedEntry) != 1 {
+		t.Fatalf("updated fstab does not contain exactly one current entry:\n%s", content)
+	}
+	for _, removed := range []string{" /mnt ", "/mnt/by-id", "/mnt/by-label", "/mnt/by-uuid"} {
+		if strings.Contains(content, removed) {
+			t.Fatalf("updated fstab retained an entry for the device (%q):\n%s", removed, content)
+		}
+	}
+	for _, kept := range []string{
+		"UUID=root / xfs defaults 0 1",
+		"UUID=other-uuid /mnt/other xfs defaults 0 2",
+		otherDisk + " /mnt/other-path xfs defaults 0 2",
+	} {
+		if !strings.Contains(content, kept) {
+			t.Fatalf("updated fstab removed an entry for another device (%q):\n%s", kept, content)
+		}
+	}
+	if !strings.Contains(string(output), "Removing fstab entry '"+dataDisk+" /mnt'") {
+		t.Fatalf("removal of the cloud-init entry was not logged:\n%s", output)
+	}
+}
+
 func TestValidateMountPathsRejectsUnsafeTargets(t *testing.T) {
 	requireGNUUserland(t)
 	helperPath := filepath.Join(
