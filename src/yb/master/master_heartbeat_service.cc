@@ -579,11 +579,16 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       }
     }
 
-    // Retrieve all the nodes known by the master.
-    std::vector<std::shared_ptr<TSDescriptor>> descs;
-    server_->ts_manager()->GetAllLiveDescriptors(&descs);
-    for (const auto& desc : descs) {
-      *resp->add_tservers() = desc->GetTSInformationPB();
+    if (req->has_tserver_list_version()) {
+      server_->ts_manager()->FillTServerListUpdate(
+          req->tserver_list_version(), resp->mutable_tserver_list_update());
+    } else {
+      // Tservers that predate versioned lists take the live tservers on every heartbeat.
+      std::vector<std::shared_ptr<TSDescriptor>> descs;
+      server_->ts_manager()->GetAllLiveDescriptors(&descs);
+      for (const auto& desc : descs) {
+        *resp->add_tservers() = desc->GetTSInformationPB();
+      }
     }
 
     if (!FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
@@ -600,6 +605,8 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     if (leader_drain_version && FLAGS_send_leader_blacklisted_tservers_on_heartbeat) {
       auto leader_blacklist = catalog_manager_->BlacklistSetFromPB(/*leader_blacklist=*/true);
       if (leader_blacklist) {
+        std::vector<std::shared_ptr<TSDescriptor>> descs;
+        server_->ts_manager()->GetAllLiveDescriptors(&descs);
         auto leaders_drained = !std::any_of(descs.begin(), descs.end(), [&](const auto& desc) {
           return IsBlacklisted(desc->GetRegistration(), *leader_blacklist) &&
                  desc->leader_count() != 0;
