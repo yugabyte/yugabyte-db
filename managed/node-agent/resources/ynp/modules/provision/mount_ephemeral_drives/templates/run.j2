@@ -241,17 +241,36 @@ list_device_mount_points() {
   done < <(lsblk -nr -o KNAME "$device_path" 2>/dev/null) | sort -u
 }
 
+is_managed_mount_path() {
+  [[ " ${mounts[*]} " =~ [[:space:]]"$1"[[:space:]] ]]
+}
+
 # A device YBA has claimed may also be mounted outside its mount list by a stale fstab entry,
 # e.g. cloud-init's "ephemeral0 -> /mnt" line. Unmount those so the fstab rewrite leaves the
 # filesystem mounted exactly once.
+#
+# When that stale entry sorts before the YBA one (/mnt before /mnt/d0), systemd mounts the YBA
+# path inside the foreign mount, so the foreign mount cannot go until its children do. YBA
+# children are unmounted first and mount_drives mounts them again right after; a non-YBA child
+# is not ours to touch.
 unmount_foreign_mount_points() {
   local device_path=$1
   local target=""
+  local child=""
   while IFS= read -r target; do
     [[ -n "$target" ]] || continue
-    if [[ " ${mounts[*]} " =~ [[:space:]]"${target}"[[:space:]] ]]; then
+    if is_managed_mount_path "$target"; then
       continue
     fi
+    while IFS= read -r child; do
+      [[ -n "$child" && "$child" != "$target" ]] || continue
+      if ! is_managed_mount_path "$child"; then
+        echo >&2 "Refusing to unmount $target: it has a non-YBA child mount at $child."
+        exit 1
+      fi
+      echo "Unmounting $child so that $target can be unmounted"
+      umount -- "$child"
+    done < <(findmnt -rn -o TARGET -R "$target" 2>/dev/null | tac)
     echo "Unmounting $device_path from $target, which is not a YBA mount path"
     umount -- "$target"
   done < <(list_device_mount_points "$device_path")
@@ -313,9 +332,11 @@ mount_drives() {
 
     mount_path=${mounts[$idx]}
 
+    # Before mkdir: while the device is still mounted at a foreign path such as /mnt, creating
+    # /mnt/d0 would create a directory inside the data filesystem instead of on the root one.
+    unmount_foreign_mount_points "$device_path"
     mkdir -p "$mount_path"
     chmod 777 "$mount_path"
-    unmount_foreign_mount_points "$device_path"
 
     device_uuid=$(/sbin/blkid -o value -s UUID -c /dev/null $device_path)
     echo "device uuid = $device_uuid"
@@ -491,7 +512,7 @@ mount_drives() {
         if [[ $CLOUD_TYPE == "azu" && "$value" != "${mounts[$eph_idx]}" ]]; then
           echo >&2 "$device_path is mounted at $value, expected ${mounts[$eph_idx]} for Azure LUN ${AZURE_DEVICE_LUNS[$eph_idx]}."
           exit 1
-        elif [[ " ${mounts[*]} " =~ [[:space:]]"${value}"[[:space:]] ]]; then
+        elif is_managed_mount_path "$value"; then
           managed_mount_point=$value
         else
           foreign_mount_point=$value
