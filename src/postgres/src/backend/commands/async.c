@@ -169,7 +169,6 @@
 #include "utils/wait_event.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
-
 /*
  * Maximum size of a NOTIFY payload, including terminating NULL.  This
  * must be kept small enough so that a notification message fits on one
@@ -3280,7 +3279,8 @@ ybCreateNotifsReplicationSlot(void)
 								  /* yb_plugin_name = */ "",
 								 CRS_NOEXPORT_SNAPSHOT,
 								 &yb_consistent_snapshot_time, CRS_SEQUENCE,
-								 YB_CRS_TRANSACTION, YbSystemDbOid());
+								 YB_CRS_TRANSACTION, YbSystemDbOid(),
+								 NULL /* yb_publication_name */ );
 }
 
 /*
