@@ -101,7 +101,7 @@ void TServerMetricsHeartbeatDataProvider::DoAddData(
             if (consensus_result) {
               MicrosTime ht_lease_exp;
               // Only for a leader: the master ignores leader_info from a replica that it does not
-              // hold as the leader, see MasterHeartbeatServiceImpl::ProcessTabletMetadata.
+              // hold as the leader, see MasterHeartbeatServiceImpl::ProcessLeaderInfo.
               auto leader_lease_status =
                   consensus_result.get()->TryGetLeaderLeaseStatus(&ht_lease_exp);
               if (leader_lease_status) {
