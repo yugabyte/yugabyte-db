@@ -420,10 +420,10 @@ replace_fstab_mount_entry "$2" /mnt/d0 current-uuid xfs defaults,noatime,nofail
 	}
 }
 
-// cloud-init's ephemeral0 line ("/dev/xvdb /mnt") names the data volume by device path under a
-// mount path YBA does not manage. Entries for the same device must go regardless of how the
-// device is spelled, while entries for other devices must stay.
-func TestReplaceFstabMountEntryRemovesEntriesForSameDevice(t *testing.T) {
+// cloud-init's ephemeral0 line ("/dev/xvdb /mnt") names the data volume by device path under
+// /mnt. Only that entry goes: the same device under any other path, or another device under
+// /mnt, is a user's entry and must stay.
+func TestReplaceFstabMountEntryRemovesCloudInitEntryOnly(t *testing.T) {
 	requireGNUUserland(t)
 	helperPath := filepath.Join(
 		mountEphemeralDrivesModulePath(t),
@@ -456,6 +456,7 @@ func TestReplaceFstabMountEntryRemovesEntriesForSameDevice(t *testing.T) {
 		fstabPath,
 		"UUID=root / xfs defaults 0 1\n"+
 			dataDisk+" /mnt auto defaults,nofail,comment=cloudconfig 0 2\n"+
+			otherDisk+" /mnt xfs defaults 0 2\n"+
 			byIDLink+" /mnt/by-id xfs defaults 0 2\n"+
 			"LABEL=scratch /mnt/by-label xfs defaults 0 2\n"+
 			"UUID=CURRENT-UUID /mnt/by-uuid xfs defaults 0 2\n"+
@@ -467,7 +468,7 @@ func TestReplaceFstabMountEntryRemovesEntriesForSameDevice(t *testing.T) {
 set -euo pipefail
 source "$1"
 DEV_ROOT=$2
-replace_fstab_mount_entry "$3" /mnt/d0 current-uuid xfs defaults,noatime,nofail "$4"
+replace_fstab_mount_entry "$3" /mnt/d0 current-uuid xfs defaults,noatime,nofail "$4" /mnt
 `
 	output, err := exec.Command(
 		"bash",
@@ -493,22 +494,80 @@ replace_fstab_mount_entry "$3" /mnt/d0 current-uuid xfs defaults,noatime,nofail 
 		strings.Count(content, expectedEntry) != 1 {
 		t.Fatalf("updated fstab does not contain exactly one current entry:\n%s", content)
 	}
-	for _, removed := range []string{" /mnt ", "/mnt/by-id", "/mnt/by-label", "/mnt/by-uuid"} {
-		if strings.Contains(content, removed) {
-			t.Fatalf("updated fstab retained an entry for the device (%q):\n%s", removed, content)
-		}
+	if strings.Contains(content, dataDisk+" /mnt ") {
+		t.Fatalf("updated fstab retained the cloud-init entry:\n%s", content)
 	}
 	for _, kept := range []string{
 		"UUID=root / xfs defaults 0 1",
+		otherDisk + " /mnt xfs defaults 0 2",
+		byIDLink + " /mnt/by-id xfs defaults 0 2",
+		"LABEL=scratch /mnt/by-label xfs defaults 0 2",
+		"UUID=CURRENT-UUID /mnt/by-uuid xfs defaults 0 2",
 		"UUID=other-uuid /mnt/other xfs defaults 0 2",
 		otherDisk + " /mnt/other-path xfs defaults 0 2",
 	} {
 		if !strings.Contains(content, kept) {
-			t.Fatalf("updated fstab removed an entry for another device (%q):\n%s", kept, content)
+			t.Fatalf("updated fstab removed a user entry (%q):\n%s", kept, content)
 		}
 	}
 	if !strings.Contains(string(output), "Removing fstab entry '"+dataDisk+" /mnt'") {
 		t.Fatalf("removal of the cloud-init entry was not logged:\n%s", output)
+	}
+}
+
+// The detection loop uses the marker + UUID pair to recognise a YBA device that a failed run
+// left mounted only at /mnt. Only a marker line directly followed by that UUID's entry counts.
+func TestFstabYbaMountPathForUUID(t *testing.T) {
+	requireGNUUserland(t)
+	helperPath := filepath.Join(
+		mountEphemeralDrivesModulePath(t),
+		"templates",
+		"azure_disk_utils.sh.j2",
+	)
+	fstabPath := filepath.Join(t.TempDir(), "fstab")
+	writeTestFile(
+		t,
+		fstabPath,
+		"UUID=root / xfs defaults 0 1\n"+
+			"/dev/xvdb /mnt auto defaults,nofail,comment=cloudconfig 0 2\n"+
+			"#/mnt/d0\n"+
+			"UUID=AA-11 /mnt/d0 xfs defaults 0 2\n"+
+			"UUID=bb-22 /mnt/user xfs defaults 0 2\n"+
+			"#/mnt/d1\n"+
+			"# a comment between the marker and the entry\n"+
+			"UUID=cc-33 /mnt/d1 xfs defaults 0 2\n",
+	)
+	script := `
+set -uo pipefail
+source "$1"
+if fstab_yba_mount_path_for_uuid "$2" "$3"; then
+  echo "found=$fstab_yba_mount_path_for_uuid_rv"
+else
+  echo "none"
+fi
+`
+	for uuid, expected := range map[string]string{
+		"aa-11": "found=/mnt/d0",
+		"AA-11": "found=/mnt/d0",
+		"bb-22": "none",
+		"cc-33": "none",
+		"":      "none",
+	} {
+		output, err := exec.Command(
+			"bash",
+			"-c",
+			script,
+			"fstab-marker-test",
+			helperPath,
+			fstabPath,
+			uuid,
+		).CombinedOutput()
+		if err != nil {
+			t.Fatalf("lookup for %q failed: %v\n%s", uuid, err, output)
+		}
+		if got := strings.TrimSpace(string(output)); got != expected {
+			t.Fatalf("lookup for %q: got %q, want %q", uuid, got, expected)
+		}
 	}
 }
 

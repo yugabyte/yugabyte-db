@@ -302,16 +302,35 @@ fstab_source_is_device() {
   [[ -n "$resolved" && "$resolved" == "$canonical_device" ]]
 }
 
+# Print the YBA mount path whose fstab entry names the given filesystem UUID:
+# a "#<path>" marker line directly followed by "UUID=<uuid> <path> ...". Sets
+# fstab_yba_mount_path_for_uuid_rv; returns 1 when there is no such entry.
+fstab_yba_mount_path_for_uuid() {
+  local fstab_path=$1
+  local device_uuid=$2
+
+  fstab_yba_mount_path_for_uuid_rv=""
+  if [[ ! -f "$fstab_path" || -z "$device_uuid" ]]; then
+    return 1
+  fi
+  fstab_yba_mount_path_for_uuid_rv=$(awk -v source="uuid=${device_uuid,,}" '
+      /^#\// { marker = substr($0, 2); next }
+      NF >= 2 && $2 == marker && tolower($1) == source { print $2; exit }
+      { marker = "" }
+    ' "$fstab_path")
+  [[ -n "$fstab_yba_mount_path_for_uuid_rv" ]]
+}
+
 # Atomically replace the fstab entry for a YBA-managed mount path. This keeps
 # the persisted UUID in sync after a disk replacement or filesystem creation
 # instead of allowing a direct mount to mask a stale reboot configuration.
 #
-# When device_path is given, entries that name the same device under any other
-# mount path are removed too. The caller has already established that the
-# device is YBA's, and a second entry for it would mount the same filesystem
-# twice on every boot. cloud-init does exactly that on Xen EC2 instances
-# launched from an AMI with an ephemeral0 mapping: its "/dev/xvdb /mnt" line
-# resolves to the EBS data volume YBA attached.
+# When device_path and stale_mount_path are given, an entry that mounts the
+# same device at stale_mount_path is removed too, since it would mount the
+# filesystem twice on every boot. cloud-init writes such an entry on Xen EC2
+# instances launched from an AMI with an ephemeral0 mapping: its "/dev/xvdb
+# /mnt" line resolves to the EBS data volume YBA attached. Entries for the
+# device at any other path belong to whoever added them and are kept.
 replace_fstab_mount_entry() {
   local fstab_path=$1
   local mount_path=$2
@@ -319,6 +338,7 @@ replace_fstab_mount_entry() {
   local file_system=$4
   local fs_options=$5
   local device_path=${6:-}
+  local stale_mount_path=${7:-}
   local marker="#$mount_path"
   local temp_fstab=""
   local existing_fstab_entries=0
@@ -355,7 +375,7 @@ replace_fstab_mount_entry() {
     if [[ -n "$target" && "$target" == "$mount_path" ]]; then
       continue
     fi
-    if [[ -n "$target" ]] && \
+    if [[ -n "$stale_mount_path" && "$target" == "$stale_mount_path" ]] && \
        fstab_source_is_device "$source" "$canonical_device" "$device_uuid"; then
       echo >&2 "Removing fstab entry '$source $target': it names the device mounted at $mount_path."
       continue
