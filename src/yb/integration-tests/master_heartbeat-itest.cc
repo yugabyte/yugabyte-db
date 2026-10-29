@@ -26,6 +26,7 @@
 
 #include "yb/common/common_net.h"
 #include "yb/common/common_types.pb.h"
+#include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/raft_consensus.h"
 
@@ -74,6 +75,8 @@ using namespace std::literals;
 
 DECLARE_uint64(TEST_delay_sys_catalog_reload_secs);
 DECLARE_int32(blacklist_progress_initial_delay_secs);
+DECLARE_bool(wait_for_full_tablet_reports_on_blacklist_completion);
+
 DECLARE_bool(enable_load_balancing);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(raft_heartbeat_interval_ms);
@@ -101,7 +104,6 @@ DECLARE_int32(tier_migration_reconcile_interval_sec);
 DECLARE_bool(master_enable_deleted_tablet_cleanup);
 DECLARE_int32(tablet_creation_timeout_ms);
 DECLARE_bool(TEST_do_not_start_election_test_only);
-DECLARE_bool(wait_for_full_tablet_reports_on_blacklist_completion);
 
 METRIC_DECLARE_histogram(handler_latency_yb_master_MasterHeartbeat_TSHeartbeat);
 
