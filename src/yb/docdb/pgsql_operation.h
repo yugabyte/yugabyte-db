@@ -70,12 +70,20 @@ class PgsqlWriteOperation :
   // Execute write.
   Status Apply(const DocOperationApplyData& data) override;
 
+  // Only simple IOC inserts can use the lock-free row check.
+  // For all other cases, we must apply the row.
+  bool CanSkipOnConflictWithoutLocks() const;
+
+  Result<bool> TrySkipOnConflictWithoutLocks(const DocOperationApplyData& data);
+
   bool pk_is_known() const {
     return pk_is_known_;
   }
 
  private:
   void ClearResponse() override;
+
+  void SetOnConflictSkipped();
 
   // Insert, update, delete, and colocated truncate operations.
   Status ApplyInsert(

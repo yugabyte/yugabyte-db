@@ -153,6 +153,9 @@ class WriteQuery {
   Result<bool> PrepareExecute();
   Status DoExecute();
 
+  // Returns true if every op in the batch is skipped because its row already exists.
+  Result<bool> TrySkipOnConflictWithoutLocks(Tablet& tablet);
+
   Status ExecuteUnlock();
 
   void NonTransactionalConflictsResolved(HybridTime now, HybridTime result);
@@ -236,6 +239,7 @@ class WriteQuery {
   RequestScope request_scope_;
   ReadHybridTime read_time_;
   bool allow_immediate_read_restart_ = false;
+  bool skipped_without_locks_ = false;
   std::unique_ptr<tserver::WriteRequestMsg> client_request_holder_;
   tserver::WriteResponseMsg* response_;
 
