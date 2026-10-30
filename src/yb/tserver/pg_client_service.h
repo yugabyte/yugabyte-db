@@ -68,7 +68,6 @@ class TserverXClusterContextIf;
     (GetActiveTransactionList) \
     (GetCatalogMasterVersion) \
     (GetDatabaseInfo) \
-    (IsDatabaseColocated) \
     (GetIndexBackfillProgress) \
     (GetLockStatus) \
     (GetReplicationSlot) \
@@ -119,6 +118,7 @@ class TserverXClusterContextIf;
 // PG_CLIENT_SESSION_ASYNC_METHODS).
 #define YB_PG_CLIENT_ASYNC_METHODS \
     (AcquireObjectLock) \
+    (IsDatabaseColocated) \
     (OpenTable) \
     (TriggerRelcacheInitConnection) \
     (GetTableKeyRanges) \
