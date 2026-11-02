@@ -4735,6 +4735,22 @@
       ],
       "type" : "object"
     },
+    "BaselineDiskLimits" : {
+      "description" : "Baseline disk limits of an instance for one storage type",
+      "properties" : {
+        "iops" : {
+          "description" : "Baseline disk IOPS.",
+          "format" : "int32",
+          "type" : "integer"
+        },
+        "throughputMBps" : {
+          "description" : "Baseline disk throughput, in MB/s.",
+          "format" : "double",
+          "type" : "number"
+        }
+      },
+      "type" : "object"
+    },
     "BashComponentSpec" : {
       "properties" : {
         "componentName" : {
@@ -10870,6 +10886,23 @@
             "aarch64"
           ],
           "type" : "string"
+        },
+        "baselineDiskIops" : {
+          "description" : "Baseline disk IOPS of the instance across all attached disks. Null for every GCP instance type; GCP readers use baselineDiskLimitsByStorageType.",
+          "format" : "int32",
+          "type" : "integer"
+        },
+        "baselineDiskLimitsByStorageType" : {
+          "additionalProperties" : {
+            "$ref" : "#/definitions/BaselineDiskLimits"
+          },
+          "description" : "GCP only. Baseline disk limits of the instance for each storage type.",
+          "type" : "object"
+        },
+        "baselineDiskThroughputMBps" : {
+          "description" : "Baseline disk throughput of the instance across all attached disks, in MB/s. Null for every GCP instance type; GCP readers use baselineDiskLimitsByStorageType.",
+          "format" : "double",
+          "type" : "number"
         },
         "tenancy" : {
           "description" : "Tenancy for the instance.",

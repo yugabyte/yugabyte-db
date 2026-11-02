@@ -102,12 +102,14 @@ public class GCPInitializer extends AbstractInitializer {
       } else {
         instanceTypeDetails.tenancy = PublicCloudConstants.Tenancy.Dedicated;
       }
+      int numCores = instanceTypeToDetailsMap.get("numCores").asInt();
+      GCPDiskLimits.setLimits(instanceTypeDetails, instanceTypeCode, numCores);
 
       // Store instanceType and corresponding priceComponents in the db.
       InstanceType.upsert(
           provider.getUuid(),
           instanceTypeCode,
-          instanceTypeToDetailsMap.get("numCores").asInt(),
+          numCores,
           instanceTypeToDetailsMap.get("memSizeGb").asDouble(),
           instanceTypeDetails);
       storeInstancePriceComponents(context, instanceTypeCode, instanceTypeToDetailsMap);

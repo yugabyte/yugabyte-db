@@ -2,8 +2,14 @@ package com.yugabyte.yw.cloud.aws;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
@@ -17,9 +23,11 @@ import com.yugabyte.yw.models.ProviderDetails.CloudInfo;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import java.util.Arrays;
+import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 @Slf4j
 public class AWSInitializerTest extends FakeDBApplication {
@@ -112,5 +120,33 @@ public class AWSInitializerTest extends FakeDBApplication {
       // ignore
     }
     assertEquals(null, c6id4x);
+  }
+
+  @Test
+  public void testAWSInitializerSavesDiskLimits() {
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-east-2"), any()))
+        .thenReturn(ImmutableMap.of("c6a.4xlarge", new AWSCloudImpl.DiskLimits(1250.0, 40000)));
+    awsInitializer = app.injector().instanceOf(AWSInitializer.class);
+    awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid());
+
+    ArgumentCaptor<Set<String>> captor = ArgumentCaptor.forClass(Set.class);
+    verify(mockAWSCloudImpl).getInstanceTypeDiskLimits(any(), eq("us-east-2"), captor.capture());
+    assertTrue(captor.getValue().contains("c6a.4xlarge"));
+    InstanceType.InstanceTypeDetails details =
+        InstanceType.get(defaultProvider.getUuid(), "c6a.4xlarge").getInstanceTypeDetails();
+    assertEquals(1250.0, details.baselineDiskThroughputMBps, 0);
+    assertEquals(40000, details.baselineDiskIops.intValue());
+  }
+
+  @Test
+  public void testAWSInitializerDiskLimitsFailureDoesNotFail() {
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("UnauthorizedOperation"));
+    awsInitializer = app.injector().instanceOf(AWSInitializer.class);
+    awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid());
+
+    InstanceType c6a4x = InstanceType.get(defaultProvider.getUuid(), "c6a.4xlarge");
+    assertNull(c6a4x.getInstanceTypeDetails().baselineDiskThroughputMBps);
+    assertNull(c6a4x.getInstanceTypeDetails().baselineDiskIops);
   }
 }

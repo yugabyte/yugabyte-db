@@ -23,6 +23,7 @@ import com.google.common.collect.SetMultimap;
 import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.cloud.CloudAPI;
+import com.yugabyte.yw.cloud.InstanceTypeDiskLimitsUpdater;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.cloud.PublicCloudConstants.OsType;
 import com.yugabyte.yw.cloud.oci.OCICloudUtil;
@@ -178,6 +179,8 @@ public class UniverseCRUDHandler {
   @Inject private YBClientService ybService;
 
   @Inject private CloudAPI.Factory cloudAPIFactory;
+
+  @Inject private InstanceTypeDiskLimitsUpdater instanceTypeDiskLimitsUpdater;
 
   public enum OpType {
     CONFIGURE,
@@ -531,6 +534,7 @@ public class UniverseCRUDHandler {
         accessKeyCode = appConfig.getString("yb.security.default.access.key");
         userIntent.setProviderAccessKey(providerUUID, accessKeyCode);
       }
+      instanceTypeDiskLimitsUpdater.backfillMissing(provider);
     }
 
     if (appConfig.getBoolean(CommonUtils.FIPS_ENABLED)) {

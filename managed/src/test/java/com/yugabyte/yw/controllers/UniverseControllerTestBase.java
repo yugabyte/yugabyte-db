@@ -24,8 +24,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.typesafe.config.Config;
+import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
+import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.commissioner.CallHome;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common.CloudType;
@@ -73,6 +75,7 @@ import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.queries.QueryHelper;
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -133,6 +136,7 @@ public class UniverseControllerTestBase extends PlatformGuiceApplicationBaseTest
   protected ReleasesUtils mockReleasesUtils;
   protected GFlagsValidation mockGFlagsValidation;
   protected SoftwareUpgradeHelper mockSoftwareUpgradeHelper;
+  protected CloudAPI.Factory mockCloudAPIFactory;
 
   protected GuiceApplicationBuilder appOverrides(GuiceApplicationBuilder applicationBuilder) {
     return applicationBuilder;
@@ -174,6 +178,8 @@ public class UniverseControllerTestBase extends PlatformGuiceApplicationBaseTest
     mockReleasesUtils = mock(ReleasesUtils.class);
     mockGFlagsValidation = mock(GFlagsValidation.class);
     mockSoftwareUpgradeHelper = mock(SoftwareUpgradeHelper.class);
+    mockCloudAPIFactory = mock(CloudAPI.Factory.class);
+    mockAWSCloudImpl = mock(AWSCloudImpl.class);
 
     // Behavioral stubbing lives in stubMockRuntimeConfig(), invoked from setUp() so it is
     // re-applied
@@ -210,6 +216,8 @@ public class UniverseControllerTestBase extends PlatformGuiceApplicationBaseTest
         .overrides(
             bind(CustomWsClientFactory.class).toProvider(CustomWsClientFactoryProvider.class))
         .overrides(bind(GFlagsValidation.class).toInstance(mockGFlagsValidation))
+        .overrides(bind(CloudAPI.Factory.class).toInstance(mockCloudAPIFactory))
+        .overrides(bind(AWSCloudImpl.class).toInstance(mockAWSCloudImpl))
         .build();
   }
 
@@ -256,6 +264,9 @@ public class UniverseControllerTestBase extends PlatformGuiceApplicationBaseTest
   public void setUp() {
     // Re-apply the runtime-config stubs on the reused mock instances (the base class reset them).
     stubMockRuntimeConfig();
+    lenient()
+        .when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenReturn(Collections.emptyMap());
     // These two are static (so the base class' per-method mock reset skips them). Under a reused
     // application they retain invocations from previous methods, which breaks per-method
     // verify(...) counts, so reset them explicitly before each method.

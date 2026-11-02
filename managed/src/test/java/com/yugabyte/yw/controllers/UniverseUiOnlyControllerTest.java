@@ -24,6 +24,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.test.Helpers.contentAsString;
@@ -36,6 +37,7 @@ import com.fasterxml.jackson.databind.type.TypeFactory;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
+import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase;
@@ -261,6 +263,48 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     assertEquals(15, nodeDetailJson.size());
     assertTrue(areConfigObjectsEqual(nodeDetailJson, azUUIDToNumNodeMap));
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  @Test
+  public void testConfigureBackfillsInstanceTypeDiskLimits() {
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(
+            any(), eq("region-1"), eq(Collections.singleton("c3.xlarge"))))
+        .thenReturn(ImmutableMap.of("c3.xlarge", new AWSCloudImpl.DiskLimits(62.5, 4000)));
+
+    Provider p = ModelFactory.awsProvider(customer);
+    UniverseDefinitionTaskParams taskParams =
+        diskLimitsConfigureParams(p, new InstanceType.InstanceTypeDetails());
+    assertOk(sendPrimaryCreateConfigureRequest((ObjectNode) Json.toJson(taskParams)));
+
+    InstanceType.InstanceTypeDetails details =
+        InstanceType.get(p.getUuid(), "c3.xlarge").getInstanceTypeDetails();
+    assertEquals(62.5, details.baselineDiskThroughputMBps, 0);
+    assertEquals(4000, details.baselineDiskIops.intValue());
+  }
+
+  @Test
+  public void testConfigureSkipsKnownInstanceTypeDiskLimits() {
+    Provider p = ModelFactory.awsProvider(customer);
+    InstanceType.InstanceTypeDetails details = new InstanceType.InstanceTypeDetails();
+    details.baselineDiskThroughputMBps = 62.5;
+    details.baselineDiskIops = 4000;
+    UniverseDefinitionTaskParams taskParams = diskLimitsConfigureParams(p, details);
+    assertOk(sendPrimaryCreateConfigureRequest((ObjectNode) Json.toJson(taskParams)));
+
+    verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
+  }
+
+  private UniverseDefinitionTaskParams diskLimitsConfigureParams(
+      Provider p, InstanceType.InstanceTypeDetails details) {
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    InstanceType i = InstanceType.upsert(p.getUuid(), "c3.xlarge", 10, 5.5, details);
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.nodePrefix = "univDiskLimits";
+    taskParams.upsertPrimaryCluster(getTestUserIntent(r, p, i, 3), null, null);
+    updateUniverseDefinition(
+        taskParams, customer.getId(), taskParams.getPrimaryCluster().uuid, CREATE);
+    return taskParams;
   }
 
   @Test

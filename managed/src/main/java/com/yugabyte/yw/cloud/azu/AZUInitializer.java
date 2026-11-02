@@ -11,6 +11,7 @@
 package com.yugabyte.yw.cloud.azu;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.AbstractInitializer;
 import com.yugabyte.yw.models.Customer;
@@ -22,6 +23,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
@@ -53,6 +55,57 @@ public class AZUInitializer extends AbstractInitializer {
   }
 
   /**
+   * Sets the baseline disk limits from the SKU capabilities UncachedDiskBytesPerSecond and
+   * UncachedDiskIOPS. Leaves them null when missing or invalid.
+   */
+  @VisibleForTesting
+  static void setDiskLimits(
+      String instanceTypeCode, JsonNode instanceTypeToDetailsMap, InstanceTypeDetails details) {
+    try {
+      JsonNode bytesPerSecond = instanceTypeToDetailsMap.get("uncachedDiskBytesPerSecond");
+      if (bytesPerSecond != null && bytesPerSecond.asLong() > 0) {
+        details.baselineDiskThroughputMBps = bytesPerSecond.asLong() / 1_000_000.0;
+      }
+      JsonNode iops = instanceTypeToDetailsMap.get("uncachedDiskIops");
+      if (iops != null && iops.asInt() > 0) {
+        details.baselineDiskIops = iops.asInt();
+      }
+    } catch (Exception e) {
+      LOG.warn("Failed to read disk limits of instance type {}", instanceTypeCode, e);
+    }
+  }
+
+  /**
+   * Fills baseline disk limits on rows that have none, from the SKU listing. Does not upsert
+   * instance types or prices.
+   */
+  public void fillMissingDiskLimits(Provider provider, List<InstanceType> missing) {
+    List<Region> regions =
+        Region.fetchValidRegions(provider.getCustomerUUID(), provider.getUuid(), 0);
+    if (regions.isEmpty()) {
+      return;
+    }
+    // Disk caps are VM-size capabilities. The listing reads them from the first region and
+    // price-checks every region it is given.
+    JsonNode instanceTypes =
+        getCloudQueryHelper()
+            .getInstanceTypes(
+                Collections.singletonList(regions.get(0)),
+                Json.stringify(Json.toJson(provider.getCloudParams())));
+    for (InstanceType instanceType : missing) {
+      JsonNode node = instanceTypes.get(instanceType.getInstanceTypeCode());
+      if (node == null || instanceType.getInstanceTypeDetails() == null) {
+        continue;
+      }
+      InstanceTypeDetails details = instanceType.getInstanceTypeDetails();
+      setDiskLimits(instanceType.getInstanceTypeCode(), node, details);
+      if (details.baselineDiskThroughputMBps != null || details.baselineDiskIops != null) {
+        instanceType.save();
+      }
+    }
+  }
+
+  /**
    * Entry point to initialize AZU. This will create the various InstanceTypes and their
    * corresponding PriceComponents per Region for AZU.
    *
@@ -80,6 +133,7 @@ public class AZUInitializer extends AbstractInitializer {
       JsonNode instanceTypeToDetailsMap = instanceTypes.get(instanceTypeCode);
 
       InstanceTypeDetails instanceTypeDetails = InstanceTypeDetails.createAZUDefault();
+      setDiskLimits(instanceTypeCode, instanceTypeToDetailsMap, instanceTypeDetails);
 
       InstanceType.upsert(
           provider.getUuid(),

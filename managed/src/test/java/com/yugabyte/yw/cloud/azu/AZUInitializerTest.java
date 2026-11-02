@@ -1,0 +1,74 @@
+// Copyright (c) YugabyteDB, Inc.
+package com.yugabyte.yw.cloud.azu;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.when;
+
+import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
+import org.junit.Before;
+import org.junit.Test;
+import play.libs.Json;
+
+public class AZUInitializerTest extends FakeDBApplication {
+
+  private Customer customer;
+  private Provider provider;
+
+  @Before
+  public void setUp() {
+    customer = ModelFactory.testCustomer();
+    provider = ModelFactory.azuProvider(customer);
+    Region region = Region.create(provider, "westus2", "West US 2", "default-image");
+    AvailabilityZone.createOrThrow(region, "westus2-1", "westus2-1", "subnet-1");
+  }
+
+  @Test
+  public void testInitializeSavesDiskLimits() {
+    when(mockCloudQueryHelper.getInstanceTypes(any(), anyString()))
+        .thenReturn(
+            Json.parse(
+                "{"
+                    + "\"Standard_D4s_v3\": {\"numCores\": 4, \"memSizeGb\": 16.0,"
+                    + " \"uncachedDiskBytesPerSecond\": 100663296, \"uncachedDiskIops\": 6400,"
+                    + " \"prices\": {\"westus2\": 0.2}},"
+                    + "\"Standard_E4s_v3\": {\"numCores\": 4, \"memSizeGb\": 32.0,"
+                    + " \"prices\": {\"westus2\": 0.3}}"
+                    + "}"));
+
+    app.injector()
+        .instanceOf(AZUInitializer.class)
+        .initialize(customer.getUuid(), provider.getUuid());
+
+    InstanceTypeDetails withLimits =
+        InstanceType.get(provider.getUuid(), "Standard_D4s_v3").getInstanceTypeDetails();
+    assertEquals(100.663296, withLimits.baselineDiskThroughputMBps, 1e-9);
+    assertEquals(6400, withLimits.baselineDiskIops.intValue());
+
+    // Instance types without the capabilities still load, with no limits.
+    InstanceType withoutLimits = InstanceType.get(provider.getUuid(), "Standard_E4s_v3");
+    assertEquals(4, withoutLimits.getNumCores().intValue());
+    assertNull(withoutLimits.getInstanceTypeDetails().baselineDiskThroughputMBps);
+    assertNull(withoutLimits.getInstanceTypeDetails().baselineDiskIops);
+  }
+
+  @Test
+  public void testSetDiskLimitsIgnoresInvalidValues() {
+    InstanceTypeDetails details = new InstanceTypeDetails();
+    AZUInitializer.setDiskLimits(
+        "Standard_X",
+        Json.parse("{\"uncachedDiskBytesPerSecond\": \"abc\", \"uncachedDiskIops\": 0}"),
+        details);
+    assertNull(details.baselineDiskThroughputMBps);
+    assertNull(details.baselineDiskIops);
+  }
+}
