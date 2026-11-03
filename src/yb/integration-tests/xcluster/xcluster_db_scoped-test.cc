@@ -13,20 +13,33 @@
 
 #include <gmock/gmock.h>
 
+#include "yb/cdc/cdc_state_table.h"
 #include "yb/client/table.h"
 #include "yb/client/xcluster_client.h"
 #include "yb/client/yb_table_name.h"
 #include "yb/common/xcluster_util.h"
+#include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/xcluster/xcluster_test_utils.h"
 #include "yb/integration-tests/xcluster/xcluster_ysql_test_base.h"
 #include "yb/master/catalog_manager.h"
 #include "yb/master/mini_master.h"
+#include "yb/tablet/tablet_peer.h"
+#include "yb/util/countdown_latch.h"
+#include "yb/util/logging_test_util.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/sync_point.h"
+#include "yb/util/test_thread_holder.h"
 
-DECLARE_int32(cdc_parent_tablet_deletion_task_retry_secs);
 DECLARE_string(certs_for_cdc_dir);
 DECLARE_bool(TEST_force_automatic_ddl_replication_mode);
 DECLARE_bool(TEST_vector_index_exact);
+DECLARE_bool(TEST_xcluster_drop_bootstrap_producer_response);
+DECLARE_bool(TEST_xcluster_fail_record_stream_bootstrap_info);
+DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(disable_xcluster_db_scoped_new_table_processing);
+DECLARE_int32(cdc_parent_tablet_deletion_task_retry_secs);
+DECLARE_bool(enable_tablet_split_of_xcluster_bootstrapping_tables_with_recorded_tablets);
+DECLARE_bool(enable_tablet_split_of_xcluster_replicated_tables);
 DECLARE_bool(xcluster_skip_health_check_on_replication_setup);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_enable_auto_analyze);
@@ -72,6 +85,62 @@ class XClusterDBScopedTest : public XClusterYsqlTestBase {
   Result<master::GetXClusterStreamsResponsePB> GetAllXClusterStreams(
       const NamespaceId& namespace_id) {
     return GetXClusterStreams(namespace_id, /*table_names=*/{}, /*pg_schema_names=*/{});
+  }
+
+  Result<xrepl::StreamId> GetProducerStreamId(const TableId& table_id) {
+    const auto streams =
+        VERIFY_RESULT(GetAllXClusterStreams(VERIFY_RESULT(GetNamespaceId(producer_client()))));
+    for (const auto& table_info : streams.table_infos()) {
+      if (table_info.table_id() == table_id) {
+        return xrepl::StreamId::FromString(table_info.xrepl_stream_id());
+      }
+    }
+    return STATUS_FORMAT(NotFound, "No stream found for table $0", table_id);
+  }
+
+  Result<std::vector<TabletId>> GetProducerStreamBootstrapTablets(const TableId& table_id) {
+    auto& catalog_manager =
+        VERIFY_RESULT(producer_cluster()->GetLeaderMiniMaster())->catalog_manager_impl();
+    auto stream = VERIFY_RESULT(
+        catalog_manager.GetXReplStreamInfo(VERIFY_RESULT(GetProducerStreamId(table_id))));
+    const auto stream_lock = stream->LockForRead();
+    const auto& tablet_ids = stream_lock->pb.xcluster_bootstrap_info().checkpointed_tablet_ids();
+    std::vector<TabletId> result(tablet_ids.begin(), tablet_ids.end());
+    std::sort(result.begin(), result.end());
+    return result;
+  }
+
+  Result<std::vector<TabletId>> GetProducerStreamBootstrapTablets() {
+    return GetProducerStreamBootstrapTablets(producer_table_->id());
+  }
+
+  Result<std::unordered_map<TabletId, OpId>> GetProducerStreamCheckpoints() {
+    const auto stream_id = VERIFY_RESULT(GetProducerStreamId(producer_table_->id()));
+    auto cdc_state_table = cdc::MakeCDCStateTable(producer_client());
+    Status iteration_status;
+    std::unordered_map<TabletId, OpId> result;
+    for (auto row_result : VERIFY_RESULT(cdc_state_table.GetTableRange(
+             cdc::CDCStateTableEntrySelector().IncludeCheckpoint(), &iteration_status))) {
+      RETURN_NOT_OK(row_result);
+      if (row_result->key.stream_id == stream_id && row_result->checkpoint) {
+        result[row_result->key.tablet_id] = *row_result->checkpoint;
+      }
+    }
+    RETURN_NOT_OK(iteration_status);
+    return result;
+  }
+
+  std::vector<TabletId> ProducerActiveTabletIds(const TableId& table_id) {
+    std::vector<TabletId> result;
+    for (const auto& peer : ListTableActiveTabletLeadersPeers(producer_cluster(), table_id)) {
+      result.push_back(peer->tablet_id());
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+  }
+
+  std::vector<TabletId> ProducerActiveTabletIds() {
+    return ProducerActiveTabletIds(producer_table_->id());
   }
 
   void VerifyRangedPartitionsWithIndex(bool is_colocated = false) {
@@ -1117,6 +1186,8 @@ TEST_F(XClusterDBScopedTest, ColocatedRangedPartitionsWithIndex) {
 class XClusterDBScopedAutomaticModeTest : public XClusterDBScopedTest {
  public:
   bool UseAutomaticMode() override { return true; }
+
+  void TestOldLeaderCheckpointFinishesAfterSplit(const std::string& pause_point);
 };
 
 // The source attaches the replaced vector ids of a whole write batch to the batch's last row only.
@@ -1175,4 +1246,130 @@ TEST_F_EX(XClusterDBScopedTest, VectorIndexUpdatesWithDifferentTabletLayouts,
   }
   ASSERT_TRUE(stale_ids.empty()) << "Stale on the target: " << AsString(stale_ids);
 }
+
+// Tests that the target gets every row when the source splits between the checkpoint and the
+// target setup.
+TEST_F(XClusterDBScopedAutomaticModeTest, SplitAfterCheckpoint) {
+  ASSERT_OK(SetUpClusters());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablet_split_of_xcluster_replicated_tables) = true;
+  ASSERT_OK(CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+
+  const auto checkpointed_tablets = ProducerActiveTabletIds();
+  ASSERT_EQ(ASSERT_RESULT(GetProducerStreamBootstrapTablets()), checkpointed_tablets);
+
+  ASSERT_OK(InsertRowsInProducer(0, 50));
+  ASSERT_OK(SplitTabletsOnce(producer_cluster_, producer_table_->id()));
+  ASSERT_OK(InsertRowsInProducer(50, 100));
+  ASSERT_NE(ProducerActiveTabletIds(), checkpointed_tablets);
+  ASSERT_EQ(ASSERT_RESULT(GetProducerStreamBootstrapTablets()), checkpointed_tablets);
+
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+  ASSERT_OK(InsertRowsInProducer(100, 150));
+  ASSERT_OK(VerifyWrittenRecords());
+
+  ASSERT_EQ(ASSERT_RESULT(GetProducerStreamBootstrapTablets()), checkpointed_tablets);
+}
+
+// Tests that a checkpoint whose tablets fail to be recorded still succeeds, and that its stream
+// keeps blocking splits.
+TEST_F(XClusterDBScopedAutomaticModeTest, SplitBlockedWithoutRecordedTablets) {
+  ASSERT_OK(SetUpClusters());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablet_split_of_xcluster_replicated_tables) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_fail_record_stream_bootstrap_info) = true;
+  ASSERT_TRUE(FLAGS_enable_tablet_split_of_xcluster_bootstrapping_tables_with_recorded_tablets);
+  ASSERT_OK(CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+
+  ASSERT_TRUE(ASSERT_RESULT(GetProducerStreamBootstrapTablets()).empty());
+  auto& catalog_manager =
+      ASSERT_RESULT(producer_cluster()->GetLeaderMiniMaster())->catalog_manager_impl();
+  auto status = catalog_manager.XReplValidateSplitCandidateTable(producer_table_->id());
+  ASSERT_TRUE(status.IsNotSupported()) << status;
+
+  ASSERT_OK(InsertRowsInProducer(0, 50));
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+  ASSERT_OK(VerifyWrittenRecords());
+}
+
+// Tests that a retry of the initial checkpoint skips the streams that a failed attempt recorded.
+TEST_F(XClusterDBScopedAutomaticModeTest, InitialCheckpointRetryKeepsRecordedCheckpoint) {
+  ASSERT_OK(SetUpClusters());
+  // Every BootstrapProducer response is lost, so the checkpoint only completes if the retry skips
+  // the streams that the first attempt recorded.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_drop_bootstrap_producer_response) = true;
+  ASSERT_OK(CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_drop_bootstrap_producer_response) = false;
+  ASSERT_EQ(ASSERT_RESULT(GetProducerStreamBootstrapTablets()), ProducerActiveTabletIds());
+
+  ASSERT_OK(InsertRowsInProducer(0, 50));
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+  ASSERT_OK(VerifyWrittenRecords());
+}
+
+void XClusterDBScopedAutomaticModeTest::TestOldLeaderCheckpointFinishesAfterSplit(
+    const std::string& pause_point) {
+  ASSERT_OK(SetUpClusters(SetupParams{.num_masters = 3}));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablet_split_of_xcluster_replicated_tables) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+
+  // Pause the first BootstrapProducer run.
+  std::atomic<bool> first_run{true};
+  CountDownLatch paused(1), resume(1);
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(pause_point, [&](void*) {
+    if (first_run.exchange(false)) {
+      paused.CountDown();
+      resume.Wait();
+    }
+  });
+  sync_point->EnableProcessing();
+
+  TestThreadHolder threads;
+  // Resume the paused run even if an assert fails, so teardown does not hang.
+  auto resume_on_exit = ScopeExit([&resume] { resume.CountDown(); });
+  threads.AddThreadFunctor([this] {
+    ASSERT_OK(
+        CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  });
+  ASSERT_TRUE(paused.WaitFor(MonoDelta::FromSeconds(kRpcTimeout)));
+
+  // The new leader checkpoints again while the first run stays paused.
+  ASSERT_OK(producer_cluster()->StepDownMasterLeader());
+  threads.JoinAll();
+  const auto checkpointed_tablets = ProducerActiveTabletIds();
+  ASSERT_EQ(ASSERT_RESULT(GetProducerStreamBootstrapTablets()), checkpointed_tablets);
+  const auto checkpoints = ASSERT_RESULT(GetProducerStreamCheckpoints());
+
+  ASSERT_OK(InsertRowsInProducer(0, 50));
+  ASSERT_OK(SplitTabletsOnce(producer_cluster_, producer_table_->id()));
+  ASSERT_OK(InsertRowsInProducer(50, 100));
+
+  StringWaiterLogSink not_recorded_sink(Format(
+      "Not recording the bootstrap tablets of xCluster stream $0",
+      ASSERT_RESULT(GetProducerStreamId(producer_table_->id()))));
+  resume.CountDown();
+  ASSERT_OK(not_recorded_sink.WaitFor(MonoDelta::FromSeconds(kRpcTimeout)));
+  ASSERT_EQ(ASSERT_RESULT(GetProducerStreamBootstrapTablets()), checkpointed_tablets);
+  const auto checkpoints_after = ASSERT_RESULT(GetProducerStreamCheckpoints());
+  for (const auto& tablet_id : checkpointed_tablets) {
+    ASSERT_EQ(checkpoints_after.at(tablet_id), checkpoints.at(tablet_id)) << tablet_id;
+  }
+
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+  ASSERT_OK(InsertRowsInProducer(100, 150));
+  ASSERT_OK(VerifyWrittenRecords());
+}
+
+// Tests that a checkpoint run left behind by a master failover does not overwrite the new
+// leader's checkpoint once the tablets have split, whether it resolved the tablets before or after
+// the split.
+TEST_F(XClusterDBScopedAutomaticModeTest, OldLeaderCheckpointReadsOpIdsAfterSplit) {
+  TestOldLeaderCheckpointFinishesAfterSplit(
+      "XClusterProducerBootstrap::RunBootstrapProducer::BeforeReadingOpIds");
+}
+
+TEST_F(XClusterDBScopedAutomaticModeTest, OldLeaderCheckpointResolvesTabletsAfterSplit) {
+  TestOldLeaderCheckpointFinishesAfterSplit(
+      "XClusterProducerBootstrap::RunBootstrapProducer::BeforeResolvingTablets");
+}
+
 }  // namespace yb
