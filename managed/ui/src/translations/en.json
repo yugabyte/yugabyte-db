@@ -3410,6 +3410,10 @@
             "redHatOpenShift": "Red Hat OpenShift",
             "managedK8s": "Managed Kubernetes Service",
             "onPrem": "On-Premises Datacenters"
+          },
+          "onPrem": {
+            "ynpManagedProviderTitle": "On-Premises Configuration Details",
+            "ynpManagedProviderInfoBanner": "This provider is created and managed by the On-premises Node Provisioning Script, so its configuration is read-only."
           }
         },
         "backup": {

@@ -56,6 +56,7 @@ import { getOnPremLocationOption } from '../configureRegion/utils';
 import { UniverseItem } from '../../providerView/providerDetails/UniverseTable';
 import { api, runtimeConfigQueryKey } from '../../../../../redesign/helpers/api';
 import { YBErrorIndicator, YBLoading } from '../../../../common/indicators';
+import { YBBanner, YBBannerVariant } from '../../../../common/descriptors';
 import { RuntimeConfigKey } from '../../../../../redesign/helpers/constants';
 import { SshPrivateKeyFormField } from '../../components/SshPrivateKeyField';
 import {
@@ -181,9 +182,15 @@ export const OnPremProviderEditForm = ({
   });
 
   const customerUUID = localStorage.getItem('customerId') ?? '';
+  const isYnpManagedProvider = providerConfig.details.cloudInfo.onprem.ynpManaged === true;
   const customerRuntimeConfigQuery = useQuery(
     runtimeConfigQueryKey.customerScope(customerUUID),
     () => api.fetchRuntimeConfigs(customerUUID, true)
+  );
+  const providerRuntimeConfigQuery = useQuery(
+    runtimeConfigQueryKey.providerScope(providerConfig.uuid),
+    () => api.fetchRuntimeConfigs(providerConfig.uuid, true),
+    { enabled: isYnpManagedProvider }
   );
   const { isRuntimeConfigLoading, isValidationEnabled } = useIsProviderValidationEnabled(
     CloudType.onprem
@@ -192,7 +199,9 @@ export const OnPremProviderEditForm = ({
   if (
     customerRuntimeConfigQuery.isLoading ||
     customerRuntimeConfigQuery.isIdle ||
-    isRuntimeConfigLoading
+    isRuntimeConfigLoading ||
+    (isYnpManagedProvider &&
+      (providerRuntimeConfigQuery.isLoading || providerRuntimeConfigQuery.isIdle))
   ) {
     return <YBLoading />;
   }
@@ -204,11 +213,23 @@ export const OnPremProviderEditForm = ({
     );
   }
 
+  const allowYnpManagedProviderEdit =
+    providerRuntimeConfigQuery.data?.configEntries?.some(
+      (configEntry: { key: string; value: string }) =>
+        configEntry.key === RuntimeConfigKey.ALLOW_YNP_MANAGED_PROVIDER_EDIT &&
+        configEntry.value === 'true'
+    ) ?? false;
+  // A failed read stays locked. The API rejects the edit unless the override is set.
+  const isYnpManagedLocked = isYnpManagedProvider && !allowYnpManagedProviderEdit;
+
   const onFormSubmit = async (
     formValues: OnPremProviderEditFormFieldValues,
     shouldValidate: boolean,
     ignoreValidationErrors = false
   ) => {
+    if (isYnpManagedLocked) {
+      return;
+    }
     if (formValues.ntpSetupType === NTPSetupType.SPECIFIED && !formValues.ntpServers.length) {
       formMethods.setError('ntpServers', {
         type: 'min',
@@ -276,6 +297,9 @@ export const OnPremProviderEditForm = ({
   const currentProviderVersion = formMethods.watch('version', defaultValues.version);
   const editSSHKeypair = formMethods.watch('editSSHKeypair', defaultValues.editSSHKeypair);
   const latestAccessKey = getLatestAccessKey(providerConfig.allAccessKeys);
+  // The port defaults to 22 on the backend, so it does not tell us whether SSH is configured.
+  const hasSshUser = !!providerConfig.details.sshUser;
+  const hasSshConfig = hasSshUser || !!latestAccessKey;
   const existingRegions = providerConfig.regions.map((region) => region.code);
   const runtimeConfigEntries = customerRuntimeConfigQuery.data.configEntries ?? [];
   /**
@@ -289,6 +313,7 @@ export const OnPremProviderEditForm = ({
   );
   const isProviderInUse = linkedUniverses.length > 0;
   const isFormDisabled =
+    isYnpManagedLocked ||
     (!isEditInUseProviderEnabled && isProviderInUse) ||
     getIsFormDisabled(formMethods.formState, providerConfig) ||
     !hasNecessaryPerm(ApiPermissionMap.MODIFY_PROVIDER);
@@ -302,7 +327,20 @@ export const OnPremProviderEditForm = ({
           {currentProviderVersion < providerConfig.version && (
             <VersionWarningBanner onReset={onFormReset} dataTestIdPrefix={FORM_NAME} />
           )}
-          <Typography variant="h3">Manage OnPrem Provider Configuration</Typography>
+          <Typography variant="h3">
+            {isYnpManagedLocked
+              ? t('integrations.tab.infrastructure.onPrem.ynpManagedProviderTitle')
+              : 'Manage OnPrem Provider Configuration'}
+          </Typography>
+          {isYnpManagedLocked && (
+            <Box marginTop="16px" marginBottom="16px">
+              <YBBanner variant={YBBannerVariant.INFO}>
+                <Typography variant="body2">
+                  {t('integrations.tab.infrastructure.onPrem.ynpManagedProviderInfoBanner')}
+                </Typography>
+              </YBBanner>
+            </Box>
+          )}
           <FormField providerNameField={true}>
             <FieldLabel>Provider Name</FieldLabel>
             <YBInputField
@@ -367,82 +405,102 @@ export const OnPremProviderEditForm = ({
                 </FormHelperText>
               ) : null}
             </FieldGroup>
-            <FieldGroup heading="SSH Key Pairs">
-              <FormField>
-                <FieldLabel>SSH User</FieldLabel>
-                <YBInputField
-                  control={formMethods.control}
-                  name="sshUser"
-                  disabled={getIsFieldDisabled(
-                    ProviderCode.KUBERNETES,
-                    'sshUser',
-                    isFormDisabled,
-                    isProviderInUse
-                  )}
-                  fullWidth
-                />
-              </FormField>
-              <FormField>
-                <FieldLabel>SSH Port</FieldLabel>
-                <YBInputField
-                  control={formMethods.control}
-                  name="sshPort"
-                  type="number"
-                  inputProps={{ min: 1, max: 65535 }}
-                  disabled={getIsFieldDisabled(
-                    ProviderCode.KUBERNETES,
-                    'sshPort',
-                    isFormDisabled,
-                    isProviderInUse
-                  )}
-                  fullWidth
-                />
-              </FormField>
-              <FormField>
-                <FieldLabel>Current SSH Keypair Name</FieldLabel>
-                <YBInput value={latestAccessKey?.keyInfo?.keyPairName} disabled={true} fullWidth />
-              </FormField>
-              <FormField>
-                <FieldLabel>Current SSH Private Key</FieldLabel>
-                <YBInput value={latestAccessKey?.keyInfo?.privateKey} disabled={true} fullWidth />
-              </FormField>
-              <FormField>
-                <FieldLabel>Change SSH Keypair</FieldLabel>
-                <YBToggleField
-                  name="editSSHKeypair"
-                  control={formMethods.control}
-                  disabled={getIsFieldDisabled(
-                    ProviderCode.KUBERNETES,
-                    'editSSHKeypair',
-                    isFormDisabled,
-                    isProviderInUse
-                  )}
-                />
-              </FormField>
-              {editSSHKeypair && (
-                <>
+            {(!isYnpManagedLocked || hasSshConfig) && (
+              <FieldGroup heading="SSH Key Pairs">
+                {(!isYnpManagedLocked || hasSshUser) && (
                   <FormField>
-                    <FieldLabel>SSH Keypair Name</FieldLabel>
+                    <FieldLabel>SSH User</FieldLabel>
                     <YBInputField
                       control={formMethods.control}
-                      name="sshKeypairName"
+                      name="sshUser"
                       disabled={getIsFieldDisabled(
                         ProviderCode.KUBERNETES,
-                        'sshKeypairName',
+                        'sshUser',
                         isFormDisabled,
                         isProviderInUse
                       )}
                       fullWidth
                     />
                   </FormField>
-                  <SshPrivateKeyFormField
-                    isFormDisabled={isFormDisabled}
-                    isProviderInUse={isProviderInUse}
-                    providerCode={ProviderCode.ON_PREM}
+                )}
+                <FormField>
+                  <FieldLabel>SSH Port</FieldLabel>
+                  <YBInputField
+                    control={formMethods.control}
+                    name="sshPort"
+                    type="number"
+                    inputProps={{ min: 1, max: 65535 }}
+                    disabled={getIsFieldDisabled(
+                      ProviderCode.KUBERNETES,
+                      'sshPort',
+                      isFormDisabled,
+                      isProviderInUse
+                    )}
+                    fullWidth
                   />
-                </>
-              )}
-            </FieldGroup>
+                </FormField>
+                {(!isYnpManagedLocked || !!latestAccessKey) && (
+                  <>
+                    <FormField>
+                      <FieldLabel>Current SSH Keypair Name</FieldLabel>
+                      <YBInput
+                        value={latestAccessKey?.keyInfo?.keyPairName}
+                        disabled={true}
+                        fullWidth
+                      />
+                    </FormField>
+                    <FormField>
+                      <FieldLabel>Current SSH Private Key</FieldLabel>
+                      <YBInput
+                        value={latestAccessKey?.keyInfo?.privateKey}
+                        disabled={true}
+                        fullWidth
+                      />
+                    </FormField>
+                  </>
+                )}
+                {!isYnpManagedLocked && (
+                  <>
+                    <FormField>
+                      <FieldLabel>Change SSH Keypair</FieldLabel>
+                      <YBToggleField
+                        name="editSSHKeypair"
+                        control={formMethods.control}
+                        disabled={getIsFieldDisabled(
+                          ProviderCode.KUBERNETES,
+                          'editSSHKeypair',
+                          isFormDisabled,
+                          isProviderInUse
+                        )}
+                      />
+                    </FormField>
+                    {editSSHKeypair && (
+                      <>
+                        <FormField>
+                          <FieldLabel>SSH Keypair Name</FieldLabel>
+                          <YBInputField
+                            control={formMethods.control}
+                            name="sshKeypairName"
+                            disabled={getIsFieldDisabled(
+                              ProviderCode.KUBERNETES,
+                              'sshKeypairName',
+                              isFormDisabled,
+                              isProviderInUse
+                            )}
+                            fullWidth
+                          />
+                        </FormField>
+                        <SshPrivateKeyFormField
+                          isFormDisabled={isFormDisabled}
+                          isProviderInUse={isProviderInUse}
+                          providerCode={ProviderCode.ON_PREM}
+                        />
+                      </>
+                    )}
+                  </>
+                )}
+              </FieldGroup>
+            )}
             <FieldGroup heading="Advanced">
               <FormField>
                 <FieldLabel
@@ -561,31 +619,33 @@ export const OnPremProviderEditForm = ({
               </Box>
             )}
           </Box>
-          <Box marginTop="16px">
-            <RbacValidator
-              accessRequiredOn={ApiPermissionMap.MODIFY_PROVIDER}
-              isControl
-              overrideStyle={{ float: 'right' }}
-            >
+          {!isYnpManagedLocked && (
+            <Box marginTop="16px">
+              <RbacValidator
+                accessRequiredOn={ApiPermissionMap.MODIFY_PROVIDER}
+                isControl
+                overrideStyle={{ float: 'right' }}
+              >
+                <YBButton
+                  btnText={isValidationEnabled ? 'Validate and Apply Changes' : 'Apply Changes'}
+                  btnClass="btn btn-default save-btn"
+                  btnType="submit"
+                  disabled={isFormDisabled || formMethods.formState.isValidating}
+                  data-testid={`${FORM_NAME}-SubmitButton`}
+                />
+              </RbacValidator>
               <YBButton
-                btnText={isValidationEnabled ? 'Validate and Apply Changes' : 'Apply Changes'}
-                btnClass="btn btn-default save-btn"
-                btnType="submit"
-                disabled={isFormDisabled || formMethods.formState.isValidating}
-                data-testid={`${FORM_NAME}-SubmitButton`}
+                btnText="Clear Changes"
+                btnClass="btn btn-default"
+                onClick={(e: any) => {
+                  onFormReset();
+                  e.currentTarget.blur();
+                }}
+                disabled={isFormDisabled}
+                data-testid={`${FORM_NAME}-ClearButton`}
               />
-            </RbacValidator>
-            <YBButton
-              btnText="Clear Changes"
-              btnClass="btn btn-default"
-              onClick={(e: any) => {
-                onFormReset();
-                e.currentTarget.blur();
-              }}
-              disabled={isFormDisabled}
-              data-testid={`${FORM_NAME}-ClearButton`}
-            />
-          </Box>
+            </Box>
+          )}
         </FormContainer>
       </FormProvider>
       {isRegionFormModalOpen && (
@@ -651,7 +711,7 @@ const constructProviderPayload = async (
   if (formValues.sshPrivateKeyInputType === SshPrivateKeyInputType.UPLOAD_KEY) {
     try {
       sshPrivateKeyContent = formValues.sshPrivateKeyContent
-        ? (await readFileAsText(formValues.sshPrivateKeyContent)) ?? ''
+        ? ((await readFileAsText(formValues.sshPrivateKeyContent)) ?? '')
         : '';
     } catch (error) {
       throw new Error(`An error occurred while processing the SSH private key file: ${error}`);
