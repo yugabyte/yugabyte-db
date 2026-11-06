@@ -123,6 +123,39 @@ Status AddFile(
 
 } // namespace
 
+Result<std::optional<UniverseKeyId>> GetFileUniverseKeyId(
+    const std::string& path, Env* raw_env, HeaderManager* header_manager) {
+  const auto bytes = VERIFY_RESULT(raw_env->GetFileSize(path));
+  // Empty and very short files cannot carry an encryption header.
+  if (bytes < header_manager->GetEncryptionMetadataStartIndex()) {
+    return std::nullopt;
+  }
+  std::unique_ptr<yb::RandomAccessFile> file;
+  RETURN_NOT_OK(raw_env->NewRandomAccessFile(path, &file));
+  std::unique_ptr<BlockAccessCipherStream> stream;
+  uint32_t header_size;
+  UniverseKeyId universe_key_id;
+  if (!VERIFY_RESULT(GetEncryptionInfoFromFile<uint8_t>(
+          header_manager, file.get(), &stream, &header_size, &universe_key_id))) {
+    return std::nullopt;
+  }
+  return universe_key_id;
+}
+
+Result<bool> IsUnderStaleUniverseKey(
+    const std::string& path, Env* raw_env, HeaderManager* header_manager,
+    UniverseKeyManager* universe_key_manager) {
+  auto universe_key_id = VERIFY_RESULT(GetFileUniverseKeyId(path, raw_env, header_manager));
+  if (!universe_key_id) {
+    return false;
+  }
+  if (!VERIFY_RESULT(universe_key_manager->IsEncryptionEnabled())) {
+    return true;
+  }
+  auto latest = VERIFY_RESULT(universe_key_manager->GetLatestUniverseParams());
+  return *universe_key_id != latest.version_id;
+}
+
 Result<EncryptionKeyReport> CollectEncryptionKeyReport(
     const std::vector<std::string>& root_dirs, Env* raw_env, HeaderManager* header_manager,
     UniverseKeyManager* universe_key_manager, size_t max_aes128_paths) {
@@ -140,8 +173,12 @@ Result<EncryptionKeyReport> CollectEncryptionKeyReport(
               JoinPathSegments(dirname, basename), Categorize(dirname), raw_env, header_manager,
               universe_key_manager, max_aes128_paths, &report);
           if (!s.ok()) {
-            VLOG(1) << "Skipping " << JoinPathSegments(dirname, basename) << ": " << s;
-            ++report.unreadable_files;
+            const auto path = JoinPathSegments(dirname, basename);
+            VLOG(1) << "Skipping " << path << ": " << s;
+            // A file deleted during the walk needs no key. Count only files that still exist.
+            if (raw_env->FileExists(path)) {
+              ++report.unreadable_files;
+            }
           }
           return Status::OK();
         }));

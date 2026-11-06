@@ -4234,6 +4234,23 @@ Status ClusterAdminClient::SetEncryptionAlgorithm(encryption::EncryptionAlgorith
   return Status::OK();
 }
 
+Result<master::PruneUniverseKeysResponsePB> ClusterAdminClient::PruneUniverseKeys(bool dry_run) {
+  RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
+  rpc::RpcController rpc;
+  rpc.set_timeout(timeout_);
+
+  master::PruneUniverseKeysRequestPB req;
+  master::PruneUniverseKeysResponsePB resp;
+  req.set_dry_run(dry_run);
+  RETURN_NOT_OK_PREPEND(
+      master_encryption_proxy_->PruneUniverseKeys(req, &resp, &rpc),
+      "MasterServiceImpl::PruneUniverseKeys call fails.");
+  if (resp.has_error()) {
+    return StatusFromPB(resp.error().status());
+  }
+  return resp;
+}
+
 Status ClusterAdminClient::DisableEncryptionInMemory() {
   RETURN_NOT_OK_PREPEND(WaitUntilMasterLeaderReady(), "Wait for master leader failed!");
   rpc::RpcController rpc;

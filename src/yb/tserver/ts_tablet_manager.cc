@@ -73,6 +73,9 @@
 #include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_util.h"
 
+#include "yb/encryption/encryption_key_report.h"
+#include "yb/encryption/header_manager_impl.h"
+
 #include "yb/fs/fs_manager.h"
 
 #include "yb/gutil/bind.h"
@@ -2650,6 +2653,30 @@ Status MaybeAssignPerDbCgroups(
 } // namespace
 #endif
 
+// The superblock and consensus metadata are rewritten only when they change, so on a tablet that
+// sees no schema or Raft config changes they would keep the universe key they were first written
+// under in use, and that key could never be pruned from the registry.
+Status TSTabletManager::RewriteMetadataUnderStaleUniverseKey(
+    tablet::RaftGroupMetadata& meta, consensus::ConsensusMetadata* cmeta) {
+  auto* universe_key_manager = server_->GetUniverseKeyManager();
+  if (!universe_key_manager) {
+    return Status::OK();
+  }
+  auto header_manager = encryption::DefaultHeaderManager(universe_key_manager);
+  auto is_stale = [&](const std::string& path) {
+    return encryption::IsUnderStaleUniverseKey(
+        path, Env::Default(), header_manager.get(), universe_key_manager);
+  };
+  const auto& tablet_id = meta.raft_group_id();
+  if (VERIFY_RESULT(is_stale(VERIFY_RESULT(fs_manager_->GetRaftGroupMetadataPath(tablet_id))))) {
+    RETURN_NOT_OK(meta.Flush());
+  }
+  if (VERIFY_RESULT(is_stale(VERIFY_RESULT(fs_manager_->GetConsensusMetadataPath(tablet_id))))) {
+    RETURN_NOT_OK(cmeta->Flush());
+  }
+  return Status::OK();
+}
+
 void TSTabletManager::OpenTablet(
     const RaftGroupMetadataPtr& meta,
     const scoped_refptr<TransitionInProgressDeleter>& deleter,
@@ -2692,6 +2719,9 @@ void TSTabletManager::OpenTablet(
     tablet_peer->SetFailed(s);
     return;
   }
+
+  WARN_NOT_OK(RewriteMetadataUnderStaleUniverseKey(*meta, cmeta.get()),
+              kLogPrefix + "Failed to rewrite tablet metadata under the current universe key");
 
   consensus::ConsensusBootstrapInfo bootstrap_info;
   bool bootstrap_retryable_requests = true;

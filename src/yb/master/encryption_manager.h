@@ -13,7 +13,10 @@
 
 #pragma once
 
+#include <set>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "yb/encryption/encryption_fwd.h"
 
@@ -65,6 +68,10 @@ class EncryptionManager {
 
   Status SetEncryptionAlgorithm(const SetEncryptionAlgorithmRequestPB* req,
                                 EncryptionInfoPB* encryption_info);
+
+  // See master::PruneUniverseKeys.
+  Result<std::vector<std::string>> PruneUniverseKeys(
+      const std::set<std::string>& keys_in_use, bool dry_run, EncryptionInfoPB* encryption_info);
 
   EncryptionState GetEncryptionState(
       const EncryptionInfoPB& encryption_info, IsEncryptionEnabledResponsePB* encryption_resp);

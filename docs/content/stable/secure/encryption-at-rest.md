@@ -140,7 +140,7 @@ Clusters that enabled encryption at rest before AES-256 became the default, or w
 
 1. Perform a rolling restart of the YB-TServers, one node at a time.
 
-    The restart is not needed for the new key size: after the previous step, new data files, including those written by compaction, already use 256-bit keys. It is needed for each tablet's RocksDB `MANIFEST` file, which records the key range of every data file. A tablet keeps appending to the same `MANIFEST`, under the key it was created with, until the tablet is reopened, so without a restart the `MANIFEST` stays on its 128-bit key after every data file has been rewritten.
+    The restart is not needed for the new key size: after the previous step, new data files, including those written by compaction, already use 256-bit keys. It is needed for the small files that a tablet otherwise writes once: each tablet's RocksDB `MANIFEST` and `IDENTITY` files, and its tablet and consensus metadata. A tablet keeps appending to the same `MANIFEST`, under the key it was created with, until the tablet is reopened, so without a restart the `MANIFEST` stays on its 128-bit key after every data file has been rewritten. Reopening a tablet rewrites its `IDENTITY` file and any metadata file that is not under the latest universe key.
 
 1. Rewrite existing data by running a full compaction of every table, including indexes. For example:
 
@@ -154,7 +154,6 @@ Clusters that enabled encryption at rest before AES-256 became the default, or w
 
     - Snapshots, including those taken by [snapshot schedules](../../manage/backup-restore/point-in-time-recovery/), keep the files they reference until the snapshot is deleted or expires.
     - WAL segments retained for xCluster replication, CDC, or WAL retention settings keep their keys until they are garbage-collected.
-    - Each tablet's RocksDB `IDENTITY` file, which holds only a randomly generated identifier, is never rewritten.
 
 1. Verify the result on each YB-TServer:
 
@@ -163,6 +162,30 @@ Clusters that enabled encryption at rest before AES-256 became the default, or w
     ```
 
     The report groups the files on the node by category (`Data`, `Wal`, `Snapshot`, `Metadata`), file type, data key size (`data_key_bits`), and the universe key that encrypts the data key (`universe_key_id`, `universe_key_bits`). `aes128_files` is the number of files still protected by a 128-bit key; with `list_aes128_files`, the report also lists their paths, up to 1000, and sets `aes128_paths_truncated` if there are more. `unreadable_files` counts files whose header could not be read, and `undecodable_files` counts encrypted files whose universe key is missing from the cluster, so their key sizes are unknown. Migration is complete when both are 0 and only the files described in the previous step remain on 128-bit keys. The report reads the header of every file on the node, so avoid running it frequently on nodes with many files.
+
+## Retire an old universe key
+
+Rotating the universe key or disabling encryption at rest does not rewrite existing files, so the cluster keeps needing old universe keys to read them. Once no file needs a key, you can remove it from the cluster's universe key registry, and then delete it from your key store.
+
+1. Move every file off the old key: perform a rolling restart of the YB-TServers, then run a full compaction of every table, as described in [Migrate an existing cluster to AES-256](#migrate-an-existing-cluster-to-aes-256). Delete or wait for the expiry of snapshots that reference files under the old key, and let retained WAL segments be garbage-collected.
+
+1. List the universe keys still in use, and the keys that can be removed:
+
+    ```sh
+    yb-admin --master_addresses $MASTER_ADDRESSES prune_universe_keys dry_run
+    ```
+
+    For each key in use, the output gives the number of files and bytes that need it and the YB-TServers that hold them. The command reads the header of every file on every YB-TServer.
+
+1. Remove the keys that no file needs:
+
+    ```sh
+    yb-admin --master_addresses $MASTER_ADDRESSES prune_universe_keys
+    ```
+
+    While encryption at rest is enabled, the latest universe key is never removed. The command fails if any YB-TServer is not live, or if a YB-TServer is bootstrapping a tablet from another node. A YB-TServer that is down still has files that need their keys, so bring it back or remove it from the cluster first.
+
+The command checks only the files on the YB-TServers. Before deleting a key from your key store, make sure that no backup you might restore needs it.
 
 ## Disable encryption
 

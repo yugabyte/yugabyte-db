@@ -18,6 +18,7 @@ namespace encryption {
 
 class HeaderManager;
 class UniverseKeyManager;
+struct EncryptionKeyReport;
 class UniverseKeysPB;
 
 }  // namespace encryption

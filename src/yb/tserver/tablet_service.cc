@@ -33,6 +33,7 @@
 #include "yb/tserver/tablet_service.h"
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -67,6 +68,8 @@
 #include "yb/docdb/pgsql_operation.h"
 
 #include "yb/dockv/reader_projection.h"
+
+#include "yb/encryption/encryption_key_report.h"
 
 #include "yb/gutil/bind.h"
 #include "yb/gutil/casts.h"
@@ -4457,6 +4460,38 @@ void TabletServiceAdminImpl::GetActiveRbsInfo(
     rbs_resp_info->set_sst_download_elapsed_sec(
         (sst_end_time_micros - rbs_info->sst_start_time_micros) / 1000000);
   }
+  context.RespondSuccess();
+}
+
+void TabletServiceAdminImpl::GetUniverseKeyUsage(
+    const GetUniverseKeyUsageRequestPB* req, GetUniverseKeyUsageResponsePB* resp,
+    rpc::RpcContext context) {
+  uint32_t active_remote_bootstraps = 0;
+  for (const auto& peer : server_->tablet_manager()->GetTabletPeers()) {
+    if (peer->status_listener()->GetRbsProgressInfo()) {
+      ++active_remote_bootstraps;
+    }
+  }
+  auto report = server_->CollectEncryptionKeyReport(/* max_aes128_paths= */ 0);
+  if (!report.ok()) {
+    SetupErrorAndRespond(resp->mutable_error(), report.status(), &context);
+    return;
+  }
+  std::map<encryption::UniverseKeyId, GetUniverseKeyUsageResponsePB::KeyUsage> usage;
+  for (const auto& [key, totals] : report->groups) {
+    if (!key.encrypted) {
+      continue;
+    }
+    auto& entry = usage[key.universe_key_id];
+    entry.set_universe_key_id(key.universe_key_id);
+    entry.set_files(entry.files() + totals.files);
+    entry.set_bytes(entry.bytes() + totals.bytes);
+  }
+  for (auto& [_, entry] : usage) {
+    *resp->add_keys() = std::move(entry);
+  }
+  resp->set_unreadable_files(report->unreadable_files);
+  resp->set_active_remote_bootstraps(active_remote_bootstraps);
   context.RespondSuccess();
 }
 

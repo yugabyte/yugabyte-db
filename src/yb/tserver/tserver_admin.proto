@@ -579,6 +579,24 @@ message GetActiveRbsInfoResponsePB {
   repeated RbsInfo rbs_infos = 2;
 }
 
+message GetUniverseKeyUsageRequestPB {}
+
+// Encrypted files on this tserver grouped by the universe key that encrypts their data keys.
+message GetUniverseKeyUsageResponsePB {
+  optional TabletServerErrorPB error = 1;
+
+  message KeyUsage {
+    optional bytes universe_key_id = 1;
+    optional uint64 files = 2;
+    optional uint64 bytes = 3;
+  }
+  repeated KeyUsage keys = 2;
+  // Files whose header could not be read; they may need any key.
+  optional uint64 unreadable_files = 3;
+  // Remote bootstraps in progress copy WAL segments with their source's keys.
+  optional uint32 active_remote_bootstraps = 4;
+}
+
 service TabletServerAdminService {
   // Create a new, empty tablet with the specified parameters. Only used for
   // brand-new tablets, not for "moves".
@@ -673,4 +691,6 @@ service TabletServerAdminService {
   rpc GetPgSocketDir(GetPgSocketDirRequestPB) returns (GetPgSocketDirResponsePB);
 
   rpc GetActiveRbsInfo(GetActiveRbsInfoRequestPB) returns (GetActiveRbsInfoResponsePB);
+
+  rpc GetUniverseKeyUsage(GetUniverseKeyUsageRequestPB) returns (GetUniverseKeyUsageResponsePB);
 }

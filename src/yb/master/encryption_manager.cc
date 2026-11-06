@@ -134,6 +134,15 @@ Status EncryptionManager::SetEncryptionAlgorithm(const SetEncryptionAlgorithmReq
   return master::SetEncryptionAlgorithm(Slice(universe_key), req->algorithm(), encryption_info);
 }
 
+Result<std::vector<std::string>> EncryptionManager::PruneUniverseKeys(
+    const std::set<std::string>& keys_in_use, bool dry_run, EncryptionInfoPB* encryption_info) {
+  std::string universe_key;
+  if (encryption_info->encryption_enabled()) {
+    universe_key = VERIFY_RESULT(GetLatestUniverseKey(encryption_info));
+  }
+  return master::PruneUniverseKeys(Slice(universe_key), keys_in_use, dry_run, encryption_info);
+}
+
 Status EncryptionManager::IsEncryptionEnabled(const EncryptionInfoPB& encryption_info,
                                               IsEncryptionEnabledResponsePB* resp) {
   resp->set_encryption_enabled(encryption_info.encryption_enabled());

@@ -12,7 +12,9 @@
 //
 #pragma once
 
+#include <set>
 #include <string>
+#include <vector>
 
 #include "yb/encryption/encryption.pb.h"
 
@@ -41,6 +43,14 @@ Status RotateUniverseKey(const Slice& old_universe_key,
 // encrypted with.
 Status SetEncryptionAlgorithm(
     const Slice& universe_key, encryption::EncryptionAlgorithmPB algorithm,
+    EncryptionInfoPB* encryption_info);
+
+// Remove from the universe key registry every key not in keys_in_use. While encryption is enabled
+// the latest key is kept, and universe_key must be it, since the registry is encrypted with it;
+// while encryption is disabled the registry is stored in plaintext and universe_key is unused.
+// Returns the ids of the removed keys. With dry_run, encryption_info is left unchanged.
+Result<std::vector<std::string>> PruneUniverseKeys(
+    const Slice& universe_key, const std::set<std::string>& keys_in_use, bool dry_run,
     EncryptionInfoPB* encryption_info);
 } // namespace master
 } // namespace yb

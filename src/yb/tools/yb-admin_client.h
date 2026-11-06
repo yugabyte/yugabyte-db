@@ -64,6 +64,7 @@
 
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_cluster.pb.h"
+#include "yb/master/master_encryption.pb.h"
 #include "yb/master/master_fwd.h"
 
 #include "yb/tools/table_hash.h"
@@ -443,6 +444,9 @@ class ClusterAdminClient {
   Status RotateUniverseKeyInMemory(const std::string& key_id);
 
   Status SetEncryptionAlgorithm(encryption::EncryptionAlgorithmPB algorithm);
+
+  // Removes the universe keys that no file on any tserver needs. With dry_run, only reports.
+  Result<master::PruneUniverseKeysResponsePB> PruneUniverseKeys(bool dry_run);
 
   Status DisableEncryptionInMemory();
 

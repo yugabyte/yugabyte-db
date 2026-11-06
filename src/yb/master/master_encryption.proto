@@ -39,6 +39,26 @@ message SetEncryptionAlgorithmResponsePB {
   optional MasterErrorPB error = 1;
 }
 
+message PruneUniverseKeysRequestPB {
+  // Report which keys are in use and which would be pruned, without changing the registry.
+  optional bool dry_run = 1;
+}
+
+message PruneUniverseKeysResponsePB {
+  optional MasterErrorPB error = 1;
+
+  // Universe keys that encrypt the data keys of files on some tserver.
+  message KeyUsage {
+    optional bytes universe_key_id = 1;
+    optional uint64 files = 2;
+    optional uint64 bytes = 3;
+    repeated bytes tserver_uuids = 4;
+  }
+  repeated KeyUsage keys_in_use = 2;
+  // Keys removed from the registry, or with dry_run, the keys that would be removed.
+  repeated bytes pruned_key_ids = 3;
+}
+
 message IsEncryptionEnabledRequestPB {
 }
 
@@ -90,6 +110,8 @@ service MasterEncryption {
 
   rpc SetEncryptionAlgorithm(SetEncryptionAlgorithmRequestPB)
       returns (SetEncryptionAlgorithmResponsePB);
+
+  rpc PruneUniverseKeys(PruneUniverseKeysRequestPB) returns (PruneUniverseKeysResponsePB);
 
   rpc AddUniverseKeys(AddUniverseKeysRequestPB)  returns (AddUniverseKeysResponsePB);
   rpc GetUniverseKeyRegistry(GetUniverseKeyRegistryRequestPB)

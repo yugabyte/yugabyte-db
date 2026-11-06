@@ -582,5 +582,115 @@ TEST_F_EX(EncryptionTest, MigrateFromAes128ToAes256, EncryptionMigrationTest) {
   ASSERT_NO_FATALS(cv.CheckCluster());
 }
 
+// Lets WAL segments written under an old universe key be garbage-collected right after a flush,
+// and marks a stopped tserver as not live quickly.
+class EncryptionKeyRetirementTest : public EncryptionTest {
+ public:
+  void CustomizeExternalMiniCluster(ExternalMiniClusterOptions* opts) override {
+    opts->extra_tserver_flags.push_back("--log_min_segments_to_retain=1");
+    // Must stay below log_min_seconds_to_retain + update_min_cdc_indices_interval_secs, so it is
+    // lowered before log_min_seconds_to_retain.
+    opts->extra_tserver_flags.push_back("--xcluster_checkpoint_max_staleness_secs=30");
+    opts->extra_tserver_flags.push_back("--log_min_seconds_to_retain=0");
+    opts->extra_master_flags.push_back("--tserver_unresponsive_timeout_ms=5000");
+  }
+
+  static bool InUse(const master::PruneUniverseKeysResponsePB& resp, const std::string& key_id) {
+    for (const auto& key : resp.keys_in_use()) {
+      if (key.universe_key_id() == key_id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static std::vector<std::string> PrunedKeyIds(const master::PruneUniverseKeysResponsePB& resp) {
+    return {resp.pruned_key_ids().begin(), resp.pruned_key_ids().end()};
+  }
+
+  Status RollingRestartTServers() {
+    for (auto* ts : external_mini_cluster()->tserver_daemons()) {
+      ts->Shutdown();
+      RETURN_NOT_OK(ts->Restart());
+      RETURN_NOT_OK(external_mini_cluster()->WaitForTabletsRunning(ts, 30s));
+    }
+    return WaitForLoadBalanced();
+  }
+
+  // Follows the key retirement steps: restart every tserver, which rewrites the files that are
+  // otherwise written once under the current key, then compact and flush, so that SST files and
+  // WAL segments are rewritten. Waits until no file on any tserver needs old_key_id.
+  Status MoveFilesOffKey(const std::string& old_key_id) {
+    RETURN_NOT_OK(RollingRestartTServers());
+    RETURN_NOT_OK(client_->CompactTables({table_->id()}));
+    return LoggedWaitFor([&]() -> Result<bool> {
+      RETURN_NOT_OK(client_->FlushTables({table_->id()}));
+      auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+      LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
+      return !InUse(resp, old_key_id);
+    }, 120s, Format("Wait for no file to need universe key $0", old_key_id));
+  }
+
+  // Restarted tservers fetch the pruned registry, so this checks that no file needs a pruned key.
+  void VerifyAfterRestart() {
+    ASSERT_OK(RollingRestartTServers());
+    ASSERT_NO_FATALS(VerifyWrittenRecords());
+    ClusterVerifier cv(external_mini_cluster());
+    ASSERT_NO_FATALS(cv.CheckCluster());
+  }
+};
+
+TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
+  const auto old_key_id = current_key_id_;
+  WriteWorkload(0, kNumKeys);
+
+  auto* stopped_ts = external_mini_cluster()->tablet_server(0);
+  stopped_ts->Shutdown();
+  ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
+    auto resp = yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true);
+    return !resp.ok() && resp.status().ToString().find("not live") != std::string::npos;
+  }, 30s, "Wait for pruning to refuse while a tserver is down"));
+  ASSERT_OK(stopped_ts->Restart());
+  ASSERT_OK(external_mini_cluster()->WaitForTabletsRunning(stopped_ts, 30s));
+
+  ASSERT_NO_FATALS(AddUniverseKeys());
+  ASSERT_NO_FATALS(RotateKey());
+  SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));
+  WriteWorkload(kNumKeys, 2 * kNumKeys);
+
+  // Files written before the rotation still need the old key.
+  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_TRUE(InUse(resp, old_key_id)) << resp.ShortDebugString();
+  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>());
+
+  ASSERT_OK(MoveFilesOffKey(old_key_id));
+  resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
+  // The latest key is never pruned while encryption is enabled.
+  resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>());
+  ASSERT_TRUE(InUse(resp, current_key_id_)) << resp.ShortDebugString();
+
+  ASSERT_NO_FATALS(VerifyAfterRestart());
+}
+
+TEST_F_EX(EncryptionTest, RetireKeyAfterDisablingEncryption, EncryptionKeyRetirementTest) {
+  const auto old_key_id = current_key_id_;
+  WriteWorkload(0, kNumKeys);
+  ASSERT_NO_FATALS(DisableEncryption());
+  SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));
+  WriteWorkload(kNumKeys, 2 * kNumKeys);
+
+  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  ASSERT_TRUE(InUse(resp, old_key_id)) << resp.ShortDebugString();
+
+  ASSERT_OK(MoveFilesOffKey(old_key_id));
+  resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
+  ASSERT_EQ(resp.keys_in_use_size(), 0) << resp.ShortDebugString();
+
+  ASSERT_NO_FATALS(VerifyAfterRestart());
+}
+
 } // namespace integration_tests
 } // namespace yb

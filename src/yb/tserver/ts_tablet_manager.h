@@ -632,6 +632,11 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
                   const scoped_refptr<TransitionInProgressDeleter>& deleter,
                   std::optional<OpId> split_child_flushed_op_id);
 
+  // Rewrites the superblock and consensus metadata of a tablet being opened if they are encrypted
+  // under a universe key other than the latest one.
+  Status RewriteMetadataUnderStaleUniverseKey(
+      tablet::RaftGroupMetadata& meta, consensus::ConsensusMetadata* cmeta);
+
   // Open a tablet whose metadata has already been loaded.
   void BootstrapAndInitTablet(const scoped_refptr<tablet::RaftGroupMetadata>& meta,
                               std::shared_ptr<tablet::TabletPeer>* peer);

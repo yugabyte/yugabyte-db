@@ -14,6 +14,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -63,7 +64,7 @@ struct EncryptionKeyReport {
   };
 
   std::map<Key, Totals> groups;
-  // Files that could not be read, e.g. deleted during the walk.
+  // Files that exist but whose header could not be read. Files deleted during the walk are skipped.
   uint64_t unreadable_files = 0;
   // Encrypted files whose universe key is not in the registry, so their data key cannot be
   // decrypted. They are grouped under that universe key with zero key sizes and, since their key
@@ -78,6 +79,18 @@ struct EncryptionKeyReport {
 };
 
 // Reads the encryption header of every regular file under root_dirs. raw_env must not decrypt.
+// Id of the universe key that encrypts the data key of the file at path, or nullopt if the file is
+// not encrypted.
+Result<std::optional<UniverseKeyId>> GetFileUniverseKeyId(
+    const std::string& path, Env* raw_env, HeaderManager* header_manager);
+
+// Whether the file at path is encrypted under a universe key other than the latest one, or is
+// encrypted while encryption at rest is disabled. Such a file keeps its universe key in use until
+// it is rewritten.
+Result<bool> IsUnderStaleUniverseKey(
+    const std::string& path, Env* raw_env, HeaderManager* header_manager,
+    UniverseKeyManager* universe_key_manager);
+
 Result<EncryptionKeyReport> CollectEncryptionKeyReport(
     const std::vector<std::string>& root_dirs, Env* raw_env, HeaderManager* header_manager,
     UniverseKeyManager* universe_key_manager, size_t max_aes128_paths = 0);

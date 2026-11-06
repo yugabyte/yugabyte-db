@@ -11,9 +11,11 @@
 // under the License.
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <optional>
 #include <queue>
+#include <set>
 #include <unordered_set>
 
 #include <google/protobuf/repeated_field.h>
@@ -36,6 +38,7 @@
 #include "yb/common/schema.h"
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/snapshot.h"
+#include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/consensus.h"
 
@@ -59,6 +62,7 @@
 #include "yb/master/master_backup.pb.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
+#include "yb/master/master_encryption.pb.h"
 #include "yb/master/master_error.h"
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/master_replication.pb.h"
@@ -67,19 +71,25 @@
 #include "yb/master/restore_sys_catalog_state.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/tablet_split_manager.h"
+#include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
 #include "yb/master/xcluster_consumer_registry_service.h"
 #include "yb/master/ysql/ysql_manager_if.h"
 #include "yb/master/ysql_tablegroup_manager.h"
 
 #include "yb/rpc/messenger.h"
+#include "yb/rpc/rpc_context.h"
+#include "yb/rpc/rpc_controller.h"
 
 #include "yb/tablet/tablet_fwd.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_snapshots.h"
 
+#include "yb/tserver/tserver_admin.proxy.h"
+
 #include "yb/util/condition_variable.h"
+#include "yb/util/countdown_latch.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -1761,6 +1771,95 @@ Status CatalogManager::UpdateEncryptionInfo(
     entry.second = true;
   }
 
+  return Status::OK();
+}
+
+Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
+                                         PruneUniverseKeysResponsePB* resp,
+                                         rpc::RpcContext* rpc) {
+  // Every tserver must answer: a tserver that is down still has files that need their keys, and
+  // pruning a key that one of them needs makes that tserver unable to open its tablets.
+  auto descs = master_->ts_manager()->GetAllDescriptors();
+  std::vector<std::string> not_live;
+  for (const auto& desc : descs) {
+    if (!desc->IsLive()) {
+      not_live.push_back(desc->permanent_uuid());
+    }
+  }
+  SCHECK(not_live.empty(), IllegalState,
+         Format("Tablet servers $0 are not live. Bring them back, or remove them with "
+                "remove_tablet_server, before pruning universe keys", not_live));
+
+  struct Call {
+    std::string uuid;
+    Status proxy_status;
+    tserver::GetUniverseKeyUsageResponsePB resp;
+    rpc::RpcController controller;
+  };
+  std::vector<Call> calls(descs.size());
+  CountDownLatch latch(descs.size());
+  for (size_t i = 0; i != descs.size(); ++i) {
+    auto& call = calls[i];
+    call.uuid = descs[i]->permanent_uuid();
+    call.controller.set_deadline(rpc->GetClientDeadline());
+    std::shared_ptr<tserver::TabletServerAdminServiceProxy> proxy;
+    call.proxy_status = descs[i]->GetProxy(&proxy);
+    if (!call.proxy_status.ok()) {
+      latch.CountDown();
+      continue;
+    }
+    proxy->GetUniverseKeyUsageAsync(
+        tserver::GetUniverseKeyUsageRequestPB(), &call.resp, &call.controller,
+        [&latch] { latch.CountDown(); });
+  }
+  latch.Wait();
+
+  std::map<std::string, PruneUniverseKeysResponsePB::KeyUsage> usage;
+  for (auto& call : calls) {
+    RETURN_NOT_OK_PREPEND(
+        call.proxy_status, Format("Getting a proxy to $0", call.uuid));
+    RETURN_NOT_OK_PREPEND(
+        call.controller.status(), Format("Getting universe key usage from $0", call.uuid));
+    if (call.resp.has_error()) {
+      return StatusFromPB(call.resp.error().status()).CloneAndPrepend(
+          Format("Getting universe key usage from $0", call.uuid));
+    }
+    SCHECK_EQ(call.resp.unreadable_files(), 0u, IllegalState,
+              Format("Tablet server $0 could not read the header of $1 files",
+                     call.uuid, call.resp.unreadable_files()));
+    SCHECK_EQ(call.resp.active_remote_bootstraps(), 0u, IllegalState,
+              Format("Tablet server $0 has $1 remote bootstraps in progress",
+                     call.uuid, call.resp.active_remote_bootstraps()));
+    for (const auto& key : call.resp.keys()) {
+      auto& entry = usage[key.universe_key_id()];
+      entry.set_universe_key_id(key.universe_key_id());
+      entry.set_files(entry.files() + key.files());
+      entry.set_bytes(entry.bytes() + key.bytes());
+      entry.add_tserver_uuids(call.uuid);
+    }
+  }
+
+  std::set<std::string> keys_in_use;
+  for (auto& [key_id, entry] : usage) {
+    keys_in_use.insert(key_id);
+    *resp->add_keys_in_use() = std::move(entry);
+  }
+
+  std::vector<std::string> pruned;
+  if (req->dry_run()) {
+    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
+    pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
+        keys_in_use, /* dry_run= */ true, &encryption_info));
+  } else {
+    RETURN_NOT_OK(UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
+      pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
+          keys_in_use, /* dry_run= */ false, encryption_info));
+      return Status::OK();
+    }));
+  }
+  for (const auto& key_id : pruned) {
+    resp->add_pruned_key_ids(key_id);
+  }
   return Status::OK();
 }
 

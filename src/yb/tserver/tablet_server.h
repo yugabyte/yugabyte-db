@@ -456,6 +456,10 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   encryption::UniverseKeyManager* GetUniverseKeyManager();
 
+  // Reads the header of every file under the data, WAL and metadata directories, so the cost grows
+  // with the number of files on the node. Lists up to max_aes128_paths paths of AES-128 files.
+  Result<encryption::EncryptionKeyReport> CollectEncryptionKeyReport(size_t max_aes128_paths);
+
   Status XClusterPopulateMasterHeartbeatRequest(
       master::TSHeartbeatRequestPB& req, bool needs_full_tablet_report);
 

@@ -916,6 +916,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status SetEncryptionAlgorithm(
       const SetEncryptionAlgorithmRequestPB* req, SetEncryptionAlgorithmResponsePB* resp);
 
+  // Removes from the universe key registry the keys that no file on any tserver needs.
+  Status PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
+                           PruneUniverseKeysResponsePB* resp, rpc::RpcContext* rpc);
+
   // Applies update to the cluster config's encryption info, persists it, and resends the universe
   // key registry to tservers on their next heartbeat.
   Status UpdateEncryptionInfo(const std::function<Status(EncryptionInfoPB*)>& update);

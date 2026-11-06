@@ -2320,6 +2320,29 @@ Status SetEncryptionAlgorithmAction(
   return Status::OK();
 }
 
+const auto prune_universe_keys_args = "[dry_run]";
+Status prune_universe_keys_action(
+    const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
+  if (args.size() > 1 || (args.size() == 1 && args[0] != "dry_run")) {
+    return ClusterAdminCli::kInvalidArguments;
+  }
+  const bool dry_run = args.size() == 1;
+  auto resp = VERIFY_RESULT_PREPEND(
+      client->PruneUniverseKeys(dry_run), "Unable to prune universe keys.");
+  for (const auto& key : resp.keys_in_use()) {
+    std::cout << Format("In use: $0 ($1 files, $2 bytes, on tablet servers $3)\n",
+                        key.universe_key_id(), key.files(), key.bytes(),
+                        AsString(key.tserver_uuids()));
+  }
+  for (const auto& key_id : resp.pruned_key_ids()) {
+    std::cout << (dry_run ? "Would prune: " : "Pruned: ") << key_id << "\n";
+  }
+  if (resp.pruned_key_ids().empty()) {
+    std::cout << "No universe keys to prune\n";
+  }
+  return Status::OK();
+}
+
 const auto disable_encryption_in_memory_args = "";
 Status disable_encryption_in_memory_action(
     const ClusterAdminCli::CLIArguments& args, ClusterAdminClient* client) {
@@ -3685,6 +3708,7 @@ void ClusterAdminCli::RegisterCommandHandlers() {
       "set_encryption_algorithm",
       "<" + JoinStrings(encryption::EncryptionAlgorithmNames(), "|") + ">",
       SetEncryptionAlgorithmAction);
+  REGISTER_COMMAND(prune_universe_keys);
   REGISTER_COMMAND(disable_encryption_in_memory);
   REGISTER_COMMAND(write_universe_key_to_file);
   REGISTER_COMMAND(are_nodes_safe_to_take_down);

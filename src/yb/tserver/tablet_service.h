@@ -425,6 +425,10 @@ class TabletServiceAdminImpl : public TabletServerAdminServiceIf {
       const GetActiveRbsInfoRequestPB* req, GetActiveRbsInfoResponsePB* resp,
       rpc::RpcContext context) override;
 
+  void GetUniverseKeyUsage(
+      const GetUniverseKeyUsageRequestPB* req, GetUniverseKeyUsageResponsePB* resp,
+      rpc::RpcContext context) override;
+
   void GetPgSocketDir(
       const GetPgSocketDirRequestPB* req, GetPgSocketDirResponsePB* resp,
       rpc::RpcContext context) override;

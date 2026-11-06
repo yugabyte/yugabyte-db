@@ -181,8 +181,9 @@ extern Status SetCurrentFile(Env* env, const std::string& dbname,
                              Directory* directory_to_fsync,
                              bool disable_data_sync);
 
-// Make the IDENTITY file for the db
-extern Status SetIdentityFile(Env* env, const std::string& dbname);
+// Make the IDENTITY file for the db. An empty id generates a new one.
+extern Status SetIdentityFile(
+    Env* env, const std::string& dbname, const std::string& id = {}, bool sync = true);
 
 // Sync manifest file `file`.
 extern Status SyncManifest(Env* env, const DBOptions* db_options,

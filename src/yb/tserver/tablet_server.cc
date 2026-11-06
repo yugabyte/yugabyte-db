@@ -33,6 +33,7 @@
 #include "yb/tserver/tablet_server.h"
 
 #include <algorithm>
+#include <set>
 #include <utility>
 
 #include <boost/container/small_vector.hpp>
@@ -57,6 +58,7 @@
 #include "yb/docdb/object_lock_shared_state_manager.h"
 
 #include "yb/encryption/encrypted_file_factory.h"
+#include "yb/encryption/encryption_key_report.h"
 #include "yb/encryption/header_manager_impl.h"
 #include "yb/encryption/universe_key_manager.h"
 
@@ -2642,6 +2644,24 @@ XClusterConsumerIf* TabletServer::GetXClusterConsumer() const {
 
 encryption::UniverseKeyManager* TabletServer::GetUniverseKeyManager() {
   return universe_key_manager_.get();
+}
+
+Result<encryption::EncryptionKeyReport> TabletServer::CollectEncryptionKeyReport(
+    size_t max_aes128_paths) {
+  SCHECK(universe_key_manager_, IllegalState,
+         "Encryption at rest is not allowed on this tserver");
+  // Without the registry every encrypted file is undecodable, which would hide AES-128 files.
+  RETURN_NOT_OK(universe_key_manager_->IsEncryptionEnabled());
+  std::set<std::string> roots;
+  for (auto dirs : {fs_manager()->GetDataRootDirs(), fs_manager()->GetWalRootDirs(),
+                    fs_manager()->GetRaftGroupMetadataDirs(),
+                    fs_manager()->GetConsensusMetadataDirs()}) {
+    roots.insert(dirs.begin(), dirs.end());
+  }
+  auto header_manager = encryption::DefaultHeaderManager(universe_key_manager_.get());
+  return encryption::CollectEncryptionKeyReport(
+      std::vector<std::string>(roots.begin(), roots.end()), Env::Default(), header_manager.get(),
+      universe_key_manager_.get(), max_aes128_paths);
 }
 
 Status TabletServer::SetUniverseKeyRegistry(

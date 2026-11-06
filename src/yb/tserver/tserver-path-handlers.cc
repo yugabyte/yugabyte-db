@@ -36,7 +36,6 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -58,10 +57,7 @@
 
 #include "yb/encryption/encryption_key_report.h"
 #include "yb/encryption/encryption_util.h"
-#include "yb/encryption/header_manager_impl.h"
 #include "yb/encryption/universe_key_manager.h"
-
-#include "yb/fs/fs_manager.h"
 
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/walltime.h"
@@ -1769,8 +1765,7 @@ void TabletServerPathHandlers::HandleHealthCheck(const Webserver::WebRequest& re
   jw.EndObject();
 }
 
-// Reads the header of every file under the tserver's data, WAL and metadata directories, so the
-// cost grows with the number of files on the node. Meant for on-demand attestation, not scraping.
+// Meant for on-demand attestation, not scraping: see TabletServer::CollectEncryptionKeyReport.
 void TabletServerPathHandlers::HandleEncryptionKeyReportJSON(
     const Webserver::WebRequest& req, Webserver::WebResponse* resp) {
   std::stringstream* output = &resp->output;
@@ -1784,28 +1779,9 @@ void TabletServerPathHandlers::HandleEncryptionKeyReportJSON(
     return;
   }
 
-  // Without the registry every encrypted file is undecodable, which would hide AES-128 files.
-  if (auto enabled = universe_key_manager->IsEncryptionEnabled(); !enabled.ok()) {
-    jw.StartObject();
-    jw.String("error");
-    jw.String(enabled.status().ToString());
-    jw.EndObject();
-    return;
-  }
-
-  auto* fs_manager = tserver_->fs_manager();
-  std::set<std::string> roots;
-  for (auto dirs : {fs_manager->GetDataRootDirs(), fs_manager->GetWalRootDirs(),
-                    fs_manager->GetRaftGroupMetadataDirs(),
-                    fs_manager->GetConsensusMetadataDirs()}) {
-    roots.insert(dirs.begin(), dirs.end());
-  }
   constexpr size_t kMaxListedPaths = 1000;
   const bool list_aes128_files = req.parsed_args.contains("list_aes128_files");
-  auto header_manager = encryption::DefaultHeaderManager(universe_key_manager);
-  auto report = encryption::CollectEncryptionKeyReport(
-      std::vector<std::string>(roots.begin(), roots.end()), Env::Default(), header_manager.get(),
-      universe_key_manager, list_aes128_files ? kMaxListedPaths : 0);
+  auto report = tserver_->CollectEncryptionKeyReport(list_aes128_files ? kMaxListedPaths : 0);
   if (!report.ok()) {
     jw.StartObject();
     jw.String("error");

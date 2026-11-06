@@ -32,6 +32,7 @@ class MasterEncryptionServiceImpl : public MasterServiceBase, public MasterEncry
     (ChangeEncryptionInfo)
     (IsEncryptionEnabled)
     (SetEncryptionAlgorithm)
+    (PruneUniverseKeys)
     (GetFullUniverseKeyRegistry)
   )
 
