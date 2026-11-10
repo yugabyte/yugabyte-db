@@ -47,6 +47,9 @@
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
+/* YB includes */
+#include "utils/hsearch.h"
+
 static bool can_minmax_aggs(PlannerInfo *root, List **context);
 static bool build_minmax_path(PlannerInfo *root, MinMaxAggInfo *mminfo,
 							  Oid eqop, Oid sortop, bool reverse_sort,
@@ -438,6 +441,9 @@ build_minmax_path(PlannerInfo *root, MinMaxAggInfo *mminfo,
 	List	   *saveYbPlanHintsAliasMapping = subroot->glob->ybPlanHintsAliasMapping;
 
 	subroot->glob->ybPlanHintsAliasMapping = NIL;
+	HTAB	   *saveYbHintAliasHash = subroot->glob->ybHintAliasHash;
+
+	subroot->glob->ybHintAliasHash = NULL;
 	int			saveYbBlockCnt = subroot->glob->ybBlockCnt;
 
 	subroot->glob->ybBlockCnt = 0;
@@ -450,6 +456,9 @@ build_minmax_path(PlannerInfo *root, MinMaxAggInfo *mminfo,
 	subroot->glob->ybBaseRelCnt = saveYbBaseRelCnt;
 	list_free(subroot->glob->ybPlanHintsAliasMapping);
 	subroot->glob->ybPlanHintsAliasMapping = saveYbPlanHintsAliasMapping;
+	if (subroot->glob->ybHintAliasHash)
+		hash_destroy(subroot->glob->ybHintAliasHash);
+	subroot->glob->ybHintAliasHash = saveYbHintAliasHash;
 	subroot->glob->ybBlockCnt = saveYbBlockCnt;
 
 	/*
