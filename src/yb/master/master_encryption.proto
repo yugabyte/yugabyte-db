@@ -55,8 +55,19 @@ message PruneUniverseKeysResponsePB {
     repeated bytes tserver_uuids = 4;
   }
   repeated KeyUsage keys_in_use = 2;
-  // Keys removed from the registry, or with dry_run, the keys that would be removed.
+  // Keys removed from the registry, or with dry_run, the keys that would be removed. Empty while
+  // there are blockers.
   repeated bytes pruned_key_ids = 3;
+
+  // What prevents a complete answer: a tablet server that is down, unknown, unreachable, has
+  // unreadable files or is running a remote bootstrap. Only a dry run returns blockers, next to the
+  // usage collected from the other tablet servers; a prune with blockers fails.
+  message Blocker {
+    // Empty for a blocker that is not about one tablet server.
+    optional bytes tserver_uuid = 1;
+    optional string reason = 2;
+  }
+  repeated Blocker blockers = 4;
 }
 
 message IsEncryptionEnabledRequestPB {

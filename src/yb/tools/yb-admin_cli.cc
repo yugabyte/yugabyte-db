@@ -2334,6 +2334,16 @@ Status prune_universe_keys_action(
                         key.universe_key_id(), key.files(), key.bytes(),
                         AsString(key.tserver_uuids()));
   }
+  for (const auto& blocker : resp.blockers()) {
+    std::cout << "Blocked: "
+              << (blocker.tserver_uuid().empty() ? "" : blocker.tserver_uuid() + ": ")
+              << blocker.reason() << "\n";
+  }
+  if (!resp.blockers().empty()) {
+    std::cout << "Key usage above is incomplete; no universe key can be pruned until the blockers "
+                 "are resolved\n";
+    return Status::OK();
+  }
   for (const auto& key_id : resp.pruned_key_ids()) {
     std::cout << (dry_run ? "Would prune: " : "Pruned: ") << key_id << "\n";
   }

@@ -2033,7 +2033,7 @@ yb-admin \
 ```
 
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
-* `dry_run`: List the keys in use and the keys that would be removed, without removing them.
+* `dry_run`: List the keys in use and the keys that would be removed, without removing them. If any YB-TServer cannot answer, lists it as blocked with the reason, and reports usage from the others.
 
 #### disable_encryption_in_memory
 

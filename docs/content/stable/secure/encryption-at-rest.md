@@ -175,7 +175,7 @@ Rotating the universe key or disabling encryption at rest does not rewrite exist
     yb-admin --master_addresses $MASTER_ADDRESSES prune_universe_keys dry_run
     ```
 
-    For each key in use, the output gives the number of files and bytes that need it and the YB-TServers that hold them. The command reads the header of every file on every YB-TServer.
+    For each key in use, the output gives the number of files and bytes that need it and the YB-TServers that hold them. The command reads the header of every file on every YB-TServer. If a YB-TServer cannot answer, for example because it is down, the output lists it as `Blocked` with the reason, the key usage covers only the other YB-TServers, and no key can be removed until the blockers are resolved.
 
 1. Remove the keys that no file needs:
 

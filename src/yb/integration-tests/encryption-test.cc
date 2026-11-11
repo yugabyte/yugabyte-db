@@ -627,7 +627,7 @@ class EncryptionKeyRetirementTest : public EncryptionTest {
       RETURN_NOT_OK(client_->FlushTables({table_->id()}));
       auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
       LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
-      return !InUse(resp, old_key_id);
+      return resp.blockers().empty() && !InUse(resp, old_key_id);
     }, 120s, Format("Wait for no file to need universe key $0", old_key_id));
   }
 
@@ -644,20 +644,33 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
   const auto old_key_id = current_key_id_;
   WriteWorkload(0, kNumKeys);
 
+  // With a tserver down, a dry run reports the usage on the others and names the down tserver as a
+  // blocker, and pruning refuses.
   auto* stopped_ts = external_mini_cluster()->tablet_server(0);
   stopped_ts->Shutdown();
   ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
-    auto resp = yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true);
-    return !resp.ok() && resp.status().ToString().find("not live") != std::string::npos;
-  }, 30s, "Wait for pruning to refuse while a tserver is down"));
+    auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    if (resp.blockers_size() != 1) {
+      return false;
+    }
+    SCHECK_EQ(resp.blockers(0).tserver_uuid(), stopped_ts->uuid(), IllegalState,
+              resp.ShortDebugString());
+    SCHECK(InUse(resp, old_key_id), IllegalState, resp.ShortDebugString());
+    SCHECK(resp.pruned_key_ids().empty(), IllegalState, resp.ShortDebugString());
+    return true;
+  }, 30s, "Wait for a dry run to report the down tserver"));
+  auto prune_with_ts_down = yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false);
+  ASSERT_NOK(prune_with_ts_down);
+  ASSERT_STR_CONTAINS(prune_with_ts_down.status().ToString(), stopped_ts->uuid());
   ASSERT_OK(stopped_ts->Restart());
   ASSERT_OK(external_mini_cluster()->WaitForTabletsRunning(stopped_ts, 30s));
 
   // Without the persisted registry, a master leader may not know every tserver.
   ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("persist_tserver_registry", "false"));
-  auto no_registry = yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true);
-  ASSERT_NOK(no_registry);
-  ASSERT_STR_CONTAINS(no_registry.status().ToString(), "persist_tserver_registry");
+  auto no_registry = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  ASSERT_EQ(no_registry.blockers_size(), 1) << no_registry.ShortDebugString();
+  ASSERT_STR_CONTAINS(no_registry.blockers(0).reason(), "persist_tserver_registry");
+  ASSERT_NOK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
   ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("persist_tserver_registry", "true"));
 
   ASSERT_NO_FATALS(AddUniverseKeys());

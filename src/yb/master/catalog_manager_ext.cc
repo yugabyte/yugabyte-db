@@ -48,6 +48,7 @@
 #include "yb/dockv/reader_projection.h"
 
 #include "yb/gutil/casts.h"
+#include "yb/gutil/strings/join.h"
 
 #include "yb/master/async_rpc_tasks.h"
 #include "yb/master/async_snapshot_tasks.h"
@@ -1779,23 +1780,33 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
                                          PruneUniverseKeysResponsePB* resp,
                                          rpc::RpcContext* rpc) {
   // Every tserver must answer: a tserver that is down still has files that need their keys, and
-  // pruning a key that one of them needs makes that tserver unable to open its tablets. Without the
-  // persisted registry, a new master leader knows only the tservers that have heartbeated to it.
-  SCHECK(FLAGS_persist_tserver_registry, IllegalState,
-         "Pruning universe keys requires persist_tserver_registry, so that every registered tablet "
-         "server is known");
-  auto descs = master_->ts_manager()->GetAllDescriptors();
+  // pruning a key that one of them needs makes that tserver unable to open its tablets. Anything
+  // that prevents a complete answer is a blocker: a dry run reports blockers next to the usage it
+  // did collect, and a real prune refuses.
+  std::vector<PruneUniverseKeysResponsePB::Blocker> blockers;
+  auto add_blocker = [&blockers](const std::string& uuid, const std::string& reason) {
+    auto& blocker = blockers.emplace_back();
+    blocker.set_tserver_uuid(uuid);
+    blocker.set_reason(reason);
+  };
+
+  // Without the persisted registry, a new master leader knows only the tservers that have
+  // heartbeated to it.
+  if (!FLAGS_persist_tserver_registry) {
+    add_blocker("", "persist_tserver_registry is off, so not every registered tablet server may be "
+                    "known");
+  }
   std::set<std::string> registered;
-  std::vector<std::string> not_live;
-  for (const auto& desc : descs) {
+  TSDescriptorVector live_descs;
+  for (const auto& desc : master_->ts_manager()->GetAllDescriptors()) {
     registered.insert(desc->permanent_uuid());
-    if (!desc->IsLive()) {
-      not_live.push_back(desc->permanent_uuid());
+    if (desc->IsLive()) {
+      live_descs.push_back(desc);
+    } else {
+      add_blocker(desc->permanent_uuid(),
+                  "Not live. Bring it back, or remove it with remove_tablet_server");
     }
   }
-  SCHECK(not_live.empty(), IllegalState,
-         Format("Tablet servers $0 are not live. Bring them back, or remove them with "
-                "remove_tablet_server, before pruning universe keys", not_live));
 
   // A peer in a tablet's committed Raft config holds that tablet's files even if it is missing from
   // the registry. Deleted tablets are skipped, as in remove_tablet_server; hidden ones are kept,
@@ -1814,9 +1825,10 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
       }
     }
   }
-  SCHECK(unknown_peers.empty(), IllegalState,
-         Format("Tablet servers $0 are in tablet Raft configs but not registered. Bring them back, "
-                "or move their replicas off them, before pruning universe keys", unknown_peers));
+  for (const auto& uuid : unknown_peers) {
+    add_blocker(uuid, "In a tablet Raft config but not registered. Bring it back, or move its "
+                      "replicas off it");
+  }
 
   struct Call {
     std::string uuid;
@@ -1824,14 +1836,14 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
     tserver::GetUniverseKeyUsageResponsePB resp;
     rpc::RpcController controller;
   };
-  std::vector<Call> calls(descs.size());
-  CountDownLatch latch(descs.size());
-  for (size_t i = 0; i != descs.size(); ++i) {
+  std::vector<Call> calls(live_descs.size());
+  CountDownLatch latch(live_descs.size());
+  for (size_t i = 0; i != live_descs.size(); ++i) {
     auto& call = calls[i];
-    call.uuid = descs[i]->permanent_uuid();
+    call.uuid = live_descs[i]->permanent_uuid();
     call.controller.set_deadline(rpc->GetClientDeadline());
     std::shared_ptr<tserver::TabletServerAdminServiceProxy> proxy;
-    call.proxy_status = descs[i]->GetProxy(&proxy);
+    call.proxy_status = live_descs[i]->GetProxy(&proxy);
     if (!call.proxy_status.ok()) {
       latch.CountDown();
       continue;
@@ -1844,20 +1856,25 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
 
   std::map<std::string, PruneUniverseKeysResponsePB::KeyUsage> usage;
   for (auto& call : calls) {
-    RETURN_NOT_OK_PREPEND(
-        call.proxy_status, Format("Getting a proxy to $0", call.uuid));
-    RETURN_NOT_OK_PREPEND(
-        call.controller.status(), Format("Getting universe key usage from $0", call.uuid));
-    if (call.resp.has_error()) {
-      return StatusFromPB(call.resp.error().status()).CloneAndPrepend(
-          Format("Getting universe key usage from $0", call.uuid));
+    Status status = call.proxy_status;
+    if (status.ok()) {
+      status = call.controller.status();
     }
-    SCHECK_EQ(call.resp.unreadable_files(), 0u, IllegalState,
-              Format("Tablet server $0 could not read the header of $1 files",
-                     call.uuid, call.resp.unreadable_files()));
-    SCHECK_EQ(call.resp.active_remote_bootstraps(), 0u, IllegalState,
-              Format("Tablet server $0 has $1 remote bootstraps in progress",
-                     call.uuid, call.resp.active_remote_bootstraps()));
+    if (status.ok() && call.resp.has_error()) {
+      status = StatusFromPB(call.resp.error().status());
+    }
+    if (!status.ok()) {
+      add_blocker(call.uuid, Format("Getting universe key usage failed: $0", status));
+      continue;
+    }
+    if (call.resp.unreadable_files() != 0) {
+      add_blocker(call.uuid, Format("Could not read the header of $0 files",
+                                    call.resp.unreadable_files()));
+    }
+    if (call.resp.active_remote_bootstraps() != 0) {
+      add_blocker(call.uuid, Format("$0 remote bootstraps in progress",
+                                    call.resp.active_remote_bootstraps()));
+    }
     for (const auto& key : call.resp.keys()) {
       auto& entry = usage[key.universe_key_id()];
       entry.set_universe_key_id(key.universe_key_id());
@@ -1871,6 +1888,22 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
   for (auto& [key_id, entry] : usage) {
     keys_in_use.insert(key_id);
     *resp->add_keys_in_use() = std::move(entry);
+  }
+
+  if (!blockers.empty()) {
+    if (req->dry_run()) {
+      for (auto& blocker : blockers) {
+        *resp->add_blockers() = std::move(blocker);
+      }
+      return Status::OK();
+    }
+    std::vector<std::string> reasons;
+    for (const auto& blocker : blockers) {
+      reasons.push_back(blocker.tserver_uuid().empty()
+          ? blocker.reason() : Format("$0: $1", blocker.tserver_uuid(), blocker.reason()));
+    }
+    return STATUS_FORMAT(
+        IllegalState, "Cannot prune universe keys: $0", JoinStrings(reasons, "; "));
   }
 
   std::vector<std::string> pruned;
