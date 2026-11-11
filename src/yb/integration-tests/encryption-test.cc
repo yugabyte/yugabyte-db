@@ -653,6 +653,13 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
   ASSERT_OK(stopped_ts->Restart());
   ASSERT_OK(external_mini_cluster()->WaitForTabletsRunning(stopped_ts, 30s));
 
+  // Without the persisted registry, a master leader may not know every tserver.
+  ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("persist_tserver_registry", "false"));
+  auto no_registry = yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true);
+  ASSERT_NOK(no_registry);
+  ASSERT_STR_CONTAINS(no_registry.status().ToString(), "persist_tserver_registry");
+  ASSERT_OK(external_mini_cluster()->SetFlagOnMasters("persist_tserver_registry", "true"));
+
   ASSERT_NO_FATALS(AddUniverseKeys());
   ASSERT_NO_FATALS(RotateKey());
   SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));

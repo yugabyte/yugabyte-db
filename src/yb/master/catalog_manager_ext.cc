@@ -162,6 +162,7 @@ DECLARE_bool(enable_db_history_retention_pins);
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 DECLARE_int32(db_history_retention_pin_max_txn_age_sec);
 DECLARE_int32(timestamp_syscatalog_history_retention_interval_sec);
+DECLARE_bool(persist_tserver_registry);
 
 namespace yb {
 
@@ -1778,10 +1779,16 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
                                          PruneUniverseKeysResponsePB* resp,
                                          rpc::RpcContext* rpc) {
   // Every tserver must answer: a tserver that is down still has files that need their keys, and
-  // pruning a key that one of them needs makes that tserver unable to open its tablets.
+  // pruning a key that one of them needs makes that tserver unable to open its tablets. Without the
+  // persisted registry, a new master leader knows only the tservers that have heartbeated to it.
+  SCHECK(FLAGS_persist_tserver_registry, IllegalState,
+         "Pruning universe keys requires persist_tserver_registry, so that every registered tablet "
+         "server is known");
   auto descs = master_->ts_manager()->GetAllDescriptors();
+  std::set<std::string> registered;
   std::vector<std::string> not_live;
   for (const auto& desc : descs) {
+    registered.insert(desc->permanent_uuid());
     if (!desc->IsLive()) {
       not_live.push_back(desc->permanent_uuid());
     }
@@ -1789,6 +1796,27 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
   SCHECK(not_live.empty(), IllegalState,
          Format("Tablet servers $0 are not live. Bring them back, or remove them with "
                 "remove_tablet_server, before pruning universe keys", not_live));
+
+  // A peer in a tablet's committed Raft config holds that tablet's files even if it is missing from
+  // the registry. Deleted tablets are skipped, as in remove_tablet_server; hidden ones are kept,
+  // since a snapshot schedule or replication may still restore them.
+  std::set<std::string> unknown_peers;
+  for (const auto& table : GetTables(GetTablesMode::kAll, PrimaryTablesOnly::kTrue)) {
+    for (const auto& tablet : VERIFY_RESULT(table->GetTabletsIncludeInactive())) {
+      auto lock = tablet->LockForRead();
+      if (lock->is_deleted()) {
+        continue;
+      }
+      for (const auto& peer : lock->pb.committed_consensus_state().config().peers()) {
+        if (!registered.contains(peer.permanent_uuid())) {
+          unknown_peers.insert(peer.permanent_uuid());
+        }
+      }
+    }
+  }
+  SCHECK(unknown_peers.empty(), IllegalState,
+         Format("Tablet servers $0 are in tablet Raft configs but not registered. Bring them back, "
+                "or move their replicas off them, before pruning universe keys", unknown_peers));
 
   struct Call {
     std::string uuid;
