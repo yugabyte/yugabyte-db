@@ -353,7 +353,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   }
 
   public YBATask editUniverse(
-      Request request, UUID cUUID, UUID uniUUID, UniverseEditSpec universeEditSpec) {
+      Request request,
+      UUID cUUID,
+      UUID uniUUID,
+      UniverseEditSpec universeEditSpec,
+      Boolean runOnlyPrechecks) {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
     JsonNode dbUniverseDetailsJson = Json.toJson(dbUniverse.getUniverseDetails());
@@ -400,6 +404,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
+    v1Params.runOnlyPrechecks = Boolean.TRUE.equals(runOnlyPrechecks);
 
     Map<UUID, ClusterEditSpec> editedNodesClusters =
         universeEditSpec.getClusters().stream()
@@ -671,7 +676,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   }
 
   public YBATask addCluster(
-      Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
+      Request request,
+      UUID cUUID,
+      UUID uniUUID,
+      ClusterAddSpec clusterAddSpec,
+      Boolean runOnlyPrechecks) {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
     boolean primaryUsesPartitions =
@@ -681,6 +690,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             dbUniverse.getUniverseDetails(), request);
+    v1Params.runOnlyPrechecks = Boolean.TRUE.equals(runOnlyPrechecks);
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.ASYNC;
     // to construct the new v1 cluster, start with a copy of primary cluster
