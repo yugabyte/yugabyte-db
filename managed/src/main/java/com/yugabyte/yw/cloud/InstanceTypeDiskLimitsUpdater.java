@@ -7,9 +7,11 @@ import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -21,7 +23,7 @@ import java.util.stream.Collectors;
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.MapUtils;
+import org.apache.commons.collections4.CollectionUtils;
 
 /** Fetches baseline disk limits of instance types and saves them. Never throws. */
 @Slf4j
@@ -32,8 +34,8 @@ public class InstanceTypeDiskLimitsUpdater {
   private final AZUInitializer azuInitializer;
   private final AWSCloudImpl awsCloudImpl;
 
-  // Providers whose backfill finished. A failed cloud call is not recorded, so the next configure
-  // tries again. A type with no published limits still counts as finished.
+  // Providers whose backfill finished. A failed cloud call is not recorded, so the next universe
+  // creation tries again. A type with no published limits still counts as finished.
   private final Set<UUID> backfillAttempted = ConcurrentHashMap.newKeySet();
 
   @Inject
@@ -55,7 +57,7 @@ public class InstanceTypeDiskLimitsUpdater {
 
   /**
    * Fills in limits for the provider's instance types that have none yet. A finished attempt runs
-   * once per provider per process. A failed cloud call is retried on the next configure.
+   * once per provider per process. A failed cloud call is retried on the next universe creation.
    */
   public void backfillMissing(Provider provider) {
     if (backfillAttempted.contains(provider.getUuid())) {
@@ -100,10 +102,7 @@ public class InstanceTypeDiskLimitsUpdater {
 
   private static boolean hasNoLimits(InstanceType instanceType) {
     InstanceTypeDetails details = instanceType.getInstanceTypeDetails();
-    return details != null
-        && details.baselineDiskThroughputMBps == null
-        && details.baselineDiskIops == null
-        && MapUtils.isEmpty(details.baselineDiskLimitsByStorageType);
+    return details != null && CollectionUtils.isEmpty(details.baselineDiskLimits);
   }
 
   private void saveAwsLimits(Provider provider, List<InstanceType> instanceTypes) {
@@ -127,7 +126,13 @@ public class InstanceTypeDiskLimitsUpdater {
       for (Map.Entry<String, AWSCloudImpl.DiskLimits> entry : limits.entrySet()) {
         InstanceType instanceType = remaining.remove(entry.getKey());
         if (instanceType != null && !entry.getValue().isEmpty()) {
-          save(instanceType, entry.getValue());
+          AWSCloudImpl.DiskLimits diskLimits = entry.getValue();
+          BaselineDiskLimit baseline = new BaselineDiskLimit();
+          baseline.throughputMBps = diskLimits.getThroughputMBps();
+          baseline.iops = diskLimits.getIops();
+          instanceType.getInstanceTypeDetails().baselineDiskLimits =
+              Collections.singletonList(baseline);
+          instanceType.save();
         }
       }
     }
@@ -147,12 +152,5 @@ public class InstanceTypeDiskLimitsUpdater {
 
   private void saveAzureLimits(Provider provider, List<InstanceType> instanceTypes) {
     azuInitializer.fillMissingDiskLimits(provider, instanceTypes);
-  }
-
-  private static void save(InstanceType instanceType, AWSCloudImpl.DiskLimits limits) {
-    InstanceTypeDetails details = instanceType.getInstanceTypeDetails();
-    details.baselineDiskThroughputMBps = limits.getThroughputMBps();
-    details.baselineDiskIops = limits.getIops();
-    instanceType.save();
   }
 }

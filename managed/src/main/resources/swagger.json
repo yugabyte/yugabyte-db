@@ -4735,13 +4735,35 @@
       ],
       "type" : "object"
     },
-    "BaselineDiskLimits" : {
-      "description" : "Baseline disk limits of an instance for one storage type",
+    "BaselineDiskLimit" : {
+      "description" : "Baseline disk limits of an instance across all attached disks",
       "properties" : {
         "iops" : {
           "description" : "Baseline disk IOPS.",
           "format" : "int32",
           "type" : "integer"
+        },
+        "storageType" : {
+          "description" : "Storage type for this entry. Null when the limits apply to every storage type of the instance.",
+          "enum" : [
+            "IO1",
+            "IO2",
+            "GP2",
+            "GP3",
+            "Scratch",
+            "Persistent",
+            "Hyperdisk_Balanced",
+            "Hyperdisk_Extreme",
+            "StandardSSD_LRS",
+            "Premium_LRS",
+            "PremiumV2_LRS",
+            "UltraSSD_LRS",
+            "OCI_Balanced",
+            "OCI_HigherPerformance",
+            "OCI_LowerCost",
+            "Local"
+          ],
+          "type" : "string"
         },
         "throughputMBps" : {
           "description" : "Baseline disk throughput, in MB/s.",
@@ -10887,22 +10909,12 @@
           ],
           "type" : "string"
         },
-        "baselineDiskIops" : {
-          "description" : "Baseline disk IOPS of the instance across all attached disks. Null for every GCP instance type; GCP readers use baselineDiskLimitsByStorageType.",
-          "format" : "int32",
-          "type" : "integer"
-        },
-        "baselineDiskLimitsByStorageType" : {
-          "additionalProperties" : {
-            "$ref" : "#/definitions/BaselineDiskLimits"
+        "baselineDiskLimits" : {
+          "description" : "Baseline disk limits of the instance. An entry with no storage type applies to every storage type.",
+          "items" : {
+            "$ref" : "#/definitions/BaselineDiskLimit"
           },
-          "description" : "GCP only. Baseline disk limits of the instance for each storage type.",
-          "type" : "object"
-        },
-        "baselineDiskThroughputMBps" : {
-          "description" : "Baseline disk throughput of the instance across all attached disks, in MB/s. Null for every GCP instance type; GCP readers use baselineDiskLimitsByStorageType.",
-          "format" : "double",
-          "type" : "number"
+          "type" : "array"
         },
         "tenancy" : {
           "description" : "Tenancy for the instance.",

@@ -23,6 +23,7 @@ import com.yugabyte.yw.models.ProviderDetails.CloudInfo;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Before;
@@ -132,10 +133,14 @@ public class AWSInitializerTest extends FakeDBApplication {
     ArgumentCaptor<Set<String>> captor = ArgumentCaptor.forClass(Set.class);
     verify(mockAWSCloudImpl).getInstanceTypeDiskLimits(any(), eq("us-east-2"), captor.capture());
     assertTrue(captor.getValue().contains("c6a.4xlarge"));
-    InstanceType.InstanceTypeDetails details =
-        InstanceType.get(defaultProvider.getUuid(), "c6a.4xlarge").getInstanceTypeDetails();
-    assertEquals(1250.0, details.baselineDiskThroughputMBps, 0);
-    assertEquals(40000, details.baselineDiskIops.intValue());
+    List<InstanceType.BaselineDiskLimit> limits =
+        InstanceType.get(defaultProvider.getUuid(), "c6a.4xlarge")
+            .getInstanceTypeDetails()
+            .baselineDiskLimits;
+    assertEquals(1, limits.size());
+    assertNull(limits.get(0).storageType);
+    assertEquals(1250.0, limits.get(0).throughputMBps, 0);
+    assertEquals(40000, limits.get(0).iops.intValue());
   }
 
   @Test
@@ -146,7 +151,6 @@ public class AWSInitializerTest extends FakeDBApplication {
     awsInitializer.initialize(customer.getUuid(), defaultProvider.getUuid());
 
     InstanceType c6a4x = InstanceType.get(defaultProvider.getUuid(), "c6a.4xlarge");
-    assertNull(c6a4x.getInstanceTypeDetails().baselineDiskThroughputMBps);
-    assertNull(c6a4x.getInstanceTypeDetails().baselineDiskIops);
+    assertNull(c6a4x.getInstanceTypeDetails().baselineDiskLimits);
   }
 }

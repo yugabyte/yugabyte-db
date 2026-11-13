@@ -20,7 +20,7 @@ import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
-import com.yugabyte.yw.models.InstanceType.BaselineDiskLimits;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
@@ -52,9 +52,19 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
 
   private static InstanceTypeDetails details(Double throughputMBps, Integer iops) {
     InstanceTypeDetails details = new InstanceTypeDetails();
-    details.baselineDiskThroughputMBps = throughputMBps;
-    details.baselineDiskIops = iops;
+    if (throughputMBps != null || iops != null) {
+      details.baselineDiskLimits = Collections.singletonList(limits(null, throughputMBps, iops));
+    }
     return details;
+  }
+
+  private static BaselineDiskLimit limits(
+      StorageType storageType, Double throughputMBps, Integer iops) {
+    BaselineDiskLimit limits = new BaselineDiskLimit();
+    limits.storageType = storageType;
+    limits.throughputMBps = throughputMBps;
+    limits.iops = iops;
+    return limits;
   }
 
   private static InstanceTypeDetails load(Provider provider, String code) {
@@ -79,10 +89,15 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     verify(mockAWSCloudImpl, times(1))
         .getInstanceTypeDiskLimits(
             any(), eq("us-west-2"), eq(ImmutableSet.of("c5.large", "m5.2xlarge")));
-    assertEquals(287.5, load(provider, "m5.2xlarge").baselineDiskThroughputMBps, 0);
-    assertEquals(12000, load(provider, "m5.2xlarge").baselineDiskIops.intValue());
-    assertEquals(81.25, load(provider, "c5.large").baselineDiskThroughputMBps, 0);
-    assertEquals(50.0, load(provider, "m5.large").baselineDiskThroughputMBps, 0);
+    assertEquals(
+        Collections.singletonList(limits(null, 287.5, 12000)),
+        load(provider, "m5.2xlarge").baselineDiskLimits);
+    assertEquals(
+        Collections.singletonList(limits(null, 81.25, 4000)),
+        load(provider, "c5.large").baselineDiskLimits);
+    assertEquals(
+        Collections.singletonList(limits(null, 50.0, 3600)),
+        load(provider, "m5.large").baselineDiskLimits);
   }
 
   @Test
@@ -101,10 +116,10 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
 
     updater.backfillMissing(provider);
 
-    assertEquals(81.25, load(provider, "c5.large").baselineDiskThroughputMBps, 0);
-    assertEquals(4000, load(provider, "c5.large").baselineDiskIops.intValue());
-    assertNull(load(provider, "m5.large").baselineDiskThroughputMBps);
-    assertNull(load(provider, "m5.large").baselineDiskIops);
+    assertEquals(
+        Collections.singletonList(limits(null, 81.25, 4000)),
+        load(provider, "c5.large").baselineDiskLimits);
+    assertNull(load(provider, "m5.large").baselineDiskLimits);
   }
 
   @Test
@@ -118,8 +133,7 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     updater.backfillMissing(provider);
 
     verify(mockAWSCloudImpl, times(2)).getInstanceTypeDiskLimits(any(), any(), any());
-    assertNull(load(provider, "c5.large").baselineDiskThroughputMBps);
-    assertNull(load(provider, "c5.large").baselineDiskIops);
+    assertNull(load(provider, "c5.large").baselineDiskLimits);
   }
 
   @Test
@@ -130,33 +144,27 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
 
     updater.backfillMissing(provider);
 
-    InstanceTypeDetails n2 = load(provider, "n2-standard-8");
-    assertNull(n2.baselineDiskThroughputMBps);
-    assertNull(n2.baselineDiskIops);
     assertEquals(
-        GCPDiskLimits.forAllStorageTypes("n2-standard-8", 8), n2.baselineDiskLimitsByStorageType);
-    InstanceTypeDetails c4 = load(provider, "c4-standard-8");
-    assertNull(c4.baselineDiskThroughputMBps);
+        GCPDiskLimits.forAllStorageTypes("n2-standard-8", 8),
+        load(provider, "n2-standard-8").baselineDiskLimits);
     assertEquals(
-        GCPDiskLimits.forAllStorageTypes("c4-standard-8", 8), c4.baselineDiskLimitsByStorageType);
+        GCPDiskLimits.forAllStorageTypes("c4-standard-8", 8),
+        load(provider, "c4-standard-8").baselineDiskLimits);
     verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
   }
 
   @Test
   public void testBackfillGcpSkipsTypesWithStorageTypeLimits() {
     Provider provider = ModelFactory.gcpProvider(customer);
-    InstanceTypeDetails known = details(null, null);
-    BaselineDiskLimits limits = new BaselineDiskLimits();
-    limits.throughputMBps = 1.0;
-    limits.iops = 1;
-    known.baselineDiskLimitsByStorageType = ImmutableMap.of(StorageType.Hyperdisk_Balanced, limits);
+    InstanceTypeDetails known = new InstanceTypeDetails();
+    List<BaselineDiskLimit> stored =
+        Collections.singletonList(limits(StorageType.Hyperdisk_Balanced, 1.0, 1));
+    known.baselineDiskLimits = stored;
     InstanceType.upsert(provider.getUuid(), "c4-standard-8", 8, 30.0, known);
 
     updater.backfillMissing(provider);
 
-    assertEquals(
-        ImmutableMap.of(StorageType.Hyperdisk_Balanced, limits),
-        load(provider, "c4-standard-8").baselineDiskLimitsByStorageType);
+    assertEquals(stored, load(provider, "c4-standard-8").baselineDiskLimits);
   }
 
   @Test
@@ -175,9 +183,11 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     updater.backfillMissing(reloaded);
     updater.backfillMissing(reloaded);
 
-    InstanceTypeDetails details = load(provider, "Standard_D4s_v3");
-    assertEquals(100.663296, details.baselineDiskThroughputMBps, 1e-9);
-    assertEquals(6400, details.baselineDiskIops.intValue());
+    List<BaselineDiskLimit> stored = load(provider, "Standard_D4s_v3").baselineDiskLimits;
+    assertEquals(1, stored.size());
+    assertNull(stored.get(0).storageType);
+    assertEquals(100.663296, stored.get(0).throughputMBps, 1e-9);
+    assertEquals(6400, stored.get(0).iops.intValue());
     @SuppressWarnings("unchecked")
     ArgumentCaptor<List<Region>> regionsCaptor = ArgumentCaptor.forClass(List.class);
     verify(mockCloudQueryHelper, times(1)).getInstanceTypes(regionsCaptor.capture(), anyString());
@@ -198,8 +208,7 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     updater.backfillMissing(reloaded);
 
     verify(mockCloudQueryHelper, times(2)).getInstanceTypes(any(), anyString());
-    assertNull(load(provider, "Standard_D4s_v3").baselineDiskThroughputMBps);
-    assertNull(load(provider, "Standard_D4s_v3").baselineDiskIops);
+    assertNull(load(provider, "Standard_D4s_v3").baselineDiskLimits);
   }
 
   @Test
@@ -209,15 +218,14 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     InstanceTypeDetails oldDetails =
         Json.fromJson(Json.parse("{\"tenancy\": \"Shared\"}"), InstanceTypeDetails.class);
     InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, oldDetails);
-    assertNull(load(provider, "c5.large").baselineDiskThroughputMBps);
-    assertNull(load(provider, "c5.large").baselineDiskIops);
+    assertNull(load(provider, "c5.large").baselineDiskLimits);
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
         .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
 
     updater.backfillMissing(provider);
 
     InstanceTypeDetails details = load(provider, "c5.large");
-    assertEquals(81.25, details.baselineDiskThroughputMBps, 0);
+    assertEquals(Collections.singletonList(limits(null, 81.25, 4000)), details.baselineDiskLimits);
     assertEquals(PublicCloudConstants.Tenancy.Shared, details.tenancy);
   }
 

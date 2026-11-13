@@ -7,7 +7,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
-import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Tenancy;
 import com.yugabyte.yw.common.FakeDBApplication;
@@ -15,7 +14,7 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
-import com.yugabyte.yw.models.InstanceType.BaselineDiskLimits;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
@@ -63,30 +62,21 @@ public class GCPInitializerTest extends FakeDBApplication {
 
     InstanceTypeDetails n2 =
         InstanceType.get(provider.getUuid(), "n2-standard-8").getInstanceTypeDetails();
-    assertNull(n2.baselineDiskThroughputMBps);
-    assertNull(n2.baselineDiskIops);
-    assertEquals(
-        GCPDiskLimits.forAllStorageTypes("n2-standard-8", 8), n2.baselineDiskLimitsByStorageType);
+    assertEquals(GCPDiskLimits.forAllStorageTypes("n2-standard-8", 8), n2.baselineDiskLimits);
     assertEquals(Tenancy.Dedicated, n2.tenancy);
 
     InstanceTypeDetails c4 =
         InstanceType.get(provider.getUuid(), "c4-standard-8").getInstanceTypeDetails();
-    assertNull(c4.baselineDiskThroughputMBps);
-    assertNull(c4.baselineDiskIops);
-    assertEquals(
-        ImmutableSet.of(StorageType.Hyperdisk_Balanced),
-        c4.baselineDiskLimitsByStorageType.keySet());
-    BaselineDiskLimits c4Balanced =
-        c4.baselineDiskLimitsByStorageType.get(StorageType.Hyperdisk_Balanced);
+    assertEquals(1, c4.baselineDiskLimits.size());
+    BaselineDiskLimit c4Balanced = c4.baselineDiskLimits.get(0);
+    assertEquals(StorageType.Hyperdisk_Balanced, c4Balanced.storageType);
     assertEquals(800 * 1.048576, c4Balanced.throughputMBps, 1e-9);
     assertEquals(50_000, c4Balanced.iops.intValue());
 
     // Shared-core types still load, with no limits.
     InstanceTypeDetails e2 =
         InstanceType.get(provider.getUuid(), "e2-micro").getInstanceTypeDetails();
-    assertNull(e2.baselineDiskThroughputMBps);
-    assertNull(e2.baselineDiskIops);
-    assertNull(e2.baselineDiskLimitsByStorageType);
+    assertNull(e2.baselineDiskLimits);
     assertEquals(Tenancy.Shared, e2.tenancy);
   }
 }

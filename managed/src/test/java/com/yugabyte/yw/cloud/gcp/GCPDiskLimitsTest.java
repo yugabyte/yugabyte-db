@@ -1,6 +1,7 @@
 // Copyright (c) YugabyteDB, Inc.
 package com.yugabyte.yw.cloud.gcp;
 
+import static java.util.stream.Collectors.toSet;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -8,8 +9,9 @@ import static org.junit.Assert.assertTrue;
 
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
-import com.yugabyte.yw.models.InstanceType.BaselineDiskLimits;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
+import java.util.Collections;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
@@ -19,21 +21,33 @@ public class GCPDiskLimitsTest {
 
   private static final double MIB_TO_MB = 1.048576;
 
+  private static BaselineDiskLimit forStorageType(
+      String instanceType, int numCores, StorageType storageType) {
+    return GCPDiskLimits.forAllStorageTypes(instanceType, numCores).stream()
+        .filter(limits -> limits.storageType == storageType)
+        .findFirst()
+        .orElse(null);
+  }
+
+  private static Set<StorageType> storageTypesOf(String instanceType, int numCores) {
+    return GCPDiskLimits.forAllStorageTypes(instanceType, numCores).stream()
+        .map(limits -> limits.storageType)
+        .collect(toSet());
+  }
+
   private static void assertLimits(
       String instanceType,
       int numCores,
       StorageType storageType,
       int expectedIops,
       int expectedMiBps) {
-    BaselineDiskLimits limits =
-        GCPDiskLimits.forAllStorageTypes(instanceType, numCores).get(storageType);
+    BaselineDiskLimit limits = forStorageType(instanceType, numCores, storageType);
     assertEquals(instanceType, expectedIops, limits.iops.intValue());
     assertEquals(instanceType, expectedMiBps * MIB_TO_MB, limits.throughputMBps, 1e-9);
   }
 
   private static void assertNoLimits(String instanceType, int numCores, StorageType storageType) {
-    assertNull(
-        instanceType, GCPDiskLimits.forAllStorageTypes(instanceType, numCores).get(storageType));
+    assertNull(instanceType, forStorageType(instanceType, numCores, storageType));
   }
 
   @Test
@@ -236,34 +250,27 @@ public class GCPDiskLimitsTest {
 
   @Test
   public void testStorageTypesOfInstanceType() {
-    assertEquals(
-        ImmutableSet.of(StorageType.Persistent),
-        GCPDiskLimits.forAllStorageTypes("n2-standard-8", 8).keySet());
+    assertEquals(ImmutableSet.of(StorageType.Persistent), storageTypesOf("n2-standard-8", 8));
     assertEquals(
         ImmutableSet.of(StorageType.Persistent, StorageType.Hyperdisk_Balanced),
-        GCPDiskLimits.forAllStorageTypes("c3-standard-8", 8).keySet());
+        storageTypesOf("c3-standard-8", 8));
     assertEquals(
         ImmutableSet.of(
             StorageType.Persistent, StorageType.Hyperdisk_Balanced, StorageType.Hyperdisk_Extreme),
-        GCPDiskLimits.forAllStorageTypes("c3-standard-88", 88).keySet());
+        storageTypesOf("c3-standard-88", 88));
     assertEquals(
-        ImmutableSet.of(StorageType.Hyperdisk_Balanced),
-        GCPDiskLimits.forAllStorageTypes("n4-standard-8", 8).keySet());
+        ImmutableSet.of(StorageType.Hyperdisk_Balanced), storageTypesOf("n4-standard-8", 8));
     assertEquals(
         ImmutableSet.of(
             StorageType.Persistent, StorageType.Hyperdisk_Balanced, StorageType.Hyperdisk_Extreme),
-        GCPDiskLimits.forAllStorageTypes("a3-highgpu-8g", 208).keySet());
+        storageTypesOf("a3-highgpu-8g", 208));
   }
 
   @Test
   public void testThroughputInMB() {
     // 240 MiB/s.
     assertEquals(
-        251.65824,
-        GCPDiskLimits.forAllStorageTypes("n2-standard-4", 4)
-            .get(StorageType.Persistent)
-            .throughputMBps,
-        1e-9);
+        251.65824, forStorageType("n2-standard-4", 4, StorageType.Persistent).throughputMBps, 1e-9);
   }
 
   @Test
@@ -278,23 +285,21 @@ public class GCPDiskLimitsTest {
   public void testSetLimits() {
     InstanceTypeDetails c3 = new InstanceTypeDetails();
     assertTrue(GCPDiskLimits.setLimits(c3, "c3-standard-88", 88));
-    assertNull(c3.baselineDiskThroughputMBps);
-    assertNull(c3.baselineDiskIops);
+    assertEquals(GCPDiskLimits.forAllStorageTypes("c3-standard-88", 88), c3.baselineDiskLimits);
     assertEquals(
-        GCPDiskLimits.forAllStorageTypes("c3-standard-88", 88), c3.baselineDiskLimitsByStorageType);
+        storageTypesOf("c3-standard-88", 88),
+        c3.baselineDiskLimits.stream().map(limits -> limits.storageType).collect(toSet()));
 
     InstanceTypeDetails n4 = new InstanceTypeDetails();
     assertTrue(GCPDiskLimits.setLimits(n4, "n4-standard-8", 8));
-    assertNull(n4.baselineDiskThroughputMBps);
-    assertNull(n4.baselineDiskIops);
-    assertEquals(
-        ImmutableSet.of(StorageType.Hyperdisk_Balanced),
-        n4.baselineDiskLimitsByStorageType.keySet());
+    assertEquals(1, n4.baselineDiskLimits.size());
+    assertEquals(StorageType.Hyperdisk_Balanced, n4.baselineDiskLimits.get(0).storageType);
 
+    // An entry without a storage type would apply to every GCP disk type, so none is kept.
     InstanceTypeDetails unknown = new InstanceTypeDetails();
+    unknown.baselineDiskLimits = Collections.singletonList(new BaselineDiskLimit());
     assertFalse(GCPDiskLimits.setLimits(unknown, "x9-standard-8", 8));
-    assertNull(unknown.baselineDiskThroughputMBps);
-    assertNull(unknown.baselineDiskLimitsByStorageType);
+    assertNull(unknown.baselineDiskLimits);
   }
 
   @Test

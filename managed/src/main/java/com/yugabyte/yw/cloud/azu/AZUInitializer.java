@@ -16,6 +16,7 @@ import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.AbstractInitializer;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.PriceComponent;
 import com.yugabyte.yw.models.PriceComponent.PriceDetails;
@@ -27,6 +28,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
+import org.apache.commons.collections4.CollectionUtils;
 import play.libs.Json;
 
 @Singleton
@@ -56,19 +58,23 @@ public class AZUInitializer extends AbstractInitializer {
 
   /**
    * Sets the baseline disk limits from the SKU capabilities UncachedDiskBytesPerSecond and
-   * UncachedDiskIOPS. Leaves them null when missing or invalid.
+   * UncachedDiskIOPS. A value that is missing or invalid stays null.
    */
   @VisibleForTesting
   static void setDiskLimits(
       String instanceTypeCode, JsonNode instanceTypeToDetailsMap, InstanceTypeDetails details) {
     try {
+      BaselineDiskLimit limits = new BaselineDiskLimit();
       JsonNode bytesPerSecond = instanceTypeToDetailsMap.get("uncachedDiskBytesPerSecond");
       if (bytesPerSecond != null && bytesPerSecond.asLong() > 0) {
-        details.baselineDiskThroughputMBps = bytesPerSecond.asLong() / 1_000_000.0;
+        limits.throughputMBps = bytesPerSecond.asLong() / 1_000_000.0;
       }
       JsonNode iops = instanceTypeToDetailsMap.get("uncachedDiskIops");
       if (iops != null && iops.asInt() > 0) {
-        details.baselineDiskIops = iops.asInt();
+        limits.iops = iops.asInt();
+      }
+      if (limits.throughputMBps != null || limits.iops != null) {
+        details.baselineDiskLimits = Collections.singletonList(limits);
       }
     } catch (Exception e) {
       LOG.warn("Failed to read disk limits of instance type {}", instanceTypeCode, e);
@@ -99,7 +105,7 @@ public class AZUInitializer extends AbstractInitializer {
       }
       InstanceTypeDetails details = instanceType.getInstanceTypeDetails();
       setDiskLimits(instanceType.getInstanceTypeCode(), node, details);
-      if (details.baselineDiskThroughputMBps != null || details.baselineDiskIops != null) {
+      if (CollectionUtils.isNotEmpty(details.baselineDiskLimits)) {
         instanceType.save();
       }
     }

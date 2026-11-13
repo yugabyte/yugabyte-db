@@ -5,13 +5,15 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
-import com.yugabyte.yw.models.InstanceType.BaselineDiskLimits;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
-import java.util.EnumMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
 import java.util.TreeMap;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -43,6 +45,7 @@ import org.apache.commons.lang3.StringUtils;
  *       falls between two of them gets no limit.
  * </ol>
  */
+@Slf4j
 public final class GCPDiskLimits {
 
   private static final double BYTES_PER_MIB = 1024 * 1024;
@@ -51,13 +54,13 @@ public final class GCPDiskLimits {
   private static final String METAL_SUFFIX = "-metal";
   private static final int NO_MAX = Integer.MAX_VALUE;
 
-  // Shared-core types with no published limits. e2-medium is excluded on purpose: it is the one
-  // shared-core type Google gives a pd-ssd row for, so it is in PD_SSD_LIMITS_BY_NAME instead.
+  // Shared-core types with no published limits. e2-medium is excluded from this set on purpose
+  // as it is the one shared-core type Google gives a pd-ssd row for.
   private static final Set<String> SHARED_CORE_TYPES =
       ImmutableSet.of("e2-micro", "e2-small", "f1-micro", "g1-small");
 
-  // Series -> lowest vCPU count of the tier -> the tier. Only the series the pd-ssd tab gives as
-  // vCPU ranges are here; the ones given one row per vCPU count are in PD_SSD_EXACT_LIMITS.
+  // Limits from Google's pd-ssd chart for families that use vCPU ranges (e.g. n2 "8-15 vCPUs").
+  // Map: family name -> range start vCPU -> IOPS and throughput for any size in that range.
   private static final Map<String, NavigableMap<Integer, Tier>> PD_SSD_TIER_LIMITS =
       ImmutableMap.<String, NavigableMap<Integer, Tier>>builder()
           .put(
@@ -125,7 +128,7 @@ public final class GCPDiskLimits {
       ImmutableMap.<String, NavigableMap<Integer, Tier>>builder()
           .put(
               "c2",
-              shapes(
+              tiers(
                   shape(4, 4_000, 240),
                   shape(8, 4_000, 240),
                   shape(16, 4_000, 480),
@@ -133,7 +136,7 @@ public final class GCPDiskLimits {
                   shape(60, 15_000, 800)))
           .put(
               "c2d",
-              shapes(
+              tiers(
                   shape(2, 4_080, 245),
                   shape(4, 4_080, 245),
                   shape(8, 4_080, 245),
@@ -143,7 +146,7 @@ public final class GCPDiskLimits {
                   shape(112, 15_300, 408)))
           .put(
               "c3",
-              shapes(
+              tiers(
                   shape(4, 15_000, 240),
                   shape(8, 15_000, 240),
                   shape(22, 25_000, 800),
@@ -152,7 +155,7 @@ public final class GCPDiskLimits {
                   shape(176, 80_000, 1_200)))
           .put(
               "c3d",
-              shapes(
+              tiers(
                   shape(4, 15_000, 240),
                   shape(8, 15_000, 800),
                   shape(16, 25_000, 1_200),
@@ -238,7 +241,7 @@ public final class GCPDiskLimits {
       ImmutableMap.<String, NavigableMap<Integer, Tier>>builder()
           .put(
               "c3",
-              shapes(
+              tiers(
                   shape(4, 25_000, 400),
                   shape(8, 50_000, 800),
                   shape(22, 120_000, 1_800),
@@ -247,7 +250,7 @@ public final class GCPDiskLimits {
                   shape(176, 160_000, 10_000)))
           .put(
               "c3d",
-              shapes(
+              tiers(
                   shape(4, 25_000, 400),
                   shape(8, 50_000, 800),
                   shape(16, 75_000, 1_200),
@@ -258,7 +261,7 @@ public final class GCPDiskLimits {
                   shape(360, 160_000, 2_400)))
           .put(
               "c4",
-              shapes(
+              tiers(
                   shape(2, 50_000, 400),
                   shape(4, 50_000, 400),
                   shape(8, 50_000, 800),
@@ -272,7 +275,7 @@ public final class GCPDiskLimits {
                   shape(288, 320_000, 12_500)))
           .put(
               "c4a",
-              shapes(
+              tiers(
                   shape(1, 25_000, 400),
                   shape(2, 50_000, 800),
                   shape(4, 50_000, 800),
@@ -284,7 +287,7 @@ public final class GCPDiskLimits {
                   shape(72, 240_000, 5_000)))
           .put(
               "c4d",
-              shapes(
+              tiers(
                   shape(2, 22_500, 400),
                   shape(4, 50_000, 400),
                   shape(8, 50_000, 800),
@@ -297,7 +300,7 @@ public final class GCPDiskLimits {
                   shape(384, 320_000, 12_500)))
           .put(
               "c4n",
-              shapes(
+              tiers(
                   shape(2, 50_000, 800),
                   shape(4, 50_000, 800),
                   shape(8, 100_000, 1_600),
@@ -306,15 +309,15 @@ public final class GCPDiskLimits {
                   shape(48, 280_000, 6_250),
                   shape(96, 320_000, 10_000),
                   shape(192, 640_000, 20_000)))
-          .put("h4d", shapes(shape(192, 15_000, 240)))
-          .put("m2", shapes(shape(208, 100_000, 2_400), shape(416, 100_000, 4_000)))
+          .put("h4d", tiers(shape(192, 15_000, 240)))
+          .put("m2", tiers(shape(208, 100_000, 2_400), shape(416, 100_000, 4_000)))
           .put(
               "m3",
-              shapes(
+              tiers(
                   shape(32, 160_000, 2_400), shape(64, 160_000, 4_800), shape(128, 160_000, 4_800)))
           .put(
               "m4",
-              shapes(
+              tiers(
                   shape(16, 100_000, 1_600),
                   shape(28, 100_000, 1_600),
                   shape(32, 120_000, 1_800),
@@ -324,7 +327,7 @@ public final class GCPDiskLimits {
                   shape(224, 320_000, 10_000)))
           .put(
               "m4n",
-              shapes(
+              tiers(
                   shape(2, 50_000, 800),
                   shape(4, 50_000, 800),
                   shape(8, 100_000, 900),
@@ -337,7 +340,7 @@ public final class GCPDiskLimits {
                   shape(224, 640_000, 20_000)))
           .put(
               "n4d",
-              shapes(
+              tiers(
                   shape(2, 30_000, 240),
                   shape(4, 30_000, 240),
                   shape(8, 30_000, 480),
@@ -349,7 +352,7 @@ public final class GCPDiskLimits {
                   shape(96, 160_000, 2_400)))
           .put(
               "z3",
-              shapes(
+              tiers(
                   shape(8, 50_000, 800),
                   shape(14, 100_000, 1_600),
                   shape(16, 100_000, 1_600),
@@ -360,7 +363,7 @@ public final class GCPDiskLimits {
                   shape(176, 160_000, 4_800)))
           .put(
               "z4d",
-              shapes(
+              tiers(
                   shape(8, 50_000, 800),
                   shape(16, 75_000, 1_200),
                   shape(32, 100_000, 2_100),
@@ -371,7 +374,7 @@ public final class GCPDiskLimits {
                   shape(384, 640_000, 25_000)))
           .put(
               "z4m",
-              shapes(
+              tiers(
                   shape(16, 75_000, 1_600),
                   shape(32, 100_000, 2_100),
                   shape(48, 125_000, 3_125),
@@ -412,52 +415,52 @@ public final class GCPDiskLimits {
 
   private static final Map<String, NavigableMap<Integer, Tier>> HYPERDISK_BALANCED_METAL_LIMITS =
       ImmutableMap.<String, NavigableMap<Integer, Tier>>builder()
-          .put("c3", shapes(shape(192, 160_000, 10_000)))
-          .put("c4", shapes(shape(288, 320_000, 12_500)))
-          .put("c4a", shapes(shape(96, 240_000, 5_000)))
-          .put("c4d", shapes(shape(384, 320_000, 10_000)))
-          .put("x4", shapes(shape(480, 160_000, 4_800), shape(960, 160_000, 4_800)))
+          .put("c3", tiers(shape(192, 160_000, 10_000)))
+          .put("c4", tiers(shape(288, 320_000, 12_500)))
+          .put("c4a", tiers(shape(96, 240_000, 5_000)))
+          .put("c4d", tiers(shape(384, 320_000, 10_000)))
+          .put("x4", tiers(shape(480, 160_000, 4_800), shape(960, 160_000, 4_800)))
           .put(
               "x5",
-              shapes(
+              tiers(
                   shape(688, 640_000, 20_000),
                   shape(1376, 640_000, 20_000),
                   shape(2064, 640_000, 20_000)))
-          .put("z3", shapes(shape(192, 160_000, 4_800)))
-          .put("z4d", shapes(shape(384, 640_000, 25_000)))
-          .put("z4m", shapes(shape(192, 320_000, 12_500)))
+          .put("z3", tiers(shape(192, 160_000, 4_800)))
+          .put("z4d", tiers(shape(384, 640_000, 25_000)))
+          .put("z4m", tiers(shape(192, 320_000, 12_500)))
           .build();
 
   // Hyperdisk Extreme is only offered on the larger machine types of most series. The table gives
-  // every series one row per vCPU count, so there is no tier map for this storage type.
+  // every series one row per vCPU count.
   private static final Map<String, NavigableMap<Integer, Tier>> HYPERDISK_EXTREME_EXACT_LIMITS =
       ImmutableMap.<String, NavigableMap<Integer, Tier>>builder()
-          .put("c3", shapes(shape(88, 350_000, 5_000), shape(176, 500_000, 10_000)))
+          .put("c3", tiers(shape(88, 350_000, 5_000), shape(176, 500_000, 10_000)))
           .put(
               "c3d",
-              shapes(
+              tiers(
                   shape(60, 350_000, 5_000),
                   shape(90, 350_000, 5_000),
                   shape(180, 350_000, 5_000),
                   shape(360, 350_000, 5_000)))
           .put(
               "c4",
-              shapes(
+              tiers(
                   shape(96, 350_000, 5_000),
                   shape(144, 350_000, 5_000),
                   shape(192, 500_000, 10_000),
                   shape(288, 500_000, 10_000)))
-          .put("c4a", shapes(shape(64, 350_000, 5_000), shape(72, 350_000, 5_000)))
+          .put("c4a", tiers(shape(64, 350_000, 5_000), shape(72, 350_000, 5_000)))
           .put(
               "c4d",
-              shapes(
+              tiers(
                   shape(64, 350_000, 5_000),
                   shape(96, 350_000, 5_000),
                   shape(192, 350_000, 5_000),
                   shape(384, 500_000, 10_000)))
           .put(
               "c4n",
-              shapes(
+              tiers(
                   shape(2, 80_000, 1_000),
                   shape(4, 100_000, 1_000),
                   shape(8, 120_000, 1_800),
@@ -466,17 +469,17 @@ public final class GCPDiskLimits {
                   shape(48, 380_000, 8_000),
                   shape(96, 500_000, 12_500),
                   shape(192, 1_000_000, 25_000)))
-          .put("m2", shapes(shape(208, 100_000, 3_815), shape(416, 100_000, 3_815)))
-          .put("m3", shapes(shape(64, 350_000, 5_000), shape(128, 450_000, 6_870)))
+          .put("m2", tiers(shape(208, 100_000, 3_815), shape(416, 100_000, 3_815)))
+          .put("m3", tiers(shape(64, 350_000, 5_000), shape(128, 450_000, 6_870)))
           .put(
               "m4",
-              shapes(
+              tiers(
                   shape(64, 200_000, 3_600),
                   shape(112, 350_000, 5_000),
                   shape(224, 500_000, 10_000)))
           .put(
               "m4n",
-              shapes(
+              tiers(
                   shape(2, 80_000, 1_000),
                   shape(4, 100_000, 1_000),
                   shape(8, 120_000, 1_600),
@@ -489,17 +492,17 @@ public final class GCPDiskLimits {
                   shape(224, 1_000_000, 25_000)))
           .put(
               "n2",
-              shapes(
+              tiers(
                   shape(80, 160_000, 5_000), shape(96, 160_000, 5_000), shape(128, 160_000, 5_000)))
-          .put("z3", shapes(shape(88, 350_000, 5_000), shape(176, 350_000, 5_000)))
+          .put("z3", tiers(shape(88, 350_000, 5_000), shape(176, 350_000, 5_000)))
           .put(
               "z4d",
-              shapes(
+              tiers(
                   shape(64, 200_000, 5_000),
                   shape(96, 250_000, 6_250),
                   shape(192, 500_000, 12_500),
                   shape(384, 1_000_000, 25_000)))
-          .put("z4m", shapes(shape(48, 125_000, 3_125), shape(192, 500_000, 12_500)))
+          .put("z4m", tiers(shape(48, 125_000, 3_125), shape(192, 500_000, 12_500)))
           .build();
 
   private static final Map<String, Limit> HYPERDISK_EXTREME_LIMITS_BY_NAME =
@@ -521,19 +524,19 @@ public final class GCPDiskLimits {
 
   private static final Map<String, NavigableMap<Integer, Tier>> HYPERDISK_EXTREME_METAL_LIMITS =
       ImmutableMap.<String, NavigableMap<Integer, Tier>>builder()
-          .put("c3", shapes(shape(192, 500_000, 10_000)))
-          .put("c4", shapes(shape(288, 500_000, 10_000)))
-          .put("c4a", shapes(shape(96, 350_000, 5_000)))
-          .put("x4", shapes(shape(480, 400_000, 10_000), shape(960, 400_000, 10_000)))
+          .put("c3", tiers(shape(192, 500_000, 10_000)))
+          .put("c4", tiers(shape(288, 500_000, 10_000)))
+          .put("c4a", tiers(shape(96, 350_000, 5_000)))
+          .put("x4", tiers(shape(480, 400_000, 10_000), shape(960, 400_000, 10_000)))
           .put(
               "x5",
-              shapes(
+              tiers(
                   shape(688, 1_000_000, 25_000),
                   shape(1376, 1_000_000, 25_000),
                   shape(2064, 1_000_000, 25_000)))
-          .put("z3", shapes(shape(192, 500_000, 10_000)))
-          .put("z4d", shapes(shape(384, 1_000_000, 25_000)))
-          .put("z4m", shapes(shape(192, 500_000, 12_500)))
+          .put("z3", tiers(shape(192, 500_000, 10_000)))
+          .put("z4d", tiers(shape(384, 1_000_000, 25_000)))
+          .put("z4m", tiers(shape(192, 500_000, 12_500)))
           .build();
 
   @VisibleForTesting
@@ -570,9 +573,8 @@ public final class GCPDiskLimits {
 
   private GCPDiskLimits() {}
 
-  public static Map<StorageType, BaselineDiskLimits> forAllStorageTypes(
-      String instanceTypeCode, int numCores) {
-    Map<StorageType, BaselineDiskLimits> result = new EnumMap<>(StorageType.class);
+  public static List<BaselineDiskLimit> forAllStorageTypes(String instanceTypeCode, int numCores) {
+    List<BaselineDiskLimit> result = new ArrayList<>();
     if (StringUtils.isBlank(instanceTypeCode)) {
       return result;
     }
@@ -584,7 +586,11 @@ public final class GCPDiskLimits {
     for (StorageType storageType : STORAGE_TYPES) {
       Limit limit = lookup(storageType, code, series, numCores);
       if (limit != null) {
-        result.put(storageType, limit.toBaselineDiskLimits());
+        BaselineDiskLimit baseline = new BaselineDiskLimit();
+        baseline.storageType = storageType;
+        baseline.throughputMBps = limit.throughputMiBps * BYTES_PER_MIB / BYTES_PER_MB;
+        baseline.iops = limit.iops;
+        result.add(baseline);
       }
     }
     return result;
@@ -603,10 +609,8 @@ public final class GCPDiskLimits {
   }
 
   /**
-   * Limits of the row that covers the vCPU count, or null when no row does. The rows of a series
-   * need not abut: a table written one row per vCPU count leaves every count between two rows
-   * uncovered, and even a table of ranges can skip counts, as n4 does between its "Custom N4 types
-   * with 10 to 14 vCPUs" and "n4-*-16" rows.
+   * Returns the limit from the row whose vCPU range contains numCores, or null when the count is
+   * outside every row (including gaps between published sizes).
    */
   private static Limit inRow(NavigableMap<Integer, Tier> rows, int numCores) {
     if (rows == null) {
@@ -620,17 +624,20 @@ public final class GCPDiskLimits {
   }
 
   /**
-   * Sets the limits of each storage type on the details. The instance-wide fields stay null: a GCP
-   * baseline depends on the disk type, so readers use baselineDiskLimitsByStorageType. Returns
-   * false if the instance type has no published limits.
+   * Sets one entry per storage type on the details. There is no entry without a storage type,
+   * because a GCP baseline depends on the disk type. Returns false if the instance type has no
+   * published limits.
    */
   public static boolean setLimits(
       InstanceTypeDetails details, String instanceTypeCode, int numCores) {
-    Map<StorageType, BaselineDiskLimits> limits = forAllStorageTypes(instanceTypeCode, numCores);
-    details.baselineDiskThroughputMBps = null;
-    details.baselineDiskIops = null;
-    details.baselineDiskLimitsByStorageType = limits.isEmpty() ? null : limits;
-    return !limits.isEmpty();
+    try {
+      List<BaselineDiskLimit> limits = forAllStorageTypes(instanceTypeCode, numCores);
+      details.baselineDiskLimits = limits.isEmpty() ? null : limits;
+      return !limits.isEmpty();
+    } catch (Exception e) {
+      log.warn("Failed to set disk limits of instance type {}", instanceTypeCode, e);
+      return false;
+    }
   }
 
   static class Limit {
@@ -641,19 +648,11 @@ public final class GCPDiskLimits {
       this.iops = iops;
       this.throughputMiBps = throughputMiBps;
     }
-
-    BaselineDiskLimits toBaselineDiskLimits() {
-      BaselineDiskLimits limits = new BaselineDiskLimits();
-      limits.throughputMBps = throughputMiBps * BYTES_PER_MIB / BYTES_PER_MB;
-      limits.iops = iops;
-      return limits;
-    }
   }
 
   /**
-   * One row of a table, covering the vCPU counts from minVcpus to maxVcpus. A row Google writes as
-   * a range, such as n2's "8-15", spans several counts; a row it writes for a single count, such as
-   * c4-*-24, has the same value for both bounds.
+   * One entry from the GCP instance disk limit table: {@code numCores} in {@code [minVcpus,
+   * maxVcpus]} uses {@code limit}.
    */
   static class Tier {
     final int minVcpus;
@@ -685,9 +684,5 @@ public final class GCPDiskLimits {
       result.put(row.minVcpus, row);
     }
     return result;
-  }
-
-  private static NavigableMap<Integer, Tier> shapes(Tier... rows) {
-    return tiers(rows);
   }
 }
