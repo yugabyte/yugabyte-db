@@ -1080,10 +1080,14 @@ public class TaskExecutor {
         if (shouldRun()) {
           TaskInfo.updateInTxn(getTaskUUID(), tf -> tf.setTaskState(TaskInfo.State.Running));
           log.debug("Invoking run() of task {}", task.getName());
-          task.run();
+          if (task.maybeDryRun()) {
+            log.debug("Task had dry run, skipping invoking run");
+          } else {
+            task.run();
+          }
         } else {
           isTaskSkipped = true;
-          log.info("Skipping task {} beause it is set to not run", getTaskInfo());
+          log.info("Skipping task {} because it is set to not run", getTaskInfo());
         }
       } catch (Throwable e) {
         t = e;

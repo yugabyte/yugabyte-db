@@ -131,10 +131,6 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
     Universe universe = null;
     String errorMessage = null;
     try {
-      if (maybeRunOnlyPrechecks()) {
-        return;
-      }
-
       // Skip optimistic version check; universe is already in a failed edit state.
       taskParams().expectedUniverseVersion = -1;
       universe =

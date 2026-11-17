@@ -99,9 +99,6 @@ public class RollbackEditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   public void run() {
     log.info("Running {}", getName());
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     Universe universe = null;
     try {
       // Universe is already in a failed-edit state; skip the optimistic version check.

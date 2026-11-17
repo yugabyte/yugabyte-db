@@ -79,10 +79,6 @@ public class RollbackAddNodeToUniverse extends UniverseDefinitionTaskBase {
     Universe universe = null;
     String errorMessage = null;
     try {
-      if (maybeRunOnlyPrechecks()) {
-        return;
-      }
-
       taskParams().expectedUniverseVersion = -1;
       universe =
           lockAndFreezeUniverseForUpdate(
