@@ -181,9 +181,6 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   public void run() {
     Throwable th = null;
-    if (maybeRunOnlyPrechecks()) {
-      return;
-    }
     // Recorded before any planning: planning can fail, and a retry reads a missing stage as params
     // from a YBA build without masterMoveStage (see editCluster).
     Cluster paramsPrimaryCluster = taskParams().getPrimaryCluster();

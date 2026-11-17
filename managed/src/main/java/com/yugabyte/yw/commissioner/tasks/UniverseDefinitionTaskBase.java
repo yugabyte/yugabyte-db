@@ -665,9 +665,9 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   }
 
   @Override
-  protected boolean maybeRunOnlyPrechecks() {
+  public boolean maybeDryRun() {
     try {
-      return super.maybeRunOnlyPrechecks();
+      return super.maybeDryRun();
     } finally {
       releaseReservedNodes();
     }

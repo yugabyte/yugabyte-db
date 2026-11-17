@@ -59,6 +59,15 @@ public interface ITask extends Runnable {
   }
 
   /**
+   * If the task supports dry run (based on task params), returning true means that we skip
+   * calling run() method.
+   * @return
+   */
+  default boolean maybeDryRun() {
+    return false;
+  }
+
+  /**
    * Invoked when the current task fails.
    *
    * @param taskInfo details of the failed task
