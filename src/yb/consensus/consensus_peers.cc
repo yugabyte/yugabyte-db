@@ -49,6 +49,7 @@
 
 #include "yb/rpc/periodic.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/rpc/thread_per_core.h"
 
 #include "yb/tablet/tablet_error.h"
 #include "yb/tserver/tserver_error.h"
@@ -271,6 +272,8 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
   auto detach_token = dist_trace::DetachTraceContext();
   auto retain_self = shared_from_this();
   DCHECK(performing_update_mutex_.is_locked()) << "Cannot send request";
+  // peer_lock_ is held while RequestForPeer may read the WAL from disk.
+  coro::ScopedFiberNoPark no_park;
 
   auto performing_update_lock = LockPerformingUpdate(std::adopt_lock);
   auto processing_lock = StartProcessingUnlocked();
@@ -438,6 +441,7 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
   processing_lock.unlock();
   performing_update_lock.release();
   controller_.set_invoke_callback_mode(rpc::InvokeCallbackMode::kThreadPoolHigh);
+  controller_.set_callback_on_shard_fiber(rpc::ThreadPerCoreEnabled());
   last_rpc_start_time_.store(CoarseMonoClock::now(), std::memory_order_release);
   proxy_->UpdateAsync(update_request_, trigger_mode, update_response_, &controller_,
                       std::bind(&Peer::ProcessResponse, retain_self, trace));

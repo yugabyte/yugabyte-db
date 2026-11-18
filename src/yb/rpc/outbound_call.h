@@ -425,6 +425,9 @@ class OutboundCall : public RpcCall {
 
   virtual bool is_local() const { return false; }
 
+  // Must be called before the call is queued.
+  void set_callback_on_shard_fiber(bool value) { callback_on_shard_fiber_ = value; }
+
   // Returns true if the callback has been triggered, e.g. by transitioning the call to a final
   // state.
   bool callback_triggered() const {
@@ -532,6 +535,7 @@ class OutboundCall : public RpcCall {
 
   ResponseCallback callback_;
   ThreadPool* const callback_thread_pool_;
+  bool callback_on_shard_fiber_ = false;
   const std::shared_ptr<OutboundCallMetrics> outbound_call_metrics_;
   const std::shared_ptr<RpcMetrics> rpc_metrics_;
   const std::shared_ptr<const OutboundMethodMetrics> method_metrics_;

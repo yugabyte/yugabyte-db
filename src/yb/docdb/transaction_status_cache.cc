@@ -170,9 +170,12 @@ Result<TransactionStatusCache::GetCommitDataResult> TransactionStatusCache::DoGe
       if (!txn_status_result.status().IsTryAgain()) {
         return std::move(txn_status_result.status());
       }
-      if (!waiter.Wait()) {
+      // Same as waiter.Wait(), but parks the fiber on a thread-per-core shard.
+      if (waiter.ExpiredNow()) {
         return StatusWaitTimedOut(transaction_id);
       }
+      waiter.NextAttempt();
+      coro::SleepFiber(waiter.DelayForNow());
     } else {
       YB_LOG_EVERY_N_SECS(WARNING, 10)
                 << "TXN: " << transaction_id << ": Timed out waiting txn status, waited: "

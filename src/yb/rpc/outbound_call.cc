@@ -70,6 +70,8 @@
 #include "yb/util/status_format.h"
 #include "yb/util/thread_restrictions.h"
 #include "yb/util/tostring.h"
+#include "yb/util/coro/executor.h"
+#include "yb/util/coro/fiber.h"
 #include "yb/util/trace.h"
 #include "yb/util/tsan_util.h"
 
@@ -574,6 +576,16 @@ void OutboundCall::InvokeCallback(std::optional<CoarseTimePoint> now_optional) {
 
   LOG_IF_WITH_PREFIX(DFATAL, !IsFinished())
       << "Invoking callback on an unfinished OutboundCall: " << DebugString();
+
+  if (callback_thread_pool_ && callback_on_shard_fiber_) {
+    auto* executor = coro::CurrentExecutor();
+    if (executor && executor->SupportsFibers()) {
+      coro::Fiber::Start(executor, [self = shared_from(this), now] {
+        self->InvokeCallbackSync(now);
+      });
+      return;
+    }
+  }
 
   if (callback_thread_pool_) {
     callback_task_.SetOutboundCall(shared_from(this));

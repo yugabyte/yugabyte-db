@@ -129,6 +129,11 @@ class RpcController {
   void set_deadline(CoarseTimePoint deadline);
 
   void set_allow_local_calls_in_curr_thread(bool al) { allow_local_calls_in_curr_thread_ = al; }
+
+  // When the response of an async call arrives on a thread-per-core shard, run the callback on a
+  // fiber on that shard instead of the thread pool chosen by invoke_callback_mode.
+  void set_callback_on_shard_fiber(bool value) { callback_on_shard_fiber_ = value; }
+  bool callback_on_shard_fiber() const { return callback_on_shard_fiber_; }
   bool allow_local_calls_in_curr_thread() const { return allow_local_calls_in_curr_thread_; }
 
   // Sets where to invoke callback on receiving response to the async call.
@@ -194,6 +199,7 @@ class RpcController {
   // Once the call is sent, it is tracked here.
   OutboundCallPtr call_;
   bool allow_local_calls_in_curr_thread_ = false;
+  bool callback_on_shard_fiber_ = false;
   InvokeCallbackMode invoke_callback_mode_ = InvokeCallbackMode::kThreadPoolNormal;
 
   std::unique_ptr<Sidecars> outbound_sidecars_;

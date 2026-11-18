@@ -222,6 +222,7 @@ void Proxy::AsyncRemoteCall(
       context_->rpc_metrics(), std::move(callback),
       GetCallbackThreadPool(force_run_callback_on_reactor, controller->invoke_callback_mode()),
       send_metadata ? context_->metadata_serializer_factory() : nullptr));
+  controller->call_->set_callback_on_shard_fiber(controller->callback_on_shard_fiber());
   if (!PrepareCall(req, controller)) {
     return;
   }
