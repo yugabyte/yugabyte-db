@@ -817,8 +817,24 @@ bool Reactor::RunQueuedWork() {
     ++executed;
   }
   run_queue_items_executed_.fetch_add(executed, std::memory_order_relaxed);
+  FlushDeferredConnections();
   ArmFiberTimer(coro::RunDueFiberTimers());
   return !run_queue_.empty();
+}
+
+void Reactor::DeferConnectionFlush(ConnectionPtr connection) {
+  deferred_flushes_.push_back(std::move(connection));
+}
+
+void Reactor::FlushDeferredConnections() {
+  if (deferred_flushes_.empty()) {
+    return;
+  }
+  auto connections = std::move(deferred_flushes_);
+  deferred_flushes_.clear();
+  for (const auto& connection : connections) {
+    connection->FlushDeferredWrites();
+  }
 }
 
 void Reactor::ArmFiberTimer(std::chrono::steady_clock::time_point deadline) {
@@ -856,6 +872,7 @@ void Reactor::CloseRunQueues() {
     for (const auto& item : items) {
       ExecuteRunItem(item);
     }
+    FlushDeferredConnections();
     coro::RunDueFiberTimers();
     if (items.empty()) {
       std::this_thread::sleep_for(1ms);

@@ -184,6 +184,9 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
   // returns the connection's shutdown status.
   Status OutboundQueued() ON_REACTOR_THREAD EXCLUDES(outbound_data_queue_mtx_);
 
+  // Writes what shard fibers queued during this reactor iteration (see QueueOutboundData).
+  void FlushDeferredWrites() ON_REACTOR_THREAD EXCLUDES(outbound_data_queue_mtx_);
+
   // An incoming packet has completed on the client side. This parses the
   // call response, looks up the CallAwaitingResponse, and calls the
   // client callback.
@@ -357,6 +360,9 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
   std::atomic<CoarseTimePoint> last_activity_time_{CoarseTimePoint::min()};
 
   std::atomic<bool> queued_destroy_connection_{false};
+
+  // Reactor thread only: a deferred write is registered with the reactor.
+  bool flush_pending_ = false;
 
   std::atomic<bool> shutdown_initiated_{false};
   std::atomic<bool> shutdown_completed_{false};

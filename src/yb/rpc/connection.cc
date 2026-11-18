@@ -49,6 +49,7 @@
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/util/string_util.h"
@@ -78,6 +79,10 @@ DEFINE_test_flag(double, simulated_failure_to_send_call_probability, 0.0,
 
 DEFINE_test_flag(bool, disable_connection_timeout, false,
     "If true, disable connection timeout handling.");
+
+DEFINE_RUNTIME_bool(rpc_coalesce_shard_fiber_writes, true,
+    "With --tserver_thread_per_core, data queued by fibers on a connection's own reactor is "
+    "written once per reactor iteration instead of once per response.");
 
 namespace yb::rpc {
 
@@ -238,6 +243,11 @@ Status Connection::OutboundQueued() {
     ScheduleDestroyConnection(status);
   }
   return status;
+}
+
+void Connection::FlushDeferredWrites() {
+  flush_pending_ = false;
+  WARN_NOT_OK(OutboundQueued(), "Deferred write failed");
 }
 
 void Connection::HandleTimeout(int revents) {
@@ -570,11 +580,18 @@ Status Connection::QueueOutboundData(OutboundDataPtr outbound_data) {
   CHECK_NOTNULL(outbound_data);
   if (reactor_->IsCurrentThread()) {
     ReactorThreadRoleGuard guard;
-    auto result = DoQueueOutboundData(std::move(outbound_data), /* batch */ false);
-    if (result.ok()) {
-      return Status::OK();
+    // A shard fiber's response is written after the shard's runnable fibers have run, so the
+    // responses of one reactor iteration share a write.
+    const bool defer = coro::InFiber() && FLAGS_rpc_coalesce_shard_fiber_writes;
+    auto result = DoQueueOutboundData(std::move(outbound_data), /* batch */ defer);
+    if (!result.ok()) {
+      return result.status();
     }
-    return result.status();
+    if (defer && !flush_pending_) {
+      flush_pending_ = true;
+      reactor_->DeferConnectionFlush(shared_from_this());
+    }
+    return Status::OK();
   }
 
   bool was_empty;

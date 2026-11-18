@@ -187,6 +187,10 @@ class Reactor {
   // object after this, but callers should assume that it _may_ be deleted by this call.
   void DestroyConnection(Connection *conn, const Status &conn_status) ON_REACTOR_THREAD;
 
+  // Writes `connection`'s queued data once the fibers currently runnable on this shard have run,
+  // so responses queued by several fibers go out in one write.
+  void DeferConnectionFlush(ConnectionPtr connection) ON_REACTOR_THREAD;
+
   // Queue a new call to be sent. If the reactor is already shut down, marks
   // the call as failed.
   void QueueOutboundCall(OutboundCallPtr call)
@@ -267,6 +271,7 @@ class Reactor {
   // Runs queued coroutines and posted tasks; the event loop's pre-block hook. Returns true if work
   // remains, so the loop polls instead of blocking.
   bool RunQueuedWork() ON_REACTOR_THREAD;
+  void FlushDeferredConnections() ON_REACTOR_THREAD;
 
   // Makes the loop wake up by `deadline` to run fiber timers.
   void ArmFiberTimer(std::chrono::steady_clock::time_point deadline) ON_REACTOR_THREAD;
@@ -495,6 +500,7 @@ class Reactor {
   ShardExecutor executor_{this};
 
   std::deque<RunItem> run_queue_ GUARDED_BY_REACTOR_THREAD;
+  std::vector<ConnectionPtr> deferred_flushes_ GUARDED_BY_REACTOR_THREAD;
 
   simple_spinlock remote_run_queue_mtx_;
   std::vector<RunItem> remote_run_queue_ GUARDED_BY(remote_run_queue_mtx_);
