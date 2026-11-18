@@ -31,6 +31,7 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/callsite_profiling.h"
+#include "yb/util/coro/fiber.h"
 #include "yb/util/coro/fiber_wait.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/flags.h"
@@ -218,7 +219,7 @@ Status PreparerImpl::Submit(OperationDriver* operation_driver) {
   if (PREDICT_FALSE(RandomActWithProbability(FLAGS_TEST_simulate_preparer_skips_run))) {
     return Status::OK();
   }
-  if (coro::OnFiber()) {
+  if (coro::OnFiberInlineOk()) {
     // Thread-per-core: prepare and replicate on the calling shard fiber instead of waking a
     // prepare thread. running_ keeps it exclusive with a pool-run Run().
     Run();

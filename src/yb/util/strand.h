@@ -106,15 +106,21 @@ class Strand : public ThreadSubPoolBase,
   // to this cgroup before processing queued StrandTasks.
   void SetTaskCgroup(Cgroup* cgroup);
 
+  // When the strand becomes busy from a thread-per-core shard, drain it on a fiber of that shard
+  // instead of waking a thread pool worker.
+  void set_run_on_shard_fiber(bool value) { run_on_shard_fiber_ = value; }
+
   void TEST_BusyWait();
 
  private:
   void AbortTasks() override;
+  void RunOnShardFiber();
 
   class Task;
   friend class Task;
 
   std::unique_ptr<Task> task_;
+  bool run_on_shard_fiber_ = false;
 };
 
 } // namespace yb

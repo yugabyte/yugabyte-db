@@ -526,6 +526,22 @@ ScopedFiberNoPark::~ScopedFiberNoPark() {
   --no_park_depth;
 }
 
+bool OnFiberInlineOk() {
+  return OnFiber() && current_fiber->no_inline_depth_ == 0;
+}
+
+ScopedFiberNoInline::ScopedFiberNoInline() : fiber_(current_fiber) {
+  if (fiber_) {
+    ++fiber_->no_inline_depth_;
+  }
+}
+
+ScopedFiberNoInline::~ScopedFiberNoInline() {
+  if (fiber_) {
+    --fiber_->no_inline_depth_;
+  }
+}
+
 namespace {
 
 // A token plus the fiber reference it holds, so a waker can always call Wake() on the fiber.

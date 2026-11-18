@@ -406,6 +406,39 @@ TEST_F(FiberTest, NoParkScope) {
   });
 }
 
+// The no-inline scope belongs to the fiber: another fiber that runs on the same thread while the
+// first is parked inside the scope may still run work inline.
+TEST_F(FiberTest, NoInlineScopeFollowsFiber) {
+  TestShard shard;
+  ASSERT_FALSE(OnFiberInlineOk());
+  std::promise<FiberWaitTokenPtr> token_promise;
+  CountDownLatch done(1);
+  std::atomic<bool> inline_ok_in_scope{true};
+  std::atomic<bool> inline_ok_after_park{true};
+  std::atomic<bool> inline_ok_after_scope{false};
+  Fiber::Start(&shard, [&] {
+    {
+      ScopedFiberNoInline no_inline;
+      inline_ok_in_scope = OnFiberInlineOk();
+      auto token = NewFiberWaitToken();
+      token_promise.set_value(token);
+      ParkFiber(token);
+      inline_ok_after_park = OnFiberInlineOk();
+    }
+    inline_ok_after_scope = OnFiberInlineOk();
+    done.CountDown();
+  });
+  auto token = token_promise.get_future().get();
+  std::atomic<bool> other_inline_ok{false};
+  shard.RunOnFiberAndWait([&] { other_inline_ok = OnFiberInlineOk(); });
+  ASSERT_TRUE(other_inline_ok);
+  token->Wake();
+  done.Wait();
+  ASSERT_FALSE(inline_ok_in_scope);
+  ASSERT_FALSE(inline_ok_after_park);
+  ASSERT_TRUE(inline_ok_after_scope);
+}
+
 TEST_F(FiberTest, BlockingFileIoOnFiber) {
   TestShard shard;
   auto path = GetTestPath("fiber_io");

@@ -14,6 +14,8 @@
 
 #include <thread>
 
+#include "yb/util/coro/executor.h"
+#include "yb/util/coro/fiber.h"
 #include "yb/util/dist_trace.h"
 #include "yb/util/flags.h"
 #include "yb/util/scope_exit.h"
@@ -129,6 +131,13 @@ bool Strand::Enqueue(StrandTask* task) {
   return EnqueueHelper([this, task](bool ok) {
     if (ok) {
       if (task_->Enqueue(task)) {
+        if (run_on_shard_fiber_) {
+          auto* executor = coro::CurrentExecutor();
+          if (executor && executor->SupportsFibers()) {
+            RunOnShardFiber();
+            return true;
+          }
+        }
         // The Done method will handle the failure to enqueue.
         thread_pool_.Enqueue(task_.get());
       }
@@ -192,6 +201,28 @@ void Strand::Task::Done(const Status& status) {
     }
     break;
   }
+}
+
+void Strand::RunOnShardFiber() {
+  // Same contract as a pool worker: run only while the strand's run token is alive, so Shutdown
+  // waits for this drain.
+  ThreadPoolTask* task = task_.get();
+  coro::Fiber::Start(coro::CurrentExecutor(), [task] {
+    std::shared_ptr<void> run_token;
+    if (task->run_token()) {
+      run_token = task->run_token()->lock();
+      if (!run_token) {
+        task->Done(STATUS(ServiceUnavailable, "Strand is shutting down"));
+        return;
+      }
+    }
+    // Strand tasks may hold locks across code that would otherwise run nested work inline, e.g. the
+    // Raft observers strand applies operations under the update lock, and a leader-side apply that
+    // replicates a follow-up operation inline would wait on that same lock forever.
+    coro::ScopedFiberNoInline no_inline;
+    task->Run();
+    task->Done(Status::OK());
+  });
 }
 
 void Strand::SetTaskCgroup(Cgroup* cgroup) {

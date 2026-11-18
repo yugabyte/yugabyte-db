@@ -79,6 +79,8 @@ class Fiber {
 
  private:
   friend struct FiberAccess;
+  friend class ScopedFiberNoInline;
+  friend bool OnFiberInlineOk();
 
   enum class State : uint8_t {
     kRunning,      // Runnable, running, or about to park.
@@ -138,6 +140,8 @@ class Fiber {
   Trace* saved_trace_ = nullptr;
   std::shared_ptr<void> saved_wait_state_;
   std::array<void*, kMaxFiberLocals> locals_{};
+
+  int no_inline_depth_ = 0;
   std::array<void*, kMaxFiberLocals> saved_locals_{};
 
   // Sanitizer bookkeeping.
@@ -146,6 +150,26 @@ class Fiber {
   [[maybe_unused]] size_t asan_caller_size_ = 0;
   [[maybe_unused]] void* tsan_fiber_ = nullptr;
   [[maybe_unused]] void* tsan_caller_ = nullptr;
+};
+
+// OnFiber(), and the calling fiber is not inside a ScopedFiberNoInline. Code that would run nested
+// work inline on the calling fiber (e.g. the leader Preparer replicating new operations) checks
+// this instead of OnFiber().
+bool OnFiberInlineOk();
+
+// Within its scope the calling fiber hands nested work off instead of running it inline, because it
+// may hold locks that work takes (a strand drain applies Raft operations under the update lock).
+// Unlike a thread-local, it follows the fiber across parks.
+class ScopedFiberNoInline {
+ public:
+  ScopedFiberNoInline();
+  ~ScopedFiberNoInline();
+
+  ScopedFiberNoInline(const ScopedFiberNoInline&) = delete;
+  void operator=(const ScopedFiberNoInline&) = delete;
+
+ private:
+  Fiber* const fiber_;
 };
 
 // co_await RunOnFiber(func): runs synchronous `func` on a fiber on the current executor's thread;

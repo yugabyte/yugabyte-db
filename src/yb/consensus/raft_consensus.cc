@@ -59,6 +59,7 @@
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/periodic.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/rpc/thread_per_core.h"
 
 #include "yb/server/clock.h"
 
@@ -415,6 +416,11 @@ shared_ptr<RaftConsensus> RaftConsensus::Create(
   auto rpc_factory = std::make_unique<RpcPeerProxyFactory>(
     messenger, proxy_cache, local_peer_pb.cloud_info());
 
+  auto observers_strand = std::make_unique<rpc::Strand>(raft_notifications_pool);
+  // Majority-replicated notifications (and the leader-side apply they trigger) run on the shard
+  // that processed the peer response.
+  observers_strand->set_run_on_shard_fiber(rpc::ThreadPerCoreEnabled());
+
   // The message queue that keeps track of which operations need to be replicated
   // where.
   auto queue = std::make_unique<PeerMessageQueue>(
@@ -426,7 +432,7 @@ shared_ptr<RaftConsensus> RaftConsensus::Create(
       options.tablet_id,
       clock,
       consensus_context,
-      std::make_unique<rpc::Strand>(raft_notifications_pool));
+      std::move(observers_strand));
 
   DCHECK(local_peer_pb.has_permanent_uuid());
   const string& peer_uuid = local_peer_pb.permanent_uuid();
