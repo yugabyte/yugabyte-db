@@ -2236,6 +2236,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   friend class VerifyDdlTransactionTask;
   friend class ObjectLockLoader;
   friend class CdcsdkPublicationDdlStateLoader;
+  friend class ClusterLoadBalancer;
 
   FRIEND_TEST(yb::MasterPartitionedTest, VerifyOldLeaderStepsDown);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasWithoutPlacementBlocks);
