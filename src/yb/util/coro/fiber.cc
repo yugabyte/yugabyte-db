@@ -256,6 +256,8 @@ struct FiberAccess {
 
   static void Wake(Fiber* fiber) { fiber->Wake(); }
   static void SwitchOut(Fiber* fiber) { fiber->SwitchOut(); }
+  static void Ref(Fiber* fiber) { fiber->Ref(); }
+  static void Unref(Fiber* fiber) { fiber->Unref(); }
 
   static Fiber* TokenFiber(const FiberWaitToken& token) { return token.fiber_; }
   static std::atomic<bool>& Woken(FiberWaitToken& token) { return token.woken_; }
@@ -304,13 +306,25 @@ Fiber::Fiber(Executor* executor, Function function)
     : function_(std::move(function)), executor_(executor) {}
 
 Fiber::~Fiber() {
+  DCHECK(stack_base_ == nullptr) << "Fiber destroyed before it finished";
+}
+
+void Fiber::Unref() {
+  if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    delete this;
+  }
+}
+
+void Fiber::ReleaseStack() {
   if (stack_base_) {
     stack_pool.Put(stack_base_, stack_size_);
+    stack_base_ = nullptr;
     --live_fibers;
   }
 #if defined(YB_CORO_TSAN)
   if (tsan_fiber_) {
     __tsan_destroy_fiber(tsan_fiber_);
+    tsan_fiber_ = nullptr;
   }
 #endif
 }
@@ -361,7 +375,8 @@ void Fiber::ResumeTask::Run() {
 void Fiber::ResumeTask::Done(const Status& status) {
   LOG_IF(DFATAL, !status.ok()) << "Fiber resume dropped: " << status;
   if (fiber_->finished_) {
-    delete fiber_;
+    fiber_->ReleaseStack();
+    fiber_->Unref();
   }
 }
 
@@ -511,9 +526,25 @@ ScopedFiberNoPark::~ScopedFiberNoPark() {
   --no_park_depth;
 }
 
+namespace {
+
+// A token plus the fiber reference it holds, so a waker can always call Wake() on the fiber.
+struct FiberWaitTokenHolder {
+  explicit FiberWaitTokenHolder(Fiber* fiber) : token(fiber), fiber(fiber) {
+    FiberAccess::Ref(fiber);
+  }
+  ~FiberWaitTokenHolder() { FiberAccess::Unref(fiber); }
+
+  FiberWaitToken token;
+  Fiber* const fiber;
+};
+
+} // namespace
+
 FiberWaitTokenPtr NewFiberWaitToken() {
   DCHECK(current_fiber != nullptr);
-  return std::make_shared<FiberWaitToken>(current_fiber);
+  auto holder = std::make_shared<FiberWaitTokenHolder>(current_fiber);
+  return FiberWaitTokenPtr(holder, &holder->token);
 }
 
 bool FiberWaitToken::Wake() {

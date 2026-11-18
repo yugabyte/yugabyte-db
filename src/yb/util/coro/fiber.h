@@ -100,6 +100,14 @@ class Fiber {
   Fiber(Executor* executor, Function function);
   ~Fiber();
 
+  // The object is shared by the fiber itself and its wait tokens: a waker may still be inside
+  // Wake() when the fiber, having seen its token woken, finishes.
+  void Ref() { refs_.fetch_add(1, std::memory_order_relaxed); }
+  void Unref();
+
+  // Runs on the fiber's thread once it finished: returns the stack to the thread's pool.
+  void ReleaseStack();
+
   // Runs on the executor thread, outside any fiber: switches into the fiber until it parks or
   // finishes.
   void RunSlice();
@@ -115,6 +123,7 @@ class Fiber {
   Function function_;
   Executor* const executor_;
   ResumeTask resume_task_{this};
+  std::atomic<int> refs_{1};
   std::atomic<State> state_{State::kRunning};
   bool finished_ = false;
 
