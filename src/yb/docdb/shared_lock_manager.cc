@@ -32,6 +32,7 @@
 #include "yb/dockv/intent.h"
 
 #include "yb/util/callsite_profiling.h"
+#include "yb/util/coro/fiber_cv.h"
 #include "yb/util/logging.h"
 #include "yb/util/ref_cnt_buffer.h"
 #include "yb/util/scope_exit.h"
@@ -45,7 +46,9 @@ using dockv::IntentTypeSet;
 struct SharedLockedBatchEntry {
   // Taken only for short duration, with no blocking wait.
   mutable std::mutex mutex;
-  std::condition_variable cond_var;
+  // A contended row lock is held until the holder's write replicates, which on a thread-per-core
+  // shard may need the waiter's own shard, so waits park the fiber instead of blocking the shard.
+  coro::FiberCondVar cond_var;
 
   // Refcounting for garbage collection. Can only be used while the global mutex is locked.
   // Global mutex resides in lock manager and covers this field for all LockBatchEntries.
