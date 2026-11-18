@@ -54,6 +54,7 @@
 #include "yb/tserver/tserver_error.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/dist_trace.h"
 #include "yb/util/fault_injection.h"
 #include "yb/util/flags.h"
@@ -228,6 +229,16 @@ Status Peer::SignalRequest(RequestTriggerMode trigger_mode) {
     }
 
     using_thread_pool_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  if (coro::OnFiber()) {
+    // Thread-per-core: build and send the request on the calling shard fiber instead of waking a
+    // raft pool thread; the RPC itself is asynchronous. using_thread_pool_ only covers the hand-off
+    // (Close() waits for it while holding peer_lock_, which SendNextRequest takes), so drop it
+    // first. SendNextRequest adopts the lock.
+    using_thread_pool_.fetch_sub(1, std::memory_order_acq_rel);
+    performing_update_lock.release();
+    SendNextRequest(trigger_mode);
+    return Status::OK();
   }
   auto status = raft_pool_token_->SubmitFunc(
       std::bind(&Peer::SendNextRequest, shared_from_this(), trigger_mode));
