@@ -217,6 +217,30 @@ TEST_F(FiberTest, LateWakeDoesNotResumeLaterPark) {
   });
 }
 
+// A token woken before its park leaves a pending wake on the fiber; the next park must still wait
+// for its own token.
+TEST_F(FiberTest, EarlyWakeDoesNotEndNextPark) {
+  TestShard shard;
+  std::promise<FiberWaitTokenPtr> second_promise;
+  CountDownLatch done(1);
+  std::atomic<bool> second_returned_early{false};
+  Fiber::Start(&shard, [&] {
+    auto first = NewFiberWaitToken();
+    std::thread([first] { first->Wake(); }).join();
+    ASSERT_TRUE(ParkFiber(first));
+    auto second = NewFiberWaitToken();
+    second_promise.set_value(second);
+    ParkFiber(second);
+    second_returned_early = !second->woken();
+    done.CountDown();
+  });
+  auto second = second_promise.get_future().get();
+  ASSERT_FALSE(done.WaitFor(50ms));
+  second->Wake();
+  done.Wait();
+  ASSERT_FALSE(second_returned_early);
+}
+
 TEST_F(FiberTest, FiberCondVar) {
   TestShard shard;
   std::mutex mutex;

@@ -547,7 +547,11 @@ bool ParkFiber(const FiberWaitTokenPtr& token, std::chrono::steady_clock::time_p
     timer_armed = true;
   }
 
-  FiberAccess::SwitchOut(fiber);
+  // A wake that belonged to an earlier park (its token was woken just before that park returned)
+  // can resume the fiber once more; only this token's wake or timeout ends the park.
+  do {
+    FiberAccess::SwitchOut(fiber);
+  } while (!token->woken());
 
   if (timer_armed) {
     fiber_timers.erase(timer);
