@@ -1,6 +1,6 @@
 --
 -- See yb_merge_scan_schedule for details about the test.  Tests merge scan
--- with collation mismatches between the clause and the index column.
+-- with collation mismatches.
 --
 \getenv abs_srcdir PG_ABS_SRCDIR
 \set filename :abs_srcdir '/yb_commands/merge_scan_setup.sql'
@@ -37,3 +37,41 @@ SELECT $$COLLATE "POSIX" IN ('0', '1', '2')$$ AS "R3" \gset
 
 -- Cleanup
 DROP INDEX idx;
+
+-- Merge sort columns of an index that holds a column in two collations
+--
+-- coll_sort_tbl_idx holds a in collation "C" and again in "en_US", which order
+-- 'Y' and 'x' differently.  Each stream returns its rows in index order, which
+-- sorts a in "C" and then in "en_US", so the merge must compare each ORDER BY
+-- item on a on the index column in that item's collation.
+SET enable_sort = off;
+SET yb_enable_expression_pushdown = off;
+CREATE TABLE coll_sort_tbl (bkt int, b text COLLATE "C", a text COLLATE "C",
+    ord int);
+CREATE INDEX NONCONCURRENTLY coll_sort_tbl_idx
+    ON coll_sort_tbl (bkt ASC, b ASC, a ASC, a COLLATE "en_US" ASC, ord ASC);
+INSERT INTO coll_sort_tbl VALUES
+    (1, 'x', 'x', 10), (1, 'x', 'x', 30),  -- stream bkt = 1
+    (2, 'x', 'x', 20),                     -- stream bkt = 2
+    (1, 'x', 'Y', 99);                     -- decoy, fails a = b
+ANALYZE coll_sort_tbl;
+
+\set Q1 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_idx) Set(yb_max_merge_scan_streams 0)*/'
+\set Q2 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_idx) Set(yb_max_merge_scan_streams 64)*/'
+
+-- a = b puts a and b in one class in "C", so the index column of a in "C" makes
+-- no pathkey of its own, and the merge must compare the "en_US" item on the
+-- "en_US" index column.  The filter runs after the merge, since expression
+-- pushdown is off.  The decoy fails a = b and comes first in stream bkt = 1 in
+-- "C" order.
+\set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) AND a = b ORDER BY b, a COLLATE "en_US", ord;'
+\i :run_query
+
+-- The ORDER BY sorts on a in both collations.
+\set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) ORDER BY b, a, a COLLATE "en_US", ord;'
+\i :run_query
+
+-- Cleanup
+DROP TABLE coll_sort_tbl;
+RESET yb_enable_expression_pushdown;
+RESET enable_sort;
