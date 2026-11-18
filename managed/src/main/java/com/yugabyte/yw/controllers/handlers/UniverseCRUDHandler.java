@@ -856,7 +856,8 @@ public class UniverseCRUDHandler {
               customer.getUuid(),
               Util.getSingleProviderUUID(taskParams.getPrimaryCluster()),
               defaultRegionUUID);
-      if (!intent.regionList.contains(defaultRegionUUID)) {
+
+      if (!taskParams.getPrimaryCluster().getAllRegionUUIDs().contains(defaultRegionUUID)) {
         throw new PlatformServiceException(
             BAD_REQUEST, "Default region " + defaultRegion + " not in user region list.");
       }
