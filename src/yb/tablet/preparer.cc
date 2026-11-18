@@ -217,6 +217,12 @@ Status PreparerImpl::Submit(OperationDriver* operation_driver) {
   if (PREDICT_FALSE(RandomActWithProbability(FLAGS_TEST_simulate_preparer_skips_run))) {
     return Status::OK();
   }
+  if (coro::OnFiber()) {
+    // Thread-per-core: prepare and replicate on the calling shard fiber instead of waking a
+    // prepare thread. running_ keeps it exclusive with a pool-run Run().
+    Run();
+    return Status::OK();
+  }
   // We flipped running_ from 0 to 1. The previously running thread could go back to doing another
   // iteration, but in that case since we are submitting to a token of a thread pool, only one
   // such thread will be running, the other will be in the queue.

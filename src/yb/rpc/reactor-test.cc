@@ -38,6 +38,7 @@
 #include "yb/rpc/rpc-test-base.h"
 
 #include "yb/util/async_io.h"
+#include "yb/util/coro/fiber.h"
 #include "yb/util/coro/file_io.h"
 #include "yb/util/coro/sync_wait.h"
 #include "yb/util/coro/task.h"
@@ -218,7 +219,7 @@ coro::Task<int> HopAcrossReactors(Messenger* messenger, int rounds) {
   co_return on_expected_thread;
 }
 
-coro::Task<Status> WriteSyncReadBack(std::string path, std::string payload) {
+coro::Task<Status> WriteSyncReadBack(std::string path, std::string payload, bool on_reactor) {
   int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
   if (fd < 0) {
     co_return STATUS_FROM_ERRNO("open", errno);
@@ -235,7 +236,7 @@ coro::Task<Status> WriteSyncReadBack(std::string path, std::string payload) {
         IOError, "written=$0 synced=$1 read=$2 match=$3", written, synced, read,
         read_back == payload);
   }
-  if (FLAGS_rpc_event_loop_backend == "io_uring" && !used_async_io) {
+  if (on_reactor && FLAGS_rpc_event_loop_backend == "io_uring" && !used_async_io) {
     co_return STATUS(IllegalState, "io_uring reactor did not install an AsyncIoBackend");
   }
   co_return Status::OK();
@@ -280,8 +281,88 @@ TEST_F(ReactorTest, PostRunsOnReactorThread) {
 TEST_F(ReactorTest, FileIoOnReactor) {
   auto path = JoinPathSegments(GetTestDataDirectory(), "reactor_file_io");
   ASSERT_OK(coro::SyncWait(
-      WriteSyncReadBack(path, std::string(1 << 20, 'y')), messenger_->reactor(2)->executor()));
-  ASSERT_OK(coro::SyncWait(WriteSyncReadBack(path + ".blocking", "blocking path")));
+      WriteSyncReadBack(path, std::string(1 << 20, 'y'), /* on_reactor= */ true),
+      messenger_->reactor(2)->executor()));
+  ASSERT_OK(coro::SyncWait(
+      WriteSyncReadBack(path + ".blocking", "blocking path", /* on_reactor= */ false)));
+}
+
+// Many fibers per reactor read a file through RunFileIo: with io_uring each read parks its fiber
+// on the shard's ring while the shard runs the other fibers.
+TEST_F(ReactorTest, FibersReadFilesOnShards) {
+  if (!coro::FibersSupported()) {
+    GTEST_SKIP() << "Fibers are not supported on this platform";
+  }
+  auto path = JoinPathSegments(GetTestDataDirectory(), "fiber_reads");
+  constexpr size_t kBlockSize = 4096;
+  constexpr size_t kBlocks = 256;
+  {
+    int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+    ASSERT_GE(fd, 0);
+    for (size_t i = 0; i != kBlocks; ++i) {
+      std::string block(kBlockSize, static_cast<char>('a' + i % 26));
+      ASSERT_EQ(::pwrite(fd, block.data(), block.size(), i * kBlockSize),
+                static_cast<ssize_t>(kBlockSize));
+    }
+    ::close(fd);
+  }
+
+  constexpr int kFibersPerReactor = 64;
+  const auto num_reactors = messenger_->num_reactors();
+  CountDownLatch done(kFibersPerReactor * num_reactors);
+  std::atomic<int> bad_reads{0};
+  std::atomic<int> async_reads{0};
+  for (size_t r = 0; r != num_reactors; ++r) {
+    auto* reactor = messenger_->reactor(r);
+    for (int f = 0; f != kFibersPerReactor; ++f) {
+      coro::Fiber::Start(reactor->executor(), [&, reactor, f] {
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (CurrentAsyncIo() != nullptr) {
+          ++async_reads;
+        }
+        for (size_t i = 0; i != 16; ++i) {
+          auto block_index = (f * 16 + i) % kBlocks;
+          std::string buffer(kBlockSize, '\0');
+          auto read = RunFileIo(
+              AsyncIoOp::kRead, fd, buffer.data(), nullptr, kBlockSize, block_index * kBlockSize);
+          if (read != static_cast<int64_t>(kBlockSize) ||
+              buffer != std::string(kBlockSize, static_cast<char>('a' + block_index % 26)) ||
+              !reactor->IsCurrentThread()) {
+            ++bad_reads;
+          }
+        }
+        ::close(fd);
+        done.CountDown();
+      });
+    }
+  }
+  done.Wait();
+  ASSERT_EQ(bad_reads.load(), 0);
+  if (FLAGS_rpc_event_loop_backend == "io_uring") {
+    ASSERT_EQ(async_reads.load(), kFibersPerReactor * static_cast<int>(num_reactors));
+  }
+}
+
+// A fiber parked on a latch must not stop its reactor from running other work.
+TEST_F(ReactorTest, ParkedFiberKeepsReactorRunning) {
+  if (!coro::FibersSupported()) {
+    GTEST_SKIP() << "Fibers are not supported on this platform";
+  }
+  auto* reactor = messenger_->reactor(0);
+  CountDownLatch release(1);
+  CountDownLatch parked_done(1);
+  coro::Fiber::Start(reactor->executor(), [&] {
+    release.Wait();
+    parked_done.CountDown();
+  });
+  CountDownLatch posted(100);
+  for (int i = 0; i != 100; ++i) {
+    reactor->PostFunctor([&posted] { posted.CountDown(); });
+  }
+  ASSERT_TRUE(posted.WaitFor(10s));
+  ASSERT_EQ(parked_done.count(), 1);
+  release.CountDown();
+  ASSERT_TRUE(parked_done.WaitFor(10s));
 }
 
 } // namespace yb::rpc
