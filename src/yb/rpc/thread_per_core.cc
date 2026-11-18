@@ -27,9 +27,10 @@ DEFINE_NON_RUNTIME_bool(tserver_thread_per_core, false,
 TAG_FLAG(tserver_thread_per_core, advanced);
 
 DEFINE_NON_RUNTIME_string(tserver_thread_per_core_methods,
-    "TabletServerService.Write,TabletServerService.Read,"
+    "TabletServerService.Write,TabletServerService.Read,TabletServerService.UpdateTransaction,"
+    "TabletServerService.GetTransactionStatus,TabletServerService.WaitForAsyncWrite,"
     "ConsensusService.UpdateConsensus,ConsensusService.MultiRaftUpdateConsensus,"
-    "ConsensusService.RequestConsensusVote,PgClientService.Perform",
+    "ConsensusService.RequestConsensusVote",
     "With --tserver_thread_per_core, the Service.Method list whose inbound calls run on a fiber on "
     "the reactor shard that received them. Other methods keep using the service thread pools.");
 TAG_FLAG(tserver_thread_per_core_methods, advanced);

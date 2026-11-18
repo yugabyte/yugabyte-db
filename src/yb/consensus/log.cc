@@ -1047,7 +1047,13 @@ Status Log::AsyncAppend(
     last_submitted_op_id_ = entry_batch->MaxReplicateOpId();
   }
 
-  auto submit_status = appender_->Submit(entry_batch.get());
+  Status submit_status;
+  {
+    // Callers append under Raft locks, and Submit waits while the appender queue is full. A
+    // thread-per-core fiber must block its shard here rather than park holding those locks.
+    coro::ScopedFiberNoPark no_park;
+    submit_status = appender_->Submit(entry_batch.get());
+  }
   if (PREDICT_FALSE(!submit_status.ok())) {
     LOG_WITH_PREFIX(WARNING)
         << "Failed to submit batch " << entry_batch->MaxReplicateOpId() << ": " << submit_status;

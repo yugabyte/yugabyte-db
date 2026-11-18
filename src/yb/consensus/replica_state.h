@@ -51,6 +51,7 @@
 #include "yb/consensus/leader_lease.h"
 
 #include "yb/gutil/port.h"
+#include "yb/util/coro/fiber_cv.h"
 #include "yb/util/locks.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/enums.h"
@@ -503,7 +504,9 @@ class ReplicaState {
   const std::string peer_uuid_;
 
   mutable std::mutex update_lock_;
-  mutable std::condition_variable cond_;
+  // Leader reads wait on it for the majority-replicated lease; on a thread-per-core shard they
+  // park instead of blocking the reactor that delivers the peer responses which advance it.
+  mutable coro::FiberCondVar cond_;
 
   // Consensus metadata persistence object.
   std::unique_ptr<ConsensusMetadata> cmeta_;

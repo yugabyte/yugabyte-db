@@ -53,6 +53,7 @@
 #include "yb/rpc/scheduler.h"
 
 #include "yb/util/atomic.h"
+#include "yb/util/coro/fiber_cv.h"
 #include "yb/util/random.h"
 
 DECLARE_int32(leader_lease_duration_ms);
@@ -843,7 +844,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // Mutex / condition used for waiting for acquiring a valid leader lease.
   std::mutex leader_lease_wait_mtx_;
-  std::condition_variable leader_lease_wait_cond_;
+  coro::FiberCondVar leader_lease_wait_cond_;
 
   scoped_refptr<EventStats> update_raft_config_dns_latency_;
 
