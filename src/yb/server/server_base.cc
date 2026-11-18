@@ -99,6 +99,7 @@ DEFINE_UNKNOWN_int32(num_reactor_threads, -1,
 TAG_FLAG(num_reactor_threads, advanced);
 
 DECLARE_bool(use_hybrid_clock);
+DECLARE_int32(num_connections_to_server);
 
 DEPRECATE_FLAG(int32, generic_svc_num_threads, "02_2024");
 
@@ -299,6 +300,17 @@ Status RpcServerBase::SetupMessengerBuilder(rpc::MessengerBuilder* builder) {
         : std::min(16, static_cast<int>(NumEffectiveCPUs()));
     RETURN_NOT_OK(SET_FLAG_DEFAULT_AND_CURRENT(num_reactor_threads, count));
     LOG(INFO) << "Auto setting FLAGS_num_reactor_threads to " << FLAGS_num_reactor_threads;
+  }
+  if (rpc::ThreadPerCoreEnabled() && google::GetCommandLineFlagInfoOrDie(
+          "num_connections_to_server").is_default) {
+    // Handlers run on the reactor that owns the inbound connection, so each peer needs about one
+    // connection per shard for its requests to reach every core.
+    RETURN_NOT_OK(SET_FLAG_DEFAULT_AND_CURRENT(
+        num_connections_to_server, std::max(FLAGS_num_connections_to_server,
+                                            FLAGS_num_reactor_threads)));
+    LOG(INFO) << "Thread per core: FLAGS_num_connections_to_server set to "
+              << FLAGS_num_connections_to_server;
+    builder->set_num_connections_to_server(FLAGS_num_connections_to_server);
   }
 
   builder->set_num_reactors(FLAGS_num_reactor_threads);
