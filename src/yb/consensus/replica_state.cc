@@ -49,6 +49,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/callsite_profiling.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/enums.h"
 #include "yb/util/flags.h"
@@ -76,6 +77,30 @@ DEFINE_test_flag(bool, follower_fail_retryable_register, false,
                  "Whether the follower will fail on the retryable register");
 
 namespace yb::consensus {
+
+namespace {
+
+// Holders of the update lock can park on a thread-per-core fiber (e.g. a Synchronizer wait in
+// Log::ResetLastSyncedEntryOpId during UpdateReplica). Another fiber of the same shard blocking its
+// thread on the lock would then keep the holder from ever resuming, so fibers poll instead.
+std::unique_lock<std::mutex> LockUpdateMutex(std::mutex& mutex) {
+  std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+  if (lock.owns_lock()) {
+    return lock;
+  }
+  if (!coro::OnFiber()) {
+    lock.lock();
+    return lock;
+  }
+  auto delay = 20us;
+  while (!lock.try_lock()) {
+    coro::SleepFiber(delay);
+    delay = std::min<std::chrono::microseconds>(delay * 2, 1ms);
+  }
+  return lock;
+}
+
+} // namespace
 
 using std::string;
 
@@ -132,7 +157,7 @@ Status ReplicaState::StartUnlocked(const OpId& last_id_in_wal) {
 Status ReplicaState::LockForStart(UniqueLock* lock) const {
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  UniqueLock l(update_lock_);
+  UniqueLock l = LockUpdateMutex(update_lock_);
   SCHECK_EQ(state_, kInitialized, IllegalState,
             "Illegal state for Start(), replica is not in kInitialized state");
   lock->swap(l);
@@ -147,7 +172,7 @@ bool ReplicaState::IsLocked() const {
 ReplicaState::UniqueLock ReplicaState::LockForRead() const {
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  return UniqueLock(update_lock_);
+  return LockUpdateMutex(update_lock_);
 }
 
 Status ReplicaState::LockForReplicate(UniqueLock* lock, const ReplicateMsg& msg) const {
@@ -159,7 +184,7 @@ Status ReplicaState::LockForReplicate(UniqueLock* lock, const ReplicateMsg& msg)
 Status ReplicaState::LockForReplicate(UniqueLock* lock) const {
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  UniqueLock l(update_lock_);
+  UniqueLock l = LockUpdateMutex(update_lock_);
   if (PREDICT_FALSE(state_ != kRunning)) {
     return STATUS(IllegalState, "Replica not in running state");
   }
@@ -169,7 +194,7 @@ Status ReplicaState::LockForReplicate(UniqueLock* lock) const {
 }
 
 Status ReplicaState::CheckIsActiveLeaderAndHasLease() const {
-  UniqueLock l(update_lock_);
+  UniqueLock l = LockUpdateMutex(update_lock_);
   if (PREDICT_FALSE(state_ != kRunning)) {
     return STATUS(IllegalState, "Replica not in running state");
   }
@@ -180,7 +205,7 @@ Status ReplicaState::LockForMajorityReplicatedIndexUpdate(UniqueLock* lock) cons
   TRACE_EVENT0("consensus", "ReplicaState::LockForMajorityReplicatedIndexUpdate");
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  UniqueLock l(update_lock_);
+  UniqueLock l = LockUpdateMutex(update_lock_);
 
   if (PREDICT_FALSE(state_ != kRunning)) {
     return STATUS(IllegalState, "Replica not in running state");
@@ -285,7 +310,7 @@ Status ReplicaState::LockForConfigChange(UniqueLock* lock) const {
   TRACE_EVENT0("consensus", "ReplicaState::LockForConfigChange");
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  UniqueLock l(update_lock_);
+  UniqueLock l = LockUpdateMutex(update_lock_);
   // Can only change the config on running replicas.
   if (PREDICT_FALSE(state_ != kRunning)) {
     return STATUS(IllegalState, "Unable to lock ReplicaState for config change",
@@ -299,7 +324,7 @@ Status ReplicaState::LockForUpdate(UniqueLock* lock) const {
   TRACE_EVENT0("consensus", "ReplicaState::LockForUpdate");
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  UniqueLock l(update_lock_);
+  UniqueLock l = LockUpdateMutex(update_lock_);
   if (PREDICT_FALSE(state_ != kRunning)) {
     return STATUS(IllegalState, "Replica not in running state");
   }
@@ -311,7 +336,7 @@ Status ReplicaState::LockForShutdown(UniqueLock* lock) {
   TRACE_EVENT0("consensus", "ReplicaState::LockForShutdown");
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  UniqueLock l(update_lock_);
+  UniqueLock l = LockUpdateMutex(update_lock_);
   if (state_ != kShuttingDown && state_ != kShutDown) {
     state_ = kShuttingDown;
   }
@@ -583,7 +608,7 @@ Status ReplicaState::CancelPendingOperations() {
   {
     SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
     ThreadRestrictions::AssertWaitAllowed();
-    UniqueLock lock(update_lock_);
+    UniqueLock lock = LockUpdateMutex(update_lock_);
     if (state_ != kShuttingDown) {
       return STATUS(IllegalState, "Can only wait for pending commits on kShuttingDown state.");
     }
@@ -1199,7 +1224,7 @@ ReplicaState::State ReplicaState::state() const {
 string ReplicaState::ToString() const {
   SCOPED_WAIT_STATUS(ReplicaState_TakeUpdateLock);
   ThreadRestrictions::AssertWaitAllowed();
-  ReplicaState::UniqueLock lock(update_lock_);
+  ReplicaState::UniqueLock lock = LockUpdateMutex(update_lock_);
   return ToStringUnlocked();
 }
 
@@ -1471,7 +1496,7 @@ Result<MicrosTime> ReplicaState::MajorityReplicatedHtLeaseExpiration(
 
   if (result != PhysicalComponentLease::NoneValue()) {
     // Slow path
-    UniqueLock l(update_lock_);
+    UniqueLock l = LockUpdateMutex(update_lock_);
     auto predicate = [this, &result, min_allowed] {
       // Stop waiting once shutdown starts: the lease may never advance again, and LockForShutdown
       // notifies cond_ so we are woken here.
