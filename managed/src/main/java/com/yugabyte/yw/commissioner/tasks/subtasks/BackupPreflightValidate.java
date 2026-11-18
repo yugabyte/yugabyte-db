@@ -12,6 +12,7 @@ import com.yugabyte.yw.controllers.handlers.UniverseTableHandler;
 import com.yugabyte.yw.forms.AbstractTaskParams;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.TableInfoForm.TableInfoResp;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
@@ -152,8 +153,9 @@ public class BackupPreflightValidate extends AbstractTaskBase {
             requiredSpace / (1024 * 1024));
         totalSize += requiredSpace;
       }
-      final long RF =
-          universe.getUniverseDetails().getPrimaryCluster().userIntent.replicationFactor;
+      UniverseDefinitionTaskParams.Cluster primaryCluster =
+          universe.getUniverseDetails().getPrimaryCluster();
+      final long RF = primaryCluster.userIntent.replicationFactor;
       // Bytes to KB.
       totalSize /= 1024;
       // We only backup the tablet leaders so need to divide by RF + some buffer.
@@ -171,8 +173,10 @@ public class BackupPreflightValidate extends AbstractTaskBase {
                 .get();
         tserverSpaceCheck(tserver, spaceNeeded, configData.backupLocation, universe);
       } else {
-        UserIntent intent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-        int numRegions = intent.regionList.size();
+        UserIntent intent = primaryCluster.userIntent;
+        int numRegions =
+            primaryCluster
+                .getAllRegionUUIDs().size();
         String preferredRegion =
             intent.preferredRegion != null
                 ? Region.getOrBadRequest(intent.preferredRegion).getCode()

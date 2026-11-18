@@ -1129,7 +1129,7 @@ public class YbcManager {
   private Region getFirstRegion(Universe universe, Cluster cluster) {
     Customer customer = Customer.get(universe.getCustomerId());
     UUID providerUuid = UUID.fromString(cluster.userIntent.provider);
-    UUID regionUuid = cluster.userIntent.regionList.get(0);
+    UUID regionUuid = cluster.getAllRegionUUIDs().iterator().next();
     return Region.getOrBadRequest(customer.getUuid(), providerUuid, regionUuid);
   }
 
