@@ -13,6 +13,8 @@
 #include "yb/docdb/transaction_status_cache.h"
 
 #include <future>
+#include <mutex>
+#include <optional>
 
 #include "yb/ash/wait_state.h"
 
@@ -21,6 +23,7 @@
 #include "yb/docdb/transaction_dump.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/coro/fiber_cv.h"
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
@@ -112,10 +115,18 @@ Result<TransactionStatusCache::GetCommitDataResult> TransactionStatusCache::DoGe
   CoarseBackoffWaiter waiter(deadline_, kMaxWait);
   static const std::string kRequestReason = "get commit time"s;
   for(;;) {
-    auto txn_status_promise = std::make_shared<std::promise<Result<TransactionStatusResult>>>();
-    auto future = txn_status_promise->get_future();
-    auto callback = [txn_status_promise](Result<TransactionStatusResult> result) {
-      txn_status_promise->set_value(std::move(result));
+    // The status usually comes back on a reactor thread. On a thread-per-core shard that may be
+    // the waiter's own thread, so wait with a FiberCondVar, which parks the fiber, not a future.
+    struct StatusWait {
+      std::mutex mutex;
+      coro::FiberCondVar cond;
+      std::optional<Result<TransactionStatusResult>> result;
+    };
+    auto status_wait = std::make_shared<StatusWait>();
+    auto callback = [status_wait](Result<TransactionStatusResult> result) {
+      std::lock_guard lock(status_wait->mutex);
+      status_wait->result.emplace(std::move(result));
+      status_wait->cond.notify_all();
     };
     txn_context_opt_.txn_status_manager->RequestStatusAt(
         {&transaction_id, read_time_.read, read_time_.global_limit, read_time_.serial_no,
@@ -124,10 +135,19 @@ Result<TransactionStatusCache::GetCommitDataResult> TransactionStatusCache::DoGe
               callback});
     auto wait_start = CoarseMonoClock::now();
     SCOPED_WAIT_STATUS(TransactionStatusCache_DoGetCommitData);
-    auto future_status = future.wait_until(
-        TEST_retry_allowed ? wait_start + kRequestTimeout : deadline_);
-    if (future_status == std::future_status::ready) {
-      auto txn_status_result = future.get();
+    std::optional<Result<TransactionStatusResult>> ready_result;
+    {
+      std::unique_lock lock(status_wait->mutex);
+      if (status_wait->cond.wait_until(
+              lock, TEST_retry_allowed ? wait_start + kRequestTimeout : deadline_,
+              [&status_wait] { return status_wait->result.has_value(); })) {
+        ready_result = std::move(status_wait->result);
+      }
+    }
+    auto future_status =
+        ready_result ? std::future_status::ready : std::future_status::timeout;
+    if (ready_result) {
+      auto txn_status_result = std::move(*ready_result);
       if (txn_status_result.ok()) {
         txn_status = *txn_status_result;
         break;
