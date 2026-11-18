@@ -49,7 +49,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/callsite_profiling.h"
-#include "yb/util/coro/fiber_wait.h"
+#include "yb/util/coro/fiber_lock.h"
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/enums.h"
 #include "yb/util/flags.h"
@@ -92,12 +92,7 @@ std::unique_lock<std::mutex> LockUpdateMutex(std::mutex& mutex) {
     lock.lock();
     return lock;
   }
-  auto delay = 20us;
-  while (!lock.try_lock()) {
-    coro::SleepFiber(delay);
-    delay = std::min<std::chrono::microseconds>(delay * 2, 1ms);
-  }
-  return lock;
+  return coro::LockOnFiber(mutex);
 }
 
 } // namespace

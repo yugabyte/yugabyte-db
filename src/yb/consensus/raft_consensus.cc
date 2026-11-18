@@ -66,7 +66,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/callsite_profiling.h"
-#include "yb/util/coro/fiber_wait.h"
+#include "yb/util/coro/fiber_lock.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/debug/long_operation_tracker.h"
 #include "yb/util/debug/trace_event.h"
@@ -1854,11 +1854,9 @@ Status RaftConsensus::Update(
     if (coro::OnFiber()) {
       // On a thread-per-core shard, blocking the thread here could deadlock with another fiber of
       // the same shard holding the mutex, so poll it while letting the shard run other work.
-      lock = std::unique_lock(update_mutex_, std::try_to_lock);
-      while (!lock.owns_lock() && CoarseMonoClock::now() < deadline) {
-        coro::SleepFiber(50us);
-        lock.try_lock();
-      }
+      lock = coro::LockOnFiber(
+          update_mutex_, deadline == CoarseTimePoint::max()
+              ? std::chrono::steady_clock::time_point::max() : ToSteady(deadline));
     } else {
       lock = LockMutex(&update_mutex_, wait_duration);
     }
