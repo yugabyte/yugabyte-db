@@ -39,6 +39,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.hamcrest.CoreMatchers;
@@ -150,21 +152,32 @@ public class NodeOperationsLocalTest extends LocalProviderUniverseTestBase {
   // re-elect it; the blacklist is cleared before the replacement is added and after the remove.
   @Test
   public void testMasterAddRemoveLeaderBlacklist() throws Exception {
-    Universe universe = createUniverse(4, 3);
-    Map<UUID, List<NodeDetails>> nodesGroupedByAzUuid =
-        universe.getUniverseDetails().nodeDetailsSet.stream()
-            .collect(Collectors.groupingBy(node -> node.azUuid));
-    NodeDetails masterToStop = null;
-    for (List<NodeDetails> nodesInAz : nodesGroupedByAzUuid.values()) {
-      if (nodesInAz.size() > 1) {
-        masterToStop =
-            nodesInAz.stream().filter(n -> n.isMaster && n.isTserver).findFirst().orElse(null);
-        if (masterToStop != null) {
-          break;
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    userIntent.numNodes = 4;
+    userIntent.replicationFactor = 3;
+    AtomicReference<UUID> azWithLP1 = new AtomicReference<>();
+    Universe universe = createUniverse(userIntent, x -> {
+      PlacementInfo placementInfo = x.getPrimaryCluster().placementInfo;
+      Map<UUID, Integer> azUuidToNumNodes = PlacementInfoUtil.getAzUuidToNumNodes(placementInfo);
+      UUID azWith2Nodes = azUuidToNumNodes.entrySet().stream()
+          .filter(e -> e.getValue() == 2)
+          .findFirst()
+          .get().getKey();
+      AtomicInteger i = new AtomicInteger(1);
+      placementInfo.azInfoStream().forEach(azInfo -> {
+        if (azWith2Nodes.equals(azInfo.placementAZ.uuid)) {
+          azInfo.placementAZ.leaderPreference = 3;
+        } else {
+          azInfo.placementAZ.leaderPreference = i.getAndIncrement();
+          azWithLP1.compareAndSet(null, azInfo.placementAZ.uuid);
         }
-      }
-    }
-    assertNotNull(masterToStop);
+      });
+    });
+    NodeDetails masterToStop = universe.getUniverseDetails().nodeDetailsSet.stream()
+            .filter(n -> n.getAzUuid().equals(azWithLP1))
+                .findFirst()
+                    .get();
+    assertTrue(masterToStop.isMaster);
     String stoppedMaster = masterToStop.cloudInfo.private_ip + ":" + masterToStop.masterRpcPort;
 
     NodeActionFormData.startMasterOnStopNode = true;
