@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "yb/util/coro/fiber_lock.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/status.h"
@@ -605,6 +606,17 @@ bool ParkFiber(const FiberWaitTokenPtr& token, std::chrono::steady_clock::time_p
     timer_armed = false;
   }
   return !timed_out;
+}
+
+void YieldFiber() {
+  if (!OnFiber()) {
+    std::this_thread::yield();
+    return;
+  }
+  auto token = NewFiberWaitToken();
+  // The wake runs after what is already queued on the shard, and the resume after that.
+  current_fiber->executor()->Post(new FunctorTask([token] { token->Wake(); }));
+  ParkFiber(token);
 }
 
 void SleepFiber(std::chrono::steady_clock::duration duration) {

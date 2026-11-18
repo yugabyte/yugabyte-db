@@ -21,14 +21,21 @@
 
 namespace yb::coro {
 
+// Moves the calling fiber to the back of its shard's run queue: it continues once the work already
+// queued there has run. Off a fiber, yields the thread.
+void YieldFiber();
+
 // Acquires `mutex` on a fiber without blocking the shard thread, for mutexes whose holder may park
 // (so a blocked thread could never let it resume). Spins briefly, since most holds are a few
-// microseconds, then sleeps the fiber with exponential backoff. Returns an unlocked lock if
-// `deadline` passes first. Requires OnFiber().
+// microseconds, then yields the fiber for up to kYieldFor, re-trying each time the shard comes back
+// to it (a blocked thread would be woken at the unlock; a timer sleep can overshoot by its whole
+// period plus timer slack), then sleeps the fiber with exponential backoff. Returns an unlocked lock
+// if `deadline` passes first. Requires OnFiber().
 template <class Mutex>
 std::unique_lock<Mutex> LockOnFiber(
     Mutex& mutex,
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) {
+  constexpr auto kYieldFor = std::chrono::microseconds(200);
   std::unique_lock<Mutex> lock(mutex, std::try_to_lock);
   for (int spin = 0; !lock.owns_lock() && spin != 64; ++spin) {
 #if defined(__x86_64__)
@@ -38,13 +45,22 @@ std::unique_lock<Mutex> LockOnFiber(
 #endif
     lock.try_lock();
   }
-  auto delay = std::chrono::microseconds(10);
+  if (!lock.owns_lock()) {
+    const auto yield_until = std::min(deadline, std::chrono::steady_clock::now() + kYieldFor);
+    while (std::chrono::steady_clock::now() < yield_until) {
+      YieldFiber();
+      if (lock.try_lock()) {
+        return lock;
+      }
+    }
+  }
+  auto delay = std::chrono::microseconds(20);
   while (!lock.owns_lock()) {
     if (std::chrono::steady_clock::now() >= deadline) {
       break;
     }
     SleepFiber(delay);
-    delay = std::min<std::chrono::microseconds>(delay * 2, std::chrono::microseconds(500));
+    delay = std::min<std::chrono::microseconds>(delay * 2, std::chrono::microseconds(200));
     lock.try_lock();
   }
   return lock;
