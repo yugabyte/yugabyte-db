@@ -31,6 +31,9 @@
 //
 
 #include "yb/rpc/reactor.h"
+#include "yb/rpc/thread_per_core.h"
+
+#include "yb/util/async_io.h"
 
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -44,7 +47,6 @@
 
 #include <boost/preprocessor/cat.hpp>
 #include <boost/preprocessor/stringize.hpp>
-#include <ev++.h>
 
 #include "yb/ash/wait_state.h"
 
@@ -126,21 +128,6 @@ const Status& ServiceUnavailableError() {
   static Status result = STATUS(
       ServiceUnavailable, kShutdownMessage, "" /* msg2 */, Errno(ESHUTDOWN));
   return result;
-}
-
-// Callback for libev fatal errors (eg running out of file descriptors).
-// Unfortunately libev doesn't plumb these back through to the caller, but
-// instead just expects the callback to abort.
-//
-// This implementation is slightly preferable to the built-in one since
-// it uses a FATAL log message instead of printing to stderr, which might
-// not end up anywhere useful in a daemonized context.
-void LibevSysErr(const char* msg) noexcept {
-  PLOG(FATAL) << "LibEV fatal error: " << msg;
-}
-
-void DoInitLibEv() {
-  ev::set_syserr_cb(LibevSysErr);
 }
 
 inline bool HasReactorStartedClosing(ReactorState state) {
@@ -254,7 +241,7 @@ Reactor::Reactor(Messenger* messenger,
     : messenger_(*messenger),
       name_(Format("$0_R$1", messenger->name(), ZeroPadded(index, 3))),
       log_prefix_(name_ + ": "),
-      loop_(kDefaultLibEvFlags),
+      loop_(CreateEventLoop()),
       connection_keepalive_time_(bld.connection_keepalive_time()),
       coarse_timer_granularity_(bld.coarse_timer_granularity()),
       process_outbound_queue_task_(
@@ -264,17 +251,15 @@ Reactor::Reactor(Messenger* messenger,
       completed_call_queue_(std::make_shared<CompletedCallQueue>()),
       cur_time_(CoarseMonoClock::Now()),
       cgroup_(bld.system_high_cgroup()) {
-  static std::once_flag libev_once;
-  std::call_once(libev_once, DoInitLibEv);
+  // The loop invokes these right before it blocks waiting for events and right after it wakes, so
+  // the busy-reactors gauge reflects reactors actively processing rather than idle-waiting.
+  loop_->SetBusyCallbacks(
+      [this] { DecrementGauge(messenger_.rpc_metrics()->busy_reactors); },
+      [this] { IncrementGauge(messenger_.rpc_metrics()->busy_reactors); });
 
-  // Store this to user data to be able to obtain Reactor in ReleaseLoop and AcquireLoop.
-  ev_set_userdata(loop_.raw_loop, this);
-  ev_set_loop_release_cb(loop_.raw_loop, &ReleaseLoop, &AcquireLoop);
-
-  VLOG_WITH_PREFIX(1) << "Create reactor with keep alive_time: "
-                      << yb::ToString(connection_keepalive_time_)
+  VLOG_WITH_PREFIX(1) << "Create reactor (event loop backend: " << loop_->BackendName()
+                      << ") with keep alive_time: " << yb::ToString(connection_keepalive_time_)
                       << ", coarse timer granularity: " << yb::ToString(coarse_timer_granularity_);
-
 }
 
 Reactor::~Reactor() {
@@ -295,18 +280,28 @@ Status Reactor::Init() {
         IllegalState, "State was expected to be $0 but was $1 during reactor initialization",
         old_state, state());
   }
-  // Register to get async notifications in our libev loop.
-  async_.set(loop_);
-  async_.set<Reactor, &Reactor::AsyncHandler>(this);
-  async_.start();
+  // Register to get async notifications on our event loop. The callbacks always run on the reactor
+  // thread (the loop runs on it), so we assert the reactor thread role for the analyzer.
+  async_ = loop_->CreateAsyncWatcher([this](int revents) {
+    ReactorThreadRoleGuard guard;
+    AsyncHandler(revents);
+  });
+  async_->Start();
+
+  loop_->SetPreBlockHook([this] {
+    ReactorThreadRoleGuard guard;
+    return RunQueuedWork();
+  });
 
   // Register the timer watcher.
   // The timer is used for closing old TCP connections and applying
   // backpressure.
-  timer_.set(loop_);
-  timer_.set<Reactor, &Reactor::TimerHandler>(this);
-  timer_.start(ToSeconds(coarse_timer_granularity_),
-               ToSeconds(coarse_timer_granularity_));
+  timer_ = loop_->CreateTimerWatcher([this](int revents) {
+    ReactorThreadRoleGuard guard;
+    TimerHandler(revents);
+  });
+  timer_->Start(ToSeconds(coarse_timer_granularity_),
+                ToSeconds(coarse_timer_granularity_));
 
   // Create Reactor thread.
   const std::string group_name = messenger_.name() + "_reactor";
@@ -478,7 +473,7 @@ Status Reactor::DumpRunningRpcs(const DumpRunningRpcsRequestPB& req,
 }
 
 void Reactor::WakeThread() {
-  async_.send();
+  async_->Send();
 }
 
 void Reactor::CheckReadyToStop() {
@@ -513,14 +508,14 @@ void Reactor::CheckReadyToStop() {
       task->Abort(ServiceUnavailableError());
     }
     VLOG_WITH_PREFIX(2) << "Breaking reactor loop: " << thread_->ToString();
-    loop_.break_loop(); // break the epoll loop and terminate the thread
+    loop_->Break(); // break the event loop and terminate the thread
   }
 }
 
 // Handle async events.  These events are sent to the reactor by other threads that want to bring
 // something to our attention, like the fact that we're shutting down, or the fact that there is a
 // new outbound Transfer ready to send.
-void Reactor::AsyncHandler(ev::async &watcher, int revents) {
+void Reactor::AsyncHandler(int revents) {
   VLOG_WITH_PREFIX_AND_FUNC(4) << "Events: " << revents;
 
   auto scope_exit = ScopeExit([this] {
@@ -552,7 +547,7 @@ void Reactor::AsyncHandler(ev::async &watcher, int revents) {
 }
 
 void Reactor::RegisterConnection(const ConnectionPtr& conn) {
-  Status s = conn->Start(&loop_);
+  Status s = conn->Start(loop_.get());
   if (s.ok()) {
     server_conns_.push_back(conn);
   } else {
@@ -591,10 +586,10 @@ ConnectionPtr Reactor::AssignOutboundCall(const OutboundCallPtr& call) {
 // 2. every tcp_conn_timeo_ seconds, close down connections older than
 //    tcp_conn_timeo_ seconds.
 //
-void Reactor::TimerHandler(ev::timer &watcher, int revents) {
+void Reactor::TimerHandler(int revents) {
   CheckCurrentThread();
 
-  if (EV_ERROR & revents) {
+  if (kEventError & revents) {
     LOG_WITH_PREFIX(WARNING) << "Reactor got an error in the timer handler.";
     return;
   }
@@ -741,9 +736,99 @@ void Reactor::RunThread() {
   ThreadRestrictions::SetIOAllowed(false);
   DVLOG_WITH_PREFIX(6) << "Calling Reactor::RunThread()...";
   IncrementGauge(messenger_.rpc_metrics()->busy_reactors);
-  loop_.run(/* flags */ 0);
+  {
+    coro::ScopedCurrentExecutor scoped_executor(&executor_);
+    ScopedCurrentShard scoped_shard(this);
+    ScopedAsyncIo scoped_async_io(loop_->async_io());
+    loop_->Run();
+  }
+  CloseRunQueues();
   DecrementGauge(messenger_.rpc_metrics()->busy_reactors);
   VLOG_WITH_PREFIX(1) << "thread exiting.";
+}
+
+void Reactor::ShardExecutor::Schedule(
+    std::coroutine_handle<> handle, const coro::TaskContext* context) {
+  reactor_->EnqueueRunItem(RunItem{.handle = handle, .context = context});
+}
+
+void Reactor::Post(ThreadPoolTask* task) {
+  EnqueueRunItem(RunItem{.task = task});
+}
+
+void Reactor::ExecuteRunItem(const RunItem& item) {
+  if (item.task) {
+    item.task->Run();
+    item.task->Done(Status::OK());
+  } else {
+    coro::Resume(item.handle, item.context);
+  }
+}
+
+void Reactor::EnqueueRunItem(RunItem item) {
+  if (IsCurrentThread() && !loop_exited_.load(std::memory_order_acquire)) {
+    ReactorThreadRoleGuard guard;
+    run_queue_.push_back(item);
+    return;
+  }
+  bool wake = false;
+  {
+    std::lock_guard lock(remote_run_queue_mtx_);
+    if (!run_queues_closed_) {
+      wake = remote_run_queue_.empty();
+      remote_run_queue_.push_back(item);
+      item = RunItem{};
+    }
+  }
+  if (wake) {
+    WakeThread();
+  } else if (item.handle || item.task) {
+    ExecuteRunItem(item);
+  }
+}
+
+bool Reactor::RunQueuedWork() {
+  {
+    std::lock_guard lock(remote_run_queue_mtx_);
+    remote_batch_.swap(remote_run_queue_);
+  }
+  for (const auto& item : remote_batch_) {
+    run_queue_.push_back(item);
+  }
+  remote_batch_.clear();
+
+  // Bounded so that a burst of queued work cannot starve network and timer events.
+  constexpr size_t kMaxItemsPerIteration = 256;
+  size_t executed = 0;
+  while (!run_queue_.empty() && executed != kMaxItemsPerIteration) {
+    auto item = run_queue_.front();
+    run_queue_.pop_front();
+    ExecuteRunItem(item);
+    ++executed;
+  }
+  run_queue_items_executed_.fetch_add(executed, std::memory_order_relaxed);
+  return !run_queue_.empty();
+}
+
+void Reactor::CloseRunQueues() {
+  ReactorThreadRoleGuard guard;
+  loop_exited_.store(true, std::memory_order_release);
+  for (;;) {
+    std::vector<RunItem> items(run_queue_.begin(), run_queue_.end());
+    run_queue_.clear();
+    {
+      std::lock_guard lock(remote_run_queue_mtx_);
+      run_queues_closed_ = true;
+      items.insert(items.end(), remote_run_queue_.begin(), remote_run_queue_.end());
+      remote_run_queue_.clear();
+    }
+    if (items.empty()) {
+      return;
+    }
+    for (const auto& item : items) {
+      ExecuteRunItem(item);
+    }
+  }
 }
 
 Status Reactor::FindOrStartConnection(const ConnectionId &conn_id,
@@ -835,7 +920,7 @@ Status Reactor::FindOrStartConnection(const ConnectionId &conn_id,
       messenger_.rpc_metrics().get(),
       std::move(context));
 
-  RETURN_NOT_OK(connection->Start(&loop_));
+  RETURN_NOT_OK(connection->Start(loop_.get()));
 
   // Insert into the client connection map to avoid duplicate connection requests.
   CHECK(client_conns_.emplace(conn_id, connection).second);
@@ -1047,16 +1132,6 @@ Status Reactor::RunOnReactorThread(const F& f, const SourceLocation& source_loca
   auto task = std::make_shared<RunFunctionTask<F>>(f, source_location);
   RETURN_NOT_OK(ScheduleReactorTask(task));
   return task->Wait();
-}
-
-void Reactor::ReleaseLoop(struct ev_loop* loop) noexcept {
-  auto reactor = static_cast<Reactor*>(ev_userdata(loop));
-  DecrementGauge(reactor->messenger_.rpc_metrics()->busy_reactors);
-}
-
-void Reactor::AcquireLoop(struct ev_loop* loop) noexcept {
-  auto reactor = static_cast<Reactor*>(ev_userdata(loop));
-  IncrementGauge(reactor->messenger_.rpc_metrics()->busy_reactors);
 }
 
 ThreadIdForStack Reactor::tid_for_stack() const {

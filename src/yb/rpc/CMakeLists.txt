@@ -74,6 +74,7 @@ set(YRPC_SRCS
     compressed_stream.cc
     connection.cc
     connection_context.cc
+    event_loop.cc
     growable_buffer.cc
     inbound_call.cc
     io_thread_pool.cc
@@ -85,6 +86,7 @@ set(YRPC_SRCS
     poller.cc
     proxy.cc
     reactor.cc
+    thread_per_core.cc
     reactor_monitor.cc
     reactor_task.cc
     delayed_task.cc
@@ -121,9 +123,47 @@ set(YRPC_LIBS
   ${OPENSSL_CRYPTO_LIBRARY}
   ${OPENSSL_SSL_LIBRARY})
 
+# io_uring event loop backend, required by --tserver_thread_per_core. Built whenever liburing dev
+# files are present (e.g. liburing-devel); liburing is linked statically so deployed nodes need no
+# extra package. Selected at runtime via --rpc_event_loop_backend=io_uring.
+find_path(URING_INCLUDE_DIR liburing.h
+  PATHS /usr/include /usr/local/include
+  NO_CMAKE_FIND_ROOT_PATH)
+find_library(URING_LIBRARY NAMES liburing.a uring liburing
+  PATHS /usr/lib64 /usr/lib /usr/local/lib64 /usr/local/lib
+  NO_CMAKE_FIND_ROOT_PATH)
+if(URING_INCLUDE_DIR AND URING_LIBRARY)
+  set(YB_ENABLE_IO_URING_DEFAULT ON)
+else()
+  set(YB_ENABLE_IO_URING_DEFAULT OFF)
+endif()
+option(YB_ENABLE_IO_URING "Build the io_uring RPC event loop backend" ${YB_ENABLE_IO_URING_DEFAULT})
+
+if(YB_ENABLE_IO_URING)
+  if(NOT (URING_INCLUDE_DIR AND URING_LIBRARY))
+    message(FATAL_ERROR
+      "YB_ENABLE_IO_URING=ON but liburing was not found (install liburing-devel or provide it via "
+      "thirdparty).")
+  endif()
+  message(STATUS "Found liburing (${URING_LIBRARY}); enabling io_uring RPC event loop backend")
+  list(APPEND YRPC_SRCS uring_event_loop.cc)
+  list(APPEND YRPC_LIBS ${URING_LIBRARY})
+endif()
+
 ADD_YB_LIBRARY(yrpc
   SRCS ${YRPC_SRCS}
   DEPS ${YRPC_LIBS})
+
+if(YB_ENABLE_IO_URING)
+  target_compile_definitions(yrpc PUBLIC YB_HAS_IO_URING)
+  # liburing is installed under a system prefix (typically /usr/include), which CMake omits from the
+  # target's -I flags. Add it back as a single joined -I token on just the file that includes
+  # liburing (a joined token so the ccache layer in the compiler wrapper does not mis-split it, as it
+  # would a space-separated -idirafter <dir>). The toolchain uses the host glibc, so /usr/include's C
+  # headers match and do not shadow anything harmfully.
+  set_source_files_properties(uring_event_loop.cc PROPERTIES
+      COMPILE_FLAGS "-I${URING_INCLUDE_DIR}")
+endif()
 
 ADD_YB_TEST_LIBRARY(rpc_test_util SRCS rpc_test_util.cc DEPS yrpc)
 

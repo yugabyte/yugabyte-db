@@ -53,6 +53,7 @@
 #include "yb/gutil/walltime.h"
 
 #include "yb/rpc/messenger.h"
+#include "yb/rpc/thread_per_core.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/secure_stream.h"
 
@@ -292,7 +293,10 @@ const NodeInstancePB& RpcServerBase::instance_pb() const {
 Status RpcServerBase::SetupMessengerBuilder(rpc::MessengerBuilder* builder) {
   if (FLAGS_num_reactor_threads == -1) {
     // Auto set the number of reactors based on the number of cores.
-    auto count = std::min(16, static_cast<int>(NumEffectiveCPUs()));
+    // In thread-per-core mode the reactors are the shards that run all request work: one per core.
+    auto count = rpc::ThreadPerCoreEnabled()
+        ? static_cast<int>(NumEffectiveCPUs())
+        : std::min(16, static_cast<int>(NumEffectiveCPUs()));
     RETURN_NOT_OK(SET_FLAG_DEFAULT_AND_CURRENT(num_reactor_threads, count));
     LOG(INFO) << "Auto setting FLAGS_num_reactor_threads to " << FLAGS_num_reactor_threads;
   }

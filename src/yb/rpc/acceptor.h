@@ -32,12 +32,12 @@
 
 #pragma once
 
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
-#undef EV_ERROR
-#include <ev++.h> // NOLINT
+#include "yb/rpc/event_loop.h"
 
 #include "yb/gutil/ref_counted.h"
 #include "yb/util/net/sockaddr.h"
@@ -73,11 +73,11 @@ class Acceptor {
 
  private:
   void RunThread();
-  void IoHandler(ev::io& io, int events); // NOLINT
-  void AsyncHandler(ev::async& async, int events); // NOLINT
+  void IoHandler(int fd, int events);
+  void AsyncHandler(int events);
 
   struct AcceptingSocket {
-    std::unique_ptr<ev::io> io;
+    std::unique_ptr<IoWatcher> io;
     Socket socket;
     Endpoint endpoint;
   };
@@ -85,7 +85,8 @@ class Acceptor {
   NewSocketHandler handler_;
   scoped_refptr<yb::Thread> thread_;
   std::mutex mutex_;
-  std::unordered_map<ev::io*, AcceptingSocket> sockets_;
+  // Keyed by listen-socket fd.
+  std::unordered_map<int, AcceptingSocket> sockets_;
 
   std::vector<Socket> sockets_to_add_;
   std::vector<Socket> processing_sockets_to_add_;
@@ -93,8 +94,9 @@ class Acceptor {
   scoped_refptr<Counter> rpc_connections_accepted_;
 
   bool closing_ = false;
-  ev::dynamic_loop loop_;
-  ev::async async_;
+  // Declared before async_ so the loop outlives the async watcher.
+  std::unique_ptr<EventLoop> loop_;
+  std::unique_ptr<AsyncWatcher> async_;
 #ifdef __linux__
   Cgroup* cgroup_ = nullptr;
 #endif

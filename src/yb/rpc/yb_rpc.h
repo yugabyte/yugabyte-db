@@ -35,7 +35,6 @@
 #include "yb/rpc/sidecars.h"
 
 #include "yb/util/dist_trace.h"
-#include "yb/util/ev_util.h"
 #include "yb/util/net/net_fwd.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/write_buffer.h"
@@ -54,16 +53,16 @@ class YBConnectionContext : public ConnectionContextWithCallId, public BinaryCal
 
   const MemTrackerPtr& call_tracker() const { return call_tracker_; }
 
-  void SetEventLoop(ev::loop_ref* loop) override;
+  void SetEventLoop(EventLoop* loop) override;
 
   void Shutdown(const Status& status) override;
 
  protected:
   BinaryCallParser& parser() { return parser_; }
 
-  ev::loop_ref* loop_ = nullptr;
+  EventLoop* loop_ = nullptr;
 
-  EvTimerHolder timer_;
+  ScopedTimer timer_;
 
  private:
   uint64_t ExtractCallId(InboundCall* call) override;
@@ -100,7 +99,7 @@ class YBInboundConnectionContext : public YBConnectionContext {
   // Takes ownership of call_data content.
   Status HandleInboundCall(const ConnectionPtr& connection, std::vector<char>* call_data);
 
-  void HandleTimeout(ev::timer& watcher, int revents) ON_REACTOR_THREAD;  // NOLINT
+  void HandleTimeout(int revents) ON_REACTOR_THREAD;
 
   RpcConnectionPB::StateType State() override { return state_; }
 
@@ -284,7 +283,7 @@ class YBOutboundConnectionContext : public YBConnectionContext {
 
   void UpdateLastRead(const ConnectionPtr& connection) override;
 
-  void HandleTimeout(ev::timer& watcher, int revents) ON_REACTOR_THREAD;  // NOLINT
+  void HandleTimeout(int revents) ON_REACTOR_THREAD;
 
   std::weak_ptr<Connection> connection_;
 

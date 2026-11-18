@@ -74,12 +74,15 @@ Acceptor::Acceptor(
     const scoped_refptr<MetricEntity>& metric_entity, NewSocketHandler handler, Cgroup* cgroup)
     : handler_(std::move(handler)),
       rpc_connections_accepted_(METRIC_rpc_connections_accepted.Instantiate(metric_entity)),
-      loop_(kDefaultLibEvFlags)
+      loop_(CreateEventLoop())
 #ifdef __linux__
       , cgroup_(cgroup)
 #endif
 {
   (void)cgroup;
+  // Create the async watcher up front: Listen() (which signals it) can be called before Start(),
+  // matching the original ev::async value-member semantics.
+  async_ = loop_->CreateAsyncWatcher([this](int events) { AsyncHandler(events); });
 }
 
 Acceptor::~Acceptor() {
@@ -108,17 +111,15 @@ Status Acceptor::Listen(const Endpoint& endpoint, Endpoint* bound_endpoint) {
   }
 
   if (was_empty) {
-    async_.send();
+    async_->Send();
   }
 
   return Status::OK();
 }
 
 Status Acceptor::Start() {
-  async_.set(loop_);
-  async_.set<Acceptor, &Acceptor::AsyncHandler>(this);
-  async_.start();
-  async_.send();
+  async_->Start();
+  async_->Send();
   return yb::Thread::Create("acceptor", "acceptor", &Acceptor::RunThread, this, &thread_);
 }
 
@@ -134,7 +135,7 @@ void Acceptor::Shutdown() {
   }
 
   if (thread_) {
-    async_.send();
+    async_->Send();
 
     CHECK_OK(ThreadJoiner(thread_.get()).Join());
     thread_.reset();
@@ -145,21 +146,21 @@ void Acceptor::Shutdown() {
   }
 }
 
-void Acceptor::IoHandler(ev::io& io, int events) {
-  auto it = sockets_.find(&io);
+void Acceptor::IoHandler(int fd, int events) {
+  auto it = sockets_.find(fd);
   if (it == sockets_.end()) {
-    LOG(DFATAL) << "IoHandler for unknown socket: " << &io;
+    LOG(DFATAL) << "IoHandler for unknown socket fd: " << fd;
     return;
   }
   Socket& socket = it->second.socket;
-  if (events & EV_ERROR) {
+  if (events & kEventError) {
     LOG(INFO) << "Acceptor socket failure: " << socket.GetFd()
               << ", endpoint: " << it->second.endpoint;
     sockets_.erase(it);
     return;
   }
 
-  if (events & EV_READ) {
+  if (events & kEventRead) {
     for (;;) {
       Socket new_sock;
       Endpoint remote;
@@ -184,7 +185,7 @@ void Acceptor::IoHandler(ev::io& io, int events) {
   }
 }
 
-void Acceptor::AsyncHandler(ev::async& async, int events) {
+void Acceptor::AsyncHandler(int events) {
   bool closing;
   {
     std::lock_guard lock(mutex_);
@@ -195,7 +196,7 @@ void Acceptor::AsyncHandler(ev::async& async, int events) {
   if (closing) {
     processing_sockets_to_add_.clear();
     sockets_.clear();
-    loop_.break_loop();
+    loop_->Break();
     return;
   }
 
@@ -207,16 +208,15 @@ void Acceptor::AsyncHandler(ev::async& async, int events) {
       LOG(WARNING) << "Failed to get address for socket: " << socket.GetFd() << ": "
                    << status.ToString();
     }
-    VLOG(1) << "Adding socket fd " << socket.GetFd() << " at " << endpoint;
+    int fd = socket.GetFd();
+    VLOG(1) << "Adding socket fd " << fd << " at " << endpoint;
     AcceptingSocket ac{
-        .io = std::make_unique<ev::io>(),
+        .io = loop_->CreateIoWatcher([this, fd](int io_events) { IoHandler(fd, io_events); }),
         .socket = Socket(std::move(socket)),
         .endpoint = endpoint};
     processing_sockets_to_add_.pop_back();
-    ac.io->set(loop_);
-    ac.io->set<Acceptor, &Acceptor::IoHandler>(this);
-    ac.io->start(ac.socket.GetFd(), EV_READ);
-    sockets_.emplace(ac.io.get(), std::move(ac));
+    ac.io->Start(fd, kEventRead);
+    sockets_.emplace(fd, std::move(ac));
   }
 }
 
@@ -227,7 +227,7 @@ void Acceptor::RunThread() {
                 "Failed to move acceptor thread to cgroup");
   }
 #endif
-  loop_.run();
+  loop_->Run();
   VLOG(1) << "Acceptor shutting down.";
 }
 

@@ -68,13 +68,15 @@ void DelayedTask::Run(Reactor* reactor) {
   // Schedule the task to run later.
   reactor_ = reactor;
   reactor_atomic_.store(reactor, std::memory_order_release);
-  timer_.set(reactor->loop_);
 
   // timer_ is owned by this task and will be stopped through AbortTask/Abort before this task
-  // is removed from list of scheduled tasks, so it is safe for timer_ to remember pointer to task.
-  timer_.set<DelayedTask, &DelayedTask::TimerHandler>(this);
+  // is removed from list of scheduled tasks, so it is safe for the callback to capture this task.
+  timer_ = reactor->loop_->CreateTimerWatcher([this](int revents) {
+    ReactorThreadRoleGuard guard;
+    TimerHandler(revents);
+  });
 
-  timer_.start(when_.ToSeconds() /* after */, 0 /* repeat*/);
+  timer_->Start(when_.ToSeconds() /* after */, 0 /* repeat*/);
   reactor_->scheduled_tasks_.insert(shared_from(this));
 }
 
@@ -120,7 +122,7 @@ void DelayedTask::DoAbort(const Status& abort_status) {
   AbortTask(abort_status);
 }
 
-void DelayedTask::TimerHandler(ev::timer& watcher, int revents) {
+void DelayedTask::TimerHandler(int revents) {
   auto* reactor = reactor_atomic_.load(std::memory_order_acquire);
 
   auto mark_as_done_result = MarkAsDone();
@@ -137,7 +139,7 @@ void DelayedTask::TimerHandler(ev::timer& watcher, int revents) {
   reactor->scheduled_tasks_.erase(holder);
   messenger_.RemoveScheduledTask(id_);
 
-  if (EV_ERROR & revents) {
+  if (kEventError & revents) {
     std::string msg = "Delayed task got an error in its timer handler";
     LOG(WARNING) << msg;
     VLOG_WITH_PREFIX_AND_FUNC(4) << "Abort";
@@ -158,14 +160,18 @@ void DelayedTask::StopTimer(const Status& abort_status) {
   // has not started in that case.
   if (reactor->IsCurrentThread()) {
     ReactorThreadRoleGuard guard;
-    timer_.stop();
+    if (timer_) {
+      timer_->Stop();
+    }
   } else {
     // Must call timer_.stop() on the reactor thread. Keep a refcount to prevent this DelayedTask
     // from being deleted. If the reactor thread has already been shut down, this will be a no-op.
     auto scheduling_status =
         reactor->ScheduleReactorFunctor([this, holder = shared_from(this)](Reactor* reactor) {
           ReactorThreadRoleGuard guard;
-          timer_.stop();
+          if (timer_) {
+            timer_->Stop();
+          }
         }, SOURCE_LOCATION());
     LOG_IF(DFATAL, !scheduling_status.ok())
         << "Could not schedule a reactor task to stop the libev timer in " << __PRETTY_FUNCTION__

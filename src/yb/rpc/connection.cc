@@ -240,14 +240,14 @@ Status Connection::OutboundQueued() {
   return status;
 }
 
-void Connection::HandleTimeout(ev::timer& watcher, int revents) {  // NOLINT
+void Connection::HandleTimeout(int revents) {
   if (PREDICT_FALSE(FLAGS_TEST_disable_connection_timeout)) {
     return;
   }
   DVLOG_WITH_PREFIX(5) << "Connection::HandleTimeout revents: " << revents
                        << " connected: " << stream_->IsConnected();
 
-  if (EV_ERROR & revents) {
+  if (kEventError & revents) {
     LOG_WITH_PREFIX(WARNING) << "Got an error in handle timeout";
     return;
   }
@@ -626,13 +626,15 @@ void Connection::ProcessResponseQueue() {
   }
 }
 
-Status Connection::Start(ev::loop_ref* loop) {
+Status Connection::Start(EventLoop* loop) {
   context_->SetEventLoop(loop);
 
   RETURN_NOT_OK(stream_->Start(direction_ == Direction::CLIENT, loop, this));
 
-  timer_.Init(*loop);
-  timer_.SetCallback<Connection, &Connection::HandleTimeout>(this); // NOLINT
+  timer_.Init(loop, [this](int revents) {
+    ReactorThreadRoleGuard guard;
+    HandleTimeout(revents);
+  });
 
   if (!stream_->IsConnected()) {
     timer_.Start(FLAGS_rpc_connection_timeout_ms * 1ms);

@@ -337,6 +337,11 @@ class Messenger : public ProxyContext {
     return num_connections_to_server_;
   }
 
+  // The reactor (thread-per-core shard) at `index`, for 0 <= index < num_reactors().
+  Reactor* reactor(size_t index) const {
+    return reactors_[index].get();
+  }
+
   size_t num_reactors() const {
     return reactors_.size();
   }

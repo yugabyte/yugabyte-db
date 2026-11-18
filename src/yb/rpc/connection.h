@@ -52,19 +52,18 @@
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/version.hpp>
 
-#include <ev++.h>
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 
 #include "yb/gutil/ref_counted.h"
 
+#include "yb/rpc/event_loop.h"
 #include "yb/rpc/rpc_fwd.h"
 #include "yb/rpc/stream.h"
 #include "yb/rpc/reactor_thread_role.h"
 
 #include "yb/util/metrics_fwd.h"
 #include "yb/util/enums.h"
-#include "yb/util/ev_util.h"
 #include "yb/util/locks.h"
 #include "yb/util/monotime.h"
 #include "yb/util/net/net_fwd.h"
@@ -152,7 +151,7 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
   // The address of the local end of the connection.
   const Endpoint& local() const;
 
-  void HandleTimeout(ev::timer& watcher, int revents) ON_REACTOR_THREAD;  // NOLINT
+  void HandleTimeout(int revents) ON_REACTOR_THREAD;
 
   // Safe to be called from other threads.
   std::string ToString() const;
@@ -192,7 +191,7 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
 
   ConnectionContext& context() { return *context_; }
 
-  Status Start(ev::loop_ref* loop) ON_REACTOR_THREAD;
+  Status Start(EventLoop* loop) ON_REACTOR_THREAD;
 
   // Try to parse already received data.
   void ParseReceived();
@@ -327,7 +326,7 @@ class Connection final : public StreamContext, public std::enable_shared_from_th
   std::vector<OutboundDataPtr> outbound_data_being_processed_
       GUARDED_BY_REACTOR_THREAD;
 
-  EvTimerHolder timer_ GUARDED_BY_REACTOR_THREAD;
+  ScopedTimer timer_ GUARDED_BY_REACTOR_THREAD;
 
   // ----------------------------------------------------------------------------------------------
   // Fields protected by outbound_data_queue_mtx_

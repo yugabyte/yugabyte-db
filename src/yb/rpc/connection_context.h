@@ -13,8 +13,6 @@
 
 #pragma once
 
-#include <ev++.h>
-
 #include "yb/rpc/rpc_fwd.h"
 #include "yb/rpc/rpc_introspection.pb.h"
 #include "yb/rpc/reactor_thread_role.h"
@@ -28,6 +26,8 @@ namespace yb {
 class MemTracker;
 
 namespace rpc {
+
+class EventLoop;
 
 typedef std::function<void()> IdleListener;
 
@@ -69,7 +69,7 @@ class ConnectionContext {
 
   virtual Status QueueResponse(const ConnectionPtr& connection, InboundCallPtr call) = 0;
 
-  virtual void SetEventLoop(ev::loop_ref* loop) {}
+  virtual void SetEventLoop(EventLoop* loop) {}
 
   virtual Status AssignConnection(const ConnectionPtr& connection) { return Status::OK(); }
 

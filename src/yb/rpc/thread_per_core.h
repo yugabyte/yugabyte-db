@@ -1,0 +1,55 @@
+// Copyright (c) YugabyteDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License.  You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied.  See the License for the specific language governing permissions and limitations
+// under the License.
+//
+
+// Thread-per-core mode (--tserver_thread_per_core).
+//
+// The messenger's reactor threads become per-core "shards": besides network IO, each one runs the
+// RPC handlers for calls that arrive on its connections and the Raft/WAL pipeline of the tablets
+// whose home shard it is, all as coroutines that suspend instead of blocking. Disk IO goes through
+// the shard's io_uring.
+
+#pragma once
+
+#include "yb/rpc/rpc_fwd.h"
+
+#include "yb/util/flags.h"
+#include "yb/util/slice.h"
+
+DECLARE_bool(tserver_thread_per_core);
+
+namespace yb::rpc {
+
+inline bool ThreadPerCoreEnabled() {
+  return FLAGS_tserver_thread_per_core;
+}
+
+// The stable home shard for `key` (e.g. a tablet id) among the messenger's reactors.
+Reactor* HomeShard(const Messenger& messenger, Slice key);
+
+// The shard running the calling thread, or nullptr when the caller is not on a reactor thread of
+// a thread-per-core messenger.
+Reactor* CurrentShard();
+
+class ScopedCurrentShard {
+ public:
+  explicit ScopedCurrentShard(Reactor* shard);
+  ~ScopedCurrentShard();
+
+  ScopedCurrentShard(const ScopedCurrentShard&) = delete;
+  void operator=(const ScopedCurrentShard&) = delete;
+
+ private:
+  Reactor* previous_;
+};
+
+} // namespace yb::rpc

@@ -62,7 +62,7 @@ const Endpoint& RefinedStream::Local() const {
   return lower_stream_->Local();
 }
 
-Status RefinedStream::Start(bool connect, ev::loop_ref* loop, StreamContext* context) {
+Status RefinedStream::Start(bool connect, EventLoop* loop, StreamContext* context) {
   local_side_ = connect ? LocalSide::kClient : LocalSide::kServer;
   context_ = context;
   refiner_->Start(this);

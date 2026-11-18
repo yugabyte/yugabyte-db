@@ -37,6 +37,8 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <coroutine>
+#include <deque>
 #include <functional>
 #include <list>
 #include <map>
@@ -51,9 +53,10 @@
 #include <boost/multi_index/member.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/utility.hpp>
-#include <ev++.h> // NOLINT
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
+
+#include "yb/rpc/event_loop.h"
 
 #include "yb/gutil/bind.h"
 #include "yb/gutil/integral_types.h"
@@ -66,6 +69,7 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/condition_variable.h"
+#include "yb/util/coro/executor.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/locks.h"
 #include "yb/util/mem_tracker.h"
@@ -75,6 +79,7 @@
 #include "yb/util/shared_lock.h"
 #include "yb/util/source_location.h"
 #include "yb/util/stack_trace.h"
+#include "yb/util/thread_pool.h"
 #include "yb/util/status_fwd.h"
 
 namespace yb {
@@ -85,15 +90,6 @@ namespace rpc {
 
 using ReactorTaskPtr = std::shared_ptr<ReactorTask>;
 using ReactorTasks = std::vector<ReactorTaskPtr>;
-
-// When compiling on Mac OS X, use 'kqueue' instead of the default, 'select', for the event loop.
-// Otherwise we run into problems because 'select' can't handle connections when more than 1024
-// file descriptors are open by the process.
-#if defined(__APPLE__)
-constexpr unsigned int kDefaultLibEvFlags = ev::KQUEUE;
-#else
-constexpr unsigned int kDefaultLibEvFlags = ev::AUTO;
-#endif
 
 typedef std::list<ConnectionPtr> ConnectionList;
 
@@ -227,7 +223,51 @@ class Reactor {
 
   ThreadIdForStack tid_for_stack() const;
 
+  // Runs coroutines on this reactor's thread. With --tserver_thread_per_core the reactor threads
+  // are the per-core shards that run request handlers and Raft work.
+  coro::Executor* executor() { return &executor_; }
+
+  // Runs `task` (Run(), then Done(OK)) on the reactor thread. Never drops the task: once the
+  // reactor's loop has exited it runs on the calling thread.
+  void Post(ThreadPoolTask* task);
+
+  template <class F>
+  void PostFunctor(F&& f) {
+    Post(MakeFunctorThreadPoolTask<std::decay_t<F>, ThreadPoolTask>(std::forward<F>(f)));
+  }
+
+  // Number of run-queue items executed by this reactor, for tests and metrics.
+  size_t run_queue_items_executed() const {
+    return run_queue_items_executed_.load(std::memory_order_relaxed);
+  }
+
  private:
+  class ShardExecutor : public coro::Executor {
+   public:
+    explicit ShardExecutor(Reactor* reactor) : reactor_(reactor) {}
+
+    void Schedule(std::coroutine_handle<> handle, const coro::TaskContext* context) override;
+    bool IsCurrentThread() const override { return reactor_->IsCurrentThread(); }
+
+   private:
+    Reactor* const reactor_;
+  };
+
+  struct RunItem {
+    std::coroutine_handle<> handle;
+    const coro::TaskContext* context = nullptr;
+    ThreadPoolTask* task = nullptr;
+  };
+
+  void EnqueueRunItem(RunItem item);
+  static void ExecuteRunItem(const RunItem& item);
+
+  // Runs queued coroutines and posted tasks; the event loop's pre-block hook. Returns true if work
+  // remains, so the loop polls instead of blocking.
+  bool RunQueuedWork() ON_REACTOR_THREAD;
+
+  void CloseRunQueues();
+
   friend class Connection;
   friend class AssignOutboundCallTask;
   friend class DelayedTask;
@@ -292,14 +332,11 @@ class Reactor {
 
   void ShutdownConnection(const ConnectionPtr& conn) ON_REACTOR_THREAD;
 
-  // libev callback for handling async notifications in our libev thread.
-  void AsyncHandler(ev::async &watcher, int revents) ON_REACTOR_THREAD; // NOLINT
+  // Callback for handling async notifications on the reactor thread.
+  void AsyncHandler(int revents) ON_REACTOR_THREAD;
 
-  // libev callback for handling timer events in our libev thread.
-  void TimerHandler(ev::timer &watcher, int revents) ON_REACTOR_THREAD; // NOLINT
-
-  static void AcquireLoop(struct ev_loop* loop) noexcept;
-  static void ReleaseLoop(struct ev_loop* loop) noexcept;
+  // Callback for handling timer events on the reactor thread.
+  void TimerHandler(int revents) ON_REACTOR_THREAD;
 
   // ----------------------------------------------------------------------------------------------
   // Fields set in the constructor
@@ -312,8 +349,9 @@ class Reactor {
 
   const std::string log_prefix_;
 
-  // Our libev (epoll/kqueue) loop object.
-  ev::dynamic_loop loop_;
+  // Our event loop object (libev or io_uring backend, per --rpc_event_loop_backend). Declared
+  // before async_/timer_ below so that it outlives those watchers during destruction.
+  std::unique_ptr<EventLoop> loop_;
 
   // If a connection has been idle for this much time, it is torn down.
   const CoarseMonoClock::Duration connection_keepalive_time_;
@@ -336,10 +374,10 @@ class Reactor {
 
   // Used by other threads to notify the reactor thread. AsyncHandler is the handler function.
   // Run WakeThread to trigger this async handler.
-  ev::async async_;
+  std::unique_ptr<AsyncWatcher> async_;
 
   // Handles the periodic timer.
-  ev::timer timer_;
+  std::unique_ptr<TimerWatcher> timer_;
 
   // ----------------------------------------------------------------------------------------------
   // Fields protected by pending_tasks_mtx_
@@ -443,6 +481,19 @@ class Reactor {
   TrackedOutboundCalls tracked_outbound_calls_ GUARDED_BY_REACTOR_THREAD;
 
   [[maybe_unused]] Cgroup* cgroup_ = nullptr;
+
+  ShardExecutor executor_{this};
+
+  std::deque<RunItem> run_queue_ GUARDED_BY_REACTOR_THREAD;
+
+  simple_spinlock remote_run_queue_mtx_;
+  std::vector<RunItem> remote_run_queue_ GUARDED_BY(remote_run_queue_mtx_);
+  // Set once the event loop has exited; items are then executed on the submitting thread.
+  bool run_queues_closed_ GUARDED_BY(remote_run_queue_mtx_) = false;
+  std::atomic<bool> loop_exited_{false};
+  std::vector<RunItem> remote_batch_ GUARDED_BY_REACTOR_THREAD;
+
+  std::atomic<size_t> run_queue_items_executed_{0};
 
   DISALLOW_COPY_AND_ASSIGN(Reactor);
 };

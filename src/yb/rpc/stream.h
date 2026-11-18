@@ -19,18 +19,14 @@
 #include "yb/util/status_fwd.h"
 #include "yb/util/net/socket.h"
 
-namespace ev {
-
-struct loop_ref;
-
-}
-
 namespace yb {
 
 class MemTracker;
 class MetricEntity;
 
 namespace rpc {
+
+class EventLoop;
 
 using CallHandle = size_t;
 
@@ -99,7 +95,7 @@ class Stream {
   Stream(const Stream&) = delete;
   void operator=(const Stream&) = delete;
 
-  virtual Status Start(bool connect, ev::loop_ref* loop, StreamContext* context) = 0;
+  virtual Status Start(bool connect, EventLoop* loop, StreamContext* context) = 0;
   virtual void Close() = 0;
   virtual void Shutdown(const Status& status) = 0;
 

@@ -31,7 +31,9 @@
 //
 #pragma once
 
-#include <ev++.h> // NOLINT
+#include <memory>
+
+#include "yb/rpc/event_loop.h"
 
 #include "yb/gutil/thread_annotations.h"
 
@@ -89,10 +91,10 @@ class DelayedTask : public ReactorTask {
   // Set done_ to true if not set and return true. If done_ is already set, return false.
   MarkAsDoneResult MarkAsDone() EXCLUDES(mtx_);
 
-  // libev callback for when the registered timer fires.
-  void TimerHandler(ev::timer& rwatcher, int revents) ON_REACTOR_THREAD;  // NOLINT
+  // Callback for when the registered timer fires.
+  void TimerHandler(int revents) ON_REACTOR_THREAD;
 
-  // Stops the libev timer. Schedules a task to stop the timer on reactor thread if the current
+  // Stops the timer. Schedules a task to stop the timer on reactor thread if the current
   // thread is not the reactor thread. Can be executed on any thread.
   void StopTimer(const Status& abort_status);
 
@@ -130,8 +132,8 @@ class DelayedTask : public ReactorTask {
   // Fields that are only accessed on the reactor thread
   // ----------------------------------------------------------------------------------------------
 
-  // libev timer. Set when Run() is invoked.
-  ev::timer timer_ GUARDED_BY_REACTOR_THREAD;
+  // Timer watcher. Created when Run() is invoked.
+  std::unique_ptr<TimerWatcher> timer_ GUARDED_BY_REACTOR_THREAD;
 };
 
 }  // namespace rpc

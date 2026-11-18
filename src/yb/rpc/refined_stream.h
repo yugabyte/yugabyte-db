@@ -58,7 +58,7 @@ class RefinedStream : public Stream, public StreamContext {
   void DumpPB(const DumpRunningRpcsRequestPB& req, RpcConnectionPB* resp) override;
   const Endpoint& Remote() const override;
   const Endpoint& Local() const override;
-  Status Start(bool connect, ev::loop_ref* loop, StreamContext* context) override;
+  Status Start(bool connect, EventLoop* loop, StreamContext* context) override;
   void Shutdown(const Status& status) override;
   Result<size_t> Send(OutboundDataPtr data) ON_REACTOR_THREAD override;
   bool Cancelled(size_t handle) override;

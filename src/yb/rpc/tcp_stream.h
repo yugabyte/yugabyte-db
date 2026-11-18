@@ -14,9 +14,9 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 
-#include <ev++.h>
-
+#include "yb/rpc/event_loop.h"
 #include "yb/rpc/stream.h"
 
 #include "yb/util/net/socket.h"
@@ -73,7 +73,7 @@ class TcpStream : public Stream {
     bool only_heartbeats;
   };
 
-  Status Start(bool connect, ev::loop_ref* loop, StreamContext* context) override;
+  Status Start(bool connect, EventLoop* loop, StreamContext* context) override;
   void Close() override;
   void Shutdown(const Status& status) override;
   Result<size_t> Send(OutboundDataPtr data) override;
@@ -97,7 +97,7 @@ class TcpStream : public Stream {
   void HandleOutcome(const Status& status, bool enqueue);
   void ClearSending(const Status& status);
 
-  void Handler(ev::io& watcher, int revents); // NOLINT
+  void Handler(int revents);
   Status ReadHandler();
   Status WriteHandler(bool just_connected);
 
@@ -110,9 +110,9 @@ class TcpStream : public Stream {
 
   FillIovResult FillIov(iovec* out);
 
-  void DelayConnectHandler(ev::timer& watcher, int revents); // NOLINT
+  void DelayConnectHandler(int revents);
 
-  Status DoStart(ev::loop_ref* loop, bool connect);
+  Status DoStart(EventLoop* loop, bool connect);
 
   StreamReadBuffer& ReadBuffer() {
     return context_->ReadBuffer();
@@ -131,10 +131,13 @@ class TcpStream : public Stream {
 
   StreamContext* context_ = nullptr;
 
-  // Notifies us when our socket is readable or writable.
-  ev::io io_;
+  // The event loop this stream is registered on. Owned by the reactor; outlives the stream.
+  EventLoop* loop_ = nullptr;
 
-  ev::timer connect_delayer_;
+  // Notifies us when our socket is readable or writable.
+  std::unique_ptr<IoWatcher> io_;
+
+  std::unique_ptr<TimerWatcher> connect_delayer_;
 
   // Set to true when the connection is registered on a loop.
   // This is used for a sanity check in the destructor that we are properly

@@ -30,9 +30,20 @@
 // under the License.
 //
 
+#include <fcntl.h>
+
 #include <thread>
 
+#include "yb/rpc/reactor.h"
 #include "yb/rpc/rpc-test-base.h"
+
+#include "yb/util/async_io.h"
+#include "yb/util/coro/file_io.h"
+#include "yb/util/coro/sync_wait.h"
+#include "yb/util/coro/task.h"
+#include "yb/util/env.h"
+#include "yb/util/errno.h"
+#include "yb/util/path_util.h"
 
 #include "yb/util/countdown_latch.h"
 #include "yb/util/logging.h"
@@ -44,6 +55,7 @@ using namespace std::placeholders;
 
 DECLARE_int32(TEST_rpc_reactor_index_for_init_failure_simulation);
 DECLARE_int32(rpc_reactor_task_timeout_ms);
+DECLARE_string(rpc_event_loop_backend);
 
 namespace yb::rpc {
 
@@ -188,6 +200,88 @@ TEST_F(ReactorTest, Monitor) {
   }, 0s, SOURCE_LOCATION()));
   latch_.Wait();
   ASSERT_EQ(logger->num_writes(), 1);
+}
+
+namespace {
+
+// Visits every reactor of `messenger` in turn and returns how many hops ran on the right thread.
+coro::Task<int> HopAcrossReactors(Messenger* messenger, int rounds) {
+  int on_expected_thread = 0;
+  for (int round = 0; round != rounds; ++round) {
+    for (size_t i = 0; i != messenger->num_reactors(); ++i) {
+      auto* reactor = messenger->reactor(i);
+      co_await coro::ScheduleOn(reactor->executor());
+      on_expected_thread += reactor->IsCurrentThread() &&
+                            coro::CurrentExecutor() == reactor->executor();
+    }
+  }
+  co_return on_expected_thread;
+}
+
+coro::Task<Status> WriteSyncReadBack(std::string path, std::string payload) {
+  int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    co_return STATUS_FROM_ERRNO("open", errno);
+  }
+  bool used_async_io = CurrentAsyncIo() != nullptr;
+  auto written = co_await coro::FileIo::Write(fd, payload.data(), payload.size(), 0);
+  auto synced = co_await coro::FileIo::Sync(fd, /* data_only= */ true);
+  std::string read_back(payload.size(), '\0');
+  auto read = co_await coro::FileIo::Read(fd, read_back.data(), read_back.size(), 0);
+  ::close(fd);
+  if (written != static_cast<int64_t>(payload.size()) || synced != 0 ||
+      read != static_cast<int64_t>(payload.size()) || read_back != payload) {
+    co_return STATUS_FORMAT(
+        IOError, "written=$0 synced=$1 read=$2 match=$3", written, synced, read,
+        read_back == payload);
+  }
+  if (FLAGS_rpc_event_loop_backend == "io_uring" && !used_async_io) {
+    co_return STATUS(IllegalState, "io_uring reactor did not install an AsyncIoBackend");
+  }
+  co_return Status::OK();
+}
+
+} // namespace
+
+TEST_F(ReactorTest, CoroutinesHopAcrossReactors) {
+  constexpr int kRounds = 100;
+  auto expected = static_cast<int>(kRounds * messenger_->num_reactors());
+  ASSERT_EQ(coro::SyncWait(HopAcrossReactors(messenger_.get(), kRounds)), expected);
+}
+
+TEST_F(ReactorTest, ManyConcurrentCoroutinesAcrossReactors) {
+  coro::AsyncScope scope;
+  std::atomic<int> total{0};
+  constexpr int kTasks = 500;
+  for (int i = 0; i != kTasks; ++i) {
+    scope.Spawn(
+        messenger_->reactor(i % messenger_->num_reactors())->executor(),
+        HopAcrossReactors(messenger_.get(), 5), [&total](int hops) { total += hops; });
+  }
+  scope.Join();
+  ASSERT_EQ(total.load(), kTasks * 5 * static_cast<int>(messenger_->num_reactors()));
+}
+
+TEST_F(ReactorTest, PostRunsOnReactorThread) {
+  auto* reactor = messenger_->reactor(1);
+  constexpr int kTasks = 1000;
+  CountDownLatch latch(kTasks);
+  std::atomic<int> on_reactor{0};
+  for (int i = 0; i != kTasks; ++i) {
+    reactor->PostFunctor([reactor, &latch, &on_reactor] {
+      on_reactor += reactor->IsCurrentThread();
+      latch.CountDown();
+    });
+  }
+  latch.Wait();
+  ASSERT_EQ(on_reactor.load(), kTasks);
+}
+
+TEST_F(ReactorTest, FileIoOnReactor) {
+  auto path = JoinPathSegments(GetTestDataDirectory(), "reactor_file_io");
+  ASSERT_OK(coro::SyncWait(
+      WriteSyncReadBack(path, std::string(1 << 20, 'y')), messenger_->reactor(2)->executor()));
+  ASSERT_OK(coro::SyncWait(WriteSyncReadBack(path + ".blocking", "blocking path")));
 }
 
 } // namespace yb::rpc

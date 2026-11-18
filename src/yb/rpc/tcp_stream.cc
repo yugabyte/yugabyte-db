@@ -72,8 +72,9 @@ TcpStream::~TcpStream() {
   CHECK(!is_epoll_registered_) << ToString();
 }
 
-Status TcpStream::Start(bool connect, ev::loop_ref* loop, StreamContext* context) {
+Status TcpStream::Start(bool connect, EventLoop* loop, StreamContext* context) {
   context_ = context;
+  loop_ = loop;
   connected_ = !connect;
 
   RETURN_NOT_OK(socket_.SetNoDelay(true));
@@ -82,9 +83,9 @@ Status TcpStream::Start(bool connect, ev::loop_ref* loop, StreamContext* context
   RETURN_NOT_OK(socket_.SetRecvTimeout(FLAGS_rpc_connection_timeout_ms * 1ms));
 
   if (connect && FLAGS_TEST_delay_connect_ms) {
-    connect_delayer_.set(*loop);
-    connect_delayer_.set<TcpStream, &TcpStream::DelayConnectHandler>(this);
-    connect_delayer_.start(
+    connect_delayer_ = loop->CreateTimerWatcher(
+        [this](int revents) { DelayConnectHandler(revents); });
+    connect_delayer_->Start(
         static_cast<double>(FLAGS_TEST_delay_connect_ms) / MonoTime::kMillisecondsPerSecond, 0);
     return Status::OK();
   }
@@ -92,7 +93,8 @@ Status TcpStream::Start(bool connect, ev::loop_ref* loop, StreamContext* context
   return DoStart(loop, connect);
 }
 
-Status TcpStream::DoStart(ev::loop_ref* loop, bool connect) {
+Status TcpStream::DoStart(EventLoop* loop, bool connect) {
+  loop_ = loop;
   if (connect) {
     auto status = socket_.Connect(remote_);
     if (!status.ok() && !status.IsTryAgain()) {
@@ -104,10 +106,9 @@ Status TcpStream::DoStart(ev::loop_ref* loop, bool connect) {
   RETURN_NOT_OK(socket_.GetSocketAddress(&local_));
   log_prefix_.clear();
 
-  io_.set(*loop);
-  io_.set<TcpStream, &TcpStream::Handler>(this);
-  int events = ev::READ | (!connected_ ? ev::WRITE : 0);
-  io_.start(socket_.GetFd(), events);
+  io_ = loop->CreateIoWatcher([this](int revents) { Handler(revents); });
+  int events = kEventRead | (!connected_ ? kEventWrite : 0);
+  io_->Start(socket_.GetFd(), events);
 
   DVLOG_WITH_PREFIX(3) << "Starting, listen events: " << events << ", fd: " << socket_.GetFd();
 
@@ -120,13 +121,13 @@ Status TcpStream::DoStart(ev::loop_ref* loop, bool connect) {
   return Status::OK();
 }
 
-void TcpStream::DelayConnectHandler(ev::timer& watcher, int revents) { // NOLINT
-  if (EV_ERROR & revents) {
+void TcpStream::DelayConnectHandler(int revents) {
+  if (kEventError & revents) {
     LOG_WITH_PREFIX(WARNING) << "Got an error in handle delay connect";
     return;
   }
 
-  auto status = DoStart(&watcher.loop, true /* connect */);
+  auto status = DoStart(loop_, true /* connect */);
   if (!status.ok()) {
     Shutdown(status);
   }
@@ -147,7 +148,12 @@ void TcpStream::Shutdown(const Status& status) {
                              << ReadBuffer().ToString() << ", status = " << status << ")";
   }
 
-  io_.stop();
+  if (connect_delayer_) {
+    connect_delayer_->Stop();
+  }
+  if (io_) {
+    io_->Stop();
+  }
   is_epoll_registered_ = false;
 
   ReadBuffer().Reset();
@@ -264,22 +270,22 @@ void TcpStream::PopSending() {
   ++data_blocks_sent_;
 }
 
-void TcpStream::Handler(ev::io& watcher, int revents) {  // NOLINT
+void TcpStream::Handler(int revents) {
   DVLOG_WITH_PREFIX(4) << "Handler(revents=" << revents << ")";
   Status status = Status::OK();
-  if (revents & ev::ERROR) {
+  if (revents & kEventError) {
     status = STATUS(NetworkError, ToString() + ": Handler encountered an error");
     VLOG_WITH_PREFIX(3) << status;
   }
 
-  if (status.ok() && (revents & ev::READ)) {
+  if (status.ok() && (revents & kEventRead)) {
     status = ReadHandler();
     if (!status.ok()) {
       VLOG_WITH_PREFIX(3) << "ReadHandler() returned error: " << status;
     }
   }
 
-  if (status.ok() && (revents & ev::WRITE)) {
+  if (status.ok() && (revents & kEventWrite)) {
     bool just_connected = !connected_;
     if (just_connected) {
       connected_ = true;
@@ -306,14 +312,14 @@ void TcpStream::Handler(ev::io& watcher, int revents) {  // NOLINT
 void TcpStream::UpdateEvents() {
   int events = 0;
   if (!read_buffer_full_) {
-    events |= ev::READ;
+    events |= kEventRead;
   }
   waiting_write_ready_ = !sending_.empty() || !connected_;
   if (waiting_write_ready_) {
-    events |= ev::WRITE;
+    events |= kEventWrite;
   }
-  if (events) {
-    io_.set(events);
+  if (events && io_) {
+    io_->UpdateEvents(events);
   }
 }
 

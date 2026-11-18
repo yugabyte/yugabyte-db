@@ -102,7 +102,7 @@ YBConnectionContext::YBConnectionContext(
       read_buffer_(receive_buffer_size, buffer_tracker),
       call_tracker_(call_tracker) {}
 
-void YBConnectionContext::SetEventLoop(ev::loop_ref* loop) {
+void YBConnectionContext::SetEventLoop(EventLoop* loop) {
   loop_ = loop;
 }
 
@@ -203,9 +203,10 @@ Status YBInboundConnectionContext::Connected(const ConnectionPtr& connection) {
   connection_ = connection;
   last_write_time_ = connection->reactor()->cur_time();
   if (FLAGS_enable_rpc_keepalive) {
-    timer_.Init(*loop_);
-    timer_.SetCallback<
-        YBInboundConnectionContext, &YBInboundConnectionContext::HandleTimeout>(this);
+    timer_.Init(loop_, [this](int revents) {
+      ReactorThreadRoleGuard guard;
+      HandleTimeout(revents);
+    });
     timer_.Start(HeartbeatPeriod());
   }
   return Status::OK();
@@ -217,10 +218,10 @@ void YBInboundConnectionContext::UpdateLastWrite(const ConnectionPtr& connection
           << AsString(last_write_time_);
 }
 
-void YBInboundConnectionContext::HandleTimeout(ev::timer& watcher, int revents) {  // NOLINT
+void YBInboundConnectionContext::HandleTimeout(int revents) {
   const auto connection = connection_.lock();
   if (connection) {
-    if (EV_ERROR & revents) {
+    if (kEventError & revents) {
       LOG(WARNING) << connection->ToString() << ": " << "Got an error in handle timeout";
       return;
     }
@@ -564,9 +565,10 @@ Status YBOutboundConnectionContext::Connected(const ConnectionPtr& connection) {
   connection_ = connection;
   last_read_time_ = connection->reactor()->cur_time();
   if (FLAGS_enable_rpc_keepalive) {
-    timer_.Init(*loop_);
-    timer_.SetCallback<
-        YBOutboundConnectionContext, &YBOutboundConnectionContext::HandleTimeout>(this);
+    timer_.Init(loop_, [this](int revents) {
+      ReactorThreadRoleGuard guard;
+      HandleTimeout(revents);
+    });
     timer_.Start(Timeout());
   }
   return Status::OK();
@@ -586,14 +588,14 @@ void YBOutboundConnectionContext::UpdateLastRead(const ConnectionPtr& connection
   VLOG(4) << Format("$0: Updated last_read_time_=$1", connection, last_read_time_);
 }
 
-void YBOutboundConnectionContext::HandleTimeout(ev::timer& watcher, int revents) {  // NOLINT
+void YBOutboundConnectionContext::HandleTimeout(int revents) {
   const auto connection = connection_.lock();
   if (!connection) {
     return;
   }
   auto& reactor = *connection->reactor();
   VLOG(5) << Format("$0: YBOutboundConnectionContext::HandleTimeout", connection);
-  if (EV_ERROR & revents) {
+  if (kEventError & revents) {
     LOG(WARNING) << connection->ToString() << ": " << "Got an error in handle timeout";
     return;
   }
