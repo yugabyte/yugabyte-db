@@ -67,6 +67,7 @@ static ParamPathInfo *yb_get_partitioned_parampathinfo(PlannerInfo *root,
 													   RelOptInfo *rel,
 													   List *subpaths,
 													   Relids required_outer);
+static int	yb_compare_hint_rank(Path *path1, Path *path2);
 
 
 /*****************************************************************************
@@ -87,30 +88,14 @@ compare_path_costs(Path *path1, Path *path2, CostSelector criterion)
 	 * the disabled-node count below.  A join order or method the user asked for
 	 * is often reachable only through nodes the enable_* GUCs disable, so the
 	 * hinted path tends to carry the larger count; letting the count decide
-	 * first answers the hint with a plan it forbids, and says nothing.
+	 * first answers the hint with a plan it forbids, and says nothing.  See
+	 * yb_compare_hint_rank().
 	 */
-	if (IsYugaByteEnabled() && path1->parent != NULL && path2->parent != NULL &&
-		path1->parent->reloptkind == path2->parent->reloptkind)
 	{
-		if (path1->ybHasHintedUid && !(path2->ybHasHintedUid))
-		{
-			return -1;
-		}
+		int			ybRank = yb_compare_hint_rank(path1, path2);
 
-		if (!(path1->ybHasHintedUid) && path2->ybHasHintedUid)
-		{
-			return 1;
-		}
-
-		if (path1->ybIsHinted && !(path2->ybIsHinted))
-		{
-			return -1;
-		}
-
-		if (!(path1->ybIsHinted) && path2->ybIsHinted)
-		{
-			return 1;
-		}
+		if (ybRank != 0)
+			return ybRank;
 	}
 
 	/* Number of disabled nodes, if different, trumps all else. */
@@ -233,28 +218,11 @@ compare_path_costs_fuzzily(Path *path1, Path *path2, double fuzz_factor)
 	 * YB: ranked ahead of the disabled-node count for the reason given in
 	 * compare_path_costs.
 	 */
-	if (IsYugaByteEnabled() && path1->parent != NULL && path2->parent != NULL &&
-		path1->parent->reloptkind == path2->parent->reloptkind)
 	{
-		if (path1->ybHasHintedUid && !(path2->ybHasHintedUid))
-		{
-			return COSTS_BETTER1;
-		}
+		int			ybRank = yb_compare_hint_rank(path1, path2);
 
-		if (!(path1->ybHasHintedUid) && path2->ybHasHintedUid)
-		{
-			return COSTS_BETTER2;
-		}
-
-		if (path1->ybIsHinted && !(path2->ybIsHinted))
-		{
-			return COSTS_BETTER1;
-		}
-
-		if (!(path1->ybIsHinted) && path2->ybIsHinted)
-		{
-			return COSTS_BETTER2;
-		}
+		if (ybRank != 0)
+			return ybRank < 0 ? COSTS_BETTER1 : COSTS_BETTER2;
 	}
 
 	/* Number of disabled nodes, if different, trumps all else. */
@@ -679,23 +647,15 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
 									   old_path_pathkeys);
 
 			/*
-			 * YB: compare_path_costs_fuzzily() ranks a path that follows the
-			 * join hints ahead of one that does not, so at a join rel the only
-			 * way the unhinted path survives here is a better sort order
+			 * YB: compare_path_costs_fuzzily() ranks paths by
+			 * yb_compare_hint_rank() first, so at a join rel the only way the
+			 * lower-ranked path survives here is a better sort order
 			 * (COSTS_BETTER1 with PATHKEYS_BETTER2 keeps both).  Treat the
-			 * orderings as equal in that case: a plan built on the unhinted
-			 * path breaks the hints whatever it saves in sorting.  This
-			 * decides the plan when the hinted join method cannot be built,
-			 * e.g. a MergeJoin hint on a join with no merge clause: both
-			 * orientations are then disabled, and the reversed one's ordering
-			 * would otherwise win at the join above, where paths built on
-			 * either orientation count as hinted alike, or at ORDER BY, where
-			 * it meets a Sort over the hinted path and the ranking does not
-			 * apply because the two belong to different kinds of rel.
+			 * orderings as equal in that case: a plan built on that path
+			 * breaks the hints whatever it saves in sorting.
 			 */
-			if (IsYugaByteEnabled() && IS_JOIN_REL(parent_rel) &&
-				(new_path->ybHasHintedUid != old_path->ybHasHintedUid ||
-				 new_path->ybIsHinted != old_path->ybIsHinted))
+			if (IS_JOIN_REL(parent_rel) &&
+				yb_compare_hint_rank(new_path, old_path) != 0)
 				keyscmp = PATHKEYS_EQUAL;
 
 			/*
@@ -933,11 +893,7 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
 		{
 			bool		ybNewPathCostsMore = false;
 
-			if (!(new_path->ybHasHintedUid) && old_path->ybHasHintedUid)
-			{
-				ybNewPathCostsMore = true;
-			}
-			else if (!(new_path->ybIsHinted) && old_path->ybIsHinted)
+			if (yb_compare_hint_rank(new_path, old_path) > 0)
 			{
 				ybNewPathCostsMore = true;
 			}
@@ -2564,6 +2520,7 @@ create_gather_merge_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,
 	{
 		pathnode->path.ybIsHinted = true;
 	}
+	pathnode->path.ybHasProhibitedJoin = subpath->ybHasProhibitedJoin;
 
 	pathnode->subpath = subpath;
 	pathnode->num_workers = subpath->parallel_workers;
@@ -2615,6 +2572,7 @@ create_gather_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,
 	{
 		pathnode->path.ybIsHinted = true;
 	}
+	pathnode->path.ybHasProhibitedJoin = subpath->ybHasProhibitedJoin;
 
 	yb_propagate_fields(&pathnode->path.yb_path_info,
 						&subpath->yb_path_info);
@@ -3210,6 +3168,9 @@ create_nestloop_path(PlannerInfo *root,
 	{
 		yb_assign_unique_path_node_id(root, (Path *) pathnode);
 
+		pathnode->jpath.path.ybHasProhibitedJoin =
+			outer_path->ybHasProhibitedJoin || inner_path->ybHasProhibitedJoin;
+
 		pathnode->jpath.path.ybIsHinted
 			= ybFindHintedJoin(root, outer_path->parent->relids, inner_path->parent->relids,
 							   false /* do not swap */ );
@@ -3223,6 +3184,7 @@ create_nestloop_path(PlannerInfo *root,
 				 * as not a hinted join path (so costing code does not prefer it).
 				 */
 				pathnode->jpath.path.ybIsHinted = false;
+				pathnode->jpath.path.ybHasProhibitedJoin = true;
 			}
 			else if (yb_is_nestloop_batched(pathnode) && ybFindProhibitedJoin(root, T_YbBatchedNestLoop, joinrel->relids))
 			{
@@ -3230,6 +3192,7 @@ create_nestloop_path(PlannerInfo *root,
 				 * Ditto for a prohibited YbBatchedNestLoop join.
 				 */
 				pathnode->jpath.path.ybIsHinted = false;
+				pathnode->jpath.path.ybHasProhibitedJoin = true;
 			}
 		}
 	}
@@ -3308,6 +3271,9 @@ create_mergejoin_path(PlannerInfo *root,
 
 		yb_assign_unique_path_node_id(root, (Path *) pathnode);
 
+		pathnode->jpath.path.ybHasProhibitedJoin =
+			outer_path->ybHasProhibitedJoin || inner_path->ybHasProhibitedJoin;
+
 		pathnode->jpath.path.ybIsHinted
 			= ybFindHintedJoin(root, outer_path->parent->relids, inner_path->parent->relids,
 							   false /* do not swap */ );
@@ -3321,6 +3287,7 @@ create_mergejoin_path(PlannerInfo *root,
 				 * (so costing code does not prefer it).
 				 */
 				pathnode->jpath.path.ybIsHinted = false;
+				pathnode->jpath.path.ybHasProhibitedJoin = true;
 			}
 		}
 	}
@@ -3422,6 +3389,9 @@ create_hashjoin_path(PlannerInfo *root,
 
 		yb_assign_unique_path_node_id(root, (Path *) pathnode);
 
+		pathnode->jpath.path.ybHasProhibitedJoin =
+			outer_path->ybHasProhibitedJoin || inner_path->ybHasProhibitedJoin;
+
 		pathnode->jpath.path.ybIsHinted
 			= ybFindHintedJoin(root, outer_path->parent->relids, inner_path->parent->relids, false /* do not swap */ );
 		if (pathnode->jpath.path.ybIsHinted)
@@ -3433,6 +3403,7 @@ create_hashjoin_path(PlannerInfo *root,
 				 * (so costing code does not prefer it).
 				 */
 				pathnode->jpath.path.ybIsHinted = false;
+				pathnode->jpath.path.ybHasProhibitedJoin = true;
 			}
 		}
 	}
@@ -3545,6 +3516,7 @@ create_projection_path(PlannerInfo *root,
 	{
 		pathnode->path.ybIsHinted = true;
 	}
+	pathnode->path.ybHasProhibitedJoin = subpath->ybHasProhibitedJoin;
 
 	/*
 	 * We might not need a separate Result node.  If the input plan node type
@@ -3858,6 +3830,7 @@ create_sort_path(PlannerInfo *root,
 	{
 		pathnode->path.ybIsHinted = true;
 	}
+	pathnode->path.ybHasProhibitedJoin = subpath->ybHasProhibitedJoin;
 
 	pathnode->path.pathkeys = pathkeys;
 
@@ -3914,6 +3887,7 @@ create_group_path(PlannerInfo *root,
 	{
 		pathnode->path.ybIsHinted = true;
 	}
+	pathnode->path.ybHasProhibitedJoin = subpath->ybHasProhibitedJoin;
 
 	/* Group doesn't change sort ordering */
 	pathnode->path.pathkeys = subpath->pathkeys;
@@ -4038,6 +4012,7 @@ create_agg_path(PlannerInfo *root,
 	{
 		pathnode->path.ybIsHinted = true;
 	}
+	pathnode->path.ybHasProhibitedJoin = subpath->ybHasProhibitedJoin;
 
 	if (aggstrategy == AGG_SORTED)
 	{
@@ -4821,6 +4796,7 @@ create_limit_path(PlannerInfo *root, RelOptInfo *rel,
 	{
 		pathnode->path.ybIsHinted = true;
 	}
+	pathnode->path.ybHasProhibitedJoin = subpath->ybHasProhibitedJoin;
 
 	/*
 	 * Adjust the output rows count and costs according to the offset/limit.
@@ -5977,4 +5953,36 @@ yb_get_partitioned_parampathinfo(PlannerInfo *root, RelOptInfo *rel,
 	root->yb_cur_batched_groups = NIL;
 
 	return ppi;
+}
+
+/*
+ * yb_compare_hint_rank
+ *		Rank path1 against path2 by the hints, ahead of the disabled-node count
+ *		and cost: -1 if path1 ranks first, +1 if path2 does, 0 if the hints do
+ *		not decide.
+ *
+ * A path forced by UID ranks first, a path using a join the hints prohibit
+ * ranks last, and between those a hinted path ranks ahead of an unhinted one,
+ * however many nodes each has disabled.  The ranking must stay a strict order
+ * ahead of the disabled count, not an exception carved out by it: add_path()
+ * keeps only the winner of each pairwise comparison, so a ranking with a cycle
+ * lets the order in which paths arrive pick the plan.
+ * add_path_precheck() cannot see these flags, so hinted join candidates skip
+ * it (see yb_skip_join_precheck()) and reach add_path().
+ */
+static int
+yb_compare_hint_rank(Path *path1, Path *path2)
+{
+	if (!IsYugaByteEnabled() || path1->parent == NULL ||
+		path2->parent == NULL ||
+		path1->parent->reloptkind != path2->parent->reloptkind)
+		return 0;
+
+	if (path1->ybHasHintedUid != path2->ybHasHintedUid)
+		return path1->ybHasHintedUid ? -1 : 1;
+	if (path1->ybHasProhibitedJoin != path2->ybHasProhibitedJoin)
+		return path1->ybHasProhibitedJoin ? 1 : -1;
+	if (path1->ybIsHinted != path2->ybIsHinted)
+		return path1->ybIsHinted ? -1 : 1;
+	return 0;
 }

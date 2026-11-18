@@ -2310,6 +2310,7 @@ typedef struct Path
 	uint32		ybUniqueId;		/* unique id of Path */
 	bool		ybIsHinted;		/* does this represent a hint path? */
 	bool		ybHasHintedUid; /* force this path using UID? */
+	bool		ybHasProhibitedJoin;	/* uses a join the hints prohibit? */
 } Path;
 
 /* Macro for extracting a path's parameterization relids; beware double eval */
@@ -4000,6 +4001,13 @@ typedef struct SemiAntiJoinFactors
  * semifactors is as shown above (only valid for SEMI/ANTI/inner_unique joins)
  * param_source_rels are OK targets for parameterization of result paths
  * pgs_mask is a bitmask of PGS_* constants to limit the join strategy
+ *
+ * YB: yb_disabled_pgs_mask holds PGS_NESTLOOP_MATERIALIZE and
+ * PGS_NESTLOOP_MEMOIZE bits whose nested-loop forms are built even though
+ * pgs_mask clears them.  Their cost still reads pgs_mask, so they count as
+ * disabled.  pg_hint_plan sets it on a join whose nested loop a hint denies,
+ * so that a fallback nested loop can keep its Materialize or Memoize as on
+ * master instead of rescanning the inner side for every outer row.
  */
 typedef struct JoinPathExtraData
 {
@@ -4010,6 +4018,9 @@ typedef struct JoinPathExtraData
 	SemiAntiJoinFactors semifactors;
 	Relids		param_source_rels;
 	uint64		pgs_mask;
+
+	/* YB fields */
+	uint64		yb_disabled_pgs_mask;	/* forms to build though disabled */
 } JoinPathExtraData;
 
 /*

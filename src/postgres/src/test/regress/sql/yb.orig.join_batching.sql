@@ -112,10 +112,11 @@ explain (costs off) /*+ Leading((vchar_key char_key)) YbBatchedNL(char_key vchar
 explain (costs off) /*+ Leading((char_key vchar_key)) IndexScan(vchar_key) */select * from char_key, vchar_key where char_key.a::text = vchar_key.a and char_key.b::text = vchar_key.b;
 /*+ Leading((char_key vchar_key)) IndexScan(vchar_key) */select * from char_key, vchar_key where char_key.a::text = vchar_key.a and char_key.b::text = vchar_key.b;
 
--- Three batched joins nest in the hinted order, each taking its own outer's
--- keys: the planner restores the set of relations available for batching
--- after each join level, so the join of d1 above (d2 (d3 d4)) still
--- batches (#15878).
+-- Batched joins nest in the hinted order, each taking its own outer's keys:
+-- the planner restores the set of relations available for batching after
+-- each join level, so the join of d1 above (d2 (d3 d4)) still batches
+-- (#15878).  The join of d2 to (d3 d4) is not batched, since the hinted order
+-- puts the join (d3 d4) on its inner side.
 /*+Leading(((d2 (d3 d4)) d1))*/ explain (costs off) select * from p1 d1, p2 d2, p3 d3, p4 d4 where d1.a = d3.a and d2.a = d3.a and d4.a = d2.a;
 
 create table uuid_key (
@@ -966,13 +967,17 @@ explain (costs off)
 /*+ Leading((s r)) */
 select * from memo_outer s join p1 r on r.b = s.y;
 
--- Memoize under NL
+-- Memoize under NL.  NestLoop(s r) allows the plain nested loop that this
+-- file's enable_nestloop = off denies.  Since PG19, Memoize is one of the
+-- nested loop's forms (PGS_NESTLOOP_MEMOIZE), granted only where the nested
+-- loop is: under a nested loop the session disables, no Memoize is built,
+-- whatever enable_memoize says.
 explain (costs off)
-/*+ Leading((s r)) NoYbBatchedNL(s r) */
+/*+ Leading((s r)) NestLoop(s r) */
 select * from memo_outer s join p1 r on r.b = s.x;
 
 explain (costs off)
-/*+ Leading((s r)) NoYbBatchedNL(s r) */
+/*+ Leading((s r)) NestLoop(s r) */
 select * from memo_outer s join p1 r on r.b = s.y;
 
 -- Test BNL join with IN + inequality on the same column.

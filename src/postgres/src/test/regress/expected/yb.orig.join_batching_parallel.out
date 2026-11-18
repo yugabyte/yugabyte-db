@@ -196,7 +196,9 @@ $q$);
                Index Cond: ((b = ANY (ARRAY[s.b, $4, $5])) AND (a = ANY (ARRAY[r.a, $7, $8])))
  -- unbatched
  Nested Loop
+   Disabled: true
    ->  Nested Loop
+         Disabled: true
          ->  Index Scan using t_pkey on t
          ->  Memoize
                Cache Key: t.a
@@ -205,6 +207,7 @@ $q$);
                      Index Cond: (a = t.a)
                      Storage Filter: (x ~~ '%0%'::text)
    ->  Nested Loop
+         Disabled: true
          ->  Index Scan using s_pkey on s
                Index Cond: (b = t.b)
          ->  Index Scan using u_pkey on u
@@ -212,7 +215,7 @@ $q$);
  rows: parallel=41 serial=41 unbatched=41
  parallel vs unbatched: same rows
  serial vs unbatched: same rows
-(52 rows)
+(55 rows)
 
 -- Check stats of the results
 select count(*) nrows,
@@ -307,21 +310,26 @@ $q$);
  Nested Loop
    Disabled: true
    Join Filter: (t2a.b = (t1b.b + t1a.b))
-   ->  Seq Scan on t1 t1b
-         Disabled: true
    ->  Nested Loop
          Disabled: true
-         ->  Index Scan using t1_pkey on t1 t1a
          ->  Nested Loop
                Disabled: true
-               Join Filter: (t2a.b = (t1b.b + t1a.b))
-               ->  Index Scan using t2_pkey on t2 t2b
-                     Index Cond: ((a = (t1b.b + t1a.b)) AND (b <= 3))
                ->  Index Scan using t2_pkey on t2 t2a
-                     Index Cond: ((a = t1a.a) AND (b = t2b.a))
+               ->  Memoize
+                     Cache Key: t2a.b
+                     Cache Mode: logical
+                     ->  Index Scan using t2_pkey on t2 t2b
+                           Index Cond: ((a = t2a.b) AND (b <= 3))
+         ->  Memoize
+               Cache Key: t2a.a
+               Cache Mode: logical
+               ->  Index Scan using t1_pkey on t1 t1a
+                     Index Cond: (a = t2a.a)
+   ->  Seq Scan on t1 t1b
+         Disabled: true
  rows: parallel=1152 serial=1152 unbatched=1152
  parallel vs unbatched: same rows
  serial vs unbatched: same rows
-(53 rows)
+(58 rows)
 
 reset join_collapse_limit;

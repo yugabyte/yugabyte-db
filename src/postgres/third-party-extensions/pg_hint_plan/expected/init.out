@@ -128,21 +128,32 @@ CREATE VIEW v2 AS SELECT t1.id t1_id, t1.val t1_val, t2.id t2_id, t2.val t2_val 
 CREATE VIEW v3 AS SELECT t_1.id t1_id, t_1.val t1_val, t_2.id t2_id, t_2.val t2_val FROM t1 t_1, t2 t_2 WHERE t_1.id = t_2.id;
 CREATE VIEW v4 AS SELECT v_2.t1_id, t_3.id FROM v2 v_2, t3 t_3 WHERE v_2.t1_id = t_3.id;
 /*
+ * Utility function to retrieve a query ID from a query.
+ *
+ * This wraps the input query within an EXPLAIN (VERBOSE, FORMAT json) and
+ * returns its query ID.
+ */
+CREATE FUNCTION get_query_id(text) RETURNS bigint
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  query text;
+  explain_output text;
+  query_id bigint;
+BEGIN
+  query = 'EXPLAIN (VERBOSE, FORMAT json) ' || $1;
+  EXECUTE query INTO explain_output;
+  SELECT INTO query_id ((explain_output::jsonb)->0->'Query Identifier')::bigint;
+  return query_id;
+END;
+$$;
+/*
  * The following GUC parameters need the setting of the default value to
  * succeed in regression test.
  */
+SELECT current_database() AS datname \gset
 /* Fix auto-tunable parameters */
-ALTER SYSTEM SET effective_cache_size TO 16384;
-ERROR:  ALTER SYSTEM not supported yet
-LINE 6: ALTER SYSTEM SET effective_cache_size TO 16384;
-        ^
-HINT:  Please report the issue on https://github.com/YugaByte/yugabyte-db/issues
-SELECT pg_reload_conf();
- pg_reload_conf 
-----------------
- t
-(1 row)
-
+ALTER DATABASE :"datname" SET effective_cache_size TO 16384;
 SET effective_cache_size TO 16384;
 -- YB: modify view to avoid yb_ settings.
 CREATE VIEW settings AS
@@ -178,6 +189,7 @@ SELECT * FROM settings;
  jit_above_cost                 | 100000    | Query Tuning / Planner Cost Constants
  jit_inline_above_cost          | 500000    | Query Tuning / Planner Cost Constants
  jit_optimize_above_cost        | 500000    | Query Tuning / Planner Cost Constants
+ min_eager_agg_group_size       | 8         | Query Tuning / Planner Cost Constants
  min_parallel_index_scan_size   | 64        | Query Tuning / Planner Cost Constants
  min_parallel_table_scan_size   | 1024      | Query Tuning / Planner Cost Constants
  parallel_setup_cost            | 4080      | Query Tuning / Planner Cost Constants
@@ -186,7 +198,10 @@ SELECT * FROM settings;
  seq_page_cost                  | 1         | Query Tuning / Planner Cost Constants
  enable_async_append            | on        | Query Tuning / Planner Method Configuration
  enable_bitmapscan              | on        | Query Tuning / Planner Method Configuration
+ enable_distinct_reordering     | on        | Query Tuning / Planner Method Configuration
+ enable_eager_aggregate         | on        | Query Tuning / Planner Method Configuration
  enable_gathermerge             | on        | Query Tuning / Planner Method Configuration
+ enable_group_by_reordering     | on        | Query Tuning / Planner Method Configuration
  enable_hashagg                 | on        | Query Tuning / Planner Method Configuration
  enable_hashjoin                | on        | Query Tuning / Planner Method Configuration
  enable_incremental_sort        | on        | Query Tuning / Planner Method Configuration
@@ -201,9 +216,49 @@ SELECT * FROM settings;
  enable_partition_pruning       | on        | Query Tuning / Planner Method Configuration
  enable_partitionwise_aggregate | on        | Query Tuning / Planner Method Configuration
  enable_partitionwise_join      | off       | Query Tuning / Planner Method Configuration
+ enable_presorted_aggregate     | on        | Query Tuning / Planner Method Configuration
+ enable_self_join_elimination   | on        | Query Tuning / Planner Method Configuration
  enable_seqscan                 | on        | Query Tuning / Planner Method Configuration
  enable_sort                    | on        | Query Tuning / Planner Method Configuration
  enable_tidscan                 | on        | Query Tuning / Planner Method Configuration
-(49 rows)
+(55 rows)
 
+-- EXPLAIN filtering
+--
+-- A lot of tests rely on EXPLAIN being executed with costs enabled
+-- to check the validity of the plans generated with hints.
+--
+-- This function takes in input a query, executes it and applies some
+-- filtering to ensure a stable output.  See the tests calling this
+-- function to see how it can be used.
+--
+-- Note that when combined with pg_hint_plan.debug_print, the first
+-- call of this function will produce extra LOG outputs regarding the
+-- "used hints" and "not used hints" due to the initial planning of
+-- this function, with one extra entry generated for each call of
+-- regexp_replace() done in this function.  This is harmless, even
+-- if it can produce some confusing output.  Any follow-up calls
+-- are done with this function called from the plan cache, causing
+-- the LOG to not show up.
+--
+-- If required, this can be extended with new operation modes.
+CREATE OR REPLACE FUNCTION explain_filter(text) RETURNS SETOF text
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  ln text;
+BEGIN
+  FOR ln IN EXECUTE $1
+  LOOP
+    -- Replace cost values with some 'xxx'
+    ln := regexp_replace(ln, 'cost=10{7}[.0-9]+ ', 'cost={inf}..{inf} ');
+    ln := regexp_replace(ln, 'cost=[.0-9]+ ', 'cost=xxx..xxx ');
+    -- Replace width with some 'xxx'
+    ln := regexp_replace(ln, 'width=[0-9]+([^0-9])', 'width=xxx\1');
+    -- Filter foreign files
+    ln := regexp_replace(ln, '^( +Foreign File: ).*$', '\1 (snip..)');
+    return next ln;
+  END LOOP;
+END;
+$$;
 ANALYZE;

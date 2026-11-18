@@ -75,14 +75,14 @@ SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a = t2.a + 1 WHERE t1.a <= 100 AND t2.a <= 
   10 | 10 | 0010 |  9 |  9 | 0009
   70 | 20 | 0070 | 69 | 19 | 0069
   88 | 13 | 0088 | 87 | 12 | 0087
-  58 |  8 | 0058 | 57 |  7 | 0057
  100 |  0 | 0100 | 99 | 24 | 0099
+  58 |  8 | 0058 | 57 |  7 | 0057
   64 | 14 | 0064 | 63 | 13 | 0063
   76 |  1 | 0076 | 75 |  0 | 0075
-  94 | 19 | 0094 | 93 | 18 | 0093
   28 |  3 | 0028 | 27 |  2 | 0027
-  40 | 15 | 0040 | 39 | 14 | 0039
+  94 | 19 | 0094 | 93 | 18 | 0093
   34 |  9 | 0034 | 33 |  8 | 0033
+  40 | 15 | 0040 | 39 | 14 | 0039
    4 |  4 | 0004 |  3 |  3 | 0003
 (17 rows)
 
@@ -244,20 +244,19 @@ INSERT INTO t11 VALUES (1,2,0), (1,3,0), (5,2,0), (5,3,0), (5,4,0);
 CREATE TABLE t12 (c4 int, c2 int, y int);
 INSERT INTO t12 VALUES (3,7,0),(6,9,0),(9,7,0),(4,9,0);
 EXPLAIN (COSTS OFF) /*+ Leading((t12 (t11 t10))) Set(enable_seqscan true) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
-                                                 QUERY PLAN                                                 
-------------------------------------------------------------------------------------------------------------
+                                                                    QUERY PLAN                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------
  Sort
    Sort Key: t10.r1, t10.r2, t10.r3, t10.r4
    ->  Nested Loop
          Disabled: true
-         Join Filter: ((t12.y = t11.x) AND (t12.c2 = t10.r2) AND (t12.c4 = t10.r4))
+         ->  Seq Scan on t12
          ->  YB Batched Nested Loop Join
-               Join Filter: ((t11.c1 = t10.r1) AND (t11.c3 = t10.r3))
+               Join Filter: ((t12.y = t11.x) AND (t11.c1 = t10.r1) AND (t11.c3 = t10.r3))
                ->  Seq Scan on t11
                ->  Index Only Scan using i_t on t10
-                     Index Cond: (ROW(r1, r3) = ANY (ARRAY[ROW(t11.c1, t11.c3), ROW($1, $4), ROW($2, $5)]))
-         ->  Seq Scan on t12
-(11 rows)
+                     Index Cond: ((ROW(r1, r3) = ANY (ARRAY[ROW(t11.c1, t11.c3), ROW($1, $4), ROW($2, $5)])) AND (r2 = t12.c2) AND (r4 = t12.c4))
+(10 rows)
 
 /*+ Leading((t12 (t11 t10))) Set(enable_seqscan true) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
  r1 | r2 | r3 | r4 
@@ -521,28 +520,29 @@ explain (costs off) /*+ Leading((char_key vchar_key)) IndexScan(vchar_key) */sel
  xyz    | uvw    | xyz | uvw
 (1 row)
 
--- Three batched joins nest in the hinted order, each taking its own outer's
--- keys: the planner restores the set of relations available for batching
--- after each join level, so the join of d1 above (d2 (d3 d4)) still
--- batches (#15878).
+-- Batched joins nest in the hinted order, each taking its own outer's keys:
+-- the planner restores the set of relations available for batching after
+-- each join level, so the join of d1 above (d2 (d3 d4)) still batches
+-- (#15878).  The join of d2 to (d3 d4) is not batched, since the hinted order
+-- puts the join (d3 d4) on its inner side.
 /*+Leading(((d2 (d3 d4)) d1))*/ explain (costs off) select * from p1 d1, p2 d2, p3 d3, p4 d4 where d1.a = d3.a and d2.a = d3.a and d4.a = d2.a;
                            QUERY PLAN                            
 -----------------------------------------------------------------
  YB Batched Nested Loop Join
    Join Filter: (d3.a = d1.a)
-   ->  YB Batched Nested Loop Join
+   ->  Nested Loop
          Disabled: true
          Join Filter: (d2.a = d3.a)
+         ->  Seq Scan on p2 d2
+               Disabled: true
          ->  YB Batched Nested Loop Join
                Join Filter: (d3.a = d4.a)
                ->  Seq Scan on p3 d3
                      Disabled: true
                ->  Index Scan using p4_pkey on p4 d4
                      Index Cond: (a = ANY (ARRAY[d3.a, $1, $2]))
-         ->  Index Scan using p2_pkey on p2 d2
-               Index Cond: (a = ANY (ARRAY[d3.a, $4, $5]))
    ->  Index Scan using p1_pkey on p1 d1
-         Index Cond: (a = ANY (ARRAY[d2.a, $7, $8]))
+         Index Cond: (a = ANY (ARRAY[d2.a, $4, $5]))
 (15 rows)
 
 create table uuid_key (
@@ -781,8 +781,8 @@ SELECT * FROM p1 t1 WHERE EXISTS (SELECT 1 FROM p2 t2 WHERE t1.a = t2.b) AND t1.
  22 | 22 | 0022
  20 | 20 | 0020
  10 | 10 | 0010
- 18 | 18 | 0018
   2 |  2 | 0002
+ 18 | 18 | 0018
  16 | 16 | 0016
   6 |  6 | 0006
  12 | 12 | 0012
@@ -1089,11 +1089,12 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
 ---------------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Nested Loop
+         Disabled: true
          Join Filter: ((t1b.b + t1a.b) = t2b.a)
          ->  Seq Scan on p1 t1b
                Storage Filter: (a < 60)
          ->  YB Batched Nested Loop Join
-               Join Filter: (t2a.a = t1a.a)
+               Join Filter: (t1a.a = t2a.a)
                ->  Seq Scan on p1 t1a
                      Storage Filter: (a < 60)
                ->  YB Batched Nested Loop Join
@@ -1102,7 +1103,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
                      ->  Index Scan using p5_pkey on p5 t2b
                      ->  Index Scan using p5_pkey on p5 t2a
                            Index Cond: ((b = ANY (ARRAY[t2b.a, $1, $2])) AND (a = ANY (ARRAY[t1a.a, $4, $5])))
-(15 rows)
+(16 rows)
 
 /*+
   Set(enable_hashjoin off)
@@ -1226,7 +1227,8 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2b
 ----------------------------------------------------------------------
  Aggregate
    ->  Nested Loop
-         Join Filter: ((t2b.b = t1b.b) AND ((t1b.b + t1a.b) = t2b.a))
+         Disabled: true
+         Join Filter: ((t1b.b = t2b.b) AND (t2b.a = (t1b.b + t1a.b)))
          ->  Seq Scan on p1 t1b
                Storage Filter: (a < 60)
          ->  YB Batched Nested Loop Join
@@ -1235,7 +1237,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2b
                      Storage Filter: (a < 60)
                ->  Index Scan using p5_pkey on p5 t2b
                      Index Cond: (a = ANY (ARRAY[t1a.a, $1, $2]))
-(11 rows)
+(12 rows)
 
 /*+
   Set(yb_enable_cbo on)
@@ -1285,7 +1287,8 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5_part t2b
 ----------------------------------------------------------------------------
  Aggregate
    ->  Nested Loop
-         Join Filter: ((t2b.b = t1b.b) AND ((t1b.b + t1a.b) = t2b.a))
+         Disabled: true
+         Join Filter: ((t1b.b = t2b.b) AND (t2b.a = (t1b.b + t1a.b)))
          ->  Seq Scan on p1 t1b
                Storage Filter: (a < 60)
          ->  YB Batched Nested Loop Join
@@ -1297,7 +1300,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5_part t2b
                            Index Cond: (a = ANY (ARRAY[t1a.a, $1, $2]))
                      ->  Index Scan using p5_part_2_pkey on p5_part_2 t2b_2
                            Index Cond: (a = ANY (ARRAY[t1a.a, $1, $2]))
-(14 rows)
+(15 rows)
 
 /*+
   Set(yb_enable_cbo on)
@@ -1368,9 +1371,9 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
                Join Filter: ((t2a.a = t1a.a) AND (t2a.b = (t1b.b + t1a.b)))
                ->  Nested Loop
                      Disabled: true
-                     ->  Seq Scan on p1 t1b
-                           Storage Filter: (a < 60)
                      ->  Seq Scan on p1 t1a
+                           Storage Filter: (a < 60)
+                     ->  Seq Scan on p1 t1b
                            Storage Filter: (a < 60)
                ->  Index Scan using p5_pkey on p5 t2a
                      Index Cond: (ROW(a, b) = ANY (ARRAY[ROW(t1a.a, (t1b.b + t1a.b)), ROW($1, ($4 + $7)), ROW($2, ($5 + $8))]))
@@ -1403,7 +1406,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
    ->  Nested Loop
          ->  Seq Scan on p2 s2
          ->  YB Batched Nested Loop Join
-               Join Filter: (((s2.c)::text = (s1.c)::text) AND (s1.a = s3.a))
+               Join Filter: (((s2.c)::text = (s1.c)::text) AND (s3.a = s1.a))
                ->  Seq Scan on p1 s1
                ->  Index Scan using p5_pkey on p5 s3
                      Index Cond: ((a = ANY (ARRAY[s1.a, $1, $2])) AND (b = s2.b))
@@ -2299,10 +2302,10 @@ insert into g2 values (2,4), (6,8);
 /*+Leading((g1 (g2 main))) Set(enable_hashjoin off) Set(enable_mergejoin off) Set(yb_bnl_batch_size 3) Set(enable_material off) Set(enable_seqscan on)*/ select main.* from g1,g2,main where main.h1 = g1.h and main.h2 = g2.h and main.r2 = g1.r and main.r1 = g2.r;
  h1 | h2 | r1 | r2 
 ----+----+----+----
-  5 |  6 |  8 |  7
-  5 |  2 |  4 |  7
   1 |  6 |  8 |  3
   1 |  2 |  4 |  3
+  5 |  6 |  8 |  7
+  5 |  2 |  4 |  7
 (4 rows)
 
 create table oidtable(a oid, primary key(a asc));
@@ -2481,21 +2484,22 @@ explain (costs off) select * from wide_vc1 t1, wide_vc2 t2 where t1.a = t2.a and
 */EXPLAIN (COSTS OFF) SELECT *
 FROM h ss1, h ss2, rk2 ss3
 WHERE ss1.a = ss3.a and ss3.v <= (SELECT a FROM rk2 ss3s where a < ss2.a + ss1.a limit 1) and ss3.b <= ss2.a;
-                          QUERY PLAN                          
---------------------------------------------------------------
+                            QUERY PLAN                             
+-------------------------------------------------------------------
  Nested Loop
-   Join Filter: ((ss3.b <= ss2.a) AND (ss3.v <= (SubPlan 1)))
+   Disabled: true
+   Join Filter: ((ss3.b <= ss2.a) AND (ss3.v <= (SubPlan expr_1)))
    ->  Index Only Scan using h_ba_idx on h ss2
    ->  YB Batched Nested Loop Join
-         Join Filter: (ss1.a = ss3.a)
+         Join Filter: (ss3.a = ss1.a)
          ->  Index Only Scan using h_ba_idx on h ss1
          ->  Index Scan using rk2_pkey on rk2 ss3
                Index Cond: (a = ANY (ARRAY[ss1.a, $3, $4]))
-   SubPlan 1
+   SubPlan expr_1
      ->  Limit
            ->  Index Scan using rk2_pkey on rk2 ss3s
                  Index Cond: (a < (ss2.a + ss1.a))
-(12 rows)
+(13 rows)
 
 /*+Set(enable_hashjoin OFF) Set(enable_mergejoin OFF) Set(enable_material OFF) Leading((ss2 (ss1 ss3)))
 */SELECT *
@@ -2503,15 +2507,15 @@ FROM h ss1, h ss2, rk2 ss3
 WHERE ss1.a = ss3.a and ss3.v <= (SELECT a FROM rk2 ss3s where a < ss2.a + ss1.a limit 1) and ss3.b <= ss2.a;
  a | b | a  | b | a | b | v 
 ---+---+----+---+---+---+---
- 1 | 1 |  3 | 3 | 1 | 1 | 1
+ 1 | 1 |  4 | 0 | 1 | 1 | 1
  1 | 1 |  8 | 0 | 1 | 1 | 1
  1 | 1 |  1 | 1 | 1 | 1 | 1
- 1 | 1 |  6 | 2 | 1 | 1 | 1
- 1 | 1 | 10 | 2 | 1 | 1 | 1
- 1 | 1 |  2 | 2 | 1 | 1 | 1
- 1 | 1 |  4 | 0 | 1 | 1 | 1
  1 | 1 |  5 | 1 | 1 | 1 | 1
  1 | 1 |  9 | 1 | 1 | 1 | 1
+ 1 | 1 |  2 | 2 | 1 | 1 | 1
+ 1 | 1 |  6 | 2 | 1 | 1 | 1
+ 1 | 1 | 10 | 2 | 1 | 1 | 1
+ 1 | 1 |  3 | 3 | 1 | 1 | 1
  1 | 1 |  7 | 3 | 1 | 1 | 1
 (10 rows)
 
@@ -2535,13 +2539,14 @@ LEFT OUTER JOIN rk2 ss2 ON ss2.a = (
                                                      QUERY PLAN                                                     
 --------------------------------------------------------------------------------------------------------------------
  Nested Loop
+   Disabled: true
    ->  YB Batched Nested Loop Left Join
-         Join Filter: (ss2.a = (SubPlan 1))
+         Join Filter: (ss2.a = (SubPlan expr_1))
          ->  Index Only Scan using h_a_idx on h ss1_1
                Index Cond: (a <= 2)
          ->  Index Scan using rk2_pkey on rk2 ss2
-               Index Cond: (a = ANY (ARRAY[(SubPlan 1), (SubPlan 1), (SubPlan 1)]))
-               SubPlan 1
+               Index Cond: (a = ANY (ARRAY[(SubPlan expr_1), (SubPlan expr_1), (SubPlan expr_1)]))
+               SubPlan expr_1
                  ->  Limit
                        ->  YB Batched Nested Loop Join
                              Join Filter: (other.a = (ss1.a + ss1_1.a))
@@ -2679,10 +2684,12 @@ NestLoop(ss1 ss2) Rows(ss1 ss2 #1024)*/select ss1.*, p.* from lk_outer1 ss1, lk_
          ->  Nested Loop
                Join Filter: ((ss1.a = ss2.a) AND (ss1.b = ss2.b))
                ->  Seq Scan on lk_outer1 ss1
+                     Disabled: true
                ->  Seq Scan on lk_outer2 ss2
+                     Disabled: true
          ->  Index Scan using lk_inner_a_idx on lk_inner p
                Index Cond: (a = ANY (ARRAY[ss1.a, $1, $2, ..., $1023]))
-(10 rows)
+(12 rows)
 
 /*+Set(enable_hashjoin off)
 Set(enable_material off)
@@ -2762,40 +2769,47 @@ select * from memo_outer s join p1 r on r.b = s.y;
                      QUERY PLAN                     
 ----------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (s.y = r.b)
+   Join Filter: (r.b = s.y)
    ->  Seq Scan on memo_outer s
+         Disabled: true
    ->  Index Scan using p1_b_idx on p1 r
          Index Cond: (b = ANY (ARRAY[s.y, $1, $2]))
-(5 rows)
+(6 rows)
 
--- Memoize under NL
+-- Memoize under NL.  NestLoop(s r) allows the plain nested loop that this
+-- file's enable_nestloop = off denies.  Since PG19, Memoize is one of the
+-- nested loop's forms (PGS_NESTLOOP_MEMOIZE), granted only where the nested
+-- loop is: under a nested loop the session disables, no Memoize is built,
+-- whatever enable_memoize says.
 explain (costs off)
-/*+ Leading((s r)) NoYbBatchedNL(s r) */
+/*+ Leading((s r)) NestLoop(s r) */
 select * from memo_outer s join p1 r on r.b = s.x;
                   QUERY PLAN                   
 -----------------------------------------------
  Nested Loop
    ->  Seq Scan on memo_outer s
+         Disabled: true
    ->  Memoize
          Cache Key: s.x
          Cache Mode: logical
          ->  Index Scan using p1_b_idx on p1 r
                Index Cond: (b = s.x)
-(7 rows)
+(8 rows)
 
 explain (costs off)
-/*+ Leading((s r)) NoYbBatchedNL(s r) */
+/*+ Leading((s r)) NestLoop(s r) */
 select * from memo_outer s join p1 r on r.b = s.y;
                   QUERY PLAN                   
 -----------------------------------------------
  Nested Loop
    ->  Seq Scan on memo_outer s
+         Disabled: true
    ->  Memoize
          Cache Key: s.y
          Cache Mode: logical
          ->  Index Scan using p1_b_idx on p1 r
                Index Cond: (b = s.y)
-(7 rows)
+(8 rows)
 
 -- Test BNL join with IN + inequality on the same column.
 SET yb_bnl_batch_size = 1024;
@@ -2898,7 +2912,6 @@ WHERE t3.c_vc_key  = t2.c_vc
  Aggregate
    ->  Nested Loop
          Disabled: true
-         Join Filter: (t3.c_int_key = (t2.c_int + t1.pk))
          ->  Seq Scan on repro31724 t2
                Disabled: true
          ->  YB Batched Nested Loop Join
@@ -2909,7 +2922,7 @@ WHERE t3.c_vc_key  = t2.c_vc
                ->  Index Scan using repro31724_c_int_key_idx on repro31724 t3
                      Index Cond: (c_int_key = ANY (ARRAY[(t2.c_int + t1.pk), (t2.c_int + $2), (t2.c_int + $3), ..., (t2.c_int + $10)]))
                      Storage Filter: ((t2.c_vc)::text = (c_vc_key)::text)
-(14 rows)
+(13 rows)
 
 /*+ Leading((t2 (t1 t3))) IndexScan(t3 repro31724_c_int_key_idx) YbBatchedNL(t1 t3) */
 SELECT COUNT(*)
@@ -2951,7 +2964,6 @@ WHERE t3.c_vc_key  = t2.c_vc
          Join Filter: (((t1.c_vc)::text = (s.c_vc)::text) AND (t2.c_int = s.c_int))
          ->  Nested Loop
                Disabled: true
-               Join Filter: (t3.c_int_key = (t2.c_int + t1.pk))
                ->  Seq Scan on repro31724 t2
                      Disabled: true
                ->  YB Batched Nested Loop Join
@@ -2964,7 +2976,7 @@ WHERE t3.c_vc_key  = t2.c_vc
                            Storage Filter: ((t2.c_vc)::text = (c_vc_key)::text)
          ->  Seq Scan on repro31724 s
                Disabled: true
-(19 rows)
+(18 rows)
 
 /*+ Leading((t2 (t1 t3))) IndexScan(t3 repro31724_c_int_key_idx) YbBatchedNL(t1 t3) */
 SELECT COUNT(*)
@@ -3735,7 +3747,7 @@ SELECT w1.a, w2.j FROM w1, w2, w3
    ->  Nested Loop
          ->  Seq Scan on w2
          ->  YB Batched Nested Loop Join
-               Join Filter: ((w1.a = w3.k) AND (w3.v < (w1.b + w2.c)))
+               Join Filter: ((w3.k = w1.a) AND (w3.v < (w1.b + w2.c)))
                ->  Seq Scan on w1
                ->  Index Scan using w3_pkey on w3
                      Index Cond: ((k = ANY (ARRAY[w1.a, $1, $2])) AND (j <= w2.j))
@@ -3938,7 +3950,7 @@ SELECT COUNT(*) FROM w1, w2, w3, w4
                Join Filter: (w3.k = w4.j)
                ->  Seq Scan on w4
                ->  YB Batched Nested Loop Join
-                     Join Filter: ((w1.a = w3.k) AND (w3.v < (w1.b + w2.c)))
+                     Join Filter: ((w3.k = w1.a) AND (w3.v < (w1.b + w2.c)))
                      ->  Index Scan using w1_pkey on w1
                            Index Cond: (a = ANY (ARRAY[w4.j, $1, $2]))
                      ->  Index Scan using w3_pkey on w3
@@ -3989,7 +4001,7 @@ SELECT COUNT(*) FROM w1, w2, w3, w4
          ->  Nested Loop
                ->  Seq Scan on w4
                ->  YB Batched Nested Loop Join
-                     Join Filter: ((w1.a = w3.k) AND (w3.v < (w1.b + w4.c)))
+                     Join Filter: ((w3.k = w1.a) AND (w3.v < (w1.b + w4.c)))
                      ->  Seq Scan on w1
                      ->  Index Scan using w3_pkey on w3
                            Index Cond: ((k = ANY (ARRAY[w1.a, $1, $2])) AND (j <= w4.j))
@@ -4366,14 +4378,17 @@ SELECT count(*) FROM (SELECT k1 FROM bnl_uniq UNION SELECT k2 FROM bnl_uniq) d
    ->  YB Batched Nested Loop Join
          Join Filter: (bnl_uniq.k1 = t.k1)
          ->  Unique
-               ->  Sort
+               ->  Merge Append
                      Sort Key: bnl_uniq.k1
-                     ->  Append
+                     ->  Sort
+                           Sort Key: bnl_uniq.k1
                            ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
+                     ->  Sort
+                           Sort Key: bnl_uniq_1.k2
                            ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq bnl_uniq_1
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
                Index Cond: (k1 = ANY (ARRAY[bnl_uniq.k1, $1, $2]))
-(11 rows)
+(14 rows)
 
 /*+ YbBatchedNL(t d) Set(yb_bnl_batch_size 3) Set(enable_hashagg off) */
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq UNION SELECT k2 FROM bnl_uniq) d
@@ -4537,24 +4552,23 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq
                       EXCEPT ALL SELECT k1 FROM bnl_uniq WHERE v > 200) d
   JOIN bnl_uniq t ON t.k1 = d.k1;
-                                           QUERY PLAN                                           
-------------------------------------------------------------------------------------------------
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
  Aggregate
    ->  YB Batched Nested Loop Join
-         Join Filter: (d.k1 = t.k1)
-         ->  Subquery Scan on d
-               ->  SetOp Except All
-                     ->  Sort
-                           Sort Key: "*SELECT* 1".k1
-                           ->  Append
-                                 ->  Subquery Scan on "*SELECT* 1"
-                                       ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
-                                 ->  Subquery Scan on "*SELECT* 2"
-                                       ->  Seq Scan on bnl_uniq bnl_uniq_1
-                                             Storage Filter: (v > 200)
+         Join Filter: (bnl_uniq.k1 = t.k1)
+         ->  SetOp Except All
+               ->  Sort
+                     Sort Key: bnl_uniq.k1
+                     ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
+               ->  Sort
+                     Sort Key: bnl_uniq_1.k1
+                     ->  Seq Scan on bnl_uniq bnl_uniq_1
+                           Disabled: true
+                           Storage Filter: (v > 200)
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
-               Index Cond: (k1 = ANY (ARRAY[d.k1, $1]))
-(15 rows)
+               Index Cond: (k1 = ANY (ARRAY[bnl_uniq.k1, $1]))
+(14 rows)
 
 /*+ YbBatchedNL(t d) Set(yb_bnl_batch_size 2) Set(enable_hashagg off) */
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq
@@ -4570,21 +4584,17 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq
                       INTERSECT ALL SELECT k1 FROM bnl_uniq) d
   JOIN bnl_uniq t ON t.k1 = d.k1;
-                                             QUERY PLAN                                              
------------------------------------------------------------------------------------------------------
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
  Aggregate
    ->  YB Batched Nested Loop Join
-         Join Filter: (d.k1 = t.k1)
-         ->  Subquery Scan on d
-               ->  HashSetOp Intersect All
-                     ->  Append
-                           ->  Subquery Scan on "*SELECT* 1"
-                                 ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
-                           ->  Subquery Scan on "*SELECT* 2"
-                                 ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq bnl_uniq_1
+         Join Filter: (bnl_uniq.k1 = t.k1)
+         ->  HashSetOp Intersect All
+               ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq
+               ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq bnl_uniq_1
          ->  Index Only Scan using bnl_uniq_k1_k2_idx on bnl_uniq t
-               Index Cond: (k1 = ANY (ARRAY[d.k1, $1]))
-(12 rows)
+               Index Cond: (k1 = ANY (ARRAY[bnl_uniq.k1, $1]))
+(8 rows)
 
 /*+ YbBatchedNL(t d) Set(yb_bnl_batch_size 2) */
 SELECT count(*) FROM (SELECT k1 FROM bnl_uniq
