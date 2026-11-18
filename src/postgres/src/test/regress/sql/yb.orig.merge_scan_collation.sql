@@ -71,6 +71,18 @@ ANALYZE coll_sort_tbl;
 \set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) ORDER BY b, a, a COLLATE "en_US", ord;'
 \i :run_query
 
+-- coll_sort_tbl_bidx holds b in collation "C" and a in "en_US".  The equality
+-- between a and b in "en_US" puts them in one class in "en_US", so b is a
+-- member of the class of the "en_US" ORDER BY item on a.  The merge must
+-- compare that item on the "en_US" index column of a, not on the "C" index
+-- column of b.
+CREATE INDEX NONCONCURRENTLY coll_sort_tbl_bidx
+    ON coll_sort_tbl (bkt ASC, b ASC, a COLLATE "en_US" ASC, ord ASC);
+\set Q1 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_bidx) Set(yb_max_merge_scan_streams 0)*/'
+\set Q2 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_bidx) Set(yb_max_merge_scan_streams 64)*/'
+\set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) AND a = b COLLATE "en_US" ORDER BY b, a COLLATE "en_US", ord;'
+\i :run_query
+
 -- Cleanup
 DROP TABLE coll_sort_tbl;
 RESET yb_enable_expression_pushdown;
