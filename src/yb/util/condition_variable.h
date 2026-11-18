@@ -81,6 +81,7 @@
 
 #include <pthread.h>
 
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/monotime.h"
 #include "yb/util/mutex.h"
 
@@ -117,8 +118,12 @@ class ConditionVariable {
 
  private:
 
+  // Waits on a fiber (thread-per-core shards) park the fiber here instead of blocking the thread.
+  bool FiberWait(std::chrono::steady_clock::time_point deadline) const;
+
   mutable pthread_cond_t condition_;
   pthread_mutex_t* user_mutex_;
+  mutable coro::FiberWaitQueue fiber_waiters_;
 
 #if !defined(NDEBUG)
   Mutex* user_lock_;     // Needed to adjust shadow lock state on wait.

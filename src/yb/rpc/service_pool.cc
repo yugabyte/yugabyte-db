@@ -47,8 +47,12 @@
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/rpc/inbound_call.h"
+#include "yb/rpc/reactor.h"
 #include "yb/rpc/scheduler.h"
 #include "yb/rpc/service_if.h"
+#include "yb/rpc/thread_per_core.h"
+
+#include "yb/util/coro/fiber.h"
 
 #include "yb/util/countdown_latch.h"
 #include "yb/util/flags.h"
@@ -143,7 +147,12 @@ class ServicePoolImpl final : public InboundCallHandler {
                   description, MetricUnit::kRequests, description, MetricLevel::kInfo)),
               static_cast<int64>(0) /* initial_value */);
 
-          LOG_WITH_PREFIX(INFO) << "yb::rpc::ServicePoolImpl created at " << this;
+          thread_per_core_methods_ = ThreadPerCoreMethods(service_->service_name());
+          LOG_WITH_PREFIX(INFO) << "yb::rpc::ServicePoolImpl created at " << this
+                                << (thread_per_core_methods_.empty()
+                                        ? std::string()
+                                        : Format(", shard-fiber methods: $0",
+                                                 thread_per_core_methods_));
   }
 
   ~ServicePoolImpl() {
@@ -180,6 +189,13 @@ class ServicePoolImpl final : public InboundCallHandler {
   void Process(InboundCallPtr call, Queue queue) {
     LOG_IF(DFATAL, closing_.load(std::memory_order_relaxed))
         << "Calling Process on closed service pool";
+    if (!thread_per_core_methods_.empty() && queue) {
+      auto* shard = CurrentShard();
+      if (shard && IsThreadPerCoreMethod(call->method_name())) {
+        ProcessOnShard(shard, std::move(call));
+        return;
+      }
+    }
     auto thread_pool = thread_pool_provider_(call->pool_tag());
     if (!queue && thread_pool->OwnsThisThread()) {
       Handle(std::move(call));
@@ -287,6 +303,31 @@ class ServicePoolImpl final : public InboundCallHandler {
   }
 
  private:
+  bool IsThreadPerCoreMethod(Slice method_name) const {
+    for (const auto& method : thread_per_core_methods_) {
+      if (method_name == method) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Thread-per-core: runs the handler on a fiber on the reactor shard that received the call,
+  // instead of waking a service pool thread. The fiber parks where the handler waits.
+  void ProcessOnShard(Reactor* shard, InboundCallPtr call) {
+    TRACE_TO(call->trace(), "Starting on shard fiber");
+    SET_WAIT_STATUS_TO(call->wait_state(), OnCpu_Passive);
+    auto* task = call->BindTask(this);
+    if (!task) {
+      Overflow(call, "service", queued_calls_.load(std::memory_order_relaxed));
+      return;
+    }
+    coro::Fiber::Start(shard->executor(), [task] {
+      task->Run();
+      task->Done(Status::OK());
+    });
+  }
+
   void TimedOut(InboundCall* call, const char* error_message, Counter* metric) {
     if (call->RespondTimedOutIfPending(error_message)) {
       metric->Increment();
@@ -412,6 +453,7 @@ class ServicePoolImpl final : public InboundCallHandler {
   }
 
   const size_t max_queued_calls_;
+  std::vector<std::string> thread_per_core_methods_;
   ThreadPoolProvider thread_pool_provider_;
   Scheduler& scheduler_;
   ServiceIfPtr service_;

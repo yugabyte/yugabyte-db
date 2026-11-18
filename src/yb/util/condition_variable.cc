@@ -72,7 +72,25 @@ ConditionVariable::~ConditionVariable() {
   DCHECK_EQ(0, rv) << ErrnoToString(rv);
 }
 
+bool ConditionVariable::FiberWait(std::chrono::steady_clock::time_point deadline) const {
+#if !defined(NDEBUG)
+  user_lock_->CheckHeldAndUnmark();
+#endif
+  bool woken = fiber_waiters_.Wait(
+      [this] { pthread_mutex_unlock(user_mutex_); },
+      [this] { pthread_mutex_lock(user_mutex_); },
+      deadline);
+#if !defined(NDEBUG)
+  user_lock_->CheckUnheldAndMark();
+#endif
+  return woken;
+}
+
 void ConditionVariable::Wait() const {
+  if (coro::OnFiber()) {
+    FiberWait(std::chrono::steady_clock::time_point::max());
+    return;
+  }
   ThreadRestrictions::AssertWaitAllowed();
 #if !defined(NDEBUG)
   user_lock_->CheckHeldAndUnmark();
@@ -89,13 +107,17 @@ bool ConditionVariable::WaitUntil(const MonoTime& wait_timeout_deadline) const {
 }
 
 bool ConditionVariable::TimedWait(const MonoDelta& max_time) const {
-  ThreadRestrictions::AssertWaitAllowed();
-
   // Negative delta means we've already timed out.
   int64 nsecs = max_time.ToNanoseconds();
   if (nsecs < 0) {
     return false;
   }
+
+  if (coro::OnFiber()) {
+    return FiberWait(std::chrono::steady_clock::now() + std::chrono::nanoseconds(nsecs));
+  }
+
+  ThreadRestrictions::AssertWaitAllowed();
 
   struct timespec relative_time;
   max_time.ToTimeSpec(&relative_time);
@@ -148,11 +170,17 @@ bool ConditionVariable::TimedWait(const MonoDelta& max_time) const {
 void ConditionVariable::Broadcast() {
   int rv = pthread_cond_broadcast(&condition_);
   DCHECK_EQ(0, rv) << ErrnoToString(rv);
+  if (fiber_waiters_.HasWaiters()) {
+    fiber_waiters_.WakeAll();
+  }
 }
 
 void ConditionVariable::Signal() {
   int rv = pthread_cond_signal(&condition_);
   DCHECK_EQ(0, rv) << ErrnoToString(rv);
+  if (fiber_waiters_.HasWaiters()) {
+    fiber_waiters_.WakeOne();
+  }
 }
 
 }  // namespace yb

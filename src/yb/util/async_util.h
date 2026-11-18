@@ -40,6 +40,7 @@
 
 #include "yb/gutil/macros.h"
 
+#include "yb/util/coro/fiber_cv.h"
 #include "yb/util/monotime.h"
 #include "yb/util/status.h"
 #include "yb/util/status_callback.h"
@@ -103,7 +104,7 @@ class Synchronizer {
   void EnsureWaitDone(std::unique_lock<std::mutex>& lock);
 
   std::mutex mutex_;
-  std::condition_variable cond_;
+  coro::FiberCondVar cond_;
   bool assigned_ = false;
 
   // If we've created a callback and given it out to an asynchronous operation, we must call Wait()

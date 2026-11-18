@@ -28,6 +28,7 @@
 #endif // __linux__
 
 #include "yb/rocksdb/util/coding.h"
+#include "yb/util/async_io.h"
 #include "yb/util/coding-inl.h"
 #include "yb/util/coding.h"
 #include "yb/util/debug/trace_event.h"
@@ -286,12 +287,15 @@ Status PosixRandomAccessFile::Read(uint64_t offset, size_t n, Slice* result,
   size_t left = n;
   uint8_t* ptr = scratch;
   while (left > 0) {
-    r = pread(fd_, ptr, left, static_cast<off_t>(offset));
-
-    if (r <= 0) {
-      if (errno == EINTR) {
-        continue;
-      }
+    // Parks the calling fiber on a thread-per-core shard instead of blocking the shard.
+    auto io_result = RunFileIo(AsyncIoOp::kRead, fd_, ptr, nullptr, left, offset);
+    if (io_result < 0) {
+      errno = static_cast<int>(-io_result);
+      r = -1;
+      break;
+    }
+    r = io_result;
+    if (r == 0) {
       break;
     }
     TrackStackTrace(StackTraceTrackingGroup::kReadIO, r);

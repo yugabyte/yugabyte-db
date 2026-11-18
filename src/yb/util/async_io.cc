@@ -19,6 +19,8 @@
 #include <cerrno>
 #include <utility>
 
+#include "yb/util/coro/fiber_wait.h"
+
 namespace yb {
 
 namespace {
@@ -40,6 +42,54 @@ ScopedAsyncIo::ScopedAsyncIo(AsyncIoBackend* backend)
 
 ScopedAsyncIo::~ScopedAsyncIo() {
   current_async_io = previous_;
+}
+
+namespace {
+
+class SyncIoRequest : public AsyncIoRequest {
+ public:
+  void Complete(int64_t result) override {}
+};
+
+class FiberIoRequest : public AsyncIoRequest {
+ public:
+  void Complete(int64_t result) override {
+    result_ = result;
+    token_->Wake();
+  }
+
+  coro::FiberWaitTokenPtr token_;
+  int64_t result_ = 0;
+};
+
+template <class Request>
+void FillRequest(
+    Request* request, AsyncIoOp op, int fd, void* buffer, const iovec* iov, size_t length,
+    uint64_t offset) {
+  request->op = op;
+  request->fd = fd;
+  request->buffer = buffer;
+  request->iov = iov;
+  request->length = length;
+  request->offset = offset;
+}
+
+} // namespace
+
+int64_t RunFileIo(
+    AsyncIoOp op, int fd, void* buffer, const iovec* iov, size_t length, uint64_t offset) {
+  auto* backend = CurrentAsyncIo();
+  if (backend && coro::OnFiber()) {
+    FiberIoRequest request;
+    FillRequest(&request, op, fd, buffer, iov, length, offset);
+    request.token_ = coro::NewFiberWaitToken();
+    backend->Submit(&request);
+    coro::ParkFiber(request.token_);
+    return request.result_;
+  }
+  SyncIoRequest request;
+  FillRequest(&request, op, fd, buffer, iov, length, offset);
+  return RunBlockingIo(request);
 }
 
 int64_t RunBlockingIo(const AsyncIoRequest& request) {

@@ -19,6 +19,7 @@
 #include "yb/common/common.pb.h"
 
 #include "yb/util/cgroups.h"
+#include "yb/util/coro/executor.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/format.h"
 #include "yb/util/size_literals.h"
@@ -85,6 +86,17 @@ namespace {
 // The current wait_state_ for this thread.
 thread_local WaitStateInfoPtr threadlocal_wait_state_;
 std::atomic_bool TEST_entered_wait_state_code_for_sleep{false};
+
+// Coroutines and fibers carry the wait state across thread and fiber switches.
+[[maybe_unused]] const bool kWaitStateHooksRegistered = [] {
+  coro::RegisterWaitStateHooks(coro::WaitStateHooks{
+      .get = [] { return std::static_pointer_cast<void>(threadlocal_wait_state_); },
+      .set = [](std::shared_ptr<void> wait_state) {
+        threadlocal_wait_state_ = std::static_pointer_cast<WaitStateInfo>(std::move(wait_state));
+      },
+  });
+  return true;
+}();
 
 void MaybeSleepForTests(WaitStateInfo* state, WaitStateCode c) {
   if (!TEST_ShouldSleepAtWaitCode(c)) {

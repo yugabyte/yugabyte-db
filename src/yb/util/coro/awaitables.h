@@ -107,7 +107,7 @@ class CallbackAwaiter {
     suspension_.Capture(handle);
     state_.store(kStarting, std::memory_order_relaxed);
     starter_(CallbackCompletion<T>(this));
-    auto expected = kStarting;
+    int expected = kStarting;
     // Fails if the callback already ran inside starter_, in which case we continue immediately.
     return state_.compare_exchange_strong(expected, kSuspended, std::memory_order_acq_rel);
   }

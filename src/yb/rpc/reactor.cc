@@ -34,6 +34,7 @@
 #include "yb/rpc/thread_per_core.h"
 
 #include "yb/util/async_io.h"
+#include "yb/util/coro/fiber.h"
 
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -302,6 +303,12 @@ Status Reactor::Init() {
   });
   timer_->Start(ToSeconds(coarse_timer_granularity_),
                 ToSeconds(coarse_timer_granularity_));
+
+  // Fires at fiber park deadlines; the pre-block hook then runs the due fiber timers.
+  fiber_timer_ = loop_->CreateTimerWatcher([this](int revents) {
+    ReactorThreadRoleGuard guard;
+    fiber_timer_deadline_ = std::chrono::steady_clock::time_point::max();
+  });
 
   // Create Reactor thread.
   const std::string group_name = messenger_.name() + "_reactor";
@@ -749,11 +756,11 @@ void Reactor::RunThread() {
 
 void Reactor::ShardExecutor::Schedule(
     std::coroutine_handle<> handle, const coro::TaskContext* context) {
-  reactor_->EnqueueRunItem(RunItem{.handle = handle, .context = context});
+  reactor_->EnqueueRunItem(RunItem{.handle = handle, .context = context, .task = nullptr});
 }
 
 void Reactor::Post(ThreadPoolTask* task) {
-  EnqueueRunItem(RunItem{.task = task});
+  EnqueueRunItem(RunItem{.handle = {}, .context = nullptr, .task = task});
 }
 
 void Reactor::ExecuteRunItem(const RunItem& item) {
@@ -797,6 +804,9 @@ bool Reactor::RunQueuedWork() {
   }
   remote_batch_.clear();
 
+  // Wakes fibers whose park deadline passed; their resumes join run_queue_.
+  coro::RunDueFiberTimers();
+
   // Bounded so that a burst of queued work cannot starve network and timer events.
   constexpr size_t kMaxItemsPerIteration = 256;
   size_t executed = 0;
@@ -807,26 +817,48 @@ bool Reactor::RunQueuedWork() {
     ++executed;
   }
   run_queue_items_executed_.fetch_add(executed, std::memory_order_relaxed);
+  ArmFiberTimer(coro::RunDueFiberTimers());
   return !run_queue_.empty();
+}
+
+void Reactor::ArmFiberTimer(std::chrono::steady_clock::time_point deadline) {
+  if (deadline == std::chrono::steady_clock::time_point::max() ||
+      deadline >= fiber_timer_deadline_) {
+    return;
+  }
+  fiber_timer_deadline_ = deadline;
+  auto delay = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
+  fiber_timer_->Start(std::max(delay, 0.0), /* repeat_seconds= */ 0);
 }
 
 void Reactor::CloseRunQueues() {
   ReactorThreadRoleGuard guard;
   loop_exited_.store(true, std::memory_order_release);
+  // Fibers must finish on this thread, so keep running their resumes here until none are left.
+  const auto give_up_at = std::chrono::steady_clock::now() + 60s;
   for (;;) {
     std::vector<RunItem> items(run_queue_.begin(), run_queue_.end());
     run_queue_.clear();
     {
       std::lock_guard lock(remote_run_queue_mtx_);
-      run_queues_closed_ = true;
       items.insert(items.end(), remote_run_queue_.begin(), remote_run_queue_.end());
       remote_run_queue_.clear();
-    }
-    if (items.empty()) {
-      return;
+      if (items.empty()) {
+        auto live_fibers = coro::LiveFibersOnThisThread();
+        if (live_fibers == 0 || std::chrono::steady_clock::now() > give_up_at) {
+          LOG_IF_WITH_PREFIX(DFATAL, live_fibers != 0)
+              << "Reactor exiting with " << live_fibers << " parked fibers";
+          run_queues_closed_ = true;
+          return;
+        }
+      }
     }
     for (const auto& item : items) {
       ExecuteRunItem(item);
+    }
+    coro::RunDueFiberTimers();
+    if (items.empty()) {
+      std::this_thread::sleep_for(1ms);
     }
   }
 }

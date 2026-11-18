@@ -11,76 +11,120 @@
 // under the License.
 //
 
-// Stackful fibers for deep synchronous code (DocDB / RocksDB reads) on thread-per-core shards.
+// Stackful fibers for running existing synchronous code on thread-per-core shards.
 //
-// A coroutine runs synchronous code with co_await RunOnFiber(func). The function runs on its own
-// stack on the same thread; when code deep inside it would block (a file read), it calls
-// Fiber::SuspendCurrent() after arranging for Fiber::Resume() to be called later, and the shard
-// goes on running other work. A fiber never migrates between threads, so thread-locals stay valid,
-// but per-request thread-locals (Trace, ASH wait state) are re-adopted on every resumption.
+// A fiber runs a function on its own stack on one executor thread (a reactor shard). Where the
+// code would block its thread (a condition variable or latch wait, a Synchronizer, file IO through
+// the shard's io_uring ring), it parks the fiber instead, and the shard keeps serving its other
+// connections and fibers. A fiber never migrates between threads, so thread-locals stay valid; the
+// per-request thread-locals (Trace, ASH wait state) are swapped on every switch.
 //
-// Rules for code that may run on a fiber:
-//   * Never suspend while holding a mutex that another fiber on the same thread may take: the
-//     second fiber would block the whole shard thread and deadlock.
-//   * Fiber::Resume() must be called on the thread that runs the fiber.
+// Rules for code that runs on a fiber:
+//   * Do not park while holding a mutex that another fiber on the same shard may take: that fiber
+//     would block the whole shard thread, and the holder could never resume.
+//   * Plain mutexes, sleeps and syscalls still block the shard thread; keep them short.
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <coroutine>
 #include <exception>
 #include <functional>
+#include <memory>
 
 #include "yb/util/coro/awaitables.h"
 #include "yb/util/coro/executor.h"
+#include "yb/util/coro/fiber_wait.h"
+#include "yb/util/thread_pool.h"
 
-namespace yb::coro {
+namespace yb {
+
+class Trace;
+
+namespace coro {
+
+// True if fibers are implemented on this platform. Without them Fiber::Start runs the function as a
+// plain task and RunOnFiber runs it inline, both blocking the thread where they would park.
+bool FibersSupported();
 
 class Fiber {
  public:
   using Function = std::function<void()>;
 
-  // The fiber running the calling code, or nullptr when not on a fiber.
+  // The fiber running the calling code, or nullptr.
   static Fiber* Current();
 
-  // Suspends the current fiber until Resume() is called. Must be called on a fiber.
-  static void SuspendCurrent();
+  // Runs `function` on a new fiber on `executor`, which must run all of its work on one thread (a
+  // reactor shard). The fiber first runs when the executor next runs its posted work. The fiber
+  // starts with `context` (if any) as its request context.
+  static void Start(Executor* executor, Function function, const TaskContext* context = nullptr);
 
-  // Switches into the fiber until it suspends or finishes. Must be called on the fiber's thread,
-  // outside of any fiber.
-  void Resume();
-
-  bool finished() const { return finished_; }
-
-  // The executor of the thread that runs this fiber; callbacks from other threads must post the
-  // Resume() call to it.
   Executor* executor() const { return executor_; }
 
  private:
-  friend class FiberAwaiter;
   friend struct FiberAccess;
 
-  Fiber(Function function, const TaskContext* context, Executor* executor);
+  enum class State : uint8_t {
+    kRunning,      // Runnable, running, or about to park.
+    kParked,       // Switched out, waiting for a wake.
+    kWakePending,  // Woken before it finished switching out; resumes right away.
+  };
+
+  class ResumeTask : public ThreadPoolTask {
+   public:
+    explicit ResumeTask(Fiber* fiber) : fiber_(fiber) {}
+    void Run() override;
+    // Deletes a finished fiber, and this task with it: executors call Done() after Run().
+    void Done(const Status& status) override;
+
+   private:
+    Fiber* const fiber_;
+  };
+
+  Fiber(Executor* executor, Function function);
   ~Fiber();
 
-  static void Entry(Fiber* fiber);
+  // Runs on the executor thread, outside any fiber: switches into the fiber until it parks or
+  // finishes.
+  void RunSlice();
   void SwitchIn();
+  // Runs on the fiber: saves its context and switches back to RunSlice.
   void SwitchOut();
+  void Wake();
+  void ScheduleResume();
+  void AllocateStack();
+
+  static void Entry(Fiber* fiber) noexcept;
 
   Function function_;
-  const TaskContext* context_;
-  Executor* executor_;
-  void* stack_base_ = nullptr;
-  size_t stack_size_ = 0;
+  Executor* const executor_;
+  ResumeTask resume_task_{this};
+  std::atomic<State> state_{State::kRunning};
+  bool finished_ = false;
+
+  void* stack_base_ = nullptr;   // Lowest address of the mapping, including the guard page.
+  size_t stack_size_ = 0;        // Size of the mapping.
   void* fiber_sp_ = nullptr;
   void* caller_sp_ = nullptr;
-  Fiber* previous_ = nullptr;
-  bool finished_ = false;
-  std::exception_ptr exception_;
-  std::function<void()> on_finish_;
+
+  // The fiber's request context while it is switched out, and the thread's while it is in.
+  Trace* trace_ = nullptr;
+  std::shared_ptr<void> wait_state_;
+  Trace* saved_trace_ = nullptr;
+  std::shared_ptr<void> saved_wait_state_;
+
+  // Sanitizer bookkeeping.
+  [[maybe_unused]] void* sanitizer_fake_stack_ = nullptr;
+  [[maybe_unused]] const void* asan_caller_bottom_ = nullptr;
+  [[maybe_unused]] size_t asan_caller_size_ = 0;
+  [[maybe_unused]] void* tsan_fiber_ = nullptr;
+  [[maybe_unused]] void* tsan_caller_ = nullptr;
 };
 
-// co_await RunOnFiber(func): runs `func` on a fiber on the current thread; the awaiting coroutine
-// continues once it has returned. Exceptions thrown by `func` propagate to the awaiter.
+// co_await RunOnFiber(func): runs synchronous `func` on a fiber on the current executor's thread;
+// the awaiting coroutine continues once it returns. Exceptions thrown by `func` propagate. Off an
+// executor, or already on a fiber, `func` runs inline.
 class FiberAwaiter {
  public:
   explicit FiberAwaiter(Fiber::Function function) : function_(std::move(function)) {}
@@ -93,14 +137,18 @@ class FiberAwaiter {
     return Start(handle.promise().context());
   }
 
-  void await_resume();
+  void await_resume() {
+    if (exception_) {
+      std::rethrow_exception(exception_);
+    }
+  }
 
  private:
   bool Start(const TaskContext* context);
+  void RunFunction() noexcept;
 
   Fiber::Function function_;
   detail::Suspension suspension_;
-  Fiber* fiber_ = nullptr;
   std::exception_ptr exception_;
 };
 
@@ -108,14 +156,12 @@ inline FiberAwaiter RunOnFiber(Fiber::Function function) {
   return FiberAwaiter(std::move(function));
 }
 
-// Suspends the current fiber until the callback passed to `starter` is invoked, from any thread.
-// Off a fiber, blocks the calling thread instead. Returns the callback's argument.
-template <class T>
-T FiberWait(std::function<void(std::function<void(T)>)> starter);
+// Runs the calling thread's fiber timers that are due and returns the earliest pending deadline,
+// or time_point::max(). Loops that host fibers call this every iteration.
+std::chrono::steady_clock::time_point RunDueFiberTimers();
 
-void FiberWaitVoid(std::function<void(std::function<void()>)> starter);
-
-// Number of live fibers on this thread (tests).
+// Number of live fibers owned by the calling thread.
 size_t LiveFibersOnThisThread();
 
-} // namespace yb::coro
+} // namespace coro
+} // namespace yb

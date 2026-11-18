@@ -63,6 +63,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/bytes_formatter.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -1412,6 +1413,8 @@ yb::Result<BlockBasedTable::CachableEntry<IndexReader>> BlockBasedTable::GetInde
     }
     // Note that we've already performed first check at the beginning of method.
     std::lock_guard lock(rep_->data_index_reader_mutex);
+    // The index read below happens under the mutex: a thread-per-core fiber must not park in it.
+    yb::coro::ScopedFiberNoPark no_park;
     index_reader = rep_->data_index_reader.get(std::memory_order_relaxed);
     if (!index_reader) {
       // preloaded_meta_index_iter is not needed for kBinarySearch data index which DocDB uses,

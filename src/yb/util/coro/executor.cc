@@ -15,6 +15,7 @@
 
 #include <atomic>
 
+#include "yb/util/status.h"
 #include "yb/util/thread_pool.h"
 #include "yb/util/trace.h"
 
@@ -48,22 +49,45 @@ void RegisterWaitStateHooks(WaitStateHooks hooks) {
   wait_state_get.store(hooks.get, std::memory_order_release);
 }
 
-void Resume(std::coroutine_handle<> handle, const TaskContext* context) {
-  if (!context) {
-    handle.resume();
+std::shared_ptr<void> GetThreadWaitState() {
+  auto get = wait_state_get.load(std::memory_order_acquire);
+  return get ? get() : nullptr;
+}
+
+void SetThreadWaitState(std::shared_ptr<void> wait_state) {
+  if (auto set = wait_state_set.load(std::memory_order_acquire)) {
+    set(std::move(wait_state));
+  }
+}
+
+ScopedAdoptTaskContext::ScopedAdoptTaskContext(const TaskContext* context) : context_(context) {
+  if (!context_) {
     return;
   }
-  ScopedAdoptTrace adopt_trace(context->trace.get());
+  previous_trace_ = Trace::CurrentTrace();
+  Trace::SetCurrentTrace(context_->trace.get());
   auto get = wait_state_get.load(std::memory_order_acquire);
   auto set = wait_state_set.load(std::memory_order_acquire);
-  if (!get || !set) {
-    handle.resume();
+  if (get && set) {
+    previous_wait_state_ = get();
+    set(context_->wait_state);
+    swapped_wait_state_ = true;
+  }
+}
+
+ScopedAdoptTaskContext::~ScopedAdoptTaskContext() {
+  if (!context_) {
     return;
   }
-  auto previous_wait_state = get();
-  set(context->wait_state);
+  if (swapped_wait_state_) {
+    wait_state_set.load(std::memory_order_acquire)(std::move(previous_wait_state_));
+  }
+  Trace::SetCurrentTrace(previous_trace_);
+}
+
+void Resume(std::coroutine_handle<> handle, const TaskContext* context) {
+  ScopedAdoptTaskContext adopt(context);
   handle.resume();
-  set(std::move(previous_wait_state));
 }
 
 Executor* CurrentExecutor() {
@@ -81,6 +105,11 @@ void InlineExecutor::Schedule(std::coroutine_handle<> handle, const TaskContext*
   Resume(handle, context);
 }
 
+void InlineExecutor::Post(ThreadPoolTask* task) {
+  task->Run();
+  task->Done(Status::OK());
+}
+
 InlineExecutor& InlineExecutor::Instance() {
   static InlineExecutor instance;
   return instance;
@@ -93,6 +122,13 @@ void ThreadPoolExecutor::Schedule(std::coroutine_handle<> handle, const TaskCont
   };
   if (!pool_->EnqueueFunctor(run)) {
     run();
+  }
+}
+
+void ThreadPoolExecutor::Post(ThreadPoolTask* task) {
+  if (!pool_->Enqueue(task)) {
+    task->Run();
+    task->Done(Status::OK());
   }
 }
 

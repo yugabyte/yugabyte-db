@@ -20,6 +20,9 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "yb/rpc/rpc_fwd.h"
 
 #include "yb/util/flags.h"
@@ -35,6 +38,11 @@ inline bool ThreadPerCoreEnabled() {
 
 // The stable home shard for `key` (e.g. a tablet id) among the messenger's reactors.
 Reactor* HomeShard(const Messenger& messenger, Slice key);
+
+// The methods of service `service_name` (e.g. "yb.tserver.TabletServerService") whose inbound calls
+// run on a fiber on the shard that received them, per --tserver_thread_per_core_methods. Empty
+// unless --tserver_thread_per_core is set.
+std::vector<std::string> ThreadPerCoreMethods(const std::string& service_name);
 
 // The shard running the calling thread, or nullptr when the caller is not on a reactor thread of
 // a thread-per-core messenger.

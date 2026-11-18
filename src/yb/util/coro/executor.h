@@ -20,6 +20,7 @@
 
 namespace yb {
 
+class ThreadPoolTask;
 class Trace;
 class YBThreadPool;
 
@@ -48,6 +49,26 @@ struct WaitStateHooks {
 
 void RegisterWaitStateHooks(WaitStateHooks hooks);
 
+// The calling thread's wait state through the registered hooks; empty / no-op without hooks.
+std::shared_ptr<void> GetThreadWaitState();
+void SetThreadWaitState(std::shared_ptr<void> wait_state);
+
+// Adopts `context` as the calling thread's request context for the scope's lifetime.
+class ScopedAdoptTaskContext {
+ public:
+  explicit ScopedAdoptTaskContext(const TaskContext* context);
+  ~ScopedAdoptTaskContext();
+
+  ScopedAdoptTaskContext(const ScopedAdoptTaskContext&) = delete;
+  void operator=(const ScopedAdoptTaskContext&) = delete;
+
+ private:
+  const TaskContext* context_;
+  Trace* previous_trace_ = nullptr;
+  std::shared_ptr<void> previous_wait_state_;
+  bool swapped_wait_state_ = false;
+};
+
 // Resumes `handle` with `context` adopted as the calling thread's request context, then restores
 // the thread's previous context.
 void Resume(std::coroutine_handle<> handle, const TaskContext* context);
@@ -60,8 +81,16 @@ class Executor {
   // executor that is shutting down resumes it inline instead.
   virtual void Schedule(std::coroutine_handle<> handle, const TaskContext* context) = 0;
 
+  // Runs `task` (Run(), then Done(OK)) on this executor. Must never drop the task.
+  virtual void Post(ThreadPoolTask* task) = 0;
+
   // True if the calling thread belongs to this executor.
   virtual bool IsCurrentThread() const = 0;
+
+  // True if all work posted to this executor runs on one thread, so it can host fibers, which
+  // must always resume on the thread they started on. Such an executor calls RunDueFiberTimers()
+  // from its loop and never runs posted work on another thread.
+  virtual bool SupportsFibers() const { return false; }
 };
 
 // The executor whose thread is running the caller, or nullptr on threads that are not driven by an
@@ -83,6 +112,7 @@ class ScopedCurrentExecutor {
 class InlineExecutor : public Executor {
  public:
   void Schedule(std::coroutine_handle<> handle, const TaskContext* context) override;
+  void Post(ThreadPoolTask* task) override;
   bool IsCurrentThread() const override { return true; }
 
   static InlineExecutor& Instance();
@@ -93,6 +123,7 @@ class ThreadPoolExecutor : public Executor {
   explicit ThreadPoolExecutor(YBThreadPool* pool) : pool_(pool) {}
 
   void Schedule(std::coroutine_handle<> handle, const TaskContext* context) override;
+  void Post(ThreadPoolTask* task) override;
   bool IsCurrentThread() const override;
 
  private:

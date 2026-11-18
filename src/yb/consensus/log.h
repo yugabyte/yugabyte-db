@@ -57,6 +57,7 @@
 #include "yb/gutil/macros.h"
 #include "yb/gutil/ref_counted.h"
 
+#include "yb/util/coro/fiber_cv.h"
 #include "yb/util/disk_space_checker.h"
 #include "yb/util/locks.h"
 #include "yb/util/monotime.h"
@@ -765,7 +766,7 @@ class Log : public RefCountedThreadSafe<Log> {
 
   // Lock for notification of last_synced_entry_op_id_ changes.
   mutable std::mutex last_synced_entry_op_id_mutex_;
-  mutable std::condition_variable last_synced_entry_op_id_cond_;
+  mutable coro::FiberCondVar last_synced_entry_op_id_cond_;
 
   // The last known OpId for a REPLICATE message appended and synced to this log (any segment).
   // NOTE: this op is not necessarily durable unless gflag durable_wal_write is true.

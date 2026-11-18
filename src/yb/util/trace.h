@@ -197,6 +197,12 @@ class Trace : public RefCountedThreadSafe<Trace> {
     return threadlocal_trace_;
   }
 
+  // Replaces the trace attached to this thread without taking a reference. For code that switches
+  // request contexts on a thread (coroutines and fibers); the caller keeps `trace` alive.
+  static void SetCurrentTrace(Trace* trace) {
+    threadlocal_trace_ = trace;
+  }
+
   // Returns a new Trace object, or nullptr either based on
   // 1) sampling, if sampled_trace_1_in_n > 0 or
   // 2) unconditionally, if enable_tracing is true.

@@ -247,7 +247,9 @@ class Reactor {
     explicit ShardExecutor(Reactor* reactor) : reactor_(reactor) {}
 
     void Schedule(std::coroutine_handle<> handle, const coro::TaskContext* context) override;
+    void Post(ThreadPoolTask* task) override { reactor_->Post(task); }
     bool IsCurrentThread() const override { return reactor_->IsCurrentThread(); }
+    bool SupportsFibers() const override { return true; }
 
    private:
     Reactor* const reactor_;
@@ -265,6 +267,9 @@ class Reactor {
   // Runs queued coroutines and posted tasks; the event loop's pre-block hook. Returns true if work
   // remains, so the loop polls instead of blocking.
   bool RunQueuedWork() ON_REACTOR_THREAD;
+
+  // Makes the loop wake up by `deadline` to run fiber timers.
+  void ArmFiberTimer(std::chrono::steady_clock::time_point deadline) ON_REACTOR_THREAD;
 
   void CloseRunQueues();
 
@@ -378,6 +383,11 @@ class Reactor {
 
   // Handles the periodic timer.
   std::unique_ptr<TimerWatcher> timer_;
+
+  // Wakes the loop for the earliest fiber park deadline on this shard.
+  std::unique_ptr<TimerWatcher> fiber_timer_;
+  std::chrono::steady_clock::time_point fiber_timer_deadline_ GUARDED_BY_REACTOR_THREAD =
+      std::chrono::steady_clock::time_point::max();
 
   // ----------------------------------------------------------------------------------------------
   // Fields protected by pending_tasks_mtx_

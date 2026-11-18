@@ -185,6 +185,7 @@ set(UTIL_SRCS
   mutex.cc
   async_io.cc
   coro/executor.cc
+  coro/fiber.cc
   coro/task.cc
   net/dns_resolver.cc
   net/inetaddress.cc
@@ -442,6 +443,7 @@ ADD_YB_TEST(mt-hdr_histogram-test RUN_SERIAL true)
 ADD_YB_TEST(mt-metrics-test RUN_SERIAL true)
 ADD_YB_TEST(mt-threadlocal-test RUN_SERIAL true)
 ADD_YB_TEST(coro/coro-test)
+ADD_YB_TEST(coro/fiber-test)
 ADD_YB_TEST(net/dns_resolver-test)
 ADD_YB_TEST(net/inetaddress-test)
 ADD_YB_TEST(net/net_util-test)

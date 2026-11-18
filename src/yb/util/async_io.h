@@ -76,4 +76,11 @@ class ScopedAsyncIo {
 // result. Used when no AsyncIoBackend is available.
 int64_t RunBlockingIo(const AsyncIoRequest& request);
 
+// Runs one file IO syscall and returns its result (bytes transferred, 0 for syncs, or -errno). On a
+// fiber whose thread has a completion-based backend (a thread-per-core shard on io_uring), the fiber
+// parks until the IO completes and the shard keeps running other work; elsewhere the syscall blocks
+// the calling thread.
+int64_t RunFileIo(
+    AsyncIoOp op, int fd, void* buffer, const iovec* iov, size_t length, uint64_t offset);
+
 } // namespace yb
