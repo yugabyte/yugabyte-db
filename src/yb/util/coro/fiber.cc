@@ -235,6 +235,9 @@ class StackPool {
 
 thread_local StackPool stack_pool;
 
+std::array<FiberLocalSlot, kMaxFiberLocals> fiber_local_slots;
+std::atomic<size_t> num_fiber_local_slots{0};
+
 class FunctorTask : public ThreadPoolTask {
  public:
   explicit FunctorTask(std::function<void()> function) : function_(std::move(function)) {}
@@ -271,6 +274,13 @@ void FiberEntryThunk(void* fiber) {
 
 bool FibersSupported() {
   return YB_CORO_HAS_FIBERS;
+}
+
+void RegisterFiberLocal(FiberLocalSlot slot) {
+  auto index = num_fiber_local_slots.load(std::memory_order_acquire);
+  CHECK_LT(index, kMaxFiberLocals);
+  fiber_local_slots[index] = slot;
+  num_fiber_local_slots.store(index + 1, std::memory_order_release);
 }
 
 Fiber* Fiber::Current() {
@@ -382,6 +392,9 @@ void Fiber::SwitchIn() {
   saved_wait_state_ = GetThreadWaitState();
   SetThreadWaitState(std::move(wait_state_));
   wait_state_ = nullptr;
+  for (size_t i = 0, n = num_fiber_local_slots.load(std::memory_order_acquire); i != n; ++i) {
+    saved_locals_[i] = fiber_local_slots[i].exchange(locals_[i]);
+  }
   current_fiber = this;
 
 #if defined(YB_CORO_TSAN)
@@ -409,6 +422,9 @@ void Fiber::SwitchOut() {
   wait_state_ = GetThreadWaitState();
   SetThreadWaitState(std::move(saved_wait_state_));
   saved_wait_state_ = nullptr;
+  for (size_t i = 0, n = num_fiber_local_slots.load(std::memory_order_acquire); i != n; ++i) {
+    locals_[i] = fiber_local_slots[i].exchange(saved_locals_[i]);
+  }
   current_fiber = nullptr;
 
 #if defined(YB_CORO_TSAN)
@@ -443,6 +459,11 @@ void Fiber::Entry(Fiber* fiber) noexcept {
   }
   // Destroy the captured state while still on the fiber, where its destructors may park.
   fiber->function_ = nullptr;
+  for (size_t i = 0, n = num_fiber_local_slots.load(std::memory_order_acquire); i != n; ++i) {
+    if (fiber_local_slots[i].destroy) {
+      fiber_local_slots[i].destroy();
+    }
+  }
   fiber->finished_ = true;
   fiber->SwitchOut();
   LOG(FATAL) << "Finished fiber resumed";
@@ -476,6 +497,10 @@ void Fiber::ScheduleResume() {
 
 bool OnFiber() {
   return current_fiber != nullptr && no_park_depth == 0;
+}
+
+bool InFiber() {
+  return current_fiber != nullptr;
 }
 
 ScopedFiberNoPark::ScopedFiberNoPark() {

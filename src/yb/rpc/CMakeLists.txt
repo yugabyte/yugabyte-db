@@ -123,31 +123,27 @@ set(YRPC_LIBS
   ${OPENSSL_CRYPTO_LIBRARY}
   ${OPENSSL_SSL_LIBRARY})
 
-# io_uring event loop backend, required by --tserver_thread_per_core. Built whenever liburing dev
-# files are present (e.g. liburing-devel); liburing is linked statically so deployed nodes need no
-# extra package. Selected at runtime via --rpc_event_loop_backend=io_uring.
-find_path(URING_INCLUDE_DIR liburing.h
-  PATHS /usr/include /usr/local/include
-  NO_CMAKE_FIND_ROOT_PATH)
-find_library(URING_LIBRARY NAMES liburing.a uring liburing
-  PATHS /usr/lib64 /usr/lib /usr/local/lib64 /usr/local/lib
-  NO_CMAKE_FIND_ROOT_PATH)
-if(URING_INCLUDE_DIR AND URING_LIBRARY)
-  set(YB_ENABLE_IO_URING_DEFAULT ON)
-else()
-  set(YB_ENABLE_IO_URING_DEFAULT OFF)
-endif()
-option(YB_ENABLE_IO_URING "Build the io_uring RPC event loop backend" ${YB_ENABLE_IO_URING_DEFAULT})
-
-if(YB_ENABLE_IO_URING)
-  if(NOT (URING_INCLUDE_DIR AND URING_LIBRARY))
-    message(FATAL_ERROR
-      "YB_ENABLE_IO_URING=ON but liburing was not found (install liburing-devel or provide it via "
-      "thirdparty).")
-  endif()
-  message(STATUS "Found liburing (${URING_LIBRARY}); enabling io_uring RPC event loop backend")
+# io_uring event loop backend (--rpc_event_loop_backend=io_uring), built on Linux from the vendored
+# liburing in src/inline-thirdparty/liburing, so no package is needed on build hosts or nodes.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(YB_ENABLE_IO_URING ON)
+  set(YB_LIBURING_DIR "${YB_SRC_ROOT}/src/inline-thirdparty/liburing")
+  add_library(yb_liburing STATIC
+    ${YB_LIBURING_DIR}/src/queue.c
+    ${YB_LIBURING_DIR}/src/register.c
+    ${YB_LIBURING_DIR}/src/setup.c
+    ${YB_LIBURING_DIR}/src/syscall.c
+    ${YB_LIBURING_DIR}/src/version.c)
+  set_target_properties(yb_liburing PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(yb_liburing PUBLIC ${YB_LIBURING_DIR}/src/include)
+  target_compile_definitions(yb_liburing PRIVATE
+    _GNU_SOURCE _LARGEFILE_SOURCE _FILE_OFFSET_BITS=64 LIBURING_INTERNAL)
+  target_compile_options(yb_liburing PRIVATE
+    -include ${YB_LIBURING_DIR}/config-host.h -w -fno-stack-protector)
   list(APPEND YRPC_SRCS uring_event_loop.cc)
-  list(APPEND YRPC_LIBS ${URING_LIBRARY})
+  list(APPEND YRPC_LIBS yb_liburing)
+else()
+  set(YB_ENABLE_IO_URING OFF)
 endif()
 
 ADD_YB_LIBRARY(yrpc
@@ -156,13 +152,8 @@ ADD_YB_LIBRARY(yrpc
 
 if(YB_ENABLE_IO_URING)
   target_compile_definitions(yrpc PUBLIC YB_HAS_IO_URING)
-  # liburing is installed under a system prefix (typically /usr/include), which CMake omits from the
-  # target's -I flags. Add it back as a single joined -I token on just the file that includes
-  # liburing (a joined token so the ccache layer in the compiler wrapper does not mis-split it, as it
-  # would a space-separated -idirafter <dir>). The toolchain uses the host glibc, so /usr/include's C
-  # headers match and do not shadow anything harmfully.
   set_source_files_properties(uring_event_loop.cc PROPERTIES
-      COMPILE_FLAGS "-I${URING_INCLUDE_DIR}")
+      COMPILE_FLAGS "-I${YB_LIBURING_DIR}/src/include")
 endif()
 
 ADD_YB_TEST_LIBRARY(rpc_test_util SRCS rpc_test_util.cc DEPS yrpc)

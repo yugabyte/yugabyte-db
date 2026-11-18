@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <coroutine>
@@ -47,6 +48,20 @@ namespace coro {
 // True if fibers are implemented on this platform. Without them Fiber::Start runs the function as a
 // plain task and RunOnFiber runs it inline, both blocking the thread where they would park.
 bool FibersSupported();
+
+// A thread-local variable of which every fiber gets its own copy, for request state that lives
+// across code that may park. `exchange(value)` installs `value` in the calling thread and returns
+// the previous value; it is called on every switch into and out of a fiber. A new fiber starts with
+// nullptr. `destroy`, if set, runs on a finishing fiber with the fiber's value installed.
+struct FiberLocalSlot {
+  void* (*exchange)(void* value) = nullptr;
+  void (*destroy)() = nullptr;
+};
+
+// Registers a slot. Call during static initialization, before any fiber runs.
+void RegisterFiberLocal(FiberLocalSlot slot);
+
+constexpr size_t kMaxFiberLocals = 4;
 
 class Fiber {
  public:
@@ -113,6 +128,8 @@ class Fiber {
   std::shared_ptr<void> wait_state_;
   Trace* saved_trace_ = nullptr;
   std::shared_ptr<void> saved_wait_state_;
+  std::array<void*, kMaxFiberLocals> locals_{};
+  std::array<void*, kMaxFiberLocals> saved_locals_{};
 
   // Sanitizer bookkeeping.
   [[maybe_unused]] void* sanitizer_fake_stack_ = nullptr;

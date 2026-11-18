@@ -57,6 +57,9 @@ using FiberWaitTokenPtr = std::shared_ptr<FiberWaitToken>;
 // thread.
 bool OnFiber();
 
+// True if the calling code runs on a fiber, whether or not it may park right now.
+bool InFiber();
+
 // While alive, waits and file IO on the calling fiber block its thread instead of parking. For code
 // that holds a mutex which another fiber of the same shard may try to take: parking with it held
 // would block that fiber's thread forever.

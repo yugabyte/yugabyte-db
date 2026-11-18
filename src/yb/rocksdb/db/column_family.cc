@@ -46,6 +46,7 @@
 #include "yb/rocksdb/util/options_helper.h"
 #include "yb/rocksdb/util/statistics.h"
 
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/logging.h"
 #include "yb/util/flags.h"
 
@@ -835,11 +836,26 @@ SuperVersion* ColumnFamilyData::GetThreadLocalSuperVersion(
     delete sv_to_delete;
   }
   DCHECK_ONLY_NOTNULL(sv);
+  if (yb::coro::InFiber()) {
+    // A fiber can park while it uses the SuperVersion, and another fiber of this thread would then
+    // find kSVInUse in the slot. Put the slot back right away and hand out a separate reference,
+    // which ReturnThreadLocalSuperVersion() leaves for the caller to release.
+    sv->Ref();
+    void* expected = SuperVersion::kSVInUse;
+    if (!local_sv_->CompareAndSwap(static_cast<void*>(sv), expected)) {
+      // Scraped meanwhile: drop the reference the slot held.
+      sv->Unref();
+    }
+  }
   return sv;
 }
 
 bool ColumnFamilyData::ReturnThreadLocalSuperVersion(SuperVersion* sv) {
   DCHECK_ONLY_NOTNULL(sv);
+  if (yb::coro::InFiber()) {
+    // See GetThreadLocalSuperVersion(): the caller owns a separate reference.
+    return false;
+  }
   // Put the SuperVersion back
   void* expected = SuperVersion::kSVInUse;
   if (local_sv_->CompareAndSwap(static_cast<void*>(sv), expected)) {

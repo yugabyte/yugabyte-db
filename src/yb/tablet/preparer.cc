@@ -31,6 +31,7 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/callsite_profiling.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/flags.h"
 #include "yb/util/lockfree.h"

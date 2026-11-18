@@ -370,7 +370,7 @@ class UringEventLoop : public EventLoop, public AsyncIoBackend {
     // whose interest set changes while a poll is still pending. Its own completion (user_data 0)
     // and the cancelled poll's completion (id no longer in ops_) are both ignored on reap.
     struct io_uring_sqe* sqe = GetSqe();
-    io_uring_prep_poll_remove(sqe, reinterpret_cast<void*>(id));
+    io_uring_prep_poll_remove(sqe, id);
     io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(kIgnoreUserData));
   }
 

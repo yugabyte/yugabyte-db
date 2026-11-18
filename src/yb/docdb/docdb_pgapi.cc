@@ -25,6 +25,7 @@
 
 #include "yb/qlexpr/ql_expr.h"
 
+#include "yb/util/coro/fiber.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
@@ -253,6 +254,30 @@ void DeleteMemoryContextIfSet() {
     YbgDeleteMemoryContext();
   }
 }
+
+namespace {
+
+// Thread-per-core shards interleave requests on one thread as fibers, and a DocDB read can park
+// between PG expression evaluations, so each fiber needs its own PG memory context and expression
+// version.
+[[maybe_unused]] const bool kPgFiberLocalsRegistered = [] {
+  coro::RegisterFiberLocal(coro::FiberLocalSlot{
+      .exchange = [](void* value) { return YBCPgSetThreadLocalCurrentMemoryContext(value); },
+      .destroy = [] { DeleteMemoryContextIfSet(); },
+  });
+  coro::RegisterFiberLocal(coro::FiberLocalSlot{
+      .exchange = [](void* value) {
+        auto previous = YBCPgGetThreadLocalYbExpressionVersion();
+        YBCPgSetThreadLocalYbExpressionVersion(
+            static_cast<int>(reinterpret_cast<intptr_t>(value)));
+        return reinterpret_cast<void*>(static_cast<intptr_t>(previous));
+      },
+      .destroy = nullptr,
+  });
+  return true;
+}();
+
+} // namespace
 
 namespace {
 
