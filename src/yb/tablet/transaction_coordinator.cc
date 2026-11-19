@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <iterator>
+#include <optional>
 
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/mem_fun.hpp>
@@ -60,6 +61,7 @@
 #include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/callsite_profiling.h"
+#include "yb/util/coro/fiber_lock.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/enums.h"
@@ -1178,11 +1180,17 @@ struct PostponedLeaderActions {
   }
 };
 
+// On a thread-per-core shard, GetStatus on a service pool thread may hold managed_mutex_ while it
+// waits for safe time that only this shard can advance, so a fiber parks instead of blocking its
+// thread on the mutex. Nothing under the lock waits; ScopedFiberNoPark keeps it that way.
 template<class Impl>
 class CoordinatorLock {
  public:
   CoordinatorLock(Impl* impl, int64_t leader_term)
-      : impl_(impl), lock_(impl->managed_mutex_) {
+      : impl_(impl), lock_(Acquire(impl->managed_mutex_)) {
+    if (coro::InFiber()) {
+      no_park_.emplace();
+    }
     DCHECK_NE(leader_term, PostponedLeaderActions::kInvalidTerm);
     DCHECK_EQ(impl_->postponed_leader_actions_.leader_term, PostponedLeaderActions::kInvalidTerm);
     DCHECK(impl_->postponed_leader_actions_.notify_applying.empty());
@@ -1195,9 +1203,13 @@ class CoordinatorLock {
   auto UnlockedScope() {
     PostponedLeaderActions actions;
     actions.Swap(&impl_->postponed_leader_actions_);
+    no_park_.reset();
     lock_.unlock();
     return ScopeExit([this, actions = std::move(actions)]() mutable {
-      lock_.lock();
+      lock_ = Acquire(*lock_.mutex());
+      if (coro::InFiber()) {
+        no_park_.emplace();
+      }
       actions.Swap(&impl_->postponed_leader_actions_);
     });
   }
@@ -1205,6 +1217,7 @@ class CoordinatorLock {
   void unlock() {
     PostponedLeaderActions postponed_leader_actions;
     postponed_leader_actions.Swap(&impl_->postponed_leader_actions_);
+    no_park_.reset();
     lock_.unlock();
     impl_->ExecutePostponedLeaderActions(&postponed_leader_actions);
   }
@@ -1216,8 +1229,13 @@ class CoordinatorLock {
   }
 
  private:
+  static std::unique_lock<std::mutex> Acquire(std::mutex& mutex) {
+    return coro::OnFiber() ? coro::LockOnFiber(mutex) : std::unique_lock<std::mutex>(mutex);
+  }
+
   Impl* impl_;
   std::unique_lock<std::mutex> lock_;
+  std::optional<coro::ScopedFiberNoPark> no_park_;
 };
 
 } // namespace
