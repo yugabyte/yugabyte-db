@@ -54,6 +54,7 @@
 #include "yb/rpc/rpc_metrics.h"
 #include "yb/rpc/serialization.h"
 #include "yb/rpc/sidecars.h"
+#include "yb/rpc/thread_per_core.h"
 #include "yb/rpc/wait_state_if.h"
 
 #include "yb/util/crc.h"
@@ -582,7 +583,7 @@ void OutboundCall::InvokeCallback(std::optional<CoarseTimePoint> now_optional) {
     if (executor && executor->SupportsFibers()) {
       coro::Fiber::Start(executor, [self = shared_from(this), now] {
         self->InvokeCallbackSync(now);
-      });
+      }, /* context= */ nullptr, IsUrgentMethod(remote_method_));
       return;
     }
   }

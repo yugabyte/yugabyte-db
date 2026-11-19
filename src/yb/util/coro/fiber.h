@@ -72,8 +72,11 @@ class Fiber {
 
   // Runs `function` on a new fiber on `executor`, which must run all of its work on one thread (a
   // reactor shard). The fiber first runs when the executor next runs its posted work. The fiber
-  // starts with `context` (if any) as its request context.
-  static void Start(Executor* executor, Function function, const TaskContext* context = nullptr);
+  // starts with `context` (if any) as its request context. An urgent fiber's start and every
+  // resume after a park use Executor::PostUrgent.
+  static void Start(
+      Executor* executor, Function function, const TaskContext* context = nullptr,
+      bool urgent = false);
 
   Executor* executor() const { return executor_; }
 
@@ -128,6 +131,7 @@ class Fiber {
   std::atomic<int> refs_{1};
   std::atomic<State> state_{State::kRunning};
   bool finished_ = false;
+  bool urgent_ = false;
 
   void* stack_base_ = nullptr;   // Lowest address of the mapping, including the guard page.
   size_t stack_size_ = 0;        // Size of the mapping.

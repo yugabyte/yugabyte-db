@@ -19,6 +19,7 @@
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/reactor.h"
+#include "yb/rpc/remote_method.h"
 
 #include "yb/util/hash_util.h"
 #include "yb/util/string_util.h"
@@ -77,11 +78,49 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_local_calls_on_shard, false,
     "threads.");
 TAG_FLAG(tserver_thread_per_core_local_calls_on_shard, advanced);
 
+DEFINE_NON_RUNTIME_string(tserver_thread_per_core_urgent_methods,
+    "ConsensusService.UpdateConsensus,ConsensusService.MultiRaftUpdateConsensus,"
+    "ConsensusService.RequestConsensusVote",
+    "With --tserver_thread_per_core, the Service.Method list whose shard fibers run ahead of the "
+    "other work queued on the shard: the fibers of their inbound calls, and the callbacks of the "
+    "calls this server makes to them. Raft replication latency is on the critical path of every "
+    "write and of reads waiting for safe time, so by default the Raft methods jump the queue of "
+    "Read and Write fibers. Empty disables.");
+TAG_FLAG(tserver_thread_per_core_urgent_methods, advanced);
+
 namespace yb::rpc {
 
 namespace {
 
 thread_local Reactor* current_shard = nullptr;
+
+std::vector<std::string> MethodsOf(const std::string& list, const std::string& service_name) {
+  std::vector<std::string> result;
+  auto pos = service_name.rfind('.');
+  auto short_name = pos == std::string::npos ? service_name : service_name.substr(pos + 1);
+  for (const auto& entry : StringSplit(list, ',')) {
+    auto dot = entry.find('.');
+    if (dot != std::string::npos && entry.substr(0, dot) == short_name) {
+      result.push_back(entry.substr(dot + 1));
+    }
+  }
+  return result;
+}
+
+// --tserver_thread_per_core_urgent_methods as (short service name, method name) pairs.
+const std::vector<std::pair<std::string, std::string>>& UrgentMethods() {
+  static const auto result = [] {
+    std::vector<std::pair<std::string, std::string>> methods;
+    for (const auto& entry : StringSplit(FLAGS_tserver_thread_per_core_urgent_methods, ',')) {
+      auto dot = entry.find('.');
+      if (dot != std::string::npos) {
+        methods.emplace_back(entry.substr(0, dot), entry.substr(dot + 1));
+      }
+    }
+    return methods;
+  }();
+  return result;
+}
 
 } // namespace
 
@@ -160,19 +199,32 @@ Reactor* HomeShard(const Messenger& messenger, Slice key) {
 }
 
 std::vector<std::string> ThreadPerCoreMethods(const std::string& service_name) {
-  std::vector<std::string> result;
   if (!ThreadPerCoreEnabled()) {
-    return result;
+    return {};
   }
-  auto pos = service_name.rfind('.');
-  auto short_name = pos == std::string::npos ? service_name : service_name.substr(pos + 1);
-  for (const auto& entry : StringSplit(FLAGS_tserver_thread_per_core_methods, ',')) {
-    auto dot = entry.find('.');
-    if (dot != std::string::npos && entry.substr(0, dot) == short_name) {
-      result.push_back(entry.substr(dot + 1));
+  return MethodsOf(FLAGS_tserver_thread_per_core_methods, service_name);
+}
+
+std::vector<std::string> ThreadPerCoreUrgentMethods(const std::string& service_name) {
+  if (!ThreadPerCoreEnabled()) {
+    return {};
+  }
+  return MethodsOf(FLAGS_tserver_thread_per_core_urgent_methods, service_name);
+}
+
+bool IsUrgentMethod(const RemoteMethod& method) {
+  if (!ThreadPerCoreEnabled()) {
+    return false;
+  }
+  Slice service(method.service_name());
+  for (const auto& [short_service, method_name] : UrgentMethods()) {
+    if (method.method_name() == method_name && service.ends_with(short_service) &&
+        (service.size() == short_service.size() ||
+         service[service.size() - short_service.size() - 1] == '.')) {
+      return true;
     }
   }
-  return result;
+  return false;
 }
 
 Reactor* CurrentShard() {

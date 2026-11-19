@@ -44,6 +44,15 @@ Reactor* HomeShard(const Messenger& messenger, Slice key);
 // unless --tserver_thread_per_core is set.
 std::vector<std::string> ThreadPerCoreMethods(const std::string& service_name);
 
+// The methods of service `service_name` whose shard fibers run ahead of the other work queued on
+// the shard, per --tserver_thread_per_core_urgent_methods. Empty unless --tserver_thread_per_core
+// is set.
+std::vector<std::string> ThreadPerCoreUrgentMethods(const std::string& service_name);
+
+// Whether the shard-fiber callback of an outbound call of `method` runs ahead of the other work
+// queued on the shard (--tserver_thread_per_core_urgent_methods).
+bool IsUrgentMethod(const RemoteMethod& method);
+
 // The shard running the calling thread, or nullptr when the caller is not on a reactor thread of
 // a thread-per-core messenger.
 Reactor* CurrentShard();

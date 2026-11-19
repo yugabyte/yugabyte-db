@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -790,6 +791,10 @@ void Reactor::Post(ThreadPoolTask* task) {
   EnqueueRunItem(RunItem{.handle = {}, .context = nullptr, .task = task});
 }
 
+void Reactor::PostUrgent(ThreadPoolTask* task) {
+  EnqueueRunItem(RunItem{.handle = {}, .context = nullptr, .task = task, .urgent = true});
+}
+
 void Reactor::ExecuteRunItem(const RunItem& item) {
   if (item.task) {
     item.task->Run();
@@ -802,7 +807,7 @@ void Reactor::ExecuteRunItem(const RunItem& item) {
 void Reactor::EnqueueRunItem(RunItem item) {
   if (IsCurrentThread() && !loop_exited_.load(std::memory_order_acquire)) {
     ReactorThreadRoleGuard guard;
-    run_queue_.push_back(item);
+    (item.urgent ? urgent_run_queue_ : run_queue_).push_back(item);
     queued_run_items_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
@@ -812,6 +817,9 @@ void Reactor::EnqueueRunItem(RunItem item) {
     if (!run_queues_closed_) {
       wake = remote_run_queue_.empty();
       remote_run_queue_.push_back(item);
+      if (item.urgent) {
+        remote_urgent_pending_.store(true, std::memory_order_release);
+      }
       remote_run_queue_pending_.store(true, std::memory_order_release);
       queued_run_items_.fetch_add(1, std::memory_order_relaxed);
       item = RunItem{};
@@ -829,9 +837,13 @@ void Reactor::TakeRemoteRunItems(bool to_front) {
     std::lock_guard lock(remote_run_queue_mtx_);
     remote_batch_.swap(remote_run_queue_);
     remote_run_queue_pending_.store(false, std::memory_order_relaxed);
+    remote_urgent_pending_.store(false, std::memory_order_relaxed);
   }
+  auto urgent_begin = std::stable_partition(
+      remote_batch_.begin(), remote_batch_.end(), [](const RunItem& item) { return !item.urgent; });
+  urgent_run_queue_.insert(urgent_run_queue_.end(), urgent_begin, remote_batch_.end());
   run_queue_.insert(
-      to_front ? run_queue_.begin() : run_queue_.end(), remote_batch_.begin(), remote_batch_.end());
+      to_front ? run_queue_.begin() : run_queue_.end(), remote_batch_.begin(), urgent_begin);
   remote_batch_.clear();
 }
 
@@ -851,14 +863,31 @@ bool Reactor::RunQueuedWork() {
                                    : std::chrono::steady_clock::time_point();
   const auto max_flush_delay = std::chrono::microseconds(FLAGS_rpc_coalesce_max_delay_us);
   auto flush_deadline = std::chrono::steady_clock::time_point::max();
-  while (!run_queue_.empty() && executed != kMaxItemsPerIteration) {
-    auto item = run_queue_.front();
-    run_queue_.pop_front();
+  // Whether urgent items ran since the last flush: their responses go out before other work runs.
+  bool urgent_ran = false;
+  while (executed != kMaxItemsPerIteration) {
+    RunItem item;
+    if (!urgent_run_queue_.empty()) {
+      item = urgent_run_queue_.front();
+      urgent_run_queue_.pop_front();
+      urgent_ran = true;
+    } else if (!run_queue_.empty()) {
+      if (urgent_ran) {
+        FlushDeferredConnections();
+        flush_deadline = std::chrono::steady_clock::time_point::max();
+        urgent_ran = false;
+      }
+      item = run_queue_.front();
+      run_queue_.pop_front();
+    } else {
+      break;
+    }
     ExecuteRunItem(item);
     queued_run_items_.fetch_sub(1, std::memory_order_relaxed);
     ++executed;
-    if (remote_first && remote_run_queue_pending_.load(std::memory_order_acquire)) {
-      TakeRemoteRunItems(/* to_front= */ true);
+    if (remote_first ? remote_run_queue_pending_.load(std::memory_order_acquire)
+                     : remote_urgent_pending_.load(std::memory_order_acquire)) {
+      TakeRemoteRunItems(remote_first);
     }
     if (!quota.count() && deferred_flushes_.empty()) {
       continue;
@@ -880,7 +909,7 @@ bool Reactor::RunQueuedWork() {
   run_queue_items_executed_.fetch_add(executed, std::memory_order_relaxed);
   FlushDeferredConnections();
   ArmFiberTimer(coro::RunDueFiberTimers());
-  return !run_queue_.empty();
+  return !run_queue_.empty() || !urgent_run_queue_.empty();
 }
 
 void Reactor::DeferConnectionFlush(ConnectionPtr connection) {
@@ -914,7 +943,9 @@ void Reactor::CloseRunQueues() {
   // Fibers must finish on this thread, so keep running their resumes here until none are left.
   const auto give_up_at = std::chrono::steady_clock::now() + 60s;
   for (;;) {
-    std::vector<RunItem> items(run_queue_.begin(), run_queue_.end());
+    std::vector<RunItem> items(urgent_run_queue_.begin(), urgent_run_queue_.end());
+    urgent_run_queue_.clear();
+    items.insert(items.end(), run_queue_.begin(), run_queue_.end());
     run_queue_.clear();
     {
       std::lock_guard lock(remote_run_queue_mtx_);

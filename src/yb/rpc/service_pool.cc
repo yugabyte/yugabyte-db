@@ -155,6 +155,7 @@ class ServicePoolImpl final : public InboundCallHandler {
               static_cast<int64>(0) /* initial_value */);
 
           thread_per_core_methods_ = ThreadPerCoreMethods(service_->service_name());
+          urgent_methods_ = ThreadPerCoreUrgentMethods(service_->service_name());
           LOG_WITH_PREFIX(INFO) << "yb::rpc::ServicePoolImpl created at " << this
                                 << (thread_per_core_methods_.empty()
                                         ? std::string()
@@ -313,13 +314,17 @@ class ServicePoolImpl final : public InboundCallHandler {
   }
 
  private:
-  bool IsThreadPerCoreMethod(Slice method_name) const {
-    for (const auto& method : thread_per_core_methods_) {
+  static bool Contains(const std::vector<std::string>& methods, Slice method_name) {
+    for (const auto& method : methods) {
       if (method_name == method) {
         return true;
       }
     }
     return false;
+  }
+
+  bool IsThreadPerCoreMethod(Slice method_name) const {
+    return Contains(thread_per_core_methods_, method_name);
   }
 
   // Thread-per-core: runs the handler on a fiber on the reactor shard that received the call (or a
@@ -333,14 +338,16 @@ class ServicePoolImpl final : public InboundCallHandler {
       Overflow(call, "service", queued_calls_.load(std::memory_order_relaxed));
       return;
     }
-    auto* target = PickShardForCall(shard);
+    // An urgent call jumps the receiving shard's queue, so moving it would only add a wake-up.
+    const bool urgent = Contains(urgent_methods_, call->method_name());
+    auto* target = urgent ? shard : PickShardForCall(shard);
     if (target != shard) {
       rpcs_started_on_other_shard_->Increment();
     }
     coro::Fiber::Start(target->executor(), [task] {
       task->Run();
       task->Done(Status::OK());
-    });
+    }, /* context= */ nullptr, urgent);
   }
 
   void TimedOut(InboundCall* call, const char* error_message, Counter* metric) {
@@ -469,6 +476,7 @@ class ServicePoolImpl final : public InboundCallHandler {
 
   const size_t max_queued_calls_;
   std::vector<std::string> thread_per_core_methods_;
+  std::vector<std::string> urgent_methods_;
   ThreadPoolProvider thread_pool_provider_;
   Scheduler& scheduler_;
   ServiceIfPtr service_;

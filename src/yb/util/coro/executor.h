@@ -84,6 +84,9 @@ class Executor {
   // Runs `task` (Run(), then Done(OK)) on this executor. Must never drop the task.
   virtual void Post(ThreadPoolTask* task) = 0;
 
+  // Like Post(), but `task` runs ahead of the work posted without urgency.
+  virtual void PostUrgent(ThreadPoolTask* task) { Post(task); }
+
   // True if the calling thread belongs to this executor.
   virtual bool IsCurrentThread() const = 0;
 

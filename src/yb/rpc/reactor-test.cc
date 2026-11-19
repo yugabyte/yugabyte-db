@@ -35,6 +35,7 @@
 #include <thread>
 
 #include "yb/rpc/reactor.h"
+#include "yb/rpc/remote_method.h"
 #include "yb/rpc/rpc-test-base.h"
 #include "yb/rpc/thread_per_core.h"
 
@@ -399,6 +400,50 @@ TEST_F(ReactorTest, RemoteItemsRunFirst) {
         : std::vector<std::string>{"local1", "local2", "remote"};
     ASSERT_EQ(order, expected) << "remote_first: " << remote_first;
   }
+}
+
+// Urgent items, queued by the reactor itself or by another thread, and urgent fibers run ahead of
+// the normal items queued before them.
+TEST_F(ReactorTest, UrgentItemsRunFirst) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_reactor_run_remote_items_first) = false;
+  auto* reactor = messenger_->reactor(0);
+  std::vector<std::string> order;
+  CountDownLatch done(5);
+  auto record = [&order, &done](const char* name) {
+    return [&order, &done, name] {
+      order.push_back(name);
+      done.CountDown();
+    };
+  };
+  auto post_urgent = [reactor](auto f) {
+    reactor->PostUrgent(MakeFunctorThreadPoolTask<decltype(f), ThreadPoolTask>(std::move(f)));
+  };
+  reactor->PostFunctor([&] {
+    reactor->PostFunctor(record("local1"));
+    reactor->PostFunctor(record("local2"));
+    post_urgent(record("urgent_local"));
+    std::thread([&] { post_urgent(record("urgent_remote")); }).join();
+    coro::Fiber::Start(
+        reactor->executor(), record("urgent_fiber"), /* context= */ nullptr, /* urgent= */ true);
+  });
+  ASSERT_TRUE(done.WaitFor(10s));
+  ASSERT_EQ(order, (std::vector<std::string>{
+      "urgent_local", "urgent_fiber", "urgent_remote", "local1", "local2"}));
+}
+
+// The Raft methods are urgent by default, on both the inbound and the callback side.
+TEST_F(ReactorTest, UrgentMethods) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = true;
+  ASSERT_EQ(ThreadPerCoreUrgentMethods("yb.consensus.ConsensusService"),
+            (std::vector<std::string>{
+                "UpdateConsensus", "MultiRaftUpdateConsensus", "RequestConsensusVote"}));
+  ASSERT_TRUE(ThreadPerCoreUrgentMethods("yb.tserver.TabletServerService").empty());
+  ASSERT_TRUE(IsUrgentMethod(RemoteMethod("yb.consensus.ConsensusService", "UpdateConsensus")));
+  ASSERT_FALSE(IsUrgentMethod(RemoteMethod("yb.consensus.ConsensusService", "GetNodeInstance")));
+  ASSERT_FALSE(IsUrgentMethod(RemoteMethod("yb.tserver.TabletServerService", "Write")));
+  ASSERT_FALSE(IsUrgentMethod(RemoteMethod("yb.consensus.XConsensusService", "UpdateConsensus")));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = false;
+  ASSERT_FALSE(IsUrgentMethod(RemoteMethod("yb.consensus.ConsensusService", "UpdateConsensus")));
 }
 
 // A reactor stuck on a long item, with more items queued behind it, hands new calls to an idle one.

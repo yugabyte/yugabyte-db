@@ -294,12 +294,19 @@ Fiber* Fiber::Current() {
   return current_fiber;
 }
 
-void Fiber::Start(Executor* executor, Function function, const TaskContext* context) {
+void Fiber::Start(
+    Executor* executor, Function function, const TaskContext* context, bool urgent) {
   if (!FibersSupported() || !executor->SupportsFibers()) {
-    executor->Post(new FunctorTask(std::move(function)));
+    auto* task = new FunctorTask(std::move(function));
+    if (urgent) {
+      executor->PostUrgent(task);
+    } else {
+      executor->Post(task);
+    }
     return;
   }
   auto* fiber = new Fiber(executor, std::move(function));
+  fiber->urgent_ = urgent;
   if (context) {
     fiber->trace_ = context->trace.get();
     fiber->wait_state_ = context->wait_state;
@@ -512,7 +519,11 @@ void Fiber::Wake() {
 }
 
 void Fiber::ScheduleResume() {
-  executor_->Post(&resume_task_);
+  if (urgent_) {
+    executor_->PostUrgent(&resume_task_);
+  } else {
+    executor_->Post(&resume_task_);
+  }
 }
 
 bool OnFiber() {

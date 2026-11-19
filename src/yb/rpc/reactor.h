@@ -238,6 +238,9 @@ class Reactor {
   // reactor's loop has exited it runs on the calling thread.
   void Post(ThreadPoolTask* task);
 
+  // Like Post(), but the task runs before the queued work posted without urgency.
+  void PostUrgent(ThreadPoolTask* task);
+
   template <class F>
   void PostFunctor(F&& f) {
     Post(MakeFunctorThreadPoolTask<std::decay_t<F>, ThreadPoolTask>(std::forward<F>(f)));
@@ -261,6 +264,7 @@ class Reactor {
 
     void Schedule(std::coroutine_handle<> handle, const coro::TaskContext* context) override;
     void Post(ThreadPoolTask* task) override { reactor_->Post(task); }
+    void PostUrgent(ThreadPoolTask* task) override { reactor_->PostUrgent(task); }
     bool IsCurrentThread() const override { return reactor_->IsCurrentThread(); }
     bool SupportsFibers() const override { return true; }
 
@@ -272,6 +276,7 @@ class Reactor {
     std::coroutine_handle<> handle;
     const coro::TaskContext* context = nullptr;
     ThreadPoolTask* task = nullptr;
+    bool urgent = false;
   };
 
   void EnqueueRunItem(RunItem item);
@@ -280,7 +285,8 @@ class Reactor {
   // Runs queued coroutines and posted tasks; the event loop's pre-block hook. Returns true if work
   // remains, so the loop polls instead of blocking.
   bool RunQueuedWork() ON_REACTOR_THREAD;
-  // Moves the items other threads queued into run_queue_, at its front or back.
+  // Moves the items other threads queued into urgent_run_queue_ and run_queue_ (at its front or
+  // back).
   void TakeRemoteRunItems(bool to_front) ON_REACTOR_THREAD;
   void FlushDeferredConnections() ON_REACTOR_THREAD;
 
@@ -516,6 +522,8 @@ class Reactor {
   ShardExecutor executor_{this};
 
   std::deque<RunItem> run_queue_ GUARDED_BY_REACTOR_THREAD;
+  // Runs before run_queue_ (Reactor::PostUrgent).
+  std::deque<RunItem> urgent_run_queue_ GUARDED_BY_REACTOR_THREAD;
   std::vector<ConnectionPtr> deferred_flushes_ GUARDED_BY_REACTOR_THREAD;
 
   simple_spinlock remote_run_queue_mtx_;
@@ -523,6 +531,8 @@ class Reactor {
   // Whether remote_run_queue_ may be non-empty; lets the reactor check between items without
   // taking the lock.
   std::atomic<bool> remote_run_queue_pending_{false};
+  // Whether remote_run_queue_ may hold an urgent item.
+  std::atomic<bool> remote_urgent_pending_{false};
   // Set once the event loop has exited; items are then executed on the submitting thread.
   bool run_queues_closed_ GUARDED_BY(remote_run_queue_mtx_) = false;
   std::atomic<bool> loop_exited_{false};
