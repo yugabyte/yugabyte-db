@@ -125,6 +125,12 @@ DEFINE_RUNTIME_uint32(rpc_coalesce_max_delay_us, 100,
     "queued work to end before it is flushed (see --rpc_coalesce_shard_fiber_writes).");
 TAG_FLAG(rpc_coalesce_max_delay_us, advanced);
 
+DEFINE_RUNTIME_uint32(reactor_run_queue_quota_us, 100,
+    "Longest a reactor runs queued coroutines and fibers before it polls for network events "
+    "again. Inbound calls, and outbound calls and responses other threads queue on the reactor, "
+    "wait for that poll. 0 removes the time bound (256 items still bound a pass).");
+TAG_FLAG(reactor_run_queue_quota_us, advanced);
+
 namespace yb {
 namespace rpc {
 
@@ -827,9 +833,13 @@ bool Reactor::RunQueuedWork() {
   // Wakes fibers whose park deadline passed; their resumes join run_queue_.
   coro::RunDueFiberTimers();
 
-  // Bounded so that a burst of queued work cannot starve network and timer events.
+  // Bounded in items and time so that queued work cannot hold up network events: inbound calls,
+  // and outbound calls and responses that other threads hand to this reactor.
   constexpr size_t kMaxItemsPerIteration = 256;
   size_t executed = 0;
+  const auto quota = std::chrono::microseconds(FLAGS_reactor_run_queue_quota_us);
+  const auto start = quota.count() ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point();
   const auto max_flush_delay = std::chrono::microseconds(FLAGS_rpc_coalesce_max_delay_us);
   auto flush_deadline = std::chrono::steady_clock::time_point::max();
   while (!run_queue_.empty() && executed != kMaxItemsPerIteration) {
@@ -841,8 +851,14 @@ bool Reactor::RunQueuedWork() {
     if (remote_first && remote_run_queue_pending_.load(std::memory_order_acquire)) {
       TakeRemoteRunItems(/* to_front= */ true);
     }
+    if (!quota.count() && deferred_flushes_.empty()) {
+      continue;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (quota.count() && now - start >= quota) {
+      break;
+    }
     if (!deferred_flushes_.empty()) {
-      auto now = std::chrono::steady_clock::now();
       if (flush_deadline == std::chrono::steady_clock::time_point::max()) {
         flush_deadline = now + max_flush_delay;
       }
