@@ -190,6 +190,7 @@ TAG_FLAG(after_stepdown_delay_election_multiplier, advanced);
 TAG_FLAG(after_stepdown_delay_election_multiplier, hidden);
 
 DECLARE_int32(memory_limit_warn_threshold_percentage);
+DECLARE_bool(tserver_thread_per_core_raft_observers_on_shard);
 
 DEFINE_test_flag(int32, inject_delay_leader_change_role_append_secs, 0,
                  "Amount of time to delay leader from sending replicate of change role.");
@@ -419,7 +420,8 @@ shared_ptr<RaftConsensus> RaftConsensus::Create(
   auto observers_strand = std::make_unique<rpc::Strand>(raft_notifications_pool);
   // Majority-replicated notifications (and the leader-side apply they trigger) run on the shard
   // that processed the peer response.
-  observers_strand->set_run_on_shard_fiber(rpc::ThreadPerCoreEnabled());
+  observers_strand->set_run_on_shard_fiber(
+      rpc::ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_raft_observers_on_shard);
 
   // The message queue that keeps track of which operations need to be replicated
   // where.

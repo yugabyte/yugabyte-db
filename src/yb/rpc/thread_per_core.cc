@@ -34,6 +34,12 @@ DEFINE_NON_RUNTIME_string(tserver_thread_per_core_methods,
     "the reactor shard that received them. Other methods keep using the service thread pools.");
 TAG_FLAG(tserver_thread_per_core_methods, advanced);
 
+DEFINE_RUNTIME_bool(tserver_thread_per_core_raft_observers_on_shard, false,
+    "With --tserver_thread_per_core, drain each tablet's Raft majority-replicated strand (commit "
+    "index advance and leader-side apply) on the shard that processed the peer response instead "
+    "of the Raft notifications pool. Read when the tablet's Raft is created.");
+TAG_FLAG(tserver_thread_per_core_raft_observers_on_shard, advanced);
+
 namespace yb::rpc {
 
 namespace {

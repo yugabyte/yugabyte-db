@@ -28,6 +28,10 @@
 #include "yb/util/status.h"
 #include "yb/util/trace.h"
 
+DEFINE_RUNTIME_uint32(fiber_lock_yield_us, 200,
+    "How long LockOnFiber keeps yielding the fiber to its shard, retrying the mutex each time it "
+    "comes back, before it sleeps the fiber with backoff. 0 goes straight to sleeping.");
+
 DEFINE_NON_RUNTIME_uint64(fiber_stack_size_kb, 512,
     "Stack size of the fibers that run request handlers on thread-per-core shards.");
 TAG_FLAG(fiber_stack_size_kb, advanced);
@@ -606,6 +610,10 @@ bool ParkFiber(const FiberWaitTokenPtr& token, std::chrono::steady_clock::time_p
     timer_armed = false;
   }
   return !timed_out;
+}
+
+std::chrono::microseconds FiberLockYieldFor() {
+  return std::chrono::microseconds(FLAGS_fiber_lock_yield_us);
 }
 
 void YieldFiber() {
