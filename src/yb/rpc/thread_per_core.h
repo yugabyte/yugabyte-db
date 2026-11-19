@@ -53,6 +53,10 @@ std::vector<std::string> ThreadPerCoreMethods(const std::string& service_name);
 // is set.
 std::vector<std::string> ThreadPerCoreUrgentMethods(const std::string& service_name);
 
+// The methods of service `service_name` that --tserver_thread_per_core_route_by_tablet routes to
+// the tablet's shard, per --tserver_thread_per_core_routed_methods.
+std::vector<std::string> ThreadPerCoreRoutedMethods(const std::string& service_name);
+
 // Whether the shard-fiber callback of an outbound call of `method` runs ahead of the other work
 // queued on the shard (--tserver_thread_per_core_urgent_methods).
 bool IsUrgentMethod(const RemoteMethod& method);
@@ -86,6 +90,13 @@ coro::Executor* PickLessLoadedShardExecutor(const Messenger& messenger);
 // The shard to start the fiber of an inbound call that `receiving` read on: `receiving`, or a less
 // loaded shard when `receiving` has fallen behind (--tserver_thread_per_core_balance_margin).
 Reactor* PickShardForCall(Reactor* receiving);
+
+// Whether a WAL append submitted on a shard is written by that shard instead of an append pool
+// thread (--tserver_thread_per_core_wal_on_shard).
+bool WalOnShard();
+
+// The executor of the shard running the calling thread, or nullptr.
+coro::Executor* CurrentShardExecutor();
 
 // Whether the calls of thread-per-core methods run on the shard that owns their tablet
 // (--tserver_thread_per_core_route_by_tablet).

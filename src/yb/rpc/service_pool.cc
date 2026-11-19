@@ -156,6 +156,7 @@ class ServicePoolImpl final : public InboundCallHandler {
 
           thread_per_core_methods_ = ThreadPerCoreMethods(service_->service_name());
           urgent_methods_ = ThreadPerCoreUrgentMethods(service_->service_name());
+          routed_methods_ = ThreadPerCoreRoutedMethods(service_->service_name());
           LOG_WITH_PREFIX(INFO) << "yb::rpc::ServicePoolImpl created at " << this
                                 << (thread_per_core_methods_.empty()
                                         ? std::string()
@@ -341,7 +342,7 @@ class ServicePoolImpl final : public InboundCallHandler {
     // An urgent call jumps the receiving shard's queue, so moving it would only add a wake-up.
     const bool urgent = Contains(urgent_methods_, call->method_name());
     Reactor* target = nullptr;
-    if (RouteByTablet()) {
+    if (RouteByTablet() && Contains(routed_methods_, call->method_name())) {
       auto tablet_id = call->RoutingTabletId();
       if (tablet_id.empty()) {
         tablet_id = TabletIdOfSerializedRequest(call->serialized_request());
@@ -489,6 +490,7 @@ class ServicePoolImpl final : public InboundCallHandler {
   const size_t max_queued_calls_;
   std::vector<std::string> thread_per_core_methods_;
   std::vector<std::string> urgent_methods_;
+  std::vector<std::string> routed_methods_;
   ThreadPoolProvider thread_pool_provider_;
   Scheduler& scheduler_;
   ServiceIfPtr service_;

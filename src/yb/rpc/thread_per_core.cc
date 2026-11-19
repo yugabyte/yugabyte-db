@@ -96,12 +96,27 @@ DEFINE_NON_RUNTIME_string(tserver_thread_per_core_urgent_methods,
     "Read and Write fibers. Empty disables.");
 TAG_FLAG(tserver_thread_per_core_urgent_methods, advanced);
 
+DEFINE_RUNTIME_bool(tserver_thread_per_core_wal_on_shard, false,
+    "With --tserver_thread_per_core, a WAL append submitted on a shard, when the tablet's appender "
+    "is idle, is written (page cache write and callbacks) by a task posted to that shard instead of "
+    "by an append pool thread, which had to be woken and then preempted the shard. Background "
+    "fsync stays on the log sync threads. Read when the tablet's log is opened.");
+TAG_FLAG(tserver_thread_per_core_wal_on_shard, advanced);
+
 DEFINE_RUNTIME_bool(tserver_thread_per_core_route_by_tablet, false,
-    "With --tserver_thread_per_core, run every call of a thread-per-core method (inbound or local) "
-    "on the shard that owns its tablet instead of the shard that read it, so that one shard runs "
-    "all of a tablet's request work and its Raft, MVCC and transaction state is not contended "
-    "between shards. Tablets are spread over the shards by count.");
+    "With --tserver_thread_per_core, run every call (inbound or local) of the methods in "
+    "--tserver_thread_per_core_routed_methods on the shard that owns its tablet instead of the "
+    "shard that read it, so that one shard runs a tablet's writes and Raft work and that state is "
+    "not contended between shards. Tablets are spread over the shards by count.");
 TAG_FLAG(tserver_thread_per_core_route_by_tablet, advanced);
+
+DEFINE_NON_RUNTIME_string(tserver_thread_per_core_routed_methods,
+    "TabletServerService.Write,ConsensusService.UpdateConsensus,"
+    "ConsensusService.RequestConsensusVote",
+    "The Service.Method list that --tserver_thread_per_core_route_by_tablet routes to the tablet's "
+    "shard. Reads are left out by default: they run concurrently, and a hot tablet's reads on one "
+    "shard would leave the other shards idle.");
+TAG_FLAG(tserver_thread_per_core_routed_methods, advanced);
 
 namespace yb::rpc {
 
@@ -210,6 +225,15 @@ Reactor* PickShardForCall(Reactor* receiving) {
     }
   }
   return best;
+}
+
+bool WalOnShard() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_wal_on_shard;
+}
+
+coro::Executor* CurrentShardExecutor() {
+  auto* shard = CurrentShard();
+  return shard ? shard->executor() : nullptr;
 }
 
 bool RouteByTablet() {
@@ -364,6 +388,13 @@ std::vector<std::string> ThreadPerCoreUrgentMethods(const std::string& service_n
     return {};
   }
   return MethodsOf(FLAGS_tserver_thread_per_core_urgent_methods, service_name);
+}
+
+std::vector<std::string> ThreadPerCoreRoutedMethods(const std::string& service_name) {
+  if (!ThreadPerCoreEnabled()) {
+    return {};
+  }
+  return MethodsOf(FLAGS_tserver_thread_per_core_routed_methods, service_name);
 }
 
 bool IsUrgentMethod(const RemoteMethod& method) {
