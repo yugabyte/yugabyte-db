@@ -23,6 +23,7 @@
 
 #include "tcop/deparse_utility.h"
 #include "utils/memutils.h"
+#include "utils/snapmgr.h"
 
 #define INIT_MEM_CONTEXT_AND_SPI_CONNECT(desc) \
 	do \
@@ -35,11 +36,19 @@
 							   SECURITY_RESTRICTED_OPERATION); \
 		if (SPI_connect() != SPI_OK_CONNECT) \
 			elog(ERROR, "SPI_connect failed"); \
+		/* \
+		 * Read-only SPI uses the active snapshot, taken before the DDL ran: \
+		 * see the DDL's catalog changes, as non-read-only SPI would. \
+		 */ \
+		PushCopiedSnapshot(ActiveSnapshotSet() ? GetActiveSnapshot() : \
+						   GetTransactionSnapshot()); \
+		UpdateActiveSnapshotCommandId(); \
 	} while (false)
 
 #define CLOSE_MEM_CONTEXT_AND_SPI \
 	do \
 	{ \
+		PopActiveSnapshot(); \
 		if (SPI_finish() != SPI_OK_FINISH) \
 			elog(ERROR, "SPI_finish() failed"); \
 		SetUserIdAndSecContext(save_userid, save_sec_context); \
