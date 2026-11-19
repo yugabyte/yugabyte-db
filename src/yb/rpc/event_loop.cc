@@ -220,7 +220,14 @@ std::unique_ptr<EventLoop> CreateEventLoop() {
       ThreadPerCoreEnabled() ? std::string("io_uring") : FLAGS_rpc_event_loop_backend;
   if (backend == "io_uring") {
 #if defined(YB_HAS_IO_URING)
-    return CreateUringEventLoop();
+    auto loop = CreateUringEventLoop();
+    if (loop.ok()) {
+      return std::move(*loop);
+    }
+    // A node must not crash-loop because a reboot restored kernel.io_uring_disabled.
+    YB_LOG_EVERY_N_SECS(WARNING, 60)
+        << "Falling back to the libev event loop: " << loop.status();
+    return std::make_unique<LibevEventLoop>();
 #else
     LOG(FATAL) << "--rpc_event_loop_backend=io_uring was requested, but this build does not "
                << "include io_uring support (liburing was not found at build time).";

@@ -19,12 +19,15 @@
 
 #include "yb/rpc/event_loop.h"
 
+#include "yb/util/result.h"
+
 namespace yb {
 namespace rpc {
 
 // Creates an EventLoop that drives readiness through io_uring (POLL_ADD), timers through
 // io_uring_wait_cqe_timeout, and cross-thread wakeups through an eventfd polled via POLL_ADD.
-std::unique_ptr<EventLoop> CreateUringEventLoop();
+// Fails when the kernel refuses a ring (e.g. kernel.io_uring_disabled).
+Result<std::unique_ptr<EventLoop>> CreateUringEventLoop();
 
 }  // namespace rpc
 }  // namespace yb

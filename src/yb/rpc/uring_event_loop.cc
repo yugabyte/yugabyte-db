@@ -56,9 +56,13 @@
 #include "yb/util/errno.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
+#include "yb/util/status_format.h"
 
 DEFINE_RUNTIME_uint32(rpc_io_uring_entries, 4096,
     "Number of submission/completion queue entries for each io_uring RPC event loop ring.");
+
+DEFINE_test_flag(bool, rpc_fail_io_uring_init, false,
+    "Fail io_uring ring creation with EPERM, as under kernel.io_uring_disabled.");
 
 namespace yb {
 namespace rpc {
@@ -103,11 +107,13 @@ int EventsFromPollResult(int res) {
 class UringEventLoop : public EventLoop, public AsyncIoBackend {
  public:
   UringEventLoop() {
-    int rc = io_uring_queue_init(FLAGS_rpc_io_uring_entries, &ring_, 0 /* flags */);
-    CHECK_EQ(rc, 0) << "io_uring_queue_init failed: " << ErrnoToString(-rc)
-                    << ". io_uring may be unavailable on this kernel.";
-    ring_initialized_ = true;
+    init_rc_ = FLAGS_TEST_rpc_fail_io_uring_init
+        ? -EPERM : io_uring_queue_init(FLAGS_rpc_io_uring_entries, &ring_, 0 /* flags */);
+    ring_initialized_ = init_rc_ == 0;
   }
+
+  // 0, or the negated errno of io_uring_queue_init (e.g. EPERM under kernel.io_uring_disabled).
+  int init_rc() const { return init_rc_; }
 
   ~UringEventLoop() {
     if (ring_initialized_) {
@@ -390,6 +396,7 @@ class UringEventLoop : public EventLoop, public AsyncIoBackend {
 
   struct io_uring ring_;
   bool ring_initialized_ = false;
+  int init_rc_ = 0;
   bool stop_ = false;
 
   // An outstanding SQE: either a readiness poll for a watcher or a file IO request.
@@ -562,8 +569,13 @@ void UringEventLoop::Run() {
 
 }  // namespace
 
-std::unique_ptr<EventLoop> CreateUringEventLoop() {
-  return std::make_unique<UringEventLoop>();
+Result<std::unique_ptr<EventLoop>> CreateUringEventLoop() {
+  auto loop = std::make_unique<UringEventLoop>();
+  if (loop->init_rc() != 0) {
+    return STATUS_FORMAT(
+        RuntimeError, "io_uring_queue_init failed: $0", ErrnoToString(-loop->init_rc()));
+  }
+  return loop;
 }
 
 }  // namespace rpc
