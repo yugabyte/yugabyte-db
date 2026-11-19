@@ -107,6 +107,12 @@ METRIC_DEFINE_counter(server, rpcs_queue_overflow,
                       "Number of RPCs dropped because the service queue "
                       "was full.");
 
+METRIC_DEFINE_counter(server, rpcs_started_on_other_shard,
+                      "RPCs Started On Another Shard",
+                      yb::MetricUnit::kRequests,
+                      "Number of thread-per-core RPCs whose fiber started on a less loaded shard "
+                      "than the one that read them.");
+
 namespace yb {
 namespace rpc {
 
@@ -134,6 +140,7 @@ class ServicePoolImpl final : public InboundCallHandler {
         rpcs_timed_out_early_in_queue_(
             METRIC_rpcs_timed_out_early_in_queue.Instantiate(entity)),
         rpcs_queue_overflow_(METRIC_rpcs_queue_overflow.Instantiate(entity)),
+        rpcs_started_on_other_shard_(METRIC_rpcs_started_on_other_shard.Instantiate(entity)),
         check_timeout_strand_(scheduler->io_service()),
         log_prefix_(Format("$0: ", service_->service_name())) {
 
@@ -312,8 +319,9 @@ class ServicePoolImpl final : public InboundCallHandler {
     return false;
   }
 
-  // Thread-per-core: runs the handler on a fiber on the reactor shard that received the call,
-  // instead of waking a service pool thread. The fiber parks where the handler waits.
+  // Thread-per-core: runs the handler on a fiber on the reactor shard that received the call (or a
+  // less loaded one), instead of waking a service pool thread. The fiber parks where the handler
+  // waits.
   void ProcessOnShard(Reactor* shard, InboundCallPtr call) {
     TRACE_TO(call->trace(), "Starting on shard fiber");
     SET_WAIT_STATUS_TO(call->wait_state(), OnCpu_Passive);
@@ -322,7 +330,11 @@ class ServicePoolImpl final : public InboundCallHandler {
       Overflow(call, "service", queued_calls_.load(std::memory_order_relaxed));
       return;
     }
-    coro::Fiber::Start(shard->executor(), [task] {
+    auto* target = PickShardForCall(shard);
+    if (target != shard) {
+      rpcs_started_on_other_shard_->Increment();
+    }
+    coro::Fiber::Start(target->executor(), [task] {
       task->Run();
       task->Done(Status::OK());
     });
@@ -461,6 +473,7 @@ class ServicePoolImpl final : public InboundCallHandler {
   scoped_refptr<Counter> rpcs_timed_out_in_queue_;
   scoped_refptr<Counter> rpcs_timed_out_early_in_queue_;
   scoped_refptr<Counter> rpcs_queue_overflow_;
+  scoped_refptr<Counter> rpcs_started_on_other_shard_;
   scoped_refptr<AtomicGauge<int64_t>> rpcs_in_queue_;
   // Have to use CoarseDuration here, since CoarseTimePoint does not work with clang + libstdc++
   std::atomic<CoarseDuration> last_backpressure_at_{CoarseTimePoint().time_since_epoch()};

@@ -245,6 +245,12 @@ class Reactor {
     return run_queue_items_executed_.load(std::memory_order_relaxed);
   }
 
+  // Run items (coroutine resumes, fiber starts and wakes, posted tasks) queued on this reactor or
+  // running on it now. Approximate; for picking a less loaded shard.
+  int64_t QueuedRunItems() const {
+    return queued_run_items_.load(std::memory_order_relaxed);
+  }
+
  private:
   class ShardExecutor : public coro::Executor {
    public:
@@ -271,6 +277,8 @@ class Reactor {
   // Runs queued coroutines and posted tasks; the event loop's pre-block hook. Returns true if work
   // remains, so the loop polls instead of blocking.
   bool RunQueuedWork() ON_REACTOR_THREAD;
+  // Moves the items other threads queued into run_queue_, at its front or back.
+  void TakeRemoteRunItems(bool to_front) ON_REACTOR_THREAD;
   void FlushDeferredConnections() ON_REACTOR_THREAD;
 
   // Makes the loop wake up by `deadline` to run fiber timers.
@@ -504,12 +512,16 @@ class Reactor {
 
   simple_spinlock remote_run_queue_mtx_;
   std::vector<RunItem> remote_run_queue_ GUARDED_BY(remote_run_queue_mtx_);
+  // Whether remote_run_queue_ may be non-empty; lets the reactor check between items without
+  // taking the lock.
+  std::atomic<bool> remote_run_queue_pending_{false};
   // Set once the event loop has exited; items are then executed on the submitting thread.
   bool run_queues_closed_ GUARDED_BY(remote_run_queue_mtx_) = false;
   std::atomic<bool> loop_exited_{false};
   std::vector<RunItem> remote_batch_ GUARDED_BY_REACTOR_THREAD;
 
   std::atomic<size_t> run_queue_items_executed_{0};
+  std::atomic<int64_t> queued_run_items_{0};
 
   DISALLOW_COPY_AND_ASSIGN(Reactor);
 };

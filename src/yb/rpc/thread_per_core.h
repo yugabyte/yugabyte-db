@@ -48,6 +48,10 @@ std::vector<std::string> ThreadPerCoreMethods(const std::string& service_name);
 // a thread-per-core messenger.
 Reactor* CurrentShard();
 
+// The shard to start the fiber of an inbound call that `receiving` read on: `receiving`, or a less
+// loaded shard when `receiving` has fallen behind (--tserver_thread_per_core_balance_margin).
+Reactor* PickShardForCall(Reactor* receiving);
+
 class ScopedCurrentShard {
  public:
   explicit ScopedCurrentShard(Reactor* shard);

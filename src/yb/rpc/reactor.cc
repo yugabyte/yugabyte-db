@@ -113,6 +113,18 @@ DEFINE_RUNTIME_int32(reactor_based_outbound_call_expiration_delay_ms, 1000,
     "disabled if this flag is set to 0.");
 TAG_FLAG(reactor_based_outbound_call_expiration_delay_ms, advanced);
 
+DEFINE_RUNTIME_bool(reactor_run_remote_items_first, false,
+    "Run coroutine resumes and tasks that other threads queue on a reactor ahead of the work the "
+    "reactor queued itself, checking for them between items. Remote items are mostly wakes of "
+    "parked thread-per-core fibers whose wait (e.g. a WAL append) finished, so this finishes "
+    "requests in flight before starting the ones that arrived since.");
+TAG_FLAG(reactor_run_remote_items_first, advanced);
+
+DEFINE_RUNTIME_uint32(rpc_coalesce_max_delay_us, 100,
+    "Longest a response written by a thread-per-core fiber waits for the reactor's batch of "
+    "queued work to end before it is flushed (see --rpc_coalesce_shard_fiber_writes).");
+TAG_FLAG(rpc_coalesce_max_delay_us, advanced);
+
 namespace yb {
 namespace rpc {
 
@@ -776,6 +788,7 @@ void Reactor::EnqueueRunItem(RunItem item) {
   if (IsCurrentThread() && !loop_exited_.load(std::memory_order_acquire)) {
     ReactorThreadRoleGuard guard;
     run_queue_.push_back(item);
+    queued_run_items_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   bool wake = false;
@@ -784,6 +797,8 @@ void Reactor::EnqueueRunItem(RunItem item) {
     if (!run_queues_closed_) {
       wake = remote_run_queue_.empty();
       remote_run_queue_.push_back(item);
+      remote_run_queue_pending_.store(true, std::memory_order_release);
+      queued_run_items_.fetch_add(1, std::memory_order_relaxed);
       item = RunItem{};
     }
   }
@@ -794,15 +809,20 @@ void Reactor::EnqueueRunItem(RunItem item) {
   }
 }
 
-bool Reactor::RunQueuedWork() {
+void Reactor::TakeRemoteRunItems(bool to_front) {
   {
     std::lock_guard lock(remote_run_queue_mtx_);
     remote_batch_.swap(remote_run_queue_);
+    remote_run_queue_pending_.store(false, std::memory_order_relaxed);
   }
-  for (const auto& item : remote_batch_) {
-    run_queue_.push_back(item);
-  }
+  run_queue_.insert(
+      to_front ? run_queue_.begin() : run_queue_.end(), remote_batch_.begin(), remote_batch_.end());
   remote_batch_.clear();
+}
+
+bool Reactor::RunQueuedWork() {
+  const bool remote_first = FLAGS_reactor_run_remote_items_first;
+  TakeRemoteRunItems(remote_first);
 
   // Wakes fibers whose park deadline passed; their resumes join run_queue_.
   coro::RunDueFiberTimers();
@@ -810,11 +830,27 @@ bool Reactor::RunQueuedWork() {
   // Bounded so that a burst of queued work cannot starve network and timer events.
   constexpr size_t kMaxItemsPerIteration = 256;
   size_t executed = 0;
+  const auto max_flush_delay = std::chrono::microseconds(FLAGS_rpc_coalesce_max_delay_us);
+  auto flush_deadline = std::chrono::steady_clock::time_point::max();
   while (!run_queue_.empty() && executed != kMaxItemsPerIteration) {
     auto item = run_queue_.front();
     run_queue_.pop_front();
     ExecuteRunItem(item);
+    queued_run_items_.fetch_sub(1, std::memory_order_relaxed);
     ++executed;
+    if (remote_first && remote_run_queue_pending_.load(std::memory_order_acquire)) {
+      TakeRemoteRunItems(/* to_front= */ true);
+    }
+    if (!deferred_flushes_.empty()) {
+      auto now = std::chrono::steady_clock::now();
+      if (flush_deadline == std::chrono::steady_clock::time_point::max()) {
+        flush_deadline = now + max_flush_delay;
+      }
+      if (now >= flush_deadline) {
+        FlushDeferredConnections();
+        flush_deadline = std::chrono::steady_clock::time_point::max();
+      }
+    }
   }
   run_queue_items_executed_.fetch_add(executed, std::memory_order_relaxed);
   FlushDeferredConnections();
@@ -872,6 +908,7 @@ void Reactor::CloseRunQueues() {
     for (const auto& item : items) {
       ExecuteRunItem(item);
     }
+    queued_run_items_.fetch_sub(items.size(), std::memory_order_relaxed);
     FlushDeferredConnections();
     coro::RunDueFiberTimers();
     if (items.empty()) {

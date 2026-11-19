@@ -13,9 +13,12 @@
 
 #include "yb/rpc/thread_per_core.h"
 
+#include <random>
+#include <thread>
 #include <utility>
 
 #include "yb/rpc/messenger.h"
+#include "yb/rpc/reactor.h"
 
 #include "yb/util/hash_util.h"
 #include "yb/util/string_util.h"
@@ -40,6 +43,14 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_raft_observers_on_shard, false,
     "of the Raft notifications pool. Read when the tablet's Raft is created.");
 TAG_FLAG(tserver_thread_per_core_raft_observers_on_shard, advanced);
 
+DEFINE_RUNTIME_int32(tserver_thread_per_core_balance_margin, 2,
+    "With --tserver_thread_per_core, start the fiber of an inbound call on another shard when the "
+    "shard that read it has at least this many more run items queued or running than the less "
+    "loaded of two other shards picked at random. A shard reads only its own connections, so "
+    "without this the calls of a shard that falls behind (e.g. preempted by other processes) wait "
+    "while other shards idle. 0 disables.");
+TAG_FLAG(tserver_thread_per_core_balance_margin, advanced);
+
 namespace yb::rpc {
 
 namespace {
@@ -47,6 +58,39 @@ namespace {
 thread_local Reactor* current_shard = nullptr;
 
 } // namespace
+
+Reactor* PickShardForCall(Reactor* receiving) {
+  const int64_t margin = FLAGS_tserver_thread_per_core_balance_margin;
+  if (margin <= 0) {
+    return receiving;
+  }
+  const auto own_load = receiving->QueuedRunItems();
+  if (own_load < margin) {
+    return receiving;
+  }
+  const auto& messenger = receiving->messenger();
+  const auto num_reactors = messenger.num_reactors();
+  if (num_reactors < 2) {
+    return receiving;
+  }
+  thread_local std::minstd_rand rng(static_cast<uint32_t>(std::hash<std::thread::id>()(
+      std::this_thread::get_id())));
+  Reactor* best = receiving;
+  auto best_load = own_load - margin + 1;
+  for (int i = 0; i != 2; ++i) {
+    // Uniform over the other reactors: the receiving reactor's index stands for the last one.
+    auto* candidate = messenger.reactor(rng() % (num_reactors - 1));
+    if (candidate == receiving) {
+      candidate = messenger.reactor(num_reactors - 1);
+    }
+    auto load = candidate->QueuedRunItems();
+    if (load < best_load) {
+      best = candidate;
+      best_load = load;
+    }
+  }
+  return best;
+}
 
 Reactor* HomeShard(const Messenger& messenger, Slice key) {
   auto hash = HashUtil::MurmurHash2_64(key.data(), key.size(), /* seed= */ 0);

@@ -36,6 +36,7 @@
 
 #include "yb/rpc/reactor.h"
 #include "yb/rpc/rpc-test-base.h"
+#include "yb/rpc/thread_per_core.h"
 
 #include "yb/util/async_io.h"
 #include "yb/util/coro/fiber.h"
@@ -48,12 +49,15 @@
 
 #include "yb/util/countdown_latch.h"
 #include "yb/util/logging.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/thread.h"
 
 using namespace std::literals;
 using namespace std::placeholders;
 
+DECLARE_bool(reactor_run_remote_items_first);
+DECLARE_int32(tserver_thread_per_core_balance_margin);
 DECLARE_int32(TEST_rpc_reactor_index_for_init_failure_simulation);
 DECLARE_int32(rpc_reactor_task_timeout_ms);
 DECLARE_string(rpc_event_loop_backend);
@@ -363,6 +367,66 @@ TEST_F(ReactorTest, ParkedFiberKeepsReactorRunning) {
   ASSERT_EQ(parked_done.count(), 1);
   release.CountDown();
   ASSERT_TRUE(parked_done.WaitFor(10s));
+}
+
+// An item another thread queues while the reactor runs a task goes ahead of the items that task
+// queued locally, unless --reactor_run_remote_items_first is off.
+TEST_F(ReactorTest, RemoteItemsRunFirst) {
+  auto* reactor = messenger_->reactor(0);
+  for (bool remote_first : {true, false}) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_reactor_run_remote_items_first) = remote_first;
+    std::vector<std::string> order;
+    CountDownLatch done(3);
+    reactor->PostFunctor([&] {
+      for (auto name : {"local1", "local2"}) {
+        reactor->PostFunctor([&order, &done, name] {
+          order.push_back(name);
+          done.CountDown();
+        });
+      }
+      std::thread([&] {
+        reactor->PostFunctor([&order, &done] {
+          order.push_back("remote");
+          done.CountDown();
+        });
+      }).join();
+    });
+    ASSERT_TRUE(done.WaitFor(10s));
+    std::vector<std::string> expected = remote_first
+        ? std::vector<std::string>{"remote", "local1", "local2"}
+        : std::vector<std::string>{"local1", "local2", "remote"};
+    ASSERT_EQ(order, expected) << "remote_first: " << remote_first;
+  }
+}
+
+// A reactor stuck on a long item, with more items queued behind it, hands new calls to an idle one.
+TEST_F(ReactorTest, PickShardForCallAvoidsBusyReactor) {
+  auto* busy = messenger_->reactor(0);
+  ASSERT_EQ(PickShardForCall(busy), busy);
+
+  CountDownLatch running(1);
+  CountDownLatch release(1);
+  CountDownLatch done(4);
+  busy->PostFunctor([&] {
+    running.CountDown();
+    release.Wait();
+    done.CountDown();
+  });
+  running.Wait();
+  for (int i = 0; i != 3; ++i) {
+    busy->PostFunctor([&done] { done.CountDown(); });
+  }
+  ASSERT_GE(busy->QueuedRunItems(), 4);
+  for (int i = 0; i != 20; ++i) {
+    ASSERT_NE(PickShardForCall(busy), busy);
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_balance_margin) = 0;
+  ASSERT_EQ(PickShardForCall(busy), busy);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_balance_margin) = 2;
+
+  release.CountDown();
+  ASSERT_TRUE(done.WaitFor(10s));
+  ASSERT_OK(WaitFor([busy] { return busy->QueuedRunItems() == 0; }, 10s, "queue drained"));
 }
 
 } // namespace yb::rpc
