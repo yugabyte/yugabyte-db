@@ -133,8 +133,11 @@ bool Strand::Enqueue(StrandTask* task) {
       if (task_->Enqueue(task)) {
         if (run_on_shard_fiber_) {
           auto* executor = coro::CurrentExecutor();
+          if ((!executor || !executor->SupportsFibers()) && pick_shard_) {
+            executor = pick_shard_();
+          }
           if (executor && executor->SupportsFibers()) {
-            RunOnShardFiber();
+            RunOnShardFiber(executor);
             return true;
           }
         }
@@ -203,11 +206,11 @@ void Strand::Task::Done(const Status& status) {
   }
 }
 
-void Strand::RunOnShardFiber() {
+void Strand::RunOnShardFiber(coro::Executor* executor) {
   // Same contract as a pool worker: run only while the strand's run token is alive, so Shutdown
   // waits for this drain.
   ThreadPoolTask* task = task_.get();
-  coro::Fiber::Start(coro::CurrentExecutor(), [task] {
+  coro::Fiber::Start(executor, [task] {
     std::shared_ptr<void> run_token;
     if (task->run_token()) {
       run_token = task->run_token()->lock();

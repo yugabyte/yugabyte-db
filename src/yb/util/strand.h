@@ -13,11 +13,17 @@
 
 #pragma once
 
+#include <functional>
+
 #include "yb/util/lockfree.h"
 #include "yb/util/status.h"
 #include "yb/util/thread_pool.h"
 
 namespace yb {
+
+namespace coro {
+class Executor;
+} // namespace coro
 
 class StrandTask : public MPSCQueueEntry<StrandTask> {
  public:
@@ -107,18 +113,22 @@ class Strand : public ThreadSubPoolBase,
   void SetTaskCgroup(Cgroup* cgroup);
 
   // When the strand becomes busy from a thread-per-core shard, drain it on a fiber of that shard
-  // instead of waking a thread pool worker. An urgent drain runs ahead of the other work queued on
-  // the shard (coro::Executor::PostUrgent).
-  void set_run_on_shard_fiber(bool value, bool urgent = false) {
+  // instead of waking a thread pool worker; when it becomes busy from another thread, on the shard
+  // `pick_shard` returns (if set), which is usually running already, so the drain needs no thread
+  // wake-up. An urgent drain runs ahead of the other work queued on the shard
+  // (coro::Executor::PostUrgent).
+  void set_run_on_shard_fiber(
+      bool value, bool urgent = false, std::function<coro::Executor*()> pick_shard = {}) {
     run_on_shard_fiber_ = value;
     shard_fiber_urgent_ = urgent;
+    pick_shard_ = std::move(pick_shard);
   }
 
   void TEST_BusyWait();
 
  private:
   void AbortTasks() override;
-  void RunOnShardFiber();
+  void RunOnShardFiber(coro::Executor* executor);
 
   class Task;
   friend class Task;
@@ -126,6 +136,7 @@ class Strand : public ThreadSubPoolBase,
   std::unique_ptr<Task> task_;
   bool run_on_shard_fiber_ = false;
   bool shard_fiber_urgent_ = false;
+  std::function<coro::Executor*()> pick_shard_;
 };
 
 } // namespace yb

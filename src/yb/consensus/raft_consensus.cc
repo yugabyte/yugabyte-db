@@ -420,10 +420,12 @@ shared_ptr<RaftConsensus> RaftConsensus::Create(
   auto observers_strand = std::make_unique<rpc::Strand>(raft_notifications_pool);
   // Majority-replicated notifications (and the leader-side apply they trigger) run on the shard
   // that processed the peer response, ahead of the requests queued there: they finish requests in
-  // flight (and advance the safe time that reads wait for).
+  // flight (and advance the safe time that reads wait for). When the local WAL append completes the
+  // majority, on an append thread, they run on a less loaded shard instead of a pool thread.
   observers_strand->set_run_on_shard_fiber(
       rpc::ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_raft_observers_on_shard,
-      /* urgent= */ true);
+      /* urgent= */ true,
+      [messenger] { return rpc::PickLessLoadedShardExecutor(*messenger); });
 
   // The message queue that keeps track of which operations need to be replicated
   // where.

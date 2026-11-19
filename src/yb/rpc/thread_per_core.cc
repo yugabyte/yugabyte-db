@@ -161,6 +161,10 @@ Reactor* PickLessLoadedShard(const Messenger& messenger) {
   return second->QueuedRunItems() < first->QueuedRunItems() ? second : first;
 }
 
+coro::Executor* PickLessLoadedShardExecutor(const Messenger& messenger) {
+  return PickLessLoadedShard(messenger)->executor();
+}
+
 Reactor* PickShardForCall(Reactor* receiving) {
   const int64_t margin = FLAGS_tserver_thread_per_core_balance_margin;
   if (margin <= 0) {

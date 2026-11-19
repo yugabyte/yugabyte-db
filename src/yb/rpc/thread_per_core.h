@@ -30,6 +30,10 @@
 
 DECLARE_bool(tserver_thread_per_core);
 
+namespace yb::coro {
+class Executor;
+} // namespace yb::coro
+
 namespace yb::rpc {
 
 inline bool ThreadPerCoreEnabled() {
@@ -74,6 +78,10 @@ bool LocalCallsOnShard();
 
 // The less loaded of two reactors of `messenger` picked at random.
 Reactor* PickLessLoadedShard(const Messenger& messenger);
+
+// The executor of PickLessLoadedShard(messenger), for code that only sees reactors as forward
+// declarations.
+coro::Executor* PickLessLoadedShardExecutor(const Messenger& messenger);
 
 // The shard to start the fiber of an inbound call that `receiving` read on: `receiving`, or a less
 // loaded shard when `receiving` has fallen behind (--tserver_thread_per_core_balance_margin).
