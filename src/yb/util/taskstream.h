@@ -21,10 +21,12 @@
 
 #include "yb/util/blocking_queue.h"
 #include "yb/util/callsite_profiling.h"
+#include "yb/util/coro/executor.h"
 #include "yb/util/flags.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/thread.h"
+#include "yb/util/thread_pool.h"
 #include "yb/util/threadpool.h"
 
 using namespace std::chrono_literals;
@@ -82,6 +84,15 @@ class TaskStream {
     }
   }
 
+  // When `pick` returns an executor for a Submit that finds the stream idle, the queue is drained
+  // by a task posted there (e.g. the submitting thread-per-core shard, which is running anyway)
+  // instead of by a thread pool worker that must be woken. With a picker set, drains also stop as
+  // soon as the queue is empty instead of waiting for more items, so that the next Submit can
+  // pick again. Call before the first Submit.
+  void set_drain_executor_picker(std::function<coro::Executor*()> pick) {
+    pick_drain_executor_ = std::move(pick);
+  }
+
  private:
   using RunState = TaskStreamRunState;
 
@@ -112,6 +123,7 @@ class TaskStream {
 
   std::unique_ptr<ThreadPoolToken> taskstream_pool_token_;
   std::function<void(T*)> process_item_;
+  std::function<coro::Executor*()> pick_drain_executor_;
   ThreadIdForStack run_tid_ = 0;
 
   // Maximum time to wait for the queue to become non-empty.
@@ -182,6 +194,13 @@ Status TaskStream<T>::Submit(T *task) {
     // run_state_ was not idle, so we are not creating a task to process operations.
     return Status::OK();
   }
+  if (pick_drain_executor_) {
+    if (auto* executor = pick_drain_executor_()) {
+      executor->Post(MakeFunctorThreadPoolTask<std::function<void()>, ThreadPoolTask>(
+          std::function<void()>([this] { Run(); })));
+      return Status::OK();
+    }
+  }
   return taskstream_pool_token_->SubmitFunc(std::bind(&TaskStream::Run, this));
 }
 
@@ -196,7 +215,10 @@ void TaskStream<T>::Run() {
   ChangeRunState(RunState::kSubmit, RunState::kDrain);
   run_tid_ = Thread::CurrentThreadIdForStack();
   for (;;) {
-    MonoTime wait_timeout_deadline = MonoTime::Now() + queue_max_wait_;
+    // Without a drain executor picker the worker waits a while for more items, to batch them;
+    // with one, every drain ends when the queue is empty, so that the next Submit picks again.
+    MonoTime wait_timeout_deadline =
+        pick_drain_executor_ ? MonoTime::Now() : MonoTime::Now() + queue_max_wait_;
     std::vector<T *> group;
     queue_.BlockingDrainTo(&group, wait_timeout_deadline);
     if (!group.empty()) {

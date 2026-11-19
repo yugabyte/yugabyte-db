@@ -51,6 +51,8 @@
 
 #include "yb/consensus/consensus_util.h"
 #include "yb/consensus/log.messages.h"
+
+#include "yb/rpc/thread_per_core.h"
 #include "yb/consensus/log_index.h"
 #include "yb/consensus/log_metrics.h"
 #include "yb/consensus/log_reader.h"
@@ -506,6 +508,9 @@ Log::Appender::Appender(Log* log, ThreadPool* append_thread_pool)
           FLAGS_taskstream_queue_max_size,
           MonoDelta::FromMilliseconds(FLAGS_taskstream_queue_max_wait_ms))),
       wait_state_(ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>()) {
+  if (rpc::WalOnShard()) {
+    task_stream_->set_drain_executor_picker([] { return rpc::CurrentShardExecutor(); });
+  }
   if (wait_state_) {
     wait_state_->set_root_request_id(yb::Uuid::Generate());
     wait_state_->set_query_id(std::to_underlying(yb::ash::FixedQueryId::kQueryIdForLogAppender));

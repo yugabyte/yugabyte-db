@@ -112,6 +112,78 @@ TEST_F(TestTaskStream, TestSimpleTaskStream) {
   thread_pool->Shutdown();
 }
 
+namespace {
+
+// Runs posted tasks when the test calls RunPosted().
+class ManualExecutor : public coro::Executor {
+ public:
+  void Schedule(std::coroutine_handle<> handle, const coro::TaskContext* context) override {
+    LOG(FATAL) << "Not used";
+  }
+  void Post(ThreadPoolTask* task) override { tasks_.push_back(task); }
+  bool IsCurrentThread() const override { return true; }
+
+  size_t RunPosted() {
+    auto tasks = std::move(tasks_);
+    tasks_.clear();
+    for (auto* task : tasks) {
+      task->Run();
+      task->Done(Status::OK());
+    }
+    return tasks.size();
+  }
+
+ private:
+  std::vector<ThreadPoolTask*> tasks_;
+};
+
+} // namespace
+
+// With a drain executor picker, an idle stream is drained by one task posted to the picked
+// executor, in order and without a pool thread, and the drain ends with the queue so the next
+// Submit posts again. When the picker returns nullptr the pool drains as before.
+TEST_F(TestTaskStream, DrainOnPickedExecutor) {
+  std::unique_ptr<ThreadPool> thread_pool;
+  ASSERT_OK(BuildMinMaxTestPool(0, 1, &thread_pool));
+  std::vector<int> processed;
+  std::atomic<int> group_ends{0};
+  TaskStream<int> stream(
+      [&](int* item) {
+        if (item) {
+          processed.push_back(*item);
+        } else {
+          ++group_ends;
+        }
+      },
+      thread_pool.get(), kTaskstreamQueueMaxSize, kTaskstreamQueueMaxWait);
+  ManualExecutor executor;
+  bool use_executor = true;
+  stream.set_drain_executor_picker([&]() -> coro::Executor* {
+    return use_executor ? &executor : nullptr;
+  });
+  ASSERT_OK(stream.Start());
+
+  int items[] = {1, 2, 3, 4};
+  for (int i = 0; i != 3; ++i) {
+    ASSERT_OK(stream.Submit(&items[i]));
+  }
+  ASSERT_EQ(executor.RunPosted(), 1);
+  ASSERT_EQ(processed, (std::vector<int>{1, 2, 3}));
+  ASSERT_EQ(group_ends.load(), 1);
+
+  ASSERT_OK(stream.Submit(&items[3]));
+  ASSERT_EQ(executor.RunPosted(), 1);
+  ASSERT_EQ(processed, (std::vector<int>{1, 2, 3, 4}));
+
+  use_executor = false;
+  ASSERT_OK(stream.Submit(&items[0]));
+  thread_pool->Wait();
+  ASSERT_EQ(executor.RunPosted(), 0);
+  ASSERT_EQ(processed, (std::vector<int>{1, 2, 3, 4, 1}));
+  stream.Stop();
+  thread_pool->Shutdown();
+}
+
 TEST_F(TestTaskStream, TestTwoTaskStreams) {
   using namespace std::placeholders;
   std::unique_ptr<ThreadPool> thread_pool;
