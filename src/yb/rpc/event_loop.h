@@ -25,6 +25,7 @@
 #include <string>
 
 #include "yb/util/monotime.h"
+#include "yb/util/status.h"
 
 namespace yb {
 class AsyncIoBackend;
@@ -117,6 +118,10 @@ class EventLoop {
 
   // The loop's completion-based file IO backend, or nullptr if the backend has none.
   virtual AsyncIoBackend* async_io() { return nullptr; }
+
+  // Lets the kernel worker threads that run this loop's punted IO use the CPUs the calling (loop)
+  // thread may use now. They otherwise inherit the affinity of the loop thread when they start.
+  virtual Status SetIoWorkerAffinityToCurrentThread() { return Status::OK(); }
 
   virtual const char* BackendName() const = 0;
 };

@@ -760,6 +760,9 @@ void Reactor::RunThread() {
   }
 #endif
   if (pin_cpu_index_ >= 0) {
+    // Before pinning: io_uring workers must not crowd the shard's own CPU.
+    WARN_NOT_OK(loop_->SetIoWorkerAffinityToCurrentThread(),
+                LogPrefix() + "Failed to set io_uring worker affinity");
     WARN_NOT_OK(PinCurrentThreadToCpu(pin_cpu_index_),
                 LogPrefix() + "Failed to pin reactor thread to a CPU");
   }

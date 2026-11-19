@@ -42,6 +42,7 @@
 
 #include <liburing.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -139,6 +140,16 @@ class UringEventLoop : public EventLoop, public AsyncIoBackend {
   void SetPreBlockHook(std::function<bool()> hook) override { pre_block_hook_ = std::move(hook); }
 
   AsyncIoBackend* async_io() override { return this; }
+
+  // Applied at the loop's next submission.
+  Status SetIoWorkerAffinityToCurrentThread() override {
+    CPU_ZERO(&iowq_aff_);
+    if (sched_getaffinity(0, sizeof(iowq_aff_), &iowq_aff_) != 0) {
+      return STATUS_FROM_ERRNO("sched_getaffinity", errno);
+    }
+    iowq_aff_pending_ = true;
+    return Status::OK();
+  }
 
   void Submit(AsyncIoRequest* request) override;
 
@@ -389,6 +400,12 @@ class UringEventLoop : public EventLoop, public AsyncIoBackend {
   void Submit() {
     int rc = io_uring_submit(&ring_);
     LOG_IF(DFATAL, rc < 0 && rc != -EINTR) << "io_uring_submit failed: " << ErrnoToString(-rc);
+    if (rc >= 0 && iowq_aff_pending_) {
+      // The kernel creates a thread's io-wq on its first submission and rejects the affinity before.
+      iowq_aff_pending_ = false;
+      rc = io_uring_register_iowq_aff(&ring_, sizeof(iowq_aff_), &iowq_aff_);
+      LOG_IF(WARNING, rc < 0) << "io_uring_register_iowq_aff failed: " << ErrnoToString(-rc);
+    }
   }
 
   void ProcessExpiredTimers(SteadyClock::time_point now);
@@ -398,6 +415,8 @@ class UringEventLoop : public EventLoop, public AsyncIoBackend {
   bool ring_initialized_ = false;
   int init_rc_ = 0;
   bool stop_ = false;
+  cpu_set_t iowq_aff_;
+  bool iowq_aff_pending_ = false;
 
   // An outstanding SQE: either a readiness poll for a watcher or a file IO request.
   struct Op {
