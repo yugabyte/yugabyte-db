@@ -94,6 +94,9 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
 
   bool IsLocalCall() const override { return true; }
 
+  Reactor* ShardHint() const override { return shard_hint_; }
+  void set_shard_hint(Reactor* shard) { shard_hint_ = shard; }
+
   // Request and response are owned by the caller, and stay valid until this call responds.
   const AnyMessageConstPtr& request() const { return request_; }
   const AnyMessagePtr& response() const { return response_; }
@@ -147,6 +150,8 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
 
   // Set by whichever comes first: the response or the timeout.
   std::atomic<bool> completed_{false};
+
+  Reactor* shard_hint_ = nullptr;
 };
 
 template <class Params, class F>

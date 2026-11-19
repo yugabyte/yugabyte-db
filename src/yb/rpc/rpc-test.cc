@@ -52,6 +52,7 @@
 #include "yb/rpc/rpc_controller.h"
 #include "yb/rpc/secure_stream.h"
 #include "yb/rpc/serialization.h"
+#include "yb/rpc/thread_per_core.h"
 #include "yb/rpc/tcp_stream.h"
 #include "yb/rpc/yb_rpc.h"
 
@@ -83,6 +84,9 @@ DEFINE_NON_RUNTIME_int32(rpc_test_connection_keepalive_num_iterations, 1,
 DECLARE_bool(TEST_pause_calculator_echo_request);
 DECLARE_bool(binary_call_parser_reject_on_mem_tracker_hard_limit);
 DECLARE_bool(enable_rpc_keepalive);
+DECLARE_bool(tserver_thread_per_core);
+DECLARE_bool(tserver_thread_per_core_local_calls_on_shard);
+DECLARE_string(tserver_thread_per_core_methods);
 DECLARE_int32(num_connections_to_server);
 DECLARE_int64(rpc_throttle_threshold_bytes);
 DECLARE_int32(stream_compression_algo);
@@ -1056,6 +1060,39 @@ TEST_F(TestRpc, LocalCallReleasesBuffersHolderBeforeResponse) {
   latch.Wait();
   ASSERT_OK(controller.status());
   ASSERT_TRUE(released_before_response);
+}
+
+// With --tserver_thread_per_core_local_calls_on_shard, a thread-per-core method called locally from
+// a non-reactor thread runs on a shard, and so does its callback; without it, on pool threads.
+TEST_F(TestRpc, LocalCallOnShard) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_methods) = "CalculatorService.Sleep";
+  HostPort server_addr;
+  StartTestServer(&server_addr);
+  HostPort empty_addr;
+  Proxy p(server_messenger(), empty_addr);
+
+  for (bool on_shard : {true, false}) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_local_calls_on_shard) = on_shard;
+    rpc_test::SleepRequestPB req;
+    req.set_sleep_micros(1000);
+    rpc_test::SleepResponsePB resp;
+    RpcController controller;
+    controller.set_timeout(30s);
+    std::atomic<bool> callback_on_shard{false};
+    CountDownLatch latch(1);
+    p.AsyncRequest(
+        CalculatorServiceMethods::SleepMethod(), nullptr, req, &resp, &controller,
+        [&callback_on_shard, &latch] {
+          callback_on_shard = CurrentShard() != nullptr;
+          latch.CountDown();
+        });
+    latch.Wait();
+    ASSERT_OK(controller.status());
+    ASSERT_EQ(callback_on_shard, on_shard);
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_local_calls_on_shard) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = false;
 }
 
 #if YB_GPERFTOOLS_TCMALLOC

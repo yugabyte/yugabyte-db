@@ -104,6 +104,10 @@ class InboundCall : public RpcCall, public MPSCQueueEntry<InboundCall> {
   // Is this a local call?
   virtual bool IsLocalCall() const { return false; }
 
+  // The thread-per-core shard to run the handler on when the call is not processed on a shard
+  // already (a local call issued off the shards), or nullptr.
+  virtual Reactor* ShardHint() const { return nullptr; }
+
   // Return the serialized request parameter protobuf.
   Slice serialized_request() const {
     return serialized_request_;

@@ -70,6 +70,13 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_outbound_on_own_shard, false,
     "response then also comes back to the issuing shard.");
 TAG_FLAG(tserver_thread_per_core_outbound_on_own_shard, advanced);
 
+DEFINE_RUNTIME_bool(tserver_thread_per_core_local_calls_on_shard, false,
+    "With --tserver_thread_per_core, run a thread-per-core method called locally from off the "
+    "shards (e.g. a PG session's read of a tablet led by this tserver) on a fiber of the less loaded "
+    "of two random shards, and its callback on that shard, instead of on service and callback pool "
+    "threads.");
+TAG_FLAG(tserver_thread_per_core_local_calls_on_shard, advanced);
+
 namespace yb::rpc {
 
 namespace {
@@ -90,6 +97,31 @@ bool OutboundCallsOnOwnShard() {
   return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_outbound_on_own_shard;
 }
 
+bool LocalCallsOnShard() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_local_calls_on_shard;
+}
+
+namespace {
+
+std::minstd_rand& ThreadRng() {
+  thread_local std::minstd_rand rng(static_cast<uint32_t>(std::hash<std::thread::id>()(
+      std::this_thread::get_id())));
+  return rng;
+}
+
+} // namespace
+
+Reactor* PickLessLoadedShard(const Messenger& messenger) {
+  const auto num_reactors = messenger.num_reactors();
+  auto& rng = ThreadRng();
+  auto* first = messenger.reactor(rng() % num_reactors);
+  if (num_reactors < 2) {
+    return first;
+  }
+  auto* second = messenger.reactor(rng() % num_reactors);
+  return second->QueuedRunItems() < first->QueuedRunItems() ? second : first;
+}
+
 Reactor* PickShardForCall(Reactor* receiving) {
   const int64_t margin = FLAGS_tserver_thread_per_core_balance_margin;
   if (margin <= 0) {
@@ -104,8 +136,7 @@ Reactor* PickShardForCall(Reactor* receiving) {
   if (num_reactors < 2) {
     return receiving;
   }
-  thread_local std::minstd_rand rng(static_cast<uint32_t>(std::hash<std::thread::id>()(
-      std::this_thread::get_id())));
+  auto& rng = ThreadRng();
   Reactor* best = receiving;
   auto best_load = own_load - margin + 1;
   for (int i = 0; i != 2; ++i) {

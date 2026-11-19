@@ -663,6 +663,13 @@ int Messenger::OwnConnectionIndex(const Endpoint& remote, int num_connections) {
   return idx < static_cast<size_t>(num_connections) ? static_cast<int>(idx) : -1;
 }
 
+Reactor* Messenger::PickShardForLocalCall() {
+  if (!LocalCallsOnShard() || reactors_.empty()) {
+    return nullptr;
+  }
+  return PickLessLoadedShard(*this);
+}
+
 Reactor* Messenger::RemoteToReactor(const Endpoint& remote, uint32_t idx) {
   auto hash_code = hash_value(remote);
   auto reactor_idx = (hash_code + idx) % reactors_.size();

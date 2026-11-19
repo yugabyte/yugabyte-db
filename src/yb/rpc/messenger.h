@@ -350,6 +350,8 @@ class Messenger : public ProxyContext {
 
   int OwnConnectionIndex(const Endpoint& remote, int num_connections) override;
 
+  Reactor* PickShardForLocalCall() override;
+
   // The reactor (thread-per-core shard) at `index`, for 0 <= index < num_reactors().
   Reactor* reactor(size_t index) const {
     return reactors_[index].get();

@@ -192,6 +192,8 @@ void Proxy::AsyncLocalCall(
   if (!PrepareCall(req, controller)) {
     return;
   }
+  controller->call_->set_callback_on_shard_fiber(
+      controller->callback_on_shard_fiber() || LocalCallsOnShard());
   // For local call, the response message buffer is reused when an RPC call is retried. So clear
   // the buffer before calling the RPC method.
   if (resp.is_lightweight()) {
@@ -208,6 +210,9 @@ void Proxy::AsyncLocalCall(
       static_cast<LocalOutboundCall*>(call)->CreateLocalInboundCall(
           send_metadata ? context_->call_state_listener_factory() : nullptr,
           std::move(buffers_holder));
+  if (!CurrentShard()) {
+    local_call->set_shard_hint(context_->PickShardForLocalCall());
+  }
   Queue queue(!controller->allow_local_calls_in_curr_thread());
   context_->HandleLocal(local_call, queue);
 }

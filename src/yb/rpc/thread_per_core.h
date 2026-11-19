@@ -59,6 +59,13 @@ bool PinShardsToCpus();
 // (--tserver_thread_per_core_outbound_on_own_shard).
 bool OutboundCallsOnOwnShard();
 
+// Whether a thread-per-core method called locally from off the shards runs on a shard
+// (--tserver_thread_per_core_local_calls_on_shard).
+bool LocalCallsOnShard();
+
+// The less loaded of two reactors of `messenger` picked at random.
+Reactor* PickLessLoadedShard(const Messenger& messenger);
+
 // The shard to start the fiber of an inbound call that `receiving` read on: `receiving`, or a less
 // loaded shard when `receiving` has fallen behind (--tserver_thread_per_core_balance_margin).
 Reactor* PickShardForCall(Reactor* receiving);

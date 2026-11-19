@@ -198,6 +198,9 @@ class ServicePoolImpl final : public InboundCallHandler {
         << "Calling Process on closed service pool";
     if (!thread_per_core_methods_.empty() && queue) {
       auto* shard = CurrentShard();
+      if (!shard) {
+        shard = call->ShardHint();
+      }
       if (shard && IsThreadPerCoreMethod(call->method_name())) {
         ProcessOnShard(shard, std::move(call));
         return;

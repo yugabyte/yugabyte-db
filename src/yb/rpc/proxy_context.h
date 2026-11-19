@@ -58,6 +58,10 @@ class ProxyContext {
     return -1;
   }
 
+  // The thread-per-core shard to run a local call on when the caller is not on a shard, or nullptr
+  // to leave it to the service thread pool.
+  virtual Reactor* PickShardForLocalCall() { return nullptr; }
+
   virtual MetadataSerializerFactory* metadata_serializer_factory() = 0;
 
   virtual CallStateListenerFactory* call_state_listener_factory() = 0;
