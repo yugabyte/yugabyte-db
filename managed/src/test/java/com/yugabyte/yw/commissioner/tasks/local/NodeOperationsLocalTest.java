@@ -148,36 +148,45 @@ public class NodeOperationsLocalTest extends LocalProviderUniverseTestBase {
   }
 
   // Stopping a master in an AZ that has a spare node adds a replacement and removes the old
-  // master. The remove leader-blacklists that master first so preferred-zone affinity cannot
-  // re-elect it; the blacklist is cleared before the replacement is added and after the remove.
+  // master. That AZ is the top leader preference, so without the leader blacklist on the removed
+  // master, preferred-zone affinity would re-elect it. The blacklist is cleared before the
+  // replacement is added and after the remove.
   @Test
   public void testMasterAddRemoveLeaderBlacklist() throws Exception {
     UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
     userIntent.numNodes = 4;
     userIntent.replicationFactor = 3;
-    AtomicReference<UUID> azWithLP1 = new AtomicReference<>();
-    Universe universe = createUniverse(userIntent, x -> {
-      PlacementInfo placementInfo = x.getPrimaryCluster().placementInfo;
-      Map<UUID, Integer> azUuidToNumNodes = PlacementInfoUtil.getAzUuidToNumNodes(placementInfo);
-      UUID azWith2Nodes = azUuidToNumNodes.entrySet().stream()
-          .filter(e -> e.getValue() == 2)
-          .findFirst()
-          .get().getKey();
-      AtomicInteger i = new AtomicInteger(1);
-      placementInfo.azInfoStream().forEach(azInfo -> {
-        if (azWith2Nodes.equals(azInfo.placementAZ.uuid)) {
-          azInfo.placementAZ.leaderPreference = 3;
-        } else {
-          azInfo.placementAZ.leaderPreference = i.getAndIncrement();
-          azWithLP1.compareAndSet(null, azInfo.placementAZ.uuid);
-        }
-      });
-    });
-    NodeDetails masterToStop = universe.getUniverseDetails().nodeDetailsSet.stream()
-            .filter(n -> n.getAzUuid().equals(azWithLP1))
-                .findFirst()
-                    .get();
-    assertTrue(masterToStop.isMaster);
+    AtomicReference<UUID> azWith2Nodes = new AtomicReference<>();
+    Universe universe =
+        createUniverse(
+            userIntent,
+            x -> {
+              PlacementInfo placementInfo = x.getPrimaryCluster().placementInfo;
+              Map<UUID, Integer> azUuidToNumNodes =
+                  PlacementInfoUtil.getAzUuidToNumNodes(placementInfo);
+              azWith2Nodes.set(
+                  azUuidToNumNodes.entrySet().stream()
+                      .filter(e -> e.getValue() == 2)
+                      .findFirst()
+                      .get()
+                      .getKey());
+              AtomicInteger i = new AtomicInteger(2);
+              placementInfo
+                  .azInfoStream()
+                  .forEach(
+                      azInfo -> {
+                        if (azWith2Nodes.get().equals(azInfo.placementAZ.uuid)) {
+                          azInfo.placementAZ.leaderPreference = 1;
+                        } else {
+                          azInfo.placementAZ.leaderPreference = i.getAndIncrement();
+                        }
+                      });
+            });
+    NodeDetails masterToStop =
+        universe.getUniverseDetails().nodeDetailsSet.stream()
+            .filter(n -> n.isMaster && n.getAzUuid().equals(azWith2Nodes.get()))
+            .findFirst()
+            .get();
     String stoppedMaster = masterToStop.cloudInfo.private_ip + ":" + masterToStop.masterRpcPort;
 
     NodeActionFormData.startMasterOnStopNode = true;
