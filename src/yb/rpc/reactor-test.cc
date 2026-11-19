@@ -462,8 +462,6 @@ TEST_F(ReactorTest, OwnConnectionIndex) {
       ASSERT_EQ(flag_off, -1);
     }
   }
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_outbound_on_own_shard) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = false;
 }
 
 #ifdef __linux__

@@ -1091,8 +1091,6 @@ TEST_F(TestRpc, LocalCallOnShard) {
     ASSERT_OK(controller.status());
     ASSERT_EQ(callback_on_shard, on_shard);
   }
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_local_calls_on_shard) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = false;
 }
 
 #if YB_GPERFTOOLS_TCMALLOC

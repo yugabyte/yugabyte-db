@@ -31,8 +31,8 @@ TAG_FLAG(tserver_thread_per_core, advanced);
 
 DEFINE_NON_RUNTIME_string(tserver_thread_per_core_methods,
     "TabletServerService.Write,TabletServerService.Read,TabletServerService.WaitForAsyncWrite,"
-    "ConsensusService.UpdateConsensus,ConsensusService.MultiRaftUpdateConsensus,"
-    "ConsensusService.RequestConsensusVote",
+    "TabletServerService.UpdateTransaction,ConsensusService.UpdateConsensus,"
+    "ConsensusService.MultiRaftUpdateConsensus,ConsensusService.RequestConsensusVote",
     "With --tserver_thread_per_core, the Service.Method list whose inbound calls run on a fiber on "
     "the reactor shard that received them. Other methods keep using the service thread pools.");
 TAG_FLAG(tserver_thread_per_core_methods, advanced);
@@ -51,7 +51,7 @@ DEFINE_RUNTIME_int32(tserver_thread_per_core_balance_margin, 2,
     "while other shards idle. 0 disables.");
 TAG_FLAG(tserver_thread_per_core_balance_margin, advanced);
 
-DEFINE_RUNTIME_bool(tserver_thread_per_core_callbacks_on_shard, false,
+DEFINE_RUNTIME_bool(tserver_thread_per_core_callbacks_on_shard, true,
     "With --tserver_thread_per_core, run the callback of every outbound call whose response "
     "arrives on a shard (e.g. the client RPCs the tserver issues for PG sessions: Read, Write, "
     "UpdateTransaction) on a fiber of that shard, instead of waking a callback pool thread.");
@@ -63,7 +63,7 @@ DEFINE_NON_RUNTIME_bool(tserver_thread_per_core_pin_shards, false,
     "fiber of the waiting shard stalls with it.");
 TAG_FLAG(tserver_thread_per_core_pin_shards, advanced);
 
-DEFINE_RUNTIME_bool(tserver_thread_per_core_outbound_on_own_shard, false,
+DEFINE_RUNTIME_bool(tserver_thread_per_core_outbound_on_own_shard, true,
     "With --tserver_thread_per_core, send an outbound call issued on a shard over a connection that "
     "shard owns, when --num_connections_to_server gives it one to that server, instead of the next "
     "connection in turn, which another shard usually owns and must first pick the call up. The "
