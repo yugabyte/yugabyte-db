@@ -193,7 +193,7 @@ void Proxy::AsyncLocalCall(
     return;
   }
   controller->call_->set_callback_on_shard_fiber(
-      controller->callback_on_shard_fiber() || LocalCallsOnShard());
+      controller->callback_on_shard_fiber() || LocalCallsOnShard() || RouteByTablet());
   // For local call, the response message buffer is reused when an RPC call is retried. So clear
   // the buffer before calling the RPC method.
   if (resp.is_lightweight()) {

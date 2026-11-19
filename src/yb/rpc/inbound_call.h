@@ -108,6 +108,10 @@ class InboundCall : public RpcCall, public MPSCQueueEntry<InboundCall> {
   // already (a local call issued off the shards), or nullptr.
   virtual Reactor* ShardHint() const { return nullptr; }
 
+  // The tablet whose shard runs this call under --tserver_thread_per_core_route_by_tablet, or an
+  // empty Slice.
+  virtual Slice RoutingTabletId() const { return Slice(); }
+
   // Return the serialized request parameter protobuf.
   Slice serialized_request() const {
     return serialized_request_;

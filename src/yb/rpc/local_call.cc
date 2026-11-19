@@ -19,6 +19,7 @@
 
 #include "yb/rpc/rpc_controller.h"
 #include "yb/rpc/rpc_header.messages.h"
+#include "yb/rpc/thread_per_core.h"
 
 #include "yb/util/dist_trace.h"
 #include "yb/util/format.h"
@@ -86,6 +87,10 @@ void LocalOutboundCall::TimeOut() {
   DoSetTimedOut(STATUS_FORMAT(
       TimedOut, "Local $0 RPC (request call id $1) timed out after $2",
       remote_method().method_name(), call_id(), MonoDelta(CoarseMonoClock::now() - start_)));
+}
+
+Slice LocalYBInboundCall::RoutingTabletId() const {
+  return request_.is_lightweight() ? LocalCallTabletId(*request_.lightweight()) : Slice();
 }
 
 LocalYBInboundCall::LocalYBInboundCall(

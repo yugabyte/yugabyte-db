@@ -102,6 +102,8 @@
 #include "yb/tserver/tserver-path-handlers.h"
 #include "yb/tserver/tserver_auto_flags_manager.h"
 #include "yb/tserver/tserver_cgroup_manager.h"
+#include "yb/tserver/tserver.messages.h"
+#include "yb/tserver/tserver_service.messages.h"
 #include "yb/tserver/tserver_service.proxy.h"
 #include "yb/tserver/tserver_shared_mem.h"
 #include "yb/tserver/tserver_types.pb.h"
@@ -2587,6 +2589,21 @@ void TabletServer::InvalidatePgTableCache(
 Status TabletServer::SetupMessengerBuilder(rpc::MessengerBuilder* builder) {
   RETURN_NOT_OK(DbServerBase::SetupMessengerBuilder(builder));
   builder->set_pin_reactors_to_cpus(rpc::PinShardsToCpus());
+  rpc::SetLocalCallTabletIdFunction([](const rpc::LightweightMessage& request) -> Slice {
+    if (auto* req = dynamic_cast<const LWWriteRequestPB*>(&request)) {
+      return req->tablet_id();
+    }
+    if (auto* req = dynamic_cast<const LWReadRequestPB*>(&request)) {
+      return req->tablet_id();
+    }
+    if (auto* req = dynamic_cast<const LWUpdateTransactionRequestPB*>(&request)) {
+      return req->tablet_id();
+    }
+    if (auto* req = dynamic_cast<const LWWaitForAsyncWriteRequestPB*>(&request)) {
+      return req->tablet_id();
+    }
+    return Slice();
+  });
 
 #ifdef __linux__
   builder->SetThreadPoolCgroupProvider([this](auto tag) { return PerDbCgroupProvider(tag); });

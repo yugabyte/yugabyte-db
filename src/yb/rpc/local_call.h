@@ -95,6 +95,7 @@ class LocalYBInboundCall : public YBInboundCall, public RpcCallParams {
   bool IsLocalCall() const override { return true; }
 
   Reactor* ShardHint() const override { return shard_hint_; }
+  Slice RoutingTabletId() const override;
   void set_shard_hint(Reactor* shard) { shard_hint_ = shard; }
 
   // Request and response are owned by the caller, and stay valid until this call responds.

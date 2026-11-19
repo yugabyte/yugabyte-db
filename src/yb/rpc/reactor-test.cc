@@ -32,6 +32,7 @@
 
 #include <fcntl.h>
 
+#include <map>
 #include <thread>
 
 #include "yb/rpc/reactor.h"
@@ -444,6 +445,51 @@ TEST_F(ReactorTest, UrgentMethods) {
   ASSERT_FALSE(IsUrgentMethod(RemoteMethod("yb.consensus.XConsensusService", "UpdateConsensus")));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = false;
   ASSERT_FALSE(IsUrgentMethod(RemoteMethod("yb.consensus.ConsensusService", "UpdateConsensus")));
+}
+
+// The tablet id is field 1 of the serialized request, usually first but not necessarily.
+TEST_F(ReactorTest, TabletIdOfSerializedRequest) {
+  auto bytes = [](std::initializer_list<int> values) {
+    std::string result;
+    for (auto value : values) {
+      result.push_back(static_cast<char>(value));
+    }
+    return result;
+  };
+  const std::string first = bytes({0x0a, 3, 't', 'a', 'b', 0x10, 7});
+  ASSERT_EQ(TabletIdOfSerializedRequest(Slice(first)).ToBuffer(), "tab");
+  // Field 3 (varint), field 4 (length-delimited) and field 5 (fixed32) before field 1.
+  const std::string later = bytes(
+      {0x18, 0x96, 0x01, 0x22, 2, 'x', 'y', 0x2d, 1, 2, 3, 4, 0x0a, 2, 'i', 'd'});
+  ASSERT_EQ(TabletIdOfSerializedRequest(Slice(later)).ToBuffer(), "id");
+  // Field 1 as a varint is not a tablet id; a length past the end is malformed.
+  ASSERT_TRUE(TabletIdOfSerializedRequest(Slice(bytes({0x08, 5}))).empty());
+  ASSERT_TRUE(TabletIdOfSerializedRequest(Slice(bytes({0x0a, 9, 'a'}))).empty());
+  ASSERT_TRUE(TabletIdOfSerializedRequest(Slice()).empty());
+}
+
+// Tablets are spread over the shards by count, and keep their shard on every thread.
+TEST_F(ReactorTest, TabletShard) {
+  const auto num_reactors = messenger_->num_reactors();
+  std::vector<std::string> tablets;
+  for (size_t i = 0; i != num_reactors * 3; ++i) {
+    tablets.push_back(Format("tablet-$0", i));
+  }
+  std::map<Reactor*, size_t> per_shard;
+  std::vector<Reactor*> shards;
+  for (const auto& tablet : tablets) {
+    shards.push_back(TabletShard(*messenger_, tablet));
+    ++per_shard[shards.back()];
+  }
+  ASSERT_EQ(per_shard.size(), num_reactors);
+  for (const auto& [_, count] : per_shard) {
+    ASSERT_EQ(count, 3);
+  }
+  std::thread([&] {
+    for (size_t i = 0; i != tablets.size(); ++i) {
+      ASSERT_EQ(TabletShard(*messenger_, tablets[i]), shards[i]);
+    }
+  }).join();
 }
 
 // A reactor stuck on a long item, with more items queued behind it, hands new calls to an idle one.

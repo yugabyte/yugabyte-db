@@ -87,6 +87,25 @@ coro::Executor* PickLessLoadedShardExecutor(const Messenger& messenger);
 // loaded shard when `receiving` has fallen behind (--tserver_thread_per_core_balance_margin).
 Reactor* PickShardForCall(Reactor* receiving);
 
+// Whether the calls of thread-per-core methods run on the shard that owns their tablet
+// (--tserver_thread_per_core_route_by_tablet).
+bool RouteByTablet();
+
+// The shard that owns `tablet_id` among the messenger's reactors. A tablet goes to the shard that
+// owns the fewest tablets the first time it is looked up, and keeps it.
+Reactor* TabletShard(const Messenger& messenger, Slice tablet_id);
+coro::Executor* TabletShardExecutor(const Messenger& messenger, Slice tablet_id);
+
+// Field 1 of a serialized protobuf message if it is length-delimited, else an empty Slice. Field 1
+// is the tablet id in every single-tablet tserver and consensus request.
+Slice TabletIdOfSerializedRequest(Slice request);
+
+// The tablet id of a local call's request. The tserver, which knows the request types, sets the
+// function; without one, local calls are not routed by tablet.
+using LocalCallTabletIdFunction = Slice (*)(const LightweightMessage& request);
+void SetLocalCallTabletIdFunction(LocalCallTabletIdFunction function);
+Slice LocalCallTabletId(const LightweightMessage& request);
+
 class ScopedCurrentShard {
  public:
   explicit ScopedCurrentShard(Reactor* shard);

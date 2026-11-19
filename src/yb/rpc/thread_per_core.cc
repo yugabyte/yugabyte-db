@@ -13,9 +13,17 @@
 
 #include "yb/rpc/thread_per_core.h"
 
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <random>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/reactor.h"
@@ -87,6 +95,13 @@ DEFINE_NON_RUNTIME_string(tserver_thread_per_core_urgent_methods,
     "write and of reads waiting for safe time, so by default the Raft methods jump the queue of "
     "Read and Write fibers. Empty disables.");
 TAG_FLAG(tserver_thread_per_core_urgent_methods, advanced);
+
+DEFINE_RUNTIME_bool(tserver_thread_per_core_route_by_tablet, false,
+    "With --tserver_thread_per_core, run every call of a thread-per-core method (inbound or local) "
+    "on the shard that owns its tablet instead of the shard that read it, so that one shard runs "
+    "all of a tablet's request work and its Raft, MVCC and transaction state is not contended "
+    "between shards. Tablets are spread over the shards by count.");
+TAG_FLAG(tserver_thread_per_core_route_by_tablet, advanced);
 
 namespace yb::rpc {
 
@@ -195,6 +210,141 @@ Reactor* PickShardForCall(Reactor* receiving) {
     }
   }
   return best;
+}
+
+bool RouteByTablet() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_route_by_tablet;
+}
+
+namespace {
+
+struct StringViewHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view value) const { return std::hash<std::string_view>()(value); }
+};
+
+using TabletShardMap = std::unordered_map<std::string, size_t, StringViewHash, std::equal_to<>>;
+
+// The shard each tablet of one messenger was given, and how many tablets each shard has.
+struct TabletShardRegistry {
+  std::mutex mutex;
+  TabletShardMap shard_of_tablet;
+  std::vector<size_t> tablets_per_shard;
+};
+
+TabletShardRegistry& RegistryFor(const Messenger& messenger) {
+  static std::mutex mutex;
+  static auto* registries =
+      new std::unordered_map<const Messenger*, std::unique_ptr<TabletShardRegistry>>();
+  std::lock_guard lock(mutex);
+  auto& registry = (*registries)[&messenger];
+  if (!registry) {
+    registry = std::make_unique<TabletShardRegistry>();
+  }
+  return *registry;
+}
+
+size_t AssignTabletShard(const Messenger& messenger, std::string_view tablet_id) {
+  auto& registry = RegistryFor(messenger);
+  std::lock_guard lock(registry.mutex);
+  auto it = registry.shard_of_tablet.find(tablet_id);
+  if (it != registry.shard_of_tablet.end()) {
+    return it->second;
+  }
+  registry.tablets_per_shard.resize(messenger.num_reactors());
+  auto least = std::min_element(
+      registry.tablets_per_shard.begin(), registry.tablets_per_shard.end());
+  ++*least;
+  const auto index = static_cast<size_t>(least - registry.tablets_per_shard.begin());
+  registry.shard_of_tablet.emplace(std::string(tablet_id), index);
+  return index;
+}
+
+std::atomic<LocalCallTabletIdFunction> local_call_tablet_id_function{nullptr};
+
+} // namespace
+
+Reactor* TabletShard(const Messenger& messenger, Slice tablet_id) {
+  // Each thread keeps the assignments it has looked up, so a lookup is one hash probe.
+  thread_local const Messenger* cached_messenger = nullptr;
+  thread_local TabletShardMap cache;
+  if (cached_messenger != &messenger) {
+    cache.clear();
+    cached_messenger = &messenger;
+  }
+  std::string_view key(tablet_id.cdata(), tablet_id.size());
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    it = cache.emplace(std::string(key), AssignTabletShard(messenger, key)).first;
+  }
+  return messenger.reactor(it->second);
+}
+
+coro::Executor* TabletShardExecutor(const Messenger& messenger, Slice tablet_id) {
+  return TabletShard(messenger, tablet_id)->executor();
+}
+
+Slice TabletIdOfSerializedRequest(Slice request) {
+  auto* p = request.data();
+  auto* end = request.end();
+  auto read_varint = [&p, end](uint64_t* value) {
+    *value = 0;
+    for (int shift = 0; shift < 64 && p != end; shift += 7) {
+      auto byte = *p++;
+      *value |= static_cast<uint64_t>(byte & 0x7f) << shift;
+      if (!(byte & 0x80)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // Generated serializers write fields in order, so field 1 normally comes first; a few others are
+  // skipped in case it does not.
+  for (int field = 0; field != 8 && p != end; ++field) {
+    uint64_t tag;
+    if (!read_varint(&tag)) {
+      return Slice();
+    }
+    const auto wire_type = tag & 7;
+    uint64_t length = 0;
+    switch (wire_type) {
+      case 0:
+        if (!read_varint(&length)) {
+          return Slice();
+        }
+        continue;
+      case 1:
+        length = 8;
+        break;
+      case 2:
+        if (!read_varint(&length)) {
+          return Slice();
+        }
+        break;
+      case 5:
+        length = 4;
+        break;
+      default:
+        return Slice();
+    }
+    if (length > static_cast<uint64_t>(end - p)) {
+      return Slice();
+    }
+    if (wire_type == 2 && (tag >> 3) == 1) {
+      return Slice(p, length);
+    }
+    p += length;
+  }
+  return Slice();
+}
+
+void SetLocalCallTabletIdFunction(LocalCallTabletIdFunction function) {
+  local_call_tablet_id_function.store(function, std::memory_order_release);
+}
+
+Slice LocalCallTabletId(const LightweightMessage& request) {
+  auto function = local_call_tablet_id_function.load(std::memory_order_acquire);
+  return function ? function(request) : Slice();
 }
 
 Reactor* HomeShard(const Messenger& messenger, Slice key) {

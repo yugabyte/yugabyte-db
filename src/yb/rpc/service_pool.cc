@@ -340,7 +340,19 @@ class ServicePoolImpl final : public InboundCallHandler {
     }
     // An urgent call jumps the receiving shard's queue, so moving it would only add a wake-up.
     const bool urgent = Contains(urgent_methods_, call->method_name());
-    auto* target = urgent ? shard : PickShardForCall(shard);
+    Reactor* target = nullptr;
+    if (RouteByTablet()) {
+      auto tablet_id = call->RoutingTabletId();
+      if (tablet_id.empty()) {
+        tablet_id = TabletIdOfSerializedRequest(call->serialized_request());
+      }
+      if (!tablet_id.empty()) {
+        target = TabletShard(shard->messenger(), tablet_id);
+      }
+    }
+    if (!target) {
+      target = urgent ? shard : PickShardForCall(shard);
+    }
     if (target != shard) {
       rpcs_started_on_other_shard_->Increment();
     }

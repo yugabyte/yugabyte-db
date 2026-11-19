@@ -664,7 +664,7 @@ int Messenger::OwnConnectionIndex(const Endpoint& remote, int num_connections) {
 }
 
 Reactor* Messenger::PickShardForLocalCall() {
-  if (!LocalCallsOnShard() || reactors_.empty()) {
+  if (!(LocalCallsOnShard() || RouteByTablet()) || reactors_.empty()) {
     return nullptr;
   }
   return PickLessLoadedShard(*this);

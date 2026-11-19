@@ -425,7 +425,10 @@ shared_ptr<RaftConsensus> RaftConsensus::Create(
   observers_strand->set_run_on_shard_fiber(
       rpc::ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_raft_observers_on_shard,
       /* urgent= */ true,
-      [messenger] { return rpc::PickLessLoadedShardExecutor(*messenger); });
+      [messenger, tablet_id = options.tablet_id] {
+        return rpc::RouteByTablet() ? rpc::TabletShardExecutor(*messenger, tablet_id)
+                                    : rpc::PickLessLoadedShardExecutor(*messenger);
+      });
 
   // The message queue that keeps track of which operations need to be replicated
   // where.
