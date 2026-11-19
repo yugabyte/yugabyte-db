@@ -133,6 +133,9 @@ class Reactor {
 
   Messenger& messenger() const { return messenger_; }
 
+  // Position of this reactor in its messenger, 0 <= index() < messenger().num_reactors().
+  size_t index() const { return index_; }
+
   // Returns the latest current time updated by this reactor's thread.
   CoarseTimePoint cur_time() const { return cur_time_.load(std::memory_order_acquire); }
 
@@ -362,6 +365,8 @@ class Reactor {
 
   // parent messenger
   Messenger& messenger_;
+
+  const size_t index_;
 
   const std::string name_;
 

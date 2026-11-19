@@ -63,6 +63,13 @@ DEFINE_NON_RUNTIME_bool(tserver_thread_per_core_pin_shards, false,
     "fiber of the waiting shard stalls with it.");
 TAG_FLAG(tserver_thread_per_core_pin_shards, advanced);
 
+DEFINE_RUNTIME_bool(tserver_thread_per_core_outbound_on_own_shard, false,
+    "With --tserver_thread_per_core, send an outbound call issued on a shard over a connection that "
+    "shard owns, when --num_connections_to_server gives it one to that server, instead of the next "
+    "connection in turn, which another shard usually owns and must first pick the call up. The "
+    "response then also comes back to the issuing shard.");
+TAG_FLAG(tserver_thread_per_core_outbound_on_own_shard, advanced);
+
 namespace yb::rpc {
 
 namespace {
@@ -77,6 +84,10 @@ bool OutboundCallbacksOnShard() {
 
 bool PinShardsToCpus() {
   return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_pin_shards;
+}
+
+bool OutboundCallsOnOwnShard() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_outbound_on_own_shard;
 }
 
 Reactor* PickShardForCall(Reactor* receiving) {

@@ -55,6 +55,10 @@ bool OutboundCallbacksOnShard();
 // Whether reactor (shard) threads pin themselves to a CPU each (--tserver_thread_per_core_pin_shards).
 bool PinShardsToCpus();
 
+// Whether an outbound call issued on a shard prefers a connection that shard owns
+// (--tserver_thread_per_core_outbound_on_own_shard).
+bool OutboundCallsOnOwnShard();
+
 // The shard to start the fiber of an inbound call that `receiving` read on: `receiving`, or a less
 // loaded shard when `receiving` has fallen behind (--tserver_thread_per_core_balance_margin).
 Reactor* PickShardForCall(Reactor* receiving);

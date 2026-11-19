@@ -258,6 +258,7 @@ Reactor::Reactor(Messenger* messenger,
                  int index,
                  const MessengerBuilder &bld)
     : messenger_(*messenger),
+      index_(index),
       name_(Format("$0_R$1", messenger->name(), ZeroPadded(index, 3))),
       log_prefix_(name_ + ": "),
       loop_(CreateEventLoop()),

@@ -52,6 +52,12 @@ class ProxyContext {
   // Number of connections to create per destination address.
   virtual int num_connections_to_server() const = 0;
 
+  // The index of a connection to `remote` that the calling thread's reactor owns, for a caller
+  // running on a reactor, so the call needs no hand-off to another reactor; or -1 to pick any.
+  virtual int OwnConnectionIndex(const Endpoint& remote, int num_connections) {
+    return -1;
+  }
+
   virtual MetadataSerializerFactory* metadata_serializer_factory() = 0;
 
   virtual CallStateListenerFactory* call_state_listener_factory() = 0;

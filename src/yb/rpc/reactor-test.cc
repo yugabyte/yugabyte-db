@@ -57,6 +57,8 @@ using namespace std::literals;
 using namespace std::placeholders;
 
 DECLARE_bool(reactor_run_remote_items_first);
+DECLARE_bool(tserver_thread_per_core);
+DECLARE_bool(tserver_thread_per_core_outbound_on_own_shard);
 DECLARE_int32(tserver_thread_per_core_balance_margin);
 DECLARE_int32(TEST_rpc_reactor_index_for_init_failure_simulation);
 DECLARE_int32(rpc_reactor_task_timeout_ms);
@@ -427,6 +429,41 @@ TEST_F(ReactorTest, PickShardForCallAvoidsBusyReactor) {
   release.CountDown();
   ASSERT_TRUE(done.WaitFor(10s));
   ASSERT_OK(WaitFor([busy] { return busy->QueuedRunItems() == 0; }, 10s, "queue drained"));
+}
+
+// On a shard, OwnConnectionIndex names a connection that shard owns; elsewhere, or with the flag
+// off, or with fewer connections than would reach this shard, it leaves the choice to the caller.
+TEST_F(ReactorTest, OwnConnectionIndex) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_outbound_on_own_shard) = true;
+  const auto num_reactors = static_cast<int>(messenger_->num_reactors());
+  for (int port = 10000; port != 10008; ++port) {
+    Endpoint remote(boost::asio::ip::make_address("192.0.2.1"), port);
+    ASSERT_EQ(messenger_->OwnConnectionIndex(remote, num_reactors), -1);
+    for (int r = 0; r != num_reactors; ++r) {
+      auto* reactor = messenger_->reactor(r);
+      int full = -2;
+      int one = -2;
+      int flag_off = -2;
+      CountDownLatch latch(1);
+      reactor->PostFunctor([&] {
+        full = messenger_->OwnConnectionIndex(remote, num_reactors);
+        one = messenger_->OwnConnectionIndex(remote, 1);
+        ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_outbound_on_own_shard) = false;
+        flag_off = messenger_->OwnConnectionIndex(remote, num_reactors);
+        ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_outbound_on_own_shard) = true;
+        latch.CountDown();
+      });
+      latch.Wait();
+      ASSERT_GE(full, 0);
+      ASSERT_LT(full, num_reactors);
+      ASSERT_EQ(messenger_->TEST_RemoteToReactor(remote, full), reactor);
+      ASSERT_EQ(one, messenger_->TEST_RemoteToReactor(remote, 0) == reactor ? 0 : -1);
+      ASSERT_EQ(flag_off, -1);
+    }
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_outbound_on_own_shard) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = false;
 }
 
 #ifdef __linux__

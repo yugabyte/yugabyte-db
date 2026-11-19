@@ -339,7 +339,8 @@ void Proxy::ResolveDone(const Result<IpAddress>& result) {
 }
 
 void Proxy::QueueCall(RpcController* controller, const Endpoint& endpoint) {
-  uint8_t idx = num_calls_.fetch_add(1) % num_connections_to_server_;
+  auto own = context_->OwnConnectionIndex(endpoint, num_connections_to_server_);
+  uint8_t idx = own >= 0 ? own : num_calls_.fetch_add(1) % num_connections_to_server_;
   ConnectionId conn_id(endpoint, idx, protocol_);
   controller->call_->SetConnectionId(conn_id, &remote_.host());
   context_->QueueOutboundCall(controller->call_);

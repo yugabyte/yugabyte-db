@@ -348,6 +348,8 @@ class Messenger : public ProxyContext {
     return num_connections_to_server_;
   }
 
+  int OwnConnectionIndex(const Endpoint& remote, int num_connections) override;
+
   // The reactor (thread-per-core shard) at `index`, for 0 <= index < num_reactors().
   Reactor* reactor(size_t index) const {
     return reactors_[index].get();
@@ -366,6 +368,10 @@ class Messenger : public ProxyContext {
   bool TEST_ShouldArtificiallyRejectIncomingCallsFrom(const IpAddress &remote);
 
   Status TEST_GetReactorMetrics(size_t reactor_idx, ReactorMetrics* metrics);
+
+  Reactor* TEST_RemoteToReactor(const Endpoint& remote, uint32_t idx) {
+    return RemoteToReactor(remote, idx);
+  }
 
   ScheduledTaskId TEST_next_task_id() const {
     return next_task_id_.load(std::memory_order_acquire);

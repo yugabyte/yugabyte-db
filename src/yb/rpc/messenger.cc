@@ -57,6 +57,7 @@
 #include "yb/rpc/rpc_service.h"
 #include "yb/rpc/rpc_util.h"
 #include "yb/rpc/tcp_stream.h"
+#include "yb/rpc/thread_per_core.h"
 #include "yb/rpc/yb_rpc.h"
 
 #include "yb/util/debug-util.h"
@@ -645,6 +646,21 @@ Messenger::~Messenger() {
 
 size_t Messenger::max_concurrent_requests() const {
   return num_connections_to_server_;
+}
+
+int Messenger::OwnConnectionIndex(const Endpoint& remote, int num_connections) {
+  if (!OutboundCallsOnOwnShard()) {
+    return -1;
+  }
+  auto* shard = CurrentShard();
+  if (!shard || &shard->messenger() != this) {
+    return -1;
+  }
+  // Inverse of RemoteToReactor.
+  const auto num_reactors = reactors_.size();
+  const auto idx =
+      (shard->index() + num_reactors - hash_value(remote) % num_reactors) % num_reactors;
+  return idx < static_cast<size_t>(num_connections) ? static_cast<int>(idx) : -1;
 }
 
 Reactor* Messenger::RemoteToReactor(const Endpoint& remote, uint32_t idx) {
