@@ -427,6 +427,12 @@ YbLockImplicitTablegroupForDrop(Oid grp_oid)
 	if (is_kept_default_tablegroup(grp_oid))
 		return false;
 
+	/*
+	 * The caller deleted the dropped relation's pg_depend row in the current
+	 * command: make that visible to the scans below.
+	 */
+	CommandCounterIncrement();
+
 	if (!YBCUsingObjectLocksGloballyForCurrentTxn())
 		return !tablegroupHasDependents(grp_oid);
 
