@@ -107,8 +107,12 @@ class Strand : public ThreadSubPoolBase,
   void SetTaskCgroup(Cgroup* cgroup);
 
   // When the strand becomes busy from a thread-per-core shard, drain it on a fiber of that shard
-  // instead of waking a thread pool worker.
-  void set_run_on_shard_fiber(bool value) { run_on_shard_fiber_ = value; }
+  // instead of waking a thread pool worker. An urgent drain runs ahead of the other work queued on
+  // the shard (coro::Executor::PostUrgent).
+  void set_run_on_shard_fiber(bool value, bool urgent = false) {
+    run_on_shard_fiber_ = value;
+    shard_fiber_urgent_ = urgent;
+  }
 
   void TEST_BusyWait();
 
@@ -121,6 +125,7 @@ class Strand : public ThreadSubPoolBase,
 
   std::unique_ptr<Task> task_;
   bool run_on_shard_fiber_ = false;
+  bool shard_fiber_urgent_ = false;
 };
 
 } // namespace yb

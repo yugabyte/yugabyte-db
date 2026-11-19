@@ -222,7 +222,7 @@ void Strand::RunOnShardFiber() {
     coro::ScopedFiberNoInline no_inline;
     task->Run();
     task->Done(Status::OK());
-  });
+  }, /* context= */ nullptr, shard_fiber_urgent_);
 }
 
 void Strand::SetTaskCgroup(Cgroup* cgroup) {
