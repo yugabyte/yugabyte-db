@@ -57,6 +57,12 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_callbacks_on_shard, false,
     "UpdateTransaction) on a fiber of that shard, instead of waking a callback pool thread.");
 TAG_FLAG(tserver_thread_per_core_callbacks_on_shard, advanced);
 
+DEFINE_NON_RUNTIME_bool(tserver_thread_per_core_pin_shards, false,
+    "With --tserver_thread_per_core, pin reactor (shard) thread i to the i-th CPU the process may "
+    "use. Unpinned, the kernel often runs two shards on one CPU while another CPU idles, and every "
+    "fiber of the waiting shard stalls with it.");
+TAG_FLAG(tserver_thread_per_core_pin_shards, advanced);
+
 namespace yb::rpc {
 
 namespace {
@@ -67,6 +73,10 @@ thread_local Reactor* current_shard = nullptr;
 
 bool OutboundCallbacksOnShard() {
   return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_callbacks_on_shard;
+}
+
+bool PinShardsToCpus() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_pin_shards;
 }
 
 Reactor* PickShardForCall(Reactor* receiving) {

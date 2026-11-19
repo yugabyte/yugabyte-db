@@ -269,7 +269,8 @@ Reactor::Reactor(Messenger* messenger,
       num_connections_to_server_(bld.num_connections_to_server()),
       completed_call_queue_(std::make_shared<CompletedCallQueue>()),
       cur_time_(CoarseMonoClock::Now()),
-      cgroup_(bld.system_high_cgroup()) {
+      cgroup_(bld.system_high_cgroup()),
+      pin_cpu_index_(bld.pin_reactors_to_cpus() ? index : -1) {
   // The loop invokes these right before it blocks waiting for events and right after it wakes, so
   // the busy-reactors gauge reflects reactors actively processing rather than idle-waiting.
   loop_->SetBusyCallbacks(
@@ -757,6 +758,10 @@ void Reactor::RunThread() {
                 LogPrefix() + "Failed to move reactor thread to cgroup");
   }
 #endif
+  if (pin_cpu_index_ >= 0) {
+    WARN_NOT_OK(PinCurrentThreadToCpu(pin_cpu_index_),
+                LogPrefix() + "Failed to pin reactor thread to a CPU");
+  }
   ThreadRestrictions::SetWaitAllowed(false);
   ThreadRestrictions::SetIOAllowed(false);
   DVLOG_WITH_PREFIX(6) << "Calling Reactor::RunThread()...";

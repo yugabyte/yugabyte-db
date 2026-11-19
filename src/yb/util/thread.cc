@@ -783,6 +783,51 @@ void InitThreading() {
   std::call_once(init_threading_internal_once_flag, InitThreadingInternal);
 }
 
+namespace {
+
+#if defined(__linux__)
+thread_local bool tls_pinned_to_cpu = false;
+
+const cpu_set_t& ProcessCpuSet() {
+  static const cpu_set_t result = [] {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) != 0) {
+      PLOG(WARNING) << "sched_getaffinity";
+      for (long i = 0; i < std::min<long>(CPU_SETSIZE, sysconf(_SC_NPROCESSORS_ONLN)); ++i) {
+        CPU_SET(i, &set);
+      }
+    }
+    return set;
+  }();
+  return result;
+}
+#endif
+
+} // namespace
+
+Status PinCurrentThreadToCpu(int index) {
+#if defined(__linux__)
+  const auto& allowed = ProcessCpuSet();
+  const int count = CPU_COUNT(&allowed);
+  SCHECK_GT(count, 0, IllegalState, "No CPUs in the process affinity mask");
+  int remaining = index % count;
+  int cpu = 0;
+  for (;; ++cpu) {
+    if (CPU_ISSET(cpu, &allowed) && remaining-- == 0) {
+      break;
+    }
+  }
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  RETURN_NOT_OK(STATUS_FROM_ERRNO_RV_FN_CALL(
+      pthread_setaffinity_np, pthread_self(), sizeof(set), &set));
+  tls_pinned_to_cpu = true;
+#endif
+  return Status::OK();
+}
+
 __thread Thread* Thread::tls_ = nullptr;
 
 Status StartThreadInstrumentation(const scoped_refptr<MetricEntity>& server_metrics,
@@ -908,6 +953,13 @@ Status Thread::TryStartThread(Thread* t) {
     RETURN_NOT_OK(STATUS_FROM_ERRNO_RV_FN_CALL(
         pthread_attr_setstacksize, &attr, FLAGS_min_thread_stack_size_bytes));
   }
+#if defined(__linux__)
+  if (tls_pinned_to_cpu) {
+    const auto& allowed = ProcessCpuSet();
+    RETURN_NOT_OK(STATUS_FROM_ERRNO_RV_FN_CALL(
+        pthread_attr_setaffinity_np, &attr, sizeof(allowed), &allowed));
+  }
+#endif
   RETURN_NOT_OK(STATUS_FROM_ERRNO_RV_FN_CALL(
       pthread_create, &t->thread_, &attr, &Thread::SuperviseThread, t));
   return Status::OK();

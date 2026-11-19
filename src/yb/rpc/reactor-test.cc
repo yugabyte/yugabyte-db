@@ -429,4 +429,41 @@ TEST_F(ReactorTest, PickShardForCallAvoidsBusyReactor) {
   ASSERT_OK(WaitFor([busy] { return busy->QueuedRunItems() == 0; }, 10s, "queue drained"));
 }
 
+#ifdef __linux__
+// Reactor i runs on the i-th allowed CPU only, and a thread it starts may run on all of them.
+TEST_F(ReactorTest, PinnedReactors) {
+  cpu_set_t allowed;
+  ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+  const int num_allowed = CPU_COUNT(&allowed);
+  auto builder = CreateMessengerBuilder("pinned", MakeMessengerOptions());
+  builder.set_num_reactors(3).set_pin_reactors_to_cpus(true);
+  AutoShutdownMessengerHolder messenger(ASSERT_RESULT(builder.Build()).release());
+  for (int r = 0; r != 3; ++r) {
+    cpu_set_t reactor_set;
+    cpu_set_t child_set;
+    CountDownLatch latch(1);
+    scoped_refptr<Thread> child;
+    messenger->reactor(r)->PostFunctor([&] {
+      CHECK_EQ(sched_getaffinity(0, sizeof(reactor_set), &reactor_set), 0);
+      CHECK_OK(Thread::Create("test", "pinned_child", [&child_set] {
+        CHECK_EQ(sched_getaffinity(0, sizeof(child_set), &child_set), 0);
+      }, &child));
+      latch.CountDown();
+    });
+    latch.Wait();
+    child->Join();
+    ASSERT_EQ(CPU_COUNT(&reactor_set), 1);
+    int expected_cpu = -1;
+    for (int cpu = 0, remaining = r % num_allowed; ; ++cpu) {
+      if (CPU_ISSET(cpu, &allowed) && remaining-- == 0) {
+        expected_cpu = cpu;
+        break;
+      }
+    }
+    ASSERT_TRUE(CPU_ISSET(expected_cpu, &reactor_set)) << "reactor " << r;
+    ASSERT_TRUE(CPU_EQUAL(&child_set, &allowed)) << "reactor " << r;
+  }
+}
+#endif
+
 } // namespace yb::rpc

@@ -425,6 +425,11 @@ void InitThreading();
 
 void SetThreadName(const std::string& name);
 
+// Pins the calling thread to the index-th CPU (modulo their count) of the CPUs the process was
+// allowed to run on when this was first called. Threads that a pinned thread starts through
+// yb::Thread get those CPUs back instead of inheriting the pin. Linux only; elsewhere a no-op.
+Status PinCurrentThreadToCpu(int index);
+
 void RenderAllThreadStacks(std::ostream& output);
 size_t CountManagedThreads();
 size_t CountStartedThreads();

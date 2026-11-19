@@ -73,6 +73,7 @@
 #include "yb/rpc/secure.h"
 #include "yb/rpc/secure_stream.h"
 #include "yb/rpc/service_if.h"
+#include "yb/rpc/thread_per_core.h"
 #include "yb/rpc/yb_rpc.h"
 
 #include "yb/server/async_client_initializer.h"
@@ -2585,6 +2586,7 @@ void TabletServer::InvalidatePgTableCache(
 }
 Status TabletServer::SetupMessengerBuilder(rpc::MessengerBuilder* builder) {
   RETURN_NOT_OK(DbServerBase::SetupMessengerBuilder(builder));
+  builder->set_pin_reactors_to_cpus(rpc::PinShardsToCpus());
 
 #ifdef __linux__
   builder->SetThreadPoolCgroupProvider([this](auto tag) { return PerDbCgroupProvider(tag); });

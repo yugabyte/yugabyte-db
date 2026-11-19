@@ -505,6 +505,9 @@ class Reactor {
 
   [[maybe_unused]] Cgroup* cgroup_ = nullptr;
 
+  // Index of the allowed CPU the reactor thread pins itself to, or -1.
+  const int pin_cpu_index_;
+
   ShardExecutor executor_{this};
 
   std::deque<RunItem> run_queue_ GUARDED_BY_REACTOR_THREAD;

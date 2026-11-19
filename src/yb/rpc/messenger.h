@@ -193,6 +193,16 @@ class MessengerBuilder {
     return system_med_cgroup_;
   }
 
+  // Pin reactor thread i to the i-th allowed CPU.
+  MessengerBuilder& set_pin_reactors_to_cpus(bool value) {
+    pin_reactors_to_cpus_ = value;
+    return *this;
+  }
+
+  bool pin_reactors_to_cpus() const {
+    return pin_reactors_to_cpus_;
+  }
+
  private:
   const std::string name_;
   CoarseMonoClock::Duration connection_keepalive_time_;
@@ -210,6 +220,7 @@ class MessengerBuilder {
   ThreadPoolCgroupProvider cgroup_provider_;
   Cgroup* system_high_cgroup_ = nullptr;
   Cgroup* system_med_cgroup_ = nullptr;
+  bool pin_reactors_to_cpus_ = false;
 };
 
 // A Messenger is a container for the reactor threads which run event loops for the RPC services.
