@@ -48,6 +48,10 @@ std::vector<std::string> ThreadPerCoreMethods(const std::string& service_name);
 // a thread-per-core messenger.
 Reactor* CurrentShard();
 
+// Whether outbound calls run their callbacks on a fiber of the shard that receives the response
+// rather than on a callback pool (--tserver_thread_per_core_callbacks_on_shard).
+bool OutboundCallbacksOnShard();
+
 // The shard to start the fiber of an inbound call that `receiving` read on: `receiving`, or a less
 // loaded shard when `receiving` has fallen behind (--tserver_thread_per_core_balance_margin).
 Reactor* PickShardForCall(Reactor* receiving);

@@ -51,6 +51,12 @@ DEFINE_RUNTIME_int32(tserver_thread_per_core_balance_margin, 2,
     "while other shards idle. 0 disables.");
 TAG_FLAG(tserver_thread_per_core_balance_margin, advanced);
 
+DEFINE_RUNTIME_bool(tserver_thread_per_core_callbacks_on_shard, false,
+    "With --tserver_thread_per_core, run the callback of every outbound call whose response "
+    "arrives on a shard (e.g. the client RPCs the tserver issues for PG sessions: Read, Write, "
+    "UpdateTransaction) on a fiber of that shard, instead of waking a callback pool thread.");
+TAG_FLAG(tserver_thread_per_core_callbacks_on_shard, advanced);
+
 namespace yb::rpc {
 
 namespace {
@@ -58,6 +64,10 @@ namespace {
 thread_local Reactor* current_shard = nullptr;
 
 } // namespace
+
+bool OutboundCallbacksOnShard() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_callbacks_on_shard;
+}
 
 Reactor* PickShardForCall(Reactor* receiving) {
   const int64_t margin = FLAGS_tserver_thread_per_core_balance_margin;

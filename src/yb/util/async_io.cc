@@ -14,18 +14,50 @@
 #include "yb/util/async_io.h"
 
 #include <fcntl.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <utility>
 
 #include "yb/util/coro/fiber_wait.h"
+#include "yb/util/flags.h"
+
+DEFINE_RUNTIME_bool(fiber_file_read_try_nowait, true,
+    "On a thread-per-core shard, try a file read with RWF_NOWAIT first, so a read the page cache "
+    "can serve returns at once instead of parking the fiber until the shard's next io_uring "
+    "submission. Reads that would block still go through io_uring.");
+TAG_FLAG(fiber_file_read_try_nowait, advanced);
 
 namespace yb {
 
 namespace {
 
 thread_local AsyncIoBackend* current_async_io = nullptr;
+
+// Cleared the first time the kernel or file system rejects RWF_NOWAIT for a read.
+std::atomic<bool> nowait_reads_supported{true};
+
+// The read's result if the page cache served it without blocking, or -EAGAIN.
+int64_t TryReadNoWait(int fd, void* buffer, size_t length, uint64_t offset) {
+#if defined(RWF_NOWAIT)
+  if (FLAGS_fiber_file_read_try_nowait && nowait_reads_supported.load(std::memory_order_relaxed)) {
+    iovec iov{.iov_base = buffer, .iov_len = length};
+    ssize_t result;
+    do {
+      result = ::preadv2(fd, &iov, 1, static_cast<off_t>(offset), RWF_NOWAIT);
+    } while (result < 0 && errno == EINTR);
+    if (result >= 0) {
+      return result;
+    }
+    if (errno == EOPNOTSUPP || errno == EINVAL || errno == ENOSYS) {
+      nowait_reads_supported.store(false, std::memory_order_relaxed);
+    }
+  }
+#endif
+  return -EAGAIN;
+}
 
 int64_t ResultOrErrno(int64_t result) {
   return result < 0 ? -static_cast<int64_t>(errno) : result;
@@ -80,6 +112,13 @@ int64_t RunFileIo(
     AsyncIoOp op, int fd, void* buffer, const iovec* iov, size_t length, uint64_t offset) {
   auto* backend = CurrentAsyncIo();
   if (backend && coro::OnFiber()) {
+    if (op == AsyncIoOp::kRead) {
+      // A short read here (part of the range cached) is fine: callers loop for the rest.
+      auto result = TryReadNoWait(fd, buffer, length, offset);
+      if (result != -EAGAIN) {
+        return result;
+      }
+    }
     FiberIoRequest request;
     FillRequest(&request, op, fd, buffer, iov, length, offset);
     request.token_ = coro::NewFiberWaitToken();

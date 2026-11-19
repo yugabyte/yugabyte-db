@@ -47,6 +47,7 @@
 #include "yb/rpc/remote_method.h"
 #include "yb/rpc/rpc_controller.h"
 #include "yb/rpc/rpc_header.pb.h"
+#include "yb/rpc/thread_per_core.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
@@ -222,7 +223,8 @@ void Proxy::AsyncRemoteCall(
       context_->rpc_metrics(), std::move(callback),
       GetCallbackThreadPool(force_run_callback_on_reactor, controller->invoke_callback_mode()),
       send_metadata ? context_->metadata_serializer_factory() : nullptr));
-  controller->call_->set_callback_on_shard_fiber(controller->callback_on_shard_fiber());
+  controller->call_->set_callback_on_shard_fiber(
+      controller->callback_on_shard_fiber() || OutboundCallbacksOnShard());
   if (!PrepareCall(req, controller)) {
     return;
   }
