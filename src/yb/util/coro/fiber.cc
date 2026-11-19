@@ -18,19 +18,34 @@
 
 #include <algorithm>
 #include <map>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "yb/util/coro/fiber_lock.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
+#include "yb/util/stack_trace.h"
 #include "yb/util/status.h"
 #include "yb/util/trace.h"
 
 DEFINE_RUNTIME_uint32(fiber_lock_yield_us, 200,
     "How long LockOnFiber keeps yielding the fiber to its shard, retrying the mutex each time it "
     "comes back, before it sleeps the fiber with backoff. 0 goes straight to sleeping.");
+
+DEFINE_RUNTIME_uint32(fiber_park_profile_every_n, 0,
+    "Samples every Nth fiber park on each thread: where the fiber parked (its stack) and how long "
+    "it stayed parked. Every --fiber_park_profile_report_s seconds the sites with the most parked "
+    "time are logged. 0 disables.");
+TAG_FLAG(fiber_park_profile_every_n, advanced);
+
+DEFINE_RUNTIME_uint32(fiber_park_profile_report_s, 60,
+    "How often the fiber park profile (--fiber_park_profile_every_n) is logged and reset.");
+TAG_FLAG(fiber_park_profile_report_s, advanced);
 
 DEFINE_NON_RUNTIME_uint64(fiber_stack_size_kb, 512,
     "Stack size of the fibers that run request handlers on thread-per-core shards.");
@@ -587,6 +602,91 @@ bool FiberWaitToken::Wake() {
   return true;
 }
 
+namespace {
+
+// Where sampled fiber parks happened and how long they lasted (--fiber_park_profile_every_n).
+class ParkProfile {
+ public:
+  static ParkProfile& Instance() {
+    static ParkProfile* instance = new ParkProfile();
+    return *instance;
+  }
+
+  void Record(const StackTrace& stack, std::chrono::steady_clock::duration parked) {
+    const auto ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(parked).count());
+    std::lock_guard lock(mutex_);
+    auto& site = sites_[std::string(stack.as_string_view())];
+    if (site.count == 0) {
+      site.stack = stack;
+    }
+    ++site.count;
+    site.total_ns += ns;
+    site.max_ns = std::max(site.max_ns, ns);
+    if (!reporter_started_) {
+      reporter_started_ = true;
+      std::thread([this] { ReportLoop(); }).detach();
+    }
+  }
+
+ private:
+  struct Site {
+    StackTrace stack;
+    uint64_t count = 0;
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+  };
+
+  void ReportLoop() {
+    for (;;) {
+      const auto interval = std::max<uint32_t>(FLAGS_fiber_park_profile_report_s, 1);
+      std::this_thread::sleep_for(std::chrono::seconds(interval));
+      std::unordered_map<std::string, Site> sites;
+      {
+        std::lock_guard lock(mutex_);
+        sites.swap(sites_);
+      }
+      if (sites.empty()) {
+        continue;
+      }
+      std::vector<const Site*> sorted;
+      uint64_t total_count = 0;
+      uint64_t total_ns = 0;
+      for (const auto& [_, site] : sites) {
+        sorted.push_back(&site);
+        total_count += site.count;
+        total_ns += site.total_ns;
+      }
+      std::sort(sorted.begin(), sorted.end(), [](const Site* lhs, const Site* rhs) {
+        return lhs->total_ns > rhs->total_ns;
+      });
+      const auto every_n = std::max<uint32_t>(FLAGS_fiber_park_profile_every_n, 1);
+      std::string out = Format(
+          "Fiber park profile over $0 s, 1 in $1 parks sampled: $2 samples at $3 sites, $4 ms "
+          "parked in total\n",
+          interval, every_n, total_count, sites.size(), total_ns / 1000000);
+      constexpr size_t kMaxSites = 30;
+      for (size_t i = 0; i != std::min(sorted.size(), kMaxSites); ++i) {
+        const auto& site = *sorted[i];
+        out += Format(
+            "#$0 samples=$1 ($2%) parked_ms=$3 ($4%) mean_us=$5 max_us=$6\n$7\n", i + 1,
+            site.count, site.count * 100 / total_count, site.total_ns / 1000000,
+            total_ns ? site.total_ns * 100 / total_ns : 0, site.total_ns / site.count / 1000,
+            site.max_ns / 1000, site.stack.Symbolize());
+      }
+      LOG(INFO) << out;
+    }
+  }
+
+  std::mutex mutex_;
+  std::unordered_map<std::string, Site> sites_;
+  bool reporter_started_ = false;
+};
+
+thread_local uint32_t park_sample_counter = 0;
+
+} // namespace
+
 bool ParkFiber(const FiberWaitTokenPtr& token, std::chrono::steady_clock::time_point deadline) {
   auto* fiber = current_fiber;
   CHECK(fiber != nullptr) << "ParkFiber called off a fiber";
@@ -610,11 +710,24 @@ bool ParkFiber(const FiberWaitTokenPtr& token, std::chrono::steady_clock::time_p
     timer_armed = true;
   }
 
+  const auto profile_every_n = FLAGS_fiber_park_profile_every_n;
+  const bool profiled = profile_every_n && ++park_sample_counter % profile_every_n == 0;
+  StackTrace park_stack;
+  std::chrono::steady_clock::time_point park_start;
+  if (profiled) {
+    park_stack.Collect(/* skip_frames= */ 1);
+    park_start = std::chrono::steady_clock::now();
+  }
+
   // A wake that belonged to an earlier park (its token was woken just before that park returned)
   // can resume the fiber once more; only this token's wake or timeout ends the park.
   do {
     FiberAccess::SwitchOut(fiber);
   } while (!token->woken());
+
+  if (profiled) {
+    ParkProfile::Instance().Record(park_stack, std::chrono::steady_clock::now() - park_start);
+  }
 
   if (timer_armed) {
     fiber_timers.erase(timer);
