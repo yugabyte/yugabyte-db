@@ -476,6 +476,7 @@ extern void read_nondefault_variables(void);
 #endif
 
 extern void YbSetParallelWorker();
+extern bool YbDbAdminCanSetRoleSetting(const char *name);
 
 /* GUC serialization */
 extern Size EstimateGUCStateSpace(void);
