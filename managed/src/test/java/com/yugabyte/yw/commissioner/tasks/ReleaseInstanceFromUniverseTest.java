@@ -244,7 +244,7 @@ public class ReleaseInstanceFromUniverseTest extends CommissionerBaseTest {
         .thenReturn(List.of(new ServerInfo("ts-uuid", node.cloudInfo.private_ip, 9100, false, "")));
     when(mockClient.listTabletServers()).thenReturn(listResponse);
     when(mockClient.removeTabletServer("ts-uuid"))
-        .thenReturn(new RemoveTabletServerResponse(0, "", null));
+        .thenReturn(new RemoveTabletServerResponse(0, ""));
     setDumpEntitiesMock(defaultUniverse, DEFAULT_NODE_NAME, false);
     when(mockClient.getLeaderMasterHostAndPort())
         .thenReturn(HostAndPort.fromParts(node.cloudInfo.private_ip, node.masterRpcPort));

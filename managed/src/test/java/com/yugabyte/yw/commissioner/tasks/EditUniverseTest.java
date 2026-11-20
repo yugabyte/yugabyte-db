@@ -2752,7 +2752,7 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
       when(listResponse.getTabletServersList()).thenReturn(addedTservers);
       when(mockClient.listTabletServers()).thenReturn(listResponse);
       when(mockClient.removeTabletServer(anyString()))
-          .thenReturn(new RemoveTabletServerResponse(0, "", null));
+          .thenReturn(new RemoveTabletServerResponse(0, ""));
       stubNodeManagerOkWithInstancesPresent();
       clearAbortOrPausePositions();
 

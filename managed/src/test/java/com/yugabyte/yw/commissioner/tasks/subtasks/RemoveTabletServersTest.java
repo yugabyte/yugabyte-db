@@ -31,6 +31,7 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import java.lang.reflect.Constructor;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
@@ -42,6 +43,7 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.WireProtocol.AppStatusPB;
 import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.ListTabletServersResponse;
+import org.yb.client.MasterErrorException;
 import org.yb.client.RemoveTabletServerResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterTypes.MasterErrorPB;
@@ -106,10 +108,12 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   }
 
   private static RemoveTabletServerResponse ok() {
-    return new RemoveTabletServerResponse(0, "master", null);
+    return new RemoveTabletServerResponse(0, "master");
   }
 
-  private static RemoveTabletServerResponse refused(MasterErrorPB.Code code, String message) {
+  // The client throws a master refusal; its constructor is package-private.
+  private static MasterErrorException refused(MasterErrorPB.Code code, String message)
+      throws Exception {
     MasterErrorPB error =
         MasterErrorPB.newBuilder()
             .setCode(code)
@@ -119,10 +123,13 @@ public class RemoveTabletServersTest extends FakeDBApplication {
                     .setMessage(message)
                     .build())
             .build();
-    return new RemoveTabletServerResponse(0, "master", error);
+    Constructor<MasterErrorException> constructor =
+        MasterErrorException.class.getDeclaredConstructor(String.class, MasterErrorPB.class);
+    constructor.setAccessible(true);
+    return constructor.newInstance("master", error);
   }
 
-  private static RemoveTabletServerResponse refused(String message) {
+  private static MasterErrorException refused(String message) throws Exception {
     return refused(MasterErrorPB.Code.UNKNOWN_ERROR, message);
   }
 
@@ -182,7 +189,7 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   public void testNotFoundCountsAsRemoved() throws Exception {
     mockServers(server(UUID_A, "10.0.0.1"));
     when(mockClient.removeTabletServer(UUID_A))
-        .thenReturn(refused(MasterErrorPB.Code.TABLET_SERVER_NOT_FOUND, "not found"));
+        .thenThrow(refused(MasterErrorPB.Code.TABLET_SERVER_NOT_FOUND, "not found"));
 
     run(universe, node);
 
@@ -194,8 +201,8 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   public void testRetriesLiveAndLeaseRefusals() throws Exception {
     mockServers(server(UUID_A, "10.0.0.1"));
     when(mockClient.removeTabletServer(UUID_A))
-        .thenReturn(refused("Cannot remove tablet server tserver-a because it is live"))
-        .thenReturn(
+        .thenThrow(refused("Cannot remove tablet server tserver-a because it is live"))
+        .thenThrow(
             refused(
                 "Cannot remove tablet server tserver-a because it may still hold a"
                     + " xCluster-guarded information lease"))
@@ -223,7 +230,7 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   public void testOtherRefusalIsNotRetried() throws Exception {
     mockServers(server(UUID_A, "10.0.0.1"));
     when(mockClient.removeTabletServer(UUID_A))
-        .thenReturn(refused("Cannot remove tablet server tserver-a because it is hosting tablet"));
+        .thenThrow(refused("Cannot remove tablet server tserver-a because it is hosting tablet"));
 
     run(universe, node);
 
@@ -236,7 +243,7 @@ public class RemoveTabletServersTest extends FakeDBApplication {
     setTimeout(Duration.ZERO);
     mockServers(server(UUID_A, "10.0.0.1"));
     when(mockClient.removeTabletServer(UUID_A))
-        .thenReturn(refused("Cannot remove tablet server tserver-a because it is live"));
+        .thenThrow(refused("Cannot remove tablet server tserver-a because it is live"));
 
     run(universe, node);
 

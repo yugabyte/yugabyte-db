@@ -725,7 +725,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
         .thenReturn(List.of(new ServerInfo("ts-uuid", removedPodIp, 9100, false, "")));
     when(mockClient.listTabletServers()).thenReturn(listResponse);
     when(mockClient.removeTabletServer("ts-uuid"))
-        .thenReturn(new RemoveTabletServerResponse(0, "", null));
+        .thenReturn(new RemoveTabletServerResponse(0, ""));
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
     taskParams.expectedUniverseVersion = 2;

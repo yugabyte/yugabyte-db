@@ -33,7 +33,6 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.yb.client.MasterErrorException;
-import org.yb.client.RemoveTabletServerResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterTypes.MasterErrorPB;
 import org.yb.util.ServerInfo;
@@ -211,19 +210,17 @@ public class RemoveTabletServers extends UniverseTaskBase {
 
   // Returns null when the tserver is removed or already gone, else the master's refusal.
   private String removeTabletServer(YBClientApi client, String uuid) throws Exception {
-    MasterErrorPB error;
     try {
-      RemoveTabletServerResponse response = client.removeTabletServer(uuid);
-      error = response.getError();
+      client.removeTabletServer(uuid);
+      return null;
     } catch (MasterErrorException e) {
       if (e.error == null) {
         throw e;
       }
-      error = e.error;
+      if (e.error.getCode() == MasterErrorPB.Code.TABLET_SERVER_NOT_FOUND) {
+        return null;
+      }
+      return e.error.getStatus().getMessage();
     }
-    if (error == null || error.getCode() == MasterErrorPB.Code.TABLET_SERVER_NOT_FOUND) {
-      return null;
-    }
-    return error.getStatus().getMessage();
   }
 }
