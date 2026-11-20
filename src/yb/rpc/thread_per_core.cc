@@ -79,7 +79,7 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_outbound_on_own_shard, true,
     "response then also comes back to the issuing shard.");
 TAG_FLAG(tserver_thread_per_core_outbound_on_own_shard, advanced);
 
-DEFINE_RUNTIME_bool(tserver_thread_per_core_local_calls_on_shard, false,
+DEFINE_RUNTIME_bool(tserver_thread_per_core_local_calls_on_shard, true,
     "With --tserver_thread_per_core, run a thread-per-core method called locally from off the "
     "shards (e.g. a PG session's read of a tablet led by this tserver) on a fiber of the less loaded "
     "of two random shards, and its callback on that shard, instead of on service and callback pool "
@@ -93,14 +93,14 @@ DEFINE_NON_RUNTIME_string(tserver_thread_per_core_urgent_methods, "",
     "with the Raft methods urgent, benchmark throughput fell from about 900 to 565 records/s.");
 TAG_FLAG(tserver_thread_per_core_urgent_methods, advanced);
 
-DEFINE_RUNTIME_bool(tserver_thread_per_core_wal_on_shard, false,
+DEFINE_RUNTIME_bool(tserver_thread_per_core_wal_on_shard, true,
     "With --tserver_thread_per_core, a WAL append submitted on a shard, when the tablet's appender "
     "is idle, is written (page cache write and callbacks) by a task posted to that shard instead of "
     "by an append pool thread, which had to be woken and then preempted the shard. Background "
     "fsync stays on the log sync threads. Read when the tablet's log is opened.");
 TAG_FLAG(tserver_thread_per_core_wal_on_shard, advanced);
 
-DEFINE_RUNTIME_bool(tserver_thread_per_core_tablet_strand_on_shard, false,
+DEFINE_RUNTIME_bool(tserver_thread_per_core_tablet_strand_on_shard, true,
     "With --tserver_thread_per_core, a tablet's own strand (intent apply and removal after a "
     "transaction commits, aborted-intent cleanup, transaction metadata writes) is drained on a "
     "shard fiber instead of by a service pool thread: on the shard that enqueued the first task, or "
