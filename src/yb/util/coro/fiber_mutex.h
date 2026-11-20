@@ -30,22 +30,22 @@ namespace yb::coro {
 // handover). Off fibers it blocks the thread like `Mutex`. Every unlock must go through unlock(),
 // so lock it through std::unique_lock<BasicFiberMutex>, never through the inner mutex.
 template <class Mutex>
-class BasicFiberMutex {
+class CAPABILITY("mutex") BasicFiberMutex {
  public:
   using SteadyTimePoint = std::chrono::steady_clock::time_point;
 
-  void lock() NO_THREAD_SAFETY_ANALYSIS {
+  void lock() ACQUIRE() NO_THREAD_SAFETY_ANALYSIS {
     if (!mutex_.try_lock()) {
       LockSlow(SteadyTimePoint::max());
     }
   }
 
-  bool try_lock() NO_THREAD_SAFETY_ANALYSIS { return mutex_.try_lock(); }
+  bool try_lock() TRY_ACQUIRE(true) NO_THREAD_SAFETY_ANALYSIS { return mutex_.try_lock(); }
 
   // Returns false if `deadline` passed first. Off fibers, needs a timed `Mutex`.
   template <class Clock, class Duration>
   bool try_lock_until(const std::chrono::time_point<Clock, Duration>& deadline)
-      NO_THREAD_SAFETY_ANALYSIS {
+      TRY_ACQUIRE(true) NO_THREAD_SAFETY_ANALYSIS {
     if (mutex_.try_lock()) {
       return true;
     }
@@ -57,7 +57,7 @@ class BasicFiberMutex {
                         deadline - Clock::now()));
   }
 
-  void unlock() NO_THREAD_SAFETY_ANALYSIS {
+  void unlock() RELEASE() NO_THREAD_SAFETY_ANALYSIS {
     mutex_.unlock();
     // Pairs with a waiter registering before its last try_lock: either that try_lock finds the
     // mutex free or this finds the waiter.

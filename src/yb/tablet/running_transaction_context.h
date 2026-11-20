@@ -30,6 +30,7 @@
 #include "yb/tablet/transaction_intent_applier.h"
 #include "yb/tablet/transaction_participant.h"
 
+#include "yb/util/coro/fiber_mutex.h"
 #include "yb/util/delayer.h"
 #include "yb/util/math_util.h"
 #include "yb/util/shared_lock.h"
@@ -105,7 +106,9 @@ class RunningTransactionContext {
   TransactionParticipantContext& participant_context_;
   TransactionIntentApplier& applier_;
   int64_t request_serial_ = 0;
-  std::mutex mutex_;
+  // Fiber-aware: on a thread-per-core shard a contended lock parks the fiber instead of blocking
+  // the shard's thread, so a slow holder does not stall every other call the shard serves.
+  coro::FiberMutex mutex_;
 
   // Used only in tests.
   Delayer delayer_;

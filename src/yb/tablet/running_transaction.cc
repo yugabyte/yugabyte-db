@@ -121,7 +121,7 @@ void RunningTransaction::Aborted() {
 }
 
 void RunningTransaction::RequestStatusAt(const StatusRequest& request,
-                                         std::unique_lock<std::mutex>* lock) {
+                                         std::unique_lock<coro::FiberMutex>* lock) {
   DCHECK_LE(request.global_limit_ht, HybridTime::kMax);
   DCHECK_LE(request.read_ht, request.global_limit_ht);
 
@@ -179,7 +179,7 @@ Status RunningTransaction::CheckAborted() const {
 
 void RunningTransaction::Abort(client::YBClient* client,
                                TransactionStatusCallback callback,
-                               std::unique_lock<std::mutex>* lock) {
+                               std::unique_lock<coro::FiberMutex>* lock) {
   if (last_known_status_ == TransactionStatus::ABORTED ||
       last_known_status_ == TransactionStatus::COMMITTED) {
     // Transaction is already in final state, so no reason to send abort request.
@@ -397,7 +397,7 @@ void RunningTransaction::DoStatusReceived(const TabletId& status_tablet,
   HybridTime coordinator_safe_time;
   {
     MinRunningNotifier min_running_notifier(&context_.applier_);
-    std::unique_lock<std::mutex> lock(context_.mutex_);
+    std::unique_lock lock(context_.mutex_);
     auto closing_status = context_.CheckClosing();
     if (!closing_status.ok() || (!ok && !deleted)) {
       status_waiters_.swap(status_waiters);

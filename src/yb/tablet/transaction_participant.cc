@@ -357,8 +357,8 @@ class TransactionParticipant::Impl
 
     {
       UniqueLock lock(mutex_);
-      WaitOnConditionVariable(
-          &requests_completed_cond_, &lock,
+      requests_completed_cond_.wait(
+          GetLockForCondition(lock),
           [this] NO_THREAD_SAFETY_ANALYSIS { return running_requests_.empty(); });
       running_requests_closed_ = true;
 
@@ -549,7 +549,7 @@ class TransactionParticipant::Impl
 
     if (pb.has_isolation()) {
       auto metadata = VERIFY_RESULT(TransactionMetadata::FromPB(pb));
-      std::unique_lock<std::mutex> lock(mutex_);
+      std::unique_lock lock(mutex_);
       auto it = transactions_.find(metadata.transaction_id);
       if (it != transactions_.end()) {
         RETURN_NOT_OK((**it).CheckAborted());
@@ -704,7 +704,7 @@ class TransactionParticipant::Impl
   }
 
   OpId GetLatestCheckPoint() EXCLUDES(mutex_) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return GetLatestCheckPointUnlocked();
   }
 
@@ -724,7 +724,7 @@ class TransactionParticipant::Impl
   }
 
   HybridTime GetMinStartHTCDCUnstreamedTxns() EXCLUDES(mutex_) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return GetMinStartHTCDCUnstreamedTxnsUnlocked();
   }
 
@@ -1316,7 +1316,7 @@ class TransactionParticipant::Impl
               current_next_check_min_running,
               now + 1ms * FLAGS_transaction_min_running_check_interval_ms,
               std::memory_order_acq_rel)) {
-        std::unique_lock<std::mutex> lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (transactions_.empty()) {
           return HybridTime::kMax;
         }
@@ -1355,7 +1355,7 @@ class TransactionParticipant::Impl
 
   void WaitMinRunningHybridTime(HybridTime ht) {
     MinRunningNotifier min_running_notifier(&applier_);
-    std::unique_lock<std::mutex> lock(mutex_);
+    std::unique_lock lock(mutex_);
     waiting_for_min_running_ht_ = ht;
     CheckMinRunningHybridTimeSatisfiedUnlocked(&min_running_notifier);
   }
@@ -1427,7 +1427,7 @@ class TransactionParticipant::Impl
         resolver.Shutdown();
       });
       {
-        std::lock_guard <std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (recheck_ids.empty() && committed_ids.empty()) {
           // First step, check all transactions.
           for (const auto& transaction : transactions_) {
@@ -2196,7 +2196,7 @@ class TransactionParticipant::Impl
       return res;
     }
 
-    std::unique_lock<std::mutex> lock;
+    std::unique_lock<coro::FiberMutex> lock;
     Transactions::const_iterator iterator = UninitializedIterator();
     Status deadlock_status = Status::OK();
 
@@ -2220,7 +2220,7 @@ class TransactionParticipant::Impl
     Status deadlock_status;
     OpId latest_checkpoint;
     {
-      UniqueLock<std::mutex> lock(mutex_);
+      UniqueLock<coro::FiberMutex> lock(mutex_);
       auto it = transactions_.find(id);
       if (it != transactions_.end()) {
         if (FLAGS_consistent_restore &&
@@ -3061,7 +3061,7 @@ class TransactionParticipant::Impl
   // record time in the SST file is earlier than this value.
   HybridTime min_start_ht_cdc_unstreamed_txns_ GUARDED_BY(mutex_) = HybridTime::kInvalid;
 
-  std::condition_variable requests_completed_cond_;
+  std::condition_variable_any requests_completed_cond_;
 
   std::unique_ptr<docdb::WaitQueue> wait_queue_;
 

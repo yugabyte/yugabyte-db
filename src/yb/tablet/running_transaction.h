@@ -25,6 +25,7 @@
 #include "yb/tserver/tserver_fwd.h"
 
 #include "yb/util/bitmap.h"
+#include "yb/util/coro/fiber_mutex.h"
 #include "yb/util/operation_counter.h"
 #include "yb/util/status_format.h"
 
@@ -104,14 +105,14 @@ class RunningTransaction : public std::enable_shared_from_this<RunningTransactio
       size_t batch_idx, boost::container::small_vector_base<uint8_t>* encoded_replicated_batches);
   void BatchReplicated(const TransactionalBatchData& value);
   void RequestStatusAt(const StatusRequest& request,
-                       std::unique_lock<std::mutex>* lock);
+                       std::unique_lock<coro::FiberMutex>* lock);
   bool WasAborted() const;
   Status CheckAborted() const;
   void Aborted();
 
   void Abort(client::YBClient* client,
              TransactionStatusCallback callback,
-             std::unique_lock<std::mutex>* lock);
+             std::unique_lock<coro::FiberMutex>* lock);
 
   Status CheckPromotionAllowed() {
     if (last_known_status_ == TransactionStatus::ABORTED) {
