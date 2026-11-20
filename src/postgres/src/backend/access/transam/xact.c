@@ -72,6 +72,7 @@
 #include "utils/timestamp.h"
 
 /* YB includes */
+#include "executor/ybRowModification.h"
 #include "pg_yb_utils.h"
 #include "tcop/tcopprot.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
@@ -2411,6 +2412,7 @@ YBCRestartWriteTransaction()
 	currentCommandId = FirstCommandId;
 	currentCommandIdUsed = false;
 	YbResetWriteCommandId();
+	YbResetRowModifications();
 }
 
 /*
