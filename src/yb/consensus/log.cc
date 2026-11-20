@@ -509,7 +509,9 @@ Log::Appender::Appender(Log* log, ThreadPool* append_thread_pool)
           MonoDelta::FromMilliseconds(FLAGS_taskstream_queue_max_wait_ms))),
       wait_state_(ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>()) {
   if (rpc::WalOnShard()) {
-    task_stream_->set_drain_executor_picker([] { return rpc::CurrentShardExecutor(); });
+    task_stream_->set_drain_executor_picker([log] {
+      return log->AppendMayBlock() ? nullptr : rpc::CurrentShardExecutor();
+    });
   }
   if (wait_state_) {
     wait_state_->set_root_request_id(yb::Uuid::Generate());
@@ -1161,9 +1163,17 @@ Status Log::DoAppend(LogEntryBatch* entry_batch, SkipWalWrite skip_wal_write) {
         }
       }
     } else if (allocation_state() == SegmentAllocationState::kAllocationFinished) {
-      RETURN_NOT_OK(RollOver());
-      // Rollover prevents potential overflow.
-      segment_will_overflow = false;
+      // On a thread-per-core shard the roll and its fsync wait for a drain on the append pool,
+      // which AppendMayBlock() makes the next one; meanwhile the segment overflows, as it does
+      // while the allocation runs, up to a bound.
+      constexpr uint64_t kMaxShardRollDeferralBytes = 8_MB;
+      if (!rpc::CurrentShardExecutor() ||
+          static_cast<uint64_t>(active_segment_->Size()) >=
+              cur_max_segment_size_ + kMaxShardRollDeferralBytes) {
+        RETURN_NOT_OK(RollOver());
+        // Rollover prevents potential overflow.
+        segment_will_overflow = false;
+      }
     } else if (allocation_state() == SegmentAllocationState::kAllocationFailed) {
       auto alloc_status = allocation_status_.Get();
       LOG_WITH_PREFIX(ERROR)
@@ -1623,12 +1633,25 @@ Status Log::Sync() {
       break;
     }
     case SyncType::kForceFsync: {
+      // A thread-per-core shard must not block in fsync (nor wait for a background one on
+      // active_segment_mutex_): the log-sync pool does it. AppendMayBlock() keeps drains that start
+      // with an fsync due off shards, so this only covers a drain that crossed the limit midway.
+      if (!durable_wal_write_ && rpc::CurrentShardExecutor()) {
+        SubmitBackgroundSync();
+        break;
+      }
       RETURN_NOT_OK(DoSync(last_appended_entry_op_id_));
       break;
     }
   }
 
   return UpdateSegmentReadableOffset();
+}
+
+bool Log::AppendMayBlock() {
+  return durable_wal_write_ ||
+         allocation_state() != SegmentAllocationState::kAllocationNotStarted ||
+         FindSyncType() == SyncType::kForceFsync;
 }
 
 Status Log::UpdateSegmentReadableOffset() {

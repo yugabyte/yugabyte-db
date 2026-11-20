@@ -619,6 +619,12 @@ class Log : public RefCountedThreadSafe<Log> {
   // current unsynced data. Return value is one among kNoSync, kAsyncFsync, kForceFsync.
   SyncType FindSyncType();
 
+  // With the append drain on thread-per-core shards (--tserver_thread_per_core_wal_on_shard),
+  // whether the next appends may block their thread in fsync: a segment roll (it syncs the segment
+  // it closes, slow while a RocksDB flush keeps the disk busy) or an fsync that is due in line.
+  // Such a drain runs on the append pool instead, since a blocked shard stalls every call it serves.
+  bool AppendMayBlock();
+
   // DoSync flushes the dirty log segment data to disk by executing fsync on the current active log
   // segment file. It is called either from the background log-sync threadpool maintained at tserver
   // level or in-line with the critical path from ::Sync() function.
