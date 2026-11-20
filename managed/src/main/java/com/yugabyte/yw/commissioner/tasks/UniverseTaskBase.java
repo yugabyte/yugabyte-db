@@ -5771,7 +5771,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion)) {
       return;
     }
-    SubTaskGroup subTaskGroup = createSubTaskGroup("RemoveTabletServers");
+    SubTaskGroup subTaskGroup = createSubTaskGroup("RemoveTabletServers", subTaskGroupType);
     RemoveTabletServers.Params params = new RemoveTabletServers.Params();
     params.setUniverseUUID(universe.getUniverseUUID());
     params.nodes = new ArrayList<>(nodes);
@@ -5779,7 +5779,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     task.initialize(params);
     subTaskGroup.addSubTask(task);
     getRunnableTask().addSubTaskGroup(subTaskGroup);
-    subTaskGroup.setSubTaskGroupType(subTaskGroupType);
   }
 
   /**

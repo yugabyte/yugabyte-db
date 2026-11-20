@@ -66,10 +66,10 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
         getName(),
         universe.getMasterAddresses(),
         expected);
-    Set<String> missing = new HashSet<>(expected);
-    if (missing.isEmpty()) {
+    if (expected.isEmpty()) {
       return;
     }
+    Set<String> missing = new HashSet<>(expected);
     int numTries = 1;
     long start = System.currentTimeMillis();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {

@@ -22,7 +22,6 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -31,7 +30,6 @@ import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
 import org.yb.client.MasterErrorException;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterTypes.MasterErrorPB;
@@ -50,7 +48,11 @@ public class RemoveTabletServers extends UniverseTaskBase {
   public static final String MIN_VERSION_REMOVE_TSERVER_STABLE = "2025.1.0.0-b1";
   public static final String MIN_VERSION_REMOVE_TSERVER_PREVIEW = "2.25.1.0-b1";
 
-  // Refusals that clear on their own once the master has gone long enough without a heartbeat.
+  // Refusals that clear on their own without a heartbeat from the tserver. The master stops
+  // treating
+  // it as live after tserver_unresponsive_timeout_ms (60 s by default). Masters that hold
+  // xCluster-guarded leases release the lease after xcluster_guarded_lease_duration_ms (120 s by
+  // default) plus twice the maximum clock skew.
   private static final List<String> RETRYABLE_REFUSALS =
       List.of("because it is live", "xCluster-guarded information lease");
 
@@ -145,12 +147,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
             e.getMessage());
         continue;
       }
-      Set<String> ips = new HashSet<>(Util.getNodeIps(node));
-      // Falls back to the universe's copy of the node when the given one has no private IP.
-      String privateIp = Util.getNodeIp(universe, node);
-      if (StringUtils.isNotBlank(privateIp)) {
-        ips.add(privateIp);
-      }
+      Set<String> ips = Util.getNodeIps(node);
       if (!ips.isEmpty()) {
         nodeIps.put(node.getNodeName(), ips);
       }
@@ -169,9 +166,10 @@ public class RemoveTabletServers extends UniverseTaskBase {
 
   /**
    * Tries to remove every registry entry whose reported host is one of the node's IPs. An IP reused
-   * from an earlier tserver can match more than one entry. Returns false when the node needs
-   * another try: the master refused an entry for a reason that clears with time, or the call
-   * failed.
+   * from an earlier tserver can match more than one entry. Returns true when the node is finished:
+   * each entry was removed, was already gone, or was refused for a reason that does not clear with
+   * time (logged; the entry stays). Returns false when the node needs another try: the master
+   * refused an entry for a reason that clears with time, or the call failed.
    */
   private boolean tryRemove(
       YBClientApi client, String nodeName, Set<String> ips, List<ServerInfo> servers) {
