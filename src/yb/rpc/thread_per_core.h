@@ -95,6 +95,10 @@ Reactor* PickShardForCall(Reactor* receiving);
 // thread (--tserver_thread_per_core_wal_on_shard).
 bool WalOnShard();
 
+// Whether a tablet peer's strand is drained on shard fibers
+// (--tserver_thread_per_core_tablet_strand_on_shard).
+bool TabletStrandOnShard();
+
 // The executor of the shard running the calling thread, or nullptr.
 coro::Executor* CurrentShardExecutor();
 

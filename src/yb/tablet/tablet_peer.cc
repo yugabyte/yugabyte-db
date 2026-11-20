@@ -60,6 +60,7 @@
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/periodic.h"
+#include "yb/rpc/thread_per_core.h"
 
 #include "yb/tablet/operations/change_auto_flags_config_operation.h"
 #include "yb/tablet/operations/change_metadata_operation.h"
@@ -276,7 +277,13 @@ Status TabletPeer::InitTabletPeer(
 
     service_thread_pool_holder_ = std::move(service_pool);
     service_thread_pool_.store(service_thread_pool_holder_.get(), std::memory_order_release);
-    strand_.reset(new rpc::Strand(service_thread_pool_holder_.get()));
+    auto strand = std::make_unique<rpc::Strand>(service_thread_pool_holder_.get());
+    if (rpc::TabletStrandOnShard()) {
+      strand->set_run_on_shard_fiber(true, /* urgent= */ false, [messenger] {
+        return rpc::PickLessLoadedShardExecutor(*messenger);
+      });
+    }
+    strand_.reset(strand.release());
     messenger_ = messenger;
 
     tablet_->SetCleanupPool(snapshot_cleanup_pool, &messenger_->scheduler());

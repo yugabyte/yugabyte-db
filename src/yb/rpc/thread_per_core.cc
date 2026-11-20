@@ -100,6 +100,13 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_wal_on_shard, false,
     "fsync stays on the log sync threads. Read when the tablet's log is opened.");
 TAG_FLAG(tserver_thread_per_core_wal_on_shard, advanced);
 
+DEFINE_RUNTIME_bool(tserver_thread_per_core_tablet_strand_on_shard, false,
+    "With --tserver_thread_per_core, a tablet's own strand (intent apply and removal after a "
+    "transaction commits, aborted-intent cleanup, transaction metadata writes) is drained on a "
+    "shard fiber instead of by a service pool thread: on the shard that enqueued the first task, or "
+    "a less loaded one when a Raft notifications thread did. Read when the tablet peer starts.");
+TAG_FLAG(tserver_thread_per_core_tablet_strand_on_shard, advanced);
+
 DEFINE_RUNTIME_bool(tserver_thread_per_core_timers_on_shard, true,
     "With --tserver_thread_per_core, run a short timer armed on a shard (Raft's deferred peer "
     "signal) as a sleeping fiber on that shard instead of on the messenger's scheduler threads, "
@@ -239,6 +246,10 @@ Reactor* PickShardForCall(Reactor* receiving) {
 
 bool WalOnShard() {
   return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_wal_on_shard;
+}
+
+bool TabletStrandOnShard() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_tablet_strand_on_shard;
 }
 
 coro::Executor* CurrentShardExecutor() {
