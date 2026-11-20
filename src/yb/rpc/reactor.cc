@@ -767,6 +767,9 @@ void Reactor::RunThread() {
     WARN_NOT_OK(PinCurrentThreadToCpu(pin_cpu_index_),
                 LogPrefix() + "Failed to pin reactor thread to a CPU");
   }
+  if (SchedBatchForNewThreads() && ThreadPerCoreEnabled()) {
+    WARN_NOT_OK(SetCurrentThreadSchedBatch(false), LogPrefix() + "Failed to set SCHED_OTHER");
+  }
   ThreadRestrictions::SetWaitAllowed(false);
   ThreadRestrictions::SetIOAllowed(false);
   DVLOG_WITH_PREFIX(6) << "Calling Reactor::RunThread()...";

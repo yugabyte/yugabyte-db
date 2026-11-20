@@ -99,6 +99,10 @@ bool WalOnShard();
 // (--tserver_thread_per_core_tablet_strand_on_shard).
 bool TabletStrandOnShard();
 
+// Whether non-shard tserver threads and the PG backends run under SCHED_BATCH
+// (--tserver_thread_per_core_sched_batch_helpers).
+bool SchedBatchHelpers();
+
 // The executor of the shard running the calling thread, or nullptr.
 coro::Executor* CurrentShardExecutor();
 

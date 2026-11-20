@@ -430,6 +430,15 @@ void SetThreadName(const std::string& name);
 // yb::Thread get those CPUs back instead of inheriting the pin. Linux only; elsewhere a no-op.
 Status PinCurrentThreadToCpu(int index);
 
+// Sets the calling thread's scheduling policy to SCHED_BATCH, or back to SCHED_OTHER. A woken
+// SCHED_BATCH thread never preempts the running thread. Linux only; elsewhere a no-op.
+Status SetCurrentThreadSchedBatch(bool batch);
+
+// From the call on, every thread started through yb::Thread runs under SCHED_BATCH (child processes
+// inherit the policy of the thread that forks them). Thread-per-core shards switch themselves back.
+void SetSchedBatchForNewThreads(bool value);
+bool SchedBatchForNewThreads();
+
 void RenderAllThreadStacks(std::ostream& output);
 size_t CountManagedThreads();
 size_t CountStartedThreads();

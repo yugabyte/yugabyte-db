@@ -107,6 +107,12 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_tablet_strand_on_shard, true,
     "a less loaded one when a Raft notifications thread did. Read when the tablet peer starts.");
 TAG_FLAG(tserver_thread_per_core_tablet_strand_on_shard, advanced);
 
+DEFINE_NON_RUNTIME_bool(tserver_thread_per_core_sched_batch_helpers, false,
+    "With --tserver_thread_per_core, every tserver thread except the shards runs under SCHED_BATCH, "
+    "and so do the PG backends, which inherit it: a woken helper or backend then takes an idle CPU "
+    "or waits for its turn instead of preempting a running shard. The shards keep SCHED_OTHER.");
+TAG_FLAG(tserver_thread_per_core_sched_batch_helpers, advanced);
+
 DEFINE_RUNTIME_bool(tserver_thread_per_core_timers_on_shard, true,
     "With --tserver_thread_per_core, run a short timer armed on a shard (Raft's deferred peer "
     "signal) as a sleeping fiber on that shard instead of on the messenger's scheduler threads, "
@@ -250,6 +256,10 @@ bool WalOnShard() {
 
 bool TabletStrandOnShard() {
   return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_tablet_strand_on_shard;
+}
+
+bool SchedBatchHelpers() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_sched_batch_helpers;
 }
 
 coro::Executor* CurrentShardExecutor() {

@@ -41,6 +41,7 @@
 
 #if defined(__linux__)
 #include <sys/prctl.h>
+#include <sched.h>
 #endif // defined(__linux__)
 
 #include <algorithm>
@@ -828,6 +829,30 @@ Status PinCurrentThreadToCpu(int index) {
   return Status::OK();
 }
 
+namespace {
+
+std::atomic<bool> sched_batch_for_new_threads{false};
+
+} // namespace
+
+Status SetCurrentThreadSchedBatch(bool batch) {
+#if defined(__linux__)
+  sched_param param{};
+  if (sched_setscheduler(0, batch ? SCHED_BATCH : SCHED_OTHER, &param) != 0) {
+    return STATUS_FROM_ERRNO("sched_setscheduler", errno);
+  }
+#endif
+  return Status::OK();
+}
+
+void SetSchedBatchForNewThreads(bool value) {
+  sched_batch_for_new_threads.store(value, std::memory_order_release);
+}
+
+bool SchedBatchForNewThreads() {
+  return sched_batch_for_new_threads.load(std::memory_order_acquire);
+}
+
 __thread Thread* Thread::tls_ = nullptr;
 
 Status StartThreadInstrumentation(const scoped_refptr<MetricEntity>& server_metrics,
@@ -1073,6 +1098,10 @@ void* Thread::SuperviseThread(void* arg) {
   });
   t->descriptor_ = descriptor.get();
   thread_manager->AddThread(std::move(descriptor));
+
+  if (SchedBatchForNewThreads()) {
+    WARN_NOT_OK(SetCurrentThreadSchedBatch(true), "Failed to set SCHED_BATCH for " + name);
+  }
 
   // FinishThread() is guaranteed to run (even if functor_ throws an
   // exception) because pthread_cleanup_push() creates a scoped object

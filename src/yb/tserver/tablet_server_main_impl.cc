@@ -49,6 +49,7 @@
 #include "yb/rpc/scheduler.h"
 #include "yb/rpc/secure.h"
 #include "yb/rpc/secure_stream.h"
+#include "yb/rpc/thread_per_core.h"
 
 #include "yb/server/skewed_clock.h"
 
@@ -285,6 +286,12 @@ struct Services {
 // locally inside StartServices. This way partially initialized services do not have their
 // destructors called if StartServices returns early due to an error.
 Status StartServices(Services& services) {
+  if (rpc::SchedBatchHelpers()) {
+    // Threads started from here on (and the postmaster, forked by one of them) run under
+    // SCHED_BATCH; so does this thread, whose non-yb::Thread children (e.g. RocksDB's) inherit it.
+    SetSchedBatchForNewThreads(true);
+    WARN_NOT_OK(SetCurrentThreadSchedBatch(true), "Failed to set SCHED_BATCH");
+  }
   Cgroup* system_high_cgroup = nullptr;
 #ifdef __linux__
   system_high_cgroup = TServerCgroupManager::SystemHighCgroup();
