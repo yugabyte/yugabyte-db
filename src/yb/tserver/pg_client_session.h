@@ -134,6 +134,7 @@ struct PgClientSessionContext {
   const std::string& instance_uuid;
   docdb::ObjectLockOwnerRegistry* lock_owner_registry;
   const TransactionManagerProvider transaction_manager_provider;
+  const TabletServerIf& tablet_server;
 #ifdef __linux__
   TServerCgroupManager* cgroup_manager;
 #endif
