@@ -423,6 +423,9 @@ class SafeOpIdWaiter {
  public:
   virtual yb::OpId WaitForSafeOpIdToApply(const yb::OpId& op_id) = 0;
 
+  // The last op id that is safe to apply now, without waiting.
+  virtual yb::OpId SafeOpIdToApply() = 0;
+
  protected:
   ~SafeOpIdWaiter() {}
 };

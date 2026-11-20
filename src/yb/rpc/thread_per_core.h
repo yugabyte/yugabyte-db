@@ -98,6 +98,14 @@ bool WalOnShard();
 // The executor of the shard running the calling thread, or nullptr.
 coro::Executor* CurrentShardExecutor();
 
+// The executor of the calling shard when a timer armed there should run as a fiber on it
+// (--tserver_thread_per_core_timers_on_shard), or nullptr to use the messenger's scheduler.
+coro::Executor* TimerShardExecutor();
+
+// Whether the leader's apply stops at an op its WAL has not written yet instead of waiting
+// (--tserver_thread_per_core_leader_apply_no_wait).
+bool LeaderApplyNoWait();
+
 // Whether the calls of thread-per-core methods run on the shard that owns their tablet
 // (--tserver_thread_per_core_route_by_tablet).
 bool RouteByTablet();

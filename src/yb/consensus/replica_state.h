@@ -52,6 +52,7 @@
 
 #include "yb/gutil/port.h"
 #include "yb/util/coro/fiber_cv.h"
+#include "yb/util/coro/fiber_mutex.h"
 #include "yb/util/locks.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/enums.h"
@@ -67,6 +68,7 @@ namespace consensus {
 class RetryableRequests;
 
 YB_STRONGLY_TYPED_BOOL(CouldStop);
+YB_STRONGLY_TYPED_BOOL(WaitForLog);
 
 // Whether we add pending operation while running as leader or follower.
 YB_DEFINE_ENUM(OperationMode, (kLeader)(kFollower));
@@ -113,7 +115,7 @@ class ReplicaState {
     kShutDown
   };
 
-  typedef std::unique_lock<std::mutex> UniqueLock;
+  typedef std::unique_lock<coro::FiberMutex> UniqueLock;
 
   ReplicaState(
       ConsensusOptions options, std::string peer_uuid, std::unique_ptr<ConsensusMetadata> cmeta,
@@ -298,7 +300,8 @@ class ReplicaState {
   // Advances the committed index.
   // This is a no-op if the committed index has not changed.
   // Returns in whether the operation actually advanced the index.
-  Result<bool> AdvanceCommittedOpIdUnlocked(const yb::OpId& committed_op_id, CouldStop could_stop);
+  Result<bool> AdvanceCommittedOpIdUnlocked(const yb::OpId& committed_op_id, CouldStop could_stop,
+      WaitForLog wait_for_log = WaitForLog::kTrue);
 
   // Initializes the committed index.
   // Function checks that we are in initial state, then updates committed index.
@@ -484,7 +487,8 @@ class ReplicaState {
   // Apply pending operations beginning at iter up to and including committed_op_id.
   // Updates last_committed_op_id_ to committed_op_id.
   Status ApplyPendingOperationsUnlocked(
-      const yb::OpId& committed_op_id, CouldStop could_stop);
+      const yb::OpId& committed_op_id, CouldStop could_stop,
+      WaitForLog wait_for_log = WaitForLog::kTrue);
 
   void SetLastCommittedIndexUnlocked(const yb::OpId& committed_op_id);
 
@@ -503,10 +507,10 @@ class ReplicaState {
   // The UUID of the local peer.
   const std::string peer_uuid_;
 
-  mutable std::mutex update_lock_;
+  mutable coro::FiberMutex update_lock_;
   // Leader reads wait on it for the majority-replicated lease; on a thread-per-core shard they
   // park instead of blocking the reactor that delivers the peer responses which advance it.
-  mutable coro::FiberCondVar cond_;
+  mutable coro::BasicFiberCondVar<coro::FiberMutex> cond_;
 
   // Consensus metadata persistence object.
   std::unique_ptr<ConsensusMetadata> cmeta_;

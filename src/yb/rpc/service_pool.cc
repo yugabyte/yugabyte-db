@@ -339,7 +339,8 @@ class ServicePoolImpl final : public InboundCallHandler {
       Overflow(call, "service", queued_calls_.load(std::memory_order_relaxed));
       return;
     }
-    // An urgent call jumps the receiving shard's queue, so moving it would only add a wake-up.
+    // An urgent call jumps the queue of the shard it runs on. It is still balanced: kept on the
+    // shard that read it, Raft calls piled up on the shards owning the busiest peer connections.
     const bool urgent = Contains(urgent_methods_, call->method_name());
     Reactor* target = nullptr;
     if (RouteByTablet() && Contains(routed_methods_, call->method_name())) {
@@ -352,7 +353,7 @@ class ServicePoolImpl final : public InboundCallHandler {
       }
     }
     if (!target) {
-      target = urgent ? shard : PickShardForCall(shard);
+      target = PickShardForCall(shard);
     }
     if (target != shard) {
       rpcs_started_on_other_shard_->Increment();

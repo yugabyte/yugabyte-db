@@ -1893,6 +1893,13 @@ Result<int64_t> Log::MinAnchorableIndex() const {
   return !marker_op_id.empty() && result == marker_op_id.index + 1 ? marker_op_id.index : result;
 }
 
+OpId Log::SafeOpIdToApply() const {
+  if (FLAGS_TEST_log_consider_all_ops_safe || all_op_ids_safe_) {
+    return OpId::Max();
+  }
+  return last_synced_entry_op_id_.load(boost::memory_order_acquire);
+}
+
 OpId Log::WaitForSafeOpIdToApply(const OpId& min_allowed, MonoDelta duration) {
   if (FLAGS_TEST_log_consider_all_ops_safe || all_op_ids_safe_) {
     return min_allowed;

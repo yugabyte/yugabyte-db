@@ -67,7 +67,8 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/callsite_profiling.h"
-#include "yb/util/coro/fiber_lock.h"
+#include "yb/util/coro/fiber.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/debug/long_operation_tracker.h"
 #include "yb/util/debug/trace_event.h"
@@ -1380,9 +1381,7 @@ Status RaftConsensus::DoReplicateBatch(const ConsensusRounds& rounds, size_t* pr
     // Shares the commit-index deferral's task: the request it sends carries the commit index as
     // well as the queued ops. An already-armed task covers this batch too.
     if (schedule_deferred_signal) {
-      deferred_signal_tracker_.Schedule(
-          std::bind(&RaftConsensus::SignalDeferredRequest, this, _1),
-          1ms * deferred_update_delay_ms);
+      ScheduleDeferredSignal(1ms * deferred_update_delay_ms);
     }
   } else {
     peer_manager_->SignalRequest(RequestTriggerMode::kNonEmptyOnly);
@@ -1674,11 +1673,28 @@ void RaftConsensus::UpdateMajorityReplicated(
     }
     // An already-armed task fires within the delay and carries this commit index too.
     if (schedule_deferred_signal) {
-      deferred_signal_tracker_.Schedule(
-          std::bind(&RaftConsensus::SignalDeferredRequest, this, _1),
-          1ms * deferred_update_delay_ms);
+      ScheduleDeferredSignal(1ms * deferred_update_delay_ms);
     }
   }
+}
+
+void RaftConsensus::ScheduleDeferredSignal(std::chrono::milliseconds delay) {
+  auto* shard = rpc::TimerShardExecutor();
+  if (!shard) {
+    deferred_signal_tracker_.Schedule(
+        std::bind(&RaftConsensus::SignalDeferredRequest, this, _1), delay);
+    return;
+  }
+  coro::Fiber::Start(shard, [weak_self = weak_from_this(), delay] {
+    coro::SleepFiber(delay);
+    auto self = weak_self.lock();
+    if (!self) {
+      return;
+    }
+    self->SignalDeferredRequest(
+        self->shutdown_state_.load(std::memory_order_acquire) == ShutdownState::kNotStarted
+            ? Status::OK() : STATUS(Aborted, "Shutdown"));
+  });
 }
 
 void RaftConsensus::SignalDeferredRequest(const Status& status) {
@@ -1865,15 +1881,11 @@ Status RaftConsensus::Update(
     auto wait_start = CoarseMonoClock::now();
     auto wait_duration = deadline != CoarseTimePoint::max() ? deadline - wait_start
                                                             : CoarseDuration::max();
-    std::unique_lock<std::timed_mutex> lock;
-    if (coro::OnFiber()) {
-      // On a thread-per-core shard, blocking the thread here could deadlock with another fiber of
-      // the same shard holding the mutex, so poll it while letting the shard run other work.
-      lock = coro::LockOnFiber(
-          update_mutex_, deadline == CoarseTimePoint::max()
-              ? std::chrono::steady_clock::time_point::max() : ToSteady(deadline));
+    std::unique_lock<decltype(update_mutex_)> lock(update_mutex_, std::defer_lock);
+    if (deadline == CoarseTimePoint::max()) {
+      lock.lock();
     } else {
-      lock = LockMutex(&update_mutex_, wait_duration);
+      lock.try_lock_until(ToSteady(deadline));
     }
     if (!lock.owns_lock()) {
       return STATUS_FORMAT(TimedOut, "Unable to lock update mutex for $0", wait_duration);
@@ -4147,6 +4159,10 @@ uint64_t RaftConsensus::OnDiskSize() const {
 
 yb::OpId RaftConsensus::WaitForSafeOpIdToApply(const yb::OpId& op_id) {
   return log_->WaitForSafeOpIdToApply(op_id);
+}
+
+yb::OpId RaftConsensus::SafeOpIdToApply() {
+  return log_->SafeOpIdToApply();
 }
 
 yb::OpId RaftConsensus::MinRetryableRequestOpId() {

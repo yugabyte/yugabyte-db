@@ -24,10 +24,13 @@ namespace yb::coro {
 
 // Drop-in replacement for std::condition_variable. Called on a fiber (a thread-per-core shard),
 // the waits park the fiber so the shard keeps running other work; elsewhere they block the thread
-// exactly like std::condition_variable.
-class FiberCondVar {
+// exactly like std::condition_variable. With a `Mutex` other than std::mutex (e.g. FiberMutex),
+// threads wait on a std::condition_variable_any, which unlocks through `Mutex`.
+template <class Mutex>
+class BasicFiberCondVar {
  public:
   using SteadyTimePoint = std::chrono::steady_clock::time_point;
+  using Lock = std::unique_lock<Mutex>;
 
   void notify_one() noexcept {
     cv_.notify_one();
@@ -43,7 +46,7 @@ class FiberCondVar {
     }
   }
 
-  void wait(std::unique_lock<std::mutex>& lock) {
+  void wait(Lock& lock) {
     if (OnFiber()) {
       FiberWait(lock, SteadyTimePoint::max());
       return;
@@ -52,7 +55,7 @@ class FiberCondVar {
   }
 
   template <class Predicate>
-  void wait(std::unique_lock<std::mutex>& lock, Predicate pred) {
+  void wait(Lock& lock, Predicate pred) {
     while (!pred()) {
       wait(lock);
     }
@@ -60,7 +63,7 @@ class FiberCondVar {
 
   template <class Clock, class Duration>
   std::cv_status wait_until(
-      std::unique_lock<std::mutex>& lock, const std::chrono::time_point<Clock, Duration>& time) {
+      Lock& lock, const std::chrono::time_point<Clock, Duration>& time) {
     if (OnFiber()) {
       return FiberWait(lock, ToSteady(time)) ? std::cv_status::no_timeout
                                              : std::cv_status::timeout;
@@ -70,7 +73,7 @@ class FiberCondVar {
 
   template <class Clock, class Duration, class Predicate>
   bool wait_until(
-      std::unique_lock<std::mutex>& lock, const std::chrono::time_point<Clock, Duration>& time,
+      Lock& lock, const std::chrono::time_point<Clock, Duration>& time,
       Predicate pred) {
     while (!pred()) {
       if (wait_until(lock, time) == std::cv_status::timeout) {
@@ -82,13 +85,13 @@ class FiberCondVar {
 
   template <class Rep, class Period>
   std::cv_status wait_for(
-      std::unique_lock<std::mutex>& lock, const std::chrono::duration<Rep, Period>& duration) {
+      Lock& lock, const std::chrono::duration<Rep, Period>& duration) {
     return wait_until(lock, DeadlineAfter(duration));
   }
 
   template <class Rep, class Period, class Predicate>
   bool wait_for(
-      std::unique_lock<std::mutex>& lock, const std::chrono::duration<Rep, Period>& duration,
+      Lock& lock, const std::chrono::duration<Rep, Period>& duration,
       Predicate pred) {
     return wait_until(lock, DeadlineAfter(duration), std::move(pred));
   }
@@ -117,12 +120,15 @@ class FiberCondVar {
     }
   }
 
-  bool FiberWait(std::unique_lock<std::mutex>& lock, SteadyTimePoint deadline) {
+  bool FiberWait(Lock& lock, SteadyTimePoint deadline) {
     return fiber_waiters_.Wait([&lock] { lock.unlock(); }, [&lock] { lock.lock(); }, deadline);
   }
 
-  std::condition_variable cv_;
+  std::conditional_t<
+      std::is_same_v<Mutex, std::mutex>, std::condition_variable, std::condition_variable_any> cv_;
   FiberWaitQueue fiber_waiters_;
 };
+
+using FiberCondVar = BasicFiberCondVar<std::mutex>;
 
 } // namespace yb::coro

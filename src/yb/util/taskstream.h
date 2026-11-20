@@ -196,7 +196,9 @@ Status TaskStream<T>::Submit(T *task) {
   }
   if (pick_drain_executor_) {
     if (auto* executor = pick_drain_executor_()) {
-      executor->Post(MakeFunctorThreadPoolTask<std::function<void()>, ThreadPoolTask>(
+      // Urgent: Raft waits for the append (the follower's response, the leader's apply under the
+      // replica state lock), so it should not queue behind the shard's other work.
+      executor->PostUrgent(MakeFunctorThreadPoolTask<std::function<void()>, ThreadPoolTask>(
           std::function<void()>([this] { Run(); })));
       return Status::OK();
     }

@@ -54,6 +54,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/coro/fiber_cv.h"
+#include "yb/util/coro/fiber_mutex.h"
 #include "yb/util/random.h"
 
 DECLARE_int32(leader_lease_duration_ms);
@@ -743,6 +744,8 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   OpId WaitForSafeOpIdToApply(const OpId& op_id) override;
 
+  OpId SafeOpIdToApply() override;
+
   void AppendEmptyBatchToLeaderLog();
 
   // Step down in favor of peer.
@@ -754,6 +757,10 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   void CheckDelayedStepDown(const Status& status);
 
   void SignalDeferredRequest(const Status& status);
+
+  // Runs SignalDeferredRequest after the delay, on the calling shard when TimerShardExecutor()
+  // gives one, else on the messenger's scheduler.
+  void ScheduleDeferredSignal(std::chrono::milliseconds delay);
 
   // Whether the delayed step down protege has received every operation present in our log.
   bool ProtegeSynchronizedUnlocked() const;
@@ -827,7 +834,7 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
 
   // Lock ordering note: If both this lock and the ReplicaState lock are to be
   // taken, this lock must be taken first.
-  mutable std::timed_mutex update_mutex_;
+  mutable coro::FiberTimedMutex update_mutex_;
 
   std::atomic<bool> outstanding_report_failure_task_{false};
 

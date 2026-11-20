@@ -86,14 +86,11 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_local_calls_on_shard, false,
     "threads.");
 TAG_FLAG(tserver_thread_per_core_local_calls_on_shard, advanced);
 
-DEFINE_NON_RUNTIME_string(tserver_thread_per_core_urgent_methods,
-    "ConsensusService.UpdateConsensus,ConsensusService.MultiRaftUpdateConsensus,"
-    "ConsensusService.RequestConsensusVote",
+DEFINE_NON_RUNTIME_string(tserver_thread_per_core_urgent_methods, "",
     "With --tserver_thread_per_core, the Service.Method list whose shard fibers run ahead of the "
     "other work queued on the shard: the fibers of their inbound calls, and the callbacks of the "
-    "calls this server makes to them. Raft replication latency is on the critical path of every "
-    "write and of reads waiting for safe time, so by default the Raft methods jump the queue of "
-    "Read and Write fibers. Empty disables.");
+    "calls this server makes to them (e.g. the Consensus methods). Empty (the default) disables: "
+    "with the Raft methods urgent, benchmark throughput fell from about 900 to 565 records/s.");
 TAG_FLAG(tserver_thread_per_core_urgent_methods, advanced);
 
 DEFINE_RUNTIME_bool(tserver_thread_per_core_wal_on_shard, false,
@@ -102,6 +99,19 @@ DEFINE_RUNTIME_bool(tserver_thread_per_core_wal_on_shard, false,
     "by an append pool thread, which had to be woken and then preempted the shard. Background "
     "fsync stays on the log sync threads. Read when the tablet's log is opened.");
 TAG_FLAG(tserver_thread_per_core_wal_on_shard, advanced);
+
+DEFINE_RUNTIME_bool(tserver_thread_per_core_timers_on_shard, true,
+    "With --tserver_thread_per_core, run a short timer armed on a shard (Raft's deferred peer "
+    "signal) as a sleeping fiber on that shard instead of on the messenger's scheduler threads, "
+    "where arming it woke a scheduler thread and the callback then ran off the shards.");
+TAG_FLAG(tserver_thread_per_core_timers_on_shard, advanced);
+
+DEFINE_RUNTIME_bool(tserver_thread_per_core_leader_apply_no_wait, true,
+    "With --tserver_thread_per_core, the leader's apply of newly committed operations stops at a "
+    "non-write operation that its own WAL has not written yet, instead of waiting for the WAL with "
+    "the replica state lock held (which stalls every other Raft call and read of the tablet). The "
+    "local append's completion notifies the majority observers again and resumes the apply.");
+TAG_FLAG(tserver_thread_per_core_leader_apply_no_wait, advanced);
 
 DEFINE_RUNTIME_bool(tserver_thread_per_core_route_by_tablet, false,
     "With --tserver_thread_per_core, run every call (inbound or local) of the methods in "
@@ -234,6 +244,15 @@ bool WalOnShard() {
 coro::Executor* CurrentShardExecutor() {
   auto* shard = CurrentShard();
   return shard ? shard->executor() : nullptr;
+}
+
+bool LeaderApplyNoWait() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_leader_apply_no_wait;
+}
+
+coro::Executor* TimerShardExecutor() {
+  return ThreadPerCoreEnabled() && FLAGS_tserver_thread_per_core_timers_on_shard
+      ? CurrentShardExecutor() : nullptr;
 }
 
 bool RouteByTablet() {

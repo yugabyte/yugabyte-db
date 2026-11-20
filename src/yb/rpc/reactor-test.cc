@@ -65,6 +65,7 @@ DECLARE_int32(tserver_thread_per_core_balance_margin);
 DECLARE_int32(TEST_rpc_reactor_index_for_init_failure_simulation);
 DECLARE_int32(rpc_reactor_task_timeout_ms);
 DECLARE_string(rpc_event_loop_backend);
+DECLARE_string(tserver_thread_per_core_urgent_methods);
 
 namespace yb::rpc {
 
@@ -434,6 +435,11 @@ TEST_F(ReactorTest, UrgentItemsRunFirst) {
 
 // The Raft methods are urgent by default, on both the inbound and the callback side.
 TEST_F(ReactorTest, UrgentMethods) {
+  ASSERT_TRUE(FLAGS_tserver_thread_per_core_urgent_methods.empty());
+  // IsUrgentMethod parses the flag once per process, so set it before the first call.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core_urgent_methods) =
+      "ConsensusService.UpdateConsensus,ConsensusService.MultiRaftUpdateConsensus,"
+      "ConsensusService.RequestConsensusVote";
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_thread_per_core) = true;
   ASSERT_EQ(ThreadPerCoreUrgentMethods("yb.consensus.ConsensusService"),
             (std::vector<std::string>{

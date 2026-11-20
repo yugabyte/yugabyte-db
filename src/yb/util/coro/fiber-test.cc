@@ -29,6 +29,8 @@
 #include "yb/util/countdown_latch.h"
 #include "yb/util/coro/fiber.h"
 #include "yb/util/coro/fiber_cv.h"
+#include "yb/util/coro/fiber_lock.h"
+#include "yb/util/coro/fiber_mutex.h"
 #include "yb/util/coro/sync_wait.h"
 #include "yb/util/coro/task.h"
 #include "yb/util/test_util.h"
@@ -270,6 +272,132 @@ TEST_F(FiberTest, FiberCondVar) {
     std::unique_lock lock(mutex);
     ASSERT_FALSE(cond.wait_for(lock, 10ms, [] { return false; }));
   });
+  std::unique_lock lock(mutex);
+  ASSERT_FALSE(cond.wait_for(lock, 10ms, [] { return false; }));
+}
+
+// A fiber that finds a FiberMutex held by another fiber of its shard parks instead of blocking
+// the shard's thread, even while the holder is itself parked, and runs as soon as it is released.
+TEST_F(FiberTest, FiberMutexParksBehindParkedHolder) {
+  TestShard shard;
+  FiberMutex mutex;
+  std::promise<FiberWaitTokenPtr> holder_token;
+  CountDownLatch holder_done(1);
+  CountDownLatch waiter_done(1);
+  std::vector<int> order;
+  Fiber::Start(&shard, [&] {
+    std::unique_lock lock(mutex);
+    auto token = NewFiberWaitToken();
+    holder_token.set_value(token);
+    ASSERT_TRUE(ParkFiber(token));
+    order.push_back(1);
+    lock.unlock();
+    holder_done.CountDown();
+  });
+  auto token = holder_token.get_future().get();
+  Fiber::Start(&shard, [&] {
+    std::unique_lock lock(mutex);
+    order.push_back(2);
+    waiter_done.CountDown();
+  });
+  std::atomic<bool> other_ran{false};
+  shard.RunOnFiberAndWait([&] { other_ran = true; });
+  ASSERT_TRUE(other_ran);
+  ASSERT_EQ(waiter_done.count(), 1);
+  ASSERT_TRUE(token->Wake());
+  holder_done.Wait();
+  waiter_done.Wait();
+  ASSERT_EQ(order, (std::vector<int>{1, 2}));
+}
+
+// A thread holding the mutex wakes the fiber parked on it when it unlocks, and a deadline on a
+// fiber or a thread gives up while it is held.
+TEST_F(FiberTest, FiberMutexThreadHolderAndDeadline) {
+  TestShard shard;
+  FiberTimedMutex mutex;
+  std::unique_lock held(mutex);
+  CountDownLatch done(1);
+  Fiber::Start(&shard, [&] {
+    std::unique_lock lock(mutex);
+    done.CountDown();
+  });
+  shard.RunOnFiberAndWait([&] {
+    std::unique_lock lock(mutex, std::defer_lock);
+    ASSERT_FALSE(lock.try_lock_until(std::chrono::steady_clock::now() + 10ms));
+  });
+  std::thread([&] {
+    std::unique_lock lock(mutex, std::defer_lock);
+    ASSERT_FALSE(lock.try_lock_until(std::chrono::steady_clock::now() + 10ms));
+  }).join();
+  ASSERT_EQ(done.count(), 1);
+  held.unlock();
+  done.Wait();
+}
+
+// Fibers on two shards and plain threads increment a counter under the mutex; none is lost and
+// nobody hangs.
+TEST_F(FiberTest, FiberMutexStress) {
+  constexpr int kFibersPerShard = 50;
+  constexpr int kThreads = 4;
+  constexpr int kIterations = 2000;
+  TestShard shards[2];
+  FiberMutex mutex;
+  int64_t counter = 0;
+  CountDownLatch done(2 * kFibersPerShard + kThreads);
+  for (auto& shard : shards) {
+    for (int i = 0; i != kFibersPerShard; ++i) {
+      Fiber::Start(&shard, [&, i] {
+        for (int j = 0; j != kIterations / 10; ++j) {
+          std::unique_lock lock(mutex);
+          ++counter;
+          if ((i + j) % 7 == 0) {
+            // Park while holding it, so that others of this shard queue behind a parked holder.
+            YieldFiber();
+          }
+        }
+        done.CountDown();
+      });
+    }
+  }
+  std::vector<std::thread> threads;
+  for (int i = 0; i != kThreads; ++i) {
+    threads.emplace_back([&] {
+      for (int j = 0; j != kIterations; ++j) {
+        std::unique_lock lock(mutex);
+        ++counter;
+      }
+      done.CountDown();
+    });
+  }
+  ASSERT_TRUE(done.WaitFor(60s));
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  std::unique_lock lock(mutex);
+  ASSERT_EQ(counter, 2 * kFibersPerShard * (kIterations / 10) + kThreads * kIterations);
+}
+
+// BasicFiberCondVar over a FiberMutex: a fiber waits, a thread waits with a timeout.
+TEST_F(FiberTest, FiberCondVarWithFiberMutex) {
+  TestShard shard;
+  FiberMutex mutex;
+  BasicFiberCondVar<FiberMutex> cond;
+  bool ready = false;
+  CountDownLatch waiting(1);
+  CountDownLatch done(1);
+  Fiber::Start(&shard, [&] {
+    std::unique_lock lock(mutex);
+    waiting.CountDown();
+    cond.wait(lock, [&] { return ready; });
+    done.CountDown();
+  });
+  waiting.Wait();
+  {
+    std::lock_guard lock(mutex);
+    ready = true;
+  }
+  cond.notify_all();
+  done.Wait();
   std::unique_lock lock(mutex);
   ASSERT_FALSE(cond.wait_for(lock, 10ms, [] { return false; }));
 }
