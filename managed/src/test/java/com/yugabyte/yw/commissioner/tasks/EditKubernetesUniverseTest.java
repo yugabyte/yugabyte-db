@@ -41,6 +41,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.ITask;
@@ -90,6 +91,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
@@ -2298,5 +2300,99 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     TaskInfo taskInfo = queueAndAbortEdit(taskParams);
 
     assertTrue(readReplicaHelmUpgrades(taskInfo).isEmpty());
+  }
+
+  // The tests below check the plan an edit builds rather than its execution. Every subtask is saved
+  // with its params when the plan is built, so failing the first helm call leaves the whole plan
+  // to inspect: what each helm call renders.
+
+  private static final String FULL_MOVE_VERSION = "2026.1.0.0-b1";
+
+  /** RF3 universe with one master and one tserver in each of az-1..az-3. */
+  private void setupMasterMoveUniverse(String ybSoftwareVersion) {
+    setupUniverseMultiAZ(/* setMasters */ true, 3);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
+                    ybSoftwareVersion);
+    factory.globalRuntimeConf().setValue("yb.task.enable_edit_auto_rollback", "false");
+    factory.globalRuntimeConf().setValue("yb.checks.leaderless_tablets.enabled", "false");
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    when(mockKubernetesManager.getStorageClass(any(), any())).thenReturn(mock(StorageClass.class));
+    doThrow(new RuntimeException("stop after planning"))
+        .when(mockKubernetesManager)
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  private UniverseDefinitionTaskParams.UserIntent currentIntent() {
+    return defaultUniverse.getUniverseDetails().getPrimaryCluster().userIntent.clone();
+  }
+
+  private PlacementInfo currentPlacement() {
+    return defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo;
+  }
+
+  /** Submits the edit, which fails at its first helm call once its plan is saved. */
+  private TaskInfo submitEdit(
+      UniverseDefinitionTaskParams.UserIntent userIntent, PlacementInfo pi) {
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
+    TaskInfo taskInfo = submitTask(taskParams, userIntent, pi);
+    assertEquals(Failure, taskInfo.getTaskState());
+    return taskInfo;
+  }
+
+  /** Subtasks of the edit in plan order. */
+  private static List<TaskInfo> plan(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .sorted(Comparator.comparingInt(TaskInfo::getPosition))
+        .collect(Collectors.toList());
+  }
+
+  private List<TaskInfo> planEdit(
+      UniverseDefinitionTaskParams.UserIntent userIntent, PlacementInfo pi) {
+    return plan(submitEdit(userIntent, pi));
+  }
+
+  private static List<TaskInfo> subtasks(
+      List<TaskInfo> plan, TaskType type, Predicate<JsonNode> paramsFilter) {
+    return plan.stream()
+        .filter(t -> t.getTaskType() == type && paramsFilter.test(t.getTaskParams()))
+        .collect(Collectors.toList());
+  }
+
+  @Test
+  public void testMasterFullMoveKeepsYbcEnabled() {
+    setupMasterMoveUniverse(FULL_MOVE_VERSION);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().setYbcInstalled(true);
+              u.getUniverseDetails().getPrimaryCluster().userIntent.setUseYbdbInbuiltYbc(true);
+            });
+    UniverseDefinitionTaskParams.UserIntent newIntent = currentIntent();
+    newIntent.ybSoftwareVersion = FULL_MOVE_VERSION;
+    TestUtils.updateDeviceInfo(newIntent, ServerType.MASTER, d -> d.storageClass = "fast");
+    PlacementInfo pi = currentPlacement();
+    pi.azStream().forEach(az -> az.masterStsIndex = 1);
+
+    List<TaskInfo> helm =
+        subtasks(
+            planEdit(newIntent, pi),
+            TaskType.KubernetesCommandExecutor,
+            p ->
+                ImmutableSet.of("HELM_INSTALL", "HELM_UPGRADE")
+                    .contains(p.path("commandType").asText()));
+    assertFalse(helm.isEmpty());
+    for (TaskInfo t : helm) {
+      assertTrue(t.getTaskParams().path("enableYbc").asBoolean());
+    }
   }
 }
