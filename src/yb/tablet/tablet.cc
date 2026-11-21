@@ -122,6 +122,7 @@
 #include "yb/tserver/ysql_advisory_lock_table.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/debug/long_operation_tracker.h"
 #include "yb/util/debug/trace_event.h"
@@ -3283,6 +3284,9 @@ Status Tablet::SetAllInitialCDCRetentionBarriers(
     CDCRetentionBarrierMoveSelector barrier_move_selector) {
 
   VLOG_WITH_PREFIX(1) << "CDC Retention barrier initialization request";
+  // SetAllCDCRetentionBarriersUnlocked takes the participant's fiber-aware mutex; it must not park
+  // with this spinlock held.
+  coro::ScopedFiberNoPark no_park;
   std::lock_guard lock(cdcsdk_retention_barrier_lock_);
 
   cdcsdk_block_barrier_revision_start_time_ = MonoTime::Now();
@@ -3334,6 +3338,9 @@ Result<bool> Tablet::MoveForwardAllCDCRetentionBarriers(
     bool require_history_cutoff, CDCRetentionBarrierMoveSelector barrier_move_selector) {
 
   VLOG_WITH_PREFIX(1) << "Move forward CDC Retention barrier request";
+  // SetAllCDCRetentionBarriersUnlocked takes the participant's fiber-aware mutex; it must not park
+  // with this spinlock held.
+  coro::ScopedFiberNoPark no_park;
   std::lock_guard lock(cdcsdk_retention_barrier_lock_);
 
   // Retention barriers cannot be moved forward if the barrier revision

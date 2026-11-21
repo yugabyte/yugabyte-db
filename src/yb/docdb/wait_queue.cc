@@ -51,6 +51,7 @@
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/atomic.h"
+#include "yb/util/coro/fiber_wait.h"
 #include "yb/util/locks.h"
 #include "yb/util/logging.h"
 #include "yb/util/memory/memory.h"
@@ -1267,6 +1268,10 @@ class WaitQueue::Impl {
       // If there were conflicts, acquire a unique lock, get all conflicts, and insert a new waiter
       // into the wait queue.
       BlockerDataConflictMap blockers_map;
+      // SetupWaiterUnlocked takes the participant's fiber-aware mutex under mutex_, a spinlock that
+      // other fibers take by blocking their thread: parking with it held could leave the holder's
+      // shard spinning on it forever.
+      coro::ScopedFiberNoPark no_park;
       UniqueLock wq_lock(mutex_);
 
       if (PopulateBlockersUnlocked(waiter_txn_id, locks, &blockers_map)) {
@@ -1321,6 +1326,8 @@ class WaitQueue::Impl {
     // See https://github.com/yugabyte/yugabyte-db/issues/13586
     std::vector<BlockerDataAndConflictInfo> blocker_datas;
     {
+      // As in MaybeWaitOnLocks: FindStatusTablet must not park with mutex_ held.
+      coro::ScopedFiberNoPark no_park;
       UniqueLock wq_lock(mutex_);
       if (shutting_down_) {
         return kShuttingDownError;
