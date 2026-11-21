@@ -13,7 +13,6 @@
 
 #pragma once
 
-#include <condition_variable>
 #include <mutex>
 
 #include "yb/rpc/strand.h"
@@ -21,6 +20,8 @@
 #include "yb/common/transaction.h"
 
 #include "yb/tablet/tablet_fwd.h"
+
+#include "yb/util/coro/fiber_cv.h"
 
 namespace yb {
 namespace tablet {
@@ -52,7 +53,8 @@ class CleanupAbortsTask : public rpc::StrandTask {
   const std::string& log_prefix_;
   std::shared_ptr<CleanupAbortsTask> retain_self_;
   std::mutex mutex_;
-  std::condition_variable cond_;
+  // Fiber-aware: the task runs on a shard fiber when the tablet strand does.
+  coro::FiberCondVar cond_;
   std::vector<TransactionId> erased_transactions_;
 };
 

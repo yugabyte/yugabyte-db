@@ -116,11 +116,12 @@ const std::string& CleanupAbortsTask::LogPrefix() {
 }
 
 void CleanupAbortsTask::FilterTransactions() {
+  // With the tablet strand on shard fibers, the participant calls below may park the fiber, and a
+  // status callback may need this shard to run. So mutex_ is not held across them, and the wait for
+  // the callbacks parks the fiber instead of blocking the shard's thread.
   size_t left_wait = transactions_to_cleanup_.size();
-  std::unique_lock<std::mutex> lock(mutex_);
 
   auto now = participant_context_.Now();
-  auto tid = std::this_thread::get_id();
 
   for (const TransactionId& transaction_id : transactions_to_cleanup_) {
     VLOG_WITH_PREFIX(1) << "Checking if transaction needs to be cleaned up: " << transaction_id;
@@ -134,6 +135,7 @@ void CleanupAbortsTask::FilterTransactions() {
             << "Transaction Id: " << transaction_id << " committed too long ago.";
       }
       VLOG_WITH_PREFIX(2) << "Transaction committed, should not cleanup: " << transaction_id;
+      std::lock_guard lock(mutex_);
       erased_transactions_.push_back(transaction_id);
       --left_wait;
       continue;
@@ -149,12 +151,8 @@ void CleanupAbortsTask::FilterTransactions() {
         // So we cannot accept status with time >= read_ht and < global_limit_ht.
         .reason = &kRequestReason,
         .flags = TransactionLoadFlags{},
-        .callback = [transaction_id, this, &left_wait,
-                     tid](Result<TransactionStatusResult> result) {
-          std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
-          if (tid != std::this_thread::get_id()) {
-            lock.lock();
-          }
+        .callback = [transaction_id, this, &left_wait](Result<TransactionStatusResult> result) {
+          std::lock_guard lock(mutex_);
           // Best effort
           // Status of abort will result in cleanup of intents
           if ((result.ok() && result->status == TransactionStatus::ABORTED) ||
@@ -172,6 +170,7 @@ void CleanupAbortsTask::FilterTransactions() {
     status_manager_.RequestStatusAt(request);
   }
 
+  std::unique_lock lock(mutex_);
   cond_.wait(lock, [&left_wait] { return left_wait == 0; });
 
   for (const auto& transaction_id : erased_transactions_) {
