@@ -3909,10 +3909,8 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
     Set<String> oldMasters =
         universe.getMasters().stream().map(n -> n.nodeName).collect(Collectors.toSet());
-    // The RF change steps the master leader down, then waits for every tserver of this universe.
+    // The RF change steps the master leader down and waits for a different leader.
     try {
-      mockLiveTabletServersFromUniverses(
-          mockClient, (u, node) -> u.getUniverseUUID().equals(universe.getUniverseUUID()));
       LeaderStepDownResponse stepDownResponse = mock(LeaderStepDownResponse.class);
       when(stepDownResponse.hasError()).thenReturn(false);
       when(mockClient.masterLeaderStepDown()).thenReturn(stepDownResponse);
@@ -3930,11 +3928,6 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
                 .collect(Collectors.toList()),
         Success,
         taskInfo.getTaskState());
-
-    // After the stepdown, the heartbeat wait covers every tserver.
-    JsonNode waitNodes =
-        getSubTask(taskInfo, TaskType.WaitForTServerHeartBeats).getTaskParams().path("nodeNames");
-    assertTrue(waitNodes.isNull() || waitNodes.isMissingNode());
 
     Set<String> newMasters =
         Universe.getOrBadRequest(universe.getUniverseUUID()).getMasters().stream()

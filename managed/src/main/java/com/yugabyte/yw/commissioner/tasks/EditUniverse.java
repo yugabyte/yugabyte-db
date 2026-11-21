@@ -252,12 +252,9 @@ public class EditUniverse extends EditUniverseTaskBase {
         createMasterLeaderStepdownTask();
       }
 
-      // Wait for the master leader to hear from the new tservers, or from every tserver after the
-      // RF change stepped the leader down.
+      // Wait for the master leader to hear from the new tservers.
       createWaitForTServerHeartBeatsTask(
-              primaryRFChanged.get()
-                  ? null
-                  : PlacementInfoUtil.getTserversToProvision(taskParams().nodeDetailsSet))
+              PlacementInfoUtil.getTserversToProvision(taskParams().nodeDetailsSet))
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
 
       // Re-configure cross-cloud federated IAM if the universe is already federated, so nodes added
