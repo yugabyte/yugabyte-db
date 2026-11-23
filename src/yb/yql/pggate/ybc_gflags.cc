@@ -185,6 +185,10 @@ DEFINE_NON_RUNTIME_bool(ysql_enable_relcache_init_optimization, true,
 DEFINE_test_flag(int64, delay_after_table_analyze_ms, 0,
     "Add this delay after each table is analyzed.");
 
+DEFINE_test_flag(uint32, ysql_delay_before_relcache_init_phase3_ms, 0,
+    "Delay a starting YSQL backend after it has checked that its database exists and before "
+    "RelationCacheInitializePhase3.");
+
 DEFINE_test_flag(
     bool, enable_obj_tuple_locks, false, "Enable object tuple locks in the lock manager.");
 
@@ -301,6 +305,8 @@ const YbcPgGFlagsAccessor* YBCGetGFlags() {
       .TEST_ysql_conn_mgr_auth_delay_ms = &FLAGS_TEST_ysql_conn_mgr_auth_delay_ms,
       .ysql_enable_relcache_init_optimization = &FLAGS_ysql_enable_relcache_init_optimization,
       .TEST_delay_after_table_analyze_ms = &FLAGS_TEST_delay_after_table_analyze_ms,
+      .TEST_ysql_delay_before_relcache_init_phase3_ms =
+          &FLAGS_TEST_ysql_delay_before_relcache_init_phase3_ms,
       .TEST_enable_obj_tuple_locks = &FLAGS_TEST_enable_obj_tuple_locks,
       .TEST_cdcsdk_enable_publication_scoped_replication_slots =
           &FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots,

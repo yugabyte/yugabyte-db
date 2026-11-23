@@ -76,6 +76,7 @@ typedef struct {
   const uint32_t* TEST_ysql_conn_mgr_auth_delay_ms;
   const bool*     ysql_enable_relcache_init_optimization;
   const int64_t*  TEST_delay_after_table_analyze_ms;
+  const uint32_t* TEST_ysql_delay_before_relcache_init_phase3_ms;
   const bool*     TEST_enable_obj_tuple_locks;
   const bool*     TEST_cdcsdk_enable_publication_scoped_replication_slots;
   const uint64_t* ysql_catalog_prefetch_row_limit;
