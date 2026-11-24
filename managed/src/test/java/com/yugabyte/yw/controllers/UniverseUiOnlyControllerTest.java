@@ -532,6 +532,33 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
   }
 
   @Test
+  public void testConfigurePartitionsWithDefaultRegion() {
+    Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    UniverseDefinitionTaskParams taskParams = setupOnPremTestData(6, p, r, List.of(az1));
+    Cluster primaryCluster = taskParams.getPrimaryCluster();
+    updateUniverseDefinition(taskParams, customer.getId(), primaryCluster.uuid, CREATE);
+    primaryCluster.placementInfo.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(primaryCluster.userIntent.replicationFactor);
+    partition.setPlacement(primaryCluster.placementInfo);
+    primaryCluster.setPartitions(List.of(partition));
+
+    ObjectNode topJson = (ObjectNode) Json.toJson(taskParams);
+    Result result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+
+    // Only the default-region (non new UI) path is guarded.
+    topJson.put("newUI", true);
+    result = sendPrimaryCreateConfigureRequest(topJson);
+    assertOk(result);
+  }
+
+  @Test
   public void testCreateRegionsFilled() {
     Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
     Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");

@@ -63,11 +63,13 @@ import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.ManagedLoadBalancerConfig;
@@ -885,6 +887,313 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   }
 
   @Test
+  public void testEditUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition()
+      throws ApiException {
+    Cluster readReplicaCluster = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0));
+    assertTrue(CollectionUtils.isEmpty(readReplicaCluster.getPartitions()));
+    setNewUIEnabled();
+    UniverseSpec universeSpec =
+        new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec();
+    List<ClusterPartitionSpec> geoPartitionSpec =
+        getUniverseCreateSpecV2Geo(false).getSpec().getClusters().get(0).getPartitionsSpec();
+    ClusterEditSpec primaryEditSpec =
+        new ClusterEditSpec()
+            .uuid(getPrimaryClusterSpec(universeSpec).getUuid())
+            .partitionsSpec(geoPartitionSpec);
+    // The read replica is edited without partitions of its own.
+    ClusterEditSpec rrEditSpec =
+        new ClusterEditSpec()
+            .uuid(readReplicaCluster.uuid)
+            .numNodes(readReplicaCluster.userIntent.numNodes);
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .clusters(List.of(primaryEditSpec, rrEditSpec));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    Cluster readReplica = captor.getValue().getReadOnlyClusters().get(0);
+    assertEquals(1, readReplica.getPartitions().size());
+    assertTrue(readReplica.getPartitions().get(0).isDefaultPartition());
+    assertEquals(3, readReplica.getPartitions().get(0).getReplicationFactor());
+  }
+
+  private ClusterSpec getPrimaryClusterSpec(UniverseSpec universeSpec) {
+    return universeSpec.getClusters().stream()
+        .filter(c -> c.getClusterType() == ClusterTypeEnum.PRIMARY)
+        .findAny()
+        .orElseThrow();
+  }
+
+  @Test
+  public void testGetUniverseV2NewUIInitsDefaultPartition() throws ApiException {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    ClusterSpec primary =
+        getPrimaryClusterSpec(
+            new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec());
+
+    assertThat(primary.getPartitionsSpec().size(), is(1));
+    ClusterPartitionSpec partition = primary.getPartitionsSpec().get(0);
+    assertThat(partition.getDefaultPartition(), is(true));
+    assertThat(partition.getName(), is("Default"));
+    assertThat(
+        partition.getPlacement().getCloudList().get(0).getUuid(),
+        is(primary.getPlacementSpec().getCloudList().get(0).getUuid()));
+    // Not persisted: getUniverse only converts in memory.
+    assertTrue(
+        CollectionUtils.isEmpty(
+            Universe.getOrBadRequest(universeUuid)
+                .getUniverseDetails()
+                .getPrimaryCluster()
+                .getPartitions()));
+  }
+
+  @Test
+  public void testGetUniverseV2NewUISkipsPartitionsForOldGeoPartitioning() throws ApiException {
+    UUID defaultRegionUuid = Region.getByProvider(providerUuid).get(0).getUuid();
+    Universe.saveDetails(
+        universeUuid,
+        univ -> {
+          Cluster primary = univ.getUniverseDetails().getPrimaryCluster();
+          primary.placementInfo.cloudList.get(0).defaultRegion = defaultRegionUuid;
+          Cluster readReplica = new Cluster(ClusterType.ASYNC, primary.userIntent.clone());
+          readReplica.setUuid(UUID.randomUUID());
+          readReplica.placementInfo = rf3Placement(Region.getByProvider(providerUuid).get(0));
+          univ.getUniverseDetails().clusters.add(readReplica);
+          univ.setUniverseDetails(univ.getUniverseDetails());
+        },
+        false);
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+
+    UniverseSpec spec = new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec();
+    ClusterSpec primary = getPrimaryClusterSpec(spec);
+
+    assertTrue(CollectionUtils.isEmpty(primary.getPartitionsSpec()));
+    assertThat(
+        primary.getPlacementSpec().getCloudList().get(0).getDefaultRegion(), is(defaultRegionUuid));
+    // Read replicas are converted to a single default partition regardless.
+    ClusterSpec readReplica =
+        spec.getClusters().stream()
+            .filter(c -> c.getClusterType() == ClusterTypeEnum.ASYNC)
+            .findAny()
+            .orElseThrow();
+    assertEquals(1, readReplica.getPartitionsSpec().size());
+  }
+
+  private void setOldGeoPartitioning() {
+    UUID defaultRegionUuid = Region.getByProvider(providerUuid).get(0).getUuid();
+    Universe.saveDetails(
+        universeUuid,
+        univ -> {
+          Cluster primary = univ.getUniverseDetails().getPrimaryCluster();
+          primary.placementInfo.cloudList.get(0).defaultRegion = defaultRegionUuid;
+          univ.setUniverseDetails(univ.getUniverseDetails());
+        },
+        false);
+  }
+
+  private UniverseEditSpec getOldGeoPartitionedEditSpec(List<ClusterPartitionSpec> partitionsSpec)
+      throws ApiException {
+    ClusterSpec primary =
+        getPrimaryClusterSpec(
+            new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec());
+    ClusterEditSpec clusterEditSpec =
+        new ClusterEditSpec().uuid(primary.getUuid()).partitionsSpec(partitionsSpec);
+    return new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
+  }
+
+  // A single default partition turns the universe into a plain (non geo-partitioned) one.
+  private UniverseEditSpec getOldGeoPartitionedToPlainEditSpec() throws ApiException {
+    ClusterSpec primary =
+        getPrimaryClusterSpec(
+            new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec());
+    // default_region is the old geo-partitioning marker; partition placements never carry it.
+    primary.getPlacementSpec().getCloudList().forEach(c -> c.setDefaultRegion(null));
+    ClusterPartitionSpec partitionSpec =
+        new ClusterPartitionSpec()
+            .name("Default")
+            .defaultPartition(true)
+            .replicationFactor(primary.getReplicationFactor())
+            .placement(primary.getPlacementSpec());
+    return getOldGeoPartitionedEditSpec(List.of(partitionSpec));
+  }
+
+  @Test
+  public void testEditUniverseV2OldGeoPartitionedConversionDisabled() throws ApiException {
+    setOldGeoPartitioning();
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    UniverseEditSpec universeEditSpec = getOldGeoPartitionedToPlainEditSpec();
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec));
+    assertEquals(409, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("cannot be converted to plain universe"));
+    assertThat(
+        ex.getResponseBody(),
+        containsString(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+  }
+
+  @Test
+  public void testEditUniverseV2OldGeoPartitionedConversionEnabled() throws ApiException {
+    setOldGeoPartitioning();
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    when(mockRuntimeConfig.getBoolean(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()))
+        .thenReturn(true);
+    runEditUniverseV2(getOldGeoPartitionedToPlainEditSpec());
+  }
+
+  @Test
+  public void testEditUniverseV2OldGeoPartitionedToNewGeoPartitioned() throws ApiException {
+    setOldGeoPartitioning();
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    // Conversion to new geo-partitioning is allowed without the runtime config.
+    runEditUniverseV2(
+        getOldGeoPartitionedEditSpec(
+            getUniverseCreateSpecV2Geo(false).getSpec().getClusters().get(0).getPartitionsSpec()));
+  }
+
+  @Test
+  public void testEditUniverseV2OldGeoPartitionedPrimaryWithPartitionedReadReplica()
+      throws ApiException {
+    Cluster readReplicaCluster = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0));
+    setOldGeoPartitioning();
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    UniverseSpec spec = new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec();
+    ClusterSpec rrSpec =
+        spec.getClusters().stream()
+            .filter(c -> c.getUuid().equals(readReplicaCluster.uuid))
+            .findAny()
+            .orElseThrow();
+    // GET returns a default partition for the read replica only; sending it back must not move
+    // the primary off the default-region placement path.
+    ClusterEditSpec rrEditSpec =
+        new ClusterEditSpec()
+            .uuid(rrSpec.getUuid())
+            .numNodes(rrSpec.getNumNodes())
+            .partitionsSpec(rrSpec.getPartitionsSpec());
+    // Add a node outside the default region and give it a replica. The default-region path
+    // recomputes per-AZ RF and moves that replica back into the default region.
+    ClusterSpec primarySpec = getPrimaryClusterSpec(spec);
+    PlacementCloud primaryCloud = primarySpec.getPlacementSpec().getCloudList().get(0);
+    PlacementAZ azWithReplica =
+        primaryCloud.getRegionList().get(0).getAzList().stream()
+            .filter(az -> az.getReplicationFactor() != null && az.getReplicationFactor() > 0)
+            .findFirst()
+            .orElseThrow();
+    azWithReplica.setReplicationFactor(azWithReplica.getReplicationFactor() - 1);
+    Region otherRegion = Region.getByProvider(providerUuid).get(1);
+    PlacementRegion otherPlacementRegion = getOrCreatePlacementRegion(primaryCloud, otherRegion);
+    PlacementAZ otherAz =
+        getOrCreatePlacementAz(
+            otherPlacementRegion, AvailabilityZone.getAZsForRegion(otherRegion.getUuid()).get(0));
+    otherAz.numNodesInAz(1).replicationFactor(1);
+    ClusterEditSpec primaryEditSpec =
+        new ClusterEditSpec()
+            .uuid(primarySpec.getUuid())
+            .numNodes(primarySpec.getNumNodes() + 1)
+            .placementSpec(new ClusterPlacementSpec().cloudList(List.of(primaryCloud)));
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .clusters(List.of(primaryEditSpec, rrEditSpec));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    Cluster primary = captor.getValue().getPrimaryCluster();
+    assertTrue(CollectionUtils.isEmpty(primary.getPartitions()));
+    UUID defaultRegionUuid = Region.getByProvider(providerUuid).get(0).getUuid();
+    assertEquals(defaultRegionUuid, primary.placementInfo.cloudList.get(0).defaultRegion);
+    primary.placementInfo.cloudList.get(0).regionList.stream()
+        .filter(r -> !r.uuid.equals(defaultRegionUuid))
+        .flatMap(r -> r.azList.stream())
+        .forEach(az -> assertEquals(0, az.replicationFactor));
+    assertEquals(1, captor.getValue().getReadOnlyClusters().get(0).getPartitions().size());
+    // The read replica used the partitions path; the submitted params reflect the primary's.
+    assertFalse(captor.getValue().newUI);
+  }
+
+  @Test
+  public void testEditUniverseV2PartitionsWithDefaultRegionOnLegacyPath() throws ApiException {
+    ClusterSpec primary =
+        getPrimaryClusterSpec(
+            new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec());
+    PlacementCloud primaryCloud = primary.getPlacementSpec().getCloudList().get(0);
+    primaryCloud.setDefaultRegion(Region.getByProvider(providerUuid).get(0).getUuid());
+    ClusterEditSpec primaryEditSpec =
+        new ClusterEditSpec()
+            .uuid(primary.getUuid())
+            .placementSpec(new ClusterPlacementSpec().cloudList(List.of(primaryCloud)))
+            .partitionsSpec(
+                getUniverseCreateSpecV2Geo(false)
+                    .getSpec()
+                    .getClusters()
+                    .get(0)
+                    .getPartitionsSpec());
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(primaryEditSpec));
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString("Default region cannot be set for a primary cluster with partitions"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+  }
+
+  @Test
+  public void testAddClusterV2OldGeoPartitionedWithPartitions() throws ApiException {
+    setOldGeoPartitioning();
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
+    PlacementInfo placement = rf3Placement(Region.getByProvider(providerUuid).get(0));
+    clusterAddSpec.setPartitionsSpec(
+        Collections.singletonList(
+            new ClusterPartitionSpec()
+                .name("default")
+                .defaultPartition(true)
+                .replicationFactor(3)
+                .placement(toPlacementSpec(placement))));
+    clusterAddSpec.setNumNodes(PlacementInfoUtil.getNodeCountInPlacement(placement));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    // Only converting the primary is gated by the runtime config.
+    new UniverseApi().addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
+    verify(mockCommissioner)
+        .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
+  }
+
+  @Test
   public void testEditUniverseV2GeoEditPlacement() throws ApiException {
     when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
         .thenReturn(true);
@@ -1236,6 +1545,41 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .findAny()
             .orElse(null);
     validateClusterAddSpec(clusterAddSpec, newV1Cluster, v2PrimaryCluster);
+  }
+
+  @Test
+  public void testAddClusterV2WithoutPartitionsToGeoPartitionedUniverse() throws ApiException {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .then(invocation -> FakeDBApplication.buildTaskInfo(null, TaskType.CreateUniverse));
+    UniverseApi api = new UniverseApi();
+    UniverseCreateSpec universeCreateSpecGeo = getUniverseCreateSpecV2Geo(false);
+    universeCreateSpecGeo.getSpec().name("geoUniverse");
+    UUID geoUniverseUUID =
+        api.createUniverse(customer.getUuid(), universeCreateSpecGeo).getResourceUuid();
+
+    // No partitions in the request: the read replica follows the partitioned primary and gets a
+    // default partition.
+    // The read replica inherits the primary's RF of 5.
+    ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
+    clusterAddSpec.setPlacementSpec(
+        new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(6, 5))));
+    clusterAddSpec.setNumNodes(6);
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    UUID newClusterUuid =
+        api.addCluster(customer.getUuid(), geoUniverseUUID, clusterAddSpec).getResourceUuid();
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), captor.capture());
+    assertTrue(captor.getValue().newUI);
+    List<UniverseDefinitionTaskParams.PartitionInfo> partitions =
+        captor.getValue().getClusterByUuid(newClusterUuid).getPartitions();
+    assertEquals(1, partitions.size());
+    assertTrue(partitions.get(0).isDefaultPartition());
   }
 
   private Cluster addReadReplicaInDB(Region region) {
