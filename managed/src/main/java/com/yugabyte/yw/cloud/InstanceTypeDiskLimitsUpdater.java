@@ -2,7 +2,7 @@
 package com.yugabyte.yw.cloud;
 
 import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
-import com.yugabyte.yw.cloud.azu.AZUInitializer;
+import com.yugabyte.yw.cloud.azu.AZUCloudImpl;
 import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -31,7 +31,7 @@ import org.apache.commons.collections4.CollectionUtils;
 public class InstanceTypeDiskLimitsUpdater {
 
   private final RuntimeConfGetter confGetter;
-  private final AZUInitializer azuInitializer;
+  private final AZUCloudImpl azuCloudImpl;
   private final AWSCloudImpl awsCloudImpl;
 
   // Providers whose backfill finished. A failed cloud call is not recorded, so the next universe
@@ -40,9 +40,9 @@ public class InstanceTypeDiskLimitsUpdater {
 
   @Inject
   public InstanceTypeDiskLimitsUpdater(
-      RuntimeConfGetter confGetter, AZUInitializer azuInitializer, AWSCloudImpl awsCloudImpl) {
+      RuntimeConfGetter confGetter, AZUCloudImpl azuCloudImpl, AWSCloudImpl awsCloudImpl) {
     this.confGetter = confGetter;
-    this.azuInitializer = azuInitializer;
+    this.azuCloudImpl = azuCloudImpl;
     this.awsCloudImpl = awsCloudImpl;
   }
 
@@ -151,6 +151,33 @@ public class InstanceTypeDiskLimitsUpdater {
   }
 
   private void saveAzureLimits(Provider provider, List<InstanceType> instanceTypes) {
-    azuInitializer.fillMissingDiskLimits(provider, instanceTypes);
+    Map<String, InstanceType> remaining = new HashMap<>();
+    for (InstanceType instanceType : instanceTypes) {
+      if (instanceType.getInstanceTypeDetails() != null) {
+        remaining.put(instanceType.getInstanceTypeCode(), instanceType);
+      }
+    }
+    if (remaining.isEmpty()) {
+      return;
+    }
+    // Disk caps do not vary by region, but a region may not offer every size. Later regions only
+    // cover sizes the earlier ones lack.
+    for (Region region :
+        Region.fetchValidRegions(provider.getCustomerUUID(), provider.getUuid(), 0)) {
+      if (remaining.isEmpty()) {
+        break;
+      }
+      Map<String, BaselineDiskLimit> limits =
+          azuCloudImpl.getInstanceTypeDiskLimits(
+              provider, region.getCode(), new HashSet<>(remaining.keySet()));
+      for (Map.Entry<String, BaselineDiskLimit> entry : limits.entrySet()) {
+        InstanceType instanceType = remaining.remove(entry.getKey());
+        if (instanceType != null) {
+          instanceType.getInstanceTypeDetails().baselineDiskLimits =
+              Collections.singletonList(entry.getValue());
+          instanceType.save();
+        }
+      }
+    }
   }
 }

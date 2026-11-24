@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -15,9 +16,11 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
 import com.yugabyte.yw.cloud.aws.AWSCloudImpl;
+import com.yugabyte.yw.cloud.azu.AZUCloudImpl;
 import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
@@ -26,9 +29,9 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
-import org.mockito.ArgumentCaptor;
 import play.libs.Json;
 
 public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
@@ -167,32 +170,78 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     assertEquals(stored, load(provider, "c4-standard-8").baselineDiskLimits);
   }
 
-  @Test
-  public void testBackfillAzureFillsMissingFromSkuListing() {
+  private InstanceTypeDiskLimitsUpdater newUpdater(AZUCloudImpl azuCloudImpl) {
+    return new InstanceTypeDiskLimitsUpdater(
+        app.injector().instanceOf(RuntimeConfGetter.class), azuCloudImpl, mockAWSCloudImpl);
+  }
+
+  private Provider azuProviderWithRegions(String... regionCodes) {
     Provider provider = ModelFactory.azuProvider(customer);
-    Region.create(provider, "westus2", "westus2", "default-image");
-    Region.create(provider, "eastus", "eastus", "default-image");
+    for (String regionCode : regionCodes) {
+      Region.create(provider, regionCode, regionCode, "default-image");
+    }
+    return Provider.getOrBadRequest(provider.getUuid());
+  }
+
+  private List<String> validRegionCodes(Provider provider) {
+    return Region.fetchValidRegions(customer.getUuid(), provider.getUuid(), 0).stream()
+        .map(Region::getCode)
+        .collect(Collectors.toList());
+  }
+
+  @Test
+  public void testBackfillAzureLooksInOtherRegionsOnlyForMissingSizes() {
+    Provider provider = azuProviderWithRegions("westus2", "eastus");
     InstanceType.upsert(provider.getUuid(), "Standard_D4s_v3", 4, 16.0, details(null, null));
-    when(mockCloudQueryHelper.getInstanceTypes(any(), anyString()))
-        .thenReturn(
-            Json.parse(
-                "{\"Standard_D4s_v3\": {\"uncachedDiskBytesPerSecond\": 100663296,"
-                    + " \"uncachedDiskIops\": 6400}}"));
+    InstanceType.upsert(provider.getUuid(), "Standard_E4s_v3", 4, 32.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "Standard_D8s_v3", 8, 32.0, details(200.0, 12800));
+    List<String> regions = validRegionCodes(provider);
+    AZUCloudImpl azuCloudImpl = mock(AZUCloudImpl.class);
+    // The first region does not offer Standard_E4s_v3.
+    when(azuCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
+        .thenReturn(ImmutableMap.of("Standard_D4s_v3", limits(null, 100.663296, 6400)));
+    when(azuCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(1)), any()))
+        .thenReturn(ImmutableMap.of("Standard_E4s_v3", limits(null, 201.326592, 12800)));
+    InstanceTypeDiskLimitsUpdater azureUpdater = newUpdater(azuCloudImpl);
 
-    Provider reloaded = Provider.getOrBadRequest(provider.getUuid());
-    updater.backfillMissing(reloaded);
-    updater.backfillMissing(reloaded);
+    azureUpdater.backfillMissing(provider);
+    azureUpdater.backfillMissing(provider);
 
-    List<BaselineDiskLimit> stored = load(provider, "Standard_D4s_v3").baselineDiskLimits;
-    assertEquals(1, stored.size());
-    assertNull(stored.get(0).storageType);
-    assertEquals(100.663296, stored.get(0).throughputMBps, 1e-9);
-    assertEquals(6400, stored.get(0).iops.intValue());
-    @SuppressWarnings("unchecked")
-    ArgumentCaptor<List<Region>> regionsCaptor = ArgumentCaptor.forClass(List.class);
-    verify(mockCloudQueryHelper, times(1)).getInstanceTypes(regionsCaptor.capture(), anyString());
-    assertEquals(1, regionsCaptor.getValue().size());
+    verify(azuCloudImpl, times(1))
+        .getInstanceTypeDiskLimits(
+            any(), eq(regions.get(0)), eq(ImmutableSet.of("Standard_D4s_v3", "Standard_E4s_v3")));
+    verify(azuCloudImpl, times(1))
+        .getInstanceTypeDiskLimits(
+            any(), eq(regions.get(1)), eq(ImmutableSet.of("Standard_E4s_v3")));
+    assertEquals(
+        Collections.singletonList(limits(null, 100.663296, 6400)),
+        load(provider, "Standard_D4s_v3").baselineDiskLimits);
+    assertEquals(
+        Collections.singletonList(limits(null, 201.326592, 12800)),
+        load(provider, "Standard_E4s_v3").baselineDiskLimits);
+    assertEquals(
+        Collections.singletonList(limits(null, 200.0, 12800)),
+        load(provider, "Standard_D8s_v3").baselineDiskLimits);
+    verify(mockCloudQueryHelper, never()).getInstanceTypes(any(), anyString());
     verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
+  }
+
+  @Test
+  public void testBackfillAzureStopsOnceAllSizesAreFilled() {
+    Provider provider = azuProviderWithRegions("westus2", "eastus");
+    InstanceType.upsert(provider.getUuid(), "Standard_D4s_v3", 4, 16.0, details(null, null));
+    List<String> regions = validRegionCodes(provider);
+    AZUCloudImpl azuCloudImpl = mock(AZUCloudImpl.class);
+    when(azuCloudImpl.getInstanceTypeDiskLimits(any(), eq(regions.get(0)), any()))
+        .thenReturn(ImmutableMap.of("Standard_D4s_v3", limits(null, 100.663296, 6400)));
+    InstanceTypeDiskLimitsUpdater azureUpdater = newUpdater(azuCloudImpl);
+
+    azureUpdater.backfillMissing(provider);
+
+    verify(azuCloudImpl, times(1)).getInstanceTypeDiskLimits(any(), any(), any());
+    assertEquals(
+        Collections.singletonList(limits(null, 100.663296, 6400)),
+        load(provider, "Standard_D4s_v3").baselineDiskLimits);
   }
 
   @Test
@@ -200,15 +249,18 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     Provider provider = ModelFactory.azuProvider(customer);
     Region.create(provider, "westus2", "westus2", "default-image");
     InstanceType.upsert(provider.getUuid(), "Standard_D4s_v3", 4, 16.0, details(null, null));
-    when(mockCloudQueryHelper.getInstanceTypes(any(), anyString()))
+    AZUCloudImpl azuCloudImpl = mock(AZUCloudImpl.class);
+    when(azuCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
         .thenThrow(new RuntimeException("SKU listing failed"));
+    InstanceTypeDiskLimitsUpdater azureUpdater = newUpdater(azuCloudImpl);
 
     Provider reloaded = Provider.getOrBadRequest(provider.getUuid());
-    updater.backfillMissing(reloaded);
-    updater.backfillMissing(reloaded);
+    azureUpdater.backfillMissing(reloaded);
+    azureUpdater.backfillMissing(reloaded);
 
-    verify(mockCloudQueryHelper, times(2)).getInstanceTypes(any(), anyString());
+    verify(azuCloudImpl, times(2)).getInstanceTypeDiskLimits(any(), any(), any());
     assertNull(load(provider, "Standard_D4s_v3").baselineDiskLimits);
+    verify(mockCloudQueryHelper, never()).getInstanceTypes(any(), anyString());
   }
 
   @Test
