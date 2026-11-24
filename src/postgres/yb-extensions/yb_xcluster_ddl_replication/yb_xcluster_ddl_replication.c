@@ -624,6 +624,17 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 		return;
 	}
 
+	if (CreateTableAsUsesParams(trig_data->parsetree))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("CREATE TABLE AS with bound parameters is not supported"),
+				 errdetail("This database is being replicated using xCluster "
+						   "automatic mode, which does not support CREATE "
+						   "TABLE AS statements that reference variables or "
+						   "parameters."),
+				 errhint("Put the values in the statement text as literals, or "
+						 "use EXECUTE format().")));
+
 	ClearRewrittenTableOidList();
 }
 

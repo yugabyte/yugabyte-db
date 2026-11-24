@@ -99,6 +99,15 @@ extern bool IsTemporaryRule(Oid rule_oid);
  */
 extern bool CreateTableAsUsesTempRelation(CollectedCommand *cmd);
 
+/*
+ * Whether a CREATE TABLE AS / SELECT INTO into a non-temporary table uses
+ * bound parameters (PL/pgSQL variables, SQL function arguments, $n).  Call it
+ * before planning, which would otherwise replace the parameters.
+ *
+ * Only CTAS needs this check: no other DDL resolves parameters when parsed.
+ */
+extern bool CreateTableAsUsesParams(Node *parsetree);
+
 /* Returns the relation's colocation id or InvalidOid (0) if not colocated. */
 extern Oid	GetColocationIdFromRelation(Relation *rel, bool is_table_rewrite);
 
