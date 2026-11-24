@@ -631,6 +631,15 @@ public class UniverseCRUDHandler {
 
     UUID defaultRegionUUID = PlacementInfoUtil.getDefaultRegion(taskParams);
     if (defaultRegionUUID != null) {
+      // On the default-region (non new UI) path a default region marks the primary as old
+      // geo-partitioned, which cannot coexist with partitions.
+      boolean newUI =
+          taskParams instanceof UniverseConfigureTaskParams
+              && ((UniverseConfigureTaskParams) taskParams).newUI;
+      if (!newUI && !CollectionUtils.isEmpty(taskParams.getPrimaryCluster().getPartitions())) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Default region cannot be set for a primary cluster with partitions");
+      }
       UserIntent intent = taskParams.getPrimaryCluster().userIntent;
       Region defaultRegion =
           Region.getOrBadRequest(
