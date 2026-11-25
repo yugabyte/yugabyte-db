@@ -96,7 +96,7 @@ public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
   protected void createPrecheckTasks(Universe universe) {
     MastersAndTservers nodesToBeRestarted = getNodesToBeRestarted();
     log.debug("Nodes to be restarted {}", nodesToBeRestarted);
-    if (checksUniverseKeyOnThisTry(universe) && needsUniverseKeyCheck()) {
+    if (needsUniverseKeyCheck() && checksUniverseKeyOnThisTry(universe)) {
       createCheckUniverseKeyInKmsTask(universe);
     }
     if (taskParams().upgradeOption == UpgradeOption.ROLLING_UPGRADE

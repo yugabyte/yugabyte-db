@@ -146,7 +146,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
   @Override
   protected void createPrecheckTasks(Universe universe) {
     addBasicPrecheckTasks();
-    if (checksUniverseKeyOnThisTry(universe) && rollsMasterPods(universe)) {
+    if (rollsMasterPods(universe) && checksUniverseKeyOnThisTry(universe)) {
       createCheckUniverseKeyInKmsTask(universe);
     }
     if (isFirstTry()) {

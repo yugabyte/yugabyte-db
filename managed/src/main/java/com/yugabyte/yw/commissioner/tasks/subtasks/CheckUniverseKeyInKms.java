@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 
 /**
  * Precheck that fails the task if YBA cannot get the active universe key from KMS. It skips the key
@@ -49,7 +50,8 @@ public class CheckUniverseKeyInKms extends AbstractTaskBase {
     }
     // YBA pushes only the active key to restarted masters. With none, it pushes nothing.
     KmsHistory key = keys.stream().filter(KmsHistory::isActive).findFirst().orElse(null);
-    if (key == null) {
+    // SetUniverseKey treats an active key with no keyRef as no key.
+    if (key == null || StringUtils.isEmpty(key.getUuid().keyRef)) {
       log.info("No active universe key for universe {}, skipping KMS check", universeUUID);
       return;
     }
