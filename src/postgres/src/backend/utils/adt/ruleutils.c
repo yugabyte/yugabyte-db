@@ -1651,10 +1651,13 @@ pg_get_indexdef_worker(Oid indexrelid, int colno,
 				YbGetTableProperties(indexrel);
 				/*
 				 * If this is a YB index that is colocated and being
-				 * re-created as part of an alter table operation, do not
-				 * include the tablespace clause, as it is not permitted.
+				 * re-created as part of an alter table operation, the
+				 * tablespace clause can be refused or move the index to
+				 * another tablegroup, so include it only if
+				 * YbColocatedIndexKeepsTablespace says so.
 				 */
-				if (!indexrel->yb_table_properties->is_colocated)
+				if (!indexrel->yb_table_properties->is_colocated ||
+					YbColocatedIndexKeepsTablespace(indexrel))
 				{
 					Oid			tblspc;
 

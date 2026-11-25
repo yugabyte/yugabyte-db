@@ -290,6 +290,9 @@ extern void shdepReassignOwned(List *relids, Oid newrole);
 /* YB */
 extern bool tablegroupHasDependents(Oid tablegroupId);
 extern bool ybIsTablegroupDependent(Oid relOid, Oid tablegroupId);
+extern Oid	ybGetRelationTablegroup(Oid relOid);
+extern PGDLLIMPORT List **yb_deferred_tablegroup_drops;
+extern void YbDropUnusedImplicitTablegroups(List *tablegroupIds);
 void		shdepFindImplicitTablegroup(Oid tablespaceId, Oid *tablegroupId);
 extern void ybRecordDependencyOnProfile(Oid classId, Oid objectId, Oid profile);
 extern void ybChangeDependencyOnProfile(Oid roleId, Oid newProfileId);

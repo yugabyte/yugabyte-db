@@ -1182,7 +1182,17 @@ DefineIndex(Oid relationId,
 			if (grp_tablespace_id == MyDatabaseTableSpace)
 				grp_tablespace_id = InvalidOid;
 
-			if (OidIsValid(grp_tablespace_id))
+			/*
+			 * A restored index goes to the tablegroup that holds its data in
+			 * the backup. That is not its tablespace's tablegroup if the
+			 * index was rebuilt in its table's tablegroup before.
+			 */
+			if (yb_binary_restore && OidIsValid(grp_tablespace_id) &&
+				OidIsValid(binary_upgrade_next_tablegroup_oid) &&
+				(tablegroup_name =
+				 get_tablegroup_name(binary_upgrade_next_tablegroup_oid)) != NULL)
+				tablegroupId = binary_upgrade_next_tablegroup_oid;
+			else if (OidIsValid(grp_tablespace_id))
 			{
 				/*
 				 * We look in pg_shdepend rather than directly use the derived name,

@@ -543,6 +543,34 @@ TEST_F(PgObjectLocksImplicitTablegroupTest, CreateIndexWaitsForDropOfLastIndex) 
   ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>("SELECT COUNT(*) FROM t2")), 1);
 }
 
+// ALTER COLUMN TYPE re-creates the last index of a tablespace's tablegroup in the same tablegroup,
+// so a concurrent create in that tablespace does not wait for it.
+TEST_F(PgObjectLocksImplicitTablegroupTest, AlterTypeKeepsTablegroupOfLastIndex) {
+  auto alterer = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(alterer.Execute("CREATE TABLE t1 (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(alterer.Execute("CREATE INDEX i1 ON t1 (v) TABLESPACE ts"));
+  ASSERT_OK(alterer.Execute("INSERT INTO t1 SELECT g, g FROM generate_series(1, 10) g"));
+  constexpr auto kTablegroupOid = "SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)";
+  const auto tablegroup_oid =
+      ASSERT_RESULT(alterer.FetchRow<PGOid>(Format(kTablegroupOid, "i1")));
+
+  ASSERT_OK(alterer.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(alterer.Execute("ALTER TABLE t1 ALTER COLUMN v TYPE BIGINT"));
+  auto create_future = std::async(std::launch::async, [&]() {
+    return creator.Execute(CreateTableStmt("t2"));
+  });
+  const auto create_status = create_future.wait_for(10s * kTimeMultiplier);
+  ASSERT_OK(alterer.CommitTransaction());
+  ASSERT_EQ(create_status, std::future_status::ready);
+  ASSERT_OK(create_future.get());
+
+  ASSERT_EQ(ASSERT_RESULT(alterer.FetchRow<PGOid>(Format(kTablegroupOid, "i1"))), tablegroup_oid);
+  ASSERT_EQ(ASSERT_RESULT(alterer.FetchRow<PGOid>(Format(kTablegroupOid, "t2"))), tablegroup_oid);
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(alterer, "i1")), "ts");
+  ASSERT_OK(alterer.Fetch("SELECT yb_index_check('i1'::regclass)"));
+}
+
 TEST_F(PgObjectLocksImplicitTablegroupTest, ConcurrentDropsOfLastTablesDropTablegroup) {
   auto first = ASSERT_RESULT(ConnectToDB(kDbName));
   auto second = ASSERT_RESULT(ConnectToDB(kDbName));

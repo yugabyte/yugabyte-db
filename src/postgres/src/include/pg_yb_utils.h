@@ -998,6 +998,13 @@ extern bool yb_enable_advisory_locks;
 extern bool yb_enable_colocated_tables_with_tablespaces;
 
 /*
+ * Keep an index of a colocated table in the implicit tablegroup of its own
+ * tablespace when TRUNCATE, REFRESH MATERIALIZED VIEW or ALTER TABLE rebuilds
+ * or re-creates it.
+ */
+extern bool yb_keep_colocated_index_tablespace_on_rebuild;
+
+/*
  * Enable invalidation messages.
  */
 extern bool yb_enable_invalidation_messages;
@@ -1705,6 +1712,8 @@ extern void YbATCopyPrimaryKeyToCreateStmt(Relation rel,
 extern void YbIndexSetNewRelfileNode(Relation indexRel, Oid relfileNodeId,
 									 bool yb_copy_split_options,
 									 YbOptSplit *preserved_index_split_options);
+
+extern bool YbColocatedIndexKeepsTablespace(Relation indexRel);
 
 /*
  * Returns the ordering type for a primary key. By default, the first element of

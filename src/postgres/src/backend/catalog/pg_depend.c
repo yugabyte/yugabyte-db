@@ -423,6 +423,50 @@ ybIsTablegroupDependent(Oid relOid, Oid tablegroupId)
 }
 
 /*
+ * ybGetRelationTablegroup -- return the tablegroup that the specified relation
+ * depends on, or InvalidOid if there is none.
+ */
+Oid
+ybGetRelationTablegroup(Oid relOid)
+{
+	Relation	depRel;
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tup;
+	Oid			result = InvalidOid;
+
+	depRel = table_open(DependRelationId, AccessShareLock);
+
+	ScanKeyInit(&key[0],
+				Anum_pg_depend_classid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(RelationRelationId));
+	ScanKeyInit(&key[1],
+				Anum_pg_depend_objid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relOid));
+
+	scan = systable_beginscan(depRel, DependDependerIndexId, true,
+							  NULL, 2, key);
+
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend depform = (Form_pg_depend) GETSTRUCT(tup);
+
+		if (depform->refclassid == YbTablegroupRelationId)
+		{
+			result = depform->refobjid;
+			break;
+		}
+	}
+
+	systable_endscan(scan);
+	table_close(depRel, AccessShareLock);
+
+	return result;
+}
+
+/*
  * deleteDependencyRecordsForClass -- delete all records with given depender
  * classId/objectId, dependee classId, and deptype.
  * Returns the number of records deleted.

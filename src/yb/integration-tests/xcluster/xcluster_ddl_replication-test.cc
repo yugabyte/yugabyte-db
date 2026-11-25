@@ -4849,6 +4849,55 @@ TEST_F(XClusterDDLReplicationTest, RewriteColocatedTableWithIndex) {
   }
 }
 
+// TRUNCATE and ALTER TABLE rebuild an index of a colocated table in the tablegroup of the index's
+// own tablespace on both universes, so the index keeps replicating.
+TEST_F(XClusterDDLReplicationTest, RebuildColocatedIndexInOwnTablespace) {
+  auto params = XClusterDDLReplicationTestBase::kDefaultParams;
+  params.is_colocated = true;
+  ASSERT_OK(SetUpClusters(params));
+  // The tablegroup of tsp1 must exist at setup, see
+  // XClusterDBScopedTest.ColocationParentCreatedAfterSetup.
+  for (auto* conn : {producer_conn_.get(), consumer_conn_.get()}) {
+    ASSERT_OK(conn->Execute("CREATE TABLESPACE tsp1 LOCATION '/data'"));
+    ASSERT_OK(conn->Execute(
+        "CREATE TABLE anchor (k int PRIMARY KEY) WITH (colocation_id = 44444) TABLESPACE tsp1"));
+  }
+  ASSERT_OK(CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+
+  ASSERT_OK(producer_conn_->Execute("CREATE TABLE t (k int PRIMARY KEY, v int, w int)"));
+  ASSERT_OK(producer_conn_->Execute("CREATE INDEX t_v ON t (v) TABLESPACE tsp1"));
+  ASSERT_OK(producer_conn_->Execute("INSERT INTO t SELECT g, g, g FROM generate_series(1, 10) g"));
+
+  // The rows inserted after the TRUNCATE, which comes first.
+  int64_t rows = 0;
+  for (const auto* statement :
+       {"TRUNCATE t", "ALTER TABLE t ALTER COLUMN w TYPE bigint",
+        "ALTER TABLE t ALTER COLUMN v TYPE bigint"}) {
+    SCOPED_TRACE(statement);
+    ASSERT_OK(producer_conn_->Execute(statement));
+    ASSERT_OK(producer_conn_->ExecuteFormat(
+        "INSERT INTO t SELECT g, g, g FROM generate_series($0, $1) g", 100 + rows, 109 + rows));
+    rows += 10;
+    ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+
+    for (auto* conn : {producer_conn_.get(), consumer_conn_.get()}) {
+      SCOPED_TRACE(conn == producer_conn_.get() ? "source" : "target");
+      ASSERT_EQ(ASSERT_RESULT(conn->FetchRow<std::string>(
+          "SELECT s.spcname FROM pg_yb_tablegroup g JOIN pg_tablespace s "
+          "ON s.oid = g.grptablespace "
+          "WHERE g.oid = (yb_table_properties('t_v'::regclass)).tablegroup_oid")), "tsp1");
+      ASSERT_EQ(ASSERT_RESULT(conn->FetchRow<int64_t>("SELECT count(*) FROM t")), rows);
+      ASSERT_OK(conn->Fetch("SELECT yb_index_check('t_v'::regclass)"));
+      ASSERT_OK(conn->Execute("SET enable_seqscan = off"));
+      const auto query = std::string("SELECT count(*) FROM t WHERE v > 0");
+      ASSERT_STR_CONTAINS(ASSERT_RESULT(conn->FetchAllAsString("EXPLAIN " + query)), "t_v");
+      ASSERT_EQ(ASSERT_RESULT(conn->FetchRow<int64_t>(query)), rows);
+      ASSERT_OK(conn->Execute("RESET enable_seqscan"));
+    }
+  }
+}
+
 // ANALYZE is not a DDL and is not replayed on the target. The target is told which relation was
 // analyzed and marks it as needing an ANALYZE of its own, which the auto analyze service then
 // performs. Sampling on the target is what keeps its statistics consistent with the data it has

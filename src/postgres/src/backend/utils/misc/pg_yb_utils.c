@@ -47,6 +47,7 @@
 #include "access/tupdesc.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
+#include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
@@ -2428,6 +2429,7 @@ bool		yb_ignore_freeze_with_copy = true;
 bool		yb_enable_docdb_vector_type = false;
 bool		yb_enable_xcluster_analyze_replication = false;
 bool		yb_enable_colocated_tables_with_tablespaces = true;
+bool		yb_keep_colocated_index_tablespace_on_rebuild = true;
 
 /* Deprecated; see pg_yb_utils.h. Value is not read for lock behavior. */
 bool		yb_silence_advisory_locks_not_supported_error = false;
@@ -9371,6 +9373,7 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 	oidvector  *indclass = NULL;
 	Datum		indclassDatum;
 	YbOptSplit *splitOpt = NULL;
+	Oid			tablegroupId;
 
 	tuple = SearchSysCache1(RELOID,
 							ObjectIdGetDatum(RelationGetRelid(indexRel)));
@@ -9388,6 +9391,25 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 
 	YbTryGetTableProperties(indexRel);
 	YbGetTableProperties(indexedRel);
+
+	/*
+	 * In a colocated database, an index with its own tablespace has its own
+	 * tablegroup. Keep the index in the tablegroup that pg_depend records for
+	 * it. Its DocDB table may not exist here, as ALTER TABLE re-adds an index
+	 * without one. A copartitioned index always follows its table.
+	 */
+	tablegroupId = indexedRel->yb_table_properties->tablegroup_oid;
+	if (yb_keep_colocated_index_tablespace_on_rebuild &&
+		indexedRel->yb_table_properties->is_colocated &&
+		MyDatabaseColocated && !MyColocatedDatabaseLegacy &&
+		!indexRel->rd_indam->yb_amiscopartitioned)
+	{
+		Oid			indexTablegroupId =
+			ybGetRelationTablegroup(RelationGetRelid(indexRel));
+
+		if (OidIsValid(indexTablegroupId))
+			tablegroupId = indexTablegroupId;
+	}
 
 	indexTuple = SearchSysCache1(INDEXRELID,
 								 ObjectIdGetDatum(RelationGetRelid(indexRel)));
@@ -9426,7 +9448,7 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 				   splitOpt,
 				   true /* skip_index_backfill */ ,
 				   indexedRel->yb_table_properties->is_colocated,
-				   indexedRel->yb_table_properties->tablegroup_oid,
+				   tablegroupId,
 				   InvalidOid /* colocation ID */ ,
 				   indexRel->rd_rel->reltablespace,
 				   newRelfileNodeId,
@@ -9438,6 +9460,29 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 
 	if (yb_test_fail_table_rewrite_after_creation)
 		elog(ERROR, "Injecting error.");
+}
+
+/*
+ * Whether ALTER TABLE re-creates the given colocated index with its
+ * TABLESPACE clause. Only when that puts the index back in the tablegroup that
+ * pg_depend records for it, so that the re-created index does not move or
+ * create a tablegroup.
+ */
+bool
+YbColocatedIndexKeepsTablespace(Relation indexRel)
+{
+	Oid			tablespaceId = indexRel->rd_rel->reltablespace;
+	Oid			tablegroupId;
+
+	if (!yb_keep_colocated_index_tablespace_on_rebuild ||
+		!yb_enable_colocated_tables_with_tablespaces ||
+		!MyDatabaseColocated || MyColocatedDatabaseLegacy ||
+		!OidIsValid(tablespaceId) || indexRel->rd_indam->yb_amiscopartitioned)
+		return false;
+
+	shdepFindImplicitTablegroup(tablespaceId, &tablegroupId);
+	return (OidIsValid(tablegroupId) &&
+			tablegroupId == ybGetRelationTablegroup(RelationGetRelid(indexRel)));
 }
 
 SortByDir

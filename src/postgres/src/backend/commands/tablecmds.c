@@ -251,6 +251,9 @@ typedef struct AlteredTableInfo
 											 * type was altered. used for ALTER
 											 * TYPE in-place index attribute type
 											 * update */
+	List	   *yb_deferred_tablegroup_drops;	/* YB: implicit tablegroups
+												 * left by the ALTER TYPE
+												 * index drops */
 } AlteredTableInfo;
 
 /* Struct describing one new constraint to check in Phase 3 scan */
@@ -5648,6 +5651,14 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 			}
 			yb_table_cloned = false;
 		}
+	}
+
+	/* YB: Drop the implicit tablegroups that ALTER TYPE left unused. */
+	foreach(ltab, *wqueue)
+	{
+		AlteredTableInfo *tab = (AlteredTableInfo *) lfirst(ltab);
+
+		YbDropUnusedImplicitTablegroups(tab->yb_deferred_tablegroup_drops);
 	}
 
 	/* Check to see if a toast table must be added. */
@@ -15037,10 +15048,24 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 	}
 
 	/*
-	 * It should be okay to use DROP_RESTRICT here, since nothing else should
-	 * be depending on these objects.
+	 * YB: The indexes are re-created in a later pass, so keep their implicit
+	 * tablegroups until ATRewriteCatalogs is done with the passes.
 	 */
-	performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
+	if (yb_keep_colocated_index_tablespace_on_rebuild && MyDatabaseColocated)
+		yb_deferred_tablegroup_drops = &tab->yb_deferred_tablegroup_drops;
+	PG_TRY();
+	{
+		/*
+		 * It should be okay to use DROP_RESTRICT here, since nothing else should
+		 * be depending on these objects.
+		 */
+		performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
+	}
+	PG_FINALLY();
+	{
+		yb_deferred_tablegroup_drops = NULL;
+	}
+	PG_END_TRY();
 
 	free_object_addresses(objects);
 

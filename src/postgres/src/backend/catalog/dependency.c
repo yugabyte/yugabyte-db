@@ -240,6 +240,15 @@ static bool stack_address_present_add_flags(const ObjectAddress *object,
 											ObjectAddressStack *stack);
 static void DeleteInitPrivs(const ObjectAddress *object);
 
+/* YB declarations */
+static void ybDropImplicitTablegroupIfUnused(Oid tablegroupId);
+
+/*
+ * YB: When set, deleteOneObject adds the implicit tablegroup of each relation
+ * it drops to this list, instead of dropping the tablegroup if it is unused.
+ */
+List	  **yb_deferred_tablegroup_drops = NULL;
+
 
 /*
  * Go through the objects given running the final actions on them, and execute
@@ -1401,15 +1410,18 @@ deleteOneObject(const ObjectAddress *object, Relation *depRel, int flags,
 
 	/*
 	 * YB: Delete the implicit tablegroup if YbLockImplicitTablegroupForDrop
-	 * says that it is not needed any more.
+	 * says that it is not needed any more, or leave that to the caller that
+	 * set yb_deferred_tablegroup_drops.
 	 */
 	if (is_colocated_tables_with_tablespace_enabled &&
-		OidIsValid(implicit_tablegroup.objectId) &&
-		YbLockImplicitTablegroupForDrop(implicit_tablegroup.objectId))
+		OidIsValid(implicit_tablegroup.objectId))
 	{
-		deleteSharedDependencyRecordsFor(implicit_tablegroup.classId, implicit_tablegroup.objectId,
-										 implicit_tablegroup.objectSubId);
-		RemoveTablegroupById(implicit_tablegroup.objectId, true);
+		if (yb_deferred_tablegroup_drops)
+			*yb_deferred_tablegroup_drops =
+				list_append_unique_oid(*yb_deferred_tablegroup_drops,
+									   implicit_tablegroup.objectId);
+		else
+			ybDropImplicitTablegroupIfUnused(implicit_tablegroup.objectId);
 	}
 	/*
 	 * Delete shared dependency references related to this object.  Again, if
@@ -3149,4 +3161,40 @@ DeleteInitPrivs(const ObjectAddress *object)
 	systable_endscan(scan);
 
 	table_close(relation, RowExclusiveLock);
+}
+
+/*
+ * Drop an implicit tablegroup if YbLockImplicitTablegroupForDrop says that it
+ * is not needed any more.
+ */
+static void
+ybDropImplicitTablegroupIfUnused(Oid tablegroupId)
+{
+	if (!YbLockImplicitTablegroupForDrop(tablegroupId))
+		return;
+
+	deleteSharedDependencyRecordsFor(YbTablegroupRelationId, tablegroupId, 0);
+	RemoveTablegroupById(tablegroupId, true);
+}
+
+/*
+ * Drop the implicit tablegroups in the list that are not needed any more.
+ * This is for the drops that yb_deferred_tablegroup_drops deferred.
+ */
+void
+YbDropUnusedImplicitTablegroups(List *tablegroupIds)
+{
+	ListCell   *lc;
+
+	foreach(lc, tablegroupIds)
+	{
+		Oid			tablegroupId = lfirst_oid(lc);
+
+		/* An earlier step of the same statement may have dropped it. */
+		if (get_tablegroup_name(tablegroupId) == NULL)
+			continue;
+
+		ybDropImplicitTablegroupIfUnused(tablegroupId);
+		CommandCounterIncrement();
+	}
 }

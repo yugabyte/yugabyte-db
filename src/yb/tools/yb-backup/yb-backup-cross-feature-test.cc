@@ -230,6 +230,78 @@ class YBBackupTestColocatedTablesWithTablespaces : public YBBackupTest {
           InsertOneRow(Format("INSERT INTO t2 VALUES ($0, '$1', $2)", i, regions[i % 5], 200 * i)));
     }
   }
+
+  void SetKeepIndexTablespaceOnRebuild(bool value) {
+    const auto value_str = value ? "true"s : "false"s;
+    ASSERT_OK(cluster_->SetFlagOnTServers(
+        "ysql_yb_keep_colocated_index_tablespace_on_rebuild", value_str));
+    ASSERT_OK(WaitFor([this, value]() -> Result<bool> {
+      for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+        auto conn = VERIFY_RESULT(cluster_->ConnectToDB("yugabyte", i));
+        if (VERIFY_RESULT(conn.FetchRow<std::string>(
+                "SHOW yb_keep_colocated_index_tablespace_on_rebuild")) != (value ? "on" : "off")) {
+          return false;
+        }
+      }
+      return true;
+    }, 30s, "yb_keep_colocated_index_tablespace_on_rebuild reaches postgres"));
+  }
+
+  // Creates database db with table t and its index t_v in tablespace tsp1, plus a table in tsp1
+  // if with_table_in_tsp1, then rewrites t, which rebuilds t_v.
+  void SetupIndexInOwnTablespaceAndRewrite(const std::string& db, bool with_table_in_tsp1) {
+    {
+      auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+      ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0 WITH COLOCATION = true", db));
+    }
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db));
+    ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT, w INT)"));
+    ASSERT_OK(conn.Execute("CREATE INDEX t_v ON t (v) TABLESPACE tsp1"));
+    if (with_table_in_tsp1) {
+      ASSERT_OK(conn.Execute("CREATE TABLE t2 (k INT PRIMARY KEY) TABLESPACE tsp1"));
+    }
+    ASSERT_OK(conn.Execute("INSERT INTO t SELECT g, g, g FROM generate_series(1, 100) g"));
+    ASSERT_OK(conn.Execute("ALTER TABLE t ALTER COLUMN w TYPE BIGINT"));
+  }
+
+  // The tablespace of the tablegroup that stores the index, then of the one in pg_depend.
+  Result<std::string> IndexPlacement(pgwrapper::PGConn& conn, const std::string& index) {
+    return conn.FetchRow<std::string>(Format(
+        "SELECT coalesce(ts.spcname, g.grpname) || ' ' || coalesce(dts.spcname, dg.grpname) "
+        "FROM pg_yb_tablegroup g LEFT JOIN pg_tablespace ts ON ts.oid = g.grptablespace, "
+        "pg_depend d JOIN pg_yb_tablegroup dg ON dg.oid = d.refobjid "
+        "LEFT JOIN pg_tablespace dts ON dts.oid = dg.grptablespace "
+        "WHERE g.oid = (yb_table_properties('$0'::regclass)).tablegroup_oid "
+        "AND d.classid = 'pg_class'::regclass AND d.objid = '$0'::regclass "
+        "AND d.refclassid = 'pg_yb_tablegroup'::regclass", index));
+  }
+
+  void CheckIndexHasAllRows(pgwrapper::PGConn& conn, int64_t rows) {
+    ASSERT_OK(conn.Fetch("SELECT yb_index_check('t_v'::regclass)"));
+    ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+    const auto query = "SELECT count(*) FROM t WHERE v > 0"s;
+    ASSERT_STR_CONTAINS(ASSERT_RESULT(conn.FetchAllAsString("EXPLAIN " + query)), "t_v");
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(query)), rows);
+    ASSERT_OK(conn.Execute("RESET enable_seqscan"));
+  }
+
+  void BackupAndRestoreWithTablespaces(const std::string& db, const std::string& restore_db) {
+    const auto backup_dir = GetTempDir("backup_" + db);
+    ASSERT_OK(RunBackupCommand(
+        {"--backup_location", backup_dir, "--use_tablespaces", "--keyspace", "ysql." + db,
+         "create"}));
+    ASSERT_OK(RunBackupCommand(
+        {"--backup_location", backup_dir, "--use_tablespaces", "--keyspace",
+         "ysql." + restore_db, "restore"}));
+  }
+
+  void CreateTablespaceTsp1() {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLESPACE tsp1 WITH (replica_placement='{\"num_replicas\": 1, "
+        "\"placement_blocks\": [{\"cloud\": \"cloud1\", \"region\": \"datacenter1\", "
+        "\"zone\": \"rack1\", \"min_num_replicas\": 1}]}')"));
+  }
 };
 // Test backup/restore on table with UNIQUE constraint when default number of tablets differs. When
 // creating the table, the default is 3; when restoring, the default is 2. Restore should restore
@@ -1254,6 +1326,57 @@ TEST_F(
         "t2_pkey" PRIMARY KEY, lsm (a ASC), colocation: true
     Colocation: true
   )#");
+}
+
+// A table rewrite keeps an index of a colocated table in the tablegroup of the index's own
+// tablespace, and a backup with tablespaces restores it there with all its rows.
+TEST_F(
+    YBBackupTestColocatedTablesWithTablespaces,
+    YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedIndexInOwnTablespaceAfterRewrite)) {
+  ASSERT_NO_FATALS(CreateTablespaceTsp1());
+  for (const bool with_table_in_tsp1 : {false, true}) {
+    const auto db = Format("db_$0", with_table_in_tsp1);
+    ASSERT_NO_FATALS(SetupIndexInOwnTablespaceAndRewrite(db, with_table_in_tsp1));
+    {
+      auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db));
+      ASSERT_EQ(ASSERT_RESULT(IndexPlacement(conn, "t_v")), "tsp1 tsp1");
+    }
+
+    ASSERT_NO_FATALS(BackupAndRestoreWithTablespaces(db, db + "_restored"));
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db + "_restored"));
+    ASSERT_EQ(ASSERT_RESULT(IndexPlacement(conn, "t_v")), "tsp1 tsp1");
+    ASSERT_NO_FATALS(CheckIndexHasAllRows(conn, 100));
+  }
+}
+
+// Before yb_keep_colocated_index_tablespace_on_rebuild, a table rewrite moved an index of a
+// colocated table into its table's tablegroup. A backup with tablespaces taken after that must
+// restore the index where its rows are.
+TEST_F(
+    YBBackupTestColocatedTablesWithTablespaces,
+    YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedIndexMovedByRewrite)) {
+  ASSERT_NO_FATALS(CreateTablespaceTsp1());
+  ASSERT_NO_FATALS(SetKeepIndexTablespaceOnRebuild(false));
+  for (const bool with_table_in_tsp1 : {false, true}) {
+    const auto db = Format("db_$0", with_table_in_tsp1);
+    ASSERT_NO_FATALS(SetupIndexInOwnTablespaceAndRewrite(db, with_table_in_tsp1));
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db));
+    ASSERT_EQ(ASSERT_RESULT(IndexPlacement(conn, "t_v")), "default tsp1");
+  }
+  ASSERT_NO_FATALS(SetKeepIndexTablespaceOnRebuild(true));
+
+  for (const bool with_table_in_tsp1 : {false, true}) {
+    const auto db = Format("db_$0", with_table_in_tsp1);
+    ASSERT_NO_FATALS(BackupAndRestoreWithTablespaces(db, db + "_restored"));
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db + "_restored"));
+    ASSERT_EQ(ASSERT_RESULT(IndexPlacement(conn, "t_v")), "default default");
+    ASSERT_NO_FATALS(CheckIndexHasAllRows(conn, 100));
+
+    // The next rebuild keeps the index where it is.
+    ASSERT_OK(conn.Execute("ALTER TABLE t ALTER COLUMN w TYPE INT"));
+    ASSERT_EQ(ASSERT_RESULT(IndexPlacement(conn, "t_v")), "default default");
+    ASSERT_NO_FATALS(CheckIndexHasAllRows(conn, 100));
+  }
 }
 
 // Test backup/restore on a colocated database which has colocated tables with tablespaces.

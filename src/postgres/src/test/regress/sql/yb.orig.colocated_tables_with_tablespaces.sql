@@ -382,3 +382,109 @@ x.refclassid = 'pg_tablespace'::regclass::oid AND
 s.oid = x.refobjid;
 \c yugabyte
 DROP DATABASE colocation_test;
+
+-- An index that TRUNCATE, REFRESH MATERIALIZED VIEW or ALTER TABLE rebuilds or re-creates stays
+-- in the tablegroup of its own tablespace
+CREATE TABLESPACE idx_tsp1 WITH (replica_placement = '{"num_replicas": 1, "placement_blocks": [{"cloud": "cloud1", "region": "region1", "zone": "zone1", "min_num_replicas": 1}]}');
+CREATE TABLESPACE idx_tsp2 WITH (replica_placement = '{"num_replicas": 1, "placement_blocks": [{"cloud": "cloud1", "region": "region2", "zone": "zone1", "min_num_replicas": 1}]}');
+CREATE DATABASE colocated_index_rebuild WITH COLOCATION = true;
+\c colocated_index_rebuild
+CREATE FUNCTION tablegroup_tablespace(oid) RETURNS text LANGUAGE sql AS $$
+  SELECT coalesce(t.spcname, g.grpname) FROM pg_yb_tablegroup g
+    LEFT JOIN pg_tablespace t ON t.oid = g.grptablespace WHERE g.oid = $1 $$;
+-- The tablespace of each relation, and of the tablegroups that store it and that pg_depend names
+CREATE VIEW placement AS
+SELECT c.relname, coalesce(t.spcname, '-') AS tablespace,
+       tablegroup_tablespace((yb_table_properties(c.oid)).tablegroup_oid) AS stored_in,
+       (SELECT tablegroup_tablespace(d.refobjid) FROM pg_depend d
+         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+           AND d.refclassid = 'pg_yb_tablegroup'::regclass) AS pg_depend
+  FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+ WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'i', 'm')
+   AND NOT EXISTS (SELECT FROM pg_index i WHERE i.indexrelid = c.oid AND i.indisprimary)
+ ORDER BY 1;
+CREATE PROCEDURE check_indexes() LANGUAGE plpgsql AS $$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN SELECT i.indexrelid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+            WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'i'
+              AND NOT i.indisprimary LOOP
+    PERFORM yb_index_check(r.indexrelid::regclass);
+  END LOOP;
+END $$;
+
+CREATE TABLE t_def (k int PRIMARY KEY, v int, w int);
+CREATE INDEX t_def_v ON t_def (v) TABLESPACE idx_tsp1;
+CREATE TABLE t_tsp (k int PRIMARY KEY, v int, w int) TABLESPACE idx_tsp1;
+CREATE INDEX t_tsp_v ON t_tsp (v);
+ALTER TABLE t_tsp ADD CONSTRAINT t_tsp_w_key UNIQUE (w) USING INDEX TABLESPACE idx_tsp2;
+INSERT INTO t_def SELECT g, g, g FROM generate_series(1, 10) g;
+CREATE MATERIALIZED VIEW mv_def AS SELECT k, v FROM t_def;
+CREATE INDEX mv_def_v ON mv_def (v) TABLESPACE idx_tsp1;
+CREATE MATERIALIZED VIEW mv_tsp TABLESPACE idx_tsp1 AS SELECT k, v FROM t_def;
+CREATE INDEX mv_tsp_v ON mv_tsp (v);
+SELECT * FROM placement;
+REFRESH MATERIALIZED VIEW mv_def;
+REFRESH MATERIALIZED VIEW mv_tsp;
+TRUNCATE t_tsp;
+INSERT INTO t_tsp SELECT g, g, g FROM generate_series(1, 10) g;
+ALTER TABLE t_def ALTER COLUMN w TYPE bigint;
+SELECT * FROM placement;
+CALL check_indexes();
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM t_def WHERE v > 0;
+SELECT count(*) FROM t_def WHERE v > 0;
+RESET enable_seqscan;
+
+-- The same for the indexes of partitions
+CREATE TABLE t_part (k int PRIMARY KEY, v int) PARTITION BY RANGE (k);
+CREATE TABLE t_part_1 PARTITION OF t_part FOR VALUES FROM (1) TO (6);
+CREATE TABLE t_part_2 PARTITION OF t_part FOR VALUES FROM (6) TO (11) TABLESPACE idx_tsp1;
+CREATE INDEX t_part_v ON t_part (v) TABLESPACE idx_tsp2;
+TRUNCATE t_part;
+INSERT INTO t_part SELECT g, g FROM generate_series(1, 10) g;
+SELECT * FROM placement WHERE relname LIKE 't_part%';
+CALL check_indexes();
+
+-- A tablegroup goes away with the last relation stored in it
+DROP MATERIALIZED VIEW mv_def;
+DROP MATERIALIZED VIEW mv_tsp;
+DROP TABLE t_def;
+DROP TABLE t_tsp;
+DROP TABLE t_part;
+SELECT tablegroup_tablespace(oid) FROM pg_yb_tablegroup ORDER BY 1;
+
+-- ALTER COLUMN TYPE re-creates an index with its tablespace, and keeps the tablegroup that the
+-- index was alone in
+CREATE TABLE t_alter (k int PRIMARY KEY, v int, u int);
+CREATE INDEX t_alter_v ON t_alter (v) TABLESPACE idx_tsp2;
+ALTER TABLE t_alter ADD CONSTRAINT t_alter_u_key UNIQUE (u) USING INDEX TABLESPACE idx_tsp1;
+INSERT INTO t_alter SELECT g, g, g FROM generate_series(1, 10) g;
+SELECT oid AS tsp1_tablegroup FROM pg_yb_tablegroup WHERE tablegroup_tablespace(oid) = 'idx_tsp1' \gset
+SELECT oid AS tsp2_tablegroup FROM pg_yb_tablegroup WHERE tablegroup_tablespace(oid) = 'idx_tsp2' \gset
+ALTER TABLE t_alter ALTER COLUMN v TYPE bigint, ALTER COLUMN u TYPE bigint;
+SELECT * FROM placement;
+SELECT tablegroup_tablespace(oid), oid IN (:tsp1_tablegroup, :tsp2_tablegroup) AS kept
+  FROM pg_yb_tablegroup ORDER BY 1;
+CALL check_indexes();
+-- An index without a tablespace, on a table in a tablespace, stays in the default tablegroup
+CREATE TABLE t_alter_tsp (k int PRIMARY KEY, v int) TABLESPACE idx_tsp1;
+CREATE INDEX t_alter_tsp_v ON t_alter_tsp (v);
+INSERT INTO t_alter_tsp SELECT g, g FROM generate_series(1, 10) g;
+ALTER TABLE t_alter_tsp ALTER COLUMN v TYPE bigint;
+SELECT * FROM placement;
+CALL check_indexes();
+-- A widened varchar reuses the index in place
+CREATE TABLE t_reuse (k int PRIMARY KEY, v varchar(10));
+CREATE INDEX t_reuse_v ON t_reuse (v) TABLESPACE idx_tsp2;
+INSERT INTO t_reuse SELECT g, g::text FROM generate_series(1, 10) g;
+SELECT relfilenode AS reuse_relfilenode FROM pg_class WHERE relname = 't_reuse_v' \gset
+ALTER TABLE t_reuse ALTER COLUMN v TYPE varchar(20);
+SELECT relfilenode = :reuse_relfilenode AS reused FROM pg_class WHERE relname = 't_reuse_v';
+SELECT * FROM placement;
+CALL check_indexes();
+\c yugabyte
+DROP DATABASE colocated_index_rebuild;
+DROP TABLESPACE idx_tsp1;
+DROP TABLESPACE idx_tsp2;

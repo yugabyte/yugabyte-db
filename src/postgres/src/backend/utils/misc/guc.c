@@ -4542,6 +4542,18 @@ static struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 
+	{
+		{"yb_keep_colocated_index_tablespace_on_rebuild", PGC_SIGHUP, CUSTOM_OPTIONS,
+			gettext_noop("Keep an index of a colocated table in the tablegroup of its own "
+						 "tablespace when the index is rebuilt or re-created."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_keep_colocated_index_tablespace_on_rebuild,
+		true,
+		NULL, NULL, NULL
+	},
+
 	/* End-of-list marker */
 	{
 		{NULL, 0, 0, NULL, NULL}, NULL, false, NULL, NULL, NULL

@@ -102,6 +102,15 @@ DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_enable_colocated_tables_with_tablespaces,
 // Replaced by the AutoFlag above.
 DEPRECATE_FLAG(bool, ysql_enable_colocated_tables_with_tablespaces, "11_2026");
 
+// kExternal because xCluster automatic mode re-runs TRUNCATE and table rewrites on the target,
+// which must rebuild an index into the same tablegroup as the source.
+DEFINE_RUNTIME_AUTO_PG_FLAG(bool, yb_keep_colocated_index_tablespace_on_rebuild,
+    kExternal, false, true,
+    "When TRUNCATE, REFRESH MATERIALIZED VIEW or ALTER TABLE rebuilds or re-creates an index of a "
+    "colocated table, keep the index in the implicit tablegroup of its own tablespace. If false, "
+    "the rebuilt index is placed in the tablegroup of its table, and ALTER TABLE re-creates the "
+    "index without its tablespace.");
+
 DEFINE_NON_RUNTIME_bool(ysql_enable_pg_per_database_oid_allocator, true,
     "If true, enable per-database PG new object identifier allocator.");
 TAG_FLAG(ysql_enable_pg_per_database_oid_allocator, advanced);
