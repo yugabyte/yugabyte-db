@@ -1776,6 +1776,17 @@ Status CatalogManager::UpdateEncryptionInfo(
   return Status::OK();
 }
 
+namespace {
+
+void AddPruneBlocker(
+    const std::string& tserver_uuid, const std::string& reason, PruneUniverseKeysResponsePB* resp) {
+  auto& blocker = *resp->add_blockers();
+  blocker.set_tserver_uuid(tserver_uuid);
+  blocker.set_reason(reason);
+}
+
+} // namespace
+
 Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
                                          PruneUniverseKeysResponsePB* resp,
                                          rpc::RpcContext* rpc) {
@@ -1783,18 +1794,52 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
   // pruning a key that one of them needs makes that tserver unable to open its tablets. Anything
   // that prevents a complete answer is a blocker: a dry run reports blockers next to the usage it
   // did collect, and a real prune refuses.
-  std::vector<PruneUniverseKeysResponsePB::Blocker> blockers;
-  auto add_blocker = [&blockers](const std::string& uuid, const std::string& reason) {
-    auto& blocker = blockers.emplace_back();
-    blocker.set_tserver_uuid(uuid);
-    blocker.set_reason(reason);
-  };
+  CollectUniverseKeyUsage(
+      VERIFY_RESULT(UniverseKeyUsageServers(resp)), rpc->GetClientDeadline(), resp);
 
+  if (resp->blockers_size() != 0) {
+    if (req->dry_run()) {
+      return Status::OK();
+    }
+    std::vector<std::string> reasons;
+    for (const auto& blocker : resp->blockers()) {
+      reasons.push_back(blocker.tserver_uuid().empty()
+          ? blocker.reason() : Format("$0: $1", blocker.tserver_uuid(), blocker.reason()));
+    }
+    return STATUS_FORMAT(
+        IllegalState, "Cannot prune universe keys: $0", JoinStrings(reasons, "; "));
+  }
+
+  std::set<std::string> keys_in_use;
+  for (const auto& key : resp->keys_in_use()) {
+    keys_in_use.insert(key.universe_key_id());
+  }
+  std::vector<std::string> pruned;
+  if (req->dry_run()) {
+    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
+    pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
+        keys_in_use, /* dry_run= */ true, &encryption_info));
+  } else {
+    RETURN_NOT_OK(UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
+      pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
+          keys_in_use, /* dry_run= */ false, encryption_info));
+      return Status::OK();
+    }));
+  }
+  for (const auto& key_id : pruned) {
+    resp->add_pruned_key_ids(key_id);
+  }
+  return Status::OK();
+}
+
+Result<TSDescriptorVector> CatalogManager::UniverseKeyUsageServers(
+    PruneUniverseKeysResponsePB* resp) {
   // Without the persisted registry, a new master leader knows only the tservers that have
   // heartbeated to it.
   if (!FLAGS_persist_tserver_registry) {
-    add_blocker("", "persist_tserver_registry is off, so not every registered tablet server may be "
-                    "known");
+    AddPruneBlocker(
+        "", "persist_tserver_registry is off, so not every registered tablet server may be known",
+        resp);
   }
   std::set<std::string> registered;
   TSDescriptorVector live_descs;
@@ -1803,8 +1848,9 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
     if (desc->IsLive()) {
       live_descs.push_back(desc);
     } else {
-      add_blocker(desc->permanent_uuid(),
-                  "Not live. Bring it back, or remove it with remove_tablet_server");
+      AddPruneBlocker(
+          desc->permanent_uuid(), "Not live. Bring it back, or remove it with remove_tablet_server",
+          resp);
     }
   }
 
@@ -1826,24 +1872,30 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
     }
   }
   for (const auto& uuid : unknown_peers) {
-    add_blocker(uuid, "In a tablet Raft config but not registered. Bring it back, or move its "
-                      "replicas off it");
+    AddPruneBlocker(
+        uuid, "In a tablet Raft config but not registered. Bring it back, or move its replicas "
+              "off it", resp);
   }
+  return live_descs;
+}
 
+void CatalogManager::CollectUniverseKeyUsage(
+    const TSDescriptorVector& servers, CoarseTimePoint deadline,
+    PruneUniverseKeysResponsePB* resp) {
   struct Call {
     std::string uuid;
     Status proxy_status;
     tserver::GetUniverseKeyUsageResponsePB resp;
     rpc::RpcController controller;
   };
-  std::vector<Call> calls(live_descs.size());
-  CountDownLatch latch(live_descs.size());
-  for (size_t i = 0; i != live_descs.size(); ++i) {
+  std::vector<Call> calls(servers.size());
+  CountDownLatch latch(servers.size());
+  for (size_t i = 0; i != servers.size(); ++i) {
     auto& call = calls[i];
-    call.uuid = live_descs[i]->permanent_uuid();
-    call.controller.set_deadline(rpc->GetClientDeadline());
+    call.uuid = servers[i]->permanent_uuid();
+    call.controller.set_deadline(deadline);
     std::shared_ptr<tserver::TabletServerAdminServiceProxy> proxy;
-    call.proxy_status = live_descs[i]->GetProxy(&proxy);
+    call.proxy_status = servers[i]->GetProxy(&proxy);
     if (!call.proxy_status.ok()) {
       latch.CountDown();
       continue;
@@ -1864,16 +1916,18 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
       status = StatusFromPB(call.resp.error().status());
     }
     if (!status.ok()) {
-      add_blocker(call.uuid, Format("Getting universe key usage failed: $0", status));
+      AddPruneBlocker(call.uuid, Format("Getting universe key usage failed: $0", status), resp);
       continue;
     }
     if (call.resp.unreadable_files() != 0) {
-      add_blocker(call.uuid, Format("Could not read the header of $0 files",
-                                    call.resp.unreadable_files()));
+      AddPruneBlocker(
+          call.uuid, Format("Could not read the header of $0 files", call.resp.unreadable_files()),
+          resp);
     }
     if (call.resp.active_remote_bootstraps() != 0) {
-      add_blocker(call.uuid, Format("$0 remote bootstraps in progress",
-                                    call.resp.active_remote_bootstraps()));
+      AddPruneBlocker(
+          call.uuid,
+          Format("$0 remote bootstraps in progress", call.resp.active_remote_bootstraps()), resp);
     }
     for (const auto& key : call.resp.keys()) {
       auto& entry = usage[key.universe_key_id()];
@@ -1884,44 +1938,9 @@ Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
     }
   }
 
-  std::set<std::string> keys_in_use;
   for (auto& [key_id, entry] : usage) {
-    keys_in_use.insert(key_id);
     *resp->add_keys_in_use() = std::move(entry);
   }
-
-  if (!blockers.empty()) {
-    if (req->dry_run()) {
-      for (auto& blocker : blockers) {
-        *resp->add_blockers() = std::move(blocker);
-      }
-      return Status::OK();
-    }
-    std::vector<std::string> reasons;
-    for (const auto& blocker : blockers) {
-      reasons.push_back(blocker.tserver_uuid().empty()
-          ? blocker.reason() : Format("$0: $1", blocker.tserver_uuid(), blocker.reason()));
-    }
-    return STATUS_FORMAT(
-        IllegalState, "Cannot prune universe keys: $0", JoinStrings(reasons, "; "));
-  }
-
-  std::vector<std::string> pruned;
-  if (req->dry_run()) {
-    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
-    pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
-        keys_in_use, /* dry_run= */ true, &encryption_info));
-  } else {
-    RETURN_NOT_OK(UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
-      pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
-          keys_in_use, /* dry_run= */ false, encryption_info));
-      return Status::OK();
-    }));
-  }
-  for (const auto& key_id : pruned) {
-    resp->add_pruned_key_ids(key_id);
-  }
-  return Status::OK();
 }
 
 Status CatalogManager::IsEncryptionEnabled(const IsEncryptionEnabledRequestPB* req,

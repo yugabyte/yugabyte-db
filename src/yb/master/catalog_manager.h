@@ -920,6 +920,16 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
                            PruneUniverseKeysResponsePB* resp, rpc::RpcContext* rpc);
 
+  // Returns the live tablet servers, which must report the universe keys their files need. Adds a
+  // blocker to resp for each tablet server that may hold files but cannot report.
+  Result<TSDescriptorVector> UniverseKeyUsageServers(PruneUniverseKeysResponsePB* resp);
+
+  // Fills resp->keys_in_use from the reports of servers, and adds a blocker for each server whose
+  // report is missing or incomplete.
+  void CollectUniverseKeyUsage(
+      const TSDescriptorVector& servers, CoarseTimePoint deadline,
+      PruneUniverseKeysResponsePB* resp);
+
   // Applies update to the cluster config's encryption info, persists it, and resends the universe
   // key registry to tservers on their next heartbeat.
   Status UpdateEncryptionInfo(const std::function<Status(EncryptionInfoPB*)>& update);
