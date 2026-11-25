@@ -1228,4 +1228,50 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE)
             || state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE_NON_RESTART));
   }
+
+  // A smart resize restriction alone (here a dedicated mode change) is not a resize change, so the
+  // restriction is not reported.
+  @Test
+  public void getUpdateOptions_resizeRestrictionWithoutResizeChanges() {
+    Universe universe = createSpecUniverse();
+    UniverseDefinitionTaskParams taskParams = editParams(universe);
+    Cluster cluster = taskParams.getPrimaryCluster();
+    cluster.userIntent.dedicatedNodes = true;
+
+    UniverseCRUDHandler.UpdateOptionsState state =
+        UniverseCRUDHandler.getUpdateOptions(
+            taskParams, ClusterOperationType.EDIT, cluster, universe);
+
+    assertFalse(state.isHasResizeChanges());
+    assertTrue(state.getResizeRestrictions().toString(), state.getResizeRestrictions().isEmpty());
+  }
+
+  // Setting device info where there was none is a resize change, but the smart resize check sees
+  // nothing to resize: "Nothing changed" must not be reported as a restriction.
+  @Test
+  public void getUpdateOptions_deviceInfoAddedIsNotNothingChangedRestriction() {
+    Universe universe = createSpecUniverse();
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u ->
+                TestUtils.specificationProviderInitializer(
+                        u.getUniverseDetails().getPrimaryCluster().userIntent, provider.getUuid())
+                    .setDeviceInfo(null));
+    UniverseDefinitionTaskParams taskParams = editParams(universe);
+    Cluster cluster = taskParams.getPrimaryCluster();
+    TestUtils.specificationProviderInitializer(cluster.userIntent, provider.getUuid())
+        .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
+
+    UniverseCRUDHandler.UpdateOptionsState state =
+        UniverseCRUDHandler.getUpdateOptions(
+            taskParams, ClusterOperationType.EDIT, cluster, universe);
+
+    assertTrue(state.isHasResizeChanges());
+    assertTrue(state.getResizeRestrictions().toString(), state.getResizeRestrictions().isEmpty());
+    assertFalse(
+        state.getUpdateOptions().toString(),
+        state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE)
+            || state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE_NON_RESTART));
+  }
 }
