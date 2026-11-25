@@ -505,8 +505,8 @@ ybIsEqualityOnIndexCol(IndexOptInfo *index, int indexcol, Expr *clause)
  * The first equality index clause on index column indexcol, or NULL if there
  * is none.
  */
-static Expr *
-ybEqualityIndexClause(IndexOptInfo *index, List *indexclauses, int indexcol)
+Expr *
+yb_equality_index_clause(IndexOptInfo *index, List *indexclauses, int indexcol)
 {
 	ListCell   *lc;
 
@@ -539,8 +539,8 @@ static bool
 ybIsSingleValueStreamCol(IndexOptInfo *index, List *indexclauses,
 						 int indexcol, Expr **clause)
 {
-	Expr	   *eq_clause = ybEqualityIndexClause(index, indexclauses,
-												  indexcol);
+	Expr	   *eq_clause = yb_equality_index_clause(index, indexclauses,
+													 indexcol);
 
 	if (clause)
 		*clause = eq_clause;
@@ -740,11 +740,10 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 			int			indexcol = foreach_current_index(j);
 
 			/*
-			 * Only key columns have an opfamily and a collation.  The loop
-			 * reaches a non-key column when no key column matches, as for the
-			 * pathkey that yb_make_hash_code_pathkey makes on yb_hash_code()
-			 * of the hash columns, since no index column holds that
-			 * expression.
+			 * Only key columns can be merge sort columns.  The loop reaches a
+			 * non-key column when no key column matches, as for the pathkey
+			 * that yb_make_hash_code_pathkey makes on yb_hash_code() of the
+			 * hash columns, since no index column holds that expression.
 			 */
 			if (indexcol >= index->nkeycolumns)
 				break;
@@ -769,9 +768,8 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 			return NULL;
 
 		/*
-		 * build_index_pathkeys makes pathkeys only from key columns, so this
-		 * column and the gap columns before it are key columns, as the merge
-		 * sort arrays assume.
+		 * The lookup takes only key columns, so this column and the gap
+		 * columns before it are key columns, as the merge sort arrays assume.
 		 */
 		Assert(tle->resno <= index->nkeycolumns);
 
