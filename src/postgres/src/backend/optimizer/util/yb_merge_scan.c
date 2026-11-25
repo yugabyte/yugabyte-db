@@ -742,6 +742,7 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 			/* Only key columns have an opfamily and a collation. */
 			if (indexcol >= index->nkeycolumns)
 				break;
+
 			if (bms_is_member(indexcol, saop_idxs) ||
 				index->sortopfamily[indexcol] != pathkey->pk_opfamily ||
 				index->indexcollations[indexcol] != ec->ec_collation)
