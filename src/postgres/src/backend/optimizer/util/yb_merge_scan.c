@@ -739,7 +739,13 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 		{
 			int			indexcol = foreach_current_index(j);
 
-			/* Only key columns have an opfamily and a collation. */
+			/*
+			 * Only key columns have an opfamily and a collation.  The loop
+			 * reaches a non-key column when no key column matches, as for the
+			 * pathkey that yb_make_hash_code_pathkey makes on yb_hash_code()
+			 * of the hash columns, since no index column holds that
+			 * expression.
+			 */
 			if (indexcol >= index->nkeycolumns)
 				break;
 
