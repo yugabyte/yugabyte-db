@@ -16,9 +16,10 @@
 namespace yb {
 namespace encryption {
 
+struct EncryptionKeyReport;
 class HeaderManager;
 class UniverseKeyManager;
-struct EncryptionKeyReport;
+
 class UniverseKeysPB;
 
 }  // namespace encryption
