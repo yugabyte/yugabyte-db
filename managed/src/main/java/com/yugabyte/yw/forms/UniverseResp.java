@@ -384,8 +384,8 @@ public class UniverseResp {
     this.postgresPssCollected =
         confGetter == null
             || confGetter.getConfForScope(
-            entity, UniverseConfKeys.healthPostgresPssCollectionIntervalSecs)
-            >= 0;
+                    entity, UniverseConfKeys.healthPostgresPssCollectionIntervalSecs)
+                >= 0;
   }
 
   // TODO(UI folks): Remove this. This is redundant as it is already available in resources

@@ -1867,7 +1867,7 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " with many connections. Runs that happen sooner skip PSS and report the last"
               + " collected values. 0 collects PSS on every run, -1 never collects it.",
           ConfDataType.IntegerType,
-          ImmutableList.of(ConfKeyTags.INTERNAL));
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> enableBackupsDuringDDL =
       new ConfKeyInfo<>(
           "yb.backup.enable_backups_during_ddl",

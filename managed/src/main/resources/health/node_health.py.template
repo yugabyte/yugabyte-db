@@ -2241,11 +2241,11 @@ class NodeChecker():
         touched by all processes can be larger than the max, while anonymous pages still
         shared copy-on-write with the postmaster are counted in every process, and pages shared
         with processes outside the tree (libc) count in full rather than proportionally.
-        None if not available.
+        0 if postgres is not running, matching _get_pss_values. None if not available.
         """
         stats = [pid_info['stats'] for pid_info in res['process_map'].values()]
         if not stats:
-            return None
+            return 0
         if any(s.get('rss_anon_kb', 0) < 0 for s in stats):
             return None
         return (sum(s.get('rss_anon_kb', 0) for s in stats)
@@ -2285,8 +2285,12 @@ class NodeChecker():
                     pss = self._get_pss_values(res)
                 else:
                     prev = self.prev_process_results.get(POSTMASTER, {})
-                    res['pss_collected_at'] = prev.get('pss_collected_at')
                     pss = self._get_last_pss_values(prev, res)
+                    # Values dropped (postgres restarted or down) also drop the timestamp, so
+                    # the next run collects for the new postmaster instead of waiting out the
+                    # interval with nothing to report.
+                    res['pss_collected_at'] = (prev.get('pss_collected_at')
+                                               if pss is not None else None)
                 res['pss_values'] = pss
             stat = res['total_stat']
             self.current_process_results[process_name] = res
