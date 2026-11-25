@@ -160,7 +160,7 @@ public class ResizeNodeParams extends UpgradeWithGFlags {
     return null;
   }
 
-  private boolean hasResizeChanges(
+  public static boolean hasResizeChanges(
       UserIntent currentUserIntent,
       UserIntent newUserIntent,
       Collection<NodeDetails> nodesInCluster) {

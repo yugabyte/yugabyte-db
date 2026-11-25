@@ -344,7 +344,8 @@ public class UniverseCRUDHandler {
         result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.GFLAGS_UPGRADE);
       }
     }
-    result.hasResizeChanges = !ResizeNodeParams.NOTHING_CHANGED.equals(smartResizeRestriction);
+    result.hasResizeChanges = ResizeNodeParams.hasResizeChanges(currentCluster.userIntent,
+        cluster.userIntent, nodesInCluster);
     if (smartResizePossible
         && nonNodeChanges.isEmpty()
         && samePlacement
@@ -359,7 +360,11 @@ public class UniverseCRUDHandler {
         result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.SMART_RESIZE);
       }
     } else {
-      if (result.hasResizeChanges && smartResizeRestriction != null) {
+      // hasResizeChanges compares DeviceInfo strictly, while getResizeIsPossibleError ignores
+      // some device differences (e.g. null current device info) and reports NOTHING_CHANGED.
+      if (result.hasResizeChanges
+          && smartResizeRestriction != null
+          && !ResizeNodeParams.NOTHING_CHANGED.equals(smartResizeRestriction)) {
         result.resizeRestrictions.add(smartResizeRestriction);
       }
       if (!samePlacement) {
@@ -387,7 +392,11 @@ public class UniverseCRUDHandler {
   /**
    * Verify that the set of provider ids remains the same (in case of multicloud). The changes in
    * provider settings should be checked separately since different properties can lead to different
-   * updates ie: tags update -> simple update operation imagebundle update -> full move
+   * updates (tags update -> simple update operation imagebundle update -> full move)
+   *
+   * <p>Some provider properties (e.g. access key, helmOverrides) are not checked at all, because
+   * they are not expected to be changed through the edit flow. getUpdateOptions only evaluates the
+   * update operation for supported changes; unsupported changes should be rejected by validators.
    *
    * @param cluster new version of cluster
    * @param currentCluster current version of cluster
