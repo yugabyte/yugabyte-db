@@ -91,4 +91,8 @@ bool yb_try_claim_backend_slot(od_router_t *router);
 void yb_force_claim_backend_slot(od_router_t *router);
 void yb_release_backend_slot(od_router_t *router);
 
+uint64_t yb_monotonic_time_us(void);
+void yb_route_spawn_refused(od_route_t *route, int backoff_ms);
+void yb_route_spawn_succeeded(od_route_t *route);
+
 #endif /* ODYSSEY_ROUTER_H */

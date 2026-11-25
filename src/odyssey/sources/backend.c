@@ -62,18 +62,6 @@ static inline int od_backend_terminate(od_server_t *server)
 }
 
 /*
- * YB: Gives current time of monotonic clock. This is to be preferred over
- * machine_time_us() for implementing timeouts within a single function, as
- * the machinarium function only updates time after coroutine has yielded
- */
-static inline uint64_t yb_monotonic_time_us(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000000ull + ts.tv_nsec / 1000ull;
-}
-
-/*
  * YB: Drain the backend socket until the PG backend closes it (EOF). This is
  * required to avoid the race condition in which PG hasn't freed up the PGPROC
  * slot and we try to create a new connection. Since PG closes the socket after

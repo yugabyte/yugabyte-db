@@ -258,6 +258,8 @@ od_frontend_attach(od_client_t *client, char *context,
 	od_route_t *route = client->route;
 
 	bool wait_for_idle = false;
+	/* YB */
+	uint64_t yb_attach_start_us = yb_monotonic_time_us();
 	for (;;) {
 		od_router_status_t status;
 		status = od_router_attach(router, client, wait_for_idle, client);
@@ -315,6 +317,7 @@ od_frontend_attach(od_client_t *client, char *context,
 		rc = od_backend_connect(server, context, route_params, client);
 		od_atomic_u32_dec(&router->servers_routing);
 		if (rc == -1) {
+#ifndef YB_SUPPORT_FOUND
 			/* In case of 'too many connections' error, retry attach attempt by
 			 * waiting for a idle server connection for pool_timeout ms
 			 */
@@ -331,6 +334,20 @@ od_frontend_attach(od_client_t *client, char *context,
 				}
 				continue;
 			}
+#else // YB_SUPPORT_FOUND
+			if (route->rule->pool->timeout > 0 &&
+			    od_frontend_error_is_too_many_connections(client)) {
+				yb_route_spawn_refused(
+					route,
+					instance->config
+						.yb_too_many_connections_backoff_ms);
+				if (yb_monotonic_time_us() - yb_attach_start_us <
+				    (uint64_t)route->rule->pool->timeout * 1000) {
+					od_router_close(router, client);
+					continue;
+				}
+			}
+#endif // YB_SUPPORT_FOUND
 
 			/* YB: check auth failure status codes to update OID status */
 			if (yb_frontend_error_is_db_does_not_exist(client))
@@ -340,6 +357,9 @@ od_frontend_attach(od_client_t *client, char *context,
 
 			return OD_ESERVER_CONNECT;
 		}
+
+		/* YB */
+		yb_route_spawn_succeeded(route);
 
 		/* YB: In case we create a new server but the logical client version of
 		 * transactional backend is greater than the client's version then disconnect

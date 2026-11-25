@@ -1020,6 +1020,48 @@ void yb_release_backend_slot(od_router_t *router)
 }
 
 /*
+ * YB: Gives current time of monotonic clock. This is to be preferred over
+ * machine_time_us() for implementing timeouts within a single function, as
+ * the machinarium function only updates time after coroutine has yielded
+ */
+uint64_t yb_monotonic_time_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000ull + ts.tv_nsec / 1000ull;
+}
+
+void yb_route_spawn_refused(od_route_t *route, int backoff_ms)
+{
+	od_route_lock(route);
+	route->yb_spawn_backoff_until_us =
+		yb_monotonic_time_us() + (uint64_t)backoff_ms * 1000;
+	od_route_unlock(route);
+}
+
+void yb_route_spawn_succeeded(od_route_t *route)
+{
+	od_route_lock(route);
+	route->yb_spawn_backoff_until_us = 0;
+	od_route_unlock(route);
+}
+
+static uint32_t yb_route_spawn_backoff_wait_ms(od_route_t *route,
+					       int backoff_ms)
+{
+	if (route->yb_spawn_backoff_until_us == 0)
+		return 0;
+
+	uint64_t now_us = yb_monotonic_time_us();
+	if (now_us < route->yb_spawn_backoff_until_us)
+		return (uint32_t)((route->yb_spawn_backoff_until_us - now_us +
+				   999) / 1000);
+
+	route->yb_spawn_backoff_until_us = now_us + (uint64_t)backoff_ms * 1000;
+	return 0;
+}
+
+/*
  * od_router_attach is a function used to attach a client object to a server object.
  * client_for_router represents the internal client used for
  * route matching and server attachment. On the other hand,
@@ -1045,6 +1087,8 @@ od_router_status_t od_router_attach(od_router_t *router,
 	long long time_taken_to_attach_server_ns;
 
 	clock_gettime(CLOCK_MONOTONIC, &start_time);
+	/* YB */
+	uint64_t yb_attach_start_us = yb_monotonic_time_us();
 
 	od_route_lock(route);
 
@@ -1082,6 +1126,7 @@ od_router_status_t od_router_attach(od_router_t *router,
 		 * we must wait for an existing backend with the matching version to become idle.
 		 */
 		bool yb_spawn_new_connection_if_needed = true;
+		uint32_t yb_backoff_wait_ms = 0;
 
 		/*
 		 * YB: Do version matching if required, and don't do it for internal clients
@@ -1174,6 +1219,12 @@ od_router_status_t od_router_attach(od_router_t *router,
 				goto attach;
 		}
 
+		/* YB */
+		if (yb_spawn_new_connection_if_needed && !wait_for_idle)
+			yb_backoff_wait_ms = yb_route_spawn_backoff_wait_ms(
+				route,
+				instance->config.yb_too_many_connections_backoff_ms);
+
 		if (wait_for_idle) {
 			/* special case, when we are interested only in an idle connection
 			 * and do not want to start a new one */
@@ -1181,7 +1232,8 @@ od_router_status_t od_router_attach(od_router_t *router,
 				od_route_unlock(route);
 				return OD_ROUTER_ERROR_TIMEDOUT;
 			}
-		} else if (yb_spawn_new_connection_if_needed) {
+		} else if (yb_spawn_new_connection_if_needed &&
+			   yb_backoff_wait_ms == 0) {
 			/* YB: Only come here if spawning a new connection is allowed */
 			/* Maybe start new connection, if pool_size is zero */
 			/* Maybe start new connection, if we still have capacity for it */
@@ -1315,9 +1367,23 @@ od_router_status_t od_router_attach(od_router_t *router,
 		uint32_t timeout = route->rule->pool->timeout;
 		if (timeout == 0)
 			timeout = UINT32_MAX;
+#ifndef YB_SUPPORT_FOUND
 		rc = od_route_wait(route, timeout);
 		if (rc == -1)
 			return OD_ROUTER_ERROR_TIMEDOUT;
+#else // YB_SUPPORT_FOUND
+		bool yb_backoff_wait = yb_backoff_wait_ms > 0 &&
+				       yb_backoff_wait_ms < timeout;
+		if (yb_backoff_wait)
+			timeout = yb_backoff_wait_ms;
+		rc = od_route_wait(route, timeout);
+		if (rc == -1 &&
+		    (!yb_backoff_wait ||
+		     (route->rule->pool->timeout > 0 &&
+		      yb_monotonic_time_us() - yb_attach_start_us >=
+			      (uint64_t)route->rule->pool->timeout * 1000)))
+			return OD_ROUTER_ERROR_TIMEDOUT;
+#endif // YB_SUPPORT_FOUND
 
 		od_route_lock(route);
 	}

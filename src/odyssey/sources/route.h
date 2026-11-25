@@ -42,6 +42,9 @@ struct od_route {
 
 	od_route_status_t status;
 
+	/* YB */
+	uint64_t yb_spawn_backoff_until_us;
+
 	od_list_t link;
 };
 
@@ -72,6 +75,8 @@ static inline void od_route_init(od_route_t *route, bool extra_route_logging)
 	od_list_init(&route->link);
 	route->wait_bus = NULL;
 	pthread_mutex_init(&route->lock, NULL);
+	/* YB */
+	route->yb_spawn_backoff_until_us = 0;
 }
 
 static inline void od_route_free(od_route_t *route)
