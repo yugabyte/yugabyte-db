@@ -728,17 +728,12 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 		int			gap_indexcol;
 
 		/*
-		 * Take the first tlist item found in the EC, skipping the SAOP columns
-		 * in stream_cols.  A SAOP column can belong to a sort EquivalenceClass
-		 * when a clause equates it to a sort column.  Also skip each index
-		 * column whose opfamily or collation differs from the pathkey's, since
-		 * the match ignores both and an index can hold the same column in two
-		 * collations.  build_index_pathkeys makes each pathkey from a key
-		 * column's opfamily and collation, so the first key column left that
-		 * matches is the one it made this pathkey from.
+		 * Take the first tlist item found in the EC, skipping:
+		 * - the SAOP columns in stream_cols, since such a column can belong to
+		 *   a sort EquivalenceClass when a clause equates it to a sort column
+		 * - the columns whose opfamily or collation is not the pathkey's
 		 * TODO(#36000): take the key column build_index_pathkeys made the
-		 * pathkey from instead of matching the pathkey to the index columns
-		 * again.
+		 * pathkey from.
 		 */
 		foreach(j, index->indextlist)
 		{
