@@ -2176,6 +2176,24 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
         .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
   }
 
+  // The operator reruns a failed edit with skipMatchWithUserIntent. With the key cached it skips
+  // the check, as an upgrade retry does.
+  @Test
+  public void testOperatorEditRerunWithCachedKeySkipsKmsCheck() {
+    UniverseDefinitionTaskParams.UserIntent newIntent = resourceEditWithKmsDown(FULL_MOVE_VERSION);
+    cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    newIntent.masterK8SNodeResourceSpec.cpuCoreCount += 1;
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
+    taskParams.skipMatchWithUserIntent = true;
+    TaskInfo taskInfo = submitTask(taskParams, newIntent, currentPlacement());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
   /** Universe with custom pod resources and the KMS down; returns its intent to edit. */
   private UniverseDefinitionTaskParams.UserIntent resourceEditWithKmsDown(String version) {
     setupMasterMoveUniverse(version);

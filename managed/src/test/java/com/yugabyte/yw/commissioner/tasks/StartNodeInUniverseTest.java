@@ -13,6 +13,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -308,6 +309,42 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertEquals(START_NODE_TASK_SEQUENCE.size(), subTasksByPosition.size());
     assertStartNodeSequence(subTasksByPosition, false);
+  }
+
+  // Starting a node that brings up a master needs the universe key from YBA.
+  @Test
+  public void testStartNodeWithMasterFailsKmsCheckBeforeStart() {
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+            });
+    setMasters(universe, "host-n2");
+    setExpectedMasters(universe, "host-n1", "host-n2");
+    setUpUniverseKeyInKms(universe.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    verify(mockNodeManager, never()).nodeCommand(eq(NodeManager.NodeCommandType.Control), any());
+  }
+
+  // Starting a node with no master to bring up needs no KMS.
+  @Test
+  public void testStartNodeWithoutMasterSkipsKmsCheck() {
+    setMasters(defaultUniverse, "host-n2");
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
   }
 
   // PLAT-23125: a node can lose its master while stopped, so start node rewrites its collector

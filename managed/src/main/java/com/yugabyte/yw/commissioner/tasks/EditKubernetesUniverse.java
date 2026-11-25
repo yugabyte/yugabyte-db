@@ -160,6 +160,12 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     }
   }
 
+  // The operator reruns a failed edit as a new task with skipMatchWithUserIntent.
+  @Override
+  protected boolean finishesStartedTask() {
+    return super.finishesStartedTask() || taskParams().skipMatchWithUserIntent;
+  }
+
   /**
    * Whether the edit rolls the existing master pods, which pushes the universe key after each one.
    * See restartAllPods in editCluster.

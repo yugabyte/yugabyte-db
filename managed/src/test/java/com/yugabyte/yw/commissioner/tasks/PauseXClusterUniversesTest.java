@@ -46,6 +46,7 @@ import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.client.SetUniverseReplicationEnabledResponse;
 import org.yb.client.YBClientApi;
+import play.libs.Json;
 
 @RunWith(MockitoJUnitRunner.class)
 public class PauseXClusterUniversesTest extends CommissionerBaseTest {
@@ -176,5 +177,44 @@ public class PauseXClusterUniversesTest extends CommissionerBaseTest {
       assertFalse(u.getUniverseDetails().updateInProgress);
       assertFalse(u.getUniverseDetails().universePaused);
     }
+  }
+
+  // A pause retry only finishes stopping processes, so it skips the check.
+  @Test
+  public void testPauseRetrySkipsKmsCheck() throws Exception {
+    TaskInfo taskInfo = submitRetryWithTargetKmsDown(TaskType.PauseXClusterUniverses);
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  // A resume retry skips the check for a universe whose key is in the YBA cache.
+  @Test
+  public void testResumeRetryWithCachedKeySkipsKmsCheck() throws Exception {
+    TaskInfo taskInfo = submitRetryWithTargetKmsDown(TaskType.ResumeXClusterUniverses);
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  private TaskInfo submitRetryWithTargetKmsDown(TaskType taskType) throws Exception {
+    setUpUniverseKeyInKms(targetUniverse.getUniverseUUID(), false /* kmsWorks */);
+    cacheUniverseKey(targetUniverse.getUniverseUUID());
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(
+            "test-config", sourceUniverse.getUniverseUUID(), targetUniverse.getUniverseUUID());
+    TaskInfo previous = new TaskInfo(taskType, UUID.randomUUID());
+    previous.setTaskParams(Json.newObject());
+    previous.setOwner("");
+    previous.setTaskState(Failure);
+    previous.save();
+    for (Universe universe : List.of(sourceUniverse, targetUniverse)) {
+      Universe.saveDetails(
+          universe.getUniverseUUID(),
+          u -> u.getUniverseDetails().updatingTaskUUID = previous.getUuid());
+    }
+    XClusterConfigTaskParams params = new XClusterConfigTaskParams(xClusterConfig);
+    params.setPreviousTaskUUID(previous.getUuid());
+    return waitForTask(commissioner.submit(taskType, params));
   }
 }

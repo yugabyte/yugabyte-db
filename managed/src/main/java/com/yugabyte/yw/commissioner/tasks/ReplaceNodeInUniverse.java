@@ -64,6 +64,7 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
 
       configureTaskParams(universe, true /* moveMastersFirst */);
     }
+    createCheckUniverseKeyForAddedMasters(universe);
     createComprehensivePrecheckTasks(universe);
   }
 

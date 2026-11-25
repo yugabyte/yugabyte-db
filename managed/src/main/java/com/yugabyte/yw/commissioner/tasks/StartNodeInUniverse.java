@@ -81,6 +81,35 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
     if (isFirstTry()) {
       verifyClustersConsistency(Set.of(taskParams().nodeName));
     }
+    // A started master gets the universe key from YBA.
+    if (startsMaster(universe, currentNode) && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
+  }
+
+  /** Whether starting the node starts a master on it. */
+  private boolean startsMaster(Universe universe, NodeDetails currentNode) {
+    UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(currentNode.placementUuid);
+    if (cluster.userIntent.dedicatedNodes) {
+      return currentNode.dedicatedTo != ServerType.TSERVER;
+    }
+    // Bring up any masters, as needed:
+    // - Masters should be under replicated;
+    // - If GP is on, currentNode should be in default region (when GP and default
+    // region is defined, we can have masters only in the default region).
+    String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
+    boolean startMaster =
+        areMastersUnderReplicated(currentNode, universe)
+            && (defaultRegionCode == null
+                || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region));
+
+    if (!startMaster
+        && (currentNode.masterState == MasterState.ToStart
+            || currentNode.masterState == MasterState.Configured)) {
+      // Make sure that the non under-replicated case is caused by this master.
+      startMaster = currentNode.isMaster;
+    }
+    return startMaster;
   }
 
   public void run() {
@@ -112,28 +141,9 @@ public class StartNodeInUniverse extends UniverseDefinitionTaskBase {
       createSetNodeStateTask(currentNode, NodeState.Starting)
           .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
 
-      // Bring up any masters, as needed:
-      // - Masters should be under replicated;
-      // - If GP is on, currentNode should be in default region (when GP and default
-      // region is defined, we can have masters only in the default region).
-      String defaultRegionCode = PlacementInfoUtil.getDefaultRegionCode(taskParams());
-      boolean startMaster =
-          areMastersUnderReplicated(currentNode, universe)
-              && (defaultRegionCode == null
-                  || StringUtils.equals(defaultRegionCode, currentNode.cloudInfo.region));
-
-      if (!startMaster
-          && (currentNode.masterState == MasterState.ToStart
-              || currentNode.masterState == MasterState.Configured)) {
-        // Make sure that the non under-replicated case is caused by this master.
-        startMaster = currentNode.isMaster;
-      }
-
-      boolean startTserver = true;
-      if (cluster.userIntent.dedicatedNodes) {
-        startTserver = currentNode.dedicatedTo == ServerType.TSERVER;
-        startMaster = !startTserver;
-      }
+      boolean startMaster = startsMaster(universe, currentNode);
+      boolean startTserver =
+          !cluster.userIntent.dedicatedNodes || currentNode.dedicatedTo == ServerType.TSERVER;
 
       final Set<NodeDetails> nodeCollection = ImmutableSet.of(currentNode);
 

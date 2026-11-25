@@ -4444,4 +4444,32 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     info.setPrivateRpcAddress(HostAndPort.fromParts(ip, rpcPort));
     return info;
   }
+
+  // A full move starts new masters, which get the universe key from YBA.
+  @Test
+  public void testFullMoveFailsKmsCheckBeforeNodeCreate() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    TaskInfo taskInfo = submitTask(performFullMove(defaultUniverse));
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+    verify(mockNodeManager, never()).nodeCommand(eq(NodeManager.NodeCommandType.Create), any());
+  }
+
+  // An expand that keeps the masters starts no master, so it needs no KMS.
+  @Test
+  public void testExpandWithoutMasterMoveSkipsKmsCheck() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    TaskInfo taskInfo = submitTask(performExpand(defaultUniverse, false /* moveMaster */));
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
 }
