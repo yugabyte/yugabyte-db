@@ -2018,6 +2018,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   friend class ObjectLockLoader;
 
   FRIEND_TEST(yb::MasterPartitionedTest, VerifyOldLeaderStepsDown);
+  FRIEND_TEST(MasterTestXRepl, TestXReplBgTasksRunDuringSharedLockHold);
 
   // Called by SysCatalog::SysCatalogStateChanged when this node
   // becomes the leader of a consensus configuration.
