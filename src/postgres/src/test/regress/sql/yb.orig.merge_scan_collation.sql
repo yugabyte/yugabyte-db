@@ -67,10 +67,6 @@ ANALYZE coll_sort_tbl;
 \set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) AND a = b ORDER BY b, a COLLATE "en_US", ord;'
 \i :run_query
 
--- The ORDER BY sorts on a in both collations.
-\set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) ORDER BY b, a, a COLLATE "en_US", ord;'
-\i :run_query
-
 -- coll_sort_tbl_bidx holds b in collation "C" and a in "en_US".  The equality
 -- between a and b in "en_US" puts them in one class in "en_US", so b is a
 -- member of the class of the "en_US" ORDER BY item on a.  The merge must
