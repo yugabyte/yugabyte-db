@@ -864,4 +864,33 @@ class AsyncApplyXClusterGuardedInfoIfNewer : public RetrySpecificTSRpcTask {
   tserver::ApplyXClusterGuardedInfoIfNewerResponsePB resp_;
 };
 
+// Asks one TServer which universe keys its files need.
+class AsyncGetUniverseKeyUsage : public RetrySpecificTSRpcTask {
+ public:
+  AsyncGetUniverseKeyUsage(
+      Master* master, ThreadPool* callback_pool, const TabletServerId& ts_uuid, MonoTime deadline,
+      StdStatusCallback callback);
+
+  server::MonitoredTaskType type() const override {
+    return server::MonitoredTaskType::kGetUniverseKeyUsage;
+  }
+
+  std::string type_name() const override { return "Get Universe Key Usage"; }
+
+  std::string description() const override;
+
+  // Valid once the task has finished with an OK status.
+  const tserver::GetUniverseKeyUsageResponsePB& response() const { return resp_; }
+
+ private:
+  TabletId tablet_id() const override { return {}; }
+
+  void HandleResponse(int attempt) override;
+  bool SendRequest(int attempt) override;
+  void Finished(const Status& status) override;
+
+  StdStatusCallback callback_;
+  tserver::GetUniverseKeyUsageResponsePB resp_;
+};
+
 } // namespace yb::master

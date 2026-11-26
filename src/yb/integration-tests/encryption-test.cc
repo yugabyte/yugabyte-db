@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <future>
+
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
@@ -692,6 +694,33 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
   ASSERT_TRUE(InUse(resp, current_key_id_)) << resp.ShortDebugString();
 
   ASSERT_NO_FATALS(VerifyAfterRestart());
+}
+
+// A tablet server that registers while the master collects key usage was not asked, so the prune
+// refuses and asks for a retry. The retry includes it.
+TEST_F_EX(EncryptionTest, PruneRefusesTServerRegisteredDuringCollection,
+          EncryptionKeyRetirementTest) {
+  WriteWorkload(0, kNumKeys);
+  constexpr auto kPauseFlag = "TEST_pause_prune_universe_keys_after_collecting_usage";
+  auto* leader = external_mini_cluster()->GetLeaderMaster();
+  LogWaiter paused(leader, Format("Pausing due to flag $0", kPauseFlag));
+  ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "true"));
+  auto prune = std::async(std::launch::async, [this] {
+    return yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false);
+  });
+  ASSERT_OK(paused.WaitFor(30s));
+  ASSERT_OK(external_mini_cluster()->AddTabletServer());
+  ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "false"));
+  auto result = prune.get();
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().ToString(), "Registered while universe key usage");
+
+  ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
+    auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
+    return resp.blockers().empty();
+  }, 60s, "Wait for the new tablet server to report its universe key usage"));
+  ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
 }
 
 TEST_F_EX(EncryptionTest, RetireKeyAfterDisablingEncryption, EncryptionKeyRetirementTest) {

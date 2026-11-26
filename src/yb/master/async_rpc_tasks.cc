@@ -1614,6 +1614,41 @@ void AsyncAlterTabletTier::HandleResponse(int attempt) {
 }
 
 // ============================================================================
+//  Class AsyncGetUniverseKeyUsage.
+// ============================================================================
+AsyncGetUniverseKeyUsage::AsyncGetUniverseKeyUsage(
+    Master* master, ThreadPool* callback_pool, const TabletServerId& ts_uuid, MonoTime deadline,
+    StdStatusCallback callback)
+    : RetrySpecificTSRpcTask(master, callback_pool, ts_uuid, /* async_task_throttler= */ nullptr),
+      callback_(std::move(callback)) {
+  deadline_ = deadline;
+}
+
+std::string AsyncGetUniverseKeyUsage::description() const {
+  return Format("Get universe key usage from TServer $0", permanent_uuid_);
+}
+
+void AsyncGetUniverseKeyUsage::HandleResponse(int attempt) {
+  if (resp_.has_error()) {
+    // The TServer could not walk its files. Retrying is unlikely to help before the deadline, and
+    // failing now keeps the TServer's own error for the caller.
+    TransitionToFailedState(
+        server::MonitoredTaskState::kRunning, StatusFromPB(resp_.error().status()));
+    return;
+  }
+  TransitionToCompleteState();
+}
+
+bool AsyncGetUniverseKeyUsage::SendRequest(int attempt) {
+  ts_admin_proxy_->GetUniverseKeyUsageAsync(
+      tserver::GetUniverseKeyUsageRequestPB(), &resp_, &rpc_, BindRpcCallback());
+  VLOG_WITH_PREFIX(1) << "Sent " << description();
+  return true;
+}
+
+void AsyncGetUniverseKeyUsage::Finished(const Status& status) { callback_(status); }
+
+// ============================================================================
 //  Class AsyncTsTestRetry.
 // ============================================================================
 AsyncTsTestRetry::AsyncTsTestRetry(

@@ -142,6 +142,7 @@ set(MASTER_SRCS
   test_async_rpc_manager.cc
   ts_descriptor.cc
   ts_manager.cc
+  tserver_fanout.cc
   universe_key_registry_service.cc
   util/yql_vtable_helpers.cc
   xcluster/add_index_to_bidirectional_xcluster_target_task.cc

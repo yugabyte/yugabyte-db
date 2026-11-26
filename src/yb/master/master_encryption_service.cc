@@ -16,6 +16,7 @@
 #include "yb/master/master_encryption.service.h"
 #include "yb/master/master_service_base.h"
 #include "yb/master/master_service_base-internal.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 
 namespace yb {
 namespace master {
@@ -32,9 +33,26 @@ class MasterEncryptionServiceImpl : public MasterServiceBase, public MasterEncry
     (ChangeEncryptionInfo)
     (IsEncryptionEnabled)
     (SetEncryptionAlgorithm)
-    (PruneUniverseKeys)
     (GetFullUniverseKeyRegistry)
   )
+
+  // Responds once every tablet server has reported its key usage, instead of holding an RPC thread
+  // while they do.
+  void PruneUniverseKeys(
+      const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
+      rpc::RpcContext rpc) override {
+    SCOPED_LEADER_SHARED_LOCK(leader_lock, server_->catalog_manager_impl());
+    if (!leader_lock.CheckIsInitializedAndIsLeaderOrRespond(resp, &rpc)) {
+      return;
+    }
+    auto rpc_ptr = std::make_shared<rpc::RpcContext>(std::move(rpc));
+    server_->catalog_manager_impl()->PruneUniverseKeys(
+        req, resp, rpc_ptr->GetClientDeadline(), leader_lock.epoch(),
+        [resp, rpc_ptr](const Status& status) {
+          CheckRespErrorOrSetUnknown(status, resp);
+          rpc_ptr->RespondSuccess();
+        });
+  }
 
   MASTER_SERVICE_IMPL_ON_ALL_MASTERS(
     EncryptionManager,

@@ -70,27 +70,26 @@
 #include "yb/master/master_snapshot_coordinator.h"
 #include "yb/master/master_util.h"
 #include "yb/master/restore_sys_catalog_state.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/tablet_split_manager.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
+#include "yb/master/tserver_fanout.h"
 #include "yb/master/xcluster_consumer_registry_service.h"
 #include "yb/master/ysql/ysql_manager_if.h"
 #include "yb/master/ysql_tablegroup_manager.h"
 
 #include "yb/rpc/messenger.h"
-#include "yb/rpc/rpc_context.h"
-#include "yb/rpc/rpc_controller.h"
 
 #include "yb/tablet/tablet_fwd.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_snapshots.h"
 
-#include "yb/tserver/tserver_admin.proxy.h"
 
 #include "yb/util/condition_variable.h"
-#include "yb/util/countdown_latch.h"
+#include "yb/util/debug-util.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -136,6 +135,9 @@ DEFINE_test_flag(bool, import_snapshot_failed, false,
 
 DEFINE_test_flag(bool, skip_oid_advance_on_restore, false,
     "Skip advancing OID counters on restore if true.");
+
+DEFINE_test_flag(bool, pause_prune_universe_keys_after_collecting_usage, false,
+    "Pause PruneUniverseKeys after every tablet server has reported its universe key usage.");
 
 DEFINE_RUNTIME_uint64(import_snapshot_max_concurrent_create_table_requests, 20,
     "Maximum number of create table requests to the master that can be outstanding "
@@ -1785,51 +1787,93 @@ void AddPruneBlocker(
   blocker.set_reason(reason);
 }
 
+// Adds each tablet server's report to resp->keys_in_use, and a blocker for each tablet server whose
+// report is missing or incomplete.
+void AddUniverseKeyUsage(
+    const std::vector<TabletServerId>& uuids,
+    const std::vector<std::shared_ptr<AsyncGetUniverseKeyUsage>>& tasks,
+    const std::vector<Status>& statuses, PruneUniverseKeysResponsePB* resp) {
+  std::map<std::string, PruneUniverseKeysResponsePB::KeyUsage> usage;
+  for (size_t i = 0; i != uuids.size(); ++i) {
+    const auto& uuid = uuids[i];
+    if (!statuses[i].ok()) {
+      AddPruneBlocker(uuid, Format("Getting universe key usage failed: $0", statuses[i]), resp);
+      continue;
+    }
+    const auto& report = tasks[i]->response();
+    if (report.unreadable_files() != 0) {
+      AddPruneBlocker(
+          uuid, Format("Could not read the header of $0 files", report.unreadable_files()), resp);
+    }
+    if (report.active_remote_bootstraps() != 0) {
+      AddPruneBlocker(
+          uuid, Format("$0 remote bootstraps in progress", report.active_remote_bootstraps()),
+          resp);
+    }
+    for (const auto& key : report.keys()) {
+      auto& entry = usage[key.universe_key_id()];
+      entry.set_universe_key_id(key.universe_key_id());
+      entry.set_files(entry.files() + key.files());
+      entry.set_bytes(entry.bytes() + key.bytes());
+      entry.add_tserver_uuids(uuid);
+    }
+  }
+  for (auto& [key_id, entry] : usage) {
+    *resp->add_keys_in_use() = std::move(entry);
+  }
+}
+
+// A tablet server that registered while the usage was collected was not asked, and may hold files
+// that need a key, for example one removed with remove_tablet_server and restarted with its data.
+// Registration does not take the cluster config lock, so one could still register between this
+// check and the registry update, but only within that short window.
+void AddBlockersForNewTabletServers(
+    TSManager& ts_manager, const std::set<TabletServerId>& queried,
+    PruneUniverseKeysResponsePB* resp) {
+  std::set<TabletServerId> known = queried;
+  for (const auto& blocker : resp->blockers()) {
+    known.insert(blocker.tserver_uuid());
+  }
+  for (const auto& desc : ts_manager.GetAllDescriptors()) {
+    if (!known.contains(desc->permanent_uuid())) {
+      AddPruneBlocker(
+          desc->permanent_uuid(), "Registered while universe key usage was collected. Retry", resp);
+    }
+  }
+}
+
+Status BlockersError(const PruneUniverseKeysResponsePB& resp) {
+  std::vector<std::string> reasons;
+  for (const auto& blocker : resp.blockers()) {
+    reasons.push_back(blocker.tserver_uuid().empty()
+        ? blocker.reason() : Format("$0: $1", blocker.tserver_uuid(), blocker.reason()));
+  }
+  return STATUS_FORMAT(IllegalState, "Cannot prune universe keys: $0", JoinStrings(reasons, "; "));
+}
+
 } // namespace
 
-Status CatalogManager::PruneUniverseKeys(
+void CatalogManager::PruneUniverseKeys(
     const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
-    rpc::RpcContext* rpc) {
+    CoarseTimePoint deadline, const LeaderEpoch& epoch, StdStatusCallback done) {
   // Every tserver must answer: a tserver that is down still has files that need their keys, and
   // pruning a key that one of them needs makes that tserver unable to open its tablets. Anything
   // that prevents a complete answer is a blocker: a dry run reports blockers next to the usage it
   // did collect, and a real prune refuses.
+  auto servers = UniverseKeyUsageServers(resp);
+  if (!servers.ok()) {
+    done(servers.status());
+    return;
+  }
+  std::set<TabletServerId> queried;
+  for (const auto& server : *servers) {
+    queried.insert(server->permanent_uuid());
+  }
   CollectUniverseKeyUsage(
-      VERIFY_RESULT(UniverseKeyUsageServers(resp)), rpc->GetClientDeadline(), resp);
-
-  if (resp->blockers_size() != 0) {
-    if (req->dry_run()) {
-      return Status::OK();
-    }
-    std::vector<std::string> reasons;
-    for (const auto& blocker : resp->blockers()) {
-      reasons.push_back(blocker.tserver_uuid().empty()
-          ? blocker.reason() : Format("$0: $1", blocker.tserver_uuid(), blocker.reason()));
-    }
-    return STATUS_FORMAT(
-        IllegalState, "Cannot prune universe keys: $0", JoinStrings(reasons, "; "));
-  }
-
-  std::set<std::string> keys_in_use;
-  for (const auto& key : resp->keys_in_use()) {
-    keys_in_use.insert(key.universe_key_id());
-  }
-  std::vector<std::string> pruned;
-  if (req->dry_run()) {
-    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
-    pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
-        keys_in_use, /* dry_run= */ true, &encryption_info));
-  } else {
-    RETURN_NOT_OK(UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
-      pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
-          keys_in_use, /* dry_run= */ false, encryption_info));
-      return Status::OK();
-    }));
-  }
-  for (const auto& key_id : pruned) {
-    resp->add_pruned_key_ids(key_id);
-  }
-  return Status::OK();
+      *servers, deadline, resp,
+      [this, req, resp, epoch, queried = std::move(queried), done = std::move(done)] {
+        done(FinishPruneUniverseKeys(req, resp, queried, epoch));
+      });
 }
 
 Result<TSDescriptorVector> CatalogManager::UniverseKeyUsageServers(
@@ -1881,66 +1925,63 @@ Result<TSDescriptorVector> CatalogManager::UniverseKeyUsageServers(
 
 void CatalogManager::CollectUniverseKeyUsage(
     const TSDescriptorVector& servers, CoarseTimePoint deadline,
-    PruneUniverseKeysResponsePB* resp) {
-  struct Call {
-    std::string uuid;
-    Status proxy_status;
-    tserver::GetUniverseKeyUsageResponsePB resp;
-    rpc::RpcController controller;
-  };
-  std::vector<Call> calls(servers.size());
-  CountDownLatch latch(servers.size());
-  for (size_t i = 0; i != servers.size(); ++i) {
-    auto& call = calls[i];
-    call.uuid = servers[i]->permanent_uuid();
-    call.controller.set_deadline(deadline);
-    std::shared_ptr<tserver::TabletServerAdminServiceProxy> proxy;
-    call.proxy_status = servers[i]->GetProxy(&proxy);
-    if (!call.proxy_status.ok()) {
-      latch.CountDown();
-      continue;
-    }
-    proxy->GetUniverseKeyUsageAsync(
-        tserver::GetUniverseKeyUsageRequestPB(), &call.resp, &call.controller,
-        [&latch] { latch.CountDown(); });
+    PruneUniverseKeysResponsePB* resp, std::function<void()> done) {
+  std::vector<TabletServerId> uuids;
+  uuids.reserve(servers.size());
+  for (const auto& server : servers) {
+    uuids.push_back(server->permanent_uuid());
   }
-  latch.Wait();
+  // Read by done only after every task has finished, so after every task has been added.
+  auto tasks = std::make_shared<std::vector<std::shared_ptr<AsyncGetUniverseKeyUsage>>>();
+  tasks->reserve(uuids.size());
+  LaunchTServerFanout(
+      *this, uuids.size(),
+      [this, &uuids, &tasks, deadline](size_t i, StdStatusCallback callback) {
+        tasks->push_back(std::make_shared<AsyncGetUniverseKeyUsage>(
+            master_, AsyncTaskPool(), uuids[i], MonoTime(ToSteady(deadline)),
+            std::move(callback)));
+        return tasks->back();
+      },
+      [uuids, tasks, resp, done = std::move(done)](std::vector<Status> statuses) {
+        AddUniverseKeyUsage(uuids, *tasks, statuses, resp);
+        done();
+      });
+}
 
-  std::map<std::string, PruneUniverseKeysResponsePB::KeyUsage> usage;
-  for (auto& call : calls) {
-    Status status = call.proxy_status;
-    if (status.ok()) {
-      status = call.controller.status();
-    }
-    if (status.ok() && call.resp.has_error()) {
-      status = StatusFromPB(call.resp.error().status());
-    }
-    if (!status.ok()) {
-      AddPruneBlocker(call.uuid, Format("Getting universe key usage failed: $0", status), resp);
-      continue;
-    }
-    if (call.resp.unreadable_files() != 0) {
-      AddPruneBlocker(
-          call.uuid, Format("Could not read the header of $0 files", call.resp.unreadable_files()),
-          resp);
-    }
-    if (call.resp.active_remote_bootstraps() != 0) {
-      AddPruneBlocker(
-          call.uuid,
-          Format("$0 remote bootstraps in progress", call.resp.active_remote_bootstraps()), resp);
-    }
-    for (const auto& key : call.resp.keys()) {
-      auto& entry = usage[key.universe_key_id()];
-      entry.set_universe_key_id(key.universe_key_id());
-      entry.set_files(entry.files() + key.files());
-      entry.set_bytes(entry.bytes() + key.bytes());
-      entry.add_tserver_uuids(call.uuid);
-    }
+Status CatalogManager::FinishPruneUniverseKeys(
+    const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
+    const std::set<TabletServerId>& queried, const LeaderEpoch& epoch) {
+  TEST_PAUSE_IF_FLAG(TEST_pause_prune_universe_keys_after_collecting_usage);
+  SCOPED_LEADER_SHARED_LOCK(leader_lock, this);
+  SCHECK(
+      leader_lock.IsInitializedAndIsLeader() && leader_lock.epoch() == epoch, IllegalState,
+      "Master leadership changed while collecting universe key usage. Retry");
+
+  AddBlockersForNewTabletServers(*master_->ts_manager(), queried, resp);
+  if (resp->blockers_size() != 0) {
+    return req->dry_run() ? Status::OK() : BlockersError(*resp);
   }
 
-  for (auto& [key_id, entry] : usage) {
-    *resp->add_keys_in_use() = std::move(entry);
+  std::set<std::string> keys_in_use;
+  for (const auto& key : resp->keys_in_use()) {
+    keys_in_use.insert(key.universe_key_id());
   }
+  std::vector<std::string> pruned;
+  if (req->dry_run()) {
+    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
+    pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
+        keys_in_use, /* dry_run= */ true, &encryption_info));
+  } else {
+    RETURN_NOT_OK(UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
+      pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
+          keys_in_use, /* dry_run= */ false, encryption_info));
+      return Status::OK();
+    }));
+  }
+  for (const auto& key_id : pruned) {
+    resp->add_pruned_key_ids(key_id);
+  }
+  return Status::OK();
 }
 
 Status CatalogManager::IsEncryptionEnabled(const IsEncryptionEnabledRequestPB* req,
