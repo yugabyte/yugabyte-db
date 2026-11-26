@@ -468,12 +468,14 @@ template<vector_index::IndexableVectorType Vector,
 class DocVectorIndexImpl : public DocVectorIndex {
  public:
   DocVectorIndexImpl(
-      const TableId& table_id, const PgVectorIdxOptionsPB& options, HybridTime hybrid_time,
+      const TableId& table_id, const TableId& indexed_table_id,
+      const PgVectorIdxOptionsPB& options, HybridTime hybrid_time,
       Slice indexed_table_key_prefix, TableWritesReverseMapping table_writes_reverse_mapping,
       DocVectorIndexContextPtr vector_index_context,
       const hnsw::BlockCachePtr& block_cache, const MemTrackerPtr& mem_tracker,
       const MetricEntityPtr& metric_entity)
       : table_id_(table_id),
+        indexed_table_id_(indexed_table_id),
         indexed_table_key_prefix_(indexed_table_key_prefix),
         options_(options),
         stores_payload_(options.store_payload() || !table_writes_reverse_mapping),
@@ -489,6 +491,10 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
   const TableId& table_id() const override {
     return table_id_;
+  }
+
+  const TableId& indexed_table_id() const override {
+    return indexed_table_id_;
   }
 
   bool StoresPayload() const override {
@@ -650,6 +656,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .deletions = insert_options.deletions,
       .min_vector_hybrid_time = insert_options.source_write_times
           ? HybridTime::kInvalid : batch_impl.min_write_time(),
+      .wait_for_free_tasks = insert_options.wait_for_free_tasks,
     };
     auto num_inserted = entries.size();
     if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !entries.empty()) {
@@ -1038,6 +1045,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
   }
 
   const TableId table_id_;
+  const TableId indexed_table_id_;
   const KeyBuffer indexed_table_key_prefix_;
   const PgVectorIdxOptionsPB options_;
   const bool stores_payload_;
@@ -1177,7 +1185,8 @@ Result<DocVectorIndexPtr> CreateDocVectorIndex(
     const MemTrackerPtr& mem_tracker,
     const MetricEntityPtr& metric_entity) {
   auto result = std::make_shared<DocVectorIndexImpl<std::vector<float>, float>>(
-      index_info.table_id(), index_info.vector_idx_options(), hybrid_time, indexed_table_key_prefix,
+      index_info.table_id(), index_info.indexed_table_id(), index_info.vector_idx_options(),
+      hybrid_time, indexed_table_key_prefix,
       table_writes_reverse_mapping, std::move(vector_index_context), block_cache, mem_tracker,
       metric_entity);
   RETURN_NOT_OK(result->Open(log_prefix, storage_dir, split_generation, thread_pool_provider));
