@@ -1076,7 +1076,8 @@ static uint32_t yb_route_spawn_backoff_wait_ms(od_route_t *route,
 od_router_status_t od_router_attach(od_router_t *router,
 				    od_client_t *client_for_router,
 				    bool wait_for_idle,
-				    od_client_t *external_client)
+				    od_client_t *external_client,
+				    uint32_t timeout_ms)
 {
 	(void)router;
 	od_route_t *route = client_for_router->route;
@@ -1364,14 +1365,17 @@ od_router_status_t od_router_attach(od_router_t *router,
 		 * The condition triggered when a server connection
 		 * put into idle state by DETACH events.
 		 */
+#ifndef YB_SUPPORT_FOUND
 		uint32_t timeout = route->rule->pool->timeout;
 		if (timeout == 0)
 			timeout = UINT32_MAX;
-#ifndef YB_SUPPORT_FOUND
 		rc = od_route_wait(route, timeout);
 		if (rc == -1)
 			return OD_ROUTER_ERROR_TIMEDOUT;
 #else // YB_SUPPORT_FOUND
+		uint32_t timeout = timeout_ms;
+		if (timeout == 0)
+			timeout = UINT32_MAX;
 		bool yb_backoff_wait = yb_backoff_wait_ms > 0 &&
 				       yb_backoff_wait_ms < timeout;
 		if (yb_backoff_wait)
@@ -1379,9 +1383,9 @@ od_router_status_t od_router_attach(od_router_t *router,
 		rc = od_route_wait(route, timeout);
 		if (rc == -1 &&
 		    (!yb_backoff_wait ||
-		     (route->rule->pool->timeout > 0 &&
+		     (timeout_ms > 0 &&
 		      yb_monotonic_time_us() - yb_attach_start_us >=
-			      (uint64_t)route->rule->pool->timeout * 1000)))
+			      (uint64_t)timeout_ms * 1000)))
 			return OD_ROUTER_ERROR_TIMEDOUT;
 #endif // YB_SUPPORT_FOUND
 

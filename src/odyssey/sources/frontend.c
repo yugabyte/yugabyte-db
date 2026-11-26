@@ -259,10 +259,20 @@ od_frontend_attach(od_client_t *client, char *context,
 
 	bool wait_for_idle = false;
 	/* YB */
+	uint32_t yb_pool_timeout_ms = route->rule->pool->timeout;
 	uint64_t yb_attach_start_us = yb_monotonic_time_us();
 	for (;;) {
-		od_router_status_t status;
-		status = od_router_attach(router, client, wait_for_idle, client);
+		/* YB */
+		od_router_status_t status = OD_ROUTER_ERROR_TIMEDOUT;
+		uint64_t yb_waited_ms =
+			(yb_monotonic_time_us() - yb_attach_start_us) / 1000;
+		if (yb_pool_timeout_ms == 0 || yb_waited_ms < yb_pool_timeout_ms)
+			status = od_router_attach(
+				router, client, wait_for_idle, client,
+				yb_pool_timeout_ms == 0 ?
+					0 :
+					yb_pool_timeout_ms -
+						(uint32_t)yb_waited_ms);
 		if (status != OD_ROUTER_OK) {
 			if (status == OD_ROUTER_ERROR_TIMEDOUT) {
 				od_error(&instance->logger, "router", client,
@@ -335,14 +345,14 @@ od_frontend_attach(od_client_t *client, char *context,
 				continue;
 			}
 #else // YB_SUPPORT_FOUND
-			if (route->rule->pool->timeout > 0 &&
+			if (yb_pool_timeout_ms > 0 &&
 			    od_frontend_error_is_too_many_connections(client)) {
 				yb_route_spawn_refused(
 					route,
 					instance->config
 						.yb_too_many_connections_backoff_ms);
 				if (yb_monotonic_time_us() - yb_attach_start_us <
-				    (uint64_t)route->rule->pool->timeout * 1000) {
+				    (uint64_t)yb_pool_timeout_ms * 1000) {
 					od_router_close(router, client);
 					continue;
 				}
@@ -3240,7 +3250,8 @@ int yb_execute_on_control_connection(od_client_t *client,
 	}
 
 	/* attach */
-	status = od_router_attach(router, control_conn_client, false, client);
+	status = od_router_attach(router, control_conn_client, false, client,
+				  ((od_route_t *)control_conn_client->route)->rule->pool->timeout);
 	if (status != OD_ROUTER_OK) {
 		od_debug(
 			&instance->logger, "control connection",
@@ -3406,7 +3417,8 @@ int yb_auth_via_auth_backend(od_client_t *client)
 	}
 
 	/* attach */
-	status = od_router_attach(router, control_conn_client, false, client);
+	status = od_router_attach(router, control_conn_client, false, client,
+				  ((od_route_t *)control_conn_client->route)->rule->pool->timeout);
 	if (status != OD_ROUTER_OK) {
 		od_debug(
 			&instance->logger, "auth backend",

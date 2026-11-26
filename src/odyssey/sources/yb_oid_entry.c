@@ -158,7 +158,8 @@ static inline int update_oid_entry_via_ctrl_conn(const int obj_type,
 
 	/* attach */
 	status = od_router_attach(router, control_conn_client, false,
-				  control_conn_client);
+				  control_conn_client,
+				  ((od_route_t *)control_conn_client->route)->rule->pool->timeout);
 	if (status != OD_ROUTER_OK) {
 		od_error(
 			&instance->logger, "control connection",

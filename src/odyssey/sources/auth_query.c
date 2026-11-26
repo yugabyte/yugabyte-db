@@ -140,7 +140,8 @@ int od_auth_query(od_client_t *client, char *peer)
 	}
 
 	/* attach */
-	status = od_router_attach(router, auth_client, false, client);
+	status = od_router_attach(router, auth_client, false, client,
+				  ((od_route_t *)auth_client->route)->rule->pool->timeout);
 	if (status != OD_ROUTER_OK) {
 		od_debug(
 			&instance->logger, "auth_query", auth_client, NULL,
