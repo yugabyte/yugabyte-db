@@ -28,7 +28,7 @@ namespace {
 class TServerFanout {
  public:
   TServerFanout(size_t num_tasks, TServerFanoutCallback done)
-      : statuses_(num_tasks, STATUS(IllegalState, "Task did not report")),
+      : statuses_(num_tasks, STATUS(Uninitialized, "")),
         pending_(num_tasks),
         done_(std::move(done)) {}
 
