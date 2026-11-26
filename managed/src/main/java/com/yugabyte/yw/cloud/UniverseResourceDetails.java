@@ -25,6 +25,7 @@ import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.AWSUtil;
 import com.yugabyte.yw.common.AZUtil;
 import com.yugabyte.yw.common.GCPUtil;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -434,6 +435,7 @@ public class UniverseResourceDetails {
       }
     }
     Collection<NodeDetails> providerNodes = new ArrayList<>();
+    boolean isK8s = Util.isKubernetesBasedUniverse(params);
     Map<UUID, UUID> providerUUIDByAZ = new HashMap<>();
     for (NodeDetails node : nodes) {
       Cluster cluster = params.getClusterByUuid(node.placementUuid);
@@ -464,8 +466,8 @@ public class UniverseResourceDetails {
         if (node.cloudInfo != null && node.cloudInfo.az != null) {
           details.addAz(node.cloudInfo.az);
           // If we have resource spec use that.
-          UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec =
-              userIntent.getTserverK8SNodeResourceSpec(provider.getUuid());
+          UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec = isK8s ?
+              userIntent.getTserverK8SNodeResourceSpec(provider.getUuid()) : null;
           if (tserverK8SNodeResourceSpec != null) {
             if (node.isTserver) {
               details.addMemSizeGB(tserverK8SNodeResourceSpec.memoryGib);

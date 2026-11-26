@@ -17,6 +17,7 @@ import api.v2.models.CheckResizeOptionsResp;
 import api.v2.models.CheckResizeOptionsSpec;
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
+import api.v2.models.ClusterNodeSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.ClusterSpec.ClusterTypeEnum;
 import api.v2.models.CollectFilesRequest;
@@ -54,6 +55,7 @@ import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.ManageCrossCloudFederationUniverse;
 import com.yugabyte.yw.commissioner.tasks.OperatorImportUniverse;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.AppConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.CustomerTaskManager;
@@ -388,7 +390,15 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Map<UUID, ClusterEditSpec> editedNodesClusters =
         universeEditSpec.getClusters().stream()
             .filter(c -> c.getNodeSpec() != null)
-            .collect(Collectors.toMap(c -> c.getUuid(), c -> c));
+            .collect(
+                Collectors.toMap(
+                    c -> c.getUuid(),
+                    c -> c,
+                    (spec1, spec2) -> {
+                      throw new PlatformServiceException(
+                          BAD_REQUEST,
+                          "Found duplicate ClusterEditSpec with UUID: " + spec1.getUuid());
+                    }));
 
     for (Cluster cluster : v1Params.clusters) {
       // Since in V2 API is based on partial updates,
@@ -396,26 +406,23 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       // Keeping these fields will lead to error in validation.
       clearNonDedicatedFields(cluster.userIntent);
 
-      // Before we completely replace instance type with resourceSpec for k8s,
-      // initializing missing tserver/master resource specs from instanceType.
-      // Explicitly requested specs and specs of clusters not changed by the request are kept as is
-      // (the mapper clears them when the node spec is passed without them).
-      if (editedNodesClusters.containsKey(cluster.uuid)) {
-        if (Util.isKubernetesBased(cluster)
-            && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
-          UUID providerUUID = Util.getSingleProviderUUID(cluster);
-          String instanceType = cluster.userIntent.getBaseInstanceType(providerUUID);
-          // If the instanceType was changed as a result of operation and specs are omitted
-          // in request - raise an exception.
-          if (!Objects.equals(instanceType, savedInstanceTypes.get(cluster.uuid))) {
-            ClusterEditSpec spec = editedNodesClusters.get(cluster.uuid);
-            if (spec.getNodeSpec().getK8sTserverResourceSpec() == null) {
-              throw new PlatformServiceException(BAD_REQUEST, "Tserver k8s resource spec is required");
-            }
-            if (spec.getNodeSpec().getK8sMasterResourceSpec() == null && cluster.clusterType == ClusterType.PRIMARY) {
-              throw new PlatformServiceException(BAD_REQUEST, "Master k8s resource spec is required");
-            }
+      // The mapper keeps k8s resource specs that node_spec omits. They stay valid only while the
+      // instance type is unchanged. On an instance type change, omitted specs are derived from the
+      // new instance type with custom resources, and dropped otherwise so stale specs don't hide
+      // the instance type change.
+      ClusterEditSpec clusterEditSpec = editedNodesClusters.get(cluster.uuid);
+      if (clusterEditSpec != null && Util.isKubernetesBased(cluster)) {
+        ClusterNodeSpec nodeSpec = clusterEditSpec.getNodeSpec();
+        UUID providerUUID = Util.getSingleProviderUUID(cluster);
+        String instanceType = cluster.userIntent.getBaseInstanceType(providerUUID);
+        if (!Objects.equals(instanceType, savedInstanceTypes.get(cluster.uuid))) {
+          if (nodeSpec.getK8sTserverResourceSpec() == null) {
+            KubernetesUtil.clearK8sNodeResourceSpec(cluster.userIntent, ServerType.TSERVER);
           }
+          if (nodeSpec.getK8sMasterResourceSpec() == null) {
+            KubernetesUtil.clearK8sNodeResourceSpec(cluster.userIntent, ServerType.MASTER);
+          }
+          fillAndVerifyK8sResourceSpecs(cluster);
         }
       }
     }
@@ -645,7 +652,31 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Cluster newReadReplica = new Cluster(ClusterType.ASYNC, primaryCluster.userIntent.clone());
     // overwrite the copy of primary cluster with user provided spec for read replica
     newReadReplica.setUuid(UUID.randomUUID());
+    boolean k8sCustomResources =
+        Util.isKubernetesBased(newReadReplica)
+            && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources);
+    if (Util.isKubernetesBased(newReadReplica)) {
+      // A read replica has no masters.
+      KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.MASTER);
+      if (!k8sCustomResources) {
+        // Pods are sized from the instance type; the primary's spec is not inherited.
+        KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.TSERVER);
+      }
+    }
     newReadReplica = ClusterMapper.INSTANCE.overwriteClusterAddSpec(clusterAddSpec, newReadReplica);
+    if (k8sCustomResources
+        && (clusterAddSpec.getNodeSpec() == null
+            || clusterAddSpec.getNodeSpec().getK8sTserverResourceSpec() == null)) {
+      // The mapper keeps the tserver spec cloned from the primary when node_spec omits it. It is
+      // valid only for the primary's instance type; for another one it is derived below.
+      String primaryInstanceType =
+          primaryCluster.userIntent.getBaseInstanceType(Util.getSingleProviderUUID(primaryCluster));
+      String replicaInstanceType =
+          newReadReplica.userIntent.getBaseInstanceType(Util.getSingleProviderUUID(newReadReplica));
+      if (!Objects.equals(primaryInstanceType, replicaInstanceType)) {
+        KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.TSERVER);
+      }
+    }
     // The UI fills the read replica's gflags from the primary's GET response, which redacts the
     // sensitive ones, so restore them from the primary the way a gflags upgrade does.
     if (RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()) {
@@ -1965,15 +1996,19 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   // initializing missing tserver/master resource specs from instanceType.
   // Explicitly requested resource specs are kept as is.
   private void fillAndVerifyK8sResourceSpecs(Cluster cluster) {
-    if (Util.isKubernetesBased(cluster) && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
+    if (Util.isKubernetesBased(cluster)
+        && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
       KubernetesUtil.fillMissingK8sNodeResourceSpecsFromInstanceType(
           cluster.clusterType, cluster.userIntent, confGetter);
       UUID providerUUID = Util.getSingleProviderUUID(cluster);
       if (cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID) == null) {
-        throw new PlatformServiceException(BAD_REQUEST, "Tserver k8s resource spec is required");
+        throw new PlatformServiceException(
+            BAD_REQUEST, "instance_type or k8s_tserver_resource_spec is required");
       }
-      if (cluster.clusterType == ClusterType.PRIMARY && cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID) == null) {
-        throw new PlatformServiceException(BAD_REQUEST, "Master k8s resource spec is required");
+      if (cluster.clusterType == ClusterType.PRIMARY
+          && cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID) == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "instance_type or k8s_master_resource_spec is required");
       }
     }
   }
