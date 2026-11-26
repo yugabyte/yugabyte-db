@@ -2051,8 +2051,9 @@ public class KubernetesUtil {
   }
 
   /**
-   * Sets k8s resource specs of every cluster from its instance type, replacing existing specs.
-   * Clusters without instance type are left untouched.
+   * Sets the tserver k8s resource spec of every cluster, and the master spec of the primary, from
+   * the cluster's instance type, replacing existing specs. Clusters without instance type are left
+   * untouched.
    */
   public static void initializeK8sNodeResourceSpecsFromInstanceType(
       UniverseDefinitionTaskParams taskParams, RuntimeConfGetter runtimeConfGetter) {
@@ -2061,8 +2062,9 @@ public class KubernetesUtil {
   }
 
   /**
-   * Sets k8s resource specs of every cluster with unset properties, so explicitly requested specs
-   * are not replaced.
+   * Like {@link #initializeK8sNodeResourceSpecsFromInstanceType(UniverseDefinitionTaskParams,
+   * RuntimeConfGetter)}, but sets only specs that are unset, so explicitly requested specs are not
+   * replaced.
    */
   public static void fillMissingK8sNodeResourceSpecsFromInstanceType(
       UniverseDefinitionTaskParams taskParams, RuntimeConfGetter runtimeConfGetter) {
@@ -2127,16 +2129,19 @@ public class KubernetesUtil {
       }
       // The PLAT-9690 added initialization from the instanceType only,
       // masterInstanceType is ignored.
-      UserIntent.K8SNodeResourceSpec k8SNodeResourceSpec =
-          initK8sResourceSpec(userIntent);
+      UserIntent.K8SNodeResourceSpec k8SNodeResourceSpec = initK8sResourceSpec(userIntent);
       if (k8SNodeResourceSpec != null) {
         pi.setNodeResourceSpec(k8SNodeResourceSpec, serverType);
       }
     }
   }
 
-  public static UserIntent.K8SNodeResourceSpec initK8sResourceSpec(
-      UserIntent userIntent) {
+  public static void clearK8sNodeResourceSpec(UserIntent userIntent, ServerType serverType) {
+    Util.providerInitializerForExistingIntent(userIntent, Util.getSingleProviderUUID(userIntent))
+        .setNodeResourceSpec(null, serverType);
+  }
+
+  public static UserIntent.K8SNodeResourceSpec initK8sResourceSpec(UserIntent userIntent) {
     UUID providerUUID = Util.getSingleProviderUUID(userIntent);
 
     String instanceTypeCode = userIntent.getBaseInstanceType(providerUUID);
