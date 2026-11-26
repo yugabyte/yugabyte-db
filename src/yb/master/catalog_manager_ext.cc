@@ -161,9 +161,9 @@ DECLARE_string(initial_sys_catalog_snapshot_path);
 DECLARE_bool(cdcsdk_use_dropped_table_list_for_cleanup);
 DECLARE_bool(enable_db_history_retention_pins);
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
+DECLARE_bool(persist_tserver_registry);
 DECLARE_int32(db_history_retention_pin_max_txn_age_sec);
 DECLARE_int32(timestamp_syscatalog_history_retention_interval_sec);
-DECLARE_bool(persist_tserver_registry);
 
 namespace yb {
 
@@ -1787,9 +1787,9 @@ void AddPruneBlocker(
 
 } // namespace
 
-Status CatalogManager::PruneUniverseKeys(const PruneUniverseKeysRequestPB* req,
-                                         PruneUniverseKeysResponsePB* resp,
-                                         rpc::RpcContext* rpc) {
+Status CatalogManager::PruneUniverseKeys(
+    const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
+    rpc::RpcContext* rpc) {
   // Every tserver must answer: a tserver that is down still has files that need their keys, and
   // pruning a key that one of them needs makes that tserver unable to open its tablets. Anything
   // that prevents a complete answer is a blocker: a dry run reports blockers next to the usage it

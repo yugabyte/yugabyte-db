@@ -78,7 +78,6 @@ struct EncryptionKeyReport {
   void ToJson(JsonWriter* jw) const;
 };
 
-// Reads the encryption header of every regular file under root_dirs. raw_env must not decrypt.
 // Id of the universe key that encrypts the data key of the file at path, or nullopt if the file is
 // not encrypted.
 Result<std::optional<UniverseKeyId>> GetFileUniverseKeyId(
@@ -91,6 +90,7 @@ Result<bool> IsUnderStaleUniverseKey(
     const std::string& path, Env* raw_env, HeaderManager* header_manager,
     UniverseKeyManager* universe_key_manager);
 
+// Reads the encryption header of every regular file under root_dirs. raw_env must not decrypt.
 Result<EncryptionKeyReport> CollectEncryptionKeyReport(
     const std::vector<std::string>& root_dirs, Env* raw_env, HeaderManager* header_manager,
     UniverseKeyManager* universe_key_manager, size_t max_aes128_paths = 0);

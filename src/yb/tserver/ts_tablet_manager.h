@@ -635,7 +635,7 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   // Rewrites the superblock and consensus metadata of a tablet being opened if they are encrypted
   // under a universe key other than the latest one.
   Status RewriteMetadataUnderStaleUniverseKey(
-      tablet::RaftGroupMetadata& meta, consensus::ConsensusMetadata* cmeta);
+      tablet::RaftGroupMetadata* meta, consensus::ConsensusMetadata* cmeta);
 
   // Open a tablet whose metadata has already been loaded.
   void BootstrapAndInitTablet(const scoped_refptr<tablet::RaftGroupMetadata>& meta,
