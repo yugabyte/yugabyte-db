@@ -901,7 +901,8 @@
           "nodeDiagnostics": "Node Diagnostics Logs",
           "internalMetadata": "Internal Metadata",
           "performanceMetrics": "Performance Metrics",
-          "securityAudit": "Security & Audit"
+          "securityAudit": "Security & Audit",
+          "customCollection": "Custom Collection"
         },
         "component": {
           "applicationLogs": "YBA platform application logs",
@@ -922,7 +923,11 @@
           "tabletMeta": "Tablet superblock metadata",
           "prometheusMetrics": "Prometheus metrics",
           "perfAdvisor": "Perf advisor metrics",
-          "pgAuditLogs": "PG audit logs"
+          "pgAuditLogs": "PG audit logs",
+          "customScripts": "Custom Scripts",
+          "ysqlDiagnosticQueries": "YSQL Diagnostic Queries",
+          "ycqlDiagnosticQueries": "YCQL Diagnostic Queries",
+          "ybAdminCommands": "YBAdmin Commands"
         },
         "sensitiveTooltip": {
           "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nUse customize bundle if you want to exclude core dumps.",
