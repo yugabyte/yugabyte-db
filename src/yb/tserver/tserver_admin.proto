@@ -591,7 +591,8 @@ message GetUniverseKeyUsageResponsePB {
     optional uint64 bytes = 3;
   }
   repeated KeyUsage keys = 2;
-  // Files whose header could not be read; they may need any key.
+  // Files whose header could not be read and directories that could not be listed; they may hold
+  // files that need any key.
   optional uint64 unreadable_files = 3;
   // Remote bootstraps in progress copy WAL segments with their source's keys.
   optional uint32 active_remote_bootstraps = 4;

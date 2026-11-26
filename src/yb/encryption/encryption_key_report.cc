@@ -156,32 +156,66 @@ Result<bool> IsUnderStaleUniverseKey(
   return *universe_key_id != latest.version_id;
 }
 
+namespace {
+
+// Errors are counted rather than returned: files and tablet directories are routinely deleted by
+// compaction, log GC and tablet deletion while the walk is in progress, and need no key once gone.
+void CountUnreadable(
+    const std::string& path, const Status& status, Env* raw_env, EncryptionKeyReport* report) {
+  VLOG(1) << "Skipping " << path << ": " << status;
+  if (raw_env->FileExists(path)) {
+    ++report->unreadable_files;
+  }
+}
+
+// Adds every file under dir to report. Env::Walk logs and skips a directory it cannot list, which
+// would leave its files out of the report as if they needed no key, so this counts such a directory
+// as unreadable instead. Symbolic links are read as files and not followed, as in Env::Walk with
+// FTS_PHYSICAL, so a link to a directory counts as unreadable.
+void AddDirectory(
+    const std::string& dir, Env* raw_env, HeaderManager* header_manager,
+    UniverseKeyManager* universe_key_manager, size_t max_aes128_paths,
+    EncryptionKeyReport* report) {
+  auto children = raw_env->GetChildren(dir, ExcludeDots::kTrue);
+  if (!children.ok()) {
+    CountUnreadable(dir, children.status(), raw_env, report);
+    return;
+  }
+  for (const auto& child : *children) {
+    const auto path = JoinPathSegments(dir, child);
+    auto is_symlink = raw_env->IsSymlink(path);
+    if (!is_symlink.ok()) {
+      CountUnreadable(path, is_symlink.status(), raw_env, report);
+      continue;
+    }
+    if (!*is_symlink) {
+      auto is_dir = raw_env->IsDirectory(path);
+      if (!is_dir.ok()) {
+        CountUnreadable(path, is_dir.status(), raw_env, report);
+        continue;
+      }
+      if (*is_dir) {
+        AddDirectory(path, raw_env, header_manager, universe_key_manager, max_aes128_paths, report);
+        continue;
+      }
+    }
+    auto status = AddFile(
+        path, Categorize(dir), raw_env, header_manager, universe_key_manager, max_aes128_paths,
+        report);
+    if (!status.ok()) {
+      CountUnreadable(path, status, raw_env, report);
+    }
+  }
+}
+
+} // namespace
+
 Result<EncryptionKeyReport> CollectEncryptionKeyReport(
     const std::vector<std::string>& root_dirs, Env* raw_env, HeaderManager* header_manager,
     UniverseKeyManager* universe_key_manager, size_t max_aes128_paths) {
   EncryptionKeyReport report;
   for (const auto& root : root_dirs) {
-    // Errors from individual files are counted rather than returned: files are routinely deleted
-    // by compaction and log GC while the walk is in progress.
-    RETURN_NOT_OK(raw_env->Walk(
-        root, Env::PRE_ORDER,
-        [&](Env::FileType type, const std::string& dirname, const std::string& basename) {
-          if (type != Env::FILE_TYPE) {
-            return Status::OK();
-          }
-          auto s = AddFile(
-              JoinPathSegments(dirname, basename), Categorize(dirname), raw_env, header_manager,
-              universe_key_manager, max_aes128_paths, &report);
-          if (!s.ok()) {
-            const auto path = JoinPathSegments(dirname, basename);
-            VLOG(1) << "Skipping " << path << ": " << s;
-            // A file deleted during the walk needs no key. Count only files that still exist.
-            if (raw_env->FileExists(path)) {
-              ++report.unreadable_files;
-            }
-          }
-          return Status::OK();
-        }));
+    AddDirectory(root, raw_env, header_manager, universe_key_manager, max_aes128_paths, &report);
   }
   return report;
 }

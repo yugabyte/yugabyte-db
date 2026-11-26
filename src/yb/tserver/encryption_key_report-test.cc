@@ -11,6 +11,9 @@
 // under the License.
 //
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <string>
 
 #include <gtest/gtest.h>
@@ -23,9 +26,11 @@
 #include "yb/tserver/universe_key_test_util.h"
 
 #include "yb/util/env.h"
+#include "yb/util/errno.h"
 #include "yb/util/flags.h"
 #include "yb/util/jsonwriter.h"
 #include "yb/util/path_util.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/test_util.h"
 
 DECLARE_string(encryption_algorithm_override);
@@ -138,6 +143,26 @@ TEST_F(EncryptionKeyReportTest, MissingUniverseKey) {
   ASSERT_EQ(report.groups.begin()->first, key);
   ASSERT_EQ(report.undecodable_files, 1);
   ASSERT_EQ(report.unreadable_files, 0);
+  ASSERT_EQ(report.aes128_files, 0);
+}
+
+// A directory that cannot be listed may hold files that need any key, so it is counted as
+// unreadable rather than left out of the report.
+TEST_F(EncryptionKeyReportTest, UnreadableDirectory) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "Directory permissions do not apply to root";
+  }
+  ASSERT_NO_FATALS(WriteFile(encrypted_env_.get(), "data/rocksdb/tablet-1/000010.sst", kAes128));
+  ASSERT_NO_FATALS(WriteFile(encrypted_env_.get(), "data/rocksdb/tablet-2/000010.sst", kAes256));
+  const auto dir = JoinPathSegments(root_, "data/rocksdb/tablet-1");
+  ASSERT_EQ(chmod(dir.c_str(), 0), 0) << ErrnoToString(errno);
+  auto restore = ScopeExit([&dir] { chmod(dir.c_str(), 0755); });
+
+  auto report = ASSERT_RESULT(CollectEncryptionKeyReport(
+      {root_}, env_.get(), DefaultHeaderManager(universe_key_manager_.get()).get(),
+      universe_key_manager_.get()));
+  ASSERT_EQ(report.unreadable_files, 1);
+  ASSERT_EQ(report.groups.size(), 1);
   ASSERT_EQ(report.aes128_files, 0);
 }
 

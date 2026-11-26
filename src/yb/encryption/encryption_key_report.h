@@ -64,7 +64,8 @@ struct EncryptionKeyReport {
   };
 
   std::map<Key, Totals> groups;
-  // Files that exist but whose header could not be read. Files deleted during the walk are skipped.
+  // Files whose header could not be read, and directories that could not be listed, that still
+  // exist. Ones deleted during the walk are skipped.
   uint64_t unreadable_files = 0;
   // Encrypted files whose universe key is not in the registry, so their data key cannot be
   // decrypted. They are grouped under that universe key with zero key sizes and, since their key
