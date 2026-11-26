@@ -6,7 +6,38 @@ import { SupportBundleComponentType } from '@app/v2/api/yugabyteDBAnywhereV2APIs
  */
 export const PG_AUDIT_LOGS = 'PgAuditLogs' as const;
 
-export type SupportBundleSelectableComponent = SupportBundleComponentType | typeof PG_AUDIT_LOGS;
+/** Not backend component types either: each is sent as its own create spec flag. */
+export const CustomCollectionComponent = {
+  BASH_SCRIPTS: 'CustomBashScripts',
+  YSQL_QUERIES: 'CustomYsqlQueries',
+  YCQL_QUERIES: 'CustomYcqlQueries',
+  YB_ADMIN_COMMANDS: 'CustomYbAdminCommands'
+} as const;
+export type CustomCollectionComponent =
+  (typeof CustomCollectionComponent)[keyof typeof CustomCollectionComponent];
+
+/** Create spec flags the generated v2 client doesn't declare yet. */
+export interface CustomCollectionFlags {
+  custom_bash_scripts_enabled?: boolean;
+  custom_ysql_queries_enabled?: boolean;
+  custom_ycql_queries_enabled?: boolean;
+  custom_ybadmin_commands_enabled?: boolean;
+}
+
+export const CUSTOM_COLLECTION_FLAGS: Record<
+  CustomCollectionComponent,
+  keyof CustomCollectionFlags
+> = {
+  [CustomCollectionComponent.BASH_SCRIPTS]: 'custom_bash_scripts_enabled',
+  [CustomCollectionComponent.YSQL_QUERIES]: 'custom_ysql_queries_enabled',
+  [CustomCollectionComponent.YCQL_QUERIES]: 'custom_ycql_queries_enabled',
+  [CustomCollectionComponent.YB_ADMIN_COMMANDS]: 'custom_ybadmin_commands_enabled'
+};
+
+export type SupportBundleSelectableComponent =
+  | SupportBundleComponentType
+  | typeof PG_AUDIT_LOGS
+  | CustomCollectionComponent;
 
 export const SupportBundleCategoryId = {
   PLATFORM_LOGS: 'platformLogs',
@@ -14,7 +45,8 @@ export const SupportBundleCategoryId = {
   NODE_DIAGNOSTICS: 'nodeDiagnostics',
   INTERNAL_METADATA: 'internalMetadata',
   PERFORMANCE_METRICS: 'performanceMetrics',
-  SECURITY_AUDIT: 'securityAudit'
+  SECURITY_AUDIT: 'securityAudit',
+  CUSTOM_COLLECTION: 'customCollection'
 } as const;
 export type SupportBundleCategoryId =
   (typeof SupportBundleCategoryId)[keyof typeof SupportBundleCategoryId];
@@ -95,6 +127,16 @@ export const SUPPORT_BUNDLE_CATEGORIES: SupportBundleCategoryDef[] = [
     id: SupportBundleCategoryId.SECURITY_AUDIT,
     recommended: false,
     components: [{ component: PG_AUDIT_LOGS, i18nKey: 'pgAuditLogs', sensitive: true }]
+  },
+  {
+    id: SupportBundleCategoryId.CUSTOM_COLLECTION,
+    recommended: false,
+    components: [
+      { component: CustomCollectionComponent.BASH_SCRIPTS, i18nKey: 'customScripts' },
+      { component: CustomCollectionComponent.YSQL_QUERIES, i18nKey: 'ysqlDiagnosticQueries' },
+      { component: CustomCollectionComponent.YCQL_QUERIES, i18nKey: 'ycqlDiagnosticQueries' },
+      { component: CustomCollectionComponent.YB_ADMIN_COMMANDS, i18nKey: 'ybAdminCommands' }
+    ]
   }
 ];
 

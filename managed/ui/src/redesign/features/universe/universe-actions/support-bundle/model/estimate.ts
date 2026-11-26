@@ -27,10 +27,11 @@ export const summarizeEstimate = (
   let totalBytes = 0;
   Object.entries(componentBytes).forEach(([component, bytes]) => {
     totalBytes += bytes;
-    const categoryId = getCategoryForComponent(component);
-    if (categoryId) {
-      categoryBytes[categoryId] = (categoryBytes[categoryId] ?? 0) + bytes;
-    }
+    // Script groups report each manifest member under its own name (collect_cdc_state, ...),
+    // which no category lists.
+    const categoryId =
+      getCategoryForComponent(component) ?? SupportBundleCategoryId.CUSTOM_COLLECTION;
+    categoryBytes[categoryId] = (categoryBytes[categoryId] ?? 0) + bytes;
   });
 
   return {

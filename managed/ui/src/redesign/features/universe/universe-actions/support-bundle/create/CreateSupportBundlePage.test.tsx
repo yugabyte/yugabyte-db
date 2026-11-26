@@ -277,6 +277,37 @@ describe('CreateSupportBundlePage', () => {
       });
     });
 
+    it('sends each Custom Collection entry as its own flag', async () => {
+      await selectCustomize();
+      await waitFor(
+        () =>
+          expect(lastEstimateSpec()).toMatchObject({
+            custom_bash_scripts_enabled: false,
+            custom_ysql_queries_enabled: false,
+            custom_ycql_queries_enabled: false,
+            custom_ybadmin_commands_enabled: false
+          }),
+        { timeout: 2000 }
+      );
+
+      fireEvent.click(screen.getByTestId('CustomizeCategory-customCollection-Expand'));
+      fireEvent.click(
+        within(screen.getByTestId('CustomizeComponent-CustomYsqlQueries')).getByRole('checkbox')
+      );
+
+      await waitFor(
+        () =>
+          expect(lastEstimateSpec()).toMatchObject({
+            custom_bash_scripts_enabled: false,
+            custom_ysql_queries_enabled: true,
+            custom_ycql_queries_enabled: false,
+            custom_ybadmin_commands_enabled: false
+          }),
+        { timeout: 2000 }
+      );
+      expect(lastEstimateSpec().components).not.toContain('CustomYsqlQueries');
+    });
+
     it("doesn't carry Customize-only settings into the recommended bundle", async () => {
       await selectCustomize();
       fireEvent.click(screen.getByTestId('CustomizeCategory-nodeDiagnostics-Expand'));
