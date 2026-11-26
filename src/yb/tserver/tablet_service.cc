@@ -4472,6 +4472,8 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
       ++active_remote_bootstraps;
     }
   }
+  // Pruning needs only per-key file counts, which cover every key size, not example AES-128
+  // paths.
   auto report = server_->CollectEncryptionKeyReport(/* max_aes128_paths= */ 0);
   if (!report.ok()) {
     SetupErrorAndRespond(resp->mutable_error(), report.status(), &context);
