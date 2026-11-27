@@ -22,6 +22,12 @@ allOf:
       version:
         description: The target release version to upgrade to.
         type: string
+      run_only_prechecks:
+        description: 'If true, only run prechecks for the upgrade without executing the upgrade. Deprecated, use the run_only_prechecks query parameter instead.'
+        type: boolean
+        default: false
+        x-yba-api-since: 2026.2.0.0
+        x-yba-api-visibility: deprecated
       canary_upgrade_config:
         description: |
           Optional canary upgrade configuration (AZ order and pause points).

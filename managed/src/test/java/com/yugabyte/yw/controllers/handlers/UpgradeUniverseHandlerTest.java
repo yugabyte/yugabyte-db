@@ -205,6 +205,42 @@ public class UpgradeUniverseHandlerTest extends FakeDBApplication {
   }
 
   @Test
+  @Parameters({"true", "false"})
+  public void testToggleTlsCreatesCertsOnlyWhenNotPrechecksOnly(boolean runOnlyPrechecks) {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.TlsToggle);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    UUID generatedCA = UUID.randomUUID();
+    when(mockCertificateHelper.createRootCA(any(), anyString(), any())).thenReturn(generatedCA);
+    when(mockCertificateHelper.createClientRootCA(any(), anyString(), any()))
+        .thenReturn(generatedCA);
+    Customer c = ModelFactory.testCustomer();
+    Universe u = ModelFactory.createUniverse(c.getId());
+    TlsToggleParams params = new TlsToggleParams();
+    params.setUniverseUUID(u.getUniverseUUID());
+    params.clusters = u.getUniverseDetails().clusters;
+    params.upgradeOption = UpgradeTaskParams.UpgradeOption.NON_ROLLING_UPGRADE;
+    params.enableNodeToNodeEncrypt = true;
+    params.enableClientToNodeEncrypt = true;
+    params.rootAndClientRootCASame = false;
+    params.runOnlyPrechecks = runOnlyPrechecks;
+
+    handler.toggleTls(params, c, u);
+
+    ArgumentCaptor<TlsToggleParams> captor = ArgumentCaptor.forClass(TlsToggleParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.TlsToggle), captor.capture());
+    if (runOnlyPrechecks) {
+      verify(mockCertificateHelper, never()).createRootCA(any(), anyString(), any());
+      verify(mockCertificateHelper, never()).createClientRootCA(any(), anyString(), any());
+      assertNull(captor.getValue().rootCA);
+      assertNull(captor.getValue().getClientRootCA());
+    } else {
+      assertEquals(generatedCA, captor.getValue().rootCA);
+      assertEquals(generatedCA, captor.getValue().getClientRootCA());
+    }
+  }
+
+  @Test
   public void testGenerateGFlagEntries() {
     Map<String, String> oldGFlags = new HashMap<>();
     Map<String, String> newGFlags = new HashMap<>();
