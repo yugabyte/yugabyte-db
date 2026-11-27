@@ -136,7 +136,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   // pass the edit payload to invoke the edit api and verify result
   private UniverseConfigureTaskParams runEditUniverseV2(UniverseEditSpec universeEditSpec)
       throws ApiException {
-    return runEditUniverseV2(targetUniverseUuid, universeEditSpec, null);
+    return runEditUniverseV2(universeUuid, universeEditSpec, null);
   }
 
   private UniverseConfigureTaskParams runEditUniverseV2(
@@ -560,7 +560,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .addProviderSpecsItem(editProviderSpec);
     UniverseEditSpec universeEditSpec =
         new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(clusterEditSpec));
-    runEditUniverseV2(multicloudUniverseUuid, universeEditSpec);
+    runEditUniverseV2(multicloudUniverseUuid, universeEditSpec, null);
   }
 
   @Test
@@ -870,7 +870,8 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
                             .networkingSpec(
                                 new ClusterNetworkingEditSpec()
                                     .managedLoadBalancer(
-                                        new ManagedLoadBalancerSpec().enablePrivate(true))))));
+                                        new ManagedLoadBalancerSpec().enablePrivate(true))))),
+            null);
 
     ArgumentCaptor<UniverseDefinitionTaskParams> params =
         ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
@@ -1335,7 +1336,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
     clusterAddSpec.setGflags(new ClusterGFlags().master(Map.of()).tserver(primaryTserverGFlags));
 
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null);
     ArgumentCaptor<UniverseConfigureTaskParams> paramsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
     verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), paramsCapture.capture());
@@ -1372,7 +1373,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
     clusterAddSpec.setGflags(new ClusterGFlags().master(Map.of()).tserver(primaryTserverGFlags));
 
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null);
     ArgumentCaptor<UniverseConfigureTaskParams> paramsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
     verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), paramsCapture.capture());
@@ -1403,7 +1404,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
                 azUuid.toString(),
                 new AvailabilityZoneGFlags().tserver(Map.of("azflag", "azval"))));
 
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null);
     ArgumentCaptor<UniverseConfigureTaskParams> paramsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
     verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), paramsCapture.capture());
@@ -1437,7 +1438,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     ApiException e =
         assertThrows(
             ApiException.class,
-            () -> api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec));
+            () -> api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null));
     assertEquals(400, e.getCode());
     verify(mockCommissioner, never())
         .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
@@ -1460,7 +1461,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
 
     YBATask addTask =
         new UniverseApi()
-            .addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec());
+            .addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec(), null);
 
     ArgumentCaptor<UniverseConfigureTaskParams> v1AddClusterParamsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);

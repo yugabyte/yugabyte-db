@@ -6,6 +6,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.yugabyte.yw.models.helpers.CommonUtils.getElapsedTime;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.mvc.Http.Status.SERVICE_UNAVAILABLE;
 
@@ -20,6 +21,7 @@ import com.google.inject.Provider;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.ITask.TaskVersion;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.DrainableMap;
@@ -34,6 +36,7 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.ha.PlatformReplicationManager;
 import com.yugabyte.yw.forms.ITaskParams;
+import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.ScheduleTask;
@@ -388,6 +391,13 @@ public class TaskExecutor {
     ITaskParams taskParams = params.getTaskParams();
     ITask task = taskTypeMap.get(params.getTaskType()).get();
     task.initialize(taskParams);
+    if (taskParams instanceof UniverseTaskParams universeTaskParams
+        && universeTaskParams.isRunOnlyPrechecks()
+        && !(task instanceof SupportsRunOnlyPrechecks)) {
+      throw new PlatformServiceException(
+          FORBIDDEN,
+          "Task " + params.getTaskType() + " doesn't support running only prechecks");
+    }
     return createRunnableTask(task, params.getTaskUuid(), taskParams.getPreviousTaskUUID());
   }
 
@@ -1058,6 +1068,10 @@ public class TaskExecutor {
       return creatorCallstack;
     }
 
+    protected void invokeTask() {
+      task.run();
+    }
+
     // State and error message updates to tasks are done in this method instead of waitForSubTasks
     // because nobody is waiting for the parent task.
     @Override
@@ -1080,11 +1094,7 @@ public class TaskExecutor {
         if (shouldRun()) {
           TaskInfo.updateInTxn(getTaskUUID(), tf -> tf.setTaskState(TaskInfo.State.Running));
           log.debug("Invoking run() of task {}", task.getName());
-          if (task.maybeDryRun()) {
-            log.debug("Task had dry run, skipping invoking run");
-          } else {
-            task.run();
-          }
+          invokeTask();
         } else {
           isTaskSkipped = true;
           log.info("Skipping task {} because it is set to not run", getTaskInfo());
@@ -1292,6 +1302,17 @@ public class TaskExecutor {
     private volatile boolean abortBeforeTaskRun = false;
     // Set when the task is paused by a subtask group.
     private volatile boolean paused = false;
+
+    @Override
+    protected void invokeTask() {
+      if (getTask() instanceof SupportsRunOnlyPrechecks precheckTask
+          && precheckTask.isRunOnlyPrechecks()) {
+        log.debug("Running only prechecks for task {}", getTask().getName());
+        precheckTask.runOnlyPrechecks();
+      } else {
+        getTask().run();
+      }
+    }
 
     RunnableTask(ITask task, UUID taskUuid) {
       super(task);
