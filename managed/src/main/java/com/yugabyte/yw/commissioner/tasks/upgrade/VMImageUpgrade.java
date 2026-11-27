@@ -10,6 +10,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -64,7 +65,7 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 @Retryable
 @Abortable
-public class VMImageUpgrade extends UpgradeTaskBase {
+public class VMImageUpgrade extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
 
   // AZ to node name to volume ID. The name to volume ID assignment makes sure that it is
   // deterministic on retry after a partial failure.

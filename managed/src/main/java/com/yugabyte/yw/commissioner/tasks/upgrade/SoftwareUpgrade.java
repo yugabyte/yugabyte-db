@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.XClusterUniverseService;
@@ -28,7 +29,7 @@ import lombok.extern.slf4j.Slf4j;
 @Retryable
 @Abortable
 @Slf4j
-public class SoftwareUpgrade extends SoftwareUpgradeTaskBase {
+public class SoftwareUpgrade extends SoftwareUpgradeTaskBase implements SupportsRunOnlyPrechecks {
 
   private final XClusterUniverseService xClusterUniverseService;
   private final SoftwareUpgradeHelper softwareUpgradeHelper;

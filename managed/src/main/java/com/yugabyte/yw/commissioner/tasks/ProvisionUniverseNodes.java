@@ -11,6 +11,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -39,7 +40,7 @@ import org.apache.commons.collections4.CollectionUtils;
 @Slf4j
 @Abortable
 @Retryable
-public class ProvisionUniverseNodes extends UpgradeTaskBase {
+public class ProvisionUniverseNodes extends UpgradeTaskBase implements SupportsRunOnlyPrechecks {
   private volatile RuntimeInfo runtimeInfo;
 
   private static final String YB_USER = ShellProcessContext.DEFAULT_REMOTE_USER;

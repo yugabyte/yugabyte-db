@@ -4,11 +4,12 @@ package com.yugabyte.yw.models.helpers;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableSet;
+import com.yugabyte.yw.commissioner.ITask;
 import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
-import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
-import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.models.CustomerTask;
 import java.util.Arrays;
@@ -53,31 +54,71 @@ public class TaskTypeTest {
     }
   }
 
-  // Every upgrade task opts in through its base class. Any other task that starts supporting
-  // runOnlyPrechecks must be added here deliberately.
+  // A task that starts supporting runOnlyPrechecks must be added here deliberately.
   private static final Set<TaskType> RUN_ONLY_PRECHECKS_TASKS =
       ImmutableSet.of(
           TaskType.AddNodeToUniverse,
+          TaskType.CertsRotate,
+          TaskType.CertsRotateKubernetesUpgrade,
+          TaskType.ConfigureDBApis,
+          TaskType.ConfigureDBApisKubernetes,
+          TaskType.ConfigureExportTelemetryConfig,
           TaskType.DecommissionNode,
           TaskType.EditKubernetesUniverse,
           TaskType.EditUniverse,
+          TaskType.FinalizeKubernetesUpgrade,
+          TaskType.FinalizeUpgrade,
+          TaskType.GFlagsKubernetesUpgrade,
+          TaskType.GFlagsUpgrade,
+          TaskType.KubernetesConfigureExportTelemetryConfig,
+          TaskType.KubernetesOverridesUpgrade,
+          TaskType.KubernetesToggleImmutableYbc,
+          TaskType.MigrateUniverse,
+          TaskType.ModifyAuditLoggingConfig,
+          TaskType.ModifyKubernetesAuditLoggingConfig,
+          TaskType.ModifyKubernetesQueryLoggingConfig,
+          TaskType.ModifyMetricsExportConfig,
+          TaskType.ModifyQueryLoggingConfig,
+          TaskType.ProvisionUniverseNodes,
           TaskType.ReadOnlyClusterCreate,
+          TaskType.RebootUniverse,
           TaskType.ReplaceNodeInUniverse,
+          TaskType.ResizeNode,
+          TaskType.RestartUniverse,
+          TaskType.RestartUniverseKubernetesUpgrade,
           TaskType.RollbackAddNodeToUniverse,
           TaskType.RollbackEditKubernetesUniverse,
           TaskType.RollbackEditUniverse,
+          TaskType.RollbackKubernetesUpgrade,
+          TaskType.RollbackResizeNode,
+          TaskType.RollbackUpgrade,
+          TaskType.SoftwareKubernetesUpgrade,
+          TaskType.SoftwareKubernetesUpgradeYB,
+          TaskType.SoftwareUpgrade,
+          TaskType.SoftwareUpgradeYB,
           TaskType.StartNodeInUniverse,
           TaskType.StopNodeInUniverse,
-          TaskType.UpgradeKubernetesUniverse);
+          TaskType.SystemdUpgrade,
+          TaskType.ThirdpartySoftwareUpgrade,
+          TaskType.TlsToggle,
+          TaskType.TlsToggleKubernetes,
+          TaskType.UpdateK8sYbcThrottleFlags,
+          TaskType.UpgradeKubernetesUniverse,
+          TaskType.UpgradeKubernetesYbcGFlags,
+          TaskType.VMImageUpgrade);
 
   @Test
   public void testRunOnlyPrechecksTasks() {
     Set<TaskType> actual =
         Arrays.stream(TaskType.values())
-            .filter(t -> SupportsRunOnlyPrechecks.class.isAssignableFrom(t.getTaskClass()))
-            .filter(t -> !UpgradeTaskBase.class.isAssignableFrom(t.getTaskClass()))
-            .filter(t -> !KubernetesUpgradeTaskBase.class.isAssignableFrom(t.getTaskClass()))
+            .filter(t -> supportsRunOnlyPrechecks(t.getTaskClass()))
             .collect(Collectors.toSet());
     assertEquals(RUN_ONLY_PRECHECKS_TASKS, actual);
+  }
+
+  private static boolean supportsRunOnlyPrechecks(Class<? extends ITask> taskClass) {
+    return SupportsRunOnlyPrechecks.class.isAssignableFrom(taskClass)
+        && ((SupportsRunOnlyPrechecks) mock(taskClass, CALLS_REAL_METHODS))
+            .supportsRunOnlyPrechecks();
   }
 }

@@ -6,7 +6,6 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.yugabyte.yw.models.helpers.CommonUtils.getElapsedTime;
 import static play.mvc.Http.Status.BAD_REQUEST;
-import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.mvc.Http.Status.SERVICE_UNAVAILABLE;
 
@@ -393,9 +392,10 @@ public class TaskExecutor {
     task.initialize(taskParams);
     if (taskParams instanceof UniverseTaskParams universeTaskParams
         && universeTaskParams.isRunOnlyPrechecks()
-        && !(task instanceof SupportsRunOnlyPrechecks)) {
+        && !(task instanceof SupportsRunOnlyPrechecks precheckTask
+            && precheckTask.supportsRunOnlyPrechecks())) {
       throw new PlatformServiceException(
-          FORBIDDEN,
+          BAD_REQUEST,
           "Task " + params.getTaskType() + " doesn't support running only prechecks");
     }
     return createRunnableTask(task, params.getTaskUuid(), taskParams.getPreviousTaskUUID());

@@ -6,6 +6,7 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
 import com.yugabyte.yw.common.SoftwareUpgradeHelper;
 import com.yugabyte.yw.forms.FinalizeUpgradeParams;
@@ -17,7 +18,7 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Abortable
 @Retryable
-public class FinalizeUpgrade extends SoftwareUpgradeTaskBase {
+public class FinalizeUpgrade extends SoftwareUpgradeTaskBase implements SupportsRunOnlyPrechecks {
 
   private final SoftwareUpgradeHelper softwareUpgradeHelper;
 
