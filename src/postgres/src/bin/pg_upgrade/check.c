@@ -1944,6 +1944,7 @@ yb_check_installed_extensions()
 								"'anon',"
 								"'cube',"
 								"'earthdistance',"
+								"'citext',"
 								"'yb_ycql_utils') "
 								/*
 								 * anon 1.x is a C extension; 2.0 rewrote it on
