@@ -954,6 +954,52 @@ public class TestYsqlUpgrade extends BasePgSQLTest {
     }
   }
 
+  /**
+   * V116 updates citext from upstream 1.8, which has no lsm operator class, to 1.8-yb-1.0. Without
+   * that class, the type cache resolves citext to lsm text_ops, so sorting and DISTINCT compare
+   * case-sensitively.
+   */
+  @Test
+  public void citextMigrationAddsLsmOpclass() throws Exception {
+    recreateWithYsqlVersion(YsqlSnapshotVersion.PG15_12);
+    createDbConnections();
+    waitForListenNotifyBootstrap();
+    String dbName = SHARED_ENTITY_PREFIX + "citext_db";
+    try (Connection conn = template1Cb.connect(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+    String distinctSql = "SELECT count(DISTINCT x)::int FROM unnest('{b,A,a,B}'::citext[]) x";
+    String lsmOpclassSql = "SELECT c.opcname FROM pg_opclass c JOIN pg_am a ON a.oid = c.opcmethod"
+        + " WHERE a.amname = 'lsm' AND c.opcintype = 'citext'::regtype AND c.opcdefault";
+
+    // Upstream 1.8 cannot be installed, so turn 1.8-yb-1.0 into it.
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE EXTENSION citext");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR CLASS citext_ops USING lsm");
+      stmt.execute("ALTER EXTENSION citext DROP OPERATOR FAMILY citext_ops USING lsm");
+      stmt.execute("DROP OPERATOR FAMILY citext_ops USING lsm");
+      setSystemRelsModificationGuc(stmt, true);
+      setAllowNonDdlTxnsGuc(stmt, true);
+      stmt.execute("UPDATE pg_extension SET extversion = '1.8' WHERE extname = 'citext'");
+    }
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertNoRows(stmt, lsmOpclassSql);
+      assertQuery(stmt, distinctSql, new Row(4));
+    }
+
+    runMigrations(false /* useSingleConnection */);
+
+    try (Connection conn = getConnectionBuilder().withDatabase(dbName).connect();
+         Statement stmt = conn.createStatement()) {
+      assertQuery(stmt, "SELECT extversion FROM pg_extension WHERE extname = 'citext'",
+          new Row("1.8-yb-1.0"));
+      assertQuery(stmt, lsmOpclassSql, new Row("citext_ops"));
+      assertQuery(stmt, distinctSql, new Row(2));
+    }
+  }
+
   @Test
   public void insertOnConflictWithOidsWorks() throws Exception {
     try (Connection conn = customDbCb.connect();
