@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.InstallThirdPartySoftwareK8s;
@@ -35,7 +36,8 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Retryable
 @Abortable
-public class GFlagsKubernetesUpgrade extends KubernetesUpgradeTaskBase {
+public class GFlagsKubernetesUpgrade extends KubernetesUpgradeTaskBase
+    implements SupportsRunOnlyPrechecks {
 
   private final XClusterUniverseService xClusterUniverseService;
   private final GFlagsAuditHandler gFlagsAuditHandler;

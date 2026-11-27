@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase.UpgradeContext;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
@@ -16,7 +17,8 @@ import com.yugabyte.yw.forms.UniverseTaskParams.CommunicationPorts;
 import com.yugabyte.yw.models.Universe;
 
 @Abortable
-public class ConfigureDBApisKubernetes extends KubernetesUpgradeTaskBase {
+public class ConfigureDBApisKubernetes extends KubernetesUpgradeTaskBase
+    implements SupportsRunOnlyPrechecks {
 
   @Inject
   protected ConfigureDBApisKubernetes(
