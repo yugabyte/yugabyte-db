@@ -21,7 +21,7 @@ import play.libs.Json;
  * placementInfo and from every partition placement of each cluster that has partitions.
  */
 @Slf4j
-public class V482__Clear_Default_Region_For_Partitions extends BaseJavaMigration {
+public class V483__Clear_Default_Region_For_Partitions extends BaseJavaMigration {
 
   @Override
   public void migrate(Context context) throws SQLException {

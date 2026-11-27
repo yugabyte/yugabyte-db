@@ -13,7 +13,7 @@ import java.util.UUID;
 import org.junit.Test;
 import play.libs.Json;
 
-public class V482__Clear_Default_Region_For_PartitionsTest {
+public class V483__Clear_Default_Region_For_PartitionsTest {
 
   private static final String REGION = UUID.randomUUID().toString();
 
@@ -21,7 +21,7 @@ public class V482__Clear_Default_Region_For_PartitionsTest {
   public void withPartitions_clearedEverywhere() {
     ObjectNode details = details(true);
 
-    assertTrue(V482__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
+    assertTrue(V483__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
     JsonNode cluster = details.get("clusters").get(0);
     assertFalse(cloud(cluster.get("placementInfo")).has("defaultRegion"));
     for (JsonNode partition : cluster.get("partitions")) {
@@ -34,17 +34,17 @@ public class V482__Clear_Default_Region_For_PartitionsTest {
     ObjectNode details = details(false);
     ObjectNode before = details.deepCopy();
 
-    assertFalse(V482__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
+    assertFalse(V483__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
     assertEquals(before, details);
   }
 
   @Test
   public void alreadyCleared_noUpdate() {
     ObjectNode details = details(true);
-    V482__Clear_Default_Region_For_Partitions.processUniverse(details, "u");
+    V483__Clear_Default_Region_For_Partitions.processUniverse(details, "u");
     ObjectNode before = details.deepCopy();
 
-    assertFalse(V482__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
+    assertFalse(V483__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
     assertEquals(before, details);
   }
 
@@ -54,7 +54,7 @@ public class V482__Clear_Default_Region_For_PartitionsTest {
     ObjectNode readReplica = cluster(false);
     ((ArrayNode) details.get("clusters")).add(readReplica);
 
-    assertTrue(V482__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
+    assertTrue(V483__Clear_Default_Region_For_Partitions.processUniverse(details, "u"));
     assertEquals(REGION, cloud(readReplica.get("placementInfo")).get("defaultRegion").asText());
   }
 

@@ -4,6 +4,7 @@ package api.v2.handlers;
 
 import static api.v2.handlers.HandlerPagingSupport.normalize;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.mvc.Http.Status.METHOD_NOT_ALLOWED;
 
@@ -215,14 +216,17 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     // When new UI is turned on, initializing single partition if needed.
     if (isNewUI()) {
-      if (!isOldGeoPartitioned(universe.getUniverseDetails())) {
-        for (Cluster cluster : universe.getUniverseDetails().clusters) {
-          initPartitions(cluster);
+      boolean oldGeoPartitioned = isOldGeoPartitioned(universe.getUniverseDetails());
+      for (Cluster cluster : universe.getUniverseDetails().clusters) {
+        // Converting an old geo-partitioned primary to a single partition needs the runtime
+        // config, so it is never done implicitly. Read replicas can always be converted.
+        if (oldGeoPartitioned && cluster.clusterType == ClusterType.PRIMARY) {
+          log.debug(
+              "Universe {} is old geo-partitioned, cannot convert primary cluster automatically",
+              universe.getUniverseUUID());
+          continue;
         }
-      } else {
-        log.debug(
-            "Universe {} is old geo-partitioned, cannot convert it automatically",
-            universe.getUniverseUUID());
+        initPartitions(cluster);
       }
     }
     // get v1 Universe
@@ -322,14 +326,17 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // create universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    v1Params.newUI =
-        !CollectionUtils.isEmpty(v1Params.getPrimaryCluster().getPartitions()) && isNewUI();
+    boolean isNewUI = isNewUI();
+    boolean primaryNewUI = isNewUI && usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    v1Params.newUI = primaryNewUI;
 
     universeCRUDHandler.configure(customer, v1Params);
 
     if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
       v1Params.currentClusterType = ClusterType.ASYNC;
+      v1Params.newUI = isNewUI && usePartitionsPath(ClusterType.ASYNC, v1Params);
       universeCRUDHandler.configure(customer, v1Params);
+      v1Params.newUI = primaryNewUI;
     }
     com.yugabyte.yw.forms.UniverseResp universeResp =
         universeCRUDHandler.createUniverse(customer, v1Params);
@@ -388,27 +395,31 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       clearNonDedicatedFields(cluster.userIntent);
     }
     log.debug("Edit Universe translated to v1 spec: {}", prettyPrint(v1Params));
+    if (oldGeoPartitioned) {
+      checkOldGeoPartitionedConversionAllowed(dbUniverse, v1Params);
+    }
 
     // edit universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    v1Params.newUI =
-        (hasPartitions(dbUniverse.getUniverseDetails()) || hasPartitions(v1Params)) && isNewUI;
+    // configure() reads newUI for the current cluster only, so decide it per cluster: an old
+    // geo-partitioned primary must stay on the default-region path even if its read replica has
+    // partitions.
+    boolean primaryNewUI =
+        isNewUI
+            && usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails(), v1Params);
+    v1Params.newUI = primaryNewUI;
 
     universeCRUDHandler.configure(customer, v1Params);
     // Handle ASYNC cluster edit
     if (isRREdited) {
       v1Params.currentClusterType = ClusterType.ASYNC;
+      v1Params.newUI =
+          isNewUI
+              && usePartitionsPath(ClusterType.ASYNC, dbUniverse.getUniverseDetails(), v1Params);
       universeCRUDHandler.configure(customer, v1Params);
-    }
-
-    if (oldGeoPartitioned) {
-      checkOldGeoPartitionedConversionAllowed(
-          dbUniverse,
-          v1Params,
-          universeEditSpec.getClusters().stream()
-              .map(c -> c.getUuid())
-              .collect(Collectors.toSet()));
+      // The submitted task params and the audit entry should show the primary's path.
+      v1Params.newUI = primaryNewUI;
     }
 
     Cluster primaryCluster = v1Params.getPrimaryCluster();
@@ -610,7 +621,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
-    boolean oldGeoPartitioned = isOldGeoPartitioned(dbUniverse.getUniverseDetails());
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
 
     UniverseConfigureTaskParams v1Params =
@@ -651,21 +661,15 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     v1Params.clusters.add(newReadReplica);
 
     v1Params.newUI =
-        (hasPartitions(dbUniverse.getUniverseDetails()) || hasPartitions(v1Params)) && isNewUI();
+        isNewUI()
+            && usePartitionsPath(ClusterType.ASYNC, dbUniverse.getUniverseDetails(), v1Params);
     if (v1Params.newUI) {
       if (newReadReplica.getOverallPlacement() == null) {
         throw new PlatformServiceException(BAD_REQUEST, "Placement should be provided");
       }
-      if (!oldGeoPartitioned) {
-        initPartitions(newReadReplica);
-      }
+      initPartitions(newReadReplica);
     }
     universeCRUDHandler.configure(customer, v1Params);
-
-    if (oldGeoPartitioned) {
-      checkOldGeoPartitionedConversionAllowed(
-          dbUniverse, v1Params, Collections.singleton(newReadReplica.uuid));
-    }
 
     // start the add cluster task
     UUID taskUUID = universeCRUDHandler.createCluster(customer, dbUniverse, v1Params);
@@ -1818,25 +1822,18 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         && PlacementInfoUtil.getDefaultRegion(primaryCluster) != null;
   }
 
+  // Rejects converting the primary to a single partition (a plain universe) unless allowed by
+  // runtime config.
+  // Converting to new geo-partitioned is allowed.
   private void checkOldGeoPartitionedConversionAllowed(
-      Universe universe, UniverseDefinitionTaskParams v1Params, Set<UUID> changedClusterUUIDs) {
-    if (v1Params.getPrimaryCluster() != null && v1Params.getPrimaryCluster().isGeoPartitioned()) {
-      // old geo-partitioning -> new geo-partitioning is allowed.
+      Universe universe, UniverseDefinitionTaskParams v1Params) {
+    Cluster primary = v1Params.getPrimaryCluster();
+    if (primary == null || primary.getPartitions() == null || primary.getPartitions().size() != 1) {
       return;
     }
-    boolean hasPartitions = false;
-    for (UUID uuid : changedClusterUUIDs) {
-      if (v1Params.getClusterByUuid(uuid) != null) {
-        hasPartitions =
-            hasPartitions
-                || !CollectionUtils.isEmpty(v1Params.getClusterByUuid(uuid).getPartitions());
-      }
-    }
-    if (hasPartitions
-        && !confGetter.getConfForScope(
-            universe, UniverseConfKeys.allowOldGeoPartitionedConversion)) {
+    if (!confGetter.getConfForScope(universe, UniverseConfKeys.allowOldGeoPartitionedConversion)) {
       throw new PlatformServiceException(
-          BAD_REQUEST,
+          CONFLICT,
           "Universe is geo-partitioned using a default region and cannot be converted to"
               + " plain universe. To allow the conversion, enable the runtime config "
               + UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()
@@ -1858,10 +1855,22 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     }
   }
 
-  private boolean hasPartitions(UniverseDefinitionTaskParams params) {
-    for (Cluster cluster : params.clusters) {
-      if (!CollectionUtils.isEmpty(cluster.getPartitions())) {
-        return true;
+  // A read replica follows a partitioned primary even without partitions of its own. An old
+  // geo-partitioned primary has no partitions, so it never moves its read replica to this path.
+  private boolean usePartitionsPath(
+      ClusterType clusterType, UniverseDefinitionTaskParams... paramsList) {
+    return hasPartitions(clusterType, paramsList)
+        || (clusterType == ClusterType.ASYNC && hasPartitions(ClusterType.PRIMARY, paramsList));
+  }
+
+  private boolean hasPartitions(
+      ClusterType clusterType, UniverseDefinitionTaskParams... paramsList) {
+    for (UniverseDefinitionTaskParams params : paramsList) {
+      for (Cluster cluster : params.clusters) {
+        if (cluster.clusterType == clusterType
+            && !CollectionUtils.isEmpty(cluster.getPartitions())) {
+          return true;
+        }
       }
     }
     return false;
