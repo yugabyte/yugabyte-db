@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.common;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -9,17 +10,21 @@ import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.forms.BackupRequestParams;
-import com.yugabyte.yw.models.Backup;
+import com.yugabyte.yw.forms.RestoreBackupParams;
+import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.Equator;
@@ -37,6 +42,14 @@ public class SnapshotCleanup {
   public static final Logger LOG = LoggerFactory.getLogger(SnapshotCleanup.class);
   public static final Set<State> RESTORE_STATES =
       Sets.immutableEnumSet(State.RESTORED, State.RESTORING, State.DELETING);
+
+  // Snapshot times use the DB clock; the pass start and task create times use YBA's. Allows for YBA
+  // running ahead.
+  @VisibleForTesting static final long CLOCK_SKEW_MARGIN_MS = TimeUnit.MINUTES.toMillis(1);
+
+  // Tasks that hold a snapshot while running and are resumed after a YBA restart.
+  private static final Set<TaskType> SNAPSHOT_HOLDING_TASK_TYPES =
+      Sets.immutableEnumSet(TaskType.CreateBackup, TaskType.RestoreBackup);
 
   private final YBClientService ybService;
   private final RuntimeConfGetter confGetter;
@@ -90,17 +103,23 @@ public class SnapshotCleanup {
                   }
                 });
       } catch (Exception e) {
-        LOG.error("Error fetching Orphan snapshots for Universe: {}", universe.getUniverseUUID());
+        LOG.error(
+            "Error fetching Orphan snapshots for Universe: {}: {}",
+            universe.getUniverseUUID(),
+            e.getMessage());
+        // The list may still hold PITR snapshots (e.g. close() threw), so skip the universe.
+        return new ArrayList<>();
       }
     }
     return listWithoutRestoreSnapshots;
   }
 
-  private List<SnapshotInfo> getFilterInProgressBackupSnapshots(
-      List<SnapshotInfo> snapshotInfoList, Long upperBound) {
-    return snapshotInfoList.stream()
-        .filter(sI -> upperBound > 0 ? (sI.getSnapshotTime() <= upperBound) : true)
-        .collect(Collectors.toList());
+  private static UUID getTaskUniverseUUID(TaskInfo tInfo) {
+    Class<? extends UniverseTaskParams> paramsClass =
+        tInfo.getTaskType() == TaskType.RestoreBackup
+            ? RestoreBackupParams.class
+            : BackupRequestParams.class;
+    return Json.fromJson(tInfo.getTaskParams(), paramsClass).getUniverseUUID();
   }
 
   public void start() {
@@ -119,13 +138,23 @@ public class SnapshotCleanup {
   }
 
   public void deleteOrphanSnapshots() {
-    Map<UUID, BackupRequestParams> backupParamsMap = new HashMap<>();
-    List<TaskInfo> tInfoList = TaskInfo.getLatestIncompleteBackupTask();
-    if (CollectionUtils.isNotEmpty(tInfoList)) {
-      tInfoList.stream()
-          .map(tInfo -> Json.fromJson(tInfo.getTaskParams(), BackupRequestParams.class))
-          .filter(bRP -> bRP.backupUUID != null)
-          .forEach(bRP -> backupParamsMap.put(bRP.getUniverseUUID(), bRP));
+    deleteOrphanSnapshots(System.currentTimeMillis());
+  }
+
+  @VisibleForTesting
+  void deleteOrphanSnapshots(long passStartTimeMs) {
+    // A snapshot created after the pass started can't be left over from a task the restart killed.
+    long passCutoffMs = passStartTimeMs - CLOCK_SKEW_MARGIN_MS;
+    LOG.info(
+        "Orphan snapshot cleanup considers only snapshots created at or before {}",
+        new Date(passCutoffMs));
+
+    // A running backup or restore (e.g. resumed after the restart) creates its snapshot after its
+    // task, so per universe keep everything newer than the oldest such task.
+    Map<UUID, Long> runningTaskCreateTimeMs = new HashMap<>();
+    for (TaskInfo tInfo : TaskInfo.getIncompleteTasks(SNAPSHOT_HOLDING_TASK_TYPES)) {
+      runningTaskCreateTimeMs.merge(
+          getTaskUniverseUUID(tInfo), tInfo.getCreateTime().getTime(), Math::min);
     }
 
     Customer.getAll()
@@ -141,35 +170,50 @@ public class SnapshotCleanup {
                           return;
                         }
                         Universe universe = uOpt.get();
-                        Long universeSnapshotFilterTime = 0l;
-
-                        if (backupParamsMap.containsKey(universe.getUniverseUUID())) {
-                          UUID backupUUID =
-                              backupParamsMap.get(universe.getUniverseUUID()).backupUUID;
-                          Optional<Backup> oBackup = Backup.maybeGet(c.getUuid(), backupUUID);
-                          if (oBackup.isPresent()) {
-                            universeSnapshotFilterTime = oBackup.get().getCreateTime().getTime();
-                          }
-                        }
                         List<SnapshotInfo> snapshotInfoList = getNonScheduledSnapshotList(universe);
-                        snapshotInfoList =
-                            getFilterInProgressBackupSnapshots(
-                                snapshotInfoList, universeSnapshotFilterTime);
-                        if (CollectionUtils.isNotEmpty(snapshotInfoList)) {
-                          try (YBClientApi ybClient = ybService.getUniverseClient(universe)) {
+                        if (CollectionUtils.isEmpty(snapshotInfoList)) {
+                          return;
+                        }
+                        long cutoffMs =
+                            Math.min(
+                                passCutoffMs,
+                                runningTaskCreateTimeMs.getOrDefault(
+                                        universe.getUniverseUUID(), Long.MAX_VALUE)
+                                    - CLOCK_SKEW_MARGIN_MS);
+                        List<SnapshotInfo> toDelete =
                             snapshotInfoList.stream()
-                                .forEach(
-                                    sI -> {
-                                      try {
-                                        ybClient.deleteSnapshot(sI.getSnapshotUUID());
-                                      } catch (Exception e) {
-                                        LOG.error(
-                                            "Unable to delete snapshot: {}", sI.getSnapshotUUID());
-                                      }
-                                    });
-                          } catch (Exception e) {
-                            LOG.error("Got error while deleting snapshots during Platform start.");
-                          }
+                                .filter(sI -> sI.getSnapshotTime() <= cutoffMs)
+                                .collect(Collectors.toList());
+                        int skipped = snapshotInfoList.size() - toDelete.size();
+                        if (skipped > 0) {
+                          LOG.info(
+                              "Skipping {} snapshot(s) created after {} on universe {}",
+                              skipped,
+                              new Date(cutoffMs),
+                              universe.getUniverseUUID());
+                        }
+                        if (toDelete.isEmpty()) {
+                          return;
+                        }
+                        try (YBClientApi ybClient = ybService.getUniverseClient(universe)) {
+                          toDelete.forEach(
+                              sI -> {
+                                try {
+                                  ybClient.deleteSnapshot(sI.getSnapshotUUID());
+                                  LOG.info(
+                                      "Deleted orphan snapshot {} (created {}) on universe {}",
+                                      sI.getSnapshotUUID(),
+                                      new Date(sI.getSnapshotTime()),
+                                      universe.getUniverseUUID());
+                                } catch (Exception e) {
+                                  LOG.error(
+                                      "Unable to delete snapshot: {}: {}",
+                                      sI.getSnapshotUUID(),
+                                      e.getMessage());
+                                }
+                              });
+                        } catch (Exception e) {
+                          LOG.error("Got error while deleting snapshots during Platform start.");
                         }
                       });
             });
