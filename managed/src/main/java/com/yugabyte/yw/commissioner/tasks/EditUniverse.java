@@ -16,6 +16,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ManageLoadBalancerGroup;
@@ -51,7 +52,7 @@ import lombok.extern.slf4j.Slf4j;
 @Abortable
 @Retryable
 @CanRollback
-public class EditUniverse extends EditUniverseTaskBase {
+public class EditUniverse extends EditUniverseTaskBase implements SupportsRunOnlyPrechecks {
   private final AtomicBoolean dedicatedNodesChanged = new AtomicBoolean();
   private final AtomicBoolean primaryRFChanged = new AtomicBoolean();
 

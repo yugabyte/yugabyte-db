@@ -2,12 +2,18 @@
 
 package com.yugabyte.yw.models.helpers;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 
 import com.google.common.collect.ImmutableSet;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
+import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
+import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.models.CustomerTask;
+import java.util.Arrays;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.junit.Test;
 
 public class TaskTypeTest {
@@ -45,5 +51,33 @@ public class TaskTypeTest {
         }
       }
     }
+  }
+
+  // Every upgrade task opts in through its base class. Any other task that starts supporting
+  // runOnlyPrechecks must be added here deliberately.
+  private static final Set<TaskType> RUN_ONLY_PRECHECKS_TASKS =
+      ImmutableSet.of(
+          TaskType.AddNodeToUniverse,
+          TaskType.DecommissionNode,
+          TaskType.EditKubernetesUniverse,
+          TaskType.EditUniverse,
+          TaskType.ReadOnlyClusterCreate,
+          TaskType.ReplaceNodeInUniverse,
+          TaskType.RollbackAddNodeToUniverse,
+          TaskType.RollbackEditKubernetesUniverse,
+          TaskType.RollbackEditUniverse,
+          TaskType.StartNodeInUniverse,
+          TaskType.StopNodeInUniverse,
+          TaskType.UpgradeKubernetesUniverse);
+
+  @Test
+  public void testRunOnlyPrechecksTasks() {
+    Set<TaskType> actual =
+        Arrays.stream(TaskType.values())
+            .filter(t -> SupportsRunOnlyPrechecks.class.isAssignableFrom(t.getTaskClass()))
+            .filter(t -> !UpgradeTaskBase.class.isAssignableFrom(t.getTaskClass()))
+            .filter(t -> !KubernetesUpgradeTaskBase.class.isAssignableFrom(t.getTaskClass()))
+            .collect(Collectors.toSet());
+    assertEquals(RUN_ONLY_PRECHECKS_TASKS, actual);
   }
 }

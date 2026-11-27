@@ -1420,15 +1420,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         taskParams().getUniverseUUID(), expectedUniverseVersion, firstRunTxnCallback);
   }
 
+  // Not an @Override: these satisfy ITask.SupportsRunOnlyPrechecks only for subclasses that
+  // declare it, so this base class doesn't opt every universe task in.
+  public boolean isRunOnlyPrechecks() {
+    return taskParams().isRunOnlyPrechecks();
+  }
 
-  @Override
-  public boolean maybeDryRun() {
-    if (taskParams().isRunOnlyPrechecks()) {
-      initAndAddPrecheckTasks(getUniverse());
-      getRunnableTask().runSubTasks();
-      return true;
-    }
-    return false;
+  public void runOnlyPrechecks() {
+    initAndAddPrecheckTasks(getUniverse());
+    getRunnableTask().runSubTasks();
   }
 
   /**
