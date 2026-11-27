@@ -1057,6 +1057,9 @@ public class UpgradeUniverseHandler {
     requestParams.verifyParams(universe, true);
     requestParams.allowInsecure =
         !(requestParams.enableNodeToNodeEncrypt || requestParams.enableClientToNodeEncrypt);
+    // A prechecks-only run must not leave new certificates behind. Prechecks don't need the CAs
+    // YBA would generate: only user-supplied CustomCertHostPath certs are checked on nodes.
+    boolean createCerts = !requestParams.isRunOnlyPrechecks();
 
     if (requestParams.enableNodeToNodeEncrypt) {
       // Setting the rootCA to the already existing rootCA as we do not
@@ -1064,7 +1067,7 @@ public class UpgradeUniverseHandler {
       // There is a check for different new and existing root cert already.
       if (universeDetails.rootCA == null) {
         // Create self-signed rootCA in case it is not provided by the user
-        if (requestParams.rootCA == null) {
+        if (requestParams.rootCA == null && createCerts) {
           requestParams.rootCA =
               certificateHelper.createRootCA(
                   runtimeConfigFactory.staticApplicationConf(),
@@ -1086,7 +1089,7 @@ public class UpgradeUniverseHandler {
           if (requestParams.rootCA != null && requestParams.rootAndClientRootCASame) {
             // Setting ClientRootCA to RootCA in case rootAndClientRootCA is true
             requestParams.setClientRootCA(requestParams.rootCA);
-          } else {
+          } else if (createCerts) {
             // Create self-signed clientRootCA in case it is not provided by the user
             // and rootCA and clientRootCA needs to be different
             requestParams.setClientRootCA(
@@ -1107,7 +1110,7 @@ public class UpgradeUniverseHandler {
 
       // Generate client certs if rootAndClientRootCASame is true and rootCA is self-signed.
       // This is there only for legacy support, no need if rootCA and clientRootCA are different.
-      if (requestParams.rootAndClientRootCASame) {
+      if (requestParams.rootAndClientRootCASame && createCerts) {
         CertificateInfo cert = CertificateInfo.get(requestParams.rootCA);
         if (cert.getCertType() == CertConfigType.SelfSigned
             || cert.getCertType() == CertConfigType.HashicorpVault) {

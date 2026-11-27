@@ -676,11 +676,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   }
 
   public YBATask addCluster(
-      Request request,
-      UUID cUUID,
-      UUID uniUUID,
-      ClusterAddSpec clusterAddSpec,
-      Boolean runOnlyPrechecks) {
+      Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
     boolean primaryUsesPartitions =
@@ -690,7 +686,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             dbUniverse.getUniverseDetails(), request);
-    v1Params.runOnlyPrechecks = Boolean.TRUE.equals(runOnlyPrechecks);
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.ASYNC;
     // to construct the new v1 cluster, start with a copy of primary cluster

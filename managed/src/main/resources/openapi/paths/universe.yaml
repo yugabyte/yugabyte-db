@@ -236,8 +236,6 @@
     description: Add a cluster (eg. read replica cluster) to a YugabyteDB universe.
     tags:
       - Universe
-    parameters:
-      - $ref: "../components/parameters/RunOnlyPrechecks.yaml"
     requestBody:
       $ref: "../components/requestBodies/ClusterAddReq.yaml"
     responses:

@@ -42,6 +42,11 @@ public class TlsToggleKubernetes extends KubernetesUpgradeTaskBase
   public void validateParams(boolean isFirstTry) {
     super.validateParams(isFirstTry);
     taskParams().verifyParams(getUniverse(), isFirstTry);
+    // In prechecks-only mode the handler doesn't generate missing CAs; see
+    // UpgradeUniverseHandler.toggleTls.
+    if (taskParams().isRunOnlyPrechecks()) {
+      return;
+    }
 
     if (EncryptionInTransitUtil.isRootCARequired(taskParams()) && taskParams().rootCA == null) {
       throw new IllegalArgumentException("Root certificate is null");

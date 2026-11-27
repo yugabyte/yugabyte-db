@@ -213,6 +213,23 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
   }
 
   @Test
+  public void testV2UniverseUpgradeRunOnlyPrechecksDeprecatedBodyField() throws ApiException {
+    UUID taskUUID = UUID.randomUUID();
+    when(mockUpgradeUniverseHandler.upgradeDBVersion(any(), eq(customer), eq(universe)))
+        .thenReturn(taskUUID);
+    UniverseSoftwareUpgradeStart req = new UniverseSoftwareUpgradeStart();
+    req.setAllowRollback(true);
+    req.setVersion(upgradeRelease.getVersion());
+    req.setRunOnlyPrechecks(true);
+    apiClient.startSoftwareUpgrade(customer.getUuid(), universe.getUniverseUUID(), req, null);
+    ArgumentCaptor<SoftwareUpgradeParams> captor =
+        ArgumentCaptor.forClass(SoftwareUpgradeParams.class);
+    verify(mockUpgradeUniverseHandler)
+        .upgradeDBVersion(captor.capture(), eq(customer), eq(universe));
+    assertTrue(captor.getValue().isRunOnlyPrechecks());
+  }
+
+  @Test
   public void testV2RollbackRunOnlyPrechecksQueryParam() throws ApiException {
     UUID taskUUID = UUID.randomUUID();
     when(mockUpgradeUniverseHandler.rollbackUpgrade(any(), eq(customer), eq(universe)))

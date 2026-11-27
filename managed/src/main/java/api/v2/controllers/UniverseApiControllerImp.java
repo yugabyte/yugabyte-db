@@ -148,13 +148,8 @@ public class UniverseApiControllerImp extends UniverseApiControllerImpInterface 
 
   @Override
   public YBATask addCluster(
-      Request request,
-      UUID cUUID,
-      UUID uniUUID,
-      ClusterAddSpec clusterAddSpec,
-      Boolean runOnlyPrechecks)
-      throws Exception {
-    return universeHandler.addCluster(request, cUUID, uniUUID, clusterAddSpec, runOnlyPrechecks);
+      Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) throws Exception {
+    return universeHandler.addCluster(request, cUUID, uniUUID, clusterAddSpec);
   }
 
   @Override

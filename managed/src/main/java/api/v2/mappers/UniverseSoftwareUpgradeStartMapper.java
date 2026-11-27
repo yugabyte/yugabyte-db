@@ -22,6 +22,7 @@ public interface UniverseSoftwareUpgradeStartMapper {
   @Mapping(target = "sleepAfterTServerRestartMillis", source = "sleepAfterTserverRestartMillis")
   @Mapping(target = "ybSoftwareVersion", source = "version")
   @Mapping(target = "upgradeOption", source = "source")
+  @Mapping(target = "runOnlyPrechecks", source = "runOnlyPrechecks")
   @Mapping(target = "canaryUpgradeConfig", ignore = true)
   void copyToV1SoftwareUpgradeParams(
       UniverseSoftwareUpgradeStart source, @MappingTarget SoftwareUpgradeParams target);
