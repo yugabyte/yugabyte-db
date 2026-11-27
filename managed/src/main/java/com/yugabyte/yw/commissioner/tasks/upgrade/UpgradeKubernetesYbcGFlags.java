@@ -6,6 +6,7 @@ import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.ReleaseManager;
@@ -26,7 +27,8 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Retryable
 @Abortable
-public class UpgradeKubernetesYbcGFlags extends KubernetesUpgradeTaskBase {
+public class UpgradeKubernetesYbcGFlags extends KubernetesUpgradeTaskBase
+    implements SupportsRunOnlyPrechecks {
 
   private final YbcManager ybcManager;
 

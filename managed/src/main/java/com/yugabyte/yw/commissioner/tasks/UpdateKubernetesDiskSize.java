@@ -66,6 +66,12 @@ public class UpdateKubernetesDiskSize extends EditKubernetesUniverse {
     return false;
   }
 
+  // run() doesn't go through EditKubernetesUniverse's precheck path.
+  @Override
+  public boolean supportsRunOnlyPrechecks() {
+    return false;
+  }
+
   @Override
   public void run() {
     try {

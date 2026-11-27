@@ -10,6 +10,7 @@
 package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.KubernetesUpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -21,7 +22,8 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-public class ModifyKubernetesQueryLoggingConfig extends KubernetesUpgradeTaskBase {
+public class ModifyKubernetesQueryLoggingConfig extends KubernetesUpgradeTaskBase
+    implements SupportsRunOnlyPrechecks {
 
   @Inject
   protected ModifyKubernetesQueryLoggingConfig(
