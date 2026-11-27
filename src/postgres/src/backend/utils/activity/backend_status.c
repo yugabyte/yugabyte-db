@@ -316,6 +316,10 @@ pgstat_bestart_initial(void)
 		 YbIsInternalConnBackendType(lbeentry.st_backendType)))
 		(*yb_new_conn)++;
 
+	/* YB: don't report the slot's previous occupant's memory usage */
+	if (YBIsEnabledInPostgresEnvVar())
+		lbeentry.yb_st_allocated_mem_bytes = PgMemTracker.backend_cur_allocated_mem_bytes;
+
 	/*
 	 * We may not have a MyProcPort (eg, if this is the autovacuum process).
 	 * If so, use all-zeroes client address, which is dealt with specially in

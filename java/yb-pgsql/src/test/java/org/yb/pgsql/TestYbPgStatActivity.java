@@ -354,8 +354,8 @@ public class TestYbPgStatActivity extends BasePgSQLTest {
   }
 
   /*
-   * /rpcz copies each backend's database name inside the st_changecount bracket, so the name has to
-   * be published there together with the database id.
+   * /rpcz reports each connection's database id and name, which pgstat_bestart_final() publishes
+   * once the backend has connected to its database.
    */
   @Test
   public void testRpczReportsDatabaseName() throws Exception {
