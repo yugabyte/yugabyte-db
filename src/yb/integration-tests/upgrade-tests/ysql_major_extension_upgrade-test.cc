@@ -167,6 +167,36 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
     });
   }
 
+  // pg_upgrade updates citext from 1.6 to 1.8-yb-1.0, whose default lsm operator class makes
+  // grouping and sorting use citext's comparison instead of comparing bytes (#36118).
+  ExtensionUpgradeCase Citext() {
+    static const auto kVersion = "SELECT extversion FROM pg_extension WHERE extname = 'citext'";
+    static const auto kNumGroups = "SELECT count(DISTINCT name) FROM citext_t";
+    auto check = [this](std::optional<size_t> tserver_idx, const std::string& version,
+                        int64_t groups) {
+      auto conn = ASSERT_RESULT(CreateConnToTs(tserver_idx));
+      ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(kVersion)), version);
+      ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(kNumGroups)), groups);
+    };
+    return {
+      .name = "Citext",
+      .setup = [this] {
+        ASSERT_OK(ExecuteStatements({
+            "CREATE EXTENSION citext",
+            "CREATE TABLE citext_t (id int PRIMARY KEY, name citext)",
+            "INSERT INTO citext_t VALUES (1, 'b'), (2, 'A'), (3, 'a'), (4, 'B')"}));
+      },
+      .check_before_upgrade = [check] { ASSERT_NO_FATALS(check(kAnyTserver, "1.6", 4)); },
+      .check_in_mixed_mode = [check] {
+        ASSERT_NO_FATALS(check(kMixedModeTserverPg15, "1.8-yb-1.0", 2));
+        ASSERT_NO_FATALS(check(kMixedModeTserverPg11, "1.6", 4));
+      },
+      .check_after_upgrade = [check] {
+        ASSERT_NO_FATALS(check(kMixedModeTserverPg11, "1.8-yb-1.0", 2));
+      },
+    };
+  }
+
   ExtensionUpgradeCase PostgresFdw() {
     static const auto kQuery =
         "SELECT server_name FROM postgres_fdw_get_connections(true) ORDER BY 1;";
@@ -531,7 +561,7 @@ class YsqlMajorExtensionUpgradeTest : public YsqlMajorUpgradeTestBase {
 
 TEST_F(YsqlMajorExtensionUpgradeTest, Upgrade) {
   TestUpgrade({
-      Simple(), HStore(), FileFdw(), FuzzyStrMatch(), PasswordCheck(), PgCrypto(),
+      Simple(), HStore(), Citext(), FileFdw(), FuzzyStrMatch(), PasswordCheck(), PgCrypto(),
       PgStatStatements(), PgStatStatementsResetAcl(), PostgresFdw(), HypoPG(), Orafce(),
       PlPgsql(), YbYcqlUtils()});
 }
