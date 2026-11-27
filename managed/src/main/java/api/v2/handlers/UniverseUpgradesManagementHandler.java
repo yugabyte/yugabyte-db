@@ -162,7 +162,11 @@ public class UniverseUpgradesManagementHandler extends ApiControllerUtils {
     UniverseSoftwareUpgradeStartMapper.INSTANCE.copyToV1SoftwareUpgradeParams(
         upgradeStart, v1Params);
 
-    v1Params.runOnlyPrechecks = Boolean.TRUE.equals(runOnlyPrechecks);
+    // The deprecated body field still requests a precheck, so older clients never start a real
+    // upgrade by accident.
+    v1Params.runOnlyPrechecks =
+        Boolean.TRUE.equals(runOnlyPrechecks)
+            || Boolean.TRUE.equals(upgradeStart.getRunOnlyPrechecks());
     UUID taskUuid;
     if (upgradeStart.getAllowRollback()) {
       taskUuid = v1Handler.upgradeDBVersion(v1Params, customer, universe);

@@ -1264,7 +1264,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
     when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
         .thenReturn(fakeTaskUUID);
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
     UUID newClusterUuid = addTask.getResourceUuid();
     ArgumentCaptor<UniverseConfigureTaskParams> v1AddClusterParamsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
@@ -1281,19 +1281,6 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .findAny()
             .orElse(null);
     validateClusterAddSpec(clusterAddSpec, newV1Cluster, v2PrimaryCluster);
-  }
-
-  @Test
-  public void testEditUniverseV2AddReadReplicaRunOnlyPrechecks() throws ApiException {
-    UniverseApi api = new UniverseApi();
-    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
-    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
-        .thenReturn(fakeTaskUUID);
-    api.addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec(), true);
-    ArgumentCaptor<UniverseConfigureTaskParams> captor =
-        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
-    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), captor.capture());
-    assertTrue(captor.getValue().isRunOnlyPrechecks());
   }
 
   private static final String YCQL_LDAP_SECRET = "ycql-ldap-lr23812";
@@ -1336,7 +1323,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
     clusterAddSpec.setGflags(new ClusterGFlags().master(Map.of()).tserver(primaryTserverGFlags));
 
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
     ArgumentCaptor<UniverseConfigureTaskParams> paramsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
     verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), paramsCapture.capture());
@@ -1373,7 +1360,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
     clusterAddSpec.setGflags(new ClusterGFlags().master(Map.of()).tserver(primaryTserverGFlags));
 
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
     ArgumentCaptor<UniverseConfigureTaskParams> paramsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
     verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), paramsCapture.capture());
@@ -1404,7 +1391,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
                 azUuid.toString(),
                 new AvailabilityZoneGFlags().tserver(Map.of("azflag", "azval"))));
 
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec);
     ArgumentCaptor<UniverseConfigureTaskParams> paramsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
     verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), paramsCapture.capture());
@@ -1438,7 +1425,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     ApiException e =
         assertThrows(
             ApiException.class,
-            () -> api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec, null));
+            () -> api.addCluster(customer.getUuid(), universeUuid, clusterAddSpec));
     assertEquals(400, e.getCode());
     verify(mockCommissioner, never())
         .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
@@ -1461,7 +1448,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
 
     YBATask addTask =
         new UniverseApi()
-            .addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec(), null);
+            .addCluster(customer.getUuid(), universeUuid, getReadReplicaClusterAddSpec());
 
     ArgumentCaptor<UniverseConfigureTaskParams> v1AddClusterParamsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
@@ -1495,7 +1482,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         .thenReturn(fakeTaskUUID);
 
     ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
-    YBATask addTask = api.addCluster(customer.getUuid(), universeUUID, clusterAddSpec, null);
+    YBATask addTask = api.addCluster(customer.getUuid(), universeUUID, clusterAddSpec);
     UUID newClusterUuid = addTask.getResourceUuid();
     ArgumentCaptor<UniverseConfigureTaskParams> v1AddClusterParamsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
@@ -1556,7 +1543,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
     when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
         .thenReturn(fakeTaskUUID);
-    YBATask addTask = api.addCluster(customer.getUuid(), geoUniverseUUID, clusterAddSpec, null);
+    YBATask addTask = api.addCluster(customer.getUuid(), geoUniverseUUID, clusterAddSpec);
     UUID newClusterUuid = addTask.getResourceUuid();
     ArgumentCaptor<UniverseConfigureTaskParams> v1AddClusterParamsCapture =
         ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
