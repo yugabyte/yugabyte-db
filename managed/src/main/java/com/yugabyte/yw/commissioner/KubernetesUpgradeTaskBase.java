@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.commissioner;
 
+import com.yugabyte.yw.commissioner.ITask.SupportsRunOnlyPrechecks;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase.MastersAndTservers;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase.UpgradeContext;
@@ -44,7 +45,8 @@ import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase {
+public abstract class KubernetesUpgradeTaskBase extends KubernetesTaskBase
+    implements SupportsRunOnlyPrechecks {
 
   protected final OperatorStatusUpdater kubernetesStatus;
 

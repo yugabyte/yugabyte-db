@@ -864,7 +864,7 @@ public class UniverseApiControllerUpgradeTest extends UniverseTestBase {
     // The request may be rejected, but it must not reach the resize task with an empty master map,
     // which would replace the stored master gflags.
     try {
-      apiClient.resizeNodes(customer.getUuid(), universe.getUniverseUUID(), req);
+      apiClient.resizeNodes(customer.getUuid(), universe.getUniverseUUID(), req, null);
     } catch (ApiException e) {
       // Rejected before the resize task.
     }
