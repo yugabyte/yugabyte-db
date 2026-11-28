@@ -107,7 +107,6 @@ $node_subscriber->safe_psql(
 	'postgres',
 	qq[
 CREATE TABLE tbl (i INT PRIMARY KEY, t BYTEA);
-INSERT INTO tbl VALUES (1, NULL);
 ]);
 
 # Create a pub/sub to set up logical replication. This tests that the
@@ -116,9 +115,15 @@ INSERT INTO tbl VALUES (1, NULL);
 my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION pub FOR TABLE tbl");
+#
+# YB: CREATE SUBSCRIPTION refuses a table that holds rows, so the row is
+# inserted after it and before the workers start.  The tablesync worker then
+# fails on the same rule instead of on the unique constraint.
 $node_subscriber->safe_psql('postgres',
-	"CREATE SUBSCRIPTION sub CONNECTION '$publisher_connstr' PUBLICATION pub WITH (disable_on_error = true, streaming = on, two_phase = on)"
+	"CREATE SUBSCRIPTION sub CONNECTION '$publisher_connstr' PUBLICATION pub WITH (disable_on_error = true, streaming = on, two_phase = on, enabled = false)"
 );
+$node_subscriber->safe_psql('postgres', "INSERT INTO tbl VALUES (1, NULL)");
+$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION sub ENABLE");
 
 # Initial synchronization failure causes the subscription to be disabled.
 $node_subscriber->poll_query_until('postgres',

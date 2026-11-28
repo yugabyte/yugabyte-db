@@ -422,5 +422,7 @@ get_logical_worker_type(void)
 /* YB declarations */
 extern bool yb_logicalrep_owns_subscription(Oid subid);
 extern void yb_reset_origin_progress(ReplOriginId originid);
+extern bool yb_logicalrep_table_has_rows(Oid relid);
+extern void yb_logicalrep_check_table_is_empty(Oid relid);
 
 #endif							/* WORKER_INTERNAL_H */

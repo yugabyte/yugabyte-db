@@ -36,7 +36,7 @@ transaction block. So the copy calls `YBCommitTransactionIntermediate()` every 2
   does not fire under `session_replication_role = replica`, because `HasNonRITrigger()` does not
   look at `tgenabled`.
 
-`t/210_yb_tablesync_copy_retry.pl` in `src/test/yb_subscription` reproduces it: with a copy made
+`t/220_yb_tablesync_copy_retry.pl` in `src/test/yb_subscription` reproduces it: with a copy made
 to fail after its first batches, the tables with a primary key never sync and the one without ends
 up with 9000 rows for the publisher's 5000.
 
