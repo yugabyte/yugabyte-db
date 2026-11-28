@@ -92,12 +92,19 @@ create_db()
 
 start_sub()
 {
-	local i
+	local i fresh=true
+	[ -d "$BASE/sub1" ] && fresh=false
+
+	# A new cluster needs each node up before the next joins it.  A restarted
+	# one has no quorum, and so no YSQL, until two nodes are back.
 	start_node "$SUB_SRC" "$BASE/sub1" "${SUB_ADDRS[0]}" "" "$SUB_EXTRA_PG_CONF"
-	wait_ysql "$SUB_SRC" "${SUB_ADDRS[0]}"
+	if $fresh; then wait_ysql "$SUB_SRC" "${SUB_ADDRS[0]}"; fi
 	for i in 1 2; do
 		start_node "$SUB_SRC" "$BASE/sub$((i + 1))" "${SUB_ADDRS[$i]}" \
 			"${SUB_ADDRS[0]}" "$SUB_EXTRA_PG_CONF"
+		if $fresh; then wait_ysql "$SUB_SRC" "${SUB_ADDRS[$i]}"; fi
+	done
+	for i in 0 1 2; do
 		wait_ysql "$SUB_SRC" "${SUB_ADDRS[$i]}"
 	done
 	create_db "$SUB_SRC" "${SUB_ADDRS[0]}"

@@ -254,9 +254,10 @@ class Bench:
         self.pub.sql(f"CREATE PUBLICATION bench_pub FOR TABLE {', '.join(tables)}")
         # The walsender sends a backlog faster than it is applied, and the
         # worker answers a keepalive only when it reaches it in the stream: a
-        # drain longer than wal_sender_timeout would lose its connection.
-        conninfo = self.pub.conninfo() + " options=''-c wal_sender_timeout=0''"
-        self.sub.sql(f"CREATE SUBSCRIPTION bench_sub CONNECTION '{conninfo}' "
+        # drain longer than wal_sender_timeout would lose its connection.  Set
+        # for the role, because the worker overrides "options" in its conninfo.
+        self.pub.sql(f"ALTER ROLE {self.pub.user} SET wal_sender_timeout = 0")
+        self.sub.sql(f"CREATE SUBSCRIPTION bench_sub CONNECTION '{self.pub.conninfo()}' "
                      f"PUBLICATION bench_pub WITH (copy_data = false, "
                      f"enabled = {'true' if enabled else 'false'})")
         # A YugabyteDB slot streams from its consistent point; stay clear of it.
