@@ -1,0 +1,66 @@
+src/test/yb_subscription/bench/README
+
+Apply worker drain benchmark
+============================
+
+Measures how fast the logical replication apply worker on a YugabyteDB
+subscriber drains a backlog, and how many RPCs it spends per applied
+transaction.  It is the measurement behind
+architecture/design/yb-logical-replication-apply-batching.md.
+
+    export PG_BIN=/path/to/postgresql/bin BENCH_BASE_DIR=/path/with/space
+    ./clusters.sh start                 # RF3 subscriber, YB and PG publishers
+    ./apply_bench.py oltp --publisher yb --out results.jsonl
+    ./clusters.sh destroy
+
+Use a release build: debug builds run the apply transaction without READ
+COMMITTED and so do not take a new read point per change.  SUB_SRC and PUB_SRC
+pick the source trees whose build/latest runs the subscriber and the YugabyteDB
+publisher; keep PUB_SRC fixed when comparing subscriber builds.
+
+Workloads
+---------
+
+    empty          two marker rows; what enabling a subscription costs
+    oltp           transactions of 1 to 5 changes on a table with only a
+                   primary key: 8 updates, 5 inserts, 2 deletes in every 15
+    indexed        the same on a table with a unique and a plain secondary
+                   index; one update in two changes an indexed column
+    large-insert   two single-statement transactions of --large-rows rows
+    large-update
+    large-delete
+    copy-drain     the oltp drain while another table is in tablesync
+    copy-catchup   a table's own catch-up: transactions committed to it during
+                   its copy, timed per worker that applied them
+    copy-ref       no replication: one local session loading --large-rows rows
+
+How it measures
+---------------
+
+The backlog is built with the subscription disabled, between two rows in
+bench_marker.  On the subscriber that table's applied_at column defaults to
+clock_timestamp(), so the gap between two markers is the time the apply worker
+spent on what was committed between them, free of polling error and of worker
+start-up.  copy-catchup uses the same trick on the copied table itself.
+
+RPC counts are the change in the subscriber tservers' handler metrics from
+ENABLE to the last marker: PgClientService Perform and FinishTransaction (what
+the apply worker's backend sends) and TabletServerService Write and Read (what
+reaches tablets).  Perform is counted from the shared memory exchange as well as
+the RPC handler, so it includes object lock requests that miss the fast path.
+The run then measures an idle subscriber for 20 seconds and the cost of its own
+polling query, and subtracts both.  The counts include the apply worker's
+start-up; run "empty" to see how much that is.
+
+The publisher is not meant to be the limit.  If the pg and yb publishers give
+different rates for the same workload, the slower one is measuring its
+walsender, not apply.
+
+The subscription connects with wal_sender_timeout=0.  The walsender sends a
+backlog much faster than it is applied, and the apply worker answers a
+keepalive only when it reaches it in the stream, so without that setting any
+drain longer than the timeout loses its connection and restarts.
+
+Every run ends by comparing row counts and a checksum of each table between
+publisher and subscriber.  worker_errors in the result counts apply and sync
+worker failures; a run with any has a worker restart inside its measured time.
