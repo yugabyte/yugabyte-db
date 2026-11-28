@@ -139,7 +139,8 @@ class EncryptionTest : public YBTableTestBase, public testing::WithParamInterfac
 
   void RotateKey() {
     ASSERT_OK(WaitForAllMastersHaveLatestKeyInMemory());
-    ASSERT_OK(yb_admin_client_->RotateUniverseKeyInMemory(current_key_id_));
+    ASSERT_OK(yb_admin_client_->RotateUniverseKeyInMemory(
+        current_key_id_, tools::AllowShortUniverseKey::kFalse));
     ASSERT_OK(yb_admin_client_->IsEncryptionEnabled());
   }
 
@@ -254,6 +255,41 @@ TEST_F(EncryptionTest, RotateKey) {
   ASSERT_NO_FATALS(VerifyWrittenRecords());
   ClusterVerifier cv(external_mini_cluster());
   ASSERT_NO_FATALS(cv.CheckCluster());
+}
+
+// The universe records AES_256_CTR, so a 32-byte universe key is shorter than its data keys.
+TEST_F(EncryptionTest, ShortUniverseKey) {
+  constexpr auto kShortKeyError = "shorter than the 256-bit data keys";
+  ASSERT_NO_FATALS(AddUniverseKeys(encryption::ENCRYPTION_ALGORITHM_AES_128_CTR));
+  ASSERT_OK(WaitForAllMastersHaveLatestKeyInMemory());
+
+  // yb-admin asks the master to reject the key unless allow_short_key is given.
+  auto status = yb_admin_client_->RotateUniverseKeyInMemory(
+      current_key_id_, tools::AllowShortUniverseKey::kFalse);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), kShortKeyError);
+  ASSERT_OK(yb_admin_client_->RotateUniverseKeyInMemory(
+      current_key_id_, tools::AllowShortUniverseKey::kTrue));
+
+  // Changing the algorithm always rejects a latest universe key that is too short for it.
+  status = yb_admin_client_->SetEncryptionAlgorithm(encryption::ENCRYPTION_ALGORITHM_AES_256_CTR);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), kShortKeyError);
+
+  // The master flag rejects short keys even for clients that allow them, such as older YBA.
+  ASSERT_OK(external_mini_cluster()->SetFlagOnMasters(
+      "encryption_reject_short_universe_key", "true"));
+  ASSERT_NO_FATALS(AddUniverseKeys(encryption::ENCRYPTION_ALGORITHM_AES_128_CTR));
+  ASSERT_OK(WaitForAllMastersHaveLatestKeyInMemory());
+  status = yb_admin_client_->RotateUniverseKeyInMemory(
+      current_key_id_, tools::AllowShortUniverseKey::kTrue);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), kShortKeyError);
+
+  // A key as strong as the data keys passes every check.
+  ASSERT_NO_FATALS(AddUniverseKeys(encryption::ENCRYPTION_ALGORITHM_AES_256_CTR));
+  ASSERT_NO_FATALS(RotateKey());
+  ASSERT_OK(yb_admin_client_->SetEncryptionAlgorithm(encryption::ENCRYPTION_ALGORITHM_AES_256_CTR));
 }
 
 TEST_F(EncryptionTest, DisableEncryptionAndRestartCluster) {
