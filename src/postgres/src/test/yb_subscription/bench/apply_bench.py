@@ -38,6 +38,12 @@ METRICS = {
 INSERT_ID_BASE = 1000000000
 
 
+# Nothing here should take long; anything that does is stuck.
+SQL_TIMEOUT = 120
+PGBENCH_TIMEOUT = 900
+STALL_SECONDS = 60
+
+
 class Node:
     def __init__(self, psql, bench, host, port, user, db="bench"):
         self.psql, self.bench = psql, bench
@@ -46,12 +52,17 @@ class Node:
     def conninfo(self):
         return f"host={self.host} port={self.port} user={self.user} dbname={self.db}"
 
-    def sql(self, sql, check=True):
-        """Run statements from stdin, so each one is its own transaction."""
-        r = subprocess.run(
-            [self.psql, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1",
-             "-d", self.conninfo(), "-f", "-"],
-            input=sql, capture_output=True, text=True)
+    def sql(self, sql, check=True, timeout=SQL_TIMEOUT):
+        """Run statements from stdin, so each one is its own transaction.
+
+        A statement that blocks is a bug to report, not to wait out."""
+        try:
+            r = subprocess.run(
+                [self.psql, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1",
+                 "-d", self.conninfo(), "-f", "-"],
+                input=sql, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{self.host}:{self.port}: blocked over {timeout}s: {sql}")
         if check and r.returncode != 0:
             raise RuntimeError(f"{self.host}:{self.port}: {sql}\n{r.stderr}")
         return r.stdout.strip()
@@ -64,8 +75,13 @@ class Node:
         for k, v in defines.items():
             cmd += ["-D", f"{k}={v}"]
         cmd.append(self.db)
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        os.unlink(f.name)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=PGBENCH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"pgbench on {self.host}:{self.port} blocked over "
+                               f"{PGBENCH_TIMEOUT}s")
+        finally:
+            os.unlink(f.name)
         done = None
         for line in r.stdout.splitlines():
             if line.startswith("number of transactions actually processed:"):
@@ -82,6 +98,8 @@ class Session:
         self.p = subprocess.Popen(
             [node.psql, "-X", "-q", "-t", "-A", "-d", node.conninfo()],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        # A poll that blocks would hang the run; let the server cancel it.
+        self.sql(f"SET statement_timeout = '{SQL_TIMEOUT}s'")
 
     def sql(self, sql):
         self.p.stdin.write(sql + ";\n\\echo __done__\n")
@@ -211,6 +229,14 @@ class Bench:
         sub, pub = self.sub, self.pub
         if sub.sql("SELECT 1 FROM pg_subscription WHERE subname = 'bench_sub'"):
             sub.sql("ALTER SUBSCRIPTION bench_sub DISABLE")
+            # DROP SUBSCRIPTION stops only this node's workers, and waits for
+            # the slot that a worker on another node still holds.
+            deadline = time.time() + 120
+            while any(self.sub_all("SELECT 1 FROM pg_stat_subscription "
+                                   "WHERE subname = 'bench_sub' AND pid IS NOT NULL")):
+                if time.time() > deadline:
+                    raise RuntimeError("bench_sub still has workers after DISABLE")
+                time.sleep(1)
             sub.sql("DROP SUBSCRIPTION bench_sub", check=False)
         if sub.sql("SELECT 1 FROM pg_subscription WHERE subname = 'bench_sub'"):
             # The publisher the last run used is gone; drop without it.
@@ -284,15 +310,28 @@ class Bench:
                 for l in self.poller.sql(self.MARKERS)}
 
     def wait_marker(self, marker_id, on_poll=None):
+        """Fails as soon as the subscriber stops writing, not at the deadline."""
         deadline = time.time() + self.a.timeout
+        last_writes, last_change = None, time.time()
         while time.time() < deadline:
             if on_poll:
                 on_poll()
             seen = self.markers()
             if marker_id in seen:
                 return seen
+            writes = read_metrics(self.tservers)["tablet_write"]
+            if writes != last_writes:
+                last_writes, last_change = writes, time.time()
+            elif time.time() - last_change > STALL_SECONDS:
+                raise RuntimeError(
+                    f"stalled: no tablet writes on the subscriber for {STALL_SECONDS}s "
+                    f"before marker {marker_id}; errors: {self.recent_errors()}")
             time.sleep(self.a.poll_interval)
         raise RuntimeError(f"marker {marker_id} not applied after {self.a.timeout}s")
+
+    def recent_errors(self):
+        return self.sub_all("SELECT subname || ': apply ' || apply_error_count || ', sync ' "
+                            "|| sync_table_error_count FROM pg_stat_subscription_stats")
 
     def noise(self):
         """Idle subscriber RPCs per second and the RPC cost of one poll."""
@@ -338,6 +377,9 @@ class Bench:
         while self.rel_states().get(table) != "r":
             if time.time() > deadline:
                 raise RuntimeError(f"{table} not READY after {self.a.timeout}s")
+            errors = self.recent_errors()
+            if any(not e.endswith(", sync 0") for e in errors):
+                raise RuntimeError(f"{table}: tablesync worker failing: {errors}")
             if on_poll:
                 on_poll()
             time.sleep(1)
@@ -480,8 +522,11 @@ class Bench:
         self.pub.sql("ALTER PUBLICATION bench_pub ADD TABLE bench_copy")
         self.sub.sql("ALTER SUBSCRIPTION bench_sub REFRESH PUBLICATION")
         self.log("waiting for the tablesync slot")
+        deadline = time.time() + STALL_SECONDS
         while not self.pub.sql("SELECT 1 FROM pg_replication_slots "
                                "WHERE slot_name LIKE 'pg\\_%\\_sync\\_%'"):
+            if time.time() > deadline:
+                raise RuntimeError(f"no tablesync slot after {STALL_SECONDS}s")
             time.sleep(0.5)
         time.sleep(2)
         sync_pids = self.sub_all("SELECT pid FROM pg_stat_subscription WHERE relid IS NOT NULL")
@@ -494,8 +539,11 @@ class Bench:
         self.wait_marker(1)
         self.wait_ready("bench_copy")
         want = clients * per_client * 3
+        deadline = time.time() + STALL_SECONDS
         while self.sub.sql(f"SELECT count(*) FROM bench_copy WHERE id >= {INSERT_ID_BASE}") \
                 != str(want):
+            if time.time() > deadline:
+                raise RuntimeError(f"catch-up rows still missing after READY + {STALL_SECONDS}s")
             time.sleep(1)
         self.verify(["bench_copy"])
         copy = self.sub.sql(
@@ -588,7 +636,7 @@ def main():
     p.add_argument("--copy-rows", type=int, default=1000000)
     p.add_argument("--catchup-txns", type=int, default=4000)
     p.add_argument("--poll-interval", type=float, default=2.0)
-    p.add_argument("--timeout", type=int, default=3600)
+    p.add_argument("--timeout", type=int, default=1800)
     args = p.parse_args()
     args.pub_src = args.pub_src or args.sub_src
 
