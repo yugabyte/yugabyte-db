@@ -125,9 +125,15 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "access/tableam.h"
+#include "catalog/index.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_publication.h"
+#include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
 #include "replication/yb_apply_progress.h"
 #include "tcop/tcopprot.h"
+#include "utils/relcache.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
@@ -139,6 +145,7 @@ static StringInfo copybuf = NULL;
 static void YbExitIfNoApplyWorker(void);
 pg_noreturn static void YbExitNoApplyWorker(void);
 static const char *yb_universe_uuid_hex(void);
+static void YbRemovePartialCopy(void);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -1435,6 +1442,8 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 			StartTransactionCommand();
 			replorigin_drop_by_name(originname, true, false);
 			CommitTransactionCommand();
+
+			YbRemovePartialCopy();
 		}
 	}
 	else if (MyLogicalRepWorker->relstate == SUBREL_STATE_FINISHEDCOPY)
@@ -1461,6 +1470,19 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		CommitTransactionCommand();
 
 		goto copy_table_done;
+	}
+
+	/*
+	 * YB: The copy commits in batches, and a retry removes whatever a failed
+	 * copy left (YbRemovePartialCopy).  That is only safe if DATASYNC means the
+	 * table held nothing of the user's when it started.
+	 */
+	if (IsYugaByteEnabled() &&
+		MyLogicalRepWorker->relstate == SUBREL_STATE_INIT)
+	{
+		StartTransactionCommand();
+		yb_logicalrep_check_table_is_empty(MyLogicalRepWorker->relid);
+		CommitTransactionCommand();
 	}
 
 	SpinLockAcquire(&MyLogicalRepWorker->relmutex);
@@ -1931,4 +1953,173 @@ yb_universe_uuid_hex(void)
 		strlcpy(hex, buf, sizeof(hex));
 	}
 	return hex;
+}
+
+/*
+ * YB: Whether the table, or any partition of it, holds a row.
+ */
+bool
+yb_logicalrep_table_has_rows(Oid relid)
+{
+	List	   *relids;
+	ListCell   *lc;
+	bool		found = false;
+
+	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		relids = find_all_inheritors(relid, AccessShareLock, NULL);
+	else
+		relids = list_make1_oid(relid);
+
+	PushActiveSnapshot(GetTransactionSnapshot());
+	foreach(lc, relids)
+	{
+		Relation	rel = table_open(lfirst_oid(lc), AccessShareLock);
+
+		if (RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
+		{
+			TupleTableSlot *slot = table_slot_create(rel, NULL);
+			TableScanDesc scan = table_beginscan(rel, GetActiveSnapshot(),
+												 0, NULL, SO_NONE);
+
+			found = table_scan_getnextslot(scan, ForwardScanDirection, slot);
+			table_endscan(scan);
+			ExecDropSingleTupleTableSlot(slot);
+		}
+		table_close(rel, NoLock);
+
+		if (found)
+			break;
+	}
+	PopActiveSnapshot();
+
+	return found;
+}
+
+/*
+ * YB: Refuse to start the initial copy of a table that holds rows.  A failed
+ * copy is cleaned up by emptying the table, so rows that were there before
+ * would be lost.
+ */
+void
+yb_logicalrep_check_table_is_empty(Oid relid)
+{
+	if (yb_logicalrep_table_has_rows(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot copy initial data into table \"%s.%s\" because it is not empty",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid)),
+				 errhint("Truncate the table, or use copy_data = false.")));
+}
+
+/*
+ * YB: Empty the table a failed copy left partly filled.  It was empty when it
+ * entered DATASYNC, so every row in it came from that copy.
+ *
+ * This is TRUNCATE without the parts that do not fit a replica-role load.
+ * ExecuteTruncateGuts() rejects a table that a foreign key references, but
+ * the referencing rows came from their own table's sync and must stay.  No
+ * triggers fire and no sequence restarts.  The tablet splits are kept, so the
+ * next attempt does not start from the default tablet count.
+ */
+static void
+YbRemovePartialCopy(void)
+{
+	Oid			relid = MyLogicalRepWorker->relid;
+	bool		separate_ddl_txn = !YBIsDdlTransactionBlockEnabled();
+	char		relname[NAMEDATALEN];
+	List	   *relids;
+	ListCell   *lc;
+
+	StartTransactionCommand();
+
+	/* Most retries wrote nothing; spare them the DDL. */
+	if (!yb_logicalrep_table_has_rows(relid))
+	{
+		CommitTransactionCommand();
+		return;
+	}
+
+	/*
+	 * The new DocDB table is not one a slot on this cluster is streaming, so
+	 * what subscribers of this table would then see is unknown.
+	 */
+	if (GetRelationIncludedPublications(relid) != NIL ||
+		GetSchemaPublications(get_rel_namespace(relid)) != NIL ||
+		GetAllTablesPublications() != NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot remove the unfinished initial copy of table \"%s.%s\" because it is published",
+						get_namespace_name(get_rel_namespace(relid)),
+						get_rel_name(relid)),
+				 errhint("Truncate the table.")));
+
+	strlcpy(relname, get_rel_name(relid), sizeof(relname));
+
+	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		relids = find_all_inheritors(relid, AccessExclusiveLock, NULL);
+	else
+		relids = list_make1_oid(relid);
+
+	/* Creating the new DocDB tables runs SQL, which wants a snapshot. */
+	PushActiveSnapshot(GetTransactionSnapshot());
+
+	if (separate_ddl_txn)
+		YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
+	else
+		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+
+	PG_TRY();
+	{
+		foreach(lc, relids)
+		{
+			Relation	rel = table_open(lfirst_oid(lc), AccessExclusiveLock);
+
+			if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
+			{
+				table_close(rel, NoLock);
+				continue;
+			}
+
+			if (YbUseUnsafeTruncate(rel) != YB_SAFE_TRUNCATE)
+				YbUnsafeTruncate(rel);
+			else
+			{
+				ReindexParams reindex_params = {0};
+
+				RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence,
+											true /* yb_copy_split_options */ ,
+											NULL /* preserved_index_split_options */ );
+				reindex_relation(NULL, RelationGetRelid(rel),
+								 REINDEX_REL_PROCESS_TOAST,
+								 &reindex_params,
+								 true /* is_yb_table_rewrite */ ,
+								 true /* yb_copy_split_options */ ,
+								 NIL /* changedIndexNames */ ,
+								 NIL /* changedIndexSplitOpts */ );
+			}
+			pgstat_count_truncate(rel);
+			table_close(rel, NoLock);
+		}
+
+		if (separate_ddl_txn)
+			YBDecrementDdlNestingLevel();
+		else
+			YBMergeDdlTxnState();
+	}
+	PG_CATCH();
+	{
+		/* As in apply_handle_truncate(). */
+		if (separate_ddl_txn)
+			YBResetDdlState();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+
+	ereport(LOG,
+			(errmsg("logical replication table synchronization worker for subscription \"%s\" removed the rows of an unfinished initial copy from table \"%s\"",
+					MySubscription->name, relname)));
 }

@@ -450,33 +450,35 @@ public class TestPgSubscriptionLifecycle extends BasePgSubscriptionLifecycleTest
    */
   @Test
   public void testTableSyncRetriesAfterCopyFailure() throws Exception {
-    createPublishedTable("t", stmt ->
-        stmt.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)"));
+    // Only the subscriber has the CHECK, so the initial COPY fails after the
+    // tablesync worker created its origin.  A conflicting row on the
+    // subscriber would not do: a copy into a non-empty table is refused.
     try (Statement pub = pubConn.createStatement()) {
-      pub.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')");
+      pub.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT)");
+      pub.execute("ALTER TABLE t REPLICA IDENTITY FULL");
+      pub.execute("INSERT INTO t VALUES (1, 'x'), (2, 'bad')");
     }
-    // Make the initial COPY hit a duplicate key, so the tablesync worker errors
-    // out after having created its origin.
     try (Statement sub = subConn.createStatement()) {
-      sub.execute("INSERT INTO t VALUES (1, 'conflict')");
+      sub.execute("CREATE TABLE t (id INT PRIMARY KEY, val TEXT CHECK (val <> 'bad'))");
+      sub.execute("ALTER TABLE t REPLICA IDENTITY FULL");
     }
     createPublication("t");
     createSubscription(true /* copyData */);
 
     waitForWorkerPid(SUB_NAME);
 
-    // The copy fails and rolls back, so only the pre-existing row is present.
+    // The copy fails and rolls back, so the table stays empty.
     Thread.sleep(15000);
     try (Statement stmt = subConn.createStatement();
          ResultSet rs = stmt.executeQuery("SELECT count(*) FROM t")) {
       assertTrue(rs.next());
-      assertEquals("copy must not have succeeded while the conflict exists",
-                   1, rs.getInt(1));
+      assertEquals("copy must not have succeeded while the bad row exists",
+                   0, rs.getInt(1));
     }
 
-    // Remove the conflict; a retry must now get all the way through.
-    try (Statement sub = subConn.createStatement()) {
-      sub.execute("DELETE FROM t WHERE id = 1");
+    // Fix the row at the source; a retry must now get all the way through.
+    try (Statement pub = pubConn.createStatement()) {
+      pub.execute("UPDATE t SET val = 'y' WHERE id = 2");
     }
 
     waitForTableState(SUB_NAME, "t", 's');
