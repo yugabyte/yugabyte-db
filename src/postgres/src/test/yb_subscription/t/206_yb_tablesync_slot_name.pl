@@ -12,6 +12,10 @@
 # one node (SUB_JOIN_ADDRS in start_yb_clusters.sh) the restart moves the apply
 # worker to another node; with one node it only covers the resume.
 #
+# The restarted apply worker is already past the transactions the old tablesync
+# worker had not applied yet, so the new one has to be told to catch up at
+# least to there, although the apply worker has received nothing yet.
+#
 # Triggers on the subscriber's table hold the copy, and then catch-up, on the
 # rows marked 'hold' until the test opens the matching gate.
 use strict;
@@ -141,10 +145,11 @@ is( $node_publisher->safe_psql('postgres', "SELECT slot_name $sync_slots"),
 		  . "WHERE s.subname = '$sub'"),
 	'the tablesync slot is named after the universe, not the node');
 
-# Committed after the copy's snapshot, so left to catch-up, where it is held
-# too.  The tablesync worker catches up to where the apply worker is, so that
-# has to be past this commit before the copy is released.
+# Committed after the copy's snapshot, so left to catch-up, where the first is
+# held too.  The tablesync worker catches up to where the apply worker is, so
+# that has to be past these commits before the copy is released.
 $node_publisher->safe_psql('postgres', "INSERT INTO tab_sync VALUES (11, 'hold')");
+$node_publisher->safe_psql('postgres', "INSERT INTO tab_sync VALUES (12, 'late')");
 $node_publisher->safe_psql('postgres', "INSERT INTO tab_marker VALUES (1)");
 $node_subscriber->poll_query_until('postgres', "SELECT count(*) = 1 FROM tab_marker")
   or die "the apply worker did not pass the commit made during the copy";
@@ -199,16 +204,10 @@ SKIP:
 	ok( $node_publisher->poll_query_until('postgres', "SELECT count(*) = 0 $sync_slots"),
 		'the tablesync slot was dropped');
 
-  TODO:
-	{
-		# The restarted apply worker has no position yet when the new
-		# tablesync worker asks how far to catch up, so that worker stops at
-		# its slot's start, and the apply worker is already past the row.
-		local $TODO = 'an apply worker restart during catch-up loses the transactions left to it';
-		is( $node_subscriber->safe_psql('postgres',
-				"SELECT b, count(*) FROM tab_sync GROUP BY b ORDER BY b"),
-			"copied|9\nhold|2", 'the row committed during the copy was applied');
-	}
+	is( $node_subscriber->safe_psql('postgres',
+			"SELECT b, count(*) FROM tab_sync GROUP BY b ORDER BY b"),
+		"copied|9\nhold|2\nlate|1",
+		'the rows committed during the copy were applied');
 }
 
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION $sub");
