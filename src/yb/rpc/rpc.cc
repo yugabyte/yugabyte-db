@@ -40,6 +40,7 @@
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_header.pb.h"
+#include "yb/rpc/thread_pool.h"
 
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/flags.h"
@@ -80,6 +81,30 @@ namespace yb {
 using std::string;
 
 namespace rpc {
+
+namespace {
+
+// Runs the functor inline if the pool rejects or drops the task on shutdown, so the RPC still
+// finishes and its retrier leaves kRunning.
+template <class F>
+class MustRunTask : public ThreadPoolTask {
+ public:
+  explicit MustRunTask(F&& f) : f_(std::move(f)) {}
+
+  void Run() override { f_(); }
+
+  void Done(const Status& status) override {
+    if (!status.ok()) {
+      f_();
+    }
+    delete this;
+  }
+
+ private:
+  F f_;
+};
+
+} // namespace
 
 RpcCommand::RpcCommand() : trace_(Trace::MaybeGetNewTraceForParent(Trace::CurrentTrace())) {
 }
@@ -190,8 +215,6 @@ Status RpcRetrier::DoDelayedRetry(RpcCommand* rpc, const Status& why_status) {
 
 void RpcRetrier::DoRetry(RpcCommand* rpc, const Status& status) {
   auto retain_rpc = rpc->shared_from_this();
-  // Covers all exits: SendRpc as well as both Finished paths, whose callbacks may send more RPCs.
-  dist_trace::ScopedAdoptSpan parent_scope(trace_parent_);
 
   RpcRetrierState expected_state = RpcRetrierState::kWaiting;
   bool run = state_.compare_exchange_strong(expected_state, RpcRetrierState::kRunning);
@@ -207,11 +230,41 @@ void RpcRetrier::DoRetry(RpcCommand* rpc, const Status& status) {
     std::this_thread::sleep_for(1ms);
   }
   task_id_ = kInvalidTaskId;
+
+  // DoRetry runs on a reactor, while SendRpc and Finished may run callbacks that block (e.g. a
+  // commit callback making sync RPCs). A blocked reactor stalls every connection it serves.
+  ThreadPool* pool = nullptr;
+  switch (controller_.invoke_callback_mode()) {
+    case InvokeCallbackMode::kReactorThread:
+      break;
+    case InvokeCallbackMode::kThreadPoolNormal:
+      pool = &messenger_->ThreadPool(ServicePriority::kNormal);
+      break;
+    case InvokeCallbackMode::kThreadPoolHigh:
+      pool = &messenger_->ThreadPool(ServicePriority::kHigh);
+      break;
+  }
+  auto finish = [this, rpc, retain_rpc, run, expected_state, status] {
+    FinishRetry(rpc, run, expected_state, status);
+  };
+  if (pool) {
+    // On failure, Done runs the task inline.
+    pool->Enqueue(new MustRunTask<decltype(finish)>(std::move(finish)));
+  } else {
+    finish();
+  }
+}
+
+void RpcRetrier::FinishRetry(
+    RpcCommand* rpc, bool run, RpcRetrierState state, const Status& status) {
+  // Covers all exits: SendRpc as well as both Finished paths, whose callbacks may send more RPCs.
+  dist_trace::ScopedAdoptSpan parent_scope(trace_parent_);
+
   if (!run) {
-    auto status = STATUS_FORMAT(
-        Aborted, "$0 aborted: $1", rpc->ToString(), yb::rpc::ToString(expected_state));
-    VTRACE_TO(1, rpc->trace(), "Rpc Finished with status $0", status.ToString());
-    rpc->Finished(status);
+    auto abort_status = STATUS_FORMAT(
+        Aborted, "$0 aborted: $1", rpc->ToString(), yb::rpc::ToString(state));
+    VTRACE_TO(1, rpc->trace(), "Rpc Finished with status $0", abort_status.ToString());
+    rpc->Finished(abort_status);
     return;
   }
   Status new_status = status;
@@ -242,7 +295,7 @@ void RpcRetrier::DoRetry(RpcCommand* rpc, const Status& status) {
     VTRACE_TO(1, rpc->trace(), "Rpc Finished with status $0", new_status.ToString());
     rpc->Finished(new_status);
   }
-  expected_state = RpcRetrierState::kRunning;
+  auto expected_state = RpcRetrierState::kRunning;
   state_.compare_exchange_strong(expected_state, RpcRetrierState::kIdle);
 }
 
