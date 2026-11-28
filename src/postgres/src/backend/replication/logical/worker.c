@@ -4398,6 +4398,14 @@ UpdateWorkerStats(XLogRecPtr last_lsn, TimestampTz send_time, bool reply)
 static void
 yb_set_last_commit_ht(XLogRecPtr ht)
 {
+	/*
+	 * Never backwards.  The position is what a tablesync worker is told to
+	 * catch up to, and a transaction resent after a restart commits below the
+	 * durable progress the apply worker started from.
+	 */
+	if (ht <= yb_last_commit_ht)
+		return;
+
 	yb_last_commit_ht = ht;
 	MyLogicalRepWorker->yb_last_commit_ht = ht;
 }
@@ -4543,8 +4551,14 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 	 * (a small value like 0/30D8).  Seeding yb_last_commit_ht with a
 	 * sequential LSN would leave it stuck at a tiny value that can never
 	 * satisfy the SYNCDONE->READY comparison against the tablesync snapshot
-	 * HT.  In that case, leave yb_last_commit_ht at 0 and let incoming data
-	 * messages or keepalives advance it.
+	 * HT.
+	 *
+	 * A restarted apply worker starts from its durable progress instead.  It
+	 * is past every transaction up to there: the publisher does not send them
+	 * again, or they are skipped when it does.  A tablesync worker that asks
+	 * how far to catch up before the first commit or keepalive arrives must
+	 * be told at least that; told 0, it finishes at once and the transactions
+	 * the apply worker left to it are applied by neither.
 	 *
 	 * IMPORTANT: After seeding yb_last_commit_ht, reset last_received to
 	 * InvalidXLogRecPtr.  The last_received variable is used by
@@ -4563,6 +4577,8 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 			elog(DEBUG2, "YB_PG_SUB: [6/6 APPLY] not seeding yb_last_commit_ht "
 				 "from origin_startpos %X/%X (sequential VWAL LSN, not HT)",
 				 LSN_FORMAT_ARGS(last_received));
+		if (!am_tablesync_worker())
+			yb_set_last_commit_ht((XLogRecPtr) yb_applied_commit_ht);
 		last_received = InvalidXLogRecPtr;
 	}
 
