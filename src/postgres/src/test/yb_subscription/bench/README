@@ -56,7 +56,7 @@ The publisher is not meant to be the limit.  If the pg and yb publishers give
 different rates for the same workload, the slower one is measuring its
 walsender, not apply.
 
-The subscription connects with wal_sender_timeout=0.  The walsender sends a
+The publisher role is given wal_sender_timeout=0.  The walsender sends a
 backlog much faster than it is applied, and the apply worker answers a
 keepalive only when it reaches it in the stream, so without that setting any
 drain longer than the timeout loses its connection and restarts.
