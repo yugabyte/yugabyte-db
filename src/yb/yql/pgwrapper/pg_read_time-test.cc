@@ -31,6 +31,7 @@
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/status.h"
 #include "yb/util/string_util.h"
 #include "yb/util/strongly_typed_bool.h"
@@ -986,17 +987,28 @@ class PgYbReadTimeTooOldTest : public PgMiniTestBase {
 
   // Compacts the sys catalog tablet with no history retention, which moves its history cutoff up
   // to the current time. Retention is restored afterwards so that automatic compactions of the
-  // sys catalog or of user tables keep the history the rest of the test reads.
-  Status CompactSysCatalog() {
+  // sys catalog or of user tables keep the history the rest of the test reads. Repeats until a read
+  // at too_old_micros is rejected: a sys catalog read still in flight during the compaction holds
+  // the cutoff back to its read time.
+  Status CompactSysCatalog(uint64_t too_old_micros) {
     const auto retention_sec = FLAGS_timestamp_history_retention_interval_sec;
     const auto syscatalog_retention_sec = FLAGS_timestamp_syscatalog_history_retention_interval_sec;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_syscatalog_history_retention_interval_sec) = 0;
-    const auto status = [this]() -> Status {
+    const auto status = [this, too_old_micros]() -> Status {
       auto& catalog_manager = VERIFY_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager();
       auto tablet = VERIFY_RESULT(catalog_manager.sys_catalog()->tablet_peer()->shared_tablet());
-      RETURN_NOT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
-      return tablet->ForceManualRocksDBCompact();
+      const auto too_old_ht = HybridTime::FromMicros(too_old_micros);
+      return WaitFor([&tablet, too_old_ht]() -> Result<bool> {
+        RETURN_NOT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+        RETURN_NOT_OK(tablet->ForceManualRocksDBCompact());
+        auto* policy = tablet->RetentionPolicy();
+        if (!policy->RegisterReaderTimestamp(too_old_ht).ok()) {
+          return true;
+        }
+        policy->UnregisterReaderTimestamp(too_old_ht);
+        return false;
+      }, 120s * kTimeMultiplier, "Sys catalog history cutoff to pass the too old read time");
     }();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = retention_sec;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_syscatalog_history_retention_interval_sec) =
@@ -1068,7 +1080,7 @@ class PgYbReadTimeTooOldTest : public PgMiniTestBase {
     const auto t1 = VERIFY_RESULT(conn->FetchRow<PGUint64>(kNowMicros));
     // A catalog write after t1 gives the compaction history to garbage collect.
     RETURN_NOT_OK(conn->Execute("CREATE TABLE t_after (k INT PRIMARY KEY)"));
-    RETURN_NOT_OK(CompactSysCatalog());
+    RETURN_NOT_OK(CompactSysCatalog(t1));
     return t1;
   }
 };
