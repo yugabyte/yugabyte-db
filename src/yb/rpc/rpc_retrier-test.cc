@@ -69,9 +69,9 @@ class TraceObservingRpcCommand : public RpcCommand {
 
   const Status& finished_status() const { return finished_status_; }
 
-  bool send_wait_allowed() const { return send_wait_allowed_; }
+  bool TEST_SendWaitAllowed() const { return send_wait_allowed_; }
 
-  bool finished_wait_allowed() const { return finished_wait_allowed_; }
+  bool TEST_FinishedWaitAllowed() const { return finished_wait_allowed_; }
 
  private:
   const CoarseTimePoint deadline_;
@@ -212,7 +212,7 @@ TEST_F(RpcRetrierTest, RetrySendRunsOffReactor) {
   ASSERT_OK(retrier.DelayedRetry(rpc.get(), STATUS(TryAgain, "Retry me")));
   ASSERT_TRUE(rpc->WaitForSend());
   ASSERT_OK(rpc->finished_status());
-  ASSERT_TRUE(rpc->send_wait_allowed());
+  ASSERT_TRUE(rpc->TEST_SendWaitAllowed());
 
   retrier.Abort();
 }
@@ -225,7 +225,7 @@ TEST_F(RpcRetrierTest, DeadlineFinishedRunsOffReactor) {
   ASSERT_OK(retrier.DelayedRetry(rpc.get(), STATUS(TryAgain, "Retry me")));
   ASSERT_TRUE(rpc->WaitForSend());
   ASSERT_TRUE(rpc->finished_status().IsTimedOut()) << rpc->finished_status();
-  ASSERT_TRUE(rpc->finished_wait_allowed());
+  ASSERT_TRUE(rpc->TEST_FinishedWaitAllowed());
 
   retrier.Abort();
 }

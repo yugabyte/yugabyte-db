@@ -82,30 +82,6 @@ using std::string;
 
 namespace rpc {
 
-namespace {
-
-// Runs the functor inline if the pool rejects or drops the task on shutdown, so the RPC still
-// finishes and its retrier leaves kRunning.
-template <class F>
-class MustRunTask : public ThreadPoolTask {
- public:
-  explicit MustRunTask(F&& f) : f_(std::move(f)) {}
-
-  void Run() override { f_(); }
-
-  void Done(const Status& status) override {
-    if (!status.ok()) {
-      f_();
-    }
-    delete this;
-  }
-
- private:
-  F f_;
-};
-
-} // namespace
-
 RpcCommand::RpcCommand() : trace_(Trace::MaybeGetNewTraceForParent(Trace::CurrentTrace())) {
 }
 
@@ -233,25 +209,16 @@ void RpcRetrier::DoRetry(RpcCommand* rpc, const Status& status) {
 
   // DoRetry runs on a reactor, while SendRpc and Finished may run callbacks that block (e.g. a
   // commit callback making sync RPCs). A blocked reactor stalls every connection it serves.
-  ThreadPool* pool = nullptr;
-  switch (controller_.invoke_callback_mode()) {
-    case InvokeCallbackMode::kReactorThread:
-      break;
-    case InvokeCallbackMode::kThreadPoolNormal:
-      pool = &messenger_->ThreadPool(ServicePriority::kNormal);
-      break;
-    case InvokeCallbackMode::kThreadPoolHigh:
-      pool = &messenger_->ThreadPool(ServicePriority::kHigh);
-      break;
-  }
-  auto finish = [this, rpc, retain_rpc, run, expected_state, status] {
-    FinishRetry(rpc, run, expected_state, status);
+  auto* pool = CallbackThreadPoolForMode(*messenger_, controller_.invoke_callback_mode());
+  // A non-OK pool_status means the pool rejected or dropped the task (e.g. on shutdown), so the RPC
+  // finishes with it instead of being sent again.
+  auto finish = [this, rpc, retain_rpc, run, expected_state, status](const Status& pool_status) {
+    FinishRetry(rpc, run, expected_state, pool_status.ok() ? status : pool_status);
   };
   if (pool) {
-    // On failure, Done runs the task inline.
-    pool->Enqueue(new MustRunTask<decltype(finish)>(std::move(finish)));
+    pool->Enqueue(new FallbackToThisThreadTask<decltype(finish)>(std::move(finish)));
   } else {
-    finish();
+    finish(Status::OK());
   }
 }
 
@@ -261,8 +228,7 @@ void RpcRetrier::FinishRetry(
   dist_trace::ScopedAdoptSpan parent_scope(trace_parent_);
 
   if (!run) {
-    auto abort_status = STATUS_FORMAT(
-        Aborted, "$0 aborted: $1", rpc->ToString(), yb::rpc::ToString(state));
+    auto abort_status = STATUS_FORMAT(Aborted, "$0 aborted: $1", *rpc, state);
     VTRACE_TO(1, rpc->trace(), "Rpc Finished with status $0", abort_status.ToString());
     rpc->Finished(abort_status);
     return;
