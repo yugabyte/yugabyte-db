@@ -627,6 +627,45 @@ get_restore_tablegroup_name(Oid oidSuffix)
 }
 
 /*
+ * Map binary_upgrade_next_tablegroup_oid to a name/OID for CREATE TABLE
+ * or CREATE INDEX.  Runs for upgrade (IsBinaryUpgrade) and backup restore
+ * (yb_binary_restore).
+ *
+ * Consumes binary_upgrade_next_tablegroup_default.  Clears
+ * binary_upgrade_next_tablegroup_oid when the group already exists.
+ * Returns the existing OID, or InvalidOid if the caller must create
+ * it under *tablegroup_name.
+ */
+Oid
+YbResolveNextTablegroup(char **tablegroup_name)
+{
+	Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
+	bool		is_default = binary_upgrade_next_tablegroup_default;
+	char	   *preserved_tablegroup_name = NULL;
+
+	Assert(OidIsValid(preserved_tablegroup_oid));
+	Assert(tablegroup_name != NULL);
+	binary_upgrade_next_tablegroup_default = false;
+
+	/*
+	 * The group may already exist from an earlier restore step under
+	 * colocation_<tablespace_oid>.  Look up by OID before the restore name.
+	 */
+	preserved_tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
+	if (preserved_tablegroup_name != NULL)
+	{
+		*tablegroup_name = preserved_tablegroup_name;
+		binary_upgrade_next_tablegroup_oid = InvalidOid;
+		return preserved_tablegroup_oid;
+	}
+
+	*tablegroup_name = (is_default ?
+						DEFAULT_TABLEGROUP_NAME :
+						get_restore_tablegroup_name(preserved_tablegroup_oid));
+	return get_tablegroup_oid(*tablegroup_name, true /* missing_ok */ );
+}
+
+/*
  * Rename tablegroup
  */
 ObjectAddress

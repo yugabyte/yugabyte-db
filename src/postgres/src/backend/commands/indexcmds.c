@@ -1198,49 +1198,23 @@ DefineIndex(Oid relationId,
 					get_implicit_tablegroup_name(grp_tablespace_id);
 
 			}
-			else if (yb_binary_restore && OidIsValid(binary_upgrade_next_tablegroup_oid))
+			else if ((yb_binary_restore || IsBinaryUpgrade) &&
+					 OidIsValid(binary_upgrade_next_tablegroup_oid))
 			{
-				Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
-				bool		is_default = binary_upgrade_next_tablegroup_default;
-
-				binary_upgrade_next_tablegroup_default = false;
-
 				/*
-				 * In yb_binary_restore if tablespaceId is not valid but
-				 * binary_upgrade_next_tablegroup_oid is valid, that implies
-				 * either:
-				 * 1. it is a default tablespace.
-				 * 2. we are restoring without tablespace information.
-				 * In this case all tables are restored to default tablespace,
-				 * while maintaining the colocation properties, and tablegroup's
-				 * name will be colocation_restore_tablegroupId, while default
-				 * tablegroup's name would still be default.
-				 *
-				 * The implicit tablegroup may already exist from an earlier
-				 * restore step (e.g. the indexed table was restored with
-				 * --use_tablespaces using the colocation_<tablespace_oid>
-				 * name). Look up by OID before falling back to the restore
-				 * name.
+				 * Same preserved-OID path as CREATE TABLE (yb_cmds.c).
+				 * Runs for upgrade (IsBinaryUpgrade) and backup restore
+				 * (yb_binary_restore).
 				 */
-				tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
-				if (tablegroup_name != NULL)
-				{
-					tablegroupId = preserved_tablegroup_oid;
-					binary_upgrade_next_tablegroup_oid = InvalidOid;
-				}
-				else
-				{
-					tablegroup_name = (is_default ?
-									   DEFAULT_TABLEGROUP_NAME :
-									   get_restore_tablegroup_name(preserved_tablegroup_oid));
-					tablegroupId = get_tablegroup_oid(tablegroup_name, true);
-				}
+				tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
 			}
-			else if (yb_binary_restore && OidIsValid(tablegroupId))
+			else if ((yb_binary_restore || IsBinaryUpgrade) &&
+					 OidIsValid(tablegroupId))
 			{
 				/*
-				 * This case handles Primary Key's tablegroup id. The variable
-				 * tablegroupId stores the tablegroupId of the parent table.
+				 * Primary Key: tablegroupId is the parent table's group.
+				 * Runs for upgrade (IsBinaryUpgrade) and backup restore
+				 * (yb_binary_restore).
 				 */
 				tablegroup_name = get_tablegroup_name(tablegroupId);
 			}

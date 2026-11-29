@@ -368,6 +368,80 @@ TEST_F(ColocatedTablesWithTablespacesTest, ColocatedPartitionedTableWithTablespa
   AssertLocation("p2", "colodb", placement_rack2);
 }
 
+// Colocated + tablespaces feature on; no geo placement setup needed.
+class ImplicitTablegroupOidTest : public ColocatedDBTest {
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    ColocatedDBTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back(
+        "--ysql_yb_enable_colocated_tables_with_tablespaces=true");
+    options->extra_tserver_flags.push_back(
+        "--ysql_yb_enable_colocated_tables_with_tablespaces=true");
+  }
+};
+
+// Exercise YbResolveNextTablegroup via yb_binary_restore + set_next_*.
+TEST_F(ImplicitTablegroupOidTest, ImplicitTablegroupOidPreserve) {
+  constexpr auto kDbName = "implicit_tg_db";
+  constexpr uint32_t kRestoreOid = 22001;
+  constexpr uint32_t kDefaultOid = 22002;
+
+  auto conn = ASSERT_RESULT(CreateColocatedDB(kDbName));
+  // YbResolveNextTablegroup (colocation_restore_* / preserved OID) runs only under
+  // yb_binary_restore or IsBinaryUpgrade; this unit test uses the backup-restore path.
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+
+  auto grpname = [&conn](const std::string& rel) -> Result<std::string> {
+    return conn.FetchRow<std::string>(Format(
+        "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+        "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+        rel));
+  };
+  auto grpoid = [&conn](const std::string& rel) -> Result<PgOid> {
+    return conn.FetchRow<PGOid>(
+        Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", rel));
+  };
+
+  // No tablespace + set_next(N) non-default -> colocation_restore_N.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (k int PRIMARY KEY, v int)"));
+  ASSERT_EQ(ASSERT_RESULT(grpname("t1")), Format("colocation_restore_$0", kRestoreOid));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1")), kRestoreOid);
+
+  // Group N already exists -> reuse.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1b (k int PRIMARY KEY)"));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1b")), kRestoreOid);
+
+  // CREATE INDEX + set_next -> same group.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(conn.Execute("CREATE INDEX t1_v_idx ON t1 (v)"));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1_v_idx")), kRestoreOid);
+
+  // Index without set_next, parent in colocation_restore_* -> follows parent.
+  ASSERT_OK(conn.Execute("CREATE INDEX t1_k_idx ON t1 (k)"));
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t1_k_idx")), kRestoreOid);
+
+  // set_next + default(true) -> default with OID N.
+  ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kDefaultOid));
+  ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t_def (k int PRIMARY KEY)"));
+  ASSERT_EQ(ASSERT_RESULT(grpname("t_def")), "default");
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t_def")), kDefaultOid);
+
+  // Tablespace set -> colocation_<ts> (not restore name).
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE tsp_implicit LOCATION '/dne_implicit_tg'"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t_ts (k int PRIMARY KEY) TABLESPACE tsp_implicit"));
+  auto ts_grp = ASSERT_RESULT(grpname("t_ts"));
+  ASSERT_TRUE(ts_grp.starts_with("colocation_")) << ts_grp;
+  ASSERT_FALSE(ts_grp.starts_with("colocation_restore_")) << ts_grp;
+
+  // No set_next / backup-restore off -> default fallthrough.
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = false"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t_plain (k int PRIMARY KEY)"));
+  ASSERT_EQ(ASSERT_RESULT(grpname("t_plain")), "default");
+  ASSERT_EQ(ASSERT_RESULT(grpoid("t_plain")), kDefaultOid);
+}
+
 TEST_F(ColocatedDBTest, MasterFailoverRetryAddTableToTablet) {
   const std::string db_name = "test_db";
   auto conn = ASSERT_RESULT(CreateColocatedDB(db_name));

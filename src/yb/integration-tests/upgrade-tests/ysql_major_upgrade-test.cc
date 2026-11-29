@@ -1102,6 +1102,145 @@ TEST_F(YsqlMajorUpgradeTest, Tablegroup) {
   }
 }
 
+namespace {
+
+Result<std::string> TablegroupNameForRel(pgwrapper::PGConn& conn, const std::string& relname) {
+  return conn.FetchRow<std::string>(Format(
+      "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+      "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+      relname));
+}
+
+Result<pgwrapper::PGOid> TablegroupOidForRel(pgwrapper::PGConn& conn, const std::string& relname) {
+  return conn.FetchRow<pgwrapper::PGOid>(
+      Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", relname));
+}
+
+}  // namespace
+
+// Colocated tables-with-tablespaces (and restore naming) need the feature on old and new binaries.
+class YsqlMajorUpgradeColocatedTablespacesTest : public YsqlMajorUpgradeTest {
+ public:
+  void SetUpOptions(ExternalMiniClusterOptions& opts) override {
+    // Old name on 2024.2; undef-ok across versions.
+    AddUnDefOkAndSetFlag(
+        opts.extra_master_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
+    AddUnDefOkAndSetFlag(
+        opts.extra_master_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
+
+    // Old name on 2024.2; undef-ok across versions.
+    AddUnDefOkAndSetFlag(
+        opts.extra_tserver_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
+    AddUnDefOkAndSetFlag(
+        opts.extra_tserver_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
+    YsqlMajorUpgradeTest::SetUpOptions(opts);
+  }
+};
+
+// Colocated DB whose tables live in colocation_restore_* (as after restore without tablespaces)
+// must keep those tablegroups and OIDs across YSQL major upgrade.
+TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
+  constexpr auto kDbName = "restore_colocated_db";
+  // OIDs above FirstNormalObjectId; distinct from whatever default already has.
+  constexpr uint32_t kRestoreTgOid = 21001;
+  constexpr uint32_t kRestoreTgOid2 = 21002;
+  constexpr uint32_t kDefaultTgOid = 21003;
+
+  ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)));
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    // Emulate restore-without-tablespaces: only that path creates colocation_restore_* groups
+    // (via set_next below). The upgrade under test then must keep them.
+    ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+
+    // Non-default restore group + secondary index pinned to the same OID.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreTgOid));
+    ASSERT_OK(conn.Execute("CREATE TABLE t1 (k int PRIMARY KEY, v int)"));
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreTgOid));
+    ASSERT_OK(conn.Execute("CREATE INDEX t1_v_idx ON t1 (v)"));
+
+    // Second restore group.
+    ASSERT_OK(conn.FetchFormat(
+        "SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreTgOid2));
+    ASSERT_OK(conn.Execute("CREATE TABLE t2 (k int PRIMARY KEY, v int)"));
+
+    // Default with preserved OID.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kDefaultTgOid));
+    ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE t_def (k int PRIMARY KEY, v int)"));
+
+    ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 10), (2, 20)"));
+  }
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
+
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+
+    // Catalog still has default + colocation_restore_* with the same OIDs.
+    auto groups = ASSERT_RESULT(conn.FetchAllAsString(
+        "SELECT oid, grpname FROM pg_yb_tablegroup ORDER BY oid"));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kRestoreTgOid));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kRestoreTgOid2));
+    ASSERT_STR_CONTAINS(groups, Format("$0, default", kDefaultTgOid));
+
+    // Relation → OID mapping: default pin, secondary index, and PK.
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1")), kRestoreTgOid);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t2")), kRestoreTgOid2);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_def")), kDefaultTgOid);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_v_idx")), kRestoreTgOid);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_pkey")), kRestoreTgOid);
+
+    // Read/write on colocation_restore_* tables after Finalize.
+    ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 30)"));
+    auto rows = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t1 ORDER BY k"));
+    ASSERT_VECTORS_EQ(rows, (decltype(rows){1, 2, 3}));
+  }
+
+  // Subsequent ysql_dump --include-yb-metadata must resolve tablegroup OIDs.
+  {
+    const auto hostport = cluster_->ysql_hostport(0);
+    const auto dump_file = GetTestDataDirectory() + "/restore_colocated_db_post_upgrade.sql";
+    const auto cmd = Format(
+        "$0 --include-yb-metadata --schema-only --dbname=$1 --file=$2 -h $3 -p $4",
+        GetPgToolPath("ysql_dump"), kDbName, dump_file, hostport.host(), hostport.port());
+    LOG(INFO) << "Running post-upgrade dump: " << cmd;
+    // Expect ysql_dump to succeed (the post-upgrade backup failure mode).
+    ASSERT_EQ(system(cmd.c_str()), 0);
+  }
+}
+
+// Colocated DB that keeps tablespaces (never restored without them) retains colocation_<ts>
+// tablegroups across major upgrade — control opposite of ColocatedRestoreTablegroups.
+TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgrade) {
+  constexpr auto kDbName = "colocated_tablespaces_db";
+  ASSERT_OK(ExecuteStatements({
+      "CREATE TABLESPACE tsp_colocated LOCATION '/invalid_colocated_tablespaces'",
+      Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)}));
+  std::string ts_grp;
+  pgwrapper::PGOid ts_grp_oid = 0;
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE t_tablespace (k int PRIMARY KEY, v int) TABLESPACE tsp_colocated"));
+    ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (1, 10)"));
+    ts_grp = ASSERT_RESULT(TablegroupNameForRel(conn, "t_tablespace"));
+    ts_grp_oid = ASSERT_RESULT(TablegroupOidForRel(conn, "t_tablespace"));
+  }
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
+
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "t_tablespace")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_tablespace")), ts_grp_oid);
+
+    ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (2, 20)"));
+    auto rows = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t_tablespace ORDER BY k"));
+    ASSERT_VECTORS_EQ(rows, (decltype(rows){1, 2}));
+  }
+}
+
 class YsqlMajorUpgradeTestWithAuth : public YsqlMajorUpgradeTest {
  public:
   YsqlMajorUpgradeTestWithAuth() = default;

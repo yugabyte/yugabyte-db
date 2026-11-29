@@ -5505,7 +5505,8 @@ binary_upgrade_set_pg_class_oids(Archive *fout,
 
 /*
  * For YB colocated databases with tablespaces, preserve the tablegroup OID
- * for an index's implicit tablegroup during binary upgrade. This ensures that
+ * for an index's implicit tablegroup during binary upgrade (IsBinaryUpgrade)
+ * and backup restore (yb_binary_restore). This ensures that
  * the index and its data are correctly restored to the same tablegroup.
  */
 static void
@@ -16628,9 +16629,10 @@ dumpTablegroup(Archive *fout, const YbTablegroupInfo *tginfo)
 		return;
 
 	/*
-	 * Set the next tablegroup oid to be used in yb_binary_restore mode.
-	 * It's necessary to reuse the old tablegroup oid during the backup
-	 * restoring to match tablegroup parent table.
+	 * Set the next tablegroup oid to be used during binary upgrade
+	 * (IsBinaryUpgrade) and backup restore (yb_binary_restore).
+	 * It's necessary to reuse the old tablegroup oid to match the
+	 * tablegroup parent table.
 	 */
 	appendPQExpBufferStr(q,
 						 "\n-- For YB tablegroup backup, must preserve pg_yb_tablegroup oid\n");
@@ -16873,7 +16875,8 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 										  tbinfo->reloptions);
 
 		/*
-		 * YB: Colocation backup: preserve implicit tablegroup oid.
+		 * YB: Colocation backup: preserve implicit tablegroup oid during binary
+		 * upgrade (IsBinaryUpgrade) and backup restore (yb_binary_restore).
 		 * Legacy colocated databases skip this step.
 		 */
 		if (is_colocated_database && !is_legacy_colocated_database
@@ -16883,8 +16886,9 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 		{
 			/*
 			 * Set the next implicit tablegroup oid in a colocated database.
-			 * It's mandatory to reuse the old tablegroup oid to match tablegroup parent table
-			 * in import_snapshot step during restoring a backup.
+			 * Reuse the old oid during binary upgrade (IsBinaryUpgrade) and
+			 * backup restore (yb_binary_restore) to match the tablegroup parent
+			 * table.  On backup restore this is the import_snapshot step.
 			 */
 			appendPQExpBufferStr(q,
 								 "\n-- For YB colocation backup, must preserve implicit tablegroup pg_yb_tablegroup oid\n");

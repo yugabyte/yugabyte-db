@@ -1182,8 +1182,8 @@ TEST_F_EX(YBBackupTest,
 TEST_F(
     YBBackupTestColocatedTablesWithTablespaces,
     YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedTablesWithTablespaces)) {
-  const string& backup_db_name = "backup_db";
-  const string& restore_db_name = "restore_db";
+  const string backup_db_name = "backup_db";
+  const string restore_db_name = "restore_db";
 
   const std::string placement_info_1 = R"#(
     '{
@@ -1262,8 +1262,8 @@ TEST_F(
 TEST_F(
     YBBackupTestColocatedTablesWithTablespaces,
     YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedTablesWithoutTablespaces)) {
-  const string& backup_db_name = "backup_db";
-  const string& restore_db_name = "restore_db";
+  const string backup_db_name = "backup_db";
+  const string restore_db_name = "restore_db";
 
   SetupTablespaces();
 
@@ -1365,13 +1365,75 @@ TEST_F(
   )#");
 }
 
+// Backup/restore without --use_tablespaces: preserved default OID, secondary index in
+// colocation_restore_*, and PK index following its parent group.
+TEST_F(YBBackupTestColocatedTablesWithTablespaces,
+       YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedRestoreOidsAndIndexes)) {
+  const string backup_db_name = "backup_oids_db";
+  const string restore_db_name = "restore_oids_db";
+
+  SetupTablespaces();
+
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      Format("CREATE DATABASE $0 WITH COLOCATION=TRUE", backup_db_name), "CREATE DATABASE"));
+  SetDbName(backup_db_name);
+
+  ASSERT_NO_FATALS(CreateTable("CREATE TABLE t1 (a INT PRIMARY KEY, b INT) TABLESPACE tsp1"));
+  ASSERT_NO_FATALS(CreateTable("CREATE TABLE t_default (a INT PRIMARY KEY)"));
+  // Same tablespace as t1 so the index shares t1's implicit tablegroup on the source.
+  ASSERT_NO_FATALS(CreateIndex("CREATE INDEX t1_b_idx ON t1 (b) TABLESPACE tsp1"));
+
+  const auto src_default_oid =
+      ASSERT_RESULT(RunPsqlCommand("SELECT oid FROM pg_yb_tablegroup WHERE grpname = 'default';"));
+  const auto src_t1_tg_oid = ASSERT_RESULT(RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't1';"));
+
+  const string backup_dir = GetTempDir("backup_oids");
+  ASSERT_OK(RunBackupCommand({"--backup_location", backup_dir,
+      "--keyspace", Format("ysql.$0", backup_db_name), "create"}));
+  ASSERT_OK(RunBackupCommand({"--backup_location", backup_dir,
+      "--keyspace", Format("ysql.$0", restore_db_name), "restore"}));
+
+  SetDbName(restore_db_name);
+
+  // t_default keeps the source default tablegroup OID.
+  RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't_default';",
+      src_default_oid);
+
+  // Parent table lands in colocation_restore_<source TG OID>.
+  RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't1';",
+      src_t1_tg_oid);
+  RunPsqlCommand(
+      "SELECT count(*) FROM pg_yb_tablegroup WHERE oid = ("
+      "  SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "  WHERE c.relname = 't1') AND grpname LIKE 'colocation_restore_%';",
+      " count \n-------\n     1\n(1 row)");
+
+  // Secondary index shares the restored tablegroup.
+  RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't1_b_idx';",
+      src_t1_tg_oid);
+
+  // PK index follows the parent table's tablegroup.
+  RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't1_pkey';",
+      src_t1_tg_oid);
+}
+
 // Test backup/restore on a colocated database with tables having unique constraints.
 // Verify that unique indexes are properly restored and contain the expected data.
 TEST_F(
     YBBackupTestColocatedTablesWithTablespaces,
     YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedTablesWithUniqueConstraints)) {
-  const string& backup_db_name = "backup_db_unique";
-  const string& restore_db_name = "restore_db_unique";
+  const string backup_db_name = "backup_db_unique";
+  const string restore_db_name = "restore_db_unique";
 
   SetupTablespaces();
 
