@@ -142,7 +142,9 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
 
       int numSelectSuccess1 = 0;
       int numSelectSuccess2 = 0;
-      final int NUM_ATTEMPTS = 100;
+      // Each iteration's winner is decided by random txn priorities (a fair coin). With 100
+      // attempts, SKEW_LIMIT was only 3 sigma (~0.2% false failures); 300 makes it 5.2 sigma.
+      final int NUM_ATTEMPTS = 300;
       for (int i = 1; i <= NUM_ATTEMPTS; ++i) {
         LOG.info("Starting iteration " + i);
         ResultSet rs = statementForReading.executeQuery("SELECT name, job FROM staff");
