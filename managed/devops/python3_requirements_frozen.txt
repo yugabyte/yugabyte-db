@@ -52,7 +52,6 @@ oauthlib==3.3.1;python_version < '3.9'
 ordered-set==4.0.2;python_version < '3.9'
 orderly-set==5.5.0;python_version >= '3.9'
 paramiko==3.4.0
-pip==25.3;python_version >= '3.9'
 portalocker==2.10.1
 protobuf==5.29.6
 psycopg2-binary==2.9.10
@@ -81,4 +80,3 @@ wheel==0.45.1;python_version < '3.9'
 yb-cassandra-driver==3.29.1.1
 setuptools==72.2.0;python_version < '3.9'
 deepdiff==5.5.0;python_version < '3.9'
-pip==25.0.1;python_version < '3.9'
