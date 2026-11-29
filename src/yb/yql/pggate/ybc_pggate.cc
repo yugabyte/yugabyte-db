@@ -3053,6 +3053,19 @@ YbcStatus YBCPgUpdatePublicationTableList(
   return YBCStatusOK();
 }
 
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* relfilenodes,
+    size_t num_relations) {
+  std::vector<PgObjectId> tables;
+  tables.reserve(num_relations);
+  for (size_t i = 0; i < num_relations; i++) {
+    tables.emplace_back(database_oid, relfilenodes[i]);
+  }
+
+  return ToYBCStatus(pgapi->AlterPublicationAddTables(
+      database_oid, std::string(publication_name), tables));
+}
+
 YbcStatus YBCPgDestroyVirtualWalForCDC() {
   const auto result = pgapi->DestroyVirtualWALForCDC();
   if (!result.ok()) {
