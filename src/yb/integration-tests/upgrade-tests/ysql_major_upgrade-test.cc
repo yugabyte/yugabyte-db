@@ -1111,7 +1111,7 @@ Result<std::string> TablegroupNameForRel(pgwrapper::PGConn& conn, const std::str
       relname));
 }
 
-Result<pgwrapper::PGOid> TablegroupOidForRel(pgwrapper::PGConn& conn, const std::string& relname) {
+Result<PgOid> TablegroupOidForRel(pgwrapper::PGConn& conn, const std::string& relname) {
   return conn.FetchRow<pgwrapper::PGOid>(
       Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", relname));
 }
@@ -1218,7 +1218,7 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgr
       "CREATE TABLESPACE tsp_colocated LOCATION '/invalid_colocated_tablespaces'",
       Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)}));
   std::string ts_grp;
-  pgwrapper::PGOid ts_grp_oid = 0;
+  PgOid ts_grp_oid = 0;
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
     ASSERT_OK(conn.Execute(
