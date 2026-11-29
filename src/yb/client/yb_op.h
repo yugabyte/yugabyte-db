@@ -145,6 +145,24 @@ class YBOperation {
   // Returns the partition key of the operation.
   virtual Status GetPartitionKey(std::string* partition_key) const = 0;
 
+  // Splits an operation whose rows span several table partitions into parts within one partition
+  // each. Returns an empty vector when the operation does not need splitting.
+  virtual Result<std::vector<YBOperationPtr>> SplitByPartitions() {
+    return std::vector<YBOperationPtr>();
+  }
+
+  // Whether all rows of the operation belong to partition.
+  virtual Result<bool> FitsPartition(const dockv::Partition& partition) const {
+    return true;
+  }
+
+  // Invoked when the RPC carrying this operation has completed successfully.
+  virtual void Executed() {}
+
+  // The operation this one was split from by SplitByPartitions, or this operation itself.
+  // Use only to identify the operation: the original operation could be already destroyed.
+  virtual const YBOperation* SplitOrigin() const { return this; }
+
   // Whether this is an operation on one of the YSQL system catalog tables.
   bool IsYsqlCatalogOp() const;
 
@@ -485,10 +503,16 @@ class YBPgsqlOpSidecarBase : public YBPgsqlOp {
 };
 
 class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
+ private:
+  class PrivateTag {};
+
  public:
   YBPgsqlWriteOp(
       const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars& sidecars,
       LWPgsqlWriteRequestPB* request = nullptr);
+
+  // Creates a part of the split origin, with the given request.
+  YBPgsqlWriteOp(const YBPgsqlWriteOp& origin, LWPgsqlWriteRequestPB* request, PrivateTag);
 
   // Note: to avoid memory copy, this PgsqlWriteRequestPB is moved into tserver WriteRequestPB
   // when the request is sent to tserver. It is restored after response is received from tserver
@@ -516,6 +540,17 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
 
   Status GetPartitionKey(std::string* partition_key) const override;
 
+  Result<std::vector<YBOperationPtr>> SplitByPartitions() override;
+
+  Result<bool> FitsPartition(const dockv::Partition& partition) const override;
+
+  void Executed() override;
+
+  const YBOperation* SplitOrigin() const override;
+
+  // The number of rows the operation writes.
+  size_t NumRows() const;
+
   static YBPgsqlWriteOpPtr NewInsert(
       const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars);
   static YBPgsqlWriteOpPtr NewUpdate(
@@ -529,8 +564,12 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
   Type type() const override { return PGSQL_WRITE; }
 
  private:
+  struct SplitTarget;
+
   LWPgsqlWriteRequestPB* request_;
   bool own_request_;
+  // Set on a split operation and its parts, shared by all of them.
+  std::shared_ptr<SplitTarget> split_target_;
   // Whether this operation should be run as a single row txn.
   // Else could be distributed transaction (or non-transactional) depending on target table type.
   bool is_single_row_txn_ = false;
