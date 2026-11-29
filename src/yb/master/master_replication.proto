@@ -1030,6 +1030,18 @@ message RemoveTablesFromCDCSDKStreamResponsePB {
   optional MasterErrorPB error = 1;
 }
 
+message AlterPublicationAddTablesRequestPB {
+  optional string namespace_id = 1;
+  optional string publication_name = 2;
+  repeated string added_table_ids = 3;
+  optional TransactionMetadataPB transaction = 4;
+}
+
+message AlterPublicationAddTablesResponsePB {
+  optional MasterErrorPB error = 1;
+  optional fixed64 propagated_hybrid_time = 2;
+}
+
 message XClusterFailoverRequestPB {
   optional string replication_group_id = 1;
 }
@@ -1203,6 +1215,9 @@ service MasterReplication {
   // Introduced for bug (#22876, #22773)
   rpc RemoveTablesFromCDCSDKStream (RemoveTablesFromCDCSDKStreamRequestPB)
       returns (RemoveTablesFromCDCSDKStreamResponsePB);
+
+  rpc AlterPublicationAddTables(AlterPublicationAddTablesRequestPB)
+      returns (AlterPublicationAddTablesResponsePB);
 
   rpc XClusterFailover(XClusterFailoverRequestPB)
       returns (XClusterFailoverResponsePB);

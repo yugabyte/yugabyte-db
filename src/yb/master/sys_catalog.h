@@ -328,6 +328,14 @@ class SysCatalogTable {
   // respective placement information.
   Result<std::shared_ptr<TablespaceIdToReplicationInfoMap>> ReadPgTablespaceInfo();
 
+  // Read oid, pubname and puballtables from pg_publication catalog table of the given database.
+  // Returns map: publication oid -> {pub_name, all_tables_pub}.
+  Result<PgPublicationInfoMap> ReadPgPublicationInfo(uint32_t database_oid);
+
+  // Read prpubid and prrelid from pg_publication_rel catalog table of the given database.
+  // Returns map: publication oid -> relation oids of its member tables.
+  Result<PgPublicationToRelationOidsMap> ReadPgPublicationRelInfo(uint32_t database_oid);
+
   Result<RelIdToAttributesMap> ReadPgAttributeInfo(
       uint32_t database_oid, std::vector<uint32_t> table_oids);
 
