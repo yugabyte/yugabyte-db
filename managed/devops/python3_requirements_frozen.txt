@@ -47,7 +47,6 @@ oauthlib==4.0.1
 orderly-set==5.5.0
 packaging==26.2
 paramiko==5.0.0
-pip==26.3
 protobuf==6.33.5
 psycopg2==2.9.12
 pyasn1==0.6.5
