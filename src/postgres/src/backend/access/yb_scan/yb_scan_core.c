@@ -1504,12 +1504,16 @@ YbBindRowComparisonKeys(YbOpaque ybScan, YbScanPlan scan_plan,
 		/*
 		 * PgGate rejects IS NOT NULL binds on partition columns, and
 		 * the full row comparison remains rechecked by Postgres.
+		 *
+		 * fold[] is indexed by bind attnum, not by sk_attno: for a primary
+		 * key scan the bind relation is the table, whose attnums differ
+		 * from the index's whenever a key column is not at the same table
+		 * position (e.g. after dropping an earlier column).
 		 */
 		if (subkey_index == 0)
 		{
-			AttrNumber	attno = current->sk_attno;
-			int			att_idx = YBAttnumToBmsIndex(ybScan->table,
-													attno);
+			int			att_idx = YBAttnumToBmsIndex(scan_plan->target_relation,
+													attnum);
 
 			if (fold[att_idx].type == YB_FOLD_NONE)
 				fold[att_idx].type = YB_FOLD_IS_NOT_NULL;
