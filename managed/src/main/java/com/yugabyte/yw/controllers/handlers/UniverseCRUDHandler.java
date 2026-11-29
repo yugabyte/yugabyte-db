@@ -1601,8 +1601,8 @@ public class UniverseCRUDHandler {
   }
 
   /**
-   * Inbuilt YBC ships in the Kubernetes DB image, and only the Kubernetes-only toggle API can turn
-   * it off again, so a VM universe that got it would be stuck with it (see V482).
+   * Inbuilt YBC ships in the Kubernetes DB image. The toggle API that turns it off refuses VM
+   * universes, so on a VM clearing it takes a full-move edit (see V482).
    *
    * @param typeIntent the intent to read the provider type from. On edit it is the stored one, as
    *     the request can omit providerType. An unknown or missing type is let through, as V482

@@ -23,8 +23,9 @@ import play.libs.Json;
 /**
  * The V1 create and edit APIs used to accept userIntent.useYbdbInbuiltYbc on VM universes, though
  * inbuilt YBC exists only in the Kubernetes DB image. On a VM the flag blocks rollback to a version
- * without inbuilt YBC, and the only API that clears it is Kubernetes-only. It also makes backups
- * and restores skip the YBC upgrade and restore-overwrite validation. Those APIs now reject it.
+ * without inbuilt YBC, and clearing it takes a full-move edit, as the Kubernetes-only toggle API
+ * refuses VMs and every other edit refuses the change. It also makes backups and restores skip the
+ * YBC upgrade and restore-overwrite validation. The create and edit APIs now reject it.
  *
  * <p>For a universe whose primary cluster is on VMs, this clears every copy of the flag that can be
  * written back to the universe: its details, the edit rollback checkpoint in
