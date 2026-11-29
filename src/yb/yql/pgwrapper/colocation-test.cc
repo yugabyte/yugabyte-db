@@ -390,6 +390,17 @@ TEST_F(ImplicitTablegroupOidTest, ImplicitTablegroupOidPreserve) {
   // yb_binary_restore or IsBinaryUpgrade; this unit test uses the backup-restore path.
   ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
 
+  // Under yb_binary_restore, CREATE TABLE consumes next pg_type + array OIDs
+  // (yb_ignore_pg_class_oids defaults to true, so heap/index OIDs are optional).
+  uint32_t next_type_oid = 23000;
+  auto set_next_table_type_oids = [&]() -> Status {
+    RETURN_NOT_OK(conn.FetchFormat(
+        "SELECT binary_upgrade_set_next_pg_type_oid($0)", next_type_oid++));
+    RETURN_NOT_OK(conn.FetchFormat(
+        "SELECT binary_upgrade_set_next_array_pg_type_oid($0)", next_type_oid++));
+    return Status::OK();
+  };
+
   auto grpname = [&conn](const std::string& rel) -> Result<std::string> {
     return conn.FetchRow<std::string>(Format(
         "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
@@ -403,12 +414,14 @@ TEST_F(ImplicitTablegroupOidTest, ImplicitTablegroupOidPreserve) {
 
   // No tablespace + set_next(N) non-default -> colocation_restore_N.
   ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(set_next_table_type_oids());
   ASSERT_OK(conn.Execute("CREATE TABLE t1 (k int PRIMARY KEY, v int)"));
   ASSERT_EQ(ASSERT_RESULT(grpname("t1")), Format("colocation_restore_$0", kRestoreOid));
   ASSERT_EQ(ASSERT_RESULT(grpoid("t1")), kRestoreOid);
 
   // Group N already exists -> reuse.
   ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreOid));
+  ASSERT_OK(set_next_table_type_oids());
   ASSERT_OK(conn.Execute("CREATE TABLE t1b (k int PRIMARY KEY)"));
   ASSERT_EQ(ASSERT_RESULT(grpoid("t1b")), kRestoreOid);
 
@@ -424,12 +437,14 @@ TEST_F(ImplicitTablegroupOidTest, ImplicitTablegroupOidPreserve) {
   // set_next + default(true) -> default with OID N.
   ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kDefaultOid));
   ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+  ASSERT_OK(set_next_table_type_oids());
   ASSERT_OK(conn.Execute("CREATE TABLE t_def (k int PRIMARY KEY)"));
   ASSERT_EQ(ASSERT_RESULT(grpname("t_def")), "default");
   ASSERT_EQ(ASSERT_RESULT(grpoid("t_def")), kDefaultOid);
 
   // Tablespace set -> colocation_<ts> (not restore name).
   ASSERT_OK(conn.Execute("CREATE TABLESPACE tsp_implicit LOCATION '/dne_implicit_tg'"));
+  ASSERT_OK(set_next_table_type_oids());
   ASSERT_OK(conn.Execute("CREATE TABLE t_ts (k int PRIMARY KEY) TABLESPACE tsp_implicit"));
   auto ts_grp = ASSERT_RESULT(grpname("t_ts"));
   ASSERT_TRUE(ts_grp.starts_with("colocation_")) << ts_grp;
