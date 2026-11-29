@@ -127,17 +127,9 @@ By default, YugabyteDB Anywhere uses OpenSSH for SSH to remote nodes. YugabyteDB
 
 YugabyteDB Anywhere does not include the Tectia SSH client. To use Tectia, install a licensed Tectia SSH client on the YugabyteDB Anywhere host, so that `sshg3` and `scpg3` are available in `/usr/bin`. Tectia SSH is not available when YugabyteDB Anywhere is installed on Kubernetes.
 
-Do not set the flag on a host without the Tectia client. File copies to nodes and backups then fail, and the flag cannot be turned off.
+After installing the Tectia client, enable Tectia SSH in YugabyteDB Anywhere by setting the **Enable SSH2** global runtime configuration (config key `yb.security.ssh2_enabled`) to `true`. Refer to [Manage runtime configuration settings](../../../administer-yugabyte-platform/manage-runtime-config/). Only a Super Admin can change a global runtime configuration option.
 
-After the client is installed, set the global runtime flag `yb.security.ssh2_enabled` to `true`. The API token must belong to a Super Admin. This flag can be set only once.
-
-```shell
-curl --request PUT \
-  --url 'http://<yba-ip>/api/v1/customers/<customer_uuid>/runtime_config/00000000-0000-0000-0000-000000000000/key/yb.security.ssh2_enabled' \
-  --header 'Content-Type: text/plain' \
-  --header 'X-AUTH-YW-API-TOKEN: <api-token>' \
-  --data-raw 'true'
-```
+You must set the configuration option _after_ installing the Tectia client. The option can be set only once. If you set the option on a host without the Tectia client, file copies to nodes and backups will fail, and the option cannot be turned off.
 
 ## Connect from your desktop
 
