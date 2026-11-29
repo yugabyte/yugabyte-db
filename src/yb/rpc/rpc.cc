@@ -216,7 +216,7 @@ void RpcRetrier::DoRetry(RpcCommand* rpc, const Status& status) {
     FinishRetry(rpc, run, expected_state, pool_status.ok() ? status : pool_status);
   };
   if (pool) {
-    pool->Enqueue(new FallbackToThisThreadTask<decltype(finish)>(std::move(finish)));
+    pool->Enqueue(MakeFallbackToThisThreadTask(std::move(finish)));
   } else {
     finish(Status::OK());
   }

@@ -138,7 +138,7 @@ FunctorThreadPoolTask<F, TaskBase>* MakeFunctorThreadPoolTask(F&& f) {
 template <class F>
 class FallbackToThisThreadTask : public ThreadPoolTask {
  public:
-  explicit FallbackToThisThreadTask(F&& f) : f_(std::move(f)) {}
+  explicit FallbackToThisThreadTask(F f) : f_(std::move(f)) {}
 
   void Run() override { f_(Status::OK()); }
 
@@ -152,6 +152,11 @@ class FallbackToThisThreadTask : public ThreadPoolTask {
  private:
   F f_;
 };
+
+template <class F>
+FallbackToThisThreadTask<std::decay_t<F>>* MakeFallbackToThisThreadTask(F&& f) {
+  return new FallbackToThisThreadTask<std::decay_t<F>>(std::forward<F>(f));
+}
 
 MonoDelta DefaultIdleTimeout();
 
