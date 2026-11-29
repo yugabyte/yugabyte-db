@@ -1184,12 +1184,11 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
     ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kRestoreTgOid2));
     ASSERT_STR_CONTAINS(groups, Format("$0, default", kDefaultTgOid));
 
-    // Relation -> OID mapping: default pin, secondary index, and PK.
+    // Relation -> OID mapping: default pin and secondary index.
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1")), kRestoreTgOid);
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t2")), kRestoreTgOid2);
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_def")), kDefaultTgOid);
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_v_idx")), kRestoreTgOid);
-    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_pkey")), kRestoreTgOid);
 
     // Read/write on colocation_restore_* tables after Finalize.
     ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 30)"));

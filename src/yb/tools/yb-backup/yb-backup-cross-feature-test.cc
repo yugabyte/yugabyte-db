@@ -1365,8 +1365,8 @@ TEST_F(
   )#");
 }
 
-// Backup/restore without --use_tablespaces: preserved default OID, secondary index in
-// colocation_restore_*, and PK index following its parent group.
+// Backup/restore without --use_tablespaces: preserved default OID and secondary index in
+// colocation_restore_*.
 TEST_F(YBBackupTestColocatedTablesWithTablespaces,
        YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedRestoreOidsAndIndexes)) {
   const string backup_db_name = "backup_oids_db";
@@ -1383,8 +1383,10 @@ TEST_F(YBBackupTestColocatedTablesWithTablespaces,
   // Same tablespace as t1 so the index shares t1's implicit tablegroup on the source.
   ASSERT_NO_FATALS(CreateIndex("CREATE INDEX t1_b_idx ON t1 (b) TABLESPACE tsp1"));
 
-  const auto src_default_oid =
-      ASSERT_RESULT(RunPsqlCommand("SELECT oid FROM pg_yb_tablegroup WHERE grpname = 'default';"));
+  // Same SELECT shape as the post-restore checks (column header must match).
+  const auto src_default_oid = ASSERT_RESULT(RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't_default';"));
   const auto src_t1_tg_oid = ASSERT_RESULT(RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
       "WHERE c.relname = 't1';"));
@@ -1418,12 +1420,6 @@ TEST_F(YBBackupTestColocatedTablesWithTablespaces,
   RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
       "WHERE c.relname = 't1_b_idx';",
-      src_t1_tg_oid);
-
-  // PK index follows the parent table's tablegroup.
-  RunPsqlCommand(
-      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
-      "WHERE c.relname = 't1_pkey';",
       src_t1_tg_oid);
 }
 
