@@ -1184,7 +1184,7 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
     ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kRestoreTgOid2));
     ASSERT_STR_CONTAINS(groups, Format("$0, default", kDefaultTgOid));
 
-    // Relation → OID mapping: default pin, secondary index, and PK.
+    // Relation -> OID mapping: default pin, secondary index, and PK.
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1")), kRestoreTgOid);
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t2")), kRestoreTgOid2);
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_def")), kDefaultTgOid);
@@ -1211,7 +1211,7 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
 }
 
 // Colocated DB that keeps tablespaces (never restored without them) retains colocation_<ts>
-// tablegroups across major upgrade — control opposite of ColocatedRestoreTablegroups.
+// tablegroups across major upgrade (opposite of ColocatedRestoreTablegroups).
 TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgrade) {
   constexpr auto kDbName = "colocated_tablespaces_db";
   ASSERT_OK(ExecuteStatements({
