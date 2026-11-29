@@ -51,6 +51,10 @@ enum SysRowEntryType {
   CLONE_STATE = 19;
   TSERVER_REGISTRATION = 20;
   OBJECT_LOCK_ENTRY = 21;
+  // Master uses 22 and 23 for HISTORY_RETENTION_PIN (#33156) and PERSISTENCE_BLOCK_MAP (#34768),
+  // which this branch doesn't have. A backport of either one removes its number from this list.
+  reserved 22, 23;
+  CDCSDK_PUBLICATION_DDL_STATE = 24;
 
   // Each value must have a corresponding entry in CATALOG_ENTITY_TYPE_MAP of
   // catalog_entity_types.h

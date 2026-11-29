@@ -100,7 +100,8 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kXClusterHandleNewSchema)
   (kXClusterInboundReplicationGroupSetup)
   (kXClusterTableSetup)
-  (kXClusterWalAnchorDeletion));
+  (kXClusterWalAnchorDeletion)
+  (kPublicationVerification));
 
 class MonitoredTask : public std::enable_shared_from_this<MonitoredTask> {
  public:
