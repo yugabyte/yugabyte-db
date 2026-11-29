@@ -30,6 +30,7 @@ import org.junit.Assume;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.yb.client.TestUtils;
 import org.yb.util.ProcessUtil;
 import org.yb.YBTestRunner;
 
@@ -86,6 +87,22 @@ public class TestPgConnection extends BasePgSQLTest {
   private int getRemainingAvailableConnections() throws Exception {
     try (Connection conn = createConnection()) {
       Statement stmt = conn.createStatement();
+      // Backends that are still exiting (e.g. the master's LISTEN/NOTIFY bootstrap backend)
+      // hold connection slots now but free them later, so wait for them to go away.
+      // The base class's long-lived connection is excluded; the formula below counts it.
+      final int basePid;
+      try (Statement baseStmt = connection.createStatement();
+           ResultSet rs = baseStmt.executeQuery("SELECT pg_backend_pid()")) {
+        rs.next();
+        basePid = rs.getInt(1);
+      }
+      TestUtils.waitFor(() -> {
+        ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM pg_stat_activity" +
+            " WHERE backend_type = 'client backend'" +
+            " AND pid NOT IN (pg_backend_pid(), " + basePid + ")");
+        rs.next();
+        return rs.getLong(1) == 0;
+      }, 60000);
       ResultSet result = stmt.executeQuery("SELECT COUNT(*) FROM pg_stat_activity");
       result.next();
       int count = result.getInt("count");
