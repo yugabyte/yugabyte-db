@@ -52,6 +52,24 @@ Status SetRemoval(PGConn* conn, bool enabled) {
       "SET yb_enable_partition_implied_qual_removal = $0", enabled ? "on" : "off");
 }
 
+// pp_1 has a partial index, so check_index_predicates rebuilds that index's indrestrictinfo and
+// leaves the other indexes' lists aliasing baserestrictinfo. With the GUC on, p = 1 is dropped from
+// the partial index's list and from pp_1_b_idx's list, and stays in the primary key's list, which
+// still aliases baserestrictinfo, because p is in the hash key.
+Status CreatePartialIndexTable(PGConn* conn) {
+  for (const auto* stmt : {
+      "CREATE TABLE pp (k int, p int NOT NULL, a int NOT NULL, b int,"
+      " PRIMARY KEY ((k, p) HASH)) PARTITION BY LIST (p)",
+      "CREATE TABLE pp_1 PARTITION OF pp FOR VALUES IN (1)",
+      "CREATE TABLE pp_2 PARTITION OF pp FOR VALUES IN (2)",
+      "INSERT INTO pp SELECT i, 1 + i % 2, i % 10, NULLIF(i % 7, 0) FROM generate_series(1, 600) i",
+      "CREATE INDEX pp_1_a_partial_idx ON pp_1 (a ASC) WHERE b > 0",
+      "CREATE INDEX pp_1_b_idx ON pp_1 (b ASC)"}) {
+    RETURN_NOT_OK(conn->Execute(stmt));
+  }
+  return Status::OK();
+}
+
 } // namespace
 
 class PgPartitionImpliedQualsTest : public PgMiniTestBase {};
@@ -92,6 +110,7 @@ TEST_F(PgPartitionImpliedQualsTest, DistinctScanSkipsTableReads) {
 // predicates that the partition bounds do and do not imply.
 TEST_F(PgPartitionImpliedQualsTest, SameResultsAsWithoutRemoval) {
   auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreatePartialIndexTable(&conn));
   for (const auto* stmt : {
       // LIST with single-value, multi-value, and default partitions.
       "CREATE TABLE lp (k int, p int NOT NULL, a int NOT NULL, b int,"
@@ -126,25 +145,33 @@ TEST_F(PgPartitionImpliedQualsTest, SameResultsAsWithoutRemoval) {
     ASSERT_OK(conn.Execute(stmt));
   }
 
-  const std::vector<std::string> tables = {"lp", "rp", "mp"};
+  const std::vector<std::string> tables = {"lp", "rp", "mp", "pp"};
   const std::vector<std::string> partition_key_preds = {
       "p = 1", "p = 2", "p = 5", "p = 1::bigint", "p IN (1, 2)", "p IN (2, 3)", "p <> 1",
       "p < 0", "p >= 10", "p >= 0 AND p < 10", "p BETWEEN 1 AND 1", "p > 0 AND p < 2",
       "p IS NOT NULL", "(p = 1 OR a = 3)"};
+  // b > 0 is the predicate of the partial index on pp_1.
   const std::vector<std::string> other_preds = {
-      "TRUE", "a = 3", "a < 5 AND b IS NULL", "a IN (1, 7) AND b > 3"};
+      "TRUE", "a = 3", "a < 5 AND b IS NULL", "a IN (1, 7) AND b > 3", "b > 0",
+      "a = 3 AND b > 0 AND b < 5"};
 
   size_t changed_plans = 0;
+  size_t partial_index_plans = 0;
   // Runs 'query' with the GUC off and on, and fetches its rows with 'fetch'. The rows must match.
-  const auto compare = [&conn, &changed_plans](const std::string& query, const auto& fetch) {
+  const auto compare = [&conn, &changed_plans, &partial_index_plans](
+      const std::string& query, const auto& fetch) {
     SCOPED_TRACE(query);
     ASSERT_OK(SetRemoval(&conn, false));
     const auto expected = ASSERT_RESULT(fetch(query));
     const auto plan_without = ASSERT_RESULT(GetPlan(&conn, query));
     ASSERT_OK(SetRemoval(&conn, true));
     ASSERT_EQ(ASSERT_RESULT(fetch(query)), expected);
-    if (ASSERT_RESULT(GetPlan(&conn, query)) != plan_without) {
+    const auto plan_with = ASSERT_RESULT(GetPlan(&conn, query));
+    if (plan_with != plan_without) {
       ++changed_plans;
+    }
+    if (plan_with.find("pp_1_a_partial_idx") != std::string::npos) {
+      ++partial_index_plans;
     }
   };
   const auto fetch_a_b = [&conn](const std::string& query) {
@@ -163,9 +190,49 @@ TEST_F(PgPartitionImpliedQualsTest, SameResultsAsWithoutRemoval) {
       }
     }
   }
-  // Guards against the loop passing without exercising the change.
-  LOG(INFO) << "Plans changed by the GUC: " << changed_plans;
+  // Guards against the loop passing without exercising the change or the partial index.
+  LOG(INFO) << "Plans changed by the GUC: " << changed_plans
+            << ", plans using the partial index: " << partial_index_plans;
   ASSERT_GT(changed_plans, 0);
+  ASSERT_GT(partial_index_plans, 0);
+}
+
+// A partial index on a partition: the partition bound implies p = 1 and the index predicate
+// implies b > 0, so both leave the partial index's list. Both are true for every row the index
+// reads, so a mistake here changes plans, not results, and the plans are what this checks.
+TEST_F(PgPartitionImpliedQualsTest, PartialIndexOnPartition) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreatePartialIndexTable(&conn));
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_OK(conn.Execute("SET enable_bitmapscan = off"));
+
+  const std::string distinct_query = "SELECT DISTINCT a FROM pp WHERE p = 1 AND b > 0 ORDER BY a";
+  const std::string filter_query =
+      "SELECT a, b FROM pp WHERE p = 1 AND a = 3 AND b > 0 AND b < 5 ORDER BY b";
+  const auto expected_distinct = ASSERT_RESULT(conn.FetchRows<int32_t>(distinct_query));
+  const auto expected_filter =
+      ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(filter_query)));
+  ASSERT_OK(SetRemoval(&conn, true));
+
+  // Neither qual is checked, so the scan reads only the index.
+  auto plan = ASSERT_RESULT(GetPlan(&conn, distinct_query));
+  ASSERT_STR_CONTAINS(plan, "Index Only Scan using pp_1_a_partial_idx");
+  ASSERT_STR_NOT_CONTAINS(plan, "Filter");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<int32_t>(distinct_query)), expected_distinct);
+
+  // b < 5 is implied by neither, so it stays a filter.
+  plan = ASSERT_RESULT(GetPlan(&conn, filter_query));
+  ASSERT_STR_CONTAINS(plan, "Index Scan using pp_1_a_partial_idx");
+  ASSERT_STR_CONTAINS(plan, "Index Cond: (a = 3)");
+  ASSERT_STR_CONTAINS(plan, "Storage Filter: (b < 5)");
+  ASSERT_STR_NOT_CONTAINS(plan, "p = 1");
+  ASSERT_EQ(ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(filter_query))), expected_filter);
+
+  // The primary key's list is the one still shared with baserestrictinfo, and keeps p = 1.
+  const std::string pk_query = "SELECT a FROM pp WHERE p = 1 AND k = 8";
+  ASSERT_STR_CONTAINS(
+      ASSERT_RESULT(GetPlan(&conn, pk_query)), "Index Cond: ((k = 8) AND (p = 1))");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(pk_query)), 8);
 }
 
 // A partition-implied qual on an index key column stays an index condition. Here it binds part of
