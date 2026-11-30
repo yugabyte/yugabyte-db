@@ -4382,32 +4382,38 @@ yb_edata_add_arg(YbgError edata, const char *arg)
 		int		star2 = (nstars) > 1 ? va_arg(args, int) : 0; \
 		_type_	value = va_arg(args, _type_); \
 		int		n = (estimated_size); \
-		bool	done = false; \
-		while (!done) \
+		if (n >= MAX_ATTR_LEN - 1) \
 		{ \
-			char	outbuf[n]; \
-			int		actual; \
-			if (nstars == 0) \
-				actual = snprintf(outbuf, n, one_fmt_, value); \
-			else if (nstars == 1) \
-				actual = snprintf(outbuf, n, one_fmt_, star1, value); \
-			else \
-				actual = snprintf(outbuf, n, one_fmt_, star1, star2, value); \
-			if (actual < 0) \
-				return; \
-			if (actual < n) \
+			yb_edata_add_arg(edata, "[argument is too long]"); \
+		} \
+		else \
+		{ \
+			for (;;) \
 			{ \
-				yb_edata_add_arg(edata, outbuf); \
-				done = true; \
-			} \
-			else \
-			{ \
-				if (n >= MAX_ATTR_LEN - 1) \
+				char	outbuf[n]; \
+				int		actual; \
+				if (nstars == 0) \
+					actual = snprintf(outbuf, n, one_fmt_, value); \
+				else if (nstars == 1) \
+					actual = snprintf(outbuf, n, one_fmt_, star1, value); \
+				else \
+					actual = snprintf(outbuf, n, one_fmt_, star1, star2, value); \
+				if (actual < 0) \
+				{ \
+					yb_edata_add_arg(edata, "[bad argument]"); \
+					break; \
+				} \
+				else if (actual < n) \
+				{ \
+					yb_edata_add_arg(edata, outbuf); \
+					break; \
+				} \
+				else if (actual >= MAX_ATTR_LEN - 1) \
 				{ \
 					yb_edata_add_arg(edata, "[argument is too long]"); \
-					done = true; \
+					break; \
 				} \
-				n = Min(Max(2 * n, actual + 1), MAX_ATTR_LEN - 1); \
+				n = actual + 1; \
 			} \
 		} \
 	} while (0)
