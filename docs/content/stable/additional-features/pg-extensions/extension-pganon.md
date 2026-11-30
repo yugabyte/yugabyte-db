@@ -43,6 +43,8 @@ You can customize the following anon parameters:
 | anon.salt | The salt used by pseudonymizing functions. | (empty) |
 | anon.strict_mode | A masking rule can't change the data type of a column. | on |
 | anon.transparent_dynamic_masking | Turns on [dynamic masking](#dynamic-masking). | off |
+| anon.k_anonymity_provider | The security label provider used for k-anonymity. | k_anonymity |
+| anon.static_masking | Turns on the static masking functions. | on |
 
 For more information, refer to [Configuration](https://postgresql-anonymizer.readthedocs.io/en/stable/configure/) in the Anonymizer documentation.
 
@@ -94,7 +96,7 @@ With dynamic masking, roles that you declare as masked see masked values when th
 
 To use dynamic masking:
 
-1. Turn on dynamic masking for the database:
+1. As a superuser, turn on dynamic masking for the database:
 
     ```sql
     ALTER DATABASE <database_name> SET anon.transparent_dynamic_masking TO true;
@@ -121,9 +123,9 @@ To use dynamic masking:
     GRANT SELECT ON ALL TABLES IN SCHEMA anon TO <role_name>;
     ```
 
-Masking rules declared on a table are not applied when a masked role reads the table through a view. To mask data read through a view, declare masking rules on the columns of the view.
+To mask data read through a view, declare masking rules on the view's columns (see [Limitations](#limitations)).
 
-Note that [Backup and restore](../../../manage/backup-restore/) doesn't preserve roles, and will also not restore masked security labels for roles. After a restore, you will need to manually recreate the security labels for roles.
+[Backup and restore](../../../manage/backup-restore/) doesn't preserve roles or their security labels. After a restore, recreate the security labels for roles.
 
 To turn off dynamic masking for a database:
 
@@ -171,7 +173,7 @@ SELECT * FROM people;
  1  | John      | Doe      | 1234567890
 ```
 
-Note how, as dynamic masking is not yet turned on, the data is not masked for the masked user.
+Dynamic masking isn't turned on yet, so the masked role sees the original data.
 
 ```sql
 \c yugabyte yugabyte
@@ -272,6 +274,8 @@ YugabyteDB doesn't support `ALTER EXTENSION anon UPDATE` from v1.3.1 to v3.1.3. 
 
 v3.1.3 removes the v1.3.1 dynamic masking engine, including `anon.start_dynamic_masking()`, `anon.stop_dynamic_masking()`, the masking views, and the `anon.maskschema` and `anon.sourceschema` parameters. Dynamic masking is turned on with `anon.transparent_dynamic_masking` instead.
 
+v3.1.3 keeps all the v1.3.1 masking functions. Besides the dynamic masking functions, it removes only internal functions, such as `anon.hasmask()` and `anon.mask_filters()`. A masking rule that calls a removed function is kept, but a masked role's query on that table fails with `function ... does not exist`. Rewrite such rules during the upgrade.
+
 {{< warning title="Masked roles are not masked during the upgrade" >}}
 From the time you stop dynamic masking until you turn it on again with v3.1.3, masked roles are not masked. They get a permission error, or read the original data if they have `SELECT` on the table. Block masked roles from logging in during this window. Other roles are not affected.
 {{< /warning >}}
@@ -294,6 +298,12 @@ From the time you stop dynamic masking until you turn it on again with v3.1.3, m
     SELECT anon.init();
     ```
 
+1. List the masking rules, and rewrite any rule that calls a function v3.1.3 no longer has:
+
+    ```sql
+    SELECT * FROM anon.user_rules;
+    ```
+
 1. Turn on dynamic masking:
 
     ```sql
@@ -302,7 +312,13 @@ From the time you stop dynamic masking until you turn it on again with v3.1.3, m
 
 1. Grant `SELECT` on the tables to every masked role that didn't have it before, and access to the fake data if your rules use the `anon.fake_*` functions (see [Dynamic masking](#dynamic-masking)). In v1.3.1, masked roles read the masking views, and the views read the tables with their owner's privileges. In v3.1.3, masked roles query the tables directly.
 
-If you upgraded without running `anon.stop_dynamic_masking()` first, it fails after the upgrade with `unrecognized configuration parameter "anon.sourceschema"`, and masked roles still use the v1.3.1 masking views. Undo its work by hand in each database that used dynamic masking:
+    If the masked tables are in a schema other than `public`, also grant the role `USAGE` on that schema. Anonymizer v1.3.1 revoked it when it masked the role, and `anon.stop_dynamic_masking()` doesn't restore it:
+
+    ```sql
+    GRANT USAGE ON SCHEMA <schema_name> TO <role_name>;
+    ```
+
+If you upgraded without first running `anon.stop_dynamic_masking()`, running it after the upgrade fails with `unrecognized configuration parameter "anon.sourceschema"`. Masked roles still use the v1.3.1 masking views. Undo its work manually in each database that used dynamic masking:
 
 1. List the masked roles:
 
@@ -323,11 +339,11 @@ If you upgraded without running `anon.stop_dynamic_masking()` first, it fails af
     DROP SCHEMA mask CASCADE;
     ```
 
-1. Continue from step 3 of the upgrade.
+1. Continue with step 3 (drop and recreate the extension) of [Upgrade from v2025.1, v2025.2, or v2026.1](#upgrade-from-v2025-1-v2025-2-or-v2026-1).
 
-### Upgrade from v2024.2 or earlier
+### Upgrade from v2024.2
 
-A [YSQL major upgrade](../../../manage/ysql-major-upgrade-yugabyted/) refuses to start while Anonymizer v1.x or any of its security labels are installed. The check lists the labels, and writes two files to the upgrade's output directory:
+A YSQL major upgrade (see [YSQL major upgrade](../../../manage/ysql-major-upgrade-yugabyted/) or [manual](../../../manage/ysql-major-upgrade-local/)) refuses to start while Anonymizer v1.x or any of its security labels are installed. The check lists the labels, and writes two files to the upgrade's output directory:
 
 - `anon_security_labels.txt` - statements that remove the labels.
 - `anon_security_labels_restore.txt` - statements that recreate the labels after the upgrade.
@@ -341,9 +357,16 @@ Before the upgrade, in this order:
 Then run the upgrade again. After the upgrade:
 
 1. Run `CREATE EXTENSION anon` in each database, and `SELECT anon.init()` if your rules use the `anon.fake_*` functions.
-1. Rewrite masking rules that call functions v3.1.3 no longer has.
-1. Run the statements in `anon_security_labels_restore.txt`.
+1. In `anon_security_labels_restore.txt`, rewrite any masking rule that calls a function Anonymizer v3.1.3 no longer has (see [Upgrade from Anonymizer 1.x](#upgrade-from-anonymizer-1-x)).
+1. Run the statements in `anon_security_labels_restore.txt`. Labels for a provider other than `anon` need that provider in `anon.masking_policies` (or `anon.k_anonymity_provider`) in `--ysql_pg_conf_csv` on every YB-TServer, as before the upgrade. Otherwise they fail with `security label provider "<name>" is not loaded`.
 1. Grant masked roles `SELECT` on the tables they read and on the fake data (see [Dynamic masking](#dynamic-masking)).
+
+    If the masked tables are in a schema other than `public`, also grant the role `USAGE` on that schema. Anonymizer v1.3.1 revoked it when it masked the role, and `anon.stop_dynamic_masking()` doesn't restore it:
+
+    ```sql
+    GRANT USAGE ON SCHEMA <schema_name> TO <role_name>;
+    ```
+
 1. Turn on dynamic masking with `ALTER DATABASE <database_name> SET anon.transparent_dynamic_masking TO true`.
 
 ## Limitations
