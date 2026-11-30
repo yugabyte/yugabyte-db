@@ -949,6 +949,7 @@ public class UniverseCRUDHandler {
       }
 
       isK8s = c.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes);
+      checkYbdbInbuiltYbcIsK8sOnly(c, c.userIntent);
       c.validate(
           !cloudEnabled,
           isAuthEnforced,
@@ -1534,6 +1535,9 @@ public class UniverseCRUDHandler {
     for (Cluster cluster : taskParams.clusters) {
       validateUserTags(customer, cluster.userIntent);
       GFlagsUtil.validateGFlagValues(cluster.userIntent);
+      // checkTaskParamsForUpdate has rejected clusters the universe doesn't have.
+      checkYbdbInbuiltYbcIsK8sOnly(
+          cluster, u.getUniverseDetails().getClusterByUuid(cluster.uuid).userIntent);
     }
     validateOciInstanceTags(taskParams);
     if (u.isYbcEnabled()) {
@@ -1592,6 +1596,27 @@ public class UniverseCRUDHandler {
         continue;
       }
       GFlagsUtil.validateFipsCompliancy(cluster.userIntent, true);
+    }
+  }
+
+  /**
+   * Inbuilt YBC ships in the Kubernetes DB image. The toggle API that turns it off refuses VM
+   * universes, so on a VM clearing it takes a full-move edit (see V482).
+   *
+   * @param typeIntent the intent to read the provider type from. On edit it is the stored one, as
+   *     the request can omit providerType. An unknown or missing type is let through, as V482
+   *     leaves those alone.
+   */
+  @VisibleForTesting
+  static void checkYbdbInbuiltYbcIsK8sOnly(Cluster cluster, UserIntent typeIntent) {
+    List<Common.CloudType> types = typeIntent.getAllCloudTypes();
+    if (cluster.clusterType == ClusterType.PRIMARY
+        && cluster.userIntent.isUseYbdbInbuiltYbc()
+        && !types.isEmpty()
+        && types.stream()
+            .noneMatch(t -> t == Common.CloudType.kubernetes || t == Common.CloudType.unknown)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "useYbdbInbuiltYbc is supported only for Kubernetes universes.");
     }
   }
 
