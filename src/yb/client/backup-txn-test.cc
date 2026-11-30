@@ -586,8 +586,7 @@ void BackupTxnTest::TestLargeTransactionApplyingOnFollower(ShutdownFollower shut
   ASSERT_OK(WaitForTableIntentsApplied(cluster_.get(), table_->id()));
 
   ASSERT_OK(snapshot_util_->RestoreSnapshot(snapshot_id));
-  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
-      cluster_.get(), kWaitTimeout * kTimeMultiplier, RequireLeaderIsReady::kFalse));
+  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(cluster_.get(), kWaitTimeout * kTimeMultiplier));
 
   // Each replica restores its own checkpoint.
   std::map<TabletId, std::vector<std::pair<std::string, std::vector<std::string>>>> dumps;
