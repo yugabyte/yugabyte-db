@@ -1105,14 +1105,14 @@ TEST_F(PgObjectLocksTestRF1SessionExpiry, QueuedAcquireOfReleasedTxnDoesNotLeakL
       "Wait for the release of the terminated session's txn"));
   thread_holder.JoinAll();
 
+  // Logged once the queued acquire is rejected, or (without the fix) once its fanout completes.
+  google::SetVLOGLevel("object_lock_info_manager", 1);
+  auto acquire_done = RegexWaiterLogSink(
+      Format(".*Finished an in-flight acquire of txn $0.*", txn_b));
   // Frees the lock that txn_b's queued acquire waits for at the master.
   conn_a_committed = true;
   ASSERT_OK(conn_a.Execute("COMMIT"));
-  ASSERT_OK(WaitFor(
-      [this] { return NumWaitingLocksOnMaster() == 0; }, 10s * kTimeMultiplier,
-      "Wait for the queued acquire to resume at the master"));
-  // Give a resumed acquire time to fan out before letting a paused release continue.
-  SleepFor(1s * kTimeMultiplier);
+  ASSERT_OK(acquire_done.WaitFor(10s * kTimeMultiplier));
   resume_release = true;
 
   // The deferred release is relaunched by the master's cleanup poll.

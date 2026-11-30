@@ -25,6 +25,8 @@
 
 #include <google/protobuf/util/message_differencer.h>
 
+#include "yb/client/session.h"
+
 #include "yb/common/common_flags.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/pg_catversions.h"
@@ -105,8 +107,9 @@ TAG_FLAG(object_lock_release_fence_hold_off_lease_periods, advanced);
 DEFINE_RUNTIME_uint64(ysql_ddl_max_object_lock_deadline_secs, 10 * 60,
     "How long the master rejects acquires for a transaction after releasing all its object locks, "
     "when the release doesn't carry the transaction's latest acquire deadline (for instance a "
-    "release done by the DDL verifier). Should be at least the longest deadline a global object "
-    "lock acquire can have.");
+    "release done by the DDL verifier). The master never uses less than the default deadline of "
+    "a global object lock acquire, derived from ysql_client_read_write_timeout_ms or "
+    "client_read_write_timeout_ms, plus a buffer.");
 TAG_FLAG(ysql_ddl_max_object_lock_deadline_secs, advanced);
 
 DEFINE_test_flag(bool, skip_launch_release_request, false,
@@ -234,6 +237,18 @@ Status TxnAlreadyReleasedStatus(const TransactionId& txn_id) {
   return STATUS_FORMAT(
       Expired, "Object locks of transaction $0 were already released, rejecting the acquire",
       txn_id);
+}
+
+// How long to reject acquires for a txn after a release that doesn't carry the txn's latest
+// acquire deadline. A global acquire's deadline is at most the session host's default rpc timeout
+// (YsqlClientReadWriteTimeoutMs plus pggate's pg_client_extra_timeout_ms), so this uses the
+// master's value of the same flags plus a buffer that covers the extra timeout.
+MonoDelta FallbackRejectAcquiresDuration() {
+  constexpr auto kAcquireDeadlineBuffer = 60s;
+  return std::max(
+      MonoDelta::FromSeconds(FLAGS_ysql_ddl_max_object_lock_deadline_secs),
+      MonoDelta::FromMilliseconds(client::YsqlClientReadWriteTimeoutMs()) +
+          MonoDelta(kAcquireDeadlineBuffer));
 }
 
 }  // namespace
@@ -479,7 +494,7 @@ class ObjectLockInfoManager::Impl {
   // reject_acquires_until_ht, and those from an older lease epoch of the session host.
   void CleanupReleasedTxns(const LeaderEpoch& leader_epoch) EXCLUDES(mutex_);
 
-  bool IsTxnReleasedUnlocked(const std::string& session_host_uuid, const TransactionId& txn_id)
+  bool IsTxnReleasedUnlocked(const std::string& session_host_uuid, const std::string& txn_id_str)
       REQUIRES(mutex_);
 
   Status CheckLeaseFence(const TabletServerId& ts_uuid, int64_t instance_seqno)
@@ -1152,7 +1167,7 @@ Status ObjectLockInfoManager::Impl::AddToInProgress(
     const auto txn_id_str = VERIFY_RESULT(FullyDecodeTransactionId(req.txn_id())).ToString();
     const auto reject_until = req.has_max_acquire_deadline_ht()
         ? HybridTime(req.max_acquire_deadline_ht())
-        : clock_->Now().AddSeconds(FLAGS_ysql_ddl_max_object_lock_deadline_secs);
+        : clock_->Now().AddDelta(FallbackRejectAcquiresDuration());
     auto& released_txns = *lock.mutable_data()->pb.mutable_released_txns();
     auto it = released_txns.find(txn_id_str);
     // A record CleanupReleasedTxns would drop right away isn't needed: acquires for the txn are
@@ -1665,24 +1680,26 @@ Status ObjectLockInfoManager::Impl::PopulateHostInfo(
 }
 
 bool ObjectLockInfoManager::Impl::IsTxnReleasedUnlocked(
-    const std::string& session_host_uuid, const TransactionId& txn_id) {
+    const std::string& session_host_uuid, const std::string& txn_id_str) {
   auto it = object_lock_infos_map_.find(session_host_uuid);
   if (it == object_lock_infos_map_.end()) {
     return false;
   }
-  return it->second->LockForRead()->pb.released_txns().contains(txn_id.ToString());
+  return it->second->LockForRead()->pb.released_txns().contains(txn_id_str);
 }
 
 bool ObjectLockInfoManager::Impl::IsTxnReleased(
     const std::string& session_host_uuid, const TransactionId& txn_id) {
+  const auto txn_id_str = txn_id.ToString();
   LockGuard lock(mutex_);
-  return IsTxnReleasedUnlocked(session_host_uuid, txn_id);
+  return IsTxnReleasedUnlocked(session_host_uuid, txn_id_str);
 }
 
 bool ObjectLockInfoManager::Impl::StartAcquireIfNotReleased(
     const std::string& session_host_uuid, const TransactionId& txn_id) {
+  const auto txn_id_str = txn_id.ToString();
   LockGuard lock(mutex_);
-  if (IsTxnReleasedUnlocked(session_host_uuid, txn_id)) {
+  if (IsTxnReleasedUnlocked(session_host_uuid, txn_id_str)) {
     return false;
   }
   ++in_flight_acquires_[txn_id];
@@ -1699,6 +1716,7 @@ void ObjectLockInfoManager::Impl::FinishAcquire(const TransactionId& txn_id) {
   if (--it->second == 0) {
     in_flight_acquires_.erase(it);
   }
+  VLOG(1) << "Finished an in-flight acquire of txn " << txn_id;
 }
 
 bool ObjectLockInfoManager::Impl::HasInFlightAcquires(const TransactionId& txn_id) {
@@ -2915,9 +2933,11 @@ bool UpdateTServer<Req, Resp>::RetryTaskAfterRPCFailure(const Status& status) {
                              << "Ignoring this tserver, rpc status: " << rpc_.status();
     return false;
   }
+  // Fail the task, as HandleResponse does: returning false would complete it with OK, and the
+  // fanout would count this tserver as having acked.
   if (auto s = shared_all_tservers_->CheckCanRetry(); !s.ok()) {
     LOG_WITH_PREFIX(INFO) << "Not retrying after rpc status " << rpc_.status() << ": " << s;
-    return false;
+    TransitionToFailedState(server::MonitoredTaskState::kRunning, s);
   }
   return true;
 }

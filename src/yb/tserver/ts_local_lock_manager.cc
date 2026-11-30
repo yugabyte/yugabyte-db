@@ -947,15 +947,21 @@ void TSLocalLockManager::TrackDeadlineForGlobalAcquire(
   impl_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, apply_after_ht);
 }
 
+HybridTime DeadlineToHybridTime(ClockBase& clock, CoarseTimePoint deadline) {
+  if (deadline == CoarseTimePoint::max()) {
+    return HybridTime::kMax;
+  }
+  return clock.Now().AddMicroseconds(ToMicroseconds(deadline - CoarseMonoClock::Now()));
+}
+
 std::optional<HybridTime> TSLocalLockManager::MaxAcquireDeadlineHtForTxn(
     const TransactionId& txn_id) {
   auto deadline = impl_->MaxDeadlineForTxn(txn_id, std::nullopt /* subtxn_id */);
-  // Unset for no deadline, which the conversion below would overflow. The master then uses its
-  // fallback.
+  // Unset for no deadline, so that the master uses its fallback.
   if (!deadline || *deadline == CoarseTimePoint::max()) {
     return std::nullopt;
   }
-  return clock()->Now().AddMicroseconds(ToMicroseconds(*deadline - CoarseMonoClock::Now()));
+  return DeadlineToHybridTime(*clock(), *deadline);
 }
 
 void TSLocalLockManager::ScheduleReleaseForLostMessages(
