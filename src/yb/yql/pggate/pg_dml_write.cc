@@ -262,42 +262,21 @@ class PackableBindColumn final : public dockv::PackableValue {
 
       case YB_YQL_DATA_TYPE_VECTOR: [[fallthrough]];
       case YB_YQL_DATA_TYPE_BSON: [[fallthrough]];
-      case YB_YQL_DATA_TYPE_BINARY: {
-        char *value;
-        int64_t bytes = type_entity->datum_fixed_size;
-        type_entity->datum_to_yb(datum, &value, &bytes);
+      case YB_YQL_DATA_TYPE_BINARY: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_STRING:
         out->push_back(ValueEntryTypeAsChar::kString);
-        out->append(value, bytes);
+        out->append(Bytes());
         return;
-      }
-
-      case YB_YQL_DATA_TYPE_STRING: {
-        char *value;
-        int64_t bytes = type_entity->datum_fixed_size;
-        type_entity->datum_to_yb(column_->datum, &value, &bytes);
-        if (column_->collation_info.collate_is_valid_non_c) {
-          CHECK(false);
-        } else {
-          out->push_back(ValueEntryTypeAsChar::kString);
-          out->append(value, bytes);
-          return;
-        }
-        break;
-      }
 
       case YB_YQL_DATA_TYPE_BOOL:
         out->push_back(
             DatumAsYb<bool>() ? ValueEntryTypeAsChar::kTrue : ValueEntryTypeAsChar::kFalse);
         return;
 
-      case YB_YQL_DATA_TYPE_DECIMAL: {
-        char* plaintext;
-        type_entity->datum_to_yb(column_->datum, &plaintext, nullptr);
-        util::Decimal yb_decimal(plaintext);
+      case YB_YQL_DATA_TYPE_DECIMAL:
         out->push_back(ValueEntryTypeAsChar::kDecimal);
-        out->append(yb_decimal.EncodeToComparable());
+        out->append(EncodedDecimal());
         return;
-      }
 
       case YB_YQL_DATA_TYPE_GIN_NULL: [[fallthrough]];
       YB_PG_UNSUPPORTED_TYPES_IN_SWITCH:
@@ -331,34 +310,15 @@ class PackableBindColumn final : public dockv::PackableValue {
 
       case YB_YQL_DATA_TYPE_VECTOR: [[fallthrough]];
       case YB_YQL_DATA_TYPE_BSON: [[fallthrough]];
-      case YB_YQL_DATA_TYPE_BINARY: {
-        char *value;
-        int64_t bytes = type_entity->datum_fixed_size;
-        type_entity->datum_to_yb(column_->datum, &value, &bytes);
-        return bytes + 1;
-      }
-
-      case YB_YQL_DATA_TYPE_STRING: {
-        char *value;
-        int64_t bytes = type_entity->datum_fixed_size;
-        type_entity->datum_to_yb(column_->datum, &value, &bytes);
-        if (column_->collation_info.collate_is_valid_non_c) {
-          CHECK(false);
-        } else {
-          return bytes + 1;
-        }
-        break;
-      }
+      case YB_YQL_DATA_TYPE_BINARY: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_STRING:
+        return Bytes().size() + 1;
 
       case YB_YQL_DATA_TYPE_BOOL:
         return 1;
 
-      case YB_YQL_DATA_TYPE_DECIMAL: {
-        char* plaintext;
-        type_entity->datum_to_yb(column_->datum, &plaintext, nullptr);
-        util::Decimal yb_decimal(plaintext);
-        return yb_decimal.EncodeToComparable().size() + 1;
-      }
+      case YB_YQL_DATA_TYPE_DECIMAL:
+        return EncodedDecimal().size() + 1;
 
       case YB_YQL_DATA_TYPE_GIN_NULL: [[fallthrough]];
       YB_PG_UNSUPPORTED_TYPES_IN_SWITCH:
