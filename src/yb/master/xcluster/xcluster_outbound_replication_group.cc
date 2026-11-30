@@ -1035,6 +1035,8 @@ XClusterOutboundReplicationGroup::GetNamespaceInfoForNewTable(
     const NamespaceId& namespace_id) const {
   auto* ns_info = GetNamespaceInfoSafe(lock_result, namespace_id);
   if (ns_info && ns_info->state() == NamespaceInfoPB::FAILED) {
+    VLOG_WITH_PREFIX_AND_FUNC(1) << "Namespace " << namespace_id
+                                 << " is in FAILED state, so new tables are not added to it";
     return nullptr;
   }
   return ns_info;
@@ -1235,8 +1237,14 @@ Status XClusterOutboundReplicationGroup::MarkNewTablesAsCheckpointed(
     return Status::OK();
   }
 
+  const auto stream_id = table_info->stream_id();
   table_info->set_is_checkpointing(false);
-  return Upsert(*lock_result, epoch);
+  RETURN_NOT_OK(Upsert(*lock_result, epoch));
+
+  LOG_WITH_PREFIX(INFO)
+      << "Table " << table_id
+      << " successfully checkpointed for xCluster universe replication with Stream: " << stream_id;
+  return Status::OK();
 }
 
 Status XClusterOutboundReplicationGroup::CreateAndCheckpointStreamsForAnchoredTables(

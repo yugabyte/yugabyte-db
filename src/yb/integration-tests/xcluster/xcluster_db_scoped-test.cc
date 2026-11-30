@@ -1731,7 +1731,10 @@ TEST_F(XClusterDBScopedTest, CreateTable) {
 
 // Tests that a table can still be created in a database whose checkpoint failed.
 TEST_F(XClusterDBScopedTest, CreateTableAfterFailedCheckpoint) {
-  ASSERT_OK(SetUpClusters());
+  MiniClusterOptions opts;
+  opts.num_tablet_servers = 1;
+  ASSERT_OK(InitProducerClusterOnly(opts));
+  ASSERT_OK(CreateYsqlTable(/*idx=*/0, /*num_tablets=*/3, &producer_cluster_));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_inject_replication_index_update_failure) = true;
   ASSERT_NOK_STR_CONTAINS(
       CheckpointReplicationGroup(), "Simulated error when setting the replication index");
