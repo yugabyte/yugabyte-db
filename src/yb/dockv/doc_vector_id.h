@@ -138,7 +138,7 @@ KeyBytes DocVectorMetaValue(Slice table_key_prefix, Slice ybctid, ColumnId colum
 // for the fields that follow, in this order:
 //   0x01, always set: ybctid size (varint), ybctid.
 //   0x02: size of the ybctid prefix that identifies the tenant of the vector (varint).
-//   0x08: hybrid time (8 bytes) and write id (4 bytes) the vector was written at, big endian.
+//   0x04: hybrid time (8 bytes) and write id (4 bytes) the vector was written at, big endian.
 // The ybctid goes first, so it is extractable whatever fields follow. Releases before the tenant
 // flag read only payloads with the ybctid flag alone.
 ValueBuffer DocVectorIndexPayload(

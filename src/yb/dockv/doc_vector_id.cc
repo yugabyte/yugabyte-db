@@ -52,7 +52,7 @@ constexpr const char kDocVectorMetaValueFormatVersion = 0x01;
 // Flags in the first byte of the vector payload, see DocVectorIndexPayload.
 constexpr uint8_t kDocVectorIndexPayloadYbctid = 0x01;
 constexpr uint8_t kDocVectorIndexPayloadTenantPrefix = 0x02;
-constexpr uint8_t kDocVectorIndexPayloadWriteTime = 0x08;
+constexpr uint8_t kDocVectorIndexPayloadWriteTime = 0x04;
 // The hybrid time and the write id of the write time, see DocVectorIndexPayload.
 constexpr size_t kEncodedWriteTimeSize = sizeof(uint64_t) + sizeof(IntraTxnWriteId);
 constexpr uint8_t kDocVectorIndexPayloadKnownFlags =
