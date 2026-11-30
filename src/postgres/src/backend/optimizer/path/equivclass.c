@@ -32,6 +32,7 @@
 #include "optimizer/restrictinfo.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
+
 /* YB includes */
 #include "access/nbtree.h"
 #include "catalog/pg_am.h"
