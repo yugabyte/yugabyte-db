@@ -131,21 +131,29 @@ class EmbeddingsGenerator:
         database (see the insert timing in yugabytedb_vector_store).
         """
         started = time.perf_counter()
-        workers = 1
         if self.embeds_concurrently and len(texts) > 1:
-            workers = min(self.embed_concurrency, len(texts))
             # embed_documents on one text, not embed_query: newer langchain-aws
             # embeds a Cohere query as input_type "search_query", so only
             # embed_documents is sure to give the vectors the sequential path
-            # stores. map() returns them in input order, which chunk ids
-            # depend on. The first error propagates.
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                vectors = list(pool.map(
-                    lambda text: self.embedder.embed_documents([text])[0], texts))
+            # stores.
+            vectors, workers = self._per_text(
+                lambda text: self.embedder.embed_documents([text])[0], texts)
         else:
-            vectors = self.embedder.embed_documents(texts)
+            vectors, workers = self.embedder.embed_documents(texts), 1
         self._log_batch_timing(len(texts), started, workers)
         return vectors
+
+    def _per_text(self, fn, texts):
+        """``fn`` on each text, in input order, and the number of threads used.
+
+        Concurrent when embed_concurrency allows. map() returns results in
+        input order, which chunk ids depend on. The first error propagates.
+        """
+        if self.embeds_concurrently and len(texts) > 1:
+            workers = min(self.embed_concurrency, len(texts))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                return list(pool.map(fn, texts)), workers
+        return [fn(text) for text in texts], 1
 
     def _log_batch_timing(self, count: int, started: float, workers: int) -> None:
         elapsed_ms = (time.perf_counter() - started) * 1000
@@ -166,13 +174,7 @@ class EmbeddingsGenerator:
         if not self.resplits_rejected_texts:
             return [(str(t), v) for t, v in zip(texts, self._embed_batch(texts))]
         started = time.perf_counter()
-        workers = 1
-        if self.embeds_concurrently and len(texts) > 1:
-            workers = min(self.embed_concurrency, len(texts))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                groups = list(pool.map(self._embed_fitting, texts))
-        else:
-            groups = [self._embed_fitting(t) for t in texts]
+        groups, workers = self._per_text(self._embed_fitting, texts)
         rows = [row for group in groups for row in group]
         self._log_batch_timing(len(texts), started, workers)
         return rows
@@ -196,13 +198,15 @@ class EmbeddingsGenerator:
                                      max_chars=max_chars)
             if len(parts) < 2:
                 raise
-            logging.warning(
-                f"Embedding model rejected a {len(text)}-character text at "
-                f"{count} tokens (limit {limit}); embedding it as "
-                f"{len(parts)} parts"
-            )
-            return [row for part in parts
-                    for row in self._embed_fitting(part, depth + 1)]
+        # Outside the except block, so an error from a part is not raised with
+        # this rejection as its __context__.
+        logging.warning(
+            f"Embedding model rejected a {len(text)}-character text at "
+            f"{count} tokens (limit {limit}); embedding it as "
+            f"{len(parts)} parts"
+        )
+        return [row for part in parts
+                for row in self._embed_fitting(part, depth + 1)]
 
     def _bedrock_provider(self) -> str:
         """The model provider as langchain-aws infers it. Newer releases strip
