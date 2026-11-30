@@ -1223,7 +1223,7 @@ Status PgWrapper::Start() {
   proc_->SetEnv("FLAGS_yb_pg_terminate_child_backend",
                 FLAGS_yb_pg_terminate_child_backend ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_backend_oom_score_adj", FLAGS_yb_backend_oom_score_adj);
-  // A promoted AutoFlag keeps its default value, so it is not passed with the non-default flags.
+  // A promoted AutoFlag is still at its default, so SetCommonEnv does not pass it.
   proc_->SetEnv("FLAGS_ysql_use_packed_row_v2", FLAGS_ysql_use_packed_row_v2 ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_webserver_oom_score_adj", FLAGS_yb_webserver_oom_score_adj);
 
