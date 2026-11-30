@@ -16881,8 +16881,8 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 										  tbinfo->reloptions);
 
 		/*
-		 * YB: Colocation backup: preserve implicit tablegroup oid during binary
-		 * upgrade (IsBinaryUpgrade) and backup restore (yb_binary_restore).
+		 * YB: Preserve implicit tablegroup oid for colocated tables during
+		 * binary upgrade (IsBinaryUpgrade) and backup restore (yb_binary_restore).
 		 * Legacy colocated databases skip this step.
 		 */
 		if (is_colocated_database && !is_legacy_colocated_database

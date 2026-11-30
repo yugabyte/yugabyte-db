@@ -1383,7 +1383,7 @@ TEST_F(YBBackupTestColocatedTablesWithTablespaces,
   // Same tablespace as t1 so the index shares t1's implicit tablegroup on the source.
   ASSERT_NO_FATALS(CreateIndex("CREATE INDEX t1_b_idx ON t1 (b) TABLESPACE tsp1"));
 
-  // TuplesOnly: compare OID values only (headers differ across SELECT shapes).
+  // TuplesOnly: compare OID values without headers.
   const auto src_default_oid = ASSERT_RESULT(RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
       "WHERE c.relname = 't_default';",

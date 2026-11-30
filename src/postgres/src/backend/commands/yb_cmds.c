@@ -795,8 +795,6 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 			 * tablespaceId is invalid but a preserved tablegroup OID is set:
 			 * default tablespace, or restore/upgrade without tablespace info.
 			 * Keep colocation via colocation_restore_<oid> (or default).
-			 * Runs for upgrade (IsBinaryUpgrade) and backup restore
-			 * (yb_binary_restore).
 			 */
 			tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
 		}
