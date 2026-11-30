@@ -958,7 +958,7 @@ void TSLocalLockManager::TEST_ConsumePendingSharedLockRequests() {
   impl_->TEST_ConsumePendingSharedLockRequests();
 }
 
-void ReleaseWithRetriesGlobal(
+Status ReleaseWithRetriesGlobal(
     yb::client::YBClient& client, std::weak_ptr<TSLocalLockManager> lock_manager_weak,
     const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id,
     const std::shared_ptr<master::ReleaseObjectLocksGlobalRequestPB>& release_req) {
@@ -968,7 +968,7 @@ void ReleaseWithRetriesGlobal(
   // In such cases, the LocalTServer need not attempt to release the locks.
   // The master will handle the cleanup of global locks for the expired lease epoch(s).
   if (!ptr) {
-    return;
+    return Status::OK();
   }
 
   ptr->ScheduleReleaseForLostMessages(client, lock_manager_weak, txn_id, subtxn_id, release_req);
@@ -986,10 +986,9 @@ void ReleaseWithRetriesGlobal(
     // In the case we aren't able to release the global locks inline, we ignore the error and
     // respond success to the user (giving up on the semantics of subsequent reads fully observing
     // all modified state if the new requested object locks aren't conflicting).
-    WARN_NOT_OK(
-        shared_sync->WaitFor(FLAGS_tserver_yb_client_default_timeout_ms * 1ms),
-        "Not waiting in-line for release of global object locks, falling back to async release.");
+    return shared_sync->WaitFor(FLAGS_tserver_yb_client_default_timeout_ms * 1ms);
   }
+  return Status::OK();
 }
 
 void AcquireObjectLockLocallyWithRetries(

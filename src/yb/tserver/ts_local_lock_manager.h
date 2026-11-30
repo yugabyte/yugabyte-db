@@ -140,7 +140,7 @@ class TSLocalLockManager {
   std::unique_ptr<Impl> impl_;
 };
 
-void ReleaseWithRetriesGlobal(
+Status ReleaseWithRetriesGlobal(
     yb::client::YBClient& client, std::weak_ptr<TSLocalLockManager> lock_manager_weak,
     const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id,
     const std::shared_ptr<master::ReleaseObjectLocksGlobalRequestPB>& release_req);
