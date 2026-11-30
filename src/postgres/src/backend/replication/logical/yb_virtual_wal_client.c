@@ -103,7 +103,6 @@ typedef struct YbUnackedTransactionInfo
 	TransactionId xid;
 	XLogRecPtr	begin_lsn;
 	XLogRecPtr	commit_lsn;
-	/* The client never receives it. See YBCTrackSkippedTransaction. */
 	bool		skipped;
 } YBUnackedTransactionInfo;
 
