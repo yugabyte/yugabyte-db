@@ -1,0 +1,180 @@
+"""DoclingSupervisor against a real child process (MEKO-1393).
+
+The child is tests/fake_docling_child.py: the real request loop with Docling
+replaced by commands, so memory, exits and timeouts are real.
+"""
+
+import os
+import signal
+import sys
+
+import psutil
+import pytest
+
+from pdf_processing.docling_settings import DoclingSettings
+from pdf_processing.docling_supervisor import DoclingSupervisor
+from pdf_processing.errors import (
+    PdfConversionError,
+    PdfConversionMemoryError,
+    PdfConversionTimeoutError,
+    PdfRejectedError,
+)
+
+FAKE_CHILD = os.path.join(os.path.dirname(__file__), "fake_docling_child.py")
+MiB = 1 << 20
+
+
+def settings(**overrides):
+    base = dict(single_pass_max_pages=100, page_range_size=25,
+                queue_max_size=0, isolate=True,
+                conversion_timeout_seconds=30, max_rss_bytes=0,
+                recycle_rss_bytes=0)
+    base.update(overrides)
+    return DoclingSettings(**base)
+
+
+@pytest.fixture
+def make_supervisor():
+    created = []
+
+    def make(**overrides):
+        sup = DoclingSupervisor(settings(**overrides),
+                                child_command=[sys.executable, FAKE_CHILD])
+        created.append(sup)
+        return sup
+
+    yield make
+    for sup in created:
+        sup.stop()
+
+
+@pytest.fixture
+def command(tmp_path):
+    def write(text):
+        path = tmp_path / f"cmd{len(list(tmp_path.iterdir()))}.pdf"
+        path.write_text(text)
+        return str(path)
+    return write
+
+
+def child_pid(sup):
+    return sup._proc.pid if sup._proc and sup._proc.poll() is None else None
+
+
+class TestConvert:
+
+    def test_returns_the_markdown_and_keeps_the_child(self, make_supervisor, command):
+        sup = make_supervisor()
+        assert sup.convert(command("ok # Title"), "a.pdf") == "# Title"
+        pid = child_pid(sup)
+        assert sup.convert(command("ok second"), "b.pdf") == "second"
+        assert child_pid(sup) == pid
+
+    def test_leaves_no_output_file_behind(self, make_supervisor, command, tmp_path,
+                                          monkeypatch):
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        monkeypatch.setenv("TMPDIR", str(out_dir))
+        import tempfile
+        monkeypatch.setattr(tempfile, "tempdir", str(out_dir))
+        sup = make_supervisor()
+        sup.convert(command("ok x"), "a.pdf")
+        with pytest.raises(PdfConversionError):
+            sup.convert(command("raise boom"), "b.pdf")
+        assert list(out_dir.iterdir()) == []
+
+    def test_preflight_rejection_keeps_the_child(self, make_supervisor, command):
+        sup = make_supervisor()
+        sup.convert(command("ok warm"), "a.pdf")
+        pid = child_pid(sup)
+        with pytest.raises(PdfRejectedError, match="password-protected"):
+            sup.convert(command("reject The PDF is password-protected."), "b.pdf")
+        assert child_pid(sup) == pid
+
+    def test_an_error_in_the_child_is_reported_and_the_child_kept(self, make_supervisor,
+                                                                  command):
+        sup = make_supervisor()
+        sup.convert(command("ok warm"), "a.pdf")
+        pid = child_pid(sup)
+        with pytest.raises(PdfConversionError, match="RuntimeError: boom"):
+            sup.convert(command("raise boom"), "b.pdf")
+        assert child_pid(sup) == pid
+
+
+class TestContainment:
+    """A document that goes wrong fails alone, and the next one converts."""
+
+    def test_over_the_memory_budget_kills_the_child_and_fails_the_document(
+            self, make_supervisor, command):
+        # The budget covers the worker too, which here is pytest.
+        own = psutil.Process().memory_info().rss
+        sup = make_supervisor(max_rss_bytes=own + 300 * MiB)
+        sup.convert(command("ok warm"), "a.pdf")
+        pid = child_pid(sup)
+
+        with pytest.raises(PdfConversionMemoryError) as raised:
+            sup.convert(command("hold 600"), "big.pdf")
+        # The watchdog's message, not the one for a kill from outside.
+        assert "needed more than" in str(raised.value)
+        assert "after 1 of 3 pages" in str(raised.value)
+        assert not psutil.pid_exists(pid) or \
+            psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+
+        assert sup.convert(command("ok next"), "c.pdf") == "next"
+        assert child_pid(sup) != pid
+
+    def test_killed_by_the_system_reads_as_out_of_memory(self, make_supervisor, command):
+        sup = make_supervisor()
+        with pytest.raises(PdfConversionMemoryError, match="ran out of memory"):
+            sup.convert(command("sigkill"), "big.pdf")
+        assert sup.convert(command("ok next"), "c.pdf") == "next"
+
+    def test_a_crash_fails_the_document_and_the_next_one_converts(
+            self, make_supervisor, command):
+        sup = make_supervisor()
+        with pytest.raises(PdfConversionError, match="exit code 3"):
+            sup.convert(command("exit 3"), "bad.pdf")
+        assert sup.convert(command("ok next"), "c.pdf") == "next"
+
+    def test_over_the_time_limit_kills_the_child(self, make_supervisor, command):
+        sup = make_supervisor(conversion_timeout_seconds=2)
+        sup.convert(command("ok warm"), "a.pdf")
+        pid = child_pid(sup)
+        with pytest.raises(PdfConversionTimeoutError, match="after 1 of 3 pages"):
+            sup.convert(command("hang"), "slow.pdf")
+        assert sup.convert(command("ok next"), "c.pdf") == "next"
+        assert child_pid(sup) != pid
+
+    def test_a_dead_idle_child_is_replaced(self, make_supervisor, command):
+        sup = make_supervisor()
+        sup.convert(command("ok warm"), "a.pdf")
+        pid = child_pid(sup)
+        os.kill(pid, signal.SIGKILL)
+        sup._proc.wait()
+        assert sup.convert(command("ok next"), "c.pdf") == "next"
+        assert child_pid(sup) != pid
+
+
+class TestRecycle:
+
+    def test_replaced_after_a_document_that_leaves_it_large(
+            self, make_supervisor, command):
+        sup = make_supervisor(recycle_rss_bytes=200 * MiB)
+        assert sup.convert(command("keep 300"), "a.pdf") == "kept"
+        assert sup._proc is None  # stopped; the next convert starts a new one
+        assert sup.convert(command("ok next"), "b.pdf") == "next"
+
+    def test_kept_while_under_the_threshold(self, make_supervisor, command):
+        sup = make_supervisor(recycle_rss_bytes=2048 * MiB)
+        sup.convert(command("ok a"), "a.pdf")
+        pid = child_pid(sup)
+        sup.convert(command("ok b"), "b.pdf")
+        assert child_pid(sup) == pid
+
+
+def test_stop_ends_the_child(make_supervisor, command):
+    sup = make_supervisor()
+    sup.convert(command("ok warm"), "a.pdf")
+    proc = sup._proc
+    sup.stop()
+    assert proc.poll() is not None
