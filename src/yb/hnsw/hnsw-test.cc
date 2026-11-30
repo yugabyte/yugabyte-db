@@ -45,6 +45,7 @@ using namespace yb::size_literals;
 
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(TEST_yb_hnsw_ignore_block_trailers);
+DECLARE_bool(yb_hnsw_keep_new_blocks_in_cache);
 DECLARE_bool(yb_hnsw_write_block_checksums);
 DECLARE_uint64(yb_hnsw_max_block_size);
 
@@ -438,12 +439,35 @@ void YbHnswTest::TestDeletions(size_t num_vectors, CommonPrefix common_prefix) {
     });
   }
   std::ranges::sort(deletions, {}, &vector_index::VectorLSMDeletion::vector_id);
+  // One lookup per pass, as a search keeps one, so the later lookups use the blocks it took.
+  auto check_deletions = [&deletions, &random_vector_id](const YbHnsw& yb_hnsw) {
+    YbHnswDeletionsLookup lookup(yb_hnsw);
+    for (const auto& deletion : deletions) {
+      ASSERT_EQ(ASSERT_RESULT(lookup.Find(deletion.vector_id)), deletion.hybrid_time);
+    }
+    for (size_t i = 0; i != kNumMissing; ++i) {
+      ASSERT_EQ(ASSERT_RESULT(lookup.Find(random_vector_id())), HybridTime::kInvalid);
+    }
+    vector_index::VectorLSMDeletionList read_deletions;
+    ASSERT_OK(yb_hnsw.ForEachDeletion(
+        [&read_deletions](const vector_index::VectorLSMDeletion& deletion) {
+      read_deletions.push_back(deletion);
+      return Status::OK();
+    }));
+    ASSERT_EQ(AsString(read_deletions), AsString(deletions));
+  };
   const auto path = YbHnswPath();
-  {
-    YbHnsw temp(metric_, block_cache_);
-    ASSERT_OK(temp.Import(*index_, path, &payloads_, deletions));
+  // The instance that saved the file builds its blocks from the builder, not from the footer, and
+  // can keep them in the cache.
+  for (auto keep_new_blocks_in_cache : {false, true}) {
+    SCOPED_TRACE(Format("keep_new_blocks_in_cache: $0", keep_new_blocks_in_cache));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_keep_new_blocks_in_cache) = keep_new_blocks_in_cache;
+    YbHnsw imported(metric_, block_cache_);
+    ASSERT_OK(imported.Import(*index_, path, &payloads_, deletions));
+    ASSERT_NO_FATALS(check_deletions(imported));
   }
   ASSERT_OK(yb_hnsw_->Init(path));
+  ASSERT_NO_FATALS(check_deletions(*yb_hnsw_));
   ASSERT_TRUE(ASSERT_RESULT(YbHnswFooterFlags(path)) & kFooterDeletions);
   const auto& header = yb_hnsw_->header();
   ASSERT_EQ(header.num_deletions, deletions.size());
@@ -458,20 +482,6 @@ void YbHnswTest::TestDeletions(size_t num_vectors, CommonPrefix common_prefix) {
     ASSERT_EQ(header.vector_data_block, 0);
     ASSERT_EQ(header.vector_data_amount_per_block, 0);
   }
-
-  for (const auto& deletion : deletions) {
-    ASSERT_EQ(ASSERT_RESULT(yb_hnsw_->FindDeletion(deletion.vector_id)), deletion.hybrid_time);
-  }
-  for (size_t i = 0; i != kNumMissing; ++i) {
-    ASSERT_EQ(ASSERT_RESULT(yb_hnsw_->FindDeletion(random_vector_id())), HybridTime::kInvalid);
-  }
-  vector_index::VectorLSMDeletionList read_deletions;
-  ASSERT_OK(yb_hnsw_->ForEachDeletion(
-      [&read_deletions](const vector_index::VectorLSMDeletion& deletion) {
-    read_deletions.push_back(deletion);
-    return Status::OK();
-  }));
-  ASSERT_EQ(AsString(read_deletions), AsString(deletions));
 
   auto query_vector = RandomVector();
   if (num_vectors) {
@@ -495,8 +505,14 @@ TEST_F(YbHnswTest, DeletionsWithoutVectors) {
 }
 
 // Vector ids which are not random put the deletions into few blocks, and leave the others empty,
-// without trailers too.
+// holding only their trailers.
 TEST_F(YbHnswTest, DeletionsWithCommonPrefix) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_write_block_checksums) = true;
+  TestDeletions(/* num_vectors= */ 100, CommonPrefix::kTrue);
+}
+
+// Likewise, with empty blocks that have no trailers.
+TEST_F(YbHnswTest, DeletionsWithCommonPrefixWithoutChecksums) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_hnsw_write_block_checksums) = false;
   TestDeletions(/* num_vectors= */ 100, CommonPrefix::kTrue);
 }

@@ -410,7 +410,9 @@ class YbHnswBuilder {
     if (deletions_.empty()) {
       return Status::OK();
     }
-    DCHECK(std::ranges::is_sorted(deletions_, {}, &vector_index::VectorLSMDeletion::vector_id));
+    // Unsorted deletions would be left out of their blocks, or break the search in a block.
+    SCHECK(std::ranges::is_sorted(deletions_, {}, &vector_index::VectorLSMDeletion::vector_id),
+           InvalidArgument, "Deletions are not sorted by vector id");
     header_.num_deletions = deletions_.size();
     header_.deletion_bits = VectorIdPrefixBits(
         deletions_.size(), header_.max_block_size / DeletionEntrySize(/* deletion_bits= */ 0));
@@ -428,8 +430,6 @@ class YbHnswBuilder {
         writer.Append<uint64_t>(it->hybrid_time.ToUint64());
       }
     }
-    // Unsorted deletions would leave some of them out of every block.
-    SCHECK(it == deletions_.end(), InvalidArgument, "Deletions are not sorted by vector id");
 
     // The fixed size filter blocks of the regular DB.
     const auto filter_bits = header_.max_block_size * 8;
@@ -1042,18 +1042,42 @@ const Header& YbHnsw::header() const {
   return header_;
 }
 
-Result<HybridTime> YbHnsw::FindDeletion(const vector_index::VectorId& vector_id) const {
+YbHnswDeletionsLookup::YbHnswDeletionsLookup(const YbHnsw& hnsw)
+    : header_(hnsw.header_), file_block_cache_(hnsw.file_block_cache_.get()),
+      filters_(header_.num_deletions ? size_t{1} << header_.deletion_filter_bits : 0) {}
+
+YbHnswDeletionsLookup::~YbHnswDeletionsLookup() {
+  for (size_t prefix = 0; prefix != filters_.size(); ++prefix) {
+    if (filters_[prefix]) {
+      file_block_cache_->Release(header_.deletion_filter_block + prefix);
+    }
+  }
+  for (const auto& [index, data] : data_blocks_) {
+    file_block_cache_->Release(index);
+  }
+}
+
+Result<const std::byte*> YbHnswDeletionsLookup::TakeDataBlock(size_t index) {
+  auto it = data_blocks_.find(index);
+  if (it != data_blocks_.end()) {
+    return it->second;
+  }
+  auto* data = VERIFY_RESULT(file_block_cache_->Take(index));
+  data_blocks_.emplace(index, data);
+  return data;
+}
+
+Result<HybridTime> YbHnswDeletionsLookup::Find(const vector_index::VectorId& vector_id) {
   if (!header_.num_deletions) {
     return HybridTime::kInvalid;
   }
   const auto key = vector_id.AsSlice();
-  const auto filter_block =
-      header_.deletion_filter_block + VectorIdPrefix(key, header_.deletion_filter_bits);
-  auto* filter = VERIFY_RESULT(file_block_cache_->Take(filter_block));
-  auto may_match = rocksdb::FixedSizeFilterKeyMayMatch(
-      Slice(filter, header_.deletion_filter_size), key);
-  file_block_cache_->Release(filter_block);
-  if (!may_match) {
+  const auto filter_prefix = VectorIdPrefix(key, header_.deletion_filter_bits);
+  auto& filter = filters_[filter_prefix];
+  if (!filter) {
+    filter = VERIFY_RESULT(file_block_cache_->Take(header_.deletion_filter_block + filter_prefix));
+  }
+  if (!rocksdb::FixedSizeFilterKeyMayMatch(Slice(filter, header_.deletion_filter_size), key)) {
     return HybridTime::kInvalid;
   }
 
@@ -1064,8 +1088,7 @@ Result<HybridTime> YbHnsw::FindDeletion(const vector_index::VectorId& vector_id)
   }
   const auto suffix = key.WithoutPrefix(header_.deletion_bits / 8);
   const auto entry_size = DeletionEntrySize(header_.deletion_bits);
-  auto* data = VERIFY_RESULT(file_block_cache_->Take(block));
-  auto release = ScopeExit([this, block] { file_block_cache_->Release(block); });
+  auto* data = VERIFY_RESULT(TakeDataBlock(block));
   auto entries = std::views::iota(size_t{0}, block_size / entry_size);
   auto entry_suffix = [data, entry_size, &suffix](size_t entry) {
     return Slice(data + entry * entry_size, suffix.size());

@@ -308,6 +308,11 @@ struct CachedBlock {
 
   void Init(BlockCache& cache_, DataBlock&& context_data, size_t block_end) {
     Init(cache_, context_data.size, block_end);
+    // An empty deletion block without a trailer is never taken, and the cache rejects an entry that
+    // takes no space.
+    if (!size) {
+      return;
+    }
 
     bool has_data;
     {
@@ -322,6 +327,7 @@ struct CachedBlock {
 
   // The caller should call Release only if this succeeds.
   Result<const std::byte*> Take(RandomAccessFile& file, HasBlockTrailers has_trailer) {
+    DCHECK_GT(size, 0);
     cache->metrics().query->Increment();
 
     UniqueLock lock(mutex);
