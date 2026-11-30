@@ -1383,13 +1383,15 @@ TEST_F(YBBackupTestColocatedTablesWithTablespaces,
   // Same tablespace as t1 so the index shares t1's implicit tablegroup on the source.
   ASSERT_NO_FATALS(CreateIndex("CREATE INDEX t1_b_idx ON t1 (b) TABLESPACE tsp1"));
 
-  // Same SELECT shape as the post-restore checks (column header must match).
+  // TuplesOnly: compare OID values only (headers differ across SELECT shapes).
   const auto src_default_oid = ASSERT_RESULT(RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
-      "WHERE c.relname = 't_default';"));
+      "WHERE c.relname = 't_default';",
+      TuplesOnly::kTrue));
   const auto src_t1_tg_oid = ASSERT_RESULT(RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
-      "WHERE c.relname = 't1';"));
+      "WHERE c.relname = 't1';",
+      TuplesOnly::kTrue));
 
   const string backup_dir = GetTempDir("backup_oids");
   ASSERT_OK(RunBackupCommand({"--backup_location", backup_dir,
@@ -1400,27 +1402,27 @@ TEST_F(YBBackupTestColocatedTablesWithTablespaces,
   SetDbName(restore_db_name);
 
   // t_default keeps the source default tablegroup OID.
-  RunPsqlCommand(
+  ASSERT_NO_FATALS(RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
       "WHERE c.relname = 't_default';",
-      src_default_oid);
+      src_default_oid, /* tuples_only */ true));
 
   // Parent table lands in colocation_restore_<source TG OID>.
-  RunPsqlCommand(
+  ASSERT_NO_FATALS(RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
       "WHERE c.relname = 't1';",
-      src_t1_tg_oid);
-  RunPsqlCommand(
+      src_t1_tg_oid, /* tuples_only */ true));
+  ASSERT_NO_FATALS(RunPsqlCommand(
       "SELECT count(*) FROM pg_yb_tablegroup WHERE oid = ("
       "  SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
       "  WHERE c.relname = 't1') AND grpname LIKE 'colocation_restore_%';",
-      " count \n-------\n     1\n(1 row)");
+      "1", /* tuples_only */ true));
 
   // Secondary index shares the restored tablegroup.
-  RunPsqlCommand(
+  ASSERT_NO_FATALS(RunPsqlCommand(
       "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
       "WHERE c.relname = 't1_b_idx';",
-      src_t1_tg_oid);
+      src_t1_tg_oid, /* tuples_only */ true));
 }
 
 // Test backup/restore on a colocated database with tables having unique constraints.
