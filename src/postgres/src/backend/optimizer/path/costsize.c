@@ -112,6 +112,7 @@
 #include "optimizer/yb_merge_scan.h"
 #include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
+#include "utils/builtins.h"
 #include "utils/syscache.h"
 
 
@@ -7157,16 +7158,111 @@ yb_get_ybctid_width(Oid baserel_oid, IndexOptInfo *index, bool is_primary_index)
 }
 
 /*
+ * Width of a bpchar value without its padding, varlena header included: the
+ * one-byte header for a value that fits it, as in a stored tuple.  Removing
+ * the trailing spaces is enough: the value comes from the statistics, which
+ * ANALYZE fills from DocDB, and a bpchar value in DocDB has no trailing
+ * whitespace of any kind (YbDatumToBPChar()).
+ */
+static int
+yb_bpchar_unpadded_width(Datum value)
+{
+	BpChar	   *bpchar = DatumGetBpCharPP(value);
+	int			len = bpchartruelen(VARDATA_ANY(bpchar),
+									VARSIZE_ANY_EXHDR(bpchar));
+
+	return len + (len + VARHDRSZ_SHORT <= VARATT_SHORT_MAX ?
+				  VARHDRSZ_SHORT : VARHDRSZ);
+}
+
+/*
+ * yb_bpchar_unpadded_avg_width
+ *		Average width of a bpchar column's values without their padding.
+ *
+ * A bpchar value is stored and sent without its trailing spaces
+ * (YbDatumToBPChar()), but ANALYZE measures the value padded to the column's
+ * length again, so avg_width, the column's average width from the
+ * statistics, counts the padding.  The statistics hold no unpadded width.
+ * Estimate one from the values they do hold: the most common values weighted
+ * by their frequencies, and the histogram bounds standing in equal shares
+ * for the other non-null values.  Returns avg_width for a column that has
+ * neither, which includes every column whose padded values are wider than
+ * WIDTH_THRESHOLD (analyze.c): ANALYZE keeps no value that wide.  Like
+ * avg_width, the result counts the varlena header.
+ */
+static int32
+yb_bpchar_unpadded_avg_width(PlannerInfo *root, RelOptInfo *baserel,
+							 Oid baserel_oid, AttrNumber attnum,
+							 int32 avg_width)
+{
+	HeapTuple	stats_tuple;
+	AttStatsSlot sslot;
+	double		mcv_frac = 0.0;
+	double		mcv_width = 0.0;	/* sum weighted by frequency */
+	double		hist_frac = 0.0;
+	double		hist_width = 0.0;	/* average */
+	int32		width = avg_width;
+
+	/* Reading the values is costly, so do it once for each column. */
+	if (baserel->yb_bpchar_unpadded_widths == NULL)
+		baserel->yb_bpchar_unpadded_widths =
+			MemoryContextAllocZero(root->planner_cxt,
+								   (baserel->max_attr + 1) * sizeof(int32));
+	else if (baserel->yb_bpchar_unpadded_widths[attnum] > 0)
+		return baserel->yb_bpchar_unpadded_widths[attnum];
+
+	stats_tuple = SearchSysCache3(STATRELATTINH,
+								  ObjectIdGetDatum(baserel_oid),
+								  Int16GetDatum(attnum),
+								  BoolGetDatum(false));
+	if (!HeapTupleIsValid(stats_tuple))
+		return width;
+
+	if (get_attstatsslot(&sslot, stats_tuple, STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+	{
+		for (int i = 0; i < sslot.nvalues && i < sslot.nnumbers; i++)
+		{
+			mcv_frac += sslot.numbers[i];
+			mcv_width += sslot.numbers[i] *
+				yb_bpchar_unpadded_width(sslot.values[i]);
+		}
+		free_attstatsslot(&sslot);
+	}
+
+	if (get_attstatsslot(&sslot, stats_tuple, STATISTIC_KIND_HISTOGRAM,
+						 InvalidOid, ATTSTATSSLOT_VALUES))
+	{
+		if (sslot.nvalues > 0)
+		{
+			Form_pg_statistic stats =
+				(Form_pg_statistic) GETSTRUCT(stats_tuple);
+
+			for (int i = 0; i < sslot.nvalues; i++)
+				hist_width += yb_bpchar_unpadded_width(sslot.values[i]);
+			hist_width /= sslot.nvalues;
+			hist_frac = fmax(1.0 - stats->stanullfrac - mcv_frac, 0.0);
+		}
+		free_attstatsslot(&sslot);
+	}
+
+	ReleaseSysCache(stats_tuple);
+
+	if (mcv_frac + hist_frac > 0.0)
+		width = (int32) rint((mcv_width + hist_frac * hist_width) /
+							 (mcv_frac + hist_frac));
+
+	baserel->yb_bpchar_unpadded_widths[attnum] = width;
+	return width;
+}
+
+/*
  * yb_get_docdb_result_width
  *		Determines width of the result that is transferred from DocDB to pggate.
  *
  * yb_scan_required_attrs() gives the columns that DocDB returns, from the
- * path's target and the local filters.  When none of them uses a column,
- * DocDB returns the ybctid.
- *
- * The scan also fetches the columns of its index conditions, which it may
- * recheck.  TODO(#20956): they are counted here only when the path's target
- * and the local filters use no column.
+ * path's target, the local filters and the index conditions, which the scan
+ * may recheck.  When none of them uses a column, DocDB returns the ybctid.
  */
 static int32
 yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
@@ -7222,8 +7318,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	sources.relid = baserel_oid;
 	sources.targets = path->pathtarget->exprs;
 	sources.local_quals = local_clauses;
-	if (path->pathtarget->width == 0 && local_clauses == NIL)
-		sources.recheck_quals = index_conditions;
+	sources.recheck_quals = index_conditions;
 	if (is_index_only && index_path->indexinfo->yb_num_decoded_pk_cols > 0)
 	{
 		IndexOptInfo *index = index_path->indexinfo;
@@ -7280,6 +7375,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 
 			Form_pg_attribute att = TupleDescAttr(RelationGetDescr(relation),
 												  attnum - 1);
+			int32		avg_width = get_attavgwidth(baserel_oid, attnum);
 
 			if (att->attlen < 0)
 			{
@@ -7288,9 +7384,26 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 				 * prefixes the value with the 8 bytes length.
 				 */
 				result_width += 8;
+
+				/* DocDB sends a bpchar value without its padding. */
+				if (att->atttypid == BPCHAROID)
+					avg_width = yb_bpchar_unpadded_avg_width(root, baserel,
+															 baserel_oid,
+															 attnum,
+															 avg_width);
+
+				/*
+				 * The average width counts the varlena header, which DocDB
+				 * does not send: one byte for a value of up to
+				 * VARATT_SHORT_MAX bytes, as much as the terminator DocDB
+				 * adds to a string, and VARHDRSZ bytes for a longer value.
+				 * Take off the longer header's extra bytes.
+				 */
+				if (att->attlen == -1 && avg_width > VARATT_SHORT_MAX)
+					avg_width -= VARHDRSZ - VARHDRSZ_SHORT;
 			}
 
-			result_width += get_attavgwidth(baserel_oid, attnum);
+			result_width += avg_width;
 		}
 		table_close(relation, NoLock);
 	}
@@ -9776,6 +9889,12 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		}
 	}
 
+	/*
+	 * The scan requests the columns of every index condition, including the
+	 * conditions dropped below (yb_get_docdb_result_width()).
+	 */
+	List	   *all_index_conditions = list_copy(index_conditions);
+
 	bool		yb_exist_conditions_on_all_hash_keys_;
 
 	yb_exist_conditions_on_all_hash_keys_ =
@@ -10191,7 +10310,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 												   true,	/* is_index_path */
 												   is_primary_index,
 												   index_only,
-												   index_conditions,
+												   all_index_conditions,
 												   local_clauses,
 												   baserel, baserel_oid);
 
