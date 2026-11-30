@@ -1208,13 +1208,17 @@ DefineIndex(Oid relationId,
 				 */
 				tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
 			}
-			else if ((yb_binary_restore || IsBinaryUpgrade) &&
-					 OidIsValid(tablegroupId))
+			else if (yb_binary_restore && OidIsValid(tablegroupId))
 			{
 				/*
-				 * Primary Key: tablegroupId is the parent table's group.
-				 * Runs for upgrade (IsBinaryUpgrade) and backup restore
-				 * (yb_binary_restore).
+				 * Backup-restore fallback when no
+				 * binary_upgrade_set_next_tablegroup_oid preamble preserved a
+				 * tablegroup OID (e.g. partition unique-constraint indexes,
+				 * secondary indexes). tablegroupId is already the indexed
+				 * table's group. Not used under IsBinaryUpgrade: on the source
+				 * those indexes land in default when they have no tablespace,
+				 * and upgrade must match that (pg_dump only emits a colocation
+				 * id for the partitioned unique path).
 				 */
 				tablegroup_name = get_tablegroup_name(tablegroupId);
 			}

@@ -632,7 +632,8 @@ get_restore_tablegroup_name(Oid oidSuffix)
  * (yb_binary_restore).
  *
  * Consumes binary_upgrade_next_tablegroup_default.  Clears
- * binary_upgrade_next_tablegroup_oid when the group already exists.
+ * binary_upgrade_next_tablegroup_oid only when the group is found by OID;
+ * name-lookup hits leave it set for the callers to reset.
  * Returns the existing OID, or InvalidOid if the caller must create
  * it under *tablegroup_name.
  */
