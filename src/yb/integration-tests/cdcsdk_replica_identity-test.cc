@@ -1442,5 +1442,91 @@ TEST_F(CDCSDKReplicaIdentityTest, TestBeforeImageForNewlyAddedColumn) {
   }
 }
 
+// A table rewrite creates a new DocDB table. The stream must record the rewritten table's replica
+// identity for it, not the ysql_yb_default_replica_identity default (CHANGE).
+TEST_F(CDCSDKReplicaIdentityTest, ReplicaIdentityPreservedAcrossTableRewrite) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_enable_dynamic_schema_changes) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_truncate_cdcsdk_table) = true;
+  ASSERT_OK(SetUpWithParams(1, 1, false));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id INT PRIMARY KEY, v INT)", kTableName));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY FULL", kTableName));
+  auto table_id = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, kTableName))
+                      .table_id();
+
+  auto stream_id = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+
+  const std::vector<std::string> rewrite_ddls = {
+      Format("ALTER TABLE $0 ADD COLUMN r FLOAT DEFAULT random()", kTableName),
+      Format("ALTER TABLE $0 ALTER COLUMN v TYPE BIGINT", kTableName),
+      Format("ALTER TABLE $0 ADD COLUMN s SERIAL", kTableName),
+      Format("TRUNCATE $0", kTableName),
+  };
+  for (const auto& ddl : rewrite_ddls) {
+    SCOPED_TRACE(ddl);
+    ASSERT_OK(conn.Execute(ddl));
+    auto new_table_id = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, kTableName))
+                            .table_id();
+    ASSERT_NE(new_table_id, table_id);
+    table_id = new_table_id;
+
+    std::optional<PgReplicaIdentity> replica_identity;
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+          const auto& map = resp.stream().replica_identity_map();
+          auto it = map.find(table_id);
+          if (it == map.end()) {
+            return false;
+          }
+          replica_identity = it->second;
+          return true;
+        },
+        MonoDelta::FromSeconds(60), "Rewritten table added to the stream"));
+    ASSERT_EQ(*replica_identity, PgReplicaIdentity::FULL);
+  }
+}
+
+// The yb_default_replica_identity GUC can be set per session, so it can differ from the tserver's
+// ysql_yb_default_replica_identity gflag. A new table's stream entry must follow pg_class.
+TEST_F(CDCSDKReplicaIdentityTest, ReplicaIdentityFromSessionDefaultOnCreateTable) {
+  ASSERT_OK(SetUpWithParams(1, 1, false));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto stream_id = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+
+  struct Case {
+    const char* guc_value;
+    const char* table_name;
+    PgReplicaIdentity expected;
+  };
+  for (const auto& [guc_value, table_name, expected] : {
+           Case{"FULL", "table_full", PgReplicaIdentity::FULL},
+           Case{"DEFAULT", "table_default", PgReplicaIdentity::DEFAULT},
+           Case{"NOTHING", "table_nothing", PgReplicaIdentity::NOTHING}}) {
+    SCOPED_TRACE(guc_value);
+    ASSERT_OK(conn.ExecuteFormat("SET yb_default_replica_identity = '$0'", guc_value));
+    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (id INT PRIMARY KEY, v INT)", table_name));
+    const auto table_id = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, table_name))
+                              .table_id();
+
+    std::optional<PgReplicaIdentity> replica_identity;
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          auto resp = VERIFY_RESULT(GetCDCStream(stream_id));
+          const auto& map = resp.stream().replica_identity_map();
+          auto it = map.find(table_id);
+          if (it == map.end()) {
+            return false;
+          }
+          replica_identity = it->second;
+          return true;
+        },
+        MonoDelta::FromSeconds(60), "New table added to the stream"));
+    ASSERT_EQ(*replica_identity, expected);
+  }
+}
+
 } // namespace cdc
 } // namespace yb

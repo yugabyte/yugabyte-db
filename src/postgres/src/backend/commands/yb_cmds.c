@@ -574,12 +574,17 @@ CreateTableHandleSplitOptions(YbcPgStatement handle, TupleDesc desc,
  * However, during table rewrites, stmt->relation points to the new transient
  * PG relation (named pg_temp_xxxx), but we want to create a DocDB table with
  * the same name as the original PG relation.
+ * replicaIdentity is the relation's pg_class.relreplident; during a table
+ * rewrite that is the rewritten relation's value.  It is stored in the DocDB
+ * table's properties, where CDC streams read it, so it must equal pg_class.
+ * '\0' sends no value and the tserver falls back to the
+ * ysql_yb_default_replica_identity gflag.
  */
 void
 YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 			   Oid relationId, Oid namespaceId, Oid tablegroupId,
 			   Oid colocationId, Oid tablespaceId, Oid relfileNodeId,
-			   Oid oldRelfileNodeId, bool isTruncate)
+			   Oid oldRelfileNodeId, bool isTruncate, char replicaIdentity)
 {
 	bool		is_internal_rewrite = oldRelfileNodeId != InvalidOid;
 
@@ -923,6 +928,10 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 
 	CreateTableAddColumns(handle, desc, primary_key, is_colocated_via_database,
 						  is_tablegroup);
+
+	if (replicaIdentity != '\0')
+		HandleYBStatus(YBCPgCreateTableSetReplicaIdentity(handle,
+														  replicaIdentity));
 
 	if (stmt->partspec != NULL)
 	{

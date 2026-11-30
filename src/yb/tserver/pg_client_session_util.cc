@@ -239,6 +239,22 @@ Status CombineErrorsToStatus(const client::CollectedErrors& errors, const Status
   return errors.empty() ? status : CombineNonEmptyErrorsToStatus(errors, status);
 }
 
+Result<PgReplicaIdentity> GetReplicaIdentityEnumValue(
+    PgReplicaIdentityType replica_identity_proto) {
+  switch (replica_identity_proto) {
+    case DEFAULT:
+      return PgReplicaIdentity::DEFAULT;
+    case FULL:
+      return PgReplicaIdentity::FULL;
+    case NOTHING:
+      return PgReplicaIdentity::NOTHING;
+    case CHANGE:
+      return PgReplicaIdentity::CHANGE;
+    default:
+      RSTATUS_DCHECK(false, InvalidArgument, "Invalid Replica Identity Type");
+  }
+}
+
 void SetFollowerReadTime(ConsistentReadPoint& read_point, uint32_t staleness_ms) {
   read_point.SetReadTime(
       ReadHybridTime::SingleTime(

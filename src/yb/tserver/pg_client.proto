@@ -507,6 +507,10 @@ message PgCreateTableRequestPB {
   // Used to setup the session in case the table is being created in a
   // transaction block with transactional ddl enabled i.e. use_regular_transaction_block is true.
   PgPerformOptionsPB options = 27;
+
+  // The relation's pg_class.relreplident; for a table rewrite or TRUNCATE, the rewritten
+  // relation's. When unset, the tserver uses the ysql_yb_default_replica_identity gflag.
+  PgReplicaIdentityPB replica_identity = 28;
 }
 
 message PgCreateTableResponsePB {

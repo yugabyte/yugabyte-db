@@ -9581,7 +9581,8 @@ YbRelationSetNewRelfileNode(Relation rel, Oid newRelfileNodeId,
 				   InvalidOid, rel->rd_rel->reltablespace,
 				   newRelfileNodeId,
 				   rel->rd_rel->relfilenode,
-				   is_truncate);
+				   is_truncate,
+				   rel->rd_rel->relreplident);
 
 	if (yb_test_fail_table_rewrite_after_creation)
 		elog(ERROR, "Injecting error.");
