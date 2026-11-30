@@ -39,7 +39,8 @@ enum YB_CLI_AUTH_STATUS {
 };
 
 /*
- * Forward a "WARNING" packet as a "FATAL" packet to the client.
+ * Forward a "WARNING" packet as a "FATAL" packet to the client, keeping its
+ * DETAIL and HINT so the client sees what a direct connection would show.
  * WARNING packets are of type KIWI_BE_NOTICE_RESPONSE.
  */
 static int yb_forward_fatal_msg(od_client_t *client,
@@ -48,18 +49,24 @@ static int yb_forward_fatal_msg(od_client_t *client,
 	int rc = 0;
 	kiwi_be_type_t type = *(char *)machine_msg_data(warning_packet);
 	kiwi_fe_error_t fatal_pkt;
+	machine_msg_t *msg;
 
 	if (type != KIWI_BE_NOTICE_RESPONSE)
 		goto errmsg;
 
 	rc = kiwi_fe_read_notice(machine_msg_data(warning_packet),
 				 machine_msg_size(warning_packet), &fatal_pkt);
-	if (rc == -1)
+	if (rc == -1 || fatal_pkt.code == NULL || fatal_pkt.message == NULL)
 		goto errmsg;
 
-	od_frontend_fatal_forward(client, fatal_pkt.code, "%s",
-				  fatal_pkt.message);
-	return 0;
+	msg = kiwi_be_write_error_as(
+		NULL, "FATAL", fatal_pkt.code, fatal_pkt.detail,
+		fatal_pkt.detail ? strlen(fatal_pkt.detail) : 0, fatal_pkt.hint,
+		fatal_pkt.hint ? strlen(fatal_pkt.hint) : 0, fatal_pkt.message,
+		strlen(fatal_pkt.message));
+	if (msg == NULL)
+		return -1;
+	return od_write(&client->io, &msg);
 
 errmsg:
 	od_frontend_fatal(
@@ -841,28 +848,12 @@ int yb_auth_frontend_passthrough(od_client_t *client, od_server_t *server)
 			break;
 		}
 
-		case KIWI_BE_ERROR_RESPONSE: {
-			/*
-			 * The control backend failed after authenticating the client,
-			 * e.g. on an invalid startup parameter. Forward the error to the
-			 * client as FATAL. Physical connection is broken, no need to
-			 * wait for readyForQuery pkt.
-			 */
-			kiwi_fe_error_t error;
-
-			if (kiwi_fe_read_error(machine_msg_data(msg),
-					       machine_msg_size(msg), &error) == 0)
-				od_frontend_fatal_forward(client, error.code, "%s",
-							  error.message);
-			else
-				od_frontend_fatal(
-					client, KIWI_PROTOCOL_VIOLATION,
-					"Error while forwarding the error from the pg_backend.");
+		case KIWI_BE_ERROR_RESPONSE:
+			/* Physical connection is broken, no need to wait for readyForQuery pkt */
 			machine_msg_free(msg);
 			server->offline = 1;
 			yb_discard_guc_batch(&guc_batch);
 			return -1;
-		}
 		default:
 			od_error(
 				&instance->logger, CONTEXT_AUTH_PASSTHROUGH,

@@ -8,6 +8,8 @@ import static org.yb.AssertionWrappers.fail;
 import static org.yb.ysqlconnmgr.PgWireProtocol.*;
 
 import com.google.gson.JsonObject;
+import com.yugabyte.util.PSQLException;
+import com.yugabyte.util.ServerErrorMessage;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.net.InetSocketAddress;
@@ -818,30 +820,75 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
     }
   }
 
-  // An error the control backend raises after authenticating the client reaches the client.
+  // An invalid startup option fails only that logical connection: the client gets the same FATAL,
+  // with its HINT, as on a direct connection, and the same control backend serves the next login
+  // and applies its options.
   @Test
-  public void testStartupOptionErrorAfterAuthReachesClient() throws Exception {
-    Properties props = new Properties();
-    props.put("options", "-c work_mem=invalid");
-    try (Connection connection = getConnectionBuilder()
-             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-             .withUser(TEST_USERNAME)
-             .withPassword(TEST_PASSWORD)
-             .connect(props)) {
-      fail("Connection with an invalid startup option should fail");
-    } catch (SQLException e) {
-      assertTrue("Unexpected error: " + e,
-          e.getMessage().contains("invalid value for parameter \"work_mem\""));
+  public void testInvalidStartupOptionKeepsControlBackend() throws Exception {
+    String memoryUnitsHint =
+        "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".";
+    // {options, expected message, expected hint or null to skip the check}
+    String[][] cases = {
+        {"-c work_mem=invalid", "invalid value for parameter \"work_mem\"", memoryUnitsHint},
+        {"-c no_such_guc=1", "unrecognized configuration parameter \"no_such_guc\"", null},
+        {"-c work_mem", "-c work_mem requires a value", null},
+        {"-e extra", "invalid command-line argument for server process: extra", null},
+        // The WARNING that carries the error must still reach conn mgr.
+        {"-c client_min_messages=error -c work_mem=invalid",
+         "invalid value for parameter \"work_mem\"", memoryUnitsHint},
+    };
+
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+    Set<String> serverIds = new HashSet<>();
+
+    for (String[] testCase : cases) {
+      tailer.skipToEnd();
+      Properties props = new Properties();
+      props.put("options", testCase[0]);
+      try (Connection connection = getConnectionBuilder()
+               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+               .withUser(TEST_USERNAME)
+               .withPassword(TEST_PASSWORD)
+               .connect(props)) {
+        fail("Connection with options '" + testCase[0] + "' should fail");
+      } catch (PSQLException e) {
+        ServerErrorMessage error = e.getServerErrorMessage();
+        assertNotNull("No server error for '" + testCase[0] + "': " + e, error);
+        assertEquals("FATAL", error.getSeverity());
+        assertTrue("Unexpected error for '" + testCase[0] + "': " + e,
+            error.getMessage().contains(testCase[1]));
+        if (testCase[2] != null)
+          assertEquals(testCase[2], error.getHint());
+      }
+      serverIds.add(waitForAuthPassthroughServerId(tailer));
     }
 
+    tailer.skipToEnd();
+    Properties props = new Properties();
+    props.put("options", "-c work_mem=8MB");
     try (Connection connection = getConnectionBuilder()
              .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
              .withUser(TEST_USERNAME)
              .withPassword(TEST_PASSWORD)
-             .connect();
-        Statement statement = connection.createStatement()) {
-      statement.executeQuery("SELECT 1");
+             .connect(props);
+        Statement statement = connection.createStatement();
+        ResultSet rs = statement.executeQuery("SHOW work_mem")) {
+      assertTrue(rs.next());
+      assertEquals("8MB", rs.getString(1));
     }
+    serverIds.add(waitForAuthPassthroughServerId(tailer));
+
+    assertEquals("All auth attempts should use the same control backend", 1, serverIds.size());
+  }
+
+  private static String waitForAuthPassthroughServerId(ConnMgrLogTailer tailer) throws Exception {
+    String logLine = tailer.waitForLogRegex(
+        "\\(yb auth passthrough\\) starting Auth Passthrough", 10, TimeUnit.SECONDS);
+    assertNotNull("Expected auth passthrough log line", logLine);
+    Matcher m =
+        Pattern.compile("\\[\\S+ (\\S+) \\S+\\] \\(yb auth passthrough\\)").matcher(logLine);
+    assertTrue("Could not extract server ID from log line: " + logLine, m.find());
+    return m.group(1);
   }
 
   // Verify that the auth passthrough path emits the expected "connection received"

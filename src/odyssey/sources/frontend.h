@@ -63,22 +63,6 @@ static inline machine_msg_t *od_frontend_fatal_msg(od_client_t *client,
 	return ret;
 }
 
-__attribute__((format(printf, 4, 0)))
-static inline machine_msg_t *od_frontend_fatal_msg_forward(od_client_t *client,
-						   machine_msg_t *stream,
-						   char *code, char *fmt,
-						   va_list args)
-{
-	char *msg = malloc(yb_max_query_size + 1);
-	if (msg == NULL)
-		return NULL;
-	msg[yb_max_query_size] = '\0';
-	int msg_len = od_vsnprintf(msg, yb_max_query_size, fmt, args);
-	machine_msg_t *ret = kiwi_be_write_error_fatal(stream, code, msg, msg_len);
-	free(msg);
-	return ret;
-}
-
 __attribute__((format(printf, 4, 5)))
 static inline machine_msg_t *od_frontend_errorf(od_client_t *client,
 						machine_msg_t *stream,
@@ -129,8 +113,6 @@ int od_frontend_info(od_client_t *, char *, ...)
 int od_frontend_error(od_client_t *, char *, char *, ...)
 	__attribute__((format(printf, 3, 4)));
 int od_frontend_fatal(od_client_t *, char *, char *, ...)
-	__attribute__((format(printf, 3, 4)));
-int od_frontend_fatal_forward(od_client_t *, char *, char *, ...)
 	__attribute__((format(printf, 3, 4)));
 void od_frontend(void *);
 extern int yb_execute_on_control_connection(od_client_t *,
