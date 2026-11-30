@@ -1142,8 +1142,8 @@ class YsqlMajorUpgradeColocatedTablespacesTest : public YsqlMajorUpgradeTest {
 TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
   constexpr auto kDbName = "restore_colocated_db";
   // OIDs above FirstNormalObjectId; distinct from whatever default already has.
-  constexpr uint32_t kRestoreTgOid = 21001;
-  constexpr uint32_t kRestoreTgOid2 = 21002;
+  constexpr uint32_t kTgOid1 = 21001;
+  constexpr uint32_t kTgOid2 = 21002;
   constexpr uint32_t kDefaultTgOid = 21003;
 
   ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)));
@@ -1153,20 +1153,32 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
     // (via set_next below). The upgrade under test then must keep them.
     ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
 
+    // Under yb_binary_restore, CREATE TABLE needs next pg_type + array OIDs.
+    uint32_t next_type_oid = 23000;
+    auto set_next_table_type_oids = [&]() -> Status {
+      RETURN_NOT_OK(conn.FetchFormat(
+          "SELECT binary_upgrade_set_next_pg_type_oid($0)", next_type_oid++));
+      RETURN_NOT_OK(conn.FetchFormat(
+          "SELECT binary_upgrade_set_next_array_pg_type_oid($0)", next_type_oid++));
+      return Status::OK();
+    };
+
     // Non-default restore group + secondary index pinned to the same OID.
-    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreTgOid));
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid1));
+    ASSERT_OK(set_next_table_type_oids());
     ASSERT_OK(conn.Execute("CREATE TABLE t1 (k int PRIMARY KEY, v int)"));
-    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreTgOid));
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid1));
     ASSERT_OK(conn.Execute("CREATE INDEX t1_v_idx ON t1 (v)"));
 
     // Second restore group.
-    ASSERT_OK(conn.FetchFormat(
-        "SELECT binary_upgrade_set_next_tablegroup_oid($0)", kRestoreTgOid2));
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid2));
+    ASSERT_OK(set_next_table_type_oids());
     ASSERT_OK(conn.Execute("CREATE TABLE t2 (k int PRIMARY KEY, v int)"));
 
     // Default with preserved OID.
     ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kDefaultTgOid));
     ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+    ASSERT_OK(set_next_table_type_oids());
     ASSERT_OK(conn.Execute("CREATE TABLE t_def (k int PRIMARY KEY, v int)"));
 
     ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 10), (2, 20)"));
@@ -1180,15 +1192,15 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
     // Catalog still has default + colocation_restore_* with the same OIDs.
     auto groups = ASSERT_RESULT(conn.FetchAllAsString(
         "SELECT oid, grpname FROM pg_yb_tablegroup ORDER BY oid"));
-    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kRestoreTgOid));
-    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kRestoreTgOid2));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kTgOid1));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kTgOid2));
     ASSERT_STR_CONTAINS(groups, Format("$0, default", kDefaultTgOid));
 
     // Relation -> OID mapping: default pin and secondary index.
-    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1")), kRestoreTgOid);
-    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t2")), kRestoreTgOid2);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1")), kTgOid1);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t2")), kTgOid2);
     ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_def")), kDefaultTgOid);
-    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_v_idx")), kRestoreTgOid);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_v_idx")), kTgOid1);
 
     // Read/write on colocation_restore_* tables after Finalize.
     ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 30)"));
