@@ -43,8 +43,8 @@ public class SnapshotCleanup {
   public static final Set<State> RESTORE_STATES =
       Sets.immutableEnumSet(State.RESTORED, State.RESTORING, State.DELETING);
 
-  // Snapshot times use the DB clock; the pass start and task create times use YBA's. Allows for YBA
-  // running ahead.
+  // Snapshot times use the DB clock; the pass start and task create times use YBA's. Allows YBA to
+  // run up to this far ahead; with more skew, a snapshot taken early in the pass can be deleted.
   @VisibleForTesting static final long CLOCK_SKEW_MARGIN_MS = TimeUnit.MINUTES.toMillis(1);
 
   // Tasks that hold a snapshot while running and are resumed after a YBA restart.
@@ -213,7 +213,10 @@ public class SnapshotCleanup {
                                 }
                               });
                         } catch (Exception e) {
-                          LOG.error("Got error while deleting snapshots during Platform start.");
+                          LOG.error(
+                              "Got error while deleting snapshots on universe {}: {}",
+                              universe.getUniverseUUID(),
+                              e.getMessage());
                         }
                       });
             });
