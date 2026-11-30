@@ -1,12 +1,11 @@
 import { useMemo, useRef, useState } from 'react';
 import { AxiosError } from 'axios';
 import { Controller, useForm, useWatch } from 'react-hook-form';
-import { toast } from 'react-toastify';
 import { useTranslation } from 'react-i18next';
 import { mui } from '@yugabyte-ui-library/core';
 
 import { Universe } from '@app/redesign/features/universe/universe-form/utils/dto';
-import { RBAC_ERR_MSG_NO_PERM } from '@app/redesign/features/rbac/common/validator/ValidatorUtils';
+import { useYBToast } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { handleServerError } from '@app/utils/errorHandlingUtils';
 import CloseLargeIcon from '@app/redesign/assets/approved/close-large.svg';
 import LogoYugabyteIcon from '@app/redesign/assets/approved/logo-yugabyte.svg';
@@ -137,6 +136,7 @@ export const CreateSupportBundlePage = ({
   const estimate = useSupportBundleEstimate(universeUuid, estimateSpec);
   const summary = estimate.data ? summarizeEstimate(estimate.data) : null;
   const createBundle = useCreateSupportBundleV2(universeUuid);
+  const toast = useYBToast();
 
   const selectedComponents = getSelectedComponents(values, context);
   const selectedCategories = categories.filter((category) =>
@@ -178,7 +178,7 @@ export const CreateSupportBundlePage = ({
       },
       onError: (error) => {
         if ((error as AxiosError).response?.status === 403) {
-          toast.error(RBAC_ERR_MSG_NO_PERM, { autoClose: 3000 });
+          toast.error(t('createForbidden'));
           return;
         }
         handleServerError(error as AxiosError, { customErrorLabel: t('createFailed') });

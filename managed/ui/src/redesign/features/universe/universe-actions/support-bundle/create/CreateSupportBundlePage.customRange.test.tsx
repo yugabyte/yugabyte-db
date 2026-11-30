@@ -5,6 +5,7 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import { YBThemeProvider, yba } from '@yugabyte-ui-library/core';
 
+import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { Universe } from '@app/redesign/features/universe/universe-form/utils/dto';
 import en from '@app/translations/en.json';
 
@@ -46,7 +47,8 @@ const api = vi.hoisted(() => ({
   deleteSupportBundle: vi.fn()
 }));
 vi.mock('@app/v2/api/support-bundle/support-bundle', () => api);
-vi.mock('@app/redesign/helpers/DateUtils', () => ({
+vi.mock('@app/redesign/helpers/DateUtils', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   YBTimeFormats: { YB_LONG_DATETIME: 'long' },
   ybFormatDate: () => 'Jul 26, 2026'
 }));
@@ -70,12 +72,14 @@ const renderPage = () => {
   render(
     <YBThemeProvider theme={yba.ybaTheme}>
       <QueryClientProvider client={queryClient}>
-        <CreateSupportBundlePage
-          universe={universe}
-          context={VM_CONTEXT}
-          onClose={vi.fn()}
-          onCreated={onCreated}
-        />
+        <YBToastProvider>
+          <CreateSupportBundlePage
+            universe={universe}
+            context={VM_CONTEXT}
+            onClose={vi.fn()}
+            onCreated={onCreated}
+          />
+        </YBToastProvider>
       </QueryClientProvider>
     </YBThemeProvider>
   );
