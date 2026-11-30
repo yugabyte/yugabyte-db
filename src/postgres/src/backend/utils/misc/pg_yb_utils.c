@@ -2535,7 +2535,7 @@ bool		yb_test_invalidate_relcache_in_planner = false;
 
 bool		yb_test_fail_next_inc_catalog_version = false;
 
-double		yb_test_ybgin_disable_cost_factor = 2.0;
+int			yb_test_ybgin_unsupported_disabled_nodes = 2;
 
 char	   *yb_test_block_index_phase = "";
 

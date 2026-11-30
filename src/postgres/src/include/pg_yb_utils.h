@@ -871,11 +871,13 @@ extern bool yb_test_invalidate_relcache_in_planner;
 extern bool yb_test_fail_next_inc_catalog_version;
 
 /*
- * This number times disable_cost is the index cost of some ybgin index scans
- * that ybgin cannot execute.  Unless it is 0, such a scan also counts as a
- * disabled node.
+ * Number of disabled nodes that a ybgin index scan adds to its path when cost
+ * estimation finds that ybgin cannot execute the scan (#7850).  The default of
+ * 2 ranks such a path below any path with only one disabled node, such as a
+ * seq scan with enable_seqscan off, whatever the costs.  Tests set 0 to force
+ * such scans.
  */
-extern double yb_test_ybgin_disable_cost_factor;
+extern int	yb_test_ybgin_unsupported_disabled_nodes;
 
 /*
  * Block the given index creation phase.

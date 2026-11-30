@@ -298,9 +298,6 @@ static Selectivity yb_cmp_selectivity(PlannerInfo *root, Oid opfamily,
 									  Oid collation, int cmpstrategy,
 									  Node *var, Oid vartype, Const *bound);
 static int	yb_scansel_cmpstrategy(bool isgt, bool end_fraction, bool strict);
-static void yb_cost_unsupported_ybgin_scan(IndexPath *path,
-										   Cost *indexStartupCost,
-										   Cost *indexTotalCost);
 static Selectivity yb_bounded_cmp_selectivity(PlannerInfo *root,
 											  Oid opfamily,
 											  Oid collation,
@@ -8846,8 +8843,8 @@ gincost_pattern(IndexOptInfo *index, int indexcol,
 		 * TODO(#7850): for ybgin, non-default search mode queries aren't
 		 * supported yet.
 		 *
-		 * Piggyback on attHasFullScan, which the caller costs with
-		 * yb_cost_unsupported_ybgin_scan.
+		 * Piggyback on attHasFullScan, so that the caller treats the scan as a
+		 * full scan, which ybgin does not support either.
 		 */
 		counts->attHasFullScan[indexcol] = true;
 		return true;
@@ -9097,12 +9094,7 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		 * TODO(#7850): for ybgin, queries using multiple scan keys aren't
 		 * supported yet.
 		 */
-		yb_cost_unsupported_ybgin_scan(path, indexStartupCost,
-									   indexTotalCost);
-		*indexSelectivity = 0;
-		*indexCorrelation = 0.0;
-		*indexPages = 0;
-		return;
+		path->path.disabled_nodes += yb_test_ybgin_unsupported_disabled_nodes;
 	}
 
 	/*
@@ -9282,13 +9274,9 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		{
 			/*
 			 * TODO(#7850): for ybgin, full scan is not supported.
-			 *
-			 * indexSelectivity and indexCorrelation are already set above.
 			 */
-			yb_cost_unsupported_ybgin_scan(path, indexStartupCost,
-										   indexTotalCost);
-			*indexPages = 0;
-			return;
+			path->path.disabled_nodes +=
+				yb_test_ybgin_unsupported_disabled_nodes;
 		}
 
 		/*
@@ -10251,22 +10239,4 @@ yb_adjust_scansel_for_restrictions(PlannerInfo *root, Oid collation,
 	}
 
 	return conditioned;
-}
-
-/*
- * Cost a ybgin scan that ybgin cannot execute yet (#7850).  The planner
- * compares disabled node counts before costs, so the scan also counts as a
- * disabled node, unless yb_test_ybgin_disable_cost_factor is 0, which lets
- * tests force the scan.
- *
- * TODO(#39306): add the penalty to the GIN estimate instead of replacing it.
- */
-static void
-yb_cost_unsupported_ybgin_scan(IndexPath *path, Cost *indexStartupCost,
-							   Cost *indexTotalCost)
-{
-	*indexStartupCost = *indexTotalCost =
-		yb_test_ybgin_disable_cost_factor * disable_cost;
-	if (yb_test_ybgin_disable_cost_factor != 0)
-		path->path.disabled_nodes = 1;
 }

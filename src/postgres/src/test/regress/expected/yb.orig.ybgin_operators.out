@@ -14,7 +14,7 @@
 \set explain 'EXPLAIN (costs off)'
 -- Always choose index scan.
 SET enable_seqscan = off;
-SET yb_test_ybgin_disable_cost_factor = 0;
+SET yb_test_ybgin_unsupported_disabled_nodes = 0;
 --
 -- jsonb_ops
 --

@@ -10,9 +10,9 @@
 \set explain 'EXPLAIN (costs off)'
 
 SET enable_seqscan = off;
-SHOW yb_test_ybgin_disable_cost_factor;
+SHOW yb_test_ybgin_unsupported_disabled_nodes;
 \set Q1
-\set Q2 '/*+SET(yb_test_ybgin_disable_cost_factor 0)*/'
+\set Q2 '/*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/'
 
 -- Given what is currently supported, these queries would fail, so they should
 -- use sequential scan.

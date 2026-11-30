@@ -87,7 +87,7 @@ ALTER TABLE test_tsvector SET (parallel_workers = 2);
 CREATE INDEX wowidx ON test_tsvector USING gin (a);
 
 SET enable_seqscan=OFF;
-SET yb_test_ybgin_disable_cost_factor = 0; -- YB: enable_seqscan=OFF is not enough to force index scan
+SET yb_test_ybgin_unsupported_disabled_nodes = 0; -- YB: enable_seqscan=OFF is not enough to force index scan
 -- GIN only supports bitmapscan, so no need to test plain indexscan
 -- YB note: ybgin is the opposite: it supports indexscan, not bitmapscan
 
@@ -127,7 +127,7 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM test_tsvector WHERE a @@ 'wr' AND a @@ '!qh';
 SELECT count(*) FROM test_tsvector WHERE a @@ 'wr' AND a @@ '!qh';
 
-RESET yb_test_ybgin_disable_cost_factor;
+RESET yb_test_ybgin_unsupported_disabled_nodes;
 RESET enable_seqscan;
 
 INSERT INTO test_tsvector VALUES ('???', 'DFG:1A,2B,6C,10 FGH');
