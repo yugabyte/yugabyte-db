@@ -522,7 +522,7 @@ func TestInstallFile(t *testing.T) {
 	dir := t.TempDir()
 	tpl, dest, target := filepath.Join(dir, "t.j2"), filepath.Join(dir, "unit"), dir+"/target"
 	err := os.WriteFile(tpl, []byte("ExecStart={{ cmd }}\n"), 0644)
-	if err != nil || os.Symlink(target, dest) != nil {
+	if err != nil || os.Mkdir(target, 0755) != nil || os.Symlink(target, dest) != nil {
 		t.Fatal("Could not set up the test")
 	}
 	ctx, values := context.Background(), map[string]any{"cmd": "run"}
@@ -534,11 +534,14 @@ func TestInstallFile(t *testing.T) {
 		info.Mode().Perm() != 0600 || string(data) != "ExecStart=run" {
 		t.Fatalf("Expected a regular 0600 file holding ExecStart=run at %s, got %v", dest, info)
 	}
-	if _, err := os.Lstat(target); !os.IsNotExist(err) {
-		t.Fatalf("Expected nothing written through the link, got %v", err)
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("Expected nothing written through the link, got %v %v", entries, err)
 	}
 	if InstallFile(ctx, map[string]any{}, tpl, dest, 0600, "", false) == nil {
 		t.Fatal("Expected a missing variable to fail")
+	}
+	if InstallFile(ctx, values, tpl, target, 0600, "", false) == nil {
+		t.Fatal("Expected a directory at the destination to fail")
 	}
 }
 

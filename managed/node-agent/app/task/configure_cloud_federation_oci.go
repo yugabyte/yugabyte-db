@@ -204,7 +204,9 @@ func (h *ConfigureCloudFederation) installOciRefresher(
 	return module.ControlSystemdService(ctx, h.username, ociTokenTimerName, "restart", h.logOut)
 }
 
-// removeOciRefresher stops and removes the refresher, if installed.
+// removeOciRefresher stops and removes the refresher, if installed. The units are deleted by the
+// DB user (with sudo at system level), so a root node-agent never unlinks through the user's
+// directories.
 func (h *ConfigureCloudFederation) removeOciRefresher(ctx context.Context) error {
 	if !h.ociRefresherPresent() {
 		return nil
@@ -213,34 +215,28 @@ func (h *ConfigureCloudFederation) removeOciRefresher(ctx context.Context) error
 	if err != nil {
 		return err
 	}
-	var systemPaths []string
+	var paths []string
 	// The timer first, so it cannot restart the service.
 	for _, name := range []string{ociTokenTimerName, ociTokenServiceName} {
 		path := filepath.Join(unitDir, name)
 		if !federationPathExists(path) {
 			continue
 		}
-		// A system-level unit is deleted with sudo below.
-		toRemove := ""
-		if isUser {
-			toRemove = path
-		} else {
-			systemPaths = append(systemPaths, shellSingleQuote(path))
-		}
-		if err := module.DisableSystemdService(
-			ctx, h.username, name, toRemove, h.logOut); err != nil {
+		paths = append(paths, shellSingleQuote(path))
+		if err := module.DisableSystemdService(ctx, h.username, name, "", h.logOut); err != nil {
 			return err
 		}
 	}
-	if len(systemPaths) == 0 {
-		return nil
+	sudo, systemctl := "sudo ", "sudo systemctl"
+	if isUser {
+		sudo, systemctl = "", "systemctl --user"
 	}
 	_, err = module.RunShellStepsWithRetry(ctx, module.SystemdBackOff, h.username, []struct {
 		Desc string
 		Cmd  string
 	}{
-		{"oci-token-remove-units", "sudo rm -f " + strings.Join(systemPaths, " ")},
-		{"oci-token-daemon-reload", "sudo systemctl daemon-reload"},
+		{"oci-token-remove-units", sudo + "rm -f " + strings.Join(paths, " ")},
+		{"oci-token-daemon-reload", systemctl + " daemon-reload"},
 	}, h.logOut)
 	return err
 }

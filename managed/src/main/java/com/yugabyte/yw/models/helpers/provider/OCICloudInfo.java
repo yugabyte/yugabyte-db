@@ -145,7 +145,7 @@ public class OCICloudInfo implements CloudInfoInterface {
               + " the DB nodes exchange their instance principal at, for example"
               + " https://idcs-<id>.identity.oraclecloud.com. Required when federated IAM is"
               + " enabled.")
-  @EditableInUseProvider(name = "OCI identity domain URL", allowed = false)
+  @EditableInUseProvider(name = "OCI identity domain URL", allowed = true)
   public String ociIdentityDomainUrl;
 
   @Override

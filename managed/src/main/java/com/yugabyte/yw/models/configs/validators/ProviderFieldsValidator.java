@@ -70,9 +70,9 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
   /**
    * Validates every configured cross-cloud federation target on its own: a provider may carry
    * several, and having one usable entry does not excuse a malformed other. Shared by every
-   * provider type so the same payload is accepted or rejected identically whichever cloud it is
-   * attached to. Validating at save keeps a malformed value from failing later on every node in
-   * ManageCloudFederation.
+   * provider type: AWS, GCP and on-prem judge the same payload identically, while OCI also rejects
+   * targets its nodes cannot reach and needs an identity domain URL. Validating at save keeps a
+   * malformed value from failing later on every node in ManageCloudFederation.
    *
    * <p>Reads the raw configured targets rather than {@link
    * CloudInfoInterface#getCrossCloudFederationTargets}, which filters unusable entries out - that

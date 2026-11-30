@@ -188,9 +188,10 @@ func CopyFile(
 }
 
 // installFileScript writes stdin to $1 with mode $2. It reads the inherited fd: a user cannot reopen
-// a root node-agent's pipe as /dev/stdin. The rename replaces a link at $1 instead of following it.
+// a root node-agent's pipe as /dev/stdin. mv -T renames onto $1 itself: it replaces a link there
+// instead of following it, and fails on a directory.
 const installFileScript = `t=$(mktemp "$1.XXXXXX") || exit 1
-if cat >"$t" && chmod "$2" "$t" && mv -f "$t" "$1"; then exit 0; fi
+if cat >"$t" && chmod "$2" "$t" && mv -fT "$t" "$1"; then exit 0; fi
 rm -f "$t"
 exit 1`
 
