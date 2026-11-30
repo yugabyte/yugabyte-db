@@ -570,6 +570,39 @@ message SysHistoryRetentionPinEntryPB {
   optional fixed64 ysql_oldest_pinned_read_time = 1;
 }
 
+// Records an ALTER PUBLICATION ... ADD TABLE / SET TABLE, from the moment its master RPC starts
+// until the master knows whether the DDL's transaction committed. The master acts before the
+// commit (such as setting barriers on relevant tables, adding them in relevant streams and
+// creating cdc_state table entries for them), so it is this record, not the DDL, that says what to
+// take back if the transaction aborts.
+// It is to be noted that with current implementation it is enforced that there is one record per
+// publication.
+message SysCdcsdkPublicationDdlStateEntryPB {
+  // Tables from the DDL which need to be added in corresponding stream.
+  message StreamTablesToAddPB {
+    optional bytes stream_id = 1;
+    repeated string table_id = 2;
+  }
+
+  enum State {
+    UNKNOWN = 0;
+    // The master RPC is still running, or ran on an earlier master leader and never finished.
+    IN_PROGRESS = 1;
+    // The DDL will not commit, and the background cleanup has yet to undo its changes.
+    ABORTED = 2;
+    // The master RPC finished, and the DDL's transaction has yet to commit or abort.
+    AWAITING_COMMIT = 3;
+  }
+
+  optional string namespace_id = 1;
+  optional string publication_name = 2;
+  repeated StreamTablesToAddPB stream_tables_to_add = 3;
+  optional State state = 4 [default = IN_PROGRESS];
+  optional TransactionMetadataPB transaction = 5;
+  // Tables this DDL added to the publication.
+  repeated string table_id_to_add = 6;
+}
+
 // The data part of a SysRowEntry in the sys.catalog table for Redis Config.
 message SysRedisConfigEntryPB {
   optional string key = 1;
@@ -778,7 +811,7 @@ message SysCDCStreamEntryPB {
   // Signifies the stream whose table set is governed by the publication named in
   // cdcsdk_ysql_bound_publication_name.
   // Set at creation for streams created with a bound publication while feature flag
-  // cdcsdk_enable_publication_scoped_replication_slots is enabled.
+  // TEST_cdcsdk_enable_publication_scoped_replication_slots is enabled.
   // It is false for streams created before the feature (including pre-upgrade streams, where this
   // field is absent), with feature flag off, or without a publication.
   optional bool cdcsdk_ysql_publications_bound_stream = 20 [default = false];
@@ -796,8 +829,22 @@ message SysCDCStreamEntryPB {
   // again on purpose (indexes after their backfill) are only recorded by that later checkpoint.
   optional XClusterStreamBootstrapInfoPB xcluster_bootstrap_info = 23;
 
+  // Set on a pub-refresh logical replication stream that is being prepared for conversion to an
+  // implicit stream. The retention barrier set on the sys catalog tablet for it is at or before
+  // this time. The virtual WAL ships no change committed after it until the conversion, so no
+  // change is shipped both before the conversion and after it, with different LSNs.
+  optional fixed64 cdcsdk_implicit_conversion_barrier_ht = 24;
+
+  // A paused stream can't be streamed. Set once the slot's restart time reaches the barrier time,
+  // and cleared when the stream is converted or released.
+  optional bool cdcsdk_paused_for_upgrade = 25 [default = false];
+
+  // Set on a replication slot that doesn't have barriers set on the sys catalog, and therefore
+  // can't be used with transactional DDL.
+  optional bool cdcsdk_unusable_with_transactional_ddl = 26 [default = false];
+
   // Set once the changes of the stream are written to the CDC table of its database.
-  optional CdcTablePolledTablesPB cdc_table_polled_tables = 24;
+  optional CdcTablePolledTablesPB cdc_table_polled_tables = 27;
 }
 
 // A table that the CDC table pollers poll, because some publication has it.

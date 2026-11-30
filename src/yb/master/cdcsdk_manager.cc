@@ -44,6 +44,7 @@
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 
 DEFINE_test_flag(bool, cdcsdk_skip_processing_dynamic_table_addition, false,
     "Skip finding unprocessed tables for cdcsdk streams");
@@ -781,6 +782,13 @@ void CdcsdkManager::RunBgTasks(const LeaderEpoch& epoch) {
                                      "ineligible tables from cdc_state table: "
                                   << s.ToString();
     }
+  }
+
+  // Undo publication DDLs that will not commit. A record is ABORTED only once its RPC has stopped
+  // adding tables, so the undo cannot interleave with them.
+  Status s = catalog_manager_.CleanUpAbortedPublicationDdlStates(epoch);
+  if (!s.ok()) {
+    YB_LOG_EVERY_N(WARNING, 10) << "Failed to undo aborted publication DDLs: " << s.ToString();
   }
 }
 
