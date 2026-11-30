@@ -53,6 +53,7 @@ DECLARE_bool(master_enable_deletion_check_for_orphaned_tablets);
 DECLARE_bool(TEST_simulate_sys_catalog_data_loss);
 DECLARE_bool(TEST_create_snapshot_schedule_with_null_rpc_context);
 DECLARE_int32(pgsql_proxy_webserver_port);
+DECLARE_bool(ysql_yb_enable_listen_notify);
 
 using std::string;
 
@@ -71,6 +72,7 @@ class OrphanedTabletCleanupTest : public PgMiniTestBase {
     auto db_conn = VERIFY_RESULT(ConnectToDB(kDatabaseName));
     RETURN_NOT_OK(db_conn.ExecuteFormat(
         "CREATE TABLE $0 (i int primary key) SPLIT INTO 1 TABLETS", kTableName));
+    table_id_ = VERIFY_RESULT(GetTableIDFromTableName(kTableName));
     return db_conn.ExecuteFormat(
         "INSERT INTO $0 VALUES (generate_series(0, $1))", kTableName, kNumValuesToWrite - 1);
   }
@@ -101,12 +103,15 @@ class OrphanedTabletCleanupTest : public PgMiniTestBase {
   }
 
   void VerifyTabletDataOnTserver(size_t num_expected_tablet_peers) {
-    // Ensure that the number of tablet peers present on tservers matches the expected count. As
-    // more tests are added to this class, we can make this a stronger condition.
-    auto tablet_peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kAll);
+    // Ensure that the number of tablet peers of the test table present on tservers matches the
+    // expected count. Only the test table's peers are counted: a system tablet that is still being
+    // remote bootstrapped onto a tserver has no tablet object yet, so the user-tablets-only filter
+    // of ListTabletPeers cannot tell it from a user tablet.
+    auto tablet_peers = ListTableTabletPeers(cluster_.get(), table_id_);
     ASSERT_EQ(tablet_peers.size(), num_expected_tablet_peers);
   }
 
+  TableId table_id_;
   const string kDatabaseName = "yugabyte";
   const string kTableName = "foo";
   const int kNumValuesToWrite = 10;
@@ -127,7 +132,18 @@ TEST_F(OrphanedTabletCleanupTest, SysCatalogCorruption) {
   ASSERT_NO_FATALS(VerifyTabletDataOnTserver(3 /* num_expected_tablet_peers */));
 }
 
-TEST_F(OrphanedTabletCleanupTest, PreviousBehaviorWithNoDeletionCheck) {
+class OrphanedTabletCleanupNoListenNotifyTest : public OrphanedTabletCleanupTest {
+ protected:
+  void SetUp() override {
+    // The test lets the master delete orphaned tablets, transaction status tablets included. A
+    // bootstrap DDL still in flight can then never be verified, and teardown hangs on it.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
+    OrphanedTabletCleanupTest::SetUp();
+  }
+};
+
+TEST_F_EX(OrphanedTabletCleanupTest, PreviousBehaviorWithNoDeletionCheck,
+          OrphanedTabletCleanupNoListenNotifyTest) {
   ASSERT_OK(SetUpWithParams());
   // Test with master_enable_deletion_check_for_orphaned_tablets disabled that if sys catalog is
   // wiped, that tablets that are thought to be orphaned are cleaned up.

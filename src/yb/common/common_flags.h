@@ -37,13 +37,22 @@ DECLARE_bool(TEST_check_catalog_version_overflow);
 DECLARE_int32(ysql_clone_pg_schema_rpc_timeout_ms);
 DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(ysql_enable_concurrent_ddl);
 DECLARE_bool(ysql_yb_enable_invalidation_messages);
 DECLARE_bool(enable_qos);
 DECLARE_bool(is_yb_managed);
+DECLARE_bool(enforce_xcluster_guarded_lease);
+DECLARE_bool(enable_persistence_gate);
 
 namespace yb {
 
 // Performs the initialization of the common flags, as needed.
 void InitCommonFlags();
+
+// Whether the persistence gate refuses writes and commits blocked by the persistence block map
+// and aborts pending transactions whose commits would likewise be refused, and whether
+// StopPersisting and StartPersisting may run.  True iff both enable_persistence_gate and
+// enforce_xcluster_guarded_lease are set.
+bool IsPersistenceGateEnforced();
 
 } // namespace yb

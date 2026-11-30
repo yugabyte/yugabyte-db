@@ -10,16 +10,24 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <array>
+#include <atomic>
+
 #include "yb/client/yb_table_name.h"
 #include "yb/common/pgsql_error.h"
+#include "yb/common/wire_protocol.h"
+#include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_ddl.proxy.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_thread_holder.h"
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
+#include "yb/yql/pgwrapper/pg_test_utils.h"
 
 namespace yb {
 namespace pgwrapper {
@@ -33,6 +41,36 @@ class ColocatedDBTest : public LibPqTestBase {
     PGConn conn = VERIFY_RESULT(ConnectToDB("yugabyte"));
     RETURN_NOT_OK(conn.ExecuteFormat("CREATE DATABASE $0 WITH COLOCATION = true", db_name));
     return ConnectToDB(db_name);
+  }
+
+  Result<master::ListTablesResponsePB_TableInfo> GetTableFromMasterLeader(
+      const std::string& db_name, const std::string& table_name) {
+    master::ListTablesRequestPB req;
+    master::ListTablesResponsePB resp;
+    req.mutable_namespace_()->set_name(db_name);
+    req.mutable_namespace_()->set_database_type(YQL_DATABASE_PGSQL);
+    req.set_include_not_running(true);
+    auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
+    rpc::RpcController controller;
+    controller.set_timeout(MonoDelta::FromSeconds(10 * kTimeMultiplier));
+    RETURN_NOT_OK(proxy.ListTables(req, &resp, &controller));
+    if (resp.has_error()) {
+      return StatusFromPB(resp.error().status());
+    }
+    for (const auto& table : resp.tables()) {
+      if (table.name() == table_name) {
+        return table;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "Table $0 not found in $1", table_name, db_name);
+  }
+
+  // A failed lookup counts as false, so that it can be polled across a master leader change.
+  bool TableHasState(
+      const std::string& db_name, const std::string& table_name,
+      master::SysTablesEntryPB::State state) {
+    auto table = GetTableFromMasterLeader(db_name, table_name);
+    return table.ok() && table->state() == state;
   }
 };
 
@@ -52,16 +90,11 @@ class ColocatedTablesWithTablespacesTest : public ColocatedDBTest {
 
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     ColocatedDBTest::UpdateMiniClusterOptions(options);
-    options->extra_master_flags.emplace_back(
-        "--ysql_enable_colocated_tables_with_tablespaces=true");
     // AssertLocation checks the exact replica set of a tablet right after DDL. The load balancer
     // relocates tablets within the placement allowed by the tablespace to even out per-tserver
     // tablet counts, and such a move adds the new replica before dropping the old one, so the
     // tablet is transiently over-replicated. Quiesce it to make the placement observable.
     options->extra_master_flags.emplace_back("--enable_load_balancing=false");
-
-    options->extra_tserver_flags.emplace_back(
-        "--ysql_enable_colocated_tables_with_tablespaces=true");
   }
 
   Result<client::YBTableName> GetTable(
@@ -239,6 +272,62 @@ TEST_F(ColocatedTablesWithTablespacesTest, ColocatedTablespaceTest) {
   AssertLocation("t6", "colodb", placement_with_three_replicas);
 }
 
+// A colocated table in a non-default tablespace lives on that tablespace's parent
+// tablet, not the database default. Each parent reports its own leader size.
+TEST_F(ColocatedTablesWithTablespacesTest, ColocatedTablespaceParentSize) {
+  auto conn = ASSERT_RESULT(CreateColocatedDB("colodb"));
+  CreateTablespacesWithOneReplica(&conn, "tsp1", 1);
+  CreateTablespacesWithOneReplica(&conn, "tsp2", 2);
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (key INT PRIMARY KEY, value TEXT) TABLESPACE tsp1"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (key INT PRIMARY KEY, value TEXT) TABLESPACE tsp2"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t3 (key INT PRIMARY KEY, value TEXT)"));
+
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, 'v' FROM generate_series(1, 1000) AS i"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t2 SELECT i, 'v' FROM generate_series(1, 1000) AS i"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t3 SELECT i, 'v' FROM generate_series(1, 1000) AS i"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(DISTINCT tablegroup_oid) FROM ("
+      "  SELECT tablegroup_oid FROM yb_table_properties('t1'::regclass)"
+      "  UNION ALL"
+      "  SELECT tablegroup_oid FROM yb_table_properties('t2'::regclass)"
+      "  UNION ALL"
+      "  SELECT tablegroup_oid FROM yb_table_properties('t3'::regclass)) s")), 3);
+
+  ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>(
+      "SELECT pg_table_size('t1'::regclass) IS NULL"
+      "   AND pg_table_size('t2'::regclass) IS NULL"
+      "   AND pg_table_size('t3'::regclass) IS NULL")));
+
+  // Drive info is cached from tserver heartbeats. yb_tablegroup_size and the
+  // view are separate RPCs, so a heartbeat can land between them. Retry until
+  // every tablegroup size is positive and the sums match.
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return conn.FetchRow<bool>(
+        "SELECT COALESCE("
+        "  count(*) = 3 AND bool_and(sz > 0) AND sum(sz) = min(parent_bytes),"
+        "  false) "
+        "FROM ("
+        "  SELECT yb_tablegroup_size(g.oid) AS sz, parents.nbytes AS parent_bytes "
+        "  FROM pg_yb_tablegroup g "
+        "  CROSS JOIN ("
+        "    SELECT COALESCE(sum((tablet_attrs->>'total_bytes')::bigint), 0) AS nbytes, "
+        "           count(*) AS nparents "
+        "    FROM yb_tablet_metadata "
+        "    WHERE db_name = current_database() "
+        "      AND relname LIKE '%.colocation.parent.tablename' "
+        "      AND tablet_attrs IS NOT NULL"
+        "  ) parents "
+        "  WHERE parents.nparents = 3"
+        ") s");
+  }, MonoDelta::FromSeconds(60),
+     "Wait for tablespace colocation parent sizes to match yb_tablegroup_size"));
+}
+
 TEST_F(ColocatedTablesWithTablespacesTest, ColocatedIndexWithTablespaceTest) {
   auto conn = ASSERT_RESULT(CreateColocatedDB("colodb"));
   CreateTablespacesWithOneReplica(&conn, "tsp1", 1);
@@ -347,6 +436,67 @@ TEST_F(ColocatedDBTest, MasterFailoverRetryAddTableToTablet) {
   insertion_thread.join();
   ASSERT_OK(s);
   ASSERT_OK(conn.Execute("INSERT INTO test_tbl1 values (1, 1)"));
+}
+
+// Each colocated table which a new master leader loads as PREPARING becomes RUNNING once its own
+// AddTableToTablet finishes, also when another table on the same tablet is PREPARING too. See issue
+// #38982.
+TEST_F(ColocatedDBTest, MasterFailoverPromotesEachPreparingTable) {
+  const std::string db_name = "test_db";
+  auto conn = ASSERT_RESULT(CreateColocatedDB(db_name));
+  // The first colocated table creates the colocation tablet. Create it up front, so that both
+  // tables below join the same tablet.
+  ASSERT_OK(conn.Execute("CREATE TABLE t_first (key INT PRIMARY KEY)"));
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_stuck_add_tablet_to_table_task_enabled", "true"));
+  std::array<std::atomic<int32_t>, 2> create_table_pids{};
+  std::atomic<size_t> num_created_tables{0};
+  TestThreadHolder thread_holder;
+  for (size_t i = 0; i != create_table_pids.size(); ++i) {
+    thread_holder.AddThreadFunctor(
+        [this, &db_name, i, &pid = create_table_pids[i], &num_created_tables] {
+      auto conn = ASSERT_RESULT(ConnectToDB(db_name));
+      pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+      // The two concurrent DDLs conflict when the second one commits, after its table was created.
+      for (;;) {
+        auto status = conn.ExecuteFormat("CREATE TABLE t$0 (key INT PRIMARY KEY, value INT)", i);
+        if (!IsSerializeAccessError(status)) {
+          ASSERT_OK(status);
+          break;
+        }
+        LOG(INFO) << "Retrying CREATE TABLE t" << i << ": " << status;
+      }
+      ++num_created_tables;
+    });
+  }
+  // CREATE TABLE waits for the table to become RUNNING. Kill it on failure, so the thread can be
+  // joined.
+  auto kill_create_tables = ScopeExit([&create_table_pids] {
+    if (!HasFailure()) {
+      return;
+    }
+    for (const auto& pid : create_table_pids) {
+      if (pid) {
+        kill(pid, SIGKILL);
+      }
+    }
+  });
+
+  ASSERT_OK(WaitFor([this, &db_name] {
+    return TableHasState(db_name, "t0", master::SysTablesEntryPB::PREPARING) &&
+           TableHasState(db_name, "t1", master::SysTablesEntryPB::PREPARING);
+  }, MonoDelta::FromSeconds(30 * kTimeMultiplier), "Both tables PREPARING"));
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_stuck_add_tablet_to_table_task_enabled", "false"));
+  ASSERT_OK(cluster_->StepDownMasterLeaderAndWaitForNewLeader());
+
+  ASSERT_OK(WaitFor([&num_created_tables, &create_table_pids] {
+    return num_created_tables == create_table_pids.size();
+  }, MonoDelta::FromSeconds(30 * kTimeMultiplier), "Both tables created"));
+  thread_holder.JoinAll();
+  for (const auto* table : {"t0", "t1"}) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", table));
+  }
 }
 
 TEST_F(ColocatedDBTest, ListColocatedTables) {

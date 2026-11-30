@@ -65,11 +65,43 @@ extern int	ysql_conn_mgr_sticky_object_count;
 extern bool yb_ysql_conn_mgr_sticky_guc;
 
 /*
- * `yb_ysql_conn_mgr_sticky_locks` is used to denote stickiness of a connection
- * due to the setting of session-scoped advisory locks that cannot be directly
- * supported by Connection Manager.
+ * `yb_ysql_conn_mgr_sticky_locks` permanently latches a connection as sticky.
+ * It is set by the replication slot lock, and by session-level advisory locks
+ * when yb_conn_mgr_advisory_lock_permanent_sticky is on (on acquire, or on
+ * reload while locks are held). It is never cleared once set.
  */
 extern bool yb_ysql_conn_mgr_sticky_locks;
+
+/*
+ * `yb_ysql_conn_mgr_sticky_lock_count` is the number of session-level
+ * advisory locks currently held. The connection is sticky while it is
+ * non-zero.
+ */
+extern int	yb_ysql_conn_mgr_sticky_lock_count;
+
+extern bool yb_conn_mgr_advisory_lock_permanent_sticky;
+
+/*
+ * `yb_ysql_conn_mgr_sticky_nontxn_object` denotes whether the session created
+ * state that a rollback does not undo. It is never cleared once set.
+ */
+extern bool yb_ysql_conn_mgr_sticky_nontxn_object;
+
+extern bool yb_ysql_conn_mgr_sticky_prepare;
+
+extern bool yb_ysql_conn_mgr_sticky_listen;
+
+extern bool yb_ysql_conn_mgr_sticky_replication_origin;
+
+extern bool yb_ysql_conn_mgr_sticky_cursor;
+
+extern bool yb_conn_mgr_replication_origin_permanent_sticky;
+
+extern bool yb_conn_mgr_prepare_permanent_sticky;
+
+extern bool yb_conn_mgr_listen_permanent_sticky;
+
+extern bool yb_conn_mgr_cursor_permanent_sticky;
 
 /*
  * The "local" component of Logical Client Version. It is only incremented
@@ -93,9 +125,22 @@ extern bool yb_conn_mgr_sighup_had_backend_guc_change;
  extern bool yb_conn_mgr_is_auth_passthrough_backend;
 
 /*
+ * Address and port of the logical client currently attached to this backend,
+ * forwarded by Ysql Connection Manager. "" and -1 when not set.
+ */
+extern char *yb_ycm_internal_client_addr;
+extern int	yb_ycm_internal_client_port;
+
+/*
  * Check whether the connection is made from Ysql Connection Manager.
  */
 extern bool YbIsClientYsqlConnMgr();
+
+/*
+ * Check whether Ysql Connection Manager has forwarded the logical client's
+ * address, i.e. whether yb_ycm_internal_client_addr/port replace MyProcPort.
+ */
+extern bool YbHasConnMgrLogicalClientAddr(void);
 
 /*
  * Add/update the changed session parameters in the shared memory.
@@ -141,6 +186,8 @@ extern bool yb_is_client_ysqlconnmgr_check_hook(bool *newval, void **extra,
 
 extern void YbSendFatalForLogicalConnectionPacket();
 
+extern void YbSendConnMgrObjectDropped(char kind, Oid oid);
+
 extern bool YbGetNumYsqlConnMgrConnections(const Oid db_oid,
 										   const Oid user_oid,
 										   uint32_t *num_logical_conn,
@@ -162,3 +209,5 @@ extern int YbAuthFailedErrorLevel(const bool auth_passthrough);
  *    progress)
  */
 extern bool YbIsAuthPassthroughInProgress(struct Port *port);
+
+extern bool YbIsConnMgrReservedStartupParameter(const char *name);

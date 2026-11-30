@@ -122,6 +122,8 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
 
   void SeekToDocKeyPrefix(Slice doc_key_prefix) override;
 
+  void SetUpperBound(Slice upper_bound) override;
+
   // Refreshes the iterator if it was in finished state.
   // filter - filter mode that should be used with refreshed iterator.
   void Refresh(SeekFilter filter);
@@ -131,6 +133,14 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   // key slice should point to block of memory, that contains kHighest after the end.
   // So extended slice could be used as upperbound.
   Result<bool> PgFetchNext(dockv::PgTableRow* table_row) override;
+
+  void SetCollectRowControlFields(bool value) {
+    collect_row_control_fields_ = value;
+  }
+
+  const dockv::ValueControlFields& row_control_fields() const;
+
+  Result<HybridTime> row_control_fields_write_ht() const;
 
   bool TEST_is_flat_doc() const {
     return doc_mode_ == DocMode::kFlat;
@@ -172,6 +182,10 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
 
   Slice shared_key_prefix() const;
   Slice upperbound() const;
+
+  // Exclusive upper bound of the whole scan, as configured by Init: the scan spec bound when it
+  // has one, otherwise the table upper bound.
+  Slice GetInitialUpperBound() const;
 
   Status InitIterator(
       const BloomFilterOptions& bloom_filter,
@@ -269,6 +283,7 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
 
   TableType table_type_;
   bool ignore_ttl_ = false;
+  bool collect_row_control_fields_ = false;
 
   bool debug_dump_ = false;
 
@@ -282,6 +297,9 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   size_t obsolete_keys_found_past_cutoff_ = 0;
 
   KeyBuffer prefix_buffer_;
+  // Upper bound set by SetUpperBound, empty otherwise. upperbound_scope_ refers to it while it is
+  // set.
+  KeyBuffer upper_bound_;
   std::optional<IntentAwareIteratorUpperboundScope> upperbound_scope_;
   std::optional<IntentAwareIteratorLowerboundScope> lowerbound_scope_;
 

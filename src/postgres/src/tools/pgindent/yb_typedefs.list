@@ -25,6 +25,7 @@ YBQueryRetryData
 YBReorderBufferSchemaChangeCB
 YBSharedInvalMessageHeader
 YBTableSpaceOpts
+YBTaggedQueryString
 YBUnackedTransactionInfo
 YBUpdateOptimizationOptions
 YbAddTupleToOuterBatchFn_t
@@ -83,6 +84,7 @@ YbDdlMode
 YbDdlModeOptional
 YbDdlOriginalStmtState
 YbDdlTransactionState
+YbDefaultOpClassScanState
 YbDefaultSysScan
 YbDefaultSysScanData
 YbDetailSorter
@@ -147,6 +149,7 @@ YbNameToOidMapEntry
 YbNewRelMapEntry
 YbNextRangeResult
 YbNotifsPollerInitStatus
+YbNotifsPollerPendingEntry
 YbNotifsPollerShmemData
 YbObjectLockMode
 YbOidAssignmentMapEntry
@@ -154,6 +157,10 @@ YbOpaque
 YbOpaqueData
 YbOptSplit
 YbOptionalReadPointHandle
+YbOscReplayState
+YbOscTargetOrder
+YbOscTransform
+YbOscTriggerSpec
 YbPFetchTable
 YbPFetchTableInfo
 YbPFetchTableState
@@ -299,6 +306,7 @@ YbcOrderingMode
 YbcOtelNodeSpan
 YbcOtelSpanContext
 YbcPallocFn
+YbcPgAbortedSubtxnSet
 YbcPgAshConfig
 YbcPgAttrValueDescriptor
 YbcPgBoundType
@@ -339,6 +347,8 @@ YbcPgLocalTabletsDescriptor
 YbcPgMemctx
 YbcPgMetricsCaptureType
 YbcPgOid
+YbcPgOnConflictAction
+YbcPgOnConflictOutcome
 YbcPgPrepareParameters
 YbcPgReplicaIdentityDescriptor
 YbcPgReplicationSlotSnapshotAction
@@ -396,7 +406,6 @@ YbcTableProperties
 YbcTablePropertiesData
 YbcTcmallocStats
 YbcTxnPriorityRequirement
-YbcTypeEntityProvider
 YbcUpdateInitPostgresMetricsFn
 YbcWaitEventDescriptor
 YbcWaitEventInfo

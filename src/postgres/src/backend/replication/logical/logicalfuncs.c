@@ -106,14 +106,20 @@ LogicalOutputWrite(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xi
 static Datum
 pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool binary)
 {
-	if (IsYugaByteEnabled()
-		&& !(yb_enable_replication_slot_query_api && yb_disable_catalog_version_check))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("getting logical slot changes is unavailable"),
-				 errdetail("yb_enable_replication_slot_query_api "
-						   "or yb_disable_catalog_version_check "
-						   "is false.")));
+	if (IsYugaByteEnabled())
+	{
+		if (!yb_enable_replication_slot_query_api)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("getting logical slot changes is unavailable"),
+					 errdetail("yb_enable_replication_slot_query_api is false.")));
+
+		if (!YBCUsingObjectLocksGloballyForCurrentTxn())
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("getting logical slot changes is unavailable"),
+					 errdetail("The current transaction does not use global object locks.")));
+	}
 
 	Name		name;
 	XLogRecPtr	upto_lsn;
@@ -277,7 +283,10 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 		InvalidateSystemCaches();
 
 		if (IsYugaByteEnabled())
+		{
+			YBCValidateBoundPublication(ctx->options.yb_publication_names);
 			YBCInitVirtualWal(ctx->options.yb_publication_names);
+		}
 
 		/* Decode until we run out of records */
 		while (IsYugaByteEnabled() || ctx->reader->EndRecPtr < end_of_wal)
@@ -389,7 +398,10 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 	{
 		/* YB: Clean up virtual WAL on error as well. */
 		if (IsYugaByteEnabled())
+		{
+			MemoryContextSwitchTo(oldcontext);
 			YBCDestroyVirtualWal();
+		}
 		/* clear all timetravel entries */
 		InvalidateSystemCaches();
 

@@ -15,6 +15,8 @@
 
 #include <sys/stat.h>
 
+#include <fstream>
+
 #include "yb/client/client-test-util.h"
 #include "yb/client/table_info.h"
 #include "yb/util/async_util.h"
@@ -36,6 +38,7 @@ class YsqlMajorUpgradeTest : public YsqlMajorUpgradeTestBase {
   constexpr static auto kYugabyte = "yugabyte";
   constexpr static auto kPostgres = "postgres";
   constexpr static auto kSystemPlatform = "system_platform";
+  constexpr static auto kYbSystem = "yb_system";
 
   // Stops the tserver running on the yb-master leader node.
   // The tserver must be restarted before the test completes for it to succeed the shutdown in the
@@ -63,6 +66,44 @@ class YsqlMajorUpgradeTest : public YsqlMajorUpgradeTestBase {
     RETURN_NOT_OK(cluster_->WaitForMasterToMarkTSDead(static_cast<int>(master_tserver_idx)));
 
     return master_tserver;
+  }
+
+  // Returns Name, State and PPid from /proc/<pid>/status, or nullopt if the process is gone.
+  static std::optional<std::tuple<std::string, char, pid_t>> GetProcStatus(pid_t pid) {
+    std::ifstream status(Format("/proc/$0/status", pid));
+    std::string line, name;
+    char state = 0;
+    pid_t ppid = -1;
+    while (std::getline(status, line)) {
+      if (line.starts_with("Name:")) {
+        name = line.substr(line.find_first_not_of(" \t", 5));
+      } else if (line.starts_with("State:")) {
+        state = line[line.find_first_not_of(" \t", 6)];
+      } else if (line.starts_with("PPid:")) {
+        ppid = std::stoi(line.substr(5));
+      }
+    }
+    if (name.empty()) {
+      return std::nullopt;
+    }
+    return std::make_tuple(name, state, ppid);
+  }
+
+  static bool IsProcessRunning(pid_t pid) {
+    const auto status = GetProcStatus(pid);
+    return status && std::get<1>(*status) != 'Z';
+  }
+
+  // Returns the closest ancestor of pid named name, or 0 if there is none.
+  static pid_t FindAncestorProcess(pid_t pid, const std::string& name) {
+    for (auto status = GetProcStatus(pid); status && std::get<2>(*status) > 1;) {
+      pid = std::get<2>(*status);
+      status = GetProcStatus(pid);
+      if (status && std::get<0>(*status) == name) {
+        return pid;
+      }
+    }
+    return 0;
   }
 };
 
@@ -130,6 +171,27 @@ TEST_F(YsqlMajorUpgradeTest, SimpleTableRollback) {
 
   ASSERT_OK(InsertRowInSimpleTableAndValidate());
 #endif
+}
+
+// The catalog upgrade connects as yugabyte and replays each role's stored, pre-hashed password:
+// yugabyte's is its own change, app_user's is not. Binary upgrade must load both even when the
+// masters give that session a password reuse window, and both are recorded in the history.
+TEST_F(YsqlMajorUpgradeTest, PrehashedPasswordWithReuseWindow) {
+  ASSERT_OK(ExecuteStatements(
+      {"ALTER ROLE yugabyte PASSWORD 'yb_pw_one'",
+       "CREATE ROLE app_user LOGIN PASSWORD 'app_pw_one'"}));
+  for (auto* master : cluster_->master_daemons()) {
+    master->AddExtraFlag("ysql_pg_conf_csv", "yb_password_reuse_history=3");
+  }
+
+  ASSERT_OK(UpgradeClusterToMixedMode());
+  ASSERT_OK(FinalizeUpgradeFromMixedMode());
+
+  auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<std::string>(
+                "SELECT pwdhstrole::regrole::text FROM pg_yb_password_history "
+                "WHERE pwdhstrole IN ('yugabyte'::regrole, 'app_user'::regrole) ORDER BY 1")),
+            (std::vector<std::string>{"app_user", "yugabyte"}));
 }
 
 TEST_F(YsqlMajorUpgradeTest, BackslashD) {
@@ -475,7 +537,7 @@ TEST_F(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
                                    const std::optional<size_t> ts_id, const int count) {
     int db_number = 0;
     for (const auto& [db_name, db_info] : dbs) {
-      if (db_name.starts_with("template"))
+      if (db_name.starts_with("template") || db_name == kYbSystem)
         continue;
 
       auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db_name, ts_id));
@@ -543,6 +605,9 @@ TEST_F(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
   ASSERT_NO_FATALS(add_row_check_rows(db_map, kMixedModeTserverPg15, ++inserted_row_count));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
+
+  // The bootstrap is suppressed during the upgrade, so yb_system appears only at finalize.
+  db_map[kYbSystem] = DbInfo();
 
   ASSERT_NO_FATALS(check_dbs(kAnyTserver));
 
@@ -1137,6 +1202,7 @@ TEST_F(YsqlMajorUpgradeTestWithAuth, UpgradeAuthEnabledUniverse) {
 TEST_F(YsqlMajorUpgradeTestWithAuth, NoYugabyteUserPassword) {
   ASSERT_OK(ExecuteStatement("ALTER USER yugabyte WITH PASSWORD NULL"));
   ASSERT_NOK_STR_CONTAINS(cluster_->ConnectToDB(), "password authentication failed");
+  wait_for_listen_notify_bootstrap_ = false;
 
   // We should still be able to upgrade the cluster.
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
@@ -2407,6 +2473,11 @@ TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterMasterKilledDuringUpgrade) {
   // Kill the leader right before the pg_upgrade binary runs, with the new version postgres up.
   ASSERT_OK(cluster_->SetFlagOnMasters("TEST_kill_master_before_ysql_pg_upgrade", "true"));
   ASSERT_NOK(PerformYsqlMajorCatalogUpgrade());
+  // The upgrade RPC can fail once the killed master's sockets close, before the process has
+  // exited; Restart() requires it to be gone.
+  ASSERT_OK(WaitFor(
+      [leader]() -> Result<bool> { return !leader->IsProcessAlive(); }, 30s,
+      "yb-master to be killed before pg_upgrade"));
   ASSERT_TRUE(Env::Default()->DirExists(socket_dir))
       << "Killed master did not leave its socket directory behind: " << socket_dir;
 
@@ -2416,6 +2487,53 @@ TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterMasterKilledDuringUpgrade) {
       << "Stale socket directory was not cleaned up: " << socket_dir;
 
   ASSERT_OK(cluster_->SetFlagOnMasters("TEST_kill_master_before_ysql_pg_upgrade", "false"));
+  ASSERT_OK(RollbackYsqlMajorCatalogVersion());
+  ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
+}
+
+// Verify that when the yb-master is killed while pg_upgrade runs a ysql_dump, both pg_upgrade and
+// the ysql_dump end instead of running on as orphans.
+TEST_F(
+    YsqlMajorUpgradeTest,
+    YB_DISABLE_TEST_ON_MACOS(MasterKilledDuringUpgradeKillsPgUpgradeAndYsqlDump)) {
+  ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
+
+  auto* leader = cluster_->GetLeaderMaster();
+  const auto leader_pid = leader->pid();
+
+  // Make the first ysql_dump leave its pid in pid_dir and wait there for a signal.
+  const auto pid_dir = JoinPathSegments(GetTestDataDirectory(), "ysql_dump_pid");
+  ASSERT_OK(Env::Default()->CreateDir(pid_dir));
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_ysql_pg_upgrade_dump_pid_dir", pid_dir));
+
+  ASSERT_OK(StartYsqlMajorCatalogUpgrade());
+
+  pid_t ysql_dump_pid = 0;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        const auto files = VERIFY_RESULT(Env::Default()->GetChildren(pid_dir, ExcludeDots::kTrue));
+        if (files.empty()) {
+          return false;
+        }
+        ysql_dump_pid = std::stoi(files.front());
+        return true;
+      },
+      5min, "pg_upgrade to start a ysql_dump"));
+  const auto pg_upgrade_pid = FindAncestorProcess(ysql_dump_pid, "pg_upgrade");
+  ASSERT_NE(pg_upgrade_pid, 0) << "ysql_dump " << ysql_dump_pid << " has no pg_upgrade ancestor";
+  LOG(INFO) << "Killing yb-master " << leader_pid << " while pg_upgrade " << pg_upgrade_pid
+            << " runs ysql_dump " << ysql_dump_pid;
+
+  leader->Shutdown();
+  ASSERT_OK(WaitFor(
+      [pg_upgrade_pid]() -> Result<bool> { return !IsProcessRunning(pg_upgrade_pid); }, 5s,
+      "pg_upgrade to exit after its yb-master was killed"));
+  ASSERT_OK(WaitFor(
+      [ysql_dump_pid]() -> Result<bool> { return !IsProcessRunning(ysql_dump_pid); }, 5s,
+      "ysql_dump to exit after its yb-master was killed"));
+
+  ASSERT_OK(leader->Restart());
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_ysql_pg_upgrade_dump_pid_dir", ""));
   ASSERT_OK(RollbackYsqlMajorCatalogVersion());
   ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
 }

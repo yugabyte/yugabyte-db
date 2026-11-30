@@ -71,6 +71,7 @@ typedef enum ReorderBufferChangeType
 	REORDER_BUFFER_CHANGE_TRUNCATE,
 
 	YB_REORDER_BUFFER_CHANGE_DDL,
+	YB_REORDER_BUFFER_CHANGE_PUBLICATION_INVALIDATION,
 } ReorderBufferChangeType;
 
 /* forward declaration */
@@ -713,5 +714,8 @@ extern void StartupReorderBuffer(void);
 bool	   *YBAllocateIsOmittedArray(ReorderBuffer *rb, int nattrs);
 
 void		YBReorderBufferSchemaChange(ReorderBuffer *, Oid relid);
+
+/* YB: Whether any change of the transaction was queued. */
+extern bool YBReorderBufferHasTXN(ReorderBuffer *rb, TransactionId xid);
 
 #endif

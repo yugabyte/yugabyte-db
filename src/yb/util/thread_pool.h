@@ -133,6 +133,31 @@ FunctorThreadPoolTask<F, TaskBase>* MakeFunctorThreadPoolTask(F&& f) {
   return new FunctorThreadPoolTask<F, TaskBase>(std::move(f));
 }
 
+// Calls f(Status::OK()) in the pool. If the pool rejects or drops the task, calls f with the pool's
+// failure status on the thread that reports it, so f always runs exactly once.
+template <class F>
+class FallbackToThisThreadTask : public ThreadPoolTask {
+ public:
+  explicit FallbackToThisThreadTask(F f) : f_(std::move(f)) {}
+
+  void Run() override { f_(Status::OK()); }
+
+  void Done(const Status& status) override {
+    if (!status.ok()) {
+      f_(status);
+    }
+    delete this;
+  }
+
+ private:
+  F f_;
+};
+
+template <class F>
+FallbackToThisThreadTask<std::decay_t<F>>* MakeFallbackToThisThreadTask(F&& f) {
+  return new FallbackToThisThreadTask<std::decay_t<F>>(std::forward<F>(f));
+}
+
 MonoDelta DefaultIdleTimeout();
 
 // Interesting thread pool metrics. Can be applied to the entire pool (see

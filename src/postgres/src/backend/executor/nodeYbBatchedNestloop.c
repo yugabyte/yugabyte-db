@@ -192,7 +192,7 @@ ExecYbBatchedNestLoop(PlanState *pstate)
 		switch (bnlstate->bnl_currentstatus)
 		{
 			case BNL_INIT:
-				if (bnlstate->bnl_needs_sorting)
+				if (batchnl->numSortCols > 0)
 				{
 					TupleTableSlot *result = ProcessSorting(bnlstate);
 
@@ -369,7 +369,7 @@ ExecYbBatchedNestLoop(PlanState *pstate)
 static void
 EndSorting(YbBatchedNestLoopState *bnlstate)
 {
-	if (!bnlstate->bnl_needs_sorting)
+	if (((YbBatchedNestLoop *) bnlstate->js.ps.plan)->numSortCols == 0)
 		return;
 
 	Tuplesortstate *sorter = bnlstate->bnl_tuple_sort;
@@ -404,11 +404,10 @@ ProcessSorting(YbBatchedNestLoopState *bnlstate)
 {
 	TupleTableSlot *result_slot = bnlstate->js.ps.ps_ResultTupleSlot;
 	Tuplesortstate *sorter = bnlstate->bnl_tuple_sort;
-
-	if (!bnlstate->bnl_needs_sorting)
-		return NULL;
-
 	YbBatchedNestLoop *batchnl_plan = (YbBatchedNestLoop *) bnlstate->js.ps.plan;
+
+	if (batchnl_plan->numSortCols == 0)
+		return NULL;
 
 	if (sorter)
 	{
@@ -432,6 +431,15 @@ ProcessSorting(YbBatchedNestLoopState *bnlstate)
 	if (!bnlstate->bnl_tuple_sort)
 	{
 		TupleDesc	result_desc = result_slot->tts_tupleDescriptor;
+		int			sortopt = TUPLESORT_NONE;
+
+		/*
+		 * tuplesort_set_bound requires TUPLESORT_ALLOWBOUNDED. An unbounded
+		 * sort gets a cheaper tuple context, so only ask for it when a bound
+		 * is set.
+		 */
+		if (bnlstate->bound)
+			sortopt |= TUPLESORT_ALLOWBOUNDED;
 
 		sorter = tuplesort_begin_heap(result_desc,
 									  batchnl_plan->numSortCols,
@@ -441,7 +449,7 @@ ProcessSorting(YbBatchedNestLoopState *bnlstate)
 									  batchnl_plan->nullsFirst,
 									  work_mem,
 									  NULL,
-									  false);
+									  sortopt);
 
 		if (bnlstate->bound)
 			tuplesort_set_bound(sorter, bnlstate->bound);
@@ -944,10 +952,7 @@ CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 			if (have_outer_tuple)
 			{
 				elog(DEBUG2, "saving new outer tuple information");
-				if (bnlstate->js.ps.outeropsset)
-					ExecCopySlot(econtext->ecxt_outertuple, outerTupleSlot);
-				else
-					econtext->ecxt_outertuple = outerTupleSlot;
+				ExecCopySlot(econtext->ecxt_outertuple, outerTupleSlot);
 				LOCAL_JOIN_FN(AddTupleToOuterBatch, bnlstate, econtext->ecxt_outertuple);
 			}
 		}
@@ -1056,17 +1061,18 @@ ExecInitYbBatchedNestLoop(YbBatchedNestLoop *plan, EState *estate, int eflags)
 
 	PlanState  *outerPlan = outerPlanState(bnlstate);
 
-	if (outerPlan->resultopsset && outerPlan->resultops != &TTSOpsMinimalTuple)
-	{
-		/* the outer tuple always has to be a minimal tuple */
-		bnlstate->js.ps.outerops = &TTSOpsMinimalTuple;
-		bnlstate->js.ps.outeropsfixed = true;
-		bnlstate->js.ps.outeropsset = true;
-		bnlstate->js.ps.ps_ExprContext->ecxt_outertuple =
-			ExecInitExtraTupleSlot(estate,
-								   outerPlan->ps_ResultTupleDesc,
-								   &TTSOpsMinimalTuple);
-	}
+	/*
+	 * Own the outer slot even when the child's is already minimal: batch
+	 * tuples are stored into it, and a child such as Unique keeps its last
+	 * returned tuple in its result slot (#35565).
+	 */
+	bnlstate->js.ps.outerops = &TTSOpsMinimalTuple;
+	bnlstate->js.ps.outeropsfixed = true;
+	bnlstate->js.ps.outeropsset = true;
+	bnlstate->js.ps.ps_ExprContext->ecxt_outertuple =
+		ExecInitExtraTupleSlot(estate,
+							   outerPlan->ps_ResultTupleDesc,
+							   &TTSOpsMinimalTuple);
 
 	/*
 	 * Initialize result slot, type and projection.
@@ -1123,7 +1129,6 @@ ExecInitYbBatchedNestLoop(YbBatchedNestLoop *plan, EState *estate, int eflags)
 	bnlstate->bnl_outerdone = false;
 
 	/* Initialize sorting structures. */
-	bnlstate->bnl_needs_sorting = plan->numSortCols > 0;
 	bnlstate->bnl_is_sorted = false;
 	bnlstate->bnl_tuple_sort = NULL;
 

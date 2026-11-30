@@ -33,7 +33,7 @@
  * last used OID (<system_catalog>.<object_name>). This is intended to act as a
  * safeguard against silent rebases.
  */
-#define YB_LAST_USED_OID 8120 /* corresponds to pg_yb_password_history_pwdhstrole_pwdhstchangetime_index */
+#define YB_LAST_USED_OID 8129 /* corresponds to YbDdlConcurrencyLockOid in pg_yb_catalog_version.h */
 
 extern bool IsSystemRelation(Relation relation);
 extern bool IsToastRelation(Relation relation);

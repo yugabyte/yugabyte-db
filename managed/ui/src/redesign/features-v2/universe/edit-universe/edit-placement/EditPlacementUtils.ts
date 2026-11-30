@@ -1,4 +1,6 @@
 import { useContext } from 'react';
+import { getAzRankGetter, getClusterAzs } from '../leaderPreference';
+import { ExistingAz } from '../../create-universe/utils/placementAndAvailability';
 import { EditPlacementContext, EditPlacementContextMethods } from './EditPlacementContext';
 import {
   ClusterSpec,
@@ -31,7 +33,10 @@ import {
   mapUniversePayloadToResilienceAndRegionsProps
 } from '../EditUniverseUtils';
 import { isDefinedNotNull } from '@yugabytedb/perf-advisor-ui';
-import { toClusterStorageSpec } from '../edit-hardware/EditHardwareStorageUtils';
+import {
+  effectiveMasterDeviceInfo,
+  toClusterStorageSpec
+} from '../edit-hardware/EditHardwareStorageUtils';
 
 export const useGetEditPlacementContext = (): EditPlacementContextMethods => {
   const context = useContext(EditPlacementContext);
@@ -163,11 +168,34 @@ const buildPlacementSpecFromRegionList = (
     cloud_list: [
       {
         ...cloud,
-        default_region: regionList[0]?.uuid ?? cloud.default_region,
+        // Only keep a default region the universe already has; never invent one.
+        default_region: regionList.some((r) => r.uuid === cloud.default_region)
+          ? cloud.default_region
+          : undefined,
         region_list: regionList
       }
     ]
   };
+};
+
+export const getExistingAzs = (
+  placementSpec: ClusterPlacementSpec,
+  cluster: ClusterSpec
+): Map<string, ExistingAz> => {
+  const rankOf = getAzRankGetter(getClusterAzs(cluster));
+  const azs = placementSpec.cloud_list
+    .flatMap((cloud) => cloud.region_list ?? [])
+    .flatMap((region) => region.az_list ?? []);
+  return new Map(
+    azs.map((az) => [
+      az.uuid,
+      {
+        leader_affinity: az.leader_affinity !== false,
+        leader_preference: az.leader_preference ?? 0,
+        rank: rankOf(az)
+      }
+    ])
+  );
 };
 
 export const buildPrimaryPlacementEditPayload = (
@@ -183,7 +211,8 @@ export const buildPrimaryPlacementEditPayload = (
   const regionList = getPlacementRegions(
     resilience,
     nodesAndAvailability?.availabilityZones,
-    nodesAndAvailability
+    nodesAndAvailability,
+    getExistingAzs(primaryCluster.placement_spec, primaryCluster)
   );
 
   return {
@@ -236,7 +265,8 @@ export const buildGeoPartitionPlacementEditPayload = (
   const regionList = getPlacementRegions(
     resilience,
     nodesAndAvailability?.availabilityZones,
-    nodesAndAvailability
+    nodesAndAvailability,
+    getExistingAzs(selectedPartition.placement, primaryCluster)
   );
   const updatedPlacement = buildPlacementSpecFromRegionList(selectedPartition.placement, regionList);
   const effectiveReplicationFactor = getEffectiveReplicationFactorForResilience(
@@ -331,9 +361,11 @@ export const buildMasterAllocationEditPayload = (
         storage_spec: tserverStorageSpec
       };
 
-      const masterInstanceType = instanceSettings.masterInstanceType ?? tserverInstanceType;
+      const masterInstanceType = instanceSettings.keepMasterTserverSame
+        ? tserverInstanceType
+        : (instanceSettings.masterInstanceType ?? tserverInstanceType);
       const masterStorageSpec = toClusterStorageSpec(
-        instanceSettings.masterDeviceInfo ?? instanceSettings.deviceInfo,
+        effectiveMasterDeviceInfo(instanceSettings),
         node_spec.master?.storage_spec ?? tserverStorageSpec
       );
 

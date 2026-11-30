@@ -31,13 +31,21 @@
 //
 #pragma once
 
-#include <unordered_map>
+#include <atomic>
+#include <optional>
+#include <map>
+#include <memory>
 #include <set>
+#include <string>
+#include <unordered_map>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "yb/ash/ash_fwd.h"
 
 #include "yb/client/async_rpc.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error_collector.h"
 #include "yb/client/request_id_allocator.h"
 #include "yb/client/transaction.h"
@@ -213,6 +221,16 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   // been already flushed, meaning we are now retrying them within the same session and the
   // associated transaction (if any) already expects them.
   void FlushAsync(StatusFunctor callback, IsWithinTransactionRetry is_within_transaction_retry);
+
+  // Lets local calls of this batcher time out at the deadline. holder keeps alive the data that
+  // the ops reference, apart from what the batcher owns.
+  void SetBuffersHolder(std::shared_ptr<void> holder) {
+    buffers_holder_ = std::move(holder);
+  }
+
+  const std::shared_ptr<void>& buffers_holder() const {
+    return buffers_holder_;
+  }
 
   CoarseTimePoint deadline() const {
     return deadline_;
@@ -422,6 +440,8 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   ThreadSafeArenaPtr arena_;
 
+  std::shared_ptr<void> buffers_holder_;
+
   // - For a session advisory lock request: the below points to
   //   the in-progress DocDB transaction, if any.
   // - For a transaction advisory lock request: the below points to
@@ -429,6 +449,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   std::optional<TransactionMetadata> background_transaction_meta_ = std::nullopt;
 
   std::optional<TransactionMetadata> object_locking_txn_meta_;
+
+  bool is_interested_in_single_rpc_used_read_time_{false};
+  std::optional<TabletReadTime> used_read_time_;
 
   DISALLOW_COPY_AND_ASSIGN(Batcher);
 };

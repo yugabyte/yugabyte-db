@@ -33,6 +33,7 @@
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/dist_trace.h"
 #include "yb/util/monotime.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
@@ -127,6 +128,8 @@ void ReleaseObjectLocksForLostMessages(
     std::weak_ptr<TSLocalLockManager> lock_manager_weak,
     const std::shared_ptr<master::ReleaseObjectLocksGlobalRequestPB>& release_req,
     const Status& status) {
+  // Fires at the acquire deadline, long after the DDL finished; must not extend the DDL's trace.
+  auto detach_token = dist_trace::DetachTraceContext();
   if (!status.ok()) {
     LOG_WITH_FUNC(ERROR) << "Aborting Release request"
                          << (VLOG_IS_ON(1) ? release_req->ShortDebugString() : "") << " due to "
@@ -323,7 +326,12 @@ class TSLocalLockManager::Impl {
             ReleaseObjectLocksForLostMessages, std::reference_wrapper<client::YBClient>(client),
             lock_manager_weak, release_req, std::placeholders::_1),
         ToSteady(*apply_after_ht));
-    CleanupMaxDeadlineForTxn(txn_id, subtxn_id);
+    // A release naming specific objects leaves the subtxn's other locks held. Keep the subtxn's
+    // deadlines so that the later release of those locks schedules its own lost-message retry.
+    // Each named release in the subtxn hence schedules a retry at the same deadline.
+    if (release_req->object_locks().empty()) {
+      CleanupMaxDeadlineForTxn(txn_id, subtxn_id);
+    }
   }
 
   Status CheckRequestForDeadline(const tserver::AcquireObjectLockRequestPB& req) {
@@ -439,8 +447,9 @@ class TSLocalLockManager::Impl {
     }
     TRACE("Through wait for bootstrap.");
     WaitIfNecessaryForSimulatingOutOfOrderRequestsInTests(req, deadline);
-    ScopedAddToInProgressTxns add_to_in_progress{this, ToString(txn), deadline};
-    RETURN_NOT_OK(add_to_in_progress.status());
+    auto add_to_in_progress =
+        std::make_shared<ScopedAddToInProgressTxns>(this, ToString(txn), deadline);
+    RETURN_NOT_OK(add_to_in_progress->status());
     ApplyLeaseEpochFloors(req.lease_epoch_floors());
     RETURN_NOT_OK(CheckRequestForDeadline(req));
     UpdateLeaseEpochIfNecessary(req.session_host_uuid(), req.lease_epoch());
@@ -471,8 +480,8 @@ class TSLocalLockManager::Impl {
           .status_tablet = req.status_tablet(),
           .start_time = MonoTime::FromUint64(req.propagated_hybrid_time()),
           .background_transaction_id = background_transaction_id,
-          .callback = [this, lock_contexts = std::move(lock_contexts),
-                       cb = std::move(callback)](Status status) -> void {
+          .callback = [this, lock_contexts = std::move(lock_contexts), cb = std::move(callback),
+                       weak_in_progress = std::weak_ptr(add_to_in_progress)](Status status) {
             if (status.ok()) {
               DVLOG_WITH_FUNC(3) << "Dumping after locks were acquired : " << DumpLocksToHtml();
               lock_tracker_->TrackLocks(lock_contexts, ObjectLockState::GRANTED);
@@ -482,7 +491,12 @@ class TSLocalLockManager::Impl {
                                 << DumpLocksToHtml();
               lock_tracker_->UntrackLocks(lock_contexts);
             }
-            // Call the original callback with the final status
+            // Still alive if PrepareAndExecuteAcquire hasn't returned, e.g. Lock calling back
+            // inline. Leave the in-progress scope before running the caller's callback: it may
+            // take locks held by a thread waiting in Shutdown for that scope to end.
+            if (auto in_progress = weak_in_progress.lock()) {
+              in_progress->ReleaseIfHeld();
+            }
             cb(status);
           }
       });
@@ -508,7 +522,12 @@ class TSLocalLockManager::Impl {
     }
 
     ~ScopedAddToInProgressTxns() {
-      if (status_.ok()) {
+      ReleaseIfHeld();
+    }
+
+    // Can race between an acquire's callback, run by a resumed waiter, and the destructor.
+    void ReleaseIfHeld() {
+      if (status_.ok() && !released_.exchange(true)) {
         impl_->RemoveFromInProgressTxns(txn_id_);
       }
     }
@@ -521,6 +540,7 @@ class TSLocalLockManager::Impl {
     Impl* impl_;
     std::string txn_id_;
     Status status_;
+    std::atomic<bool> released_{false};
   };
 
   Result<docdb::TxnBlockedTableLockRequests> ReleaseObjectLocks(
@@ -711,8 +731,12 @@ class TSLocalLockManager::Impl {
   }
 
   std::unordered_map<docdb::ObjectLockPrefix, docdb::LockState>
-      TEST_GetLockStateMapForTxn(const TransactionId& txn) const {
+      TEST_GetLockStateMapForTxn(TransactionId txn) const {
     return object_lock_manager_.TEST_GetLockStateMapForTxn(txn);
+  }
+
+  TabletId TEST_GetStatusTabletForTxn(TransactionId txn) const {
+    return object_lock_manager_.TEST_GetStatusTabletForTxn(txn);
   }
 
   std::string DumpLocksToHtml() {
@@ -781,6 +805,14 @@ class TSLocalLockManager::Impl {
         lock_info.add_blocking_txn_ids(blocker_id.data(), blocker_id.size());
       }
     }
+  }
+
+  void UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet) {
+    object_lock_manager_.UpdateStatusTablet(txn_id, status_tablet);
+  }
+
+  void TEST_ConsumePendingSharedLockRequests() {
+    object_lock_manager_.ConsumePendingSharedLockRequests();
   }
 
  private:
@@ -879,6 +911,10 @@ void TSLocalLockManager::PopulateObjectLocks(
   impl_->PopulateObjectLocks(object_lock_infos);
 }
 
+void TSLocalLockManager::UpdateStatusTablet(TransactionId txn_id, const TabletId& tablet_id) {
+  impl_->UpdateStatusTablet(txn_id, tablet_id);
+}
+
 size_t TSLocalLockManager::TEST_WaitingLocksSize() {
   return impl_->TEST_WaitingLocksSize();
 }
@@ -892,8 +928,17 @@ void TSLocalLockManager::TEST_MarkBootstrapped() {
 }
 
 std::unordered_map<docdb::ObjectLockPrefix, docdb::LockState>
-    TSLocalLockManager::TEST_GetLockStateMapForTxn(const TransactionId& txn) const {
+    TSLocalLockManager::TEST_GetLockStateMapForTxn(TransactionId txn) const {
   return impl_->TEST_GetLockStateMapForTxn(txn);
+}
+
+TabletId TSLocalLockManager::TEST_GetStatusTabletForTxn(TransactionId txn) const {
+  return impl_->TEST_GetStatusTabletForTxn(txn);
+}
+
+std::optional<CoarseTimePoint> TSLocalLockManager::TEST_MaxDeadlineForTxn(
+    const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id) {
+  return impl_->MaxDeadlineForTxn(txn_id, subtxn_id);
 }
 
 void TSLocalLockManager::TrackDeadlineForGlobalAcquire(
@@ -907,6 +952,10 @@ void TSLocalLockManager::ScheduleReleaseForLostMessages(
     const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id,
     const std::shared_ptr<master::ReleaseObjectLocksGlobalRequestPB>& release_req) {
   impl_->ScheduleReleaseForLostMessages(client, lock_manager_weak, txn_id, subtxn_id, release_req);
+}
+
+void TSLocalLockManager::TEST_ConsumePendingSharedLockRequests() {
+  impl_->TEST_ConsumePendingSharedLockRequests();
 }
 
 void ReleaseWithRetriesGlobal(

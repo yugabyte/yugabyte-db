@@ -64,13 +64,13 @@ void GetTablePartitionList(const client::YBTable& table, PgTablePartitionsPB* pa
 // Serves an OpenTable-style RPC from the table cache lookup, filling the schema info of the
 // requested table. A subclass may add response fields via Fill.
 template <class Req, class Resp>
-class OpenTableQueryBase : public PgTablesQueryListener {
+class OpenTableQueryBase : public PgTablesQueryListenerNonBlocking {
  public:
   using ContextHolder = rpc::TypedPBRpcContextHolder<Req, Resp>;
 
   explicit OpenTableQueryBase(ContextHolder&& context) : context_(std::move(context)) {}
 
-  void Ready(const PgTablesQueryResult& tables) override {
+  void ReadyNonBlocking(PgTablesQueryResult&& tables) override {
     auto res = tables.GetInfo(context_.req().table_id());
     auto& resp = context_.resp();
     if (!res.ok()) {
@@ -98,15 +98,6 @@ class PrefixLogger {
  private:
   const uint64_t id_;
   const pid_t pid_;
-};
-
-struct TabletReadTime {
-  TabletId tablet_id;
-  ReadHybridTime value;
-
-  std::string ToString() const {
-    return YB_STRUCT_TO_STRING(tablet_id, value);
-  }
 };
 
 inline TransactionErrorCode GetTransactionErrorCode(const Status& status) {
@@ -190,10 +181,14 @@ class ReadPointHistory {
 
 Status CombineErrorsToStatus(const client::CollectedErrors& errors, const Status& status);
 
+// A follower read's read time: `staleness_ms` behind the read point's own clock, as one time with
+// no uncertainty window.
+void SetFollowerReadTime(ConsistentReadPoint& read_point, uint32_t staleness_ms);
+
 Status HandleOperationResponse(uint64_t session_id,
                                const client::YBPgsqlOp& op,
                                PgPerformResponseMsg* resp,
-                               TabletReadTime* used_read_time);
+                               client::TabletReadTime* used_read_time);
 
 template <class TableProvider>
 Status GetTable(TableIdView table_id, TableProvider& provider, client::YBTablePtr* table) {

@@ -144,6 +144,8 @@ class RpcRetrier {
 
   int attempt_num() const { return attempt_num_; }
 
+  const Status& last_error() const { return last_error_; }
+
   void Abort();
 
   std::string ToString() const;
@@ -159,8 +161,11 @@ class RpcRetrier {
  private:
   Status DoDelayedRetry(RpcCommand* rpc, const Status& why_status);
 
-  // Called when an RPC comes up for retrying. Actually sends the RPC.
+  // Called on a reactor when an RPC comes up for retrying. Hands the rest to FinishRetry.
   void DoRetry(RpcCommand* rpc, const Status& status);
+
+  // Sends the RPC, or finishes it if it was aborted or passed its deadline.
+  void FinishRetry(RpcCommand* rpc, bool run, RpcRetrierState state, const Status& status);
 
   // The next sent rpc will be the nth attempt (indexed from 1).
   int attempt_num_ = 1;
@@ -223,7 +228,7 @@ class Rpc : public RpcCommand {
  protected:
   const RpcRetrier& retrier() const { return retrier_; }
   RpcRetrier* mutable_retrier() { return &retrier_; }
-  RpcController* PrepareController() {
+  virtual RpcController* PrepareController() {
     return retrier_.PrepareController();
   }
 
@@ -295,6 +300,13 @@ class Rpcs {
   }
 
   Handle InvalidHandle() { return calls_.end(); }
+
+  // Number of calls currently registered. A non-zero count after every owner has been destroyed
+  // means some call was never unregistered or aborted.
+  size_t TEST_NumActiveCalls() {
+    std::lock_guard lock(*mutex_);
+    return calls_.size();
+  }
 
  private:
   Rpcs::Handle RegisterUnlocked(RpcCommandPtr call) REQUIRES(*mutex_);
