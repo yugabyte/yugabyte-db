@@ -237,8 +237,8 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - Using a SEQUENCE with `ysql_conn_mgr_sequence_support_mode` set to `session`. (Other values for this flag provide lesser support without stickiness.)
 - Replication connections.
 - Setting the following configuration parameters during the session or in the connection's startup parameters:
-  - `session_authorization` (during the session only)
-  - `role` (during the session only)
+  - `session_authorization`
+  - `role`
   - `default_tablespace`
   - `temp_tablespaces`
   - Any string-type variables of extensions
