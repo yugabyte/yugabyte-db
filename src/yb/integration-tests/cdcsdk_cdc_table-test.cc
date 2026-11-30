@@ -19,6 +19,7 @@
 
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager.h"
+#include "yb/master/cdcsdk_manager.h"
 #include "yb/master/master_defaults.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog_constants.h"
@@ -42,6 +43,7 @@ DECLARE_int64(tablet_force_split_threshold_bytes);
 DECLARE_uint64(tablet_split_limit_per_table);
 DECLARE_int64(tablet_split_low_phase_shard_count_per_node);
 DECLARE_int64(tablet_split_low_phase_size_threshold_bytes);
+DECLARE_int32(tserver_unresponsive_timeout_ms);
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_uint64(TEST_pg_auth_key);
 DECLARE_bool(TEST_xcluster_block_first_poll);
@@ -138,15 +140,22 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
   // The CDC safe time of the database that a walsender on the given tserver gets. Invalid if the
   // database has none.
   Result<HybridTime> CdcSafeTime(size_t tserver_index, PgOid database_oid) {
-    tserver::PgClientServiceProxy proxy(
-        &test_client()->proxy_cache(),
-        HostPort::FromBoundEndpoint(
-            test_cluster()->mini_tablet_server(tserver_index)->bound_rpc_addr()));
+    return CdcSafeTime(TserverAddress(tserver_index), database_oid);
+  }
+
+  HostPort TserverAddress(size_t tserver_index) {
+    return HostPort::FromBoundEndpoint(
+        test_cluster()->mini_tablet_server(tserver_index)->bound_rpc_addr());
+  }
+
+  Result<HybridTime> CdcSafeTime(
+      const HostPort& tserver, PgOid database_oid, MonoDelta timeout = kTimeout) {
+    tserver::PgClientServiceProxy proxy(&test_client()->proxy_cache(), tserver);
     tserver::PgGetCdcSafeTimeRequestPB req;
     req.set_db_oid(database_oid);
     tserver::PgGetCdcSafeTimeResponsePB resp;
     rpc::RpcController controller;
-    controller.set_timeout(kTimeout);
+    controller.set_timeout(timeout);
     RETURN_NOT_OK(proxy.GetCdcSafeTime(req, &resp, &controller));
     if (resp.has_status()) {
       RETURN_NOT_OK(StatusFromPB(resp.status()));
@@ -319,6 +328,9 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
   std::set<TabletId> PolledTablets() {
     std::set<TabletId> result;
     for (size_t i = 0; i < test_cluster()->num_tablet_servers(); ++i) {
+      if (!test_cluster()->mini_tablet_server(i)->is_started()) {
+        continue;
+      }
       auto* consumer = test_cluster()->mini_tablet_server(i)->server()->GetXClusterConsumer();
       if (!consumer) {
         continue;
@@ -467,21 +479,39 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
   // safe time: a change that shows up later is one that the reader has missed. This keeps
   // getting the safe time from every tserver until stopped, and records the number of changes up
   // to it.
+  //
+  // With servers_restart, a tserver may be down, or may not have heard from the master since it
+  // started and so have no safe time, and a query may fail while leaders move. A reader waits in
+  // each of these cases, so they are skipped. What a tserver does hand out is held to the same.
   void StartSafeTimeSampling(
       TestThreadHolder* thread_holder, PgOid database_oid,
-      std::map<HybridTime, int64_t>* changes_up_to) {
+      std::map<HybridTime, int64_t>* changes_up_to, bool servers_restart = false) {
+    // Not asked of a tserver while it may be down.
+    std::vector<HostPort> tservers;
+    for (size_t i = 0; i < test_cluster()->num_tablet_servers(); ++i) {
+      tservers.push_back(TserverAddress(i));
+    }
     thread_holder->AddThreadFunctor(
-        [this, database_oid, changes_up_to, &stop = thread_holder->stop_flag()] {
+        [this, database_oid, changes_up_to, servers_restart, tservers,
+         &stop = thread_holder->stop_flag()] {
           auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
-          std::vector<HybridTime> last_safe_time(
-              test_cluster()->num_tablet_servers(), HybridTime::kMin);
+          std::vector<HybridTime> last_safe_time(tservers.size(), HybridTime::kMin);
           while (!stop.load(std::memory_order_acquire)) {
             for (size_t i = 0; i < last_safe_time.size(); ++i) {
-              const auto safe_time = ASSERT_RESULT(CdcSafeTime(i, database_oid));
+              auto safe_time_result = CdcSafeTime(
+                  tservers[i], database_oid, servers_restart ? 5s * kTimeMultiplier : kTimeout);
+              if (servers_restart && (!safe_time_result.ok() || !safe_time_result->is_valid())) {
+                continue;
+              }
+              const auto safe_time = ASSERT_RESULT(std::move(safe_time_result));
               ASSERT_TRUE(safe_time.is_valid());
-              ASSERT_GE(safe_time, last_safe_time[i]);
+              ASSERT_GE(safe_time, last_safe_time[i]) << "On tserver " << i;
               last_safe_time[i] = safe_time;
-              const auto changes = ASSERT_RESULT(CountChangesUpTo(conn, safe_time));
+              auto changes_result = CountChangesUpTo(conn, safe_time);
+              if (servers_restart && !changes_result.ok()) {
+                continue;
+              }
+              const auto changes = ASSERT_RESULT(std::move(changes_result));
               auto [it, inserted] = changes_up_to->emplace(safe_time, changes);
               ASSERT_EQ(it->second, changes)
                   << "Changes up to safe time " << safe_time << " arrived late";
@@ -596,6 +626,53 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
   }
 
   void TestBeforeImagesOfSplitTablet(bool restart_master);
+
+  // The tservers that a test can stop. The one that runs postgres is not among them: the
+  // connections of the test go through it.
+  std::vector<size_t> RestartableTservers() {
+    std::vector<size_t> result;
+    for (size_t i = 0; i < test_cluster()->num_tablet_servers(); ++i) {
+      if (i != test_cluster_.pg_ts_idx_) {
+        result.push_back(i);
+      }
+    }
+    return result;
+  }
+
+  void StopTserver(size_t tserver_index) {
+    LOG(INFO) << "Stopping tserver " << tserver_index;
+    test_cluster()->mini_tablet_server(tserver_index)->Shutdown();
+  }
+
+  Status StartTserver(size_t tserver_index) {
+    LOG(INFO) << "Starting tserver " << tserver_index;
+    auto* tserver = test_cluster()->mini_tablet_server(tserver_index);
+    RETURN_NOT_OK(tserver->Start());
+    RETURN_NOT_OK(tserver->WaitStarted());
+    return test_cluster()->WaitForAllTabletServers();
+  }
+
+  // The master is down for the given time. A tserver may be down as well.
+  Status StopAndStartMaster(MonoDelta downtime) {
+    LOG(INFO) << "Stopping the master for " << downtime;
+    test_cluster()->mini_master()->Shutdown();
+    SleepFor(downtime);
+    return test_cluster()->StartMasters();
+  }
+
+  // The rows of the table with an id from first_id on are all in the CDC table as inserts.
+  void VerifyInsertsFrom(
+      pgwrapper::PGConn& conn, const std::string& table_name, const std::string& table_filter,
+      int first_id) {
+    const auto num_rows = ASSERT_RESULT(conn.FetchRow<int64_t>(
+        Format("SELECT count(*) FROM $0 WHERE id >= $1", table_name, first_id)));
+    ASSERT_GT(num_rows, 0);
+    ASSERT_EQ(
+        ASSERT_RESULT(CountInserts(
+            conn, table_filter, first_id, std::numeric_limits<int32_t>::max())),
+        num_rows)
+        << "Rows of " << table_name << " from " << first_id << " on";
+  }
 
   // Of the slot, in the tests that ask the master about it.
   xrepl::StreamId stream_id_ = xrepl::StreamId::Nil();
@@ -3274,6 +3351,281 @@ TEST_F(CDCSDKCdcTableTest, YB_DEBUG_ONLY_TEST(BeforeImagesOfSplitTablet)) {
 
 TEST_F(CDCSDKCdcTableTest, YB_DEBUG_ONLY_TEST(BeforeImagesOfSplitTabletAcrossMasterRestart)) {
   ASSERT_NO_FATALS(TestBeforeImagesOfSplitTablet(true /* restart_master */));
+}
+
+// Tservers are stopped and started again in turn while rows are inserted. The tablets that a
+// stopped tserver led get leaders on the others, whose pollers start from the tablets' rows in
+// cdc_state and write again what was written since those rows were. No change is left out, and
+// none shows up below a CDC safe time that a tserver has handed out.
+TEST_F(CDCSDKCdcTableTest, TserverRestartsUnderLoad) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(
+      &sampling_thread, database_oid, &changes_up_to, true /* servers_restart */);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+
+  constexpr int kNumRounds = 3;
+  for (int round = 0; round < kNumRounds; ++round) {
+    for (const auto tserver_index : RestartableTservers()) {
+      SleepFor(3s * kTimeMultiplier);
+      StopTserver(tserver_index);
+      // In one round for longer than a row in cdc_state goes without being written.
+      SleepFor((round == 1 ? 20s : 1s) * kTimeMultiplier);
+      ASSERT_OK(StartTserver(tserver_index));
+    }
+  }
+  SleepFor(3s * kTimeMultiplier);
+  insert_threads.Stop();
+  sampling_thread.Stop();
+
+  // The tserver that runs postgres, right after changes that its pollers have not written to
+  // cdc_state yet.
+  constexpr int kFirstLateId = 10000001;
+  ASSERT_OK(InsertRows(conn, "t1", kFirstLateId, kFirstLateId + 49));
+  StopTserver(test_cluster_.pg_ts_idx_);
+  ASSERT_OK(StartTserver(test_cluster_.pg_ts_idx_));
+  conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(InsertRows(conn, "t1", kFirstLateId + 50, kFirstLateId + 99));
+
+  VerifyInsertsAndSampledSafeTimes(conn, database_oid, "t1", changes_up_to);
+}
+
+// A tserver is down for longer than the master takes to give up on it, and a table is added to
+// the publication meanwhile. Where it was the tserver that polls the sys catalog tablet, nobody
+// reads that change until the master names another one. The CDC safe time waits, and the changes
+// of the table from the time it was added are all polled.
+TEST_F(CDCSDKCdcTableTest, PublicationAddTableWhileTserverIsDown) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) = 5000 * kTimeMultiplier;
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(CreateTestTable(conn, "t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+
+  // The one that polls the sys catalog tablet, unless that is the one that runs postgres.
+  const auto sys_catalog_poller = ASSERT_RESULT(test_cluster()
+                                                    ->mini_master()
+                                                    ->catalog_manager_impl()
+                                                    .GetCdcsdkManagerImpl()
+                                                    .GetCdcTableRegistry())
+                                      .sys_catalog_poller_ts_uuid();
+  auto tserver_index = RestartableTservers().front();
+  bool polls_sys_catalog = false;
+  for (const auto index : RestartableTservers()) {
+    if (test_cluster()->mini_tablet_server(index)->server()->permanent_uuid() ==
+        sys_catalog_poller) {
+      tserver_index = index;
+      polls_sys_catalog = true;
+    }
+  }
+  LOG(INFO) << "Tserver " << tserver_index << " is stopped. It "
+            << (polls_sys_catalog ? "polls" : "does not poll") << " the sys catalog tablet";
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(
+      &sampling_thread, database_oid, &changes_up_to, true /* servers_restart */);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+  StartInserts(&insert_threads, "t2");
+  SleepFor(2s * kTimeMultiplier);
+
+  StopTserver(tserver_index);
+  SleepFor(1s * kTimeMultiplier);
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  const auto first_id = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT max(id) FROM t2")) + 1;
+  // With the tserver still down.
+  ASSERT_OK(WaitForPolling(t2, true /* polled */));
+  SleepFor(5s * kTimeMultiplier);
+  ASSERT_OK(StartTserver(tserver_index));
+  SleepFor(5s * kTimeMultiplier);
+  insert_threads.Stop();
+
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  sampling_thread.Stop();
+  ASSERT_NO_FATALS(VerifyInsertsFrom(conn, "t2", t2.filter, first_id));
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t1.filter, safe_time.ToUint64()))),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")));
+  VerifySampledSafeTimes(conn, changes_up_to);
+}
+
+// The master and the tservers are stopped and started again in turn while rows are inserted, the
+// master also while a tserver is down, and for some time. A table is added to the publication in
+// between.
+TEST_F(CDCSDKCdcTableTest, MasterAndTserverRestartsUnderLoad) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(CreateTestTable(conn, "t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(
+      &sampling_thread, database_oid, &changes_up_to, true /* servers_restart */);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+  StartInserts(&insert_threads, "t2");
+
+  const auto tservers = RestartableTservers();
+  int first_id = 0;
+  constexpr int kNumRounds = 2;
+  for (int round = 0; round < kNumRounds; ++round) {
+    SleepFor(3s * kTimeMultiplier);
+    ASSERT_OK(StopAndStartMaster(0s));
+    ASSERT_OK(test_cluster()->WaitForAllTabletServers());
+
+    SleepFor(3s * kTimeMultiplier);
+    StopTserver(tservers[0]);
+    SleepFor(1s * kTimeMultiplier);
+    ASSERT_OK(StartTserver(tservers[0]));
+
+    SleepFor(3s * kTimeMultiplier);
+    StopTserver(tservers[1]);
+    ASSERT_OK(StopAndStartMaster(10s * kTimeMultiplier));
+    ASSERT_OK(StartTserver(tservers[1]));
+
+    if (round == 0) {
+      ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+      first_id = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT max(id) FROM t2")) + 1;
+    }
+  }
+  SleepFor(3s * kTimeMultiplier);
+  insert_threads.Stop();
+
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  sampling_thread.Stop();
+  ASSERT_NO_FATALS(VerifyInsertsFrom(conn, "t2", t2.filter, first_id));
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t1.filter, safe_time.ToUint64()))),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")));
+  VerifySampledSafeTimes(conn, changes_up_to);
+}
+
+// The tserver whose poller has yet to find out that its tablet was split goes down before the
+// poller does. The poller on the tablet's next leader starts from the tablet's row in cdc_state,
+// is the one to report the split, and the children read what neither poller had.
+TEST_F(CDCSDKCdcTableTest, TabletSplitThenTserverRestart) {
+  SetTabletSplitTestFlags();
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  auto table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t1"));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
+  ASSERT_EQ(tablets.size(), 1);
+  const auto tablet_id = tablets[0].tablet_id();
+
+  // The tablet is led by a tserver that the test can stop.
+  size_t leader_index = 0;
+  size_t follower_index = 0;
+  GetTabletLeaderAndAnyFollowerIndex(tablets, &leader_index, &follower_index);
+  if (leader_index == test_cluster_.pg_ts_idx_) {
+    leader_index = RestartableTservers().front();
+    StartYbAdminClient();
+    ASSERT_OK(StepDownLeader(leader_index, tablet_id));
+  }
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'a' FROM generate_series(1, 20) i"));
+  ASSERT_OK(WaitForChanges(conn, 20));
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder thread_holder;
+  StartSafeTimeSampling(&thread_holder, database_oid, &changes_up_to, true /* servers_restart */);
+
+  PausePollerOf(tablet_id);
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'a' FROM generate_series(21, 50) i"));
+  SplitTablet("t1", tablet_id, 2);
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'a' FROM generate_series(51, 80) i"));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn)), 20);
+
+  StopTserver(leader_index);
+  ResumePollers();
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'a' FROM generate_series(81, 110) i"));
+  // With the tserver still down.
+  ASSERT_OK(WaitForChanges(conn, 110));
+  ASSERT_OK(StartTserver(leader_index));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'a' FROM generate_series(111, 140) i"));
+
+  ASSERT_OK(WaitForPollersOfCurrentTablets("t1"));
+  thread_holder.Stop();
+  VerifyInsertsAndSampledSafeTimes(conn, database_oid, "t1", changes_up_to);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn)), 140);
+}
+
+// With three masters, the leader changes several times while rows are inserted, and goes back to
+// masters that have led before and still have what they knew then in memory. A table is added
+// to the publication in between.
+TEST_F(CDCSDKCdcTableTest, MasterLeaderChangesUnderLoad) {
+  ASSERT_OK(SetUpWithParams(
+      3 /* replication_factor */, 3 /* num_masters */, false /* colocated */,
+      false /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(CreateTestTable(conn, "t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  const auto t1_filter = ASSERT_RESULT(TableFilter("t1"));
+  const auto t2_filter = ASSERT_RESULT(TableFilter("t2"));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(
+      &sampling_thread, database_oid, &changes_up_to, true /* servers_restart */);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+  StartInserts(&insert_threads, "t2");
+
+  int first_id = 0;
+  constexpr int kNumLeaderChanges = 7;
+  for (int i = 0; i < kNumLeaderChanges; ++i) {
+    SleepFor(4s * kTimeMultiplier);
+    ASSERT_OK(test_cluster()->StepDownMasterLeaderAndWaitForNewLeader());
+    LOG(INFO) << "Master " << test_cluster()->LeaderMasterIdx() << " leads";
+    if (i == 2) {
+      ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+      first_id = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT max(id) FROM t2")) + 1;
+    }
+  }
+  SleepFor(4s * kTimeMultiplier);
+  insert_threads.Stop();
+
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  sampling_thread.Stop();
+  ASSERT_NO_FATALS(VerifyInsertsFrom(conn, "t2", t2_filter, first_id));
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t1_filter, safe_time.ToUint64()))),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")));
+  VerifySampledSafeTimes(conn, changes_up_to);
 }
 
 TEST_F(CDCSDKCdcTableTest, VirtualWalIsBlocked) {
