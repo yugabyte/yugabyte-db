@@ -6,6 +6,7 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import { YBThemeProvider, yba } from '@yugabyte-ui-library/core';
 
+import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { SupportBundle, SupportBundleStatus } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import en from '@app/translations/en.json';
 
@@ -43,12 +44,14 @@ const renderModal = (props: Partial<Parameters<typeof SupportBundlesModal>[0]> =
   render(
     <YBThemeProvider theme={yba.ybaTheme}>
       <QueryClientProvider client={queryClient}>
-        <SupportBundlesModal
-          universeUuid="universe-1"
-          onClose={vi.fn()}
-          onShareBundle={onShareBundle}
-          {...props}
-        />
+        <YBToastProvider>
+          <SupportBundlesModal
+            universeUuid="universe-1"
+            onClose={vi.fn()}
+            onShareBundle={onShareBundle}
+            {...props}
+          />
+        </YBToastProvider>
       </QueryClientProvider>
     </YBThemeProvider>
   );
@@ -112,6 +115,7 @@ describe('SupportBundlesModal', () => {
     await waitFor(() =>
       expect(api.deleteSupportBundle).toHaveBeenCalledWith('universe-1', 'ready-1')
     );
+    expect(await screen.findByText('Support bundle deleted.')).toBeInTheDocument();
   });
   it('lists the oldest bundles first when sorted by name', async () => {
     api.pageListSupportBundles.mockImplementation((_universeUuid, { direction }) =>

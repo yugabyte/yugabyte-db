@@ -1,8 +1,8 @@
 import { AxiosError } from 'axios';
-import { toast } from 'react-toastify';
 import { useTranslation } from 'react-i18next';
 import { mui, yba } from '@yugabyte-ui-library/core';
 
+import { useYBToast } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { handleServerError } from '@app/utils/errorHandlingUtils';
 import { SupportBundle } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
@@ -28,6 +28,7 @@ export const DeleteSupportBundleModal = ({
     keyPrefix: 'universeActions.supportBundleV2.deleteModal'
   });
   const { t: tCommon } = useTranslation('translation', { keyPrefix: 'common' });
+  const toast = useYBToast();
   const deleteBundle = useDeleteSupportBundleV2(universeUuid);
 
   const onSubmit = () => {

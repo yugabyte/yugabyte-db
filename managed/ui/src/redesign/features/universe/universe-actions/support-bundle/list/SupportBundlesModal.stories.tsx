@@ -1,28 +1,25 @@
 import type { ComponentType } from 'react';
 import type { Meta, StoryObj } from '@storybook/react-vite';
-import { ToastContainer } from 'react-toastify';
 
 import {
   createSupportBundleListMock,
   createSupportBundleMock,
   supportBundleListMswHandlers
 } from '@app/mocks/mock-data/supportBundleMocks';
+import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { SupportBundleStatus } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 import { SupportBundlesModal } from './SupportBundlesModal';
-
-import 'react-toastify/dist/ReactToastify.css';
 
 const withCustomerId = (Story: ComponentType) => {
   window.localStorage.setItem('customerId', 'customer-uuid');
   return <Story />;
 };
 
-const withToastContainer = (Story: ComponentType) => (
-  <>
+const withToastProvider = (Story: ComponentType) => (
+  <YBToastProvider>
     <Story />
-    <ToastContainer hideProgressBar position="top-center" />
-  </>
+  </YBToastProvider>
 );
 
 const HOUR_IN_MS = 60 * 60 * 1000;
@@ -35,7 +32,7 @@ const manyBundles = Array.from({ length: 60 }, (_, index) =>
 const meta = {
   title: 'Universe/Support Bundle/SupportBundlesModal',
   component: SupportBundlesModal,
-  decorators: [withCustomerId, withToastContainer],
+  decorators: [withCustomerId, withToastProvider],
   args: {
     universeUuid: 'universe-uuid'
   },
