@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { AxiosError } from 'axios';
 import { useQueries } from 'react-query';
-import { toast } from 'react-toastify';
 import { useTranslation } from 'react-i18next';
 import { mui, yba } from '@yugabyte-ui-library/core';
 
+import { useYBToast } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { getSupportBundlePermissions } from '@app/redesign/features/rbac/ApiAndUserPermMapping';
 import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermValidator';
 import { supportBundleQueryKey } from '@app/redesign/helpers/api';
@@ -73,6 +73,7 @@ export const SupportBundleReadyWatcher = ({
   const { t } = useTranslation('translation', {
     keyPrefix: 'universeActions.supportBundleV2.ready'
   });
+  const toast = useYBToast();
   const { pending, ready } = useTrackedSupportBundles(universeUuid);
   const [bundleToShare, setBundleToShare] = useState<SupportBundle | null>(null);
 

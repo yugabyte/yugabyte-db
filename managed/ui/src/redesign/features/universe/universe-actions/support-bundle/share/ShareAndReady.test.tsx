@@ -5,6 +5,7 @@ import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 import { YBThemeProvider, yba } from '@yugabyte-ui-library/core';
 
+import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import {
   SupportBundle,
   SupportBundleComponentType,
@@ -26,12 +27,11 @@ void i18n.use(initReactI18next).init({
 });
 
 const api = vi.hoisted(() => ({ getSupportBundle: vi.fn() }));
-const toast = vi.hoisted(() => ({ error: vi.fn(), success: vi.fn() }));
-vi.mock('react-toastify', () => ({ toast }));
 vi.mock('@app/v2/api/support-bundle/support-bundle', () => api);
 const download = vi.hoisted(() => ({ downloadSupportBundle: vi.fn() }));
 vi.mock('../supportBundleApi', () => download);
-vi.mock('@app/redesign/helpers/DateUtils', () => ({
+vi.mock('@app/redesign/helpers/DateUtils', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   YBTimeFormats: { YB_LONG_DATETIME: 'long' },
   ybFormatDate: (date: string) => date
 }));
@@ -52,7 +52,9 @@ const wrap = (children: JSX.Element) => {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <YBThemeProvider theme={yba.ybaTheme}>
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      <QueryClientProvider client={queryClient}>
+        <YBToastProvider>{children}</YBToastProvider>
+      </QueryClientProvider>
     </YBThemeProvider>
   );
 };
@@ -171,8 +173,7 @@ describe('SupportBundleReadyWatcher', () => {
 
     act(() => addPendingSupportBundle('universe-3', 'sb-1'));
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
-    expect(toast.error.mock.calls[0][0]).toMatch(/could not be created/);
+    expect(await screen.findByText(/could not be created/)).toBeInTheDocument();
     expect(screen.queryByTestId('SupportBundleReadyBanner')).toBeNull();
   });
 
