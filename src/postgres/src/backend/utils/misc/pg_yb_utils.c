@@ -1249,14 +1249,6 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			if (yb_enable_query_diagnostics)
 				YbQueryDiagnosticsInstallHook();
 
-			/*
-			 * This calls EnableQueryId(), which Connection Manager relies on:
-			 * it replays pg_hint_plan.enable_hint_table without running its
-			 * check hook, the other place that would call it. If
-			 * compute_query_id is off here, the call does nothing, and a
-			 * replayed "compute_query_id = auto" plus "enable_hint_table = on"
-			 * leaves query IDs disabled, so table hints are ignored.
-			 */
 			YbQpmInit();
 		}
 
