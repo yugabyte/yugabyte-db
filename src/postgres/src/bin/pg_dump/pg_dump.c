@@ -5541,6 +5541,11 @@ yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
 
 	if (yb_properties && yb_properties->is_colocated)
 	{
+		/*
+		 * Tablegroup OID before colocation id: DefineIndex resolves the group
+		 * from set_next_tablegroup_oid first; the colocation id is applied when
+		 * the index storage is created in that group.
+		 */
 		if (yb_properties->tablegroup_oid != 0)
 		{
 			appendPQExpBufferStr(buffer,
@@ -5556,6 +5561,7 @@ yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
 								  "SELECT pg_catalog.binary_upgrade_set_next_tablegroup_default(true);\n");
 			}
 		}
+
 		if (emit_colocation_id)
 		{
 			appendPQExpBufferStr(buffer,
