@@ -69,7 +69,7 @@ struct DdlMode {
 };
 
 #define YB_PG_CLIENT_SIMPLE_METHODS \
-    (AlterDatabase)(AlterTable) \
+    (AlterDatabase)(AlterPublicationAddTables)(AlterTable) \
     (CreateDatabase)(CreateTable)(CreateTablegroup) \
     (DropDatabase)(DropReplicationSlot)(DropTablegroup)(TruncateTable) \
     (AcquireAdvisoryLock)(ReleaseAdvisoryLock) \
@@ -274,6 +274,10 @@ class PgClient {
   Result<client::TabletServersInfo> ListLiveTabletServers(bool primary_only);
 
   Status RollbackToSubTransaction(SubTransactionId id, tserver::PgPerformOptionsPB* options);
+
+  Result<tserver::PgRestartTransactionForRetryResponsePB> RestartTransactionForRetry(
+      tserver::PgPerformOptionsPB* options,
+      tserver::PgRestartTransactionForRetryRequestPB::Kind kind);
 
   Status ValidatePlacement(tserver::PgValidatePlacementRequestPB* req);
 
