@@ -8,10 +8,9 @@ import logging
 import psycopg
 import os
 import mimetypes
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 from botocore.config import Config
 
@@ -19,7 +18,7 @@ from rag_pipeline.markdown_finetuning_chunker import is_markdown_finetuning_enab
 from rag_pipeline.markdown_finetuning_chunker import chunk_markdown_whole_file
 from rag_pipeline.pdf_finetuning_chunker import is_pdf_finetuning_enabled
 from rag_pipeline.pdf_finetuning_chunker import chunk_pdf_whole_file
-from rag_pipeline.md_parser import split_embed_text
+from rag_pipeline.md_parser import split_embed_text, token_limit_overrun
 
 AI_PROVIDER_OPENAI = "OPENAI"
 AI_PROVIDER_AWS_BEDROCK = "AWS_BEDROCK"
@@ -34,31 +33,11 @@ SUPPORTED_AI_PROVIDERS = {AI_PROVIDER_OPENAI, AI_PROVIDER_AWS_BEDROCK}
 EMBED_CONCURRENCY_ENV = "EMBED_CONCURRENCY"
 MAX_EMBED_CONCURRENCY = 32
 
-# Titan's rejection of an input over its token limit (MEKO-1392), which states
-# the limit and the input's count. The chunkers keep parts under an estimate
-# of that limit; this catches the parts the estimate gets wrong.
-_TOKEN_LIMIT_RE = re.compile(
-    r"Max input tokens:\s*(\d+),\s*request input token count:\s*(\d+)")
-# A rejected text is split to this share of the size Titan's count says would
-# fit, and split again if a part is still rejected, at most _MAX_RESPLITS deep.
+# A text Titan rejects as over its token limit is split to this share of the
+# size its count says would fit, and split again if a part is still rejected,
+# at most _MAX_RESPLITS deep (MEKO-1392).
 _RESPLIT_MARGIN = 0.85
 _MAX_RESPLITS = 3
-
-
-def _token_limit_overrun(error: BaseException) -> Optional[Tuple[int, int]]:
-    """(limit, count) from a token-limit rejection, or None for any other error.
-
-    langchain-aws re-raises the Bedrock error as a ValueError carrying its
-    message, so the chain is searched as well as the error itself.
-    """
-    seen = set()
-    while error is not None and id(error) not in seen:
-        seen.add(id(error))
-        match = _TOKEN_LIMIT_RE.search(str(error))
-        if match:
-            return int(match.group(1)), int(match.group(2))
-        error = error.__cause__ or error.__context__
-    return None
 
 
 def embed_concurrency_from_env() -> int:
@@ -207,7 +186,7 @@ class EmbeddingsGenerator:
         try:
             return [(str(text), self.embedder.embed_documents([str(text)])[0])]
         except Exception as e:
-            overrun = _token_limit_overrun(e)
+            overrun = token_limit_overrun(e)
             if overrun is None or depth >= _MAX_RESPLITS:
                 raise
             limit, count = overrun

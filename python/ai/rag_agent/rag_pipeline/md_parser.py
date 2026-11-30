@@ -1001,6 +1001,29 @@ def estimate_tokens(text: str) -> float:
     return letters * _LETTER_TOKENS + (len(text) - letters - blanks)
 
 
+# Titan's rejection of an input over its token limit, which states the limit
+# and the input's count. The embedding step splits such a text again rather
+# than failing the document.
+_TOKEN_LIMIT_RE = re.compile(
+    r"Max input tokens:\s*(\d+),\s*request input token count:\s*(\d+)")
+
+
+def token_limit_overrun(error: BaseException) -> Optional[tuple[int, int]]:
+    """(limit, count) from a token-limit rejection, or None for any other error.
+
+    langchain-aws re-raises the Bedrock error as a ValueError carrying its
+    message, so the chain is searched as well as the error itself.
+    """
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        match = _TOKEN_LIMIT_RE.search(str(error))
+        if match:
+            return int(match.group(1)), int(match.group(2))
+        error = error.__cause__ or error.__context__
+    return None
+
+
 def _char_tokens(ch: str) -> float:
     if ch.isspace() and ch != "\n":
         return 0.0

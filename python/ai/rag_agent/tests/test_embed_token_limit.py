@@ -11,13 +11,14 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from embeddings.embed import EmbeddingsGenerator, _token_limit_overrun
+from embeddings.embed import EmbeddingsGenerator
 from rag_pipeline.md_parser import (
     MAX_EMBED_CHARS,
     MAX_EMBED_TOKENS,
     EmbedText,
     estimate_tokens,
     split_embed_text,
+    token_limit_overrun,
 )
 from titan_samples import HU_LEGAL, SAMPLES, TITAN_V1_TOKENS, sample
 
@@ -154,7 +155,7 @@ class TestSplitEmbedText:
 class TestTokenLimitOverrun:
 
     def test_reads_limit_and_count(self):
-        assert _token_limit_overrun(rejection(9033)) == (8192, 9033)
+        assert token_limit_overrun(rejection(9033)) == (8192, 9033)
 
     def test_reads_it_through_a_wrapped_error(self):
         try:
@@ -163,10 +164,10 @@ class TestTokenLimitOverrun:
             except ValueError as inner:
                 raise RuntimeError("embedding failed") from inner
         except RuntimeError as outer:
-            assert _token_limit_overrun(outer) == (8192, 10588)
+            assert token_limit_overrun(outer) == (8192, 10588)
 
     def test_other_errors_are_not_overruns(self):
-        assert _token_limit_overrun(ValueError("ThrottlingException: slow down")) is None
+        assert token_limit_overrun(ValueError("ThrottlingException: slow down")) is None
 
 
 class TestSplitOnRejection:
