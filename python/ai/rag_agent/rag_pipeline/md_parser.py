@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import re
 import hashlib
 from dataclasses import dataclass, field
@@ -702,10 +703,9 @@ def _iter_section_pieces(section: str) -> Iterator[str]:
 
     This changes the number of rows stored, not just their text. The chunk
     count out of this walk is unchanged, since chunks flush on headings only,
-    but ``split_embed_text`` then cuts each chunk to the embed budget, and
-    the prose rendering of the cut rows is shorter than the table rendering.
-    Measured on the scale stack with a 4 MiB single table: 231 rows before,
-    203 after, with every row's text still present.
+    but ``split_embed_text`` then cuts each chunk to its estimated-token
+    budget, and the cut rows render as prose rather than as a table, which
+    estimates differently. Every row's text is still present.
 
     No cut is taken where the scanner reports a line as inside a fenced code
     block or an HTML block, including a fence nested in a list item or a
@@ -988,17 +988,32 @@ MAX_EMBED_TOKENS = 7000
 MAX_EMBED_CHARS = 24000
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
-_LETTER_RE = re.compile(r"[^\W\d_]")
-_BLANK_RE = re.compile(r"[^\S\n]")
 _LETTER_TOKENS = 0.4
 
 
+@functools.lru_cache(maxsize=65536)
+def _char_tokens(ch: str) -> float:
+    """What one character adds to :func:`estimate_tokens`.
+
+    The only definition of the rule, so a part :func:`_hard_split` cuts is
+    measured the same way as a paragraph :func:`split_embed_text` packs.
+    Numerals that are not letters (``①``, ``²``) cost a full token, like
+    digits.
+    """
+    if ch.isspace():
+        return 1.0 if ch == "\n" else 0.0
+    if ch.isalpha() and not _CJK_RE.match(ch):
+        return _LETTER_TOKENS
+    return 1.0
+
+
 def estimate_tokens(text: str) -> float:
-    """An upper estimate of Titan's token count for ``text``."""
-    cjk = len(_CJK_RE.findall(text))
-    letters = len(_LETTER_RE.findall(text)) - cjk
-    blanks = len(_BLANK_RE.findall(text))
-    return letters * _LETTER_TOKENS + (len(text) - letters - blanks)
+    """An estimate of Titan's token count for ``text``.
+
+    At least about 0.95x of Titan's count, not an upper bound: MAX_EMBED_TOKENS
+    leaves room for it to be that low.
+    """
+    return sum(map(_char_tokens, text))
 
 
 # Titan's rejection of an input over its token limit, which states the limit
@@ -1011,8 +1026,9 @@ _TOKEN_LIMIT_RE = re.compile(
 def token_limit_overrun(error: BaseException) -> Optional[tuple[int, int]]:
     """(limit, count) from a token-limit rejection, or None for any other error.
 
-    langchain-aws re-raises the Bedrock error as a ValueError carrying its
-    message, so the chain is searched as well as the error itself.
+    Follows ``__cause__`` (an error raised ``from`` the rejection), but not
+    ``__context__``: an unrelated error raised while a rejection was being
+    handled would otherwise be read as that rejection.
     """
     seen = set()
     while error is not None and id(error) not in seen:
@@ -1020,16 +1036,8 @@ def token_limit_overrun(error: BaseException) -> Optional[tuple[int, int]]:
         match = _TOKEN_LIMIT_RE.search(str(error))
         if match:
             return int(match.group(1)), int(match.group(2))
-        error = error.__cause__ or error.__context__
+        error = error.__cause__
     return None
-
-
-def _char_tokens(ch: str) -> float:
-    if ch.isspace() and ch != "\n":
-        return 0.0
-    if ch.isalpha() and not _CJK_RE.match(ch):
-        return _LETTER_TOKENS
-    return 1.0
 
 
 class EmbedText(str):

@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from embeddings.embed import EmbeddingsGenerator
+from embeddings.embed import _MAX_RESPLITS, EmbeddingsGenerator
 from rag_pipeline.md_parser import (
     MAX_EMBED_CHARS,
     MAX_EMBED_TOKENS,
@@ -99,6 +99,10 @@ class TestEstimate:
         assert estimate_tokens("a b") == estimate_tokens("ab")
         assert estimate_tokens("1\n2") == 3
 
+    @pytest.mark.parametrize("ch", ["①", "²", "½", "・", "ー", "一", "あ", "_"])
+    def test_numerals_and_cjk_marks_cost_one_token(self, ch):
+        assert estimate_tokens(ch * 10) == 10
+
 
 class TestSplitEmbedText:
 
@@ -146,6 +150,15 @@ class TestSplitEmbedText:
         assert "".join(parts) == "7" * 15000
         assert all(estimate_tokens(p) <= MAX_EMBED_TOKENS for p in parts)
 
+    @pytest.mark.parametrize("ch", ["①", "・", "a", "7", "あ"])
+    def test_a_hard_split_part_fits_the_same_estimate(self, ch):
+        # _hard_split and the paragraph packer measure with one rule, so no
+        # part comes out over budget by estimate_tokens.
+        parts = split_embed_text(ch * 30000)
+        assert len(parts) > 1
+        assert all(estimate_tokens(p) <= MAX_EMBED_TOKENS for p in parts)
+        assert "".join(parts) == ch * 30000
+
     def test_the_character_cap_still_applies(self):
         # Spaces cost nothing, but no part may be longer than before.
         text = "\n\n".join(["a " * 2000] * 20)
@@ -169,13 +182,24 @@ class TestTokenLimitOverrun:
     def test_other_errors_are_not_overruns(self):
         assert token_limit_overrun(ValueError("ThrottlingException: slow down")) is None
 
+    def test_an_error_raised_while_handling_a_rejection_is_not_one(self):
+        try:
+            try:
+                raise rejection(9033)
+            except ValueError:
+                raise ValueError("ThrottlingException: slow down")
+        except ValueError as unrelated:
+            assert unrelated.__context__ is not None
+            assert token_limit_overrun(unrelated) is None
+
 
 class TestSplitOnRejection:
     """Titan rejects a part the estimate let through: the part becomes several rows."""
 
     def test_a_rejected_text_becomes_rows_that_each_fit(self, titan_generator):
-        # 1.5 characters per token: denser than any sample, so the estimate
-        # lets the part through and Titan rejects it.
+        # 1.5 characters per token: far denser than the Hungarian text fed in
+        # (2.66 measured), so the estimate lets the part through and Titan
+        # rejects it.
         titan = FakeTitan(chars_per_token=1.5)
         gen = titan_generator(titan)
         text = split_embed_text(hungarian_section(20000), header=HEADER)[0]
@@ -226,8 +250,29 @@ class TestSplitOnRejection:
         gen = titan_generator(embedder)
         with pytest.raises(ValueError, match="Too many input tokens"):
             gen._embed_rows(["word " * 4000])
-        # 1 + 2 + 4 + 8 calls at most, splitting in two each time.
-        assert embedder.embed_documents.call_count <= 15
+        # Each rejection splits the text and embeds the first part, which is
+        # rejected too, until the depth limit raises: one call per level.
+        assert embedder.embed_documents.call_count == _MAX_RESPLITS + 1
+
+    def test_an_unrelated_error_from_a_part_is_not_taken_for_a_rejection(
+            self, titan_generator):
+        # The parts are embedded while the rejection is still the most recent
+        # error. A throttling error from a part has to propagate as itself,
+        # not be read as that rejection and split again.
+        calls = []
+
+        def embed(texts):
+            calls.append(texts[0])
+            if len(calls) == 1:
+                raise rejection(TITAN_LIMIT * 2)
+            raise ValueError("ThrottlingException: Rate exceeded")
+
+        embedder = Mock()
+        embedder.embed_documents.side_effect = embed
+        gen = titan_generator(embedder)
+        with pytest.raises(ValueError, match="Throttling"):
+            gen._embed_rows(["word " * 4000])
+        assert len(calls) == 2
 
     def test_a_fine_tuning_document_no_longer_fails(self, titan_generator):
         gen = titan_generator(FakeTitan(chars_per_token=1.5))

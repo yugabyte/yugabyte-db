@@ -21,8 +21,8 @@ The count of chunks out of this walk is unchanged there, because chunks flush
 on headings only and the forced cut is never taken before a setext underline
 or an indented line, the two places a cut could add or drop a heading. The
 number of rows finally stored is not unchanged: split_embed_text cuts each
-chunk to the embed budget, and the shorter prose rendering yields fewer pieces.
-Measured on the scale stack with a 4 MiB single table, 231 rows became 203.
+chunk to its estimated-token budget, and the cut rows render as prose rather
+than as a table, which estimates differently.
 """
 
 import gc
