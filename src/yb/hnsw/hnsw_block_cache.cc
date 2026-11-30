@@ -563,7 +563,7 @@ void FileBlockCache::Release(size_t index) {
   blocks_[index].Release();
 }
 
-size_t FileBlockCache::BlockSize(size_t index) const {
+size_t FileBlockCache::BlockContentsSize(size_t index) const {
   return blocks_[index].size - block_trailer_size_;
 }
 

@@ -89,7 +89,7 @@ class FileBlockCache {
   void Release(size_t index);
 
   // Returns the size of the block data, without its trailer.
-  size_t BlockSize(size_t index) const;
+  size_t BlockContentsSize(size_t index) const;
 
  private:
   void AllocateBlocks(size_t size);

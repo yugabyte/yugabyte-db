@@ -184,7 +184,7 @@ size_t CalcMaxVectorsPerLayerBlock(size_t max_block_size, size_t connectivity) {
 // Limits the number of blocks of the deletions, see Header::deletion_bits.
 constexpr size_t kMaxDeletionBits = 24;
 
-// Returns the first bits bits of the vector id, see Header::deletion_bits.
+// Returns the first `bits` bits of the vector id, see Header::deletion_bits.
 size_t VectorIdPrefix(Slice vector_id, size_t bits) {
   return bits ? BigEndian::Load32(vector_id.data()) >> (32 - bits) : 0;
 }
@@ -202,6 +202,12 @@ size_t VectorIdPrefixBits(size_t num_entries, size_t group_size) {
 // Returns the size of a deletion entry, see Header::deletion_bits.
 size_t DeletionEntrySize(size_t deletion_bits) {
   return sizeof(vector_index::VectorId) - deletion_bits / 8 + sizeof(uint64_t);
+}
+
+Status CheckDeletionBlockSize(size_t block, size_t block_size, size_t entry_size) {
+  SCHECK_EQ(block_size % entry_size, 0, Corruption,
+            Format("Deletion block $0 does not hold whole entries of $1 bytes", block, entry_size));
+  return Status::OK();
 }
 
 class YbHnswBuilder {
@@ -1082,12 +1088,13 @@ Result<HybridTime> YbHnswDeletionsLookup::Find(const vector_index::VectorId& vec
   }
 
   const auto block = header_.deletion_block + VectorIdPrefix(key, header_.deletion_bits);
-  const auto block_size = file_block_cache_->BlockSize(block);
+  const auto block_size = file_block_cache_->BlockContentsSize(block);
   if (!block_size) {
     return HybridTime::kInvalid;
   }
   const auto suffix = key.WithoutPrefix(header_.deletion_bits / 8);
   const auto entry_size = DeletionEntrySize(header_.deletion_bits);
+  RETURN_NOT_OK(CheckDeletionBlockSize(block, block_size, entry_size));
   auto* data = VERIFY_RESULT(TakeDataBlock(block));
   auto entries = std::views::iota(size_t{0}, block_size / entry_size);
   auto entry_suffix = [data, entry_size, &suffix](size_t entry) {
@@ -1111,7 +1118,7 @@ Status YbHnsw::ForEachDeletion(
   std::array<std::byte, sizeof(vector_index::VectorId)> vector_id;
   for (size_t prefix = 0; prefix != size_t{1} << header_.deletion_bits; ++prefix) {
     const auto block = header_.deletion_block + prefix;
-    const auto block_size = file_block_cache_->BlockSize(block);
+    const auto block_size = file_block_cache_->BlockContentsSize(block);
     if (!block_size) {
       continue;
     }
@@ -1122,9 +1129,10 @@ Status YbHnsw::ForEachDeletion(
           prefix << (32 - header_.deletion_bits)));
       memcpy(vector_id.data(), prefix_bytes.data(), skipped_bytes);
     }
+    RETURN_NOT_OK(CheckDeletionBlockSize(block, block_size, entry_size));
     auto* data = VERIFY_RESULT(file_block_cache_->Take(block));
     auto release = ScopeExit([this, block] { file_block_cache_->Release(block); });
-    for (auto* entry = data, *end = data + block_size / entry_size * entry_size; entry != end;
+    for (auto* entry = data, *end = data + block_size; entry != end;
          entry += entry_size) {
       memcpy(vector_id.data() + skipped_bytes, entry, suffix_size);
       RETURN_NOT_OK(f(vector_index::VectorLSMDeletion {
