@@ -56,18 +56,11 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
     throwMultipleBeanValidatorError(errorsMap, VALIDATION_ERROR_SOURCE, requestJson);
   }
 
-  /**
-   * Storage clouds an AWS, GCP or on-prem provider may name as a federation target. An OCI provider
-   * is narrower, see {@link #allowedTargetClouds}.
-   */
+  /** Federation target clouds for AWS, GCP and on-prem providers. */
   private static final Set<CloudType> SUPPORTED_TARGET_CLOUDS =
       ImmutableSet.of(CloudType.aws, CloudType.gcp);
 
-  /**
-   * Storage clouds this provider may name as a federation target. An OCI provider's nodes all run
-   * on OCI, so it is limited to the clouds OCI can federate to; refusing the rest here tells the
-   * admin up front, instead of leaving a node with no credentials for that bucket.
-   */
+  /** Federation target clouds this provider may name; for OCI, only those OCI can reach. */
   private static Set<CloudType> allowedTargetClouds(Provider provider) {
     return provider.getCloudCode() == CloudType.oci
         ? CrossCloudFederationDirections.supportedTargets(CloudType.oci)
@@ -140,10 +133,7 @@ public abstract class ProviderFieldsValidator extends BaseBeanValidator {
     validateOciIdentityDomainUrl(provider);
   }
 
-  /**
-   * A node running on OCI proves its identity through an OCI identity domain, so an OCI provider
-   * cannot federate without one, and the value must be well formed.
-   */
+  /** An OCI provider needs a well-formed identity domain URL to federate. */
   private void validateOciIdentityDomainUrl(Provider provider) {
     if (provider.getCloudCode() != CloudType.oci) {
       return;

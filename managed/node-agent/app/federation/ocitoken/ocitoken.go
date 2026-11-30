@@ -1,11 +1,7 @@
 // Copyright (c) YugabyteDB, Inc.
 
-// Package ocitoken obtains the identity a node running on OCI presents to other clouds.
-//
-// OCI does not hand a node a token another cloud can verify: its native identity is an instance
-// principal certificate plus request signing. The node therefore exchanges that principal at its
-// OCI identity domain for a JWT, which GCP Workload Identity Federation accepts as the subject
-// token of an external_account credential.
+// Package ocitoken exchanges an OCI node's instance principal at its identity domain for a JWT that
+// GCP workload identity federation accepts.
 package ocitoken
 
 import (
@@ -30,35 +26,26 @@ import (
 const (
 	tokenPath = "/oauth2/v1/token"
 
-	// The identity domain's token-exchange grant, asked to authenticate as the instance principal
-	// and to return an access token (a JWT). This request shape - signed by the instance principal,
-	// with no client credentials - is the one OpenAI documents for OCI workload identity federation.
-	// Oracle's A-Team post "Federate OCI Workload Identity to Google Cloud" describes the whole
-	// OCI-to-GCP flow. Neither has been run against a live identity domain, which is the first thing
-	// to verify: that this request is accepted, and what iss, aud, sub and lifetime the token has.
+	// Token exchange signed by the instance principal, with no client credentials. Not yet verified
+	// against a live identity domain.
 	grantType          = "urn:ietf:params:oauth:grant-type:token-exchange"
 	scope              = "urn:opc:idm:__myscopes__"
 	requestedTokenType = "urn:ietf:params:oauth:token-type:access_token"
 
 	requestTimeout = 20 * time.Second
-	// Bounds on what is read back and written to disk, so a misbehaving endpoint cannot fill the
-	// node's disk or memory.
+	// Bounds on what is read back and written to disk.
 	maxResponseBytes = 1 << 20
 	maxTokenBytes    = 16 << 10
-	// Longest error detail relayed from the endpoint.
-	maxDetailBytes = 200
+	maxDetailBytes   = 200
 )
 
 var (
-	// An https URL with only a host, optionally with the :443 the OCI console shows. node-agent signs
-	// the request with the node's own OCI credentials, so a path, query or userinfo is refused rather
-	// than interpreted. Mirrors CrossCloudFederationTarget.isValidOciIdentityDomainUrl in YBA.
+	// An https URL with only a host and an optional :443. Mirrors YBA's
+	// CrossCloudFederationTarget.isValidOciIdentityDomainUrl.
 	identityDomainURLRegex = regexp.MustCompile(
 		`^https://[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?` +
 			`(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(:443)?$`)
 
-	// A JWT is three base64url segments; the signature segment may be empty for an unsecured token,
-	// which the target cloud would reject anyway.
 	jwtRegex = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$`)
 )
 
@@ -67,8 +54,7 @@ type Signer interface {
 	Sign(r *http.Request) error
 }
 
-// ValidateIdentityDomainURL reports whether url names an identity domain we are willing to send a
-// signed request to.
+// ValidateIdentityDomainURL checks the URL a signed request may be sent to.
 func ValidateIdentityDomainURL(identityDomainURL string) error {
 	if len(identityDomainURL) > 300 || !identityDomainURLRegex.MatchString(identityDomainURL) {
 		return errors.New(
@@ -96,8 +82,7 @@ func InstancePrincipalSigner() (Signer, error) {
 	return common.DefaultRequestSigner(provider), nil
 }
 
-// NewClient returns the HTTP client used for the exchange. It refuses redirects: the request is
-// signed for one host, and following it elsewhere would only forward credentials.
+// NewClient returns the HTTP client for the exchange. It does not follow redirects.
 func NewClient() *http.Client {
 	return &http.Client{
 		Timeout: requestTimeout,
@@ -114,11 +99,8 @@ type tokenResponse struct {
 	ErrorDescription string `json:"error_description"`
 }
 
-// Exchange trades the node's instance principal for an identity-domain JWT at endpoint.
-//
-// The token and the response body are never put in an error: a failure carries the HTTP status and
-// the OAuth error fields only. Errors from here end up in the YBC and systemd logs, and from there
-// in support bundles.
+// Exchange trades the node's instance principal for an identity-domain JWT at endpoint. Errors
+// carry only the HTTP status and the OAuth error fields, never the token or the body.
 func Exchange(
 	ctx context.Context,
 	client *http.Client,
@@ -137,14 +119,12 @@ func Exchange(
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
 	req.Header.Set("Accept", "application/json")
-	// Signed last: the signature covers the headers and the body hash set above.
 	if err := signer.Sign(req); err != nil {
 		return "", fmt.Errorf("could not sign the token request: %w", err)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// A transport error names the URL, never the credentials.
 		return "", fmt.Errorf("token request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -154,7 +134,6 @@ func Exchange(
 	}
 
 	var parsed tokenResponse
-	// A body that is not JSON is treated as empty; the status code still says what happened.
 	_ = json.Unmarshal(body, &parsed)
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -184,7 +163,6 @@ func errorDetail(r tokenResponse) string {
 		return c
 	}, detail)
 	if len(detail) > maxDetailBytes {
-		// Cut on a rune boundary so a multi-byte character is dropped whole, never split in two.
 		cut := maxDetailBytes
 		for cut > 0 && !utf8.RuneStart(detail[cut]) {
 			cut--
@@ -194,13 +172,8 @@ func errorDetail(r tokenResponse) string {
 	return ": " + detail
 }
 
-// RequireLifetime returns an error when token will expire within min of now. A token that does not
-// outlive the gap between refreshes would leave YBC with an expired credential for part of every
-// cycle. Setup applies it to the first token; after that the token file's own expiry, checked the
-// same way, says whether the refresher is keeping up.
-//
-// The expiry is read without verifying the signature: the token came from the endpoint we called
-// (or from the file the refresher wrote), and the value only decides whether to proceed.
+// RequireLifetime returns an error when token expires within min of now. The signature is not
+// verified: the value only decides whether to proceed.
 func RequireLifetime(token string, min time.Duration, now time.Time) error {
 	claims, err := util.ExtractClaims(context.Background(), nil, token)
 	if err != nil {
@@ -219,8 +192,7 @@ func RequireLifetime(token string, min time.Duration, now time.Time) error {
 	return nil
 }
 
-// ReadTokenFile returns the token the refresher stored at path. The read is bounded by the size of
-// a token Exchange would accept, so a file that is not one cannot be pulled into memory.
+// ReadTokenFile returns the token the refresher stored at path, reading at most maxTokenBytes.
 func ReadTokenFile(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

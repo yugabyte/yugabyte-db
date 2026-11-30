@@ -22,7 +22,6 @@ const (
 )
 
 var (
-	// Hidden: these exist for the systemd unit that node-agent installs, not for operators.
 	federationCmd = &cobra.Command{
 		Use:    "federation ...",
 		Short:  "Internal commands for cross-cloud federated IAM",
@@ -46,9 +45,7 @@ func SetupFederationCommand(parentCmd *cobra.Command) {
 	ociTokenCmd.Flags().String("output", "", "Absolute path of the token file to write")
 	ociTokenCmd.Flags().Duration(
 		"min-lifetime", 0, "Fail if the issued token is valid for less than this (0 disables)")
-	// Read by the root command's FIPS hook in place of node-agent's config, which the DB user this
-	// runs as may not have: reading it would create one under $HOME and, finding no FIPS setting,
-	// run this command outside FIPS mode on a FIPS install.
+	// Read by the root FIPS hook instead of node-agent's config, which the DB user may not have.
 	ociTokenCmd.Flags().Bool(
 		"fips_enabled", false, "Whether the YBA this node belongs to is FIPS enabled")
 	_ = ociTokenCmd.MarkFlagRequired("identity-domain-url")
@@ -58,8 +55,7 @@ func SetupFederationCommand(parentCmd *cobra.Command) {
 	parentCmd.AddCommand(federationCmd)
 }
 
-// ociTokenHandler also writes a failure to stderr: the federation task shows only a failed step's
-// stderr, while the root command reports errors on stdout.
+// ociTokenHandler also writes a failure to stderr, which is what the federation task shows.
 func ociTokenHandler(cmd *cobra.Command, args []string) error {
 	err := refreshOciToken(cmd)
 	if err != nil {
@@ -69,8 +65,7 @@ func ociTokenHandler(cmd *cobra.Command, args []string) error {
 }
 
 func refreshOciToken(cmd *cobra.Command) error {
-	// The root command runs without a cancellable context, so stopping the unit or the setup step
-	// cancels this one, which ends a pending exchange or retry wait.
+	// Stopping the unit or the setup step cancels a pending exchange or retry wait.
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	identityDomainURL, err := cmd.Flags().GetString("identity-domain-url")
@@ -85,8 +80,6 @@ func refreshOciToken(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	// Validated before anything is signed or sent: the URL receives a request carrying this node's
-	// credentials, and the output path is written to.
 	endpoint, err := ocitoken.TokenEndpoint(identityDomainURL)
 	if err != nil {
 		return err
@@ -99,8 +92,7 @@ func refreshOciToken(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	// Retried so a transient error does not cost a whole refresh cycle; a wrong domain fails the same
-	// way each time, so setup learns of it a little later.
+	// Retried so a transient error does not cost a whole refresh cycle.
 	var token string
 	err = backoff.Do(ctx, backoff.NewSimpleBackOff(exchangeRetryDelay, exchangeAttempts),
 		func(int) error {
@@ -116,12 +108,10 @@ func refreshOciToken(cmd *cobra.Command) error {
 			return err
 		}
 	}
-	// Replaced atomically, so YBC reloading its credential never reads a half-written token. The
-	// empty user leaves the file owned by whoever runs this unit.
+	// Replaced atomically, so YBC never reads a half-written token.
 	if err := util.WriteFileIfChanged(output, token, 0600, ""); err != nil {
 		return fmt.Errorf("could not write the token file: %w", err)
 	}
-	// Never print the token: this output is captured by systemd and by the federation task.
 	fmt.Fprintln(cmd.OutOrStdout(), "OCI identity token refreshed")
 	return nil
 }

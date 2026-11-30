@@ -181,70 +181,33 @@ public class CloudInfoInterfaceFederationTest extends FakeDBApplication {
     assertTrue(!target(null, GCS_AUDIENCE, null).isUsable());
   }
 
-  private static final String DOMAIN_URL = "https://idcs-abc123.identity.oraclecloud.com";
-
-  private OCICloudInfo ociInfo(Provider provider) {
-    OCICloudInfo info = new OCICloudInfo();
-    cloudInfo(provider).setOci(info);
-    return info;
-  }
-
   /** OCI carries its targets as the list alone: federation on OCI never had flat fields. */
   @Test
-  public void testOciProviderResolvesItsTargets() {
+  public void testOciProviderResolvesItsTargetListOnlyWhenEnabled() {
     Provider provider = ModelFactory.ociProvider(customer);
-    OCICloudInfo info = ociInfo(provider);
+    OCICloudInfo info = CloudInfoInterface.get(provider);
     info.enableFederatedIam = true;
-    info.crossCloudFederationTargets = Arrays.asList(target(CloudType.gcp, GCS_AUDIENCE, null));
-
+    assertTrue(CloudInfoInterface.getCrossCloudFederationTargets(provider).isEmpty());
+    info.crossCloudFederationTargets = List.of(target(CloudType.gcp, GCS_AUDIENCE, null));
     assertEquals(Set.of(CloudType.gcp), targetClouds(provider));
     assertEquals(
         GCS_AUDIENCE,
         CloudInfoInterface.getCrossCloudFederationTarget(provider, CloudType.gcp).audience);
-  }
-
-  @Test
-  public void testOciProviderWithFederationOffResolvesNothing() {
-    Provider provider = ModelFactory.ociProvider(customer);
-    OCICloudInfo info = ociInfo(provider);
     info.enableFederatedIam = false;
-    info.crossCloudFederationTargets = Arrays.asList(target(CloudType.gcp, GCS_AUDIENCE, null));
-
-    assertTrue(CloudInfoInterface.getCrossCloudFederationTargets(provider).isEmpty());
-  }
-
-  /** An OCI provider that existed before federation reaches no storage cloud by federation. */
-  @Test
-  public void testExistingOciProviderResolvesNothing() {
-    Provider provider = ModelFactory.ociProvider(customer);
-    ociInfo(provider).enableFederatedIam = true;
-
     assertTrue(CloudInfoInterface.getCrossCloudFederationTargets(provider).isEmpty());
   }
 
   @Test
-  public void testIdentityDomainUrlIsReadFromTheOciProvider() {
-    Provider oci = ModelFactory.ociProvider(customer);
-    ociInfo(oci).ociIdentityDomainUrl = DOMAIN_URL;
-    assertEquals(DOMAIN_URL, CloudInfoInterface.getOciIdentityDomainUrl(oci));
-  }
-
-  @Test
-  public void testIdentityDomainUrlIsTrimmedAndBlankIsNull() {
+  public void testOciIdentityDomainUrlIsTrimmedAndOnlyOnOci() {
+    String url = "https://idcs-abc123.identity.oraclecloud.com";
     Provider provider = ModelFactory.ociProvider(customer);
-    OCICloudInfo info = ociInfo(provider);
-
-    info.ociIdentityDomainUrl = "  " + DOMAIN_URL + " ";
-    assertEquals(DOMAIN_URL, CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    OCICloudInfo info = CloudInfoInterface.get(provider);
+    info.ociIdentityDomainUrl = "  " + url + " ";
+    assertEquals(url, CloudInfoInterface.getOciIdentityDomainUrl(provider));
     info.ociIdentityDomainUrl = "   ";
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
     info.ociIdentityDomainUrl = null;
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
-  }
-
-  /** Only an OCI provider has an identity domain, so no other provider ever reports one. */
-  @Test
-  public void testIdentityDomainUrlIsNullForOtherProviders() {
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.awsProvider(customer)));
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.gcpProvider(customer)));
     assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.onpremProvider(customer)));

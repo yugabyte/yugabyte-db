@@ -69,14 +69,12 @@ public class NodeAgentRpcPayloadTest {
     NodeAgentRpcPayload.checkNodeAgentReadsSecretEnv(nodeAgent("2026.2.0.0-b10"), SECRET_ENV);
   }
 
-  /** A local build has no build number to compare, so it matches the same version. */
   @Test
   public void localBuildOfTheSameVersionMatches() {
     Util.setYbaVersion("2026.2.0.0-PRE_RELEASE");
     NodeAgentClient.requireVersionMatchesYba(nodeAgent("2026.2.0.0-PRE_RELEASE"), "why");
   }
 
-  /** Agrees with NodeAgentPoller, which never upgrades an agent whose version it cannot parse. */
   @Test
   public void unparseableVersionMatchesAsInThePoller() {
     NodeAgentClient.requireVersionMatchesYba(nodeAgent("not-a-version"), "why");

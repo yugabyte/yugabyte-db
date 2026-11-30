@@ -53,8 +53,7 @@ public class OCIProviderValidator extends ProviderFieldsValidator {
 
   @Override
   public void validate(Provider provider) {
-    // Pure format checks with no cloud call, so they hold even when the live validation below is
-    // switched off - as they do for the AWS and GCP providers.
+    // Format checks only, so they run even when live validation is off.
     validateCrossCloudFederationTargets(provider);
 
     if (!runtimeConfGetter.getGlobalConf(GlobalConfKeys.enableOciProviderValidation)) {

@@ -787,12 +787,8 @@ public class NodeAgentClient {
   }
 
   /**
-   * Fails unless the node agent runs YBA's own version. Guards an input an older node agent would
-   * drop while still reporting success. Versions are compared as NodeAgentPoller does when it
-   * decides whether to upgrade an agent, so a version it cannot parse counts as a match: the poller
-   * would never upgrade such an agent, and this check would then fail on it forever.
-   *
-   * @param why what to do about it, appended to the message
+   * Fails unless the node agent runs YBA's version, compared as NodeAgentPoller does: a version it
+   * cannot parse matches, as the poller would never upgrade it. {@code why} ends the message.
    */
   public static void requireVersionMatchesYba(NodeAgent nodeAgent, String why) {
     String ybaVersion = Util.getYbaVersion();

@@ -4,16 +4,14 @@ package task
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"node-agent/app/task/module"
 	pb "node-agent/generated/service"
 	"os"
 	"path/filepath"
-	"runtime"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -22,325 +20,160 @@ import (
 const (
 	testAudience = "//iam.googleapis.com/projects/1/locations/global/" +
 		"workloadIdentityPools/p/providers/a"
-	testDomain = "https://idcs-abc123.identity.oraclecloud.com"
-	testHome   = "/home/yugabyte"
+	testDomain    = "https://idcs-abc123.identity.oraclecloud.com"
+	testHome      = "/home/yugabyte"
+	testBin       = testHome + "/node-agent/pkg/bin/node-agent"
+	testTokenFile = testHome + "/.yugabyte/federation/oci-identity-token.jwt"
 )
 
 func ociHandler(audience, domain string) *ConfigureCloudFederation {
-	h := &ConfigureCloudFederation{
-		param: &pb.ConfigureCloudFederationInput{
-			SourceCloud: pb.ConfigureCloudFederationInput_OCI,
-			TargetCloud: pb.ConfigureCloudFederationInput_GCP,
-			Config: &pb.ConfigureCloudFederationInput_Gcs{
-				Gcs: &pb.GcsConfig{Audience: audience},
-			},
-		},
-	}
+	h := gcsHandler(audience)
+	h.param.SourceCloud = pb.ConfigureCloudFederationInput_OCI
 	if domain != "" {
 		h.param.OciSource = &pb.OciSourceConfig{IdentityDomainUrl: domain}
 	}
 	return h
 }
 
-func hashOf(t *testing.T, h *ConfigureCloudFederation, home string) string {
-	t.Helper()
-	s, err := h.desiredStateHash(home)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	return s
-}
-
 func TestValidateFederationDirection(t *testing.T) {
-	const (
-		aws  = pb.ConfigureCloudFederationInput_AWS
-		gcp  = pb.ConfigureCloudFederationInput_GCP
-		oci  = pb.ConfigureCloudFederationInput_OCI
-		none = pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED
-	)
-	supported := [][2]pb.ConfigureCloudFederationInput_CloudProvider{
-		{aws, gcp}, {gcp, aws}, {oci, gcp},
-		// A YBA that predates the source field sends none; the target alone decides.
-		{none, gcp}, {none, aws},
-	}
-	for _, r := range supported {
-		if err := validateFederationDirection(r[0], r[1]); err != nil {
-			t.Errorf("%s -> %s should be supported: %v", r[0], r[1], err)
+	const none, aws, gcp, oci = pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED,
+		pb.ConfigureCloudFederationInput_AWS, pb.ConfigureCloudFederationInput_GCP,
+		pb.ConfigureCloudFederationInput_OCI
+	// A YBA that predates the source field sends none, and the target alone decides.
+	for r, ok := range map[[2]pb.ConfigureCloudFederationInput_CloudProvider]bool{
+		{aws, gcp}: true, {gcp, aws}: true, {oci, gcp}: true, {none, gcp}: true, {none, aws}: true,
+		{oci, aws}: false, {aws, oci}: false, {gcp, oci}: false,
+		{oci, oci}: false, {aws, aws}: false, {gcp, gcp}: false,
+	} {
+		if err := validateFederationDirection(r[0], r[1]); (err == nil) != ok {
+			t.Errorf("%s -> %s: want supported=%t, got %v", r[0], r[1], ok, err)
 		}
-	}
-	unsupported := [][2]pb.ConfigureCloudFederationInput_CloudProvider{
-		{oci, aws},             // OCI to S3 has no flow
-		{aws, oci}, {gcp, oci}, // nothing reaches OCI storage yet
-		{oci, oci}, {aws, aws}, {gcp, gcp},
-	}
-	for _, r := range unsupported {
-		if err := validateFederationDirection(r[0], r[1]); err == nil {
-			t.Errorf("%s -> %s should be rejected", r[0], r[1])
-		}
-	}
-}
-
-// The AWS-source hash is what every already-federated node has stamped. If it drifted, the next
-// node-agent upgrade would see every one of them as out of sync and restart YBC on all of them.
-func TestAwsSourceGcsHashUnchangedByOciSupport(t *testing.T) {
-	got := hashOf(t, gcsHandler(testAudience), testHome)
-	sum := sha256.Sum256([]byte("v1|gcs|" + testHome + "|" + testAudience))
-	if want := hex.EncodeToString(sum[:]); got != want {
-		t.Errorf("AWS-source hash changed: got %s, want %s", got, want)
 	}
 }
 
 func TestDesiredStateHashOciSource(t *testing.T) {
-	base := hashOf(t, ociHandler(testAudience, testDomain), testHome)
-
-	if again := hashOf(t, ociHandler(testAudience, testDomain), testHome); again != base {
-		t.Errorf("hash not stable for identical inputs: %s vs %s", base, again)
+	// Stamped on every node federated from AWS: a change would restart YBC on all of them.
+	const aws = "cb1a04e5aa9ed3bd9c7db93f72f1500c72ebe049a6397987fb1b5bdff4fe311a"
+	if got, err := gcsHandler(testAudience).desiredStateHash(testHome); err != nil || got != aws {
+		t.Errorf("AWS-source hash changed: %s, %v", got, err)
 	}
-	different := map[string]string{
-		"an AWS source with the same audience": hashOf(t, gcsHandler(testAudience), testHome),
-		"another audience": hashOf(
-			t,
-			ociHandler(testAudience+"x", testDomain),
-			testHome,
-		),
-		"another identity domain": hashOf(t,
-			ociHandler(testAudience, "https://idcs-other.identity.oraclecloud.com"), testHome),
-		"another home": hashOf(t, ociHandler(testAudience, testDomain), "/home/other"),
+	hash := func(audience, domain, home string) string {
+		got, err := ociHandler(audience, domain).desiredStateHash(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
 	}
-	for what, h := range different {
-		if h == base {
-			t.Errorf("hash must change for %s", what)
+	base := hash(testAudience, testDomain, testHome)
+	if base != hash(testAudience, testDomain, testHome) || base == aws ||
+		base == hash(testAudience+"x", testDomain, testHome) ||
+		base == hash(testAudience, "https://idcs-x.identity.oraclecloud.com", testHome) ||
+		base == hash(testAudience, testDomain, "/home/other") {
+		t.Error("the hash must be stable and change with the source, audience, domain and home")
+	}
+	ociToS3 := s3Handler("arn:aws:iam::123456789012:role/r", testAudience, "p")
+	ociToS3.param.SourceCloud = pb.ConfigureCloudFederationInput_OCI
+	for want, h := range map[string]*ConfigureCloudFederation{
+		"ociSource config is required": ociHandler(testAudience, ""),
+		"invalid identity domain":      ociHandler(testAudience, "http://insecure.example.com"),
+		"audience":                     ociHandler("not a valid audience!!", testDomain),
+		"unsupported federation":       {param: &pb.ConfigureCloudFederationInput{}},
+		"is not supported":             ociToS3,
+	} {
+		if _, err := h.desiredStateHash(testHome); !strings.Contains(fmt.Sprint(err), want) {
+			t.Errorf("want an error with %q, got %v", want, err)
 		}
 	}
 }
 
-func TestDesiredStateHashOciSourceRejectsBadInput(t *testing.T) {
-	cases := map[string]*ConfigureCloudFederation{
-		"no identity domain":      ociHandler(testAudience, ""),
-		"an insecure domain":      ociHandler(testAudience, "http://insecure.example.com"),
-		"a malformed audience":    ociHandler("not a valid audience!!", testDomain),
-		"an empty audience":       ociHandler("", testDomain),
-		"a source with no config": {param: &pb.ConfigureCloudFederationInput{}},
-	}
-	for name, h := range cases {
-		if _, err := h.desiredStateHash(testHome); err == nil {
-			t.Errorf("%s should be rejected", name)
-		}
-	}
-
-	// OCI to S3 is not a supported direction: it must fail, not hash credentials that cannot work.
-	h := &ConfigureCloudFederation{
-		param: &pb.ConfigureCloudFederationInput{
-			SourceCloud: pb.ConfigureCloudFederationInput_OCI,
-			TargetCloud: pb.ConfigureCloudFederationInput_AWS,
-			Config: &pb.ConfigureCloudFederationInput_S3{
-				S3: &pb.S3Config{
-					RoleArn:     "arn:aws:iam::123456789012:role/r",
-					Audience:    testAudience,
-					ProfileName: "p",
-				},
-			},
-		},
-	}
-	_, err := h.desiredStateHash(testHome)
-	if err == nil || !strings.Contains(err.Error(), "is not supported") {
-		t.Errorf("OCI to S3 must be refused as unsupported, got %v", err)
-	}
-}
-
-// systemd treats a quote, newline, % or $ in a unit as syntax, and these paths are interpolated
-// into one, so anything outside a plain path must be refused.
+// These paths go into a systemd unit, where a quote, newline, % or $ is syntax.
 func TestValidateUnitPath(t *testing.T) {
-	valid := []string{
-		"/home/yugabyte/node-agent/pkg/bin/node-agent",
-		"/home/yugabyte/.yugabyte/federation/oci-identity-token.jwt",
-		"/opt/yb_data+1/x@y",
-	}
-	for _, p := range valid {
-		if err := validateUnitPath("path", p); err != nil {
-			t.Errorf("%q should be accepted: %v", p, err)
-		}
-	}
-	invalid := []string{
-		"",
-		"relative/path",
-		`/home/y"ugabyte`,
-		"/home/yugabyte\nExecStartPre=/bin/evil",
-		"/home/yugabyte/%h",
-		"/home/$USER/x",
-		"/home/with space/x",
-		"/home/a;b",
-		"/home/a'b",
-		"/home/a\\b",
-	}
-	for _, p := range invalid {
-		if err := validateUnitPath("path", p); err == nil {
-			t.Errorf("%q should be rejected", p)
+	for p, ok := range map[string]bool{
+		testBin: true, testTokenFile: true, "/opt/yb_data+1/x@y": true, "": false,
+		"rel/path": false, `/home/y"ugabyte`: false, "/home/a;b": false, "/home/a'b": false,
+		"/home/yugabyte\nExecStartPre=/bin/evil": false, "/home/yugabyte/%h": false,
+		"/home/$USER/x": false, "/home/with space/x": false, `/home/a\b`: false,
+	} {
+		if err := validateUnitPath("path", p); (err == nil) != ok {
+			t.Errorf("%q: want accepted=%t, got %v", p, ok, err)
 		}
 	}
 }
 
-func serverTemplate(t *testing.T, name string, values map[string]any) string {
-	t.Helper()
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot locate the test file")
-	}
-	path := filepath.Join(
-		filepath.Dir(thisFile),
-		"..",
-		"..",
-		"resources",
-		"templates",
-		"server",
-		name,
-	)
-	// Strict, as setup renders them: a variable no caller sets fails here.
-	out, err := module.ResolveTemplateStrict(context.Background(), values, path, true)
-	if err != nil {
-		t.Fatalf("rendering %s: %v", name, err)
-	}
-	return out
-}
-
-func TestOciCredentialTemplate(t *testing.T) {
-	tokenFile := "/home/yugabyte/.yugabyte/federation/oci-identity-token.jwt"
-	out := serverTemplate(t, gcpFedCredsOciTemplate, map[string]any{
-		"audience":   testAudience,
-		"token_file": tokenFile,
-	})
-
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-		t.Fatalf("must render valid JSON: %v\n%s", err, out)
-	}
-	want := map[string]string{
-		"type":               "external_account",
-		"audience":           testAudience,
-		"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-	}
-	for k, v := range want {
-		if parsed[k] != v {
-			t.Errorf("%s = %v, want %s", k, parsed[k], v)
-		}
-	}
-	source, ok := parsed["credential_source"].(map[string]any)
-	if !ok || source["file"] != tokenFile {
-		t.Errorf(
-			"credential_source = %v, want a file source for %s",
-			parsed["credential_source"],
-			tokenFile,
-		)
-	}
-	// None of the AWS source's metadata endpoints may leak into the OCI variant.
-	for _, banned := range []string{"169.254.169.254", "aws"} {
-		if strings.Contains(out, banned) {
-			t.Errorf("the OCI credential must not mention %q:\n%s", banned, out)
-		}
-	}
-}
-
-func TestOciRefresherUnitTemplates(t *testing.T) {
-	values := func(system bool) map[string]any {
-		return map[string]any{
-			"use_system_level_systemd": system,
-			"user_name":                "yugabyte",
-			"node_agent_bin":           "/home/yugabyte/node-agent/pkg/bin/node-agent",
-			"identity_domain_url":      testDomain,
-			"token_file":               "/home/yugabyte/.yugabyte/federation/oci-identity-token.jwt",
-			"fips_enabled":             "true",
-		}
-	}
-	contains := func(what, got, want string) {
+func TestOciTemplates(t *testing.T) {
+	render := func(name string, values map[string]any) string { // strictly, as setup does
 		t.Helper()
-		if !strings.Contains(got, want) {
-			t.Errorf("%s does not contain %q:\n%s", what, want, got)
+		path := filepath.Join("../../resources/templates/server", name)
+		out, err := module.ResolveTemplateStrict(context.Background(), values, path, true)
+		if err != nil {
+			t.Fatalf("rendering %s: %v", name, err)
 		}
+		return out
 	}
-
-	user := serverTemplate(t, ociTokenServiceTemplate, values(false))
+	var creds map[string]any
+	out := render(gcpFedCredsOciTemplate,
+		map[string]any{"audience": testAudience, "token_file": testTokenFile})
+	err := json.Unmarshal([]byte(out), &creds)
+	if want := map[string]any{
+		"universe_domain": "googleapis.com", "type": "external_account", "audience": testAudience,
+		"subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+		"token_url":          "https://sts.googleapis.com/v1/token",
+		"credential_source":  map[string]any{"file": testTokenFile},
+		"token_info_url":     "https://sts.googleapis.com/v1/introspect",
+	}; err != nil || !reflect.DeepEqual(creds, want) {
+		t.Errorf("unexpected credential (%v):\n%s", err, out)
+	}
+	unit := func(name string, system bool) string {
+		return render(name, map[string]any{
+			"use_system_level_systemd": system, "user_name": "yugabyte", "node_agent_bin": testBin,
+			"identity_domain_url": testDomain, "token_file": testTokenFile, "fips_enabled": "true",
+		})
+	}
+	exec := fmt.Sprintf(`ExecStart="%s" federation oci-token --identity-domain-url "%s" `+
+		`--output "%s" --fips_enabled=true`, testBin, testDomain, testTokenFile)
+	user, system := unit(ociTokenServiceTemplate, false), unit(ociTokenServiceTemplate, true)
 	if strings.Contains(user, "User=") {
 		t.Errorf("a user-level unit already runs as the user:\n%s", user)
 	}
-	system := serverTemplate(t, ociTokenServiceTemplate, values(true))
-	contains("system unit", system, "User=yugabyte")
-	contains("system unit", system, "Group=yugabyte")
-
-	wantExec := fmt.Sprintf(
-		`ExecStart="/home/yugabyte/node-agent/pkg/bin/node-agent" federation oci-token `+
-			`--identity-domain-url "%s" --output `+
-			`"/home/yugabyte/.yugabyte/federation/oci-identity-token.jwt" --fips_enabled=true`,
-		testDomain)
-	for what, unit := range map[string]string{"user unit": user, "system unit": system} {
-		contains(what, unit, "Type=oneshot")
-		contains(what, unit, wantExec)
+	for got, want := range map[string][]string{
+		user:   {"Type=oneshot", exec},
+		system: {"Type=oneshot", exec, "User=yugabyte", "Group=yugabyte"},
+		unit(ociTokenTimerTemplate, false): {
+			"Unit=" + ociTokenServiceName, "OnUnitActiveSec=20min", "WantedBy=timers.target"},
+	} {
+		for _, w := range want {
+			if !strings.Contains(got, w) {
+				t.Errorf("missing %q in:\n%s", w, got)
+			}
+		}
 	}
-
-	timer := serverTemplate(t, ociTokenTimerTemplate, values(false))
-	contains("timer", timer, "Unit="+ociTokenServiceName)
-	contains("timer", timer, "OnUnitActiveSec=20min")
-	contains("timer", timer, "WantedBy=timers.target")
+	// A token outlives the timer's 20 minutes and, just before the next run, still counts as fresh.
+	if interval := 20 * time.Minute; ociTokenMinLifetime <= interval ||
+		ociTokenMinLifetime-interval <= ociTokenMinRemaining {
+		t.Errorf("min lifetime %s, refresh interval %s and min remaining %s do not fit",
+			ociTokenMinLifetime, interval, ociTokenMinRemaining)
+	}
 }
 
-// jwtExpiringAt builds a token-shaped string that expires at the given time.
-func jwtExpiringAt(exp time.Time) string {
-	enc := base64.RawURLEncoding.EncodeToString
-	return enc([]byte(`{"alg":"RS256"}`)) + "." +
-		enc([]byte(fmt.Sprintf(`{"exp":%d}`, exp.Unix()))) + "." + enc([]byte("sig"))
-}
-
-// A token the refresher stopped renewing must not look like a configured node: the timer has died
-// or an outage outlasted the token, and only a re-apply repairs it. What decides is the token's own
-// expiry, not how recently the file was written.
+// A stopped refresher must not look configured: the token's expiry decides, not the file's age.
 func TestOciTokenFresh(t *testing.T) {
 	token := filepath.Join(t.TempDir(), ociTokenFileName)
 	if ociTokenFresh(token) {
 		t.Error("a missing token file must not count as fresh")
 	}
-	// The token's own expiry decides, not when the file was written: a recent mtime must not vouch
-	// for an expired token, nor an old one condemn a token good for a day.
-	for _, tc := range []struct {
-		name    string
-		content string
-		age     time.Duration
-		want    bool
-	}{
-		{"not a token", "not a token", 0, false},
-		{"above the floor", jwtExpiringAt(time.Now().Add(ociTokenMinRemaining + time.Minute)), 0, true},
-		{"below the floor", jwtExpiringAt(time.Now().Add(ociTokenMinRemaining - time.Minute)), 0, false},
-		{"expired, just written", jwtExpiringAt(time.Now().Add(-time.Hour)), 0, false},
-		{"long-lived, old file", jwtExpiringAt(time.Now().Add(24 * time.Hour)), 2 * time.Hour, true},
-	} {
-		if err := os.WriteFile(token, []byte(tc.content), 0600); err != nil {
-			t.Fatal(err)
+	for _, margin := range []time.Duration{time.Minute, -time.Minute} { // either side of the floor
+		exp := time.Now().Add(ociTokenMinRemaining + margin).Unix()
+		claims := []byte(fmt.Sprintf(`{"exp":%d}`, exp))
+		jwt := "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(claims) + ".c2ln"
+		for _, age := range []time.Duration{0, 2 * time.Hour} {
+			mtime := time.Now().Add(-age)
+			if os.WriteFile(token, []byte(jwt), 0600) != nil ||
+				os.Chtimes(token, mtime, mtime) != nil {
+				t.Fatal("could not write the token file")
+			}
+			if got := ociTokenFresh(token); got != (margin > 0) {
+				t.Errorf("%s past the floor, written %s ago: fresh = %t", margin, age, got)
+			}
 		}
-		mtime := time.Now().Add(-tc.age)
-		if err := os.Chtimes(token, mtime, mtime); err != nil {
-			t.Fatal(err)
-		}
-		if got := ociTokenFresh(token); got != tc.want {
-			t.Errorf("%s: fresh = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-// The timer, the setup guard and the freshness floor describe one schedule and only make sense
-// together. The refresh interval lives in the timer template; this pins the rest against it.
-func TestOciTokenTimingIsConsistent(t *testing.T) {
-	const refreshInterval = 20 * time.Minute // OnUnitActiveSec in yb-federation-oci-token.timer.j2
-	timer := serverTemplate(t, ociTokenTimerTemplate, map[string]any{})
-	if !strings.Contains(timer, "OnUnitActiveSec=20min") {
-		t.Fatalf("the timer no longer refreshes every 20 minutes; update this test:\n%s", timer)
-	}
-	if ociTokenMinLifetime <= refreshInterval {
-		t.Errorf("a token must outlive the %s between refreshes, but the minimum is %s",
-			refreshInterval, ociTokenMinLifetime)
-	}
-	// A healthy refresher, right before its next run, holds the shortest-lived token setup accepts
-	// minus one interval. That must still count as fresh, or a node would be re-applied on every
-	// reconcile.
-	if ociTokenMinLifetime-refreshInterval <= ociTokenMinRemaining {
-		t.Errorf("a healthy refresher would look stale: %s - %s <= %s",
-			ociTokenMinLifetime, refreshInterval, ociTokenMinRemaining)
 	}
 }

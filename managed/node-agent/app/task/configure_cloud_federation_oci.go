@@ -18,11 +18,8 @@ import (
 	"time"
 )
 
-// A node running on OCI reaches GCS by presenting an identity-domain JWT through a GCP
-// external_account credential. Unlike the AWS source, whose credential_source GCP's libraries
-// resolve on demand from the node's own metadata service, OCI has no such endpoint: the JWT must
-// be minted by exchanging the node's instance principal. That token is short-lived, so a systemd
-// timer keeps a file fresh and the credential reads it.
+// An OCI node reaches GCS with an identity-domain JWT, minted from its instance principal. The
+// token is short-lived, so a systemd timer keeps a file fresh for the GCP credential to read.
 const (
 	ociTokenFileName        = "oci-identity-token.jwt"
 	ociTokenServiceName     = "yb-federation-oci-token.service"
@@ -33,28 +30,20 @@ const (
 )
 
 const (
-	// The timer refreshes every 20 minutes (see yb-federation-oci-token.timer.j2). A token must outlive
-	// that gap with room to spare, so setup refuses one valid for less than this. Only setup checks
-	// it: a scheduled refresh writes whatever the identity domain issues, since a short token still
-	// beats a stale one.
+	// Setup refuses a token that won't outlive the 20-minute refresh interval.
 	ociTokenMinLifetime = 30 * time.Minute
-	// A token with less than this left means the refresher is not keeping up, or the identity domain
-	// now issues shorter tokens than at setup; a healthy one, right before its next run, still has
-	// 10 minutes.
+	// Less than this left means the refresher is not keeping up.
 	ociTokenMinRemaining = 5 * time.Minute
 )
 
-// ociTokenFresh reports whether the token file holds a token with time left. It reads the token's
-// own expiry rather than the file's age, so a stopped timer, or an outage that outlasted the token,
-// does not look like a configured node. A pure read, safe from inSync.
+// ociTokenFresh reports whether the token file holds a token with time left, by its own expiry.
 func ociTokenFresh(tokenFile string) bool {
 	token, err := ocitoken.ReadTokenFile(tokenFile)
 	return err == nil && ocitoken.RequireLifetime(token, ociTokenMinRemaining, time.Now()) == nil
 }
 
-// validateFederationDirection rejects a (source, target) pair no flow serves. A node pointed at an
-// unsupported bucket would be configured with credentials that cannot work. An unset source is
-// accepted: it is what a YBA that predates the field sends, and the target alone then decides.
+// validateFederationDirection rejects a (source, target) pair no flow serves. An unset source,
+// which an older YBA sends, is accepted.
 func validateFederationDirection(source, target pb.ConfigureCloudFederationInput_CloudProvider) error {
 	if source == pb.ConfigureCloudFederationInput_CLOUD_PROVIDER_UNSPECIFIED {
 		return nil
@@ -71,8 +60,7 @@ func validateFederationDirection(source, target pb.ConfigureCloudFederationInput
 	return fmt.Errorf("federation from %s to %s is not supported", source, target)
 }
 
-// validateOciSourceInputs rejects a missing or malformed identity domain before it is written
-// into a unit file or sent a request signed with the node's credentials.
+// validateOciSourceInputs rejects a missing or malformed identity domain before it is used.
 func validateOciSourceInputs(cfg *pb.OciSourceConfig) error {
 	if cfg == nil {
 		return errors.New("ociSource config is required when the source cloud is OCI")
@@ -83,11 +71,8 @@ func validateOciSourceInputs(cfg *pb.OciSourceConfig) error {
 	return nil
 }
 
-// unitPathRegex is what a path interpolated into a systemd unit may contain. systemd parses the
-// unit, and treats a quote, a newline, a % specifier or a $ expansion as syntax, so any of them in
-// a path could end the value early or inject a directive. The token file path comes from the
-// provider's ybHome, which an admin sets, and the binary path from where node-agent was installed,
-// so both are checked rather than trusted.
+// unitPathRegex is what a path written into a systemd unit may contain: no quote, newline, % or $,
+// which systemd would parse as syntax.
 var unitPathRegex = regexp.MustCompile(`^/[A-Za-z0-9._/@+-]+$`)
 
 func validateUnitPath(what, path string) error {
@@ -99,10 +84,7 @@ func validateUnitPath(what, path string) error {
 	return nil
 }
 
-// ociFipsEnabled is this node-agent's own FIPS setting. The oci-token command is always given it on
-// its command line: it runs as the DB user, who may have no node-agent config, and reading one would
-// create it under that user's home and, finding no FIPS setting, run the command outside FIPS mode
-// on a FIPS install.
+// ociFipsEnabled is passed to oci-token, which runs as the DB user and must not read a config.
 func ociFipsEnabled() bool {
 	return util.CurrentConfig().Bool(util.PlatformFipsEnabledKey)
 }
@@ -111,9 +93,7 @@ func (h *ConfigureCloudFederation) isOciSource() bool {
 	return h.param.GetSourceCloud() == pb.ConfigureCloudFederationInput_OCI
 }
 
-// ociRefresherUnits reports which of the refresher's timer and service units are installed. Any one
-// means teardown has something to remove; only both make a refresher that can run, so one alone is
-// drift. A pure read, safe from inSync and federationArtifactsPresent.
+// ociRefresherUnits reports which of the refresher's timer and service units are installed.
 func (h *ConfigureCloudFederation) ociRefresherUnits() (timer, service bool) {
 	unitDir, _, err := h.systemdUnitDir()
 	if err != nil {
@@ -133,10 +113,8 @@ func (h *ConfigureCloudFederation) ociRefresherComplete() bool {
 	return timer && service
 }
 
-// setupOciSource brings up everything an OCI node needs to present an identity to GCP, and returns
-// the credential file path. The first token is fetched synchronously and as the node's user before
-// anything else is installed: a wrong identity domain, or a node with no instance principal, then
-// fails the federation task with the reason, instead of surfacing an hour later as a failed backup.
+// setupOciSource sets up an OCI node's identity for GCP and returns the credential file path. The
+// first token is fetched before anything is installed, so a bad identity domain fails the task.
 func (h *ConfigureCloudFederation) setupOciSource(
 	ctx context.Context,
 	fedDir string,
@@ -149,7 +127,6 @@ func (h *ConfigureCloudFederation) setupOciSource(
 	tokenFile := filepath.Join(fedDir, ociTokenFileName)
 	identityDomainURL := cfg.GetIdentityDomainUrl()
 	fipsEnabled := ociFipsEnabled()
-	// Checked before the first fetch: both paths are written into the refresher's unit.
 	if err := validateUnitPath("node-agent binary path", util.NodeAgentBinaryPath()); err != nil {
 		return "", err
 	}
@@ -162,8 +139,6 @@ func (h *ConfigureCloudFederation) setupOciSource(
 		Cmd  string
 	}{
 		{
-			// Runs in the user's environment, which can differ from the refresher unit's: a proxy
-			// set only in the user's shell applies here but not to the later refreshes.
 			"fetch-initial-oci-identity-token",
 			fmt.Sprintf(
 				"%s federation oci-token --identity-domain-url %s --output %s --min-lifetime %s"+
@@ -197,8 +172,8 @@ func (h *ConfigureCloudFederation) setupOciSource(
 	return credsFile, nil
 }
 
-// installOciRefresher installs the oneshot service and the timer that re-runs it, in whichever
-// systemd mode this node uses for YBC, and (re)starts the timer. Idempotent.
+// installOciRefresher installs the refresh service and timer in YBC's systemd mode and restarts
+// the timer.
 func (h *ConfigureCloudFederation) installOciRefresher(
 	ctx context.Context,
 	identityDomainURL, tokenFile string,
@@ -225,14 +200,11 @@ func (h *ConfigureCloudFederation) installOciRefresher(
 			return err
 		}
 	}
-	// The module's systemd helpers tell user from system mode by where the unit file is, so they
-	// are called only now that the units are in place. restart, not start: re-arms the timer so a
-	// changed unit takes effect on an already-active one.
+	// restart, not start, so a changed unit takes effect on an active timer.
 	return module.ControlSystemdService(ctx, h.username, ociTokenTimerName, "restart", h.logOut)
 }
 
-// removeOciRefresher stops and removes the refresher. A safe no-op when it is not installed, so
-// teardown can call it unconditionally.
+// removeOciRefresher stops and removes the refresher, if installed.
 func (h *ConfigureCloudFederation) removeOciRefresher(ctx context.Context) error {
 	if !h.ociRefresherPresent() {
 		return nil
@@ -242,14 +214,13 @@ func (h *ConfigureCloudFederation) removeOciRefresher(ctx context.Context) error
 		return err
 	}
 	var systemPaths []string
-	// The timer first, so it cannot start the service again while that is being removed.
+	// The timer first, so it cannot restart the service.
 	for _, name := range []string{ociTokenTimerName, ociTokenServiceName} {
 		path := filepath.Join(unitDir, name)
 		if !federationPathExists(path) {
 			continue
 		}
-		// DisableSystemdService deletes the unit file from the node-agent process, which may not run
-		// as root; a system-level unit is deleted with sudo below instead.
+		// A system-level unit is deleted with sudo below.
 		toRemove := ""
 		if isUser {
 			toRemove = path

@@ -698,8 +698,8 @@ public class NodeAgentRpcPayload {
 
   /**
    * Builds the node-agent input for cross-cloud federated IAM on a node, filling the audience (and,
-   * for S3-on-GCP, the role ARN) for the given direction, plus the identity domain when the node
-   * runs on OCI. Only static config is passed; credentials are minted on the node.
+   * for S3-on-GCP, the role ARN) for the given direction. Only static config is passed; credentials
+   * are minted in-process on the node.
    *
    * <p>The direction is decided by the caller rather than derived from the provider type here: an
    * on-prem provider serves both, and only the node's detected physical cloud says which one this
@@ -738,11 +738,7 @@ public class NodeAgentRpcPayload {
     return builder.build();
   }
 
-  /**
-   * Fills the parts of the input that depend on the direction: the two clouds, the settings of the
-   * storage cloud being reached, and - for a node on OCI - the identity domain it proves itself at.
-   * Kept separate, and static, so the direction rules can be tested without a universe.
-   */
+  /** Fills the direction-dependent parts of the input. Static, so it is testable alone. */
   static void applyFederationDirection(
       ConfigureCloudFederationInput.Builder builder,
       Provider provider,
@@ -757,8 +753,6 @@ public class NodeAgentRpcPayload {
     builder.setSourceCloud(toProto(sourceCloud));
     builder.setTargetCloud(toProto(target.targetCloud));
     if (sourceCloud == CloudType.oci) {
-      // A node on OCI has no token another cloud can verify, so it proves its identity by
-      // exchanging its instance principal at the identity domain named on the provider.
       String identityDomainUrl = CloudInfoInterface.getOciIdentityDomainUrl(provider);
       if (identityDomainUrl == null) {
         throw new RuntimeException(

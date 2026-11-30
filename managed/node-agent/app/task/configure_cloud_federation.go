@@ -74,11 +74,9 @@ const (
 )
 
 // ConfigureCloudFederation sets up (or tears down) cross-cloud federated IAM on
-// a DB node. For an AWS or GCP source it deploys only static config; short-lived
-// credentials are minted in-process by YBC's client libraries, so there is no refresher
-// daemon. An OCI source is the exception, because OCI offers no endpoint those
-// libraries can call; a systemd timer keeps an identity token file fresh instead (see
-// configure_cloud_federation_oci.go).
+// a DB node. It deploys only static config; short-lived credentials are minted
+// in-process by YBC's client libraries, so there is no refresher daemon, except for an
+// OCI source (configure_cloud_federation_oci.go).
 type ConfigureCloudFederation struct {
 	param    *pb.ConfigureCloudFederationInput
 	username string
@@ -248,9 +246,7 @@ func (h *ConfigureCloudFederation) inSync(ybHome, desiredHash string) bool {
 	switch h.param.GetTargetCloud() {
 	case pb.ConfigureCloudFederationInput_GCP:
 		if h.isOciSource() {
-			// The credential reads the token file and the timer keeps it fresh; losing either
-			// leaves YBC with a credential that works now and fails within the hour. A token that
-			// has stopped being refreshed is drift too, so re-applying repairs a dead timer.
+			// A token that stopped being refreshed is drift, so re-applying repairs the timer.
 			return federationPathExists(filepath.Join(fedDir, gcpFedCredsFileName)) &&
 				ociTokenFresh(filepath.Join(fedDir, ociTokenFileName)) &&
 				h.ociRefresherComplete()
@@ -278,7 +274,6 @@ func (h *ConfigureCloudFederation) federationArtifactsPresent(ybHome string) boo
 	if awsManagedBlockPresent(filepath.Join(ybHome, ".aws", "config")) {
 		return true
 	}
-	// The OCI token refresher's units live in the systemd unit directory, outside the federation dir.
 	if h.ociRefresherPresent() {
 		return true
 	}
@@ -415,10 +410,8 @@ func (h *ConfigureCloudFederation) writeDropIn(ctx context.Context, envFile stri
 	)
 }
 
-// installSystemdFile renders a server template to dir/name, which is a systemd unit or drop-in in
-// the active systemd mode, requiring every variable the template uses. The node user writes a
-// user-level file itself; a system-level one is written with sudo. Either way the content goes
-// straight to install, so no file is staged anywhere. what names the file in the step log.
+// installSystemdFile installs a server template at dir/name, a systemd unit or drop-in in the
+// active systemd mode, with sudo when it is system-level. what names the file in the step log.
 func (h *ConfigureCloudFederation) installSystemdFile(
 	ctx context.Context,
 	values map[string]any,
@@ -491,8 +484,7 @@ func (h *ConfigureCloudFederation) removeDropIn(ctx context.Context) error {
 	}, h.logOut)
 }
 
-// systemdUnitDir returns the directory holding unit files for the active systemd mode, which is the
-// mode of the YBC unit the federation artifacts are installed beside, and whether it is user-level.
+// systemdUnitDir returns the unit directory for YBC's systemd mode and whether it is user-level.
 func (h *ConfigureCloudFederation) systemdUnitDir() (string, bool, error) {
 	isUser, _, err := module.IsUserSystemd(h.username, YbControllerService)
 	if err != nil {

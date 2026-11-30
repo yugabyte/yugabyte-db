@@ -1167,7 +1167,7 @@ public class BackupHelper {
   /**
    * Provider-level federation settings for reaching {@code targetCloud} from this universe, or null
    * when federation is off, there is no universe context, or the provider has nothing configured
-   * for that cloud, or has one YBA cannot use (see {@link #ybaUsableTarget}).
+   * for that cloud.
    */
   @Nullable
   CrossCloudFederationTarget resolveCrossCloudFederationTarget(
@@ -1197,10 +1197,8 @@ public class BackupHelper {
   }
 
   /**
-   * The provider's federation entry for {@code targetCloud} as YBA itself uses it to reach the
-   * bucket, or null. Always null for the {@code gcp} entry of an OCI provider: its audience names
-   * an OIDC workload identity provider, which the AWS-based credential YBA builds from an entry
-   * cannot use, so YBA reaches such a universe's bucket as it does one whose provider has no entry.
+   * The provider's entry YBA itself can use for {@code targetCloud}, or null. Never an OCI
+   * provider's gcp entry: its OIDC audience does not fit the AWS-based credential YBA builds.
    */
   @Nullable
   private static CrossCloudFederationTarget ybaUsableTarget(
@@ -1426,8 +1424,8 @@ public class BackupHelper {
       }
       for (NodeDetails node : universe.getRunningTserversinCluster(cluster.uuid)) {
         CloudType nodeCloud = nodeCloud(universe, cluster, node, probeNodes);
-        // Only a VM on a cloud that federates to the bucket's needs it; a node on the bucket's
-        // cloud reaches it natively, and one whose cloud is unknown is left to the YBC check.
+        // Only a VM on the other cloud can be federated; a node on the bucket's cloud reaches it
+        // natively, and one whose cloud is unknown is left to the YBC check.
         if (nodeCloud != null
             && CrossCloudFederationDirections.isSupported(nodeCloud, bucketCloud)) {
           throw new PlatformServiceException(

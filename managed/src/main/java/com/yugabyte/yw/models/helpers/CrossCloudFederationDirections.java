@@ -9,11 +9,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * The (node cloud -> storage cloud) pairs cross-cloud federated IAM can serve. Every direction
- * needs its own identity exchange, so a node pointed at a bucket outside these has no credentials
- * for it.
- */
+/** The (node cloud -> storage cloud) pairs cross-cloud federated IAM can serve. */
 public final class CrossCloudFederationDirections {
 
   private static final Map<CloudType, Set<CloudType>> DIRECTIONS =
@@ -22,8 +18,7 @@ public final class CrossCloudFederationDirections {
           CloudType.aws, ImmutableSet.of(CloudType.gcp),
           // S3-on-GCP: the node exchanges its GCE token for AWS credentials.
           CloudType.gcp, ImmutableSet.of(CloudType.aws),
-          // GCS-on-OCI: the node's instance principal is exchanged at an OCI identity domain for a
-          // JWT that GCP Workload Identity Federation trusts.
+          // GCS-on-OCI: the node exchanges its instance principal for an identity-domain JWT.
           CloudType.oci, ImmutableSet.of(CloudType.gcp));
 
   private CrossCloudFederationDirections() {}

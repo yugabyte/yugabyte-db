@@ -10,9 +10,8 @@ import static org.junit.Assert.assertTrue;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
-import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
-import com.yugabyte.yw.models.ProviderDetails;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import com.yugabyte.yw.nodeagent.ConfigureCloudFederationInput;
@@ -27,53 +26,39 @@ public class NodeAgentRpcPayloadFederationTest extends FakeDBApplication {
       "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a";
   private static final String ROLE_ARN = "arn:aws:iam::123456789012:role/yb-s3-fed-role";
   private static final String DOMAIN_URL = "https://idcs-abc123.identity.oraclecloud.com";
+  private static final CrossCloudFederationTarget GCS =
+      CrossCloudFederationTarget.of(CloudType.gcp, AUDIENCE, null);
+  private static final CrossCloudFederationTarget S3 =
+      CrossCloudFederationTarget.of(CloudType.aws, AUDIENCE, ROLE_ARN);
 
-  private Customer customer;
+  // An OCI provider with an identity domain; only a node on OCI reads it.
+  private Provider provider;
 
   @Before
   public void setUp() {
-    customer = ModelFactory.testCustomer();
+    provider = ModelFactory.ociProvider(ModelFactory.testCustomer());
+    setIdentityDomain(DOMAIN_URL);
   }
 
-  private static CrossCloudFederationTarget target(
-      CloudType targetCloud, String audience, String roleArn) {
-    return CrossCloudFederationTarget.of(targetCloud, audience, roleArn);
+  private void setIdentityDomain(String url) {
+    ((OCICloudInfo) CloudInfoInterface.get(provider)).ociIdentityDomainUrl = url;
   }
 
-  private static ProviderDetails.CloudInfo cloudInfo(Provider provider) {
-    ProviderDetails details = provider.getDetails();
-    if (details.getCloudInfo() == null) {
-      details.setCloudInfo(new ProviderDetails.CloudInfo());
-    }
-    return details.getCloudInfo();
-  }
-
-  private Provider ociProvider(String domainUrl) {
-    Provider provider = ModelFactory.ociProvider(customer);
-    setOciIdentityDomain(provider, domainUrl);
-    return provider;
-  }
-
-  /** Providers are unique per cloud and name, so a test that varies the URL reuses one provider. */
-  private static void setOciIdentityDomain(Provider provider, String domainUrl) {
-    OCICloudInfo info = new OCICloudInfo();
-    info.ociIdentityDomainUrl = domainUrl;
-    cloudInfo(provider).setOci(info);
-  }
-
-  private static ConfigureCloudFederationInput apply(
-      Provider provider, CloudType source, CrossCloudFederationTarget target) {
+  private ConfigureCloudFederationInput apply(CloudType source, CrossCloudFederationTarget target) {
     ConfigureCloudFederationInput.Builder builder = ConfigureCloudFederationInput.newBuilder();
     NodeAgentRpcPayload.applyFederationDirection(builder, provider, source, target);
     return builder.build();
   }
 
-  /** Flow A: a node on OCI reaching GCS carries the identity domain it exchanges at. */
-  @Test
-  public void testOciNodeReachingGcs() {
-    ConfigureCloudFederationInput input =
-        apply(ociProvider(DOMAIN_URL), CloudType.oci, target(CloudType.gcp, AUDIENCE, null));
+  private void assertFails(String expected, CloudType source, CrossCloudFederationTarget target) {
+    String message = assertThrows(RuntimeException.class, () -> apply(source, target)).getMessage();
+    assertTrue(message, message.contains(expected));
+  }
 
+  @Test
+  public void testOciNodeReachingGcsCarriesTheTrimmedIdentityDomain() {
+    setIdentityDomain("  " + DOMAIN_URL + "  ");
+    ConfigureCloudFederationInput input = apply(CloudType.oci, GCS);
     assertEquals(CloudProvider.OCI, input.getSourceCloud());
     assertEquals(CloudProvider.GCP, input.getTargetCloud());
     assertEquals(AUDIENCE, input.getGcs().getAudience());
@@ -81,101 +66,39 @@ public class NodeAgentRpcPayloadFederationTest extends FakeDBApplication {
     assertEquals(DOMAIN_URL, input.getOciSource().getIdentityDomainUrl());
   }
 
-  /** The value is trimmed, so a pasted trailing space never reaches a unit file. */
   @Test
-  public void testOciIdentityDomainIsTrimmed() {
-    ConfigureCloudFederationInput input =
-        apply(
-            ociProvider("  " + DOMAIN_URL + "  "),
-            CloudType.oci,
-            target(CloudType.gcp, AUDIENCE, null));
-    assertEquals(DOMAIN_URL, input.getOciSource().getIdentityDomainUrl());
+  public void testAwsAndGcpNodesAreUnchangedAndCarryNoOciSource() {
+    ConfigureCloudFederationInput gcs = apply(CloudType.aws, GCS);
+    assertEquals(CloudProvider.AWS, gcs.getSourceCloud());
+    assertEquals(CloudProvider.GCP, gcs.getTargetCloud());
+    assertEquals(AUDIENCE, gcs.getGcs().getAudience());
+    assertFalse(gcs.hasOciSource());
+
+    ConfigureCloudFederationInput s3 = apply(CloudType.gcp, S3);
+    assertEquals(CloudProvider.GCP, s3.getSourceCloud());
+    assertEquals(CloudProvider.AWS, s3.getTargetCloud());
+    assertEquals(ROLE_ARN, s3.getS3().getRoleArn());
+    assertEquals(AUDIENCE, s3.getS3().getAudience());
+    assertFalse(s3.getS3().getProfileName().isEmpty());
+    assertFalse(s3.hasOciSource());
   }
 
-  /** Without the domain the node cannot get an identity, so say so rather than send nothing. */
   @Test
-  public void testOciNodeWithoutIdentityDomainFails() {
-    Provider provider = ociProvider(DOMAIN_URL);
+  public void testUnsupportedOrIncompleteInputFails() {
+    assertFails("from oci to aws is not supported", CloudType.oci, S3);
+    CrossCloudFederationTarget ociStorage =
+        CrossCloudFederationTarget.of(CloudType.oci, AUDIENCE, null);
+    assertFails("from aws to oci is not supported", CloudType.aws, ociStorage);
+    assertFails("from gcp to oci is not supported", CloudType.gcp, ociStorage);
+    CrossCloudFederationTarget noAudience = CrossCloudFederationTarget.of(CloudType.gcp, "", null);
+    assertFails("audience is required", CloudType.oci, noAudience);
+    CrossCloudFederationTarget noRole =
+        CrossCloudFederationTarget.of(CloudType.aws, AUDIENCE, null);
+    assertFails("role ARN and audience are required", CloudType.gcp, noRole);
+    // Without the domain an OCI node cannot get an identity.
     for (String missing : new String[] {null, "", "   "}) {
-      setOciIdentityDomain(provider, missing);
-      RuntimeException e =
-          assertThrows(
-              RuntimeException.class,
-              () -> apply(provider, CloudType.oci, target(CloudType.gcp, AUDIENCE, null)));
-      assertTrue(e.getMessage(), e.getMessage().contains("identity domain URL"));
+      setIdentityDomain(missing);
+      assertFails("identity domain URL", CloudType.oci, GCS);
     }
-  }
-
-  /** OCI to S3 has no flow, so no input may be produced for it. */
-  @Test
-  public void testOciToAwsIsNotSupported() {
-    RuntimeException e =
-        assertThrows(
-            RuntimeException.class,
-            () ->
-                apply(
-                    ociProvider(DOMAIN_URL),
-                    CloudType.oci,
-                    target(CloudType.aws, AUDIENCE, ROLE_ARN)));
-    assertTrue(e.getMessage(), e.getMessage().contains("from oci to aws is not supported"));
-  }
-
-  /** Nothing reaches OCI storage yet. */
-  @Test
-  public void testNothingReachesOciStorage() {
-    Provider provider = ModelFactory.awsProvider(customer);
-    for (CloudType source : new CloudType[] {CloudType.aws, CloudType.gcp}) {
-      RuntimeException e =
-          assertThrows(
-              RuntimeException.class,
-              () -> apply(provider, source, target(CloudType.oci, AUDIENCE, null)));
-      assertTrue(e.getMessage(), e.getMessage().contains("is not supported"));
-    }
-  }
-
-  /** Regression: the AWS-node-to-GCS direction is unchanged and carries no OCI source. */
-  @Test
-  public void testAwsNodeReachingGcsIsUnchanged() {
-    ConfigureCloudFederationInput input =
-        apply(
-            ModelFactory.awsProvider(customer),
-            CloudType.aws,
-            target(CloudType.gcp, AUDIENCE, null));
-
-    assertEquals(CloudProvider.AWS, input.getSourceCloud());
-    assertEquals(CloudProvider.GCP, input.getTargetCloud());
-    assertEquals(AUDIENCE, input.getGcs().getAudience());
-    assertFalse(input.hasOciSource());
-  }
-
-  /** Regression: the GCP-node-to-S3 direction is unchanged and carries no OCI source. */
-  @Test
-  public void testGcpNodeReachingS3IsUnchanged() {
-    ConfigureCloudFederationInput input =
-        apply(
-            ModelFactory.gcpProvider(customer),
-            CloudType.gcp,
-            target(CloudType.aws, AUDIENCE, ROLE_ARN));
-
-    assertEquals(CloudProvider.GCP, input.getSourceCloud());
-    assertEquals(CloudProvider.AWS, input.getTargetCloud());
-    assertEquals(ROLE_ARN, input.getS3().getRoleArn());
-    assertEquals(AUDIENCE, input.getS3().getAudience());
-    assertFalse(input.getS3().getProfileName().isEmpty());
-    assertFalse(input.hasOciSource());
-  }
-
-  @Test
-  public void testIncompleteTargetsFail() {
-    assertThrows(
-        RuntimeException.class,
-        () -> apply(ociProvider(DOMAIN_URL), CloudType.oci, target(CloudType.gcp, "", null)));
-    assertThrows(
-        RuntimeException.class,
-        () ->
-            apply(
-                ModelFactory.gcpProvider(customer),
-                CloudType.gcp,
-                target(CloudType.aws, AUDIENCE, null)));
   }
 }

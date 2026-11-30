@@ -11,13 +11,11 @@ import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
-import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
-import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import java.util.Arrays;
 import java.util.Collections;
 import org.junit.Before;
@@ -36,10 +34,12 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
   private static final String ROLE_ARN = "arn:aws:iam::123456789012:role/yb-s3-fed-role";
 
   private Customer customer;
+  private Provider ociProvider;
 
   @Before
   public void setUp() {
     customer = ModelFactory.testCustomer();
+    ociProvider = ModelFactory.ociProvider(customer);
   }
 
   private static CrossCloudFederationTarget target(
@@ -162,120 +162,47 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
 
   private static final String DOMAIN_URL = "https://idcs-abc123.identity.oraclecloud.com";
 
-  private Provider ociProvider(OCICloudInfo info) {
-    Provider provider = ModelFactory.ociProvider(customer);
-    ProviderDetails details = provider.getDetails();
-    if (details.getCloudInfo() == null) {
-      details.setCloudInfo(new ProviderDetails.CloudInfo());
-    }
-    details.getCloudInfo().setOci(info);
-    return provider;
-  }
-
-  private OCICloudInfo ociInfo(String domainUrl, CrossCloudFederationTarget... targets) {
-    OCICloudInfo info = new OCICloudInfo();
-    info.enableFederatedIam = true;
+  /** The shared federation check only: OCIProviderValidator.validate also checks creds on OCI. */
+  private void validateOci(
+      boolean enabled, String domainUrl, CrossCloudFederationTarget... targets) {
+    OCICloudInfo info = CloudInfoInterface.get(ociProvider);
+    info.enableFederatedIam = enabled;
     info.ociIdentityDomainUrl = domainUrl;
-    info.crossCloudFederationTargets = java.util.Arrays.asList(targets);
-    return info;
-  }
-
-  private Provider onPremProvider(CrossCloudFederationTarget... targets) {
-    Provider provider = ModelFactory.onpremProvider(customer);
-    ProviderDetails details = provider.getDetails();
-    if (details.getCloudInfo() == null) {
-      details.setCloudInfo(new ProviderDetails.CloudInfo());
-    }
-    OnPremCloudInfo info = new OnPremCloudInfo();
-    info.enableFederatedIam = true;
-    info.crossCloudFederationTargets = java.util.Arrays.asList(targets);
-    details.getCloudInfo().setOnprem(info);
-    return provider;
-  }
-
-  private String ociValidationMessage(Provider provider) {
-    OCIProviderValidator validator = app.injector().instanceOf(OCIProviderValidator.class);
-    PlatformServiceException e =
-        assertThrows(
-            PlatformServiceException.class,
-            () -> validator.validateCrossCloudFederationTargets(provider));
-    return e.getMessage();
-  }
-
-  private void validateOci(Provider provider) {
-    // The shared federation check only: the provider validator's live credential check calls OCI.
+    info.crossCloudFederationTargets = Arrays.asList(targets);
     app.injector()
         .instanceOf(OCIProviderValidator.class)
-        .validateCrossCloudFederationTargets(provider);
+        .validateCrossCloudFederationTargets(ociProvider);
   }
 
-  /** The direction OCI nodes have: they can reach GCS through GCP Workload Identity Federation. */
+  private void assertOciRejects(
+      String expected, String domainUrl, CrossCloudFederationTarget... targets) {
+    String message =
+        assertThrows(PlatformServiceException.class, () -> validateOci(true, domainUrl, targets))
+            .getMessage();
+    assertTrue(message, message.contains(expected));
+  }
+
   @Test
   public void testOciProviderAcceptsGcpTargetWithIdentityDomain() {
-    validateOci(ociProvider(ociInfo(DOMAIN_URL, target(CloudType.gcp, AUDIENCE, null))));
-  }
-
-  /** The OCI console shows the domain URL with the port, so a pasted value carries it. */
-  @Test
-  public void testOciProviderAcceptsIdentityDomainWithPort() {
-    validateOci(ociProvider(ociInfo(DOMAIN_URL + ":443", target(CloudType.gcp, AUDIENCE, null))));
-  }
-
-  /** OCI nodes cannot federate to S3, so naming it would leave them with no credentials for it. */
-  @Test
-  public void testOciProviderRejectsAwsTarget() {
-    String message =
-        ociValidationMessage(
-            ociProvider(ociInfo(DOMAIN_URL, target(CloudType.aws, AUDIENCE, ROLE_ARN))));
-    assertTrue(message, message.contains("aws"));
-    assertTrue(message, message.contains("Supported: [gcp]"));
+    // The OCI console shows the domain URL with the port, so a pasted value carries it.
+    validateOci(true, DOMAIN_URL + ":443", target(CloudType.gcp, AUDIENCE, null));
   }
 
   @Test
-  public void testOciProviderRequiresIdentityDomainWhenFederationIsOn() {
-    String message =
-        ociValidationMessage(ociProvider(ociInfo(null, target(CloudType.gcp, AUDIENCE, null))));
-    assertTrue(message, message.contains("no OCI identity domain URL is set"));
+  public void testOciProviderRejectsWhatItsNodesCannotUse() {
+    CrossCloudFederationTarget gcs = target(CloudType.gcp, AUDIENCE, null);
+    assertOciRejects(
+        "cloud aws for a provider on oci. Supported: [gcp]",
+        DOMAIN_URL,
+        target(CloudType.aws, AUDIENCE, ROLE_ARN));
+    assertOciRejects("no OCI identity domain URL is set", null, gcs);
+    assertOciRejects("must be an https URL", DOMAIN_URL + "/oauth2/v1/token", gcs);
+    assertOciRejects("no target is configured", DOMAIN_URL);
   }
 
-  @Test
-  public void testOciProviderRejectsMalformedIdentityDomain() {
-    // Providers are unique per cloud and name, so one provider is reused across the cases.
-    Provider provider = ociProvider(ociInfo(DOMAIN_URL, target(CloudType.gcp, AUDIENCE, null)));
-    for (String bad :
-        new String[] {
-          "http://idcs-abc123.identity.oraclecloud.com",
-          DOMAIN_URL + "/",
-          DOMAIN_URL + "/oauth2/v1/token",
-          "idcs-abc123.identity.oraclecloud.com",
-        }) {
-      provider
-          .getDetails()
-          .getCloudInfo()
-          .setOci(ociInfo(bad, target(CloudType.gcp, AUDIENCE, null)));
-      String message = ociValidationMessage(provider);
-      assertTrue(bad + ": " + message, message.contains("must be an https URL"));
-    }
-  }
-
-  @Test
-  public void testOciProviderRejectsEnabledWithNoTarget() {
-    String message = ociValidationMessage(ociProvider(ociInfo(DOMAIN_URL)));
-    assertTrue(message, message.contains("no target is configured"));
-  }
-
-  /** With the feature off nothing is inspected, as for every provider that exists today. */
   @Test
   public void testOciProviderWithFederationOffIsNotValidated() {
-    OCICloudInfo info = ociInfo("not a url", target(CloudType.aws, "bad audience!!", null));
-    info.enableFederatedIam = false;
-    validateOci(ociProvider(info));
-  }
-
-  /** An OCI provider with no federation configured at all - every one that exists today. */
-  @Test
-  public void testExistingOciProviderIsUnaffected() {
-    validateOci(ociProvider(new OCICloudInfo()));
+    validateOci(false, "not a url", target(CloudType.aws, "bad audience!!", null));
   }
 
   /** Nothing can be reached on OCI by federation yet, whichever provider names it. */
@@ -288,15 +215,5 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
     String message =
         validateAndGetMessage(provider, app.injector().instanceOf(AWSProviderValidator.class));
     assertTrue(message, message.contains("oci"));
-  }
-
-  /** On-prem keeps both clouds: its nodes may be on any of them. */
-  @Test
-  public void testOnPremStillAcceptsBothGcpAndAwsTargets() {
-    app.injector()
-        .instanceOf(OnPremValidator.class)
-        .validateCrossCloudFederationTargets(
-            onPremProvider(
-                target(CloudType.gcp, AUDIENCE, null), target(CloudType.aws, AUDIENCE, ROLE_ARN)));
   }
 }

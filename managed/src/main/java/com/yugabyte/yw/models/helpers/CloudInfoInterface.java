@@ -110,11 +110,7 @@ public interface CloudInfoInterface {
         .orElse(null);
   }
 
-  /**
-   * The OCI identity domain URL configured for an OCI provider's nodes, or null when none is set or
-   * the provider is not an OCI one. It is source-side configuration - how a node running on OCI
-   * proves its identity - so it lives next to, not inside, the storage-cloud targets.
-   */
+  /** An OCI provider's identity domain URL, or null when unset or not an OCI provider. */
   @Nullable
   public static String getOciIdentityDomainUrl(Provider provider) {
     CloudInfoInterface info = get(provider);
