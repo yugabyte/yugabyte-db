@@ -254,7 +254,7 @@ public class UniverseCRUDHandler {
                     cluster.userIntent, currentCluster.userIntent, nodesInCluster))
             || cluster.userIntent.enableExposingService
                 != currentCluster.userIntent.enableExposingService
-            || ManagedLoadBalancerUtil.isTurnedOnOrOff(currentCluster, cluster);
+            || ManagedLoadBalancerUtil.isChanged(currentCluster, cluster);
 
     boolean nodeSettingsChanges =
         isAwsArnChanged(cluster, currentCluster)
@@ -406,30 +406,23 @@ public class UniverseCRUDHandler {
     if (provider.getCloudCode() != Common.CloudType.aws) {
       return false;
     }
-    String curArnString = currentCluster.userIntent.awsArnString;
-    String newArnString = cluster.userIntent.awsArnString;
-    if (cluster.userIntent.isMulticloudSupport()) {
-      UniverseDefinitionTaskParams.ProviderSpecification providerSpecification =
-          cluster.userIntent.getProviderSpecification(provider.getUuid());
-      if (providerSpecification == null) {
-        /* Basically that should never happen, but since this method should be
-          used to determine whether we should do a full move or not,
-          it is better just to return false.
-        */
-        return false;
-      }
-      curArnString = null;
-      newArnString = providerSpecification.getAwsInstanceProfile();
-      UniverseDefinitionTaskParams.ProviderSpecification oldProviderSpec =
-          currentCluster.userIntent.getProviderSpecification(provider.getUuid());
-      if (oldProviderSpec != null) {
-        curArnString = oldProviderSpec.getAwsInstanceProfile();
-      } else {
-        return false;
-      }
+    if (!currentCluster.userIntent.getAllProviderUUIDs().contains(provider.getUuid())
+        || !cluster.userIntent.getAllProviderUUIDs().contains(provider.getUuid())) {
+      return false;
     }
-    return (!StringUtils.isEmpty(curArnString) || !StringUtils.isEmpty(newArnString))
-        && !Objects.equals(curArnString, newArnString);
+
+    String curArnString =
+        currentCluster.userIntent.getAwsInstanceProfileForProvider(provider.getUuid());
+    String newArnString = cluster.userIntent.getAwsInstanceProfileForProvider(provider.getUuid());
+
+    boolean result =
+        (!StringUtils.isEmpty(curArnString) || !StringUtils.isEmpty(newArnString))
+            && !Objects.equals(curArnString, newArnString);
+
+    if (result) {
+      LOG.debug("awsArnString info has changed from {} to {}", curArnString, newArnString);
+    }
+    return result;
   }
 
   public static boolean areCommunicationPortsChanged(
@@ -472,6 +465,11 @@ public class UniverseCRUDHandler {
     }
     if (taskParams.clusterOperation == null) {
       throw new PlatformServiceException(BAD_REQUEST, "clusterOperation must be set");
+    }
+    // A universe UUID that doesn't exist yet configures a new universe.
+    if (taskParams.getUniverseUUID() != null
+        && Universe.maybeGet(taskParams.getUniverseUUID()).isPresent()) {
+      Universe.getOrBadRequest(taskParams.getUniverseUUID(), customer);
     }
     Cluster cluster = getClusterFromTaskParams(taskParams);
     if (taskParams.clusterOperation == ClusterOperationType.CREATE
@@ -951,6 +949,7 @@ public class UniverseCRUDHandler {
       }
 
       isK8s = c.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes);
+      checkYbdbInbuiltYbcIsK8sOnly(c, c.userIntent);
       c.validate(
           !cloudEnabled,
           isAuthEnforced,
@@ -1009,6 +1008,7 @@ public class UniverseCRUDHandler {
       }
       PlacementInfoUtil.updatePlacementInfo(taskParams.getNodesInCluster(c.uuid), c);
       PlacementInfoUtil.finalSanityCheckConfigure(c, taskParams.getNodesInCluster(c.uuid));
+      PlacementInfoUtil.validateNoZoneDuplicates(c.getOverallPlacement());
 
       if (c.userIntent.specificGFlags != null) {
         if (c.clusterType == ClusterType.ASYNC) {
@@ -1536,6 +1536,9 @@ public class UniverseCRUDHandler {
     for (Cluster cluster : taskParams.clusters) {
       validateUserTags(customer, cluster.userIntent);
       GFlagsUtil.validateGFlagValues(cluster.userIntent);
+      // checkTaskParamsForUpdate has rejected clusters the universe doesn't have.
+      checkYbdbInbuiltYbcIsK8sOnly(
+          cluster, u.getUniverseDetails().getClusterByUuid(cluster.uuid).userIntent);
     }
     validateOciInstanceTags(taskParams);
     if (u.isYbcEnabled()) {
@@ -1597,6 +1600,27 @@ public class UniverseCRUDHandler {
     }
   }
 
+  /**
+   * Inbuilt YBC ships in the Kubernetes DB image. The toggle API that turns it off refuses VM
+   * universes, so on a VM clearing it takes a full-move edit (see V482).
+   *
+   * @param typeIntent the intent to read the provider type from. On edit it is the stored one, as
+   *     the request can omit providerType. An unknown or missing type is let through, as V482
+   *     leaves those alone.
+   */
+  @VisibleForTesting
+  static void checkYbdbInbuiltYbcIsK8sOnly(Cluster cluster, UserIntent typeIntent) {
+    List<Common.CloudType> types = typeIntent.getAllCloudTypes();
+    if (cluster.clusterType == ClusterType.PRIMARY
+        && cluster.userIntent.isUseYbdbInbuiltYbc()
+        && !types.isEmpty()
+        && types.stream()
+            .noneMatch(t -> t == Common.CloudType.kubernetes || t == Common.CloudType.unknown)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "useYbdbInbuiltYbc is supported only for Kubernetes universes.");
+    }
+  }
+
   private static void validateRegionsAndZones(Collection<UUID> providerUUIDs, Cluster cluster) {
     if (cluster.placementInfo == null) {
       return; // Otherwise tests are failing
@@ -1649,6 +1673,7 @@ public class UniverseCRUDHandler {
         taskParams.getNodesInCluster(primaryCluster.uuid), primaryCluster);
     PlacementInfoUtil.finalSanityCheckConfigure(
         primaryCluster, taskParams.getNodesInCluster(primaryCluster.uuid));
+    PlacementInfoUtil.validateNoZoneDuplicates(primaryCluster.getOverallPlacement());
     TaskType taskType = TaskType.EditUniverse;
     if (primaryCluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)) {
       taskType = TaskType.EditKubernetesUniverse;
@@ -1681,6 +1706,7 @@ public class UniverseCRUDHandler {
     PlacementInfoUtil.updatePlacementInfo(taskParams.getNodesInCluster(cluster.uuid), cluster);
     PlacementInfoUtil.finalSanityCheckConfigure(
         cluster, taskParams.getNodesInCluster(cluster.uuid));
+    PlacementInfoUtil.validateNoZoneDuplicates(cluster.getOverallPlacement());
     TaskType taskType = TaskType.EditUniverse;
     if (cluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)) {
       taskType = TaskType.EditKubernetesUniverse;
@@ -1965,6 +1991,8 @@ public class UniverseCRUDHandler {
     }
   }
 
+  // This path is reachable but unsupported and unvalidated.
+  // Will be removed later.
   public UUID createAddOnCluster(
       Customer customer,
       Universe universe,
@@ -2161,6 +2189,7 @@ public class UniverseCRUDHandler {
         taskParams.getNodesInCluster(readOnlyCluster.uuid), readOnlyCluster);
     PlacementInfoUtil.finalSanityCheckConfigure(
         readOnlyCluster, taskParams.getNodesInCluster(readOnlyCluster.uuid));
+    PlacementInfoUtil.validateNoZoneDuplicates(readOnlyCluster.getOverallPlacement());
 
     // Submit the task to create the cluster.
     UUID taskUUID = commissioner.submit(taskType, taskParams);
@@ -3160,7 +3189,9 @@ public class UniverseCRUDHandler {
                 String.format(
                     "Cannot change master gflags for existing node %s"
                         + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName, curMasterGFlags, newMasterGFlags));
+                    nodeDetails.nodeName,
+                    redactGFlags(curMasterGFlags, curIntent),
+                    redactGFlags(newMasterGFlags, curIntent)));
           }
           if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
             throw new PlatformServiceException(
@@ -3168,7 +3199,9 @@ public class UniverseCRUDHandler {
                 String.format(
                     "Cannot change tserver gflags for existing node %s"
                         + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName, curTserverGFlags, newTserverGFlags));
+                    nodeDetails.nodeName,
+                    redactGFlags(curTserverGFlags, curIntent),
+                    redactGFlags(newTserverGFlags, curIntent)));
           }
 
           if (!Objects.equals(curIntent.useSystemd, newIntent.useSystemd)) {
@@ -3216,6 +3249,10 @@ public class UniverseCRUDHandler {
         newCluster.validateProxyConfig(newIntent, toBeAdded);
       }
     }
+  }
+
+  private Map<String, String> redactGFlags(Map<String, String> gflags, UserIntent userIntent) {
+    return RedactingService.redactGFlags(gflags, userIntent.ybSoftwareVersion, gFlagsValidation);
   }
 
   private void verifyDeviceUnchanged(

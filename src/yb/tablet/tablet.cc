@@ -576,11 +576,13 @@ std::string MakeTabletLogPrefix(
 // log_ht - apply raft operation hybrid time.
 // commit_ht - transaction commit hybrid time.
 // So frontiers should cover range of those times.
+// log_ht is invalid for an apply resumed from a state written by a version that did not store it,
+// and HybridTime::kInvalid would be the largest one, so their frontiers cover commit_ht only.
 void InitFrontiers(
     OpId op_id, HybridTime log_ht, HybridTime commit_ht, docdb::ConsensusFrontiers& frontiers) {
   set_op_id(op_id, &frontiers);
-  HybridTime min_ht = log_ht;
-  HybridTime max_ht = log_ht;
+  HybridTime min_ht = log_ht ? log_ht : commit_ht;
+  HybridTime max_ht = min_ht;
   if (commit_ht) {
     min_ht = std::min(min_ht, commit_ht);
     max_ht = std::max(max_ht, commit_ht);
@@ -2836,6 +2838,16 @@ const std::string* Tablet::NextReadPartitionKey(
   return &partition_key;
 }
 
+bool Tablet::SwitchToNextTablet(
+    const PgsqlReadRequestMsg& pgsql_read_request, const PgsqlResponseMsg& response) const {
+  if (response.has_paging_state()) {
+    const auto& paging_state = response.paging_state();
+    VLOG_WITH_FUNC(3) << "Paging state: " << paging_state.ShortDebugString();
+    return !paging_state.has_next_partition_key();
+  }
+  return true;
+}
+
 namespace {
 
 void SetBackfillSpecForYsqlBackfill(
@@ -2880,12 +2892,19 @@ Status Tablet::CreatePagingStateForRead(const PgsqlReadRequestMsg& pgsql_read_re
   if (MayTargetMultipleTablets(pgsql_read_request, row_count)) {
     const auto* next_partition_key = NextReadPartitionKey(pgsql_read_request);
     if (next_partition_key) {
-      if (!response->has_paging_state()) {
-        // DocDB has done with the current tablet, time to switch to the next one
+      if (SwitchToNextTablet(pgsql_read_request, *response)) {
         response->mutable_paging_state()->dup_next_partition_key(*next_partition_key);
       }
       response->mutable_paging_state()->dup_next_tablet_bound(*next_partition_key);
     }
+  }
+
+  // Next partition/row key hasn't been added, neither by the DocDB nor by the above logic, remove
+  // the paging state to prevent further pagination.
+  if (response->has_paging_state() &&
+      !response->paging_state().has_next_partition_key() &&
+      !response->paging_state().has_next_row_key()) {
+    response->clear_paging_state();
   }
 
   // If there is a paging state, update the total number of rows read so far.
@@ -3025,8 +3044,8 @@ docdb::ApplyTransactionState Tablet::ApplyIntents(const TransactionApplyData& da
 
   HybridTime min_running_ht = transaction_participant_->MinRunningHybridTime();
 
-  if (TEST_sleep_before_apply_intents_) {
-    std::this_thread::sleep_for(TEST_sleep_before_apply_intents_.ToSteadyDuration());
+  if (auto sleep = TEST_sleep_before_apply_intents_.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(sleep.ToSteadyDuration());
   }
   // This flag enables tests to induce a situation where a transaction has committed but its intents
   // haven't yet moved to regular db for a sufficiently long period. For example, it can help a test
@@ -3176,14 +3195,17 @@ Status Tablet::WritePostApplyMetadata(std::span<const PostApplyTransactionMetada
 
   OpId min_op_id = OpId::Max();
   OpId max_op_id = OpId::Min();
-  HybridTime min_ht = HybridTime::kMax;
-  HybridTime max_ht = HybridTime::kMin;
+  HybridTime min_ht;
+  HybridTime max_ht;
 
   for (const auto& metadata : metadatas) {
     min_op_id = std::min(min_op_id, metadata.apply_op_id);
     max_op_id = std::max(max_op_id, metadata.apply_op_id);
-    min_ht = std::min({min_ht, metadata.commit_ht, metadata.log_ht});
-    max_ht = std::max({max_ht, metadata.commit_ht, metadata.log_ht});
+    DCHECK(metadata.commit_ht) << metadata.ToString();
+    for (auto ht : {metadata.commit_ht, metadata.log_ht}) {
+      min_ht.MakeAtMost(ht);
+      max_ht.MakeAtLeast(ht);
+    }
   }
 
   docdb::ConsensusFrontiers frontiers;
@@ -3424,6 +3446,13 @@ Status Tablet::AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id
     index_info.emplace(table_info.index_info(), ht);
   }
 
+  // A restore can add back a vector index whose storage is still being destroyed, or was left by a
+  // crash during its removal. The metadata must not list the index before the storage is gone, see
+  // RemoveTable. Blocks the apply, but only in that case.
+  if (index_info && index_info->is_vector_index()) {
+    RETURN_NOT_OK(vector_indexes_->PrepareAddIndex(table_info.table_id(), *index_info));
+  }
+
   // Decided before the table is added, so that the mark goes into the superblock together with the
   // table: a flush in between would record this operation as applied without the mark.
   const bool repair_pending =
@@ -3444,7 +3473,9 @@ Status Tablet::AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id
     auto indexed_table_info = VERIFY_RESULT(metadata_->GetTableInfo(
         index_info->indexed_table_id()));
     VLOG_WITH_PREFIX_AND_FUNC(3) << table_info_ptr->ToString();
-    RETURN_NOT_OK(vector_indexes_->CreateIndex(
+    // AddTable above keeps the existing table info for a repeated add, so an existing index stays
+    // as it is.
+    RETURN_NOT_OK(vector_indexes_->CreateIndexIfMissing(
         *table_info_ptr, indexed_table_info, state_ == State::kBootstrapping));
   }
 
@@ -3698,9 +3729,11 @@ Status Tablet::AddMultipleTables(
 }
 
 Status Tablet::RemoveTable(const std::string& table_id, const OpId& op_id) {
-  RETURN_NOT_OK(vector_indexes_->Remove(table_id));
+  auto complete_remove_vector_index = VERIFY_RESULT(vector_indexes_->Remove(table_id));
   metadata_->RemoveTable(table_id, op_id);
   RETURN_NOT_OK(metadata_->Flush());
+  // Not before the flush: bootstrap fails to open a listed index from partly deleted storage.
+  complete_remove_vector_index();
   return Status::OK();
 }
 
@@ -3710,6 +3743,17 @@ Status Tablet::MarkBackfillDone(
   auto status = metadata_->OnBackfillDone(op_id, table_id, birth_time);
   if (!status.ok()) {
     LOG_WITH_PREFIX(WARNING) << "Triggering backfill done failed: " << status;
+    return status;
+  }
+  return metadata_->Flush();
+}
+
+Status Tablet::MarkNonConcurrentIndexDone(
+    const OpId& op_id, const TableId& table_id, uint64_t birth_time) {
+  LOG_WITH_PREFIX(INFO) << "Setting non-concurrent index as done";
+  auto status = metadata_->OnNonConcurrentIndexDone(op_id, table_id, birth_time);
+  if (!status.ok()) {
+    LOG_WITH_PREFIX(WARNING) << "Triggering non-concurrent index done failed: " << status;
     return status;
   }
   return metadata_->Flush();
@@ -5401,16 +5445,16 @@ Result<bool> Tablet::StillHasOrphanedPostSplitData() {
   return StillHasOrphanedPostSplitDataAbortable();
 }
 
+bool Tablet::HasUncompactedRocksDbParentData() const {
+  return key_bounds().IsInitialized() && !metadata()->rocksdb_parent_data_compacted();
+}
+
 bool Tablet::NeedPostSplitCompaction() {
   if (!key_bounds().IsInitialized()) {
     return false;
   }
 
-  if (!metadata()->rocksdb_parent_data_compacted()) {
-    return true;
-  }
-
-  return vector_indexes().PostSplitCompactionRequired();
+  return HasUncompactedRocksDbParentData() || vector_indexes().PostSplitCompactionRequired();
 }
 
 bool Tablet::StillHasOrphanedPostSplitDataAbortable() {
@@ -5425,7 +5469,7 @@ bool Tablet::StillHasOrphanedPostSplitDataAbortable() {
   }
 
   VLOG_WITH_PREFIX(1) << "Vector index parent data compaction is not required before split";
-  return !metadata()->rocksdb_parent_data_compacted();
+  return HasUncompactedRocksDbParentData();
 }
 
 bool Tablet::MayHaveOrphanedPostSplitData() {
@@ -5730,7 +5774,13 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
     target_path_id = metadata()->target_tier_path_id();
     target_dir = VERIFY_RESULT(LookupTierDir(target_path_id));
 
-    if (NeedPostSplitCompaction()) {
+    // A move writes the copy under a new file number, above
+    // post_split_compaction_file_number_upper_bound, so the post-split compaction, which only
+    // takes files below that bound, would skip it and its parent data would never be compacted
+    // away. Only RocksDB parent data holds the pass: a pending vector-index post-split compaction
+    // does not touch RocksDB file numbers, which is why this is narrower than
+    // NeedPostSplitCompaction().
+    if (HasUncompactedRocksDbParentData()) {
       result.awaiting_post_split_compaction = true;
       result.status = tier_migration_status();
       VLOG_WITH_PREFIX(1) << "Tier migration pass deferred until the post-split compaction has run";
@@ -8025,6 +8075,12 @@ Status Tablet::GetTabletKeyRanges(
 }
 
 docdb::HistoryCutoff Tablet::AllowedHistoryCutoff() {
+  // MVCC operations this replica has not applied yet are above its safe time, and some read the
+  // history at their hybrid time, e.g. a vector index backfill (ChangeMetadataRequestPB::use_mvcc).
+  // Read before the caps below: an operation applied before this read already registered what they
+  // check, e.g. its vector index, and one applied after it is above this safe time.
+  // SafeTimeForFollower returns at once for min_allowed kMin.
+  auto safe_time = mvcc_.SafeTimeForFollower(HybridTime::kMin, CoarseTimePoint::max());
   docdb::HistoryCutoff result = {
     .cotables_cutoff_ht = HybridTime::kInvalid,
     .primary_cutoff_ht = HybridTime::kMax,
@@ -8034,6 +8090,16 @@ docdb::HistoryCutoff Tablet::AllowedHistoryCutoff() {
   }
   result.primary_cutoff_ht.MakeAtMost(snapshots_->AllowedHistoryCutoff());
   result.primary_cutoff_ht.MakeAtMost(vector_indexes_->AllowedHistoryCutoff());
+  if (!safe_time.ok()) {
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 10)
+        << "Failed to get safe time, not moving history cutoff: " << safe_time.status();
+  }
+  auto safe_time_cap = safe_time.ok() ? *safe_time : HybridTime::kMin;
+  result.primary_cutoff_ht.MakeAtMost(safe_time_cap);
+  // An invalid cotables cutoff means that the tablet has none, and MakeAtMost would set one.
+  if (result.cotables_cutoff_ht) {
+    result.cotables_cutoff_ht.MakeAtMost(safe_time_cap);
+  }
   return result;
 }
 

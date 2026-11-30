@@ -12,6 +12,7 @@ import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
+import com.yugabyte.yw.common.KubernetesOverridesRedactor;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
@@ -327,6 +328,34 @@ public class UpgradeUniverseHandler {
     }
   }
 
+  // A Kubernetes resize runs the edit's check that overrides are unchanged and applies the
+  // request's
+  // overrides, and the binder skips copyGFlagsFromUniverseDetails, which restores them, for
+  // UpgradeWithGFlags.
+  private void restoreKubernetesOverridesForRequestClusters(
+      ResizeNodeParams requestParams, Universe universe) {
+    if (!RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()
+        || requestParams.clusters == null) {
+      return;
+    }
+    for (UniverseDefinitionTaskParams.Cluster clusterParam : requestParams.clusters) {
+      if (clusterParam.userIntent == null) {
+        continue;
+      }
+      UniverseDefinitionTaskParams.Cluster universeCluster =
+          clusterParam.uuid == null ? null : universe.getCluster(clusterParam.uuid);
+      UserIntent stored = universeCluster == null ? null : universeCluster.userIntent;
+      clusterParam.userIntent.universeOverrides =
+          KubernetesOverridesRedactor.restore(
+              stored == null ? null : stored.universeOverrides,
+              clusterParam.userIntent.universeOverrides,
+              "Kubernetes universe overrides");
+      clusterParam.userIntent.azOverrides =
+          KubernetesOverridesRedactor.restoreAz(
+              stored == null ? null : stored.azOverrides, clusterParam.userIntent.azOverrides);
+    }
+  }
+
   // UniverseControllerRequestBinder fills legacy maps the client omitted (the UI sends only
   // specificGFlags) from the stored cluster, so an unchanged map is not client input. Checking it
   // would block every edit once a stored value is REDACTED. When a stored or requested cluster has
@@ -443,6 +472,16 @@ public class UpgradeUniverseHandler {
       requestParams.masterGFlags = userIntent.masterGFlags;
       requestParams.tserverGFlags = userIntent.tserverGFlags;
     } else {
+      if (requestParams.masterGFlags == null && requestParams.tserverGFlags == null) {
+        // No PRIMARY in clusters and both top-level maps omitted.
+        // Would NPE in trimFlags.
+        throw new PlatformServiceException(
+            BAD_REQUEST, UpgradeWithGFlags.MISSING_PRIMARY_CLUSTER_GFLAGS_ERROR);
+      }
+      if (requestParams.masterGFlags == null || requestParams.tserverGFlags == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, UpgradeWithGFlags.PARTIAL_TOP_LEVEL_GFLAGS_ERROR);
+      }
       userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
       GFlagsUtil.trimFlags(userIntent.specificGFlags);
       requestParams.masterGFlags = GFlagsUtil.trimFlags(requestParams.masterGFlags);
@@ -610,6 +649,17 @@ public class UpgradeUniverseHandler {
     if (universe.getUniverseDetails().getReadOnlyClusters().size() > 0
         && requestParams.getReadOnlyClusters().size() == 0) {
       requestParams.clusters.add(universe.getUniverseDetails().getReadOnlyClusters().get(0));
+    }
+    // Before verifyParams, which rejects overrides that equal the stored ones.
+    if (RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()) {
+      UserIntent stored = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+      requestParams.universeOverrides =
+          KubernetesOverridesRedactor.restore(
+              stored.universeOverrides,
+              requestParams.universeOverrides,
+              "Kubernetes universe overrides");
+      requestParams.azOverrides =
+          KubernetesOverridesRedactor.restoreAz(stored.azOverrides, requestParams.azOverrides);
     }
     requestParams.verifyParams(universe, true);
     return submitUpgradeTask(
@@ -780,6 +830,7 @@ public class UpgradeUniverseHandler {
       }
     }
     mergeSensitiveGFlagsForRequestClusters(requestParams, universe);
+    restoreKubernetesOverridesForRequestClusters(requestParams, universe);
 
     return submitUpgradeTask(
         Util.isKubernetesBasedUniverse(universe)

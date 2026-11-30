@@ -1794,8 +1794,8 @@ Result<GetChangesResponsePB> CDCSDKYsqlTest::GetChangesFromCDC(
         RpcController get_changes_rpc;
         auto status = cdc_proxy_->GetChanges(change_req, &resp, &get_changes_rpc);
 
-        if (status.ok() && change_resp.has_error()) {
-          status = StatusFromPB(change_resp.error().status());
+        if (status.ok() && resp.has_error()) {
+          status = StatusFromPB(resp.error().status());
         }
 
         // Retry only on LeaderNotReadyToServe or NotFound errors
@@ -1804,6 +1804,7 @@ Result<GetChangesResponsePB> CDCSDKYsqlTest::GetChangesFromCDC(
           return false;
         }
 
+        RETURN_NOT_OK(status);
         change_resp = resp;
         return true;
       },
@@ -4491,7 +4492,7 @@ void CDCSDKYsqlTest::CheckRecordsConsistencyFromVWAL(
     }
 
     if (record.row_message().op() == RowMessage::DDL &&
-        FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl && in_transaction) {
+        FLAGS_ysql_yb_enable_replication_slot_transactional_ddl && in_transaction) {
       ASSERT_EQ(record.row_message().commit_time(), prev_commit_time);
       ASSERT_EQ(record.row_message().pg_transaction_id(), prev_txn_id);
       ASSERT_TRUE(record.row_message().has_pg_lsn());
