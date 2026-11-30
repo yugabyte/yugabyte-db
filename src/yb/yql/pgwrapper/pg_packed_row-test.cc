@@ -16,7 +16,6 @@
 
 #include "yb/client/client-test-util.h"
 #include "yb/client/snapshot_test_util.h"
-#include "yb/client/yb_table_name.h"
 
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/entity_ids.h"
@@ -27,6 +26,7 @@
 
 #include "yb/integration-tests/packed_row_test_base.h"
 
+#include "yb/master/catalog_manager.h"
 #include "yb/master/mini_master.h"
 
 #include "yb/rocksdb/db/db_impl.h"
@@ -1467,11 +1467,8 @@ TEST_P(PgPackedRowTestDisableTableLocks, StaleWriterDuringMultiColumnAdd) {
     return status.ToString().find("schema version mismatch") != std::string::npos;
   }, kDdlDelay / 2, "Waiting for schema version mismatch"));
   // The master returns the old schema version until it handles the tablets' alter responses.
-  ASSERT_OK(LoggedWaitFor([this, &table_id]() -> Result<bool> {
-    bool in_progress = true;
-    RETURN_NOT_OK(client_->IsAlterTableInProgress(client::YBTableName(), table_id, &in_progress));
-    return !in_progress;
-  }, kDdlDelay / 2, "Waiting for the master to finish the alter"));
+  ASSERT_OK(ASSERT_RESULT(catalog_manager_impl())->WaitForAlterTableToFinish(
+      table_id, CoarseMonoClock::now() + kDdlDelay / 2));
   ASSERT_OK(writer.Execute("INSERT INTO test VALUES (2, 2)"));
   // Otherwise the insert could have used the new catalog.
   ASSERT_FALSE(ddl_done);
