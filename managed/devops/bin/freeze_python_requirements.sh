@@ -52,7 +52,8 @@ log "Generating $FROZEN_REQUIREMENTS_FILE"
 
 # Use LANG=C to force case-sensitive sorting.
 # https://stackoverflow.com/questions/10326933/case-sensitive-sort-unix-bash
-( set -x; run_pip freeze --all | LANG=C sort >"$FROZEN_REQUIREMENTS_FILE" )
+# pip is left out: the pex is built from this file, and nothing in it runs pip.
+( set -x; run_pip freeze --all | grep -v '^pip==' | LANG=C sort >"$FROZEN_REQUIREMENTS_FILE" )
 
 # Handle the different setup tool version requirements (78.1.1 is only on 3.9 and up)
 sed -ie "s/\(setuptools.*==.*\)/\1;python_version >= '3.9'/" $FROZEN_REQUIREMENTS_FILE

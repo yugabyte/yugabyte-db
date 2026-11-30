@@ -6908,7 +6908,8 @@ deconstruct_indexquals(IndexPath *path)
 			qinfo->clause_op = ((OpExpr *) clause)->opno;
 			leftop = get_leftop(clause);
 			rightop = get_rightop(clause);
-			if (match_index_to_operand(leftop, indexcol, index))
+			if (match_index_to_operand(leftop, indexcol, index) ||
+				yb_hash_code_match_index(leftop, index))
 			{
 				qinfo->varonleft = true;
 				qinfo->other_operand = rightop;
@@ -6939,7 +6940,8 @@ deconstruct_indexquals(IndexPath *path)
 			}
 			else
 			{
-				Assert(match_index_to_operand(rightop, indexcol, index));
+				Assert(match_index_to_operand(rightop, indexcol, index) ||
+					   yb_hash_code_match_index(rightop, index));
 				qinfo->varonleft = false;
 				qinfo->other_operand = leftop;
 				if (IsA(rightop, FuncExpr))
@@ -8150,6 +8152,9 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		 */
 		*indexStartupCost = *indexTotalCost =
 			yb_test_ybgin_disable_cost_factor * disable_cost;
+		*indexSelectivity = 0;
+		*indexCorrelation = 0.0;
+		*indexPages = 0;
 		return;
 	}
 
@@ -8320,9 +8325,12 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		{
 			/*
 			 * TODO(#7850): for ybgin, full scan is not supported.
+			 *
+			 * indexSelectivity and indexCorrelation are already set above.
 			 */
 			*indexStartupCost = *indexTotalCost =
 				yb_test_ybgin_disable_cost_factor * disable_cost;
+			*indexPages = 0;
 			return;
 		}
 

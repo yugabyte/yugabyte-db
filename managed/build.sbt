@@ -153,29 +153,35 @@ Compile / managedClasspath += baseDirectory.value / "target/scala-2.13/"
 version := sys.process.Process("cat version.txt").lineStream_!.head
 Global / onChangedBuildSource := ReloadOnSourceChanges
 
+// bcpkix depends on bcprov and bcutil by version range, so pin all three together.
+val bouncyCastleVersion    = "1.87"
+
+dependencyOverrides += "org.bouncycastle" % "bcprov-jdk18on" % bouncyCastleVersion
+dependencyOverrides += "org.bouncycastle" % "bcutil-jdk18on" % bouncyCastleVersion
+
 libraryDependencies ++= Seq(
   javaJdbc,
   caffeine,
   javaWs,
   filters,
   guice,
-  "org.postgresql" % "postgresql" % "42.5.6",
+  "org.postgresql" % "postgresql" % "42.7.15",
   "net.logstash.logback" % "logstash-logback-encoder" % "6.2",
   "ch.qos.logback" % "logback-classic" % "1.4.14",
   "org.codehaus.janino" % "janino" % "3.1.9",
-  "org.apache.commons" % "commons-lang3" % "3.17.0",
+  "org.apache.commons" % "commons-lang3" % "3.20.0",
   "org.apache.commons" % "commons-collections4" % "4.4",
   "org.apache.commons" % "commons-compress" % "1.27.1",
   "org.apache.commons" % "commons-csv" % "1.13.0",
-  "org.apache.httpcomponents.core5" % "httpcore5" % "5.2.4",
-  "org.apache.httpcomponents.core5" % "httpcore5-h2" % "5.2.4",
-  "org.apache.httpcomponents.client5" % "httpclient5" % "5.2.3",
-  "org.apache.mina" % "mina-core" % "2.2.4",
+  "org.apache.httpcomponents.core5" % "httpcore5" % "5.4.3",
+  "org.apache.httpcomponents.core5" % "httpcore5-h2" % "5.4.3",
+  "org.apache.httpcomponents.client5" % "httpclient5" % "5.6.4",
+  "org.apache.mina" % "mina-core" % "2.2.9",
   "org.flywaydb" %% "flyway-play" % "9.0.0",
   // https://github.com/YugaByte/cassandra-java-driver/releases
   "com.yugabyte" % "cassandra-driver-core" % "3.8.0-yb-7",
   "org.yaml" % "snakeyaml" % "2.1",
-  "org.bouncycastle" % "bcpkix-jdk18on" % "1.80",
+  "org.bouncycastle" % "bcpkix-jdk18on" % bouncyCastleVersion,
   "org.springframework.security" % "spring-security-core" % "5.8.16",
   "com.amazonaws" % "aws-java-sdk-ec2" % "1.12.768",
   "com.amazonaws" % "aws-java-sdk-kms" % "1.12.768",
@@ -185,20 +191,20 @@ libraryDependencies ++= Seq(
   "com.amazonaws" % "aws-java-sdk-elasticloadbalancingv2" % "1.12.327",
   "com.amazonaws" % "aws-java-sdk-route53" % "1.12.400",
   "com.amazonaws" % "aws-java-sdk-cloudtrail" % "1.12.498",
-  "net.minidev" % "json-smart" % "2.5.2",
+  "net.minidev" % "json-smart" % "2.6.1",
   "com.cronutils" % "cron-utils" % "9.1.6",
   // Be careful when changing azure library versions.
   // Make sure all itests and existing functionality works as expected.
   // Used below azure versions from azure-sdk-bom:1.2.6
   "com.azure" % "azure-core" % "1.57.0",
   "com.azure" % "azure-identity" % "1.18.1",
-  "com.azure" % "azure-security-keyvault-keys" % "4.10.3",
+  "com.azure" % "azure-security-keyvault-keys" % "4.10.6",
   "com.azure" % "azure-storage-blob" % "12.31.3",
   "com.azure.resourcemanager" % "azure-resourcemanager" % "2.55.0",
   "com.azure.resourcemanager" % "azure-resourcemanager-marketplaceordering" % "1.0.0-beta.2",
   "com.github.seancfoley" % "ipaddress" % "2.0.1",
   "jakarta.mail" % "jakarta.mail-api" % "2.1.2",
-  "org.eclipse.angus" % "jakarta.mail" % "1.0.0",
+  "org.eclipse.angus" % "jakarta.mail" % "2.0.5",
   "javax.validation" % "validation-api" % "2.0.1.Final",
   "io.prometheus" % "prometheus-metrics-core" % "1.4.3",
   "io.prometheus" % "prometheus-metrics-exporter-httpserver" % "1.4.3",
@@ -237,7 +243,8 @@ libraryDependencies ++= Seq(
   "io.fabric8" % "kubernetes-client-api" % "6.8.0",
   "io.fabric8" % "kubernetes-model" % "6.8.0",
   "org.modelmapper" % "modelmapper" % "2.4.4",
-  "com.datadoghq" % "datadog-api-client" % "2.25.0" classifier "shaded-jar",
+  // Used by the generated v2 server models (JsonNullable); was only pulled in transitively before.
+  "org.openapitools" % "jackson-databind-nullable" % "0.2.3",
   "javax.xml.bind" % "jaxb-api" % "2.3.1",
   "io.jsonwebtoken" % "jjwt-api" % "0.11.5",
   "io.jsonwebtoken" % "jjwt-impl" % "0.11.5",
@@ -267,6 +274,9 @@ libraryDependencies ++= Seq(
   "io.zonky.test" % "embedded-postgres" % "2.0.1" % Test,
   "org.springframework" % "spring-test" % "5.3.9" % Test,
   "com.yugabyte" % "yba-client-v2" % "0.1.0-SNAPSHOT" % Test,
+  // yba-client-v2's ApiClient registers MultiPartFeature. The POM it installs is the shade
+  // plugin's dependency-reduced one, which drops all compile deps, so declare this one here.
+  "org.glassfish.jersey.media" % "jersey-media-multipart" % "2.41" % Test
 )
 
 // Clear default resolvers.
@@ -591,6 +601,13 @@ openApiFormat / fileInputs += baseDirectory.value.toGlob /
     "src/main/resources/openapi" / ** / "[!_]*.yaml"
 openApiFormat := {
   import java.nio.file.Path
+  def installOpenapiFormat(): Unit = {
+    ybLog(s"Install openapi-format if required")
+    val rc = Process(s"./openapi_format_install.sh", baseDirectory.value / "scripts").!
+    if (rc != 0) {
+      throw new RuntimeException("openapi format installation failed!!!")
+    }
+  }
   def formatFile(file: Path): Unit = {
     ybLog(s"formatting api file $file")
     val rc = Process(s"./openapi_format.sh $file", baseDirectory.value / "scripts").!
@@ -600,6 +617,11 @@ openApiFormat := {
   }
   val changes = openApiFormat.inputFileChanges
   val changedFiles = (changes.created ++ changes.modified).toSet
+  // Install once before the parallel loop: concurrent npx installs into the shared npx cache
+  // corrupt it and every format call then fails.
+  if (changedFiles.nonEmpty) {
+    installOpenapiFormat()
+  }
   changedFiles.par.foreach(formatFile)
 }
 
@@ -998,20 +1020,34 @@ libraryDependencies += "org.yb" % "ybc-client" % "2.2.0.1-b11"
 libraryDependencies += "org.yb" % "yb-perf-advisor" % "1.0.0-b35"
 
 libraryDependencies ++= Seq(
-  "io.netty" % "netty-tcnative-boringssl-static" % "2.0.54.Final",
-  "io.netty" % "netty-codec-haproxy" % "4.1.89.Final",
+  "io.netty" % "netty-tcnative-boringssl-static" % "2.0.86.Final",
+  "io.netty" % "netty-codec-haproxy" % "4.1.139.Final",
   "io.projectreactor.netty" % "reactor-netty-http" % "1.0.39",
   "org.slf4j" % "slf4j-ext" % "1.7.26",
 )
 
 dependencyOverrides += "org.reflections" % "reflections" % "0.10.2"
-dependencyOverrides += "io.netty" % "netty-all" % "4.1.128.Final"
+dependencyOverrides += "io.netty" % "netty-all" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-codec-http" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-codec-http2" % "4.1.139.Final"
+// netty-all does not force the individual modules other libraries request, so pin the
+// ones on the classpath explicitly.
+dependencyOverrides += "io.netty" % "netty-buffer" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-codec" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-common" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-handler" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-transport" % "4.1.139.Final"
+dependencyOverrides += "io.netty" % "netty-transport-sctp" % "4.1.139.Final"
+
+// ASM comes in transitively at mixed versions (5.0.3 and 9.7.1); 9.11 fixes CVE-2026-110257 and
+// the related class-file parsing CVEs.
+val asmVersion = "9.11.1"
+dependencyOverrides ++= Seq("asm", "asm-analysis", "asm-commons", "asm-tree", "asm-util").map(
+  "org.ow2.asm" % _ % asmVersion)
 
 // Following library versions for jersey, jakarta glassfish, jakarta ws.rs and
-// jackson-module-jaxb-annotations are needed by the openapi java client. The
-// datadog-api-client library also needs them, but the newer versions
-// pulled by datadog-api-client are not compatible with the openapi java client. So
-// fixing these to older versions.
+// jackson-module-jaxb-annotations are needed by the openapi java client, which is not
+// compatible with newer versions. So fixing these to older versions.
 val jerseyVersion = "2.41"
 dependencyOverrides += "org.glassfish.jersey.connectors" % "jersey-apache-connector" % jerseyVersion % Test
 dependencyOverrides += "org.glassfish.jersey.core" % "jersey-client" % jerseyVersion % Test
@@ -1070,7 +1106,24 @@ dependencyOverrides ++= jacksonOverrides
 excludeDependencies += "org.eclipse.jetty" % "jetty-io"
 excludeDependencies += "org.eclipse.jetty" % "jetty-server"
 excludeDependencies += "commons-collections" % "commons-collections"
+// The jdk15on artifacts are the same org.bouncycastle packages as jdk18on, frozen at 1.70.
+// Dependencies still pull them in; the jdk18on jars supply the classes.
+excludeDependencies += "org.bouncycastle" % "bcpkix-jdk15on"
+excludeDependencies += "org.bouncycastle" % "bcprov-jdk15on"
 excludeDependencies += "org.lz4" % "lz4-java"
+
+// Play pulls the at.yawk fork of lz4-java transitively; pinned for CVE-2026-59949,
+// CVE-2026-106451 and GHSA-48mj-8f7c-7qfm.
+dependencyOverrides += "at.yawk.lz4" % "lz4-java" % "1.12.1"
+
+// Google Cloud libraries pull Guava transitively.
+dependencyOverrides += "com.google.guava" % "guava" % "33.7.2-jre"
+
+// cron-utils pulls org.glassfish:javax.el 3.0.0 (CVE-2021-28170), which has no fixed release.
+// The fix shipped as org.glassfish:jakarta.el 3.0.4, which keeps the javax.el package.
+// Hibernate Validator needs an EL implementation at runtime, so swap the artifact.
+excludeDependencies += "org.glassfish" % "javax.el"
+libraryDependencies += "org.glassfish" % "jakarta.el" % "3.0.4"
 
 Global / concurrentRestrictions := Seq(Tags.limitAll(16))
 
