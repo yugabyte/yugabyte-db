@@ -60,8 +60,9 @@ public class WireConn implements AutoCloseable {
   public Pipeline createPipeline() {
     if (tailUnread) {
       throw new IllegalStateException(
-          "The previous pipeline declared allowUnreadTail(), so unread responses are still queued"
-          + " on this connection and would be misread as the new pipeline's");
+          "The previous pipeline left responses unread (allowUnreadTail() or"
+          + " sendWithoutReading()); they are still queued on this connection and would be"
+          + " misread as the new pipeline's");
     }
     return new Pipeline(this);
   }
