@@ -1004,19 +1004,18 @@ YBCTrackSkippedTransaction(TransactionId xid)
 
 /*
  * Acknowledge the transactions dropped by the decoder since the last
- * GetConsistentChanges call. After an empty GetConsistentChanges response,
- * also acknowledge the skipped transactions whose preceding transactions are
- * all acknowledged. Otherwise a skipped transaction is acknowledged only by
- * the client's acknowledgement of a later one. While there are more changes to
- * stream, the client's acknowledgements cover them, and acknowledging them here
- * would cost a cdc_state write per batch.
+ * GetConsistentChanges call, and the skipped transactions whose preceding
+ * transactions are all acknowledged. Otherwise a skipped transaction is
+ * acknowledged only by the client's acknowledgement of a later one.
  */
 static void
 AckFilteredOrSkippedTransactions(void)
 {
 	XLogRecPtr	slot_confirmed_flush;
 	XLogRecPtr	confirmed_flush;
+	XLogRecPtr	skipped_commit_lsn = InvalidXLogRecPtr;
 	XLogRecPtr	restart_lsn;
+	ListCell   *lc;
 
 	SpinLockAcquire(&MyReplicationSlot->mutex);
 	slot_confirmed_flush = MyReplicationSlot->data.confirmed_flush;
@@ -1032,29 +1031,22 @@ AckFilteredOrSkippedTransactions(void)
 	}
 	last_filtered_commit_lsn = InvalidXLogRecPtr;
 
-	if (last_getconsistentchanges_response_empty)
+	foreach(lc, unacked_transactions)
 	{
-		XLogRecPtr	skipped_commit_lsn = InvalidXLogRecPtr;
-		ListCell   *lc;
+		YBUnackedTransactionInfo *txn = (YBUnackedTransactionInfo *) lfirst(lc);
 
-		foreach(lc, unacked_transactions)
-		{
-			YBUnackedTransactionInfo *txn = (YBUnackedTransactionInfo *) lfirst(lc);
-
-			if (txn->commit_lsn <= confirmed_flush)
-				continue;
-			if (!txn->skipped)
-				break;
-			skipped_commit_lsn = txn->commit_lsn;
-			confirmed_flush = skipped_commit_lsn;
-		}
-
-		if (skipped_commit_lsn != InvalidXLogRecPtr)
-			elog(DEBUG1,
-				 "Acking transactions the client never received upto "
-				 "commit_lsn %lu",
-				 skipped_commit_lsn);
+		if (txn->commit_lsn <= confirmed_flush)
+			continue;
+		if (!txn->skipped)
+			break;
+		skipped_commit_lsn = txn->commit_lsn;
+		confirmed_flush = skipped_commit_lsn;
 	}
+
+	if (skipped_commit_lsn != InvalidXLogRecPtr)
+		elog(DEBUG1,
+			 "Acking transactions the client never received upto commit_lsn %lu",
+			 skipped_commit_lsn);
 
 	if (confirmed_flush == slot_confirmed_flush)
 		return;
