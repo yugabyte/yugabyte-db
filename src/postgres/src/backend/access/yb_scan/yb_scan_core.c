@@ -66,7 +66,7 @@ ybcAttnumBmsConstruct()
 	return (YbAttnumBmsState)
 	{
 		.bms = NULL,
-			.min_attr = YBSystemFirstLowInvalidAttributeNumber,
+			.min_attr = YB_SCAN_REQUIRED_ATTRS_MIN_ATTR,
 	};
 }
 
@@ -3173,8 +3173,6 @@ ybcBuildRequiredAttrs(YbOpaque yb_scan, YbScanPlan scan_plan,
 	if (pg_scan_plan)
 	{
 		int			wholerow_idx;
-
-		Assert(result.min_attr == YB_SCAN_REQUIRED_ATTRS_MIN_ATTR);
 
 		/*
 		 * set_plan_references() stores the columns in the plan node.  A plan

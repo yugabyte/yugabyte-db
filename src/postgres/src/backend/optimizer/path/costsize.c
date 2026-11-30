@@ -7178,7 +7178,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	ListCell   *lc;
 	Bitmapset  *attrs = NULL;
 	int32		result_width = 0;
-	IndexPath  *index_path = NULL;
+	IndexPath  *index_path = is_index_path ? (IndexPath *) path : NULL;
 	YbScanColumnSources sources = {0};
 	bool		ybctid_is_placeholder;
 
@@ -7204,11 +7204,6 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 				break;
 			}
 		}
-	}
-
-	if (is_index_path)
-	{
-		index_path = (IndexPath *) path;
 	}
 
 	/*
@@ -7240,8 +7235,8 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	}
 	attrs = yb_scan_required_attrs(&sources, &ybctid_is_placeholder);
 
-	/* True if the per-attribute loop below sees ybctid in its source set. */
-	bool		ybctid_in_pathtarget_or_local_clauses = false;
+	/* True if the per-attribute loop below finds ybctid in attrs. */
+	bool		ybctid_in_attrs = false;
 
 	/*
 	 * A ybctid that is returned only because no column is required is
@@ -7249,6 +7244,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	 */
 	if (!ybctid_is_placeholder)
 	{
+		Relation	relation = table_open(baserel_oid, NoLock);
 		int			bms_index = -1;
 
 		while ((bms_index = bms_first_member(attrs)) >= 0)
@@ -7264,7 +7260,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 			if (attnum < 0)
 			{
 				if (attnum == YBTupleIdAttributeNumber)
-					ybctid_in_pathtarget_or_local_clauses = true;
+					ybctid_in_attrs = true;
 
 				/*
 				 * An Index Only Scan returns ybidxbasectid in place of the
@@ -7282,8 +7278,8 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 			/* yb_scan_required_attrs() expands a whole-row reference. */
 			Assert(attnum > 0);
 
-			Relation	baserel = table_open(baserel_oid, NoLock);
-			Form_pg_attribute att = TupleDescAttr(baserel->rd_att, attnum - 1);
+			Form_pg_attribute att = TupleDescAttr(RelationGetDescr(relation),
+												  attnum - 1);
 
 			if (att->attlen < 0)
 			{
@@ -7293,10 +7289,10 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 				 */
 				result_width += 8;
 			}
-			table_close(baserel, NoLock);
 
 			result_width += get_attavgwidth(baserel_oid, attnum);
 		}
+		table_close(relation, NoLock);
 	}
 
 	/*
@@ -7311,7 +7307,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	bool		include_ybctid_target =
 		(!is_index_only &&
 		 (ybctid_required_by_cmd_or_rowmark ||
-		  ybctid_in_pathtarget_or_local_clauses));
+		  ybctid_in_attrs));
 
 	if (include_ybctid_target && result_width > 0)
 	{
@@ -7319,7 +7315,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 			yb_get_base_table_ybctid_width(baserel_oid);
 
 		/* Avoid double-counting the null indicator the loop already charged. */
-		if (ybctid_in_pathtarget_or_local_clauses)
+		if (ybctid_in_attrs)
 			ybctid_target_width -= 1;
 
 		if (ybctid_target_width > 0)
