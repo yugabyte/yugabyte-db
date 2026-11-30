@@ -3042,6 +3042,8 @@ public class UniverseCRUDHandler {
       GFlagsUtil.validateGFlagValues(newCluster.userIntent);
 
       Cluster curCluster = universe.getCluster(newCluster.uuid);
+      checkYbdbInbuiltYbcIsK8sOnly(newCluster, curCluster.userIntent);
+
       if (isK8s
           && !Objects.equals(
               Util.getSingleProviderUUID(curCluster), Util.getSingleProviderUUID(newCluster))) {
@@ -3090,8 +3092,25 @@ public class UniverseCRUDHandler {
         throw new PlatformServiceException(BAD_REQUEST, "Cannot change geo partitions state");
       }
       if (newPartitioned) {
+        if (newCluster.clusterType == ClusterType.ASYNC && newCluster.getPartitions().size() > 1) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Multiple partitions for readonly cluster is not supported");
+        }
         if (!currentPartitioned) {
           PlacementInfoUtil.validatePartitions(newCluster, null);
+          // The default partition takes over the whole cluster's data, so its RF is the cluster
+          // RF and changing it needs the same gate as a plain RF change.
+          newCluster.getPartitions().stream()
+              .filter(UniverseDefinitionTaskParams.PartitionInfo::isDefaultPartition)
+              .findFirst()
+              .ifPresent(
+                  p -> {
+                    if (p.getReplicationFactor() != curCluster.userIntent.replicationFactor
+                        && !rfChangeEnabled
+                        && curCluster.clusterType == ClusterType.PRIMARY) {
+                      throw new PlatformServiceException(BAD_REQUEST, "RF change is not available");
+                    }
+                  });
         } else {
           PlacementInfoUtil.validatePartitions(newCluster, curCluster);
         }
@@ -3129,10 +3148,6 @@ public class UniverseCRUDHandler {
               throw new PlatformServiceException(
                   BAD_REQUEST, "Cannot modify partition without renaming tablespace");
             }
-          }
-          if (newCluster.clusterType == ClusterType.ASYNC && newMap.size() > 1) {
-            throw new PlatformServiceException(
-                BAD_REQUEST, "Multiple partitions for readonly cluster is not supported");
           }
         }
       }

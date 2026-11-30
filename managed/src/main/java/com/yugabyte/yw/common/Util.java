@@ -2035,7 +2035,9 @@ public class Util {
 
   public static Provider getProviderForNode(NodeDetails nodeDetails, Cluster cluster) {
     if (!cluster.userIntent.isMulticloudSupport()) {
-      return getSingleProvider(cluster);
+      return cluster
+          .getProviderOfNodeOutsidePlacement(nodeDetails)
+          .orElseGet(() -> getSingleProvider(cluster));
     }
     return Provider.getOrBadRequest(cluster.getProviderUUIDForNode(nodeDetails));
   }

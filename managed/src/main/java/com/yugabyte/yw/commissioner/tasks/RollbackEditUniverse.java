@@ -9,11 +9,11 @@ import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
-import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
@@ -239,35 +239,22 @@ public class RollbackEditUniverse extends EditUniverseTaskBase {
   private UserIntent getDestroyUserIntent(Universe universe, NodeDetails node) {
     Cluster stored = universe.getCluster(node.placementUuid);
     Cluster targetCluster = target == null ? null : target.getClusterByUuid(node.placementUuid);
-    UUID providerUuid = node.azUuid == null ? null : Util.getProviderByAz(node.azUuid).getUuid();
+    UUID providerUuid =
+        node.azUuid == null
+            ? null
+            : AvailabilityZone.maybeGet(node.azUuid)
+                .map(az -> az.getProvider().getUuid())
+                .orElse(null);
     return chooseDestroyUserIntent(
         stored == null ? null : stored.userIntent,
         targetCluster == null ? null : targetCluster.userIntent,
         providerUuid);
   }
 
-  /**
-   * Picks the stored intent unless it lacks {@code providerUuid} and the target intent has it.
-   *
-   * @throws IllegalStateException if neither intent is present
-   */
   @VisibleForTesting
   static UserIntent chooseDestroyUserIntent(
       @Nullable UserIntent stored, @Nullable UserIntent target, @Nullable UUID providerUuid) {
-    if (stored == null) {
-      if (target == null) {
-        throw new IllegalStateException("No user intent for the node to destroy");
-      }
-      return target;
-    }
-    if (providerUuid == null
-        || target == null
-        || stored.getAllProviderUUIDs().contains(providerUuid)
-        || !target.getAllProviderUUIDs().contains(providerUuid)) {
-      return stored;
-    }
-    log.info("Destroying node of provider {} with the edit's target intent", providerUuid);
-    return target;
+    return chooseUserIntentForProvider(stored, target, providerUuid);
   }
 
   /**

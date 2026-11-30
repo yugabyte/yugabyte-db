@@ -47,15 +47,11 @@ public class RunNodeCommand extends UniverseTaskBase {
           taskParams().getUniverseUUID());
       return;
     }
-    ShellResponse response = null;
-    if (taskParams().shellContext == null) {
-      response = nodeUniverseManager.runCommand(node, universe, taskParams().command);
-    } else {
-      response =
-          nodeUniverseManager.runCommand(
-              NodeUniverseContext.of(universe, node, taskParams().shellContext),
-              taskParams().command);
-    }
+    NodeUniverseContext context =
+        taskParams().shellContext == null
+            ? NodeUniverseContext.of(universe, node)
+            : NodeUniverseContext.of(universe, node, taskParams().shellContext);
+    ShellResponse response = nodeUniverseManager.runCommand(context, taskParams().command);
     taskParams().responseConsumer.accept(response);
   }
 }

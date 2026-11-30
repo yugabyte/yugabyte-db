@@ -13,6 +13,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.google.api.client.util.Throwables;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
@@ -967,6 +968,87 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       throw new IllegalStateException("Cannot find cluster " + clusterUUID);
     }
     return cluster.userIntent;
+  }
+
+  /**
+   * Intent to stop or destroy an existing node of {@code universe} with. The intent decides the
+   * access key, SSH user and device info, so it must know the node's provider. The stored intent
+   * does not while an edit that adds a provider has created nodes but not yet saved its intent;
+   * then the pending intent is taken from this task's params, or else from the target state that
+   * the edit recorded on the universe (e.g. when a failed edit is followed by a delete).
+   */
+  protected UserIntent getUserIntentForExistingNode(Universe universe, NodeDetails node) {
+    Cluster stored = universe.getCluster(node.placementUuid);
+    if (stored != null
+        && (node.azUuid == null || stored.searchProviderUUIDByAz(node.azUuid).isPresent())) {
+      return stored.userIntent;
+    }
+    UUID providerUuid =
+        node.azUuid == null
+            ? null
+            : AvailabilityZone.maybeGet(node.azUuid)
+                .map(az -> az.getProvider().getUuid())
+                .orElse(null);
+    UserIntent pending = null;
+    if (universe.getUniverseUUID().equals(taskParams().getUniverseUUID())
+        && taskParams() instanceof UniverseDefinitionTaskParams) {
+      Cluster cluster =
+          ((UniverseDefinitionTaskParams) taskParams()).getClusterByUuid(node.placementUuid);
+      pending = cluster == null ? null : cluster.userIntent;
+    }
+    if (pending == null
+        || (providerUuid != null && !pending.getAllProviderUUIDs().contains(providerUuid))) {
+      StateTransitionDetails transition = universe.getStateTransitionDetails();
+      if (transition != null) {
+        try {
+          Cluster cluster =
+              transition.getTargetUniverseDetails().getClusterByUuid(node.placementUuid);
+          if (cluster != null) {
+            pending = cluster.userIntent;
+          }
+        } catch (RuntimeException e) {
+          log.warn("Cannot read the target state of universe {}", universe.getUniverseUUID(), e);
+        }
+      }
+    }
+    return chooseUserIntentForProvider(
+        stored == null ? null : stored.userIntent, pending, providerUuid);
+  }
+
+  /**
+   * Picks the stored intent unless it lacks {@code providerUuid} and the pending intent has it.
+   *
+   * @throws IllegalStateException if neither intent is present
+   */
+  @VisibleForTesting
+  static UserIntent chooseUserIntentForProvider(
+      @Nullable UserIntent stored, @Nullable UserIntent pending, @Nullable UUID providerUuid) {
+    if (stored == null) {
+      if (pending == null) {
+        throw new IllegalStateException("No user intent for the node");
+      }
+      return pending;
+    }
+    if (providerUuid == null
+        || pending == null
+        || stored.getAllProviderUUIDs().contains(providerUuid)
+        || !pending.getAllProviderUUIDs().contains(providerUuid)) {
+      return stored;
+    }
+    log.info("Using the pending intent for a node of provider {}", providerUuid);
+    return pending;
+  }
+
+  /**
+   * Intent of the cluster of {@code node} in {@code universe}, which may be another universe than
+   * the one this task runs on (e.g. the other side of an xCluster config). Only this task's own
+   * universe can have a pending intent in the task params.
+   */
+  protected UserIntent getUserIntentForNodeOf(Universe universe, NodeDetails node) {
+    if (universe.getUniverseUUID().equals(taskParams().getUniverseUUID())) {
+      return getUpdatedUserIntent(node.placementUuid);
+    }
+    return universe.getCluster(node.placementUuid).userIntent;
   }
 
   /**
@@ -2554,7 +2636,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         deleteRootVolumes,
         skipDestroyPrecheck,
         skipUpdateNodeState,
-        node -> universe.getCluster(node.placementUuid).userIntent);
+        node -> getUserIntentForExistingNode(universe, node));
   }
 
   /**
@@ -3474,8 +3556,13 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       ServerType processType,
       String command,
       Consumer<AnsibleClusterServerCtl.Params> paramsCustomizer) {
+    Universe universe = getUniverse();
     return createServerControlTasks(
-        n -> getStoredUserIntent(n.placementUuid), nodes, processType, command, paramsCustomizer);
+        n -> getUserIntentForExistingNode(universe, n),
+        nodes,
+        processType,
+        command,
+        paramsCustomizer);
   }
 
   public SubTaskGroup createServerControlTasks(
@@ -3506,7 +3593,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       int sleepAfterCmdMillis,
       @Nullable Consumer<AnsibleClusterServerCtl.Params> paramsCustomizer) {
     return getServerControlTask(
-        getStoredUserIntent(node.placementUuid),
+        getUserIntentForExistingNode(getUniverse(), node),
         node,
         processType,
         command,
@@ -4016,7 +4103,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       NodeDetails currentNode, String taskType, boolean isIgnoreError) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("AnsibleClusterServerCtl");
     AnsibleClusterServerCtl.Params params = new AnsibleClusterServerCtl.Params();
-    UserIntent userIntent = getStoredUserIntent(currentNode.placementUuid);
+    UserIntent userIntent = getUserIntentForExistingNode(getUniverse(), currentNode);
     // Add the node name.
     params.nodeName = currentNode.nodeName;
     // Add the universe uuid.
@@ -7058,7 +7145,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       transferParams.replicationGroupName = replicationGroupName;
       transferParams.destinationCertsDir = certificate;
       transferParams.ignoreErrors = ignoreErrors;
-      transferParams.userIntent = getUpdatedUserIntent(node.placementUuid);
+      transferParams.userIntent = getUserIntentForNodeOf(universe, node);
 
       TransferXClusterCerts transferXClusterCertsTask = createTask(TransferXClusterCerts.class);
       transferXClusterCertsTask.initialize(transferParams);
@@ -7514,7 +7601,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       // sshPortOverride, in case the passed imageBundle has a different port
       // configured for the region.
       transferParams.sshPortOverride = node.sshPortOverride;
-      transferParams.userIntent = getUpdatedUserIntent(node.placementUuid);
+      transferParams.userIntent = getUserIntentForNodeOf(universe, node);
 
       TransferXClusterCerts transferXClusterCertsTask = createTask(TransferXClusterCerts.class);
       transferXClusterCertsTask.initialize(transferParams);

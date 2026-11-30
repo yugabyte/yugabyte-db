@@ -33,6 +33,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -127,7 +128,7 @@ public class ResizeNode extends UpgradeTaskBase {
   @Override
   protected boolean isSkipPrechecks() {
     NodesToApply nodesToApply = calclulateNodesToApply();
-    if (!nodesToApply.applyGFlagsToAllNodes
+    if (nodesToApply.clustersToApplyGFlagsToAllNodes.isEmpty()
         && nodesToApply.instanceChangingNodes.isEmpty()
         && nodesToApply.tserversToUpgradeGFlags.isEmpty()
         && nodesToApply.mastersToUpgradeGFlags.isEmpty()
@@ -142,7 +143,8 @@ public class ResizeNode extends UpgradeTaskBase {
     List<NodeDetails> justModifyDeviceNodes = new ArrayList<>();
     List<NodeDetails> mastersToUpgradeGFlags = new ArrayList<>();
     List<NodeDetails> tserversToUpgradeGFlags = new ArrayList<>();
-    boolean applyGFlagsToAllNodes = false;
+    // Clusters whose intent the new gflags changed, so all their nodes get the gflags.
+    Set<UUID> clustersToApplyGFlagsToAllNodes = new HashSet<>();
     // Intent for the conf file update of each cluster, by cluster UUID: a copy of the stored
     // intent, with the new gflags synced into it.
     Map<UUID, UserIntent> userIntentsForFlags = new HashMap<>();
@@ -196,8 +198,9 @@ public class ResizeNode extends UpgradeTaskBase {
             GFlagsUtil.syncGflagsToIntent(masterGFlags, userIntentForFlags);
         boolean updatedByTserverFlags =
             GFlagsUtil.syncGflagsToIntent(tserverGFlags, userIntentForFlags);
-        nodesToApplyCalculated.applyGFlagsToAllNodes |=
-            updatedByMasterFlags || updatedByTserverFlags;
+        if (updatedByMasterFlags || updatedByTserverFlags) {
+          nodesToApplyCalculated.clustersToApplyGFlagsToAllNodes.add(cluster.uuid);
+        }
       }
       LinkedHashSet<NodeDetails> clusterNodes =
           allNodes.stream()
@@ -235,7 +238,8 @@ public class ResizeNode extends UpgradeTaskBase {
                         gflagsBaseline.get(n.placementUuid);
                     UniverseDefinitionTaskParams.Cluster newCluster =
                         newVersionsOfClusters.get(n.placementUuid);
-                    return nodesToApplyCalculated.applyGFlagsToAllNodes
+                    return nodesToApplyCalculated.clustersToApplyGFlagsToAllNodes.contains(
+                            n.placementUuid)
                         || GFlagsUpgradeParams.nodeHasGflagsChanges(
                             n,
                             ServerType.MASTER,
@@ -254,7 +258,8 @@ public class ResizeNode extends UpgradeTaskBase {
                         gflagsBaseline.get(n.placementUuid);
                     UniverseDefinitionTaskParams.Cluster newCluster =
                         newVersionsOfClusters.get(n.placementUuid);
-                    return nodesToApplyCalculated.applyGFlagsToAllNodes
+                    return nodesToApplyCalculated.clustersToApplyGFlagsToAllNodes.contains(
+                            n.placementUuid)
                         || GFlagsUpgradeParams.nodeHasGflagsChanges(
                             n,
                             ServerType.TSERVER,
@@ -326,7 +331,7 @@ public class ResizeNode extends UpgradeTaskBase {
                         nodes,
                         universe,
                         newVersionsOfClusters,
-                        nodesToApply.applyGFlagsToAllNodes);
+                        nodesToApply.clustersToApplyGFlagsToAllNodes);
                   }
                 },
                 instanceChangingNodes,
@@ -411,7 +416,7 @@ public class ResizeNode extends UpgradeTaskBase {
                         nodes,
                         universe,
                         newVersionsOfClusters,
-                        nodesToApply.applyGFlagsToAllNodes),
+                        nodesToApply.clustersToApplyGFlagsToAllNodes),
                 nodesToApply.mastersToUpgradeGFlags,
                 nodesToApply.tserversToUpgradeGFlags,
                 RUN_BEFORE_STOPPING,
@@ -440,7 +445,7 @@ public class ResizeNode extends UpgradeTaskBase {
       List<NodeDetails> nodes,
       Universe universe,
       Map<UUID, UniverseDefinitionTaskParams.Cluster> newVersionsOfClusters,
-      boolean applyToAll) {
+      Set<UUID> clustersToApplyToAll) {
 
     Map<UUID, UniverseDefinitionTaskParams.Cluster> gflagsBaseline =
         getGFlagsBaselineClusters(universe);
@@ -449,7 +454,7 @@ public class ResizeNode extends UpgradeTaskBase {
       Map<UUID, List<NodeDetails>> nodesByCluster = new LinkedHashMap<>();
       for (NodeDetails node : nodes) {
         UUID clusterUUID = node.placementUuid;
-        if (applyToAll
+        if (clustersToApplyToAll.contains(clusterUUID)
             || GFlagsUpgradeParams.nodeHasGflagsChanges(
                 node,
                 processType,

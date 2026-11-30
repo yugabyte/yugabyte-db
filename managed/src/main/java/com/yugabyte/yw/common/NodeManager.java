@@ -2284,8 +2284,6 @@ public class NodeManager extends DevopsBase {
           }
           if (taskParam.shouldCheckVolumeAttached()) {
             NodeDetails node = universe.getNode(taskParam.nodeName);
-            UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(node.placementUuid);
-
             DeviceInfo deviceInfo = null;
             if (node != null
                 && userIntent != null
