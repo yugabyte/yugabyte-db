@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.operator;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -101,9 +102,13 @@ public class YBProviderReconcilerTest extends FakeDBApplication {
         .when(inNamespaceResource.resource(any(YBProvider.class)))
         .thenReturn(providerResource);
 
-    ybProviderReconciler =
-        new YBProviderReconciler(
-            client, informerFactory, NAMESPACE, operatorUtils, cloudProviderHandler);
+    ybProviderReconciler = newReconciler();
+  }
+
+  // The reconciler reads YBA's pull secret when it is built.
+  private YBProviderReconciler newReconciler() {
+    return new YBProviderReconciler(
+        client, informerFactory, NAMESPACE, operatorUtils, cloudProviderHandler);
   }
 
   private YBProvider createYBProviderCr(String name) {
@@ -376,6 +381,50 @@ public class YBProviderReconcilerTest extends FakeDBApplication {
             .get("kubernetes")
             .get("kubeConfigContent")
             .asText());
+  }
+
+  /** Runs an edit on the given reconciler and returns the kubernetes cloud info it sent to YBA. */
+  private JsonNode editAndCaptureKubernetesCloudInfo(YBProviderReconciler reconciler) {
+    YBProvider providerCr = createYBProviderCrWithKubeConfigSecret(NEW_KUBECONFIG_SECRET);
+    stubKubeConfigSecret(NEW_KUBECONFIG_SECRET, NEW_KUBECONFIG);
+    when(operatorUtils.getProviderReqFromProviderDetails(any())).thenReturn(new Provider());
+    when(cloudProviderHandler.editProvider(
+            any(Customer.class),
+            any(Provider.class),
+            any(Provider.class),
+            anyBoolean(),
+            anyBoolean(),
+            any()))
+        .thenReturn(UUID.randomUUID());
+
+    reconciler.editProviderFromCRD(testCustomer, providerCr, testProvider);
+
+    ArgumentCaptor<JsonNode> payload = ArgumentCaptor.forClass(JsonNode.class);
+    verify(operatorUtils).getProviderReqFromProviderDetails(payload.capture());
+    return payload.getValue().path("details").path("cloudInfo").path("kubernetes");
+  }
+
+  // Without a pull secret in YBA's namespace, operator-managed providers get none.
+  @Test
+  public void testDefaultPullSecretIsNotSentWhenMissing() {
+    when(cloudProviderHandler.getDefaultKubernetesPullSecretYaml()).thenReturn(null);
+
+    JsonNode cloudInfo = editAndCaptureKubernetesCloudInfo(newReconciler());
+
+    assertFalse(cloudInfo.has("kubernetesPullSecretContent"));
+    assertFalse(cloudInfo.has("kubernetesPullSecretName"));
+    assertFalse(cloudInfo.has("kubernetesImagePullSecretName"));
+  }
+
+  @Test
+  public void testDefaultPullSecretIsSentWhenPresent() {
+    when(cloudProviderHandler.getDefaultKubernetesPullSecretYaml()).thenReturn("pull-secret-yaml");
+
+    JsonNode cloudInfo = editAndCaptureKubernetesCloudInfo(newReconciler());
+
+    assertEquals("pull-secret-yaml", cloudInfo.path("kubernetesPullSecretContent").asText());
+    assertEquals("pull-secret", cloudInfo.path("kubernetesPullSecretName").asText());
+    assertEquals("pull-secret", cloudInfo.path("kubernetesImagePullSecretName").asText());
   }
 
   private JsonNode payloadWithKubernetesProvider(String value) {

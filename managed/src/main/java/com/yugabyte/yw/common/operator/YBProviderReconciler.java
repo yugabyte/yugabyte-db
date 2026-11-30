@@ -645,9 +645,12 @@ public class YBProviderReconciler extends AbstractReconciler<YBProvider> {
       log.warn("Cloud info is null or empty, skipping.");
       return;
     }
-    cloudInfo.put("kubernetesPullSecretContent", defaultKubernetesPullSecretContent);
-    cloudInfo.put("kubernetesImagePullSecretName", defaultKubernetesPullSecretName);
-    cloudInfo.put("kubernetesPullSecretName", defaultKubernetesPullSecretName);
+    // The CR has no pull secret field, so providers get YBA's own pull secret when it exists.
+    if (defaultKubernetesPullSecretContent != null) {
+      cloudInfo.put("kubernetesPullSecretContent", defaultKubernetesPullSecretContent);
+      cloudInfo.put("kubernetesImagePullSecretName", defaultKubernetesPullSecretName);
+      cloudInfo.put("kubernetesPullSecretName", defaultKubernetesPullSecretName);
+    }
     finalizeCloudInfo(provider, targetNode, cloudInfo);
   }
 
