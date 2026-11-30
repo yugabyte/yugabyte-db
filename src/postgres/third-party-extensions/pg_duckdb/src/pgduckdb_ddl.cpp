@@ -38,6 +38,9 @@ extern "C" {
 
 #include "pgduckdb/vendor/pg_ruleutils.h"
 #include "pgduckdb/pgduckdb_ruleutils.h"
+
+/* YB includes */
+#include "pg_yb_utils.h" // yb_xcluster_automatic_mode_target_ddl
 }
 
 #include "pgduckdb/pgduckdb_guc.hpp"
@@ -514,7 +517,14 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 		}
 
 		bool is_create_materialized_view = stmt->into->viewQuery != NULL;
-		bool skips_planning = stmt->into->skipData || is_create_materialized_view;
+		/*
+		 * YB: an xCluster automatic-mode target replays CREATE TABLE AS without
+		 * planning (createas.c, as for WITH NO DATA), and the rows arrive through
+		 * replication. Plan through DuckDB here, so the table gets the columns
+		 * DuckDB resolves (e.g. from a Parquet file) rather than duckdb.row.
+		 */
+		bool skips_planning =
+		    stmt->into->skipData || is_create_materialized_view || yb_xcluster_automatic_mode_target_ddl;
 		if (!skips_planning) {
 			// No need to plan here as well, because standard_ProcessUtility
 			// will already plan the query and thus get the correct columns and
