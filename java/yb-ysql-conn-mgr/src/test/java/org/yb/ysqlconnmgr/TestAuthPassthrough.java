@@ -828,13 +828,15 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
     String memoryUnitsHint =
         "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".";
     // {options, expected message, expected hint or null to skip the check}
+    // Postgres gives the units HINT only for a number with an invalid unit, not for "invalid".
     String[][] cases = {
-        {"-c work_mem=invalid", "invalid value for parameter \"work_mem\"", memoryUnitsHint},
+        {"-c work_mem=invalid", "invalid value for parameter \"work_mem\"", null},
+        {"-c work_mem=10XB", "invalid value for parameter \"work_mem\"", memoryUnitsHint},
         {"-c no_such_guc=1", "unrecognized configuration parameter \"no_such_guc\"", null},
         {"-c work_mem", "-c work_mem requires a value", null},
         {"-e extra", "invalid command-line argument for server process: extra", null},
         // The WARNING that carries the error must still reach conn mgr.
-        {"-c client_min_messages=error -c work_mem=invalid",
+        {"-c client_min_messages=error -c work_mem=10XB",
          "invalid value for parameter \"work_mem\"", memoryUnitsHint},
     };
 
