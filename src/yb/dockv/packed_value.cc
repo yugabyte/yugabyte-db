@@ -80,8 +80,8 @@ Slice NullColumnValue() {
 } // namespace
 
 Result<Slice> PackedToColumnValue(PackedValueV1 value, DataType data_type, ValueBuffer* buffer) {
-  // A NULL column of a packed row is empty or a tombstone, neither is a valid column value.
-  return value.IsNull() ? NullColumnValue() : *value;
+  // A NULL column of a packed row is empty, which is not a valid column value.
+  return value->empty() ? NullColumnValue() : *value;
 }
 
 Result<Slice> PackedToColumnValue(PackedValueV2 value, DataType data_type, ValueBuffer* buffer) {
