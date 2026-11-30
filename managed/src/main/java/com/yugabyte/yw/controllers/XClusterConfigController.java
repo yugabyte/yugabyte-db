@@ -1943,6 +1943,12 @@ public class XClusterConfigController extends AuthenticatedController {
       }
 
       Set<String> matviewTableIds = XClusterConfigTaskBase.getMatviewTableIds(sourceTableInfoList);
+      // A restarted config can already replicate an index on a materialized view; it does not
+      // count towards the tables selected in its keyspace.
+      Set<String> indexOnMatviewTableIds =
+          matviewSupported
+              ? Collections.emptySet()
+              : XClusterConfigTaskBase.getIndexOnMatviewTableIds(sourceTableInfoList);
       // If table type is YSQL and bootstrap is requested, all tables in that keyspace are selected.
       if (requestedTableInfoList.get(0).getTableType() == CommonTypes.TableType.PGSQL_TABLE_TYPE) {
         XClusterConfigTaskBase.groupByNamespaceId(requestedTableInfoList)
@@ -1951,6 +1957,7 @@ public class XClusterConfigController extends AuthenticatedController {
                   Set<String> selectedTableIdsInNamespaceToBootstrap =
                       XClusterConfigTaskBase.getTableIds(tablesInfoList).stream()
                           .filter(bootstrapParams.tables::contains)
+                          .filter(tableId -> !indexOnMatviewTableIds.contains(tableId))
                           .collect(Collectors.toSet());
                   if (!selectedTableIdsInNamespaceToBootstrap.isEmpty()) {
                     Set<String> tableIdsInNamespace =

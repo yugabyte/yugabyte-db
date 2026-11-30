@@ -332,6 +332,27 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
   }
 
   /**
+   * Returns the ids of the indexes whose indexed table is a materialized view. Pass the complete
+   * table list of a universe, so that an index can be matched to the table it indexes.
+   *
+   * <p>Such an index is not selectable for a config that cannot replicate materialized views, but
+   * configs created before that rule, and db scoped configs (whose tables the master picks), can
+   * already have one in replication. Checks of what is already in replication use this set to
+   * tolerate it.
+   */
+  public static Set<String> getIndexOnMatviewTableIds(
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList) {
+    Set<String> matviewTableIds = getMatviewTableIds(tableInfoList);
+    return tableInfoList.stream()
+        .filter(
+            tableInfo ->
+                TableInfoUtil.isIndexTable(tableInfo)
+                    && matviewTableIds.contains(tableInfo.getIndexedTableId()))
+        .map(XClusterConfigTaskBase::getTableId)
+        .collect(Collectors.toSet());
+  }
+
+  /**
    * Whether the table may take part in xCluster replication.
    *
    * @param tableInfo the table to check
@@ -1885,9 +1906,16 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       CustomerTask.TaskType taskType,
       boolean matviewSupported) {
     Set<String> matviewTableIds = getMatviewTableIds(targetTableInfoList);
+    // An index on a materialized view that is already in replication is neither required nor
+    // reported as dropped; see getIndexOnMatviewTableIds.
+    Set<String> indexOnMatviewTableIds =
+        matviewSupported
+            ? Collections.emptySet()
+            : getIndexOnMatviewTableIds(targetTableInfoList);
     Set<String> filteredTableIdsInReplication =
         tableIdsInReplication.stream()
             .filter(tableId -> !isTableIdForSequencesDataTable(tableId))
+            .filter(tableId -> !indexOnMatviewTableIds.contains(tableId))
             .collect(Collectors.toSet());
     XClusterConfigTaskBase.groupByNamespaceId(
             XClusterConfigTaskBase.filterTableInfoListByTableIds(

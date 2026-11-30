@@ -10,6 +10,7 @@ import static org.junit.Assert.fail;
 
 import com.google.protobuf.ByteString;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.models.CustomerTask;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -193,6 +194,67 @@ public class XClusterConfigTaskBaseTest {
         XClusterConfigTaskBase.getTableIdsPartitionedByIsXClusterSupported(
             requestedTableInfoList, universeTableInfoList, true /* matviewSupported */);
     assertTrue(supported.get(false).isEmpty());
+  }
+
+  @Test
+  public void validateTargetTablesInReplicationToleratesIndexOnMatview() {
+    // Switchover of a config that already replicates an index on a materialized view, as a
+    // db scoped config in semi-automatic mode does and as configs created before such indexes
+    // were rejected do: the index is neither required nor reported as dropped.
+    List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> targetTableInfoList =
+        sourceTableInfoListWithMatviewIndex();
+    for (boolean matviewSupported : new boolean[] {true, false}) {
+      Set<String> inReplication =
+          matviewSupported
+              ? Set.of(TABLE_ID, INDEX_TABLE_ID, MATVIEW_TABLE_ID, MATVIEW_INDEX_TABLE_ID)
+              : Set.of(TABLE_ID, INDEX_TABLE_ID, MATVIEW_INDEX_TABLE_ID);
+      XClusterConfigTaskBase.validateTargetTablesInReplication(
+          targetTableInfoList,
+          inReplication,
+          CustomerTask.TaskType.Switchover,
+          matviewSupported);
+    }
+    // Nor is it required when it is not in replication.
+    XClusterConfigTaskBase.validateTargetTablesInReplication(
+        targetTableInfoList,
+        Set.of(TABLE_ID, INDEX_TABLE_ID),
+        CustomerTask.TaskType.Switchover,
+        false /* matviewSupported */);
+  }
+
+  @Test
+  public void validateTargetTablesInReplicationStillRejectsMismatch() {
+    List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> targetTableInfoList =
+        sourceTableInfoListWithMatviewIndex();
+    // A table of the database that is missing from replication is still reported.
+    IllegalArgumentException missing =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                XClusterConfigTaskBase.validateTargetTablesInReplication(
+                    targetTableInfoList,
+                    Set.of(TABLE_ID, MATVIEW_INDEX_TABLE_ID),
+                    CustomerTask.TaskType.Switchover,
+                    false /* matviewSupported */));
+    assertTrue(missing.getMessage().contains(INDEX_TABLE_ID));
+    // A materialized view in replication of a config that cannot replicate one is still reported.
+    IllegalArgumentException extra =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                XClusterConfigTaskBase.validateTargetTablesInReplication(
+                    targetTableInfoList,
+                    Set.of(TABLE_ID, INDEX_TABLE_ID, MATVIEW_TABLE_ID),
+                    CustomerTask.TaskType.Switchover,
+                    false /* matviewSupported */));
+    assertTrue(extra.getMessage().contains(MATVIEW_TABLE_ID));
+  }
+
+  @Test
+  public void getIndexOnMatviewTableIds() {
+    assertEquals(
+        Set.of(MATVIEW_INDEX_TABLE_ID),
+        XClusterConfigTaskBase.getIndexOnMatviewTableIds(sourceTableInfoListWithMatviewIndex()));
   }
 
   @Test
