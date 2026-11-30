@@ -121,13 +121,11 @@ If you configured a [common YB-TServer service](../../scale-deployments/edit-hel
 
 ### Enable Tectia SSH
 
-By default, YugabyteDB Anywhere uses OpenSSH for SSH to remote nodes. YugabyteDB Anywhere also supports the use of Tectia SSH that is based on the latest SSH G3 protocol.
+By default, YugabyteDB Anywhere uses OpenSSH for SSH to remote nodes. YugabyteDB Anywhere also supports the use of [Tectia SSH](https://www.ssh.com/products/tectia-ssh/). Tectia SSH is used for secure file transfer, secure remote access, and tunnelling.
 
-[Tectia SSH](https://www.ssh.com/products/tectia-ssh/) is used for secure file transfer, secure remote access and tunnelling.
+To use Tectia, install a licensed Tectia SSH client on the YugabyteDB Anywhere host, so that `sshg3` and `scpg3` are available in `/usr/bin`. Tectia SSH is not available when YugabyteDB Anywhere is installed on Kubernetes.
 
-YugabyteDB Anywhere does not include the Tectia SSH client. To use Tectia, install a licensed Tectia SSH client on the YugabyteDB Anywhere host, so that `sshg3` and `scpg3` are available in `/usr/bin`. Tectia SSH is not available when YugabyteDB Anywhere is installed on Kubernetes.
-
-After installing the Tectia client, enable Tectia SSH in YugabyteDB Anywhere by setting the **Enable SSH2** global runtime configuration (config key `yb.security.ssh2_enabled`) to `true`. Refer to [Manage runtime configuration settings](../../../administer-yugabyte-platform/manage-runtime-config/). Only a Super Admin can change a global runtime configuration option.
+After installing the Tectia client, enable Tectia SSH in YugabyteDB Anywhere by setting the **Enable SSH2** global runtime configuration (config key `yb.security.ssh2_enabled`) to `true`. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/). Only a Super Admin can change a global runtime configuration option.
 
 You must set the configuration option _after_ installing the Tectia client. The option can be set only once. If you set the option on a host without the Tectia client, file copies to nodes and backups will fail, and the option cannot be turned off.
 
