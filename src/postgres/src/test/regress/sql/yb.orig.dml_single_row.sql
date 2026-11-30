@@ -1412,3 +1412,22 @@ UPDATE sr_wholerow_list SET v = 1 WHERE k = 1 RETURNING sr_wholerow_list;
 DELETE FROM sr_wholerow_list WHERE k = 2 RETURNING sr_wholerow_list;
 UPDATE sr_wholerow_hash SET v = 1 WHERE k = 1 RETURNING sr_wholerow_hash;
 DROP TABLE sr_wholerow_list, sr_wholerow_hash;
+-- #39222: whole-row RETURNING on partitioned targets with pushdown, tableoid,
+-- FROM (VALUES), and a leaf whose column order differs from the parent's.
+SET yb_enable_expression_pushdown TO on;
+CREATE TABLE sr_wr39222 (id int PRIMARY KEY, bal int) PARTITION BY LIST (id);
+CREATE TABLE sr_wr39222_a PARTITION OF sr_wr39222 FOR VALUES IN (2);
+CREATE TABLE sr_wr39222_b PARTITION OF sr_wr39222 FOR VALUES IN (1);
+CREATE TABLE sr_wr39222_r (bal int, id int PRIMARY KEY);
+ALTER TABLE sr_wr39222 ATTACH PARTITION sr_wr39222_r FOR VALUES IN (3);
+INSERT INTO sr_wr39222 VALUES (1, 103), (2, 103), (3, 103);
+EXPLAIN (COSTS OFF) UPDATE sr_wr39222 SET bal = bal + 1 WHERE id = 2 RETURNING sr_wr39222;
+UPDATE sr_wr39222 SET bal = bal + 1 WHERE id = 2 RETURNING sr_wr39222;
+UPDATE sr_wr39222 SET bal = bal + 1 WHERE id = 2 RETURNING tableoid::regclass, sr_wr39222;
+EXPLAIN (COSTS OFF) UPDATE sr_wr39222 SET bal = bal + 1 FROM (VALUES (2)) AS v(vid) WHERE sr_wr39222.id = v.vid RETURNING sr_wr39222;
+UPDATE sr_wr39222 SET bal = bal + 1 FROM (VALUES (2)) AS v(vid) WHERE sr_wr39222.id = v.vid RETURNING sr_wr39222;
+EXPLAIN (COSTS OFF) UPDATE sr_wr39222 SET bal = bal + 1 WHERE id = 3 RETURNING sr_wr39222;
+UPDATE sr_wr39222 SET bal = bal + 1 WHERE id = 3 RETURNING tableoid::regclass, sr_wr39222;
+SELECT * FROM sr_wr39222 ORDER BY id;
+DROP TABLE sr_wr39222;
+SET yb_enable_expression_pushdown TO off;
