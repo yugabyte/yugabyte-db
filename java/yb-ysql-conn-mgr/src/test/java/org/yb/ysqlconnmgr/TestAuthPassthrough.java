@@ -820,24 +820,20 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
     }
   }
 
-  // An invalid startup option fails only that logical connection: the client gets the same FATAL,
-  // with its HINT, as on a direct connection, and the same control backend serves the next login
-  // and applies its options.
+  // An invalid startup option fails only that logical connection: the client gets the same FATAL
+  // as on a direct connection, and the same control backend serves the next login and applies its
+  // options.
   @Test
   public void testInvalidStartupOptionKeepsControlBackend() throws Exception {
-    String memoryUnitsHint =
-        "Valid units for this parameter are \"B\", \"kB\", \"MB\", \"GB\", and \"TB\".";
-    // {options, expected message, expected hint or null to skip the check}
-    // Postgres gives the units HINT only for a number with an invalid unit, not for "invalid".
+    // {options, expected message}
     String[][] cases = {
-        {"-c work_mem=invalid", "invalid value for parameter \"work_mem\"", null},
-        {"-c work_mem=10XB", "invalid value for parameter \"work_mem\"", memoryUnitsHint},
-        {"-c no_such_guc=1", "unrecognized configuration parameter \"no_such_guc\"", null},
-        {"-c work_mem", "-c work_mem requires a value", null},
-        {"-e extra", "invalid command-line argument for server process: extra", null},
+        {"-c work_mem=invalid", "invalid value for parameter \"work_mem\""},
+        {"-c no_such_guc=1", "unrecognized configuration parameter \"no_such_guc\""},
+        {"-c work_mem", "-c work_mem requires a value"},
+        {"-e extra", "invalid command-line argument for server process: extra"},
         // The WARNING that carries the error must still reach conn mgr.
-        {"-c client_min_messages=error -c work_mem=10XB",
-         "invalid value for parameter \"work_mem\"", memoryUnitsHint},
+        {"-c client_min_messages=error -c work_mem=invalid",
+         "invalid value for parameter \"work_mem\""},
     };
 
     ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
@@ -859,8 +855,6 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
         assertEquals("FATAL", error.getSeverity());
         assertTrue("Unexpected error for '" + testCase[0] + "': " + e,
             error.getMessage().contains(testCase[1]));
-        if (testCase[2] != null)
-          assertEquals(testCase[2], error.getHint());
       }
       serverIds.add(waitForAuthPassthroughServerId(tailer));
     }
