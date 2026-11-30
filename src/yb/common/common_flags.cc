@@ -128,6 +128,11 @@ DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_replication_slot_exclusive_lock, 
     "Acquire a cluster-wide exclusive advisory lock while a replication slot is "
     "in use so that only one consumer can use it at a time across the universe.");
 
+DEFINE_test_flag(bool, cdcsdk_enable_publication_scoped_replication_slots, false,
+    "When enabled, a replication slot can be bound to a publication, and it then retains "
+    "resources only for the tables of that publication instead of all the tables of the "
+    "database.");
+
 DEFINE_RUNTIME_PG_FLAG(int32, yb_replication_slot_wait_max_retries, 0,
     "Maximum number of advisory-lock RPC timeout retries for "
     "DROP_REPLICATION_SLOT ... WAIT before giving up with an error. "

@@ -2423,8 +2423,8 @@ YBCCreateReplicationSlot(const char *slot_name,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("replication slot cannot be bound to a publication"),
 				 errdetail("Binding a replication slot to a publication requires "
-						   "the yb-master flag "
-						   "cdcsdk_enable_publication_scoped_replication_slots "
+						   "the flag "
+						   "TEST_cdcsdk_enable_publication_scoped_replication_slots "
 						   "to be enabled.")));
 	}
 
@@ -2547,6 +2547,26 @@ YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 	HandleYBStatus(YBCPgUpdatePublicationTableList(stream_id, MyDatabaseId,
 												   relations, relfilenodes,
 												   numrelations));
+
+	pfree(relfilenodes);
+}
+
+void
+YBCAlterPublicationAddTables(const char *publication_name,
+							 Oid *relations,
+							 size_t numrelations)
+{
+	Assert(MyDatabaseId);
+
+	Oid		   *relfilenodes;
+
+	relfilenodes = palloc(sizeof(Oid) * numrelations);
+	YBCGetRelfileNodes(relations, numrelations, relfilenodes);
+
+	HandleYBStatus(YBCPgAlterPublicationAddTables(MyDatabaseId,
+												  publication_name,
+												  relfilenodes,
+												  numrelations));
 
 	pfree(relfilenodes);
 }
