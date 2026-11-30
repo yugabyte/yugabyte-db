@@ -253,9 +253,6 @@ void PgVectorIndexTestBase::SetUp() {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
 
   PgMiniTestBase::SetUp();
-  // The master's LISTEN/NOTIFY bootstrap DDL can fail concurrent CREATE DATABASE and
-  // CREATE EXTENSION of the tests (GH #35507).
-  ASSERT_OK(WaitForListenNotifyBootstrap());
 
   tablet::TEST_fail_on_seq_scan_with_vector_indexes = true;
 }
