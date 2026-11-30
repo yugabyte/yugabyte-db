@@ -1909,9 +1909,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     // An index on a materialized view that is already in replication is neither required nor
     // reported as dropped; see getIndexOnMatviewTableIds.
     Set<String> indexOnMatviewTableIds =
-        matviewSupported
-            ? Collections.emptySet()
-            : getIndexOnMatviewTableIds(targetTableInfoList);
+        matviewSupported ? Collections.emptySet() : getIndexOnMatviewTableIds(targetTableInfoList);
     Set<String> filteredTableIdsInReplication =
         tableIdsInReplication.stream()
             .filter(tableId -> !isTableIdForSequencesDataTable(tableId))

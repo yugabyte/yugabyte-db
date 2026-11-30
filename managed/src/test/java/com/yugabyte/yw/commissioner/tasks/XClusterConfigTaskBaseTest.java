@@ -209,10 +209,7 @@ public class XClusterConfigTaskBaseTest {
               ? Set.of(TABLE_ID, INDEX_TABLE_ID, MATVIEW_TABLE_ID, MATVIEW_INDEX_TABLE_ID)
               : Set.of(TABLE_ID, INDEX_TABLE_ID, MATVIEW_INDEX_TABLE_ID);
       XClusterConfigTaskBase.validateTargetTablesInReplication(
-          targetTableInfoList,
-          inReplication,
-          CustomerTask.TaskType.Switchover,
-          matviewSupported);
+          targetTableInfoList, inReplication, CustomerTask.TaskType.Switchover, matviewSupported);
     }
     // Nor is it required when it is not in replication.
     XClusterConfigTaskBase.validateTargetTablesInReplication(
