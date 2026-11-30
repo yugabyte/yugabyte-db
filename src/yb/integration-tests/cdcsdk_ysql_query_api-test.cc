@@ -57,8 +57,8 @@ class CDCSDKYsqlQueryApiTest : public CDCSDKYsqlTest {
 
   // pg_logical_slot_get_changes pins catalog reads to a past time and resets the pin before it
   // returns. Inside a transaction block the backend does not refresh its catalog version at the
-  // next statement, so a statement after get_changes in the same block must still pass the
-  // catalog version check and read at the current time.
+  // next statement, so a statement after get_changes in the same block must not fail with
+  // MISMATCHED_SCHEMA and must read at the current time.
   void TestGetChangesInTransactionBlock() {
     ASSERT_OK(SetUpWithParams(3, 1, false, true));
 
