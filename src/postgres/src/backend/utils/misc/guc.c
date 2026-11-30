@@ -71,6 +71,7 @@
 #include "tcop/cmdtag.h"
 #include "tcop/pquery.h"
 #include "utils/backend_status.h"
+#include "utils/guc_hooks.h"
 #include "utils/spccache.h"
 #include "utils/syscache.h"
 #include "utils/varlena.h"
@@ -1528,6 +1529,8 @@ InitializeGUCOptions(void)
 	HASH_SEQ_STATUS status;
 	GUCHashEntry *hentry;
 
+	struct config_generic *yb_enable_cbo_gconf = NULL;
+
 	/*
 	 * Before log_line_prefix could possibly receive a nonempty setting, make
 	 * sure that timezone processing is minimally alive (see elog.c).
@@ -1540,6 +1543,14 @@ InitializeGUCOptions(void)
 	build_guc_variables();
 
 	/*
+	 * YB: setting a GUC before its own initialization corrupts
+	 * guc_nondef_list, so an assign hook that sets other GUCs checks this
+	 * flag and skips that until every GUC is initialized (see
+	 * assign_yb_enable_cbo()).
+	 */
+	yb_initializing_guc_options = true;
+
+	/*
 	 * Load all variables with their compiled-in defaults, and initialize
 	 * status fields as needed.
 	 */
@@ -1549,8 +1560,27 @@ InitializeGUCOptions(void)
 		/* Check mapping between initial and default value */
 		Assert(check_GUC_init(hentry->gucvar));
 
+		/* YB: yb_enable_cbo is initialized after the loop. */
+		if (strcmp(hentry->gucvar->name, "yb_enable_cbo") == 0)
+		{
+			yb_enable_cbo_gconf = hentry->gucvar;
+			continue;
+		}
+
 		InitializeOneGUCOption(hentry->gucvar);
 	}
+	yb_initializing_guc_options = false;
+
+	/*
+	 * YB: Initialize yb_enable_cbo after every other variable.  Its assign
+	 * hook sets the dynamic defaults of other variables, which links them
+	 * into guc_nondef_list.  InitializeOneGUCOption() of a variable the hook
+	 * has already set would reset its source to PGC_S_DEFAULT without
+	 * unlinking it, and the next change of its source would then link it a
+	 * second time and cut off the rest of the list.
+	 */
+	Assert(yb_enable_cbo_gconf != NULL);
+	InitializeOneGUCOption(yb_enable_cbo_gconf);
 
 	reporting_enabled = false;
 
@@ -1564,6 +1594,9 @@ InitializeGUCOptions(void)
 					PGC_POSTMASTER, PGC_S_OVERRIDE);
 	SetConfigOption("transaction_deferrable", "no",
 					PGC_POSTMASTER, PGC_S_OVERRIDE);
+
+	/* YB: deferred from assign_yb_enable_cbo() until every GUC exists */
+	yb_set_cbo_dependent_defaults(yb_enable_cbo);
 
 	/*
 	 * For historical reasons, some GUC parameters can receive defaults from
