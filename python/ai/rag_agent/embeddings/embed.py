@@ -8,8 +8,10 @@ import logging
 import psycopg
 import os
 import mimetypes
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import List, Optional, Tuple
 
 from botocore.config import Config
 
@@ -17,6 +19,7 @@ from rag_pipeline.markdown_finetuning_chunker import is_markdown_finetuning_enab
 from rag_pipeline.markdown_finetuning_chunker import chunk_markdown_whole_file
 from rag_pipeline.pdf_finetuning_chunker import is_pdf_finetuning_enabled
 from rag_pipeline.pdf_finetuning_chunker import chunk_pdf_whole_file
+from rag_pipeline.md_parser import split_embed_text
 
 AI_PROVIDER_OPENAI = "OPENAI"
 AI_PROVIDER_AWS_BEDROCK = "AWS_BEDROCK"
@@ -30,6 +33,32 @@ SUPPORTED_AI_PROVIDERS = {AI_PROVIDER_OPENAI, AI_PROVIDER_AWS_BEDROCK}
 # values above 4 mostly buy throttling.
 EMBED_CONCURRENCY_ENV = "EMBED_CONCURRENCY"
 MAX_EMBED_CONCURRENCY = 32
+
+# Titan's rejection of an input over its token limit (MEKO-1392), which states
+# the limit and the input's count. The chunkers keep parts under an estimate
+# of that limit; this catches the parts the estimate gets wrong.
+_TOKEN_LIMIT_RE = re.compile(
+    r"Max input tokens:\s*(\d+),\s*request input token count:\s*(\d+)")
+# A rejected text is split to this share of the size Titan's count says would
+# fit, and split again if a part is still rejected, at most _MAX_RESPLITS deep.
+_RESPLIT_MARGIN = 0.85
+_MAX_RESPLITS = 3
+
+
+def _token_limit_overrun(error: BaseException) -> Optional[Tuple[int, int]]:
+    """(limit, count) from a token-limit rejection, or None for any other error.
+
+    langchain-aws re-raises the Bedrock error as a ValueError carrying its
+    message, so the chain is searched as well as the error itself.
+    """
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        match = _TOKEN_LIMIT_RE.search(str(error))
+        if match:
+            return int(match.group(1)), int(match.group(2))
+        error = error.__cause__ or error.__context__
+    return None
 
 
 def embed_concurrency_from_env() -> int:
@@ -101,6 +130,12 @@ class EmbeddingsGenerator:
             and self.ai_provider == AI_PROVIDER_AWS_BEDROCK
             and self._bedrock_provider() != "cohere"
         )
+        # Titan takes one text per call and rejects one over its token limit,
+        # so those texts are embedded one at a time and split on rejection.
+        self.resplits_rejected_texts = (
+            self.ai_provider == AI_PROVIDER_AWS_BEDROCK
+            and self._bedrock_provider() == "amazon"
+        )
 
         # self.model = ChatOpenAI(temperature=0.6, model="gpt-4o-mini",
         #                         callbacks=[ConsoleCallbackHandler()])
@@ -130,14 +165,65 @@ class EmbeddingsGenerator:
                     lambda text: self.embedder.embed_documents([text])[0], texts))
         else:
             vectors = self.embedder.embed_documents(texts)
+        self._log_batch_timing(len(texts), started, workers)
+        return vectors
+
+    def _log_batch_timing(self, count: int, started: float, workers: int) -> None:
         elapsed_ms = (time.perf_counter() - started) * 1000
-        if texts:
+        if count:
             logging.info(
-                f"Embedded batch of {len(texts)} chunks in {elapsed_ms:.0f} ms "
-                f"({elapsed_ms / len(texts):.1f} ms per chunk, "
+                f"Embedded batch of {count} chunks in {elapsed_ms:.0f} ms "
+                f"({elapsed_ms / count:.1f} ms per chunk, "
                 f"{workers} concurrent, model {self.embedding_model})"
             )
-        return vectors
+
+    def _embed_rows(self, texts) -> List[Tuple[str, List[float]]]:
+        """Embed a batch and return (text, vector) rows, in input order.
+
+        A row per text, except where Titan rejected a text as over its token
+        limit: that text comes back as several rows, one per part it was split
+        into, instead of failing the document.
+        """
+        if not self.resplits_rejected_texts:
+            return [(str(t), v) for t, v in zip(texts, self._embed_batch(texts))]
+        started = time.perf_counter()
+        workers = 1
+        if self.embeds_concurrently and len(texts) > 1:
+            workers = min(self.embed_concurrency, len(texts))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                groups = list(pool.map(self._embed_fitting, texts))
+        else:
+            groups = [self._embed_fitting(t) for t in texts]
+        rows = [row for group in groups for row in group]
+        self._log_batch_timing(len(texts), started, workers)
+        return rows
+
+    def _embed_fitting(self, text, depth: int = 0) -> List[Tuple[str, List[float]]]:
+        """Embed one text, splitting it until each part fits the token limit.
+
+        The split depends only on the text and the count Titan reports for it,
+        so a retried document gets the same rows and the same chunk ids.
+        """
+        try:
+            return [(str(text), self.embedder.embed_documents([str(text)])[0])]
+        except Exception as e:
+            overrun = _token_limit_overrun(e)
+            if overrun is None or depth >= _MAX_RESPLITS:
+                raise
+            limit, count = overrun
+            max_chars = max(1, int(len(text) * limit / count * _RESPLIT_MARGIN))
+            parts = split_embed_text(text, max_tokens=float("inf"),
+                                     header=getattr(text, "header", ""),
+                                     max_chars=max_chars)
+            if len(parts) < 2:
+                raise
+            logging.warning(
+                f"Embedding model rejected a {len(text)}-character text at "
+                f"{count} tokens (limit {limit}); embedding it as "
+                f"{len(parts)} parts"
+            )
+            return [row for part in parts
+                    for row in self._embed_fitting(part, depth + 1)]
 
     def _bedrock_provider(self) -> str:
         """The model provider as langchain-aws infers it. Newer releases strip
@@ -208,7 +294,7 @@ class EmbeddingsGenerator:
 
                 if len(batch_texts) >= self.batch_size:
                     try:
-                        vectors = self._embed_batch(batch_texts)
+                        rows = self._embed_rows(batch_texts)
                     except Exception as e:
                         # Log with batch context for forensics, then re-raise so
                         # the surrounding pipeline marks the task as FAILED.
@@ -221,7 +307,7 @@ class EmbeddingsGenerator:
                             f"{file_location}: {str(e)}"
                         )
                         raise
-                    for text, vec in zip(batch_texts, vectors):
+                    for text, vec in rows:
                         yielded_count += 1
                         yield text, vec
                     batch_texts = []
@@ -240,14 +326,14 @@ class EmbeddingsGenerator:
 
         if batch_texts:
             try:
-                vectors = self._embed_batch(batch_texts)
+                rows = self._embed_rows(batch_texts)
             except Exception as e:
                 logging.error(
                     f"Failed to generate embeddings for final batch "
                     f"in file {file_location}: {str(e)}"
                 )
                 raise
-            for text, vec in zip(batch_texts, vectors):
+            for text, vec in rows:
                 yielded_count += 1
                 yield text, vec
 
@@ -308,7 +394,7 @@ class EmbeddingsGenerator:
 
                 if len(batch_texts) >= self.batch_size:
                     try:
-                        vectors = self._embed_batch(batch_texts)
+                        rows = self._embed_rows(batch_texts)
                     except Exception as e:
                         logging.error(
                             f"Failed to generate embeddings for batch "
@@ -316,7 +402,7 @@ class EmbeddingsGenerator:
                             f"{file_location}: {str(e)}"
                         )
                         raise
-                    for text, vec in zip(batch_texts, vectors):
+                    for text, vec in rows:
                         yielded_count += 1
                         yield text, vec
                     batch_texts = []
@@ -326,14 +412,14 @@ class EmbeddingsGenerator:
 
         if batch_texts:
             try:
-                vectors = self._embed_batch(batch_texts)
+                rows = self._embed_rows(batch_texts)
             except Exception as e:
                 logging.error(
                     f"Failed to generate embeddings for final batch "
                     f"in file {file_location}: {str(e)}"
                 )
                 raise
-            for text, vec in zip(batch_texts, vectors):
+            for text, vec in rows:
                 yielded_count += 1
                 yield text, vec
 
@@ -403,8 +489,8 @@ class EmbeddingsGenerator:
             batch_texts.append(chunk_doc.page_content)
 
             if len(batch_texts) >= self.batch_size:
-                vectors = self._embed_batch(batch_texts)
-                for text, vec in zip(batch_texts, vectors):
+                rows = self._embed_rows(batch_texts)
+                for text, vec in rows:
                     yielded_count += 1
                     yield text, vec
                 batch_texts = []
@@ -419,8 +505,8 @@ class EmbeddingsGenerator:
                     )
 
         if batch_texts:
-            vectors = self._embed_batch(batch_texts)
-            for text, vec in zip(batch_texts, vectors):
+            rows = self._embed_rows(batch_texts)
+            for text, vec in rows:
                 yielded_count += 1
                 yield text, vec
 
@@ -464,8 +550,8 @@ class EmbeddingsGenerator:
             batch_texts.append(chunk_doc.page_content)
 
             if len(batch_texts) >= self.batch_size:
-                vectors = self._embed_batch(batch_texts)
-                for text, vec in zip(batch_texts, vectors):
+                rows = self._embed_rows(batch_texts)
+                for text, vec in rows:
                     yielded_count += 1
                     yield text, vec
                 batch_texts = []
@@ -480,8 +566,8 @@ class EmbeddingsGenerator:
                     )
 
         if batch_texts:
-            vectors = self._embed_batch(batch_texts)
-            for text, vec in zip(batch_texts, vectors):
+            rows = self._embed_rows(batch_texts)
+            for text, vec in rows:
                 yielded_count += 1
                 yield text, vec
 

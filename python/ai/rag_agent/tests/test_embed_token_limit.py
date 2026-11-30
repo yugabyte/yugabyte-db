@@ -1,0 +1,267 @@
+"""Embed-ready parts stay under Titan's 8,192-token limit (MEKO-1392).
+
+The estimator is checked against the counts Titan itself reported for
+tests/titan_samples.py. The embedding tests use a fake Titan that counts
+tokens at a fixed number of characters per token and rejects an input over
+the limit with Bedrock's own message.
+"""
+
+import threading
+from unittest.mock import Mock, patch
+
+import pytest
+
+from embeddings.embed import EmbeddingsGenerator, _token_limit_overrun
+from rag_pipeline.md_parser import (
+    MAX_EMBED_CHARS,
+    MAX_EMBED_TOKENS,
+    EmbedText,
+    estimate_tokens,
+    split_embed_text,
+)
+from titan_samples import HU_LEGAL, SAMPLES, TITAN_V1_TOKENS, sample
+
+TITAN_LIMIT = 8192
+# The lowest share of Titan's count the estimate may come to, which
+# MAX_EMBED_TOKENS is sized for.
+MIN_ESTIMATE_RATIO = 0.95
+HEADER = "Document: Report\nSection: Terms > Liability"
+
+
+def rejection(count):
+    return ValueError(
+        "Error raised by inference endpoint: An error occurred "
+        "(ValidationException) when calling the InvokeModel operation: 400 "
+        f"Bad Request: Too many input tokens. Max input tokens: {TITAN_LIMIT}, "
+        f"request input token count: {count}")
+
+
+class FakeTitan:
+    """Titan's one-text-per-call contract, counting ``chars_per_token``."""
+
+    def __init__(self, chars_per_token):
+        self.chars_per_token = chars_per_token
+        self.calls = []
+        self.lock = threading.Lock()
+
+    def tokens(self, text):
+        return int(len(text) / self.chars_per_token) + 1
+
+    def embed_documents(self, texts):
+        assert len(texts) == 1
+        text = texts[0]
+        with self.lock:
+            self.calls.append(text)
+        if self.tokens(text) > TITAN_LIMIT:
+            raise rejection(self.tokens(text))
+        return [[float(len(text))]]
+
+
+@pytest.fixture
+def titan_generator():
+    def make(embedder, concurrency=1, model="amazon.titan-embed-text-v1"):
+        with patch("embeddings.embed.BedrockEmbeddings", return_value=embedder), \
+                patch("embeddings.embed.PipelineTracking"), \
+                patch("embeddings.embed.PDFProcessor"):
+            return EmbeddingsGenerator(
+                embedding_model=model,
+                embedding_model_params={"dimensions": 1},
+                ai_provider="AWS_BEDROCK",
+                embed_concurrency=concurrency,
+            )
+    return make
+
+
+def hungarian_section(chars):
+    """A heading-scoped chunk of Hungarian paragraphs, as the chunkers build it."""
+    paragraphs = "\n\n".join(HU_LEGAL.strip() for _ in range(chars // len(HU_LEGAL) + 1))
+    return f"{HEADER}\n\n{paragraphs[:chars]}"
+
+
+class TestEstimate:
+
+    @pytest.mark.parametrize("name", sorted(SAMPLES))
+    def test_never_far_under_titans_own_count(self, name):
+        ratio = estimate_tokens(SAMPLES[name]) / TITAN_V1_TOKENS[name]
+        assert ratio >= MIN_ESTIMATE_RATIO, f"{name}: {ratio:.2f}"
+
+    @pytest.mark.parametrize("name", sorted(SAMPLES))
+    def test_not_so_high_that_ordinary_text_splits_early(self, name):
+        ratio = estimate_tokens(SAMPLES[name]) / TITAN_V1_TOKENS[name]
+        assert ratio <= 2.1, f"{name}: {ratio:.2f}"
+
+    def test_the_budget_leaves_room_for_the_estimate_to_be_low(self):
+        # A part at the budget, header included, at the lowest ratio allowed.
+        assert MAX_EMBED_TOKENS / MIN_ESTIMATE_RATIO < TITAN_LIMIT
+
+    def test_spaces_are_free_and_newlines_are_not(self):
+        assert estimate_tokens("a b") == estimate_tokens("ab")
+        assert estimate_tokens("1\n2") == 3
+
+
+class TestSplitEmbedText:
+
+    def test_english_prose_under_the_old_cap_is_one_part_as_before(self):
+        text = f"{HEADER}\n\n" + sample(SAMPLES["en_prose"], 18000)
+        assert split_embed_text(text, header=HEADER) == [text]
+
+    def test_hungarian_under_24000_characters_is_split_to_fit_titan(self):
+        # Prod: Hungarian legal text at ~2.66 characters per token was sent
+        # in parts of up to 24,000 characters, over 9,000 tokens.
+        text = hungarian_section(20000)
+        parts = split_embed_text(text, header=HEADER)
+        assert len(parts) > 1
+        for part in parts:
+            assert estimate_tokens(part) <= MAX_EMBED_TOKENS
+            assert len(part) / 2.66 < TITAN_LIMIT
+
+    def test_every_part_repeats_the_header_and_carries_it(self):
+        parts = split_embed_text(hungarian_section(20000), header=HEADER)
+        assert all(p.startswith(HEADER + "\n\n") for p in parts)
+        assert all(isinstance(p, EmbedText) and p.header == HEADER for p in parts)
+
+    def test_no_text_is_lost_or_reordered(self):
+        text = hungarian_section(20000)
+        parts = split_embed_text(text, header=HEADER)
+        bodies = [p[len(HEADER) + 2:] for p in parts]
+        assert "\n\n".join(bodies) == text[len(HEADER) + 2:]
+
+    def test_numbers_split_far_smaller_than_prose(self):
+        csv = "\n\n".join(sample(SAMPLES["csv_numeric"], 20000).split("\n"))
+        parts = split_embed_text(csv)
+        assert len(parts) >= 3
+        assert all(estimate_tokens(p) <= MAX_EMBED_TOKENS for p in parts)
+
+    def test_one_paragraph_over_budget_is_cut_at_whitespace(self):
+        para = " ".join(f"{i:06d}" for i in range(3000))  # 21,000 chars, no blank line
+        parts = split_embed_text(para)
+        assert len(parts) > 1
+        assert all(estimate_tokens(p) <= MAX_EMBED_TOKENS for p in parts)
+        assert "".join(parts) == para
+        assert all(len(word) == 6 for p in parts for word in p.split())
+
+    def test_a_paragraph_with_no_whitespace_is_cut_anywhere(self):
+        parts = split_embed_text("7" * 15000)
+        assert "".join(parts) == "7" * 15000
+        assert all(estimate_tokens(p) <= MAX_EMBED_TOKENS for p in parts)
+
+    def test_the_character_cap_still_applies(self):
+        # Spaces cost nothing, but no part may be longer than before.
+        text = "\n\n".join(["a " * 2000] * 20)
+        assert all(len(p) <= MAX_EMBED_CHARS for p in split_embed_text(text))
+
+
+class TestTokenLimitOverrun:
+
+    def test_reads_limit_and_count(self):
+        assert _token_limit_overrun(rejection(9033)) == (8192, 9033)
+
+    def test_reads_it_through_a_wrapped_error(self):
+        try:
+            try:
+                raise rejection(10588)
+            except ValueError as inner:
+                raise RuntimeError("embedding failed") from inner
+        except RuntimeError as outer:
+            assert _token_limit_overrun(outer) == (8192, 10588)
+
+    def test_other_errors_are_not_overruns(self):
+        assert _token_limit_overrun(ValueError("ThrottlingException: slow down")) is None
+
+
+class TestSplitOnRejection:
+    """Titan rejects a part the estimate let through: the part becomes several rows."""
+
+    def test_a_rejected_text_becomes_rows_that_each_fit(self, titan_generator):
+        # 1.5 characters per token: denser than any sample, so the estimate
+        # lets the part through and Titan rejects it.
+        titan = FakeTitan(chars_per_token=1.5)
+        gen = titan_generator(titan)
+        text = split_embed_text(hungarian_section(20000), header=HEADER)[0]
+        assert titan.tokens(text) > TITAN_LIMIT
+
+        rows = gen._embed_rows([text])
+
+        assert len(rows) > 1
+        assert all(titan.tokens(t) <= TITAN_LIMIT for t, _ in rows)
+        assert all(t.startswith(HEADER + "\n\n") for t, _ in rows)
+        assert "\n\n".join(t[len(HEADER) + 2:] for t, _ in rows) == text[len(HEADER) + 2:]
+        assert all(type(t) is str for t, _ in rows)  # psycopg adapts str exactly
+
+    def test_rows_keep_batch_order_around_the_split(self, titan_generator):
+        gen = titan_generator(FakeTitan(chars_per_token=1.5))
+        big = split_embed_text(hungarian_section(20000), header=HEADER)[0]
+        rows = gen._embed_rows(["first", big, "last"])
+        assert rows[0][0] == "first" and rows[-1][0] == "last"
+        assert len(rows) > 3
+
+    def test_the_split_is_the_same_every_time(self, titan_generator):
+        # Chunk ids hash position and text, so a retried document has to get
+        # the same rows to skip the ones an earlier attempt stored.
+        big = split_embed_text(hungarian_section(20000), header=HEADER)[0]
+        first = titan_generator(FakeTitan(1.5))._embed_rows([big])
+        second = titan_generator(FakeTitan(1.5))._embed_rows([big])
+        assert [t for t, _ in first] == [t for t, _ in second]
+
+    def test_concurrent_embedding_gives_the_same_rows(self, titan_generator):
+        big = split_embed_text(hungarian_section(20000), header=HEADER)[0]
+        texts = ["a", big, "b", big, "c"]
+        sequential = titan_generator(FakeTitan(1.5))._embed_rows(texts)
+        concurrent = titan_generator(FakeTitan(1.5), concurrency=4)._embed_rows(texts)
+        assert concurrent == sequential
+
+    def test_other_errors_still_fail_the_batch(self, titan_generator):
+        embedder = Mock()
+        embedder.embed_documents.side_effect = ValueError("ThrottlingException")
+        gen = titan_generator(embedder)
+        with pytest.raises(ValueError, match="Throttling"):
+            gen._embed_rows(["a"])
+        assert embedder.embed_documents.call_count == 1
+
+    def test_gives_up_after_a_bounded_number_of_splits(self, titan_generator):
+        embedder = Mock()
+        embedder.embed_documents.side_effect = lambda texts: (_ for _ in ()).throw(
+            rejection(TITAN_LIMIT * 2))
+        gen = titan_generator(embedder)
+        with pytest.raises(ValueError, match="Too many input tokens"):
+            gen._embed_rows(["word " * 4000])
+        # 1 + 2 + 4 + 8 calls at most, splitting in two each time.
+        assert embedder.embed_documents.call_count <= 15
+
+    def test_a_fine_tuning_document_no_longer_fails(self, titan_generator):
+        gen = titan_generator(FakeTitan(chars_per_token=1.5))
+        chunks = split_embed_text(hungarian_section(60000), header=HEADER)
+        rows = list(gen._generate_embeddings_for_finetuning_chunks(
+            pipeline_id=1, file_location="s3://b/doc.pdf",
+            chunk_iter=iter(chunks), label="PDF"))
+        assert len(rows) >= len(chunks)
+
+
+class TestOtherProviders:
+
+    @patch("embeddings.embed.PipelineTracking")
+    @patch("embeddings.embed.PDFProcessor")
+    @patch("embeddings.embed.BedrockEmbeddings")
+    def test_cohere_keeps_one_batched_call(self, mock_bedrock, mock_pdf, mock_pt):
+        embedder = Mock()
+        embedder.embed_documents.return_value = [[1.0], [2.0]]
+        mock_bedrock.return_value = embedder
+        gen = EmbeddingsGenerator(
+            embedding_model="cohere.embed-english-v3",
+            embedding_model_params={"dimensions": 1}, ai_provider="AWS_BEDROCK")
+        assert not gen.resplits_rejected_texts
+        assert gen._embed_rows(["a", "b"]) == [("a", [1.0]), ("b", [2.0])]
+        embedder.embed_documents.assert_called_once_with(["a", "b"])
+
+    @patch("embeddings.embed.PipelineTracking")
+    @patch("embeddings.embed.PDFProcessor")
+    @patch("embeddings.embed.OpenAIEmbeddings")
+    def test_openai_keeps_one_batched_call(self, mock_openai, mock_pdf, mock_pt):
+        # langchain-openai already splits an input over the model's context
+        # length (check_embedding_ctx_length).
+        embedder = Mock()
+        embedder.embed_documents.return_value = [[1.0]]
+        mock_openai.return_value = embedder
+        gen = EmbeddingsGenerator(embedding_model_params={"dimensions": 1})
+        assert not gen.resplits_rejected_texts
+        assert gen._embed_rows([EmbedText("a", "h")]) == [("a", [1.0])]
