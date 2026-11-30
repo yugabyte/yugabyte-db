@@ -344,8 +344,9 @@ public class UniverseCRUDHandler {
         result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.GFLAGS_UPGRADE);
       }
     }
-    result.hasResizeChanges = ResizeNodeParams.hasResizeChanges(currentCluster.userIntent,
-        cluster.userIntent, nodesInCluster);
+    result.hasResizeChanges =
+        ResizeNodeParams.hasResizeChanges(
+            currentCluster.userIntent, cluster.userIntent, nodesInCluster);
     if (smartResizePossible
         && nonNodeChanges.isEmpty()
         && samePlacement
