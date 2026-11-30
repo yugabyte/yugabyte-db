@@ -702,7 +702,7 @@ def _iter_section_pieces(section: str) -> Iterator[str]:
 
     This changes the number of rows stored, not just their text. The chunk
     count out of this walk is unchanged, since chunks flush on headings only,
-    but ``split_embed_text`` then cuts each chunk at ``MAX_EMBED_CHARS``, and
+    but ``split_embed_text`` then cuts each chunk to the embed budget, and
     the prose rendering of the cut rows is shorter than the table rendering.
     Measured on the scale stack with a 4 MiB single table: 231 rows before,
     203 after, with every row's text still present.
@@ -968,56 +968,132 @@ def parse_file(path: str | Path) -> ParsedDocument:
 # per-request limit (Bedrock ``amazon.titan-embed-text-v1`` = 8192 tokens) and
 # fail the whole document. ``split_embed_text`` splits an oversized block into a
 # few parts on paragraph boundaries; blocks that already fit pass through as-is.
+#
+# The budget is in tokens, estimated, because characters per token vary too
+# much to cap by characters (MEKO-1392). Titan v1's own counts: 5.8 chars per
+# token for English prose, 2.7 for Hungarian, 2.0 for meeting notes or a table
+# rendered as prose, 1.7 for Chinese, 1.06 for numeric CSV: it appears to count
+# each digit as a token. Titan's tokenizer is not published, and tiktoken's
+# counts are 0.64x-1.63x of Titan's, so neither is used here. The estimate
+# counts a letter as 0.4 of a token, a space as nothing, and a digit,
+# punctuation mark, newline or CJK character as one. That came to 0.99x-1.99x
+# of Titan's count on every sample measured (tests/test_embed_token_limit.py),
+# and MAX_EMBED_TOKENS leaves room for 0.95x. The embedding step still
+# re-splits a part Titan rejects, so an underestimate costs one extra request,
+# not the document.
 
-# ~4 chars per token, so 24000 chars stays comfortably under the 8192-token cap.
+MAX_EMBED_TOKENS = 7000
+# Never larger than parts were before the token budget, and under Titan v2's
+# 50,000-character limit.
 MAX_EMBED_CHARS = 24000
 
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+_LETTER_RE = re.compile(r"[^\W\d_]")
+_BLANK_RE = re.compile(r"[^\S\n]")
+_LETTER_TOKENS = 0.4
 
-def split_embed_text(text: str, max_chars: int = MAX_EMBED_CHARS,
-                     header: str = "") -> list[str]:
-    """Split an embed-ready block into a few parts if it exceeds ``max_chars``.
 
-    Returns ``[text]`` unchanged when it fits (the common case). Oversized text
-    is packed into the fewest parts that each fit, breaking on nearby paragraph
-    boundaries; a single paragraph larger than the budget is hard-split by
-    characters. ``header`` is the ``Document:``/``Section:`` block that
-    :meth:`ParsedChunk.embed_header` put at the start of ``text``; it is
-    repeated on each part so every piece keeps its context. The caller passes
-    it rather than this function guessing it from the text, because a chunk
-    with no heading has no header and its first paragraph may itself start
-    with "Section:".
+def estimate_tokens(text: str) -> float:
+    """An upper estimate of Titan's token count for ``text``."""
+    cjk = len(_CJK_RE.findall(text))
+    letters = len(_LETTER_RE.findall(text)) - cjk
+    blanks = len(_BLANK_RE.findall(text))
+    return letters * _LETTER_TOKENS + (len(text) - letters - blanks)
+
+
+def _char_tokens(ch: str) -> float:
+    if ch.isspace() and ch != "\n":
+        return 0.0
+    if ch.isalpha() and not _CJK_RE.match(ch):
+        return _LETTER_TOKENS
+    return 1.0
+
+
+class EmbedText(str):
+    """An embed-ready part, carrying the header :func:`split_embed_text` put on it.
+
+    The embedding step reads ``header`` when the provider rejects the part as
+    too long and it has to be split again, so the smaller parts keep their
+    context too. Everything else sees a plain string.
     """
-    if len(text) <= max_chars:
-        return [text]
 
-    body = text
-    if header and text.startswith(header + "\n\n"):
-        body = text[len(header) + 2:]
-    else:
+    header: str = ""
+
+    def __new__(cls, text: str, header: str = "") -> "EmbedText":
+        obj = super().__new__(cls, text)
+        obj.header = header
+        return obj
+
+
+def _hard_split(para: str, max_tokens: float, max_chars: int) -> list[str]:
+    """Cut one paragraph into pieces under both budgets, preferring whitespace."""
+    pieces: list[str] = []
+    start, tokens, last_space = 0, 0.0, -1
+    for i, ch in enumerate(para):
+        cost = _char_tokens(ch)
+        if i > start and (tokens + cost > max_tokens or i - start >= max_chars):
+            cut = last_space + 1 if last_space > start else i
+            pieces.append(para[start:cut])
+            start, last_space = cut, -1
+            tokens = sum(_char_tokens(c) for c in para[start:i])
+        tokens += cost
+        if ch.isspace():
+            last_space = i
+    if start < len(para):
+        pieces.append(para[start:])
+    return [p for p in pieces if p.strip()]
+
+
+def split_embed_text(text: str, max_tokens: float = MAX_EMBED_TOKENS,
+                     header: str = "",
+                     max_chars: int = MAX_EMBED_CHARS) -> list[EmbedText]:
+    """Split an embed-ready block into a few parts if it is over budget.
+
+    A part has to fit both ``max_tokens``, estimated by :func:`estimate_tokens`,
+    and ``max_chars``. Returns ``[text]`` unchanged when it fits (the common
+    case). Oversized text is packed into the fewest parts that each fit,
+    breaking on paragraph boundaries; a single paragraph over budget is cut
+    at whitespace, or anywhere when it has none. ``header`` is the
+    ``Document:``/``Section:`` block that :meth:`ParsedChunk.embed_header` put
+    at the start of ``text``; it is repeated on each part so every piece keeps
+    its context. The caller passes it rather than this function guessing it
+    from the text, because a chunk with no heading has no header and its first
+    paragraph may itself start with "Section:".
+    """
+    if header and not text.startswith(header + "\n\n"):
         header = ""
+    if len(text) <= max_chars and estimate_tokens(text) <= max_tokens:
+        return [EmbedText(text, header)]
 
-    budget = max(1, max_chars - len(header) - 2)
+    body = text[len(header) + 2:] if header else text
+    token_budget = max_tokens
+    if header:
+        token_budget = max(1.0, max_tokens - estimate_tokens(header + "\n\n"))
+    char_budget = max(1, max_chars - len(header) - 2)
     parts: list[str] = []
-    current = ""
+    current, current_tokens = "", 0.0
     for para in re.split(r"\n{2,}", body):
         if not para.strip():
             continue
-        candidate = f"{current}\n\n{para}" if current else para
-        if len(candidate) <= budget:
-            current = candidate
+        para_tokens = estimate_tokens(para)
+        if current and (current_tokens + 2 + para_tokens <= token_budget
+                        and len(current) + 2 + len(para) <= char_budget):
+            current += "\n\n" + para
+            current_tokens += 2 + para_tokens
             continue
         if current:
             parts.append(current)
-            current = ""
-        if len(para) <= budget:
-            current = para
-        else:  # one paragraph bigger than the budget -> hard character split
-            for i in range(0, len(para), budget):
-                parts.append(para[i:i + budget])
+            current, current_tokens = "", 0.0
+        if para_tokens <= token_budget and len(para) <= char_budget:
+            current, current_tokens = para, para_tokens
+        else:
+            parts.extend(_hard_split(para, token_budget, char_budget))
     if current:
         parts.append(current)
 
-    return [f"{header}\n\n{p}" if header else p for p in parts] or [text]
+    if not parts:
+        return [EmbedText(text, header)]
+    return [EmbedText(f"{header}\n\n{p}" if header else p, header) for p in parts]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
