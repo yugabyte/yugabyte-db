@@ -993,7 +993,7 @@ public class NodeUniverseManager extends DevopsBase {
   }
 
   private void addConnectionParams(
-      NodeUniverseContext context, List<String> commandArgs, Map<String, String> redactedVals) {
+      NodeUniverseContext context, List<String> commandArgs, Map<String, String> envVars) {
     Universe universe = context.getUniverse();
     NodeDetails node = context.getNode();
     ShellProcessContext shellProcessContext = context.getShellProcessContext();
@@ -1031,7 +1031,7 @@ public class NodeUniverseManager extends DevopsBase {
       if (optional.isPresent()) {
         NodeAgent nodeAgent = optional.get();
         commandArgs.add("rpc");
-        getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, redactedVals);
+        getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, envVars);
       } else if (!StringUtils.isEmpty(accessKeyCode)) {
         Provider provider = Provider.getOrBadRequest(providerUUID);
         AccessKey accessKey = AccessKey.getOrBadRequest(providerUUID, accessKeyCode);
@@ -1089,7 +1089,7 @@ public class NodeUniverseManager extends DevopsBase {
     NodeDetails node = context.getNode();
     ShellProcessContext shellProcessContext = context.getShellProcessContext();
     List<String> commandArgs = new ArrayList<>();
-    Map<String, String> redactedVals = new HashMap<>();
+    Map<String, String> envVars = new HashMap<>();
     commandArgs.add(PY_WRAPPER);
     commandArgs.add(NODE_ACTION_SSH_SCRIPT);
     if (node.isMaster) {
@@ -1097,15 +1097,17 @@ public class NodeUniverseManager extends DevopsBase {
     }
     commandArgs.add("--node_name");
     commandArgs.add(node.nodeName);
-    addConnectionParams(context, commandArgs, redactedVals);
+    addConnectionParams(context, commandArgs, envVars);
     commandArgs.add(nodeAction.name().toLowerCase());
     commandArgs.addAll(actionArgs);
-    if (MapUtils.isNotEmpty(redactedVals)) {
+    if (MapUtils.isNotEmpty(envVars)) {
       // Create a new context as a context is immutable.
-      if (MapUtils.isNotEmpty(shellProcessContext.getRedactedVals())) {
-        redactedVals.putAll(shellProcessContext.getRedactedVals());
+      Map<String, String> extraEnvVars = new HashMap<>();
+      if (MapUtils.isNotEmpty(shellProcessContext.getExtraEnvVars())) {
+        extraEnvVars.putAll(shellProcessContext.getExtraEnvVars());
       }
-      shellProcessContext = shellProcessContext.toBuilder().redactedVals(redactedVals).build();
+      extraEnvVars.putAll(envVars);
+      shellProcessContext = shellProcessContext.toBuilder().extraEnvVars(extraEnvVars).build();
     }
     Cluster curCluster = universe.getCluster(node.placementUuid);
     CloudType cloudType = curCluster.getProviderCloudType(node);
