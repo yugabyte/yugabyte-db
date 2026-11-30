@@ -160,7 +160,7 @@ public class NodeAgentClient {
   public static final int FILE_UPLOAD_CHUNK_SIZE_BYTES = 4096;
   public static final int MAX_TRANSIENT_FAILURES = 2;
   // Passed as env to the python process so that the JWT is not visible in the process cmdline.
-  public static final String NODE_AGENT_AUTH_TOKEN_ENV = "YB_NODE_AGENT_AUTH_TOKEN";
+  public static final String NODE_AGENT_AUTH_TOKEN_ENV = "node_agent_auth_token";
   // Cap captured node-agent output included in task failures shown in the UI.
   private static final int MAX_ERROR_OUTPUT_CHARS = 4000;
   // Node-agent can stream a single chunk up to ~1MB; cap each stored line.

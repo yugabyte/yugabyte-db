@@ -148,7 +148,7 @@ class RemoteShell(object):
       node_agent_ip - Node agent IP.
       node_agent_port - Node agent port.
       node_agent_cert_path - Path to node agent cert.
-      The JWT to authenticate the client is read from the YB_NODE_AGENT_AUTH_TOKEN env var.
+      The JWT to authenticate the client is read from the node_agent_auth_token env var.
 
     """
 
