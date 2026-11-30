@@ -95,7 +95,8 @@ MAX_TRIES = 2
 MIN_OPEN_FILES = 1048576
 MIN_PROCESSES = 64000
 
-PER_PROCESS_VERSION = 4
+# Bump when a section of the state file changes shape; files of other versions are dropped.
+STATE_VERSION = 5
 
 DEFAULT_SSL_VERSION = "TLSv1_2"
 SSL_PROTOCOL_TO_SSL_VERSION = {
@@ -658,9 +659,8 @@ class NodeChecker():
                  ssl_protocol, enable_connection_pooling, enable_ysql, enable_ysql_auth,
                  master_http_port, tserver_http_port, ysql_server_http_port, node_version,
                  is_ybc_enabled, ybc_port, time_drift_wrn_threshold, time_drift_err_threshold,
-                 otel_enabled, temp_output_file, maintenance_state_file, ddl_atomicity_check,
-                 master_leader_url, master_rpc_port, tserver_rpc_port, verbose,
-                 clock_service_required,
+                 otel_enabled, state_file, ddl_atomicity_check, master_leader_url,
+                 master_rpc_port, tserver_rpc_port, verbose, clock_service_required,
                  enable_earlyoom, topk_other_processes, topk_mem_threshold_percent, check_thp,
                  ybdb_inbuilt_ybc, yba_ynp_version):
         self.node = node
@@ -696,8 +696,7 @@ class NodeChecker():
         self.time_drift_err_threshold = time_drift_err_threshold
         self.additional_info = {}
         self.otel_enabled = otel_enabled
-        self.temp_output_file = temp_output_file
-        self.maintenance_state_file = maintenance_state_file
+        self.state_file = state_file
         self.ddl_atomicity_check = ddl_atomicity_check
         self.master_leader_url = master_leader_url
         self.enable_earlyoom = enable_earlyoom
@@ -707,28 +706,17 @@ class NodeChecker():
         self.check_thp = check_thp
         self.ybdb_inbuilt_ybc = ybdb_inbuilt_ybc
         self.yba_ynp_version = yba_ynp_version
-        self.prev_process_results = self._load_previous_per_process_results(temp_output_file)
+        # One file carries state between runs for every check that needs it, a section each.
+        # Sections a run doesn't touch are kept as they were.
+        prev_state = load_json_file(state_file)
+        if prev_state.get("version") != STATE_VERSION:
+            prev_state = {}
+        self.state = dict(prev_state, version=STATE_VERSION)
+        self.prev_process_results = prev_state.get("processes", {})
         self.current_process_results = {}
 
-    def _load_previous_per_process_results(self, temp_output_file):
-        try:
-            with open(temp_output_file) as f:
-                js = json.load(f)
-                if 'version' in js and js['version'] == PER_PROCESS_VERSION:
-                    return js
-                self.verbose_log("skipping prev stats because of version")
-                return {}
-        except Exception as ie:
-            logging.error("Failed to load prev per process results: {}".format(str(ie)))
-            return {}
-
-    def _dump_per_process_results(self):
-         try:
-            with open(self.temp_output_file, 'w') as f:
-                self.current_process_results['version'] = PER_PROCESS_VERSION
-                json.dump(self.current_process_results, f)
-         except Exception as ie:
-            logging.error("Failed to write current per process results: {}".format(str(ie)))
+    def _save_state(self):
+        write_json_file(self.state_file, self.state)
 
     def _new_entry(self, message, process=None):
         return Entry(message, self.node, process, self.node_name, self.node_identifier)
@@ -2139,7 +2127,8 @@ class NodeChecker():
             res = self._load_per_process_metrics(process_name)
             stat = res['total_stat']
             self.current_process_results[process_name] = res
-            self._dump_per_process_results()
+            self.state["processes"] = self.current_process_results
+            self._save_state()
             ticks = int(os.sysconf("SC_CLK_TCK"))
             metrics[0].add_value(stat['user_cpu_seconds'] // ticks, labels=[process,
                                                                             Label('type', 'user')])
@@ -2409,7 +2398,7 @@ class NodeChecker():
         used_pids = []
         for proc in self.current_process_results.keys():
             proc_results = self.current_process_results[proc]
-            if proc != "version" and "process_map" in proc_results.keys():
+            if "process_map" in proc_results.keys():
                 used_pids.extend(list(proc_results['process_map'].keys()))
         result = {}
         cmd = "ps -eo pid,ppid,comm,%mem --sort=-%mem"
@@ -2747,7 +2736,7 @@ class NodeChecker():
         msgs = []
         # systemd resets Result and clears ExecMainExitTimestamp when a run starts, so a run in
         # progress says nothing about the previous one. Keep the last completed run on disk.
-        state = load_json_file(self.maintenance_state_file)
+        state = self.state.get("maintenance_services", {})
         new_state = dict(state)
         for unit in services:
             service_label = Label("service", unit)
@@ -2830,7 +2819,8 @@ class NodeChecker():
                     unit, scope_label, result, exit_ts_raw))
 
         if new_state != state:
-            write_json_file(self.maintenance_state_file, new_state)
+            self.state["maintenance_services"] = new_state
+            self._save_state()
         return e.fill_and_return_entry(msgs, has_error=False,
                                        metrics=[status_metric, last_run_metric])
 
@@ -3423,13 +3413,10 @@ def main():
                         help='Output file to which the metrics will be written to.')
     parser.add_argument('--retry_interval_secs', type=int, required=False, default=30,
                         help='Time to wait between retries of failed checks.')
-    parser.add_argument('--temp_output_file', type=str, default="{{TMP_DIR}}/process_stats.json",
-                        required=False, help='Temporary output file to which the process '
-                                             'stats will be written to.')
-    parser.add_argument('--maintenance_state_file', type=str,
-                        default="{{TMP_DIR}}/maintenance_services_state.json", required=False,
-                        help='File that keeps the last completed run of each node maintenance '
-                             'service.')
+    # --temp_output_file is the old name, kept for callers that still pass it.
+    parser.add_argument('--state_file', '--temp_output_file', dest='state_file', type=str,
+                        default="{{TMP_DIR}}/health_check_state.json", required=False,
+                        help='File that keeps the state checks carry from one run to the next.')
     parser.add_argument('--ddl_atomicity_check', type=bool, default=False, required=False,
                         help='In case we want to get only metrics as an output.')
     parser.add_argument('--master_leader_url', type=str, default="", required=False,
@@ -3463,8 +3450,7 @@ def main():
         n.ssl_protocol, n.enable_connection_pooling, n.enable_ysql, n.enable_ysql_auth,
         n.master_http_port, n.tserver_http_port, n.ysql_server_http_port, n.yb_version,
         n.is_ybc_enabled, n.ybc_port, n.time_drift_wrn_threshold, n.time_drift_err_threshold,
-        n.otel_enabled, args.temp_output_file, args.maintenance_state_file,
-        args.ddl_atomicity_check, args.master_leader_url,
+        n.otel_enabled, args.state_file, args.ddl_atomicity_check, args.master_leader_url,
         n.master_rpc_port, n.tserver_rpc_port, args.verbose, n.clockSyncServiceRequired,
         n.enable_earlyoom, n.topk_other_processes, n.topk_mem_threshold_percent, n.check_thp,
         n.ybdb_inbuilt_ybc, args.yba_ynp_version)
