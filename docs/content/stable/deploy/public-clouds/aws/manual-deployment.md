@@ -253,7 +253,7 @@ for ip in $ALL_NODES; do \
 done
 ```
 
-Make sure the above is not overridden by files in `limits.d` directory. For example, if `20-nproc.conf` file on the nodes has a different value, then update the file as below.
+Make sure files in the `limits.d` directory don't override these settings. For example, if the `20-nproc.conf` file on the nodes has a different value, then update it as follows:
 
 ```sh
 $ cat /etc/security/limits.d/20-nproc.conf

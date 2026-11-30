@@ -214,7 +214,7 @@ You can change values by substituting the `-n` option for any possible value in 
 $ ulimit -n <value>
 ```
 
-```sh
+```output
 -f (file size): unlimited
 -t (cpu time): unlimited
 -v (virtual memory): unlimited [1]
