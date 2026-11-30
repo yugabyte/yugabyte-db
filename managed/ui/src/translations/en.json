@@ -815,6 +815,7 @@
           "createBundle": "Create Bundle",
           "createSuccess": "Support bundle creation started.",
           "createFailed": "Failed to create the support bundle.",
+          "createForbidden": "You don't have permission to create a support bundle. If you think you should be able to, contact your administrator.",
           "sensitive": "Sensitive",
           "timeRange": {
             "label": "Time Range",

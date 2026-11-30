@@ -9,6 +9,7 @@ import {
   createSupportBundleMock,
   createSupportBundleUniverseMock
 } from '@app/mocks/mock-data/supportBundleMocks';
+import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { SupportBundleStatus } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import en from '@app/translations/en.json';
 
@@ -32,7 +33,8 @@ vi.mock('@app/redesign/features/PerfAdvisor/api', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   PerfAdvisorAPI: paApi
 }));
-vi.mock('@app/redesign/helpers/DateUtils', () => ({
+vi.mock('@app/redesign/helpers/DateUtils', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   YBTimeFormats: { YB_LONG_DATETIME: 'long' },
   ybFormatDate: (date: string) => String(date)
 }));
@@ -42,7 +44,9 @@ const renderFlow = () => {
   render(
     <YBThemeProvider theme={yba.ybaTheme}>
       <QueryClientProvider client={queryClient}>
-        <SupportBundleV2 universe={createSupportBundleUniverseMock()} onClose={vi.fn()} />
+        <YBToastProvider>
+          <SupportBundleV2 universe={createSupportBundleUniverseMock()} onClose={vi.fn()} />
+        </YBToastProvider>
       </QueryClientProvider>
     </YBThemeProvider>
   );

@@ -1,27 +1,24 @@
 import type { ComponentType } from 'react';
 import type { Meta, StoryObj } from '@storybook/react-vite';
-import { ToastContainer } from 'react-toastify';
 
 import {
   createSupportBundleUniverseMock,
   supportBundleCreateMswHandlers
 } from '@app/mocks/mock-data/supportBundleMocks';
+import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { withStorybookTasksReduxProvider } from '@app/mocks/storybook/storybookTasksRedux';
 
 import { CreateSupportBundlePage } from './CreateSupportBundlePage';
-
-import 'react-toastify/dist/ReactToastify.css';
 
 const withCustomerId = (Story: ComponentType) => {
   window.localStorage.setItem('customerId', 'customer-uuid');
   return <Story />;
 };
 
-const withToastContainer = (Story: ComponentType) => (
-  <>
+const withToastProvider = (Story: ComponentType) => (
+  <YBToastProvider>
     <Story />
-    <ToastContainer hideProgressBar position="top-center" />
-  </>
+  </YBToastProvider>
 );
 
 const universe = createSupportBundleUniverseMock();
@@ -32,7 +29,7 @@ const meta = {
   component: CreateSupportBundlePage,
   parameters: { layout: 'fullscreen' },
   // Dates are formatted through the redux store's user timezone.
-  decorators: [withCustomerId, withToastContainer, withStorybookTasksReduxProvider],
+  decorators: [withCustomerId, withToastProvider, withStorybookTasksReduxProvider],
   args: {
     universe,
     context: { isK8sUniverse: false, isPerfAdvisorRegistered: false }
