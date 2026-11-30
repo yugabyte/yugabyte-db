@@ -666,6 +666,135 @@ INSERT INTO pk_only VALUES (10, 100) ON CONFLICT (i) DO NOTHING;
 COMMIT;
 SELECT * FROM pk_only ORDER BY i;
 
+--- Single-row DO UPDATE on a PK-only table
+-- This shape is eligible for conflict-resolution pushdown; the results must be
+-- identical on the pushdown, batched, and non-batched paths.  No constraint
+-- reads a SET column, so each statement stays eligible.
+CREATE TABLE pk_only_upd (i int PRIMARY KEY, j int NOT NULL, k text CHECK (k <> ''), m int);
+INSERT INTO pk_only_upd VALUES (1, 10, 'a', 100);
+
+-- RETURNING shows the inserted row, or the updated row with the other columns
+-- as stored.
+INSERT INTO pk_only_upd VALUES (2, 20, 'b', 200) ON CONFLICT (i) DO UPDATE SET j = excluded.j RETURNING *;
+INSERT INTO pk_only_upd VALUES (1, 11, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j RETURNING *;
+
+-- A constant, NULL, another column of the proposed row, and several
+-- assignments.
+INSERT INTO pk_only_upd VALUES (1, 12, 'z', 0) ON CONFLICT (i) DO UPDATE SET m = 5 RETURNING *;
+INSERT INTO pk_only_upd VALUES (1, 12, 'z', 0) ON CONFLICT (i) DO UPDATE SET m = NULL RETURNING *;
+INSERT INTO pk_only_upd VALUES (1, 13, 'z', 0) ON CONFLICT (i) DO UPDATE SET m = excluded.j RETURNING *;
+INSERT INTO pk_only_upd VALUES (1, 14, 'z', 140) ON CONFLICT (i)
+  DO UPDATE SET j = excluded.j, m = excluded.m RETURNING *;
+
+-- RETURNING expressions are computed over the updated row.
+INSERT INTO pk_only_upd VALUES (1, 15, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j
+  RETURNING j + 1 AS next_j, k || '!' AS k2, tableoid::regclass;
+
+-- A subquery in RETURNING.
+INSERT INTO pk_only_upd VALUES (1, 99, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j
+  RETURNING j, (SELECT max(j) FROM pk_only_upd) AS max_j;
+
+-- A data-modifying CTE returns the updated row.
+WITH u AS (INSERT INTO pk_only_upd VALUES (1, 16, 'z', 0) ON CONFLICT (i)
+           DO UPDATE SET j = excluded.j RETURNING *)
+  SELECT * FROM u;
+
+-- Each execution of a generic plan returns its own row.
+SET plan_cache_mode = force_generic_plan;
+PREPARE pk_only_upd_p (int, int) AS
+  INSERT INTO pk_only_upd VALUES ($1, $2, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j RETURNING *;
+EXECUTE pk_only_upd_p (1, 17);
+EXECUTE pk_only_upd_p (2, 21);
+EXECUTE pk_only_upd_p (3, 30);
+DEALLOCATE pk_only_upd_p;
+RESET plan_cache_mode;
+
+-- Constraints are checked on the proposed row before conflict resolution,
+-- including for a conflicting row.
+INSERT INTO pk_only_upd VALUES (1, NULL, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+INSERT INTO pk_only_upd VALUES (1, 18, '', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+INSERT INTO pk_only_upd VALUES (NULL, 18, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+
+-- UPDATE privilege on the SET column is required, and nothing is written.
+CREATE USER pk_only_upd_user;
+GRANT SELECT, INSERT ON pk_only_upd TO pk_only_upd_user;
+SET ROLE pk_only_upd_user;
+INSERT INTO pk_only_upd VALUES (1, 19, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+RESET ROLE;
+REVOKE ALL ON pk_only_upd FROM pk_only_upd_user;
+DROP USER pk_only_upd_user;
+
+-- An update is rolled back with its transaction, and with a savepoint.
+BEGIN;
+INSERT INTO pk_only_upd VALUES (1, 50, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+ROLLBACK;
+BEGIN;
+SAVEPOINT sp;
+INSERT INTO pk_only_upd VALUES (1, 51, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+ROLLBACK TO SAVEPOINT sp;
+INSERT INTO pk_only_upd VALUES (2, 52, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+COMMIT;
+
+-- A conflict with the transaction's own uncommitted insert updates that row,
+-- and its own uncommitted delete frees the key.
+BEGIN;
+INSERT INTO pk_only_upd VALUES (4, 40, 'd', 0);
+INSERT INTO pk_only_upd VALUES (4, 41, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+DELETE FROM pk_only_upd WHERE i = 3;
+INSERT INTO pk_only_upd VALUES (3, 31, 'c', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+COMMIT;
+
+-- The second upsert of a key in one transaction sees the first.
+BEGIN;
+INSERT INTO pk_only_upd VALUES (5, 50, 'e', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+INSERT INTO pk_only_upd VALUES (5, 51, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+COMMIT;
+
+-- Conflict handling under stronger isolation levels.
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+INSERT INTO pk_only_upd VALUES (1, 60, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+INSERT INTO pk_only_upd VALUES (6, 60, 'f', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+COMMIT;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+INSERT INTO pk_only_upd VALUES (1, 70, 'z', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+INSERT INTO pk_only_upd VALUES (7, 70, 'g', 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+COMMIT;
+SELECT * FROM pk_only_upd ORDER BY i;
+
+-- A dropped column before the SET column, and a column added with a default
+-- after the row was written: RETURNING shows the stored default, not the
+-- proposed value.
+CREATE TABLE pk_only_upd_layout (i int PRIMARY KEY, dropped int, j int);
+ALTER TABLE pk_only_upd_layout DROP COLUMN dropped;
+INSERT INTO pk_only_upd_layout VALUES (1, 10);
+ALTER TABLE pk_only_upd_layout ADD COLUMN c int DEFAULT 7;
+INSERT INTO pk_only_upd_layout VALUES (1, 11, 0) ON CONFLICT (i) DO UPDATE SET j = excluded.j RETURNING *;
+
+-- int to oid is a binary-compatible cast, but the two are stored as different
+-- types.
+CREATE TABLE pk_only_upd_oid (i int PRIMARY KEY, o oid, n int);
+INSERT INTO pk_only_upd_oid VALUES (1, 10, 20);
+INSERT INTO pk_only_upd_oid VALUES (1, 0, 5) ON CONFLICT (i) DO UPDATE SET o = excluded.n RETURNING *;
+
+-- A text column with a non-C collation stores the plain text, with no
+-- collation sort key.  Once the column uses the C collation, a stored sort key
+-- would read back as an empty string.
+CREATE TABLE pk_only_upd_coll (i int PRIMARY KEY, w text COLLATE "en-US-x-icu");
+INSERT INTO pk_only_upd_coll VALUES (1, 'a'), (2, 'b');
+INSERT INTO pk_only_upd_coll VALUES (1, 'Hello') ON CONFLICT (i) DO UPDATE SET w = excluded.w;
+INSERT INTO pk_only_upd_coll VALUES (2, 'z') ON CONFLICT (i) DO UPDATE SET w = 'World';
+ALTER TABLE pk_only_upd_coll ALTER COLUMN w TYPE text COLLATE "C";
+SELECT i, w, octet_length(w) FROM pk_only_upd_coll ORDER BY i;
+
+-- A leaf partition named as the target.  The proposed row must satisfy the
+-- leaf's partition constraint.
+CREATE TABLE pk_only_upd_root (i int, p int, j int) PARTITION BY RANGE (p);
+CREATE TABLE pk_only_upd_leaf PARTITION OF pk_only_upd_root (PRIMARY KEY (i)) FOR VALUES FROM (0) TO (10);
+INSERT INTO pk_only_upd_leaf VALUES (1, 5, 10);
+INSERT INTO pk_only_upd_leaf VALUES (1, 5, 11) ON CONFLICT (i) DO UPDATE SET j = excluded.j RETURNING *;
+INSERT INTO pk_only_upd_leaf VALUES (1, 50, 12) ON CONFLICT (i) DO UPDATE SET j = excluded.j;
+SELECT * FROM pk_only_upd_root ORDER BY i;
+
 --- GH-25836
 CREATE TABLE it (i int2 PRIMARY KEY, t text);
 WITH w AS (

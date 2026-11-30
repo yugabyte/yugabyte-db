@@ -1284,12 +1284,34 @@ YbExecInsertAct(ModifyTableContext *context,
 			{
 				if (resultRelInfo->ri_ybUseIocPushdown)
 				{
-					if (!YBCExecuteIocPushdown(resultRelationDesc, slot,
-											   estate, onconflict))
+					YbcPgOnConflictOutcome outcome = YBCExecuteIocPushdown(resultRelInfo, slot,
+										estate, node);
+					if (outcome == YB_PG_ON_CONFLICT_OUTCOME_SKIPPED)
 					{
 						InstrCountTuples2(&mtstate->ps, 1);
 						return NULL;
 					}
+					if (outcome == YB_PG_ON_CONFLICT_OUTCOME_UPDATED)
+					{
+						/*
+						 * DocDB applied the conflict update.  Account for it
+						 * as ExecOnConflictUpdate/ExecUpdate would; the
+						 * eligibility checks rejected every case that needs
+						 * ExecUpdate's other work (constraints, generated
+						 * columns, WCO, indexes, triggers).  RETURNING reads
+						 * the updated row that YBCExecuteIocPushdown fetched
+						 * into oc_ProjSlot.
+						 */
+						InstrCountTuples2(&mtstate->ps, 1);
+						if (canSetTag)
+							(estate->es_processed)++;
+						if (resultRelInfo->ri_projectReturning)
+							result = ExecProcessReturning(resultRelInfo,
+														  resultRelInfo->ri_onConflict->oc_ProjSlot,
+														  planSlot);
+						goto conflict_resolved;
+					}
+					/* INSERTED: continue with the regular post-insert work. */
 				}
 				else
 				{

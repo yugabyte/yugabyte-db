@@ -61,6 +61,8 @@
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "optimizer/plancat.h"
 #include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
 #include "tcop/pquery.h"
@@ -558,17 +560,149 @@ YBCFixTransactionSetting(Relation rel,
 }
 
 /*
- * YB: Execute a single INSERT ... ON CONFLICT DO NOTHING with conflict
- * resolution pushed to DocDB.  Executes the op non-bufferably (required to read
- * the response synchronously).  Returns true if DocDB inserted the row, and
- * false if DocDB skipped it because a conflicting row already existed.
+ * Add the DO UPDATE SET values to the request.  We compute each value here
+ * and send it as a constant, so DocDB does not evaluate any expression.  An
+ * excluded value is read from the proposed row, so an expression in VALUES,
+ * such as nextval(), is not evaluated a second time.
  */
-bool
-YBCExecuteIocPushdown(Relation rel,
+static void
+YbIocAssignConflictSet(YbcPgStatement stmt, Relation rel, ModifyTable *node,
+					   TupleTableSlot *slot)
+{
+	TupleDesc desc = RelationGetDescr(rel);
+	ListCell *lc_tle;
+	ListCell *lc_col;
+
+	Assert(list_length(node->onConflictSet) ==
+		list_length(node->onConflictCols));
+
+	forboth(lc_tle, node->onConflictSet, lc_col, node->onConflictCols)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc_tle);
+		Expr *expr = YbIocStripRelabel(tle->expr);
+		AttrNumber attno = lfirst_int(lc_col);
+		Form_pg_attribute attr = TupleDescAttr(desc, attno - 1);
+		Datum value;
+		bool isnull;
+		Oid collation_id;
+
+		if (IsA(expr, Const))
+		{
+			value = ((Const *) expr)->constvalue;
+			isnull = ((Const *) expr)->constisnull;
+		}
+		else
+		{
+			/* set_plan_references made the excluded Var an INNER_VAR. */
+			Var *var = castNode(Var, expr);
+			Assert(var->varno == INNER_VAR && var->varattno > 0);
+			value = slot_getattr(slot, var->varattno, &isnull);
+		}
+
+		/*
+		 * YbIocDoUpdateCapableRel already falls back in this case.  We
+		 * check it in release builds too, since DocDB does not enforce
+		 * NOT NULL.  Nothing is written yet, so the error is safe.
+		 */
+		if (isnull && attr->attnotnull)
+			elog(ERROR, "null value for NOT NULL column \"%s\" in pushed-down "
+			"ON CONFLICT DO UPDATE", NameStr(attr->attname));
+
+		/*
+		 * Build the value with the target column's type, as
+		 * YBCExecuteUpdate does.  With a RelabelType, the source column can
+		 * have another type, such as int for an oid column.  pggate
+		 * rejects a value whose storage type does not match the column.
+		 */
+		collation_id = YBEncodingCollation(stmt, attno, attr->attcollation);
+
+		HandleYBStatus(YBCPgDmlAssignColumn(stmt, attno,
+										YBCNewConstant(stmt,
+													   attr->atttypid,
+													   collation_id,
+													   value, isnull)));
+	}
+}
+
+/*
+ * Ask DocDB to return every column of the updated row, except dropped ones.
+ * This lets ExecProcessReturning evaluate any RETURNING list, including a
+ * whole-row reference.  Asking for only the referenced columns would need an
+ * expression walk, and that walk would have to stay in sync with everything
+ * RETURNING can reference.
+ */
+static void
+YbIocAppendReturningTargets(YbcPgStatement stmt, Relation rel)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	List	   *refs = NIL;
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+		YbExprColrefDesc *ref;
+
+		if (attr->attisdropped)
+			continue;
+
+		ref = makeNode(YbExprColrefDesc);
+		ref->attno = attr->attnum;
+		ref->typid = attr->atttypid;
+		ref->typmod = attr->atttypmod;
+		ref->collid = attr->attcollation;
+		refs = lappend(refs, ref);
+	}
+
+	YbDmlAppendTargets(refs, stmt);
+}
+
+/*
+ * Fetch the updated row returned by DocDB into oc_ProjSlot.  This slot has
+ * the table's row type, and the pushdown path does not use it for anything
+ * else.  So the caller can run the regular ExecProcessReturning on it.
+ */
+static void
+YbIocFetchUpdatedRow(YbcPgStatement stmt, ResultRelInfo *resultRelInfo)
+{
+	TupleTableSlot *rslot = resultRelInfo->ri_onConflict->oc_ProjSlot;
+	TupleDesc	desc = rslot->tts_tupleDescriptor;
+	YbcPgSysColumns syscols;
+	bool		has_data = false;
+
+	ExecClearTuple(rslot);
+	/* Fetch fills only the requested columns. */
+	memset(rslot->tts_isnull, true, desc->natts * sizeof(bool));
+	HandleYBStatus(YBCPgDmlFetch(stmt, desc->natts,
+								 (uint64_t *) rslot->tts_values,
+								 rslot->tts_isnull, &syscols, &has_data));
+	if (!has_data)
+		elog(ERROR, "no row returned for pushed-down ON CONFLICT DO UPDATE");
+	ExecStoreVirtualTuple(rslot);
+	rslot->tts_tableOid = RelationGetRelid(resultRelInfo->ri_RelationDesc);
+}
+
+/*
+ * Execute a single-row INSERT ... ON CONFLICT DO NOTHING or DO UPDATE with
+ * conflict resolution pushed to DocDB.  Executes the op non-bufferably
+ * (required to read the response synchronously).  Returns INSERTED if DocDB
+ * inserted the row, SKIPPED if it skipped the row because of a conflict
+ * (DO NOTHING), and UPDATED if it updated the conflicting row (DO UPDATE).
+ *
+ * For UPDATED, none of ExecUpdate runs.  This is safe because
+ * YbIsIocPushdownCapableRel already rejected any relation where ExecUpdate
+ * would do more than write the SET values.  With RETURNING, the updated row
+ * is in oc_ProjSlot.
+ */
+YbcPgOnConflictOutcome
+YBCExecuteIocPushdown(ResultRelInfo *resultRelInfo,
 					  TupleTableSlot *slot,
 					  EState *estate,
-					  OnConflictAction onConflictAction)
+					  ModifyTable *node)
 {
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	OnConflictAction onConflictAction = node->onConflictAction;
+	bool		fetch_returning = (onConflictAction == ONCONFLICT_UPDATE &&
+							resultRelInfo->ri_projectReturning != NULL);
 	Oid			dboid = YBCGetDatabaseOid(rel);
 
 	YbcPgTransactionSetting transaction_setting =
@@ -579,10 +713,8 @@ YBCExecuteIocPushdown(Relation rel,
 	transaction_setting = YBCFixTransactionSetting(rel, transaction_setting);
 
 	Assert(!YBRelHasSecondaryIndices(rel));
-
-	if (onConflictAction != ONCONFLICT_NOTHING)
-		elog(ERROR, "unsupported ON CONFLICT action for pushdown: %d",
-			 (int) onConflictAction);
+	Assert(onConflictAction == ONCONFLICT_NOTHING ||
+		onConflictAction == ONCONFLICT_UPDATE);
 
 	MemoryContext oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 	YbcPgStatement insert_stmt = YbNewInsertForDb(dboid, rel, transaction_setting);
@@ -597,15 +729,26 @@ YBCExecuteIocPushdown(Relation rel,
 	HandleYBStatus(YBCPgInsertStmtSetOnConflictAction(insert_stmt,
 													  YbToPgsqlOnConflictAction(onConflictAction)));
 
+	if (onConflictAction == ONCONFLICT_UPDATE)
+		YbIocAssignConflictSet(insert_stmt, rel, node, slot);
+
+	if (fetch_returning)
+		YbIocAppendReturningTargets(insert_stmt, rel);
+
 	/*
 	 * Passing a non-NULL rows_affected_count forces the op non-bufferable
 	 * (see PgApiImpl::DmlExecWriteOp), so the response is available here.
-	 * DocDB reports 1 for an insert and 0 for a skipped duplicate.
+	 * DocDB reports 1 for an insert or an update, and 0 for a skipped
+	 * duplicate.
 	 */
 	YBCExecWriteStmt(insert_stmt, rel, &rows_affected_count);
 	HandleYBStatus(YBCPgDmlGetOnConflictOutcome(insert_stmt, &outcome));
-	YBCPgDeleteStatement(insert_stmt);
 
+	/* Fetch before deleting the statement, which holds the response. */
+	if (outcome == YB_PG_ON_CONFLICT_OUTCOME_UPDATED && fetch_returning)
+		YbIocFetchUpdatedRow(insert_stmt, resultRelInfo);
+
+	YBCPgDeleteStatement(insert_stmt);
 	MemoryContextSwitchTo(oldContext);
 
 	switch (outcome)
@@ -615,12 +758,11 @@ YBCExecuteIocPushdown(Relation rel,
 			 * TODO: Add the row to the foreign key reference cache when tables
 			 * referenced by foreign keys become eligible for pushdown.
 			 */
-			return true;
+			return YB_PG_ON_CONFLICT_OUTCOME_INSERTED;
 		case YB_PG_ON_CONFLICT_OUTCOME_SKIPPED:
-			return false;
+			return YB_PG_ON_CONFLICT_OUTCOME_SKIPPED;
 		case YB_PG_ON_CONFLICT_OUTCOME_UPDATED:
-			elog(ERROR, "unexpected ON CONFLICT DO UPDATE outcome from pushdown");
-			break;
+			return YB_PG_ON_CONFLICT_OUTCOME_UPDATED;
 		case YB_PG_ON_CONFLICT_OUTCOME_UNKNOWN:
 			elog(ERROR, "no ON CONFLICT outcome in pushed-down insert response");
 			break;
@@ -730,6 +872,129 @@ YBCHeapInsert(ResultRelInfo *resultRelInfo,
 }
 
 /*
+ * Return true if no CHECK constraint can reject the updated row.  Only the
+ * SET columns change, so a constraint that reads none of them gives the same
+ * result as it did for the existing row, which passed it.
+ *
+ * This holds only if the constraint is validated and immutable.  The existing
+ * row may violate a NOT VALID constraint, and PostgreSQL still checks it on
+ * update.  A function such as now() can give a different result at update
+ * time.
+ */
+static bool
+YbIocCheckConstraintsUnaffected(Relation rel, Bitmapset *set_attrs,
+								AttrNumber attr_offset)
+{
+	TupleConstr *constr = RelationGetDescr(rel)->constr;
+
+	if (constr == NULL)
+		return true;
+
+	for (int i = 0; i < constr->num_check; i++)
+	{
+		ConstrCheck *check = &constr->check[i];
+		Node *expr;
+		Bitmapset *attrs = NULL;
+
+		if (!check->ccvalid)
+			return false;
+		expr = stringToNode(check->ccbin);
+
+		if (contain_mutable_functions(expr))
+			return false;
+
+		pull_varattnos_min_attr(expr, 1, &attrs, attr_offset + 1);
+		/* A whole-row reference (attno 0) reads every column. */
+		if (bms_is_member(InvalidAttrNumber - attr_offset, attrs) ||
+			bms_overlap(attrs, set_attrs))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Return true if a SET value may be NULL.  For a Const, the check is exact.
+ * A parameter becomes a Const only in a custom plan, which is built for one
+ * execution.  In a generic plan, it stays a Param, which falls back.
+ *
+ * An excluded value comes from the proposed row, which ExecConstraints has
+ * already checked.  So it is not NULL if its source column is NOT NULL.
+ */
+static bool
+YbIocSetValueMaybeNull(TupleDesc desc, Expr *expr)
+{
+	expr = YbIocStripRelabel(expr);
+
+	if (IsA(expr, Const))
+		return ((Const *) expr)->constisnull;
+	return !TupleDescAttr(desc, castNode(Var, expr)->varattno - 1)->attnotnull;
+}
+
+/*
+ * Relation checks for DO UPDATE pushdown.  On a conflict, DocDB only writes
+ * the SET values, and none of ExecUpdate runs.  So fall back if ExecUpdate
+ * would do more for this relation:
+ * - reject the row because of a NOT NULL, CHECK or partition constraint
+ * - update a primary key column, which YB does as a delete plus an insert
+ * - recompute a stored generated column
+ *
+ * Add any new relation check for DO UPDATE here, so they all stay in one
+ * place.
+ */
+static bool
+YbIocDoUpdateCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
+{
+	Relation rel = resultRelInfo->ri_RelationDesc;
+	TupleDesc desc = RelationGetDescr(rel);
+	AttrNumber attr_offset = YBGetFirstLowInvalidAttributeNumber(rel);
+	Bitmapset *set_attrs = NULL;
+	ListCell *lc_tle;
+	ListCell *lc_col;
+
+	Assert(list_length(node->onConflictSet) == list_length(node->onConflictCols));
+	forboth(lc_tle, node->onConflictSet, lc_col, node->onConflictCols)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc_tle);
+		AttrNumber attno = lfirst_int(lc_col);
+
+		/*
+		 * DocDB does not enforce NOT NULL.  We cannot raise the error
+		 * before sending the request either, because PostgreSQL raises it
+		 * only on a conflict, and we know about a conflict only after
+		 * DocDB answers.  So fall back if the value may be NULL.
+		 */
+		if (TupleDescAttr(desc, attno - 1)->attnotnull &&
+			YbIocSetValueMaybeNull(desc, tle->expr))
+			return false;
+
+		set_attrs = bms_add_member(set_attrs, attno - attr_offset);
+	}
+
+	/*
+	 * The SET list can be empty here.  The rewriter drops SET g = DEFAULT
+	 * for a stored generated column, which can leave nothing to assign.
+	 * DocDB rejects a request with no assignments.
+	 */
+	if (bms_is_empty(set_attrs))
+		return false;
+
+	if (bms_overlap(set_attrs, YBGetTablePrimaryKeyBms(rel)))
+		return false;
+
+	if (rel->rd_rel->relispartition &&
+		yb_update_modifies_partition_key(rel, set_attrs))
+		return false;
+
+	if (!YbIocCheckConstraintsUnaffected(rel, set_attrs, attr_offset))
+		return false;
+
+	if (!bms_is_empty(get_dependent_generated_columns(NULL, 0, set_attrs, NULL, rel)))
+		return false;
+
+	return true;
+}
+
+/*
  * Complete the IOC pushdown eligibility check in the executor, where metadata
  * for the opened target relation is available.
  *
@@ -755,9 +1020,14 @@ YbIsIocPushdownCapableRel(ResultRelInfo *resultRelInfo, ModifyTable *node)
 	if (!OidIsValid(pk_oid))
 		return false;
 
-	return (node->arbiterIndexes == NIL ||
-			(list_length(node->arbiterIndexes) == 1 &&
-			 linitial_oid(node->arbiterIndexes) == pk_oid));
+	if (!(node->arbiterIndexes == NIL ||
+		  (list_length(node->arbiterIndexes) == 1 &&
+		   linitial_oid(node->arbiterIndexes) == pk_oid)))
+		return false;
+
+	if (node->onConflictAction == ONCONFLICT_UPDATE)
+		return YbIocDoUpdateCapableRel(resultRelInfo, node);
+	return true;
 }
 
 /*

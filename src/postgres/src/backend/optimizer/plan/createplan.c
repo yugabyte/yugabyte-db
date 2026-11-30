@@ -137,7 +137,6 @@ static SetOp *create_setop_plan(PlannerInfo *root, SetOpPath *best_path,
 static RecursiveUnion *create_recursiveunion_plan(PlannerInfo *root, RecursiveUnionPath *best_path);
 static LockRows *create_lockrows_plan(PlannerInfo *root, LockRowsPath *best_path,
 									  int flags);
-static bool yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs);
 static bool yb_single_row_update_or_delete_path(PlannerInfo *root,
 												ModifyTablePath *path,
 												List **modify_tlist,
@@ -3447,7 +3446,7 @@ yb_target_has_transition_tables(Oid relid, CmdType operation)
  * Leaf table: (v INT, k1 INT, k2 INT)
  * UPDATE leaf SET k1 = 10 WHERE k2 = 1;
  */
-static bool
+bool
 yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs)
 {
 	List	   *ancestors = get_partition_ancestors(RelationGetRelid(leaf_rel));

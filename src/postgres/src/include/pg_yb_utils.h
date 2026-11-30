@@ -566,6 +566,9 @@ extern bool yb_enable_expression_pushdown;
 /* Enables pushing INSERT ON CONFLICT DO NOTHING resolution to DocDB. */
 extern bool yb_enable_ioc_do_nothing_pushdown;
 
+/* Enables pushing INSERT ON CONFLICT DO UPDATE resolution to DocDB. */
+extern bool yb_enable_ioc_do_update_pushdown;
+
 /*
  * Enables distinct pushdown.
  * If true, send supported DISTINCT operations to DocDB
