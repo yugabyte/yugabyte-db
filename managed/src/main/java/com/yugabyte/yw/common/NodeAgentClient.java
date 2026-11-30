@@ -159,6 +159,8 @@ public class NodeAgentClient {
   public static final String NODE_AGENT_SERVICE_CONFIG_FILE = "node_agent/service_config.json";
   public static final int FILE_UPLOAD_CHUNK_SIZE_BYTES = 4096;
   public static final int MAX_TRANSIENT_FAILURES = 2;
+  // Passed as env to the python process so that the JWT is not visible in the process cmdline.
+  public static final String NODE_AGENT_AUTH_TOKEN_ENV = "YB_NODE_AGENT_AUTH_TOKEN";
   // Cap captured node-agent output included in task failures shown in the UI.
   private static final int MAX_ERROR_OUTPUT_CHARS = 4000;
   // Node-agent can stream a single chunk up to ~1MB; cap each stored line.
@@ -730,7 +732,7 @@ public class NodeAgentClient {
   }
 
   public void addNodeAgentClientParams(
-      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> redactedVals) {
+      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> envVars) {
     Duration tokenLifetime = confGetter.getGlobalConf(GlobalConfKeys.nodeAgentTokenLifetime);
     String token = getNodeAgentJWT(nodeAgent, tokenLifetime);
     cmdParams.add("--node_agent_ip");
@@ -741,9 +743,7 @@ public class NodeAgentClient {
     cmdParams.add(nodeAgent.getCaCertFilePath().toString());
     cmdParams.add("--node_agent_home");
     cmdParams.add(nodeAgent.getHome());
-    cmdParams.add("--node_agent_auth_token");
-    cmdParams.add(token);
-    redactedVals.put(token, "REDACTED");
+    envVars.put(NODE_AGENT_AUTH_TOKEN_ENV, token);
   }
 
   /**

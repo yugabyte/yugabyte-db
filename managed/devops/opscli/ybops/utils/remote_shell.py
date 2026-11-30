@@ -15,7 +15,7 @@ import time
 
 from ybops.common.exceptions import YBOpsRecoverableError, YBOpsRuntimeError
 from ybops.utils.ssh import SSHClient
-from ybops.node_agent.rpc import RpcClient
+from ybops.node_agent.rpc import RpcClient, NODE_AGENT_AUTH_TOKEN_ENV
 
 CONNECTION_ATTEMPTS = 5
 CONNECTION_ATTEMPT_DELAY_SEC = 3
@@ -148,7 +148,7 @@ class RemoteShell(object):
       node_agent_ip - Node agent IP.
       node_agent_port - Node agent port.
       node_agent_cert_path - Path to node agent cert.
-      node_agent_auth_token - JWT to authenticate the client.
+      The JWT to authenticate the client is read from the YB_NODE_AGENT_AUTH_TOKEN env var.
 
     """
 
@@ -297,7 +297,7 @@ class _RpcRemoteShell(object):
             "ip": connect_options.get("node_agent_ip"),
             "port": connect_options.get("node_agent_port"),
             "cert_path": connect_options.get("node_agent_cert_path"),
-            "auth_token": connect_options.get("node_agent_auth_token"),
+            "auth_token": os.environ.get(NODE_AGENT_AUTH_TOKEN_ENV),
         }
         self.client = RpcClient(client_connect_options)
         self.client.connect()
