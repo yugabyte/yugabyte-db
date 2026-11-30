@@ -128,7 +128,6 @@ enum {
 #define HLL_AGGREGATE_COUNT 6
 
 static Oid hllAggregateArray[HLL_AGGREGATE_COUNT];
-static bool aggregateValuesInitialized = false;
 
 bool ForceGroupAgg = false;
 
@@ -204,12 +203,6 @@ hll_aggregation_restriction_hook(PlannerInfo *root, UpperRelationKind stage,
 		return;
 	}
 
-	/* If we have the extension, that means we also have aggregations */
-	if (!aggregateValuesInitialized)
-	{
-		InitializeHllAggregateOids();
-	}
-
 	/*
 	 *  If the client force the group agg, maximize the cost of the path with
 	 *  the hash agg to force planner to choose group agg instead.
@@ -219,6 +212,13 @@ hll_aggregation_restriction_hook(PlannerInfo *root, UpperRelationKind stage,
 		if (stage == UPPERREL_GROUP_AGG || stage == UPPERREL_FINAL)
 		{
 			ListCell *pathCell = list_head(output_rel->pathlist);
+			/*
+			 * YB: Look the OIDs up on every use instead of caching them per
+			 * backend: extension upgrades (2.14 -> 2.15) recreate the
+			 * aggregates, and connection manager reuses backends across
+			 * sessions, so a cached copy can be stale.
+			 */
+			InitializeHllAggregateOids();
 			foreach(pathCell, output_rel->pathlist)
 			{
 				Path *path = (Path *) lfirst(pathCell);
@@ -256,8 +256,6 @@ InitializeHllAggregateOids()
 		aggregateOid = FunctionOid(hllSchemaName, aggregateName, addAggArgumentCounter, true);
 		hllAggregateArray[addAggArgumentCounter] = aggregateOid;
 	}
-
-	aggregateValuesInitialized = true;
 }
 
 /*
@@ -423,7 +421,13 @@ RegisterConfigVariables(void)
 		&ForceGroupAgg,
 		false,
 		PGC_USERSET,
-		0,
+		/*
+		 * YB: Only a backend that loaded hll has the planner hook, so pin a
+		 * Connection Manager session that sets this to one such backend.
+		 * Setting it as a placeholder before hll loads pins the session once
+		 * hll loads and reapplies the session value.
+		 */
+		GUC_YB_CONN_MGR_STICKY,
 		NULL, NULL, NULL);
 }
 
