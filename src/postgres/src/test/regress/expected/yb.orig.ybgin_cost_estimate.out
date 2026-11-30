@@ -99,12 +99,14 @@ EXPLAIN (costs off) /*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT 
 CREATE INDEX NONCONCURRENTLY idx_partial ON arrays
     USING ybgin (a)
     WHERE a <@ '{1}' or a @> '{}' or a is null;
+\set Q1 '/*+IndexScan(arrays idx_partial)*/'
+\set Q2 '/*+IndexScan(arrays idx_partial) SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/'
 -- GIN_SEARCH_MODE_INCLUDE_EMPTY
 \set query ':explain :Q SELECT * FROM arrays WHERE a <@ ''{1}'';'
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (costs off)  SELECT * FROM arrays WHERE a <@ '{1}';
+EXPLAIN (costs off) /*+IndexScan(arrays idx_partial)*/ SELECT * FROM arrays WHERE a <@ '{1}';
             QUERY PLAN             
 -----------------------------------
  Seq Scan on arrays
@@ -112,10 +114,10 @@ EXPLAIN (costs off)  SELECT * FROM arrays WHERE a <@ '{1}';
    Filter: (a <@ '{1}'::integer[])
 (3 rows)
 
-EXPLAIN (costs off) /*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT * FROM arrays WHERE a <@ '{1}';
-               QUERY PLAN                
------------------------------------------
- Index Scan using arrays_a_idx on arrays
+EXPLAIN (costs off) /*+IndexScan(arrays idx_partial) SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT * FROM arrays WHERE a <@ '{1}';
+               QUERY PLAN               
+----------------------------------------
+ Index Scan using idx_partial on arrays
    Index Cond: (a <@ '{1}'::integer[])
 (2 rows)
 
@@ -124,7 +126,7 @@ EXPLAIN (costs off) /*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT 
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (costs off)  SELECT * FROM arrays WHERE a @> '{}';
+EXPLAIN (costs off) /*+IndexScan(arrays idx_partial)*/ SELECT * FROM arrays WHERE a @> '{}';
             QUERY PLAN            
 ----------------------------------
  Seq Scan on arrays
@@ -132,10 +134,10 @@ EXPLAIN (costs off)  SELECT * FROM arrays WHERE a @> '{}';
    Filter: (a @> '{}'::integer[])
 (3 rows)
 
-EXPLAIN (costs off) /*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT * FROM arrays WHERE a @> '{}';
-               QUERY PLAN                
------------------------------------------
- Index Scan using arrays_a_idx on arrays
+EXPLAIN (costs off) /*+IndexScan(arrays idx_partial) SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT * FROM arrays WHERE a @> '{}';
+               QUERY PLAN               
+----------------------------------------
+ Index Scan using idx_partial on arrays
    Index Cond: (a @> '{}'::integer[])
 (2 rows)
 
@@ -144,7 +146,7 @@ EXPLAIN (costs off) /*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT 
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (costs off)  SELECT * FROM arrays WHERE a is null;
+EXPLAIN (costs off) /*+IndexScan(arrays idx_partial)*/ SELECT * FROM arrays WHERE a is null;
           QUERY PLAN           
 -------------------------------
  Seq Scan on arrays
@@ -152,7 +154,7 @@ EXPLAIN (costs off)  SELECT * FROM arrays WHERE a is null;
    Storage Filter: (a IS NULL)
 (3 rows)
 
-EXPLAIN (costs off) /*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT * FROM arrays WHERE a is null;
+EXPLAIN (costs off) /*+IndexScan(arrays idx_partial) SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT * FROM arrays WHERE a is null;
                QUERY PLAN               
 ----------------------------------------
  Index Scan using idx_partial on arrays
@@ -160,6 +162,8 @@ EXPLAIN (costs off) /*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/ SELECT 
 (2 rows)
 
 -- Cleanup
+\set Q1
+\set Q2 '/*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/'
 DROP INDEX idx_partial;
 -- multiple required scan entries
 -- TODO(jason): this kind of query is hard to detect during cost estimation.

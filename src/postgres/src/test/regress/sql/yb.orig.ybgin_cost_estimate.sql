@@ -39,6 +39,8 @@ SHOW yb_test_ybgin_unsupported_disabled_nodes;
 CREATE INDEX NONCONCURRENTLY idx_partial ON arrays
     USING ybgin (a)
     WHERE a <@ '{1}' or a @> '{}' or a is null;
+\set Q1 '/*+IndexScan(arrays idx_partial)*/'
+\set Q2 '/*+IndexScan(arrays idx_partial) SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/'
 -- GIN_SEARCH_MODE_INCLUDE_EMPTY
 \set query ':explain :Q SELECT * FROM arrays WHERE a <@ ''{1}'';'
 \i :run_query
@@ -49,6 +51,8 @@ CREATE INDEX NONCONCURRENTLY idx_partial ON arrays
 \set query ':explain :Q SELECT * FROM arrays WHERE a is null;'
 \i :run_query
 -- Cleanup
+\set Q1
+\set Q2 '/*+SET(yb_test_ybgin_unsupported_disabled_nodes 0)*/'
 DROP INDEX idx_partial;
 -- multiple required scan entries
 -- TODO(jason): this kind of query is hard to detect during cost estimation.
