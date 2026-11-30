@@ -85,6 +85,13 @@ void CatalogManagerCdcBgTasks::Shutdown() {
   task_.reset();
 }
 
+void CatalogManagerCdcBgTasks::Wake() {
+  if (task_) {
+    // Fails only when the task is shutting down, and then there is nothing left to run.
+    (void)task_->Wake();
+  }
+}
+
 void CatalogManagerCdcBgTasks::RunOnceAsLeader(const LeaderEpoch& epoch) {
   LongOperationTracker long_operation_tracker(
       "CatalogManagerCdcBgTasks::RunOnceAsLeader",
