@@ -114,6 +114,8 @@ RUN $yum_install -y \
     && if [[ "$(uname -m)" == "x86_64" ]]; then \
       pip3 install --upgrade psutil; \
     fi \
+    # Nothing uses pip after this point. This removes the upgraded copy in /usr/local.
+    && python3 -m pip uninstall -y pip \
     && rm -rf /usr/share/python3-wheels/pip-9.0.3-py2.py3-none-any.whl \
     && rm -rf ~/.cache \
     && yum clean all && rm -rf /var/cache/yum
