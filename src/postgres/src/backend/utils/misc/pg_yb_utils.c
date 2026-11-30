@@ -1252,7 +1252,10 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			/*
 			 * This calls EnableQueryId(), which Connection Manager relies on:
 			 * it replays pg_hint_plan.enable_hint_table without running its
-			 * check hook, the other place that would call it.
+			 * check hook, the other place that would call it. That does
+			 * nothing when compute_query_id is off at backend start, so a
+			 * client that later sets it to auto and enables the hint table
+			 * gets no table hints after replay.
 			 */
 			YbQpmInit();
 		}
