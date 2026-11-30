@@ -106,17 +106,20 @@ LogicalOutputWrite(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xi
 static Datum
 pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool binary)
 {
-	if (IsYugaByteEnabled() && !yb_enable_replication_slot_query_api)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("getting logical slot changes is unavailable"),
-				 errdetail("yb_enable_replication_slot_query_api is false.")));
+	if (IsYugaByteEnabled())
+	{
+		if (!yb_enable_replication_slot_query_api)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("getting logical slot changes is unavailable"),
+					 errdetail("yb_enable_replication_slot_query_api is false.")));
 
-	if (IsYugaByteEnabled() && !YBCUsingObjectLocksGloballyForCurrentTxn())
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("getting logical slot changes is unavailable"),
-				 errdetail("The current transaction does not use global object locks.")));
+		if (!YBCUsingObjectLocksGloballyForCurrentTxn())
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("getting logical slot changes is unavailable"),
+					 errdetail("The current transaction does not use global object locks.")));
+	}
 
 	Name		name;
 	XLogRecPtr	upto_lsn;
