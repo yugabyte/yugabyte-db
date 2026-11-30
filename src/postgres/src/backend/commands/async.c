@@ -855,9 +855,8 @@ static void ybInsertPendingNotifiesToTable(void);
 static void ybCreateNotifsReplicationSlot(void);
 static void ybStartNotifsPollerBgWorker(void);
 static void ybCleanupListenState(void);
-static void ybRemoveStaleListenerEntries(void);
-static BackgroundWorkerHandle *ybShmemNotifsPollerBgwHandle(bool *found);
-static YbNotifsPollerShmemData *ybShmemNotifsPollerData(bool *found);
+static BackgroundWorkerHandle *ybShmemNotifsPollerBgwHandle(void);
+static YbNotifsPollerShmemData *ybShmemNotifsPollerData(void);
 
 /*
  * YB: requested at startup, not created on demand, because the postmaster
@@ -1733,9 +1732,6 @@ BecomeRegisteredListener(void)
 	if (Trace_notify)
 		elog(DEBUG1, "BecomeRegisteredListener(%d)", MyProcPid);
 
-	if (IsYugaByteEnabled())
-		ybRemoveStaleListenerEntries();
-
 	/*
 	 * Before registering, make sure we will unlisten before dying. (Note:
 	 * this action does not get undone if we abort later.)
@@ -1775,14 +1771,7 @@ BecomeRegisteredListener(void)
 
 	if (!ybIsFirstListenerOnNode)
 	{
-		static YbNotifsPollerShmemData *poller_data = NULL;
-
-		if (poller_data == NULL)
-		{
-			bool		found;
-
-			poller_data = ybShmemNotifsPollerData(&found);
-		}
+		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData();
 
 		if (poller_data->has_runtime_error)
 		{
@@ -1797,8 +1786,7 @@ BecomeRegisteredListener(void)
 	}
 	else
 	{
-		bool		found;
-		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData();
 
 		/*
 		 * This listener starts a new poller, with a new id. Reset what the
@@ -1831,8 +1819,7 @@ BecomeRegisteredListener(void)
 	 */
 	if (IsYugaByteEnabled())
 	{
-		bool		found;
-		TimestampTz poller_id = ybShmemNotifsPollerData(&found)->poller_id;
+		TimestampTz poller_id = ybShmemNotifsPollerData()->poller_id;
 
 		max = head;
 		if (ybListenerQueueScanCurrentXactState.poller_id != poller_id)
@@ -2355,16 +2342,6 @@ YbCleanupListenStateForProc(PGPROC *proc)
 	/* Mark our entry as invalid */
 	QUEUE_BACKEND_PID(procNumber) = InvalidPid;
 	QUEUE_BACKEND_DBOID(procNumber) = InvalidOid;
-	QUEUE_BACKEND_WAKEUP_PENDING(procNumber) = false;
-	QUEUE_BACKEND_IS_ADVANCING(procNumber) = false;
-
-	/*
-	 * NOTE: The postmaster cannot attach to DSA, so the proc's
-	 * globalChannelTable entries stay. SignalBackends() skips them, and the
-	 * next listener with this ProcNumber removes them; see
-	 * ybRemoveStaleListenerEntries().
-	 */
-
 	/* and remove it from the list */
 	if (QUEUE_FIRST_LISTENER == procNumber)
 		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(procNumber);
@@ -2409,8 +2386,7 @@ ybCleanupListenState(void)
 		return;
 
 	bool		amPostmaster = MyProcPid == PostmasterPid;
-	bool		found;
-	YbNotifsPollerShmemData *yb_poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *yb_poller_data = ybShmemNotifsPollerData();
 
 	/*
 	 * Any poller still around is now stale. It is terminated here if its
@@ -2419,12 +2395,10 @@ ybCleanupListenState(void)
 	 */
 	yb_poller_data->poller_id = 0;
 
-	if (found && yb_poller_data->has_bgw_handle)
+	if (yb_poller_data->has_bgw_handle)
 	{
-		BackgroundWorkerHandle *shm_handle =
-			ybShmemNotifsPollerBgwHandle(&found);
+		BackgroundWorkerHandle *shm_handle = ybShmemNotifsPollerBgwHandle();
 
-		Assert(found);
 		TerminateBackgroundWorker(shm_handle);
 		if (amPostmaster)
 			BackgroundWorkerStateChange(false);
@@ -2859,10 +2833,6 @@ SignalBackends(void)
 
 			if (QUEUE_POS_EQUAL(pos, QUEUE_HEAD))
 				continue;		/* it's fully caught up already */
-
-			/* YB: left by a killed listener; see YbCleanupListenStateForProc */
-			if (IsYugaByteEnabled() && pid == InvalidPid)
-				continue;
 
 			Assert(pid != InvalidPid);
 
@@ -3660,14 +3630,7 @@ ProcessIncomingNotify(bool flush)
 
 	if (IsYugaByteEnabled())
 	{
-		static YbNotifsPollerShmemData *poller_data = NULL;
-
-		if (poller_data == NULL)
-		{
-			bool		found;
-
-			poller_data = ybShmemNotifsPollerData(&found);
-		}
+		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData();
 
 		if (poller_data->has_runtime_error)
 			ereport(FATAL,
@@ -4050,8 +4013,7 @@ ybStartNotifsPollerBgWorker(void)
 	BackgroundWorkerHandle *shm_handle;
 	BgwHandleStatus status;
 	pid_t		pid;
-	bool		found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData();
 
 	memset(&worker, 0, sizeof(worker));
 	sprintf(worker.bgw_name, "notifications poller");
@@ -4077,7 +4039,7 @@ ybStartNotifsPollerBgWorker(void)
 	 * registration, so it is valid before the worker starts and across its
 	 * restarts.
 	 */
-	shm_handle = ybShmemNotifsPollerBgwHandle(&found);
+	shm_handle = ybShmemNotifsPollerBgwHandle();
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	memcpy(shm_handle, local_handle, YbBackgroundWorkerHandleSize());
 	poller_data->has_bgw_handle = true;
@@ -4120,54 +4082,15 @@ ybStartNotifsPollerBgWorker(void)
 	pfree(local_handle);
 }
 
-/*
- * Remove the globalChannelTable entries a killed listener left for
- * MyProcNumber. Without this, this backend inherits the killed listener's
- * listening=true entries and skips ybOnListenCommit() for those channels.
- * Derived from CleanupListenersOnExit(), but covers every database.
- */
-static void
-ybRemoveStaleListenerEntries(void)
-{
-	dshash_seq_status status;
-	GlobalChannelEntry *entry;
-
-	dshash_seq_init(&status, globalChannelTable, true);
-	while ((entry = dshash_seq_next(&status)) != NULL)
-	{
-		ListenerEntry *listeners = (ListenerEntry *)
-			dsa_get_address(globalChannelDSA, entry->listenersArray);
-
-		for (int i = 0; i < entry->numListeners; i++)
-		{
-			if (listeners[i].procNo != MyProcNumber)
-				continue;
-			entry->numListeners--;
-			if (i < entry->numListeners)
-				memmove(&listeners[i], &listeners[i + 1],
-						sizeof(ListenerEntry) * (entry->numListeners - i));
-			if (entry->numListeners == 0)
-			{
-				dsa_free(globalChannelDSA, entry->listenersArray);
-				dshash_delete_current(&status);
-			}
-			break;
-		}
-	}
-	dshash_seq_term(&status);
-}
-
 static BackgroundWorkerHandle *
-ybShmemNotifsPollerBgwHandle(bool *found)
+ybShmemNotifsPollerBgwHandle(void)
 {
-	*found = true;
 	return ybNotifsPollerBgwHandleShmem;
 }
 
 static YbNotifsPollerShmemData *
-ybShmemNotifsPollerData(bool *found)
+ybShmemNotifsPollerData(void)
 {
-	*found = true;
 	return ybNotifsPollerShmem;
 }
 
@@ -4214,14 +4137,7 @@ ybNotifsPublications()
 static bool
 ybIsStaleNotifsPoller(void)
 {
-	static YbNotifsPollerShmemData *poller_data = NULL;
-
-	if (poller_data == NULL)
-	{
-		bool		found;
-
-		poller_data = ybShmemNotifsPollerData(&found);
-	}
+	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData();
 
 	Assert(LWLockHeldByMe(NotifyQueueLock));
 	return poller_data->poller_id != ybNotifsPollerId;
@@ -4245,8 +4161,7 @@ ybExitStaleNotifsPoller(const char *detail)
 static void
 ybNotifsPollerInit(void)
 {
-	bool		shmem_found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&shmem_found);
+	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData();
 	List	   *publications = NIL;
 	MemoryContext caller_context = CurrentMemoryContext;
 
@@ -4323,8 +4238,7 @@ ybNotifsPollerLoop()
 {
 	YbVirtualWalRecord *record;
 	List	   *publications = ybNotifsPublications();
-	bool		shmem_found;
-	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&shmem_found);
+	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData();
 
 	for (;;)
 	{
