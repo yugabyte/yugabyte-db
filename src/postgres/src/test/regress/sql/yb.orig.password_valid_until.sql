@@ -282,6 +282,28 @@ ALTER ROLE regress_pw_target VALID UNTIL 'infinity';
 ALTER ROLE regress_pw_target PASSWORD 'secret4';
 SELECT rolvaliduntil FROM pg_authid WHERE rolname = 'regress_pw_target';
 
+-- This session's policy (20d) is not used either when this session acts as
+-- regress_pw_target through SET SESSION AUTHORIZATION or a SECURITY DEFINER
+-- function: that policy was loaded for the role that logged in.
+ALTER ROLE regress_pw_target SET yb_password_validity = '30d';
+ALTER ROLE regress_pw_target VALID UNTIL 'infinity';
+SET SESSION AUTHORIZATION regress_pw_target;
+ALTER ROLE regress_pw_target PASSWORD 'secret4a';
+RESET SESSION AUTHORIZATION;
+SELECT rolvaliduntil BETWEEN now() + interval '29 days'
+                         AND now() + interval '31 days' AS expires_in_30_days
+  FROM pg_authid WHERE rolname = 'regress_pw_target';
+CREATE FUNCTION regress_pw_change_password() RETURNS void
+  LANGUAGE plpgsql SECURITY DEFINER
+  AS $$ BEGIN ALTER ROLE regress_pw_target PASSWORD 'secret4b'; END $$;
+ALTER FUNCTION regress_pw_change_password() OWNER TO regress_pw_target;
+ALTER ROLE regress_pw_target VALID UNTIL 'infinity';
+SELECT regress_pw_change_password();
+SELECT rolvaliduntil BETWEEN now() + interval '29 days'
+                         AND now() + interval '31 days' AS expires_in_30_days
+  FROM pg_authid WHERE rolname = 'regress_pw_target';
+DROP FUNCTION regress_pw_change_password();
+
 -- A role without a policy of its own gets ALTER ROLE ALL SET, and so does a
 -- new role.
 ALTER ROLE regress_pw_target RESET yb_password_validity;

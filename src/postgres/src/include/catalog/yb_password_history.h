@@ -17,10 +17,10 @@ extern void YbCheckPreHashedPasswordAllowed(const char *password, Oid roleid);
 
 /*
  * Rejects the candidate if it matches a still-protected history secret, then
- * records the new secret and prunes entries outside both reuse windows.
- * enforce_reuse false is an admin reset or CREATE ROLE: this session's
- * windows are not the target's, so the target's are resolved from pg_db_role_setting and used to
- * record and prune, and no reuse check runs. Returns true when history was
+ * records the new secret and prunes entries outside both reuse windows
+ * (reuse_max, reuse_time_mins).  enforce_reuse false is an admin reset or
+ * CREATE ROLE: the caller passes the target's windows instead of this
+ * session's, and no reuse check runs. Returns true when history was
  * modified. The caller must write the role's pg_authid row in that same
  * transaction: nothing here locks history against a concurrent password
  * change, and that row conflict is what serializes two of them. A false
@@ -29,7 +29,8 @@ extern void YbCheckPreHashedPasswordAllowed(const char *password, Oid roleid);
 extern bool YbApplyPasswordHistory(Oid roleid, const char *rolename,
 								   const char *password,
 								   const char *shadow_pass,
-								   bool enforce_reuse);
+								   bool enforce_reuse, int reuse_max,
+								   int reuse_time_mins);
 
 /*
  * Removes any pg_yb_password_history row for the given role.  Called from
@@ -37,11 +38,5 @@ extern bool YbApplyPasswordHistory(Oid roleid, const char *rolename,
  * catalog is absent or the role had no history).
  */
 extern int	YbDeletePasswordHistory(Oid roleid);
-
-/*
- * Returns the yb_password_validity, in minutes, that applies to roleid: its
- * own value, else ALTER ROLE ALL SET, else ysql_pg.conf, else the default.
- */
-extern int	YbRolePasswordValidity(Oid roleid);
 
 #endif							/* YB_PASSWORD_HISTORY_H */

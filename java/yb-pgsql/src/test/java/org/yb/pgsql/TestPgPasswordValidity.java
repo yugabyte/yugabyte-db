@@ -14,14 +14,20 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashMap;
 import java.util.Map;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.minicluster.MiniYBDaemon;
 
 /**
  * yb_password_validity cases that need a value in the configuration file (ysql_pg_conf_csv). The
@@ -75,6 +81,57 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
     }
   }
 
+  /** ALTER ROLE ALL SET comes before the file's value for a role without a setting of its own. */
+  @Test
+  public void testAllRolesValueBeforeConfigFile() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE ROLE pv_all_target LOGIN");
+      stmt.execute("ALTER ROLE ALL SET yb_password_validity = '30d'");
+      try {
+        stmt.execute("ALTER ROLE pv_all_target PASSWORD 'secret'");
+        assertEquals("30 days", expiry(stmt, "pv_all_target"));
+      } finally {
+        stmt.execute("ALTER ROLE ALL RESET yb_password_validity");
+      }
+    }
+  }
+
+  /**
+   * If the file has an error, setting the password of a role without a setting of its own fails
+   * and writes nothing, instead of using a value the file may not hold.
+   */
+  @Test
+  public void testConfigFileError() throws Exception {
+    String before;
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE ROLE pv_err_admin LOGIN CREATEROLE");
+      stmt.execute("ALTER ROLE pv_err_admin SET yb_password_validity = 0");
+      stmt.execute("CREATE ROLE pv_err_target LOGIN PASSWORD 'secret'");
+      before = passwordAndExpiry(stmt, "pv_err_target");
+    }
+
+    // An unknown parameter makes the file unreadable.
+    Map<Path, byte[]> saved = new HashMap<>();
+    for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
+      Path conf = Paths.get(ts.getDataDirPath(), "pg_data", "ysql_pg.conf");
+      saved.put(conf, Files.readAllBytes(conf));
+      Files.write(conf, "yb_no_such_parameter = 1\n".getBytes(), StandardOpenOption.APPEND);
+    }
+    try (Connection admin = getConnectionBuilder().withUser("pv_err_admin").connect();
+         Statement stmt = admin.createStatement()) {
+      runInvalidQuery(stmt, "ALTER ROLE pv_err_target PASSWORD 'secret2'",
+          "could not read parameter \"yb_password_validity\"");
+    } finally {
+      for (Map.Entry<Path, byte[]> entry : saved.entrySet()) {
+        Files.write(entry.getKey(), entry.getValue());
+      }
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      assertEquals(before, passwordAndExpiry(stmt, "pv_err_target"));
+    }
+  }
+
   private static String showValidity(Statement stmt) throws SQLException {
     return getSingleRow(stmt, "SHOW yb_password_validity").getString(0);
   }
@@ -89,6 +146,12 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
         " WHEN isfinite(rolvaliduntil)" +
         " THEN round(extract(epoch FROM rolvaliduntil - now()) / 86400) || ' days'" +
         " ELSE rolvaliduntil::text END" +
+        " FROM pg_authid WHERE rolname = '" + role + "'").getString(0);
+  }
+
+  private static String passwordAndExpiry(Statement stmt, String role) throws SQLException {
+    return getSingleRow(stmt,
+        "SELECT rolpassword || ' ' || coalesce(rolvaliduntil::text, 'none')" +
         " FROM pg_authid WHERE rolname = '" + role + "'").getString(0);
   }
 }

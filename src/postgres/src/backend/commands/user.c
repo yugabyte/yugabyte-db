@@ -67,6 +67,133 @@ static void DelRoleMems(const char *rolename, Oid roleid,
 						bool admin_opt);
 
 /*
+ * Look up name in the role-wide pg_db_role_setting row for roleid
+ * (InvalidOid for ALTER ROLE ALL SET).
+ */
+static bool
+yb_scan_db_role_setting(Relation settings, Oid roleid, const char *name,
+						int flags, int *result)
+{
+	ScanKeyData keys[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		found = false;
+
+	ScanKeyInit(&keys[0], Anum_pg_db_role_setting_setdatabase,
+				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(InvalidOid));
+	ScanKeyInit(&keys[1], Anum_pg_db_role_setting_setrole,
+				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(roleid));
+	scan = systable_beginscan(settings, DbRoleSettingDatidRolidIndexId, true,
+							  NULL, 2, keys);
+
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		config = heap_getattr(tuple, Anum_pg_db_role_setting_setconfig,
+										  RelationGetDescr(settings), &isnull);
+		Datum	   *elems;
+		int			nelems;
+
+		if (!isnull)
+		{
+			deconstruct_array(DatumGetArrayTypeP(config), TEXTOID, -1, false,
+							  TYPALIGN_INT, &elems, NULL, &nelems);
+			for (int i = 0; i < nelems && !found; i++)
+			{
+				char	   *item = TextDatumGetCString(elems[i]);
+				char	   *itemname;
+				char	   *itemvalue;
+
+				/* ParseLongOption() mallocs both strings. */
+				ParseLongOption(item, &itemname, &itemvalue);
+				if (itemvalue && pg_strcasecmp(itemname, name) == 0)
+					found = parse_int(itemvalue, result, flags, NULL);
+				free(itemname);
+				free(itemvalue);
+				pfree(item);
+			}
+		}
+	}
+
+	systable_endscan(scan);
+	return found;
+}
+
+/*
+ * Given roleid, a setting name, flags (the setting's unit, e.g.
+ * GUC_UNIT_MIN), and this session's value of the setting, return the role's
+ * value of that integer setting.
+ * Check these in order, and return the first one that is set:
+ * 1. the role's own value (ALTER ROLE <role> SET)
+ * 2. the value for all roles (ALTER ROLE ALL SET)
+ * 3. the value in ysql_pg.conf
+ * 4. the default value
+ *
+ * E.g. after ALTER ROLE app_user SET yb_password_validity = '20d',
+ * yb_role_setting(app_user's OID, "yb_password_validity", GUC_UNIT_MIN,
+ * yb_password_validity) returns 28800 (20 days in minutes).
+ */
+static int
+yb_role_setting(Oid roleid, const char *name, int flags, int session_value)
+{
+	Relation	settings = table_open(DbRoleSettingRelationId, AccessShareLock);
+	int			result;
+
+	/* Check the role's specific settings */
+	if (OidIsValid(roleid) &&
+		yb_scan_db_role_setting(settings, roleid, name, flags, &result))
+	{
+		table_close(settings, AccessShareLock);
+		return result;
+	}
+
+	/* Check settings common to all roles. */
+	if (yb_scan_db_role_setting(settings, InvalidOid, name, flags, &result))
+	{
+		table_close(settings, AccessShareLock);
+		return result;
+	}
+
+	table_close(settings, AccessShareLock);
+
+	/*
+	 * Use this session's in-memory value if it is the default or came from
+	 * the config file or ARGV.  Otherwise it is probably session specific
+	 * (from an ALTER ROLE or ALTER DATABASE setting, or SET), so read the
+	 * config file.
+	 */
+	if (YbGetConfigOptionSource(name) <= PGC_S_ARGV)
+		return session_value;
+
+	/* Return the value from the config file, falling back to its default */
+	return YbGetConfigFileIntValue(name);
+}
+
+/*
+ * Given roleid, the role whose password is being set, return the reuse
+ * windows that apply to its password history.
+ */
+static void
+yb_role_reuse_windows(Oid roleid, int *reuse_max, int *reuse_time_mins)
+{
+	/* This session's values were loaded for the role that logged in. */
+	if (roleid == GetAuthenticatedUserId())
+	{
+		*reuse_max = yb_password_reuse_history;
+		*reuse_time_mins = yb_password_reuse_interval;
+	}
+	else
+	{
+		*reuse_max = yb_role_setting(roleid, "yb_password_reuse_history", 0,
+									 yb_password_reuse_history);
+		*reuse_time_mins = yb_role_setting(roleid,
+										   "yb_password_reuse_interval",
+										   GUC_UNIT_MIN,
+										   yb_password_reuse_interval);
+	}
+}
+
+/*
  * YB: Compute the pg_authid.rolvaliduntil implied by the yb_password_validity
  * policy for a password that is being stored right now for roleid
  * (InvalidOid for a role being created).
@@ -85,7 +212,8 @@ YbComputePasswordValidUntil(Oid roleid, bool has_valid_until_clause,
 	if (roleid == GetAuthenticatedUserId())
 		validity = yb_password_validity;
 	else
-		validity = YbRolePasswordValidity(roleid);
+		validity = yb_role_setting(roleid, "yb_password_validity",
+								   GUC_UNIT_MIN, yb_password_validity);
 	if (validity == 0)
 		return false;
 
@@ -501,8 +629,14 @@ CreateRole(ParseState *pstate, CreateRoleStmt *stmt)
 	 * recorded at all.
 	 */
 	if (shadow_pass)
+	{
+		int			reuse_max;
+		int			reuse_time_mins;
+
+		yb_role_reuse_windows(roleid, &reuse_max, &reuse_time_mins);
 		(void) YbApplyPasswordHistory(roleid, stmt->role, password, shadow_pass,
-									  false);
+									  false, reuse_max, reuse_time_mins);
+	}
 
 	/*
 	 * Insert new record in the pg_authid table
@@ -1043,10 +1177,17 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 		!yb_enable_nop_alter_role_optimization ||
 		!YbIsPgAuthTupleEqual(pg_authid_dsc, tuple, new_tuple);
 
-	if (yb_shadow_pass &&
-		YbApplyPasswordHistory(roleid, rolename, password, yb_shadow_pass,
-							   roleid == GetAuthenticatedUserId()))
-		yb_update_authid = true;
+	if (yb_shadow_pass)
+	{
+		int			reuse_max;
+		int			reuse_time_mins;
+
+		yb_role_reuse_windows(roleid, &reuse_max, &reuse_time_mins);
+		if (YbApplyPasswordHistory(roleid, rolename, password, yb_shadow_pass,
+								   roleid == GetAuthenticatedUserId(),
+								   reuse_max, reuse_time_mins))
+			yb_update_authid = true;
+	}
 
 	if (yb_update_authid)
 		CatalogTupleUpdate(pg_authid_rel, &tuple->t_self, new_tuple);

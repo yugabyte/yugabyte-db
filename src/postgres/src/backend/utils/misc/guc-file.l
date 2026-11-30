@@ -211,7 +211,8 @@ YbValidateConfigFile(const char *config_file)
 /*
  * Given the name of an integer parameter, return its value in ysql_pg.conf,
  * read the way the pg_file_settings view reads it, or its default if the file
- * does not set it or has an error.
+ * does not set it.  If the file has errors and no valid value for it, error
+ * out rather than guess.
  */
 int
 YbGetConfigFileIntValue(const char *name)
@@ -220,24 +221,33 @@ YbGetConfigFileIntValue(const char *name)
 	struct config_int *conf = (struct config_int *) record;
 	ConfigVariable *head;
 	ConfigVariable *item;
+	StringInfoData errbuf;
+	bool		found = false;
 	int			result;
 
 	Assert(record->vartype == PGC_INT);
 
-	/* No ALTER ROLE or ALTER DATABASE setting replaced this session's value. */
-	if (record->source <= PGC_S_ARGV)
-		return *conf->variable;
-
 	result = conf->boot_val;
+	/* Log the file's errors, with their line numbers. */
 	head = ProcessConfigFileInternal(NULL /* yb_config_file */ , PGC_SIGHUP,
-									 false /* applySettings */ , DEBUG3);
+									 false /* applySettings */ , LOG);
+	initStringInfo(&errbuf);
 	for (item = head; item; item = item->next)
 	{
 		/* Applied: the last entry for this name, and its value is valid. */
 		if (item->applied && guc_name_compare(item->name, record->name) == 0)
-			(void) parse_int(item->value, &result, record->flags, NULL);
+			found = parse_int(item->value, &result, record->flags, NULL);
+		if (item->errmsg)
+			appendStringInfo(&errbuf, "%s\n", item->errmsg);
 	}
 	FreeConfigVariables(head);
+
+	if (!found && errbuf.len > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIG_FILE_ERROR),
+				 errmsg("could not read parameter \"%s\" from configuration file \"%s\"",
+						name, ConfigFileName),
+				 errdetail("%s", errbuf.data)));
 	return result;
 }
 
