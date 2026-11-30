@@ -4552,6 +4552,23 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 #endif
 
 	/*
+	 * YB: An auth passthrough control backend runs this once per logical
+	 * client, and each client's argv is freed with its auth transaction.
+	 * glibc's getopt keeps a pointer into the last argv element it scanned and
+	 * drops it only when optind is 0; the "optind = 1" reset at the end keeps
+	 * it, and an ERROR skips that reset.  Start from a clean state so the
+	 * previous client's freed argv is never read.
+	 */
+#ifdef __GLIBC__
+	optind = 0;
+#else
+	optind = 1;
+#endif
+#ifdef HAVE_INT_OPTRESET
+	optreset = 1;
+#endif
+
+	/*
 	 * Parse command-line options.  CAUTION: keep this in sync with
 	 * postmaster/postmaster.c (the option sets should not conflict) and with
 	 * the common help() function in main/main.c.
@@ -4776,13 +4793,19 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 		if (errs)
 			optind--;			/* complain about the previous argument */
 
+		/*
+		 * YB: In auth passthrough, raise an ERROR so that only the logical
+		 * connection fails, see YbAuthPassthroughSetupLogicalClient().
+		 */
+		if (YbIsAuthPassthroughInProgress(MyProcPort))
+			ereport(ERROR,
+					errcode(ERRCODE_SYNTAX_ERROR),
+					errmsg("invalid command-line argument for server process: %s", argv[optind]),
+					errhint("Try \"%s --help\" for more information.", progname));
+
 		/* spell the error message a bit differently depending on context */
 		if (IsUnderPostmaster)
-			/*
-			 * YB: In auth passthrough, raise an ERROR so that only the logical
-			 * connection fails, see YbAuthPassthroughSetupLogicalClient().
-			 */
-			ereport(YbIsAuthPassthroughInProgress(MyProcPort) ? ERROR : FATAL,
+			ereport(FATAL,
 					errcode(ERRCODE_SYNTAX_ERROR),
 					errmsg("invalid command-line argument for server process: %s", argv[optind]),
 					errhint("Try \"%s --help\" for more information.", progname));

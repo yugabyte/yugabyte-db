@@ -42,7 +42,6 @@
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "miscadmin.h"
-#include "pg_getopt.h"
 #include "pg_yb_utils.h"
 #include "storage/dsm_impl.h"
 #include "storage/procarray.h"
@@ -950,15 +949,6 @@ YbAuthPassthroughSetupLogicalClient(void)
 		MemoryContextSwitchTo(oldcontext);
 		edata = CopyErrorData();
 		FlushErrorState();
-
-		/*
-		 * process_postgres_switches() may have stopped before resetting
-		 * getopt, and this backend parses the next client's options too.
-		 */
-		optind = 1;
-#ifdef HAVE_INT_OPTRESET
-		optreset = 1;
-#endif
 
 		/*
 		 * A reserved name in "options" may have failed this logical
