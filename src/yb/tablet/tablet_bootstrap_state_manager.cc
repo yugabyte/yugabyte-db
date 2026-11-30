@@ -162,23 +162,26 @@ Result<consensus::TabletBootstrapStatePB> TabletBootstrapStateManager::LoadFromD
 }
 
 Result<OpId> TabletBootstrapStateManager::CopyTo(const std::string& dest_path) {
-  std::lock_guard lock(file_mutex_);
-  if (!has_file_on_disk_) {
-    return STATUS_FORMAT(NotFound, "Bootstrap state has not been flushed");
-  }
   auto* env = fs_manager()->env();
-  auto path = CurrentFilePath();
   auto dest_path_tmp = pb_util::MakeTempPath(dest_path);
-  LOG_WITH_PREFIX(INFO) << "Copying bootstrap state from " << path << " to " << dest_path;
-  DCHECK(fs_manager()->Exists(path));
+  OpId op_id;
+  {
+    std::lock_guard lock(file_mutex_);
+    if (!has_file_on_disk_) {
+      return STATUS_FORMAT(NotFound, "Bootstrap state has not been flushed");
+    }
+    auto path = CurrentFilePath();
+    LOG_WITH_PREFIX(INFO) << "Copying bootstrap state from " << path << " to " << dest_path;
+    DCHECK(fs_manager()->Exists(path));
 
-  WritableFileOptions options;
-  options.sync_on_close = true;
-  RETURN_NOT_OK(env_util::CopyFile(
-      fs_manager()->env(), path, dest_path_tmp, options));
+    WritableFileOptions options;
+    options.sync_on_close = true;
+    RETURN_NOT_OK(env_util::CopyFile(env, path, dest_path_tmp, options));
+    op_id = file_op_id_;
+  }
   RETURN_NOT_OK(env->RenameFile(dest_path_tmp, dest_path));
   RETURN_NOT_OK(env->SyncDir(DirName(dest_path)));
-  return file_op_id_;
+  return op_id;
 }
 
 Status TabletBootstrapStateManager::DoInit() {
