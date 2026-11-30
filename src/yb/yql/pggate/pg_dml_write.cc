@@ -15,6 +15,7 @@
 
 #include "yb/yql/pggate/pg_dml_write.h"
 
+#include <bit>
 #include <limits>
 #include <string>
 #include <utility>
@@ -23,12 +24,16 @@
 
 #include "yb/gutil/casts.h"
 
+#include "yb/util/cast.h"
 #include "yb/util/decimal.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/flags.h"
 
 #include "yb/yql/pggate/pg_tools.h"
 
 #include "catalog/pg_type_d.h"
+
+DECLARE_bool(ysql_use_packed_row_v2);
 
 namespace yb::pggate {
 
@@ -365,11 +370,104 @@ class PackableBindColumn final : public dockv::PackableValue {
   }
 
   void PackToV2(ValueBuffer* out) const override {
-    CHECK(false);
+    const auto* type_entity = column_->type_entity;
+
+    switch (type_entity->yb_type) {
+      case YB_YQL_DATA_TYPE_INT8:
+        AppendPrimitive(DatumAsYb<int8_t>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_INT16:
+        AppendPrimitive(DatumAsYb<int16_t>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_INT32:
+        AppendPrimitive(DatumAsYb<int32_t>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_UINT32:
+        AppendPrimitive(DatumAsYb<uint32_t>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_FLOAT:
+        AppendPrimitive(DatumAsYb<float>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_TIMESTAMP: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_INT64:
+        AppendPrimitive(DatumAsYb<int64_t>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_DOUBLE:
+        AppendPrimitive(DatumAsYb<double>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_UINT64:
+        AppendPrimitive(DatumAsYb<uint64_t>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_BOOL:
+        AppendPrimitive(DatumAsYb<bool>(), out);
+        return;
+
+      case YB_YQL_DATA_TYPE_VECTOR: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_BSON: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_BINARY: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_STRING:
+        out->append(Bytes());
+        return;
+
+      case YB_YQL_DATA_TYPE_DECIMAL:
+        out->append(EncodedDecimal());
+        return;
+
+      case YB_YQL_DATA_TYPE_GIN_NULL: [[fallthrough]];
+      YB_PG_UNSUPPORTED_TYPES_IN_SWITCH:
+      YB_PG_INVALID_TYPES_IN_SWITCH:
+        break;
+    }
+
+    LOG(FATAL) << "Internal error: unsupported type " << type_entity->yb_type;
   }
 
   size_t PackedSizeV2() const override {
-    CHECK(false);
+    const auto* type_entity = column_->type_entity;
+
+    switch (type_entity->yb_type) {
+      case YB_YQL_DATA_TYPE_INT8: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_BOOL:
+        return 1;
+
+      case YB_YQL_DATA_TYPE_INT16:
+        return 2;
+
+      case YB_YQL_DATA_TYPE_INT32: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_UINT32: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_FLOAT:
+        return 4;
+
+      case YB_YQL_DATA_TYPE_INT64: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_DOUBLE: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_TIMESTAMP: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_UINT64:
+        return 8;
+
+      case YB_YQL_DATA_TYPE_VECTOR: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_BSON: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_BINARY: [[fallthrough]];
+      case YB_YQL_DATA_TYPE_STRING:
+        return Bytes().size();
+
+      case YB_YQL_DATA_TYPE_DECIMAL:
+        return EncodedDecimal().size();
+
+      case YB_YQL_DATA_TYPE_GIN_NULL: [[fallthrough]];
+      YB_PG_UNSUPPORTED_TYPES_IN_SWITCH:
+      YB_PG_INVALID_TYPES_IN_SWITCH:
+        break;
+    }
+
+    LOG(FATAL) << "Internal error: unsupported type " << type_entity->yb_type;
     return 0;
   }
 
@@ -382,6 +480,29 @@ class PackableBindColumn final : public dockv::PackableValue {
   template <class T>
   T DatumAsYb() const {
     return DatumToYb<T>(column_->type_entity, column_->datum);
+  }
+
+  // Packed row V2 stores fixed size values as is, in little endian.
+  template <class T>
+  static void AppendPrimitive(T value, ValueBuffer* out) {
+    static_assert(std::endian::native == std::endian::little);
+    out->append(pointer_cast<const char*>(&value), sizeof(T));
+  }
+
+  Slice Bytes() const {
+    const auto* type_entity = column_->type_entity;
+    CHECK(type_entity->yb_type != YB_YQL_DATA_TYPE_STRING ||
+          !column_->collation_info.collate_is_valid_non_c);
+    char* value;
+    int64_t bytes = type_entity->datum_fixed_size;
+    type_entity->datum_to_yb(column_->datum, &value, &bytes);
+    return Slice(value, bytes);
+  }
+
+  std::string EncodedDecimal() const {
+    char* plaintext;
+    column_->type_entity->datum_to_yb(column_->datum, &plaintext, nullptr);
+    return util::Decimal(plaintext).EncodeToComparable();
   }
 
   YbcBindColumn* column_;
@@ -420,7 +541,18 @@ Status PgDmlWrite::BindPackedRow(uint64_t ybctid, YbcBindColumn* columns, int co
     write_req_->add_dup_packed_rows(Slice(value, bytes));
   }
 
-  dockv::RowPackerV1 packer(
+  // The tserver passes its flags to Postgres when starting it, so a promotion of this AutoFlag
+  // reaches pggate only on a Postgres restart. Until then rows are packed with V1, which the
+  // tserver always accepts.
+  if (FLAGS_ysql_use_packed_row_v2) {
+    return AddPackedRow<dockv::RowPackerV2>(columns, count);
+  }
+  return AddPackedRow<dockv::RowPackerV1>(columns, count);
+}
+
+template <class Packer>
+Status PgDmlWrite::AddPackedRow(YbcBindColumn* columns, int count) {
+  Packer packer(
       bind_->schema_version(), bind_->schema_packing(), std::numeric_limits<ssize_t>::max(),
       Slice());
   for (auto it = columns, end = columns + count; it != end; ++it) {
@@ -431,7 +563,6 @@ Status PgDmlWrite::BindPackedRow(uint64_t ybctid, YbcBindColumn* columns, int co
   }
 
   write_req_->add_dup_packed_rows(VERIFY_RESULT(packer.Complete()));
-
   return Status::OK();
 }
 

@@ -38,6 +38,11 @@ TAG_FLAG(ysql_disable_index_backfill, advanced);
 DEPRECATE_FLAG(bool, enable_pg_savepoints, "04_2024");
 DEPRECATE_FLAG(bool, ysql_yb_disable_ddl_transaction_block_for_read_committed, "09_2026");
 
+// pggate packs inserted rows with this version too. A promotion changes the default value, so
+// PgWrapper passes it to Postgres explicitly.
+DEFINE_RUNTIME_AUTO_bool(ysql_use_packed_row_v2, kExternal, false, true,
+    "Whether to use packed row V2 when row packing is enabled.");
+
 DEFINE_RUNTIME_AUTO_bool(enable_automatic_tablet_splitting, kExternal, false, true,
     "If false, disables automatic tablet splitting driven from the yb-master side, and in this "
     "case the value of tserver's ysql_num_tablets is recommended to be set to -1.");
