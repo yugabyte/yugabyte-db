@@ -646,9 +646,11 @@ class VectorIndexBackfillContext {
 
   void Add(Slice ybctid, Slice value) {
     ybctids_.push_back(arena_.DupSlice(ybctid));
+    // The row is written at or below the backfill time, so the vector is visible from it.
     entries_.emplace_back(docdb::DocVectorIndexInsertEntry {
       .value = ValueBuffer(value),
       .ybctid = store_payload_ ? KeyBuffer(ybctid) : KeyBuffer(),
+      .write_time = backfill_ht_,
     });
   }
 

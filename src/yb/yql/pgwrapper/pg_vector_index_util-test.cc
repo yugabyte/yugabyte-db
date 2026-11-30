@@ -17,6 +17,7 @@
 #include "yb/docdb/doc_vector_index.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/doc_vector_id.h"
 
 #include "yb/gutil/strings/util.h"
 
@@ -1299,6 +1300,44 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadTracksVectorDeletions) {
     ASSERT_EQ(ASSERT_RESULT(query()), "[2, 4, 5, 1]");
     ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
   }
+}
+
+// The payload of a vector stores the hybrid time its row became visible at: the backfill time for
+// a row written before the index, the write time of the row otherwise.
+TEST_F(PgVectorIndexUtilTest, StoredPayloadWriteTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+
+  auto conn = ASSERT_RESULT(MakeTable());
+  ASSERT_OK(InsertRows(conn, 1, 2));
+  ASSERT_OK(CreateIndex(conn));
+  ASSERT_OK(WaitNoBackgroundInserts(WaitForIntents::kFalse, 30s * kTimeMultiplier));
+  ASSERT_OK(InsertRows(conn, 3, 3));
+  ASSERT_OK(InsertRows(conn, 4, 4));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+
+  // The replicas of a tablet hold the same vectors.
+  std::map<vector_index::VectorId, HybridTime> write_times;
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    ASSERT_OK(index->Flush());
+    ASSERT_OK(index->WaitForFlush());
+    auto view = ASSERT_RESULT(index->CreateImmutableView());
+    ASSERT_OK(view->ForEachVector(make_lw_function(
+        [&write_times](const docdb::DocVectorIndexEntry& entry) -> Status {
+      auto write_time = VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(entry.payload)).write_time;
+      write_times.emplace(entry.vector_id, write_time);
+      return Status::OK();
+    })));
+  }
+  std::vector<HybridTime> times;
+  for (const auto& [vector_id, write_time] : write_times) {
+    ASSERT_TRUE(write_time) << vector_id;
+    times.push_back(write_time);
+  }
+  std::ranges::sort(times);
+  ASSERT_EQ(times.size(), 4) << AsString(times);
+  ASSERT_EQ(times[0], times[1]) << AsString(times);
+  ASSERT_LT(times[1], times[2]) << AsString(times);
+  ASSERT_LT(times[2], times[3]) << AsString(times);
 }
 
 // A table without vector indexes takes the single-shard fast path for an autocommit single-row

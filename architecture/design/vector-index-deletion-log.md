@@ -9,7 +9,7 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | A1 | The deletion blocks of the YbHnsw file | Planned |
 | S | A chunk save writes its deletions, a compaction keeps the deletions of its inputs | Planned |
 | B2 | A compaction drops the deleted vectors, and the deletions it no longer needs | Planned |
-| D | The write time of a vector in its payload | Planned |
+| D | The write time of a vector in its payload | Done |
 | E | Restore marks for snapshots and restores to a time | Planned |
 | C | DocDB produces the deletions, after the fix of #36288 | Planned |
 | F | Search decides candidates by their write and deletion times | Planned |
@@ -105,7 +105,7 @@ A search at a time below the cutoff of a past compaction would miss the vectors 
 
 ## Search
 
-Part D for the write time and F for the search, planned.
+Part D for the write time, done; F for the search, planned.
 
 The payload of every vector of such an index stores, next to the ybctid, its write time W: the hybrid time at or after which its row is visible. It is the commit time or the batch hybrid time of the write, and the backfill time for a backfilled vector.
 

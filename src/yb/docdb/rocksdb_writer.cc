@@ -1733,6 +1733,7 @@ Status VectorIndexesUpdater::Feed(
               batch.entries.push_back(DocVectorIndexInsertEntry {
                 .value = ValueBuffer(value.WithoutPrefix(1)),
                 .ybctid = KeyBuffer(ybctid),
+                .write_time = write_time_.hybrid_time(),
               });
             }
             if (need_reverse_entry &&
@@ -1857,6 +1858,7 @@ Status VectorIndexesUpdater::FeedPackedRowTableOwnedReverseMapping(
           batch.entries.push_back(DocVectorIndexInsertEntry {
             .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
             .ybctid = KeyBuffer(ybctid),
+            .write_time = write_time_.hybrid_time(),
           });
         }
       }
@@ -1901,6 +1903,7 @@ Status VectorIndexesUpdater::FeedPackedRowLegacyVectorIndexes(
       batches_[i].entries.push_back(DocVectorIndexInsertEntry {
         .value = ValueBuffer(column_value->WithoutPrefix(kValuePrefixToStrip)),
         .ybctid = KeyBuffer(ybctid),
+        .write_time = write_time_.hybrid_time(),
       });
     }
 
