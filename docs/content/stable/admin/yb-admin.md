@@ -2006,6 +2006,22 @@ yb-admin \
 * *key-id*: Universe-unique identifier (can be any string, such as a string of a UUID) that will be associated to the universe key contained in the contents of *key-path* as a byte[].
 * `allow_short_key`: (Optional) Rotate to the key even if it is shorter than the cluster's data keys, such as a 32-byte key on a cluster that uses AES-256. Without it, the rotation fails, because a shorter universe key limits the protection of every data key it encrypts to its own size. If the YB-Master flag `encryption_reject_short_universe_key` is true, such a rotation fails even with `allow_short_key`.
 
+#### set_encryption_algorithm
+
+Sets the encryption algorithm for newly written data files. With `AES_256_CTR`, new data files use 256-bit (AES-256) data keys. Existing files keep their keys until compaction rewrites them. Encryption at rest must be enabled, and any upgrade of the cluster must be finalized.
+
+Clusters that enable encryption at rest for the first time already use `AES_256_CTR`. Use this command to [migrate a cluster](../../secure/encryption-at-rest/#migrate-an-existing-cluster-to-aes-256) that enabled encryption at rest earlier.
+
+**Syntax**
+
+```sh
+yb-admin \
+    --master_addresses <master-addresses> set_encryption_algorithm <algorithm>
+```
+
+* *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
+* *algorithm*: `AES_256_CTR` or `AES_128_CTR`.
+
 #### disable_encryption_in_memory
 
 Disables the in-memory encryption at rest for newly-written data files.
