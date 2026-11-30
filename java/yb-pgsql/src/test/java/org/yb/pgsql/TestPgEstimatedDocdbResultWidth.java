@@ -665,6 +665,33 @@ public class TestPgEstimatedDocdbResultWidth extends BasePgSQLTest {
     }
   }
 
+  /**
+   * An Index Only Scan fetches ybidxbasectid in place of the primary key columns that it decodes
+   * from it, and a scan fetches the ybctid for tableoid, which is not stored.
+   */
+  @Test
+  public void testDocdbResultWidthEstimationDecodedPkAndTableoid() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t_decoded_pk (k INT, a INT, b INT, PRIMARY KEY (k ASC))");
+      stmt.execute("CREATE INDEX t_decoded_pk_a ON t_decoded_pk (a ASC)");
+      stmt.execute("INSERT INTO t_decoded_pk SELECT i, i, i FROM generate_series(1, 10) i");
+      stmt.execute("ANALYZE t_decoded_pk");
+      stmt.execute("SET yb_enable_primary_key_decode_from_index = on");
+
+      /* The ybidxbasectid is 1 byte for the null indicator, 8 bytes for the size, 5 bytes for the
+       * key column, and 1 byte for group termination.
+       *
+       * TODO(#20956): the column a of the index condition, 5 bytes, is returned as well.
+       */
+      testDocdbResultWidhEstimationHelper(stmt,
+          "/*+ IndexOnlyScan(t_decoded_pk t_decoded_pk_a) */ SELECT k FROM t_decoded_pk " +
+          "WHERE a >= 0", "t_decoded_pk", 15);
+
+      testDocdbResultWidhEstimationHelper(stmt,
+          "/*+ SeqScan(t_decoded_pk) */ SELECT tableoid FROM t_decoded_pk", "t_decoded_pk", 15);
+    }
+  }
+
   @Test
   public void testDocdbResultWidthEstimationSystemTablesYbctid() throws Exception {
     try (Statement stmt = connection.createStatement()) {

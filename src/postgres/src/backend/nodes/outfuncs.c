@@ -388,6 +388,7 @@ _outScanInfo(StringInfo str, const Scan *node)
 	/* YB */
 	WRITE_STRING_FIELD(ybScannedObjectName);
 	WRITE_NODE_FIELD(ybOptions);
+	WRITE_BITMAPSET_FIELD(yb_required_attrs);
 }
 
 /*
@@ -704,6 +705,7 @@ _outYbBitmapTableScan(StringInfo str, const YbBitmapTableScan *node)
 	WRITE_NODE_FIELD(fallback_pushdown.quals);
 	WRITE_NODE_FIELD(fallback_pushdown.colrefs);
 	WRITE_NODE_FIELD(fallback_local_quals);
+	WRITE_BITMAPSET_FIELD(fallback_required_attrs);
 }
 
 static void
