@@ -655,7 +655,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_ResultRelInfo:
 		case T_EState:
 		case T_TupleTableSlot:
-		case T_ForPortionOfState:
 		case T_OnConflictActionState:
 
 		/* plan nodes (plannodes.h) */
@@ -770,9 +769,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_FromExpr:
 		case T_OnConflictExpr:
 		case T_IntoClause:
-		case T_ForPortionOfExpr:
-		case T_GraphLabelRef:
-		case T_GraphPropertyRef:
 		case T_JsonBehavior:
 		case T_JsonConstructorExpr:
 		case T_JsonExpr:
@@ -1008,8 +1004,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_AlterCollationStmt:
 		case T_CallStmt:
 		case T_AlterStatsStmt:
-		case T_AlterPropGraphStmt:
-		case T_CreatePropGraphStmt:
 		case T_RepackStmt:
 		case T_WaitStmt:
 
@@ -1073,9 +1067,6 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_PublicationObjSpec:
 		case T_PublicationTable:
 		case T_ATAlterConstraint:
-		case T_ForPortionOfClause:
-		case T_GraphElementPattern:
-		case T_GraphPattern:
 		case T_JsonAggConstructor:
 		case T_JsonArgument:
 		case T_JsonArrayAgg:
@@ -1092,16 +1083,10 @@ YbGetExecNodeSpanName(PlanState *node)
 		case T_JsonTable:
 		case T_JsonTableColumn:
 		case T_JsonTablePathSpec:
-		case T_PropGraphEdge:
-		case T_PropGraphLabelAndProperties:
-		case T_PropGraphProperties:
-		case T_PropGraphVertex:
 		case T_PublicationAllObjSpec:
-		case T_RangeGraphTable:
 		case T_ReturningClause:
 		case T_ReturningOption:
 		case T_RTEPermissionInfo:
-		case T_SinglePartitionSpec:
 		case T_YbOptSplit:
 		case T_YbRowBounds:
 
