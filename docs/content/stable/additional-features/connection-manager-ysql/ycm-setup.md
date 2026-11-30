@@ -257,16 +257,20 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - Creating TEMP tables.
 - Declaring a CURSOR using the WITH HOLD attribute.
 - Using a PREPARE query (not to be confused with protocol-level preparation of statements).
+- Running [LISTEN](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
+- Calling the `hll_set_max_sparse()` function of the `hll` extension.
+- Calling the `hll_set_defaults()` function of the `hll` extension (v2026.1.4.0 and later).
 - Superuser connections; if you want superuser connections to not be sticky, set the `ysql_conn_mgr_superuser_sticky` flag to false.
 - Using a SEQUENCE with `ysql_conn_mgr_sequence_support_mode` set to `session`. (Other values for this flag provide lesser support without stickiness.)
 - Replication connections.
-- Setting the following configuration parameters during the session:
+- Setting the following configuration parameters during the session or in the connection's startup parameters:
   - `session_authorization`
   - `role`
   - `default_tablespace`
   - `temp_tablespaces`
   - Any string-type variables of extensions
   - `yb_read_after_commit_visibility`
+  - `default_table_access_method` and `default_text_search_config` (v2026.1.4.0 and later)
 
 ## ALTER ROLE SET and ALTER DATABASE SET commands
 
