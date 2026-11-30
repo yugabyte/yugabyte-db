@@ -57,6 +57,7 @@ DECLARE_bool(ysql_ddl_transaction_wait_for_ddl_verification);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_concurrent_ddl);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_bool(ysql_yb_enable_colocated_tables_with_tablespaces);
 DECLARE_bool(TEST_allow_wait_for_alter_table_to_finish);
 DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_consider_all_local_transaction_tables_local);
@@ -75,6 +76,7 @@ DECLARE_bool(TEST_tserver_enable_ysql_lease_refresh);
 DECLARE_int64(olm_poll_interval_ms);
 DECLARE_string(vmodule);
 DECLARE_bool(ysql_enable_auto_analyze);
+DECLARE_bool(ysql_catalog_preload_additional_tables);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_int32(pg_client_extra_timeout_ms);
 DECLARE_int32(ysql_client_read_write_timeout_ms);
@@ -117,6 +119,8 @@ class PgObjectLocksTestRF1 : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_check_broadcast_address) = false;  // GH #26281
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     PgMiniTestBase::SetUp();
+    // The tests assert absolute object lock counts.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
     Init();
   }
 
@@ -392,6 +396,373 @@ TEST_F(PgObjectLocksTestRF1, TestWaitingOnConflictingLocks) {
   ASSERT_OK(conn.CommitTransaction());
   ASSERT_OK(status_future.get());
   ASSERT_OK(AssertNumLocks(0 /* granted locks*/, 0 /* waiting locks */));
+}
+
+class PgObjectLocksImplicitTablegroupTest : public PgObjectLocksTestRF1 {
+ protected:
+  void SetUp() override {
+    PgObjectLocksTestRF1::SetUp();
+    auto conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(conn.Execute("CREATE TABLESPACE ts LOCATION '/data'"));
+    ASSERT_OK(conn.Execute("CREATE TABLESPACE ts2 LOCATION '/data'"));
+    ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0 WITH COLOCATION = true", kDbName));
+  }
+
+  std::string CreateTableStmt(const std::string& table, bool in_tablespace = true) {
+    return Format(
+        "CREATE TABLE $0 (k INT PRIMARY KEY)$1", table, in_tablespace ? " TABLESPACE ts" : "");
+  }
+
+  Status WaitForLockWaiter() {
+    return WaitFor([&]() {
+      return NumWaitingLocks() >= 1 || NumWaitingLocksOnMaster() >= 1;
+    }, 10s * kTimeMultiplier, "Timed out waiting for a lock waiter");
+  }
+
+  void CheckUsableInSingleTablegroup(PGConn& conn, const std::string& table) {
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM pg_yb_tablegroup")), 1);
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1)", table));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(Format("SELECT COUNT(*) FROM $0", table))), 1);
+  }
+
+  void TestConcurrentFirstCreates(bool in_tablespace) {
+    auto first = ASSERT_RESULT(ConnectToDB(kDbName));
+    auto second = ASSERT_RESULT(ConnectToDB(kDbName));
+
+    ASSERT_OK(first.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(first.Execute(CreateTableStmt("t1", in_tablespace)));
+    auto create_future = std::async(std::launch::async, [&]() {
+      return second.Execute(CreateTableStmt("t2", in_tablespace));
+    });
+    ASSERT_OK(WaitForLockWaiter());
+    ASSERT_OK(first.CommitTransaction());
+    ASSERT_OK(create_future.get());
+
+    ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(first, "t1"));
+    ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(second, "t2"));
+  }
+
+  Result<std::string> TablegroupOf(PGConn& conn, const std::string& table) {
+    return conn.FetchRow<std::string>(Format(
+        "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+        "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))", table));
+  }
+
+  Result<std::string> TablespaceOf(PGConn& conn, const std::string& table) {
+    return conn.FetchRow<std::string>(Format(
+        "SELECT COALESCE(s.spcname, 'pg_default') FROM pg_class c "
+        "LEFT JOIN pg_tablespace s ON s.oid = c.reltablespace WHERE c.oid = '$0'::regclass",
+        table));
+  }
+
+  Status SetColocatedTablesWithTablespaces(PGConn& conn, bool enabled) {
+    RETURN_NOT_OK(SET_FLAG(ysql_yb_enable_colocated_tables_with_tablespaces, enabled));
+    return WaitFor([&]() -> Result<bool> {
+      return VERIFY_RESULT(conn.FetchRow<std::string>(
+          "SHOW yb_enable_colocated_tables_with_tablespaces")) == (enabled ? "on" : "off");
+    }, 10s * kTimeMultiplier, "Timed out waiting for the setting to reach postgres");
+  }
+
+  static constexpr auto kDbName = "colo";
+  static constexpr auto kMoveTablegroupStmt =
+      "ALTER TABLE ALL IN TABLESPACE ts SET TABLESPACE ts2 CASCADE";
+  static constexpr auto kCreateInTargetTablespaceStmt =
+      "CREATE TABLE t2 (k INT PRIMARY KEY) TABLESPACE ts2";
+};
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, DropOfLastTableWaitsForCreate) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto dropper = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(dropper.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(creator.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(creator.Execute(CreateTableStmt("t2")));
+  auto drop_future = std::async(std::launch::async, [&]() {
+    return dropper.Execute("DROP TABLE t1");
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(creator.CommitTransaction());
+  ASSERT_OK(drop_future.get());
+
+  ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(creator, "t2"));
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, CreateWaitsForDropOfLastTable) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto dropper = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(dropper.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(dropper.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(dropper.Execute("DROP TABLE t1"));
+  auto create_future = std::async(std::launch::async, [&]() {
+    return creator.Execute(CreateTableStmt("t2"));
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(dropper.CommitTransaction());
+  ASSERT_OK(create_future.get());
+
+  ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(creator, "t2"));
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, DropOfLastTableProceedsAfterCreateRollsBack) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto dropper = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(dropper.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(creator.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(creator.Execute(CreateTableStmt("t2")));
+  auto drop_future = std::async(std::launch::async, [&]() {
+    return dropper.Execute("DROP TABLE t1");
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(creator.RollbackTransaction());
+  ASSERT_OK(drop_future.get());
+
+  ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>("SELECT COUNT(*) FROM pg_yb_tablegroup")), 0);
+  ASSERT_OK(creator.Execute(CreateTableStmt("t3")));
+  ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(creator, "t3"));
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, CreateIndexWaitsForDropOfLastIndex) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto dropper = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(dropper.Execute(CreateTableStmt("t1", false /* in_tablespace */)));
+  ASSERT_OK(dropper.Execute(CreateTableStmt("t2", false /* in_tablespace */)));
+  ASSERT_OK(dropper.Execute("CREATE INDEX i1 ON t1 (k) TABLESPACE ts"));
+
+  ASSERT_OK(dropper.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(dropper.Execute("DROP INDEX i1"));
+  auto create_future = std::async(std::launch::async, [&]() {
+    return creator.Execute("CREATE INDEX i2 ON t2 (k) TABLESPACE ts");
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(dropper.CommitTransaction());
+  ASSERT_OK(create_future.get());
+
+  // The default tablegroup, and a new one for the tablespace.
+  ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>("SELECT COUNT(*) FROM pg_yb_tablegroup")), 2);
+  ASSERT_OK(creator.Execute("INSERT INTO t2 VALUES (1)"));
+  ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>("SELECT COUNT(*) FROM t2")), 1);
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, ConcurrentDropsOfLastTablesDropTablegroup) {
+  auto first = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto second = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(first.Execute(CreateTableStmt("t1")));
+  ASSERT_OK(first.Execute(CreateTableStmt("t2")));
+
+  ASSERT_OK(first.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(first.Execute("DROP TABLE t1"));
+  auto drop_future = std::async(std::launch::async, [&]() {
+    return second.Execute("DROP TABLE t2");
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(first.CommitTransaction());
+  ASSERT_OK(drop_future.get());
+
+  ASSERT_EQ(ASSERT_RESULT(first.FetchRow<PGUint64>("SELECT COUNT(*) FROM pg_yb_tablegroup")), 0);
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, ConcurrentFirstCreatesShareDefaultTablegroup) {
+  ASSERT_NO_FATALS(TestConcurrentFirstCreates(false /* in_tablespace */));
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, ConcurrentFirstCreatesShareTablespaceTablegroup) {
+  ASSERT_NO_FATALS(TestConcurrentFirstCreates(true /* in_tablespace */));
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, EmptyDefaultTablegroupIsKept) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto dropper = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(dropper.Execute(CreateTableStmt("t1", false /* in_tablespace */)));
+
+  ASSERT_OK(creator.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(creator.Execute(CreateTableStmt("t2", false /* in_tablespace */)));
+  ASSERT_OK(dropper.Execute("DROP TABLE t1"));
+  ASSERT_OK(creator.CommitTransaction());
+  ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(creator, "t2"));
+
+  ASSERT_OK(dropper.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(dropper.Execute("DROP TABLE t2"));
+  ASSERT_OK(creator.Execute(CreateTableStmt("t3", false /* in_tablespace */)));
+  ASSERT_OK(dropper.CommitTransaction());
+  ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(creator, "t3"));
+
+  ASSERT_OK(creator.Execute("DROP TABLE t3"));
+  ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>(
+      "SELECT COUNT(*) FROM pg_yb_tablegroup WHERE grpname = 'default'")), 1);
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, DefaultTablegroupInTablespaceIsKept) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kDbName));
+  // While the feature is off, the first table puts the default tablegroup in its tablespace.
+  ASSERT_OK(SetColocatedTablesWithTablespaces(conn, false));
+  ASSERT_OK(conn.Execute(CreateTableStmt("t1")));
+  ASSERT_OK(SetColocatedTablesWithTablespaces(conn, true));
+  ASSERT_OK(conn.Execute("DROP TABLE t1"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>(
+      "SELECT COUNT(*) FROM pg_yb_tablegroup "
+      "WHERE grpname = 'default' AND grptablespace != 0")), 1);
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, MoveOfTablegroupWaitsForCreate) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto mover = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(mover.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(creator.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(creator.Execute(CreateTableStmt("t2")));
+  auto move_future = std::async(std::launch::async, [&]() {
+    return mover.Execute(kMoveTablegroupStmt);
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(creator.CommitTransaction());
+  ASSERT_OK(move_future.get());
+
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(creator, "t2")), "ts2");
+  ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(creator, "t2"));
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, CreateWaitsForMoveOfTablegroup) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto mover = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(mover.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(mover.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(mover.Execute(kMoveTablegroupStmt));
+  auto create_future = std::async(std::launch::async, [&]() {
+    return creator.Execute(CreateTableStmt("t2"));
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(mover.CommitTransaction());
+  ASSERT_OK(create_future.get());
+
+  // The tablegroup of t1 left ts, so t2 is in a new one.
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(creator, "t1")), "ts2");
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(creator, "t2")), "ts");
+  ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>("SELECT COUNT(*) FROM pg_yb_tablegroup")), 2);
+  ASSERT_OK(creator.Execute("INSERT INTO t2 VALUES (1)"));
+  ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>("SELECT COUNT(*) FROM t2")), 1);
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, FirstCreateInTargetTablespaceWaitsForMoveOfTablegroup) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto mover = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(mover.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(mover.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(mover.Execute(kMoveTablegroupStmt));
+  auto create_future = std::async(std::launch::async, [&]() {
+    return creator.Execute(kCreateInTargetTablespaceStmt);
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(mover.CommitTransaction());
+  ASSERT_OK(create_future.get());
+
+  ASSERT_NO_FATALS(CheckUsableInSingleTablegroup(creator, "t2"));
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, MoveOfTablegroupWaitsForFirstCreateInTargetTablespace) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto mover = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(mover.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(creator.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(creator.Execute(kCreateInTargetTablespaceStmt));
+  auto move_future = std::async(std::launch::async, [&]() {
+    return mover.Execute(kMoveTablegroupStmt);
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(creator.CommitTransaction());
+  ASSERT_NOK_STR_CONTAINS(move_future.get(), "as it contains existing colocated relation");
+
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(creator, "t1")), "ts");
+  ASSERT_EQ(ASSERT_RESULT(creator.FetchRow<PGUint64>("SELECT COUNT(*) FROM pg_yb_tablegroup")), 2);
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, CreateDoesNotWaitForMoveByNonOwner) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto mover = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(creator.Execute(CreateTableStmt("t1")));
+  ASSERT_OK(creator.Execute("CREATE ROLE non_owner"));
+  ASSERT_OK(creator.Execute("GRANT CREATE ON TABLESPACE ts2 TO non_owner"));
+
+  ASSERT_OK(mover.Execute("SET ROLE non_owner"));
+  ASSERT_OK(mover.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(mover.Execute(
+      "ALTER TABLE ALL IN TABLESPACE ts OWNED BY non_owner SET TABLESPACE ts2 CASCADE"));
+  auto create_future = std::async(std::launch::async, [&]() {
+    return creator.Execute(CreateTableStmt("t2"));
+  });
+  const auto create_status = create_future.wait_for(10s * kTimeMultiplier);
+  ASSERT_OK(mover.CommitTransaction());
+  ASSERT_EQ(create_status, std::future_status::ready);
+  ASSERT_OK(create_future.get());
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, MoveOfTablegroupByOwnerWaitsForCreate) {
+  auto creator = ASSERT_RESULT(ConnectToDB(kDbName));
+  auto mover = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(creator.Execute("CREATE ROLE owner"));
+  ASSERT_OK(creator.Execute("GRANT CREATE ON SCHEMA public TO owner"));
+  ASSERT_OK(creator.Execute("GRANT CREATE ON TABLESPACE ts, ts2 TO owner"));
+  ASSERT_OK(creator.Execute("SET ROLE owner"));
+  ASSERT_OK(mover.Execute("SET ROLE owner"));
+  ASSERT_OK(mover.Execute(CreateTableStmt("t1")));
+
+  ASSERT_OK(creator.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(creator.Execute(CreateTableStmt("t2")));
+  auto move_future = std::async(std::launch::async, [&]() {
+    return mover.Execute(kMoveTablegroupStmt);
+  });
+  ASSERT_OK(WaitForLockWaiter());
+  ASSERT_OK(creator.CommitTransaction());
+  ASSERT_OK(move_future.get());
+
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(creator, "t2")), "ts2");
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, MoveOfDefaultTablegroupIsRefused) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(conn.Execute(CreateTableStmt("t1", false /* in_tablespace */)));
+  ASSERT_OK(conn.Execute("CREATE ROLE owner"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 OWNER TO owner"));
+
+  for (const auto* stmt : {
+      "ALTER TABLE ALL IN TABLESPACE pg_default COLOCATED WITH t1 SET TABLESPACE ts CASCADE",
+      "ALTER TABLE ALL IN TABLESPACE pg_default OWNED BY owner SET TABLESPACE ts CASCADE",
+      "ALTER TABLE ALL IN TABLESPACE pg_default OWNED BY owner SET TABLESPACE ts"}) {
+    SCOPED_TRACE(stmt);
+    ASSERT_NOK_STR_CONTAINS(conn.Execute(stmt), "cannot move the default tablegroup");
+  }
+  ASSERT_EQ(ASSERT_RESULT(TablegroupOf(conn, "t1")), "default");
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(conn, "t1")), "pg_default");
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, MoveToDefaultTablespaceIsRefused) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(conn.Execute(CreateTableStmt("t1")));
+
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE ALL IN TABLESPACE ts SET TABLESPACE pg_default CASCADE"),
+      "cannot move colocated relations to the database default tablespace");
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(conn, "t1")), "ts");
+}
+
+TEST_F(PgObjectLocksImplicitTablegroupTest, MoveSeesDefaultTablegroupInTablespace) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kDbName));
+  // While the feature is off, the first table puts the default tablegroup in its tablespace.
+  ASSERT_OK(SetColocatedTablesWithTablespaces(conn, false));
+  ASSERT_OK(conn.Execute(CreateTableStmt("t1")));
+  ASSERT_OK(SetColocatedTablesWithTablespaces(conn, true));
+
+  ASSERT_NOK_STR_CONTAINS(conn.Execute(kMoveTablegroupStmt), "cannot move the default tablegroup");
+  ASSERT_OK(conn.Execute(kCreateInTargetTablespaceStmt));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE ALL IN TABLESPACE ts2 SET TABLESPACE ts CASCADE"),
+      "as it contains existing colocated relation");
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(conn, "t1")), "ts");
+  ASSERT_EQ(ASSERT_RESULT(TablespaceOf(conn, "t2")), "ts2");
 }
 
 // A DDL blocked on a conflicting object lock used to fail with a transport timeout naming neither
@@ -992,9 +1363,7 @@ class PgObjectLocksTestMixModeDuringPromotion : public PgObjectLocksTest {
     PgObjectLocksTest::UpdateMiniClusterOptions(opts);
     // Start off with the flag disabled.
     opts->extra_tserver_flags.emplace_back("--ysql_yb_enable_global_object_locking_infra=false");
-    // ysql_enable_concurrent_ddl defaults to kEnableDdlTransactionBlocks, which is only true in
-    // release builds. The flag validators require it with enable_object_locking_for_table_locks,
-    // so pin it on for every build type.
+    // These tests run DDLs with global object locks concurrently.
     opts->extra_tserver_flags.emplace_back("--ysql_enable_concurrent_ddl=true");
   }
 
@@ -2003,11 +2372,23 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, AutonomousDdlKeepsLegacyTxnLocks) {
   ASSERT_OK(alter_future.get());
 }
 
+// With the LISTEN/NOTIFY tablet present, a load balancer leader move right after the rewrite brings
+// the new catalog version to the reader early, and it reads the empty new table.
+class PgObjectLocksTestMixModeDuringPromotionNoListenNotify
+    : public PgObjectLocksTestMixModeDuringPromotion {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTestMixModeDuringPromotion::UpdateMiniClusterOptions(opts);
+    opts->extra_master_flags.emplace_back("--ysql_yb_enable_listen_notify=false");
+  }
+};
+
 // An autonomous DDL takes no object locks, so nothing makes it wait for a reader without global
 // object locks, which reads the latest catalog after its next new lock. A table rewrite then leaves
 // the reader's snapshot older than the new table. The reader must get an error or the rows it saw
 // before, never the empty new table.
-TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyRewriteNeverEmptiesLegacyReader) {
+TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion, LegacyRewriteNeverEmptiesLegacyReader,
+          PgObjectLocksTestMixModeDuringPromotionNoListenNotify) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
   {
@@ -2124,6 +2505,170 @@ TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyDdlLeavesNoStaleCatalogEnt
   LOG(INFO) << "CREATE TABLE: " << create_future.get();
   ASSERT_OK(legacy_conn.Execute("SET test.slow = 'off'"));
   ASSERT_OK(legacy_conn.Fetch("SELECT w FROM p"));
+}
+
+// Tests for #34673 that need the C++ harness: with ysql_enable_concurrent_ddl off, the database DDL
+// lock can close a deadlock cycle, and the detector aborts either transaction; and a DDL in another
+// database does not wait for the lock. The other tests of the flag are in the isolation spec
+// yb.orig.concurrent_ddl_disabled.
+class PgObjectLocksTestConcurrentDdlDisabled : public PgObjectLocksTest {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTest::UpdateMiniClusterOptions(opts);
+    opts->extra_tserver_flags.emplace_back("--ysql_enable_concurrent_ddl=false");
+    // The deadlock tests rely on the detector. Probe often, so that a cycle the first probe misses
+    // is still found well before the statement timeout.
+    opts->extra_tserver_flags.emplace_back(
+        "--transaction_deadlock_detection_interval_usec=5000000");
+  }
+};
+
+// With ysql_enable_concurrent_ddl off, transaction A writes t and then runs a DDL, which waits on
+// the database DDL lock that transaction B holds, while B's DDL on t waits for A's write. The
+// deadlock detector must end the cycle well before the statement timeout.
+TEST_F(PgObjectLocksTestConcurrentDdlDisabled, WriterThenDdlDeadlockIsDetected) {
+  auto* ts1 = cluster_->tablet_server(0);
+  auto* ts2 = cluster_->tablet_server(1);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other2(k INT PRIMARY KEY)"));
+  }
+
+  auto a_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(a_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(a_conn.Execute("BEGIN"));
+  ASSERT_OK(a_conn.Execute("INSERT INTO t VALUES (1, 1)"));
+
+  // B takes the database lock, then waits on t for A. B's ALTER runs in the background: it blocks
+  // until the cycle is broken, and A's DDL has to run meanwhile to close the cycle.
+  auto b_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(b_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(b_conn.Execute("BEGIN"));
+  ASSERT_OK(b_conn.Execute("ALTER TABLE other ADD COLUMN c INT"));
+  auto b_future = std::async(std::launch::async, [&b_conn]() {
+    return b_conn.Execute("ALTER TABLE t ADD COLUMN c INT");
+  });
+  auto observer = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(LoggedWaitFor([&observer]() -> Result<bool> {
+    auto waiting = observer.FetchRow<int64_t>(
+        "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND mode = 'AccessExclusiveLock'"
+        " AND relation = 't'::regclass");
+    return waiting.ok() && *waiting > 0;
+  }, 30s * kTimeMultiplier, "B's ALTER to wait on t"));
+
+  // Any tserver can log the deadlock abort, so watch all of them.
+  std::vector<ExternalDaemon*> tservers;
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    tservers.push_back(cluster_->tablet_server(i));
+  }
+  LogWaiter deadlock_log(tservers, "aborted due to a deadlock");
+  // A's DDL waits on the database lock that B holds.
+  const auto a_status = a_conn.Execute("ALTER TABLE other2 ADD COLUMN c INT");
+  ASSERT_OK(deadlock_log.WaitFor(30s * kTimeMultiplier));
+  // The detector aborts one of the two transactions, either one. The victim's connection is not
+  // used again: its backend can exit with a FATAL (#35856). The other transaction is ended here,
+  // so that neither the victim's lock request nor the cluster's shutdown waits on it.
+  if (a_status.ok()) {
+    ASSERT_OK(a_conn.Execute("ROLLBACK"));
+  }
+  const auto b_status = b_future.get();
+  if (b_status.ok()) {
+    ASSERT_OK(b_conn.Execute("ROLLBACK"));
+  }
+  LOG(INFO) << "A's ALTER: " << a_status << ", B's ALTER: " << b_status;
+  ASSERT_NE(a_status.ok(), b_status.ok());
+}
+
+// With ysql_enable_concurrent_ddl off, a DDL transaction holds the database DDL lock and then waits
+// on t, which a CREATE INDEX holds across its phases, while a later CREATE INDEX phase waits for
+// the database lock after its wait for lockers. The deadlock detector must end the cycle well
+// before the statement timeout.
+TEST_F(PgObjectLocksTestConcurrentDdlDisabled, CreateIndexAndDdlHolderDeadlockIsDetected) {
+  auto* ts1 = cluster_->tablet_server(0);
+  auto* ts2 = cluster_->tablet_server(1);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT)"));
+    ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 100), 0"));
+    ASSERT_OK(conn.Execute("CREATE TABLE other(k INT PRIMARY KEY)"));
+  }
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+      "ysql_yb_disable_wait_for_backends_catalog_version", "false"));
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "true"));
+
+  LogWaiter pause_log(ts1, "Pausing due to flag TEST_pause_wait_for_lockers");
+  auto index_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(index_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  auto index_future = std::async(std::launch::async, [&index_conn]() {
+    return index_conn.Execute("CREATE INDEX t_v ON t(v)");
+  });
+  // Unpause on early failure, or index_future's destructor waits for the paused CREATE INDEX.
+  auto unpause = ScopeExit([this] {
+    WARN_NOT_OK(
+        cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "false"),
+        "Failed to unpause CREATE INDEX");
+  });
+  ASSERT_OK(pause_log.WaitFor(30s * kTimeMultiplier));
+
+  // Takes the database lock, then waits on t for the CREATE INDEX.
+  auto ddl_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(ddl_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(ddl_conn.Execute("BEGIN"));
+  ASSERT_OK(ddl_conn.Execute("ALTER TABLE other ADD COLUMN c INT"));
+  auto alter_future = std::async(std::launch::async, [&ddl_conn]() {
+    return ddl_conn.Execute("ALTER TABLE t ADD COLUMN c INT");
+  });
+  auto observer = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
+  ASSERT_OK(LoggedWaitFor([&observer]() -> Result<bool> {
+    auto waiting = observer.FetchRow<int64_t>(
+        "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND mode = 'AccessExclusiveLock'"
+        " AND relation = 't'::regclass");
+    return waiting.ok() && *waiting > 0;
+  }, 30s * kTimeMultiplier, "the ALTER to wait on t"));
+
+  // Any tserver can log the deadlock abort, so watch all of them.
+  std::vector<ExternalDaemon*> tservers;
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    tservers.push_back(cluster_->tablet_server(i));
+  }
+  LogWaiter deadlock_log(tservers, "aborted due to a deadlock");
+  ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "false"));
+  ASSERT_OK(deadlock_log.WaitFor(30s * kTimeMultiplier));
+  const auto index_status = index_future.get();
+  const auto alter_status = alter_future.get();
+  LOG(INFO) << "CREATE INDEX: " << index_status << ", ALTER TABLE t: " << alter_status;
+  // The detector aborts one of the two transactions, either one, and the other goes on. When it
+  // aborts the DDL transaction, its backend can exit with a FATAL (#35856), so the test does not
+  // use that connection again.
+  ASSERT_NE(index_status.ok(), alter_status.ok());
+  if (alter_status.ok()) {
+    ASSERT_OK(ddl_conn.Execute("COMMIT"));
+  }
+}
+
+// With ysql_enable_concurrent_ddl off, the DDL lock is per database: while a transaction holds it
+// in one database, a DDL in another database does not wait. The isolation spec cannot cover this,
+// since isolationtester connects every session to the same database.
+TEST_F(PgObjectLocksTestConcurrentDdlDisabled, DdlInOtherDatabaseDoesNotWait) {
+  auto* ts1 = cluster_->tablet_server(0);
+  {
+    auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+    ASSERT_OK(conn.Execute("CREATE TABLE a(k INT PRIMARY KEY)"));
+    ASSERT_OK(conn.Execute("CREATE DATABASE other_db"));
+  }
+
+  auto holder_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
+  ASSERT_OK(holder_conn.Execute("BEGIN"));
+  ASSERT_OK(holder_conn.Execute("ALTER TABLE a ADD COLUMN v INT"));
+
+  // A wait on the holder would end in this timeout, since the holder commits only afterwards.
+  auto other_db_conn = ASSERT_RESULT(LibPqTestBase::ConnectToTsForDB(*ts1, "other_db"));
+  ASSERT_OK(other_db_conn.ExecuteFormat("SET statement_timeout = '$0s'", 60 * kTimeMultiplier));
+  ASSERT_OK(other_db_conn.Execute("CREATE TABLE y(k INT PRIMARY KEY)"));
+
+  ASSERT_OK(holder_conn.Execute("COMMIT"));
 }
 
 // Tests for turning global object locks, then table locks, off on a running cluster (#37326).
@@ -3138,6 +3683,10 @@ TEST_P(PgObjecLocksTestOutOfOrderMessageHandling, TestOutOfOrderMessageHandling)
   auto* ts1 = cluster_->tablet_server(ts1_idx);
   auto* ts2 = cluster_->tablet_server(ts2_idx);
 
+  // The test waits for the node's object lock count to reach zero within a fixed budget, and
+  // TEST_block_acquires_to_simulate_out_of_order blocks every acquire on ts2, the bootstrap's too.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   auto conn = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts1));
   auto conn2 = ASSERT_RESULT(LibPqTestBase::ConnectToTs(*ts2));
 
@@ -3563,6 +4112,45 @@ TEST_F(PgObjectLocksTestRF1, TestRedundantLockIsServedLocallyInYsql) {
   ASSERT_OK(conn.Execute("INSERT INTO pk VALUES(3000, 0)"));
   ASSERT_EQ(num_initial_locks, NumGrantedLocks());
   ASSERT_OK(conn.Execute("COMMIT"));
+}
+
+// Forces a full relcache preload on every new connection.
+class PgObjectLocksTestRF1FullPreload : public PgObjectLocksTestRF1 {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_catalog_preload_additional_tables) = true;
+    PgObjectLocksTestRF1::SetUp();
+  }
+};
+
+// The relcache preload reads catalogs at a versioned catalog snapshot and must not take object
+// locks on them, so a new connection must not wait on a conflicting catalog lock. Catalog reads
+// outside the preload still lock.
+TEST_F(PgObjectLocksTestRF1FullPreload, RelcachePreloadDoesNotTakeCatalogObjectLocks) {
+  // pg_index is read under AccessShareLock by YBUpdateRelationsIndicies during the preload.
+  auto lock_holder = ASSERT_RESULT(Connect());
+  ASSERT_OK(lock_holder.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(lock_holder.Execute("LOCK TABLE pg_index IN ACCESS EXCLUSIVE MODE"));
+
+  auto connect_future = std::async(std::launch::async, [this] { return Connect(); });
+  const auto connect_status = connect_future.wait_for(std::chrono::seconds(30 * kTimeMultiplier));
+  if (connect_status != std::future_status::ready) {
+    // Unblock the connection so the future's destructor does not wait out the RPC timeout.
+    ASSERT_OK(lock_holder.CommitTransaction());
+  }
+  ASSERT_EQ(connect_status, std::future_status::ready)
+      << "New connection blocked on the catalog lock held by another session";
+  auto conn = ASSERT_RESULT(connect_future.get());
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+
+  // A catalog read outside the preload still takes its lock and waits on the holder.
+  ASSERT_OK(conn.Execute("SET lock_timeout = '2s'"));
+  auto status = conn.Fetch("SELECT count(*) FROM pg_index");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.status().ToString(), "canceling statement due to lock timeout");
+
+  ASSERT_OK(lock_holder.CommitTransaction());
+  ASSERT_OK(conn.Fetch("SELECT count(*) FROM pg_index"));
 }
 
 class PgObjectLocksBothPathsTest : public PgObjectLocksTestRF1,
@@ -4792,7 +5380,7 @@ class PgObjectLocksWaitForBackendsIndexValid
     ASSERT_OK(create_index_future.get());
 
     ASSERT_OK(cluster_->SetFlagOnTServers("vmodule", "tablet_rpc=4"));
-    LogWaiter log_waiter_failed_read(ts1, "backfill metadata not yet applied locally");
+    LogWaiter log_waiter_failed_read(ts1, "birth time not yet finalized locally");
     auto status_future = std::async(std::launch::async, [&]() {
       return conn_rr.FetchMatrix("SELECT * FROM test WHERE v = 1", 1 /* rows */, 2 /* columns */);
     });

@@ -2399,6 +2399,10 @@ yb-admin \
 * *replication-group-id*: The replication group identifier.
 * `0` | `1`: Disabled (`0`) or enabled (`1`). Default is `1`.
 
+{{< note title="Note" >}}
+In v2025.2.9.0, for xCluster replication with automatic DDL mode, avoid disabling replication (`0`) while DDL statements are being replicated. A DDL in progress on the target when replication is paused is terminated. This behavior is specific to v2025.2.9.0 and does not occur in earlier versions. The issue will be fixed in a later release.
+{{< /note >}}
+
 #### get_xcluster_safe_time
 
 Reports the current xCluster safe time for each namespace, which is the time at which reads will be performed.
@@ -2457,7 +2461,7 @@ yb-admin \
 * *source-master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *stream-ids*: Comma-separated list of stream IDs.
 * *timestamp*: The time to which to wait for replication to drain. If not provided, it will be set to current time in the YB-Master API.
-* `minus <interval>`: The same format as described in [Restore from a relative time](../../explore/cluster-management/point-in-time-recovery-ysql/#restore-from-a-relative-time), or see [restore_snapshot_schedule](#restore-snapshot-schedule).
+* `minus <interval>`: The same format as described in [restore_snapshot_schedule](#restore-snapshot-schedule).
 
 **Example**
 

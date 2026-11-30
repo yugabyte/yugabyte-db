@@ -1653,11 +1653,23 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
                   + " Must be false.")
       private boolean enablePublic = false;
 
+      @ApiModelProperty(
+          value =
+              "DNS names that clients use to reach the load balancers, for example"
+                  + " db.example.com or *.db.example.com. YBA adds them, and the load balancer"
+                  + " address, to the server certs that its self-signed CA signs for the nodes"
+                  + " behind the load balancers. IP addresses are rejected. In an edit, leaving"
+                  + " this out keeps the current names, and an empty list clears them. To"
+                  + " change the names, the setting must also set enablePrivate to true.")
+      @Nullable
+      private List<String> dnsNames;
+
       @Override
       public ManagedLoadBalancerConfig clone() {
         ManagedLoadBalancerConfig newConfig = new ManagedLoadBalancerConfig();
         newConfig.enablePrivate = enablePrivate;
         newConfig.enablePublic = enablePublic;
+        newConfig.dnsNames = dnsNames == null ? null : new ArrayList<>(dnsNames);
         return newConfig;
       }
     }
@@ -1890,6 +1902,11 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
             return tserverSpec != null ? tserverSpec.getK8SNodeResourceSpec() : null;
           },
           u -> u.tserverK8SNodeResourceSpec);
+    }
+
+    public String getAwsInstanceProfileForProvider(UUID providerUUID) {
+      return getProviderSpecProperty(
+          providerUUID, spec -> spec.awsInstanceProfile, u -> u.awsArnString);
     }
 
     public void setProviderInstanceTags(UUID providerUUID, Map<String, String> instanceTags) {
@@ -2556,6 +2573,16 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     }
 
     clusters.remove(cluster);
+  }
+
+  /** Changes the managed load balancer state; an empty state is saved as null. */
+  public void updateManagedLoadBalancerState(Consumer<ManagedLoadBalancerState> updater) {
+    ManagedLoadBalancerState state =
+        managedLoadBalancerState == null
+            ? new ManagedLoadBalancerState()
+            : managedLoadBalancerState;
+    updater.accept(state);
+    managedLoadBalancerState = state.isEmpty() ? null : state;
   }
 
   /**
