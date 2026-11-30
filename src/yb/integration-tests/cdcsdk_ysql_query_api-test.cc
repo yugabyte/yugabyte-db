@@ -79,7 +79,7 @@ class CDCSDKYsqlQueryApiTest : public CDCSDKYsqlTest {
         "table public.test_table: INSERT: id[integer]:1 name[text]:'a'",
         "COMMIT",
     }));
-    // Reading at the time pinned by get_changes would miss the second INSERT.
+
     auto ids = ASSERT_RESULT(conn.FetchRows<int32_t>("SELECT id FROM test_table ORDER BY id"));
     ASSERT_EQ(ids, (decltype(ids){1, 2}));
     ASSERT_OK(conn.Execute("COMMIT"));
