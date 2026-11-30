@@ -4994,7 +4994,8 @@ yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
 			((Var *) leftop)->varattno == var->varattno &&
 			!((Const *) rightop)->constisnull &&
 			yb_safe_to_substitute_for_var((Expr *) rightop, var,
-										  opexpr->inputcollid))
+										  opexpr->inputcollid,
+										  get_mergejoin_opfamilies(opexpr->opno)))
 			return (Expr *) rightop;
 
 		if (IsA(rightop, Var) && IsA(leftop, Const) &&
@@ -5002,7 +5003,8 @@ yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
 			((Var *) rightop)->varattno == var->varattno &&
 			!((Const *) leftop)->constisnull &&
 			yb_safe_to_substitute_for_var((Expr *) leftop, var,
-										  opexpr->inputcollid))
+										  opexpr->inputcollid,
+										  get_mergejoin_opfamilies(opexpr->opno)))
 			return (Expr *) leftop;
 	}
 	return NULL;

@@ -536,5 +536,57 @@ SET enable_bitmapscan = true;
 RESET yb_enable_bitmapscan;
 RESET enable_bitmapscan;
 
+-- A coarser user-defined equality on int4 (absolute value) binds x =# 5 to a
+-- stored -5.  int4's default equalimage holds, but the binding equality is
+-- not the default one, so neither the EC nor the OR-arm path may derive.
+CREATE SCHEMA yb_abs;
+SET search_path = yb_abs, public;
+CREATE FUNCTION abs_lt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) < abs($2); END';
+CREATE FUNCTION abs_le(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) <= abs($2); END';
+CREATE FUNCTION abs_eq(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) = abs($2); END';
+CREATE FUNCTION abs_ge(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) >= abs($2); END';
+CREATE FUNCTION abs_gt(int4, int4) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN abs($1) > abs($2); END';
+CREATE FUNCTION abs_cmp(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE
+    AS 'BEGIN RETURN btint4cmp(abs($1), abs($2)); END';
+CREATE OPERATOR <# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_lt);
+CREATE OPERATOR <=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_le);
+CREATE OPERATOR =# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_eq,
+    COMMUTATOR = =#, RESTRICT = eqsel, JOIN = eqjoinsel, MERGES);
+CREATE OPERATOR >=# (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_ge);
+CREATE OPERATOR ># (LEFTARG = int4, RIGHTARG = int4, FUNCTION = abs_gt);
+CREATE OPERATOR CLASS abs_int4_ops FOR TYPE int4 USING btree AS
+    OPERATOR 1 <#, OPERATOR 2 <=#, OPERATOR 3 =#, OPERATOR 4 >=#,
+    OPERATOR 5 >#, FUNCTION 1 abs_cmp(int4, int4);
+-- EC path
+CREATE TABLE t_abs (id int PRIMARY KEY, x int);
+CREATE INDEX t_abs_idx ON t_abs ((x * 10));
+INSERT INTO t_abs VALUES (1, -5), (2, 7);
+ANALYZE t_abs;
+\set query ':P SELECT id FROM t_abs WHERE x =# 5;'
+\i :run_query
+-- OR-arm path; the built-in = derives in the same query shape
+CREATE TABLE t_abs_or (k int PRIMARY KEY, id int, x int);
+CREATE INDEX t_abs_or_idx ON t_abs_or ((yb_hash_code(x) % 5) ASC, id ASC);
+INSERT INTO t_abs_or VALUES (1, 1, -5), (2, 2, 7);
+ANALYZE t_abs_or;
+SET yb_enable_bitmapscan = true;
+SET enable_bitmapscan = true;
+\set hint '/*+ BitmapScan(t_abs_or t_abs_or_idx) */'
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x = -5 AND id = 1) OR (x = 7 AND id = 2) ORDER BY id;'
+\i :run_query
+\set query ':P :hint SELECT id FROM t_abs_or WHERE (x =# 5 AND id = 1) OR (x =# -7 AND id = 2) ORDER BY id;'
+\i :run_query
+RESET yb_enable_bitmapscan;
+RESET enable_bitmapscan;
+RESET search_path;
+SET client_min_messages = warning;
+DROP SCHEMA yb_abs CASCADE;
+RESET client_min_messages;
+
 RESET enable_seqscan;
 DROP TABLE t_xtype, t_bpchar, t_varchar;

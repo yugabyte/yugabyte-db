@@ -3286,19 +3286,27 @@ get_common_eclass_indexes(PlannerInfo *root, Relids relids1, Relids relids2)
  *	  True if a clause "var = expr" lets expr stand in for var inside an index
  *	  generation expression.
  *
+ * opfamilies are the btree/lsm families of the equality operator that binds
+ * var to expr.
+ *
  * expr must have var's type, or the generation expression reads its datum as
  * the wrong type (a float8 const where a float4 var sat).  It must also be
  * indistinguishable from every stored value it equals, or the generation
  * expression can observe what the equality ignores: numeric display scale,
  * float -0, a nondeterministic collation.  The btree equalimage support
- * function certifies that for a type and collation.  bpchar is excluded even
- * though its equalimage returns true: for example, 'a' and 'a  ' compare
- * equal, but octet_length() returns 1 for one and 3 for the other.
+ * function certifies that for the equality of one opfamily, so the binding
+ * equality must belong to the family whose equalimage is checked; a coarser
+ * user-defined equality (say, on absolute value) would otherwise pass.  bpchar
+ * is excluded even though its equalimage returns true: for example, 'a' and
+ * 'a  ' compare equal, but octet_length() returns 1 for one and 3 for the
+ * other.
  */
 bool
-yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation)
+yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
+							  List *opfamilies)
 {
 	Oid			opclass;
+	Oid			opfamily;
 	Oid			opcintype;
 	Oid			equalimageproc;
 
@@ -3311,16 +3319,18 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation)
 	/*
 	 * Same check as upstream eager aggregation (create_grouping_expr_infos),
 	 * but resolved through the default btree opclass instead of the typcache:
-	 * under YB the typcache (and the EC's opfamilies) give lsm families, which
-	 * have no equalimage.
+	 * under YB the typcache gives the lsm family, which has no equalimage.
 	 */
 	opclass = GetDefaultOpClass(var->vartype, BTREE_AM_OID);
 	if (!OidIsValid(opclass))
 		return false;
 
+	opfamily = get_opclass_family(opclass);
+	if (!list_member_oid(opfamilies, opfamily))
+		return false;
+
 	opcintype = get_opclass_input_type(opclass);
-	equalimageproc = get_opfamily_proc(get_opclass_family(opclass),
-									   opcintype, opcintype,
+	equalimageproc = get_opfamily_proc(opfamily, opcintype, opcintype,
 									   BTEQUALIMAGE_PROC);
 	if (!OidIsValid(equalimageproc))
 		return false;
@@ -3374,7 +3384,8 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 				if (IsA(em->em_expr, Var) &&
 					((Var *) em->em_expr)->varno == target_rti &&
 					yb_safe_to_substitute_for_var(em->em_expr, var,
-												  ec->ec_collation))
+												  ec->ec_collation,
+												  ec->ec_opfamilies))
 				{
 					if (var_member)
 						return em;
@@ -3385,7 +3396,8 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			{
 				if (em->em_is_const &&
 					yb_safe_to_substitute_for_var(em->em_expr, var,
-												  ec->ec_collation))
+												  ec->ec_collation,
+												  ec->ec_opfamilies))
 				{
 					if (var_member)
 						return em;
