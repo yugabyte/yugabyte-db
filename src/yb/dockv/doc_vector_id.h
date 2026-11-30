@@ -14,7 +14,7 @@
 #pragma once
 
 #include "yb/common/column_id.h"
-#include "yb/common/hybrid_time.h"
+#include "yb/common/doc_hybrid_time.h"
 #include "yb/common/value.messages.h"
 
 #include "yb/dockv/dockv_fwd.h"
@@ -138,17 +138,18 @@ KeyBytes DocVectorMetaValue(Slice table_key_prefix, Slice ybctid, ColumnId colum
 // for the fields that follow, in this order:
 //   0x01, always set: ybctid size (varint), ybctid.
 //   0x02: size of the ybctid prefix that identifies the tenant of the vector (varint).
-//   0x08: hybrid time the vector was written at (8 bytes, big endian).
+//   0x08: hybrid time (8 bytes) and write id (4 bytes) the vector was written at, big endian.
 // The ybctid goes first, so it is extractable whatever fields follow. Releases before the tenant
 // flag read only payloads with the ybctid flag alone.
-ValueBuffer DocVectorIndexPayload(Slice ybctid, size_t tenant_prefix_size, HybridTime write_time);
+ValueBuffer DocVectorIndexPayload(
+    Slice ybctid, size_t tenant_prefix_size, DocHybridTime write_time);
 
 struct DocVectorIndexPayloadContent {
   Slice ybctid;
   // Prefix of ybctid that identifies the tenant of the vector, empty when it has no tenant.
   Slice tenant;
-  // Hybrid time the vector was written at, invalid when the payload does not store it.
-  HybridTime write_time;
+  // Hybrid time and write id the vector was written at, invalid when the payload does not store it.
+  DocHybridTime write_time;
 };
 
 // Decodes the payload attached to a vector, see DocVectorIndexPayload.

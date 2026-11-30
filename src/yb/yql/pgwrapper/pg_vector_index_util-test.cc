@@ -1316,7 +1316,7 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadWriteTime) {
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
 
   // The replicas of a tablet hold the same vectors.
-  std::map<vector_index::VectorId, HybridTime> write_times;
+  std::map<vector_index::VectorId, DocHybridTime> write_times;
   for (const auto& index : ListVectorIndexes(cluster_.get())) {
     ASSERT_OK(index->Flush());
     ASSERT_OK(index->WaitForFlush());
@@ -1328,9 +1328,9 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadWriteTime) {
       return Status::OK();
     })));
   }
-  std::vector<HybridTime> times;
+  std::vector<DocHybridTime> times;
   for (const auto& [vector_id, write_time] : write_times) {
-    ASSERT_TRUE(write_time) << vector_id;
+    ASSERT_TRUE(write_time.is_valid()) << vector_id;
     times.push_back(write_time);
   }
   std::ranges::sort(times);

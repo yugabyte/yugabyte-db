@@ -650,7 +650,7 @@ class VectorIndexBackfillContext {
     entries_.emplace_back(docdb::DocVectorIndexInsertEntry {
       .value = ValueBuffer(value),
       .ybctid = store_payload_ ? KeyBuffer(ybctid) : KeyBuffer(),
-      .write_time = backfill_ht_,
+      .write_time = DocHybridTime(backfill_ht_, kMinWriteId),
     });
   }
 

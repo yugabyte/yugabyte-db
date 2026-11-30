@@ -198,7 +198,7 @@ TEST(DocVectorIdTest, MetaValueToStringTombstone) {
 TEST(DocVectorIdTest, VectorIndexPayload) {
   const Slice kYbctid("test_ybctid");
   auto payload = DocVectorIndexPayload(
-      kYbctid, /* tenant_prefix_size= */ 0, /* write_time= */ HybridTime::kInvalid);
+      kYbctid, /* tenant_prefix_size= */ 0, /* write_time= */ DocHybridTime::kInvalid);
   // Only the ybctid flag, which older releases read.
   ASSERT_EQ(payload.AsSlice()[0], 0x01);
   ASSERT_EQ(ASSERT_RESULT(DocVectorIndexPayloadYbctid(payload.AsSlice())), kYbctid);
@@ -216,7 +216,7 @@ TEST(DocVectorIdTest, VectorIndexPayload) {
 TEST(DocVectorIdTest, VectorIndexPayloadWithTenant) {
   const Slice kYbctid("test_ybctid");
   constexpr size_t kTenantPrefixSize = 4;
-  auto payload = DocVectorIndexPayload(kYbctid, kTenantPrefixSize, HybridTime::kInvalid);
+  auto payload = DocVectorIndexPayload(kYbctid, kTenantPrefixSize, DocHybridTime::kInvalid);
   auto content = ASSERT_RESULT(DecodeDocVectorIndexPayload(payload.AsSlice()));
   ASSERT_EQ(content.ybctid, kYbctid);
   ASSERT_EQ(content.tenant, kYbctid.Prefix(kTenantPrefixSize));
@@ -247,7 +247,7 @@ TEST(DocVectorIdTest, VectorIndexPayloadWithTenant) {
 TEST(DocVectorIdTest, VectorIndexPayloadWithWriteTime) {
   const Slice kYbctid("test_ybctid");
   constexpr size_t kTenantPrefixSize = 4;
-  const HybridTime kWriteTime(1234567890);
+  const DocHybridTime kWriteTime(HybridTime(1234567890), /* write_id= */ 7);
   for (auto tenant_prefix_size : {size_t{0}, kTenantPrefixSize}) {
     auto payload = DocVectorIndexPayload(kYbctid, tenant_prefix_size, kWriteTime);
     auto content = ASSERT_RESULT(DecodeDocVectorIndexPayload(payload.AsSlice()));
