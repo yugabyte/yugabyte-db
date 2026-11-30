@@ -2212,9 +2212,9 @@ class PgThinClientFollowerReadTest : public PgThinClientFailoverTest {
     return options;
   }
 
-  // The tablet's consistent-prefix read count on one tserver's replica. ReadQuery bumps it on
-  // every CONSISTENT_PREFIX read that reaches a replica, before deciding whether the replica can
-  // serve it, so a refused attempt counts too.
+  // The tablet's consistent-prefix read count on one tserver's replica. ReadQuery bumps it once
+  // GetTablet accepts the replica, before checking the read time, so a replica that refuses the
+  // read time counts the attempt, but one GetTablet refuses as a stale follower does not.
   Result<uint64_t> ConsistentPrefixReads(const Replicas& replicas, size_t ts_idx) {
     auto peer = VERIFY_RESULT(PeerOn(replicas, ts_idx));
     return VERIFY_RESULT(peer->shared_tablet())->metrics()->Get(
@@ -2351,9 +2351,16 @@ TEST_F(PgThinClientFollowerReadTest, LaggingFollowerHandsTheReadOver) {
 
   ASSERT_EQ(UpsertKeys(client.get(), table.get(), kHashKey, 0, kRows).code, YBTHIN_OK);
   const auto written_ht = NowOn(lagging_idx);
+  auto lagging_peer = ASSERT_RESULT(PeerOn(replicas, lagging_idx));
+  // A follower frozen before it heard from the leader has no safe time, so GetTablet refuses the
+  // read as a stale follower before ReadQuery counts it.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(FollowerSafeTime(lagging_peer)) >= written_ht;
+      },
+      30s * kTimeMultiplier, "the follower to replicate the rows"));
 
   // Freeze the follower the Perform lands on: with no more UpdateConsensus its safe time stops.
-  auto lagging_peer = ASSERT_RESULT(PeerOn(replicas, lagging_idx));
   auto lagging_consensus = ASSERT_RESULT(lagging_peer->GetRaftConsensus());
   lagging_consensus->TEST_PauseUpdateConsensus(true);
   auto resume = ScopeExit([&lagging_consensus] {
