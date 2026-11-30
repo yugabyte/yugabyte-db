@@ -361,10 +361,8 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
 }
 
 /*
- * Where a scan clause is evaluated, in evaluation order: a clause pushed to a
- * secondary index runs on the index row before the table row is fetched,
- * clauses pushed to the table run in DocDB on the table row, and local
- * clauses run on the PostgreSQL side on the rows DocDB returned.
+ * Where a scan clause is evaluated. Index filters run before table filters,
+ * which run before local filters.
  */
 typedef enum YbPushdownGroup
 {
@@ -420,7 +418,7 @@ yb_extract_pushdown_clauses(List *restrictinfo_list,
 	for (int g = 0; g < YB_PUSHDOWN_NUM_GROUPS; g++)
 		min_security[g] = UINT_MAX;
 
-	/* Pass 1: the group each clause would go to on pushability alone. */
+	/* Pass 1: group by pushability. */
 	i = 0;
 	foreach(lc, restrictinfo_list)
 	{
@@ -487,16 +485,10 @@ yb_extract_pushdown_clauses(List *restrictinfo_list,
 	}
 
 	/*
-	 * Pass 2: keep PostgreSQL's security ordering. A clause must not be
-	 * evaluated before a clause of lower security_level unless it is
-	 * leakproof (order_qual_clauses, restriction_is_securely_promotable):
-	 * a row-level security policy qual sits below the user's WHERE clauses
-	 * so that a user clause is not evaluated on rows the policy hides. The
-	 * groups are evaluated in order, so a non-leakproof clause moves to the
-	 * last group that holds a clause of lower security level. Within a group
-	 * the input order is kept; order_qual_clauses has sorted it by security
-	 * level and DocDB evaluates the pushed clauses in that order, stopping at
-	 * the first one that is not true.
+	 * Pass 2: a non-leakproof clause must not run before a clause of lower
+	 * security_level, such as a row-level security policy qual (see
+	 * order_qual_clauses). The groups run in order, so move such a clause to
+	 * the last later group that holds a lower-level clause.
 	 */
 	i = 0;
 	foreach(lc, restrictinfo_list)
