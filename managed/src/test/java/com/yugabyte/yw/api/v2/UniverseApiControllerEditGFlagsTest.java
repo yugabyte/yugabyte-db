@@ -37,6 +37,7 @@ import com.yugabyte.yba.v2.client.ApiClient;
 import com.yugabyte.yba.v2.client.ApiException;
 import com.yugabyte.yba.v2.client.Configuration;
 import com.yugabyte.yba.v2.client.api.UniverseApi;
+import com.yugabyte.yba.v2.client.models.AvailabilityZoneGFlags;
 import com.yugabyte.yba.v2.client.models.ClusterGFlags;
 import com.yugabyte.yba.v2.client.models.UniverseEditGFlags;
 import com.yugabyte.yba.v2.client.models.UniverseEditGFlags.UpgradeOptionEnum;
@@ -458,6 +459,54 @@ public class UniverseApiControllerEditGFlagsTest extends UniverseControllerTestB
     assertThat(task.getTargetName(), allOf(notNullValue(), equalTo("Test Universe")));
     assertThat(task.getType(), allOf(notNullValue(), equalTo(CustomerTask.TaskType.GFlagsUpgrade)));
     assertAuditEntry(1, customer.getUuid());
+  }
+
+  @Test
+  public void testGFlagsUpgradeOmittedProcessKeepsCurrentFlags() throws ApiException {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.GFlagsUpgrade);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    UUID azUuid = defaultUniverse.getUniverseDetails().nodeDetailsSet.iterator().next().azUuid;
+    SpecificGFlags current =
+        SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "2"));
+    SpecificGFlags.PerProcessFlags azFlags = new SpecificGFlags.PerProcessFlags();
+    azFlags.value.put(ServerType.MASTER, Map.of("az-master-flag", "3"));
+    azFlags.value.put(ServerType.TSERVER, Map.of("az-tserver-flag", "4"));
+    current.setPerAZ(Map.of(azUuid, azFlags));
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            universe ->
+                universe.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags =
+                    current);
+    String primaryClusterUuid =
+        defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid.toString();
+
+    UniverseEditGFlags gflags =
+        new UniverseEditGFlags()
+            .putUniverseGflagsItem(
+                primaryClusterUuid,
+                new ClusterGFlags()
+                    .tserver(Map.of())
+                    .putAzGflagsItem(
+                        azUuid.toString(),
+                        new AvailabilityZoneGFlags()
+                            .tserver(Map.of("log_min_segments_to_retain", "3"))));
+    YBATask upgradeTask =
+        new UniverseApi().editGFlags(customer.getUuid(), defaultUniverse.getUniverseUUID(), gflags);
+    assertEquals(fakeTaskUUID, upgradeTask.getTaskUuid());
+
+    ArgumentCaptor<GFlagsUpgradeParams> argCaptor =
+        ArgumentCaptor.forClass(GFlagsUpgradeParams.class);
+    verify(mockCommissioner, times(1)).submit(eq(TaskType.GFlagsUpgrade), argCaptor.capture());
+    SpecificGFlags result = argCaptor.getValue().getPrimaryCluster().userIntent.specificGFlags;
+    assertEquals(
+        Map.of("master-flag", "1"), result.getPerProcessFlags().value.get(ServerType.MASTER));
+    assertTrue(result.getPerProcessFlags().value.get(ServerType.TSERVER).isEmpty());
+    assertEquals(
+        Map.of("log_min_segments_to_retain", "3"),
+        result.getPerAZ().get(azUuid).value.get(ServerType.TSERVER));
+    assertEquals(
+        Map.of("az-master-flag", "3"), result.getPerAZ().get(azUuid).value.get(ServerType.MASTER));
   }
 
   @Test
