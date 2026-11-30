@@ -107,6 +107,7 @@ YbFlushTupleFn_t
 YbForceParallel
 YbFreeBatchFn_t
 YbFuncCallContext
+YbFuncDep
 YbGateTestCase
 YbGeolocationDistance
 YbGetNewOuterTupleFn_t
@@ -116,6 +117,7 @@ YbGucOidCheckHook
 YbHistInterval
 YbHistPair
 YbHistParseState
+YbImplication
 YbIndexBuildCallback
 YbIndexCondTypes
 YbIndexCorruptionErrors
@@ -236,8 +238,8 @@ YbStatementType
 YbStatusErrorData
 YbStatusErrorDataErrorLocation
 YbStatusErrorDataFormatText
-YbSubstConstsContext
 YbSubstituteContext
+YbSubstituteValuesContext
 YbSysCatalogModificationAspect
 YbSysScanBase
 YbSysScanBaseData
