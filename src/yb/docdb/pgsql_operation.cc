@@ -167,28 +167,6 @@ bool ShouldYsqlPackRow(bool is_colocated) {
 
 namespace {
 
-// Encodes the value of a packed row column to write it on its own, the way packed row V1 encodes
-// column values.
-Result<Slice> EncodeColumnValue(
-    dockv::PackedValueV1 value, DataType data_type, ValueBuffer* buffer) {
-  if (value.IsNull()) {
-    static const char kNullValue = dockv::ValueEntryTypeAsChar::kNullLow;
-    return Slice(&kNullValue, sizeof(kNullValue));
-  }
-  return *value;
-}
-
-Result<Slice> EncodeColumnValue(
-    dockv::PackedValueV2 value, DataType data_type, ValueBuffer* buffer) {
-  buffer->clear();
-  if (value.IsNull()) {
-    buffer->push_back(dockv::ValueEntryTypeAsChar::kNullLow);
-  } else {
-    dockv::AppendEncodedValue(VERIFY_RESULT(dockv::UnpackQLValue(value, data_type)), buffer);
-  }
-  return buffer->AsSlice();
-}
-
 class DocKeyColumnPathBuilder {
  public:
   DocKeyColumnPathBuilder(dockv::KeyBytes* buffer, Slice encoded_doc_key)
@@ -1799,7 +1777,7 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
             }
             DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_data.id));
             const auto encoded_value = VERIFY_RESULT(
-                EncodeColumnValue(value, column_data.data_type, &buffer));
+                dockv::PackedToColumnValue(value, column_data.data_type, &buffer));
             RETURN_NOT_OK(data.doc_write_batch->SetPrimitive(
                 sub_path, ValueRef(encoded_value), data.read_operation_data, request_.stmt_id()));
           }

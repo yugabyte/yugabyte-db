@@ -241,6 +241,47 @@ TEST(PackedRowTest, LongStringV2) {
   TestRowPacking<RowPackerV2, PackedRowDecoderV2>(schema, {value2, value1});
 }
 
+// Columns taken out of a packed row decode as column values, a NULL one as kNullLow.
+template <class Packer, class Decoder>
+void TestPackedToColumnValue() {
+  SchemaBuilder builder;
+  ASSERT_OK(builder.AddHashKeyColumn("h", DataType::INT32));
+  ASSERT_OK(builder.AddNullableColumn("i", DataType::INT64));
+  ASSERT_OK(builder.AddNullableColumn("s", DataType::STRING));
+  ASSERT_OK(builder.AddNullableColumn("n", DataType::STRING));
+  auto schema = builder.Build();
+  SchemaPacking schema_packing(TableType::PGSQL_TABLE_TYPE, schema);
+  Packer packer(
+      /* version= */ 0, schema_packing, std::numeric_limits<int64_t>::max(), Slice());
+  std::vector<QLValuePB> values(3);
+  values[0].set_int64_value(42);
+  values[1].set_string_value("text");
+  for (size_t i = 0; i != values.size(); ++i) {
+    ASSERT_TRUE(ASSERT_RESULT(packer.AddValue(schema.column_id(i + 1), values[i])));
+  }
+  auto packed = ASSERT_RESULT(packer.Complete());
+  packed.consume_byte();
+  ASSERT_RESULT(FastDecodeUnsignedVarInt(&packed));
+  Decoder decoder(schema_packing, packed.data());
+  ValueBuffer buffer;
+  for (size_t i = 0; i != values.size(); ++i) {
+    auto column_value = ASSERT_RESULT(PackedToColumnValue(
+        decoder.FetchValue(i), schema_packing.column_packing_data(i).data_type, &buffer));
+    PrimitiveValue decoded;
+    ASSERT_OK(decoded.DecodeFromValue(column_value));
+    if (IsNull(values[i])) {
+      ASSERT_EQ(decoded.value_type(), ValueEntryType::kNullLow);
+    } else {
+      ASSERT_EQ(decoded, PrimitiveValue::FromQLValuePB(values[i])) << i;
+    }
+  }
+}
+
+TEST(PackedRowTest, PackedToColumnValue) {
+  TestPackedToColumnValue<RowPackerV1, PackedRowDecoderV1>();
+  TestPackedToColumnValue<RowPackerV2, PackedRowDecoderV2>();
+}
+
 TEST(PackedRowTest, UpdateFlagV2) {
   // Check that kIsUpdateFlag is correctly set in packed rows based on is_update parameter
   constexpr int kVersion = 1;

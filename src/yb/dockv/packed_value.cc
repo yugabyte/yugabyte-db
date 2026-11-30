@@ -70,4 +70,27 @@ Result<PrimitiveValue> UnpackPrimitiveValue(PackedValueV2 value, DataType data_t
   return PrimitiveValue::FromQLValuePB(VERIFY_RESULT(UnpackQLValue(value, data_type)));
 }
 
+namespace {
+
+Slice NullColumnValue() {
+  static const char kNullLow = ValueEntryTypeAsChar::kNullLow;
+  return Slice(&kNullLow, sizeof(kNullLow));
+}
+
+} // namespace
+
+Result<Slice> PackedToColumnValue(PackedValueV1 value, DataType data_type, ValueBuffer* buffer) {
+  // A NULL column of a packed row is empty or a tombstone, neither is a valid column value.
+  return value.IsNull() ? NullColumnValue() : *value;
+}
+
+Result<Slice> PackedToColumnValue(PackedValueV2 value, DataType data_type, ValueBuffer* buffer) {
+  if (value.IsNull()) {
+    return NullColumnValue();
+  }
+  buffer->clear();
+  AppendEncodedValue(VERIFY_RESULT(UnpackQLValue(value, data_type)), buffer);
+  return buffer->AsSlice();
+}
+
 }  // namespace yb::dockv
