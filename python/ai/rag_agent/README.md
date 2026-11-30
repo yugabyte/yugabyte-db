@@ -58,6 +58,32 @@ for Bedrock models that take one text per call, such as Titan. OpenAI and Bedroc
 already send a batch per call and ignore it, and prompt and column embedding never read it. Every worker in an AWS account shares one Bedrock
 requests-per-minute quota (2,000/min for Titan Text Embeddings v1), so 2-4 is the useful range.
 
+#### PDF conversion (`ENABLE_FINETUNING=true`)
+
+Docling runs in a child process (`pdf_processing/docling_supervisor.py`). The worker kills it
+when the two processes together pass a memory budget, and fails that one document with the
+reason in `pipeline_details.last_error_message`, instead of the container being OOMKilled. The
+budget has to be under the container limit: on cgroup v2 Kubernetes sets `memory.oom.group`, so
+an OOM kill takes the worker as well. Every setting below has a default; budgets left unset
+are shares of the container's memory limit.
+
+| Variable | Default | |
+|---|---|---|
+| `DOCLING_MAX_RSS_BYTES` | 90% of the memory limit | Worker plus child; over it the child is killed. 0 turns the check off |
+| `DOCLING_RECYCLE_RSS_BYTES` | 60% of the memory limit | Child alone; over it after a document, the child is replaced |
+| `DOCLING_CONVERSION_TIMEOUT_SECONDS` | 3600 | Per document |
+| `DOCLING_SINGLE_PASS_MAX_PAGES` | 100 | Up to this many pages, one Docling call. Longer PDFs go in ranges, which bounds memory but splits a paragraph that crosses a range boundary |
+| `DOCLING_PAGE_RANGE_SIZE` | 25 | Pages per Docling call above that |
+| `DOCLING_QUEUE_MAX_SIZE` | Docling's own (100) | Pages buffered between Docling's stages |
+| `PDF_MAX_PAGES` | 2000 | |
+| `PDF_MAX_PAGE_MEGAPIXELS` | 150 | One page rendered for OCR (A4 is ~4.5) |
+| `PDF_MAX_IMAGE_MEGAPIXELS` | 300 | One embedded image, decoded |
+| `PDF_LIMITS_ENFORCE` | false | false logs `PDF over limit, not enforced` and converts the file; true rejects it |
+| `DOCLING_ISOLATION` | true | false converts in the worker, with no budget or timeout |
+
+The child also gets `MALLOC_ARENA_MAX=2`, and `DOCLING_NUM_THREADS` set to the container's CPU
+limit, unless either is already set.
+
 ### 3. Run the Server
 
 ```bash

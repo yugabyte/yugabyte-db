@@ -5,77 +5,45 @@ import os
 import shutil
 import tempfile
 import threading
-from pathlib import Path
-from typing import Callable, Optional, Tuple
+from typing import Callable, Tuple
 
 import boto3
 
 from observability import meko_observe
+from pdf_processing.docling_settings import DoclingSettings, PdfLimits
+from pdf_processing.docling_supervisor import get_supervisor, log_over_limits
 
 logger = logging.getLogger(__name__)
-ARTIFACTS_PATH_ENV = "DOCLING_ARTIFACTS_PATH"
 _converter = None
 _converter_lock = threading.Lock()
 
-def _resolve_artifacts_path() -> Optional[str]:
-    raw = os.getenv(ARTIFACTS_PATH_ENV, "").strip()
-    if not raw:
-        logger.warning(
-            "%s is not set; Docling may attempt to download model weights on "
-            "first use. Set it to the pre-downloaded artifacts directory for "
-            "offline, no-download-on-the-fly operation.",
-            ARTIFACTS_PATH_ENV,
-        )
-        return None
 
-    resolved = str(Path(raw).expanduser().resolve())
-    if not os.path.isdir(resolved):
-        logger.warning(
-            "%s=%s does not point to an existing directory; Docling may try "
-            "to download models on first use.",
-            ARTIFACTS_PATH_ENV,
-            resolved,
-        )
-    return resolved
-
-
-def _build_converter():
-    from docling.datamodel.base_models import InputFormat
-    from docling.datamodel.pipeline_options import PdfPipelineOptions
-    from docling.document_converter import DocumentConverter, PdfFormatOption
-
-    artifacts_path = _resolve_artifacts_path()
-
-    pipeline_options = PdfPipelineOptions(
-        artifacts_path=artifacts_path,
-        # Hard guarantee: never ship document content to any external service.
-        enable_remote_services=False,
-    )
-
-    return DocumentConverter(
-        format_options={
-            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
-        }
-    )
+def _isolated() -> bool:
+    return DoclingSettings.from_env().isolate
 
 
 def get_converter():
+    """The in-process converter, used only when DOCLING_ISOLATION is off."""
     global _converter
     if _converter is None:
         with _converter_lock:
             if _converter is None:
+                from pdf_processing.docling_convert import build_converter
+
                 logger.info("Initialising Docling DocumentConverter (offline)...")
-                _converter = _build_converter()
+                _converter = build_converter(DoclingSettings.from_env())
                 logger.info("Docling DocumentConverter ready")
     return _converter
 
 
 def preload_docling_models() -> bool:
     try:
-        from docling.datamodel.base_models import InputFormat
+        if _isolated():
+            get_supervisor().warmup()
+        else:
+            from pdf_processing.docling_convert import initialize
 
-        converter = get_converter()
-        converter.initialize_pipeline(InputFormat.PDF)
+            initialize(get_converter())
         logger.info("Docling PDF models preloaded successfully")
         return True
     except Exception as e:
@@ -159,19 +127,13 @@ def _resolve_local_pdf_path(
 
 @meko_observe(name="Convert PDF to Markdown (Docling)", as_type="span")
 def convert_pdf_to_markdown(file_location: str) -> str:
-    from langchain_docling.loader import DoclingLoader, ExportType
-
     local_path, cleanup = _resolve_local_pdf_path(file_location)
     try:
-        loader = DoclingLoader(
-            file_path=local_path,
-            export_type=ExportType.MARKDOWN,
-            converter=get_converter(),
-        )
-        docs = loader.load()
-        markdown = "\n\n".join(
-            d.page_content for d in docs if d.page_content
-        ).strip()
+        if _isolated():
+            markdown = get_supervisor().convert(local_path, label=file_location)
+        else:
+            markdown = _convert_in_process(local_path, file_location)
+        markdown = markdown.strip()
 
         if not markdown:
             raise RuntimeError(
@@ -186,3 +148,16 @@ def convert_pdf_to_markdown(file_location: str) -> str:
         return markdown
     finally:
         cleanup()
+
+
+def _convert_in_process(local_path: str, label: str) -> str:
+    from pdf_processing.docling_convert import convert_pdf_in_ranges
+    from pdf_processing.pdf_preflight import preflight_pdf
+
+    settings = DoclingSettings.from_env()
+    checked = preflight_pdf(local_path, PdfLimits.from_env())
+    log_over_limits(label, checked.over_limits)
+    return convert_pdf_in_ranges(
+        get_converter(), local_path, checked.page_count,
+        settings.range_size_for(checked.page_count),
+    )
