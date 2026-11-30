@@ -74,6 +74,8 @@ class PgsqlWriteOperation :
   }
 
  private:
+  using UnchangedVectorColumns = boost::container::small_vector<ColumnId, 2>;
+
   void ClearResponse() override;
 
   // Insert, update, delete, and colocated truncate operations.
@@ -128,8 +130,10 @@ class PgsqlWriteOperation :
   // Handle removal of vectors caused by applying DELETE statement.
   Status HandleDeletedVectorIds(
       const DocOperationApplyData& data, const dockv::PgTableRow& table_row);
-  // Handle removal of vectors caused by applying UPDATE statement.
-  Status HandleUpdatedVectorIds(
+  // Handle removal of vectors caused by applying UPDATE statement. Returns the vector columns which
+  // the statement writes with the value the row already has: such a column keeps its vector, so
+  // the caller must not write it.
+  Result<UnchangedVectorColumns> HandleUpdatedVectorIds(
       const DocOperationApplyData& data, const dockv::PgTableRow& table_row);
 
   const dockv::ReaderProjection& projection() const;

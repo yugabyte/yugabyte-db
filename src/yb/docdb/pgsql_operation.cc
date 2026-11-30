@@ -805,6 +805,33 @@ bool IsExpression(const PgsqlColumnValueMsg& column_value) {
   return qlexpr::GetTSWriteInstruction(column_value.expr()) == bfpg::TSOpcode::kPgEvalExprCall;
 }
 
+// Whether the row has the vector the request sets for the column.
+bool HasSameVector(const dockv::PgTableRow& table_row, const PgsqlColumnValueMsg& column_value) {
+  // Check table_row has the specified column and it is of a vector type.
+  const auto& projection = table_row.projection();
+  const auto column_idx = projection.ColumnIdxById(ColumnId(column_value.column_id()));
+  DCHECK(column_idx != dockv::ReaderProjection::kNotFoundIndex &&
+         projection.columns[column_idx].is_vector()) << column_value.column_id();
+  if (column_idx == dockv::ReaderProjection::kNotFoundIndex ||
+      !column_value.expr().has_value()) {
+    return false;
+  }
+
+  const auto& new_value = column_value.expr().value();
+  if (IsNull(new_value)) {
+    return false;
+  }
+
+  auto old_value = table_row.GetValueByIndex(column_idx);
+  if (!old_value) {
+    return false;
+  }
+
+  // The row's value has the vector id after the vector.
+  return dockv::DocVectorValue::SanitizeValue(old_value->binary_value()) ==
+         new_value.binary_value();
+}
+
 class ExpressionHelper {
  public:
   Status Init(
@@ -1906,15 +1933,22 @@ Status PgsqlWriteOperation::ApplyUpdate(const DocOperationApplyData& data) {
     ExpressionHelper expression_helper;
     RETURN_NOT_OK(expression_helper.Init(schema, projection(), request_, table_row));
 
+    UnchangedVectorColumns unchanged_vector_columns;
     if (schema.has_vectors()) {
-      RETURN_NOT_OK(HandleUpdatedVectorIds(data, table_row));
+      unchanged_vector_columns = VERIFY_RESULT(HandleUpdatedVectorIds(data, table_row));
     }
 
-    skipped = request_.column_new_values().empty();
+    // Nothing is written when every column is an unchanged vector. Such an operation must be
+    // reported as skipped: otherwise the client assumes the tablet holds the transaction's intents,
+    // and the transaction's next request to this tablet fails as an unknown transaction.
+    skipped = request_.column_new_values().size() == unchanged_vector_columns.size();
     const size_t num_non_key_columns = schema.num_columns() - schema.num_key_columns();
+    // A packed row carries every vector column, and each vector in it goes to the index, so a row
+    // with an unchanged vector is written column by column instead.
     if (FLAGS_ysql_enable_pack_full_row_update &&
         ShouldYsqlPackRow(schema.is_colocated()) &&
-        request_.column_new_values().size() == num_non_key_columns) {
+        request_.column_new_values().size() == num_non_key_columns &&
+        unchanged_vector_columns.empty()) {
       RowPackContext pack_context(
           request_, data, VERIFY_RESULT(RowPackerData::Create(request_, *doc_read_context_)),
           FLAGS_ysql_mark_update_packed_row /* is_update */);
@@ -1955,7 +1989,7 @@ Status PgsqlWriteOperation::ApplyUpdate(const DocOperationApplyData& data) {
       // it no longer has. The entry a local write produces here carries no CDR bytes -
       // RowControlFields() is empty for it - so absence of a stamp remains what marks a write as
       // local.
-      if (data.doc_write_batch->IsCdrEnabled() && !request_.column_new_values().empty()) {
+      if (data.doc_write_batch->IsCdrEnabled() && !skipped) {
         RETURN_NOT_OK(data.doc_write_batch->SetPrimitive(
             DocPath(encoded_doc_key_.as_slice(), KeyEntryValue::kLivenessColumn),
             data.doc_write_batch->RowControlFields(),
@@ -1963,9 +1997,19 @@ Status PgsqlWriteOperation::ApplyUpdate(const DocOperationApplyData& data) {
             data.read_operation_data, request_.stmt_id()));
       }
       for (const auto& column_value : request_.column_new_values()) {
+        auto* result = expression_helper.NextResult(column_value);
+        const ColumnId column_id(column_value.column_id());
+        if (std::ranges::find(unchanged_vector_columns, column_id) !=
+                unchanged_vector_columns.end()) {
+          // The row's value has the vector id after the vector, so return the request's value.
+          if (request_.targets_size()) {
+            RETURN_NOT_OK(returning_table_row.SetValue(column_id, column_value.expr().value()));
+          }
+          continue;
+        }
         RETURN_NOT_OK(UpdateColumn(
-            data, table_row, column_value, &returning_table_row,
-            expression_helper.NextResult(column_value), /* pack_context=*/ nullptr));
+            data, table_row, column_value, &returning_table_row, result,
+            /* pack_context=*/ nullptr));
       }
     }
   } else {
@@ -2321,18 +2365,25 @@ Status PgsqlWriteOperation::GetDocPaths(GetDocPathsMode mode,
   return Status::OK();
 }
 
-Status PgsqlWriteOperation::HandleUpdatedVectorIds(
+Result<PgsqlWriteOperation::UnchangedVectorColumns> PgsqlWriteOperation::HandleUpdatedVectorIds(
     const DocOperationApplyData& data, const dockv::PgTableRow& table_row) {
   const auto& schema = doc_read_context_->schema();
+  UnchangedVectorColumns unchanged_columns;
   for (const auto& column_value : request_.column_new_values()) {
     ColumnId column_id(column_value.column_id());
     const auto& column = VERIFY_RESULT_REF(schema.column_by_id(column_id));
     if (!column.is_vector()) {
       continue;
     }
+    // An ORM save writes the vector the row already has. Writing it again would leave an exact copy
+    // in the index until compaction, and such copies break the HNSW graph (#38096).
+    if (HasSameVector(table_row, column_value)) {
+      unchanged_columns.push_back(column_id);
+      continue;
+    }
     RETURN_NOT_OK(FillRemovedVectorId(data, table_row, column_id));
   }
-  return Status::OK();
+  return unchanged_columns;
 }
 
 Status PgsqlWriteOperation::HandleDeletedVectorIds(
