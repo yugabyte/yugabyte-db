@@ -16,8 +16,10 @@
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_ddl.proxy.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/env.h"
 #include "yb/util/status_format.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_util.h"
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
@@ -455,6 +457,94 @@ TEST_F(ImplicitTablegroupOidTest, ImplicitTablegroupOidPreserve) {
   ASSERT_OK(conn.Execute("CREATE TABLE t_plain (k int PRIMARY KEY)"));
   ASSERT_EQ(ASSERT_RESULT(grpname("t_plain")), "default");
   ASSERT_EQ(ASSERT_RESULT(grpoid("t_plain")), kDefaultOid);
+}
+
+// Partition UNIQUE without an index tablespace lands in default on source even when the
+// partition is in colocation_<ts>. pg_dump must emit set_next_tablegroup_oid (and default)
+// plus set_next_colocation_id so restore/upgrade keep that placement instead of following
+// the parent partition's group.
+TEST_F(ImplicitTablegroupOidTest, PartitionUniquePreservesTablegroupOid) {
+  constexpr auto kDbName = "part_uniq_tg_db";
+  auto conn = ASSERT_RESULT(CreateColocatedDB(kDbName));
+
+  ASSERT_OK(conn.Execute("CREATE TABLESPACE tsp_part LOCATION '/dne_part_uniq_tg'"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE parent (a int, b int) PARTITION BY RANGE (a)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE parent_p1 PARTITION OF parent FOR VALUES FROM (0) TO (100) "
+      "TABLESPACE tsp_part"));
+  ASSERT_OK(conn.Execute(
+      "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT parent_p1_b_key UNIQUE (b)"));
+
+  const auto part_grp = ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+      "(SELECT tablegroup_oid FROM yb_table_properties('parent_p1'::regclass))"));
+  ASSERT_TRUE(part_grp.starts_with("colocation_")) << part_grp;
+  ASSERT_FALSE(part_grp.starts_with("colocation_restore_")) << part_grp;
+
+  // Index name matches the constraint for a UNIQUE constraint.
+  constexpr auto kIdx = "parent_p1_b_key";
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format(
+      "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+      "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+      kIdx))),
+            "default");
+
+  const auto idx_tg_oid = ASSERT_RESULT(conn.FetchRow<PGOid>(
+      Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", kIdx)));
+  const auto idx_colo_id = ASSERT_RESULT(conn.FetchRow<PGOid>(
+      Format("SELECT colocation_id FROM yb_table_properties('$0'::regclass)", kIdx)));
+  const auto part_tg_oid = ASSERT_RESULT(conn.FetchRow<PGOid>(
+      "SELECT tablegroup_oid FROM yb_table_properties('parent_p1'::regclass)"));
+  ASSERT_NE(idx_tg_oid, part_tg_oid);
+
+  // Dump must emit both preambles before ADD CONSTRAINT for the partition UNIQUE.
+  {
+    const auto dump_file = GetTestPath("part_uniq_tg_db.sql");
+    const auto hostport = cluster_->ysql_hostport(0);
+    const auto cmd = Format(
+        "$0 --include-yb-metadata --schema-only --dbname=$1 --file=$2 -h $3 -p $4",
+        GetPgToolPath("ysql_dump"), kDbName, dump_file, hostport.host(), hostport.port());
+    LOG(INFO) << "Running dump: " << cmd;
+    ASSERT_EQ(system(cmd.c_str()), 0);
+
+    std::string dump;
+    ASSERT_OK(ReadFileToString(Env::Default(), dump_file, &dump));
+    const auto constraint_pos = dump.find("ADD CONSTRAINT parent_p1_b_key UNIQUE");
+    ASSERT_NE(constraint_pos, std::string::npos) << dump;
+    const auto section_pos = dump.rfind("Name: parent_p1 parent_p1_b_key", constraint_pos);
+    ASSERT_NE(section_pos, std::string::npos) << dump;
+    const auto section = dump.substr(section_pos, constraint_pos - section_pos);
+    ASSERT_STR_CONTAINS(
+        section, Format("binary_upgrade_set_next_tablegroup_oid('$0'", idx_tg_oid));
+    ASSERT_STR_CONTAINS(section, "binary_upgrade_set_next_tablegroup_default(true)");
+    ASSERT_STR_CONTAINS(
+        section, Format("yb_binary_upgrade_set_next_colocation_id('$0'", idx_colo_id));
+  }
+
+  // Restore path: drop and re-add with the dump preambles under yb_binary_restore.
+  ASSERT_OK(conn.Execute("ALTER TABLE ONLY parent_p1 DROP CONSTRAINT parent_p1_b_key"));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+  ASSERT_OK(conn.FetchFormat(
+      "SELECT binary_upgrade_set_next_tablegroup_oid($0)", idx_tg_oid));
+  ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+  ASSERT_OK(conn.FetchFormat(
+      "SELECT yb_binary_upgrade_set_next_colocation_id($0)", idx_colo_id));
+  ASSERT_OK(conn.Execute(
+      "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT parent_p1_b_key UNIQUE (b)"));
+  ASSERT_OK(conn.Execute("SET yb_binary_restore = false"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGOid>(Format(
+                "SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", kIdx))),
+            idx_tg_oid);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGOid>(Format(
+                "SELECT colocation_id FROM yb_table_properties('$0'::regclass)", kIdx))),
+            idx_colo_id);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format(
+                "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+                "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+                kIdx))),
+            "default");
 }
 
 TEST_F(ColocatedDBTest, MasterFailoverRetryAddTableToTablet) {

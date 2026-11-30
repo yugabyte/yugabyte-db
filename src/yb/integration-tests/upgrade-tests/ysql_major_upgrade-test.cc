@@ -1223,13 +1223,19 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
 
 // Colocated DB that keeps tablespaces (never restored without them) retains colocation_<ts>
 // tablegroups across major upgrade (opposite of ColocatedRestoreTablegroups).
+// Also covers partition UNIQUE without index tablespace: source puts the index in default
+// while the partition is in colocation_<ts>; upgrade must keep that split, and a subsequent
+// ysql_dump must emit both set_next_tablegroup_oid and set_next_colocation_id.
 TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgrade) {
   constexpr auto kDbName = "colocated_tablespaces_db";
+  constexpr auto kPartUniqIdx = "parent_p1_b_key";
   ASSERT_OK(ExecuteStatements({
       "CREATE TABLESPACE tsp_colocated LOCATION '/invalid_colocated_tablespaces'",
       Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)}));
   std::string ts_grp;
   PgOid ts_grp_oid = 0;
+  PgOid idx_tg_oid = 0;
+  PgOid idx_colo_id = 0;
   {
     auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
     ASSERT_OK(conn.Execute(
@@ -1237,6 +1243,20 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgr
     ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (1, 10)"));
     ts_grp = ASSERT_RESULT(TablegroupNameForRel(conn, "t_tablespace"));
     ts_grp_oid = ASSERT_RESULT(TablegroupOidForRel(conn, "t_tablespace"));
+
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE parent (a int, b int) PARTITION BY RANGE (a)"));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE parent_p1 PARTITION OF parent FOR VALUES FROM (0) TO (100) "
+        "TABLESPACE tsp_colocated"));
+    ASSERT_OK(conn.Execute(
+        "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT parent_p1_b_key UNIQUE (b)"));
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "parent_p1")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, kPartUniqIdx)), "default");
+    idx_tg_oid = ASSERT_RESULT(TablegroupOidForRel(conn, kPartUniqIdx));
+    idx_colo_id = ASSERT_RESULT(conn.FetchRow<pgwrapper::PGOid>(Format(
+        "SELECT colocation_id FROM yb_table_properties('$0'::regclass)", kPartUniqIdx)));
+    ASSERT_NE(idx_tg_oid, ts_grp_oid);
   }
 
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
@@ -1249,6 +1269,37 @@ TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgr
     ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (2, 20)"));
     auto rows = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t_tablespace ORDER BY k"));
     ASSERT_VECTORS_EQ(rows, (decltype(rows){1, 2}));
+
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "parent_p1")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, kPartUniqIdx)), "default");
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, kPartUniqIdx)), idx_tg_oid);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<pgwrapper::PGOid>(Format(
+                  "SELECT colocation_id FROM yb_table_properties('$0'::regclass)",
+                  kPartUniqIdx))),
+              idx_colo_id);
+  }
+
+  {
+    const auto hostport = cluster_->ysql_hostport(0);
+    const auto dump_file = GetTestDataDirectory() + "/colocated_tablespaces_post_upgrade.sql";
+    const auto cmd = Format(
+        "$0 --include-yb-metadata --schema-only --dbname=$1 --file=$2 -h $3 -p $4",
+        GetPgToolPath("ysql_dump"), kDbName, dump_file, hostport.host(), hostport.port());
+    LOG(INFO) << "Running post-upgrade dump: " << cmd;
+    ASSERT_EQ(system(cmd.c_str()), 0);
+
+    std::ifstream in(dump_file);
+    ASSERT_TRUE(in.is_open()) << dump_file;
+    std::string dump((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto constraint_pos = dump.find("ADD CONSTRAINT parent_p1_b_key UNIQUE");
+    ASSERT_NE(constraint_pos, std::string::npos) << dump;
+    const auto section_pos = dump.rfind("Name: parent_p1 parent_p1_b_key", constraint_pos);
+    ASSERT_NE(section_pos, std::string::npos) << dump;
+    const auto section = dump.substr(section_pos, constraint_pos - section_pos);
+    ASSERT_STR_CONTAINS(
+        section, Format("binary_upgrade_set_next_tablegroup_oid('$0'", idx_tg_oid));
+    ASSERT_STR_CONTAINS(
+        section, Format("yb_binary_upgrade_set_next_colocation_id('$0'", idx_colo_id));
   }
 }
 
