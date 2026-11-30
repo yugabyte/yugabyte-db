@@ -50,9 +50,10 @@ and the branch name, and stops before the push if it finds wording the tier does
 `SENSITIVE_WORDS` to a comma-separated list, such as the customer's name, to have those checked
 too. The check is a backstop; read the text yourself first.
 
-When a fix goes to release branches, open those PRs together with the master PR so they can
-merge on the same day. A fix that sits on master alone tells readers what the released
-branches lack.
+A security fix goes to every supported release series except `2024.2`, and to the point-release
+branches that have not shipped; `src/AGENTS.md` lists the targets and `/backport-commit` finds
+them. Open those PRs together with the master PR so they can merge on the same day. A fix that
+sits on master alone tells readers what the released branches lack.
 
 ## Step 4: Review
 

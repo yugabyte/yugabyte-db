@@ -66,7 +66,10 @@ For every tier:
 - **The JIRA key in the title is the link.** A security fix is tracked in a JIRA ticket of type Vulnerability, never a GitHub issue. The ticket holds the CVE IDs, the affected and target releases and the analysis, and JIRA links the PRs to it by key, so the internal answer to "what fixed this, and where" does not depend on anything written on GitHub.
 - **Never say in a public artifact what is still exposed**: which releases, branches, images or components lack the fix, or how the defect could be used against YugabyteDB. This holds for PR descriptions, review comments, replies and closing comments.
 - **The merged commit message stays as plain as the PR.** Fuller wording goes into the release notes and the disclosure page after fixed builds ship.
-- **Open release-branch PRs together with the master PR** so they can merge the same day. A fix that sits on master alone shows what the released branches lack.
+- **Backport to every supported release, and open those PRs together with the master PR** so they can merge the same day. A fix that sits on master alone shows what the released branches lack. A dependency version bump made for a CVE is a security fix here, the same as a code change. Propose these targets even when the user names fewer, and say which ones they left out:
+  - Every supported series branch (`2025.2`, `2026.1`, ...) listed at <https://docs.yugabyte.com/stable/releases/ybdb-releases/>, not only the one whose scan or report prompted the fix. Skip a series only when it does not carry the affected code or dependency version, and record that in the ticket.
+  - Each point-release branch (`2025.2.10`) cut for a release that has not shipped yet: the fix on the series branch alone misses that release. One cut within the last two weeks is a target by default; for an older one, ask. `/backport-commit` shows how to find them.
+  - Not `2024.2`, which is close to end of life, unless the user asks for it.
 - **Review discussion that needs the sensitive context goes in the ticket**, with a pointer from the PR.
 
 `create-pr.sh -s <tier>` checks the title, body, commit messages and branch name against the tier before it pushes. The `/sensitive-change` skill walks through the whole flow.
