@@ -7144,7 +7144,7 @@ Status Tablet::WaitCompactionsEnabled(CoarseTimePoint deadline) const {
           return true;
         }
         SCHECK(!IsShutdownRequested(), ShutdownInProgress, "Tablet is shutting down");
-        SCHECK(!peer_failed_, IllegalState, "Tablet peer failed");
+        SCHECK(!tablet_context_->Failed(), IllegalState, "Tablet peer failed");
         return false;
       },
       deadline, Format("$0Compactions enabled", LogPrefix()));

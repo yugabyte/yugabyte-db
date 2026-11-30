@@ -698,6 +698,10 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
 
   log::WalEntryState WalState(const OpId& op_id) override;
 
+  bool Failed() const override {
+    return error_.get(std::memory_order_acquire) != nullptr;
+  }
+
   Result<HybridTime> PreparePeerRequest() override;
   Status MajorityReplicated(const OpId& committed_op_id) override;
   void BecomeReplica() override;
