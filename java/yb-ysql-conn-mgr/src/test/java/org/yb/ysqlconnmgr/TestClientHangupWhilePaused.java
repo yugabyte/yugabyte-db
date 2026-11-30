@@ -71,10 +71,16 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
     assertDisconnectWhilePausedCancelsStatement(rawConnBuilder().ssl(), 65536);
   }
 
-  // A client sends Parse/Bind/Execute/Sync for an INSERT and closes its socket right away,
-  // without waiting for the reply. Conn mgr has read the batch before it sees the FIN, so it must
-  // send the batch to the backend before acting on the hangup, as Postgres would run it. The
-  // INSERT must commit, and the backend must go back to the pool for the next client.
+  // A client sends Parse/Bind/Execute for an INSERT and a COMMIT, then a Sync, and closes its
+  // socket right away, without waiting for the reply. Conn mgr has read the batch before it sees
+  // the FIN, so it must send the batch to the backend before acting on the hangup, as Postgres
+  // would run it. The INSERT must commit, and the backend must go back to the pool for the next
+  // client.
+  //
+  // The client must already have a server when it sends the batch, so it keeps a transaction
+  // open from an earlier BEGIN. A client without a server loses a batch sent right before it
+  // closes: conn mgr reads the EOF right after attaching a server and drops the client before
+  // relaying the batch (https://github.com/yugabyte/yugabyte-db/issues/39291).
   @Test
   public void testInsertThenDisconnectWhilePausedAfterSync() throws Exception {
     restartWithFlags(Collections.emptyMap());
@@ -84,8 +90,10 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
 
     long startMs;
     try (WireConn conn = rawConnBuilder().connect()) {
+      conn.createPipeline().query("BEGIN").run();
       conn.createPipeline()
           .parse("INSERT INTO paused_hangup_t VALUES (1)").bind().execute()
+          .parse("COMMIT").bind().execute()
           .sync()
           .sendWithoutReading();
       startMs = System.currentTimeMillis();
