@@ -121,6 +121,7 @@
 #include "executor/ybExpr.h"
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
+#include "optimizer/yb_funcdeps.h"
 #include "optimizer/yb_merge_scan.h"
 #include "optimizer/ybplan.h"
 #include "partitioning/partprune.h"
@@ -8689,6 +8690,10 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 	}
 }
 
+/*
+ * 'index_conditions' is the list of all index conditions.  The lists in
+ * 'index_conditions_on_each_column' hold the same clauses, by key column.
+ */
 static void
 yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 									  IndexOptInfo *index,
@@ -8696,11 +8701,13 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 									  Oid baserel_oid,
 									  Selectivity index_conditions_selectivity,
 									  List **index_conditions_on_each_column,
+									  List *index_conditions,
 									  Cardinality *num_seeks,
 									  Cardinality *num_nexts)
 {
 	Cardinality *num_groups_of_index_key_prefixes;
 	List	   *index_key_list = NIL;
+	bool	   *key_is_pinned;
 
 	Assert(*num_seeks == 0);
 	Assert(*num_nexts == 0);
@@ -8708,13 +8715,37 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 	/*
 	 * Compute the distinct count of each group of prefix keys in the index,
 	 * eg. (k1), (k1, k2), (k1, k2, k3).
+	 *
+	 * A key is pinned when it has an equality that the other index conditions
+	 * imply through a functional dependency.  An example is a bucket column
+	 * with an equality on the column it is computed from.  The rows that pass
+	 * the other conditions all have the same value of a pinned key.  The key
+	 * does not split them into groups, so it is left out of the counts.
+	 *
+	 * A key without such an equality stays in the counts, even if it is
+	 * computed from other keys.  Its distinct count is then multiplied with
+	 * theirs.  That is too high, but the per-key value counts below divide
+	 * one prefix count by another, and the error cancels.
 	 */
 	num_groups_of_index_key_prefixes = palloc(sizeof(double) * index->nkeycolumns);
+	key_is_pinned = palloc0(sizeof(bool) * index->nkeycolumns);
 	for (int index_col = 0; index_col < index->nkeycolumns; ++index_col)
 	{
-		index_key_list = lappend
-			(index_key_list,
-			 ((TargetEntry *) lfirst(list_nth_cell(index->indextlist, index_col)))->expr);
+		Node	   *key = (Node *)
+			((TargetEntry *) list_nth(index->indextlist, index_col))->expr;
+		ListCell   *lc;
+
+		foreach(lc, index_conditions_on_each_column[index_col])
+		{
+			if (yb_equality_pins_dependent(root, (Node *) lfirst(lc), key,
+										   index_conditions))
+			{
+				key_is_pinned[index_col] = true;
+				break;
+			}
+		}
+		if (!key_is_pinned[index_col])
+			index_key_list = lappend(index_key_list, key);
 		num_groups_of_index_key_prefixes[index_col] =
 			yb_estimate_num_groups(root, index_key_list, index->tuples, NULL, NULL);
 	}
@@ -8782,10 +8813,28 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 			in_list_length = strictest_in_batch_share;
 
 		Selectivity selectivity_current_key_conds;
+		List	   *current_key_conds =
+			index_conditions_on_each_column[index_col];
+
+		/*
+		 * For the last key, the selectivity gives the rows of one group of
+		 * the preceding keys.  A condition on the last key that the other
+		 * index conditions imply holds for all of those rows.  An example is
+		 * a bucket column that follows the column it is computed from.  Leave
+		 * such a condition out.
+		 *
+		 * For an earlier key, the selectivity gives the number of the key's
+		 * values that the scan visits.  A bucket equality pins one value
+		 * there, implied or not.  Keep every condition.
+		 */
+		if (index_col == index->nkeycolumns - 1 && index_col > 0)
+			current_key_conds = yb_remove_implied_clauses(root,
+														  current_key_conds,
+														  index_conditions,
+														  NULL);
 
 		selectivity_current_key_conds =
-			clauselist_selectivity(root,
-								   index_conditions_on_each_column[index_col],
+			clauselist_selectivity(root, current_key_conds,
 								   baserel->relid, JOIN_INNER, NULL);
 
 		if (index_col == index->nkeycolumns - 1)
@@ -8921,6 +8970,9 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 			if (strictest_in_batch_share > 0)
 				num_unique_values_per_prefix_key_group =
 					strictest_in_batch_share;
+			else if (key_is_pinned[index_col] &&
+					 (current_column_strictest_cond_type & EQUALITY_EXPR))
+				num_unique_values_per_prefix_key_group = 1;
 
 			if ((current_column_strictest_cond_type &
 				 (LOWER_BOUND_INEQUALITY_EXPR |
@@ -9010,6 +9062,7 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 	}
 
 	pfree(num_groups_of_index_key_prefixes);
+	pfree(key_is_pinned);
 }
 
 static Bitmapset *
@@ -10021,9 +10074,19 @@ yb_distinct_rows_before_match(PlannerInfo *root, RelOptInfo *baserel,
  * that equalities alone pin is one group, which the scan leaves by a skip
  * like any other.
  *
- * 'index_conditions_selectivity' covers all index conditions,
- * 'storage_filter_selectivity' the storage filters DocDB evaluates on the
- * rows it reads, and 'backward' the scan direction.
+ * 'index_conditions' is the list of all index conditions.
+ * 'index_conditions_selectivity' is the selectivity of that list.  It does
+ * not count a clause that the other index conditions imply.
+ *
+ * The selectivity of each prefix column must leave out the same clauses.
+ * The prefix's selectivity is the product of the column selectivities, and
+ * it is divided into 'index_conditions_selectivity'.  If only one of the two
+ * counted an implied clause, the result would be wrong by that clause's
+ * selectivity.  The condition type of a column still uses every clause.
+ *
+ * 'storage_filter_selectivity' is the selectivity of the storage filters
+ * that DocDB evaluates on the rows it reads.  'backward' is the scan
+ * direction.
  *
  * Outputs: the seeks and the direction steps (nexts forward, prevs backward)
  * of the index walk, the groups the skip loop visits ('num_groups'), the
@@ -10037,6 +10100,7 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 								RelOptInfo *baserel,
 								int prefixlen,
 								List **index_conditions_on_each_column,
+								List *index_conditions,
 								Selectivity index_conditions_selectivity,
 								Selectivity storage_filter_selectivity,
 								bool backward,
@@ -10101,9 +10165,12 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 												conds, &cond_type,
 												&in_list_length, NULL);
 		if (conds != NIL)
-			col_selectivity = clauselist_selectivity(root, conds,
-													 baserel->relid,
-													 JOIN_INNER, NULL);
+			col_selectivity =
+				clauselist_selectivity(root,
+									   yb_remove_implied_clauses(root, conds,
+																 index_conditions,
+																 NULL),
+									   baserel->relid, JOIN_INNER, NULL);
 
 		if (col == 0)
 		{
@@ -10691,6 +10758,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		yb_estimate_distinct_index_scan(root, index, baserel,
 										distinct_prefixlen,
 										index_conditions_on_each_column,
+										index_conditions,
 										index_conditions_selectivity,
 										storage_filter_selectivity,
 										path->indexscandir == BackwardScanDirection,
@@ -10709,6 +10777,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		yb_estimate_seeks_nexts_in_index_scan(root, index, baserel, baserel_oid,
 											  index_conditions_selectivity,
 											  index_conditions_on_each_column,
+											  index_conditions,
 											  &num_seeks, &num_dir_steps);
 	}
 	else

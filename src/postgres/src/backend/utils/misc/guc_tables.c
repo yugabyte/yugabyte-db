@@ -119,6 +119,7 @@
 #include "commands/explain_state.h"
 #include "commands/yb_analyze.h"
 #include "executor/ybModifyTable.h"
+#include "optimizer/yb_funcdeps.h"
 #include "optimizer/yb_merge_scan.h"
 #include "pg_yb_utils.h"
 #include "replication/walsender.h"
