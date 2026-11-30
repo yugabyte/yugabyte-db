@@ -129,10 +129,10 @@ describe('PanelBody tabs on VMs', () => {
 describe('PanelBody Per Process keys', () => {
   const perProcessFlag = [{ key: 'yb.ui.feature_flags.enable_per_process_metrics', value: 'true' }];
   const perProcessKeysFor = (selectedUniverse: any): string[] => {
-    const tab = tabElements(renderBody(selectedUniverse, NodeType.ALL, 'all', perProcessFlag)).find(
-      (t: any) => t.props.eventKey === MetricTypes.PER_PROCESS
-    );
-    return tab.props.children.props.metricsKey;
+    const tab = tabsOf(
+      renderBody(selectedUniverse, NodeType.ALL, 'all', MetricOrigin.UNIVERSE, perProcessFlag)
+    ).find((t) => t.key === MetricTypes.PER_PROCESS);
+    return tab!.content.props.metricsKey;
   };
 
   it('hides the PSS worker panels when the universe does not collect PSS', () => {
