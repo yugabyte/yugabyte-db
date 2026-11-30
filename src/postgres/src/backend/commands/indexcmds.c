@@ -1213,12 +1213,11 @@ DefineIndex(Oid relationId,
 				/*
 				 * Backup-restore fallback when no
 				 * binary_upgrade_set_next_tablegroup_oid preamble preserved a
-				 * tablegroup OID (e.g. partition unique-constraint indexes,
-				 * secondary indexes). tablegroupId is already the indexed
-				 * table's group. Not used under IsBinaryUpgrade: on the source
-				 * those indexes land in default when they have no tablespace,
-				 * and upgrade must match that (pg_dump only emits a colocation
-				 * id for the partitioned unique path).
+				 * tablegroup OID (e.g. secondary indexes, primary keys after
+				 * CREATE TABLE consumed set_next). tablegroupId is already
+				 * the indexed table's group. Partitioned UNIQUE constraints
+				 * get set_next from pg_dump and take the preserved-OID path
+				 * above; do not enable this under IsBinaryUpgrade.
 				 */
 				tablegroup_name = get_tablegroup_name(tablegroupId);
 			}

@@ -5508,6 +5508,12 @@ binary_upgrade_set_pg_class_oids(Archive *fout,
  * for an index's implicit tablegroup during binary upgrade (IsBinaryUpgrade)
  * and backup restore (yb_binary_restore). This ensures that
  * the index and its data are correctly restored to the same tablegroup.
+ *
+ * When emit_colocation_id is true (partitioned UNIQUE path, where CREATE
+ * INDEX is not dumped separately), also emit set_next_colocation_id so the
+ * implicitly created index keeps its colocation id. Tablegroup OID is still
+ * emitted first so DefineIndex takes the preserved-OID path rather than
+ * guessing default or following the parent partition's group.
  */
 static void
 yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
@@ -5535,15 +5541,7 @@ yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
 
 	if (yb_properties && yb_properties->is_colocated)
 	{
-		if (emit_colocation_id)
-		{
-			appendPQExpBufferStr(buffer,
-								 "\n-- For YB colocation backup, must preserve implicit colocation id\n");
-			appendPQExpBuffer(buffer,
-							  "SELECT pg_catalog.yb_binary_upgrade_set_next_colocation_id('%u'::pg_catalog.oid);\n",
-							  yb_properties->colocation_id);
-		}
-		else if (yb_properties->tablegroup_oid != 0)
+		if (yb_properties->tablegroup_oid != 0)
 		{
 			appendPQExpBufferStr(buffer,
 								 "\n-- For YB colocation backup, must preserve implicit tablegroup pg_yb_tablegroup oid\n");
@@ -5557,6 +5555,14 @@ yb_binary_upgrade_preserve_index_tablegroup_oid(Archive *fout,
 				appendPQExpBuffer(buffer,
 								  "SELECT pg_catalog.binary_upgrade_set_next_tablegroup_default(true);\n");
 			}
+		}
+		if (emit_colocation_id)
+		{
+			appendPQExpBufferStr(buffer,
+								 "\n-- For YB colocation backup, must preserve implicit colocation id\n");
+			appendPQExpBuffer(buffer,
+							  "SELECT pg_catalog.yb_binary_upgrade_set_next_colocation_id('%u'::pg_catalog.oid);\n",
+							  yb_properties->colocation_id);
 		}
 	}
 
@@ -18275,8 +18281,9 @@ dumpConstraint(Archive *fout, const ConstraintInfo *coninfo)
 		 * To preserve this in a dump, YB emits the CREATE INDEX separately.
 		 * However, this causes an issue for partitioned tables, because
 		 * they do not support ALTER TABLE / ADD CONSTRAINT / USING INDEX,
-		 * so we do not emit this in that case. Instead we emit colocation_id
-		 * that the implicitly created unique index will preserve.
+		 * so we do not emit this in that case. Instead we emit the
+		 * tablegroup OID and colocation_id that the implicitly created
+		 * unique index will preserve.
 		 *
 		 * If the constraint type is unique and index definition (indexdef)
 		 * exists, it means a constraint exists for this table which is
