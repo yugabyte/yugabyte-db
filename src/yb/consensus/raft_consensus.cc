@@ -1396,6 +1396,8 @@ Status RaftConsensus::DoAppendNewRoundsToQueueUnlocked(
     //
     // TODO: we could allocate multiple HybridTimes in batch, only reading system clock once.
     RETURN_NOT_OK(round->NotifyAddedToLeader(op_id, committed_op_id));
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "RaftConsensus::DoAppendNewRoundsToQueueUnlocked:AddedToLeader", round.get());
 
     auto s = state_->AddPendingOperation(round, OperationMode::kLeader);
     if (!s.ok()) {
