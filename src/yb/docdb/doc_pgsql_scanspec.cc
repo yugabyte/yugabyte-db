@@ -238,17 +238,24 @@ void DocPgsqlScanSpec::InitOptions(const ConditionPB& condition) {
           size_t opt_size = options.elems().size();
           (*options_)[key_idx].reserve(opt_size);
 
-          // IN arguments should have been de-duplicated and ordered ascendingly by the executor.
-          bool is_reverse_order = get_scan_direction(col_idx);
-          auto elem_it = is_reverse_order ? --options.elems().end() : options.elems().begin();
-          for (size_t i = 0; i < opt_size; i++) {
+          // IN arguments should have been de-duplicated and ordered ascendingly by the executor,
+          // with NULL, if any, appended last.  Move NULL to the front when the column keeps it
+          // below its values, so that the options follow the encoded key order.
+          std::vector<decltype(&*options.elems().begin())> ordered;
+          ordered.reserve(opt_size);
+          for (const auto& elem : options.elems()) {
+            ordered.push_back(&elem);
+          }
+          if (opt_size > 1 && IsNull(*ordered.back()) &&
+              !qlexpr::IsNullGreatestValue(sorting_type)) {
+            std::rotate(ordered.begin(), ordered.end() - 1, ordered.end());
+          }
+          if (get_scan_direction(col_idx)) {
+            std::reverse(ordered.begin(), ordered.end());
+          }
+          for (const auto* elem : ordered) {
             (*options_)[key_idx].push_back(dockv::EncodedKeyEntryValue(
-                arena(), *elem_it, sorting_type));
-            if (is_reverse_order) {
-              --elem_it;
-            } else {
-              ++elem_it;
-            }
+                arena(), *elem, sorting_type));
           }
         }
       } else if (lhs.has_tuple()) {
