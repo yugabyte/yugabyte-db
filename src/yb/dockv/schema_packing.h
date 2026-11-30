@@ -470,6 +470,10 @@ class PackedRowDecoder {
 
 using PackedRowDecoderVariant = std::variant<PackedRowDecoderV1, PackedRowDecoderV2>;
 
+// Returns the decoder for a packed row of the given version, data points after its schema version.
+PackedRowDecoderVariant MakePackedRowDecoder(
+    PackedRowVersion version, const SchemaPacking& packing, const uint8_t* data);
+
 template <bool kCheckNull, bool kLast, bool kIncrementProjectionIndex = true>
 UnsafeStatus CallNextDecoderV2(
     PackedColumnDecoderDataV2* data, const uint8_t* body, size_t projection_index,

@@ -80,6 +80,18 @@ TEST_P(PgPackedInsertTest, LargeRow) {
       "1, -1, 100, a; 2, NULL, 10, b");
 }
 
+// A value column with a non-C collation is stored without a collation sort key, as is.
+TEST_P(PgPackedInsertTest, NonCCollation) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t (key INT PRIMARY KEY, value TEXT COLLATE \"en-US-x-icu\") "
+      "SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 'b'), (2, 'A'), (3, 'a')"));
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchAllAsString("SELECT key, value FROM t ORDER BY value, key")),
+      "3, a; 2, A; 1, b");
+}
+
 std::string PackingModeToString(const testing::TestParamInfo<PackingMode>& param_info) {
   return AsString(param_info.param);
 }

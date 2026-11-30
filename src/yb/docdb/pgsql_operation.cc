@@ -1746,15 +1746,7 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
         packed_value.RemovePrefix(1);
         const auto& packing = VERIFY_RESULT_REF(
             doc_read_context_->schema_packing_storage.GetPacking(&packed_value));
-        dockv::PackedRowDecoderVariant decoder;
-        switch (*version) {
-          case dockv::PackedRowVersion::kV1:
-            decoder.emplace<dockv::PackedRowDecoderV1>(packing, packed_value.data());
-            break;
-          case dockv::PackedRowVersion::kV2:
-            decoder.emplace<dockv::PackedRowDecoderV2>(packing, packed_value.data());
-            break;
-        }
+        auto decoder = dockv::MakePackedRowDecoder(*version, packing, packed_value.data());
 
         std::optional<RowPackContext> pack_context;
         if (pack_row) {

@@ -233,16 +233,8 @@ Status RestorePatch::ProcessExistingOnlyEntry(
               static_cast<dockv::ValueEntryType>(packed_value.consume_byte()));
           const dockv::SchemaPacking& packing = VERIFY_RESULT(
               table_info_->doc_read_context->schema_packing_storage.GetPacking(&packed_value));
-          switch (packed_row_version) {
-            case dockv::PackedRowVersion::kV1:
-              last_packed_row_restoring_state_.decoder.emplace(
-                  std::in_place_type_t<dockv::PackedRowDecoderV1>(), packing, packed_value.data());
-              break;
-            case dockv::PackedRowVersion::kV2:
-              last_packed_row_restoring_state_.decoder.emplace(
-                  std::in_place_type_t<dockv::PackedRowDecoderV2>(), packing, packed_value.data());
-              break;
-          }
+          last_packed_row_restoring_state_.decoder = dockv::MakePackedRowDecoder(
+              packed_row_version, packing, packed_value.data());
         }
         auto column_id = VERIFY_RESULT(ColumnId::FullyDecode(subkey));
         // Insert this column's packed row value.

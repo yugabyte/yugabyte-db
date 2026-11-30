@@ -451,8 +451,9 @@ class PackableBindColumn final : public dockv::PackableValue {
 
   Slice Bytes() const {
     const auto* type_entity = column_->type_entity;
-    CHECK(type_entity->yb_type != YB_YQL_DATA_TYPE_STRING ||
-          !column_->collation_info.collate_is_valid_non_c);
+    // Only range key columns are encoded with a collation sort key, and key columns are not packed.
+    DCHECK(type_entity->yb_type != YB_YQL_DATA_TYPE_STRING ||
+           !column_->collation_info.collate_is_valid_non_c);
     char* value;
     int64_t bytes = type_entity->datum_fixed_size;
     type_entity->datum_to_yb(column_->datum, &value, &bytes);
