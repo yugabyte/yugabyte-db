@@ -44,6 +44,7 @@ A client connects to a server in one of two ways:
 
 For commands, configuration, and sign-in instructions, see the individual [server documentation](#servers). Common clients include Claude Code, Claude Desktop, Cursor, Visual Studio Code, Windsurf, and ChatGPT. After you add a server, restart the client or reconnect it.
 
+<!--
 ## Query a Serverless Postgres endpoint
 
 Registering both the YugabyteDB and AMP servers gives the client two separate connections:
@@ -64,6 +65,7 @@ host=<HOST_ADDRESS> port=<PORT> user=<DB_USER> password=<DB_PASSWORD> dbname=pos
 If the **Connect** dialog includes `sslmode` and `sslrootcert` parameters, replace `<ROOT_CERT_PATH>` with the path to the CA certificate you download in the **Connect** dialog. Replace `postgres` if you're connecting to a different database.
 
 The YugabyteDB MCP Server runs on your computer and connects to the endpoint; add your computer's IP address to the endpoint's **Trusted IP addresses** so that it can connect. You can add the address when creating a branch or endpoint; to update endpoint network settings, see [Change network settings](/stable/yugabyte-cloud/serverless/manage/#change-network-settings).
+-->
 
 ## Security
 
@@ -71,7 +73,9 @@ The YugabyteDB MCP Server runs on your computer and connects to the endpoint; ad
 
 Read-only tools fetch information. A schema summary, a `SELECT`, a search of the docs, and a list of clusters don't change your data.
 
-Write tools create, update, or delete. The AMP MCP Server asks you to confirm every write. When the client supports MCP elicitation, the server shows a dialog, and auto-approve doesn't skip it. Otherwise, the client describes the request in the chat and sends it only after you agree. This relies on the client following the server's instructions, so don't set the client to auto-approve AMP tools. The YugabyteDB MCP Server marks its write tool as destructive, and the client decides whether to prompt. A client set to auto-approve, or a tool you have already allowed, runs that write with no prompt. On that server, write queries also stay off until you enable them.
+Write tools create, update, or delete. The AMP MCP Server asks you to confirm every write. When the client supports MCP elicitation, the server shows a dialog, and auto-approve doesn't skip it. Otherwise, the client describes the request in the chat and sends it only after you agree. This relies on the client following the server's instructions, so don't set the client to auto-approve AMP tools.
+
+The YugabyteDB MCP Server marks its write tool as destructive, and the client decides whether to prompt. A client set to auto-approve, or a tool you have already allowed, runs that write with no prompt. On that server, write queries also stay off until you enable them.
 
 The credential limits the change: grant it only the access the task needs. A read-only database role can run the read tools. An Aeon API key with only Read permission can list resources and can't create, update, or delete.
 
