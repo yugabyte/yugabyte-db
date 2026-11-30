@@ -1727,7 +1727,8 @@ create_index_path(PlannerInfo *root,
 	 * know whether this specific index has been disabled.
 	 */
 	if (index->disabled)
-		pathnode->path.disabled_nodes = 1;
+		/* YB: keep any larger count, such as ybgin's for unsupported scans. */
+		pathnode->path.disabled_nodes = Max(pathnode->path.disabled_nodes, 1);
 
 	return pathnode;
 }

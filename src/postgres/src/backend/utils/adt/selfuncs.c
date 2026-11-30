@@ -9110,6 +9110,9 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	ListCell   *lc;
 	int			i;
 
+	/* YB variables */
+	bool		yb_unsupported = false;
+
 	if (IsYugaByteEnabled() && index->relam == YBGIN_AM_OID &&
 		list_length(path->indexclauses) > 1)
 	{
@@ -9117,7 +9120,10 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		 * TODO(#7850): for ybgin, queries using multiple scan keys aren't
 		 * supported yet.
 		 */
-		path->path.disabled_nodes += yb_test_ybgin_unsupported_disabled_nodes;
+		if (!yb_unsupported)
+			path->path.disabled_nodes +=
+				yb_test_ybgin_unsupported_disabled_nodes;
+		yb_unsupported = true;
 	}
 
 	/*
@@ -9298,8 +9304,10 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 			/*
 			 * TODO(#7850): for ybgin, full scan is not supported.
 			 */
-			path->path.disabled_nodes +=
-				yb_test_ybgin_unsupported_disabled_nodes;
+			if (!yb_unsupported)
+				path->path.disabled_nodes +=
+					yb_test_ybgin_unsupported_disabled_nodes;
+			yb_unsupported = true;
 		}
 
 		/*

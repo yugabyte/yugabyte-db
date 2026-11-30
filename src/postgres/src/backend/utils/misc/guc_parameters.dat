@@ -5556,7 +5556,7 @@
   variable => 'yb_test_ybgin_unsupported_disabled_nodes',
   boot_val => '2',
   min => '0',
-  max => 'INT_MAX',
+  max => '10',
 },
 
 { name => 'yb_toast_catcache_threshold', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
