@@ -578,8 +578,6 @@ TEST_F(PgTablespacesTest, TestAlterTableScaling) {
 
   SetupObjects(&conn, "ts");
 
-  WaitForLoadBalanceCompletion();
-
   // Verify that the replicas for the table are distributed in ts.
   VerifyObjectPlacement(placement_blocks, total_num_replicas);
 
