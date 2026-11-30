@@ -8,6 +8,7 @@ import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.ShellProcessContext;
@@ -419,15 +420,12 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
                 .collect(Collectors.toList());
 
         if (!csvGflags.isEmpty()) {
+          Map<String, String> redactedGFlags =
+              RedactingService.redactGFlags(
+                  gflags, taskParams().ybSoftwareVersion, gFlagsValidation);
           String csvGflagDetails =
               csvGflags.stream()
-                  .map(
-                      key ->
-                          key
-                              + "='"
-                              + RedactingService.redactSensitiveInfoInString(
-                                  gflags.get(key), taskParams().ybSoftwareVersion, gFlagsValidation)
-                              + "'")
+                  .map(key -> key + "='" + redactedGFlags.get(key) + "'")
                   .collect(Collectors.joining(", "));
 
           log.error(
@@ -460,8 +458,7 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
         serverType,
         node.nodeName,
         azUuid,
-        RedactingService.redactSensitiveInfoInString(
-            gflags.toString(), taskParams().ybSoftwareVersion, gFlagsValidation));
+        RedactingService.redactGFlags(gflags, taskParams().ybSoftwareVersion, gFlagsValidation));
 
     return gflags;
   }
@@ -575,14 +572,14 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
     log.debug(
         "About to run command: {} using yb-server binary.",
-        RedactingService.redactSensitiveInfoInString(
-            command.toString(), taskParams().ybSoftwareVersion, gFlagsValidation));
+        RedactingService.redactGFlagCommand(
+            command, taskParams().ybSoftwareVersion, gFlagsValidation));
 
     try {
       // Not using bash since some gflag values may have complicated escaping needed for bash case
       ShellResponse response =
           nodeUniverseManager.runCommand(
-              node, universe, command, shellContext, false /* use bash */);
+              NodeUniverseContext.of(universe, node, shellContext), command, false /* use bash */);
       if (response.code != 0) {
         log.warn(
             "Shell response returned with non-zero exit code with message: {}",

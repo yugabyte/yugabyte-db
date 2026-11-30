@@ -234,8 +234,12 @@ public class Universe extends Model {
   }
 
   public void setUniverseDetails(UniverseDefinitionTaskParams details) {
-    universeDetailsJson = Json.stringify(Json.toJson(details));
+    universeDetailsJson = toStoredDetailsJson(details);
     universeDetails = details;
+  }
+
+  private static String toStoredDetailsJson(UniverseDefinitionTaskParams details) {
+    return Json.stringify(RedactingService.filterSecretFieldsForStorage(Json.toJson(details)));
   }
 
   public void resetVersion() {
@@ -319,7 +323,7 @@ public class Universe extends Model {
     universe.setCustomerId(customerId);
     // Create the default universe details. This should be updated after creation.
     universe.universeDetails = taskParams;
-    universe.universeDetailsJson = Json.stringify(Json.toJson(universe.universeDetails));
+    universe.universeDetailsJson = toStoredDetailsJson(universe.universeDetails);
     universe.swamperConfigWritten = true;
     LOG.info(
         "Created db entry for universe {} [{}]", universe.getName(), universe.getUniverseUUID());
@@ -455,6 +459,16 @@ public class Universe extends Model {
     CommonUtils.appendInClause(query, "universeUUID", uuids);
     List<Universe> rawList = query.findList();
     return rawList.stream().peek(Universe::fillUniverseDetails).collect(Collectors.toSet());
+  }
+
+  /** Which of the given universe UUIDs exist. Fetches only the IDs, not the universe details. */
+  public static Set<UUID> getExistingUUIDs(Collection<UUID> uuids) {
+    if (uuids.isEmpty()) {
+      return Collections.emptySet();
+    }
+    ExpressionList<Universe> query = find.query().where();
+    CommonUtils.appendInClause(query, "universeUUID", uuids);
+    return new HashSet<>(query.findIds());
   }
 
   public static Set<Universe> getUniversesForSwamperConfigUpdate() {
@@ -1205,7 +1219,7 @@ public class Universe extends Model {
    */
   public void save(boolean incrementVersion) {
     // Update the universe details json.
-    this.universeDetailsJson = Json.stringify(Json.toJson(universeDetails));
+    this.universeDetailsJson = toStoredDetailsJson(universeDetails);
     this.setVersion(incrementVersion ? this.getVersion() + 1 : this.getVersion());
     super.save();
   }
@@ -1261,6 +1275,47 @@ public class Universe extends Model {
    */
   public Cluster getCluster(UUID clusterUUID) {
     return getUniverseDetails().getClusterByUuid(clusterUUID);
+  }
+
+  /**
+   * Intent of {@code node}'s cluster that knows the node's provider. An edit that adds a provider
+   * creates nodes in it before the stored intent is updated; for such a node the edit's target
+   * intent from the state transition details is returned. Falls back to the stored intent.
+   *
+   * @throws IllegalStateException if neither the stored nor the target state has the cluster
+   */
+  public UserIntent getUserIntentForNode(NodeDetails node) {
+    Cluster stored = getCluster(node.placementUuid);
+    Optional<UUID> outsideProvider =
+        stored == null
+            ? Optional.ofNullable(node.azUuid)
+                .flatMap(AvailabilityZone::maybeGet)
+                .map(az -> az.getProvider().getUuid())
+            : stored.getProviderOfNodeOutsidePlacement(node).map(Provider::getUuid);
+    if (stored != null && outsideProvider.isEmpty()) {
+      return stored.userIntent;
+    }
+    UserIntent target = null;
+    if (stateTransitionDetails != null) {
+      try {
+        Cluster cluster =
+            stateTransitionDetails.getTargetUniverseDetails().getClusterByUuid(node.placementUuid);
+        target = cluster == null ? null : cluster.userIntent;
+      } catch (RuntimeException e) {
+        LOG.warn("Cannot read the target state of universe {}", getUniverseUUID(), e);
+      }
+    }
+    if (target != null
+        && (stored == null
+            || outsideProvider.isEmpty()
+            || target.getAllProviderUUIDs().contains(outsideProvider.get()))) {
+      return target;
+    }
+    if (stored == null) {
+      throw new IllegalStateException(
+          "No cluster " + node.placementUuid + " for node " + node.nodeName);
+    }
+    return stored.userIntent;
   }
 
   /**

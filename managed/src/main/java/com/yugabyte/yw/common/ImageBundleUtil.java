@@ -1,5 +1,6 @@
 package com.yugabyte.yw.common;
 
+import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.mvc.Http.Status.NOT_FOUND;
 
@@ -272,6 +273,22 @@ public class ImageBundleUtil {
     return defaultBundle;
   }
 
+  /**
+   * Refuses a bundle whose architecture differs from the universe's, as its images cannot boot on
+   * the universe's instance types. A universe whose architecture is unknown is not checked.
+   */
+  public static void checkArchMatchesUniverse(Universe universe, ImageBundle bundle) {
+    Architecture universeArch = universe.getUniverseDetails().arch;
+    Architecture bundleArch = bundle.getDetails().getArch();
+    if (universeArch != null && bundleArch != universeArch) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Image bundle %s is for %s, but universe %s runs on %s.",
+              bundle.getName(), bundleArch, universe.getName(), universeArch));
+    }
+  }
+
   public void migrateImageBundlesForProviders(Provider provider) {
     boolean enableVMOSPatching = runtimeConfGetter.getGlobalConf(GlobalConfKeys.enableVMOSPatching);
     List<ImageBundle> bundles = provider.getImageBundles();
@@ -411,17 +428,15 @@ public class ImageBundleUtil {
 
   /** Find and return the SSH user that works for the node. */
   public String findEffectiveSshUser(
-      Provider provider, Universe universe, NodeDetails nodeDetails) {
+      Provider provider, Universe universe, UserIntent userIntent, NodeDetails nodeDetails) {
     ProviderDetails providerDetails = provider.getDetails();
     String sshUser = providerDetails.getSshUser();
     if (StringUtils.isBlank(sshUser)) {
       CloudType cloudType = universe.getNodeDeploymentMode(nodeDetails);
       sshUser = cloudType.getSshUser();
     }
-    Cluster cluster = universe.getCluster(nodeDetails.placementUuid);
     UUID imageBundleUUID =
-        Util.retreiveImageBundleUUID(
-            universe.getUniverseDetails().arch, cluster.userIntent, provider);
+        Util.retreiveImageBundleUUID(universe.getUniverseDetails().arch, userIntent, provider);
     if (imageBundleUUID != null) {
       ImageBundle.NodeProperties toOverwriteNodeProperties =
           getNodePropertiesOrFail(

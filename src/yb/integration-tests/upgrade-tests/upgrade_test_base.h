@@ -112,6 +112,9 @@ class UpgradeTestBase : public ExternalMiniClusterITestBase {
   uint32 UpgradeCompatibilityGucValue(MajorUpgradeCompatibilityType type) const;
   bool IsYsqlMajorVersionUpgrade() const { return is_ysql_major_version_upgrade_; }
 
+  // Tests that cannot connect to YSQL after the upgrade set this to false.
+  bool wait_for_listen_notify_bootstrap_ = true;
+
  private:
   const BuildInfo old_version_info_;
   VersionInfoPB current_version_info_;
@@ -130,5 +133,6 @@ class UpgradeTestBase : public ExternalMiniClusterITestBase {
 static constexpr auto kBuild_2024_2_4_0 = "2024.2.4.0";
 static constexpr auto kBuild_2_25_0_0 = "2.25.0.0";
 static constexpr auto kBuild_2025_1_1_0 = "2025.1.1.0";
+static constexpr auto kBuild_2026_1_2_0 = "2026.1.2.0";
 
 }  // namespace yb

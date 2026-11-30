@@ -105,6 +105,18 @@ DEFINE_RUNTIME_int32(load_balancer_max_concurrent_moves, 100,
     "Maximum number of tablet leaders on tablet servers (across the cluster) to move in "
     "any one run of the cluster balancer.");
 
+DEFINE_RUNTIME_int32(load_balancer_max_concurrent_tier_migrations, 10,
+    "Tiered storage: tier migrations in flight at once within one placement (AlterTabletTier "
+    "tasks pending, plus replicas a tablet server is still moving). The live replicas and each "
+    "read replica placement are balanced in their own run, each with its own count. -1 for no "
+    "limit.");
+
+DEFINE_RUNTIME_int32(load_balancer_max_concurrent_tier_migrations_per_tserver, 4,
+    "Tiered storage: tier migrations in flight at once on one tablet server. -1 for no limit.");
+
+DECLARE_bool(enable_tiered_storage);
+DECLARE_int32(unresponsive_ts_rpc_timeout_ms);
+
 DEFINE_RUNTIME_int32(load_balancer_max_concurrent_moves_per_table, -1,
     "Maximum number of tablet leaders per table to move in any one run of the cluster "
     "balancer. The maximum number of tablet leader moves across the cluster is still "
@@ -140,6 +152,11 @@ DECLARE_int32(min_leader_stepdown_retry_interval_ms);
 DECLARE_bool(enable_ysql_tablespaces_for_placement);
 
 DEPRECATE_FLAG(bool, load_balancer_count_move_as_add, "03_2025");
+
+DEFINE_test_flag(string, load_balancer_skip_table_id, "",
+    "Skip this table every cluster balancer run, as if its placement could not be looked up, "
+    "counting the same warning. Lets tests exercise global balancing with a table missing from "
+    "the global load counts.");
 
 DEFINE_RUNTIME_bool(load_balancer_drive_aware, true,
     "When LB decides to move a tablet from server A to B, on the target LB "
@@ -250,6 +267,13 @@ std::vector<std::pair<TabletId, std::string>> GetLeadersOnTSToMove(
   do { \
     YB_LOG_EVERY_N_SECS_OR_VLOG(INFO, 30, vlog_level) << warn_msg; \
     global_state_->activity_info_.CountWarning(type, warn_msg); \
+  } while (false)
+
+#define LOG_AND_COUNT_SKIPPED_TABLE(vlog_level, table, warn_msg) \
+  do { \
+    LOG_AND_COUNT_WARNING( \
+        vlog_level, ClusterBalancerWarningType::kSkipTableLoadBalancing, warn_msg); \
+    global_state_->num_tablets_in_skipped_tables_ += (table)->TabletCount(IncludeInactive::kTrue); \
   } while (false)
 
 ReplicationInfoPB ClusterLoadBalancer::GetTableReplicationInfo(const TableInfoPtr& table) const {
@@ -443,6 +467,8 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   int remaining_leader_moves = options->kMaxConcurrentLeaderMoves;
 
   // Loop over all tables to get the count of pending tasks.
+  // Whether any analyzed table's placement names a storage tier, for the tier step's loop guard.
+  bool any_tiered_placement = false;
   int pending_add_replica_tasks = 0;
   int pending_remove_replica_tasks = 0;
   int pending_stepdown_leader_tasks = 0;
@@ -460,6 +486,14 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
     }
     const TableId& table_id = table->id();
 
+    if (PREDICT_FALSE(table_id == FLAGS_TEST_load_balancer_skip_table_id)) {
+      LOG_AND_COUNT_SKIPPED_TABLE(
+          1 /* vlog_level */, table,
+          Format("Skipping cluster balancing for table $0 as requested by "
+                 "FLAGS_TEST_load_balancer_skip_table_id", table_id));
+      continue;
+    }
+
     if (tablespace_manager_->NeedsRefreshToFindTablePlacement(table)) {
       // Placement information was not present in catalog manager cache. This is probably a
       // recently created table, skip cluster balancing for now, hopefully by the next run,
@@ -467,9 +501,8 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
       // for this table from the PG catalog tables.
       // TODO(deepthi) Keep track of the number of times this happens, take appropriate action
       // if placement stays missing over period of time.
-      LOG_AND_COUNT_WARNING(
-          1 /* vlog_level */,
-          ClusterBalancerWarningType::kSkipTableLoadBalancing,
+      LOG_AND_COUNT_SKIPPED_TABLE(
+          1 /* vlog_level */, table,
           Format("Skipping cluster balancing for table $0 as its placement information is not "
                  "available yet", table_id));
       continue;
@@ -498,15 +531,15 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
     if (!s.ok()) {
       // Found uninitialized ts_meta, so don't load balance this table yet.
       per_table_states_.erase(table_id);
-      LOG_AND_COUNT_WARNING(
-          1 /* vlog_level */,
-          ClusterBalancerWarningType::kSkipTableLoadBalancing,
+      LOG_AND_COUNT_SKIPPED_TABLE(
+          1 /* vlog_level */, table,
           Format("Skipping cluster balancing for table $0: $1", table_id, StatusToString(s)));
       continue;
     }
     VLOG(2) << "Table " << table_id << " has " << pending_add_replica_tasks << " pending adds, "
             << pending_remove_replica_tasks << " pending removes, "
             << pending_stepdown_leader_tasks << " pending leader stepdowns";
+    any_tiered_placement = any_tiered_placement || !state_->placement_.storage_tier().empty();
   }
 
   if (pending_add_replica_tasks + pending_remove_replica_tasks + pending_stepdown_leader_tasks> 0) {
@@ -546,9 +579,8 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
     // Prepare the in-memory structures.
     auto handle_analyze_tablets = AnalyzeTablets(table);
     if (!handle_analyze_tablets.ok()) {
-      LOG_AND_COUNT_WARNING(
-          1 /* vlog_level */,
-          ClusterBalancerWarningType::kSkipTableLoadBalancing,
+      LOG_AND_COUNT_SKIPPED_TABLE(
+          1 /* vlog_level */, table,
           Format("Skipping cluster balancing for table $0: $1", table->id(),
                  StatusToString(handle_analyze_tablets)));
       per_table_states_.erase(table->id());
@@ -578,10 +610,25 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   // Process under-replicated tablets before general tablet moves since these are highest priority.
   ProcessUnderReplicatedTablets(remaining_adds, task_added, out_tablet_id, out_to_ts);
 
+  // Tier migrations have their own caps, so a run out of add/remove/leader budget still visits
+  // every table for them: while some analyzed placement names a tier and the cap has room, and
+  // while there are awaiting-report entries, which only a visit keeps alive
+  // (PruneTierMigrationsAwaitingReport). An untiered cluster keeps the early break.
+  const auto tier_step_pending = [this, options, any_tiered_placement] {
+    if (!FLAGS_enable_tiered_storage) {
+      return false;
+    }
+    return (any_tiered_placement &&
+            global_state_->total_tier_migrations_in_flight_ <
+                options->kMaxConcurrentTierMigrations) ||
+           !tier_migrations_awaiting_report_.empty();
+  };
+
   // Iterate over all the tables to take actions based on the data collected on the previous loop.
   for (const auto& table : tables) {
     state_ = nullptr;
-    if (remaining_adds == 0 && remaining_removals == 0 && remaining_leader_moves == 0) {
+    if (remaining_adds == 0 && remaining_removals == 0 && remaining_leader_moves == 0 &&
+        !tier_step_pending()) {
       break;
     }
     if (SkipLoadBalancing(*table)) {
@@ -656,6 +703,28 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
       task_added = true;
     }
 
+    // Tiered storage: replicas whose placement asks for another tier than they target. After
+    // placement fixes, so a replica this run decided to remove is already pending removal and
+    // the step skips it instead of migrating it first. Transaction status tablets have no
+    // regular RocksDB, so there is nothing to migrate.
+    if (FLAGS_enable_tiered_storage && !state_->allow_only_leader_balancing_ &&
+        table->GetTableType() != TRANSACTION_STATUS_TABLE_TYPE) {
+      while (true) {
+        auto handle_tier = HandleTierMigrations(&out_tablet_id, &out_to_ts);
+        if (!handle_tier.ok()) {
+          LOG_AND_COUNT_WARNING(
+              2 /* vlog_level */, ClusterBalancerWarningType::kTableTierMigrations,
+              Format("Skipping tier migrations for table $0: $1", table->id(),
+                     StatusToString(handle_tier)));
+          break;
+        }
+        if (!*handle_tier) {
+          break;
+        }
+        task_added = true;
+      }
+    }
+
     if (PREDICT_FALSE(FLAGS_TEST_load_balancer_handle_under_replicated_tablets_only)) {
       LOG(INFO) << "Skipping remove replicas and leader moves for " << table->id()
                 << " because FLAGS_TEST_load_balancer_handle_under_replicated_tablets_only is set.";
@@ -677,7 +746,7 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
       if (!handle_leader.ok()) {
       LOG_AND_COUNT_WARNING(
           2 /* vlog_level */,
-            ClusterBalancerWarningType::kTableAddReplicas,
+            ClusterBalancerWarningType::kTableLeaderMoves,
             Format("Skipping moving leaders for table $0: $1", table->id(),
                 StatusToString(handle_leader)));
         break;
@@ -707,14 +776,19 @@ void ClusterLoadBalancer::RunClusterBalancerWithOptions(
   global_state_->activity_info_.run_end_time_ = MonoTime::Now();
 
   // Two interesting cases when updating can_perform_global_operations_ state:
-  // If we previously couldn't balance global load, but now the LB is idle, enable global
-  // balancing.
+  // If we previously couldn't balance global load, but now nothing is in flight for the tables
+  // this run did not skip, enable global balancing.
   // If we previously could balance global load, but now the LB is busy, then it is busy balancing
   // global load or doing other operations (remove, etc.). In this case, we keep global balancing
-  // enabled up until we perform a non-global balancing move (see GetLoadToMove()).
+  // enabled up until we perform a non-global balancing move (see GetLoadToMove() and
+  // GetLeaderToMove()).
+  // Warnings do not keep global balancing disabled, unless
+  // FLAGS_load_balancer_allow_global_balancing_with_warnings is false. Tables the run skipped
+  // are missing from the global load counts, MinGlobalLoadVarianceToBalance() accounts for them
+  // for tablet moves.
   // TODO(julien) some small improvements can be made here, such as ignoring leader stepdown
   // tasks.
-  can_perform_global_operations_ |= global_state_->activity_info_.IsIdle();
+  can_perform_global_operations_ |= global_state_->activity_info_.CanPerformGlobalMoves();
 
   // TODO(asrivastava): Once we have instrumentation for which bottleneck we are hitting, we could
   // add a check here to verify that either:
@@ -779,6 +853,7 @@ void ClusterLoadBalancer::RunClusterBalancer(
     const LeaderEpoch& epoch, const std::vector<TableInfoPtr>& tables,
     const TabletInfoMap& tablet_map) {
   epoch_ = epoch;
+  ++tier_migration_run_;
   SysClusterConfigEntryPB config = CHECK_RESULT(catalog_manager_->GetClusterConfig());
 
   std::unique_ptr<Options> options_unique_ptr =
@@ -804,6 +879,9 @@ void ClusterLoadBalancer::RunClusterBalancer(
     RunClusterBalancerWithOptions(options_ent, tables, tablet_map);
   }
 
+  if (IsLoadBalancerEnabled()) {
+    PruneTierMigrationsAwaitingReport();
+  }
   UpdatePerRunMetrics();
 }
 
@@ -837,6 +915,18 @@ ClusterBalancerActivityInfo ClusterLoadBalancer::GetLatestActivityInfo() const {
 
 bool ClusterLoadBalancer::CanBalanceGlobalLoad() const {
   return FLAGS_enable_global_load_balancing && can_perform_global_operations_;
+}
+
+double ClusterLoadBalancer::MinGlobalLoadVarianceToBalance() const {
+  // Tablets of tables this run skipped are missing from the global counts, so the measured
+  // variance between two tservers can be off by up to their number in either direction. Requiring
+  // that much on top of the minimum guarantees the true variance is still at least the minimum,
+  // so the move is one the complete counts would also make and it will not be reversed once the
+  // skipped tables are counted again.
+  // Only tablet moves use this, since reversing one costs a remote bootstrap. Global leader moves
+  // are cheap to reverse and keep the plain minimum.
+  return state_->options_->kMinLoadVarianceToBalance +
+         global_state_->num_tablets_in_skipped_tables_;
 }
 
 void ClusterLoadBalancer::ReportMetrics() {
@@ -1272,7 +1362,7 @@ Result<bool> ClusterLoadBalancer::GetLoadToMove(
         if (load_variance > 0 && CanBalanceGlobalLoad()) {
           int global_load_variance = global_state_->GetGlobalLoad(high_load_uuid) -
                                      global_state_->GetGlobalLoad(low_load_uuid);
-          if (global_load_variance < state_->options_->kMinLoadVarianceToBalance) {
+          if (global_load_variance < MinGlobalLoadVarianceToBalance()) {
             if (right == last_pos) {
               return false;
             } else {
@@ -1564,6 +1654,8 @@ Result<std::optional<ClusterLoadBalancer::LeaderMoveDetails>>
           // to move from the high load TS to the low load TS (assuming proper placements). But for
           // leader balancing, we have the additional constraint that both tservers must have a peer
           // for this tablet. Thus we must continue to the next left tserver.
+          // Unlike GetLoadToMove(), the minimum is not widened by the tablets of skipped tables: a
+          // leader move is cheap to reverse if the complete counts later disagree.
           if (global_load_variance < state_->options_->kMinLoadVarianceToBalance /* 2 */) {
             break;
           }
@@ -2031,7 +2123,8 @@ Status ClusterLoadBalancer::CountPendingTasks(const TableInfoPtr& table,
   GetPendingTasks(table,
                   &state_->pending_add_replica_tasks_[table_uuid],
                   &state_->pending_remove_replica_tasks_[table_uuid],
-                  &state_->pending_stepdown_leader_tasks_[table_uuid]);
+                  &state_->pending_stepdown_leader_tasks_[table_uuid],
+                  &state_->pending_tier_migration_tasks_);
 
   *pending_add_replica_tasks += state_->pending_add_replica_tasks_[table_uuid].size();
   *pending_remove_replica_tasks += state_->pending_remove_replica_tasks_[table_uuid].size();
@@ -2039,20 +2132,41 @@ Status ClusterLoadBalancer::CountPendingTasks(const TableInfoPtr& table,
   for (const auto& [tablet_id, ts_uuid] : state_->pending_add_replica_tasks_[table_uuid]) {
     RETURN_NOT_OK(state_->AddStartingTablet(tablet_id, ts_uuid));
   }
+  // A pending AlterTabletTier is a migration in flight that no replica reports yet, and so is one
+  // whose task already completed but whose replica has not reported since.
+  for (const auto& [tablet_id, ts_uuids] : state_->pending_tier_migration_tasks_) {
+    for (const auto& ts_uuid : ts_uuids) {
+      global_state_->AddTierMigrationInFlight(tablet_id, ts_uuid);
+    }
+  }
+  for (const auto& [key, awaiting] : tier_migrations_awaiting_report_) {
+    if (awaiting.table_id != table_uuid) {
+      continue;
+    }
+    const auto slash = key.find('/');
+    global_state_->AddTierMigrationInFlight(key.substr(0, slash), key.substr(slash + 1));
+  }
   return Status::OK();
 }
 
 void ClusterLoadBalancer::GetPendingTasks(const TableInfoPtr& table,
                                           TabletToTabletServerMap* add_replica_tasks,
                                           TabletToTabletServerMap* remove_replica_tasks,
-                                          TabletToTabletServerMap* stepdown_leader_tasks) {
+                                          TabletToTabletServerMap* stepdown_leader_tasks,
+                                          TabletToTabletServersMap* tier_migration_tasks) {
   for (auto& task : table->GetTasks()) {
     if (!task->started_by_lb()) {
       continue;
     }
-    // The only tasks started by the cluster balancer are kAddServer, kRemoveServer, and
-    // kTryStepDown, so we can safely cast to RetryingRpcTask.
+    // The only tasks started by the cluster balancer are kAddServer, kRemoveServer, kTryStepDown
+    // and kAlterTabletTier, so we can safely cast to RetryingRpcTask.
     TrackTask(std::static_pointer_cast<RetryingRpcTask>(task));
+
+    if (task->type() == server::MonitoredTaskType::kAlterTabletTier) {
+      auto* tier_task = static_cast<AsyncAlterTabletTier*>(task.get());
+      (*tier_migration_tasks)[tier_task->tablet_id()].insert(tier_task->ts_uuid());
+      continue;
+    }
 
     TabletToTabletServerMap* output_map = nullptr;
     if (task->type() == server::MonitoredTaskType::kAddServer) {
@@ -2081,6 +2195,167 @@ Status ClusterLoadBalancer::SendAddReplica(
   TrackTask(VERIFY_RESULT(catalog_manager_->ScheduleAddServerTask(
       tablet, GetDefaultMemberType(), l->pb.committed_consensus_state(), ts_uuid, epoch_, reason)));
   return Status::OK();
+}
+
+Status ClusterLoadBalancer::SendAlterTabletTier(
+    const TabletInfoPtr& tablet, const TabletServerId& ts_uuid, const std::string& target_tier,
+    const std::string& reason) {
+  TrackTask(VERIFY_RESULT(catalog_manager_->ScheduleAlterTabletTierTask(
+      tablet, ts_uuid, target_tier, epoch_, reason)));
+  return Status::OK();
+}
+
+void ClusterLoadBalancer::TEST_ExpireTierMigrationsAwaitingReport() {
+  for (auto& [_, awaiting] : tier_migrations_awaiting_report_) {
+    awaiting.sent_at = MonoTime::kMin;
+  }
+}
+
+Result<bool> ClusterLoadBalancer::HandleTierMigrations(
+    TabletId* out_tablet_id, TabletServerId* out_ts_uuid) {
+  const auto& desired_tier = state_->placement_.storage_tier();
+  if (desired_tier.empty()) {
+    return false;
+  }
+  const auto& options = *state_->options_;
+  // With the placement's cap full nothing is sent, but the replicas are still visited when there
+  // are awaiting-report entries to keep alive: PruneTierMigrationsAwaitingReport drops the ones
+  // no run visits.
+  const bool cap_full =
+      global_state_->total_tier_migrations_in_flight_ >= options.kMaxConcurrentTierMigrations;
+  if (cap_full && tier_migrations_awaiting_report_.empty()) {
+    return false;
+  }
+  const auto now = MonoTime::Now();
+  const auto awaiting_report_expiry =
+      MonoDelta::FromMilliseconds(FLAGS_unresponsive_ts_rpc_timeout_ms);
+  const auto& pending_removals = state_->pending_remove_replica_tasks_[state_->table_id_];
+  for (const auto& [tablet_id, tablet_meta] : state_->per_tablet_meta_) {
+    // A split parent is about to be deleted: rewriting its SSTs would be wasted work that holds
+    // cap slots, so it is skipped like the move path skips it. Its children inherit the target
+    // at creation. Any awaiting-report entry of its replicas is pruned at the end of the run.
+    if (tablet_meta.is_split_parent) {
+      continue;
+    }
+    auto tablet_opt = GetTabletInfo(tablet_id);
+    if (!tablet_opt) {
+      continue;
+    }
+    const auto& tablet = tablet_opt->get();
+    const auto pending_it = state_->pending_tier_migration_tasks_.find(tablet_id);
+    for (const auto& [ts_uuid, replica] : *tablet->GetReplicaLocations()) {
+      if (state_->ShouldSkipReplica(replica)) {
+        continue;
+      }
+      // Visited before the RUNNING filter: a replica is briefly UNKNOWN after every term or
+      // config change (UpdateTabletReplicasAfterConfigChange), and that must not drop its
+      // entry, which would allow a second send.
+      const auto key = Format("$0/$1", tablet_id, ts_uuid);
+      auto awaiting_it = tier_migrations_awaiting_report_.find(key);
+      if (awaiting_it != tier_migrations_awaiting_report_.end()) {
+        awaiting_it->second.seen_in_run = tier_migration_run_;
+        const auto& awaiting = awaiting_it->second;
+        // The tserver sets the migration IN_PROGRESS on every accepted AlterTabletTier and
+        // re-reports the tablet, so a report with the target sent and that state (or DONE or
+        // FAILED since: the passes can fail before the next heartbeat) is the one this entry
+        // waits for. Until then the replica is as good as a pending task.
+        const bool reported =
+            replica.target_storage_tier == awaiting.target_tier &&
+            (replica.tier_migration_state == tserver::TierMigrationStatusPB::IN_PROGRESS ||
+             replica.tier_migration_state == tserver::TierMigrationStatusPB::DONE ||
+             replica.tier_migration_state == tserver::TierMigrationStatusPB::FAILED);
+        if (reported || now - awaiting.sent_at > awaiting_report_expiry) {
+          tier_migrations_awaiting_report_.erase(awaiting_it);
+        } else {
+          continue;
+        }
+      }
+      if (replica.state != tablet::RaftGroupStatePB::RUNNING) {
+        continue;
+      }
+      const auto ts_meta_it = state_->per_ts_meta_.find(ts_uuid);
+      if (ts_meta_it == state_->per_ts_meta_.end() || !ts_meta_it->second.descriptor) {
+        continue;
+      }
+      const auto& ts_desc = ts_meta_it->second.descriptor;
+
+      if (cap_full) {
+        continue;
+      }
+      if ((state_->check_ts_liveness_ && !ts_desc->IsLiveAndHasReported()) ||
+          global_state_->blacklisted_servers_.count(ts_uuid)) {
+        continue;
+      }
+      if (pending_it != state_->pending_tier_migration_tasks_.end() &&
+          pending_it->second.count(ts_uuid)) {
+        continue;
+      }
+      if (global_state_->TierMigrationsInFlightOn(ts_uuid) >=
+          options.kMaxConcurrentTierMigrationsPerTs) {
+        continue;
+      }
+      // A replica this or an earlier run decided to remove is deleted soon: do not rewrite its
+      // SSTs first. The source of a move that is so far only an add is not known here.
+      const auto pending_removal_it = pending_removals.find(tablet_id);
+      if (tablet_meta.removal_pending_tablet_servers.count(ts_uuid) ||
+          (pending_removal_it != pending_removals.end() && pending_removal_it->second == ts_uuid)) {
+        continue;
+      }
+
+      // Checked before the target: remote bootstrap carries the source's target to a node that
+      // may have no disk on it, where the replica runs on its home disk and still reports the
+      // target. Not a counted warning: it would hold the balancer non-idle for as long as the
+      // replica stays, and nothing moves it to a node that has the tier yet.
+      if (!ts_desc->HasStorageTier(desired_tier)) {
+        YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 60, 1)
+            << "Replica of tablet " << tablet_id << " on TS " << ts_uuid
+            << " should be on storage tier '" << desired_tier
+            << "', but that tablet server has no data directory on it";
+        continue;
+      }
+
+      if (replica.target_storage_tier == desired_tier) {
+        if (replica.tier_migration_state == tserver::TierMigrationStatusPB::FAILED) {
+          // The tserver gave up: tier_migration_max_consecutive_failed_passes passes hit a hard
+          // error without moving a file. A re-send would only start the same passes again, so
+          // the replica is left where it is. Not a counted warning: that would hold the balancer
+          // non-idle for as long as the replica stays FAILED.
+          // TODO(TieredStorage): decide how a FAILED migration is retried or surfaced.
+          YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 60, 1)
+              << "Replica of tablet " << tablet_id << " on TS " << ts_uuid
+              << " gave up migrating to storage tier '" << desired_tier
+              << "' (FAILED); not retried";
+        }
+        // Otherwise it is moving, or there.
+        continue;
+      }
+      const auto reason = Format(
+          "replica targets tier '$0', its placement asks for '$1'",
+          replica.target_storage_tier.empty() ? "none" : replica.target_storage_tier,
+          desired_tier);
+
+      RETURN_NOT_OK(SendAlterTabletTier(tablet, ts_uuid, desired_tier, reason));
+      global_state_->AddTierMigrationInFlight(tablet_id, ts_uuid);
+      state_->pending_tier_migration_tasks_[tablet_id].insert(ts_uuid);
+      tier_migrations_awaiting_report_[key] = TierMigrationAwaitingReport{
+          .target_tier = desired_tier,
+          .table_id = tablet->table()->id(),
+          .sent_at = now,
+          .seen_in_run = tier_migration_run_};
+      *out_tablet_id = tablet_id;
+      *out_ts_uuid = ts_uuid;
+      LOG(INFO) << "Tiered storage: migrating replica of tablet " << tablet_id << " on TS "
+                << ts_uuid << " to tier '" << desired_tier << "': " << reason;
+      return true;
+    }
+  }
+  return false;
+}
+
+void ClusterLoadBalancer::PruneTierMigrationsAwaitingReport() {
+  std::erase_if(tier_migrations_awaiting_report_, [this](const auto& entry) {
+    return entry.second.seen_in_run != tier_migration_run_;
+  });
 }
 
 Status ClusterLoadBalancer::SendRemoveReplica(
@@ -2135,21 +2410,12 @@ Result<bool> ClusterLoadBalancer::IsConfigMemberInTransitionMode(const TabletId&
 
 const PlacementInfoPB& ClusterLoadBalancer::GetReadOnlyPlacementFromUuid(
     const ReplicationInfoPB& replication_info) const {
-  // We assume we have an read replicas field in our replication info.
-  for (int i = 0; i < replication_info.read_replicas_size(); i++) {
-    const PlacementInfoPB& read_only_placement = replication_info.read_replicas(i);
-    if (read_only_placement.placement_uuid() == state_->options_->placement_uuid) {
-      VLOG(1) << "Found read only placement uuid " << read_only_placement.placement_uuid();
-      return read_only_placement;
-    }
-  }
-  // We can legitimately get here if the cluster's read-replica configuration changed (e.g. via
-  // yb-admin add_read_replica_placement_info / delete_read_replica_placement_info) between when
-  // the tablespace map was populated with this placement_uuid and now. Fall back to the first
-  // read-replica cluster; the next tablespace-map refresh will rebind to the current config.
-  LOG(WARNING) << "Could not find read only cluster with placement uuid: "
-               << state_->options_->placement_uuid;
-  return replication_info.read_replicas(0);
+  // The caller checked that the table has a read replica placement.
+  const auto* placement = CatalogManagerUtil::FindReadReplicaPlacement(
+      replication_info, state_->options_->placement_uuid);
+  CHECK(placement != nullptr) << "No read replica placement in "
+                              << replication_info.ShortDebugString();
+  return *placement;
 }
 
 const PlacementInfoPB& ClusterLoadBalancer::GetLiveClusterPlacementInfo() const {

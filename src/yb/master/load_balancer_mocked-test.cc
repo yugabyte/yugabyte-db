@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <map>
 #include <set>
 
 #include <gflags/gflags_declare.h>
@@ -21,6 +22,9 @@
 #include "yb/gutil/dynamic_annotations.h"
 #include "yb/master/load_balancer_mocked-test_base.h"
 #include "yb/tablet/tablet_types.pb.h"
+#include "yb/tserver/tserver_types.pb.h"
+
+DECLARE_bool(enable_tiered_storage);
 
 namespace yb {
 namespace master {
@@ -997,6 +1001,87 @@ TEST_F(LoadBalancerMockedTest, TestLeaderBlacklist) {
   LOG(INFO) << "Leader distribution: 2 1 1 -OR- 1 2 1";
 }
 
+// Global leader balancing moves a leader when the per-table leader variance is below the minimum
+// but the global one is not. Tablets of tables the run skipped are missing from the global counts,
+// but unlike for tablet moves they do not widen the global minimum, as a leader move is cheap to
+// reverse.
+TEST_F(LoadBalancerMockedTest, GlobalLeaderBalancingNotWidenedBySkippedTablets) {
+  PrepareTestStateMultiAz();
+  // The main table's leaders are on ts0, ts1, ts2, ts0: per-table leader loads 2 1 1.
+  // The extra table's 4 leaders are all on ts0: global leader loads 6 1 1.
+  const auto extra = ASSERT_RESULT(CreateExtraTable("extra_table", 4, ts_descs_[0]));
+  const auto analyze = [&]() -> Status {
+    RETURN_NOT_OK(ResetLoadBalancerAndAnalyzeTablets());
+    return AnalyzeAdditionalTable(extra.table);
+  };
+  const auto& ts0 = ts_descs_[0]->permanent_uuid();
+  std::string tablet_id, from_ts, to_ts;
+
+  // The per-table variance of 1 is below the minimum, and global balancing is not allowed yet.
+  ASSERT_OK(analyze());
+  ASSERT_FALSE(ASSERT_RESULT(HandleLeaderMoves(&tablet_id, &from_ts, &to_ts)));
+
+  // Once allowed, the global variance of 5 moves a leader off ts0.
+  SetCanPerformGlobalOperations(true);
+  TestMoveLeader(&tablet_id, ts0, "" /* expected_to_ts */);
+
+  // Skipped tablets do not widen the minimum: a widened bar of 2 + 4 = 6 would exceed the
+  // variance, but the leader still moves.
+  ASSERT_OK(analyze());
+  SetNumTabletsInSkippedTables(4);
+  TestMoveLeader(&tablet_id, ts0, "" /* expected_to_ts */);
+}
+
+class LoadBalancerMockedTestFiveTablets : public LoadBalancerMockedTest {
+ protected:
+  int NumTablets() const override { return 5; }
+};
+
+// The same for tablet moves. With 5 tablets at RF3 on 4 tservers the per-table load is 3 4 4 4,
+// so no per-table move is possible. An extra table that avoids ts0 makes the global load 3 6 6 6.
+TEST_F(LoadBalancerMockedTestFiveTablets, GlobalLoadBalancingWidenedBySkippedTablets) {
+  std::vector<std::shared_ptr<TSDescriptor>> ts_descs;
+  for (int i = 0; i < 4; ++i) {
+    ts_descs.push_back(SetupTS(std::string(4, '0' + i), "a"));
+  }
+  PrepareTestState(ts_descs);
+  replication_info_.mutable_live_replicas()->set_num_replicas(kDefaultNumReplicas);
+  // PrepareTestState put a replica of every tablet on every tserver and the leader of tablet i on
+  // ts i % 4. Drop that replica, so tablets 0 and 4 avoid ts0 and tablets 1, 2, 3 avoid ts1, ts2,
+  // ts3, and lead each tablet from a tserver it is still on.
+  for (size_t i = 0; i < tablets_.size(); ++i) {
+    RemoveReplica(tablets_[i].get(), ts_descs_[i % 4]);
+    MoveTabletLeader(tablets_[i].get(), ts_descs_[(i + 1) % 4]);
+  }
+  const auto extra = ASSERT_RESULT(CreateExtraTable("extra_table", 2, ts_descs_[1]));
+  for (const auto& tablet : extra.tablets) {
+    RemoveReplica(tablet.get(), ts_descs_[0]);
+  }
+  const auto analyze = [&]() -> Status {
+    RETURN_NOT_OK(ResetLoadBalancerAndAnalyzeTablets());
+    return AnalyzeAdditionalTable(extra.table);
+  };
+  const auto& ts0 = ts_descs_[0]->permanent_uuid();
+  std::string tablet_id, from_ts, to_ts;
+
+  // The per-table variance of 1 is below the minimum, and global balancing is not allowed yet.
+  ASSERT_OK(analyze());
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+
+  // Once allowed, the global variance of 3 moves a tablet to ts0.
+  SetCanPerformGlobalOperations(true);
+  ASSERT_TRUE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+  ASSERT_EQ(to_ts, ts0);
+
+  // Skipped tablets widen the minimum: 2 + 2 = 4 exceeds the variance, 2 + 1 = 3 does not.
+  ASSERT_OK(analyze());
+  SetNumTabletsInSkippedTables(2);
+  ASSERT_FALSE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+  SetNumTabletsInSkippedTables(1);
+  ASSERT_TRUE(ASSERT_RESULT(HandleAddReplicas(&tablet_id, &from_ts, &to_ts)));
+  ASSERT_EQ(to_ts, ts0);
+}
+
 class LoadBalancerMockedTestManyTablets : public LoadBalancerMockedTest {
  protected:
   int NumTablets() const override { return 40; }
@@ -1227,11 +1312,6 @@ TEST_F(LoadBalancerMockedTest, DiskCheckSkipsOversizedTabletOnSameSource) {
   }
   ASSERT_GE(moves, 1);
 }
-
-class LoadBalancerMockedTestFiveTablets : public LoadBalancerMockedTest {
- protected:
-  int NumTablets() const override { return 5; }
-};
 
 TEST_F(LoadBalancerMockedTestFiveTablets, DiskCheckTriesNextSourceForSameDestination) {
   // Tablet layout, with tserver 0000 holding every big tablet and nothing else:
@@ -1714,6 +1794,454 @@ TEST_F(OptimalLoadDistributionTest, CalculateTableLoadDifference) {
   current_load = {{"ts0", 1}, {"ts1", 1}};
   goal_load =    {{"ts1", 1}, {"ts2", 1}};
   ASSERT_EQ(CalculateTableLoadDifference(current_load, goal_load), 1);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tiered storage: the balancer tells replicas off their placement's tier to migrate.
+// ---------------------------------------------------------------------------
+class LoadBalancerTierMigrationTest : public LoadBalancerMockedTest {
+ protected:
+  // PrepareTieredState turns tiered storage on; restore it for the tests that follow.
+  google::FlagSaver flag_saver_;
+
+  // Re-registers a tserver with the given storage tiers, as its registration heartbeat would.
+  void SetTsStorageTiers(
+      const std::shared_ptr<TSDescriptor>& ts_desc, const std::vector<std::string>& tiers) {
+    auto registration = ts_desc->GetTSRegistrationPB();
+    registration.mutable_common()->clear_storage_tiers();
+    for (const auto& tier : tiers) {
+      registration.mutable_common()->add_storage_tiers(tier);
+    }
+    auto lock = ASSERT_RESULT(ts_desc->UpdateRegistration(
+        ts_desc->GetNodeInstancePB(), registration, RegisteredThroughHeartbeat::kTrue));
+    lock.Commit();
+  }
+
+  // What the tserver last reported for one replica.
+  void SetReplicaTier(
+      TabletInfo* tablet, const TabletServerId& ts_uuid, const std::string& current_tier,
+      const std::string& target_tier,
+      tserver::TierMigrationStatusPB::State state = tserver::TierMigrationStatusPB::NONE) {
+    auto replicas = std::const_pointer_cast<TabletReplicaMap>(tablet->GetReplicaLocations());
+    auto& replica = replicas->at(ts_uuid);
+    replica.current_storage_tier = current_tier;
+    replica.target_storage_tier = target_tier;
+    replica.tier_migration_state = state;
+    tablet->SetReplicaLocations(replicas);
+  }
+
+  // Three tservers with ssd and hdd disks, four tablets with a replica on each, every replica
+  // born on ssd with no target, and a placement that asks for hdd.
+  void PrepareTieredState() {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+    PrepareTestStateSingleAz();
+    for (const auto& ts_desc : ts_descs_) {
+      SetTsStorageTiers(ts_desc, {"ssd", "hdd"});
+      for (const auto& tablet : tablets_) {
+        SetReplicaTier(tablet.get(), ts_desc->permanent_uuid(), "ssd", "");
+      }
+    }
+    replication_info_.mutable_live_replicas()->set_storage_tier("hdd");
+    cb_.options_.kMaxConcurrentTierMigrations = 100;
+    cb_.options_.kMaxConcurrentTierMigrationsPerTs = 100;
+  }
+
+  // One run's worth of the step: until it sends nothing more, then the end-of-run prune.
+  // Returns how many AlterTabletTier it sent.
+  Result<int> RunTierMigrations() {
+    BeginTierMigrationRun();
+    int sent = 0;
+    TabletId tablet_id;
+    TabletServerId ts_uuid;
+    while (VERIFY_RESULT(HandleTierMigrations(&tablet_id, &ts_uuid))) {
+      ++sent;
+    }
+    PruneTierMigrationsAwaitingReport();
+    return sent;
+  }
+
+  // Drops the replica on 'ts_uuid' from the tablet, as a remove or a move away would.
+  void RemoveReplica(TabletInfo* tablet, const TabletServerId& ts_uuid) {
+    auto replicas = std::const_pointer_cast<TabletReplicaMap>(tablet->GetReplicaLocations());
+    replicas->erase(ts_uuid);
+    tablet->SetReplicaLocations(replicas);
+  }
+
+  std::map<TabletServerId, int> SentPerTs() const {
+    std::map<TabletServerId, int> counts;
+    for (const auto& sent : cb_.tier_migrations_sent_) {
+      ++counts[sent.ts_uuid];
+    }
+    return counts;
+  }
+};
+
+// Every replica that does not target its placement's tier is told to, once.
+TEST_F(LoadBalancerTierMigrationTest, SendsToEveryReplicaOffItsTier) {
+  PrepareTieredState();
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_);
+  for (const auto& sent : cb_.tier_migrations_sent_) {
+    ASSERT_EQ(sent.target_tier, "hdd");
+  }
+  // The ones just sent are pending, so another pass in the same run sends nothing.
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+}
+
+// A placement without a tier never migrates anything.
+TEST_F(LoadBalancerTierMigrationTest, UntieredPlacementSendsNothing) {
+  PrepareTieredState();
+  replication_info_.mutable_live_replicas()->clear_storage_tier();
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+}
+
+// Replicas already targeting the tier are left alone, and the ones still moving count against the
+// in-flight caps.
+TEST_F(LoadBalancerTierMigrationTest, ReplicasTargetingTheTierAreLeftAlone) {
+  PrepareTieredState();
+  // Tablet 0: one replica converged, one still moving, one that straddles both tiers.
+  const auto& tablet = tablets_[0];
+  SetReplicaTier(tablet.get(), ts_descs_[0]->permanent_uuid(), "hdd", "hdd",
+                 tserver::TierMigrationStatusPB::DONE);
+  SetReplicaTier(tablet.get(), ts_descs_[1]->permanent_uuid(), "ssd", "hdd",
+                 tserver::TierMigrationStatusPB::IN_PROGRESS);
+  SetReplicaTier(tablet.get(), ts_descs_[2]->permanent_uuid(), "", "hdd",
+                 tserver::TierMigrationStatusPB::IN_PROGRESS);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), 2);
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - 3);
+  for (const auto& sent : cb_.tier_migrations_sent_) {
+    ASSERT_NE(sent.tablet_id, tablet->tablet_id());
+  }
+
+  // With the cluster cap at what is already in flight, nothing more is sent.
+  cb_.tier_migrations_sent_.clear();
+  cb_.options_.kMaxConcurrentTierMigrations = 2;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+}
+
+// The cluster and per-tserver caps bound what one run adds to what is in flight.
+TEST_F(LoadBalancerTierMigrationTest, CapsBoundWhatIsSent) {
+  PrepareTieredState();
+  cb_.options_.kMaxConcurrentTierMigrations = 5;
+  cb_.options_.kMaxConcurrentTierMigrationsPerTs = 2;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 5);
+  for (const auto& [ts_uuid, count] : SentPerTs()) {
+    ASSERT_LE(count, 2) << ts_uuid;
+  }
+}
+
+// An AlterTabletTier task still pending from an earlier run is a migration in flight: its replica
+// is not told again and it counts against the caps.
+TEST_F(LoadBalancerTierMigrationTest, PendingTaskCountsAsInFlight) {
+  PrepareTieredState();
+  const auto& tablet_id = tablets_[0]->tablet_id();
+  const auto& ts_uuid = ts_descs_[0]->permanent_uuid();
+  cb_.pending_tier_migration_tasks_[tablet_id].insert(ts_uuid);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), 1);
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - 1);
+  for (const auto& sent : cb_.tier_migrations_sent_) {
+    ASSERT_FALSE(sent.tablet_id == tablet_id && sent.ts_uuid == ts_uuid);
+  }
+}
+
+// An AlterTabletTier task completes on the tserver's reply, and the replica reports the new
+// intent a heartbeat later. In between the send is remembered: the replica is not told again, it
+// counts against the caps, and it counts once however many of the pending task, the record and
+// the report cover it. A record older than the task's deadline has no report coming.
+TEST_F(LoadBalancerTierMigrationTest, SentReplicaWaitsForItsReport) {
+  PrepareTieredState();
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_);
+
+  // Every task completed and no replica has reported: nothing is told again, all still count.
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), total_num_tablets_);
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_);
+
+  // One replica reports the intent while its task is still pending: it counts once, and its
+  // record is dropped.
+  const auto& tablet_id = tablets_[0]->tablet_id();
+  const auto& ts_uuid = ts_descs_[0]->permanent_uuid();
+  SetReplicaTier(tablets_[0].get(), ts_uuid, "ssd", "hdd",
+                 tserver::TierMigrationStatusPB::IN_PROGRESS);
+  cb_.pending_tier_migration_tasks_[tablet_id].insert(ts_uuid);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), total_num_tablets_);
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_ - 1);
+
+  // The other records outlive the task deadline: their replicas are told again.
+  cb_.pending_tier_migration_tasks_.clear();
+  cb_.TEST_ExpireTierMigrationsAwaitingReport();
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - 1);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_ - 1);
+}
+
+// A replica whose tserver gave up (FAILED) is left where it is: not told again, not counted as in
+// flight, and not holding the balancer busy. Retrying or surfacing it is later work. A FAILED
+// report that carries the sent target settles the awaiting-report record too, since the passes
+// can fail before the next heartbeat, so such a replica does not keep a cap slot until the
+// record expires.
+TEST_F(LoadBalancerTierMigrationTest, FailedReplicaIsLeftAlone) {
+  PrepareTieredState();
+  for (const auto& tablet : tablets_) {
+    for (const auto& ts_desc : ts_descs_) {
+      SetReplicaTier(tablet.get(), ts_desc->permanent_uuid(), "hdd", "hdd",
+                     tserver::TierMigrationStatusPB::DONE);
+    }
+  }
+  const auto& tablet = tablets_[0];
+  const auto& ts_uuid = ts_descs_[0]->permanent_uuid();
+  SetReplicaTier(tablet.get(), ts_uuid, "ssd", "hdd", tserver::TierMigrationStatusPB::FAILED);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), 0);
+  ASSERT_TRUE(ActivityInfoIsIdle());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+
+  // Off its tier again and told, then the passes fail before the replica reports IN_PROGRESS.
+  SetReplicaTier(tablet.get(), ts_uuid, "ssd", "ssd", tserver::TierMigrationStatusPB::DONE);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 1);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), 1);
+  SetReplicaTier(tablet.get(), ts_uuid, "ssd", "hdd", tserver::TierMigrationStatusPB::FAILED);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), 0);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), 0);
+}
+
+// A record whose replica the step no longer visits is dropped at the end of the run. Visiting
+// still happens with the cap full, so records behind it stay alive, and a replica that is briefly
+// not RUNNING (every follower is UNKNOWN right after a term or config change) is still visited,
+// so its record is not lost to an election.
+TEST_F(LoadBalancerTierMigrationTest, AwaitingReportEntryFollowsTheReplica) {
+  PrepareTieredState();
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_);
+  const auto& tablet = tablets_[0];
+  const std::string ts_uuid = ts_descs_[0]->permanent_uuid();
+
+  // The cap is full: nothing is sent, but the records are visited and kept.
+  cb_.options_.kMaxConcurrentTierMigrations = 0;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_);
+  cb_.options_.kMaxConcurrentTierMigrations = 100;
+
+  {
+    auto replicas = std::const_pointer_cast<TabletReplicaMap>(tablet->GetReplicaLocations());
+    replicas->at(ts_uuid).state = tablet::RaftGroupStatePB::UNKNOWN;
+    tablet->SetReplicaLocations(replicas);
+  }
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_);
+
+  RemoveReplica(tablet.get(), ts_uuid);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+  ASSERT_EQ(TierMigrationsAwaitingReport(), total_num_tablets_ - 1);
+}
+
+// A split parent is about to be deleted, so its SSTs are not rewritten and it holds no cap slot:
+// the tier step skips it as the move path does. Its children, which inherit the target at
+// creation, and every other tablet are still told.
+TEST_F(LoadBalancerTierMigrationTest, SplitParentIsNotMigrated) {
+  PrepareTieredState();
+  const auto& parent = tablets_[0];
+  const int parent_replicas = narrow_cast<int>(parent->GetReplicaLocations()->size());
+  ASSERT_RESULT(SplitTablet(parent));
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(IsSplitParent(parent->id()));
+
+  // The two children carry the parent's replicas, so the sends are the parent's replaced twice.
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ + parent_replicas);
+  for (const auto& sent : cb_.tier_migrations_sent_) {
+    ASSERT_NE(sent.tablet_id, parent->id());
+  }
+}
+
+// A tserver with no disk on the tier cannot migrate there: its replicas are skipped rather than
+// told every run, and the others are still told.
+TEST_F(LoadBalancerTierMigrationTest, TserverWithoutTheTierIsSkipped) {
+  PrepareTieredState();
+  SetTsStorageTiers(ts_descs_[0], {"ssd"});
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - NumTablets());
+  ASSERT_EQ(SentPerTs().count(ts_descs_[0]->permanent_uuid()), 0u);
+}
+
+// A replica that remote bootstrap put on a tserver without the tier reports the tier as its
+// target and converges on its home disk (DONE). It is neither told to migrate nor counted as in
+// flight, so it cannot hold the caps.
+TEST_F(LoadBalancerTierMigrationTest, ReplicaStuckOffItsTierHoldsNoSlot) {
+  PrepareTieredState();
+  SetTsStorageTiers(ts_descs_[0], {"ssd"});
+  for (const auto& tablet : tablets_) {
+    for (const auto& ts_desc : ts_descs_) {
+      SetReplicaTier(tablet.get(), ts_desc->permanent_uuid(), "hdd", "hdd",
+                     tserver::TierMigrationStatusPB::DONE);
+    }
+    SetReplicaTier(tablet.get(), ts_descs_[0]->permanent_uuid(), "ssd", "hdd",
+                   tserver::TierMigrationStatusPB::DONE);
+  }
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), 0);
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+}
+
+// A replica with a target that is not open yet (still bootstrapping, or a FAILED peer) reports
+// the target alone, with no current tier and state NONE. Nothing is moving it, so it is neither
+// counted as in flight nor told again, and cannot hold a slot for good.
+TEST_F(LoadBalancerTierMigrationTest, UnopenedReplicaHoldsNoSlot) {
+  PrepareTieredState();
+  for (const auto& tablet : tablets_) {
+    for (const auto& ts_desc : ts_descs_) {
+      SetReplicaTier(tablet.get(), ts_desc->permanent_uuid(), "hdd", "hdd",
+                     tserver::TierMigrationStatusPB::DONE);
+    }
+  }
+  SetReplicaTier(tablets_[0].get(), ts_descs_[0]->permanent_uuid(), "", "hdd",
+                 tserver::TierMigrationStatusPB::NONE);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(TotalTierMigrationsInFlight(), 0);
+  ASSERT_TRUE(ActivityInfoIsIdle());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), 0);
+}
+
+// A replica still moving keeps the balancer non-idle, like an ongoing remote bootstrap: with the
+// cap full it sends nothing, and an idle verdict would say the table is done when most of its
+// replicas were never told. A replica that can never get there does not.
+TEST_F(LoadBalancerTierMigrationTest, InFlightMigrationKeepsBalancerBusy) {
+  PrepareTieredState();
+  for (const auto& tablet : tablets_) {
+    for (const auto& ts_desc : ts_descs_) {
+      SetReplicaTier(tablet.get(), ts_desc->permanent_uuid(), "hdd", "hdd",
+                     tserver::TierMigrationStatusPB::DONE);
+    }
+  }
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ActivityInfoIsIdle());
+
+  SetReplicaTier(tablets_[0].get(), ts_descs_[0]->permanent_uuid(), "ssd", "hdd",
+                 tserver::TierMigrationStatusPB::IN_PROGRESS);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_FALSE(ActivityInfoIsIdle());
+
+  // Stuck on a tserver without the tier: not in flight, so not holding the balancer busy either.
+  SetTsStorageTiers(ts_descs_[0], {"ssd"});
+  SetReplicaTier(tablets_[0].get(), ts_descs_[0]->permanent_uuid(), "ssd", "hdd",
+                 tserver::TierMigrationStatusPB::DONE);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ActivityInfoIsIdle());
+}
+
+// A replica with a pending removal is deleted soon, so it is not told to rewrite its SSTs first,
+// whether the removal was decided this run or is a task from an earlier one.
+TEST_F(LoadBalancerTierMigrationTest, ReplicaPendingRemovalIsNotMigrated) {
+  PrepareTieredState();
+  const auto& tablet_id = tablets_[0]->tablet_id();
+  const auto& ts_uuid = ts_descs_[0]->permanent_uuid();
+  cb_.pending_remove_replica_tasks_[tablet_id] = ts_uuid;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_EQ(ASSERT_RESULT(RunTierMigrations()), total_num_tablets_ - 1);
+  for (const auto& sent : cb_.tier_migrations_sent_) {
+    ASSERT_FALSE(sent.tablet_id == tablet_id && sent.ts_uuid == ts_uuid);
+  }
+}
+
+// The tier is enforced per placement block and blacklisted tservers do not count: a candidate
+// without the tier is refused only while another eligible tserver in its block has it, so a block
+// that lost its tier tservers, or is draining them, is still repairable whatever the other blocks
+// have.
+TEST_F(LoadBalancerTierMigrationTest, TierIsEnforcedPerPlacementBlock) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+  PrepareTestStateMultiAz();  // 0000 in a, 1111 in b, 2222 in c
+  SetupClusterConfig({"a", "b", "c"}, &replication_info_);
+  replication_info_.mutable_live_replicas()->set_storage_tier("hdd");
+  for (const auto& ts_desc : ts_descs_) {
+    SetTsStorageTiers(ts_desc, {"ssd", "hdd"});
+  }
+  ts_descs_.push_back(SetupTS("3333", "b"));
+  const auto& candidate = ts_descs_[3];
+  SetTsStorageTiers(candidate, {"ssd"});
+  const auto& tablet_id = tablets_[0]->tablet_id();
+  // A move within zone b, so the block maximum does not refuse it.
+  const auto from_ts = ts_descs_[1]->permanent_uuid();
+  const auto can_add = [&]() -> Result<bool> {
+    return CanAddTabletToTabletServer(tablet_id, candidate->permanent_uuid(), from_ts);
+  };
+
+  // Zone b has a tserver with the tier: the candidate is refused.
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_FALSE(ASSERT_RESULT(can_add()));
+
+  // That tserver is being drained: it no longer counts, so the drain can land on the candidate.
+  blacklist_.add_hosts()->set_host(from_ts);
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ASSERT_RESULT(can_add()));
+  blacklist_.Clear();
+
+  // Zone b has no tier tserver at all while zones a and c still do: not enforced in b.
+  SetTsStorageTiers(ts_descs_[1], {"ssd"});
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ASSERT_RESULT(can_add()));
+
+  // Zone a still has one, so a candidate there is refused.
+  ts_descs_.push_back(SetupTS("4444", "a"));
+  SetTsStorageTiers(ts_descs_[4], {"ssd"});
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_FALSE(ASSERT_RESULT(CanAddTabletToTabletServer(
+      tablet_id, ts_descs_[4]->permanent_uuid(), ts_descs_[0]->permanent_uuid())));
+}
+
+// The balancer does not add a replica of a tiered table to a tserver without a disk on the tier,
+// unless no live tserver has the tier or the candidate's tiers are unknown.
+TEST_F(LoadBalancerTierMigrationTest, NoNewReplicaOnTserverWithoutTheTier) {
+  PrepareTieredState();
+  ts_descs_.push_back(SetupTS("3333", "a"));
+  const auto& new_ts = ts_descs_[3];
+  const auto& new_ts_uuid = new_ts->permanent_uuid();
+  const auto& tablet_id = tablets_[0]->tablet_id();
+  // A move from a tserver in the same zone, so the zone's replica maximum does not refuse it.
+  const auto from_ts = ts_descs_[1]->permanent_uuid();
+
+  SetTsStorageTiers(new_ts, {"ssd"});
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_FALSE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
+
+  SetTsStorageTiers(new_ts, {"ssd", "hdd"});
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
+
+  // Unknown tiers (none registered) are accepted.
+  SetTsStorageTiers(new_ts, {});
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
+
+  // A tier no live tserver has is not enforced, so repair is never blocked.
+  for (const auto& ts_desc : ts_descs_) {
+    SetTsStorageTiers(ts_desc, {"ssd"});
+  }
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
+
+  // With tiered storage off, the tier is not enforced either.
+  SetTsStorageTiers(new_ts, {"ssd"});
+  SetTsStorageTiers(ts_descs_[0], {"ssd", "hdd"});
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = false;
+  ASSERT_OK(ResetLoadBalancerAndAnalyzeTablets());
+  ASSERT_TRUE(ASSERT_RESULT(CanAddTabletToTabletServer(tablet_id, new_ts_uuid, from_ts)));
 }
 
 } // namespace master
