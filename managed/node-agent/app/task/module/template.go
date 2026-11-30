@@ -187,10 +187,18 @@ func CopyFile(
 	return output, nil
 }
 
+// installFileScript writes its stdin to $1 with mode $2. It reads the descriptor it inherits
+// instead of reopening /dev/stdin: when a root node-agent runs it as another user, that pipe is
+// root's, and the user may read it but not open it again by path. The content goes to a new file
+// beside $1 that is renamed over it, so a link at $1 is replaced rather than written through.
+const installFileScript = `t=$(mktemp "$1.XXXXXX") || exit 1
+if cat >"$t" && chmod "$2" "$t" && mv -f "$t" "$1"; then exit 0; fi
+rm -f "$t"
+exit 1`
+
 // InstallFile renders a template, requiring every variable it uses, and installs the result at
-// destination with mode mod. Unlike CopyFile, install runs as username (through sudo when sudo is
-// true), so a root node-agent never writes for that user through a path the user controls; install
-// also replaces a link at destination rather than writing through it.
+// destination with mode mod. Unlike CopyFile, the write runs as username (through sudo when sudo
+// is true), so a root node-agent never writes for that user through a path the user controls.
 func InstallFile(
 	ctx context.Context,
 	values map[string]any,
@@ -207,7 +215,10 @@ func InstallFile(
 	if err != nil {
 		return err
 	}
-	args := []string{"install", "-m", fmt.Sprintf("%04o", mod.Perm()), "/dev/stdin", destination}
+	args := []string{
+		util.DefaultShell, "-c", installFileScript, "install-file",
+		destination, fmt.Sprintf("%04o", mod.Perm()),
+	}
 	if sudo {
 		args = append([]string{"sudo"}, args...)
 	}

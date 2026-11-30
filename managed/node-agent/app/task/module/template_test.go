@@ -6,9 +6,12 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -537,5 +540,48 @@ func TestInstallFile(t *testing.T) {
 	}
 	if InstallFile(ctx, map[string]any{}, tpl, dest, 0600, "", false) == nil {
 		t.Fatal("Expected a missing variable to fail")
+	}
+}
+
+// InstallFile as another user, as a root node-agent does for the DB user: the content reaches that
+// user through a pipe the root parent owns, which the user may read but not reopen by path. Runs
+// only as root.
+func TestInstallFileAsAnotherUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to run a command as another user")
+	}
+	nobody, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip("No nobody user to install as")
+	}
+	// Commands run from the user's home, which on some distributions does not exist for nobody.
+	if _, err := os.Stat(nobody.HomeDir); err != nil {
+		t.Skipf("The home of nobody, %s, does not exist", nobody.HomeDir)
+	}
+	uid, _ := strconv.Atoi(nobody.Uid)
+	gid, _ := strconv.Atoi(nobody.Gid)
+	dir, err := os.MkdirTemp("", "install-file-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	tpl := filepath.Join(t.TempDir(), "t.j2")
+	if os.Chmod(dir, 0755) != nil || os.Chown(dir, uid, gid) != nil ||
+		os.WriteFile(tpl, []byte("ExecStart={{ cmd }}\n"), 0644) != nil {
+		t.Fatal("Could not set up the test")
+	}
+	dest := filepath.Join(dir, "creds")
+	err = InstallFile(context.Background(), map[string]any{"cmd": "run"}, tpl, dest, 0600, "nobody", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(dest)
+	if info.Sys().(*syscall.Stat_t).Uid != uint32(uid) || info.Mode().Perm() != 0600 ||
+		string(data) != "ExecStart=run" {
+		t.Fatalf("Expected a 0600 file of nobody holding ExecStart=run, got %v %q", info, data)
 	}
 }
