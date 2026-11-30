@@ -1,29 +1,26 @@
 import type { ComponentType } from 'react';
 import type { Meta, StoryObj } from '@storybook/react-vite';
-import { ToastContainer } from 'react-toastify';
 
 import {
   createSupportBundleMock,
   supportBundleGetMswHandlers
 } from '@app/mocks/mock-data/supportBundleMocks';
+import { YBToastProvider } from '@app/redesign/features-v2/universe/create-universe/helpers/ToastUtils';
 import { withStorybookTasksReduxProvider } from '@app/mocks/storybook/storybookTasksRedux';
 import { SupportBundleStatus } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 import { addPendingSupportBundle } from './pendingSupportBundles';
 import { SupportBundleReadyWatcher } from './SupportBundleReadyWatcher';
 
-import 'react-toastify/dist/ReactToastify.css';
-
 const withCustomerId = (Story: ComponentType) => {
   window.localStorage.setItem('customerId', 'customer-uuid');
   return <Story />;
 };
 
-const withToastContainer = (Story: ComponentType) => (
-  <>
+const withToastProvider = (Story: ComponentType) => (
+  <YBToastProvider>
     <Story />
-    <ToastContainer hideProgressBar position="top-center" />
-  </>
+  </YBToastProvider>
 );
 
 /** Stands in for the create page registering the bundle it just submitted. */
@@ -38,7 +35,7 @@ const meta = {
   parameters: { layout: 'fullscreen' },
   decorators: [
     withCustomerId,
-    withToastContainer,
+    withToastProvider,
     withStorybookTasksReduxProvider,
     withPendingBundle
   ],
