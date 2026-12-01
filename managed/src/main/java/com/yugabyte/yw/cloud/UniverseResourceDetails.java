@@ -466,8 +466,8 @@ public class UniverseResourceDetails {
         if (node.cloudInfo != null && node.cloudInfo.az != null) {
           details.addAz(node.cloudInfo.az);
           // If we have resource spec use that.
-          UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec = isK8s ?
-              userIntent.getTserverK8SNodeResourceSpec(provider.getUuid()) : null;
+          UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec =
+              isK8s ? userIntent.getTserverK8SNodeResourceSpec(provider.getUuid()) : null;
           if (tserverK8SNodeResourceSpec != null) {
             if (node.isTserver) {
               details.addMemSizeGB(tserverK8SNodeResourceSpec.memoryGib);
