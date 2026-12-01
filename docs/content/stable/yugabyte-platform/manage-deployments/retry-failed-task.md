@@ -40,7 +40,11 @@ For certain tasks that modify your universe, you'll find dedicated buttons in th
 
 ## Manage tasks
 
-From the detailed task view, you can also manage tasks that are running or failed, including aborting an in-progress operation, retrying a failed task, or rolling back a failed task that supports it.
+From the detailed task view, you can also manage tasks that are running or failed, including aborting an in-progress operation, retrying a failed task, or rolling back a failed task.
+
+Roll back when the failure was caused by the requested change itself. For example, an instance type the provider can't supply. Retry when the cause was temporary. For example, a quota limit that has since been raised.
+
+If the failed task was close to finishing, retrying it is usually faster than rolling back.
 
 ### Abort a running task
 
@@ -56,15 +60,13 @@ In case of most task failures in YugabyteDB Anywhere universes (VMs or Kubernete
 
 To retry a failed task, do one of the following:
 
-- Navigate to your universe, and click **Retry task** as per the following illustration:
-
-    ![Retry task](/images/yp/retry-task1.png)
+- Navigate to your universe, and click **Retry task** in the banner.
 
 - From the **Tasks** page, click the task to display its details, and click **Retry**.
 
 A retry of the original task reruns the individual steps of the task in an idempotent fashion. This should resolve a failure if it was caused by a temporary issue.
 
-For example, a quota limit may prevent a universe scale up task, causing it to fail. When the quota limit is adjusted to the right value and the task is retried, it should succeed. If the underlying issue is more permanent, contact {{% support-platform %}}.
+For example, a quota limit may prevent a universe scale up task, causing it to fail. When the quota limit is adjusted to the right value and the task is retried, it should succeed. If the underlying issue is more permanent, [roll back](#roll-back-a-failed-task).
 
 Critical task failures, such as scaling a universe, placement changes, software upgrades, and flag changes block other critical tasks from being run on the universe. It is recommended to retry the failed task to completion before attempting other operations on the universe, or contact {{% support-platform %}} if the task continues to fail.
 
@@ -96,7 +98,7 @@ Rollback is offered for a task when all of the following are true:
 
 #### Tasks that support rollback
 
-The following table lists the tasks that currently support rollback and the point after which a failed task can only be retried.
+The following tasks support rollback.
 
 | Failed task | Can be rolled back until |
 | :--- | :--- |
