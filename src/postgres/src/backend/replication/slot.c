@@ -337,6 +337,7 @@ YbTryAcquireReplicationSlotLock(const char *slot_name, bool nowait)
 		break;
 	}
 
+	YbRaiseIfAdvisoryLocksUnavailable(status);
 	if (!HandleStatusIgnoreSkipLocking(status))
 		return false;
 
@@ -379,6 +380,13 @@ YbReleaseReplicationSlotLock(void)
 	status = YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
 									YB_ADVISORY_LOCK_EXCLUSIVE);
 	sqlerrcode = status ? YBCStatusPgsqlError(status) : 0;
+	/* No advisory lock can be held before the advisory locks table exists. */
+	if (sqlerrcode == ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE)
+	{
+		YBCFreeStatus(status);
+		MemSet(&yb_slot_locktag, 0, sizeof(yb_slot_locktag));
+		return;
+	}
 	if (sqlerrcode == ERRCODE_YB_TXN_ABORTED ||
 		sqlerrcode == ERRCODE_YB_TXN_LOCK_NOT_FOUND)
 	{

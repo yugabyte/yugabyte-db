@@ -1968,6 +1968,7 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
+extern void YbRaiseIfAdvisoryLocksUnavailable(YbcStatus status);
 
 /*
  * The yb_xcluster_ddl_replication extension and its tables. The extension

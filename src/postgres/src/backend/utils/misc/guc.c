@@ -2577,7 +2577,8 @@ static struct config_bool ConfigureNamesBool[] =
 			gettext_noop("Make advisory lock functions succeed without locking while "
 						 "advisory locks are unavailable."),
 			gettext_noop("Advisory locks are unavailable on a cluster upgraded from a "
-						 "release without them until the upgrade is finalized. Once they "
+						 "release without them until the upgrade is finalized. A lock "
+						 "taken this way gives no protection after finalize. Once they "
 						 "are available, this parameter has no effect."),
 			GUC_NOT_IN_SAMPLE
 		},

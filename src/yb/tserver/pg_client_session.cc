@@ -1662,8 +1662,9 @@ YsqlAdvisoryLocksTableLockId MakeAdvisoryLockId(uint32_t db_oid, const AdvisoryL
 // With yb_silence_advisory_locks_not_supported_error set, YSQL turns this error into a successful
 // no-op, as releases without DocDB advisory locks did. So return it only while the advisory locks
 // table doesn't exist: the master creates it when a YSQL major upgrade from such a release is
-// finalized. Until then no node can hold a DocDB advisory lock, so a no-op can't let two sessions
-// both believe they hold the same lock. Returning it in any other case, including while
+// finalized. Advisory locks aren't available until then, so the no-op takes nothing from anyone. A
+// lock silenced this way gives no protection after finalize either: it doesn't conflict with locks
+// taken once the table exists. Returning this error in any other case, including while
 // ysql_yb_enable_advisory_locks is off but the table exists, would turn a real lock or unlock
 // failure into a silent success.
 Status AdvisoryLocksUnavailableStatus() {

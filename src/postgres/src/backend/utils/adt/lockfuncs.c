@@ -89,26 +89,42 @@ HandleStatusIgnoreSkipLocking(YbcStatus status)
  * and earlier), the master doesn't create the advisory locks table until the
  * YSQL major upgrade is finalized.  On those releases the GUC made every
  * advisory lock function a successful no-op, and applications rely on that,
- * so keep it until then.  No node can hold a DocDB advisory lock without the
- * table, so the no-op can't let two sessions both believe they hold the same
- * lock.  Once the table exists, the GUC has no effect.
+ * so keep it until then.  Advisory locks aren't available before finalize, so
+ * the no-op takes nothing from anyone, but a lock silenced this way gives no
+ * protection after finalize either: it doesn't conflict with locks taken once
+ * the table exists.  Once the table exists, the GUC has no effect.
  */
 static bool
 YbHandleAdvisoryLocksUnavailable(YbcStatus status)
 {
+	if (status && yb_silence_advisory_locks_not_supported_error &&
+		YBCStatusPgsqlError(status) == ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE)
+	{
+		YBCFreeStatus(status);
+		return true;
+	}
+	YbRaiseIfAdvisoryLocksUnavailable(status);
+	return false;
+}
+
+/*
+ * Raises ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE (see
+ * YbHandleAdvisoryLocksUnavailable) as FEATURE_NOT_SUPPORTED, so that YB012
+ * never reaches the client.  Any other status is left to the caller.
+ */
+void
+YbRaiseIfAdvisoryLocksUnavailable(YbcStatus status)
+{
 	if (!status ||
 		YBCStatusPgsqlError(status) != ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE)
-		return false;
+		return;
 
 	YBCFreeStatus(status);
-	if (yb_silence_advisory_locks_not_supported_error)
-		return true;
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 			 errmsg("advisory locks are not available yet"),
 			 errdetail("The advisory locks table is created when the YSQL "
 					   "major upgrade is finalized.")));
-	return false;				/* keep compiler quiet */
 }
 
 /*
