@@ -544,7 +544,7 @@ class UniverseDetail extends Component {
       getPromiseState(currentUniverse).isSuccess() && getUniverseStatus(currentUniverse?.data);
     const isUniverseStatusPending = universeStatus.state === UniverseState.PENDING;
 
-    const providerUUID = primaryCluster?.userIntent?.provider;
+    const providerUUID = primaryCluster?.userIntent?.provider ?? primaryCluster?.userIntent?.providerSpecifications[0]?.providerUUID;
     const provider = providers.data.find((provider) => provider.uuid === providerUUID);
     const isProviderNodeAgentEnabled = provider?.details?.enableNodeAgent;
     // Shown even when the provider has federation off: the modal then explains that the provider

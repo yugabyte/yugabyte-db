@@ -54,6 +54,8 @@ import {
   getOciImageBundleUpgradeMode,
   type OciBundleRegionCheck
 } from './ociImageBundleUpgrade';
+import { shouldUseMultiProviderUpgrade } from './multiProviderUpgrade';
+import { UpgradeMultiProviderLinuxVersionModal } from './UpgradeMultiProviderLinuxVersionModal';
 import { upgradeVM } from './VersionCatalogApi';
 
 interface UpgradeLinuxVersionModalProps {
@@ -108,7 +110,7 @@ const useStyles = makeStyles((theme) => ({
   }
 }));
 
-export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
+const UpgradeSingleProviderLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
   visible,
   onHide,
   universeData
@@ -286,7 +288,7 @@ export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
           className: classes.content
         }}
         overrideWidth={'886px'}
-        overrideHeight={'720px'}
+        overrideHeight={'fit-content'}
         footerAccessory={
           <div
             style={{
@@ -370,7 +372,7 @@ export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
         className: classes.content
       }}
       overrideWidth={'886px'}
-      overrideHeight={'720px'}
+      overrideHeight={'fit-content'}
       footerAccessory={
         <div
           style={{
@@ -519,3 +521,10 @@ export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = ({
     </YBModal>
   );
 };
+
+export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = (props) =>
+  shouldUseMultiProviderUpgrade(props.universeData?.universeDetails.clusters) ? (
+    <UpgradeMultiProviderLinuxVersionModal {...props} />
+  ) : (
+    <UpgradeSingleProviderLinuxVersionModal {...props} />
+  );

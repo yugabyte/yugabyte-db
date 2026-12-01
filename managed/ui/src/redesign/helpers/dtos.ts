@@ -153,6 +153,8 @@ export interface UserIntent {
   tserverGFlags: FlagsObject | FlagsArray;
   instanceTags: FlagsObject | FlagsArray;
   imageBundleUUID: string;
+  // Set only for universes that span more than one provider.
+  providerSpecifications?: { providerUUID: string; imageBundleUUID?: string | null }[] | null;
   auditLogConfig?: AuditLogConfig;
   queryLogConfig?: QueryLogConfig;
   metricsExportConfig?: {
