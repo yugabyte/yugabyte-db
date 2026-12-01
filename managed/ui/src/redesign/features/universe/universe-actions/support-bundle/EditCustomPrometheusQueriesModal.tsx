@@ -35,7 +35,8 @@ const useStyles = makeStyles((theme) => ({
     color: '#151730'
   },
   addQueryButton: {
-    width: 'fit-content'
+    width: 'fit-content',
+    color: theme.palette.primary[600]
   },
   inputFieldComponent: {
     display: 'flex',
