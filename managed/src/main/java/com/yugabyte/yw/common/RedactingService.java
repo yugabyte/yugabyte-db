@@ -1382,9 +1382,9 @@ public class RedactingService {
    * The fallback when the precise redaction of sensitive gflags throws. It replaces whole values
    * with REDACTED, under any spelling of the given gflag names: the gflag fields (including the old
    * and new values of a state transition delta), the old, new and default values of an audit gflag
-   * change, and any other text that mentions ldapbindpasswd. Writes restore a whole REDACTED gflag
-   * value from the stored one (GFlagsUtil.mergeSensitiveGFlags). It skips Kubernetes overrides:
-   * callers run redactKubernetesOverrides after it, whose output
+   * change, and any other text that mentions ldapbindpasswd or one of the names. Writes restore a
+   * whole REDACTED gflag value from the stored one (GFlagsUtil.mergeSensitiveGFlags). It skips
+   * Kubernetes overrides: callers run redactKubernetesOverrides after it, whose output
    * KubernetesOverridesRedactor.restore accepts.
    */
   @VisibleForTesting
@@ -1396,7 +1396,7 @@ public class RedactingService {
       ArrayNode array = (ArrayNode) node;
       for (int i = 0; i < array.size(); i++) {
         JsonNode element = array.get(i);
-        if (mentionsLdapBindPasswd(element)) {
+        if (mentionsSecret(element, gflagNames)) {
           array.set(i, TextNode.valueOf(SECRET_REPLACEMENT));
         } else {
           redactSensitiveGFlagValuesWhole(element, gflagNames);
@@ -1421,7 +1421,7 @@ public class RedactingService {
       }
       if (gflagNames.contains(GFlagsUtil.canonicalGFlagName(fieldName))
           || (secretChange && GFLAG_CHANGE_FIELDS.contains(fieldName))
-          || mentionsLdapBindPasswd(value)) {
+          || mentionsSecret(value, gflagNames)) {
         object.put(fieldName, SECRET_REPLACEMENT);
       } else {
         redactSensitiveGFlagValuesWhole(value, gflagNames);
@@ -1445,10 +1445,25 @@ public class RedactingService {
     return false;
   }
 
-  private static boolean mentionsLdapBindPasswd(JsonNode value) {
-    return value != null
-        && value.isTextual()
-        && value.asText().toLowerCase(Locale.ROOT).contains(KEY_LDAPBINDPASSWD);
+  /**
+   * Text that mentions ldapbindpasswd or one of the gflag names, under any spelling: an error
+   * message or a _redactedPayload can carry the value next to the name. A bare name is kept, so the
+   * name of an audit gflag change stays readable.
+   */
+  private static boolean mentionsSecret(JsonNode value, Set<String> gflagNames) {
+    if (value == null || !value.isTextual()) {
+      return false;
+    }
+    String text = GFlagsUtil.canonicalGFlagName(value.asText().toLowerCase(Locale.ROOT));
+    if (text.contains(KEY_LDAPBINDPASSWD)) {
+      return true;
+    }
+    for (String name : gflagNames) {
+      if (text.contains(name) && !text.equals(name)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void redactSingleAuditEntry(

@@ -814,4 +814,25 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     assertFalse(content, content.contains("dummy-"));
     assertTrue(content, content.startsWith("Contents withheld"));
   }
+
+  @Test
+  public void testWalkFailureWithholdsEveryServerConf() throws IOException {
+    List<Path> confs =
+        List.of(
+            overriddenConfigTestDir.resolve("node-1/master/conf/server.conf"),
+            overriddenConfigTestDir.resolve("node-2/tserver/conf/server.conf"));
+    for (Path conf : confs) {
+      Files.createDirectories(conf.getParent());
+      Files.write(conf, "--ycql_ldap_bind_passwd=dummy-pw\n".getBytes(StandardCharsets.UTF_8));
+    }
+    Path log = overriddenConfigTestDir.resolve("node-1/master/logs/yb-master.INFO");
+    Files.createDirectories(log.getParent());
+    Files.write(log, "started\n".getBytes(StandardCharsets.UTF_8));
+    SupportBundleUtil.withholdAllServerConfs(overriddenConfigTestDir.toFile());
+    for (Path conf : confs) {
+      String content = new String(Files.readAllBytes(conf), StandardCharsets.UTF_8);
+      assertTrue(content, content.startsWith("Contents withheld"));
+    }
+    assertEquals("started\n", new String(Files.readAllBytes(log), StandardCharsets.UTF_8));
+  }
 }

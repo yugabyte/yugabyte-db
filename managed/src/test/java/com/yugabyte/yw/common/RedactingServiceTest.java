@@ -1462,6 +1462,12 @@ public class RedactingServiceTest {
         .put("$newValue", "host all all all ldap ldapbindpasswd=dummy-hba-3")
         .put("$deltaType", "REPLACE");
     ArrayNode tserver = root.putObject("gflags").putArray("tserver");
+    // The precise pass throws on the HBA change, so only the fallback reaches the next one.
+    tserver
+        .addObject()
+        .put("name", "ysql_hba_conf_csv")
+        .put("old", "host all all all ldap ldapbindpasswd=dummy-hba-5")
+        .put("new", "host all all all ldap ldapbindpasswd=dummy-hba-6");
     tserver
         .addObject()
         .put("name", "ycql_ldap_bind_passwd")
@@ -1469,6 +1475,8 @@ public class RedactingServiceTest {
         .put("new", "dummy-ycql-3");
     tserver.addObject().put("name", "max_log_size").put("old", "256").put("new", "512");
     root.put("error", "Cannot apply host all all all ldap ldapbindpasswd=dummy-hba-4");
+    root.put("message", "Invalid flag --ycql-ldap-bind-passwd=dummy-ycql-4");
+    root.put("_redactedPayload", "{\"name\":\"ycql_ldap_bind_passwd\",\"new\":\"dummy-ycql-5\"}");
     return root;
   }
 
@@ -1485,9 +1493,13 @@ public class RedactingServiceTest {
       assertEquals(SECRET_REPLACEMENT, out.at("/tserverGFlags/ycql-ldap-bind-passwd").asText());
       assertEquals("256", out.at("/tserverGFlags/max_log_size").asText());
       assertEquals(SECRET_REPLACEMENT, out.at("/delta/ysql_hba_conf_csv").asText());
-      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/0/old").asText());
-      assertEquals("512", out.at("/gflags/tserver/1/new").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/1/old").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/1/new").asText());
+      assertEquals("ycql_ldap_bind_passwd", out.at("/gflags/tserver/1/name").asText());
+      assertEquals("512", out.at("/gflags/tserver/2/new").asText());
       assertEquals(SECRET_REPLACEMENT, out.get("error").asText());
+      assertEquals(SECRET_REPLACEMENT, out.get("message").asText());
+      assertEquals(SECRET_REPLACEMENT, out.get("_redactedPayload").asText());
     }
   }
 

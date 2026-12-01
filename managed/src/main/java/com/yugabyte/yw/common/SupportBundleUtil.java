@@ -1186,7 +1186,8 @@ public class SupportBundleUtil {
   }
 
   /** Withholds every server.conf under dir; deletes a directory where that can't be done. */
-  private static void withholdAllServerConfs(File dir) {
+  @VisibleForTesting
+  static void withholdAllServerConfs(File dir) {
     boolean withheld = true;
     try {
       File[] children = dir.listFiles();
