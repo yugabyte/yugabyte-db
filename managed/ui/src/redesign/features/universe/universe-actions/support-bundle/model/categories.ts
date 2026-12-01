@@ -60,6 +60,11 @@ export interface SupportBundleComponentDef {
   /** Needs the host's /var/log or a node agent; the server drops it on Kubernetes universes. */
   vmOnly?: boolean;
   requiresPerfAdvisor?: boolean;
+  /**
+   * The estimate's keys for this entry when they aren't the component itself: script groups are
+   * reported per member of support_bundlev2_manifest.yaml.
+   */
+  estimateKeys?: string[];
 }
 
 export interface SupportBundleCategoryDef {
@@ -132,10 +137,33 @@ export const SUPPORT_BUNDLE_CATEGORIES: SupportBundleCategoryDef[] = [
     id: SupportBundleCategoryId.CUSTOM_COLLECTION,
     recommended: false,
     components: [
-      { component: CustomCollectionComponent.BASH_SCRIPTS, i18nKey: 'customScripts' },
-      { component: CustomCollectionComponent.YSQL_QUERIES, i18nKey: 'ysqlDiagnosticQueries' },
-      { component: CustomCollectionComponent.YCQL_QUERIES, i18nKey: 'ycqlDiagnosticQueries' },
-      { component: CustomCollectionComponent.YB_ADMIN_COMMANDS, i18nKey: 'ybAdminCommands' }
+      {
+        component: CustomCollectionComponent.BASH_SCRIPTS,
+        i18nKey: 'customScripts',
+        estimateKeys: [
+          'collect_top_ps_pmap_stats',
+          'collect_thp_and_timezone_settings',
+          'collect_data_dir_map',
+          'collect_threadz_memz_rpcz_stats',
+          'collect_heap_snapshot',
+          'collect_cdc_state'
+        ]
+      },
+      {
+        component: CustomCollectionComponent.YSQL_QUERIES,
+        i18nKey: 'ysqlDiagnosticQueries',
+        estimateKeys: ['ysql_yugabyte_queries', 'ysql_system_platform_queries']
+      },
+      {
+        component: CustomCollectionComponent.YCQL_QUERIES,
+        i18nKey: 'ycqlDiagnosticQueries',
+        estimateKeys: ['ycql_queries']
+      },
+      {
+        component: CustomCollectionComponent.YB_ADMIN_COMMANDS,
+        i18nKey: 'ybAdminCommands',
+        estimateKeys: ['yb_admin_commands']
+      }
     ]
   }
 ];
@@ -183,6 +211,18 @@ export const getCategoryForComponent = (component: string): SupportBundleCategor
   SUPPORT_BUNDLE_CATEGORIES.find((category) =>
     category.components.some((def) => def.component === component)
   )?.id;
+
+const COMPONENT_BY_ESTIMATE_KEY = new Map<string, SupportBundleSelectableComponent>(
+  SUPPORT_BUNDLE_CATEGORIES.flatMap((category) =>
+    category.components.flatMap((def) =>
+      (def.estimateKeys ?? []).map((key) => [key, def.component] as const)
+    )
+  )
+);
+
+/** Maps an estimate response key to the component it's shown under. */
+export const getComponentForEstimateKey = (key: string): string =>
+  COMPONENT_BY_ESTIMATE_KEY.get(key) ?? key;
 
 export const isSensitiveComponent = (component: SupportBundleSelectableComponent): boolean =>
   SUPPORT_BUNDLE_CATEGORIES.some((category) =>

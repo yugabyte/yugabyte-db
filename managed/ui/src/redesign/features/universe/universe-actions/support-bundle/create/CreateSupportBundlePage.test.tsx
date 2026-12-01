@@ -278,34 +278,57 @@ describe('CreateSupportBundlePage', () => {
     });
 
     it('sends each Custom Collection entry as its own flag', async () => {
-      await selectCustomize();
-      await waitFor(
-        () =>
-          expect(lastEstimateSpec()).toMatchObject({
-            custom_bash_scripts_enabled: false,
-            custom_ysql_queries_enabled: false,
-            custom_ycql_queries_enabled: false,
-            ybadmin_commands_enabled: false
-          }),
-        { timeout: 2000 }
-      );
+      const flagsByEntry = {
+        CustomBashScripts: 'custom_bash_scripts_enabled',
+        CustomYsqlQueries: 'custom_ysql_queries_enabled',
+        CustomYcqlQueries: 'custom_ycql_queries_enabled',
+        CustomYbAdminCommands: 'ybadmin_commands_enabled'
+      };
+      const flags = Object.values(flagsByEntry);
+      const flagsWith = (enabled?: string) =>
+        Object.fromEntries(flags.map((flag) => [flag, flag === enabled]));
 
+      await selectCustomize();
+      await waitFor(() => expect(lastEstimateSpec()).toMatchObject(flagsWith()), {
+        timeout: 2000
+      });
+
+      fireEvent.click(screen.getByTestId('CustomizeCategory-customCollection-Expand'));
+      for (const [entry, flag] of Object.entries(flagsByEntry)) {
+        const checkbox = within(screen.getByTestId(`CustomizeComponent-${entry}`)).getByRole(
+          'checkbox'
+        );
+        fireEvent.click(checkbox);
+        await waitFor(() => expect(lastEstimateSpec()).toMatchObject(flagsWith(flag)), {
+          timeout: 2000
+        });
+        expect(lastEstimateSpec().components).not.toContain(entry);
+        fireEvent.click(checkbox);
+      }
+    });
+
+    it("sizes a Custom Collection entry from its scripts' estimates", async () => {
+      api.estimateSupportBundleSize.mockResolvedValue({
+        data: {
+          YBA: { ApplicationLogs: 1_300_000_000 },
+          n1: {
+            UniverseLogs: 5_800_000_000,
+            ysql_yugabyte_queries: 2_000_000,
+            ysql_system_platform_queries: 1_000_000
+          }
+        }
+      });
+      await selectCustomize();
       fireEvent.click(screen.getByTestId('CustomizeCategory-customCollection-Expand'));
       fireEvent.click(
         within(screen.getByTestId('CustomizeComponent-CustomYsqlQueries')).getByRole('checkbox')
       );
 
-      await waitFor(
-        () =>
-          expect(lastEstimateSpec()).toMatchObject({
-            custom_bash_scripts_enabled: false,
-            custom_ysql_queries_enabled: true,
-            custom_ycql_queries_enabled: false,
-            ybadmin_commands_enabled: false
-          }),
-        { timeout: 2000 }
-      );
-      expect(lastEstimateSpec().components).not.toContain('CustomYsqlQueries');
+      // Once on the category header and once on the YSQL row.
+      const category = screen.getByTestId('CustomizeCategory-customCollection');
+      await waitFor(() => expect(within(category).getAllByText('3 MB')).toHaveLength(2), {
+        timeout: 2000
+      });
     });
 
     it("doesn't carry Customize-only settings into the recommended bundle", async () => {
