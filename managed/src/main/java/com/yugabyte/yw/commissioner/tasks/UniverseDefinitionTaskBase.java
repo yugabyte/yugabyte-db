@@ -69,6 +69,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateClusterAPIDetails;
 import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseCommunicationPorts;
 import com.yugabyte.yw.commissioner.tasks.subtasks.UpdateUniverseIntent;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ValidateNodeDiskSize;
+import com.yugabyte.yw.commissioner.tasks.subtasks.WaitForClockSync;
 import com.yugabyte.yw.commissioner.tasks.subtasks.WaitForMasterLeader;
 import com.yugabyte.yw.commissioner.tasks.subtasks.WaitForServerReady;
 import com.yugabyte.yw.commissioner.tasks.subtasks.WaitStartingFromTime;
@@ -76,6 +77,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.YNPProvisioning;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckCertificateConfig;
 import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckDbNodePortConnectivity;
 import com.yugabyte.yw.common.DnsManager;
+import com.yugabyte.yw.common.KubernetesOverridesRedactor;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager;
@@ -570,11 +572,10 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
    *     failure after the reservation.
    */
   public void updateOnPremNodeUuidsOnTaskParams(boolean commitReservedNodes) {
-    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(taskParams());
     for (Cluster cluster : taskParams().clusters) {
       Set<NodeDetails> onpremNodes = new HashSet<>();
       for (NodeDetails nodeDetails : taskParams().getNodesInCluster(cluster.uuid)) {
-        if (providerGetter.apply(nodeDetails).getCloudCode() == CloudType.onprem) {
+        if (cluster.getProviderCloudType(nodeDetails) == CloudType.onprem) {
           onpremNodes.add(nodeDetails);
         }
       }
@@ -1267,8 +1268,11 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   public void createUpdateInstanceTagsTasks(
       Collection<NodeDetails> nodes, Map<String, String> tagsToSet, String deleteTags) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("InstanceActions");
+    Universe universe = getUniverse();
     for (NodeDetails node : nodes) {
       InstanceActions.Params params = new InstanceActions.Params();
+      // A v1 edit (and the rollback that reuses its params) may carry only the edited cluster.
+      params.userIntent = getUserIntentForNodeOf(universe, node);
       params.type = NodeManager.NodeCommandType.Tags;
       // Add the node name.
       params.nodeName = node.nodeName;
@@ -1313,12 +1317,12 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       params.nodeName = node.nodeName;
       // Add device info.
       params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
+      params.userIntent = userIntent;
       // Set numVolumes if user did not set it
       if (params.deviceInfo.numVolumes == null) {
         params.deviceInfo.numVolumes =
             Universe.getOrBadRequest(taskParams().getUniverseUUID())
-                .getUniverseDetails()
-                .getPrimaryCluster()
+                .getCluster(node.placementUuid)
                 .userIntent
                 .evaluateDeviceInfoForNode(node)
                 .numVolumes;
@@ -1368,6 +1372,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       // Set the InstanceType
       params.instanceType = node.cloudInfo.instance_type;
       params.useSystemd = userIntent.useSystemd;
+      params.userIntent = userIntent;
       // Create the Ansible task to get the server info.
       AnsibleClusterServerCtl task = createTask(AnsibleClusterServerCtl.class);
       task.initialize(params);
@@ -1415,6 +1420,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     // sshPortOverride, in case the passed imageBundle has a different port
     // configured for the region.
     params.sshPortOverride = node.sshPortOverride;
+    params.userIntent = userIntent;
     // Create the Ansible task to get the server info.
     AnsibleClusterServerCtl task = createTask(AnsibleClusterServerCtl.class);
     task.initialize(params);
@@ -1434,8 +1440,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   }
 
   protected void fillSetupParamsForNode(
-      AnsibleSetupServer.Params params, Cluster cluster, NodeDetails node) {
-    UserIntent userIntent = cluster.userIntent;
+      AnsibleSetupServer.Params params, UserIntent userIntent, NodeDetails node) {
     CloudSpecificInfo cloudInfo = node.cloudInfo;
     params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
     // Set the region code.
@@ -1450,8 +1455,6 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     // Set the instance type.
     params.instanceType = cloudInfo.instance_type;
     params.machineImage = node.machineImage;
-    params.imageBundleUUID =
-        userIntent.getImageBundleUUIDForProvider(cluster.getProviderUUIDForNode(node));
     params.useTimeSync = cloudInfo.useTimeSync;
     // Set the ports to provision a node to use
     params.communicationPorts =
@@ -1469,10 +1472,14 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     // Development testing variable.
     params.remotePackagePath = taskParams().remotePackagePath;
     params.cgroupSize = getCGroupSize(node);
+    params.userIntent = userIntent;
   }
 
   protected void fillCreateParamsForNode(
-      AnsibleCreateServer.Params params, UserIntent userIntent, NodeDetails node) {
+      UUID providerUUID,
+      AnsibleCreateServer.Params params,
+      UserIntent userIntent,
+      NodeDetails node) {
     CloudSpecificInfo cloudInfo = node.cloudInfo;
     params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
     // Set the region code.
@@ -1493,14 +1500,13 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     params.assignPublicIP = cloudInfo.assignPublicIP;
     params.assignStaticPublicIP = userIntent.assignStaticPublicIP;
     params.setMachineImage(node.machineImage);
-    params.imageBundleUUID =
-        userIntent.getImageBundleUUIDForProvider(Util.getProviderByAz(node.azUuid).getUuid());
     params.sshUserOverride = node.sshUserOverride;
     params.sshPortOverride = node.sshPortOverride;
     params.setCmkArn(taskParams().getCmkArn());
-    params.ipArnString = userIntent.awsArnString;
+    params.ipArnString = userIntent.getAwsInstanceProfileForProvider(providerUUID);
     params.useSpotInstance = userIntent.useSpotInstance;
     params.spotPrice = userIntent.spotPrice;
+    params.userIntent = userIntent;
   }
 
   /**
@@ -1515,7 +1521,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     for (NodeDetails node : nodes) {
       Cluster cluster = taskParams().getClusterByUuid(node.placementUuid);
       AnsibleSetupServer.Params params = new AnsibleSetupServer.Params();
-      fillSetupParamsForNode(params, cluster, node);
+      fillSetupParamsForNode(params, cluster.userIntent, node);
       params.useSystemd = cluster.userIntent.useSystemd;
       params.sshUserOverride = node.sshUserOverride;
       params.sshPortOverride = node.sshPortOverride;
@@ -1548,7 +1554,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       UserIntent userIntent = cluster.userIntent;
       UUID providerUUID = cluster.getProviderUUIDForNode(node);
       AnsibleCreateServer.Params params = new AnsibleCreateServer.Params();
-      fillCreateParamsForNode(params, userIntent, node);
+      fillCreateParamsForNode(providerUUID, params, userIntent, node);
       params.creatingUser = taskParams().creatingUser;
       params.platformUrl = taskParams().platformUrl;
       params.tags = userIntent.getInstanceTagsForProvider(providerUUID);
@@ -1799,6 +1805,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       params.nodeUuid = node.nodeUuid;
       // Add the universe uuid.
       params.setUniverseUUID(taskParams().getUniverseUUID());
+      params.userIntent = userIntent;
       // Create the Ansible task to get the server info.
       AnsibleUpdateNodeInfo ansibleFindCloudHost = createTask(AnsibleUpdateNodeInfo.class);
       ansibleFindCloudHost.initialize(params);
@@ -1834,6 +1841,9 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
         for (UUID providerUUID : cluster.userIntent.getAllProviderUUIDs()) {
           Map<String, String> instanceTags =
               cluster.userIntent.getInstanceTagsForProvider(providerUUID);
+          if (instanceTags == null) {
+            instanceTags = new HashMap<>();
+          }
           if (instanceTags.containsKey(NODE_NAME_KEY)) {
             if (univCluster == null) {
               throw new IllegalStateException(
@@ -1841,6 +1851,9 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
             }
             Map<String, String> oldInstanceTags =
                 univCluster.userIntent.getInstanceTagsForProvider(providerUUID);
+            if (oldInstanceTags == null) {
+              oldInstanceTags = new HashMap<>();
+            }
             if (!Objects.equals(
                 instanceTags.get(NODE_NAME_KEY), oldInstanceTags.get(NODE_NAME_KEY))) {
               throw new IllegalArgumentException("'Name' tag value cannot be changed.");
@@ -1926,11 +1939,14 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
               String newAZOverridesStr = newAZsOverrides.get(az);
               Map<String, Object> newAZOverrides = HelmUtils.convertYamlToMap(newAZOverridesStr);
               if (!curAZOverrides.equals(newAZOverrides)) {
+                // The overrides can hold secrets, and this goes to the client and the log.
                 throw new IllegalArgumentException(
                     String.format(
                         "Kubernetes overrides can't be modified during the edit operation. "
                             + "For AZ %s, previous overrides: %s, new overrides: %s",
-                        az, curAZOverridesStr, newAZOverridesStr));
+                        az,
+                        KubernetesOverridesRedactor.redact(curAZOverridesStr),
+                        KubernetesOverridesRedactor.redact(newAZOverridesStr)));
               }
             }
           }
@@ -2011,16 +2027,33 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       SubTaskGroupType subTaskGroupType,
       CertsRotateParams.CertRotationType rootCARotationType,
       CertsRotateParams.CertRotationType clientRootCARotationType) {
+    createCertUpdateTasks(
+        nodes,
+        certRotateAction,
+        subTaskGroupType,
+        rootCARotationType,
+        clientRootCARotationType,
+        params -> {});
+  }
+
+  protected void createCertUpdateTasks(
+      Collection<NodeDetails> nodes,
+      NodeManager.CertRotateAction certRotateAction,
+      SubTaskGroupType subTaskGroupType,
+      CertsRotateParams.CertRotationType rootCARotationType,
+      CertsRotateParams.CertRotationType clientRootCARotationType,
+      Consumer<AnsibleConfigureServers.Params> paramsCustomizer) {
     String subGroupDescription =
         String.format(
             "AnsibleConfigureServers (%s) for: %s", subTaskGroupType, taskParams().nodePrefix);
     SubTaskGroup subTaskGroup = createSubTaskGroup(subGroupDescription);
-    UserIntent userIntent = getUserIntent();
+    UserIntent userIntent = getStoredUserIntent();
 
     for (NodeDetails node : nodes) {
       AnsibleConfigureServers.Params params =
           createCertUpdateParams(
               userIntent, node, certRotateAction, rootCARotationType, clientRootCARotationType);
+      paramsCustomizer.accept(params);
       AnsibleConfigureServers task = createTask(AnsibleConfigureServers.class);
       task.initialize(params);
       task.setUserTaskUUID(getUserTaskUUID());
@@ -2036,7 +2069,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
         String.format(
             "AnsibleConfigureServers (%s) for: %s", subTaskGroupType, taskParams().nodePrefix);
     SubTaskGroup subTaskGroup = createSubTaskGroup(subGroupDescription);
-    UserIntent userIntent = getUserIntent();
+    UserIntent userIntent = getStoredUserIntent();
 
     for (NodeDetails node : nodes) {
       AnsibleConfigureServers.Params params =
@@ -2056,7 +2089,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
         String.format(
             "AnsibleConfigureServers (%s) for: %s", subTaskGroupType, taskParams().nodePrefix);
     SubTaskGroup subTaskGroup = createSubTaskGroup(subGroupDescription);
-    UserIntent userIntent = getUserIntent();
+    UserIntent userIntent = getStoredUserIntent();
 
     for (NodeDetails node : nodes) {
       AnsibleConfigureServers.Params params =
@@ -2086,10 +2119,11 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
   }
 
   protected UniverseSetTlsParams.Params createSetTlsParams(SubTaskGroupType subTaskGroupType) {
+    UserIntent userIntent = getStoredUserIntent();
     UniverseSetTlsParams.Params params = new UniverseSetTlsParams.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
-    params.enableNodeToNodeEncrypt = getUserIntent().enableNodeToNodeEncrypt;
-    params.enableClientToNodeEncrypt = getUserIntent().enableClientToNodeEncrypt;
+    params.enableNodeToNodeEncrypt = userIntent.enableNodeToNodeEncrypt;
+    params.enableClientToNodeEncrypt = userIntent.enableClientToNodeEncrypt;
     params.allowInsecure = getUniverse().getUniverseDetails().allowInsecure;
     params.rootCA = taskParams().rootCA;
     params.clientRootCA = taskParams().getClientRootCA();
@@ -2308,6 +2342,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
                               params.isTserver = node.isTserver;
                               params.setUniverseUUID(taskParams().getUniverseUUID());
                               params.rootCA = rootCA;
+                              params.userIntent = userIntent;
                               params.setClientRootCA(clientRootCA);
                               UniverseTaskParams.CommunicationPorts.exportToCommunicationPorts(
                                   params.communicationPorts, node);
@@ -2417,6 +2452,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
                                   createTask(CheckCertificateConfig.class);
                               CheckCertificateConfig.Params params =
                                   new CheckCertificateConfig.Params();
+                              params.userIntent = cluster.userIntent;
                               params.nodeName = node.nodeName;
                               params.nodeUuid = node.nodeUuid;
                               params.azUuid =
@@ -2509,9 +2545,11 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     nodes.forEach(
         n -> {
           SetupYNP.Params params = new SetupYNP.Params();
+          params.userIntent = getUpdatedUserIntent(n.placementUuid);
           Provider provider = providerGetter.apply(n);
           if (imageBundleUtil != null) {
-            params.sshUser = imageBundleUtil.findEffectiveSshUser(provider, universe, n);
+            params.sshUser =
+                imageBundleUtil.findEffectiveSshUser(provider, universe, params.userIntent, n);
           }
           params.nodeName = n.nodeName;
           params.azUuid = n.azUuid;
@@ -2532,6 +2570,44 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     return subTaskGroup;
   }
 
+  protected SubTaskGroup createWaitForClockSyncTasks(
+      Universe universe,
+      Collection<NodeDetails> nodes,
+      long acceptableClockSkewNs,
+      long subtaskTimeoutMs) {
+    SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForClockSync");
+    for (NodeDetails node : nodes) {
+      WaitForClockSync.Params waitForClockSyncParams = new WaitForClockSync.Params();
+      waitForClockSyncParams.setUniverseUUID(universe.getUniverseUUID());
+      waitForClockSyncParams.nodeName = node.nodeName;
+      waitForClockSyncParams.acceptableClockSkewNs = acceptableClockSkewNs;
+      waitForClockSyncParams.subtaskTimeoutMs = subtaskTimeoutMs;
+      waitForClockSyncParams.userIntent = getUpdatedUserIntent(node.placementUuid);
+
+      WaitForClockSync waitForClockSyncTask = createTask(WaitForClockSync.class);
+      waitForClockSyncTask.initialize(waitForClockSyncParams);
+      subTaskGroup.addSubTask(waitForClockSyncTask);
+    }
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
+  }
+
+  protected SubTaskGroup createWaitForClockSyncTasks(
+      Universe universe, Collection<NodeDetails> nodes) {
+    return createWaitForClockSyncTasks(
+        universe,
+        nodes,
+        this.confGetter
+            .getGlobalConf(GlobalConfKeys.waitForClockSyncMaxAcceptableClockSkew)
+            .toNanos(),
+        this.confGetter.getGlobalConf(GlobalConfKeys.waitForClockSyncTimeout).toMillis());
+  }
+
+  /**
+   * Creates a task to do the provisioning via YNP.
+   *
+   * @param nodes a collection of nodes to be processed.
+   */
   public SubTaskGroup createYNPProvisioningTask(
       Universe universe,
       Collection<NodeDetails> nodes,
@@ -2548,12 +2624,13 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     Customer customer = Customer.get(universe.getCustomerId());
     nodes.forEach(
         n -> {
-          UserIntent userIntent = taskParams().getClusterByUuid(n.placementUuid).userIntent;
+          UserIntent userIntent = getUpdatedUserIntent(n.placementUuid);
           YNPProvisioning.Params params = new YNPProvisioning.Params();
           params.deviceInfo = userIntent.evaluateDeviceInfoForNode(n);
           Provider provider = providerGetter.apply(n);
           if (imageBundleUtil != null) {
-            params.sshUser = imageBundleUtil.findEffectiveSshUser(provider, universe, n);
+            params.sshUser =
+                imageBundleUtil.findEffectiveSshUser(provider, universe, userIntent, n);
           }
           params.deviceInfo = userIntent.evaluateDeviceInfoForNode(n);
           params.nodeName = n.nodeName;
@@ -3043,7 +3120,8 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
             params.nodeDetailsSet = taskParams().nodeDetailsSet;
             params.sourceNode = sourceNode;
             params.targetNodes = targetNodes;
-
+            params.userIntentMap =
+                getUpdatedUserIntentMap(Iterables.concat(List.of(sourceNode), targetNodes));
             CheckDbNodePortConnectivity task = createTask(CheckDbNodePortConnectivity.class);
             task.initialize(params);
             subTaskGroup.addSubTask(task);
@@ -3483,6 +3561,11 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
             params.nodeUuid = node.nodeUuid;
             params.azUuid = node.azUuid;
             params.placementUuid = node.placementUuid;
+            Cluster parentCluster = parentTaskParams.getClusterByUuid(node.placementUuid);
+            params.userIntent =
+                parentCluster != null
+                    ? parentCluster.userIntent
+                    : getUserIntentForExistingNode(Universe.getOrBadRequest(universeUuid), node);
             params.clusters = parentTaskParams.clusters;
             InstanceExistCheck task = createTask(InstanceExistCheck.class);
             task.initialize(params);
@@ -4533,7 +4616,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       String httpsEnabledUI =
           (nodeToNodeChange > 0
                   && Universe.shouldEnableHttpsUI(
-                      true, getUserIntent().ybSoftwareVersion, isNodeUIHttpsEnabled))
+                      true, getStoredUserIntent().ybSoftwareVersion, isNodeUIHttpsEnabled))
               ? "true"
               : "false";
       saveUniverseDetails(
@@ -4779,55 +4862,175 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     createRebindProxiesTasks(
         getUniverse().getUniverseDetails().clusters.stream()
             .map(c -> c.uuid)
-            .collect(Collectors.toSet()));
+            .collect(Collectors.toSet()),
+        Collections.emptySet(),
+        nodeName -> false);
   }
 
-  protected void createRebindProxiesTasks(Set<UUID> clusterUuids) {
+  /**
+   * Whether a tserver's cert lacks the load balancer names that the universe holds when the test
+   * runs. Only run time knows: ensure gives a load balancer deleted outside YBA a new address. A
+   * cert with no recorded names counts as stale.
+   */
+  protected Predicate<String> isLoadBalancerCertStale() {
+    return nodeName -> {
+      Universe universe = getUniverse();
+      UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+      ManagedLoadBalancerState state = details.getManagedLoadBalancerState();
+      return state == null
+          || !ManagedLoadBalancerUtil.getCertNameSet(details, universe.getNode(nodeName))
+              .equals(state.getCertNames().get(nodeName));
+    };
+  }
+
+  /**
+   * Live tservers of target's clusters that hasLoadBalancer accepts, whose client cert YBA signs:
+   * client TLS on, self-signed client root CA. Which of them get a new cert is decided at run time,
+   * after ensure saves the addresses.
+   */
+  protected Set<String> getLoadBalancerCertNodes(
+      UniverseDefinitionTaskParams target, Predicate<Cluster> hasLoadBalancer) {
+    UniverseDefinitionTaskParams details = getUniverse().getUniverseDetails();
+    CertificateInfo clientCa =
+        details.getClientRootCA() == null ? null : CertificateInfo.get(details.getClientRootCA());
+    if (clientCa == null || clientCa.getCertType() != CertConfigType.SelfSigned) {
+      return Set.of();
+    }
+    return target.clusters.stream()
+        .filter(cluster -> cluster.userIntent.enableClientToNodeEncrypt)
+        .filter(hasLoadBalancer)
+        .flatMap(cluster -> target.getNodesInCluster(cluster.uuid).stream())
+        .filter(n -> n.isTserver && n.state == NodeState.Live)
+        .map(n -> n.nodeName)
+        .collect(Collectors.toSet());
+  }
+
+  /**
+   * Copies a reissued client-facing cert to each of nodeNames whose cert is stale when the copy
+   * starts. A tserver loads it when createRebindProxiesTasks restarts it.
+   */
+  protected void createLoadBalancerCertCopyTasks(
+      Set<String> nodeNames, Predicate<String> isCertStale) {
+    // Processes keep the old cert until they restart; same CA, so TLS works in between. The
+    // restart records the names: recorded here, a retry would skip a tserver not yet restarted.
+    planToRunOnlyIf(
+        t -> isCertStale.test(t.getTaskParams().path("nodeName").asText()),
+        () ->
+            createCertUpdateTasks(
+                getUniverse().getNodes().stream()
+                    .filter(n -> nodeNames.contains(n.nodeName))
+                    .collect(Collectors.toList()),
+                NodeManager.CertRotateAction.ROTATE_CERTS,
+                SubTaskGroupType.RotatingCert,
+                CertsRotateParams.CertRotationType.None,
+                CertsRotateParams.CertRotationType.ServerCert,
+                params -> params.skipLoadBalancerCertRecord = true));
+  }
+
+  /**
+   * Restarts live tservers one at a time: rebind nodes of clusterUuids (gflags rewritten), and
+   * certNodeNames whose cert is stale when the restart starts (to load the copied cert). A node in
+   * both restarts once.
+   */
+  protected void createRebindProxiesTasks(
+      Set<UUID> clusterUuids, Set<String> certNodeNames, Predicate<String> isCertStale) {
     Universe universe = getUniverse();
     boolean cloudEnabled =
         confGetter.getConfForScope(
             Customer.get(universe.getCustomerId()), CustomerConfKeys.cloudEnabled);
-    Set<ServerType> tserver = EnumSet.of(ServerType.TSERVER);
-    boolean rebinds = false;
+    boolean restarts = !certNodeNames.isEmpty();
     for (Cluster cluster : universe.getUniverseDetails().clusters) {
-      if (!clusterUuids.contains(cluster.uuid)
-          || !GFlagsUtil.listensOnLoadBalancerAddress(cluster)) {
-        continue;
-      }
-      rebinds = true;
+      boolean rebindCluster =
+          clusterUuids.contains(cluster.uuid) && GFlagsUtil.listensOnLoadBalancerAddress(cluster);
+      restarts |= rebindCluster;
       for (NodeDetails node : universe.getNodesInCluster(cluster.uuid)) {
-        if (!node.isTserver
-            || node.state != NodeState.Live
-            || !needsProxyRebind(universe, cluster, node, cloudEnabled)) {
+        if (!node.isTserver || node.state != NodeState.Live) {
           continue;
         }
-        // A rollback can't undo a restart: it would leave proxies on 0.0.0.0, and a tserver whose
-        // restart failed stays leader-blacklisted until a retry clears it below.
-        createMarkRollbackUnsafeTaskOnce();
-        List<NodeDetails> nodes = Collections.singletonList(node);
-        stopProcessesOnNodes(
-            nodes,
-            tserver,
-            false /* removeMasterFromQuorum */,
-            false /* deconfigure */,
-            false /* flushTablets */,
-            false /* ignoreStopError */,
-            SubTaskGroupType.StoppingNodeProcesses);
-        createGFlagsOverrideTasks(nodes, ServerType.TSERVER);
-        startProcessesOnNode(
-            node,
-            tserver,
-            SubTaskGroupType.StartingNodeProcesses,
-            false /* addMasterToQuorum */,
-            true /* wasStopped */,
-            true /* waitForServerReady */);
+        boolean certNode = certNodeNames.contains(node.nodeName);
+        if (rebindCluster && needsProxyRebind(universe, cluster, node, cloudEnabled)) {
+          // A rollback can't undo a restart: it would leave proxies on 0.0.0.0, and a tserver
+          // whose restart failed stays leader-blacklisted until a retry clears it below. The cert
+          // copy marks a cert-only restart.
+          createMarkRollbackUnsafeTaskOnce();
+          createTserverRestartTasks(node, true /* rebind */, certNode);
+        } else if (certNode) {
+          planToRunOnlyIf(
+              t -> isCertStale.test(node.nodeName),
+              () -> createTserverRestartTasks(node, false /* rebind */, true /* certNode */));
+        }
       }
     }
     // A restart that failed after its stop left the tserver leader-blacklisted, and a retry skips
-    // it once its proxies match.
-    if (rebinds && !isFirstTry()) {
+    // it once its proxies and its cert match.
+    if (restarts && !isFirstTry()) {
       clearLeaderBlacklistIfAvailable(SubTaskGroupType.StartingNodeProcesses);
     }
+  }
+
+  private void createTserverRestartTasks(NodeDetails node, boolean rebind, boolean certNode) {
+    List<NodeDetails> nodes = Collections.singletonList(node);
+    Set<ServerType> tserver = EnumSet.of(ServerType.TSERVER);
+    createCheckNodesAreSafeToTakeDownTask(
+        Collections.singletonList(UpgradeTaskBase.MastersAndTservers.from(node, tserver)),
+        null /* targetSoftwareVersion */,
+        false /* fallbackToSingleSplits */);
+    stopProcessesOnNodes(
+        nodes,
+        tserver,
+        false /* removeMasterFromQuorum */,
+        false /* deconfigure */,
+        false /* flushTablets */,
+        false /* ignoreStopError */,
+        SubTaskGroupType.StoppingNodeProcesses);
+    if (rebind) {
+      createGFlagsOverrideTasks(nodes, ServerType.TSERVER);
+    }
+    startProcessesOnNode(
+        node,
+        tserver,
+        SubTaskGroupType.StartingNodeProcesses,
+        false /* addMasterToQuorum */,
+        true /* wasStopped */,
+        true /* waitForServerReady */);
+    // Followers catch up before the next stop, so no tablet loses its majority.
+    if (isFollowerLagCheckEnabled()) {
+      createCheckFollowerLagTask(node, ServerType.TSERVER)
+          .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
+    }
+    // Last: until it runs, the cert counts as stale, so a retry restarts the tserver again.
+    if (certNode) {
+      createUpdateUniverseFieldsTask(
+              u -> {
+                UniverseDefinitionTaskParams details = u.getUniverseDetails();
+                Set<String> names =
+                    ManagedLoadBalancerUtil.getCertNameSet(details, u.getNode(node.nodeName));
+                details.updateManagedLoadBalancerState(
+                    state -> state.getCertNames().put(node.nodeName, names));
+              })
+          .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
+    }
+  }
+
+  @Nullable private Predicate<ITask> plannedShouldRun;
+
+  // Each group that planner adds runs only if shouldRun holds when the group starts. Reaches the
+  // groups of helpers that don't return them, such as stopProcessesOnNodes.
+  private void planToRunOnlyIf(Predicate<ITask> shouldRun, Runnable planner) {
+    Predicate<ITask> outer = plannedShouldRun;
+    plannedShouldRun = outer == null ? shouldRun : outer.and(shouldRun);
+    try {
+      planner.run();
+    } finally {
+      plannedShouldRun = outer;
+    }
+  }
+
+  @Override
+  protected SubTaskGroup createSubTaskGroup(
+      String name, SubTaskGroupType defaultSubTaskGroupType, boolean ignoreErrors) {
+    SubTaskGroup group = super.createSubTaskGroup(name, defaultSubTaskGroupType, ignoreErrors);
+    return plannedShouldRun == null ? group : group.setShouldRunPredicate(plannedShouldRun);
   }
 
   private boolean needsProxyRebind(

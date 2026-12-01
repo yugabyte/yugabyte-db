@@ -323,11 +323,11 @@ TEST_P(PgVectorIndexSingleServerTest, SnapshotReadWithConcurrentDelete) {
   ASSERT_OK(read_conn.CommitTransaction());
 }
 
-// Reproduces the "Vector not found" flake from PgVectorIndexTest.SnapshotSchedule by interleaving a
-// committed DELETE's reverse-mapping apply with a vector search: sync points gate the apply to run
-// after the filter reads the live mapping (HandleApplying waits for Search:AfterFilter) and let the
-// query resolve only after it commits (Search:BeforeResolve waits for ApplyIntentsDone). A single
-// tablet server keeps each sync point mapped to one tablet.
+// Reproduces the "Vector not found" flake from PgVectorIndexSnapshotTest.SnapshotSchedule by
+// interleaving a committed DELETE's reverse-mapping apply with a vector search: sync points gate
+// the apply to run after the filter reads the live mapping (HandleApplying waits for
+// Search:AfterFilter) and let the query resolve only after it commits (Search:BeforeResolve waits
+// for ApplyIntentsDone). A single tablet server keeps each sync point mapped to one tablet.
 TEST_P(PgVectorIndexSingleServerTest, ConcurrentDeleteApplyDuringSearch) {
   constexpr size_t kNumRows = 64;
   constexpr size_t kQueryLimit = 10;
@@ -460,19 +460,26 @@ void PgVectorIndexSingleServerTest::TestSearchWithConcurrentUpdates(
     std::iota(ids.begin(), ids.end(), 1);
     while (!stop_flag.load(std::memory_order_acquire)) {
       std::shuffle(ids.begin(), ids.end(), ThreadLocalRandom());
-      ASSERT_OK(write_conn.Execute("BEGIN"));
-      for (size_t i = 0; i != kRowsPerTransaction; ++i) {
-        auto id = ids[i];
-        auto vector = Vector(id);
-        if (RandomUniformBool()) {
-          for (auto& coordinate : vector) {
-            coordinate = -coordinate;
+      auto status = [&]() -> Status {
+        RETURN_NOT_OK(write_conn.Execute("BEGIN"));
+        for (size_t i = 0; i != kRowsPerTransaction; ++i) {
+          auto id = ids[i];
+          auto vector = Vector(id);
+          if (RandomUniformBool()) {
+            for (auto& coordinate : vector) {
+              coordinate = -coordinate;
+            }
           }
+          RETURN_NOT_OK(write_conn.ExecuteFormat(
+              "UPDATE test SET embedding = '$0' WHERE id = $1", AsString(vector), id));
         }
-        ASSERT_OK(write_conn.ExecuteFormat(
-            "UPDATE test SET embedding = '$0' WHERE id = $1", AsString(vector), id));
+        return write_conn.Execute("COMMIT");
+      }();
+      if (!status.ok()) {
+        // A non-first statement of a snapshot isolation transaction cannot restart its read.
+        ASSERT_TRUE(IsRetryable(status)) << status;
+        ASSERT_OK(write_conn.Execute("ROLLBACK"));
       }
-      ASSERT_OK(write_conn.Execute("COMMIT"));
     }
   });
 
