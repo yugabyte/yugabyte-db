@@ -641,6 +641,11 @@ int od_backend_ready(od_server_t *server, char *data, uint32_t size)
 	if (rc == -1)
 		return -1;
 
+	/* YB */
+	od_instance_t *yb_instance = server->global->instance;
+	yb_od_vlog(3, &yb_instance->logger, server->client, server,
+		   "ready for query, status '%c'", status);
+
 	// We piggyback the stickiness bit 'i' from the response message
 	// to be absorbed by odyssey, which then in turn makes the connection
 	// sticky, and then assumes the usual code workflow of being outside the 

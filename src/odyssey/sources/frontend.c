@@ -913,10 +913,6 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 	if (instance->config.log_debug)
 		od_debug(&instance->logger, "main", client, server, "%s",
 			 kiwi_be_type_to_string(type));
-	/* YB */
-	else
-		yb_od_vlog(3, &instance->logger, client, server,
-			   "server packet: %s", kiwi_be_type_to_string(type));
 
 	int is_deploy = od_server_in_deploy(server);
 	int is_ready_for_query = 0;
@@ -1402,10 +1398,6 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 	if (instance->config.log_debug)
 		od_debug(&instance->logger, "remote client", client, server,
 			 "%s", kiwi_fe_type_to_string(type));
-	/* YB */
-	else
-		yb_od_vlog(3, &instance->logger, client, server,
-			   "client packet: %s", kiwi_fe_type_to_string(type));
 
 	od_frontend_status_t retstatus = OD_OK;
 	/*

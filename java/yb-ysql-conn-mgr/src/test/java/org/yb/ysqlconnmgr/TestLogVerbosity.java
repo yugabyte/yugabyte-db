@@ -32,8 +32,8 @@ public class TestLogVerbosity extends BaseYsqlConnMgr {
   private static final int TSERVER_INDEX = 0;
   private static final int LOG_WAIT_SECS = 10;
 
-  // frontend.c logs each packet at verbosity 3, router.c logs each attach at verbosity 2.
-  private static final String PACKET_LINE = " debug .*\\(frontend\\.c:\\d+\\) client packet: ";
+  // backend.c logs each ReadyForQuery at verbosity 3, router.c logs each attach at verbosity 2.
+  private static final String READY_LINE = " debug .*\\(backend\\.c:\\d+\\) ready for query";
   private static final String ATTACH_LINE = " debug .*\\(router\\.c:\\d+\\) attaching to a server";
 
   private HostAndPort tserver;
@@ -81,43 +81,43 @@ public class TestLogVerbosity extends BaseYsqlConnMgr {
 
     // Defaults: nothing is logged.
     runQuery();
-    setFlagAndWaitForReload("ysql_conn_mgr_log_vmodule", "frontend=3");
-    tailer.assertNoMatch(PACKET_LINE);
+    setFlagAndWaitForReload("ysql_conn_mgr_log_vmodule", "backend=3");
+    tailer.assertNoMatch(READY_LINE);
     tailer.assertNoMatch(ATTACH_LINE);
     tailer.skipToEnd();
 
-    // verbosity 0, frontend=3: only frontend.c logs.
+    // verbosity 0, backend=3: only backend.c logs.
     runQuery();
-    assertLogged(PACKET_LINE);
+    assertLogged(READY_LINE);
     setFlagAndWaitForReload("ysql_conn_mgr_log_verbosity", "2");
     tailer.assertNoMatch(ATTACH_LINE);
     tailer.skipToEnd();
 
-    // verbosity 2, frontend=3: both log.
+    // verbosity 2, backend=3: both log.
     runQuery();
-    assertLogged(PACKET_LINE);
+    assertLogged(READY_LINE);
     assertLogged(ATTACH_LINE);
-    setFlagAndWaitForReload("ysql_conn_mgr_log_vmodule", "front*=0");
+    setFlagAndWaitForReload("ysql_conn_mgr_log_vmodule", "back*=0");
     tailer.skipToEnd();
 
-    // verbosity 2, front*=0: the pattern turns frontend.c off.
+    // verbosity 2, back*=0: the pattern turns backend.c off.
     runQuery();
     assertLogged(ATTACH_LINE);
     setFlagAndWaitForReload("ysql_conn_mgr_log_vmodule", "");
-    tailer.assertNoMatch(PACKET_LINE);
+    tailer.assertNoMatch(READY_LINE);
     tailer.skipToEnd();
 
-    // verbosity 2, no vmodule: frontend.c is back to the global verbosity, below its 3.
+    // verbosity 2, no vmodule: backend.c is back to the global verbosity, below its 3.
     runQuery();
     assertLogged(ATTACH_LINE);
     setFlagAndWaitForReload("ysql_conn_mgr_log_verbosity", "0");
-    tailer.assertNoMatch(PACKET_LINE);
+    tailer.assertNoMatch(READY_LINE);
     tailer.skipToEnd();
 
     // Back to the defaults: nothing is logged.
     runQuery();
     setFlagAndWaitForReload("ysql_conn_mgr_log_verbosity", "1");
-    tailer.assertNoMatch(PACKET_LINE);
+    tailer.assertNoMatch(READY_LINE);
     tailer.assertNoMatch(ATTACH_LINE);
   }
 }
