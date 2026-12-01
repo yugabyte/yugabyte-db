@@ -546,8 +546,9 @@ TEST_F(ImplicitTablegroupOidTest, PartitionUniquePreservesTablegroupOid) {
     LOG(INFO) << "Running dump: " << cmd;
     ASSERT_EQ(system(cmd.c_str()), 0);
 
-    std::string dump;
-    ASSERT_OK(ReadFileToString(Env::Default(), dump_file, &dump));
+    faststring dump_bytes;
+    ASSERT_OK(ReadFileToString(Env::Default(), dump_file, &dump_bytes));
+    const auto dump = dump_bytes.ToString();
     const auto constraint_pos = dump.find("ADD CONSTRAINT parent_p1_b_key UNIQUE");
     ASSERT_NE(constraint_pos, std::string::npos) << dump;
     const auto section_pos = dump.rfind("Name: parent_p1 parent_p1_b_key", constraint_pos);
