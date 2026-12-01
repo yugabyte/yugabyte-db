@@ -150,9 +150,9 @@ EXPLAIN (COSTS OFF) SELECT * FROM rls_pushdown_mix
 SELECT * FROM rls_pushdown_mix
     WHERE w = 1 AND 10 / v > 0 AND v = 5 AND rls_pushdown_is_pos(v);
 RESET ROLE;
--- Three security levels: policy (0), security barrier view (1), user (2).
--- The view's non-leakproof clause waits for the policy; the user's leakproof
--- clause is pushed at any level
+-- Security barrier view: the view's non-leakproof clause waits for the
+-- policy; the user's leakproof clause is pushed into the view and keeps its
+-- pushdown
 CREATE VIEW rls_pushdown_sv WITH (security_barrier) AS
     SELECT * FROM rls_pushdown_mix WHERE 10 / v > 0;
 ALTER VIEW rls_pushdown_sv OWNER TO rls_pushdown_user;
@@ -172,6 +172,30 @@ SELECT * FROM rls_pushdown_sv WHERE w = 1 AND v = 5;
 RESET ROLE;
 DROP VIEW rls_pushdown_sv;
 DROP TABLE rls_pushdown_mix;
+-- Each restrictive policy is its own security level, so a non-leakproof clause
+-- skips a later group that only holds higher-level clauses
+CREATE TABLE rls_pushdown_lvl (k int PRIMARY KEY, owner text, v int, w int);
+CREATE INDEX NONCONCURRENTLY rls_pushdown_lvl_w_v ON rls_pushdown_lvl (w, v);
+INSERT INTO rls_pushdown_lvl
+    VALUES (1, 'admin', 0, 1), (2, 'rls_pushdown_user', 5, 1);
+ALTER TABLE rls_pushdown_lvl ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON rls_pushdown_lvl TO rls_pushdown_user;
+CREATE POLICY r1 ON rls_pushdown_lvl AS RESTRICTIVE FOR SELECT
+    USING (rls_pushdown_is_owner(owner));
+CREATE POLICY r2 ON rls_pushdown_lvl AS RESTRICTIVE FOR SELECT
+    USING (100 / v > 0);
+CREATE POLICY p ON rls_pushdown_lvl FOR SELECT USING (owner <> 'nobody');
+SET ROLE rls_pushdown_user;
+/*+ SeqScan(rls_pushdown_lvl) */
+EXPLAIN (COSTS OFF) SELECT * FROM rls_pushdown_lvl WHERE 10 / v > 0;
+/*+ SeqScan(rls_pushdown_lvl) */
+SELECT * FROM rls_pushdown_lvl WHERE 10 / v > 0;
+/*+ IndexScan(rls_pushdown_lvl rls_pushdown_lvl_w_v) */
+EXPLAIN (COSTS OFF) SELECT * FROM rls_pushdown_lvl WHERE w = 1 AND 10 / v > 0;
+/*+ IndexScan(rls_pushdown_lvl rls_pushdown_lvl_w_v) */
+SELECT * FROM rls_pushdown_lvl WHERE w = 1 AND 10 / v > 0;
+RESET ROLE;
+DROP TABLE rls_pushdown_lvl;
 DROP FUNCTION rls_pushdown_is_pos(int);
 DROP FUNCTION rls_pushdown_is_owner(text);
 DROP ROLE rls_pushdown_user;
