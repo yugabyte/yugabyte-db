@@ -552,6 +552,12 @@ const struct config_enum_entry yb_batch_detection_mechanism_options[] = {
 	{NULL, 0, false}
 };
 
+const struct config_enum_entry yb_subscription_apply_batch_deferred_checks_options[] = {
+	{"batch", YB_APPLY_DEFERRED_CHECKS_BATCH, false},
+	{"transaction", YB_APPLY_DEFERRED_CHECKS_TRANSACTION, false},
+	{NULL, 0, false}
+};
+
 const struct config_enum_entry yb_db_history_retention_pin_mode_options[] = {
 	{"none", YB_DB_HISTORY_RETENTION_PIN_MODE_NONE, false},
 	{"ddl_only", YB_DB_HISTORY_RETENTION_PIN_MODE_DDL_ONLY, false},
