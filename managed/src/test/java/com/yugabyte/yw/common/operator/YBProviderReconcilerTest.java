@@ -427,6 +427,42 @@ public class YBProviderReconcilerTest extends FakeDBApplication {
     assertEquals("pull-secret", cloudInfo.path("kubernetesImagePullSecretName").asText());
   }
 
+  private static final String STORED_PULL_SECRET_PATH = "/opt/yugaware/keys/regcred.yaml";
+
+  private void storePullSecretOnTestProvider() {
+    KubernetesInfo k8sInfo = new KubernetesInfo();
+    k8sInfo.setKubernetesPullSecret(STORED_PULL_SECRET_PATH);
+    k8sInfo.setKubernetesImagePullSecretName("regcred");
+    ProviderDetails.CloudInfo cloudInfo = new ProviderDetails.CloudInfo();
+    cloudInfo.setKubernetes(k8sInfo);
+    testProvider.getDetails().setCloudInfo(cloudInfo);
+  }
+
+  // The edit replaces the stored cloud info, so a pull secret the request leaves out is cleared.
+  @Test
+  public void testStoredPullSecretIsKeptWhenYbaHasNone() {
+    when(cloudProviderHandler.getDefaultKubernetesPullSecretYaml()).thenReturn(null);
+    storePullSecretOnTestProvider();
+
+    JsonNode cloudInfo = editAndCaptureKubernetesCloudInfo(newReconciler());
+
+    assertEquals(STORED_PULL_SECRET_PATH, cloudInfo.path("kubernetesPullSecret").asText());
+    assertEquals("regcred", cloudInfo.path("kubernetesImagePullSecretName").asText());
+    assertFalse(cloudInfo.has("kubernetesPullSecretContent"));
+  }
+
+  @Test
+  public void testYbaPullSecretReplacesStoredOne() {
+    when(cloudProviderHandler.getDefaultKubernetesPullSecretYaml()).thenReturn("pull-secret-yaml");
+    storePullSecretOnTestProvider();
+
+    JsonNode cloudInfo = editAndCaptureKubernetesCloudInfo(newReconciler());
+
+    assertFalse(cloudInfo.has("kubernetesPullSecret"));
+    assertEquals("pull-secret-yaml", cloudInfo.path("kubernetesPullSecretContent").asText());
+    assertEquals("pull-secret", cloudInfo.path("kubernetesImagePullSecretName").asText());
+  }
+
   private JsonNode payloadWithKubernetesProvider(String value) {
     ObjectNode payload = new ObjectMapper().createObjectNode();
     payload

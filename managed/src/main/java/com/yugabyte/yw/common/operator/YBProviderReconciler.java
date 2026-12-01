@@ -456,6 +456,7 @@ public class YBProviderReconciler extends AbstractReconciler<YBProvider> {
       JsonNode reqProviderJson = getProviderPayloadFromCRD(provider);
       alignKubernetesProviderCase(reqProviderJson, existingProvider);
       alignOperatorManagedFlags(reqProviderJson, existingProvider);
+      keepStoredPullSecret(reqProviderJson, existingProvider);
       // Copy the existing regions and zones to the request provider
       // If the region or zone is not present in the request provider, set it to inactive
       Map<String, JsonNode> reqRegionMap = new HashMap<>();
@@ -597,6 +598,31 @@ public class YBProviderReconciler extends AbstractReconciler<YBProvider> {
     ((ObjectNode) requested).put("legacyK8sProvider", stored.isLegacyK8sProvider());
     ((ObjectNode) requested)
         .put("isKubernetesOperatorControlled", stored.isKubernetesOperatorControlled);
+  }
+
+  /**
+   * Keeps the provider's stored pull secret when YBA has none to give it. The edit replaces the
+   * stored cloud info wholesale, so a pull secret the request leaves out is cleared, and the
+   * provider's universes stop passing Image.pullSecretName on their next helm upgrade.
+   */
+  @VisibleForTesting
+  void keepStoredPullSecret(JsonNode reqProviderJson, Provider existingProvider) {
+    JsonNode requested = reqProviderJson.path("details").path("cloudInfo").path("kubernetes");
+    if (defaultKubernetesPullSecretContent != null
+        || !requested.isObject()
+        || existingProvider.getDetails() == null
+        || existingProvider.getDetails().getCloudInfo() == null
+        || existingProvider.getDetails().getCloudInfo().getKubernetes() == null) {
+      return;
+    }
+    KubernetesInfo stored = existingProvider.getDetails().getCloudInfo().getKubernetes();
+    if (stored.getKubernetesPullSecret() != null) {
+      ((ObjectNode) requested).put("kubernetesPullSecret", stored.getKubernetesPullSecret());
+    }
+    if (stored.getKubernetesImagePullSecretName() != null) {
+      ((ObjectNode) requested)
+          .put("kubernetesImagePullSecretName", stored.getKubernetesImagePullSecretName());
+    }
   }
 
   private JsonNode getProviderPayloadFromCRD(YBProvider provider) {
