@@ -93,6 +93,7 @@
 #include "yb/util/atomic.h"
 #include "yb/util/env_util.h"
 #include "yb/util/fault_injection.h"
+#include "yb/util/file_relocation.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/monotime.h"
@@ -796,6 +797,7 @@ class TabletBootstrap {
       // directory.
       LOG_WITH_PREFIX(INFO) << "Moving log directory " << log_dir << " to recovery directory "
                             << recovery_path << " in preparation for log replay";
+      ScopedFileRelocation file_relocation;
       RETURN_NOT_OK_PREPEND(GetEnv()->RenameFile(log_dir, recovery_path),
                             Format("Could not move log directory $0 to recovery dir $1",
                                       log_dir, recovery_path));

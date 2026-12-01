@@ -153,6 +153,7 @@ set(UTIL_SRCS
   fast_varint.cc
   faststring.cc
   fault_injection.cc
+  file_relocation.cc
   file_system.cc
   file_system_mem.cc
   file_system_posix.cc

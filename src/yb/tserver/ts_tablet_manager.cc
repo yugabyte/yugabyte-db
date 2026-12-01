@@ -131,6 +131,7 @@
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/env.h"
 #include "yb/util/fault_injection.h"
+#include "yb/util/file_relocation.h"
 #include "yb/util/file_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
@@ -1987,6 +1988,7 @@ Status TSTabletManager::DoApplyCloneTablet(
     auto source_snapshot_dir = JoinPathSegments(VERIFY_RESULT(
         source_tablet->metadata()->TopSnapshotsDir()), source_snapshot_id.ToString());
     LOG(INFO) << Format("Hard-linking from $0 to $1", source_snapshot_dir, target_snapshot_dir);
+    ScopedFileRelocation file_relocation;
     RETURN_NOT_OK(CopyDirectory(
         fs_manager_->env(), source_snapshot_dir, target_snapshot_dir,
         CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive));
@@ -2154,13 +2156,12 @@ Status TSTabletManager::StartRemoteBootstrap(const StartRemoteBootstrapRequestPB
   // populates bootstrap_source_addresses_ before looking up the tablet. Define this
   // ScopeExit before calling RegisterRemoteClientAndLookupTablet so that if it fails,
   // we cleanup as expected.
-  ++num_remote_bootstraps_in_progress_;
-  ++num_remote_bootstraps_started_;
+  // Copies files under the source's universe keys.
+  ScopedFileRelocation file_relocation;
   num_tablet_peers_undergoing_rbs_->Increment();
   auto decrement_num_session = ScopeExit([this, &private_addr]() {
     DecrementRemoteSessionCount(private_addr, &remote_bootstrap_clients_);
     num_tablet_peers_undergoing_rbs_->Decrement();
-    --num_remote_bootstraps_in_progress_;
   });
   TabletPeerPtr old_tablet_peer = VERIFY_RESULT(RegisterRemoteClientAndLookupTablet(
       tablet_id, private_addr, kLogPrefix, &remote_bootstrap_clients_,
@@ -3548,13 +3549,6 @@ void TSTabletManager::UnmarkTabletBeingRemoteBootstrapped(
   std::lock_guard lock(mutex_);
   tablets_being_remote_bootstrapped_.erase(tablet_id);
   tablets_being_remote_bootstrapped_per_table_[table_id].erase(tablet_id);
-}
-
-TSTabletManager::RemoteBootstrapCounts TSTabletManager::GetRemoteBootstrapCounts() const {
-  RemoteBootstrapCounts counts;
-  counts.started = num_remote_bootstraps_started_.load();
-  counts.in_progress = num_remote_bootstraps_in_progress_.load();
-  return counts;
 }
 
 size_t TSTabletManager::TEST_GetNumDirtyTablets() const {

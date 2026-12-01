@@ -197,7 +197,9 @@ EncryptionManager::EncryptionState EncryptionManager::GetEncryptionState(
       if (!universe_key_registry.ok()) {
         WARN_NOT_OK(
             universe_key_registry.status(), "Unable to determine if encryption is Disabled");
-      } else if (!universe_key_registry->universe_keys().empty()) {
+      } else if (!universe_key_registry->universe_keys().empty() ||
+                 universe_key_registry->has_encryption_algorithm()) {
+        // A registry that prune_universe_keys emptied keeps its encryption algorithm.
         state = EncryptionState::kDisabled;
       }
     }

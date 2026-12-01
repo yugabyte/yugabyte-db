@@ -132,6 +132,7 @@
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/enums.h"
 #include "yb/util/faststring.h"
+#include "yb/util/file_relocation.h"
 #include "yb/util/file_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
@@ -4474,9 +4475,8 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
     return;
   }
   auto se = ScopeExit([this] { collecting_universe_key_usage_ = false; });
-  // A remote bootstrap copies WAL segments under the source's universe keys, so one in progress
-  // when the walk starts, or started during it, may add files that the walk does not see.
-  const auto rbs_before = server_->tablet_manager()->GetRemoteBootstrapCounts();
+  // A file linked, renamed or copied in during the walk may not be seen by it.
+  const auto relocations_before = GetFileRelocationCounts();
   // Pruning needs only per-key file counts, which cover every key size, not example AES-128
   // paths.
   auto report = server_->CollectEncryptionKeyReport(/* max_aes128_paths= */ 0);
@@ -4498,9 +4498,7 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
     *resp->add_keys() = std::move(entry);
   }
   resp->set_unreadable_files(report->unreadable_files);
-  const auto rbs_after = server_->tablet_manager()->GetRemoteBootstrapCounts();
-  resp->set_active_remote_bootstraps(narrow_cast<uint32_t>(
-      rbs_before.in_progress + (rbs_after.started - rbs_before.started)));
+  resp->set_file_relocations(FileRelocationsSince(relocations_before));
   // With encryption disabled, new files are written in plaintext and need no key.
   auto* universe_key_manager = server_->GetUniverseKeyManager();
   if (universe_key_manager) {

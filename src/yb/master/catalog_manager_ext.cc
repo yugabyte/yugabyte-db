@@ -1807,9 +1807,11 @@ void AddUniverseKeyUsage(
       AddPruneBlocker(
           uuid, Format("Could not read the header of $0 files", report.unreadable_files()), resp);
     }
-    if (report.active_remote_bootstraps() != 0) {
+    if (report.file_relocations() != 0) {
       AddPruneBlocker(
-          uuid, Format("$0 remote bootstraps in progress", report.active_remote_bootstraps()),
+          uuid,
+          Format("$0 operations moved files while they were read, such as a remote bootstrap, "
+                 "snapshot, tablet split or restore. Retry", report.file_relocations()),
           resp);
     }
     for (const auto& key : report.keys()) {

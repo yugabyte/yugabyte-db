@@ -82,8 +82,10 @@ Status RotateUniverseKey(const Slice& old_universe_key,
   } else {
     LOG_IF(DFATAL, new_universe_key.empty());
     // Only a universe that never had a universe key gets the new-universe algorithm; a universe
-    // that enabled encryption at rest before keeps its algorithm until an operator changes it.
-    if (universe_key_registry.universe_keys().empty()) {
+    // that enabled encryption at rest before keeps its algorithm until an operator changes it,
+    // even if prune_universe_keys has since removed every key.
+    if (universe_key_registry.universe_keys().empty() &&
+        !universe_key_registry.has_encryption_algorithm()) {
       universe_key_registry.set_encryption_algorithm(
           VERIFY_RESULT(encryption::NewUniverseEncryptionAlgorithm()));
     }

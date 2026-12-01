@@ -594,9 +594,9 @@ message GetUniverseKeyUsageResponsePB {
   // Files whose header could not be read and directories that could not be listed; they may hold
   // files that need any key.
   optional uint64 unreadable_files = 3;
-  // Remote bootstraps in progress when the walk started or started during it. They copy WAL
-  // segments with their source's keys.
-  optional uint32 active_remote_bootstraps = 4;
+  // Operations that linked, renamed or copied existing files during the walk, such as remote
+  // bootstraps, snapshots, splits and restores. The walk may have missed the files they moved.
+  optional uint64 file_relocations = 4;
   // The key this tserver encrypts new files with, if encryption is enabled. It can be older than
   // the master's latest key until the tserver's next heartbeat, and may have no files yet.
   optional bytes latest_universe_key_id = 5;

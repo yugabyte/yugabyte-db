@@ -44,6 +44,7 @@
 #include "yb/util/atomic.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/debug/long_operation_tracker.h"
+#include "yb/util/file_relocation.h"
 #include "yb/util/file_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
@@ -416,6 +417,8 @@ Status TabletSnapshots::Create(SnapshotOperation* operation) {
 
 Status TabletSnapshots::Create(const CreateSnapshotData& data) {
   LongOperationTracker long_operation_tracker("Create snapshot", 5s);
+  // Renames the checkpoint directory into place.
+  ScopedFileRelocation file_relocation;
 
   if (RandomActWithProbability(FLAGS_TEST_delay_create_snapshot_probability)) {
     LOG_WITH_PREFIX_AND_FUNC(INFO) << "TEST: Sleep";
@@ -793,6 +796,7 @@ Status TabletSnapshots::RestoreCheckpoint(
       }
     }
 
+    ScopedFileRelocation file_relocation;
     auto s = CopyDirectory(
         &rocksdb_env(), snapshot_dir, db_dir,
         CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive);
@@ -958,6 +962,7 @@ Result<std::string> TabletSnapshots::RestoreToTemporary(
       VERIFY_RESULT(metadata().TopSnapshotsDir()), snapshot_id.ToString());
   auto dest_dir = source_dir + kTempSnapshotDirSuffix;
   RETURN_NOT_OK(CleanupSnapshotDir(dest_dir));
+  ScopedFileRelocation file_relocation;
   RETURN_NOT_OK(CopyDirectory(
       &rocksdb_env(), source_dir, dest_dir,
       CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive));
@@ -1398,6 +1403,8 @@ Status TabletSnapshots::CreateCheckpoint(
 
     TEST_PAUSE_IF_FLAG(TEST_pause_create_checkpoint);
 
+    // Hard-links the DB files, and renames the intents checkpoint into place.
+    ScopedFileRelocation file_relocation;
     // Writes can continue during the checkpoint, so DoCreateCheckpoint takes the regular DB
     // checkpoint before it flushes and checkpoints the vector indexes.
     status = DoCreateCheckpoint(dir, create_checkpoint_in, skip_vector_index_flush);

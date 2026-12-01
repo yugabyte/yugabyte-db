@@ -2023,7 +2023,7 @@ yb-admin \
 
 #### prune_universe_keys
 
-Removes from the universe key registry the universe keys that no file on any YB-TServer needs. While encryption at rest is enabled, the latest universe key is kept. Fails if any YB-TServer is not live or is bootstrapping a tablet. See [Retire an old universe key](../../secure/encryption-at-rest/#retire-an-old-universe-key).
+Removes from the universe key registry the universe keys that no file on any YB-TServer needs. While encryption at rest is enabled, the latest universe key is kept. Fails if any YB-TServer is not live, or moved existing files while they were being read, for example by bootstrapping a tablet or creating a snapshot; in that case, run the command again. See [Retire an old universe key](../../secure/encryption-at-rest/#retire-an-old-universe-key).
 
 **Syntax**
 

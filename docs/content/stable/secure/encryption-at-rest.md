@@ -183,7 +183,7 @@ Rotating the universe key or disabling encryption at rest does not rewrite exist
     yb-admin --master_addresses $MASTER_ADDRESSES prune_universe_keys
     ```
 
-    While encryption at rest is enabled, the latest universe key is never removed. The command fails if any YB-TServer is not live, if a tablet's Raft configuration includes a YB-TServer that is not registered, or if a YB-TServer is bootstrapping a tablet from another node. A YB-TServer that is down still has files that need their keys, so bring it back or remove it from the cluster first.
+    While encryption at rest is enabled, the latest universe key is never removed. The command fails if any YB-TServer is not live, if a tablet's Raft configuration includes a YB-TServer that is not registered, or if a YB-TServer moved existing files while they were being read, for example by bootstrapping a tablet from another node, creating a snapshot, splitting a tablet, or restoring a snapshot; in that case, run the command again. A YB-TServer that is down still has files that need their keys, so bring it back or remove it from the cluster first.
 
 To retire a key while a YB-TServer is permanently lost:
 

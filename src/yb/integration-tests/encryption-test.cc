@@ -743,8 +743,7 @@ TEST_F_EX(EncryptionTest, PruneRefusesKeyRotatedDuringCollection, EncryptionKeyR
   ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
 }
 
-// A remote bootstrap copies WAL segments under the source's keys, so a tserver running one is a
-// blocker.
+// A remote bootstrap copies files under the source's keys, so a tserver running one is a blocker.
 TEST_F_EX(EncryptionTest, PruneReportsRemoteBootstrap, EncryptionKeyRetirementTest) {
   WriteWorkload(0, kNumKeys);
   ASSERT_OK(external_mini_cluster()->AddTabletServer(
@@ -755,7 +754,7 @@ TEST_F_EX(EncryptionTest, PruneReportsRemoteBootstrap, EncryptionKeyRetirementTe
     LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
     for (const auto& blocker : resp.blockers()) {
       if (blocker.tserver_uuid() == new_ts->uuid() &&
-          blocker.reason().find("remote bootstraps in progress") != std::string::npos) {
+          blocker.reason().find("moved files while they were read") != std::string::npos) {
         return true;
       }
     }
@@ -810,6 +809,23 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterDisablingEncryption, EncryptionKeyRetire
   ASSERT_EQ(resp.keys_in_use_size(), 0) << resp.ShortDebugString();
 
   ASSERT_NO_FATALS(VerifyAfterRestart());
+}
+
+// Pruning every key keeps the operator's algorithm for when encryption is enabled again.
+TEST_F_EX(EncryptionTest, RetireAllKeysKeepsAlgorithm, EncryptionKeyRetirementTest) {
+  const auto old_key_id = current_key_id_;
+  ASSERT_OK(yb_admin_client_->SetEncryptionAlgorithm(
+      encryption::ENCRYPTION_ALGORITHM_AES_128_CTR));
+  ASSERT_NO_FATALS(DisableEncryption());
+  SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));
+  WriteWorkload(0, kNumKeys);
+  ASSERT_OK(MoveFilesOffKey(old_key_id));
+  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
+
+  ASSERT_NO_FATALS(AddUniverseKeys());
+  ASSERT_NO_FATALS(RotateKey());
+  ASSERT_OK(WaitForDataKeyBits(128));
 }
 
 } // namespace integration_tests
