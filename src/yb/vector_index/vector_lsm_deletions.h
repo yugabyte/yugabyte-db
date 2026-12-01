@@ -98,9 +98,11 @@ class VectorLSMSortedDeletionsLookup : public VectorDeletionsLookupIf {
   const std::span<const VectorLSMDeletion> deletions_;
 };
 
-// Appends the deletions of reader to deletions, which stay sorted by vector id.
-Status MergeSortedDeletions(
-    const VectorDeletionsReaderIf& reader, VectorLSMDeletionList& deletions);
+// Appends the deletions of reader to deletions.
+Status AppendDeletions(const VectorDeletionsReaderIf& reader, VectorLSMDeletionList& deletions);
+
+// Sorts deletions by vector id.
+void SortDeletions(VectorLSMDeletionList& deletions);
 
 // Vector deletions kept in memory. The vector id picks one of kNumShards shards, each a flat hash
 // map behind its own lock, so concurrent lookups and inserts rarely contend.

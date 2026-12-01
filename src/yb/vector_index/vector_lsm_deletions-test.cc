@@ -232,9 +232,9 @@ class SortedDeletionsReader : public VectorDeletionsReaderIf {
 
 } // namespace
 
-// The deletions of several chunks merge into one sorted list, and a lookup over the chunks finds
-// each of them.
-TEST_F(VectorLSMDeletionMapTest, MergeSortedDeletions) {
+// The deletions of several chunks make one sorted list, and a lookup over the chunks finds each of
+// them.
+TEST_F(VectorLSMDeletionMapTest, SortedDeletionsOfChunks) {
   constexpr size_t kNumChunks = 3;
   constexpr size_t kNumDeletions = 1000;
 
@@ -245,17 +245,18 @@ TEST_F(VectorLSMDeletionMapTest, MergeSortedDeletions) {
     expected.emplace(deletion.vector_id, deletion.hybrid_time);
     chunk_deletions[RandomUniformInt<size_t>(0, kNumChunks - 1)].push_back(deletion);
   }
-  VectorLSMDeletionList merged;
+  VectorLSMDeletionList all_deletions;
   VectorLSMDeletionsLookup lookup;
   for (auto& deletions : chunk_deletions) {
     std::sort(deletions.begin(), deletions.end(), [](const auto& lhs, const auto& rhs) {
       return lhs.vector_id < rhs.vector_id;
     });
     auto reader = std::make_shared<SortedDeletionsReader>(std::move(deletions));
-    ASSERT_OK(MergeSortedDeletions(*reader, merged));
+    ASSERT_OK(AppendDeletions(*reader, all_deletions));
     lookup.Add(std::move(reader));
   }
-  ASSERT_EQ(AsString(merged), AsString(ToList(expected)));
+  SortDeletions(all_deletions);
+  ASSERT_EQ(AsString(all_deletions), AsString(ToList(expected)));
   for (const auto& [vector_id, hybrid_time] : expected) {
     ASSERT_EQ(ASSERT_RESULT(lookup.Find(vector_id)), hybrid_time);
   }

@@ -285,9 +285,10 @@ Result<VectorLSMDeletionList> SortedDeletions(const ChunkPtrs& chunks) {
   result.reserve(num_deletions);
   for (const auto& chunk : chunks) {
     if (chunk->index && chunk->index->NumDeletions()) {
-      RETURN_NOT_OK(MergeSortedDeletions(*chunk->index, result));
+      RETURN_NOT_OK(AppendDeletions(*chunk->index, result));
     }
   }
+  SortDeletions(result);
   return result;
 }
 
@@ -3270,6 +3271,21 @@ class VectorLSM<Vector, DistanceResult>::Merger {
     // input iterator is already positioned to the next vector.
     while (input_it.Valid()) {
       VectorIndexPtr merged_index;
+      if (num_vectors_per_chunk != 0) {
+        merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
+            num_vectors_per_chunk, rocksdb::Cache::ReservationMode::kAlways));
+      }
+
+      // The first output chunk keeps the deletions, also when it has no vectors. Its index takes
+      // them before the merge, so they are tracked meanwhile.
+      if (!deletions.empty()) {
+        if (!merged_index) {
+          merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
+              /* capacity= */ 1, rocksdb::Cache::ReservationMode::kAlways));
+        }
+        RETURN_NOT_OK(merged_index->SetSortedDeletions(std::exchange(deletions, {})));
+      }
+
       if (num_vectors_per_chunk == 0) {
         // input_size is 0, so no input chunk holds a vector. Next() walks all remaining
         // chunks to accumulate their frontiers and must find nothing.
@@ -3277,23 +3293,11 @@ class VectorLSM<Vector, DistanceResult>::Merger {
         RSTATUS_DCHECK(
             !has_vectors, IllegalState, "Merge input has vectors, but none were counted");
       } else {
-        merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
-            num_vectors_per_chunk, rocksdb::Cache::ReservationMode::kAlways));
         RETURN_NOT_OK(std::invoke(do_merge, this, input_it, num_vectors_per_chunk, merged_index));
 
         if (TEST_sleep_on_merged_chunk_populated) {
           SleepFor(TEST_sleep_on_merged_chunk_populated);
         }
-      }
-
-      // The first output chunk keeps the deletions, also when it has no vectors. The input could
-      // still look valid after its last vector, so the last chunk is not known here.
-      if (merged_chunks.empty() && !deletions.empty()) {
-        if (!merged_index) {
-          merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
-              /* capacity= */ 1, rocksdb::Cache::ReservationMode::kAlways));
-        }
-        RETURN_NOT_OK(merged_index->SetSortedDeletions(std::exchange(deletions, {})));
       }
 
       LOG_WITH_PREFIX(INFO) << "Chunks merge done [vectors: "

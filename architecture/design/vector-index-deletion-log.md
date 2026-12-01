@@ -77,7 +77,7 @@ Part B2, planned.
 
 Part S, done, keeps every deletion of the input chunks in the first output chunk, which gets a file without vectors when it has none; part B2 adds the rest, planned.
 
-The deletions a compaction keeps come out of its inputs sorted by vector id, unlike the inserted ones. The output index takes them in that form (`SetSortedDeletions`), without the hash map of the inserted deletions.
+A compaction collects the deletions of its inputs into one list sorted by vector id. Its first output index takes them in that form (`SetSortedDeletions`), without the hash map of the inserted deletions, before the merge, so its `deletions` MemTracker tracks them meanwhile.
 
 ### The cutoff
 

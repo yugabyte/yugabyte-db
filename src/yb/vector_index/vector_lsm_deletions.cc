@@ -114,7 +114,7 @@ VectorLSMDeletionList VectorLSMDeletionMap::SortedList() const {
   // Inserts while listing would leave deletions out of the list.
   DCHECK_EQ(result.size(), size);
   DCHECK_EQ(this->size(), size);
-  std::ranges::sort(result, VectorIdBytesLess, &VectorLSMDeletion::vector_id);
+  SortDeletions(result);
   return result;
 }
 
@@ -141,19 +141,15 @@ Result<HybridTime> VectorLSMSortedDeletionsLookup::Find(const VectorId& vector_i
                                                                : HybridTime::kInvalid;
 }
 
-Status MergeSortedDeletions(
-    const VectorDeletionsReaderIf& reader, VectorLSMDeletionList& deletions) {
-  const auto middle = deletions.size();
-  RETURN_NOT_OK(reader.ForEachDeletion([&deletions](const VectorLSMDeletion& deletion) {
+Status AppendDeletions(const VectorDeletionsReaderIf& reader, VectorLSMDeletionList& deletions) {
+  return reader.ForEachDeletion([&deletions](const VectorLSMDeletion& deletion) {
     deletions.push_back(deletion);
     return Status::OK();
-  }));
-  std::inplace_merge(
-      deletions.begin(), deletions.begin() + middle, deletions.end(),
-      [](const VectorLSMDeletion& lhs, const VectorLSMDeletion& rhs) {
-        return VectorIdBytesLess(lhs.vector_id, rhs.vector_id);
-      });
-  return Status::OK();
+  });
+}
+
+void SortDeletions(VectorLSMDeletionList& deletions) {
+  std::ranges::sort(deletions, VectorIdBytesLess, &VectorLSMDeletion::vector_id);
 }
 
 void VectorLSMDeletionsLookup::Add(VectorDeletionsReaderPtr chunk) {
