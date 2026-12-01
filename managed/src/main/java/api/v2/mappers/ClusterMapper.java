@@ -7,6 +7,7 @@ import static play.mvc.Http.Status.NOT_FOUND;
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
 import api.v2.models.ClusterInfo;
+import api.v2.models.ClusterPartitionSpec;
 import api.v2.models.ClusterPlacementSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.PlacementAZ;
@@ -140,25 +141,16 @@ public interface ClusterMapper {
   @BeanMapping(nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
   ClusterSpec deepCopyClusterSpec(ClusterSpec source, @MappingTarget ClusterSpec target);
 
-  // Same exclusions as deepCopyInheritableClusterSpec for edit-path inheritance.
-  @BeanMapping(nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
-  @Mapping(target = "placementSpec", ignore = true)
-  @Mapping(target = "partitionsSpec", ignore = true)
-  @Mapping(target = "nodeSpec", ignore = true)
-  // Related to placement.
-  @Mapping(target = "numNodes", ignore = true)
-  ClusterEditSpec deepCopyInheritableClusterEditSpec(
-      ClusterSpec source, @MappingTarget ClusterEditSpec target);
-
-  @BeanMapping(nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
-  ClusterEditSpec deepCopyClusterEditSpec(
-      ClusterEditSpec source, @MappingTarget ClusterEditSpec target);
-
   @Mapping(target = "userIntent", source = ".")
   @Mapping(target = "placementInfo", source = "placementSpec")
   @Mapping(target = "partitions", source = "partitionsSpec")
   Cluster overwriteClusterAddSpec(
       ClusterAddSpec clusterAddSpec, @MappingTarget Cluster newReadReplica);
+
+  // null check is required here to avoid overwriting the auto generated uuid with null
+  @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
+  UniverseDefinitionTaskParams.PartitionInfo toV1PartitionInfo(
+      ClusterPartitionSpec clusterPartitionSpec);
 
   // used implicitly in above mapping
   @Mapping(target = "numNodesInAZ", source = "numNodesInAz")

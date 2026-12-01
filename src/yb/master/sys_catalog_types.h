@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "yb/common/pg_types.h"
 
@@ -35,9 +36,23 @@ struct PgTableAllOids {
   PgOid pg_table_oid = kPgInvalidOid;
 };
 
+// Represents a row of the pg_publication catalog table.
+struct PgPublicationInfo {
+  std::string pub_name;
+  bool all_tables_pub;
+};
+
+// Used internally to store the publications of one database: [publication oid -> publication info].
+using PgPublicationInfoMap = std::unordered_map<PgOid, PgPublicationInfo>;
+
+// Used internally to store the member tables of the publications of one database:
+// [publication oid -> relation oids (prrelid)].
+using PgPublicationToRelationOidsMap = std::unordered_map<PgOid, std::vector<PgOid>>;
+
 // Generic PG OID -> PG OID map.
 // Used internally to store collections like: [table oid -> relnamespace oid].
 using PgOidToOidMap = std::unordered_map<PgOid, PgOid>;
+
 // Generic PG OID -> String map.
 // Used internally to store collections like: [relnamespace oid -> relnamespace name].
 using PgOidToStringMap = std::unordered_map<PgOid, std::string>;

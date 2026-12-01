@@ -28,6 +28,8 @@
 #include "yb/master/master_defaults.h"
 #include "yb/master/sys_catalog.h"
 
+#include "yb/server/clock.h"
+
 #include "yb/tablet/tablet.h"
 #include "yb/tserver/tserver_service.pb.h"
 
@@ -578,14 +580,20 @@ Status ReadPgAttributeWithReadTime(
   *read_restart_ht = VERIFY_RESULT(iter->GetReadRestartData()).restart_time;
   return Status::OK();
 }
+
+// The master's clock: CatalogManager::Clock() is only public through SnapshotCoordinatorContext.
+server::Clock* MasterClock(CatalogManager& catalog_manager) {
+  return static_cast<SnapshotCoordinatorContext&>(catalog_manager).Clock();
+}
 } // namespace
 
 PollTransactionStatusBase::PollTransactionStatusBase(
     const TransactionMetadata& transaction, std::shared_future<client::YBClient*> client_future,
-    const std::string& description)
+    const std::string& description, server::Clock* clock)
     : transaction_(transaction),
       description_(description),
-      client_future_(std::move(client_future)) {
+      client_future_(std::move(client_future)),
+      clock_(clock) {
   sync_.StatusCB(Status::OK());
 }
 
@@ -678,6 +686,9 @@ void PollTransactionStatusBase::TransactionReceived(
     TransactionPending();
     return;
   }
+  if (clock_ && resp.has_propagated_hybrid_time()) {
+    clock_->Update(HybridTime(resp.propagated_hybrid_time()));
+  }
   if (resp.has_error()) {
     const Status s = StatusFromPB(resp.error().status());
     LOG_WITH_PREFIX(WARNING) << "Transaction Status attempt failed with error code "
@@ -716,7 +727,8 @@ NamespaceVerificationTask::NamespaceVerificationTask(
     rpc::Messenger& messenger, const LeaderEpoch& epoch)
     : MultiStepNamespaceTaskBase(
           catalog_manager, *catalog_manager.AsyncTaskPool(), messenger, *ns, epoch),
-      PollTransactionStatusBase(transaction, std::move(client_future), ns->ToString()),
+      PollTransactionStatusBase(
+          transaction, std::move(client_future), ns->ToString(), MasterClock(catalog_manager)),
       sys_catalog_(*sys_catalog) {
   completion_callback_ = [this,
                           complete_callback = std::move(complete_callback)](const Status& status) {
@@ -809,7 +821,9 @@ TableSchemaVerificationTask::TableSchemaVerificationTask(
     rpc::Messenger& messenger, const LeaderEpoch& epoch, bool ddl_atomicity_enabled)
     : MultiStepTableTaskBase(
           catalog_manager, *catalog_manager.AsyncTaskPool(), messenger, std::move(table), epoch),
-      PollTransactionStatusBase(transaction, std::move(client_future), table_info_->ToString()),
+      PollTransactionStatusBase(
+          transaction, std::move(client_future), table_info_->ToString(),
+          MasterClock(catalog_manager)),
       sys_catalog_(*sys_catalog),
       ddl_atomicity_enabled_(ddl_atomicity_enabled) {
   completion_callback_ = [this,
@@ -928,6 +942,123 @@ void TableSchemaVerificationTask::PerformAbort() {
   Shutdown();
 }
 
+// --- PublicationVerificationTask ---
+
+PublicationVerificationTask::PublicationVerificationTask(
+    CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+    rpc::Messenger& messenger, const LeaderEpoch& epoch)
+    : MultiStepCatalogEntityTask(
+          catalog_manager.GetValidateEpochFunc(), *catalog_manager.AsyncTaskPool(), messenger,
+          *ddl_state, epoch),
+      PollTransactionStatusBase(transaction, std::move(client_future), ddl_state->id()),
+      catalog_manager_(catalog_manager),
+      ddl_state_(std::move(ddl_state)),
+      sys_catalog_(*sys_catalog) {
+  completion_callback_ = [this,
+                          complete_callback = std::move(complete_callback)](const Status& status) {
+    if (!status.ok()) {
+      complete_callback(status);
+    } else {
+      complete_callback(committed_);
+    }
+  };
+}
+
+void PublicationVerificationTask::CreateAndStartTask(
+    CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+    const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+    SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+    rpc::Messenger& messenger, const LeaderEpoch& epoch) {
+  auto task = std::make_shared<PublicationVerificationTask>(
+      catalog_manager, std::move(ddl_state), transaction, std::move(complete_callback), sys_catalog,
+      std::move(client_future), messenger, epoch);
+  task->Start();
+}
+
+Status PublicationVerificationTask::FirstStep() {
+  // Schedule verify transaction with some delay.
+  this->ScheduleNextStepWithDelay(
+      [this] { return VerifyTransaction(); }, "VerifyTransaction",
+      MonoDelta::FromMilliseconds(FLAGS_ysql_transaction_bg_task_wait_ms));
+  return Status::OK();
+}
+
+void PublicationVerificationTask::TransactionPending() {
+  this->ScheduleNextStep([this] { return VerifyTransaction(); }, "VerifyTransaction");
+}
+
+Status PublicationVerificationTask::ValidateRunnable() {
+  RETURN_NOT_OK(MultiStepCatalogEntityTask::ValidateRunnable());
+  // The tserver's commit/abort report may have resolved the record already.
+  const auto state = ddl_state_->LockForRead()->pb.state();
+  SCHECK(
+      !ddl_state_->deleted() && (state == SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS ||
+                                 state == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT),
+      IllegalState, Format("Publication DDL $0 is already resolved", ddl_state_->id()));
+  return Status::OK();
+}
+
+void PublicationVerificationTask::FinishPollTransaction(bool /*aborted*/) {
+  ScheduleNextStep(
+      std::bind(&PublicationVerificationTask::CheckPublication, this), "CheckPublication");
+}
+
+Status PublicationVerificationTask::CheckPublication() {
+  SysCdcsdkPublicationDdlStateEntryPB pb;
+  {
+    auto l = ddl_state_->LockForRead();
+    pb = l->pb;
+  }
+
+  // A finished transaction's status cannot tell an applied commit from an abort, so look for the
+  // DDL's effect in the catalog instead. The DDL is atomic: finding any one of its changes means
+  // all of them committed.
+  const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(pb.namespace_id()));
+  const auto publications = VERIFY_RESULT(sys_catalog_.ReadPgPublicationInfo(database_oid));
+  const auto publication =
+      std::find_if(publications.begin(), publications.end(), [&pb](const auto& oid_and_info) {
+        return oid_and_info.second.pub_name == pb.publication_name();
+      });
+  committed_ = false;
+  if (publication != publications.end()) {
+    // The RPC refuses a DDL with no tables to add.
+    DCHECK(!pb.table_id_to_add().empty());
+    // Compare relation oids, which a table rewrite keeps, not DocDB ids, which it changes. A table
+    // rewritten since the DDL is still found under its old DocDB id, because the rewrite keeps the
+    // old table hidden while a slot has it. An id that is gone was in no slot, so a wrong verdict
+    // for it undoes nothing.
+    std::vector<PgOid> relation_oids_to_add;
+    for (const auto& table_id : pb.table_id_to_add()) {
+      if (const auto table = catalog_manager_.GetTableInfo(table_id)) {
+        relation_oids_to_add.push_back(VERIFY_RESULT(table->GetPgTableOid()));
+      }
+    }
+    const auto members = VERIFY_RESULT(sys_catalog_.ReadPgPublicationRelInfo(database_oid));
+    if (const auto it = members.find(publication->first); it != members.end()) {
+      committed_ = std::ranges::any_of(relation_oids_to_add, [&it](PgOid relation_oid) {
+        return std::ranges::find(it->second, relation_oid) != it->second.end();
+      });
+    }
+  }
+
+  LOG(INFO) << "The transaction of publication DDL " << ddl_state_->id() << " has finished, "
+            << (committed_ ? "committed" : "aborted") << " according to the catalog";
+  Complete();
+  return Status::OK();
+}
+
+void PublicationVerificationTask::TaskCompleted(const Status& status) {
+  MultiStepCatalogEntityTask::TaskCompleted(status);
+  Shutdown();
+}
+
+void PublicationVerificationTask::PerformAbort() {
+  MultiStepCatalogEntityTask::PerformAbort();
+  Shutdown();
+}
+
 // --- DdlRequesterLivenessTask ---
 
 DdlRequesterLivenessTask::DdlRequesterLivenessTask(
@@ -940,7 +1071,9 @@ DdlRequesterLivenessTask::DdlRequesterLivenessTask(
     const LeaderEpoch& epoch)
     : MultiStepTableTaskBase(
           catalog_manager, *catalog_manager.AsyncTaskPool(), messenger, std::move(table), epoch),
-      PollTransactionStatusBase(transaction, std::move(client_future), table_info_->ToString()),
+      PollTransactionStatusBase(
+          transaction, std::move(client_future), table_info_->ToString(),
+          MasterClock(catalog_manager)),
       callbacks_(std::move(callbacks)) {}
 
 std::shared_ptr<DdlRequesterLivenessTask> DdlRequesterLivenessTask::CreateAndStartTask(

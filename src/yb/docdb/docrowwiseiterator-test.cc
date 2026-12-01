@@ -188,6 +188,10 @@ class DocRowwiseIteratorTest : public DocDBTestBase {
   void TestClusteredFilterRangeWithTableTombstone();
   void TestClusteredFilterRangeWithTableTombstoneReverseScan();
   void TestCdrStampedTombstoneReverseScan();
+  void TestCdrReadRowControlFields();
+  void TestCdrReadPackedRowControlFields();
+  void TestCdrRowControlFieldsWhenRowIsAbsent();
+  void TestCdrRowControlFieldsWithoutValueColumns();
   void TestClusteredFilterHybridScan();
   void TestClusteredFilterSubsetCol();
   void TestClusteredFilterSubsetCol2();
@@ -737,6 +741,408 @@ void DocRowwiseIteratorTest::TestCdrStampedTombstoneReverseScan() {
   dockv::ReaderProjection reader_projection(test_schema);
   dockv::PgTableRow row(reader_projection);
   ASSERT_FALSE(ASSERT_RESULT(iter->PgFetchNext(&row))) << "deleted row was returned";
+}
+
+// The read path answers "who last wrote this row" from the newest row-level entry. These cover
+// each shape that entry can take, and the case where a local write supersedes a remote one.
+void DocRowwiseIteratorTest::TestCdrReadRowControlFields() {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  Schema test_schema(
+      {ColumnSchema("r1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+       // Non-key columns
+       ColumnSchema("payload", DataType::INT32, ColumnKind::VALUE, Nullable::kTrue)},
+      {10_ColId, 11_ColId});
+
+  constexpr uint32_t kOrigin = 42;
+  const auto kSourceWriteHt = HybridTime::FromMicros(2500);
+
+  const auto row_key = [&test_schema](int32_t key) {
+    return DocKey(test_schema, KeyEntryValues{KeyEntryValue::Int32(key)}).Encode();
+  };
+
+  // Row 1: a remote apply that could not pack - the stamp sits on the liveness column.
+  {
+    auto dwb = MakeDocWriteBatch();
+    dwb.SetCdrMetadata({.source_origin = kOrigin, .source_write_ht = kSourceWriteHt});
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(1), KeyEntryValue::kLivenessColumn), dwb.RowControlFields(),
+        ValueRef(dockv::ValueEntryType::kNullLow)));
+    auto v = MakeLWValue(QLValue::Primitive(10));
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(1), KeyEntryValue::MakeColumnId(11_ColId)), ValueRef(*v)));
+    ASSERT_OK(WriteToRocksDB(dwb, HybridTime::FromMicros(3000)));
+  }
+
+  // Row 2: same, then a later local update. The newest row-level entry is unstamped, so the row
+  // must read as locally written even though a stamp is still on disk underneath.
+  {
+    auto dwb = MakeDocWriteBatch();
+    dwb.SetCdrMetadata({.source_origin = kOrigin, .source_write_ht = kSourceWriteHt});
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(2), KeyEntryValue::kLivenessColumn), dwb.RowControlFields(),
+        ValueRef(dockv::ValueEntryType::kNullLow)));
+    ASSERT_OK(WriteToRocksDB(dwb, HybridTime::FromMicros(3000)));
+
+    auto local = MakeDocWriteBatch();
+    ASSERT_OK(local.SetPrimitive(
+        DocPath(row_key(2), KeyEntryValue::kLivenessColumn), local.RowControlFields(),
+        ValueRef(dockv::ValueEntryType::kNullLow)));
+    auto v = MakeLWValue(QLValue::Primitive(20));
+    ASSERT_OK(local.SetPrimitive(
+        DocPath(row_key(2), KeyEntryValue::MakeColumnId(11_ColId)), ValueRef(*v)));
+    ASSERT_OK(WriteToRocksDB(local, HybridTime::FromMicros(4000)));
+  }
+
+  // Row 3: a purely local write.
+  {
+    auto dwb = MakeDocWriteBatch();
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(3), KeyEntryValue::kLivenessColumn), dwb.RowControlFields(),
+        ValueRef(dockv::ValueEntryType::kNullLow)));
+    auto v = MakeLWValue(QLValue::Primitive(30));
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(3), KeyEntryValue::MakeColumnId(11_ColId)), ValueRef(*v)));
+    ASSERT_OK(WriteToRocksDB(dwb, HybridTime::FromMicros(3000)));
+  }
+
+  auto doc_read_context = DocReadContext::TEST_Create(test_schema);
+  auto pending_op = ScopedRWOperation::TEST_Create();
+  const KeyEntryValues empty_key_components;
+  std::optional<int32_t> empty_hash_code;
+  static const DocKey default_doc_key;
+  DocPgsqlScanSpec spec(
+      test_schema, rocksdb::kDefaultQueryId, nullptr, {}, empty_key_components,
+      PgsqlConditionPBPtr(), empty_hash_code, empty_hash_code, default_doc_key);
+
+  auto iter = MakeIterator(
+      test_schema, doc_read_context, kNonTransactionalOperationContext, doc_db(),
+      ReadOperationData::FromReadTime(ReadHybridTime::FromMicros(5000)), pending_op);
+  iter->SetCollectRowControlFields(true);
+  ASSERT_OK(iter->Init(spec));
+
+  dockv::ReaderProjection reader_projection(test_schema);
+  dockv::PgTableRow row(reader_projection);
+
+  ASSERT_TRUE(ASSERT_RESULT(iter->PgFetchNext(&row)));
+  ASSERT_EQ(iter->row_control_fields().cdr_metadata.source_origin, kOrigin);
+  ASSERT_EQ(iter->row_control_fields().cdr_metadata.source_write_ht, kSourceWriteHt);
+
+  ASSERT_TRUE(ASSERT_RESULT(iter->PgFetchNext(&row)));
+  ASSERT_FALSE(iter->row_control_fields().has_cdr_metadata())
+      << "a local update must supersede the older stamp, got "
+      << iter->row_control_fields().ToString();
+
+  ASSERT_TRUE(ASSERT_RESULT(iter->PgFetchNext(&row)));
+  ASSERT_FALSE(iter->row_control_fields().has_cdr_metadata());
+
+  ASSERT_FALSE(ASSERT_RESULT(iter->PgFetchNext(&row)));
+}
+
+// What the read path can and cannot tell a caller about a row that is not there. This is what
+// bounds PgsqlConflictFactsPB: a locally deleted row and a key that never existed are byte for
+// byte the same observation, which is why there is no ROW_STATE_DELETED yet.
+//
+// Single doc key on a fresh iterator, which is what PgsqlWriteOperation::ReadRow does, and both
+// scan directions, since the tombstone is handled on separate code paths for each.
+void DocRowwiseIteratorTest::TestCdrRowControlFieldsWhenRowIsAbsent() {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  Schema test_schema(
+      {ColumnSchema("r1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+       // Non-key columns
+       ColumnSchema("payload", DataType::INT32, ColumnKind::VALUE, Nullable::kTrue)},
+      {10_ColId, 11_ColId});
+
+  constexpr uint32_t kOrigin = 42;
+  const auto kSourceWriteHt = HybridTime::FromMicros(2500);
+
+  const auto doc_key = [&test_schema](int32_t key) {
+    return DocKey(test_schema, KeyEntryValues{KeyEntryValue::Int32(key)});
+  };
+
+  const auto write_row = [&](int32_t key, bool remote, HybridTime ht) {
+    auto dwb = MakeDocWriteBatch();
+    if (remote) {
+      dwb.SetCdrMetadata({.source_origin = kOrigin, .source_write_ht = kSourceWriteHt});
+    }
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(doc_key(key).Encode(), KeyEntryValue::kLivenessColumn), dwb.RowControlFields(),
+        ValueRef(dockv::ValueEntryType::kNullLow)));
+    auto v = MakeLWValue(QLValue::Primitive(key * 10));
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(doc_key(key).Encode(), KeyEntryValue::MakeColumnId(11_ColId)), ValueRef(*v)));
+    ASSERT_OK(WriteToRocksDB(dwb, ht));
+  };
+
+  const auto delete_row = [&](int32_t key, bool remote, HybridTime ht) {
+    auto dwb = MakeDocWriteBatch();
+    if (remote) {
+      dwb.SetCdrMetadata(
+          {.source_origin = kOrigin, .source_write_ht = HybridTime::FromMicros(2600)});
+    }
+    ASSERT_OK(dwb.DeleteSubDoc(DocPath(doc_key(key).Encode())));
+    ASSERT_OK(WriteToRocksDB(dwb, ht));
+  };
+
+  constexpr int32_t kRemotelyDeleted = 1;
+  constexpr int32_t kLocallyDeleted = 2;
+  constexpr int32_t kLive = 3;
+  constexpr int32_t kNeverWritten = 4;
+
+  write_row(kRemotelyDeleted, /* remote= */ true, HybridTime::FromMicros(3000));
+  delete_row(kRemotelyDeleted, /* remote= */ true, HybridTime::FromMicros(4000));
+  write_row(kLocallyDeleted, /* remote= */ false, HybridTime::FromMicros(3000));
+  delete_row(kLocallyDeleted, /* remote= */ false, HybridTime::FromMicros(4000));
+  write_row(kLive, /* remote= */ true, HybridTime::FromMicros(3000));
+  // kNeverWritten is not written at all.
+
+  auto doc_read_context = DocReadContext::TEST_Create(test_schema);
+  auto pending_op = ScopedRWOperation::TEST_Create();
+  dockv::ReaderProjection reader_projection(test_schema);
+
+  struct ReadResult {
+    bool found;
+    dockv::ValueControlFields control_fields;
+  };
+
+  const auto read = [&](int32_t key, bool is_forward_scan) -> Result<ReadResult> {
+    static const DocKey default_doc_key;
+    DocPgsqlScanSpec spec(
+        test_schema, rocksdb::kDefaultQueryId, doc_key(key), std::nullopt, std::nullopt,
+        default_doc_key, is_forward_scan);
+    auto iter = MakeIterator(
+        test_schema, doc_read_context, kNonTransactionalOperationContext, doc_db(),
+        ReadOperationData::FromReadTime(ReadHybridTime::FromMicros(5000)), pending_op);
+    iter->SetCollectRowControlFields(true);
+    RETURN_NOT_OK(iter->Init(spec));
+    dockv::PgTableRow row(reader_projection);
+    auto found = VERIFY_RESULT(iter->PgFetchNext(&row));
+    return ReadResult{found, iter->row_control_fields()};
+  };
+
+  for (bool is_forward_scan : {true, false}) {
+    SCOPED_TRACE(Format("is_forward_scan: $0", is_forward_scan));
+
+    // A remote delete leaves a stamped tombstone, and its stamp is reachable even though no row
+    // comes back. Both scan directions reach it, on different code paths.
+    auto remotely_deleted = ASSERT_RESULT(read(kRemotelyDeleted, is_forward_scan));
+    ASSERT_FALSE(remotely_deleted.found);
+    ASSERT_EQ(remotely_deleted.control_fields.cdr_metadata.source_origin, kOrigin);
+    ASSERT_EQ(
+        remotely_deleted.control_fields.cdr_metadata.source_write_ht, HybridTime::FromMicros(2600));
+
+    // A local delete leaves an unstamped tombstone, so it reads exactly like a key that was never
+    // written. Nothing here separates the two - reporting "deleted" needs the reader to say a
+    // tombstone was visible, which it does not do yet.
+    auto locally_deleted = ASSERT_RESULT(read(kLocallyDeleted, is_forward_scan));
+    ASSERT_FALSE(locally_deleted.found);
+    ASSERT_FALSE(locally_deleted.control_fields.has_cdr_metadata());
+
+    auto never_written = ASSERT_RESULT(read(kNeverWritten, is_forward_scan));
+    ASSERT_FALSE(never_written.found);
+    ASSERT_FALSE(never_written.control_fields.has_cdr_metadata())
+        << "a key that was never written must not carry a stamp";
+
+    // The control: a live row still reports its writer.
+    auto live = ASSERT_RESULT(read(kLive, is_forward_scan));
+    ASSERT_TRUE(live.found);
+    ASSERT_EQ(live.control_fields.cdr_metadata.source_origin, kOrigin);
+    ASSERT_EQ(live.control_fields.cdr_metadata.source_write_ht, kSourceWriteHt);
+  }
+}
+
+// A read whose projection asks for no value columns only has to establish that the row exists, and
+// the reader stops the moment the packed row proves it does. That short circuit skips every later
+// entry - including a liveness column that supersedes the packed row's stamp. Read-before-write
+// takes exactly this shape, since an INSERT or DELETE request carries no column references.
+void DocRowwiseIteratorTest::TestCdrRowControlFieldsWithoutValueColumns() {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  Schema test_schema(
+      {ColumnSchema("r1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+       // Non-key columns
+       ColumnSchema("payload", DataType::INT32, ColumnKind::VALUE, Nullable::kTrue)},
+      {10_ColId, 11_ColId});
+  // No value columns, so the reader takes the exists-only path.
+  Schema key_only_projection(
+      {ColumnSchema("r1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST)}, {10_ColId});
+
+  constexpr uint32_t kOrigin = 42;
+  const auto kSourceWriteHt = HybridTime::FromMicros(2500);
+  auto doc_read_context = DocReadContext::TEST_Create(test_schema);
+  const auto& schema_packing = ASSERT_RESULT_REF(
+      doc_read_context.schema_packing_storage.GetPacking(SchemaVersion(0)));
+
+  const auto row_key = DocKey(test_schema, KeyEntryValues{KeyEntryValue::Int32(1)}).Encode();
+
+  // A stamped packed row, then a local partial update that could only write a liveness column.
+  {
+    auto dwb = MakeDocWriteBatch();
+    dwb.SetCdrMetadata({.source_origin = kOrigin, .source_write_ht = kSourceWriteHt});
+    ValueBuffer control_fields;
+    dwb.RowControlFields().AppendEncoded(&control_fields);
+    dockv::RowPackerV1 packer(
+        0 /* version */, schema_packing, std::numeric_limits<int64_t>::max(),
+        control_fields.AsSlice());
+    ASSERT_OK(packer.AddValue(11_ColId, QLValue::Primitive(10)));
+    const auto packed = ASSERT_RESULT(packer.Complete());
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key), dockv::ValueControlFields(), ValueRef(std::cref(packed))));
+    ASSERT_OK(WriteToRocksDB(dwb, HybridTime::FromMicros(3000)));
+
+    auto local = MakeDocWriteBatch();
+    ASSERT_OK(local.SetPrimitive(
+        DocPath(row_key, KeyEntryValue::kLivenessColumn), local.RowControlFields(),
+        ValueRef(dockv::ValueEntryType::kNullLow)));
+    auto v = MakeLWValue(QLValue::Primitive(11));
+    ASSERT_OK(local.SetPrimitive(
+        DocPath(row_key, KeyEntryValue::MakeColumnId(11_ColId)), ValueRef(*v)));
+    ASSERT_OK(WriteToRocksDB(local, HybridTime::FromMicros(4000)));
+  }
+
+  auto pending_op = ScopedRWOperation::TEST_Create();
+  dockv::ReaderProjection key_only_reader_projection(key_only_projection);
+  dockv::PgTableRow row(key_only_reader_projection);
+
+  const auto read = [&](bool collect) -> Result<dockv::ValueControlFields> {
+    const KeyEntryValues empty_key_components;
+    std::optional<int32_t> empty_hash_code;
+    static const DocKey default_doc_key;
+    DocPgsqlScanSpec spec(
+        test_schema, rocksdb::kDefaultQueryId, nullptr, {}, empty_key_components,
+        PgsqlConditionPBPtr(), empty_hash_code, empty_hash_code, default_doc_key);
+    auto iter = MakeIterator(
+        key_only_projection, doc_read_context, kNonTransactionalOperationContext, doc_db(),
+        ReadOperationData::FromReadTime(ReadHybridTime::FromMicros(5000)), pending_op);
+    iter->SetCollectRowControlFields(collect);
+    RETURN_NOT_OK(iter->Init(spec));
+    SCHECK(VERIFY_RESULT(iter->PgFetchNext(&row)), IllegalState, "row not found");
+    return iter->row_control_fields();
+  };
+
+  // Without asking, nothing is collected, so an ordinary read pays nothing for the bookkeeping.
+  // Were it collected, the short circuit would leave the packed row's superseded stamp here.
+  ASSERT_FALSE(ASSERT_RESULT(read(/* collect= */ false)).has_cdr_metadata());
+
+  // Asking also gives up the short circuit. If it did not, the read would stop at the packed row
+  // and report its superseded stamp, origin 42.
+  ASSERT_FALSE(ASSERT_RESULT(read(/* collect= */ true)).has_cdr_metadata())
+      << "the newest row-level entry is the local liveness column, so the row is locally written";
+}
+
+// The other capture point: the stamp on a packed row, read through InitRowValue rather than
+// through the liveness column. A remote write that could pack produces this shape, and it is the
+// common one when packed rows are on.
+void DocRowwiseIteratorTest::TestCdrReadPackedRowControlFields() {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  Schema test_schema(
+      {ColumnSchema("r1", DataType::INT32, ColumnKind::RANGE_ASC_NULL_FIRST),
+       // Non-key columns
+       ColumnSchema("payload", DataType::INT32, ColumnKind::VALUE, Nullable::kTrue)},
+      {10_ColId, 11_ColId});
+
+  constexpr uint32_t kOrigin = 42;
+  const auto kSourceWriteHt = HybridTime::FromMicros(2500);
+  auto doc_read_context = DocReadContext::TEST_Create(test_schema);
+  const auto& schema_packing = ASSERT_RESULT_REF(
+      doc_read_context.schema_packing_storage.GetPacking(SchemaVersion(0)));
+
+  const auto row_key = [&test_schema](int32_t key) {
+    return DocKey(test_schema, KeyEntryValues{KeyEntryValue::Int32(key)}).Encode();
+  };
+
+  // Row 1: a stamped packed row. The prefix is part of the encoded value, as the packer emits it.
+  {
+    auto dwb = MakeDocWriteBatch();
+    dwb.SetCdrMetadata({.source_origin = kOrigin, .source_write_ht = kSourceWriteHt});
+    ValueBuffer control_fields;
+    dwb.RowControlFields().AppendEncoded(&control_fields);
+    dockv::RowPackerV1 packer(
+        0 /* version */, schema_packing, std::numeric_limits<int64_t>::max(),
+        control_fields.AsSlice());
+    ASSERT_OK(packer.AddValue(11_ColId, QLValue::Primitive(10)));
+    const auto packed = ASSERT_RESULT(packer.Complete());
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(1)), dockv::ValueControlFields(), ValueRef(std::cref(packed))));
+    ASSERT_OK(WriteToRocksDB(dwb, HybridTime::FromMicros(3000)));
+  }
+
+  // Row 2: an unstamped packed row, written locally.
+  {
+    auto dwb = MakeDocWriteBatch();
+    dockv::RowPackerV1 packer(
+        0 /* version */, schema_packing, std::numeric_limits<int64_t>::max(), Slice());
+    ASSERT_OK(packer.AddValue(11_ColId, QLValue::Primitive(20)));
+    const auto packed = ASSERT_RESULT(packer.Complete());
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(2)), dockv::ValueControlFields(), ValueRef(std::cref(packed))));
+    ASSERT_OK(WriteToRocksDB(dwb, HybridTime::FromMicros(3000)));
+  }
+
+  // Row 3: a stamped packed row with a newer local partial update over it. The update could not
+  // pack, so it wrote a liveness column - which is now the newest row-level entry and unstamped.
+  // The older packed row must not win just because the reader meets it first.
+  {
+    auto dwb = MakeDocWriteBatch();
+    dwb.SetCdrMetadata({.source_origin = kOrigin, .source_write_ht = kSourceWriteHt});
+    ValueBuffer control_fields;
+    dwb.RowControlFields().AppendEncoded(&control_fields);
+    dockv::RowPackerV1 packer(
+        0 /* version */, schema_packing, std::numeric_limits<int64_t>::max(),
+        control_fields.AsSlice());
+    ASSERT_OK(packer.AddValue(11_ColId, QLValue::Primitive(30)));
+    const auto packed = ASSERT_RESULT(packer.Complete());
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(row_key(3)), dockv::ValueControlFields(), ValueRef(std::cref(packed))));
+    ASSERT_OK(WriteToRocksDB(dwb, HybridTime::FromMicros(3000)));
+
+    auto local = MakeDocWriteBatch();
+    ASSERT_OK(local.SetPrimitive(
+        DocPath(row_key(3), KeyEntryValue::kLivenessColumn), local.RowControlFields(),
+        ValueRef(dockv::ValueEntryType::kNullLow)));
+    auto v = MakeLWValue(QLValue::Primitive(31));
+    ASSERT_OK(local.SetPrimitive(
+        DocPath(row_key(3), KeyEntryValue::MakeColumnId(11_ColId)), ValueRef(*v)));
+    ASSERT_OK(WriteToRocksDB(local, HybridTime::FromMicros(4000)));
+  }
+
+  auto pending_op = ScopedRWOperation::TEST_Create();
+  const KeyEntryValues empty_key_components;
+  std::optional<int32_t> empty_hash_code;
+  static const DocKey default_doc_key;
+  DocPgsqlScanSpec spec(
+      test_schema, rocksdb::kDefaultQueryId, nullptr, {}, empty_key_components,
+      PgsqlConditionPBPtr(), empty_hash_code, empty_hash_code, default_doc_key);
+
+  auto iter = MakeIterator(
+      test_schema, doc_read_context, kNonTransactionalOperationContext, doc_db(),
+      ReadOperationData::FromReadTime(ReadHybridTime::FromMicros(5000)), pending_op);
+  iter->SetCollectRowControlFields(true);
+  ASSERT_OK(iter->Init(spec));
+
+  dockv::ReaderProjection reader_projection(test_schema);
+  dockv::PgTableRow row(reader_projection);
+
+  ASSERT_TRUE(ASSERT_RESULT(iter->PgFetchNext(&row)));
+  ASSERT_EQ(iter->row_control_fields().cdr_metadata.source_origin, kOrigin);
+  ASSERT_EQ(iter->row_control_fields().cdr_metadata.source_write_ht, kSourceWriteHt);
+
+  ASSERT_TRUE(ASSERT_RESULT(iter->PgFetchNext(&row)));
+  ASSERT_FALSE(iter->row_control_fields().has_cdr_metadata())
+      << "stale stamp carried over between rows: " << iter->row_control_fields().ToString();
+
+  ASSERT_TRUE(ASSERT_RESULT(iter->PgFetchNext(&row)));
+  ASSERT_FALSE(iter->row_control_fields().has_cdr_metadata())
+      << "the liveness column is newer than the packed row, so this row reads as locally written: "
+      << iter->row_control_fields().ToString();
+
+  ASSERT_FALSE(ASSERT_RESULT(iter->PgFetchNext(&row)));
 }
 
 void DocRowwiseIteratorTest::TestClusteredFilterHybridScan() {
@@ -2541,6 +2947,22 @@ TEST_F(DocRowwiseIteratorTest, ClusteredFilterRangeWithTableTombstoneReverseScan
 
 TEST_F(DocRowwiseIteratorTest, CdrStampedTombstoneReverseScan) {
   TestCdrStampedTombstoneReverseScan();
+}
+
+TEST_F(DocRowwiseIteratorTest, CdrReadRowControlFields) {
+  TestCdrReadRowControlFields();
+}
+
+TEST_F(DocRowwiseIteratorTest, CdrReadPackedRowControlFields) {
+  TestCdrReadPackedRowControlFields();
+}
+
+TEST_F(DocRowwiseIteratorTest, CdrRowControlFieldsWhenRowIsAbsent) {
+  TestCdrRowControlFieldsWhenRowIsAbsent();
+}
+
+TEST_F(DocRowwiseIteratorTest, CdrRowControlFieldsWithoutValueColumns) {
+  TestCdrRowControlFieldsWithoutValueColumns();
 }
 
 TEST_F(DocRowwiseIteratorTest, ClusteredFilterHybridScanTest) {

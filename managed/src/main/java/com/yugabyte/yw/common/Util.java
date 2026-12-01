@@ -72,6 +72,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -1076,6 +1077,16 @@ public class Util {
     return dirPath;
   }
 
+  // Older YBA versions restored files from the DB as 0400, which makes in-place rewrites fail with
+  // "Permission denied" (PLAT-23953).
+  public static void ensureOwnerWritable(Path file) throws IOException {
+    if (Files.exists(file) && !Files.isWritable(file)) {
+      Set<PosixFilePermission> permissions = new HashSet<>(Files.getPosixFilePermissions(file));
+      permissions.add(PosixFilePermission.OWNER_WRITE);
+      Files.setPosixFilePermissions(file, permissions);
+    }
+  }
+
   public static String getNodeHomeDir(UUID universeUUID, NodeDetails node) {
     Universe universe = Universe.getOrBadRequest(universeUUID);
     Provider provider = getProviderForNode(node, universe);
@@ -2024,7 +2035,9 @@ public class Util {
 
   public static Provider getProviderForNode(NodeDetails nodeDetails, Cluster cluster) {
     if (!cluster.userIntent.isMulticloudSupport()) {
-      return getSingleProvider(cluster);
+      return cluster
+          .getProviderOfNodeOutsidePlacement(nodeDetails)
+          .orElseGet(() -> getSingleProvider(cluster));
     }
     return Provider.getOrBadRequest(cluster.getProviderUUIDForNode(nodeDetails));
   }
@@ -2054,17 +2067,30 @@ public class Util {
    * @return the path to "yb-data/" folder on the node
    */
   public static String getDataDirectoryPath(Universe universe, NodeDetails node, Config config) {
-    String dataDirPath = config.getString("yb.support_bundle.default_mount_point_prefix") + "0";
+    Provider provider = Util.getProviderForNode(node, universe);
     Cluster cluster = universe.getCluster(node.placementUuid);
-    Provider provider = getProviderForNode(node, cluster);
+    return getDataDirectoryPath(provider, cluster.userIntent, node, config);
+  }
 
+  /**
+   * Gets the path to "yb-data/" folder on the node (Ex: "/mnt/d0", "/mnt/disk0")
+   *
+   * @param provider
+   * @param userIntent
+   * @param node
+   * @param config
+   * @return the path to "yb-data/" folder on the node
+   */
+  public static String getDataDirectoryPath(
+      Provider provider, UserIntent userIntent, NodeDetails node, Config config) {
+    String dataDirPath = config.getString("yb.support_bundle.default_mount_point_prefix") + "0";
     if (provider.getCloudCode() == CloudType.onprem) {
       // On prem universes:
       // Onprem universes have to specify the mount points for the volumes at the time of provider
       // creation itself.
       // This is stored at universe.cluster.userIntent.deviceInfo.mountPoints
       try {
-        String mountPoints = cluster.userIntent.evaluateDeviceInfoForNode(node).mountPoints;
+        String mountPoints = userIntent.evaluateDeviceInfoForNode(node).mountPoints;
         dataDirPath = mountPoints.split(",")[0];
       } catch (Exception e) {
         log.error(String.format("On prem invalid mount points. Defaulting to %s", dataDirPath), e);
@@ -2660,5 +2686,20 @@ public class Util {
     // Universe can't have both migrated and non-migrated so we can check any.
     return universe.getUniverseDetails().clusters.stream()
         .anyMatch(c -> c.userIntent.isMulticloudSupport());
+  }
+
+  // For backward compatibility we need to choose single provider deterministically.
+  public static UUID getDefaultProviderUUID(Universe universe) {
+    return getDefaultProviderUUID(universe.getUniverseDetails());
+  }
+
+  // For backward compatibility we need to choose single provider deterministically.
+  public static UUID getDefaultProviderUUID(UniverseDefinitionTaskParams taskParams) {
+    return getDefaultProviderUUID(taskParams.getPrimaryCluster());
+  }
+
+  // For backward compatibility we need to choose single provider deterministically.
+  public static UUID getDefaultProviderUUID(Cluster cluster) {
+    return cluster.userIntent.getAllProviderUUIDs().stream().sorted().findFirst().get();
   }
 }

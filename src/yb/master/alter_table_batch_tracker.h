@@ -13,8 +13,10 @@
 #pragma once
 
 #include <atomic>
+#include <unordered_set>
 
 #include "yb/gutil/macros.h"
+#include "yb/master/master_fwd.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/locks.h"
 #include "yb/util/monotime.h"
@@ -37,8 +39,19 @@ class AlterTableBatchTracker {
  public:
   // expected_count is the total number of per-tablet AsyncAlterTable terminal events the
   // dispatcher will produce.
-  explicit AlterTableBatchTracker(int expected_count)
-      : latch_(expected_count) {}
+  AlterTableBatchTracker(
+      int expected_count, UseAlterTableThrottler use_throttler,
+      std::unordered_set<TableId> tables_to_skip_cdc_state_update = {})
+      : latch_(expected_count),
+        use_throttler_(use_throttler),
+        tables_to_skip_cdc_state_update_(std::move(tables_to_skip_cdc_state_update)) {}
+
+  UseAlterTableThrottler use_throttler() const { return use_throttler_; }
+
+  // Whether the AlterTable reply for 'table_id' writes its tablets' cdc_state rows.
+  bool UpdatesCdcState(const TableId& table_id) const {
+    return !tables_to_skip_cdc_state_update_.contains(table_id);
+  }
 
   // Called from AsyncAlterTable::Finished() when the task reaches a terminal state (success or
   // permanent failure). Idempotent at the task level since Finished() fires exactly once per
@@ -108,6 +121,10 @@ class AlterTableBatchTracker {
   }
 
   CountDownLatch latch_;
+  const UseAlterTableThrottler use_throttler_;
+  // Tables which do not indend to update their tablets' cdc_state entries during AlterTable reply
+  // callback. Only the retention barriers are set for them.
+  const std::unordered_set<TableId> tables_to_skip_cdc_state_update_;
   std::atomic<bool> has_error_{false};
   mutable simple_spinlock error_lock_;
   Status first_error_ GUARDED_BY(error_lock_);

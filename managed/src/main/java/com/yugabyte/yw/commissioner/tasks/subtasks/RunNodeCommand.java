@@ -6,6 +6,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.models.Universe;
@@ -46,14 +47,11 @@ public class RunNodeCommand extends UniverseTaskBase {
           taskParams().getUniverseUUID());
       return;
     }
-    ShellResponse response = null;
-    if (taskParams().shellContext == null) {
-      response = nodeUniverseManager.runCommand(node, universe, taskParams().command);
-    } else {
-      response =
-          nodeUniverseManager.runCommand(
-              node, universe, taskParams().command, taskParams().shellContext);
-    }
+    NodeUniverseContext context =
+        taskParams().shellContext == null
+            ? NodeUniverseContext.of(universe, node)
+            : NodeUniverseContext.of(universe, node, taskParams().shellContext);
+    ShellResponse response = nodeUniverseManager.runCommand(context, taskParams().command);
     taskParams().responseConsumer.accept(response);
   }
 }

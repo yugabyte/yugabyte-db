@@ -291,10 +291,10 @@ dockv::VectorValueFormat DocReadContext::vector_value_format() const {
       ? dockv::VectorValueFormat::kTyped : dockv::VectorValueFormat::kLegacy;
 }
 
-DocReadContext DocReadContext::TEST_Create(const Schema& schema) {
+DocReadContext DocReadContext::TEST_Create(const Schema& schema, Index is_index) {
   static const auto registry = std::make_shared<dockv::SchemaPackingRegistry>("TEST: ");
   return DocReadContext(
-      "TEST: ", TableType::YQL_TABLE_TYPE, Index::kFalse, registry, schema, 0);
+      "TEST: ", TableType::YQL_TABLE_TYPE, is_index, registry, schema, 0);
 }
 
 } // namespace yb::docdb

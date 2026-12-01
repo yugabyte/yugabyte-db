@@ -98,11 +98,14 @@ DEFINE_test_flag(bool, fail_batcher_rpc, false, "Fail batcher RPCs for testing p
 
 DEFINE_RUNTIME_AUTO_bool(enable_write_pipelining_infra, kLocalVolatile, false, true,
     "Enable the infrastructure required for write pipelining. Pipelined writes are sent with "
-    "use_async_write set and awaited with the WaitForAsyncWrite RPC.");
+    "use_async_write set and awaited with the WaitForAsyncWrite RPC. Picked once per "
+    "transaction, so a change does not affect transactions already in progress.");
 
 DEFINE_RUNTIME_bool(ysql_enable_write_pipelining, true,
     "Enable pipelining of write statements within a transaction. When enabled, multiple read and "
-    "write statements in a transaction are executed concurrently, reducing overall latency.");
+    "write statements in a transaction are executed concurrently, reducing overall latency. "
+    "Picked once per transaction, so a change does not affect transactions already in "
+    "progress.");
 
 using std::pair;
 using std::shared_ptr;
@@ -124,10 +127,10 @@ namespace {
 
 const auto kGeneralErrorStatus = STATUS(IOError, Batcher::kErrorReachingOutToTServersMsg);
 
-bool UseAsyncWrites(YBTableType table_type, TransactionId txn_id) {
+bool UseAsyncWrites(YBTableType table_type, const YBTransaction* transaction) {
   // Use async writes for transactional writes in YSQL.
-  return FLAGS_enable_write_pipelining_infra && FLAGS_ysql_enable_write_pipelining &&
-         table_type == YBTableType::PGSQL_TABLE_TYPE && !txn_id.IsNil();
+  return table_type == YBTableType::PGSQL_TABLE_TYPE && transaction &&
+         transaction->UseAsyncWrites();
 }
 
 bool OpSkipIntents(const YBOperation& op) {
@@ -640,16 +643,24 @@ void Batcher::ExecuteOperations(Initial initial) {
         ash::WaitStateInfo::CurrentWaitState(), _1))) {
       return;
     }
-  } else if (force_consistent_read_ &&
-             ops_info_.groups.size() > 1 &&
-             read_point_ &&
-             !read_point_->GetReadTime()) {
-    // Read time is not set but consistent read from multiple tablets without
-    // transaction is required. Use current time as a read time.
-    // Note: read_point_ is null in case of initdb. Nothing to do in this case.
-    read_point_->SetCurrentReadTime();
-    VLOG_WITH_PREFIX_AND_FUNC(3) << "Set current read time as a read time: "
-                                 << read_point_->GetReadTime();
+  } else if (read_point_ && !read_point_->GetReadTime()) {
+    if (used_read_time_) {
+      SetReadPointTabletReadTime(*read_point_, *used_read_time_);
+      VLOG_WITH_PREFIX_AND_FUNC(3)
+          << "Set used read time as a read time: " << read_point_->GetReadTime();
+    } else if (force_consistent_read_) {
+      if (ops_info_.groups.size() > 1) {
+        // Read time is not set but consistent read from multiple tablets without
+        // transaction is required. Use current time as a read time.
+        // Note: read_point_ is null in case of initdb. Nothing to do in this case.
+        read_point_->SetCurrentReadTime();
+        VLOG_WITH_PREFIX_AND_FUNC(3)
+            << "Set current read time as a read time: " << read_point_->GetReadTime();
+      } else {
+        // Capture used read time in case of single tablet for further requests (if any).
+        is_interested_in_single_rpc_used_read_time_ = true;
+      }
+    }
   }
 
   if (state_ != BatcherState::kTransactionPrepare) {
@@ -791,13 +802,11 @@ Result<std::shared_ptr<AsyncRpc>> Batcher::CreateRpc(
     case OpGroup::kWrite: [[fallthrough]];
     case OpGroup::kLock: [[fallthrough]];
     case OpGroup::kUnlock: {
-      data.use_async_write = UseAsyncWrites(
-          first_op->table()->table_type(), ops_info_.metadata.transaction.transaction_id);
+      data.use_async_write = UseAsyncWrites(first_op->table()->table_type(), transaction.get());
       return std::make_shared<WriteRpc>(data, pool_tag_);
     }
     case OpGroup::kLeaderRead: {
-      data.use_async_write = UseAsyncWrites(
-          first_op->table()->table_type(), ops_info_.metadata.transaction.transaction_id);
+      data.use_async_write = UseAsyncWrites(first_op->table()->table_type(), transaction.get());
       return std::make_shared<ReadRpc>(data, YBConsistencyLevel::STRONG, pool_tag_);
     }
     case OpGroup::kConsistentPrefixRead:
@@ -837,6 +846,14 @@ void Batcher::Flushed(
   }
 
   if (--outstanding_rpcs_ == 0) {
+    if (is_interested_in_single_rpc_used_read_time_ && flush_extra_result.used_read_time) {
+      LOG_IF(DFATAL, used_read_time_ || ops_info_.groups.size() != 1)
+          << "Unexpected state to receive used read time: used_read_time_ = "
+          << AsString(used_read_time_)
+          << ", groups size = " << ops_info_.groups.size();
+      used_read_time_.emplace(
+          ops_queue_.front().tablet->tablet_id(), flush_extra_result.used_read_time);
+    }
     // A failed operation aborts the transaction, so its siblings could fail with a kAborted error,
     // which outranks the original failure. Restore the original failure for such operations.
     const auto flush_abort_cause =
@@ -982,6 +999,7 @@ void Batcher::InitFromFailedBatcher(const BatcherPtr& failed_batcher,
     Add(op);
   }
   SetSubTransactionMetadataPB(failed_batcher->GetSubTransactionMetadataPB());
+  used_read_time_ = std::move(failed_batcher->used_read_time_);
 }
 
 void Batcher::RecordAsyncWriteCompletion(

@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.operator;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -24,23 +25,30 @@ import com.yugabyte.yw.models.ReleaseArtifact;
 import com.yugabyte.yw.models.ReleaseArtifact.Platform;
 import io.fabric8.kubernetes.api.model.KubernetesResourceList;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
+import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.dsl.MixedOperation;
 import io.fabric8.kubernetes.client.dsl.NonNamespaceOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
 import io.fabric8.kubernetes.client.informers.cache.Indexer;
+import io.fabric8.kubernetes.client.server.mock.KubernetesCrudDispatcher;
+import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
 import io.fabric8.kubernetes.client.utils.Serialization;
+import io.fabric8.mockwebserver.Context;
 import io.yugabyte.operator.v1alpha1.Release;
 import io.yugabyte.operator.v1alpha1.ReleaseSpec;
 import io.yugabyte.operator.v1alpha1.releasespec.Config;
 import io.yugabyte.operator.v1alpha1.releasespec.config.DownloadConfig;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.Gcs;
+import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.Http;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.S3;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.gcs.CredentialsJsonSecret;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.s3.Paths;
 import io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.s3.SecretAccessKeySecret;
+import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
+import okhttp3.mockwebserver.MockWebServer;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -460,5 +468,68 @@ public class ReleaseReconcilerTest extends FakeDBApplication {
     assertTrue(
         "Secret should not be attributed to the previously added release",
         tracker.getDependencies(trackedDetails("release-added")).isEmpty());
+  }
+
+  @Test
+  public void testOnAddWhenWatchingAllNamespaces() {
+    when(confGetter.getGlobalConf(GlobalConfKeys.enableReleasesRedesign)).thenReturn(true);
+    Release added = addReleaseWithOperatorWatchingAllNamespaces();
+    assertTrue(added.getStatus().getMessage(), added.getStatus().getSuccess());
+    assertEquals(List.of(OperatorUtils.YB_FINALIZER), added.getMetadata().getFinalizers());
+    assertNotNull(com.yugabyte.yw.models.Release.getByVersion(RELEASE_VERSION));
+  }
+
+  @Test
+  public void testOnAddWhenWatchingAllNamespacesLegacyReleases() {
+    when(confGetter.getGlobalConf(GlobalConfKeys.enableReleasesRedesign)).thenReturn(false);
+    Release added = addReleaseWithOperatorWatchingAllNamespaces();
+    assertTrue(added.getStatus().getMessage(), added.getStatus().getSuccess());
+    assertEquals(List.of(OperatorUtils.YB_FINALIZER), added.getMetadata().getFinalizers());
+  }
+
+  /**
+   * Runs onAdd against a real fabric8 client with the operator namespace unset (""), which is how
+   * an operator that watches all namespaces is configured, and returns the CR as stored after.
+   */
+  private Release addReleaseWithOperatorWatchingAllNamespaces() {
+    KubernetesMockServer server =
+        new KubernetesMockServer(
+            new Context(Serialization.jsonMapper()),
+            new MockWebServer(),
+            new HashMap<>(),
+            new KubernetesCrudDispatcher(),
+            false /* useHttps */);
+    server.init();
+    try (KubernetesClient client = server.createClient()) {
+      MixedOperation<Release, KubernetesResourceList<Release>, Resource<Release>> releases =
+          client.resources(Release.class);
+      Release releaseCr = createReleaseCr(RELEASE_VERSION);
+      Http http = new Http();
+      io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.http.Paths paths =
+          new io.yugabyte.operator.v1alpha1.releasespec.config.downloadconfig.http.Paths();
+      paths.setX86_64("https://example.com/yugabyte-x86_64.tar.gz");
+      paths.setX86_64_checksum("checksum");
+      paths.setHelmChart("https://example.com/yugabyte-helm.tgz");
+      paths.setHelmChartChecksum("chartchecksum");
+      http.setPaths(paths);
+      DownloadConfig downloadConfig = new DownloadConfig();
+      downloadConfig.setHttp(http);
+      releaseCr.getSpec().getConfig().setDownloadConfig(downloadConfig);
+      Release created = releases.inNamespace(NAMESPACE).resource(releaseCr).create();
+
+      new ReleaseReconciler(
+              releaseInformer,
+              releases,
+              releaseManager,
+              gFlagsValidation,
+              "" /* namespace */,
+              confGetter,
+              operatorUtils)
+          .onAdd(created);
+
+      return releases.inNamespace(NAMESPACE).withName(RELEASE_VERSION).get();
+    } finally {
+      server.destroy();
+    }
   }
 }
