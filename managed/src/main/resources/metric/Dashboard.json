@@ -17309,17 +17309,17 @@
     "targets" : [ {
       "hide" : false,
       "legendFormat" : "Write",
-      "expr" : "max(quantile_over_time(0.99, rpc_latency{export_type=\"tserver_export\", service_type=\"TabletServerService\", node_prefix=~\"$dbcluster\", server_type=\"yb_tserver\", service_method=\"Write\"}[300s])) by (service_method)",
+      "expr" : "max(quantile_over_time(0.99, rpc_latency{export_type=\"tserver_export\", service_type=\"TabletServerService\", node_prefix=~\"$dbcluster\", server_type=\"yb_tserver\", service_method=\"Write\", quantile=\"p99\"}[300s])) by (service_method)",
       "refId" : "A"
     }, {
       "hide" : false,
       "legendFormat" : "Scan",
-      "expr" : "max(quantile_over_time(0.99, rpc_latency{export_type=\"tserver_export\", service_type=\"TabletServerService\", node_prefix=~\"$dbcluster\", server_type=\"yb_tserver\", service_method=\"Scan\"}[300s])) by (service_method)",
+      "expr" : "max(quantile_over_time(0.99, rpc_latency{export_type=\"tserver_export\", service_type=\"TabletServerService\", node_prefix=~\"$dbcluster\", server_type=\"yb_tserver\", service_method=\"Scan\", quantile=\"p99\"}[300s])) by (service_method)",
       "refId" : "B"
     }, {
       "hide" : false,
       "legendFormat" : "Read",
-      "expr" : "max(quantile_over_time(0.99, rpc_latency{export_type=\"tserver_export\", service_type=\"TabletServerService\", node_prefix=~\"$dbcluster\", server_type=\"yb_tserver\", service_method=\"Read\"}[300s])) by (service_method)",
+      "expr" : "max(quantile_over_time(0.99, rpc_latency{export_type=\"tserver_export\", service_type=\"TabletServerService\", node_prefix=~\"$dbcluster\", server_type=\"yb_tserver\", service_method=\"Read\", quantile=\"p99\"}[300s])) by (service_method)",
       "refId" : "C"
     } ],
     "gridPos" : {
