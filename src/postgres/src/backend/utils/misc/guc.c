@@ -8982,8 +8982,6 @@ static bool YbDbAdminCanSetVariable(const char *name);
 static bool yb_conn_mgr_next_guc_entry(const char **ptr, const char *end,
 									   const char **name, const char **value,
 									   bool *skip_check);
-static void YbSendConnMgrParamStatus(const char *name, const char *val,
-									 uint8 flags);
 
 
 /*
@@ -19145,18 +19143,6 @@ YbDbAdminCanSetVariable(const char *name)
 			return true;
 	}
 	return false;
-}
-
-static void
-YbSendConnMgrParamStatus(const char *name, const char *val, uint8 flags)
-{
-	StringInfoData msgbuf;
-
-	pq_beginmessage(&msgbuf, 'r');
-	pq_sendbytes(&msgbuf, name, strlen(name) + 1);
-	pq_sendbytes(&msgbuf, val, strlen(val) + 1);
-	pq_sendbyte(&msgbuf, flags);
-	pq_endmessage(&msgbuf);
 }
 
 #include "guc-file.c"
