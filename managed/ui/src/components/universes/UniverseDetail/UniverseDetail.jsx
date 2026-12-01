@@ -6,7 +6,7 @@ import { Grid, DropdownButton, MenuItem, Tab, Alert } from 'react-bootstrap';
 import Measure from 'react-measure';
 import { mouseTrap } from 'react-mousetrap';
 import i18n from 'i18next';
-import { YBTag, YBTooltip } from '@yugabyte-ui-library/core';
+import { YBTooltip } from '@yugabyte-ui-library/core';
 import { CustomerMetricsPanel } from '../../metrics';
 import { RollingUpgradeFormContainer } from '../../../components/common/forms';
 import {
@@ -988,19 +988,7 @@ class UniverseDetail extends Component {
           ybaToPaServiceDetails?.data?.length > 0 && (
             <Tab.Pane
               eventKey={'perfAdvisor'}
-              tabtitle={
-                <>
-                  {'Performance'}
-                  <YBTag
-                    variant="light"
-                    size="small"
-                    color="gradient"
-                    customSx={{ marginLeft: '8px' }}
-                  >
-                    {'Beta'}
-                  </YBTag>
-                </>
-              }
+              tabtitle={'Performance'}
               key="performance-tab"
               mountOnEnter={true}
               unmountOnExit={true}

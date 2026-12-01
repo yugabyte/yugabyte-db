@@ -386,7 +386,7 @@ public class PlacementInfoUtil {
     LOG.info("Start update universe definition V2. ");
     Cluster cluster = taskParams.getClusterByUuid(placementUuid);
     // Removing nodes if it is full move (instance type change, etc)
-    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(cluster);
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(taskParams);
     taskParams.getNodesInCluster(cluster.uuid).stream()
         .forEach(
             node -> {
@@ -535,14 +535,9 @@ public class PlacementInfoUtil {
     taskParams.getNodesInCluster(cluster.uuid).stream()
         .forEach(
             node -> {
+              Provider provider = providerGetter.apply(node);
               boolean shouldReplaceNode =
-                  shouldReplaceNode(
-                      node,
-                      cluster,
-                      providerGetter.apply(node),
-                      taskParams,
-                      universe,
-                      clusterOpType);
+                  shouldReplaceNode(node, cluster, provider, taskParams, universe, clusterOpType);
               if (node.state == NodeState.ToBeRemoved) {
                 if (!shouldReplaceNode) {
                   NodeDetails addedNode =
@@ -778,6 +773,9 @@ public class PlacementInfoUtil {
       UniverseDefinitionTaskParams taskParams,
       Universe universe,
       ClusterOperationType clusterOpType) {
+    if (provider == null) {
+      return true;
+    }
     if (!Objects.equals(
             node.cloudInfo.instance_type, cluster.userIntent.getInstanceTypeForNode(node))
         && !(provider.getCloudCode() == CloudType.kubernetes)) {
@@ -800,10 +798,6 @@ public class PlacementInfoUtil {
         return true;
       }
       if (UniverseCRUDHandler.isAwsArnChanged(cluster, currentCluster, provider)) {
-        LOG.debug(
-            "awsArnString info has changed from {} to {}",
-            currentCluster.userIntent.awsArnString,
-            cluster.userIntent.awsArnString);
         return true;
       }
       if (UniverseCRUDHandler.areCommunicationPortsChanged(taskParams, universe)) {
@@ -894,20 +888,32 @@ public class PlacementInfoUtil {
     AvailableNodeTracker availableNodeTracker =
         new AvailableNodeTracker(cluster.uuid, clusters, nodes);
     List<String> errors = new ArrayList<>();
-    if (availableNodeTracker.isOnprem()) {
+    if (cluster.userIntent.getAllCloudTypes().contains(CloudType.onprem)) {
       PlacementInfo placementInfo = cluster.getOverallPlacement();
       Map<UUID, Integer> nodeCountByAz = PlacementInfoUtil.getAzUuidToNumNodes(placementInfo);
-      for (Cluster clust : clusters) {
-        PlacementInfo clusterPlacement = clust.getOverallPlacement();
-        if (!cluster.uuid.equals(clust.uuid)
-            && clusterPlacement != null
-            && clust.userIntent != null
-            && Objects.equals(clust.userIntent.instanceType, cluster.userIntent.instanceType)) {
-          clusterPlacement.azStream().forEach(az -> nodeCountByAz.merge(az.uuid, 1, Integer::sum));
+      for (Cluster otherCluster : clusters) {
+        PlacementInfo otherClusterPlacement = otherCluster.getOverallPlacement();
+        if (!cluster.uuid.equals(otherCluster.uuid)
+            && otherClusterPlacement != null
+            && otherCluster.userIntent != null) {
+          otherClusterPlacement
+              .azStream()
+              .filter(az -> nodeCountByAz.containsKey(az.uuid))
+              .forEach(
+                  az -> {
+                    if (Objects.equals(
+                        otherCluster.userIntent.getInstanceType(az.uuid),
+                        cluster.userIntent.getInstanceType(az.uuid))) {
+                      nodeCountByAz.merge(az.uuid, az.numNodesInAZ, Integer::sum);
+                    }
+                  });
         }
       }
-      placementInfo
+      // Non-onprem zones are unlimited so skip them.
+      cluster
+          .getOverallPlacement()
           .azStream()
+          .filter(az -> availableNodeTracker.isOnpremZone(az.uuid))
           .forEach(
               az -> {
                 int available = availableNodeTracker.getFreeInDB(az.uuid);
@@ -1883,7 +1889,7 @@ public class PlacementInfoUtil {
       boolean mastersPreferable) {
     List<NodeDetails> items =
         nodes.stream()
-            .filter(node -> nodeFilter.test(node) && node.azUuid.equals(targetAZUuid))
+            .filter(node -> Objects.equals(node.azUuid, targetAZUuid) && nodeFilter.test(node))
             .collect(Collectors.toList());
     items.sort(
         Comparator.comparing((NodeDetails node) -> node.isMaster == mastersPreferable)
@@ -2629,6 +2635,7 @@ public class PlacementInfoUtil {
           masterLeader,
           zoneToNodes.get(zone),
           allocatedMastersRgAz.getOrDefault(zone, 0),
+          dedicatedNodes,
           node -> {
             NodeDetails nodeToAdd = node;
             if (dedicatedNodes) {
@@ -2747,6 +2754,7 @@ public class PlacementInfoUtil {
    * @param masterLeader
    * @param nodes
    * @param mastersCount
+   * @param dedicatedNodes when true, each added master is a new node cloned from one in this zone
    * @param addMasterCallback
    * @param removeMasterCallback
    */
@@ -2754,6 +2762,7 @@ public class PlacementInfoUtil {
       String masterLeader,
       List<NodeDetails> nodes,
       int mastersCount,
+      boolean dedicatedNodes,
       Consumer<NodeDetails> addMasterCallback,
       Consumer<NodeDetails> removeMasterCallback) {
     Predicate<NodeDetails> isMaster =
@@ -2775,6 +2784,16 @@ public class PlacementInfoUtil {
           && (!Objects.equals(masterLeader, node.cloudInfo.private_ip) || (mastersCount == 0))) {
         existingMastersCount--;
         removeMasterCallback.accept(node);
+      }
+    }
+    // Onprem dedicated masters are taken from the free-node pool, which can be larger than the
+    // number of tservers (or existing masters) in the zone. The loop above can only emit one new
+    // master per node it sees, so reuse one node as a placement template for the rest.
+    if (dedicatedNodes && existingMastersCount < mastersCount && !nodes.isEmpty()) {
+      NodeDetails templateNode = nodes.get(0);
+      while (existingMastersCount < mastersCount) {
+        existingMastersCount++;
+        addMasterCallback.accept(templateNode);
       }
     }
   }

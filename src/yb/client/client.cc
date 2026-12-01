@@ -2034,6 +2034,24 @@ Status YBClient::RemoveTablesFromCDCSDKStream(
   return Status::OK();
 }
 
+Result<HybridTime> YBClient::AlterPublicationAddTables(
+    const NamespaceId& namespace_id, const std::string& publication_name,
+    const TableIds& tables_to_add, const TransactionMetadata& txn, CoarseTimePoint deadline) {
+  master::AlterPublicationAddTablesRequestPB req;
+  master::AlterPublicationAddTablesResponsePB resp;
+  req.set_namespace_id(namespace_id);
+  req.set_publication_name(publication_name);
+  txn.ToPB(req.mutable_transaction());
+  req.mutable_added_table_ids()->Reserve(narrow_cast<int>(tables_to_add.size()));
+  for (const auto& table_id : tables_to_add) {
+    req.add_added_table_ids(table_id);
+  }
+
+  CALL_SYNC_LEADER_MASTER_RPC_WITH_DEADLINE(
+      Replication, req, resp, deadline, AlterPublicationAddTables);
+  return HybridTime::FromPB(resp.propagated_hybrid_time());
+}
+
 Result<bool> YBClient::IsObjectPartOfXRepl(const TableId& table_id) {
   IsObjectPartOfXReplRequestPB req;
   IsObjectPartOfXReplResponsePB resp;
@@ -2856,9 +2874,10 @@ Result<TableSizeInfo> YBClient::GetTableDiskSize(const TableId& table_id) {
   return data_->GetTableDiskSize(table_id, deadline);
 }
 
-Status YBClient::ReportYsqlDdlTxnStatus(const TransactionMetadata& txn, bool is_committed) {
+Status YBClient::ReportYsqlDdlTxnStatus(
+    const TransactionMetadata& txn, bool is_committed, HybridTime propagated_hybrid_time) {
   auto deadline = CoarseMonoClock::Now() + default_rpc_timeout();
-  return data_->ReportYsqlDdlTxnStatus(txn, is_committed, deadline);
+  return data_->ReportYsqlDdlTxnStatus(txn, is_committed, propagated_hybrid_time, deadline);
 }
 
 Status YBClient::WaitForDdlVerificationToFinish(const TransactionMetadata& txn) {

@@ -51,6 +51,7 @@ class TserverXClusterContextIf;
 #define YB_PG_CLIENT_METHODS \
     (ActiveSessionHistory) \
     (AlterDatabase) \
+    (AlterPublicationAddTables) \
     (AlterTable) \
     (BackfillIndex) \
     (StartTableBackfill) \
@@ -92,6 +93,7 @@ class TserverXClusterContextIf;
     (ReserveOids) \
     (GetNewObjectId) \
     (RollbackToSubTransaction) \
+    (RestartTransactionForRetry) \
     (ServersMetrics) \
     (TabletsMetadata) \
     (GetTabletForKey) \
@@ -164,6 +166,9 @@ class PgClientServiceImpl : public PgClientServiceIf {
       rpc::RpcContext context) override;
 
   void InvalidateTableCache(const std::optional<PgTableCacheInvalidationFilter>& filter);
+
+  // Advance the per-database sequence-cache epoch.
+  void BumpDatabaseSequenceCacheEpoch(PgOid db_oid);
 
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id);
 
@@ -314,6 +319,14 @@ class PgClientServiceMockImpl : public PgClientServiceIf {
   rw_spinlock mutex_;
 
   Handle SetMock(const std::string& method, SharedFunctor&& mock);
+};
+
+struct PgClientServiceHolder {
+  template <class... Args>
+  explicit PgClientServiceHolder(Args&&... args) : impl(std::forward<Args>(args)...) {}
+
+  std::optional<PgClientServiceMockImpl> mock;
+  PgClientServiceImpl impl;
 };
 
 }  // namespace tserver
