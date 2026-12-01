@@ -32,6 +32,7 @@ import { YBButton } from '../../../../common/forms/fields';
 import { YBInput, YBInputField, YBToggleField } from '../../../../../redesign/components';
 import {
   useIsProviderValidationEnabled,
+  useIsYnpManagedProviderLocked,
   addItem,
   constructAccessKeysEditPayload,
   deleteItem,
@@ -182,16 +183,12 @@ export const OnPremProviderEditForm = ({
   });
 
   const customerUUID = localStorage.getItem('customerId') ?? '';
-  const isYnpManagedProvider = providerConfig.details.cloudInfo.onprem.ynpManaged === true;
   const customerRuntimeConfigQuery = useQuery(
     runtimeConfigQueryKey.customerScope(customerUUID),
     () => api.fetchRuntimeConfigs(customerUUID, true)
   );
-  const providerRuntimeConfigQuery = useQuery(
-    runtimeConfigQueryKey.providerScope(providerConfig.uuid),
-    () => api.fetchRuntimeConfigs(providerConfig.uuid, true),
-    { enabled: isYnpManagedProvider }
-  );
+  const { isLoading: isYnpManagedLockLoading, isYnpManagedLocked } =
+    useIsYnpManagedProviderLocked(providerConfig);
   const { isRuntimeConfigLoading, isValidationEnabled } = useIsProviderValidationEnabled(
     CloudType.onprem
   );
@@ -200,8 +197,7 @@ export const OnPremProviderEditForm = ({
     customerRuntimeConfigQuery.isLoading ||
     customerRuntimeConfigQuery.isIdle ||
     isRuntimeConfigLoading ||
-    (isYnpManagedProvider &&
-      (providerRuntimeConfigQuery.isLoading || providerRuntimeConfigQuery.isIdle))
+    isYnpManagedLockLoading
   ) {
     return <YBLoading />;
   }
@@ -212,15 +208,6 @@ export const OnPremProviderEditForm = ({
       />
     );
   }
-
-  const allowYnpManagedProviderEdit =
-    providerRuntimeConfigQuery.data?.configEntries?.some(
-      (configEntry: { key: string; value: string }) =>
-        configEntry.key === RuntimeConfigKey.ALLOW_YNP_MANAGED_PROVIDER_EDIT &&
-        configEntry.value === 'true'
-    ) ?? false;
-  // A failed read stays locked. The API rejects the edit unless the override is set.
-  const isYnpManagedLocked = isYnpManagedProvider && !allowYnpManagedProviderEdit;
 
   const onFormSubmit = async (
     formValues: OnPremProviderEditFormFieldValues,
