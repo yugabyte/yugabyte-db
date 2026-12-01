@@ -323,7 +323,13 @@ public class RedactingService {
           afterJsonPath = redactLdapBindPasswdInYsqlHbaConf(afterJsonPath);
         } catch (Exception e) {
           log.error("Gflags sensitive data API redaction failed; redacting the whole values.", e);
-          redactSensitiveGFlagValuesWhole(afterJsonPath);
+          try {
+            redactSensitiveGFlagValuesWhole(afterJsonPath, LDAP_SECRET_GFLAGS);
+          } catch (RuntimeException e2) {
+            log.error("Redacting the whole values failed too; failing the request.", e2);
+            throw new PlatformServiceException(
+                INTERNAL_SERVER_ERROR, "Could not redact sensitive data in the response.");
+          }
         }
         // Outside the try, which skips the rest of the redaction on any exception.
         redactKubernetesOverrides(afterJsonPath);
@@ -1326,7 +1332,8 @@ public class RedactingService {
 
   /**
    * Redacts sensitive gflags in the additionalDetails section of audit entries. If that fails, the
-   * sensitive gflag values are redacted whole instead.
+   * values of the sensitive gflags it would have redacted are redacted whole instead, and if that
+   * fails too, the whole input is replaced. It never throws.
    */
   public static JsonNode redactAuditAdditionalDetails(
       JsonNode jsonData, Universe universe, GFlagsValidation gFlagsValidation) {
@@ -1334,8 +1341,20 @@ public class RedactingService {
       return redactAuditAdditionalDetailsOrThrow(jsonData, universe, gFlagsValidation);
     } catch (Exception e) {
       log.error("Error while redacting audit additionalDetails; redacting the whole values.", e);
-      redactSensitiveGFlagValuesWhole(jsonData);
-      return jsonData;
+      try {
+        Set<String> names = new HashSet<>(LDAP_SECRET_GFLAGS);
+        try {
+          names.addAll(
+              getSensitiveGflagsForRedaction(getYbSoftwareVersion(universe), gFlagsValidation));
+        } catch (RuntimeException e2) {
+          log.warn("Could not load the release's sensitive gflags; using the LDAP ones.", e2);
+        }
+        redactSensitiveGFlagValuesWhole(jsonData, names);
+        return jsonData;
+      } catch (RuntimeException e2) {
+        log.error("Redacting the whole values failed too; replacing the audit details.", e2);
+        return redactionParseErrorFallback(SECRET_REPLACEMENT);
+      }
     }
   }
 
@@ -1355,32 +1374,20 @@ public class RedactingService {
     return jsonData;
   }
 
+  private static final Set<String> LDAP_SECRET_GFLAGS =
+      Set.of(YCQL_LDAP_BIND_PASSWD, GFlagsUtil.YSQL_HBA_CONF_CSV);
+
   /**
-   * The fallback when the precise redaction of the LDAP gflags throws. It replaces their whole
-   * values with REDACTED, under any spelling: the gflag fields (including the old and new values of
-   * a state transition delta), the old, new and default values of an audit gflag change, and any
-   * text that mentions ldapbindpasswd. Writes restore a whole REDACTED value from the stored one
-   * (GFlagsUtil.mergeSensitiveGFlags), so a response sent back unchanged still works. If this also
-   * throws, the request fails rather than return the secrets.
+   * The fallback when the precise redaction of sensitive gflags throws. It replaces whole values
+   * with REDACTED, under any spelling of the given gflag names: the gflag fields (including the old
+   * and new values of a state transition delta), the old, new and default values of an audit gflag
+   * change, and any other text that mentions ldapbindpasswd. Writes restore a whole REDACTED gflag
+   * value from the stored one (GFlagsUtil.mergeSensitiveGFlags). Kubernetes overrides are left to
+   * redactKubernetesOverrides, which hides them whole in the form
+   * KubernetesOverridesRedactor.restore accepts.
    */
   @VisibleForTesting
-  static void redactSensitiveGFlagValuesWhole(JsonNode node) {
-    try {
-      redactSensitiveGFlagValuesWholeRecursive(node);
-    } catch (RuntimeException e) {
-      log.error("Redacting the whole sensitive gflag values failed; failing the request.", e);
-      throw new PlatformServiceException(
-          INTERNAL_SERVER_ERROR, "Could not redact sensitive data in the response.");
-    }
-  }
-
-  private static boolean isLdapSecretGFlag(String name) {
-    String canonicalName = GFlagsUtil.canonicalGFlagName(name);
-    return canonicalName.equals(YCQL_LDAP_BIND_PASSWD)
-        || canonicalName.equals(GFlagsUtil.YSQL_HBA_CONF_CSV);
-  }
-
-  private static void redactSensitiveGFlagValuesWholeRecursive(JsonNode node) {
+  static void redactSensitiveGFlagValuesWhole(JsonNode node, Set<String> gflagNames) {
     if (node == null) {
       return;
     }
@@ -1391,7 +1398,7 @@ public class RedactingService {
         if (mentionsLdapBindPasswd(element)) {
           array.set(i, TextNode.valueOf(SECRET_REPLACEMENT));
         } else {
-          redactSensitiveGFlagValuesWholeRecursive(element);
+          redactSensitiveGFlagValuesWhole(element, gflagNames);
         }
       }
       return;
@@ -1402,22 +1409,39 @@ public class RedactingService {
     ObjectNode object = (ObjectNode) node;
     // An audit gflag change: {"name": ..., "old": ..., "new": ..., "default": ...}.
     boolean secretChange =
-        object.path("name").isTextual() && isLdapSecretGFlag(object.get("name").asText());
+        object.path("name").isTextual()
+            && gflagNames.contains(GFlagsUtil.canonicalGFlagName(object.get("name").asText()));
     List<String> fieldNames = new ArrayList<>();
     object.fieldNames().forEachRemaining(fieldNames::add);
     for (String fieldName : fieldNames) {
       JsonNode value = object.get(fieldName);
-      if (value == null || value.isNull()) {
+      if (value == null || value.isNull() || isKubernetesOverrides(fieldName, value)) {
         continue;
       }
-      if (isLdapSecretGFlag(fieldName)
+      if (gflagNames.contains(GFlagsUtil.canonicalGFlagName(fieldName))
           || (secretChange && GFLAG_CHANGE_FIELDS.contains(fieldName))
           || mentionsLdapBindPasswd(value)) {
         object.put(fieldName, SECRET_REPLACEMENT);
       } else {
-        redactSensitiveGFlagValuesWholeRecursive(value);
+        redactSensitiveGFlagValuesWhole(value, gflagNames);
       }
     }
+  }
+
+  /** Overrides YAML text, or a map of it per AZ; userIntentOverrides.azOverrides holds objects. */
+  private static boolean isKubernetesOverrides(String fieldName, JsonNode value) {
+    if (K8S_OVERRIDES_FIELDS.contains(fieldName)) {
+      return value.isTextual();
+    }
+    if (K8S_AZ_OVERRIDES_FIELDS.contains(fieldName) && value.isObject()) {
+      for (JsonNode azValue : value) {
+        if (!azValue.isTextual() && !azValue.isNull()) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
   }
 
   private static boolean mentionsLdapBindPasswd(JsonNode value) {

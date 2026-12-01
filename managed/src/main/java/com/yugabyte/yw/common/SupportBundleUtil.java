@@ -798,8 +798,6 @@ public class SupportBundleUtil {
               universe.getName(),
               componentName);
         }
-      } catch (BundleRedactionException e) {
-        throw e;
       } catch (Exception e) {
         log.error(
             String.format(
@@ -1181,16 +1179,32 @@ public class SupportBundleUtil {
             .forEach(path -> redactSensitiveFile(path, universe));
       }
     } catch (Exception e) {
-      // Files after the failure point would stay unredacted, so fail the bundle instead.
-      throw new BundleRedactionException(
-          "Could not redact the server.conf files in support bundle " + bundlePath, e);
+      // The files after the failure point were never redacted: withhold every server.conf.
+      log.error("Failed to redact the server.conf files in {}; withholding them.", bundlePath, e);
+      withholdAllServerConfs(new File(bundlePath));
     }
   }
 
-  /** A bundle file could not be redacted, so the bundle must not be created. */
-  static final class BundleRedactionException extends RuntimeException {
-    BundleRedactionException(String message, Throwable cause) {
-      super(message, cause);
+  private static void withholdAllServerConfs(File dir) {
+    try {
+      File[] children = dir.listFiles();
+      if (children == null) {
+        return;
+      }
+      for (File child : children) {
+        if (child.isDirectory()) {
+          withholdAllServerConfs(child);
+        } else if (child.getName().equals("server.conf")) {
+          withholdFile(child.toPath());
+        }
+      }
+    } catch (Exception e) {
+      log.error("Failed to withhold the server.conf files in {}; deleting it.", dir, e);
+      try {
+        FileUtils.deleteDirectory(dir);
+      } catch (Exception e2) {
+        log.error("Failed to delete {}", dir, e2);
+      }
     }
   }
 
@@ -1232,7 +1246,7 @@ public class SupportBundleUtil {
       try {
         Files.deleteIfExists(filePath);
       } catch (Exception e2) {
-        throw new BundleRedactionException("Could not withhold unredacted file " + filePath, e2);
+        log.error("Failed to withhold or delete unredacted file {}", filePath, e2);
       }
     }
   }
