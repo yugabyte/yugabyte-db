@@ -1465,6 +1465,17 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           .run();
       assertEquals(Collections.emptyList(), r.parameterStatuses());
 
+      r = b.createPipeline()
+          .query("SHOW TimeZone").rowCount(1)
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .query("SET application_name = 'deploy_a'")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
       r = a.createPipeline()
           .query("SET TimeZone = 'UTC'")
           .run();
@@ -1506,6 +1517,17 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
   // client last received, including the value it received at startup.
   @Test
   public void testNoParameterStatusForUnchangedValue() throws Exception {
+    noParameterStatusForUnchangedValue();
+  }
+
+  @Test
+  public void testNoParameterStatusForUnchangedValueAuthBackend() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(),
+        Collections.singletonMap("ysql_conn_mgr_use_auth_backend", "true"));
+    noParameterStatusForUnchangedValue();
+  }
+
+  private void noParameterStatusForUnchangedValue() throws Exception {
     try (WireConn a = rawConnBuilder().startupParam("application_name", "dedup_a").connect()) {
       PipelineResult r = a.createPipeline()
           .query("SET application_name = 'dedup_a'")
@@ -1528,46 +1550,50 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
   }
 
   // Values reverted by COMMIT of a SET LOCAL, by ROLLBACK and by RESET differ from the last
-  // reported value, so they are still reported.
+  // reported value, so they are still reported, exactly as Postgres reports them.
   @Test
   public void testParameterStatusForRevertedValue() throws Exception {
-    try (WireConn a = rawConnBuilder().connect()) {
-      PipelineResult r = a.createPipeline()
-          .query("SET TimeZone = 'America/Sao_Paulo'")
-          .run();
-      assertEquals(Arrays.asList(new Pair<>("TimeZone", "America/Sao_Paulo")),
-          r.parameterStatuses());
+    List<List<Pair<String, String>>> connMgr =
+        revertedValueStatuses(ConnectionEndpoint.YSQL_CONN_MGR);
+    List<List<Pair<String, String>>> postgres =
+        revertedValueStatuses(ConnectionEndpoint.POSTGRES);
+    assertEquals(postgres, connMgr);
 
-      r = a.createPipeline()
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "America/Sao_Paulo")), connMgr.get(0));
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Kolkata"),
+                               new Pair<>("TimeZone", "America/Sao_Paulo")),
+        connMgr.get(1));
+    assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Tokyo"),
+                               new Pair<>("TimeZone", "America/Sao_Paulo")),
+        connMgr.get(2));
+    assertEquals(1, connMgr.get(3).size());
+    assertEquals(Collections.emptyList(), connMgr.get(4));
+  }
+
+  private List<List<Pair<String, String>>> revertedValueStatuses(ConnectionEndpoint endpoint)
+      throws Exception {
+    List<List<Pair<String, String>>> statuses = new ArrayList<>();
+    try (WireConn c = rawConnBuilder().endpoint(endpoint).connect()) {
+      statuses.add(c.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
           .query("BEGIN")
           .query("SET LOCAL TimeZone = 'Asia/Kolkata'")
           .query("COMMIT")
-          .run();
-      assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Kolkata"),
-                                 new Pair<>("TimeZone", "America/Sao_Paulo")),
-          r.parameterStatuses());
-
-      r = a.createPipeline()
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
           .query("BEGIN")
           .query("SET TimeZone = 'Asia/Tokyo'")
           .query("ROLLBACK")
-          .run();
-      assertEquals(Arrays.asList(new Pair<>("TimeZone", "Asia/Tokyo"),
-                                 new Pair<>("TimeZone", "America/Sao_Paulo")),
-          r.parameterStatuses());
-
-      r = a.createPipeline()
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
           .query("RESET TimeZone")
-          .run();
-      List<Pair<String, String>> statuses = r.parameterStatuses();
-      assertEquals(1, statuses.size());
-      assertEquals("TimeZone", statuses.get(0).getFirst());
-      assertFalse(statuses.get(0).getSecond().equals("America/Sao_Paulo"));
-
-      r = a.createPipeline()
+          .run().parameterStatuses());
+      statuses.add(c.createPipeline()
           .query("RESET TimeZone")
-          .run();
-      assertEquals(Collections.emptyList(), r.parameterStatuses());
+          .run().parameterStatuses());
     }
+    return statuses;
   }
 }

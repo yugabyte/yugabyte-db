@@ -262,18 +262,9 @@ static inline void od_client_free(od_client_t *client)
 	od_client_free(client);
  }
 
-static inline bool yb_param_status_always_sent(char *name)
-{
-	return strcmp(name, "is_superuser") == 0 ||
-	       strcmp(name, "session_authorization") == 0;
-}
-
 static inline bool yb_client_param_status_seen(od_client_t *client, char *name,
 					       char *value, int value_len)
 {
-	if (yb_param_status_always_sent(name))
-		return false;
-
 	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
 	return var != NULL && var->value_len == value_len &&
 	       memcmp(var->value, value, value_len) == 0;
@@ -283,9 +274,6 @@ static inline void yb_client_param_status_sent(od_client_t *client, char *name,
 					       int name_len, char *value,
 					       int value_len)
 {
-	if (yb_param_status_always_sent(name))
-		return;
-
 	kiwi_var_t *var = yb_kiwi_vars_get(&client->yb_vars_reported, name);
 	if (var == NULL)
 		yb_kiwi_var_push(&client->yb_vars_reported, name, name_len,
