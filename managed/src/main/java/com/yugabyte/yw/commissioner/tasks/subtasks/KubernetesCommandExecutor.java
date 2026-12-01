@@ -1159,20 +1159,29 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     } else {
       ProviderInitializer initializer =
           Util.providerInitializerForExistingIntent(userIntent, provider.getUuid());
-      UserIntent.K8SNodeResourceSpec masterK8SNodeResourceSpec =
-          userIntent.getMasterK8SNodeResourceSpec(provider.getUuid());
       UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec =
           userIntent.getTserverK8SNodeResourceSpec(provider.getUuid());
-      // Use defaults in case we don't find anythihng,
-      if (masterK8SNodeResourceSpec == null) {
-        log.warn(
-            "master k8s node resources (cpu/memory) passed as null for universe: "
-                + taskUniverseDetails.getUniverseUUID()
-                + " readcluster: "
-                + taskParams().isReadOnlyCluster
-                + " Using default values.");
-        masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
-        initializer.setNodeResourceSpec(masterK8SNodeResourceSpec, ServerType.MASTER);
+      // A read replica runs no masters and has no master spec; with masterResource left empty
+      // no master resource override is passed to helm.
+      if (!taskParams().isReadOnlyCluster) {
+        UserIntent.K8SNodeResourceSpec masterK8SNodeResourceSpec =
+            userIntent.getMasterK8SNodeResourceSpec(provider.getUuid());
+        // Use defaults in case we don't find anythihng,
+        if (masterK8SNodeResourceSpec == null) {
+          log.warn(
+              "master k8s node resources (cpu/memory) passed as null for universe: "
+                  + taskUniverseDetails.getUniverseUUID()
+                  + " Using default values.");
+          masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+          initializer.setNodeResourceSpec(masterK8SNodeResourceSpec, ServerType.MASTER);
+        }
+        masterResource.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterResource.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
+        // We are keeping requests and limits same.
+        masterLimit.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterLimit.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
       }
       if (tserverK8SNodeResourceSpec == null) {
         log.warn(
@@ -1184,15 +1193,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
         initializer.setNodeResourceSpec(tserverK8SNodeResourceSpec, ServerType.TSERVER);
       }
-      masterResource.put(
-          "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterResource.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
       tserverResource.put(
           "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
       tserverResource.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));
-      // We are keeping requests and limits same.
-      masterLimit.put("memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterLimit.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
       tserverLimit.put(
           "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
       tserverLimit.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));

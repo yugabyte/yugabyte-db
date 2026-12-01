@@ -366,12 +366,16 @@ public class UniverseCRUDHandler {
       // Provider change is not supported for k8s and will raise an exception later.
       return false;
     }
-    return (!(Objects.equals(
-            currentCluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID),
-            cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID))
-        && Objects.equals(
+    if (!Objects.equals(
+        currentCluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID),
+        cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID))) {
+      return true;
+    }
+    // Masters run only in the primary cluster.
+    return currentCluster.clusterType == ClusterType.PRIMARY
+        && !Objects.equals(
             currentCluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID),
-            cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID))));
+            cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID));
   }
 
   private static boolean isSameInstanceTypes(
