@@ -249,7 +249,10 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
               textTransform: 'capitalize'
             }}
           >
-            {t('providerConfigLabel', { provider: name })}
+            {t('providerConfigurationForCloud', {
+              cloud: code.toUpperCase(),
+              keyPrefix: 'createUniverseV2.generalSettings'
+            })}
           </Typography>
           <YBTooltip
             title={t('providerTooltip', { keyPrefix: 'createUniverseV2.generalSettings' })}
@@ -280,7 +283,9 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
             }))
           }
           ybInputProps={{
-            placeholder: t('selectProviderConfig'),
+            placeholder: t('providerConfigurationPlaceholder', {
+              keyPrefix: 'createUniverseV2.generalSettings'
+            }),
             dataTestId: `add-provider-config-input-${code}`
           }}
           dataTestId={`add-provider-config-${code}`}

@@ -4873,9 +4873,11 @@
         "infrastructureProviders": "Infrastructure Providers",
         "addNewProvider": "Add New Provider",
         "notInUse": "Not in use",
-        "newProviderAdded": "New provider added.",
+        "newProviderAdded_one": "New provider added.",
+        "newProviderAdded_other": "New providers added.",
         "addRegions": "Add regions",
-        "addRegionsWithProvider": "with this provider. For read replicas or geo partition, use",
+        "addRegionsWithProvider_one": "with this provider. For read replicas or geo partition, use",
+        "addRegionsWithProvider_other": "with these providers. For read replicas or geo partition, use",
         "dismissNotice": "Dismiss",
         "addProviderModal": {
           "title": "Add Infrastructure Provider",
@@ -4885,8 +4887,6 @@
           "selectProviders": "Select Providers",
           "attached": "Attached",
           "noReadyConfig": "No ready {{provider}} provider configuration. Create one under Integrations before adding it.",
-          "providerConfigLabel": "{{provider}} Provider Configuration",
-          "selectProviderConfig": "Select a provider configuration",
           "noteLabel": "Note:",
           "noteBody": "After saving, add regions with this provider. For read replicas or geo partition, use",
           "selectAtLeastOne": "Select at least one provider with a configuration."

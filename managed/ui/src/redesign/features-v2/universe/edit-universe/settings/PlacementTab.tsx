@@ -71,8 +71,8 @@ export const PlacementTab = () => {
 
   const [showDeleteReadReplicaModal, setShowDeleteReadReplicaModal] = useState(false);
   const [showAddProviderModal, setShowAddProviderModal] = useToggle(false);
-  // Cloud code of a provider added in this session; drives the "New provider added" notice.
-  const [addedProviderCode, setAddedProviderCode] = useState<string>();
+  // Cloud codes of providers added in this session; drives the "New provider added" notice.
+  const [addedProviderCodes, setAddedProviderCodes] = useState<string[]>([]);
 
   const isK8s = isKubernetesCluster(primaryCluster);
   const { data: providerConfigs } = useQuery(
@@ -100,11 +100,15 @@ export const PlacementTab = () => {
     code,
     inUse: codesWithRegions.has(code)
   }));
-  // Saving refetches the universe and then the provider regions. Hold the notice until both land,
-  // so "Add regions" opens with the new provider's regions.
+  // The edit task stores the new providers after the save returns, so the universe lists them only
+  // once the task finishes (the task banner refetches it then). The notice waits for that and for
+  // the provider regions to reload, so "Add regions" opens with the new regions. Leaving this tab
+  // before then drops the notice.
   const isRefreshingRegions = useIsFetching([universeUuid, 'providerRegions']) > 0;
   const showAddedNotice =
-    !!addedProviderCode && attachedCodes.includes(addedProviderCode) && !isRefreshingRegions;
+    addedProviderCodes.length > 0 &&
+    addedProviderCodes.every((code) => attachedCodes.includes(code)) &&
+    !isRefreshingRegions;
 
   const readReplicaPlacementEntries = useMemo(() => {
     const rr = readReplicaCluster;
@@ -267,10 +271,10 @@ export const PlacementTab = () => {
             universeUuid={universeUUID}
             providers={infraProviders}
             canAddProvider={canAddProvider}
-            addedProviderCode={showAddedNotice ? addedProviderCode : undefined}
+            addedProviderCodes={showAddedNotice ? addedProviderCodes : undefined}
             onAddProviderClick={() => setShowAddProviderModal(true)}
             onAddRegionsClick={() => setShowEditResilienceAndRegionsModal(true)}
-            onDismissNotice={() => setAddedProviderCode(undefined)}
+            onDismissNotice={() => setAddedProviderCodes([])}
           />
         </Box>
       )}
@@ -281,7 +285,7 @@ export const PlacementTab = () => {
           universeUuid={universeUuid}
           primaryCluster={primaryCluster}
           attachedCodes={infraProviders.map((provider) => provider.code)}
-          onProvidersAdded={(codes) => setAddedProviderCode(codes[0])}
+          onProvidersAdded={setAddedProviderCodes}
         />
       ) : null}
       <ClusterInstanceCard

@@ -22,8 +22,8 @@ interface InfrastructureProviderBannerProps {
   universeUuid?: string;
   providers: InfraProviderTagData[];
   canAddProvider: boolean;
-  /** Cloud code of a provider added in this session. Shows the notice until dismissed. */
-  addedProviderCode?: string;
+  /** Cloud codes of providers added in this session. Shows the notice until dismissed. */
+  addedProviderCodes?: string[];
   onAddProviderClick: () => void;
   onAddRegionsClick: () => void;
   onDismissNotice: () => void;
@@ -67,7 +67,7 @@ export const InfrastructureProviderBanner: FC<InfrastructureProviderBannerProps>
   universeUuid,
   providers,
   canAddProvider,
-  addedProviderCode,
+  addedProviderCodes,
   onAddProviderClick,
   onAddRegionsClick,
   onDismissNotice
@@ -142,7 +142,7 @@ export const InfrastructureProviderBanner: FC<InfrastructureProviderBannerProps>
         ) : null}
       </Box>
 
-      {addedProviderCode ? (
+      {addedProviderCodes?.length ? (
         <Box
           data-testid="infra-provider-added-notice"
           sx={{
@@ -167,14 +167,17 @@ export const InfrastructureProviderBanner: FC<InfrastructureProviderBannerProps>
                 p: '6px',
                 bgcolor: 'common.white',
                 border: '1px solid #E9EEF2',
+                gap: '4px',
                 borderRadius: '100px',
                 flexShrink: 0
               }}
             >
-              <CloudIconBox code={addedProviderCode} size={16} />
+              {addedProviderCodes.map((code) => (
+                <CloudIconBox key={code} code={code} size={16} />
+              ))}
             </Box>
             <Typography sx={{ fontSize: '13px', lineHeight: '16px', color: '#0B1117' }}>
-              <strong>{t('newProviderAdded')}</strong>{' '}
+              <strong>{t('newProviderAdded', { count: addedProviderCodes.length })}</strong>{' '}
               <Link
                 component="button"
                 type="button"
@@ -183,7 +186,8 @@ export const InfrastructureProviderBanner: FC<InfrastructureProviderBannerProps>
               >
                 {t('addRegions')}
               </Link>{' '}
-              {t('addRegionsWithProvider')} <strong>{t('advancedPlacementOptions')}</strong>.
+              {t('addRegionsWithProvider', { count: addedProviderCodes.length })}{' '}
+              <strong>{t('advancedPlacementOptions')}</strong>.
             </Typography>
           </Box>
           <Box

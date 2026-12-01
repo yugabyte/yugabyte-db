@@ -89,7 +89,7 @@ describe('AddInfrastructureProviderModal', () => {
     ];
   });
 
-  it('shows providers already in use as disabled with an In use tag', async () => {
+  it('shows attached providers as disabled with an Attached tag', async () => {
     renderModal();
     expect(await screen.findByText('Azure')).toBeInTheDocument();
     expect(card('aws')).toHaveAttribute('aria-disabled', 'true');
