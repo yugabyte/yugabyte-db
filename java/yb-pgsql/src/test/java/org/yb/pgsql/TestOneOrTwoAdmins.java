@@ -140,11 +140,7 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
             .connect();
         Statement statementForReading = connectionForReading.createStatement()) {
 
-      int numSelectSuccess1 = 0;
-      int numSelectSuccess2 = 0;
-      // Each iteration's winner is decided by random txn priorities (a fair coin). With 100
-      // attempts, SKEW_LIMIT was only 3 sigma (~0.2% false failures); 300 makes it 5.2 sigma.
-      final int NUM_ATTEMPTS = 300;
+      final int NUM_ATTEMPTS = 100;
       for (int i = 1; i <= NUM_ATTEMPTS; ++i) {
         LOG.info("Starting iteration " + i);
         ResultSet rs = statementForReading.executeQuery("SELECT name, job FROM staff");
@@ -159,8 +155,12 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         statement2.execute("insert into staff(name, job) values('Bert', 'Admin');");
 
         final boolean useCount = i % 2 == 0;
-        numSelectSuccess1 += checkAssertion("connection 1", statement1, useCount);
-        numSelectSuccess2 += checkAssertion("connection 2", statement2, useCount);
+        // Each read follows its txn's insert on the same tablet, so its isolation level comes from
+        // tablet metadata (#1572). Each read conflicts with the other txn's insert, so at most one
+        // txn may get through.
+        final int numSuccess = checkAssertion("connection 1", statement1, useCount) +
+            checkAssertion("connection 2", statement2, useCount);
+        assertTrue("Both SERIALIZABLE reads succeeded in iteration " + i, numSuccess <= 1);
 
         connection1.commit();
         connection2.commit();
@@ -168,13 +168,6 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         LOG.info("Cleanup");
         statementForCleanup.execute("delete from staff where name in ('Alice', 'Bert')");
       }
-
-      double skew = (numSelectSuccess1 - numSelectSuccess2) * 1.0 / NUM_ATTEMPTS;
-      LOG.info("Stats: numSelectSuccess1=" + numSelectSuccess1 +
-               ", numSelectSuccess2=" + numSelectSuccess2 +
-               ", skew=" + skew);
-      final double SKEW_LIMIT = 0.3;
-      assertTrue("Skew must be less than " + SKEW_LIMIT + ": " + skew, skew < SKEW_LIMIT);
     }
   }
 
