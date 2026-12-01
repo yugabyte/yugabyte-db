@@ -33,7 +33,6 @@
 DECLARE_bool(TEST_disable_wal_retention_time);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
-DECLARE_bool(ysql_yb_enable_listen_notify);
 
 namespace yb {
 namespace cdc {
@@ -42,9 +41,6 @@ class CDCSDKConsumptionConsistentChangesTest : public CDCSDKYsqlTest {
  public:
   void SetUp() override {
     CDCSDKYsqlTest::SetUp();
-    // The VWAL streams the bootstrap's DDL from the catalog tablet if it lands after stream
-    // creation, and these tests assert exact records and transaction ids.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_cdcsdk_setting_get_changes_response_byte_limit) = true;
@@ -6329,9 +6325,6 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPubRefreshStreamsWorkFineAfte
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
       false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) = 5;
-  // Set this to avoid destruction of VWALs due to them being classifed as expired sessions.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_complete_expired_pg_sessions_shutdown_ms) =
-      100 * 1000;
 
   google::SetVLOGLevel("cdcsdk_virtual_wal", 3);
   ASSERT_OK(SetUpWithParams(
@@ -6348,6 +6341,12 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPubRefreshStreamsWorkFineAfte
 
   // Create a pub refresh slot.
   auto pub_refresh_slot = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  // Set this to avoid destruction of VWALs due to them being classifed as expired sessions. The
+  // delay runs in a tserver scheduler task once any PG session closes, and a DDL issued while it
+  // sleeps expires, so set it only after the DDLs above.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_delay_before_complete_expired_pg_sessions_shutdown_ms) =
+      100 * 1000;
 
   // Set the flag ysql_yb_enable_implicit_dynamic_tables_logical_replication to true. This simulates
   // an upgrade.

@@ -33,6 +33,7 @@
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_ddl.proxy.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_replication.proxy.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog_initialization.h"
@@ -59,6 +60,9 @@ using std::string;
 DECLARE_bool(ysql_enable_pack_full_row_update);
 DECLARE_string(pgsql_proxy_bind_address);
 DECLARE_bool(cdc_enable_implicit_checkpointing);
+DECLARE_bool(ysql_yb_enable_listen_notify);
+DECLARE_bool(ysql_yb_enable_replication_commands);
+DECLARE_uint64(TEST_pg_auth_key);
 
 namespace yb {
 using client::YBClient;
@@ -139,6 +143,12 @@ Status CDCSDKTestBase::SetUpWithParams(
   // Set max_replication_slots to a large value so that we don't run out of them during tests and
   // don't have to do cleanups after every test case.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_replication_slots) = 500;
+  // All tservers share the one PG, so whichever tserver the master leader picks can run the
+  // LISTEN/NOTIFY bootstrap. Each tserver overwrites the "postgres" auth key as it starts, so
+  // force an identical key, as XClusterYsqlTestBase::InitFlags does.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pg_auth_key) =
+      RandomUniformInt<uint64_t>(1, std::numeric_limits<uint64_t>::max());
+  set_pgsql_proxy_bind_address = true;
 
   MiniClusterOptions opts;
   opts.num_masters = num_masters;
@@ -185,6 +195,13 @@ Status CDCSDKTestBase::SetUpWithParams(
   }
 
   cdc_proxy_ = GetCdcProxy();
+
+  // The bootstrap creates a publication, which fails while replication commands are off.
+  if (FLAGS_ysql_yb_enable_listen_notify && FLAGS_ysql_yb_enable_replication_commands) {
+    // The bootstrap's DDL is streamed from the catalog tablet if it lands after stream creation.
+    RETURN_NOT_OK(pgwrapper::WaitForListenNotifyBootstrap(
+        [this] { return test_cluster_.ConnectToDB(master::kYbSystemDbName); }));
+  }
 
   LOG(INFO) << "Cluster created successfully for CDCSDK";
   return Status::OK();
