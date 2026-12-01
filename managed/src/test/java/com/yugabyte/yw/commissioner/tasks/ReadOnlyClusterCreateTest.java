@@ -443,6 +443,22 @@ public class ReadOnlyClusterCreateTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testCreateReadReplicaOnFederatedUniverseConfiguresItsNodes()
+      throws InterruptedException {
+    defaultUniverse = enableFederatedIam(defaultUniverse);
+    UniverseConfigureTaskParams taskParams = readReplicaParams();
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.creatingUser = defaultUser;
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.ReadOnlyClusterCreate, taskParams));
+    assertEquals(Success, taskInfo.getTaskState());
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    UUID readReplica = universe.getUniverseDetails().getReadOnlyClusters().get(0).uuid;
+    assertEquals(
+        sortedNodeNames(universe.getNodesInCluster(readReplica)), federatedNodeNames(taskInfo));
+  }
+
+  @Test
   public void testClusterCreateFailure() {
     UniverseDefinitionTaskParams univUTP =
         Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails();

@@ -41,6 +41,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.CallHome;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.DefaultExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.ExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.TaskExecutor;
@@ -122,6 +123,7 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
@@ -129,12 +131,14 @@ import com.yugabyte.yw.models.TaskInfo.State;
 import com.yugabyte.yw.models.TelemetryProvider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.YugawareProperty;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.UniverseMetricsExporterConfig;
+import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.telemetry.DataDogConfig;
 import com.yugabyte.yw.models.helpers.telemetry.ProviderType;
 import io.prometheus.metrics.core.metrics.Gauge;
@@ -290,6 +294,41 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
       Mockito.mock(CapacityReservationMetrics.class);
 
   /** An upgraded node-agent, as the OTEL install payload requires. */
+  /** Gives defaultProvider (AWS) a GCS federation target and marks the universe configured. */
+  protected Universe enableFederatedIam(Universe universe) {
+    if (defaultProvider.getDetails().getCloudInfo() == null) {
+      defaultProvider.getDetails().setCloudInfo(new ProviderDetails.CloudInfo());
+    }
+    if (defaultProvider.getDetails().getCloudInfo().aws == null) {
+      defaultProvider.getDetails().getCloudInfo().aws = new AWSCloudInfo();
+    }
+    defaultProvider.getDetails().getCloudInfo().aws.enableFederatedIam = true;
+    defaultProvider.getDetails().getCloudInfo().aws.crossCloudFederationTargets =
+        Collections.singletonList(
+            CrossCloudFederationTarget.of(
+                CloudType.gcp,
+                "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p"
+                    + "/providers/aws",
+                null));
+    defaultProvider.save();
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getUniverseDetails().getPrimaryCluster().userIntent.setFederationConfigured(true));
+  }
+
+  /** The sorted names of the nodes a task ran ManageCloudFederation on. */
+  protected static List<String> federatedNodeNames(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .filter(t -> t.getTaskType() == TaskType.ManageCloudFederation)
+        .map(t -> t.getTaskParams().get("nodeName").asText())
+        .sorted()
+        .collect(Collectors.toList());
+  }
+
+  protected static List<String> sortedNodeNames(Collection<NodeDetails> nodes) {
+    return nodes.stream().map(n -> n.nodeName).sorted().collect(Collectors.toList());
+  }
+
   protected static NodeAgent upgradedNodeAgent(String ip) {
     NodeAgent nodeAgent = new NodeAgent();
     nodeAgent.setUuid(UUID.randomUUID());
