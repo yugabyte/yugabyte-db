@@ -111,18 +111,33 @@ public class KubernetesWaitForPodTest extends SubTaskBaseTest {
     assertEquals(DEFAULT_POLLS - 1, task.waits);
   }
 
-  @Test
-  public void testConfiguredTimeoutSetsPolls() {
+  private void assertNeverReadyPolls(String timeout, int polls) {
     app.injector()
         .instanceOf(SettableRuntimeConfigFactory.class)
         .forUniverse(universe)
-        .setValue(UniverseConfKeys.k8sWaitForPodTimeout.getKey(), "30s");
+        .setValue(UniverseConfKeys.k8sWaitForPodTimeout.getKey(), timeout);
     when(mockKubernetesManager.getPodObject(any(), anyString(), anyString()))
         .thenReturn(pod(false));
     RuntimeException e = assertThrows(RuntimeException.class, () -> task.run());
-    assertTrue(e.getMessage(), e.getMessage().contains("not ready after 30 s"));
-    verify(mockKubernetesManager, times(4)).getPodObject(any(), anyString(), anyString());
-    assertEquals(3, task.waits);
+    assertTrue(e.getMessage(), e.getMessage().contains("not ready after " + timeout));
+    verify(mockKubernetesManager, times(polls)).getPodObject(any(), anyString(), anyString());
+    assertEquals(polls - 1, task.waits);
+  }
+
+  @Test
+  public void testConfiguredTimeoutSetsPolls() {
+    assertNeverReadyPolls("30 s", 4);
+  }
+
+  // A timeout that is not a multiple of the poll interval rounds up, never down.
+  @Test
+  public void testTimeoutRoundsUpToNextPoll() {
+    assertNeverReadyPolls("25 s", 4);
+  }
+
+  @Test
+  public void testTimeoutUnderPollIntervalWaitsOnce() {
+    assertNeverReadyPolls("5 s", 2);
   }
 
   @Test

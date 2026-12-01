@@ -88,9 +88,12 @@ public class KubernetesWaitForPod extends AbstractTaskBase {
             confGetter.getConfForScope(
                 Universe.getOrBadRequest(taskParams().universeUUID),
                 UniverseConfKeys.k8sWaitForPodTimeout);
-        // Poll at 0, SLEEP_TIME, ... up to the timeout, so the last poll lands on the deadline.
+        // Poll at 0, SLEEP_TIME, ... until a poll at or after the timeout, so the wait is never
+        // shorter than the timeout.
         boolean podReady = false;
-        for (long i = 0; i <= timeout.getSeconds() / SLEEP_TIME && !podReady; i++) {
+        for (long i = 0;
+            i <= (timeout.getSeconds() + SLEEP_TIME - 1) / SLEEP_TIME && !podReady;
+            i++) {
           if (i > 0) {
             waitFor(Duration.ofSeconds(getSleepMultiplier() * SLEEP_TIME));
           }
