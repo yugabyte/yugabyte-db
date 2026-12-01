@@ -38,6 +38,10 @@ using namespace std::literals;
 
 DEFINE_test_flag(bool, stuck_add_tablet_to_table_task_enabled, false, "description");
 
+DEFINE_test_flag(string, stuck_add_table_to_tablet_id, "",
+    "Tablet ID for which AddTableToTablet tasks get stuck, as with "
+    "TEST_stuck_add_tablet_to_table_task_enabled.");
+
 DEFINE_test_flag(bool, fail_async_delete_replica_task, false,
                  "When set, transition all delete replica tasks to a failed state.");
 
@@ -559,6 +563,9 @@ bool AsyncDeleteReplica::RetryTaskAfterRPCFailure(const Status& status) {
 // ============================================================================
 void AsyncAlterTable::HandleResponse(int attempt) {
   ADOPT_WAIT_STATE(wait_state_);
+  // Before the task can complete: a dispatcher waiting on the batch tracker may read the master's
+  // clock as soon as it does, and that clock must include this tablet's time.
+  server::UpdateClock(resp_, master_->clock());
   if (PREDICT_FALSE(FLAGS_TEST_slowdown_alter_table_rpcs_ms > 0)) {
     VLOG_WITH_PREFIX(1) << "Sleeping for " << tablet_->tablet_id()
                         << FLAGS_TEST_slowdown_alter_table_rpcs_ms
@@ -588,7 +595,8 @@ void AsyncAlterTable::HandleResponse(int attempt) {
     // done before transitioning to complete state.
     // If there is an error while populating the cdc_state table, it can be ignored here
     // as it will be handled in CatalogManager::CreateNewXReplStream
-    if (cdc_sdk_stream_id_) {
+    if (cdc_sdk_stream_id_ &&
+        (!cdc_alter_batch_tracker_ || cdc_alter_batch_tracker_->UpdatesCdcState(table()->id()))) {
       auto sync_point_tablet = tablet_id();
       TEST_SYNC_POINT_CALLBACK("AsyncAlterTable::CDCSDKCreateStream", &sync_point_tablet);
 
@@ -613,8 +621,6 @@ void AsyncAlterTable::HandleResponse(int attempt) {
     VLOG_WITH_PREFIX(1)
         << "TS " << permanent_uuid() << " completed: for version " << schema_version_;
   }
-
-  server::UpdateClock(resp_, master_->clock());
 
   if (state() == MonitoredTaskState::kComplete) {
     // TODO: proper error handling here. Not critical, since TSHeartbeat will retry on failure.
@@ -1202,8 +1208,8 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
   }
   if (!*tablets_running_result) {
     // A vector index shares the indexed table's tablets, which may include split children the
-    // master has not yet seen RUNNING. Wait for them without resending the RPC to the tablets
-    // that already applied it.
+    // master has not yet seen RUNNING. Wait for them without resending the RPC: the tablet has
+    // added the table already and could be gone by now (a split parent).
     LOG_WITH_PREFIX(INFO) << "Not all tablets are running yet, waiting before promoting table";
     table_added_ = true;
     TransitionToWaitingState(MonitoredTaskState::kRunning);
@@ -1230,7 +1236,8 @@ Status AsyncAddTableToTablet::PickReplica() {
 }
 
 bool AsyncAddTableToTablet::SendRequest(int attempt) {
-  if (PREDICT_FALSE(FLAGS_TEST_stuck_add_tablet_to_table_task_enabled)) {
+  if (PREDICT_FALSE(FLAGS_TEST_stuck_add_tablet_to_table_task_enabled) ||
+      PREDICT_FALSE(tablet_id_ == FLAGS_TEST_stuck_add_table_to_tablet_id)) {
     LOG_WITH_FUNC(WARNING) << "Causing the task to get stuck";
     return true;
   }

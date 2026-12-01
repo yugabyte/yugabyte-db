@@ -748,8 +748,8 @@ templates:
     name: Health check not running
     description: No health check of the universe has completed for several health check intervals,
       so the alerts based on health check results can't fire for it
-    queryTemplate: (time() - ybp_health_check_last_completed_time{universe_uuid="__universeUuid__"})
-      / scalar(clamp_min(max(ybp_health_check_interval), 300))
+    queryTemplate: (time() - ybp_health_check_last_completed_time_sec{universe_uuid="__universeUuid__"})
+      / scalar(clamp_min(max(ybp_health_check_interval_sec), 300))
       {{ query_condition }} {{ query_threshold }}
     createForNewCustomer: true
     defaultThresholdMap:
@@ -769,8 +769,8 @@ templates:
     name: YBA scheduler not running
     description: A YBA scheduler has not completed a run for several of its intervals, so the
       background job it runs is stalled
-    queryTemplate: (time() - ybp_scheduler_last_ok_time)
-      / on (scheduler_name) clamp_min(ybp_scheduler_interval, 300)
+    queryTemplate: (time() - ybp_scheduler_last_ok_time_sec)
+      / on (scheduler_name) clamp_min(ybp_scheduler_interval_sec, 300)
       {{ query_condition }} {{ query_threshold }}
     createForNewCustomer: true
     defaultThresholdMap:

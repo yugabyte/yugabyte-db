@@ -33,6 +33,7 @@
 #include "yb/util/math_util.h"
 #include "yb/util/monotime.h"
 #include "yb/util/strongly_typed_bool.h"
+#include "yb/util/strongly_typed_string.h"
 
 namespace yb {
 
@@ -148,6 +149,13 @@ YB_STRONGLY_TYPED_BOOL(IncludeHidden);
 
 YB_STRONGLY_TYPED_BOOL(IncludeDeleted);
 YB_STRONGLY_TYPED_BOOL(IsSystemObject);
+
+// Whether CDC retention barrier setup sends its AlterTable RPCs through the throttler set by
+// max_concurrent_alter_table_rpcs.
+YB_STRONGLY_TYPED_BOOL(UseAlterTableThrottler);
+
+// A publication within its database, built by CdcsdkPublicationDdlStateInfo::MakeId.
+YB_STRONGLY_TYPED_STRING(CdcsdkPublicationId);
 
 
 YB_DEFINE_ENUM(CollectFlag,
