@@ -781,7 +781,12 @@ public class SupportBundleUtil {
       try {
         if (Files.exists(targetFile)) {
           if (!skipUntar) {
-            File unZippedFile = null;
+            String archiveName = targetFile.getFileName().toString();
+            // Where unGzip writes the tar. It stays there, partly written, if unGzip throws.
+            File unZippedFile =
+                new File(
+                    bundlePath.toAbsolutePath().toString(),
+                    archiveName.substring(0, archiveName.length() - 3));
             try {
               unZippedFile =
                   com.yugabyte.yw.common.utils.FileUtils.unGzip(
@@ -794,9 +799,7 @@ public class SupportBundleUtil {
               // A failed extraction leaves the archives and part of the files in the bundle: drop
               // the archives, whose server.conf is unredacted, and redact what was extracted.
               dropArchive(targetFile);
-              if (unZippedFile != null) {
-                dropArchive(unZippedFile.toPath());
-              }
+              dropArchive(unZippedFile.toPath());
               redactSensitiveFilesInBundle(bundlePath.toAbsolutePath().toString(), universe);
             }
           }
@@ -1199,7 +1202,9 @@ public class SupportBundleUtil {
       Files.deleteIfExists(archive);
     } catch (Exception e) {
       log.error("Failed to delete {}; withholding it.", archive, e);
-      withholdFile(archive);
+      if (!withholdFile(archive)) {
+        deleteFromBundle(archive.getParent().toFile());
+      }
     }
   }
 

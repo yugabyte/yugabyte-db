@@ -823,9 +823,7 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     assertTrue(content, content.startsWith("Contents withheld"));
   }
 
-  @Test
-  public void testFailedExtractionLeavesNoUnredactedServerConf() throws IOException {
-    // A tar whose second server.conf is cut short, so unTar throws after writing the first.
+  private static byte[] serverConfTar() throws IOException {
     ByteArrayOutputStream tar = new ByteArrayOutputStream();
     try (TarArchiveOutputStream out = new TarArchiveOutputStream(tar)) {
       for (String name : List.of("master", "tserver")) {
@@ -837,14 +835,24 @@ public class SupportBundleUtilTest extends FakeDBApplication {
         out.closeArchiveEntry();
       }
     }
-    // Header and data of the first entry, then the second header and part of its data.
-    byte[] truncated = Arrays.copyOf(tar.toByteArray(), 512 * 3 + 20);
+    return tar.toByteArray();
+  }
+
+  private static byte[] gzip(byte[] data) throws IOException {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (OutputStream gz = new GZIPOutputStream(bytes)) {
+      gz.write(data);
+    }
+    return bytes.toByteArray();
+  }
+
+  // Runs the GFlags download on the given .tar.gz bytes, with server.conf redaction failing, and
+  // checks that neither archive is left and no file in the bundle holds a secret.
+  private Path extractIntoBundle(byte[] tarGz) throws IOException {
     Path bundleDir = overriddenConfigTestDir.resolve("bundle");
     Files.createDirectories(bundleDir);
     Path archive = bundleDir.resolve("GFlags.tar.gz");
-    try (OutputStream gz = new GZIPOutputStream(Files.newOutputStream(archive))) {
-      gz.write(truncated);
-    }
+    Files.write(archive, tarGz);
     Customer customer = ModelFactory.testCustomer("ex", "extract-fail-co");
     Universe universe = ModelFactory.createUniverse("extract-fail-universe", customer.getId());
     UniverseInfoHandler universeInfoHandler = Mockito.mock(UniverseInfoHandler.class);
@@ -869,14 +877,29 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     }
     assertFalse(Files.exists(archive));
     assertFalse(Files.exists(bundleDir.resolve("GFlags.tar")));
-    Path masterConf = bundleDir.resolve("node-1/master/conf/server.conf");
-    assertTrue(Files.exists(masterConf));
     try (Stream<Path> files = Files.walk(bundleDir)) {
       for (Path file : files.filter(Files::isRegularFile).toList()) {
         String content = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
         assertFalse(file + ": " + content, content.contains("dummy-"));
       }
     }
+    return bundleDir;
+  }
+
+  @Test
+  public void testFailedUnTarLeavesNoUnredactedServerConf() throws IOException {
+    // The first entry, then the second header and part of its data: unTar throws after writing
+    // the master server.conf.
+    byte[] truncatedTar = Arrays.copyOf(serverConfTar(), 512 * 3 + 20);
+    Path bundleDir = extractIntoBundle(gzip(truncatedTar));
+    assertTrue(Files.exists(bundleDir.resolve("node-1/master/conf/server.conf")));
+  }
+
+  @Test
+  public void testFailedUnGzipLeavesNoUnredactedServerConf() throws IOException {
+    // A download cut short: unGzip throws after writing part of the plain tar.
+    byte[] tarGz = gzip(serverConfTar());
+    extractIntoBundle(Arrays.copyOf(tarGz, tarGz.length / 2));
   }
 
   @Test
