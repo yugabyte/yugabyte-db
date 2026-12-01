@@ -3489,7 +3489,7 @@ void DBImpl::SchedulePendingFlush(ColumnFamilyData* cfd, FlushReason reason) {
   if (!cfd->pending_flush() && cfd->imm()->IsFlushPending()) {
     if (!db_options_.listeners.empty()) {
       auto largest_frontier =
-          cfd->imm()->GetFrontier({}, yb::storage::UpdateUserValueType::kLargest);
+          cfd->imm()->GetFrontier({}, UpdateUserValueType::kLargest);
       for (auto listener : db_options_.listeners) {
         listener->OnFlushScheduled(this, largest_frontier.get());
       }

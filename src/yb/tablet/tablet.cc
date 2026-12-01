@@ -602,7 +602,7 @@ class Tablet::RocksDbListener : public rocksdb::EventListener {
   RocksDbListener(Tablet& tablet, const std::string& log_prefix)
       : tablet_(tablet), log_prefix_(log_prefix) {}
 
-  void OnFlushScheduled(rocksdb::DB*, const storage::UserFrontier* largest_frontier) override {
+  void OnFlushScheduled(rocksdb::DB*, const rocksdb::UserFrontier* largest_frontier) override {
     // WalState starts the WAL fsync if needed, so the flush filter usually finds the memtables
     // durable on the first attempt.
     if (largest_frontier) {

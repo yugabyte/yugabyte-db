@@ -25,10 +25,9 @@
 #include <vector>
 
 #include "yb/rocksdb/compaction_job_stats.h"
+#include "yb/rocksdb/rocksdb_fwd.h"
 #include "yb/rocksdb/status.h"
 #include "yb/rocksdb/table_properties.h"
-
-#include "yb/storage/storage_fwd.h"
 
 #include "yb/util/enums.h"
 
@@ -325,7 +324,7 @@ class EventListener {
   // Note that the this function must be implemented in a way such that
   // it should not run for an extended period of time before the function
   // returns.  Otherwise, RocksDB may be blocked.
-  virtual void OnFlushScheduled(DB* db, const yb::storage::UserFrontier* largest_frontier) {}
+  virtual void OnFlushScheduled(DB* db, const UserFrontier* largest_frontier) {}
 
   // A call-back function to RocksDB which will be called whenever a
   // registered RocksDB flushes a file.  The default implementation is
