@@ -309,8 +309,9 @@ typedef struct QueueBackendStatus
 	QueuePosition pos;			/* backend has read queue up to here */
 	bool		wakeupPending;	/* signal sent to backend, not yet processed */
 	bool		isAdvancing;	/* backend is advancing its position */
-	bool		ybNeedsChannelPurge;	/* YB: a killed listener left
-										 * globalChannelTable entries */
+
+	/* YB fields */
+	bool		ybNeedsChannelPurge;	/* stale globalChannelTable entries */
 } QueueBackendStatus;
 
 /*
@@ -384,6 +385,8 @@ const ShmemCallbacks AsyncShmemCallbacks = {
 #define QUEUE_BACKEND_POS(i)		(asyncQueueControl->backend[i].pos)
 #define QUEUE_BACKEND_WAKEUP_PENDING(i)	(asyncQueueControl->backend[i].wakeupPending)
 #define QUEUE_BACKEND_IS_ADVANCING(i)	(asyncQueueControl->backend[i].isAdvancing)
+
+/* YB macros */
 #define QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(i) \
 	(asyncQueueControl->backend[i].ybNeedsChannelPurge)
 
@@ -1111,6 +1114,8 @@ AsyncShmemInit(void *arg)
 		SET_QUEUE_POS(QUEUE_BACKEND_POS(i), 0, 0);
 		QUEUE_BACKEND_WAKEUP_PENDING(i) = false;
 		QUEUE_BACKEND_IS_ADVANCING(i) = false;
+
+		/* YB */
 		QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(i) = false;
 	}
 
@@ -2243,61 +2248,6 @@ CleanupListenersOnExit(void)
 		}
 	}
 	dshash_seq_term(&status);
-}
-
-/*
- * YB: remove the globalChannelTable entries a killed listener left for
- * MyProcNumber. The postmaster cannot attach to DSA, so it only flags the
- * slot; the slot's next listener purges here, else it inherits the
- * listening=true entries and skips ybOnListenCommit() for those channels.
- *
- * If the slot's later backends never LISTEN, the entries stay until restart.
- * That is harmless: SignalBackends() skips them, and a slot holds at most
- * one killed listener's entries.
- *
- * Derived from CleanupListenersOnExit(), but covers every database.
- */
-static void
-ybRemoveStaleListenerEntries(void)
-{
-	dshash_seq_status status;
-	GlobalChannelEntry *entry;
-	bool		needsPurge;
-
-	/* A backend may read and update its own slot under a shared lock. */
-	LWLockAcquire(NotifyQueueLock, LW_SHARED);
-	needsPurge = QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber);
-	LWLockRelease(NotifyQueueLock);
-	if (!needsPurge)
-		return;
-
-	dshash_seq_init(&status, globalChannelTable, true);
-	while ((entry = dshash_seq_next(&status)) != NULL)
-	{
-		ListenerEntry *listeners = (ListenerEntry *)
-			dsa_get_address(globalChannelDSA, entry->listenersArray);
-
-		for (int i = 0; i < entry->numListeners; i++)
-		{
-			if (listeners[i].procNo != MyProcNumber)
-				continue;
-			entry->numListeners--;
-			if (i < entry->numListeners)
-				memmove(&listeners[i], &listeners[i + 1],
-						sizeof(ListenerEntry) * (entry->numListeners - i));
-			if (entry->numListeners == 0)
-			{
-				dsa_free(globalChannelDSA, entry->listenersArray);
-				dshash_delete_current(&status);
-			}
-			break;
-		}
-	}
-	dshash_seq_term(&status);
-
-	LWLockAcquire(NotifyQueueLock, LW_SHARED);
-	QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber) = false;
-	LWLockRelease(NotifyQueueLock);
 }
 
 /*
@@ -4796,6 +4746,61 @@ ybOnListenCommit(const char *channel)
 		elog(LOG, "Incrementing sticky object count for LISTEN %s", channel);
 		increment_sticky_object_count();
 	}
+}
+
+/*
+ * Remove the globalChannelTable entries a killed listener left for
+ * MyProcNumber. The postmaster cannot attach to DSA, so it only flags the
+ * slot; the slot's next listener purges here, else it inherits the
+ * listening=true entries and skips ybOnListenCommit() for those channels.
+ *
+ * If the slot's later backends never LISTEN, the entries stay until restart.
+ * That is harmless: SignalBackends() skips them, and a slot holds at most
+ * one killed listener's entries.
+ *
+ * Derived from CleanupListenersOnExit(), but covers every database.
+ */
+static void
+ybRemoveStaleListenerEntries(void)
+{
+	dshash_seq_status status;
+	GlobalChannelEntry *entry;
+	bool		needsPurge;
+
+	/* A backend may read and update its own slot under a shared lock. */
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	needsPurge = QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber);
+	LWLockRelease(NotifyQueueLock);
+	if (!needsPurge)
+		return;
+
+	dshash_seq_init(&status, globalChannelTable, true);
+	while ((entry = dshash_seq_next(&status)) != NULL)
+	{
+		ListenerEntry *listeners = (ListenerEntry *)
+			dsa_get_address(globalChannelDSA, entry->listenersArray);
+
+		for (int i = 0; i < entry->numListeners; i++)
+		{
+			if (listeners[i].procNo != MyProcNumber)
+				continue;
+			entry->numListeners--;
+			if (i < entry->numListeners)
+				memmove(&listeners[i], &listeners[i + 1],
+						sizeof(ListenerEntry) * (entry->numListeners - i));
+			if (entry->numListeners == 0)
+			{
+				dsa_free(globalChannelDSA, entry->listenersArray);
+				dshash_delete_current(&status);
+			}
+			break;
+		}
+	}
+	dshash_seq_term(&status);
+
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber) = false;
+	LWLockRelease(NotifyQueueLock);
 }
 
 /*
