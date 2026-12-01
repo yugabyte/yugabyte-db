@@ -1674,6 +1674,11 @@ Status AdvisoryLocksUnavailableStatus() {
       PgsqlError(YBPgErrorCode::YB_PG_YB_ADVISORY_LOCKS_UNAVAILABLE));
 }
 
+// Whether to return AdvisoryLocksUnavailableStatus.
+Result<bool> AdvisoryLocksUnavailable(YsqlAdvisoryLocksTable& table) {
+  return !FLAGS_ysql_yb_enable_advisory_locks && !VERIFY_RESULT(table.TableExists());
+}
+
 size_t RenewSignature(UsedReadTime& used_read_time) {
   std::lock_guard guard(used_read_time.lock);
   used_read_time.data.reset();
@@ -3221,12 +3226,10 @@ class PgClientSession::Impl {
       const PgAcquireAdvisoryLockRequestPB& req, PgAcquireAdvisoryLockResponsePB* resp,
       rpc::RpcContext* context) {
     VLOG(2) << "Servicing AcquireAdvisoryLock: " << req.ShortDebugString();
-    if (!FLAGS_ysql_yb_enable_advisory_locks) {
-      if (!VERIFY_RESULT(advisory_locks_table().TableExists())) {
-        return AdvisoryLocksUnavailableStatus();
-      }
-      return STATUS(NotSupported, "advisory locks are disabled");
+    if (VERIFY_RESULT(AdvisoryLocksUnavailable(advisory_locks_table()))) {
+      return AdvisoryLocksUnavailableStatus();
     }
+    SCHECK(FLAGS_ysql_yb_enable_advisory_locks, NotSupported, "advisory locks are disabled");
     const auto deadline = context->GetClientDeadline();
     auto* primary_session_data = &GetSessionData(GetSessionKindBasedOnDDLOptions(
         req.has_options() && req.options().ddl_mode(),
@@ -3284,8 +3287,7 @@ class PgClientSession::Impl {
     VLOG(2) << "Servicing ReleaseAdvisoryLock: " << req.ShortDebugString();
     // Release doesn't require ysql_yb_enable_advisory_locks, so that locks taken before the flag
     // was turned off can still be released.
-    if (!FLAGS_ysql_yb_enable_advisory_locks &&
-        !VERIFY_RESULT(advisory_locks_table().TableExists())) {
+    if (VERIFY_RESULT(AdvisoryLocksUnavailable(advisory_locks_table()))) {
       return AdvisoryLocksUnavailableStatus();
     }
     // Release Advisory lock api is only invoked for session advisory locks.
