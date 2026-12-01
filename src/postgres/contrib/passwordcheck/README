@@ -25,26 +25,26 @@ make installcheck USE_PGXS=1 # Run on existing server
 
 In order to install it, install the library to server, add the following
 parameter value to postgresql.conf and restart server.
-shared_preload_libraries = '$libdir/passwordcheck_extra'
+shared_preload_libraries = '$libdir/passwordcheck'
 
 Features
 --------
 
 This module strengthens the minimum password requirement it should have
 at creation with a user-defined policy:
-- passwordcheck_extra.special_chars, to define a list of special characters
+- passwordcheck.special_chars, to define a list of special characters
   with the password needing at least one. Default is "!@#$%^&*()_+{}|<>?=".
-- passwordcheck_extra.restrict_lower, to enforce the use of at least one
+- passwordcheck.restrict_lower, to enforce the use of at least one
   lower-case character.
-- passwordcheck_extra.restrict_upper, to enforce the use of at least one
+- passwordcheck.restrict_upper, to enforce the use of at least one
   upper-case character.
-- passwordcheck_extra.restrict_numbers, to enforce the use of at least
+- passwordcheck.restrict_numbers, to enforce the use of at least
   one number.
-- passwordcheck_extra.restrict_special, to enforce the use of at least
-  one special character listed in \"passwordcheck_extra.special_chars\".
-- passwordcheck_extra.minimum_length, minimum length of password allowed.
+- passwordcheck.restrict_special, to enforce the use of at least
+  one special character listed in \"passwordcheck.special_chars\".
+- passwordcheck.minimum_length, minimum length of password allowed.
   Default is 8, which likely sucks.
-- passwordcheck_extra.maximum_length, maximum length of password allowed.
+- passwordcheck.maximum_length, maximum length of password allowed.
   Default is 15, which definitely sucks, but it is useful for tests.
 
 YB note:
@@ -57,6 +57,8 @@ The steps followed to replace the plugin are:
 * Choose commit referred below as subsequent commits add support for PG15.
 * Overwrite passwordcheck.c with passwordcheck_extra.c (using cp)
 * Remove all occurrences of "_extra" as the name of the plugin is unchanged.
+  The module's GUCs are therefore passwordcheck.* (not passwordcheck_extra.*),
+  and the module reserves the "passwordcheck" GUC prefix, as upstream does.
 
 Tests from passwordcheck (with some changes) and passwordcheck_extra are also
 run.
