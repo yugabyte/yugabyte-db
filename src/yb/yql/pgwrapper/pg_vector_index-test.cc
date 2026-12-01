@@ -60,6 +60,7 @@ METRIC_DECLARE_histogram(handler_latency_yb_tserver_PgClientService_Perform);
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_bool(enable_load_balancing);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(vector_index_enable_pk_routing);
@@ -2018,6 +2019,8 @@ class PgVectorIndexInsertTasksTest : public PgVectorIndexTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_concurrent_writes) = 1;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_max_insert_tasks) = kMaxInsertTasks;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_heartbeat_metrics_interval_ms) = 100;
+    // Keeps the leader on the tserver whose insert pool the test blocks.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
     PgVectorIndexTestBase::SetUp();
   }
 
@@ -2093,13 +2096,14 @@ class PgVectorIndexInsertTasksTest : public PgVectorIndexTestBase {
     return Status::OK();
   }
 
-  // Memory charged for the vectors queued for insertion on the tablet leader.
-  Result<int64_t> LeaderInsertQueueConsumption() {
+  // Memory charged for the vectors queued for insertion on ts.
+  Result<int64_t> InsertQueueConsumption(tserver::MiniTabletServer& ts) {
     int64_t result = 0;
-    for (const auto& peer : ListTabletPeersWithVectorIndexes(
-             cluster_.get(), ListPeersFilter::kLeaders)) {
-      result += ChildConsumption(
-          VERIFY_RESULT(peer->shared_tablet())->mem_tracker(), "vector_insert_queue");
+    for (const auto& peer : ListTabletPeersWithVectorIndexes(cluster_.get())) {
+      if (peer->permanent_uuid() == ts.server()->permanent_uuid()) {
+        result += ChildConsumption(
+            VERIFY_RESULT(peer->shared_tablet())->mem_tracker(), "vector_insert_queue");
+      }
     }
     return result;
   }
@@ -2190,13 +2194,13 @@ TEST_F(PgVectorIndexInsertTasksTest, LeaderLargeBatch) {
   const size_t batch_size = kMaxInsertTasks * FLAGS_vector_index_task_size;
   ASSERT_OK(InsertBatch(conn, 2, static_cast<int64_t>(batch_size)));
   ASSERT_OK(CheckHeartbeats(*leader));
-  ASSERT_GE(ASSERT_RESULT(LeaderInsertQueueConsumption()),
+  ASSERT_GE(ASSERT_RESULT(InsertQueueConsumption(*leader)),
             static_cast<int64_t>((1 + batch_size) * dimensions_ * sizeof(float)));
 
   unblock->CountDown();
   ASSERT_OK(CheckAllRowsIndexed(1 + batch_size));
-  ASSERT_OK(WaitFor([this]() -> Result<bool> {
-    return VERIFY_RESULT(LeaderInsertQueueConsumption()) == 0;
+  ASSERT_OK(WaitFor([this, leader]() -> Result<bool> {
+    return VERIFY_RESULT(InsertQueueConsumption(*leader)) == 0;
   }, 30s * kTimeMultiplier, "Insert queue memory released"));
 }
 
