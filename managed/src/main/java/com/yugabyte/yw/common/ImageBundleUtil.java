@@ -129,7 +129,7 @@ public class ImageBundleUtil {
   /**
    * Looks up isImageMarketplaceBased for a region of a stored OCI bundle and stores it if the
    * region still has that image and no flag. Unlike a bundle save, never throws: returns null when
-   * the origin can't be determined.
+   * the origin can't be determined, and the looked-up value even if storing it fails.
    */
   @Nullable
   public Boolean lookUpAndStoreImageMarketplaceBased(
@@ -148,18 +148,26 @@ public class ImageBundleUtil {
     if (marketplaceBased == null) {
       return null;
     }
-    // Re-read so that a bundle edit made since the first read is not overwritten.
-    ImageBundle latest = ImageBundle.get(bundle.getUuid());
-    BundleInfo info =
-        latest == null || latest.getDetails() == null || latest.getDetails().getRegions() == null
-            ? null
-            : latest.getDetails().getRegions().get(regionCode);
-    if (info != null
-        && imageId.equals(info.getYbImage())
-        && info.getIsImageMarketplaceBased() == null) {
-      info.setIsImageMarketplaceBased(marketplaceBased);
-      latest.setDetails(latest.getDetails());
-      latest.update();
+    try {
+      // Re-read so that a bundle edit made since the first read is not overwritten.
+      ImageBundle latest = ImageBundle.get(bundle.getUuid());
+      BundleInfo info =
+          latest == null || latest.getDetails() == null || latest.getDetails().getRegions() == null
+              ? null
+              : latest.getDetails().getRegions().get(regionCode);
+      if (info != null
+          && imageId.equals(info.getYbImage())
+          && info.getIsImageMarketplaceBased() == null) {
+        info.setIsImageMarketplaceBased(marketplaceBased);
+        latest.setDetails(latest.getDetails());
+        latest.update();
+      }
+    } catch (RuntimeException e) {
+      log.warn(
+          "Could not store isImageMarketplaceBased for region {} of image bundle {}",
+          regionCode,
+          bundle.getUuid(),
+          e);
     }
     return marketplaceBased;
   }
