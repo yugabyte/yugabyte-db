@@ -62,6 +62,10 @@ class EncryptedRandomAccessFile : public RandomAccessFileWrapper {
     RandomAccessFileWrapper::Readahead(offset + header_size_, length);
   }
 
+  Status InvalidateCache(size_t offset, size_t length) override {
+    return RandomAccessFileWrapper::InvalidateCache(offset + header_size_, length);
+  }
+
   int64_t TEST_GetNumOverflowWorkarounds() {
     return num_overflow_workarounds_.load(std::memory_order_relaxed);
   }
