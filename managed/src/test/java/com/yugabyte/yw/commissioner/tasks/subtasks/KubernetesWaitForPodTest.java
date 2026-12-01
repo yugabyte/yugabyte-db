@@ -119,7 +119,9 @@ public class KubernetesWaitForPodTest extends SubTaskBaseTest {
     when(mockKubernetesManager.getPodObject(any(), anyString(), anyString()))
         .thenReturn(pod(false));
     RuntimeException e = assertThrows(RuntimeException.class, () -> task.run());
-    assertTrue(e.getMessage(), e.getMessage().contains("not ready after " + timeout));
+    // The message reports the time of the last poll: polls are 10 s apart.
+    assertTrue(
+        e.getMessage(), e.getMessage().contains("not ready after " + (polls - 1) * 10 + " s"));
     verify(mockKubernetesManager, times(polls)).getPodObject(any(), anyString(), anyString());
     assertEquals(polls - 1, task.waits);
   }
@@ -138,6 +140,17 @@ public class KubernetesWaitForPodTest extends SubTaskBaseTest {
   @Test
   public void testTimeoutUnderPollIntervalWaitsOnce() {
     assertNeverReadyPolls("5 s", 2);
+  }
+
+  // Sub-second parts of the timeout also round up.
+  @Test
+  public void testSubSecondTimeoutRoundsUp() {
+    assertNeverReadyPolls("500 ms", 2);
+  }
+
+  @Test
+  public void testFractionalSecondsPastPollRoundUp() {
+    assertNeverReadyPolls("10500 ms", 3);
   }
 
   @Test

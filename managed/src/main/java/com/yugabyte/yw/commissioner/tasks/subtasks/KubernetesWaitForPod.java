@@ -90,10 +90,10 @@ public class KubernetesWaitForPod extends AbstractTaskBase {
                 UniverseConfKeys.k8sWaitForPodTimeout);
         // Poll at 0, SLEEP_TIME, ... until a poll at or after the timeout, so the wait is never
         // shorter than the timeout.
+        long sleepMillis = SLEEP_TIME * 1000L;
+        long lastPoll = (timeout.toMillis() + sleepMillis - 1) / sleepMillis;
         boolean podReady = false;
-        for (long i = 0;
-            i <= (timeout.getSeconds() + SLEEP_TIME - 1) / SLEEP_TIME && !podReady;
-            i++) {
+        for (long i = 0; i <= lastPoll && !podReady; i++) {
           if (i > 0) {
             waitFor(Duration.ofSeconds(getSleepMultiplier() * SLEEP_TIME));
           }
@@ -107,7 +107,7 @@ public class KubernetesWaitForPod extends AbstractTaskBase {
           throw new RuntimeException(
               String.format(
                   "Pod %s creation taking too long (not ready after %d s).",
-                  taskParams().podName, timeout.getSeconds()));
+                  taskParams().podName, lastPoll * SLEEP_TIME));
         }
         break;
     }
