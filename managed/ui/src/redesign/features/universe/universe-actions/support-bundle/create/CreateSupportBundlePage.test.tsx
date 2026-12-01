@@ -285,7 +285,7 @@ describe('CreateSupportBundlePage', () => {
             custom_bash_scripts_enabled: false,
             custom_ysql_queries_enabled: false,
             custom_ycql_queries_enabled: false,
-            custom_ybadmin_commands_enabled: false
+            ybadmin_commands_enabled: false
           }),
         { timeout: 2000 }
       );
@@ -301,7 +301,7 @@ describe('CreateSupportBundlePage', () => {
             custom_bash_scripts_enabled: false,
             custom_ysql_queries_enabled: true,
             custom_ycql_queries_enabled: false,
-            custom_ybadmin_commands_enabled: false
+            ybadmin_commands_enabled: false
           }),
         { timeout: 2000 }
       );

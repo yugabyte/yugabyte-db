@@ -21,7 +21,7 @@ export interface CustomCollectionFlags {
   custom_bash_scripts_enabled?: boolean;
   custom_ysql_queries_enabled?: boolean;
   custom_ycql_queries_enabled?: boolean;
-  custom_ybadmin_commands_enabled?: boolean;
+  ybadmin_commands_enabled?: boolean;
 }
 
 export const CUSTOM_COLLECTION_FLAGS: Record<
@@ -31,7 +31,7 @@ export const CUSTOM_COLLECTION_FLAGS: Record<
   [CustomCollectionComponent.BASH_SCRIPTS]: 'custom_bash_scripts_enabled',
   [CustomCollectionComponent.YSQL_QUERIES]: 'custom_ysql_queries_enabled',
   [CustomCollectionComponent.YCQL_QUERIES]: 'custom_ycql_queries_enabled',
-  [CustomCollectionComponent.YB_ADMIN_COMMANDS]: 'custom_ybadmin_commands_enabled'
+  [CustomCollectionComponent.YB_ADMIN_COMMANDS]: 'ybadmin_commands_enabled'
 };
 
 export type SupportBundleSelectableComponent =
