@@ -111,14 +111,16 @@ public class DeleteReplicationOnSource extends XClusterConfigTaskBase {
       try {
         XClusterDeleteOutboundReplicationGroupResponse response;
         if (targetUniverseOptional.isPresent()) {
+          // Compute the addresses outside the fallback below so that only a failure of the RPC
+          // itself is retried without the target master addresses.
+          Set<CommonNet.HostPortPB> targetMasterAddresses =
+              new HashSet<>(
+                  NetUtil.parseStringsAsPB(
+                      targetUniverseOptional
+                          .get()
+                          .getMasterAddresses(
+                              false /* mastersQueryable */, true /* getSecondary */)));
           try {
-            Set<CommonNet.HostPortPB> targetMasterAddresses =
-                new HashSet<>(
-                    NetUtil.parseStringsAsPB(
-                        targetUniverseOptional
-                            .get()
-                            .getMasterAddresses(
-                                false /* mastersQueryable */, true /* getSecondary */)));
             response =
                 client.xClusterDeleteOutboundReplicationGroup(
                     xClusterConfig.getReplicationGroupName(), targetMasterAddresses);
