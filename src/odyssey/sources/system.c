@@ -729,6 +729,9 @@ void od_system_config_reload(od_system_t *system)
 	od_config_reload(&instance->config, &config);
 	/* YB: Update log_debug variable in logger as well */
 	od_logger_set_debug(&instance->logger, config.log_debug);
+	/* YB */
+	yb_od_vlog_configure(instance->config.yb_log_verbosity,
+			     instance->config.yb_log_vmodule);
 	od_hba_reload(hba, &hba_rules);
 
 	pthread_mutex_unlock(&router->rules.mu);

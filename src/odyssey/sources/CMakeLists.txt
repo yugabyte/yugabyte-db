@@ -55,7 +55,8 @@ set(od_src
     hba_reader.c
     hba_rule.c
     yb_auth_passthrough.c
-    yb_oid_entry.c)
+    yb_oid_entry.c
+    yb_vlog.c)
 
 if (PAM_FOUND)
         list(APPEND od_src pam.c)

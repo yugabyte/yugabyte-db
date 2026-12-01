@@ -103,6 +103,8 @@ struct od_config {
 	_Atomic int yb_tcmalloc_gc_interval;
 	_Atomic int yb_backend_drain_timeout_ms;
 	char *yb_data_directory;
+	_Atomic int yb_log_verbosity;
+	char *yb_log_vmodule;
 };
 
 void od_config_init(od_config_t *);

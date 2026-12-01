@@ -1070,6 +1070,10 @@ od_router_status_t od_router_attach(od_router_t *router,
 		 "client_for_router logical client version = %" PRId64,
 		 client_for_router->yb_logical_client_version);
 
+	/* YB */
+	yb_od_vlog(2, &instance->logger, client_for_router, NULL,
+		   "attaching to a server");
+
 	for (;;) {
 		if (route->status == YB_ROUTE_INACTIVE) {
 			od_route_unlock(route);

@@ -17,7 +17,7 @@ typedef struct od_logger od_logger_t;
  * of log_debug, so they never enable (or get enabled by) unrelated
  * od_debug() call sites elsewhere in the codebase.
  */
-typedef enum { OD_LOG, OD_ERROR, OD_DEBUG, OD_FATAL, YB_OD_QUERY, YB_OD_SESSION } od_logger_level_t;
+typedef enum { OD_LOG, OD_ERROR, OD_DEBUG, OD_FATAL, YB_OD_QUERY, YB_OD_SESSION, YB_OD_VLOG } od_logger_level_t;
 
 struct od_logger {
 	od_pid_t *pid;
