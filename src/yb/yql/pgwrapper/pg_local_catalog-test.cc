@@ -50,6 +50,7 @@
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 
@@ -82,6 +83,7 @@ DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_uint64(local_catalog_push_batch_max_bytes);
+DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 
 METRIC_DECLARE_counter(local_catalog_push_bytes);
@@ -791,6 +793,84 @@ TEST_F(PgLocalCatalogPushTest, EmptyReadMidBatchSendsWhatWasRead) {
   }
   ASSERT_EQ(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
   ASSERT_EQ(PushCounter(METRIC_local_catalog_push_cycle_failures), cycle_failures);
+}
+
+// Writes a table comment of about the given size, starting with the marker, in one transaction.
+Status WriteLargeComment(PGConn& conn, const std::string& marker, size_t bytes) {
+  return conn.ExecuteFormat(
+      "COMMENT ON TABLE local_catalog_t IS '$0$1'", marker, std::string(bytes, 'x'));
+}
+
+size_t RecordsBytes(const tserver::PushCatalogChangesRequestPB& push) {
+  size_t bytes = 0;
+  for (const auto& record : push.records()) {
+    bytes += record.ByteSizeLong();
+  }
+  return bytes;
+}
+
+// A copy whose next log entry alone is over the RPC size limit is reseeded rather than sent the
+// entry.
+TEST_F(PgLocalCatalogPushTest, EntryOverRpcLimitIsReseeded) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_t (k INT PRIMARY KEY)"));
+  const auto position = ASSERT_RESULT(SeedCopies());
+  ASSERT_OK(WriteLargeComment(conn, "local_catalog_big", 2_MB));
+  // Log reads must stay under the RPC size limit. A read still returns an entry larger than this.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 512_KB;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_max_message_size) = 1_MB;
+  const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
+  const auto rpc_failures = PushCounter(METRIC_local_catalog_push_rpc_failures);
+
+  const auto result = ASSERT_RESULT(RunCycleUntil([this, reseeds](const auto&) {
+    return PushCounter(METRIC_local_catalog_push_reseeds) > reseeds;
+  }));
+  const auto pushes = LocalCatalogService().TEST_TakeRecordedPushes();
+  ASSERT_FALSE(pushes.empty());
+  ASSERT_FALSE(HasTransactionalRow(RecordsOf(pushes), "local_catalog_big"));
+  const auto& last = pushes.back();
+  ASSERT_TRUE(last.reseed_required()) << last.ShortDebugString();
+  ASSERT_EQ(last.records_size(), 0);
+  ASSERT_GE(OpId::FromPB(last.from_op_id()).index, position.index);
+  ASSERT_GT(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
+  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_rpc_failures), rpc_failures);
+  ASSERT_TRUE(result.caught_up_ts_uuids.empty());
+}
+
+// A batch ends before an entry that would take it over the RPC size limit, and the next batch
+// starts with that entry.
+TEST_F(PgLocalCatalogPushTest, BatchEndsBeforeEntryOverRpcLimit) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_t (k INT PRIMARY KEY)"));
+  const auto from = ASSERT_RESULT(SeedCopies());
+  ASSERT_OK(WriteLargeComment(conn, "local_catalog_big_a", 600_KB));
+  ASSERT_OK(WriteLargeComment(conn, "local_catalog_big_b", 600_KB));
+  // Log reads must stay under the RPC size limit. A read still returns an entry larger than this.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 512_KB;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_max_message_size) = 1_MB;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_batch_max_bytes) = 16_MB;
+  const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
+  const auto rpc_failures = PushCounter(METRIC_local_catalog_push_rpc_failures);
+
+  const auto result = ASSERT_RESULT(RunCycleUntilCaughtUp());
+  const auto pushes = LocalCatalogService().TEST_TakeRecordedPushes();
+  ASSERT_NO_FATALS(CheckBatchChain(pushes, from, result));
+  std::optional<size_t> push_a, push_b;
+  for (size_t i = 0; i != pushes.size(); ++i) {
+    std::vector<RecordPB> records(pushes[i].records().begin(), pushes[i].records().end());
+    if (HasTransactionalRow(records, "local_catalog_big_a")) {
+      push_a = i;
+    }
+    if (HasTransactionalRow(records, "local_catalog_big_b")) {
+      push_b = i;
+    }
+    ASSERT_LE(RecordsBytes(pushes[i]), 1_MB) << "Push " << i;
+  }
+  ASSERT_TRUE(push_a);
+  ASSERT_TRUE(push_b);
+  ASSERT_LT(*push_a, *push_b);
+  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
+  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_rpc_failures), rpc_failures);
 }
 
 // The system catalog log is kept only as long as nothing else needs it.
