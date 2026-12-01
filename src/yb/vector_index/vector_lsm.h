@@ -136,7 +136,7 @@ struct VectorLSMOptions {
   MetricEntityPtr metric_entity;
   size_t block_cache_capacity = 0;
   // Charged with the vectors queued for insertion, until their insert task is done. Can be null.
-  MemTrackerPtr insert_queue_mem_tracker;
+  MemTrackerPtr insert_queue_mem_tracker = nullptr;
 
   // Whether newly created chunks store payloads attached to vectors, see StoreVectorPayload.
   vector_index::StoreVectorPayload store_vector_payload = vector_index::StoreVectorPayload::kFalse;

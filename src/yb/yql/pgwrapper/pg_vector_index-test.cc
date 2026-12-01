@@ -2288,11 +2288,12 @@ class PgVectorIndexInsertTasksColocatedTest : public PgVectorIndexInsertTasksTes
   }
 };
 
-// The leader rejects writes only to the table whose vector index reached the soft limit, not to
-// the other tables of the tablet, and not deletes.
+// The leader rejects only the writes that can queue a vector for the index that reached the soft
+// limit: not writes to the other tables of the tablet, updates of other columns or deletes.
 TEST_F(PgVectorIndexInsertTasksColocatedTest, WriteToTableWithoutVectorIndex) {
   auto conn = ASSERT_RESULT(MakeIndexAndWaitBackfill());
   ASSERT_OK(conn.Execute("CREATE TABLE plain (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE test ADD COLUMN counter INT"));
   // No vector, so the index does not hold it.
   constexpr int kDeletedId = 1000;
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO test VALUES ($0, NULL)", kDeletedId));
@@ -2319,7 +2320,8 @@ TEST_F(PgVectorIndexInsertTasksColocatedTest, WriteToTableWithoutVectorIndex) {
   // A rejected write would be retried until the statement times out.
   ASSERT_OK(conn.ExecuteFormat("SET statement_timeout = '$0s'", 10 * kTimeMultiplier));
   ASSERT_OK(conn.Execute("INSERT INTO plain VALUES (1)"));
-  // A delete takes no insert tasks either.
+  // Neither an update that does not set the vector nor a delete queues a vector.
+  ASSERT_OK(conn.ExecuteFormat("UPDATE test SET counter = 1 WHERE id = $0", kDeletedId));
   ASSERT_OK(conn.ExecuteFormat("DELETE FROM test WHERE id = $0", kDeletedId));
 
   unblock->CountDown();
