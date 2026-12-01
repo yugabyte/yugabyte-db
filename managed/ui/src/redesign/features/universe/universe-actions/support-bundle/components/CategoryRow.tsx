@@ -7,7 +7,7 @@ import InfoSmallIcon from '@app/redesign/assets/approved/info-small.svg';
 
 import { SupportBundleCategoryDef } from '../model/categories';
 
-const { styled, Box, Typography } = mui;
+const { styled, Box, Typography, useTheme } = mui;
 
 const Row = styled(Box)(({ theme }) => ({
   display: 'flex',
@@ -65,6 +65,7 @@ export const CategoryRow = ({
   children
 }: CategoryRowProps) => {
   const { t } = useTranslation('translation', { keyPrefix: 'universeActions.supportBundleV2' });
+  const theme = useTheme();
   const hasSize = checked && sizeBytes !== undefined;
   const sensitiveComponent = category.components.find((def) => def.sensitive);
 
@@ -91,7 +92,15 @@ export const CategoryRow = ({
           }
         >
           <SensitiveTag data-testid={`${dataTestId}-Sensitive`}>
-            <YBTag size="small" color="warning" endIcon={<InfoSmallIcon />}>
+            <YBTag
+              size="small"
+              color="warning"
+              endIcon={<InfoSmallIcon />}
+              customSx={{
+                backgroundColor: theme.palette.warning[100],
+                color: theme.palette.warning[900]
+              }}
+            >
               {t('create.sensitive')}
             </YBTag>
           </SensitiveTag>
