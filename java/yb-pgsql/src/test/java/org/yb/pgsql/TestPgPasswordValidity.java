@@ -17,12 +17,12 @@ import static org.yb.AssertionWrappers.assertEquals;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -97,8 +97,8 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
   }
 
   /**
-   * If the file has an error, setting the password of a role without a setting of its own fails
-   * and writes nothing, instead of using a value the file may not hold.
+   * If the file's errors may hide its value, setting the password of a role without a setting of
+   * its own fails and writes nothing, instead of using a value the file may not hold.
    */
   @Test
   public void testConfigFileError() throws Exception {
@@ -111,24 +111,76 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
     }
 
     // An unknown parameter makes the file unreadable.
-    Map<Path, byte[]> saved = new HashMap<>();
-    for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
-      Path conf = Paths.get(ts.getDataDirPath(), "pg_data", "ysql_pg.conf");
-      saved.put(conf, Files.readAllBytes(conf));
-      Files.write(conf, "yb_no_such_parameter = 1\n".getBytes(), StandardOpenOption.APPEND);
-    }
+    Map<Path, byte[]> saved = rewriteConfigFiles(text -> text + "yb_no_such_parameter = 1\n");
     try (Connection admin = getConnectionBuilder().withUser("pv_err_admin").connect();
          Statement stmt = admin.createStatement()) {
       runInvalidQuery(stmt, "ALTER ROLE pv_err_target PASSWORD 'secret2'",
           "could not read parameter \"yb_password_validity\"");
     } finally {
-      for (Map.Entry<Path, byte[]> entry : saved.entrySet()) {
-        Files.write(entry.getKey(), entry.getValue());
-      }
+      restoreConfigFiles(saved);
+    }
+
+    // The parameter's own line is invalid. The error names the parameter and its line.
+    saved = rewriteConfigFiles(text -> text + "yb_password_validity = -1\n");
+    try (Connection admin = getConnectionBuilder().withUser("pv_err_admin").connect();
+         Statement stmt = admin.createStatement()) {
+      runInvalidQuery(stmt, "ALTER ROLE pv_err_target PASSWORD 'secret2'", true,
+          "could not read parameter \"yb_password_validity\"",
+          "parameter \"yb_password_validity\" in file",
+          "setting could not be applied");
+    } finally {
+      restoreConfigFiles(saved);
     }
 
     try (Statement stmt = connection.createStatement()) {
       assertEquals(before, passwordAndExpiry(stmt, "pv_err_target"));
+    }
+  }
+
+  /**
+   * An invalid value for another parameter can't hide this one's line, so a file without a line for
+   * it gives the default, no expiry.
+   */
+  @Test
+  public void testConfigFileErrorInAnotherParameter() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE ROLE pv_other_admin LOGIN CREATEROLE");
+      stmt.execute("ALTER ROLE pv_other_admin SET yb_password_validity = '10d'");
+      stmt.execute("CREATE ROLE pv_other_target LOGIN");
+    }
+
+    // Drop the file's yb_password_validity line, and name a tablespace that doesn't exist: the
+    // server starts with it, but the check inside a transaction rejects it.
+    Map<Path, byte[]> saved = rewriteConfigFiles(text ->
+        text.replaceAll("(?m)^yb_password_validity.*\n", "")
+            + "default_tablespace = 'pv_no_such_tablespace'\n");
+    try (Connection admin = getConnectionBuilder().withUser("pv_other_admin").connect();
+         Statement stmt = admin.createStatement()) {
+      stmt.execute("ALTER ROLE pv_other_target PASSWORD 'secret'");
+    } finally {
+      restoreConfigFiles(saved);
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      assertEquals("none", expiry(stmt, "pv_other_target"));
+    }
+  }
+
+  /** Rewrites each tserver's ysql_pg.conf with edit, and returns the original contents. */
+  private Map<Path, byte[]> rewriteConfigFiles(UnaryOperator<String> edit) throws Exception {
+    Map<Path, byte[]> saved = new HashMap<>();
+    for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
+      Path conf = Paths.get(ts.getDataDirPath(), "pg_data", "ysql_pg.conf");
+      byte[] contents = Files.readAllBytes(conf);
+      saved.put(conf, contents);
+      Files.write(conf, edit.apply(new String(contents)).getBytes());
+    }
+    return saved;
+  }
+
+  private static void restoreConfigFiles(Map<Path, byte[]> saved) throws Exception {
+    for (Map.Entry<Path, byte[]> entry : saved.entrySet()) {
+      Files.write(entry.getKey(), entry.getValue());
     }
   }
 
