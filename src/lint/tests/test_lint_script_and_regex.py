@@ -11,13 +11,16 @@
 # under the License.
 
 """Tests for build-support/lint.py's script-and-regex runner: a linter script that exits non-zero
-fails the file, with or without findings."""
+fails the file, with or without findings.
+
+Run with `python3 -m pytest src/lint/tests/`.
+"""
 
 import importlib.util
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load(name, path):
@@ -48,7 +51,7 @@ def _codes(msgs):
     return [m.code for m in msgs]
 
 
-def test_findings_with_exit_0_are_reported_as_before(tmp_path):
+def test_findings_with_exit_0_are_reported(tmp_path):
     msgs = _run(tmp_path, "echo 'warning:bad_style:a message:12:x = 1;'\nexit 0")
     assert _codes(msgs) == ["bad_style"]
     assert msgs[0].line == 12
