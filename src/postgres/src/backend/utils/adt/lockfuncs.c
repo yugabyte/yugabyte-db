@@ -78,21 +78,22 @@ HandleStatusIgnoreSkipLocking(YbcStatus status)
 
 /*
  * Handles ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE, which the tserver returns
- * only while the advisory locks table doesn't exist (see
- * AdvisoryLocksUnavailableStatus in pg_client_session.cc).  With
- * yb_silence_advisory_locks_not_supported_error set, consumes the status and
- * returns true: the caller then returns success without taking or releasing a
- * lock.  Otherwise raises it as FEATURE_NOT_SUPPORTED.  Any other status is
- * left to the caller.
+ * only while ysql_yb_enable_advisory_locks is off and the advisory locks table
+ * doesn't exist (see AdvisoryLocksUnavailableStatus in pg_client_session.cc).
+ * With yb_silence_advisory_locks_not_supported_error set, consumes the status
+ * and returns true: the caller then returns success without taking or
+ * releasing a lock.  Otherwise raises it as FEATURE_NOT_SUPPORTED.  Any other
+ * status is left to the caller.
  *
  * On a cluster upgraded from a release without DocDB advisory locks (2024.2
  * and earlier), the master doesn't create the advisory locks table until the
- * YSQL major upgrade is finalized.  On those releases the GUC made every
+ * YSQL major upgrade is finalized, and the ysql_yb_enable_advisory_locks
+ * AutoFlag is promoted only then too.  On those releases the GUC made every
  * advisory lock function a successful no-op, and applications rely on that,
  * so keep it until then.  Advisory locks aren't available before finalize, so
  * the no-op takes nothing from anyone, but a lock silenced this way gives no
  * protection after finalize either: it doesn't conflict with locks taken once
- * the table exists.  Once the table exists, the GUC has no effect.
+ * the table exists.  After finalize, the GUC has no effect.
  */
 static bool
 YbHandleAdvisoryLocksUnavailable(YbcStatus status)

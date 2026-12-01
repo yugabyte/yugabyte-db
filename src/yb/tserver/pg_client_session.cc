@@ -1660,13 +1660,14 @@ YsqlAdvisoryLocksTableLockId MakeAdvisoryLockId(uint32_t db_oid, const AdvisoryL
 }
 
 // With yb_silence_advisory_locks_not_supported_error set, YSQL turns this error into a successful
-// no-op, as releases without DocDB advisory locks did. So return it only while the advisory locks
-// table doesn't exist: the master creates it when a YSQL major upgrade from such a release is
-// finalized. Advisory locks aren't available until then, so the no-op takes nothing from anyone. A
-// lock silenced this way gives no protection after finalize either: it doesn't conflict with locks
-// taken once the table exists. Returning this error in any other case, including while
-// ysql_yb_enable_advisory_locks is off but the table exists, would turn a real lock or unlock
-// failure into a silent success.
+// no-op, as releases without DocDB advisory locks did. So return it only before a YSQL major
+// upgrade from such a release is finalized: while ysql_yb_enable_advisory_locks is off and the
+// advisory locks table doesn't exist. The master creates the table, and the AutoFlag is promoted,
+// only at finalize. Advisory locks aren't available until then, so the no-op takes nothing from
+// anyone. A lock silenced this way gives no protection after finalize either: it doesn't conflict
+// with locks taken once the table exists. Returning this error in any other case would turn a real
+// lock or unlock failure into a silent success: with the flag on, a missing table means the master
+// hasn't created it yet (e.g. a new cluster), and with the table present, the flag was turned off.
 Status AdvisoryLocksUnavailableStatus() {
   return STATUS(
       NotSupported, "advisory locks table doesn't exist", Slice(),
@@ -3220,10 +3221,12 @@ class PgClientSession::Impl {
       const PgAcquireAdvisoryLockRequestPB& req, PgAcquireAdvisoryLockResponsePB* resp,
       rpc::RpcContext* context) {
     VLOG(2) << "Servicing AcquireAdvisoryLock: " << req.ShortDebugString();
-    if (!VERIFY_RESULT(advisory_locks_table().TableExists())) {
-      return AdvisoryLocksUnavailableStatus();
+    if (!FLAGS_ysql_yb_enable_advisory_locks) {
+      if (!VERIFY_RESULT(advisory_locks_table().TableExists())) {
+        return AdvisoryLocksUnavailableStatus();
+      }
+      return STATUS(NotSupported, "advisory locks are disabled");
     }
-    SCHECK(FLAGS_ysql_yb_enable_advisory_locks, NotSupported, "advisory locks are disabled");
     const auto deadline = context->GetClientDeadline();
     auto* primary_session_data = &GetSessionData(GetSessionKindBasedOnDDLOptions(
         req.has_options() && req.options().ddl_mode(),
@@ -3281,7 +3284,8 @@ class PgClientSession::Impl {
     VLOG(2) << "Servicing ReleaseAdvisoryLock: " << req.ShortDebugString();
     // Release doesn't require ysql_yb_enable_advisory_locks, so that locks taken before the flag
     // was turned off can still be released.
-    if (!VERIFY_RESULT(advisory_locks_table().TableExists())) {
+    if (!FLAGS_ysql_yb_enable_advisory_locks &&
+        !VERIFY_RESULT(advisory_locks_table().TableExists())) {
       return AdvisoryLocksUnavailableStatus();
     }
     // Release Advisory lock api is only invoked for session advisory locks.

@@ -220,12 +220,14 @@ TEST_F(PgAdvisoryLocksSilencedMajorUpgradeTest, NoOpUntilFinalize) {
   ASSERT_OK(ValidateSilencedNoOp(kMixedModeTserverPg15));
   ASSERT_OK(ValidateSilencedNoOp(kMixedModeTserverPg11));
 
-  // The no-op depends on the advisory locks table, not on ysql_yb_enable_advisory_locks: no node
-  // can hold a DocDB advisory lock without the table, even with the flag turned on early.
+  // The no-op needs ysql_yb_enable_advisory_locks off as well as the table missing: with the flag
+  // on, a missing table isn't treated as the upgrade window, so the GUC doesn't apply.
   ASSERT_OK(cluster_->SetFlag(
       cluster_->tablet_server(kMixedModeTserverPg15), "ysql_yb_enable_advisory_locks", "true"));
-  ASSERT_OK(ValidateSilencedNoOp(kMixedModeTserverPg15));
-  ASSERT_OK(ValidateUnavailableWithoutSilence(kMixedModeTserverPg15));
+  {
+    auto conn = ASSERT_RESULT(CreateConnToTs(kMixedModeTserverPg15));
+    ASSERT_NOK(conn.Fetch("SELECT pg_advisory_lock(1)"));
+  }
 
   ASSERT_OK(FinalizeUpgrade());
 
