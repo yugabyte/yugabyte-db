@@ -204,8 +204,8 @@ DEFINE_test_flag(bool, local_catalog_fail_transaction_load, false,
                  "A participant in private-copy mode treats its transaction load as failed.");
 
 DEFINE_test_flag(bool, local_catalog_pause_load_finished, false,
-                 "A participant in private-copy mode pauses after its transaction loader completes, "
-                 "before it records the load as finished.");
+                 "A participant in private-copy mode pauses after its transaction loader"
+                 " completes, before it records the load as finished.");
 
 DEFINE_RUNTIME_bool(skip_prefix_locks_wait_all_transactions_loaded, true,
                     "If true, always wait until the loader has finished loading all txns during "
