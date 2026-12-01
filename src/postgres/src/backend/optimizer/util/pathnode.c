@@ -1727,7 +1727,11 @@ create_index_path(PlannerInfo *root,
 	 * know whether this specific index has been disabled.
 	 */
 	if (index->disabled)
-		/* YB: keep any larger count, such as ybgin's for unsupported scans. */
+		/*
+		 * YB: keep any larger count, such as ybgin's for unsupported scans.
+		 * TODO(#39775): go back to upstream's assignment once ybgin stops
+		 * creating paths it cannot execute and no longer adds to the count.
+		 */
 		pathnode->path.disabled_nodes = Max(pathnode->path.disabled_nodes, 1);
 
 	return pathnode;
