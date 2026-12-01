@@ -169,6 +169,10 @@ message ChangeMetadataRequestPB {
   optional int32 first_provisional_column_id = 21;
 
   optional bool only_abort_txns_not_using_table_locks = 22;
+
+  // Set by the tablet leader that creates the operation when MVCC tracks it.
+  // Followers then track it there too, unless they get it through an older replica, which drops it.
+  optional bool use_mvcc = 25;
 }
 
 message SplitTabletRequestPB {
