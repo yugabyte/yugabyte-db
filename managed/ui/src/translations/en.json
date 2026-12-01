@@ -2972,6 +2972,7 @@
         "summary": "Summary",
         "stepLinuxVersion": "Linux Version",
         "stepUpgradePace": "Upgrade pace",
+        "beforeYouUpgradeIcon": "\ud83d\udc4b",
         "beforeYouUpgradeTitle": "Before you upgrade ...",
         "beforeYouUpgradeText": "Make sure that each selected image can boot on a standalone VM using the same instance type as its target nodes.",
         "linuxVersionHeading": "Linux Version",

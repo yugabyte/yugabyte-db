@@ -8,7 +8,7 @@ export const MAX_PROVIDER_CONFIGURATIONS = 3;
  * Code-only gate for General Settings multi-provider UI (PLAT-22499).
  * Flip to true in source to enable; not an ops runtime config.
  */
-export const ENABLE_MULTI_PROVIDER_CREATE = true;
+export const ENABLE_MULTI_PROVIDER_CREATE = false;
 
 export function getProviderConfigurations(
   generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations'> | null

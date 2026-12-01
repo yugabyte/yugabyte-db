@@ -1,4 +1,3 @@
-import { ENABLE_MULTI_PROVIDER_CREATE } from '../../../../../redesign/features-v2/universe/create-universe/helpers/providerConfigurations';
 import { ProviderCode } from '../../constants';
 
 interface ProviderSpecLike {
@@ -37,16 +36,9 @@ export interface ImageBundleUpgradeInfo {
 export const isMultiProviderUniverse = (clusters: ClusterLike[] | undefined): boolean =>
   !!clusters?.some((cluster) => (cluster.userIntent.providerSpecifications?.length ?? 0) > 0);
 
-/** The wizard modal replaces the existing one only behind the multi-provider flag. */
-export const shouldUseMultiProviderUpgrade = (clusters: ClusterLike[] | undefined): boolean =>
-  ENABLE_MULTI_PROVIDER_CREATE && isMultiProviderUniverse(clusters);
-
-const CLOUD_CODES: string[] = [
-  ProviderCode.AWS,
-  ProviderCode.GCP,
-  ProviderCode.AZU,
-  ProviderCode.OCI
-];
+// OCI is excluded: its Marketplace-based images need the full-move path that the single-provider
+// modal implements (getOciImageBundleUpgradeMode), which this modal does not port yet.
+const CLOUD_CODES: string[] = [ProviderCode.AWS, ProviderCode.GCP, ProviderCode.AZU];
 
 /** One row per provider used by the universe, in first-seen order across clusters. */
 export const getProviderUpgradeRows = <P extends ProviderLike>(

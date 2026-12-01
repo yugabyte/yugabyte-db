@@ -136,7 +136,8 @@ describe('UpgradeMultiProviderLinuxVersionModal', () => {
     expect(vi.mocked(upgradeVM).mock.calls[0][1]).toMatchObject({
       imageBundles: [{ clusterUuid: 'c1', imageBundleUuid: 'aws-new', providerUuid: 'aws-1' }],
       runOnlyPrechecks: false,
-      sleepAfterTServerRestartMillis: 180000
+      sleepAfterTServerRestartMillis: 180000,
+      rollMaxBatchSize: { primaryBatchSize: 1, readReplicaBatchSize: 1 }
     });
   });
 });

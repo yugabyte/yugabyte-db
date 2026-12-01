@@ -353,6 +353,8 @@ export const UpgradeMultiProviderLinuxVersionModal: FC<Props> = ({
         sleepAfterMasterRestartMillis: waitSeconds * 1000,
         sleepAfterTServerRestartMillis: waitSeconds * 1000,
         clusters,
+        // Pins the batch size the pace step and summary show; the backend default can roll more.
+        rollMaxBatchSize: { primaryBatchSize: 1, readReplicaBatchSize: 1 },
         runOnlyPrechecks
       }),
     {
@@ -500,7 +502,7 @@ export const UpgradeMultiProviderLinuxVersionModal: FC<Props> = ({
     <div className={classes.section}>
       {!prerequisiteDismissed && (
         <div className={classes.prerequisite}>
-          <span style={{ fontSize: '32px' }}>👋</span>
+          <span style={{ fontSize: '32px' }}>{t('beforeYouUpgradeIcon')}</span>
           <div>
             <div className={classes.prerequisiteTitle}>{t('beforeYouUpgradeTitle')}</div>
             <div className={classes.prerequisiteText}>{t('beforeYouUpgradeText')}</div>

@@ -1,7 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import {
-  shouldUseMultiProviderUpgrade,
   buildImageBundleUpgrades,
   getProviderUpgradeRows,
   getUnselectedRows,
@@ -50,6 +49,24 @@ describe('multi-provider linux upgrade helpers', () => {
     ]);
   });
 
+  it('does not offer OCI, whose Marketplace images are not supported here', () => {
+    const rows = getProviderUpgradeRows(
+      [
+        {
+          uuid: 'c1',
+          userIntent: {
+            providerSpecifications: [{ providerUUID: 'oci-1' }, { providerUUID: 'aws-1' }]
+          }
+        }
+      ],
+      [...providers, { uuid: 'oci-1', code: 'oci' }]
+    );
+    expect(rows.map((r) => [r.provider.uuid, r.upgradable])).toEqual([
+      ['oci-1', false],
+      ['aws-1', true]
+    ]);
+  });
+
   it('lists only upgradable providers without a selection', () => {
     const rows = getProviderUpgradeRows(multi, providers);
     expect(getUnselectedRows(rows, { 'aws-1': 'b1' }).map((r) => r.provider.uuid)).toEqual([
@@ -63,27 +80,5 @@ describe('multi-provider linux upgrade helpers', () => {
       { clusterUuid: 'c1', imageBundleUuid: 'b-aws-new', providerUuid: 'aws-1' },
       { clusterUuid: 'c2', imageBundleUuid: 'b-aws-new', providerUuid: 'aws-1' }
     ]);
-  });
-});
-
-describe('shouldUseMultiProviderUpgrade', () => {
-  const single = [{ uuid: 'c1', userIntent: { provider: 'aws-1' } }];
-
-  it('is true for a multi-provider universe while the flag is on', () => {
-    expect(shouldUseMultiProviderUpgrade(multi)).toBe(true);
-    expect(shouldUseMultiProviderUpgrade(single)).toBe(false);
-  });
-
-  it('is false for a multi-provider universe when the flag is off', async () => {
-    vi.resetModules();
-    vi.doMock(
-      '../../../../../redesign/features-v2/universe/create-universe/helpers/providerConfigurations',
-      () => ({ ENABLE_MULTI_PROVIDER_CREATE: false })
-    );
-    const mod = await import('./multiProviderUpgrade');
-    expect(mod.shouldUseMultiProviderUpgrade(multi)).toBe(false);
-    vi.doUnmock(
-      '../../../../../redesign/features-v2/universe/create-universe/helpers/providerConfigurations'
-    );
   });
 });
