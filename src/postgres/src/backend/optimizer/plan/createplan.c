@@ -3439,6 +3439,35 @@ yb_single_row_key_value(Expr *expr, Oid coltype)
 }
 
 /*
+ * yb_contain_vars_returning_old_walker
+ *
+ * Helper function for yb_single_row_update_or_delete_path.  Same as
+ * contain_vars_returning_old_or_new_walker, but only for OLD.
+ */
+static bool
+yb_contain_vars_returning_old_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		if (((Var *) node)->varlevelsup == 0 &&
+			((Var *) node)->varreturningtype == VAR_RETURNING_OLD)
+			return true;
+		return false;
+	}
+	if (IsA(node, ReturningExpr))
+	{
+		if (((ReturningExpr *) node)->retlevelsup == 0 &&
+			((ReturningExpr *) node)->retold)
+			return true;
+		return false;
+	}
+	return expression_tree_walker(node, yb_contain_vars_returning_old_walker,
+								  context);
+}
+
+/*
  * yb_single_row_update_or_delete_path
  *
  * Returns whether a path can support a YB single row modify. The advantage of
@@ -3580,6 +3609,16 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 
 	/* Only allow at most one returning list. */
 	if (list_length(path->returningLists) > 1)
+		return false;
+
+	/*
+	 * Cannot support RETURNING old for single-row update, as it needs the old
+	 * row, requiring the scan.  (Single-row delete gets the deleted row back.)
+	 * TODO(#39908): allow it once DocDB can return the old row.
+	 */
+	if (path->operation == CMD_UPDATE &&
+		yb_contain_vars_returning_old_walker((Node *) path->returningLists,
+											 NULL))
 		return false;
 
 	/* Verify we're a YB relation. */
