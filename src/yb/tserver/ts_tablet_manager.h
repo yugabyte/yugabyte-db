@@ -135,13 +135,15 @@ YB_DEFINE_ENUM(TabletRemoteSessionType, (kBootstrap)(kSnapshotTransfer));
 
 YB_STRONGLY_TYPED_BOOL(MarkDirtyAfterRegister);
 YB_STRONGLY_TYPED_BOOL(ShouldWait);
-YB_STRONGLY_TYPED_BOOL(CopyRetryableRequestsFromParent);
 
 struct AdminCompactionOptions {
   ShouldWait should_wait;
   rocksdb::SkipCorruptDataBlocksUnsafe skip_corrupt_data_blocks_unsafe;
   TableIdsPtr vector_index_ids;
   tablet::VectorIndexOnly vector_index_only;
+  // Until when to wait for a tablet that is completing startup to enable compactions. The default
+  // does not wait.
+  CoarseTimePoint deadline = CoarseTimePoint();
 
   AdminCompactionOptions() = delete;
 
@@ -373,6 +375,11 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   void MarkTabletDirty(const TabletId& tablet_id,
                        std::shared_ptr<consensus::StateChangeContext> context);
 
+  // MarkTabletDirty for a change with no consensus event behind it (a tier migration event), so
+  // the stateful-service callbacks that follow a consensus change are not run.
+  void MarkTabletReportDirty(const TabletId& tablet_id,
+                             std::shared_ptr<consensus::StateChangeContext> context);
+
   void MarkTabletBeingRemoteBootstrapped(const TabletId& tablet_id, const TableId& table_id);
 
   void UnmarkTabletBeingRemoteBootstrapped(const TabletId& tablet_id, const TableId& table_id);
@@ -533,6 +540,14 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
 
   MetricRegistry* TEST_metric_registry() const { return metric_registry_; }
 
+  uint64_t TEST_BootstrapWallClockTimeUs() const {
+    return ts_bootstrap_wall_clock_time_us_->value();
+  }
+
+  uint64_t TEST_StartupTabletsPendingBootstrap() const {
+    return ts_startup_tablets_pending_bootstrap_->value();
+  }
+
   // Returns the last snapshot hybrid time tracked for `schedule_id` from the most recent master
   // heartbeat response, or HybridTime::kMin if the schedule is not (yet) known to this tserver.
   HybridTime TEST_LastSnapshotHybridTime(const SnapshotScheduleId& schedule_id) const
@@ -613,11 +628,12 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   // method. A TransitionInProgressDeleter must be passed as 'deleter' into
   // this method in order to remove that transition-in-progress entry when
   // opening the tablet is complete (in either a success or a failure case).
-  // 'copy_retryable_requests_from_parent' must be kTrue only from ApplyTabletSplit, which opens
-  // the split child before it has replicated any writes of its own.
+  // 'split_child_flushed_op_id' is set only by ApplyTabletSplit, which opens the split child
+  // before it has replicated any writes of its own. The child then copies the parent's retryable
+  // requests, and its bootstrap state file holds them up to 'split_child_flushed_op_id'.
   void OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata>& meta,
                   const scoped_refptr<TransitionInProgressDeleter>& deleter,
-                  CopyRetryableRequestsFromParent copy_retryable_requests_from_parent);
+                  std::optional<OpId> split_child_flushed_op_id);
 
   // Open a tablet whose metadata has already been loaded.
   void BootstrapAndInitTablet(const scoped_refptr<tablet::RaftGroupMetadata>& meta,
@@ -693,7 +709,7 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   void CreatePeerAndOpenTablet(
       const tablet::RaftGroupMetadataPtr& meta,
       const scoped_refptr<TransitionInProgressDeleter>& deleter,
-      CopyRetryableRequestsFromParent copy_retryable_requests_from_parent);
+      std::optional<OpId> split_child_flushed_op_id);
 
   TSTabletManagerStatePB state() const {
     SharedLock<RWMutex> lock(mutex_);
@@ -1020,6 +1036,12 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
 
   // Gauge to monitor the total time to open all tablets' metadata.
   scoped_refptr<yb::AtomicGauge<uint64_t>> ts_open_metadata_time_us_;
+
+  // Gauge to monitor the wall-clock time to bootstrap all tablets during startup.
+  scoped_refptr<yb::AtomicGauge<uint64_t>> ts_bootstrap_wall_clock_time_us_;
+
+  // Gauge to monitor the number of startup tablets that have not finished bootstrapping yet.
+  scoped_refptr<yb::AtomicGauge<uint64_t>> ts_startup_tablets_pending_bootstrap_;
 
   // Gauge to monitor post-split compactions that have been started.
   scoped_refptr<yb::AtomicGauge<uint64_t>> ts_post_split_compaction_added_;
