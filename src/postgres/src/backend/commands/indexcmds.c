@@ -1204,6 +1204,18 @@ DefineIndex(Oid relationId,
 				/* Same preserved-OID path as CREATE TABLE (yb_cmds.c). */
 				tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
 			}
+			else if (stmt->primary && OidIsValid(tablegroupId))
+			{
+				/*
+				 * PRIMARY KEY always shares the indexed table's tablegroup
+				 * (tablespace was already forced to the table's above).  Do
+				 * not fall through to default: during IsBinaryUpgrade the
+				 * default group may not exist in the restored catalog yet,
+				 * and creating it would allocate a new DocDB colocation
+				 * parent which major upgrade forbids.
+				 */
+				tablegroup_name = get_tablegroup_name(tablegroupId);
+			}
 			else if (yb_binary_restore && OidIsValid(tablegroupId))
 			{
 				/*
