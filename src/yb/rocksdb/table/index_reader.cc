@@ -230,11 +230,10 @@ namespace {
 using BlockIteratorWrapper = IteratorWrapperBase<BlockIter, /* kSkipLastEntry = */ false>;
 using BlockBoundaryRestarts = std::pair<uint32_t, uint32_t>;
 
-// Get the bounding restarts of an index or data block, restricted to the inclusive bounds
-// [lower_bound_key, upper_bound_key]. Bounds are resolved at restart granularity: the
-// returned restarts are the ones holding the boundary entries, so with a restart interval greater
-// than 1 the first restart can start below lower_bound_key. Empty range (no key >= lower_bound_key,
-// or no key <= upper_bound_key) is signaled by second < first.
+// Get the bounding restarts of an index or data block for [lower_bound_key, upper_bound_key]: from
+// the restart holding the first entry >= lower_bound_key to the one holding the first entry >=
+// upper_bound_key (or the last restart), so both ends can hold entries outside the bounds. Empty
+// range (no key >= lower_bound_key) is signaled by second < first.
 Result<BlockBoundaryRestarts> GetBlockBoundaryRestarts(
     BlockIter* block_iter, Slice lower_bound_key, Slice upper_bound_key = Slice{}) {
   if (DCHECK_NOTNULL(block_iter)->GetNumRestarts() == 0) {
@@ -274,20 +273,12 @@ Result<BlockBoundaryRestarts> GetBlockBoundaryRestarts(
     return restarts;
   }
 
-  // Seek lands on the first entry >= upper_bound_key under the block's comparator, so the only
-  // question left is whether it *is* the bound -- and comparator-equality is byte-equality for
-  // internal keys, hence compare() != 0 rather than an icmp call. Past the end of the block, the
-  // whole block qualifies.
+  // Keep the first entry >= upper_bound_key, mirroring the lower bound: an index separator is >=
+  // every key of its child, so that entry's child holds the keys just below the bound. Dropping it
+  // leaves no entries when both bounds share a child, stalling the search. GetMiddleKey keeps its
+  // midpoint clear of this entry. Past the end of the block, the whole block qualifies.
   block_iter->Seek(upper_bound_key);
   RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to seek to upper bound entry");
-  if (block_iter->Valid() && block_iter->key().compare(upper_bound_key) != 0) {
-    block_iter->Prev();
-    RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to step back from upper bound entry");
-    if (!block_iter->Valid()) {
-      // upper_bound_key precedes every key in this block: nothing here qualifies.
-      return BlockBoundaryRestarts{1, 0};
-    }
-  }
   restarts.second = block_iter->Valid() ?
     block_iter->GetCurrentRestart() : block_iter->GetNumRestarts() - 1;
 
@@ -438,7 +429,8 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
   //        replace the sequence with entries from that block, and continue.
   //      - If at the data block level with 1 or 2 entries, stop. Incomplete lets
   //        BlockBasedTable::GetMiddleKey fall back to Block::GetMiddleKey.
-  //   3. Return Incomplete if no midpoint is found (empty range, or 1-2 data-level entries).
+  //   3. Return Incomplete if no midpoint is found (no key >= lower_bound_key, or 1-2 data-level
+  //      entries).
   yb::Result<std::string> GetMiddleKey(
       Slice lower_bound_key, Slice upper_bound_key = Slice{}) const override {
     VLOG_WITH_FUNC(3) << "Total levels: " << num_levels_;
@@ -467,8 +459,8 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       // We should add checks for the index block restart interval and handle data blocks better.
 
       // Find the bounding restarts for the main block. The main block should contain the lower
-      // bound (the index routed us here); if it does not qualify under the upper bound either
-      // (second < first), there is no midpoint in this range.
+      // bound (the index routed us here); if nothing in it qualifies (second < first), there is no
+      // midpoint in this range.
       const auto main_bounds = VERIFY_RESULT(
           GetBlockBoundaryRestarts(main_block_iter, lower_bound_key, upper_bound_key));
       if (main_bounds.second < main_bounds.first) {
@@ -482,18 +474,11 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       BlockBoundaryRestarts aux_bounds;
       if (aux_block_iter) {
         // The aux block sits entirely above the main block, so the lower bound is satisfied by
-        // construction but the upper bound is not -- counting the whole block would inflate
-        // num_total_entries and let the midpoint land above upper_bound_key.
+        // construction; the upper bound cuts it off at the first entry >= upper_bound_key.
         aux_bounds =
             VERIFY_RESULT(GetBlockBoundaryRestarts(aux_block_iter, Slice{}, upper_bound_key));
-        if (aux_bounds.second < aux_bounds.first) {
-          // Nothing in the aux block qualifies. Drop it so the midpoint selection and the descent
-          // below behave as if there were no aux block at all.
-          aux_block_iter = nullptr;
-        } else {
-          DCHECK_EQ(aux_bounds.first, 0);
-          num_total_entries += aux_bounds.second - aux_bounds.first + 1;
-        }
+        SCHECK_EQ(aux_bounds.first, 0U, Corruption, "Empty aux block");
+        num_total_entries += aux_bounds.second + 1;
       }
 
       // If more than 2 restarts exist across the main and aux block, find the restart in the
@@ -501,7 +486,21 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       if (num_total_entries > 2) {
         const auto policy = cur_level == num_levels_ ?
             MiddlePointPolicy::kMiddleHigh : MiddlePointPolicy::kMiddleLow;
-        auto middle_idx = Block::GetMiddlePointIndex(num_total_entries, policy);
+        auto num_middle_candidates = num_total_entries;
+        if (cur_level < num_levels_ && !upper_bound_key.empty()) {
+          // The caller seeks the returned separator, landing in the next entry's child. If the last
+          // entry is above upper_bound_key, its child can start above the bound too, so pick the
+          // middle among the others: with kMiddleLow it is then at least two entries before it.
+          // Re-seek rather than SeekToRestart so the check sees the boundary entry itself, not its
+          // restart head. Not Valid means past the end: the last entry is below the bound.
+          auto* last_iter = aux_block_iter ? aux_block_iter : main_block_iter;
+          last_iter->Seek(upper_bound_key);
+          RETURN_NOT_OK_PREPEND(last_iter->status(), "Failed to seek to upper bound entry");
+          if (last_iter->Valid() && comparator_->Compare(last_iter->key(), upper_bound_key) > 0) {
+            --num_middle_candidates;
+          }
+        }
+        auto middle_idx = Block::GetMiddlePointIndex(num_middle_candidates, policy);
         bool main_has_middle = middle_idx < num_main_entries;
         BlockIter* block_iter;
         uint32_t restart_idx;

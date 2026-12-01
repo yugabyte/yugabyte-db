@@ -154,8 +154,10 @@ class DataBlockAwareIndexInternalIterator : public InternalIterator {
   // Key from the index might not match any key actually written to SST file, because keys could be
   // shortened and substituted before them are written into the index (see ShortenedIndexBuilder).
   // Bounds are resolved at block restart granularity, so the returned key can sit slightly below
-  // lower_bound_key when the restart interval is greater than 1. Returns Incomplete when fewer
-  // than three entries fall within the bounds at the data block level, rather than approximating.
+  // lower_bound_key when the restart interval is greater than 1. Each level also counts the first
+  // entry >= upper_bound_key, whose block can hold keys below the bound; the midpoint is kept below
+  // the bound. Returns Incomplete when fewer than three such entries remain at the data block
+  // level, rather than approximating.
   virtual yb::Result<std::string> GetMiddleKey(
       Slice lower_bound_key, Slice upper_bound_key = Slice{}) const {
     return STATUS(NotSupported, "GetMiddleKey() not supported for this iterator.");
