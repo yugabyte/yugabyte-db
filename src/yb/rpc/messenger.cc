@@ -34,12 +34,14 @@
 
 #include <sys/types.h>
 
+#include <algorithm>
 #include <list>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "yb/util/logging.h"
 
@@ -66,6 +68,7 @@
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
 #include "yb/util/net/dns_resolver.h"
+#include "yb/util/string_util.h"
 #include "yb/util/net/socket.h"
 #include "yb/util/result.h"
 #include "yb/util/size_literals.h"
@@ -106,6 +109,14 @@ DEFINE_NON_RUNTIME_int32(rpc_reactor_task_timeout_ms, 0,
     "0 to disable monitoring.");
 
 DEFINE_UNKNOWN_int32(socket_receive_buffer_size, 0, "Socket receive buffer size, 0 to use default");
+
+DEFINE_test_flag(int32, outbound_rpc_delay_ms, 0,
+    "Delay each outbound RPC call to an address in TEST_outbound_rpc_delay_hosts by this many "
+    "milliseconds before queueing it, on a timer, so that calls stay concurrent: emulates "
+    "network latency between nodes on one machine.");
+
+DEFINE_test_flag(string, outbound_rpc_delay_hosts, "",
+    "Comma-separated IP addresses whose outbound RPC calls TEST_outbound_rpc_delay_ms delays.");
 
 DEFINE_test_flag(int32, rpc_reactor_index_for_init_failure_simulation,
     -1, "Index of reactor in Messenger to simulate failure of Reactor::Init method");
@@ -499,9 +510,43 @@ class NotifyDisconnectedReactorTask : public ReactorTask {
   OutboundCallPtr call_;
 };
 
+namespace {
+
+bool TEST_ShouldDelayOutboundCallsTo(const IpAddress& address) {
+  static std::mutex mutex;
+  static std::string parsed_flag;
+  static std::vector<std::string> hosts;
+
+  if (PREDICT_TRUE(FLAGS_TEST_outbound_rpc_delay_ms <= 0)) {
+    return false;
+  }
+  const auto address_str = address.to_string();
+  std::lock_guard lock(mutex);
+  if (parsed_flag != FLAGS_TEST_outbound_rpc_delay_hosts) {
+    parsed_flag = FLAGS_TEST_outbound_rpc_delay_hosts;
+    hosts = StringSplit(parsed_flag, ',');
+  }
+  return std::find(hosts.begin(), hosts.end(), address_str) != hosts.end();
+}
+
+} // namespace
+
 void Messenger::QueueOutboundCall(OutboundCallPtr call) {
   const auto& remote = call->conn_id().remote();
   Reactor *reactor = RemoteToReactor(remote, call->conn_id().idx());
+
+  if (PREDICT_FALSE(TEST_ShouldDelayOutboundCallsTo(remote.address()))) {
+    scheduler_.Schedule(
+        [reactor, call](const Status& status) {
+          if (status.ok()) {
+            reactor->QueueOutboundCall(call);
+          } else {
+            call->Transferred(status, nullptr /* conn */);
+          }
+        },
+        std::chrono::milliseconds(FLAGS_TEST_outbound_rpc_delay_ms));
+    return;
+  }
 
   if (TEST_ShouldArtificiallyRejectOutgoingCallsTo(remote.address())) {
     VLOG_WITH_PREFIX(1) << "TEST: Rejected connection to " << remote;

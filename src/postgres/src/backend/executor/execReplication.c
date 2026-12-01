@@ -41,6 +41,8 @@
 /* YB includes */
 #include "catalog/pg_yb_catalog_version_d.h"
 #include "executor/ybModifyTable.h"
+#include "executor/ybOptimizeModifyTable.h"
+#include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
 #include "utils/datum.h"
 
@@ -1591,6 +1593,61 @@ YbReplUpdatedCols(Relation rel, Bitmapset *updatedCols, bool whole_row)
 }
 
 /*
+ * YB: update the secondary indexes for a replicated UPDATE of a row that was
+ * read, as an SQL UPDATE does: the planner's affected-entity map, built here
+ * per row since apply has no plan, and the old and new values decide which
+ * indexes it touches, so one none of whose columns changed is skipped.  The
+ * skip list is cleared before the AFTER triggers, which keep their own checks.
+ */
+static List *
+YbReplUpdateIndexTuples(ResultRelInfo *resultRelInfo, EState *estate,
+						Datum oldYbctid, TupleTableSlot *searchslot,
+						TupleTableSlot *slot, Bitmapset *updatedCols)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	ModifyTable plan = yb_repl_mt_plan;
+	ModifyTableState mtstate = {0};
+	Bitmapset  *cols = bms_copy(updatedCols);
+	TupleTableSlot *cmpslot;
+	HeapTuple	oldtuple;
+	bool		shouldFree;
+	List	   *recheckIndexes;
+
+	plan.yb_skip_entities = YbInitSkippableEntities(NIL);
+	plan.yb_update_affected_entities =
+		YbComputeAffectedEntitiesForRelation(&plan, rel, cols);
+	mtstate.ps.plan = &plan.plan;
+	mtstate.yb_is_update_optimization_enabled =
+		plan.yb_update_affected_entities != NULL &&
+		YbIsUpdateOptimizationEnabled();
+
+	/*
+	 * The comparison is bytewise, and the message's values carry 4-byte
+	 * varlena headers where the stored row has 1-byte ones: compare the new
+	 * row formed as a stored one is.
+	 */
+	cmpslot = MakeSingleTupleTableSlot(RelationGetDescr(rel), &TTSOpsHeapTuple);
+	ExecStoreHeapTuple(ExecCopySlotHeapTuple(slot), cmpslot, true);
+
+	oldtuple = ExecFetchSlotHeapTuple(searchslot, false, &shouldFree);
+	YbCopySkippableEntities(&estate->yb_skip_entities, plan.yb_skip_entities);
+	YbComputeModifiedColumnsAndSkippableEntities(&mtstate, resultRelInfo,
+												 estate, oldtuple, cmpslot,
+												 &cols,
+												 false /* beforeRowUpdateTriggerFired */ );
+	ExecDropSingleTupleTableSlot(cmpslot);
+	recheckIndexes = YbExecUpdateIndexTuples(resultRelInfo, slot, oldYbctid,
+											 oldtuple, NULL /* tupleid */ ,
+											 estate, cols,
+											 false /* is_pk_updated */ ,
+											 yb_enable_inplace_index_update);
+	YbClearSkippableEntities(&estate->yb_skip_entities);
+	if (shouldFree)
+		pfree(oldtuple);
+	return recheckIndexes;
+}
+
+/*
  * YB: apply a replicated UPDATE to a DocDB-backed relation, returning the
  * indexes needing recheck.  See YbExecSimpleRelationInsert on why this is a
  * separate function.
@@ -1605,6 +1662,7 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 	Bitmapset  *updatedCols;
 	Datum		oldYbctid;
 	bool		target_tuple_fetched;
+	bool		pk_changed;
 	bool		whole_row;
 	bool		row_found = true;
 	MemoryContext oldContext;
@@ -1642,7 +1700,8 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 			YBCComputeYBTupleIdFromSlot(rel, searchslot);
 	oldYbctid = TABLETUPLE_YBCTID(searchslot);
 
-	if (YbReplPrimaryKeyChanged(rel, searchslot, slot))
+	pk_changed = YbReplPrimaryKeyChanged(rel, searchslot, slot);
+	if (pk_changed)
 	{
 		/*
 		 * YB: the ybctid is the row's DocDB key, so a key change cannot be
@@ -1674,9 +1733,18 @@ YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
 
 	if (row_found && YBCRelInfoHasSecondaryIndices(resultRelInfo))
 	{
-		YbReplDeleteIndexTuples(resultRelInfo, oldYbctid, searchslot, estate);
-		recheckIndexes = ExecInsertIndexTuples(resultRelInfo, estate,
-											   EIIT_IS_UPDATE, slot, NIL, NULL);
+		if (target_tuple_fetched && !pk_changed)
+			recheckIndexes = YbReplUpdateIndexTuples(resultRelInfo, estate,
+													 oldYbctid, searchslot,
+													 slot, updatedCols);
+		else
+		{
+			YbReplDeleteIndexTuples(resultRelInfo, oldYbctid, searchslot,
+									estate);
+			recheckIndexes = ExecInsertIndexTuples(resultRelInfo, estate,
+												   EIIT_IS_UPDATE, slot,
+												   NIL, NULL);
+		}
 	}
 
 	MemoryContextSwitchTo(oldContext);

@@ -172,6 +172,17 @@ extern bool yb_enable_docdb_tracing;
 extern bool yb_enable_pg_subscription;
 extern bool yb_test_subscription_skip_feedback;
 extern bool yb_subscription_use_yboutput;
+extern bool yb_subscription_apply_buffer_writes;
+extern bool yb_subscription_apply_batch_recheck_missing;
+
+/* When a batch of applied remote transactions runs deferred trigger checks. */
+typedef enum YbApplyDeferredChecks
+{
+	YB_APPLY_DEFERRED_CHECKS_BATCH,
+	YB_APPLY_DEFERRED_CHECKS_TRANSACTION,
+} YbApplyDeferredChecks;
+
+extern int	yb_subscription_apply_batch_deferred_checks;
 extern bool yb_enable_spi_dist_tracing;
 
 extern bool yb_read_from_followers;
@@ -735,6 +746,11 @@ extern int	yb_insert_on_conflict_read_batch_size;
  * version.
  */
 extern int	yb_subscription_reread_interval_ms;
+extern int	yb_subscription_apply_batch_max_txns;
+extern int	yb_subscription_apply_batch_max_bytes;
+extern int	yb_subscription_apply_batch_max_delay_ms;
+extern int	yb_subscription_apply_batch_max_commit_spread_ms;
+extern int	yb_subscription_apply_prefetch_max_rows;
 
 /*
  * How often a launcher re-probes the advisory lock of a subscription that
