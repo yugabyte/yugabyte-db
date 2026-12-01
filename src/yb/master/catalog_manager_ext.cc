@@ -1817,6 +1817,18 @@ void AddUniverseKeyUsage(
       entry.set_bytes(entry.bytes() + key.bytes());
       entry.add_tserver_uuids(uuid);
     }
+    // A tserver that has not yet heard of a newer key writes new files under this one, even if it
+    // had none when it was asked.
+    const auto& latest = report.latest_universe_key_id();
+    if (!latest.empty()) {
+      auto& entry = usage[latest];
+      entry.set_universe_key_id(latest);
+      const auto& uuids_using_key = entry.tserver_uuids();
+      if (std::find(uuids_using_key.begin(), uuids_using_key.end(), uuid) ==
+          uuids_using_key.end()) {
+        entry.add_tserver_uuids(uuid);
+      }
+    }
   }
   for (auto& [key_id, entry] : usage) {
     *resp->add_keys_in_use() = std::move(entry);
@@ -1931,14 +1943,18 @@ void CatalogManager::CollectUniverseKeyUsage(
   for (const auto& server : servers) {
     uuids.push_back(server->permanent_uuid());
   }
+  // End the tasks before the client's deadline, so that a tserver that is live but not answering
+  // becomes a blocker in a response the client still receives.
+  const auto now = CoarseMonoClock::Now();
+  const auto task_deadline = deadline > now ? now + (deadline - now) * 4 / 5 : deadline;
   // Read by done only after every task has finished, so after every task has been added.
   auto tasks = std::make_shared<std::vector<std::shared_ptr<AsyncGetUniverseKeyUsage>>>();
   tasks->reserve(uuids.size());
   LaunchTServerFanout(
       *this, uuids.size(),
-      [this, &uuids, &tasks, deadline](size_t i, StdStatusCallback callback) {
+      [this, &uuids, &tasks, task_deadline](size_t i, StdStatusCallback callback) {
         tasks->push_back(std::make_shared<AsyncGetUniverseKeyUsage>(
-            master_, AsyncTaskPool(), uuids[i], MonoTime(ToSteady(deadline)),
+            master_, AsyncTaskPool(), uuids[i], MonoTime(ToSteady(task_deadline)),
             std::move(callback)));
         return tasks->back();
       },

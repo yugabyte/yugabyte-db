@@ -465,6 +465,8 @@ class TabletServiceAdminImpl : public TabletServerAdminServiceIf {
   mutable std::mutex backfill_lock_;
   std::condition_variable backfill_cond_;
   std::atomic<int32_t> num_tablets_backfilling_{0};
+  // GetUniverseKeyUsage reads the header of every file on the node, so only one runs at a time.
+  std::atomic<bool> collecting_universe_key_usage_{false};
   std::atomic<int32_t> TEST_num_test_retry_calls_{0};
   scoped_refptr<yb::AtomicGauge<uint64_t>> ts_split_op_added_;
 

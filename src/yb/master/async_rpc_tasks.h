@@ -885,6 +885,10 @@ class AsyncGetUniverseKeyUsage : public RetrySpecificTSRpcTask {
  private:
   TabletId tablet_id() const override { return {}; }
 
+  // The tserver walks every file on the node, which can take longer than master_ts_rpc_timeout_ms.
+  // A shorter attempt would resend the request while the first walk is still running.
+  MonoTime ComputeDeadline() const override { return deadline_; }
+
   void HandleResponse(int attempt) override;
   bool SendRequest(int attempt) override;
   void Finished(const Status& status) override;

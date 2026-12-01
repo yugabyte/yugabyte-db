@@ -70,6 +70,7 @@
 #include "yb/dockv/reader_projection.h"
 
 #include "yb/encryption/encryption_key_report.h"
+#include "yb/encryption/universe_key_manager.h"
 
 #include "yb/gutil/bind.h"
 #include "yb/gutil/casts.h"
@@ -4466,6 +4467,13 @@ void TabletServiceAdminImpl::GetActiveRbsInfo(
 void TabletServiceAdminImpl::GetUniverseKeyUsage(
     const GetUniverseKeyUsageRequestPB* req, GetUniverseKeyUsageResponsePB* resp,
     rpc::RpcContext context) {
+  if (collecting_universe_key_usage_.exchange(true)) {
+    SetupErrorAndRespond(
+        resp->mutable_error(),
+        STATUS(TryAgain, "Already collecting universe key usage for another request"), &context);
+    return;
+  }
+  auto se = ScopeExit([this] { collecting_universe_key_usage_ = false; });
   uint32_t active_remote_bootstraps = 0;
   for (const auto& peer : server_->tablet_manager()->GetTabletPeers()) {
     if (peer->status_listener()->GetRbsProgressInfo()) {
@@ -4494,6 +4502,15 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
   }
   resp->set_unreadable_files(report->unreadable_files);
   resp->set_active_remote_bootstraps(active_remote_bootstraps);
+  // With encryption disabled, new files are written in plaintext and need no key.
+  auto* universe_key_manager = server_->GetUniverseKeyManager();
+  if (universe_key_manager) {
+    auto enabled = universe_key_manager->IsEncryptionEnabled();
+    auto latest = universe_key_manager->GetLatestUniverseParams();
+    if (enabled.ok() && *enabled && latest.ok()) {
+      resp->set_latest_universe_key_id(latest->version_id);
+    }
+  }
   context.RespondSuccess();
 }
 

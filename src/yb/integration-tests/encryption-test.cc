@@ -723,6 +723,35 @@ TEST_F_EX(EncryptionTest, PruneRefusesTServerRegisteredDuringCollection,
   ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
 }
 
+// Each tserver reports the key it encrypts new files with, even before it has written any file
+// under it, because a tserver that has not yet heard of a newer key keeps using it.
+TEST_F_EX(EncryptionTest, PruneKeepsTServerLatestKey, EncryptionKeyRetirementTest) {
+  ASSERT_NO_FATALS(AddUniverseKeys());
+  ASSERT_NO_FATALS(RotateKey());
+  SleepFor(MonoDelta::FromMilliseconds(2 * FLAGS_heartbeat_interval_ms));
+  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  bool found = false;
+  for (const auto& key : resp.keys_in_use()) {
+    if (key.universe_key_id() == current_key_id_) {
+      found = true;
+      ASSERT_EQ(static_cast<size_t>(key.tserver_uuids_size()), num_tablet_servers())
+          << resp.ShortDebugString();
+    }
+  }
+  ASSERT_TRUE(found) << resp.ShortDebugString();
+}
+
+// A tserver that is live but does not answer is reported as a blocker in time for the client to
+// receive the response, rather than the client timing out.
+TEST_F_EX(EncryptionTest, PruneReportsUnresponsiveTServer, EncryptionKeyRetirementTest) {
+  auto* paused_ts = external_mini_cluster()->tablet_server(0);
+  ASSERT_OK(paused_ts->Pause());
+  ScopedResumeExternalDaemon resume(paused_ts);
+  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+  ASSERT_EQ(resp.blockers_size(), 1) << resp.ShortDebugString();
+  ASSERT_EQ(resp.blockers(0).tserver_uuid(), paused_ts->uuid()) << resp.ShortDebugString();
+}
+
 TEST_F_EX(EncryptionTest, RetireKeyAfterDisablingEncryption, EncryptionKeyRetirementTest) {
   const auto old_key_id = current_key_id_;
   WriteWorkload(0, kNumKeys);
