@@ -77,6 +77,7 @@ DECLARE_int32(ysql_conn_mgr_alter_guc_stale_backend_ttl_ms);
 DECLARE_uint32(ysql_conn_mgr_auth_msg_timeout);
 DECLARE_uint32(ysql_conn_mgr_tcmalloc_gc_interval);
 DECLARE_uint32(ysql_conn_mgr_backend_drain_timeout_ms);
+DECLARE_uint32(ysql_conn_mgr_too_many_connections_backoff_ms);
 DECLARE_uint32(ysql_conn_mgr_socket_listen_backlog);
 DECLARE_bool(ysql_conn_mgr_full_tls_handshake);
 DECLARE_bool(ysql_conn_mgr_pool_attach_check);
@@ -322,6 +323,8 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
         std::to_string(FLAGS_ysql_conn_mgr_tcmalloc_gc_interval)},
     {"{%yb_backend_drain_timeout_ms%}",
         std::to_string(FLAGS_ysql_conn_mgr_backend_drain_timeout_ms)},
+    {"{%yb_too_many_connections_backoff_ms%}",
+        std::to_string(FLAGS_ysql_conn_mgr_too_many_connections_backoff_ms)},
     {"{%unix_socket_dir%}",
       PgDeriveSocketDir(postgres_address_)}, // Return unix socket
             //  file path = "/tmp/.yb.host_ip:port"

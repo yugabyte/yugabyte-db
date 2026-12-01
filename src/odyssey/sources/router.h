@@ -64,7 +64,8 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client);
 
 void od_router_unroute(od_router_t *, od_client_t *);
 
-od_router_status_t od_router_attach(od_router_t *, od_client_t *, bool, od_client_t *);
+od_router_status_t od_router_attach(od_router_t *, od_client_t *, bool, od_client_t *,
+				    uint32_t timeout_ms);
 void yb_signal_all_routes(od_router_t *router, od_route_t *detached_route,
 	bool enable_multi_route_pool);
 void od_router_detach(od_router_t *, od_client_t *);
@@ -90,5 +91,9 @@ void yb_od_router_expire_stale_lcv_servers(od_router_t *router,
 bool yb_try_claim_backend_slot(od_router_t *router);
 void yb_force_claim_backend_slot(od_router_t *router);
 void yb_release_backend_slot(od_router_t *router);
+
+uint64_t yb_monotonic_time_us(void);
+void yb_route_spawn_refused(od_route_t *route, int backoff_ms);
+void yb_route_spawn_succeeded(od_route_t *route);
 
 #endif /* ODYSSEY_ROUTER_H */

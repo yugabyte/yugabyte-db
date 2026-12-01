@@ -214,6 +214,12 @@ DEFINE_RUNTIME_CONN_MGR_FLAG(uint32, backend_drain_timeout_ms, 100,
     "'sorry, too many clients already'. Setting it too high can cause Connection Manager "
     "worker threads to block on closing sockets, reducing throughput.");
 
+DEFINE_RUNTIME_CONN_MGR_FLAG(uint32, too_many_connections_backoff_ms, 100,
+    "After Postgres refuses a new backend for a pool with 'too many connections' (53300), "
+    "Ysql Connection Manager starts no backend for that pool for this many milliseconds; "
+    "clients wait for an idle backend instead. Applies only when ysql_conn_mgr_pool_timeout "
+    "is non-zero.");
+
 DEFINE_NON_RUNTIME_CONN_MGR_FLAG(uint32, socket_listen_backlog, 128,
     "Maximum number of pending TCP connections queued by the kernel on "
     "Connection Manager's listening socket (the backlog argument to listen(2)). "
@@ -286,6 +292,8 @@ DEFINE_validator(ysql_conn_mgr_log_settings, &ValidateLogSettings);
 
 DEFINE_validator(ysql_conn_mgr_cert_auth,
     FLAG_REQUIRES_FLAG_VALIDATOR(ysql_conn_mgr_full_tls_handshake));
+
+DEFINE_validator(ysql_conn_mgr_too_many_connections_backoff_ms, FLAG_GT_VALUE_VALIDATOR(0));
 
 namespace yb {
 namespace ysql_conn_mgr_wrapper {
