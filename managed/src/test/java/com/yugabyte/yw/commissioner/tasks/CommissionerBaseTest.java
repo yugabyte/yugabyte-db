@@ -294,6 +294,14 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
       Mockito.mock(CapacityReservationMetrics.class);
 
   /** An upgraded node-agent, as the OTEL install payload requires. */
+  protected static NodeAgent upgradedNodeAgent(String ip) {
+    NodeAgent nodeAgent = new NodeAgent();
+    nodeAgent.setUuid(UUID.randomUUID());
+    nodeAgent.setIp(ip);
+    nodeAgent.setVersion(Util.getYbaVersion());
+    return nodeAgent;
+  }
+
   /** Gives defaultProvider (AWS) a GCS federation target and marks the universe configured. */
   protected Universe enableFederatedIam(Universe universe) {
     if (defaultProvider.getDetails().getCloudInfo() == null) {
@@ -327,14 +335,6 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
 
   protected static List<String> sortedNodeNames(Collection<NodeDetails> nodes) {
     return nodes.stream().map(n -> n.nodeName).sorted().collect(Collectors.toList());
-  }
-
-  protected static NodeAgent upgradedNodeAgent(String ip) {
-    NodeAgent nodeAgent = new NodeAgent();
-    nodeAgent.setUuid(UUID.randomUUID());
-    nodeAgent.setIp(ip);
-    nodeAgent.setVersion(Util.getYbaVersion());
-    return nodeAgent;
   }
 
   @Before

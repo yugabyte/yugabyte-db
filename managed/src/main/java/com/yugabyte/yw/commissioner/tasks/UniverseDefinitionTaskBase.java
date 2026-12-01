@@ -1580,12 +1580,13 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       UniverseDefinitionTaskParams.UserIntent userIntent,
       Collection<NodeDetails> nodes,
       boolean enabled) {
-    // A node the task removes is no longer in the universe by the time this runs.
+    // When configuring, a node the task removes is no longer in the universe by the time this
+    // runs. Teardown still reaches every node it is given.
     List<NodeDetails> nodesToConfigure =
         nodes == null
             ? Collections.emptyList()
             : nodes.stream()
-                .filter(n -> n.state != NodeDetails.NodeState.ToBeRemoved)
+                .filter(n -> !enabled || n.state != NodeDetails.NodeState.ToBeRemoved)
                 .collect(Collectors.toList());
     if (nodesToConfigure.isEmpty()) {
       return;

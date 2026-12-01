@@ -1537,6 +1537,11 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testVMImageUpgradeReappliesFederatedIam() {
+    // One node is already on the target image, as after an earlier attempt re-imaged it.
+    String reimaged = defaultUniverse.getNodes().iterator().next().nodeName;
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getNode(reimaged).machineImage = "region-1-yb-image");
     defaultUniverse = enableFederatedIam(defaultUniverse);
     ImageBundleDetails ibDetails = new ImageBundleDetails();
     ibDetails.setArch(Architecture.x86_64);
@@ -1562,7 +1567,7 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
     }
     TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
     assertEquals(Success, taskInfo.getTaskState());
-    // The new root volumes have no federation setup, so every re-imaged node gets it again.
+    // Every node gets it again, including the one this run skipped for being on the image.
     assertEquals(sortedNodeNames(defaultUniverse.getNodes()), federatedNodeNames(taskInfo));
   }
 
