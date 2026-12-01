@@ -195,7 +195,7 @@ class VectorLSM {
 
   Result<SearchResults> Search(const Vector& query_vector, const SearchOptions& options) const;
 
-  // Returns the deletions of all chunks.
+  // Returns a lookup of the deletions of all chunks, for one search.
   VectorLSMDeletionsLookup DeletionsLookup() const EXCLUDES(mutex_);
 
   Result<size_t> TotalEntries() const;

@@ -118,9 +118,54 @@ VectorLSMDeletionList VectorLSMDeletionMap::SortedList() const {
   return result;
 }
 
-Result<HybridTime> VectorLSMDeletionsLookup::Find(const VectorId& vector_id) const {
-  for (const auto& chunk : chunks_) {
-    auto result = VERIFY_RESULT(chunk->FindDeletion(vector_id));
+VectorDeletionsLookupPtr VectorLSMDeletionMap::CreateLookup() const {
+  class Lookup : public VectorDeletionsLookupIf {
+   public:
+    explicit Lookup(const VectorLSMDeletionMap& map) : map_(map) {}
+
+    Result<HybridTime> Find(const VectorId& vector_id) override {
+      return map_.Find(vector_id);
+    }
+
+   private:
+    const VectorLSMDeletionMap& map_;
+  };
+
+  return std::make_unique<Lookup>(*this);
+}
+
+Result<HybridTime> VectorLSMSortedDeletionsLookup::Find(const VectorId& vector_id) {
+  auto it = std::ranges::lower_bound(
+      deletions_, vector_id, VectorIdBytesLess, &VectorLSMDeletion::vector_id);
+  return it != deletions_.end() && it->vector_id == vector_id ? it->hybrid_time
+                                                               : HybridTime::kInvalid;
+}
+
+Status MergeSortedDeletions(
+    const VectorDeletionsReaderIf& reader, VectorLSMDeletionList& deletions) {
+  const auto middle = deletions.size();
+  RETURN_NOT_OK(reader.ForEachDeletion([&deletions](const VectorLSMDeletion& deletion) {
+    deletions.push_back(deletion);
+    return Status::OK();
+  }));
+  std::inplace_merge(
+      deletions.begin(), deletions.begin() + middle, deletions.end(),
+      [](const VectorLSMDeletion& lhs, const VectorLSMDeletion& rhs) {
+        return VectorIdBytesLess(lhs.vector_id, rhs.vector_id);
+      });
+  return Status::OK();
+}
+
+void VectorLSMDeletionsLookup::Add(VectorDeletionsReaderPtr chunk) {
+  auto lookup = chunk->CreateDeletionsLookup();
+  if (lookup) {
+    chunks_.push_back({.reader = std::move(chunk), .lookup = std::move(lookup)});
+  }
+}
+
+Result<HybridTime> VectorLSMDeletionsLookup::Find(const VectorId& vector_id) {
+  for (auto& chunk : chunks_) {
+    auto result = VERIFY_RESULT(chunk.lookup->Find(vector_id));
     if (result) {
       return result;
     }

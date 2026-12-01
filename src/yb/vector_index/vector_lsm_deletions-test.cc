@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <algorithm>
 #include <map>
 #include <memory>
 
@@ -25,6 +26,21 @@ namespace yb::vector_index {
 
 using ExpectedDeletions = std::map<VectorId, HybridTime>;
 
+namespace {
+
+VectorLSMDeletionList ToList(const ExpectedDeletions& deletions) {
+  VectorLSMDeletionList result;
+  for (const auto& [vector_id, hybrid_time] : deletions) {
+    result.push_back(VectorLSMDeletion {
+      .vector_id = vector_id,
+      .hybrid_time = hybrid_time,
+    });
+  }
+  return result;
+}
+
+} // namespace
+
 class VectorLSMDeletionMapTest : public YBTest {
  protected:
   // Checks map against expected: lookups, the order of SortedList, size and MinHybridTime.
@@ -35,14 +51,7 @@ class VectorLSMDeletionMapTest : public YBTest {
       ASSERT_EQ(map.Find(vector_id), hybrid_time);
       min_hybrid_time.MakeAtMost(hybrid_time);
     }
-    VectorLSMDeletionList expected_list;
-    for (const auto& [vector_id, hybrid_time] : expected) {
-      expected_list.push_back(VectorLSMDeletion {
-        .vector_id = vector_id,
-        .hybrid_time = hybrid_time,
-      });
-    }
-    ASSERT_EQ(AsString(map.SortedList()), AsString(expected_list));
+    ASSERT_EQ(AsString(map.SortedList()), AsString(ToList(expected)));
     ASSERT_EQ(map.size(), expected.size());
     ASSERT_EQ(map.MinHybridTime(), min_hybrid_time);
   }
@@ -193,6 +202,64 @@ TEST_F(VectorLSMDeletionMapTest, Concurrent) {
   ASSERT_GE(mem_tracker->consumption(), expected.size() * sizeof(VectorLSMDeletion));
   map_holder.reset();
   ASSERT_EQ(mem_tracker->consumption(), 0);
+}
+
+namespace {
+
+class SortedDeletionsReader : public VectorDeletionsReaderIf {
+ public:
+  explicit SortedDeletionsReader(VectorLSMDeletionList deletions)
+      : deletions_(std::move(deletions)) {}
+
+  size_t NumDeletions() const override {
+    return deletions_.size();
+  }
+
+  VectorDeletionsLookupPtr CreateDeletionsLookup() const override {
+    return std::make_unique<VectorLSMSortedDeletionsLookup>(deletions_);
+  }
+
+  Status ForEachDeletion(const VectorLSMDeletionCallback& f) const override {
+    for (const auto& deletion : deletions_) {
+      RETURN_NOT_OK(f(deletion));
+    }
+    return Status::OK();
+  }
+
+ private:
+  const VectorLSMDeletionList deletions_;
+};
+
+} // namespace
+
+// The deletions of several chunks merge into one sorted list, and a lookup over the chunks finds
+// each of them.
+TEST_F(VectorLSMDeletionMapTest, MergeSortedDeletions) {
+  constexpr size_t kNumChunks = 3;
+  constexpr size_t kNumDeletions = 1000;
+
+  ExpectedDeletions expected;
+  std::vector<VectorLSMDeletionList> chunk_deletions(kNumChunks);
+  for (size_t i = 0; i != kNumDeletions; ++i) {
+    auto deletion = RandomDeletion(/* num_prefix_bytes= */ 0);
+    expected.emplace(deletion.vector_id, deletion.hybrid_time);
+    chunk_deletions[RandomUniformInt<size_t>(0, kNumChunks - 1)].push_back(deletion);
+  }
+  VectorLSMDeletionList merged;
+  VectorLSMDeletionsLookup lookup;
+  for (auto& deletions : chunk_deletions) {
+    std::sort(deletions.begin(), deletions.end(), [](const auto& lhs, const auto& rhs) {
+      return lhs.vector_id < rhs.vector_id;
+    });
+    auto reader = std::make_shared<SortedDeletionsReader>(std::move(deletions));
+    ASSERT_OK(MergeSortedDeletions(*reader, merged));
+    lookup.Add(std::move(reader));
+  }
+  ASSERT_EQ(AsString(merged), AsString(ToList(expected)));
+  for (const auto& [vector_id, hybrid_time] : expected) {
+    ASSERT_EQ(ASSERT_RESULT(lookup.Find(vector_id)), hybrid_time);
+  }
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(VectorId::GenerateRandom())), HybridTime::kInvalid);
 }
 
 }  // namespace yb::vector_index
