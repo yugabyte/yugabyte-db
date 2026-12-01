@@ -1239,6 +1239,88 @@ TEST_P(PgCatalogVersionEnableAuthTest, ChangeUserPassword) {
   }
 }
 
+// Connection manager auth passthrough control backends are long-lived and authenticate against
+// the pg_authid rows in their catalog caches, which only a catalog version increment refreshes.
+// The parameter selects whether the DDL runs through connection manager or directly on postgres.
+class PgCatalogVersionConnMgrAuthPassthroughTest
+    : public PgCatalogVersionTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  static constexpr int kHeartbeatIntervalMs = 3000;
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgCatalogVersionTest::UpdateMiniClusterOptions(options);
+    options->enable_ysql_conn_mgr = true;
+    options->extra_tserver_flags.push_back("--ysql_enable_auth=true");
+    options->extra_tserver_flags.push_back("--ysql_conn_mgr_use_auth_backend=false");
+    // The tserver response cache already makes role DDLs increment the catalog version.
+    options->extra_tserver_flags.push_back(
+        "--ysql_enable_read_request_cache_for_connection_auth=false");
+    // See PgCatalogVersionConnManagerTest.
+    options->extra_tserver_flags.push_back("--ysql_conn_mgr_reserve_internal_conns=5");
+    // ALTER ROLE ... PASSWORD then increments the catalog version only for connection manager, as
+    // with the 2025.2 defaults.
+    options->extra_tserver_flags.push_back(
+        "--ysql_yb_test_make_all_ddl_statements_incrementing=false");
+    options->extra_tserver_flags.push_back(
+        "--ysql_pg_conf_csv=" + MaxQueryLayerRetriesConf(2) +
+        ",yb_always_increment_catalog_version_on_ddl=false");
+    // Widens the window in which another node has not yet heard of the new catalog version, so
+    // that a login right after the DDL lands in it unless the DDL waited it out.
+    options->extra_tserver_flags.push_back(
+        Format("--heartbeat_interval_ms=$0", kHeartbeatIntervalMs));
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(DdlThroughConnMgr, PgCatalogVersionConnMgrAuthPassthroughTest,
+                        ::testing::Bool());
+
+// A password change must reach the control backends of every node before the DDL returns.
+TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
+       YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(ChangeUserPassword)) {
+  const bool ddl_through_conn_mgr = GetParam();
+  constexpr auto* kTestUser = "test_user";
+  constexpr auto* kOldPassword = "123";
+  constexpr auto* kNewPassword = "456";
+  // Logins are sequential, so they mostly reuse one control backend; repeat them so that any
+  // control backend still holding the old pg_authid row gets exercised.
+  constexpr int kNumLogins = 3;
+  auto* const ddl_ts = cluster_->tablet_server(0);
+  auto* const login_ts = cluster_->tablet_server(1);
+  auto connect = [](ExternalTabletServer* ts, uint16_t port, const std::string& user,
+                    const std::string& password) {
+    return PGConnBuilder({
+        .host = ts->bind_host(),
+        .port = port,
+        .dbname = kYugabyteDatabase,
+        .user = user,
+        .password = password,
+      }).Connect();
+  };
+  auto conn_yugabyte = ASSERT_RESULT(connect(
+      ddl_ts, ddl_through_conn_mgr ? ddl_ts->ysql_port() : ddl_ts->pgsql_rpc_port(),
+      "yugabyte", "yugabyte"));
+  ASSERT_OK(conn_yugabyte.ExecuteFormat(
+      "CREATE USER $0 PASSWORD '$1'", kTestUser, kOldPassword));
+  // Caches the pg_authid row of the test user in the control backends of login_ts.
+  for (int i = 0; i < kNumLogins; ++i) {
+    ASSERT_OK(connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));
+  }
+
+  const auto version_before = ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte));
+  ASSERT_OK(conn_yugabyte.ExecuteFormat(
+      "ALTER USER $0 PASSWORD '$1'", kTestUser, kNewPassword));
+  ASSERT_GT(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), version_before);
+
+  // No WaitForCatalogVersionToPropagate: the DDL itself has to wait for the propagation.
+  for (int i = 0; i < kNumLogins; ++i) {
+    auto status = ResultToStatus(
+        connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));
+    ASSERT_STR_CONTAINS(status.ToString(), "password authentication failed");
+    ASSERT_OK(connect(login_ts, login_ts->ysql_port(), kTestUser, kNewPassword));
+  }
+}
+
 class PgCatalogVersionFailOnConflictTest : public PgCatalogVersionTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {

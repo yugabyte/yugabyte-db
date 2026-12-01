@@ -3597,6 +3597,20 @@ YbCopyCommittedPgTxnMessages(SharedInvalidationMessage *currentInvalMessages)
 	}
 }
 
+/*
+ * Whether connection manager authenticates against copies of the shared auth
+ * catalogs (pg_authid, ...) that only a catalog version increment refreshes:
+ * the catalog caches of the long-lived auth passthrough control backends, or
+ * the tserver response cache, whose entries are keyed by catalog version.
+ */
+static bool
+YbConnMgrAuthMayBeStale()
+{
+	return YbIsYsqlConnMgrEnabled() &&
+		(!*YBCGetGFlags()->ysql_conn_mgr_use_auth_backend ||
+		 YbCheckTserverResponseCacheForAuthGflags());
+}
+
 void
 YBCommitTransactionContainingDDL()
 {
@@ -3775,12 +3789,14 @@ YBCommitTransactionContainingDDL()
 			/* We should not come here on auth backend. */
 			Assert(!yb_is_auth_backend);
 			/*
-			 * Auth backends only read shared relations. If tserver cache is used by
-			 * auth backends, we need to make sure stale tserver cache entries are
-			 * detected by incrementing the catalog version.
+			 * Auth only reads shared relations. When connection manager auth
+			 * reads cached copies of them, a global DDL must increment the
+			 * catalog version for auth to see it, even one that does not
+			 * increment it otherwise, such as ALTER ROLE ... PASSWORD when
+			 * yb_always_increment_catalog_version_on_ddl is off.
 			 */
 			if (ddl_transaction_state.is_global_ddl &&
-				YbCheckTserverResponseCacheForAuthGflags())
+				YbConnMgrAuthMayBeStale())
 				increment_for_conn_mgr_needed = true;
 		}
 
@@ -3887,7 +3903,11 @@ YBCommitTransactionContainingDDL()
 			YbGetCatalogCacheVersion() == prev_local_catalog_version + 1)
 			--function_cache_generation;
 
+		bool		global_ddl_auth_may_be_stale =
+			is_global_ddl && YbConnMgrAuthMayBeStale();
+
 		if (YbIsClientYsqlConnMgr() ||
+			global_ddl_auth_may_be_stale ||
 			(YbIsYsqlConnMgrEnabled() &&
 			 YbCheckTserverResponseCacheForAuthGflags()))
 		{
@@ -3904,11 +3924,7 @@ YBCommitTransactionContainingDDL()
 			 */
 			uint64_t	target_version = YbGetNewCatalogVersion();
 
-			bool		auth_may_be_stale =
-				!*YBCGetGFlags()->ysql_conn_mgr_use_auth_backend ||
-				YbCheckTserverResponseCacheForAuthGflags();
-
-			if (!(is_global_ddl && auth_may_be_stale) &&
+			if (!global_ddl_auth_may_be_stale &&
 				target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
 			{
 				YbWaitForSharedCatalogVersionToCatchup(target_version);
