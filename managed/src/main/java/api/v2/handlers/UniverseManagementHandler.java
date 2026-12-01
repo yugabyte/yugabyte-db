@@ -324,23 +324,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             v1DefnParams, request);
     log.debug("Create Universe translated to v1 spec: {}", prettyPrint(v1Params));
     // create universe with v1 spec
-    v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
-    v1Params.currentClusterType = ClusterType.PRIMARY;
-    boolean isNewUI = isNewUI();
-    boolean primaryNewUI = isNewUI && usePartitionsPath(ClusterType.PRIMARY, v1Params);
-    v1Params.newUI = primaryNewUI;
-
-    universeCRUDHandler.configure(customer, v1Params);
-
-    if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
-      v1Params.currentClusterType = ClusterType.ASYNC;
-      v1Params.newUI = isNewUI && usePartitionsPath(ClusterType.ASYNC, v1Params);
-      if (v1Params.newUI) {
-        v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
-      }
-      universeCRUDHandler.configure(customer, v1Params);
-      v1Params.newUI = primaryNewUI;
-    }
+    configureForCreate(customer, v1Params);
     com.yugabyte.yw.forms.UniverseResp universeResp =
         universeCRUDHandler.createUniverse(customer, v1Params);
     return new YBATask().resourceUuid(universeResp.universeUUID).taskUuid(universeResp.taskUUID);
@@ -1242,17 +1226,29 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
 
+    configureForCreate(customer, v1Params);
+    return v1Params;
+  }
+
+  // Shared by create and resource details so that both configure the same clusters.
+  private void configureForCreate(Customer customer, UniverseConfigureTaskParams v1Params) {
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    v1Params.newUI = isNewUI();
+    boolean isNewUI = isNewUI();
+    boolean primaryNewUI = isNewUI && usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    v1Params.newUI = primaryNewUI;
 
     universeCRUDHandler.configure(customer, v1Params);
 
     if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
       v1Params.currentClusterType = ClusterType.ASYNC;
+      v1Params.newUI = isNewUI && usePartitionsPath(ClusterType.ASYNC, v1Params);
+      if (v1Params.newUI) {
+        v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
+      }
       universeCRUDHandler.configure(customer, v1Params);
+      v1Params.newUI = primaryNewUI;
     }
-    return v1Params;
   }
 
   public void precheckOperatorImportUniverse(
@@ -1826,20 +1822,28 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   }
 
   // Rejects converting the primary to a single partition (a plain universe) unless allowed by
-  // runtime config.
-  // Converting to new geo-partitioned is allowed.
+  // runtime config. Converting to new geo-partitioned is allowed.
+  // Without the new UI the primary stays on the default-region path, so the conversion also needs
+  // the new UI flag.
   private void checkOldGeoPartitionedConversionAllowed(
       Universe universe, UniverseDefinitionTaskParams v1Params) {
     Cluster primary = v1Params.getPrimaryCluster();
     if (primary == null || primary.getPartitions() == null || primary.getPartitions().size() != 1) {
       return;
     }
+    List<String> missingKeys = new ArrayList<>();
     if (!confGetter.getConfForScope(universe, UniverseConfKeys.allowOldGeoPartitionedConversion)) {
+      missingKeys.add(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey());
+    }
+    if (!isNewUI()) {
+      missingKeys.add(GlobalConfKeys.editUniverseV2UiEnabled.getKey());
+    }
+    if (!missingKeys.isEmpty()) {
       throw new PlatformServiceException(
           CONFLICT,
           "Universe is geo-partitioned using a default region and cannot be converted to"
               + " plain universe. To allow the conversion, enable the runtime config "
-              + UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()
+              + String.join(" and ", missingKeys)
               + " and retry this operation.");
     }
   }

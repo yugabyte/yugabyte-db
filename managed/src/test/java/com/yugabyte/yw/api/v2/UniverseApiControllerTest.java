@@ -717,12 +717,41 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
     setupUniverse(universeCreateSpec, paramsRef::set);
 
-    UniverseDefinitionTaskParams.Cluster readReplica =
-        paramsRef.get().getReadOnlyClusters().get(0);
+    UniverseDefinitionTaskParams.Cluster readReplica = paramsRef.get().getReadOnlyClusters().get(0);
     assertThat(readReplica.getPartitions(), hasSize(1));
     UniverseDefinitionTaskParams.PartitionInfo partition = readReplica.getPartitions().get(0);
     assertThat(partition.isDefaultPartition(), is(true));
     assertThat(partition.getReplicationFactor(), is(3));
+  }
+
+  @Test
+  public void testGetUniverseResourcesGeoPrimaryWithPlainReadReplica() throws ApiException {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    ClusterSpec rrClusterSpec = universeCreateSpec.getSpec().getClusters().get(1);
+    rrClusterSpec.setPlacementSpec(
+        new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(0, 3, 3))));
+    rrClusterSpec.setNumNodes(3);
+    setNewUIEnabled();
+
+    UniverseResourceDetails details =
+        new UniverseApi().getUniverseResources(customer.getUuid(), universeCreateSpec);
+    int expectedNodes =
+        universeCreateSpec.getSpec().getClusters().get(0).getNumNodes()
+            + rrClusterSpec.getNumNodes();
+    assertThat(details.getNumNodes(), is(expectedNodes));
+  }
+
+  @Test
+  public void testGetUniverseResourcesGeoPrimaryReadReplicaWithoutPlacement() {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    setNewUIEnabled();
+    // Same as create: the read replica of a partitioned primary needs a placement.
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().getUniverseResources(customer.getUuid(), universeCreateSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("Placement should be provided"));
   }
 
   @Test
@@ -1053,6 +1082,15 @@ public class UniverseApiControllerTest extends UniverseTestBase {
                                     .leaderPreference(replacedAz.getLeaderPreference())
                                     .leaderAffinity(true)))));
     clusterSpec.getPlacementSpec().setCloudList(List.of(primaryCloud, secondCloud));
+    // A multi-provider placement is only supported on the partitions path, so send it as the
+    // default partition, as the new UI does.
+    clusterSpec.setPartitionsSpec(
+        List.of(
+            new ClusterPartitionSpec()
+                .name("Default")
+                .defaultPartition(true)
+                .replicationFactor(clusterSpec.getReplicationFactor())
+                .placement(clusterSpec.getPlacementSpec())));
 
     UniverseResourcesPerProvider universeResourcesPerProvider =
         new UniverseApi().getUniverseResourcesPerProvider(customer.getUuid(), universeCreateSpec);

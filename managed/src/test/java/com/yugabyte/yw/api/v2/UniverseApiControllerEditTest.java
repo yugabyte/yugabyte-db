@@ -6,6 +6,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
@@ -887,8 +888,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   }
 
   @Test
-  public void testEditUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition()
-      throws ApiException {
+  public void testEditUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition() throws ApiException {
     Cluster readReplicaCluster = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0));
     assertTrue(CollectionUtils.isEmpty(readReplicaCluster.getPartitions()));
     setNewUIEnabled();
@@ -1043,6 +1043,28 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     assertThat(
         ex.getResponseBody(),
         containsString(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+  }
+
+  @Test
+  public void testEditUniverseV2OldGeoPartitionedConversionWithoutNewUI() throws ApiException {
+    setOldGeoPartitioning();
+    when(mockRuntimeConfig.getBoolean(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()))
+        .thenReturn(true);
+    UniverseEditSpec universeEditSpec = getOldGeoPartitionedToPlainEditSpec();
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec));
+    assertEquals(409, ex.getCode());
+    assertThat(
+        ex.getResponseBody(), containsString(GlobalConfKeys.editUniverseV2UiEnabled.getKey()));
+    assertThat(
+        ex.getResponseBody(),
+        not(containsString(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey())));
     verify(mockCommissioner, never())
         .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
   }

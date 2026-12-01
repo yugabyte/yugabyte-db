@@ -2090,9 +2090,11 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "yb.universe.allow_old_geo_partitioned_conversion",
           ScopeType.UNIVERSE,
           "Allow converting old geo-partitioned universes to plain universes",
-          "When true, the v2 edit universe API accepts a single partition for the primary cluster"
-              + " of a universe that is geo-partitioned through a default region, converting it to"
-              + " a plain universe. Edits with two or more partitions are always allowed.",
+          "When true and yb.ui.feature_flags.enable_new_universe_experience is on, the v2 edit"
+              + " universe API accepts a single partition for the primary cluster of a universe"
+              + " that is geo-partitioned through a default region, converting it to a plain"
+              + " universe. Edits with two or more partitions need only"
+              + " yb.ui.feature_flags.enable_new_universe_experience.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }
