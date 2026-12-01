@@ -19,6 +19,8 @@
 #include <map>
 #include <utility>
 
+#include <google/protobuf/wire_format_lite.h>
+
 #include "yb/cdc/cdc_error.h"
 #include "yb/cdc/cdc_producer.h"
 
@@ -92,6 +94,8 @@ DEFINE_test_flag(int32, local_catalog_push_empty_at_read, 0,
 
 DEFINE_test_flag(bool, local_catalog_push_fail_batch_build, false,
     "Have every build of a system catalog push batch fail.");
+
+DECLARE_uint64(rpc_max_message_size);
 
 METRIC_DECLARE_entity(cluster);
 
@@ -1120,6 +1124,10 @@ Result<const SysCatalogPusher::Batch*> SysCatalogPusher::BuildBatch(
     .update_on_split_op_func = {},
   };
   const auto max_bytes = FLAGS_local_catalog_push_batch_max_bytes;
+  // Room for the request's fields other than its records.
+  constexpr size_t kRequestOverheadBytes = 1_KB;
+  const size_t rpc_limit = FLAGS_rpc_max_message_size > kRequestOverheadBytes
+      ? FLAGS_rpc_max_message_size - kRequestOverheadBytes : 0;
 
   auto batch = NewBatch(from);
   size_t batch_bytes = 0;
@@ -1181,9 +1189,27 @@ Result<const SysCatalogPusher::Batch*> SysCatalogPusher::BuildBatch(
       const auto records_before = batch.records_size();
       auto converted = VERIFY_RESULT(cdc::PopulateXClusterRecords(
           records_context, consensus::ReplicateMsgs{msg}, batch.mutable_records()));
+      size_t entry_bytes = 0;
       for (int i = records_before; i < batch.records_size(); ++i) {
-        batch_bytes += batch.records(i).ByteSizeLong();
+        // One byte for the records field tag.
+        entry_bytes += 1 + google::protobuf::internal::WireFormatLite::LengthDelimitedSize(
+            batch.records(i).ByteSizeLong());
       }
+      // A batch never exceeds the RPC size limit. The entry starts the next batch, and a copy
+      // whose next entry alone exceeds the limit is reseeded.
+      if (batch_bytes + entry_bytes > rpc_limit) {
+        if (cursor == from) {
+          YB_LOG_EVERY_N_SECS(WARNING, 60)
+              << "Entry " << OpId::FromPB(msg->id()) << " converts to " << entry_bytes
+              << " bytes of change records, over the RPC size limit of " << rpc_limit
+              << "; reseeding the copy at " << from;
+          return reseed();
+        }
+        batch.mutable_records()->DeleteSubrange(
+            records_before, batch.records_size() - records_before);
+        return cycle->AddBatch(from, std::move(batch));
+      }
+      batch_bytes += entry_bytes;
       cursor = OpId::FromPB(msg->id());
       cursor.ToPB(batch.mutable_to_op_id());
 
