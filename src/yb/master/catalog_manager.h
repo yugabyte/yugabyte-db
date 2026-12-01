@@ -2202,6 +2202,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   friend class VerifyDdlTransactionTask;
   friend class ObjectLockLoader;
   friend class CdcsdkPublicationDdlStateLoader;
+  friend class CdcsdkManager;
 
   FRIEND_TEST(yb::MasterPartitionedTest, VerifyOldLeaderStepsDown);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasWithoutPlacementBlocks);
@@ -3431,6 +3432,32 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status RollbackTablesAdditionInPublication(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids,
       const LeaderEpoch& epoch);
+
+  // The internal stream of a database whose changes are written to a CDC table, see
+  // SysCDCStreamEntryPB. CdcsdkManager decides which tables it has, and serializes these calls.
+  CDCStreamInfoPtr FindCdcTableInternalStreamUnlocked(const NamespaceId& namespace_id) const
+      REQUIRES_SHARED(mutex_);
+
+  // The stream starts without tables.
+  Result<CDCStreamInfoPtr> CreateCdcTableInternalStream(
+      const NamespaceId& namespace_id, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  // Sets the retention barrier of the stream on the sys catalog tablet, and adds the catalog
+  // tables that logical replication polls to the stream. User tables are added to it with
+  // SetupTablesAdditionInPublication, and removed with RollbackTablesAdditionInPublication.
+  Status AddCatalogTablesToCdcTableInternalStream(
+      const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  Status RemoveCatalogTablesFromCdcTableInternalStream(
+      const CDCStreamInfoPtr& stream, const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  // The stream has a slot entry in cdc_state while its database has replication slots, with the
+  // lowest restart time among theirs. That is what the history of the sys catalog tablet is kept
+  // from: a reader of the CDC table reads the catalog as of the changes from its restart time on.
+  // initial_restart_time is for before the first slot has its entry.
+  Status UpdateCdcTableInternalSlotEntry(
+      const xrepl::StreamId& stream_id, const std::vector<xrepl::StreamId>& slot_ids,
+      std::optional<HybridTime> initial_restart_time = std::nullopt);
 
   // Marks the record (SysCdcsdkPublicationDdlStateEntryPB) ABORTED, which is all a failing
   // publication DDL has to do. The undo itself is left to CleanUpAbortedPublicationDdlStates. If

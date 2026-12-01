@@ -10,11 +10,14 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include "yb/cdc/cdc_state_table.h"
+
 #include "yb/common/common_flags.h"
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/entity_ids.h"
 #include "yb/common/pg_types.h"
 
+#include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
 
 #include "yb/master/catalog_entity_info.h"
@@ -44,6 +47,7 @@ DECLARE_uint64(tablet_split_limit_per_table);
 DECLARE_int64(tablet_split_low_phase_shard_count_per_node);
 DECLARE_int64(tablet_split_low_phase_size_threshold_bytes);
 DECLARE_int32(tserver_unresponsive_timeout_ms);
+DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_uint64(TEST_pg_auth_key);
 DECLARE_bool(TEST_xcluster_block_first_poll);
@@ -78,13 +82,17 @@ std::string StringValue(const std::string& image, int attnum) {
 
 }  // namespace
 
-// Tests that the changes of the published tables of a database end up in its pg_yb_cdc_changes
-// table once a replication slot exists.
+// Tests that the changes of the tables in the scope of the replication slots of a database end up
+// in its pg_yb_cdc_changes table. The scope of a slot is the tables of the publication it is bound
+// to, or every table if it is bound to none.
 class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
  public:
   void SetUp() override {
     CDCSDKYsqlTest::SetUp();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_cdc_table) = true;
+    // For slots that are bound to a publication.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) =
+        true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
     // The tests that split tablets do so themselves.
@@ -96,10 +104,30 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
         RandomUniformInt<uint64_t>(1, std::numeric_limits<uint64_t>::max());
   }
 
-  Status SetUpCluster() {
-    return SetUpWithParams(
-        3 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
-        false /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */);
+  Status SetUpCluster(int num_masters = 1) {
+    RETURN_NOT_OK(SetUpWithParams(
+        3 /* replication_factor */, num_masters, false /* colocated */,
+        false /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */));
+    return WaitForYbSystemDatabase();
+  }
+
+  // Once the cluster is up, the master creates the yb_system database and the objects of
+  // LISTEN/NOTIFY in it. Creating a database writes its whole catalog to the sys catalog tablet,
+  // which the poller of that tablet takes long to get past, and the master is slow while it does.
+  // A test that created its slot in the meantime would spend its time on that.
+  Status WaitForYbSystemDatabase() {
+    return LoggedWaitFor(
+        [&]() -> Result<bool> {
+          return VERIFY_RESULT(LeaderCatalogManager())
+                     ->GetTableInfoFromNamespaceNameAndTableName(
+                         YQL_DATABASE_PGSQL, master::kYbSystemDbName,
+                         master::kPgYbNotificationsTableName, "public") != nullptr;
+        },
+        3 * kTimeout, "Wait for the yb_system database and its tables");
+  }
+
+  Result<master::CatalogManager*> LeaderCatalogManager() {
+    return &VERIFY_RESULT(test_cluster()->GetLeaderMiniMaster())->catalog_manager_impl();
   }
 
   // Creates table (id int primary key, v text) with full before images.
@@ -383,10 +411,216 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
                polled ? "polled" : "no longer polled"));
   }
 
+  // The internal stream of the test database: what has the tables of all its slots, and what the
+  // pollers poll.
+  Result<master::CDCStreamInfoPtr> InternalStream(const std::string& namespace_name = "") {
+    auto& catalog_manager = *VERIFY_RESULT(LeaderCatalogManager());
+    const auto& name = namespace_name.empty() ? test_namespace_name : namespace_name;
+    for (const auto& stream_id : catalog_manager.GetAllXReplStreamIds()) {
+      auto stream = catalog_manager.GetXReplStreamInfo(stream_id);
+      if (!stream.ok()) {
+        continue;
+      }
+      {
+        auto l = (*stream)->LockForRead();
+        if (!l->pb.cdc_table_internal_stream() || l->started_deleting()) {
+          continue;
+        }
+      }
+      auto ns = catalog_manager.FindNamespaceById((*stream)->namespace_id());
+      if (ns.ok() && (*ns)->name() == name) {
+        return *stream;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "Database $0 has no internal stream", name);
+  }
+
+  // Creates a replication slot. Its scope is the tables of the publication, or every table if no
+  // publication is given. Returns the internal stream of the database, which is the stream that
+  // the master and cdc_state have the tables under: the tests ask about that one.
+  Result<xrepl::StreamId> CreateSlot(
+      const std::string& publication_name = "pub", const std::string& slot_name = "") {
+    const auto name = slot_name.empty() ? Format("test_slot_$0", slot_ids_.size() + 1) : slot_name;
+    slot_id_ = publication_name.empty()
+                   ? VERIFY_RESULT(CreateDBStreamWithReplicationSlot(name))
+                   : VERIFY_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+                         name, CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT,
+                         false /* verify_snapshot_name */, test_namespace_name, "pgoutput",
+                         publication_name));
+    slot_ids_[name] = slot_id_;
+    return VERIFY_RESULT(InternalStream())->StreamId();
+  }
+
+  // The replication slots of the test database.
+  Result<int64_t> NumSlots(pgwrapper::PGConn& conn) {
+    return conn.FetchRow<int64_t>(
+        "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()");
+  }
+
+  Status DropSlot(const std::string& slot_name) {
+    auto conn = VERIFY_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+    RETURN_NOT_OK(conn.FetchFormat("SELECT pg_drop_replication_slot('$0')", slot_name));
+    slot_ids_.erase(slot_name);
+    return Status::OK();
+  }
+
+  // The user tables of the internal stream of the test database.
+  Result<std::set<TableId>> InternalStreamTables() {
+    auto& catalog_manager = *VERIFY_RESULT(LeaderCatalogManager());
+    std::set<TableId> result;
+    for (const auto& table_id : VERIFY_RESULT(InternalStream())->table_id()) {
+      const auto table = catalog_manager.GetTableInfo(table_id);
+      if (table && !table->is_system()) {
+        result.insert(table_id);
+      }
+    }
+    return result;
+  }
+
+  Status WaitForInternalStreamTables(const std::set<TableId>& table_ids) {
+    std::set<TableId> tables;
+    auto status = LoggedWaitFor(
+        [&]() -> Result<bool> {
+          tables = VERIFY_RESULT(InternalStreamTables());
+          return tables == table_ids;
+        },
+        kTimeout, Format("Wait for the internal stream to have tables $0", AsString(table_ids)));
+    return status.ok() ? status : status.CloneAndAppend(Format("It has $0", AsString(tables)));
+  }
+
+  // The tablets that the stream has a row for in cdc_state. The slot entry counts as one, under
+  // kCDCSDKSlotEntryTabletId.
+  Result<std::set<TabletId>> CdcStateTablets(const xrepl::StreamId& stream_id) {
+    auto cdc_state_table = MakeCDCStateTable(test_client());
+    Status iteration_status;
+    std::set<TabletId> result;
+    for (auto entry : VERIFY_RESULT(cdc_state_table.GetTableRange({}, &iteration_status))) {
+      RETURN_NOT_OK(entry);
+      if (entry->key.stream_id == stream_id) {
+        result.insert(entry->key.tablet_id);
+      }
+    }
+    RETURN_NOT_OK(iteration_status);
+    return result;
+  }
+
+  Status WaitForCdcStateTablets(
+      const xrepl::StreamId& stream_id, const std::set<TabletId>& tablet_ids) {
+    std::set<TabletId> tablets;
+    auto status = LoggedWaitFor(
+        [&]() -> Result<bool> {
+          tablets = VERIFY_RESULT(CdcStateTablets(stream_id));
+          return tablets == tablet_ids;
+        },
+        kTimeout,
+        Format("Wait for stream $0 to have rows in cdc_state for $1", stream_id,
+               AsString(tablet_ids)));
+    return status.ok() ? status : status.CloneAndAppend(Format("It has $0", AsString(tablets)));
+  }
+
+  // The time that the slot starts from: a reader of the slot asks for the changes that commit
+  // after it.
+  Result<HybridTime> SlotStartTime(const xrepl::StreamId& slot_id) {
+    const auto stream = VERIFY_RESULT(GetCDCStream(slot_id));
+    SCHECK(
+        stream.stream().has_cdcsdk_consistent_snapshot_time(), IllegalState,
+        "The slot has no consistent snapshot time");
+    return HybridTime(stream.stream().cdcsdk_consistent_snapshot_time());
+  }
+
+  // All the pollers, of user tablets and of the sys catalog tablet, on all the tservers.
+  size_t NumPollers() {
+    size_t result = 0;
+    for (size_t i = 0; i < test_cluster()->num_tablet_servers(); ++i) {
+      if (!test_cluster()->mini_tablet_server(i)->is_started()) {
+        continue;
+      }
+      auto* consumer = test_cluster()->mini_tablet_server(i)->server()->GetXClusterConsumer();
+      result += consumer ? consumer->TEST_ListPollers().size() : 0;
+    }
+    return result;
+  }
+
+  // Rows that one thread inserts one statement after the other, so that a row with a higher id
+  // commits later. Each id is recorded with a time from before its insert.
+  struct OrderedInserts {
+    std::mutex mutex;
+    std::map<int, HybridTime> started_at;
+  };
+
+  // Inserts ids 1, 2, 3, ... until stopped: one row on its own, then three in a transaction that
+  // spans tablets, and so on.
+  void StartOrderedInserts(
+      TestThreadHolder* thread_holder, const std::string& table_name, OrderedInserts* inserts) {
+    thread_holder->AddThreadFunctor(
+        [this, table_name, inserts, &stop = thread_holder->stop_flag()] {
+          auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+          for (int id = 1; !stop.load(std::memory_order_acquire); id += 4) {
+            const auto started_at = Now();
+            {
+              std::lock_guard l(inserts->mutex);
+              for (int i = id; i < id + 4; ++i) {
+                inserts->started_at[i] = started_at;
+              }
+            }
+            // A failed statement leaves ids out, which changes nothing about the order.
+            auto status = conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, 'a')", table_name, id);
+            if (status.ok()) {
+              status = conn.Execute("BEGIN");
+            }
+            if (status.ok()) {
+              status = conn.ExecuteFormat(
+                  "INSERT INTO $0 SELECT i, 'a' FROM generate_series($1, $2) i", table_name,
+                  id + 1, id + 3);
+            }
+            if (status.ok()) {
+              status = conn.Execute("COMMIT");
+            }
+            if (!status.ok()) {
+              LOG(INFO) << "Inserts from id " << id << " failed: " << status;
+              ASSERT_OK(conn.Execute("ROLLBACK"));
+            }
+            SleepFor(10ms);
+          }
+        });
+  }
+
+  // For a table that entered the scope of a slot while StartOrderedInserts was inserting into it.
+  // 'time' is the time that the slot starts from: every row that commits after it has to be in
+  // the CDC table.
+  // - The rows whose inserts are in the CDC table are all the rows from some id on. A row that is
+  //   missing after one that is there is a change that was lost.
+  // - No row before that id was inserted after 'time': such a row committed after it.
+  void VerifyOrderedInsertsFrom(
+      pgwrapper::PGConn& conn, const std::string& table_name, const std::string& table_filter,
+      OrderedInserts* inserts, HybridTime time) {
+    const auto first_id = ASSERT_RESULT(conn.FetchRow<std::optional<int32_t>>(Format(
+        "SELECT min(($0)::int) FROM $1 WHERE $2 AND op = 'I'", Int32Value("after", kIdAttnum),
+        master::kPgYbCdcChangesTableName, table_filter)));
+    ASSERT_TRUE(first_id.has_value()) << "No change of " << table_name << " in the CDC table";
+    ASSERT_NO_FATALS(VerifyInsertsFrom(conn, table_name, table_filter, *first_id));
+    ASSERT_EQ(
+        ASSERT_RESULT(CountChanges(conn, table_filter)),
+        ASSERT_RESULT(conn.FetchRow<int64_t>(
+            Format("SELECT count(*) FROM $0 WHERE id >= $1", table_name, *first_id))));
+
+    const auto last_missing_id = ASSERT_RESULT(conn.FetchRow<std::optional<int32_t>>(
+        Format("SELECT max(id) FROM $0 WHERE id < $1", table_name, *first_id)));
+    std::lock_guard l(inserts->mutex);
+    LOG(INFO) << "The first row of " << table_name << " in the CDC table is " << *first_id
+              << ", inserted from " << inserts->started_at.at(*first_id)
+              << " on. The slot starts from " << time;
+    if (last_missing_id) {
+      ASSERT_LE(inserts->started_at.at(*last_missing_id), time)
+          << "Row " << *last_missing_id << " of " << table_name << " committed after " << time
+          << " and is not in the CDC table";
+    }
+  }
+
   // Whether the table is one of those that the master has polled for the stream.
   Result<bool> IsTablePolled(const TableId& table_id) {
     auto stream = VERIFY_RESULT(
-        test_cluster()->mini_master()->catalog_manager_impl().GetXReplStreamInfo(stream_id_));
+        VERIFY_RESULT(LeaderCatalogManager())->GetXReplStreamInfo(stream_id_));
     auto l = stream->LockForRead();
     return std::ranges::any_of(
         l->pb.cdc_table_polled_tables().tables(),
@@ -559,7 +793,7 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
     ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
     ASSERT_OK(CreateTestTable(conn, "t2", 1 /* num_tablets */));
     ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION pub FOR $0", published_tables));
-    stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+    stream_id_ = ASSERT_RESULT(CreateSlot());
     ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(ASSERT_RESULT(DatabaseOid(conn))));
   }
 
@@ -582,7 +816,7 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
   // The number of tables that the master has polled for the stream.
   Result<int> NumPolledTables() {
     auto stream = VERIFY_RESULT(
-        test_cluster()->mini_master()->catalog_manager_impl().GetXReplStreamInfo(stream_id_));
+        VERIFY_RESULT(LeaderCatalogManager())->GetXReplStreamInfo(stream_id_));
     return stream->LockForRead()->pb.cdc_table_polled_tables().tables_size();
   }
 
@@ -674,8 +908,11 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
         << "Rows of " << table_name << " from " << first_id << " on";
   }
 
-  // Of the slot, in the tests that ask the master about it.
+  // Of the internal stream of the test database, in the tests that ask the master about it.
   xrepl::StreamId stream_id_ = xrepl::StreamId::Nil();
+  // Of the slot that CreateSlot made last, and of every slot it made, by name.
+  xrepl::StreamId slot_id_ = xrepl::StreamId::Nil();
+  std::map<std::string, xrepl::StreamId> slot_ids_;
 
   // While set, the threads of StartInserts insert nothing.
   std::atomic<bool> pause_inserts_{false};
@@ -716,7 +953,7 @@ TEST_F(CDCSDKCdcTableTest, TablePublication) {
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
 
-  auto stream_id = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  auto stream_id = ASSERT_RESULT(CreateSlot());
 
   // Creating the slot created the CDC table, which is not part of the stream.
   auto cdc_table = ASSERT_RESULT(
@@ -792,7 +1029,7 @@ TEST_F(CDCSDKCdcTableTest, AllTablesPublication) {
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR ALL TABLES"));
 
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
 
   // The CDC table must not publish its own rows.
   ASSERT_EQ(
@@ -816,7 +1053,7 @@ TEST_F(CDCSDKCdcTableTest, LeaderChange) {
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
 
   auto table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t1"));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
@@ -874,7 +1111,7 @@ TEST_F(CDCSDKCdcTableTest, SysCatalogChanges) {
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
 
   // Creating a table changes pg_class, which is one of the catalog tables of the stream.
   ASSERT_OK(conn.Execute("CREATE TABLE t3 (id INT PRIMARY KEY)"));
@@ -907,7 +1144,7 @@ TEST_F(CDCSDKCdcTableTest, SafeTime) {
   // Without a replication slot nothing is polled.
   ASSERT_FALSE(ASSERT_RESULT(CdcSafeTime(0, database_oid)).is_valid());
 
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   for (size_t i = 0; i < num_tservers; ++i) {
     ASSERT_RESULT(WaitForCdcSafeTime(i, database_oid, HybridTime::kMin));
   }
@@ -1003,7 +1240,7 @@ TEST_F(CDCSDKCdcTableTest, SafeTimeHeldByLaggingTablet) {
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
   const auto num_tservers = test_cluster()->num_tablet_servers();
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   for (size_t i = 0; i < num_tservers; ++i) {
     ASSERT_RESULT(WaitForCdcSafeTime(i, database_oid, HybridTime::kMin));
   }
@@ -1055,7 +1292,7 @@ TEST_F(CDCSDKCdcTableTest, SafeTimeAcrossMasterRestart) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'a' FROM generate_series(1, 10) i"));
   const auto safe_time_before = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
@@ -1093,7 +1330,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplit) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto tablet_ids = ASSERT_RESULT(TabletIds("t1"));
   ASSERT_EQ(tablet_ids.size(), 3);
@@ -1133,7 +1370,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitOfChildren) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
 
   std::map<HybridTime, int64_t> changes_up_to;
@@ -1168,7 +1405,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitWithUnreadChanges) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   const auto tablet_ids = ASSERT_RESULT(TabletIds("t1"));
   ASSERT_EQ(tablet_ids.size(), 1);
 
@@ -1209,7 +1446,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitOfUnpolledChild) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   const auto parent = ASSERT_RESULT(TabletIds("t1"));
   ASSERT_EQ(parent.size(), 1);
 
@@ -1249,7 +1486,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitAfterLeaderChange) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   auto table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t1"));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
@@ -1304,7 +1541,7 @@ TEST_F(CDCSDKCdcTableTest, AutomaticTabletSplits) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
 
   std::map<HybridTime, int64_t> changes_up_to;
@@ -1332,7 +1569,7 @@ TEST_F(CDCSDKCdcTableTest, TransactionAcrossTabletSplit) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   const auto tablet_ids = ASSERT_RESULT(TabletIds("t1"));
   ASSERT_EQ(tablet_ids.size(), 1);
 
@@ -1378,7 +1615,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitWithBeforeImages) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   const auto tablet_ids = ASSERT_RESULT(TabletIds("t1"));
   ASSERT_EQ(tablet_ids.size(), 1);
 
@@ -1417,7 +1654,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitAcrossMasterRestart) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   const auto tablet_ids = ASSERT_RESULT(TabletIds("t1"));
   ASSERT_EQ(tablet_ids.size(), 1);
 
@@ -1454,7 +1691,7 @@ TEST_F(CDCSDKCdcTableTest, PublicationAddTable) {
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
@@ -1661,7 +1898,8 @@ TEST_F(CDCSDKCdcTableTest, PublicationChangesSeenLate) {
   VerifySampledSafeTimes(conn, changes_up_to);
 }
 
-// Publications are created and dropped. A table is polled while any publication has it.
+// Publications and the slots that are bound to them are created and dropped. A table is polled
+// while it is in a publication that some slot is bound to.
 TEST_F(CDCSDKCdcTableTest, CreateAndDropPublications) {
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
@@ -1670,25 +1908,36 @@ TEST_F(CDCSDKCdcTableTest, CreateAndDropPublications) {
   const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
 
+  // A publication that no slot is bound to brings nothing into the tables that are polled.
   ASSERT_OK(InsertRows(conn, "t2", 1, 10));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
   ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_FALSE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 0);
+
+  // A slot that is bound to it does, from the time the slot starts from.
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  ASSERT_OK(InsertRows(conn, "t2", 21, 30));
   ASSERT_OK(WaitForChanges(conn, 10, t2.filter));
 
-  // In two publications, then only in the one for all tables.
+  // In the scope of two slots, then only of the one for all tables.
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub3 FOR ALL TABLES"));
+  ASSERT_RESULT(CreateSlot("pub3", "slot3"));
+  ASSERT_OK(DropSlot("slot2"));
   ASSERT_OK(conn.Execute("DROP PUBLICATION pub2"));
-  ASSERT_OK(InsertRows(conn, "t2", 21, 30));
+  ASSERT_OK(InsertRows(conn, "t2", 31, 40));
   ASSERT_OK(WaitForChanges(conn, 20, t2.filter));
   ASSERT_OK(WaitForPolling(t2, true /* polled */));
 
-  ASSERT_OK(conn.Execute("DROP PUBLICATION pub3"));
+  ASSERT_OK(DropSlot("slot3"));
   ASSERT_OK(WaitForPolling(t2, false /* polled */));
-  ASSERT_OK(InsertRows(conn, "t2", 31, 40));
+  ASSERT_OK(conn.Execute("DROP PUBLICATION pub3"));
+  ASSERT_OK(InsertRows(conn, "t2", 41, 50));
   ASSERT_OK(InsertRows(conn, "t1", 1, 10));
 
   ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
-  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 30)), 20);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 21, 40)), 20);
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 20);
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
   ASSERT_OK(WaitForPolling(t1, true /* polled */));
@@ -1701,7 +1950,7 @@ TEST_F(CDCSDKCdcTableTest, AllTablesPublicationCreateTable) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR ALL TABLES"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
 
   std::map<HybridTime, int64_t> changes_up_to;
@@ -2018,7 +2267,7 @@ TEST_F(CDCSDKCdcTableTest, PublicationChangesUnderLoad) {
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
@@ -2080,7 +2329,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableRewrite) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto old_table = ASSERT_RESULT(GetCurrentTestTable(conn, "t1"));
 
@@ -2156,7 +2405,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableRewriteStatements) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR ALL TABLES"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
 
   std::map<HybridTime, int64_t> changes_up_to;
@@ -2355,7 +2604,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableRewriteAcrossMasterRestart) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto old_table = ASSERT_RESULT(GetCurrentTestTable(conn, "t1"));
 
@@ -2404,7 +2653,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableRewritesSeenLate) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto first_table = ASSERT_RESULT(GetCurrentTestTable(conn, "t1"));
 
@@ -2458,7 +2707,7 @@ TEST_F(CDCSDKCdcTableTransactionalDdlTest, TableRewriteInTransaction) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto old_table = ASSERT_RESULT(GetCurrentTestTable(conn, "t1"));
 
@@ -2608,7 +2857,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableRewritesUnderLoad) {
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1, t2"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
 
@@ -2694,7 +2943,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableRewrittenAgainAtOnce) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto first_table = ASSERT_RESULT(GetCurrentTestTable(conn, "t1"));
 
@@ -2976,9 +3225,9 @@ TEST_F(CDCSDKCdcTableTest, DroppedTableAcrossMasterRestart) {
   VerifySampledSafeTimes(conn, changes_up_to);
 }
 
-// A table that no publication has is dropped. Nothing polls it, and its tablets are still kept
-// until the CDC safe time is past the time they were hidden at: before that, the master may not
-// have been served a change that published the table. They are deleted then.
+// A table that is in the scope of no slot is dropped. It is not in the internal stream, so nothing
+// keeps its tablets, wherever the CDC safe time is. A table that entered a scope before it was
+// dropped is in the stream by then, and is kept: see DroppedTableSeenLate.
 TEST_F(CDCSDKCdcTableTest, DropOfTableThatIsNotPolled) {
   SetHiddenTabletDeletionTestFlags();
   ASSERT_OK(SetUpCluster());
@@ -2995,12 +3244,11 @@ TEST_F(CDCSDKCdcTableTest, DropOfTableThatIsNotPolled) {
   ASSERT_OK(conn.Execute("DROP TABLE t2"));
   const auto after_drop = Now();
 
-  ASSERT_NO_FATALS(VerifyTabletsStayRetained(t2.tablet_ids));
+  ASSERT_OK(WaitForTabletsDeleted(t2.tablet_ids));
   ASSERT_FALSE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
   ASSERT_LT(ASSERT_RESULT(CdcSafeTime(0, database_oid)), after_drop);
 
   ResumePollers();
-  ASSERT_OK(WaitForTabletsDeleted(t2.tablet_ids));
   ASSERT_OK(InsertRows(conn, "t1", 11, 20));
   ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 0);
@@ -3078,7 +3326,7 @@ TEST_F(CDCSDKCdcTableTest, DroppedColocatedTableIsDeletedOnceRead) {
   }
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR ALL TABLES"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
@@ -3131,8 +3379,8 @@ TEST_F(CDCSDKCdcTableTest, DroppedColocatedTableIsDeletedOnceRead) {
 
 // The history that the tablets of a polled table keep for before images follows the positions of
 // their pollers in cdc_state, although nothing moves the restart time of the slot. A table that
-// is not polled keeps its history from where its row in cdc_state is, and the sys catalog from
-// the restart time.
+// is in the scope of no slot has no row in cdc_state and keeps no history, and the sys catalog
+// keeps it from the restart time.
 TEST_F(CDCSDKCdcTableTest, HistoryRetentionFollowsPollers) {
   SetHistoryRetentionTestFlags();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
@@ -3142,9 +3390,10 @@ TEST_F(CDCSDKCdcTableTest, HistoryRetentionFollowsPollers) {
   const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
   const auto restart_time =
-      ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id_))->record_id_commit_time;
+      ASSERT_RESULT(ReadSlotEntryFromStateTable(slot_id_))->record_id_commit_time;
   ASSERT_TRUE(restart_time.is_valid());
-  const auto t2_row = ASSERT_RESULT(ReadFromCdcStateTable(stream_id_, t2.tablet_ids[0]));
+  // What ReadFromCdcStateTable returns for a tablet without a row.
+  ASSERT_EQ(ASSERT_RESULT(ReadFromCdcStateTable(stream_id_, t2.tablet_ids[0])).op_id, OpId::Max());
 
   ASSERT_OK(ChangeRows(conn, "t1", 1));
   ASSERT_OK(ChangeRows(conn, "t2", 1));
@@ -3165,12 +3414,10 @@ TEST_F(CDCSDKCdcTableTest, HistoryRetentionFollowsPollers) {
   }
 
   ASSERT_EQ(
-      ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id_))->record_id_commit_time, restart_time);
-  ASSERT_EQ(
-      ASSERT_RESULT(ReadFromCdcStateTable(stream_id_, t2.tablet_ids[0])).cdc_sdk_safe_time,
-      t2_row.cdc_sdk_safe_time);
+      ASSERT_RESULT(ReadSlotEntryFromStateTable(slot_id_))->record_id_commit_time, restart_time);
+  ASSERT_EQ(ASSERT_RESULT(ReadFromCdcStateTable(stream_id_, t2.tablet_ids[0])).op_id, OpId::Max());
   for (const auto& barrier : ASSERT_RESULT(HistoryBarriers(t2.tablet_ids[0]))) {
-    ASSERT_EQ(barrier, t2_row.cdc_sdk_safe_time);
+    ASSERT_FALSE(barrier.is_valid());
   }
   const auto sys_catalog_barrier =
       test_cluster()->mini_master()->tablet_peer()->get_cdc_sdk_safe_time();
@@ -3189,7 +3436,7 @@ TEST_F(CDCSDKCdcTableTest, BeforeImagesAfterLeaderChangeAndCompaction) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
 
   auto table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t1"));
@@ -3270,7 +3517,7 @@ void CDCSDKCdcTableTest::TestBeforeImagesOfSplitTablet(bool restart_master) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto parent = ASSERT_RESULT(TabletIds("t1"))[0];
 
@@ -3363,7 +3610,7 @@ TEST_F(CDCSDKCdcTableTest, TserverRestartsUnderLoad) {
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
 
   std::map<HybridTime, int64_t> changes_up_to;
@@ -3411,7 +3658,7 @@ TEST_F(CDCSDKCdcTableTest, PublicationAddTableWhileTserverIsDown) {
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
@@ -3475,7 +3722,7 @@ TEST_F(CDCSDKCdcTableTest, MasterAndTserverRestartsUnderLoad) {
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  stream_id_ = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  stream_id_ = ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
   const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
@@ -3534,7 +3781,7 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitThenTserverRestart) {
   ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   auto table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t1"));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
@@ -3583,15 +3830,13 @@ TEST_F(CDCSDKCdcTableTest, TabletSplitThenTserverRestart) {
 // masters that have led before and still have what they knew then in memory. A table is added
 // to the publication in between.
 TEST_F(CDCSDKCdcTableTest, MasterLeaderChangesUnderLoad) {
-  ASSERT_OK(SetUpWithParams(
-      3 /* replication_factor */, 3 /* num_masters */, false /* colocated */,
-      false /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */));
+  ASSERT_OK(SetUpCluster(3 /* num_masters */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(CreateTestTable(conn, "t2"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
   const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
-  ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
   ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
   const auto t1_filter = ASSERT_RESULT(TableFilter("t1"));
   const auto t2_filter = ASSERT_RESULT(TableFilter("t2"));
@@ -3628,17 +3873,849 @@ TEST_F(CDCSDKCdcTableTest, MasterLeaderChangesUnderLoad) {
   VerifySampledSafeTimes(conn, changes_up_to);
 }
 
+// The slots of a database have no tables of their own. The internal stream of the database has
+// the tables in their scopes, and with them the rows in cdc_state and the retention barriers.
+
+// A database has its internal stream without any slot. It has nothing in it then, and goes with
+// its database.
+TEST_F(CDCSDKCdcTableTest, InternalStreamWithoutSlots) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+
+  ASSERT_OK(LoggedWaitFor(
+      [&] { return InternalStream().ok(); }, kTimeout, "Wait for the internal stream"));
+  const auto stream = ASSERT_RESULT(InternalStream());
+  {
+    auto l = stream->LockForRead();
+    ASSERT_EQ(l->table_id().size(), 0);
+    ASSERT_FALSE(l->pb.has_cdc_table_polled_tables());
+    ASSERT_FALSE(l->pb.has_cdcsdk_ysql_replication_slot_name());
+  }
+  ASSERT_TRUE(ASSERT_RESULT(CdcStateTablets(stream->StreamId())).empty());
+  ASSERT_EQ(NumPollers(), 0);
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  ASSERT_NO_FATALS(VerifyCDCSDKRetentionBarriers(t1.table_id, false /* expected */));
+  // It is not a replication slot.
+  ASSERT_EQ(ASSERT_RESULT(NumSlots(conn)), 0);
+
+  ASSERT_OK(conn.Execute("CREATE DATABASE db2"));
+  ASSERT_OK(LoggedWaitFor(
+      [&] { return InternalStream("db2").ok(); }, kTimeout,
+      "Wait for the internal stream of the new database"));
+  ASSERT_NE(ASSERT_RESULT(InternalStream("db2"))->StreamId(), stream->StreamId());
+  const auto db2_stream_id = ASSERT_RESULT(InternalStream("db2"))->StreamId();
+  ASSERT_OK(conn.Execute("DROP DATABASE db2"));
+  auto& catalog_manager = test_cluster()->mini_master()->catalog_manager_impl();
+  ASSERT_OK(LoggedWaitFor(
+      [&] { return !catalog_manager.GetXReplStreamInfo(db2_stream_id).ok(); }, kTimeout,
+      "Wait for the internal stream of the dropped database to go"));
+  ASSERT_OK(InternalStream());
+}
+
+TEST_F(CDCSDKCdcTableTest, ReplicationSlotHasOnlyItsSlotEntry) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+
+  // The slot: no tables, and nothing in cdc_state but its entry.
+  ASSERT_EQ(ASSERT_RESULT(GetCDCStream(slot_id_)).stream().table_id_size(), 0);
+  ASSERT_EQ(
+      ASSERT_RESULT(CdcStateTablets(slot_id_)), std::set<TabletId>{kCDCSDKSlotEntryTabletId});
+  ASSERT_EQ(ASSERT_RESULT(NumSlots(conn)), 1);
+
+  // The internal stream: the table in the scope of the slot, and the sys catalog tablet. Its own
+  // slot entry is what the sys catalog tablet keeps its history from.
+  ASSERT_EQ(ASSERT_RESULT(InternalStreamTables()), std::set<TableId>{t1.table_id});
+  ASSERT_OK(WaitForCdcStateTablets(
+      stream_id_,
+      {t1.tablet_ids[0], master::kSysCatalogTabletId, kCDCSDKSlotEntryTabletId}));
+  ASSERT_NO_FATALS(VerifyCDCSDKRetentionBarriers(t1.table_id, true /* expected */));
+  ASSERT_NO_FATALS(VerifyCDCSDKRetentionBarriers(t2.table_id, false /* expected */));
+  ASSERT_EQ(
+      ASSERT_RESULT(ReadSlotEntryFromStateTable(stream_id_))->record_id_commit_time,
+      ASSERT_RESULT(ReadSlotEntryFromStateTable(slot_id_))->record_id_commit_time);
+
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_OK(WaitForChanges(conn, 10, t1.filter));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, ASSERT_RESULT(DatabaseOid(conn)), Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 0);
+  ASSERT_EQ(PolledTablets(), std::set<TabletId>{t1.tablet_ids[0]});
+}
+
+// A slot that is bound to no publication has every table in its scope, whatever the publications
+// have: tables that exist, and tables that are created later.
+TEST_F(CDCSDKCdcTableTest, SlotWithoutPublication) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
+  ASSERT_OK(CreateTestTable(conn, "t2", 1 /* num_tablets */));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+
+  stream_id_ = ASSERT_RESULT(CreateSlot("" /* publication_name */));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  ASSERT_EQ(ASSERT_RESULT(InternalStreamTables()), (std::set<TableId>{t1.table_id, t2.table_id}));
+  ASSERT_EQ(ASSERT_RESULT(GetCDCStream(slot_id_)).stream().table_id_size(), 0);
+  ASSERT_OK(WaitForPolling(t1, true /* polled */));
+  ASSERT_OK(WaitForPolling(t2, true /* polled */));
+
+  ASSERT_OK(InsertRows(conn, "t1", 11, 20));
+  ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+
+  ASSERT_OK(CreateTestTable(conn, "t3", 1 /* num_tablets */));
+  ASSERT_OK(InsertRows(conn, "t3", 1, 10));
+  const auto t3 = ASSERT_RESULT(GetTestTable("t3"));
+  ASSERT_OK(WaitForPolling(t3, true /* polled */));
+
+  // The publications change, and the scope of the slot does not.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub DROP TABLE t1"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  ASSERT_OK(InsertRows(conn, "t1", 21, 30));
+  ASSERT_OK(conn.Execute("DROP PUBLICATION pub"));
+  ASSERT_OK(InsertRows(conn, "t2", 21, 30));
+  ASSERT_OK(InsertRows(conn, "t3", 11, 20));
+
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  for (const auto& table : {t1, t2}) {
+    ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, table.filter, 11, 30)), 20);
+    ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, table.filter)), 20);
+    ASSERT_TRUE(ASSERT_RESULT(IsTablePolled(table.table_id)));
+  }
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t3.filter, 1, 20)), 20);
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id, t2.table_id, t3.table_id}));
+}
+
+// Two slots, each bound to a publication of its own. The tables that are polled are those of both,
+// and a table is polled from when the first slot that has it in its scope starts.
+TEST_F(CDCSDKCdcTableTest, SlotsOfTwoPublications) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(InternalStreamTables()), std::set<TableId>{t1.table_id});
+  ASSERT_NO_FATALS(VerifyCDCSDKRetentionBarriers(t2.table_id, false /* expected */));
+
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  ASSERT_EQ(ASSERT_RESULT(InternalStreamTables()), (std::set<TableId>{t1.table_id, t2.table_id}));
+  ASSERT_NO_FATALS(VerifyCDCSDKRetentionBarriers(t2.table_id, true /* expected */));
+  ASSERT_OK(InsertRows(conn, "t1", 11, 20));
+  ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, 1, 20)), 20);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 20)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 10);
+  // The second slot has nothing in cdc_state but its entry either.
+  ASSERT_EQ(
+      ASSERT_RESULT(CdcStateTablets(slot_id_)), std::set<TabletId>{kCDCSDKSlotEntryTabletId});
+  ASSERT_EQ(ASSERT_RESULT(NumSlots(conn)), 2);
+}
+
+// A table is in two publications, each with a slot bound to it. Taking it out of one of them
+// changes nothing for its pollers: the other slot still has it in its scope. Taking it out of the
+// other one too is what makes it leave.
+TEST_F(CDCSDKCdcTableTest, TableInTwoPublications) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1, t2"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(&sampling_thread, database_oid, &changes_up_to);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t2");
+  SleepFor(2s * kTimeMultiplier);
+
+  const auto pollers_of_t2 = [&]() -> std::vector<tserver::XClusterPoller*> {
+    std::vector<tserver::XClusterPoller*> result;
+    for (size_t i = 0; i < test_cluster()->num_tablet_servers(); ++i) {
+      auto* consumer = test_cluster()->mini_tablet_server(i)->server()->GetXClusterConsumer();
+      for (const auto& poller : consumer->TEST_ListPollers()) {
+        if (poller->GetProducerTabletInfo().tablet_id == t2.tablet_ids[0]) {
+          result.push_back(poller.get());
+        }
+      }
+    }
+    return result;
+  };
+  const auto pollers_before = pollers_of_t2();
+  ASSERT_EQ(pollers_before.size(), 1);
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub DROP TABLE t2"));
+  // Long enough for the master to have applied the change, and for the table to have left if it
+  // were going to.
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  SleepFor(5s * kTimeMultiplier);
+  ASSERT_TRUE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
+  {
+    auto l = ASSERT_RESULT(InternalStream())->LockForRead();
+    for (const auto& table : l->pb.cdc_table_polled_tables().tables()) {
+      ASSERT_FALSE(table.has_stop_time()) << table.ShortDebugString();
+    }
+  }
+  // The very same poller: it was never stopped.
+  ASSERT_EQ(pollers_of_t2(), pollers_before);
+  ASSERT_EQ(ASSERT_RESULT(InternalStreamTables()), (std::set<TableId>{t1.table_id, t2.table_id}));
+
+  SleepFor(2s * kTimeMultiplier);
+  insert_threads.Stop();
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub2 DROP TABLE t2"));
+  ASSERT_OK(WaitForPolling(t2, false /* polled */));
+  sampling_thread.Stop();
+  ASSERT_NO_FATALS(VerifyInsertsFrom(conn, "t2", t2.filter, std::numeric_limits<int32_t>::min()));
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(conn, t2.filter)),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")));
+  VerifySampledSafeTimes(conn, changes_up_to);
+
+  // In no scope, so it leaves the internal stream too, and what is written to it is not polled.
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id}));
+  ASSERT_OK(WaitForCdcStateTablets(
+      stream_id_, {t1.tablet_ids[0], master::kSysCatalogTabletId, kCDCSDKSlotEntryTabletId}));
+  const auto num_changes = ASSERT_RESULT(CountChanges(conn, t2.filter));
+  ASSERT_OK(conn.Execute("INSERT INTO t2 VALUES (-1, 'a')"));
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(WaitForChanges(conn, 10, t1.filter));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), num_changes);
+}
+
+// A table is in two publications, and only one of them has a slot bound to it. The other one does
+// not keep the table polled.
+TEST_F(CDCSDKCdcTableTest, TableInPublicationWithoutSlot) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1, t2"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub3 FOR ALL TABLES"));
+
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub DROP TABLE t2"));
+  ASSERT_OK(WaitForPolling(t2, false /* polled */));
+  ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 1, 10)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 20)), 0);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id}));
+  ASSERT_OK(WaitForCdcStateTablets(
+      stream_id_, {t1.tablet_ids[0], master::kSysCatalogTabletId, kCDCSDKSlotEntryTabletId}));
+}
+
+// A slot bound to a publication and a slot bound to none. While the latter exists, every table is
+// polled, whatever the publication has. Once it is dropped, the publication decides again.
+TEST_F(CDCSDKCdcTableTest, SlotsWithAndWithoutPublication) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_RESULT(CreateSlot("" /* publication_name */, "slot_all"));
+  ASSERT_OK(WaitForPolling(t2, true /* polled */));
+  ASSERT_OK(InsertRows(conn, "t1", 11, 20));
+  ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub DROP TABLE t1"));
+  ASSERT_OK(InsertRows(conn, "t1", 21, 30));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  ASSERT_OK(InsertRows(conn, "t2", 21, 30));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_TRUE(ASSERT_RESULT(IsTablePolled(t1.table_id)));
+  ASSERT_TRUE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, 1, 30)), 30);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 30)), 20);
+
+  // The publication has t2 only now.
+  ASSERT_OK(DropSlot("slot_all"));
+  ASSERT_OK(WaitForPolling(t1, false /* polled */));
+  ASSERT_OK(WaitForInternalStreamTables({t2.table_id}));
+  ASSERT_OK(InsertRows(conn, "t1", 31, 40));
+  ASSERT_OK(InsertRows(conn, "t2", 31, 40));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 30);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 40)), 30);
+
+  // Back into the publication, after it left the internal stream: it starts afresh.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t1"));
+  ASSERT_OK(InsertRows(conn, "t1", 41, 50));
+  ASSERT_OK(WaitForPolling(t1, true /* polled */));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, 41, 50)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 40);
+}
+
+// A slot that is bound to a publication without tables brings nothing in until the publication gets
+// one. A slot that is bound to a publication for all tables has every table in its scope, the ones
+// that are created later too, and keeps a table polled that the other publication no longer has.
+TEST_F(CDCSDKCdcTableTest, SlotsOfEmptyAndAllTablesPublications) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
+  ASSERT_OK(CreateTestTable(conn, "t2", 1 /* num_tablets */));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  stream_id_ = ASSERT_RESULT(CreateSlot());
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+
+  // Only the sys catalog tablet is polled, and the database has a CDC safe time all the same.
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  ASSERT_TRUE(ASSERT_RESULT(InternalStreamTables()).empty());
+  ASSERT_TRUE(PolledTablets().empty());
+  ASSERT_EQ(NumPollers(), 1);
+
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t1"));
+  ASSERT_OK(InsertRows(conn, "t1", 11, 20));
+  ASSERT_OK(WaitForPolling(t1, true /* polled */));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, 11, 20)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
+
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub_all FOR ALL TABLES"));
+  ASSERT_RESULT(CreateSlot("pub_all", "slot_all"));
+  ASSERT_OK(WaitForPolling(t2, true /* polled */));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_OK(CreateTestTable(conn, "t3", 1 /* num_tablets */));
+  ASSERT_OK(InsertRows(conn, "t3", 1, 10));
+  const auto t3 = ASSERT_RESULT(GetTestTable("t3"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub DROP TABLE t1"));
+  ASSERT_OK(InsertRows(conn, "t1", 21, 30));
+
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, 11, 30)), 20);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 1, 10)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t3.filter, 1, 10)), 10);
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id, t2.table_id, t3.table_id}));
+
+  // Without the slot for all tables, the publication that is left has no table.
+  ASSERT_OK(DropSlot("slot_all"));
+  for (const auto& table : {t1, t2, t3}) {
+    ASSERT_OK(WaitForPolling(table, false /* polled */));
+  }
+  ASSERT_OK(WaitForInternalStreamTables({}));
+  ASSERT_OK(WaitForCdcStateTablets(
+      stream_id_, {master::kSysCatalogTabletId, kCDCSDKSlotEntryTabletId}));
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+  ASSERT_OK(WaitForPolling(t2, true /* polled */));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 20)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 20);
+}
+
+// Slots are dropped. The tables that only the dropped slot had in its scope leave, and once no
+// slot is left nothing of the database is polled. A slot that is created after that starts
+// everything again.
+TEST_F(CDCSDKCdcTableTest, DropSlots) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  const auto slot1_id = slot_id_;
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  const auto slot2_id = slot_id_;
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_OK(WaitForChanges(conn, 10, t2.filter));
+
+  ASSERT_OK(DropSlot("slot2"));
+  ASSERT_OK(WaitForPolling(t2, false /* polled */));
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id}));
+  ASSERT_OK(WaitForCdcStateTablets(slot2_id, {}));
+  ASSERT_OK(WaitForCdcStateTablets(
+      stream_id_, {t1.tablet_ids[0], master::kSysCatalogTabletId, kCDCSDKSlotEntryTabletId}));
+  ASSERT_OK(InsertRows(conn, "t1", 11, 20));
+  ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, 1, 20)), 20);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 10);
+  ASSERT_OK(WaitForPolling(t1, true /* polled */));
+
+  // The last slot.
+  ASSERT_OK(DropSlot("test_slot_1"));
+  ASSERT_OK(WaitForPolling(t1, false /* polled */));
+  ASSERT_OK(LoggedWaitFor([&] { return NumPollers() == 0; }, kTimeout, "Wait for no pollers"));
+  ASSERT_OK(WaitForInternalStreamTables({}));
+  ASSERT_OK(WaitForCdcStateTablets(stream_id_, {}));
+  ASSERT_OK(WaitForCdcStateTablets(slot1_id, {}));
+  {
+    auto l = ASSERT_RESULT(InternalStream())->LockForRead();
+    ASSERT_FALSE(l->pb.has_cdc_table_polled_tables());
+    ASSERT_EQ(l->table_id().size(), 0);
+  }
+  ASSERT_OK(InsertRows(conn, "t1", 21, 30));
+  SleepFor(3s * kTimeMultiplier);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 20);
+
+  // A slot again, bound to the publication for the other table as well this time.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  ASSERT_EQ(ASSERT_RESULT(CreateSlot("pub", "slot3")), stream_id_);
+  ASSERT_OK(WaitForPolling(t1, true /* polled */));
+  ASSERT_OK(WaitForPolling(t2, true /* polled */));
+  ASSERT_OK(InsertRows(conn, "t1", 31, 40));
+  ASSERT_OK(InsertRows(conn, "t2", 21, 30));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, 31, 40)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 30);
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 21, 30)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 20);
+}
+
+// A slot is created while rows are inserted into a table that only it has in its scope, and
+// while a CDC safe time is handed out for the database. No row that commits after the time the
+// slot starts from may be missing, and none may arrive after a safe time that covers it.
+TEST_F(CDCSDKCdcTableTest, SlotCreationUnderLoad) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(CreateTestTable(conn, "t2"));
+  ASSERT_OK(CreateTestTable(conn, "t3"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  stream_id_ = ASSERT_RESULT(CreateSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  const auto t1_filter = ASSERT_RESULT(TableFilter("t1"));
+  const auto t2_filter = ASSERT_RESULT(TableFilter("t2"));
+  const auto t3_filter = ASSERT_RESULT(TableFilter("t3"));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(&sampling_thread, database_oid, &changes_up_to);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+  OrderedInserts t2_inserts;
+  StartOrderedInserts(&insert_threads, "t2", &t2_inserts);
+  OrderedInserts t3_inserts;
+  StartOrderedInserts(&insert_threads, "t3", &t3_inserts);
+
+  SleepFor(3s * kTimeMultiplier);
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  const auto slot2_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  SleepFor(3s * kTimeMultiplier);
+  ASSERT_RESULT(CreateSlot("" /* publication_name */, "slot_all"));
+  const auto slot_all_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  SleepFor(4s * kTimeMultiplier);
+  insert_threads.Stop();
+
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  sampling_thread.Stop();
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t1_filter, safe_time.ToUint64()))),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")));
+  ASSERT_NO_FATALS(VerifyOrderedInsertsFrom(conn, "t2", t2_filter, &t2_inserts, slot2_start));
+  ASSERT_NO_FATALS(VerifyOrderedInsertsFrom(conn, "t3", t3_filter, &t3_inserts, slot_all_start));
+  VerifySampledSafeTimes(conn, changes_up_to);
+}
+
+// The poller of a tablet that the creation of a slot brought in does nothing for a while. The CDC
+// safe time must wait for it below the time the slot starts from: a reader of the slot takes the
+// changes up to the safe time to be all there.
+TEST_F(CDCSDKCdcTableTest, SafeTimeHeldUntilTablesOfNewSlotArePolled) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  PausePollersOf(t2.tablet_ids);
+
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  const auto slot_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(WaitForChanges(conn, 10, t1.filter));
+
+  const auto deadline = CoarseMonoClock::Now() + 10s * kTimeMultiplier;
+  while (CoarseMonoClock::Now() < deadline) {
+    for (size_t i = 0; i < test_cluster()->num_tablet_servers(); ++i) {
+      const auto safe_time = ASSERT_RESULT(CdcSafeTime(i, database_oid));
+      ASSERT_TRUE(safe_time.is_valid());
+      ASSERT_LT(safe_time, slot_start);
+    }
+    SleepFor(200ms);
+  }
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 0);
+
+  ResumePollers();
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_GT(safe_time, slot_start);
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t2.filter, safe_time.ToUint64()))),
+      10);
+}
+
+// Slots are counted against max_replication_slots. Internal streams are not: every database has
+// one.
+TEST_F(CDCSDKCdcTableTest, InternalStreamsAreNotCountedAsSlots) {
+  ASSERT_OK(SetUpCluster());
+  // The test base sets the flag when the cluster is set up. Room for two more slots than there
+  // are, with five databases that have an internal stream each.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_replication_slots) =
+      narrow_cast<uint32_t>(ASSERT_RESULT(test_client()->ListCDCSDKStreams()).size() + 2);
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  ASSERT_RESULT(CreateSlot("" /* publication_name */, "slot2"));
+  const auto third = CreateSlot("" /* publication_name */, "slot3");
+  ASSERT_NOK(third);
+  ASSERT_STR_CONTAINS(third.status().ToString(), "all replication slots are in use");
+  ASSERT_OK(DropSlot("slot2"));
+  ASSERT_OK(LoggedWaitFor(
+      [&] { return CreateSlot("" /* publication_name */, "slot3").ok(); }, kTimeout,
+      "Wait for a slot to be free"));
+}
+
+// Two databases with a slot each. Each has its own internal stream and CDC table, and its own
+// poller of the sys catalog tablet.
+TEST_F(CDCSDKCdcTableTest, SlotsInTwoDatabases) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  // Before any slot exists: creating a database writes its whole catalog to the sys catalog
+  // tablet, which the poller of that tablet takes long to get past.
+  ASSERT_OK(conn.Execute("CREATE DATABASE db2"));
+  auto conn2 = ASSERT_RESULT(test_cluster_.ConnectToDB("db2"));
+  ASSERT_OK(CreateTestTable(conn2, "u1", 1 /* num_tablets */));
+  const auto database2_oid = ASSERT_RESULT(DatabaseOid(conn2));
+
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  ASSERT_RESULT(conn2.Fetch(
+      "SELECT * FROM pg_create_logical_replication_slot('db2_slot', 'pgoutput', false)"));
+  ASSERT_NE(ASSERT_RESULT(InternalStream("db2"))->StreamId(), stream_id_);
+
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(InsertRows(conn2, "u1", 1, 20));
+  ASSERT_OK(WaitForChanges(conn, 10));
+  ASSERT_OK(WaitForChanges(conn2, 20));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database2_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn2)), 20);
+
+  // The publication of the first database changes, and the other database is left alone.
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_OK(InsertRows(conn2, "u1", 21, 30));
+  ASSERT_OK(WaitForChanges(conn, 10, ASSERT_RESULT(TableFilter("t2"))));
+  ASSERT_OK(WaitForChanges(conn2, 30));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database2_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn2)), 30);
+
+  // Without its slot, the first database is no longer polled. The second one is.
+  ASSERT_OK(DropSlot("test_slot_1"));
+  ASSERT_OK(WaitForPolling(t1, false /* polled */));
+  ASSERT_OK(WaitForCdcStateTablets(stream_id_, {}));
+  ASSERT_OK(InsertRows(conn, "t1", 11, 20));
+  ASSERT_OK(InsertRows(conn2, "u1", 31, 40));
+  ASSERT_OK(WaitForChanges(conn2, 40));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database2_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn2)), 40);
+}
+
+// A DDL that adds a table to the publication of a slot puts the table into the internal stream
+// before it commits. If it rolls back, the table is never polled and leaves the stream again.
+// Adding it for good afterwards works as if nothing had happened.
+TEST_F(CDCSDKCdcTableTransactionalDdlTest, PublicationDdlThatRollsBack) {
+  // The poller of the sys catalog tablet does not get past the DDL until its intents have been
+  // cleaned up, and the master only takes the table out of the stream once it has.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_aborted_intent_cleanup_ms) = 1000;
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_NO_FATALS(SetUpTwoTables(conn, "TABLE t1"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  // In the stream with its barriers while the DDL has not committed, and not polled.
+  ASSERT_EQ(ASSERT_RESULT(InternalStreamTables()), (std::set<TableId>{t1.table_id, t2.table_id}));
+  ASSERT_NO_FATALS(VerifyCDCSDKRetentionBarriers(t2.table_id, true /* expected */));
+  SleepFor(3s * kTimeMultiplier);
+  ASSERT_FALSE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
+  ASSERT_EQ(ASSERT_RESULT(InternalStreamTables()), (std::set<TableId>{t1.table_id, t2.table_id}));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+
+  ASSERT_OK(InsertRows(conn, "t2", 1, 10));
+  ASSERT_OK(InsertRows(conn, "t1", 1, 10));
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id}));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_FALSE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 0);
+
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  ASSERT_OK(InsertRows(conn, "t2", 11, 20));
+  ASSERT_OK(WaitForPolling(t2, true /* polled */));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 20)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 10);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
+}
+
+// A table that is in the scope of a slot bound to no publication is rewritten. The table that the
+// rewrite makes is polled in its place, with the rows that the rewrite copied.
+TEST_P(CDCSDKCdcTableDdlModeTest, TableRewriteWithSlotWithoutPublication) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1", 1 /* num_tablets */));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  stream_id_ = ASSERT_RESULT(CreateSlot("" /* publication_name */));
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+
+  ASSERT_OK(ChangeRows(conn, "t1", 1));
+  const auto old_table = ASSERT_RESULT(GetCurrentTestTable(conn, "t1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD COLUMN c SERIAL"));
+  const auto new_table = ASSERT_RESULT(GetCurrentTestTable(conn, "t1"));
+  ASSERT_NE(new_table.table_id, old_table.table_id);
+  ASSERT_OK(ChangeRows(conn, "t1", 101));
+
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_OK(WaitForPolling(new_table, true /* polled */));
+  ASSERT_OK(WaitForPolling(old_table, false /* polled */));
+  ASSERT_EQ(
+      ASSERT_RESULT(ReplayChanges(conn, new_table.filter)), ASSERT_RESULT(TableRows(conn, "t1")));
+}
+
+// The master is stopped and started again between the creation and the drop of slots, while rows
+// are inserted. What is polled follows from what is persisted: the slots and the tables that are
+// polled for the internal stream.
+TEST_F(CDCSDKCdcTableTest, SlotsAcrossMasterRestarts) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(CreateTestTable(conn, "t2"));
+  ASSERT_OK(CreateTestTable(conn, "t3"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  stream_id_ = ASSERT_RESULT(CreateSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  const auto t3 = ASSERT_RESULT(GetTestTable("t3"));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(
+      &sampling_thread, database_oid, &changes_up_to, true /* servers_restart */);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+  OrderedInserts t2_inserts;
+  StartOrderedInserts(&insert_threads, "t2", &t2_inserts);
+  OrderedInserts t3_inserts;
+  StartOrderedInserts(&insert_threads, "t3", &t3_inserts);
+
+  const auto restart_master = [&] {
+    SleepFor(2s * kTimeMultiplier);
+    ASSERT_OK(StopAndStartMaster(0s));
+    ASSERT_OK(test_cluster()->WaitForAllTabletServers());
+    SleepFor(2s * kTimeMultiplier);
+  };
+
+  ASSERT_NO_FATALS(restart_master());
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  const auto slot2_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  ASSERT_NO_FATALS(restart_master());
+  ASSERT_TRUE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
+  ASSERT_RESULT(CreateSlot("" /* publication_name */, "slot_all"));
+  const auto slot_all_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  ASSERT_NO_FATALS(restart_master());
+  ASSERT_TRUE(ASSERT_RESULT(IsTablePolled(t3.table_id)));
+
+  // Stopped before the slot that keeps t3 polled goes, so that every row of t3 has to be there.
+  insert_threads.Stop();
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_OK(DropSlot("slot_all"));
+  ASSERT_OK(WaitForPolling(t3, false /* polled */));
+  ASSERT_NO_FATALS(restart_master());
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id, t2.table_id}));
+  ASSERT_TRUE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
+  ASSERT_FALSE(ASSERT_RESULT(IsTablePolled(t3.table_id)));
+  ASSERT_OK(InsertRows(conn, "t1", -10, -1));
+
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  sampling_thread.Stop();
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t1.filter, safe_time.ToUint64()))),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")));
+  ASSERT_NO_FATALS(VerifyOrderedInsertsFrom(conn, "t2", t2.filter, &t2_inserts, slot2_start));
+  ASSERT_NO_FATALS(VerifyOrderedInsertsFrom(conn, "t3", t3.filter, &t3_inserts, slot_all_start));
+  VerifySampledSafeTimes(conn, changes_up_to);
+}
+
+// Tservers are stopped and started again while slots are created and dropped and rows are
+// inserted.
+TEST_F(CDCSDKCdcTableTest, SlotsWithTserverRestarts) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(CreateTestTable(conn, "t2"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  stream_id_ = ASSERT_RESULT(CreateSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(
+      &sampling_thread, database_oid, &changes_up_to, true /* servers_restart */);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+  OrderedInserts t2_inserts;
+  StartOrderedInserts(&insert_threads, "t2", &t2_inserts);
+
+  const auto tservers = RestartableTservers();
+  SleepFor(2s * kTimeMultiplier);
+  // The slot is created while a tserver is down: the barriers of its table are set on the
+  // replicas that are there.
+  StopTserver(tservers[0]);
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  const auto slot2_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  SleepFor(3s * kTimeMultiplier);
+  ASSERT_OK(StartTserver(tservers[0]));
+  SleepFor(3s * kTimeMultiplier);
+  StopTserver(tservers[1]);
+  SleepFor(3s * kTimeMultiplier);
+  ASSERT_OK(StartTserver(tservers[1]));
+  SleepFor(3s * kTimeMultiplier);
+  insert_threads.Stop();
+
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  sampling_thread.Stop();
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t1.filter, safe_time.ToUint64()))),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")));
+  ASSERT_NO_FATALS(VerifyOrderedInsertsFrom(conn, "t2", t2.filter, &t2_inserts, slot2_start));
+  VerifySampledSafeTimes(conn, changes_up_to);
+
+  // A slot is dropped while a tserver is down.
+  StopTserver(tservers[0]);
+  ASSERT_OK(DropSlot("slot2"));
+  ASSERT_OK(WaitForPolling(t2, false /* polled */));
+  ASSERT_OK(StartTserver(tservers[0]));
+  ASSERT_OK(WaitForInternalStreamTables({t1.table_id}));
+  ASSERT_OK(InsertRows(conn, "t1", -10, -1));
+  ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t1.filter, -10, -1)), 10);
+}
+
+// With three masters, the leader changes while slots are created and dropped and rows are
+// inserted.
+TEST_F(CDCSDKCdcTableTest, SlotsAcrossMasterLeaderChanges) {
+  ASSERT_OK(SetUpCluster(3 /* num_masters */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateTestTable(conn, "t1"));
+  ASSERT_OK(CreateTestTable(conn, "t2"));
+  ASSERT_OK(CreateTestTable(conn, "t3"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub2 FOR TABLE t2"));
+  const auto database_oid = ASSERT_RESULT(DatabaseOid(conn));
+  ASSERT_RESULT(CreateSlot());
+  ASSERT_OK(WaitForCdcSafeTimeOnAllTservers(database_oid));
+  const auto t1_filter = ASSERT_RESULT(TableFilter("t1"));
+  const auto t2_filter = ASSERT_RESULT(TableFilter("t2"));
+  const auto t3_filter = ASSERT_RESULT(TableFilter("t3"));
+
+  std::map<HybridTime, int64_t> changes_up_to;
+  TestThreadHolder sampling_thread;
+  StartSafeTimeSampling(
+      &sampling_thread, database_oid, &changes_up_to, true /* servers_restart */);
+  TestThreadHolder insert_threads;
+  StartInserts(&insert_threads, "t1");
+  OrderedInserts t2_inserts;
+  StartOrderedInserts(&insert_threads, "t2", &t2_inserts);
+  OrderedInserts t3_inserts;
+  StartOrderedInserts(&insert_threads, "t3", &t3_inserts);
+
+  const auto change_leader = [&] {
+    SleepFor(3s * kTimeMultiplier);
+    ASSERT_OK(test_cluster()->StepDownMasterLeaderAndWaitForNewLeader());
+    LOG(INFO) << "Master " << test_cluster()->LeaderMasterIdx() << " leads";
+  };
+
+  ASSERT_NO_FATALS(change_leader());
+  ASSERT_RESULT(CreateSlot("pub2", "slot2"));
+  const auto slot2_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  ASSERT_NO_FATALS(change_leader());
+  ASSERT_NO_FATALS(change_leader());
+  ASSERT_RESULT(CreateSlot("" /* publication_name */, "slot_all"));
+  const auto slot_all_start = ASSERT_RESULT(SlotStartTime(slot_id_));
+  ASSERT_NO_FATALS(change_leader());
+  ASSERT_OK(DropSlot("test_slot_1"));
+  ASSERT_NO_FATALS(change_leader());
+  ASSERT_NO_FATALS(change_leader());
+  SleepFor(3s * kTimeMultiplier);
+  insert_threads.Stop();
+
+  const auto safe_time = ASSERT_RESULT(WaitForCdcSafeTime(0, database_oid, Now()));
+  sampling_thread.Stop();
+  // The slot without a publication kept t1 polled when the slot of its publication was dropped.
+  ASSERT_EQ(
+      ASSERT_RESULT(CountChanges(
+          conn, Format("$0 AND commit_time <= $1", t1_filter, safe_time.ToUint64()))),
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")));
+  ASSERT_NO_FATALS(VerifyOrderedInsertsFrom(conn, "t2", t2_filter, &t2_inserts, slot2_start));
+  ASSERT_NO_FATALS(VerifyOrderedInsertsFrom(conn, "t3", t3_filter, &t3_inserts, slot_all_start));
+  VerifySampledSafeTimes(conn, changes_up_to);
+}
+
 TEST_F(CDCSDKCdcTableTest, VirtualWalIsBlocked) {
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   ASSERT_OK(CreateTestTable(conn, "t1"));
   ASSERT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
-  auto stream_id = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
+  ASSERT_RESULT(CreateSlot());
 
   // What the walsender does when replication is started on the slot.
   auto table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, "t1"));
   InitVirtualWALForCDCRequestPB req;
-  req.set_stream_id(stream_id.ToString());
+  req.set_stream_id(slot_id_.ToString());
   req.set_session_id(kVWALSessionId1);
   req.add_table_id(table.table_id());
   InitVirtualWALForCDCResponsePB resp;

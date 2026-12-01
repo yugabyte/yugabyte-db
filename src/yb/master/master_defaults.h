@@ -103,5 +103,8 @@ static const char* const kPgYbNotificationsPublicationName = "pg_yb_notification
 // Must match YB_CDC_CHANGES_TABLE_NAME in src/postgres/src/include/catalog/pg_publication.h.
 static const char* const kPgYbCdcChangesTableName = "pg_yb_cdc_changes";
 
+// The output plugin of the internal stream of a database whose changes are written to a CDC table.
+static const char* const kCdcTableInternalStreamPluginName = "yb_cdc_table";
+
 } // namespace master
 } // namespace yb

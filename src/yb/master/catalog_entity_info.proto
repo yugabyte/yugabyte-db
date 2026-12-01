@@ -843,29 +843,45 @@ message SysCDCStreamEntryPB {
   // can't be used with transactional DDL.
   optional bool cdcsdk_unusable_with_transactional_ddl = 26 [default = false];
 
-  // Set once the changes of the stream are written to the CDC table of its database.
+  // With TEST_cdcsdk_enable_cdc_table, a database has one internal stream and any number of
+  // replication slots:
+  // - The internal stream has the tables, their tablets' rows in cdc_state and the retention
+  //   barriers. The CDC table pollers poll it. It has no slot name and is not a replication slot.
+  //   Its tables are those in the scope of at least one slot of the database, where a slot bound
+  //   to a publication has the tables of that publication in its scope and any other slot has
+  //   every table. It is a publications bound stream that is bound to no publication by name:
+  //   cdcsdk_ysql_include_new_tables is kept true while the scope of some slot is every table.
+  // - A replication slot has no tables, no rows of tablets in cdc_state and no retention barriers.
+  //   Its only row in cdc_state is its slot entry.
+  optional bool cdc_table_internal_stream = 28 [default = false];
+  optional bool cdc_table_user_slot = 29 [default = false];
+
+  // Internal stream only. Set while the database has replication slots, which is while the
+  // changes of the stream are written to the CDC table of the database.
   optional CdcTablePolledTablesPB cdc_table_polled_tables = 27;
 }
 
-// A table that the CDC table pollers poll, because some publication has it.
+// A table that the CDC table pollers poll, because it is in the scope of some replication slot.
 message CdcTablePolledTablePB {
   optional bytes table_id = 1;
-  // Hybrid time. Changes that commit at or before it are not polled: the table was not published
-  // then. Not set for a table that was published when the stream was created.
+  // Hybrid time. Changes that commit at or before it are not polled: the table was not in any
+  // scope then. Not set for a table that was in the scope of a slot when that slot was created:
+  // it is polled from where its tablets' rows in cdc_state start, which is before the slot does.
   optional fixed64 start_time = 2;
-  // Hybrid time of the catalog change after which no publication has the table. Set until the
-  // changes up to it are in the CDC table, which is when the table leaves.
+  // Hybrid time from which the table is in no scope. Set until the changes up to it are in the
+  // CDC table, which is when the table leaves.
   optional fixed64 stop_time = 3;
 }
 
-// The tables that are polled for a stream. Persisted, since it cannot be derived from the catalog
-// as of any one time: a table that is no longer published stays until its changes up to
-// stop_time have been read, and a table that was published only for a while has to be polled for
-// that while.
+// The tables that are polled for an internal stream. Persisted, since it cannot be derived from
+// the catalog as of any one time: a table that is no longer in any scope stays until its changes
+// up to stop_time have been read, and a table that was in a scope only for a while has to be
+// polled for that while.
 message CdcTablePolledTablesPB {
-  // Hybrid time of the last change to the publications of the database that changed 'tables'.
-  // Changes to the publications are applied in commit order, each as of its own commit time, and
-  // one at or before this time has been applied.
+  // Hybrid time that the changes to the catalog of the database have been applied to 'tables' up
+  // to: the commit time of the last change to pg_class, pg_publication or pg_publication_rel that
+  // was applied, whether or not it changed 'tables'. Changes are applied in commit order, each as
+  // of its own commit time.
   optional fixed64 catalog_time = 1;
   repeated CdcTablePolledTablePB tables = 2;
 }

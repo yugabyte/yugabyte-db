@@ -337,11 +337,13 @@ class SysCatalogTable {
 
   // Read oid, pubname and puballtables from pg_publication catalog table of the given database.
   // Returns map: publication oid -> {pub_name, all_tables_pub}.
-  Result<PgPublicationInfoMap> ReadPgPublicationInfo(uint32_t database_oid);
+  Result<PgPublicationInfoMap> ReadPgPublicationInfo(
+      uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   // Read prpubid and prrelid from pg_publication_rel catalog table of the given database.
   // Returns map: publication oid -> relation oids of its member tables.
-  Result<PgPublicationToRelationOidsMap> ReadPgPublicationRelInfo(uint32_t database_oid);
+  Result<PgPublicationToRelationOidsMap> ReadPgPublicationRelInfo(
+      uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   Result<RelIdToAttributesMap> ReadPgAttributeInfo(
       uint32_t database_oid, std::vector<uint32_t> table_oids);
@@ -400,15 +402,6 @@ class SysCatalogTable {
       uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   Result<PgOid> GetYsqlDatabaseOid(const NamespaceName& ns_name);
-
-  // The relations that the publications of a database name explicitly (pg_publication_rel), and
-  // whether any of its publications is FOR ALL TABLES.
-  struct PgPublicationTables {
-    bool all_tables = false;
-    std::unordered_set<PgOid> rel_oids;
-  };
-  Result<PgPublicationTables> ReadPgPublicationTables(
-      PgOid database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
  private:
   friend class CatalogManager;
