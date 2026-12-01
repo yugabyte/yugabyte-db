@@ -254,6 +254,8 @@ public class UpdateOOMServiceTaskTest extends CommissionerBaseTest {
     config.setSigkillOnly(false);
     args = AdditionalServicesStateData.toArgs(config);
     assertEquals("-M 1024,2048 -m 10,15 --prefer 'postgres' -r 1000", args);
+    // No -K in args parses back as null, not false.
+    config.setSigkillOnly(null);
     assertEquals(config, AdditionalServicesStateData.fromArgs(args, true));
 
     String incorrect = "-X 10 -M -m 10 -r 10a";
