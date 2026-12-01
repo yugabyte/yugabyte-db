@@ -147,6 +147,7 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Before;
 import org.junit.Rule;
@@ -247,8 +248,15 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     String basePath = String.format("http://localhost:%d/api/v2", port);
     v2ApiClient = v2ApiClient.setBasePath(basePath).addDefaultHeader("X-AUTH-TOKEN", authToken);
     Configuration.setDefaultApiClient(v2ApiClient);
+    setMulticloudEnabled(true);
     setupProvider(CloudType.aws);
     setupCerts();
+  }
+
+  // provider_specs is rejected unless multicloud is enabled.
+  protected void setMulticloudEnabled(boolean enabled) {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.multicloudEnabled.getKey()))
+        .thenReturn(enabled);
   }
 
   protected void setupProvider(CloudType cloudType) {
@@ -972,8 +980,6 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     assertThat(v2Cluster.getClusterType().getValue(), is(dbCluster.clusterType.name()));
     assertThat(v2Cluster.getNumNodes(), is(dbCluster.userIntent.numNodes));
     assertThat(v2Cluster.getReplicationFactor(), is(dbCluster.userIntent.replicationFactor));
-    validateClusterNodeSpec(
-        v2Cluster.getNodeSpec(), dbCluster.userIntent, v2PrimaryCluster.getNodeSpec());
     if (v2Cluster.getPartitionsSpec() != null && v2Cluster.getPartitionsSpec().size() > 1) {
       assertThat(dbCluster.isGeoPartitioned(), is(true));
     }
@@ -995,22 +1001,23 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     if (!CollectionUtils.isEmpty(v2Cluster.getProviderSpecs())) {
       validateProviderSpecs(
           v2Cluster.getProviderSpecs(), dbCluster.userIntent.providerSpecifications);
+      assertOldProviderFieldsCleared(dbCluster.userIntent);
     } else {
       validateClusterNodeSpec(
           v2Cluster.getNodeSpec(), dbCluster.userIntent, v2PrimaryCluster.getNodeSpec());
       validateProviderSpec(v2Cluster.getProviderSpec(), dbCluster);
       validateNetworkingSpec(
           v2Cluster.getNetworkingSpec(), dbCluster, v2PrimaryCluster.getNetworkingSpec());
+      if (v2Cluster.getInstanceTags() != null) {
+        validateInstanceTags(
+            v2Cluster.getInstanceTags(),
+            dbCluster.userIntent.instanceTags,
+            v2PrimaryCluster.getInstanceTags());
+      }
     }
 
     validateGFlags(
         v2Cluster.getGflags(), dbCluster.userIntent.specificGFlags, v2PrimaryCluster.getGflags());
-    if (v2Cluster.getInstanceTags() != null) {
-      validateInstanceTags(
-          v2Cluster.getInstanceTags(),
-          dbCluster.userIntent.instanceTags,
-          v2PrimaryCluster.getInstanceTags());
-    }
     validateAuditLogConfig(
         v2Cluster.getAuditLogConfig(),
         dbCluster.userIntent.auditLogConfig,
@@ -1978,7 +1985,8 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     if (v2Cluster.getNumNodes() != null) {
       assertThat(v2Cluster.getNumNodes(), is(dbCluster.userIntent.numNodes));
     }
-    if (v2Cluster.getNodeSpec() != null) {
+    boolean hasProviderSpecs = !CollectionUtils.isEmpty(v2Cluster.getProviderSpecs());
+    if (v2Cluster.getNodeSpec() != null && !hasProviderSpecs) {
       validateClusterNodeSpec(
           v2Cluster.getNodeSpec(), dbCluster.userIntent, v2Primary.getNodeSpec());
     }
@@ -1988,12 +1996,13 @@ public class UniverseTestBase extends UniverseControllerTestBase {
           v2Cluster.getNetworkingSpec().getEnableExposingService().getValue(),
           is(dbCluster.userIntent.enableExposingService.name()));
     }
-    if (v2Cluster.getProviderSpec() != null) {
+    if (v2Cluster.getProviderSpec() != null && !hasProviderSpecs) {
       validateProviderEditSpec(v2Cluster.getProviderSpec(), dbCluster);
     }
-    if (v2Cluster.getProviderSpecs() != null && !v2Cluster.getProviderSpecs().isEmpty()) {
+    if (hasProviderSpecs) {
       validateProviderSpecs(
           v2Cluster.getProviderSpecs(), dbCluster.userIntent.providerSpecifications);
+      assertOldProviderFieldsCleared(dbCluster.userIntent);
     }
     if (v2Cluster.getPlacementSpec() != null) {
       validatePlacementSpec(v2Cluster.getPlacementSpec(), dbCluster.placementInfo);
@@ -2001,12 +2010,22 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     if (v2Cluster.getPartitionsSpec() != null && !v2Cluster.getPartitionsSpec().isEmpty()) {
       validateGeoPartitions(v2Cluster.getPartitionsSpec(), dbCluster);
     }
-    if (v2Cluster.getInstanceTags() != null) {
+    if (v2Cluster.getInstanceTags() != null && !hasProviderSpecs) {
       Map<String, String> v2PrimaryInstanceTags =
           v2Primary.getInstanceTags() != null ? v2Primary.getInstanceTags() : null;
       validateInstanceTags(
           v2Cluster.getInstanceTags(), dbCluster.userIntent.instanceTags, v2PrimaryInstanceTags);
     }
+  }
+
+  // With provider_specs the top-level node, provider and tag fields are ignored.
+  protected void assertOldProviderFieldsCleared(UserIntent userIntent) {
+    assertThat(userIntent.provider, nullValue());
+    assertThat(userIntent.instanceType, nullValue());
+    assertThat(userIntent.deviceInfo, nullValue());
+    // Deserializing the stored intent turns null tags into an empty map.
+    assertTrue(MapUtils.isEmpty(userIntent.instanceTags));
+    assertThat(userIntent.imageBundleUUID, nullValue());
   }
 
   protected void validateProviderEditSpec(
@@ -2029,16 +2048,21 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     }
     validateClusterType(v2ClusterAddSpec.getClusterType(), dbCluster.clusterType);
     assertThat(v2ClusterAddSpec.getNumNodes(), is(dbCluster.userIntent.numNodes));
-    if (v2ClusterAddSpec.getNodeSpec() != null) {
-      validateClusterNodeSpec(
-          v2ClusterAddSpec.getNodeSpec(), dbCluster.userIntent, v2PrimaryCluster.getNodeSpec());
+    boolean hasProviderSpecs = !CollectionUtils.isEmpty(v2ClusterAddSpec.getProviderSpecs());
+    if (hasProviderSpecs) {
+      assertOldProviderFieldsCleared(dbCluster.userIntent);
+    } else {
+      if (v2ClusterAddSpec.getNodeSpec() != null) {
+        validateClusterNodeSpec(
+            v2ClusterAddSpec.getNodeSpec(), dbCluster.userIntent, v2PrimaryCluster.getNodeSpec());
+      }
+      assertThat(
+          v2ClusterAddSpec.getProviderSpec().getRegionList(), is(dbCluster.userIntent.regionList));
     }
-    assertThat(
-        v2ClusterAddSpec.getProviderSpec().getRegionList(), is(dbCluster.userIntent.regionList));
     if (v2ClusterAddSpec.getPlacementSpec() != null) {
       validatePlacementSpec(v2ClusterAddSpec.getPlacementSpec(), dbCluster.placementInfo);
     }
-    if (v2ClusterAddSpec.getInstanceTags() != null) {
+    if (v2ClusterAddSpec.getInstanceTags() != null && !hasProviderSpecs) {
       validateInstanceTags(
           v2ClusterAddSpec.getInstanceTags(),
           dbCluster.userIntent.instanceTags,
