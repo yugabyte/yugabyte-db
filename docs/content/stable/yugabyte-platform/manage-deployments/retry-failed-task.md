@@ -92,8 +92,8 @@ When a task first locks the universe for a change, YugabyteDB Anywhere records t
 Rollback is offered for a task when all of the following are true:
 
 - The task failed or was aborted.
-- Its task type supports rollback.
-- It is still the most recent task to change the universe. Once another task, such as a retry or a rollback, starts on the universe, the earlier task can no longer be rolled back.
+- The task [supports rollback](#tasks-that-support-rollback).
+- It is still the most recent task to change the universe. If another task, such as a retry or a rollback, starts on the universe, the earlier task can no longer be rolled back.
 - It hasn't reached its rollback point. After that point, you can only retry the task.
 
 #### Tasks that support rollback
