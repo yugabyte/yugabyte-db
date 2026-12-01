@@ -27,9 +27,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.MasterErrorException;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterTypes.MasterErrorPB;
@@ -92,14 +94,25 @@ public class RemoveTabletServers extends UniverseTaskBase {
     Duration timeout =
         confGetter.getConfForScope(universe, UniverseConfKeys.ybEditRemoveDeadTserversTimeout);
     long deadline = System.currentTimeMillis() + timeout.toMillis();
+    AtomicReference<String> lastError = new AtomicReference<>();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       while (true) {
         try {
-          List<ServerInfo> servers = client.listTabletServers().getTabletServersList();
-          pendingIps.entrySet().removeIf(e -> tryRemove(client, e.getKey(), e.getValue(), servers));
+          ListTabletServersResponse response = client.listTabletServers();
+          if (response.hasError()) {
+            // An error response comes with an empty list, which must not read as "already gone".
+            lastError.set(response.errorMessage());
+            log.debug("Master failed to list tservers, retrying: {}", response.errorMessage());
+          } else {
+            List<ServerInfo> servers = response.getTabletServersList();
+            pendingIps
+                .entrySet()
+                .removeIf(e -> tryRemove(client, e.getKey(), e.getValue(), servers, lastError));
+          }
         } catch (CancellationException e) {
           throw e;
         } catch (Exception e) {
+          lastError.set(e.getMessage());
           log.debug("Failed to list tservers on the master, retrying: {}", e.getMessage());
         }
         if (pendingIps.isEmpty()) {
@@ -108,9 +121,10 @@ public class RemoveTabletServers extends UniverseTaskBase {
         if (System.currentTimeMillis() >= deadline) {
           log.warn(
               "Gave up removing the tservers of nodes {} from the master after {}; they stay"
-                  + " registered as dead",
+                  + " registered as dead. Last error: {}",
               pendingIps.keySet(),
-              timeout);
+              timeout,
+              lastError.get());
           return;
         }
         waitFor(RETRY_INTERVAL);
@@ -172,7 +186,11 @@ public class RemoveTabletServers extends UniverseTaskBase {
    * refused an entry for a reason that clears with time, or the call failed.
    */
   private boolean tryRemove(
-      YBClientApi client, String nodeName, Set<String> ips, List<ServerInfo> servers) {
+      YBClientApi client,
+      String nodeName,
+      Set<String> ips,
+      List<ServerInfo> servers,
+      AtomicReference<String> lastError) {
     Set<String> uuids =
         servers.stream()
             .filter(s -> ips.contains(s.getHost()))
@@ -184,6 +202,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       try {
         refusal = removeTabletServer(client, uuid);
       } catch (Exception e) {
+        lastError.set(e.getMessage());
         log.debug(
             "Failed to remove tserver {} of node {}, retrying: {}", uuid, nodeName, e.getMessage());
         done = false;
@@ -192,6 +211,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       if (refusal == null) {
         log.info("Removed tserver {} of node {} from the master", uuid, nodeName);
       } else if (RETRYABLE_REFUSALS.stream().anyMatch(refusal::contains)) {
+        lastError.set(refusal);
         log.debug(
             "Master refused to remove tserver {} of node {} yet: {}", uuid, nodeName, refusal);
         done = false;
