@@ -801,12 +801,14 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     Path conf = overriddenConfigTestDir.resolve("node-1/tserver/conf/server.conf");
     Files.createDirectories(conf.getParent());
     Files.write(conf, "--ycql_ldap_bind_passwd=dummy-ycql-pw\n".getBytes(StandardCharsets.UTF_8));
+    Customer customer = ModelFactory.testCustomer("rf", "redaction-fail-co");
+    Universe universe = ModelFactory.createUniverse("redaction-fail-universe", customer.getId());
     try (MockedStatic<RedactingService> redactingService =
         Mockito.mockStatic(RedactingService.class, Mockito.CALLS_REAL_METHODS)) {
       redactingService
           .when(() -> RedactingService.redactSensitiveInfoInString(anyString(), any(), any()))
           .thenThrow(new IllegalStateException());
-      supportBundleUtil.redactSensitiveFilesInBundle(overriddenConfigTestDir.toString(), null);
+      supportBundleUtil.redactSensitiveFilesInBundle(overriddenConfigTestDir.toString(), universe);
     }
     String content = new String(Files.readAllBytes(conf), StandardCharsets.UTF_8);
     assertFalse(content, content.contains("dummy-"));

@@ -1185,26 +1185,37 @@ public class SupportBundleUtil {
     }
   }
 
+  /** Withholds every server.conf under dir; deletes a directory where that can't be done. */
   private static void withholdAllServerConfs(File dir) {
+    boolean withheld = true;
     try {
       File[] children = dir.listFiles();
       if (children == null) {
-        return;
-      }
-      for (File child : children) {
-        if (child.isDirectory()) {
-          withholdAllServerConfs(child);
-        } else if (child.getName().equals("server.conf")) {
-          withholdFile(child.toPath());
+        withheld = false;
+      } else {
+        for (File child : children) {
+          if (child.isDirectory()) {
+            withholdAllServerConfs(child);
+          } else if (child.getName().equals("server.conf") && !withholdFile(child.toPath())) {
+            withheld = false;
+          }
         }
       }
     } catch (Exception e) {
-      log.error("Failed to withhold the server.conf files in {}; deleting it.", dir, e);
-      try {
-        FileUtils.deleteDirectory(dir);
-      } catch (Exception e2) {
-        log.error("Failed to delete {}", dir, e2);
-      }
+      log.error("Failed to withhold the server.conf files in {}", dir, e);
+      withheld = false;
+    }
+    if (!withheld) {
+      deleteFromBundle(dir);
+    }
+  }
+
+  private static void deleteFromBundle(File dir) {
+    log.error("Deleting {} from the bundle: it may hold an unredacted server.conf.", dir);
+    try {
+      FileUtils.deleteDirectory(dir);
+    } catch (Exception e) {
+      log.error("Failed to delete {}", dir, e);
     }
   }
 
@@ -1231,22 +1242,30 @@ public class SupportBundleUtil {
               : "server.conf");
     } catch (Exception e) {
       log.error("Failed to redact {}; leaving its contents out of the bundle.", filePath, e);
-      withholdFile(filePath);
+      if (!withholdFile(filePath)) {
+        deleteFromBundle(filePath.getParent().toFile());
+      }
     }
   }
 
-  /** Replaces a file that could not be redacted, or deletes it if that fails too. */
-  private static void withholdFile(Path filePath) {
+  /**
+   * Replaces a file that could not be redacted, or deletes it if that fails too. Returns false when
+   * the file may still hold its original contents.
+   */
+  private static boolean withholdFile(Path filePath) {
     try {
       Files.write(
           filePath,
           "Contents withheld: redaction failed, see the YBA log.\n"
               .getBytes(StandardCharsets.UTF_8));
+      return true;
     } catch (Exception e) {
       try {
         Files.deleteIfExists(filePath);
+        return true;
       } catch (Exception e2) {
         log.error("Failed to withhold or delete unredacted file {}", filePath, e2);
+        return false;
       }
     }
   }

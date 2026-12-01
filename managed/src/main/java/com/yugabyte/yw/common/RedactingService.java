@@ -1350,6 +1350,7 @@ public class RedactingService {
           log.warn("Could not load the release's sensitive gflags; using the LDAP ones.", e2);
         }
         redactSensitiveGFlagValuesWhole(jsonData, names);
+        redactKubernetesOverrides(jsonData);
         return jsonData;
       } catch (RuntimeException e2) {
         log.error("Redacting the whole values failed too; replacing the audit details.", e2);
@@ -1382,8 +1383,8 @@ public class RedactingService {
    * with REDACTED, under any spelling of the given gflag names: the gflag fields (including the old
    * and new values of a state transition delta), the old, new and default values of an audit gflag
    * change, and any other text that mentions ldapbindpasswd. Writes restore a whole REDACTED gflag
-   * value from the stored one (GFlagsUtil.mergeSensitiveGFlags). Kubernetes overrides are left to
-   * redactKubernetesOverrides, which hides them whole in the form
+   * value from the stored one (GFlagsUtil.mergeSensitiveGFlags). It skips Kubernetes overrides:
+   * callers run redactKubernetesOverrides after it, whose output
    * KubernetesOverridesRedactor.restore accepts.
    */
   @VisibleForTesting
