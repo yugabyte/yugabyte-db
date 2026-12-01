@@ -6122,14 +6122,14 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
-  /** Waits until the master leader reports every tserver of the universe as live. */
+  /** Waits until the master leader has registered at least as many tservers as the universe has. */
   public SubTaskGroup createWaitForTServerHeartBeatsTask() {
     return createWaitForTServerHeartBeatsTask(null);
   }
 
   /**
-   * Waits until the master leader reports the tservers of the given nodes as live, or of every
-   * tserver of the universe when {@code nodes} is null.
+   * Waits until the master leader reports the tservers of the given nodes as live. When {@code
+   * nodes} is null, compares the registered tserver count instead, as the no-argument form does.
    */
   public SubTaskGroup createWaitForTServerHeartBeatsTask(Collection<NodeDetails> nodes) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForTServerHeartBeats");

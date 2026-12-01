@@ -29,6 +29,7 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.client.ListLiveTabletServersResponse;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.YBClientApi;
 import org.yb.util.TabletServerInfo;
 
@@ -123,14 +124,18 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDefaultsToEveryTserver() throws Exception {
-    ListLiveTabletServersResponse n1Live = live("10.0.0.1");
-    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
-    when(mockClient.listLiveTabletServers()).thenReturn(n1Live).thenReturn(bothLive);
+  public void testWithoutNodesComparesTheTserverCount() throws Exception {
+    int numTservers = universe.getTServers().size();
+    ListTabletServersResponse oneShort = mock(ListTabletServersResponse.class);
+    when(oneShort.getTabletServersCount()).thenReturn(numTservers - 1);
+    ListTabletServersResponse enough = mock(ListTabletServersResponse.class);
+    when(enough.getTabletServersCount()).thenReturn(numTservers);
+    when(mockClient.listTabletServers()).thenReturn(oneShort).thenReturn(enough);
 
     run(null);
 
-    verify(mockClient, times(2)).listLiveTabletServers();
+    verify(mockClient, times(2)).listTabletServers();
+    verify(mockClient, never()).listLiveTabletServers();
   }
 
   @Test

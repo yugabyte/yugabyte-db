@@ -25,8 +25,10 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.yb.client.YBClientApi;
 
-// Waits until the master leader reports the tservers of the given nodes as live, so that the next
-// tasks, like creating a table, do not lack tserver resources.
+// Waits for tservers to heartbeat to the master leader, so that the next tasks, like creating a
+// table, do not lack tserver resources. Given node names, it waits until the master reports each of
+// those tservers as live. Without them, it waits until the master has registered at least as many
+// tservers as the universe has.
 @Slf4j
 public class WaitForTServerHeartBeats extends UniverseTaskBase {
 
@@ -43,7 +45,7 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
 
   // Parameters for tserver heartbeat wait task.
   public static class Params extends UniverseTaskParams {
-    // Names of the nodes whose tservers must be live; null means every tserver in the universe.
+    // Names of the nodes whose tservers must be live; null compares the registered tserver count.
     public Set<String> nodeNames;
   }
 
@@ -60,16 +62,69 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
   @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-    Set<String> expected = getExpectedNodeNames(universe);
+    if (taskParams().nodeNames == null) {
+      waitForTserverCount(universe);
+    } else {
+      waitForLiveNodes(universe, taskParams().nodeNames);
+    }
+  }
+
+  private void waitForTserverCount(Universe universe) {
+    int numTservers = universe.getTServers().size();
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
+      log.info(
+          "Running {}: masterAddresses={}, numTservers={}.",
+          getName(),
+          universe.getMasterAddresses(),
+          numTservers);
+      int numTries = 1;
+      long start = System.currentTimeMillis();
+      boolean timedOut = false;
+      do {
+        try {
+          int currentNumTservers = client.listTabletServers().getTabletServersCount();
+
+          log.info("{} tservers heartbeating to master leader.", currentNumTservers);
+
+          if (currentNumTservers >= numTservers) {
+            break;
+          }
+
+          log.info(
+              "Waiting to make sure {} tservers are heartbeating to master leader; retrying "
+                  + "after {}ms. Tried {} times.",
+              numTservers,
+              WAIT_EACH_ATTEMPT_MS,
+              numTries);
+          waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
+          numTries++;
+        } catch (CancellationException e) {
+          throw e;
+        } catch (Exception e) {
+          log.warn("{}: ignoring error '{}'.", getName(), e.getMessage());
+        }
+        timedOut = System.currentTimeMillis() >= start + TIMEOUT_SERVER_WAIT_MS;
+      } while (!timedOut);
+      if (timedOut) {
+        throw new RuntimeException(getName() + " timed out.");
+      }
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private void waitForLiveNodes(Universe universe, Set<String> nodeNames) {
     log.info(
         "Running {}: masterAddresses={}, nodes={}.",
         getName(),
         universe.getMasterAddresses(),
-        expected);
-    if (expected.isEmpty()) {
+        nodeNames);
+    if (nodeNames.isEmpty()) {
       return;
     }
-    Set<String> missing = new HashSet<>(expected);
+    Set<String> missing = new HashSet<>(nodeNames);
     int numTries = 1;
     long start = System.currentTimeMillis();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
@@ -111,14 +166,5 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
   // Matches from the node's side: a live host maps to every node with that IP, not only the first.
   private static boolean isLive(NodeDetails node, Set<String> liveHosts) {
     return node != null && Util.getNodeIps(node).stream().anyMatch(liveHosts::contains);
-  }
-
-  private Set<String> getExpectedNodeNames(Universe universe) {
-    if (taskParams().nodeNames == null) {
-      return universe.getTServers().stream()
-          .map(NodeDetails::getNodeName)
-          .collect(Collectors.toSet());
-    }
-    return taskParams().nodeNames;
   }
 }
