@@ -10,7 +10,7 @@ import pytest
 import json
 from unittest.mock import Mock, patch, MagicMock, call
 
-from db.yugabytedb_vector_store import YugabyteDBVectorStore, chunk_id
+from db.yugabytedb_vector_store import LeaseLostError, YugabyteDBVectorStore, chunk_id
 
 PIPELINE_ID = 1
 
@@ -34,6 +34,8 @@ def _create_store(mock_pool_cls, mock_pt_cls):
     mock_pool = Mock()
     mock_pool_cls.return_value = mock_pool
     mock_pt = Mock()
+    # A first attempt at the document, unless a test says otherwise.
+    mock_pt.earlier_attempt_stored_rows.return_value = False
     mock_pt_cls.return_value = mock_pt
     mock_conn = Mock()
     mock_cur = Mock()
@@ -489,6 +491,86 @@ class TestYugabyteDBVectorStore:
         assert mock_cur.execute.call_args[0][1] == ("tenant_a", "test_table")
         rendered_sql = _sql_text(mock_cur.executemany.call_args[0][0])
         assert '"tenant_a"."test_table"' in rendered_sql
+
+
+@patch('db.yugabytedb_vector_store.PipelineTracking')
+@patch('db.yugabytedb_vector_store.ConnectionPool')
+class TestDeleteStaleRows:
+    """Rows an earlier attempt stored that this attempt did not write (MEKO-1392)."""
+
+    ROWS = [(f"chunk {i}", [0.1]) for i in range(5)]
+
+    def _insert(self, mock_pool_cls, mock_pt_cls, earlier=True, tenant_id=None,
+                lease_check=None, rows=None):
+        store, _, mock_pt, mock_conn, mock_cur = _create_store(mock_pool_cls, mock_pt_cls)
+        mock_pt.earlier_attempt_stored_rows.return_value = earlier
+        store._ensure_table_exists = Mock(return_value=True)
+        mock_cur.rowcount = 2
+        store.insert_embeddings(
+            document_id="doc-1", table_name="kb",
+            embedding_iterator=iter(self.ROWS if rows is None else rows),
+            pipeline_id=PIPELINE_ID, batch_size=2, tenant_id=tenant_id,
+            lease_check=lease_check)
+        return store, mock_pt, mock_conn, mock_cur
+
+    @staticmethod
+    def _deletes(mock_cur):
+        return [c for c in mock_cur.execute.call_args_list
+                if "DELETE" in _sql_text(c[0][0])]
+
+    def test_a_first_attempt_deletes_nothing(self, mock_pool_cls, mock_pt_cls):
+        _, mock_pt, _, mock_cur = self._insert(mock_pool_cls, mock_pt_cls, earlier=False)
+        mock_pt.earlier_attempt_stored_rows.assert_called_once_with(PIPELINE_ID)
+        assert self._deletes(mock_cur) == []
+
+    def test_a_retry_deletes_every_row_it_did_not_write(self, mock_pool_cls, mock_pt_cls):
+        _, _, mock_conn, mock_cur = self._insert(mock_pool_cls, mock_pt_cls)
+        [delete] = self._deletes(mock_cur)
+        sql_text = _sql_text(delete[0][0])
+        assert '"public"."kb"' in sql_text
+        assert "document_id = %s" in sql_text and "id <> ALL(%s::uuid[])" in sql_text
+        written = [chunk_id("doc-1", i, text) for i, (text, _) in enumerate(self.ROWS, 1)]
+        assert delete[0][1] == ["doc-1", written]
+        # After the last batch, and committed.
+        assert mock_cur.execute.call_args_list[-1] == delete
+        assert mock_conn.commit.call_count == 4  # three batches, then the delete
+
+    def test_the_delete_stays_in_the_tenant(self, mock_pool_cls, mock_pt_cls):
+        _, _, _, mock_cur = self._insert(mock_pool_cls, mock_pt_cls, tenant_id="t-1")
+        [delete] = self._deletes(mock_cur)
+        assert "tenant_id = %s AND document_id = %s" in _sql_text(delete[0][0])
+        assert delete[0][1][:2] == ["t-1", "doc-1"]
+        _, _, _, mock_cur = self._insert(mock_pool_cls, mock_pt_cls, tenant_id=None)
+        [delete] = self._deletes(mock_cur)
+        assert "tenant_id IS NULL AND document_id = %s" in _sql_text(delete[0][0])
+
+    def test_no_delete_once_the_lease_is_lost(self, mock_pool_cls, mock_pt_cls):
+        # Held for the three batches, lost before the delete: another worker
+        # may be writing rows this attempt did not.
+        checks = iter([True, True, True, False])
+        with pytest.raises(LeaseLostError):
+            self._insert(mock_pool_cls, mock_pt_cls, lease_check=lambda: next(checks))
+
+    def test_a_failed_delete_does_not_fail_the_document(self, mock_pool_cls, mock_pt_cls,
+                                                        caplog):
+        store, _, mock_pt, mock_conn, mock_cur = _create_store(mock_pool_cls, mock_pt_cls)
+        mock_pt.earlier_attempt_stored_rows.return_value = True
+        store._ensure_table_exists = Mock(return_value=True)
+
+        def execute(statement, params=None):
+            if "DELETE" in _sql_text(statement):
+                raise RuntimeError("timeout")
+        mock_cur.execute.side_effect = execute
+        store.insert_embeddings(
+            document_id="doc-1", table_name="kb", embedding_iterator=iter(self.ROWS),
+            pipeline_id=PIPELINE_ID, batch_size=2)
+        mock_conn.rollback.assert_called_once()
+        assert "Could not delete stale rows of document doc-1" in caplog.text
+
+    def test_a_document_with_no_rows_is_not_looked_up(self, mock_pool_cls, mock_pt_cls):
+        _, mock_pt, _, mock_cur = self._insert(mock_pool_cls, mock_pt_cls, rows=[])
+        mock_pt.earlier_attempt_stored_rows.assert_not_called()
+        assert self._deletes(mock_cur) == []
 
 
 if __name__ == "__main__":
