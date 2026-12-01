@@ -75,6 +75,7 @@ import threading
 import time
 import traceback
 
+from dataclasses import asdict as dataclasses_asdict
 from datetime import datetime
 
 from collections import defaultdict
@@ -825,8 +826,9 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     task's own copy rather than module state a previous task on this worker happened to leave
     behind. env_vars carries the same job's CSI launch (see run_tests_job).
     """
+    worker_uptime_sec = read_uptime_sec()
     try:
-        initialize_remote_task(conf, env_vars)
+        setup_times = initialize_remote_task(conf, env_vars)
     except Exception as e:
         build_host = os.environ.get('YB_BUILD_HOST', None)
         if build_host:
@@ -1017,7 +1019,11 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
             artifact_copy_result=artifact_copy_result,
             spark_error_copy_result=spark_error_copy_result,
             skipped=csi_result == 'skipped',
-            failed_in_earlier_task_attempt=failed_in_earlier_task_attempt))
+            failed_in_earlier_task_attempt=failed_in_earlier_task_attempt,
+            worker_host=socket.gethostname(),
+            start_time_sec=start_time_sec,
+            worker_uptime_sec=worker_uptime_sec,
+            setup_times=setup_times))
         return None
     finally:
         delete_if_exists_log_errors(test_tmp_dir)
@@ -1056,17 +1062,35 @@ def get_bash_shebang() -> str:
     return '/usr/bin/env bash'
 
 
-# This is executed on a Spark executor as part of running a task.
+# How long this host has been up, or None if that cannot be read.
+def read_uptime_sec() -> Optional[float]:
+    try:
+        if is_macos():
+            # "{ sec = 1796160000, usec = 123456 } Tue Dec  1 12:00:00 2026"
+            boot_time = subprocess.check_output(
+                ['sysctl', '-n', 'kern.boottime'], text=True, timeout=10)
+            boot_time_sec = re.search(r'\bsec = (\d+)', boot_time)
+            if boot_time_sec is None:
+                return None
+            return time.time() - int(boot_time_sec.group(1))
+        with open('/proc/uptime') as uptime_file:
+            return float(uptime_file.read().split()[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+# This is executed on a Spark executor as part of running a task. Returns what it spent time on.
 def initialize_remote_task(conf: yb_dist_tests.TestConfig,
-                           env_vars: Dict[str, str]) -> None:
+                           env_vars: Dict[str, str]) -> yb_dist_tests.WorkerSetupTimes:
     configure_logging()
+    setup_times = yb_dist_tests.WorkerSetupTimes()
 
     # Re-applied on every task, not once per process: Spark reuses python workers
     # (spark.python.worker.reuse), so this process may have just run a task of the other job and
     # still carry its conf and env. Setting both here is what makes that reuse safe.
     conf.set_env_on_spark_worker(env_vars)
     if not conf.archive_for_workers:
-        return
+        return setup_times
 
     from pyspark import SparkFiles  # type: ignore
     archive_name = os.path.basename(SparkFiles.get(conf.archive_for_workers))
@@ -1119,11 +1143,19 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
             # script: released in between, another task could replace the tree after it was found
             # in place (the script would then look for an archive that was never downloaded), or
             # start a second download of an archive that is about to be extracted.
+            lock_wait_start_sec = time.time()
             with hold_archive_lock(lock_path) as lock_fd:
+                download_start_sec = time.time()
+                setup_times.lock_wait_sec = download_start_sec - lock_wait_start_sec
                 fetch_archive_from_storage_if_needed(conf, archive_path)
+                extract_start_sec = time.time()
+                setup_times.download_sec = extract_start_sec - download_start_sec
                 subprocess.check_call(untar_script_path, pass_fds=(lock_fd,))
+                setup_times.extract_sec = time.time() - extract_start_sec
         else:
+            extract_start_sec = time.time()
             subprocess.check_call(untar_script_path)
+            setup_times.extract_sec = time.time() - extract_start_sec
 
     except subprocess.CalledProcessError as e:
         logging.exception(f"Error initializing the remote task:\n"
@@ -1134,6 +1166,7 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
     finally:
         if os.path.exists(untar_script_path):
             os.remove(untar_script_path)
+    return setup_times
 
 
 def list_test_descriptors(conf: yb_dist_tests.TestConfig,
@@ -1284,6 +1317,61 @@ def save_json_to_paths(
                 output_file_gzip.write(json_data_str)
 
 
+# A task's setup counts as one the job paid for when it took at least this long: the untar script
+# of a task that finds the tree in place returns in well under a second.
+WORKER_SETUP_MIN_SEC = 1.0
+
+
+def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, Any]:
+    """
+    What a job's workers spent their time on, from the results of its tests: how many workers ran
+    them, how many times a worker had to set the tree up and how long each phase of that took in
+    total, the tests' own time, and each worker's span from the start of its first task to the end
+    of its last test, summed. The span minus the setup and the tests is time a worker of this job
+    spent on neither (waiting for its next task, or running another job's). Leaves out results
+    that carry no worker (a result not built by a task).
+    """
+    by_host: Dict[str, List[yb_dist_tests.TestResult]] = defaultdict(list)
+    for result in results:
+        if result.worker_host is not None and result.start_time_sec is not None:
+            by_host[result.worker_host].append(result)
+    timed = [result for host_results in by_host.values() for result in host_results]
+
+    def setup_of(result: yb_dist_tests.TestResult) -> yb_dist_tests.WorkerSetupTimes:
+        return result.setup_times or yb_dist_tests.WorkerSetupTimes()
+
+    def setup_sec(result: yb_dist_tests.TestResult) -> float:
+        times = setup_of(result)
+        return times.lock_wait_sec + times.download_sec + times.extract_sec
+
+    span_sec = 0.0
+    first_task_uptimes_sec = []
+    for host_results in by_host.values():
+        first = min(host_results, key=lambda result: cast(float, result.start_time_sec))
+        span_sec += (
+            max(cast(float, result.start_time_sec) + result.elapsed_time_sec
+                for result in host_results) -
+            (cast(float, first.start_time_sec) - setup_sec(first)))
+        if first.worker_uptime_sec is not None:
+            first_task_uptimes_sec.append(first.worker_uptime_sec)
+    first_task_uptimes_sec.sort()
+    return dict(
+        workers=len(by_host),
+        tests=len(timed),
+        setups=sum(1 for result in timed
+                   if setup_of(result).download_sec + setup_of(result).extract_sec >=
+                   WORKER_SETUP_MIN_SEC),
+        lock_wait_sec=round(sum(setup_of(result).lock_wait_sec for result in timed), 1),
+        download_sec=round(sum(setup_of(result).download_sec for result in timed), 1),
+        extract_sec=round(sum(setup_of(result).extract_sec for result in timed), 1),
+        test_sec=round(sum(result.elapsed_time_sec for result in timed), 1),
+        worker_span_sec=round(span_sec, 1),
+        # How long the workers had been up when this job's first task reached them.
+        median_worker_uptime_at_first_task_sec=(
+            round(first_task_uptimes_sec[len(first_task_uptimes_sec) // 2], 1)
+            if first_task_uptimes_sec else None))
+
+
 def save_report(
         conf: yb_dist_tests.TestConfig,
         report_base_dir: str,
@@ -1327,7 +1415,12 @@ def save_report(
             elapsed_time_sec=result.elapsed_time_sec,
             exit_code=result.exit_code,
             language=test_descriptor.language,
-            artifact_paths=result.artifact_paths
+            artifact_paths=result.artifact_paths,
+            worker_host=result.worker_host,
+            start_time_sec=result.start_time_sec,
+            worker_uptime_sec=result.worker_uptime_sec,
+            setup_times=(dataclasses_asdict(result.setup_times)
+                         if result.setup_times is not None else None)
         )
         test_reports_by_descriptor[test_descriptor.descriptor_str] = test_report_dict
         error_output_path = test_descriptor.rel_error_output_path
@@ -1347,6 +1440,7 @@ def save_report(
         conf=vars(conf),
         total_elapsed_time_sec=total_elapsed_time_sec,
         jenkins_env_vars=jenkins_env_var_values,
+        worker_time=summarize_worker_time(results),
         tests=test_reports_by_descriptor)
 
     full_report_paths = []
@@ -1979,6 +2073,8 @@ def run_tests_job(test_descriptors: List[yb_dist_tests.TestDescriptor], rerun: b
     results = []
     for rlist in test_results.value:
         results.extend(rlist)
+    logging.info("Job %s: worker time %s", job_group,
+                 json.dumps(summarize_worker_time(results), sort_keys=True))
     return results
 
 

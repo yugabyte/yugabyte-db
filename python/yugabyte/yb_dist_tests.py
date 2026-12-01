@@ -101,6 +101,18 @@ class TestConfig:
 
 
 @dataclasses.dataclass
+class WorkerSetupTimes:
+    """Seconds a Spark task spent on its worker before its test could start."""
+    # Waiting for the lock that keeps other tasks off the tree. Only measured when the archive
+    # comes from object storage; otherwise the untar script waits for the lock itself.
+    lock_wait_sec: float = 0.0
+    # Downloading the archive from object storage: 0 when it was not needed.
+    download_sec: float = 0.0
+    # Running the untar script, which only checks the tree when it is already in place.
+    extract_sec: float = 0.0
+
+
+@dataclasses.dataclass
 class TestResult:
     test_descriptor: TestDescriptor
     exit_code: int
@@ -121,6 +133,14 @@ class TestResult:
     # results Spark dropped when the executor was lost (csi_report.create_test). Whatever this
     # execution's exit code is, the test has failed in this build.
     failed_in_earlier_task_attempt: bool = False
+
+    # Where and when the test ran and what its Spark task spent on the worker before it, for
+    # run_tests_on_spark.summarize_worker_time. worker_uptime_sec is how long the worker had been
+    # up when the task began, where that can be read. None on a result not built by a task.
+    worker_host: Optional[str] = None
+    start_time_sec: Optional[float] = None
+    worker_uptime_sec: Optional[float] = None
+    setup_times: Optional[WorkerSetupTimes] = None
 
     # Whether the test counts as failed for what acts on a failure: the failed-test list, the fail
     # repetitions and the runs on the baseline.
