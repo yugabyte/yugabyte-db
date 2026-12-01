@@ -4,11 +4,12 @@ package api.v2.mappers;
 import api.v2.models.UniverseEditGFlags;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.gflags.SpecificGFlags.PerProcessFlags;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
-import java.util.ArrayList;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +35,13 @@ public interface UniverseEditGFlagsMapper {
     if (source.getUniverseGflags() == null) {
       return targetClusters;
     }
+
+    SpecificGFlags primaryGFlags =
+        targetClusters.stream()
+            .filter(c -> c.clusterType == ClusterType.PRIMARY)
+            .findFirst()
+            .map(c -> c.userIntent.specificGFlags)
+            .orElse(null);
     source
         .getUniverseGflags()
         .forEach(
@@ -48,71 +56,55 @@ public interface UniverseEditGFlagsMapper {
                     Status.NOT_FOUND, "Cluster ID not found " + clusterUuid);
               }
 
-              SpecificGFlags current = cluster.userIntent.specificGFlags;
-              if (current == null || current.isInheritFromPrimary()) {
-                current = new SpecificGFlags();
-              }
-              SpecificGFlags merged = new SpecificGFlags();
-              merged.setPerProcessFlags(
-                  mergePerProcessFlags(
-                      current.getPerProcessFlags(),
+              SpecificGFlags current =
+                  GFlagsUtil.areGflagsInheritedFromPrimary(cluster)
+                      ? primaryGFlags
+                      : cluster.userIntent.specificGFlags;
+              SpecificGFlags updatedGFlags =
+                  current == null ? new SpecificGFlags() : current.clone();
+              updatedGFlags.setInheritFromPrimary(false);
+              updatedGFlags.setPerProcessFlags(
+                  updatePerProcessFlags(
+                      updatedGFlags.getPerProcessFlags(),
                       clusterGFlags.getMaster(),
                       clusterGFlags.getTserver()));
-              Map<UUID, PerProcessFlags> perAZ = new HashMap<>();
-              if (current.getPerAZ() != null) {
-                current
-                    .getPerAZ()
-                    .forEach((azUuid, flags) -> perAZ.put(azUuid, copyPerProcessFlags(flags)));
-              }
               if (clusterGFlags.getAzGflags() != null) {
                 clusterGFlags
                     .getAzGflags()
                     .forEach(
                         (azUuid, azGFlags) -> {
                           UUID uuid = UUID.fromString(azUuid);
-                          perAZ.put(
-                              uuid,
-                              mergePerProcessFlags(
-                                  perAZ.get(uuid), azGFlags.getMaster(), azGFlags.getTserver()));
+                          updatedGFlags
+                              .getPerAZ()
+                              .put(
+                                  uuid,
+                                  updatePerProcessFlags(
+                                      updatedGFlags.getPerAZ().get(uuid),
+                                      azGFlags.getMaster(),
+                                      azGFlags.getTserver()));
                         });
               }
-              merged.setPerAZ(perAZ);
               if (clusterGFlags.getGflagGroups() != null) {
-                merged.setGflagGroups(
+                updatedGFlags.setGflagGroups(
                     UniverseDefinitionTaskParamsMapper.INSTANCE.mapGroupNameList(
                         clusterGFlags.getGflagGroups()));
-              } else if (current.getGflagGroups() != null) {
-                merged.setGflagGroups(new ArrayList<>(current.getGflagGroups()));
               }
-              cluster.userIntent.specificGFlags = merged;
+              cluster.userIntent.specificGFlags = updatedGFlags;
             });
     return targetClusters;
   }
 
-  private static PerProcessFlags mergePerProcessFlags(
-      @Nullable PerProcessFlags current,
+  private static PerProcessFlags updatePerProcessFlags(
+      @Nullable PerProcessFlags flags,
       @Nullable Map<String, String> master,
       @Nullable Map<String, String> tserver) {
-    PerProcessFlags merged = copyPerProcessFlags(current);
+    PerProcessFlags updatedFlags = flags == null ? new PerProcessFlags() : flags;
     if (master != null) {
-      merged.value.put(ServerType.MASTER, new HashMap<>(master));
+      updatedFlags.value.put(ServerType.MASTER, new HashMap<>(master));
     }
     if (tserver != null) {
-      merged.value.put(ServerType.TSERVER, new HashMap<>(tserver));
+      updatedFlags.value.put(ServerType.TSERVER, new HashMap<>(tserver));
     }
-    return merged;
-  }
-
-  private static PerProcessFlags copyPerProcessFlags(@Nullable PerProcessFlags current) {
-    PerProcessFlags copy = new PerProcessFlags();
-    if (current != null && current.value != null) {
-      current.value.forEach(
-          (process, flags) -> {
-            if (flags != null) {
-              copy.value.put(process, new HashMap<>(flags));
-            }
-          });
-    }
-    return copy;
+    return updatedFlags;
   }
 }

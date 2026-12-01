@@ -123,13 +123,37 @@ public class UniverseEditGflagsMapperTest {
     return new Cluster(ClusterType.PRIMARY, userIntent);
   }
 
-  private static SpecificGFlags edit(Cluster cluster, ClusterGFlags clusterGFlags) {
+  private static Cluster inheritingReadReplica() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.specificGFlags = SpecificGFlags.constructInherited();
+    return new Cluster(ClusterType.ASYNC, userIntent);
+  }
+
+  private static List<Cluster> edit(
+      List<Cluster> clusters, Map<UUID, ClusterGFlags> universeGFlags) {
     GFlagsUpgradeParams params = new GFlagsUpgradeParams();
-    params.clusters.add(cluster);
+    params.clusters.addAll(clusters);
+    Map<String, ClusterGFlags> request = new HashMap<>();
+    universeGFlags.forEach((uuid, clusterGFlags) -> request.put(uuid.toString(), clusterGFlags));
     UniverseEditGFlags req = new UniverseEditGFlags();
-    req.setUniverseGflags(Map.of(cluster.uuid.toString(), clusterGFlags));
+    req.setUniverseGflags(request);
     UniverseEditGFlagsMapper.INSTANCE.copyToV1GFlagsUpgradeParams(req, params);
-    return params.clusters.get(0).userIntent.specificGFlags;
+    return params.clusters;
+  }
+
+  private static SpecificGFlags edit(Cluster cluster, ClusterGFlags clusterGFlags) {
+    return edit(List.of(cluster), Map.of(cluster.uuid, clusterGFlags))
+        .get(0)
+        .userIntent
+        .specificGFlags;
+  }
+
+  // Edits only the read replica of a universe whose primary is currentPrimary().
+  private static SpecificGFlags editReadReplica(Cluster readReplica, ClusterGFlags clusterGFlags) {
+    return edit(List.of(currentPrimary(), readReplica), Map.of(readReplica.uuid, clusterGFlags))
+        .get(1)
+        .userIntent
+        .specificGFlags;
   }
 
   private static Map<String, String> clusterFlags(SpecificGFlags gflags, ServerType process) {
@@ -220,18 +244,71 @@ public class UniverseEditGflagsMapperTest {
   }
 
   @Test
-  public void testInheritingReadReplicaBase() {
-    SpecificGFlags inherit = new SpecificGFlags();
-    inherit.setInheritFromPrimary(true);
-    UserIntent userIntent = new UserIntent();
-    userIntent.specificGFlags = inherit;
-    Cluster readReplica = new Cluster(ClusterType.ASYNC, userIntent);
+  public void testInheritingReadReplicaTserverOnlyKeepsPrimaryFlags() {
     ClusterGFlags clusterGFlags = new ClusterGFlags();
     clusterGFlags.setTserver(flags("rr_tserver", "t"));
-    SpecificGFlags result = edit(readReplica, clusterGFlags);
+    SpecificGFlags result = editReadReplica(inheritingReadReplica(), clusterGFlags);
     assertFalse(result.isInheritFromPrimary());
     assertEquals(flags("rr_tserver", "t"), clusterFlags(result, ServerType.TSERVER));
-    assertEquals(Collections.emptyMap(), result.getGFlags(null, ServerType.MASTER));
+    assertEquals(flags("master_flag", "m"), clusterFlags(result, ServerType.MASTER));
+    assertEquals(currentPrimary().userIntent.specificGFlags.getPerAZ(), result.getPerAZ());
+    assertEquals(List.of(GroupName.ENHANCED_POSTGRES_COMPATIBILITY), result.getGflagGroups());
+  }
+
+  @Test
+  public void testInheritingReadReplicaAzGflagsOnlyKeepsPrimaryFlags() {
+    AvailabilityZoneGFlags azGFlags = new AvailabilityZoneGFlags();
+    azGFlags.setTserver(flags("rr_az1_tserver", "x"));
+    ClusterGFlags clusterGFlags = new ClusterGFlags();
+    clusterGFlags.setAzGflags(Map.of(AZ1.toString(), azGFlags));
+    SpecificGFlags result = editReadReplica(inheritingReadReplica(), clusterGFlags);
+    assertFalse(result.isInheritFromPrimary());
+    assertEquals(flags("master_flag", "m"), clusterFlags(result, ServerType.MASTER));
+    assertEquals(flags("tserver_flag", "t"), clusterFlags(result, ServerType.TSERVER));
+    assertEquals(flags("az1_master", "m1"), azFlags(result, AZ1, ServerType.MASTER));
+    assertEquals(flags("rr_az1_tserver", "x"), azFlags(result, AZ1, ServerType.TSERVER));
+    assertEquals(flags("az2_tserver", "t2"), azFlags(result, AZ2, ServerType.TSERVER));
+  }
+
+  @Test
+  public void testInheritingReadReplicaGflagGroupsOnlyKeepsPrimaryFlags() {
+    ClusterGFlags clusterGFlags = new ClusterGFlags();
+    clusterGFlags.setGflagGroups(new ArrayList<>());
+    SpecificGFlags result = editReadReplica(inheritingReadReplica(), clusterGFlags);
+    assertFalse(result.isInheritFromPrimary());
+    assertTrue(result.getGflagGroups().isEmpty());
+    assertEquals(flags("tserver_flag", "t"), clusterFlags(result, ServerType.TSERVER));
+    assertEquals(currentPrimary().userIntent.specificGFlags.getPerAZ(), result.getPerAZ());
+  }
+
+  @Test
+  public void testReadReplicaWithoutGFlagsKeepsPrimaryFlags() {
+    Cluster readReplica = new Cluster(ClusterType.ASYNC, new UserIntent());
+    ClusterGFlags clusterGFlags = new ClusterGFlags();
+    clusterGFlags.setTserver(flags("rr_tserver", "t"));
+    SpecificGFlags result = editReadReplica(readReplica, clusterGFlags);
+    assertFalse(result.isInheritFromPrimary());
+    assertEquals(flags("rr_tserver", "t"), clusterFlags(result, ServerType.TSERVER));
+    assertEquals(flags("master_flag", "m"), clusterFlags(result, ServerType.MASTER));
+  }
+
+  @Test
+  public void testInheritingReadReplicaUsesPrimaryFlagsBeforeEdit() {
+    Cluster primary = currentPrimary();
+    Cluster readReplica = inheritingReadReplica();
+    ClusterGFlags primaryGFlags = new ClusterGFlags();
+    primaryGFlags.setTserver(new HashMap<>());
+    ClusterGFlags readReplicaGFlags = new ClusterGFlags();
+    readReplicaGFlags.setMaster(flags("rr_master", "m"));
+    List<Cluster> result =
+        edit(
+            List.of(primary, readReplica),
+            Map.of(primary.uuid, primaryGFlags, readReplica.uuid, readReplicaGFlags));
+    SpecificGFlags primaryResult = result.get(0).userIntent.specificGFlags;
+    SpecificGFlags readReplicaResult = result.get(1).userIntent.specificGFlags;
+    assertTrue(clusterFlags(primaryResult, ServerType.TSERVER).isEmpty());
+    assertEquals(flags("tserver_flag", "t"), clusterFlags(readReplicaResult, ServerType.TSERVER));
+    assertEquals(flags("rr_master", "m"), clusterFlags(readReplicaResult, ServerType.MASTER));
   }
 
   @Test
