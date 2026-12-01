@@ -15,6 +15,7 @@ package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertNotEquals;
+import static org.yb.AssertionWrappers.assertNotNull;
 
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -23,6 +24,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
@@ -46,6 +48,7 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
     disableWarmupRandomMode(builder);
+    builder.addCommonTServerFlag("ysql_conn_mgr_log_settings", "log_debug");
   }
 
   private static int backendPid(WireConn conn) throws Exception {
@@ -163,6 +166,35 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
         }
       }
       assertEquals(Arrays.asList(role), reported);
+    }
+  }
+
+  // Sets TimeZone in lowercase. Connection Manager stores the value as set, not the show hook's
+  // canonical name, while the client gets one ParameterStatus with the canonical name. A fresh
+  // backend that replays the setting shows the canonical name.
+  @Test
+  public void testTimeZoneStoredRawReportedCanonical() throws Exception {
+    String db = createDatabase();
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+    try (WireConn client = connect(db, null)) {
+      tailer.skipToEnd();
+      PipelineResult result = client.createPipeline()
+          .query("SET TimeZone = 'america/new_york'")
+          .run();
+      List<String> reported = new ArrayList<>();
+      for (Pair<String, String> status : result.parameterStatuses()) {
+        if (status.getFirst().equals("TimeZone")) {
+          reported.add(status.getSecond());
+        }
+      }
+      assertEquals(Arrays.asList("America/New_York"), reported);
+      assertNotNull("Connection Manager did not store TimeZone as set",
+          tailer.waitForLogRegex("TimeZone = america/new_york, flags", 10, TimeUnit.SECONDS));
+      try (WireConn holder = pinCurrentBackend(db, client)) {
+        client.createPipeline()
+            .query("SHOW TimeZone").row("America/New_York")
+            .run();
+      }
     }
   }
 
