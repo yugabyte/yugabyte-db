@@ -17,6 +17,7 @@ import api.v2.models.CheckResizeOptionsResp;
 import api.v2.models.CheckResizeOptionsSpec;
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
+import api.v2.models.ClusterPerProviderSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.ClusterSpec.ClusterTypeEnum;
 import api.v2.models.CollectFilesRequest;
@@ -305,6 +306,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   public YBATask createUniverse(Request request, UUID cUUID, UniverseCreateSpec universeSpec) {
     Customer customer = Customer.getOrNotFound(cUUID);
     log.info("Create Universe with v2 spec: {}", prettyPrint(universeSpec));
+    checkCreateSpecProviders(cUUID, universeSpec);
     // map universeSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
@@ -343,6 +345,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Map<UUID, Map<UUID, K8sStsIndices>> savedK8sStsIndices = captureK8sStsIndices(dbUniverse);
     UniverseCRUDHandler.checkInstanceTypeConsistency(dbUniverse);
     log.info("Edit Universe with v2 spec: {}", prettyPrint(universeEditSpec));
+    if (universeEditSpec.getClusters() != null) {
+      for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
+        checkProviderSpecsOwnedByCustomer(cUUID, clusterEditSpec.getProviderSpecs());
+      }
+    }
     UniverseSpec v2Universe =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseSpec(
             dbUniverse.getUniverseDetails());
@@ -590,11 +597,35 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             });
   }
 
+  private static void checkCreateSpecProviders(UUID cUUID, UniverseCreateSpec universeSpec) {
+    if (universeSpec.getSpec() == null || universeSpec.getSpec().getClusters() == null) {
+      return;
+    }
+    for (ClusterSpec clusterSpec : universeSpec.getSpec().getClusters()) {
+      checkProviderSpecsOwnedByCustomer(cUUID, clusterSpec.getProviderSpecs());
+    }
+  }
+
+  // The mappers and the v1 handlers look providers up by UUID alone, so a provider of another
+  // customer has to be rejected before the spec is mapped.
+  private static void checkProviderSpecsOwnedByCustomer(
+      UUID cUUID, List<ClusterPerProviderSpec> providerSpecs) {
+    if (providerSpecs == null) {
+      return;
+    }
+    for (ClusterPerProviderSpec providerSpec : providerSpecs) {
+      if (providerSpec != null && providerSpec.getProvider() != null) {
+        Provider.getOrBadRequest(cUUID, providerSpec.getProvider());
+      }
+    }
+  }
+
   public YBATask addCluster(
       Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
+    checkProviderSpecsOwnedByCustomer(cUUID, clusterAddSpec.getProviderSpecs());
 
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
@@ -1201,6 +1232,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   private UniverseDefinitionTaskParams configureUniverse(
       Request request, Customer customer, UniverseCreateSpec universeSpec) {
     log.info("Get Universe resource details with v2 spec: {}", prettyPrint(universeSpec));
+    checkCreateSpecProviders(customer.getUuid(), universeSpec);
     // map universeSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
