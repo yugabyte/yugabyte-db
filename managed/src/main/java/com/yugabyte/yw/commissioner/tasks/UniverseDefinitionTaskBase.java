@@ -1580,15 +1580,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       UniverseDefinitionTaskParams.UserIntent userIntent,
       Collection<NodeDetails> nodes,
       boolean enabled) {
-    // When configuring, a node the task removes is no longer in the universe by the time this
-    // runs. Teardown still reaches every node it is given.
-    List<NodeDetails> nodesToConfigure =
-        nodes == null
-            ? Collections.emptyList()
-            : nodes.stream()
-                .filter(n -> !enabled || n.state != NodeDetails.NodeState.ToBeRemoved)
-                .collect(Collectors.toList());
-    if (nodesToConfigure.isEmpty()) {
+    if (nodes == null || nodes.isEmpty()) {
       return;
     }
     Common.CloudType providerCloud = userIntent.providerType;
@@ -1612,7 +1604,7 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
     }
 
     SubTaskGroup subTaskGroup = createSubTaskGroup("ConfigureCloudFederation");
-    for (NodeDetails node : nodesToConfigure) {
+    for (NodeDetails node : nodes) {
       ManageCloudFederation.Params params = new ManageCloudFederation.Params();
       params.nodeName = node.nodeName;
       params.setUniverseUUID(taskParams().getUniverseUUID());
