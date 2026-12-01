@@ -198,6 +198,27 @@ class RemoteBootstrapServiceTest : public RemoteBootstrapTest {
         remote_bootstrap_proxy_->EndRemoteBootstrapSession(req, resp, controller), controller);
   }
 
+  Status DoEndRemoteBootstrapSessionOfRequestor(
+      const string& session_id, const string& requestor_uuid, const string& tablet_id,
+      RpcController* controller) {
+    controller->set_timeout(MonoDelta::FromSeconds(1.0));
+    EndRemoteBootstrapSessionRequestPB req;
+    req.set_session_id(session_id);
+    req.set_is_success(false);
+    req.set_requestor_uuid(requestor_uuid);
+    req.set_tablet_id(tablet_id);
+    EndRemoteBootstrapSessionResponsePB resp;
+    return UnwindRemoteError(
+        remote_bootstrap_proxy_->EndRemoteBootstrapSession(req, &resp, controller), controller);
+  }
+
+  Result<bool> IsSessionActive(const string& session_id) {
+    CheckRemoteBootstrapSessionActiveResponsePB resp;
+    RpcController controller;
+    RETURN_NOT_OK(DoCheckSessionActive(session_id, &resp, &controller));
+    return resp.session_is_active();
+  }
+
   // Decode the remote error into a Status object.
   Status ExtractRemoteError(const ErrorStatusPB* remote_error) {
     const RemoteBootstrapErrorPB& error =
@@ -320,6 +341,47 @@ TEST_F(RemoteBootstrapServiceTest, TestBeginRBSPrunesStaleRemoteLogAnchor) {
   RpcController end_ctl;
   ASSERT_OK(DoEndRemoteBootstrapSession(
       new_session_id, /*is_success=*/false, /*error_msg=*/nullptr, &end_resp, &end_ctl));
+}
+
+// An End whose session id matches no session ends the sessions of its requestor on its tablet.
+TEST_F(RemoteBootstrapServiceTest, TestEndSessionsOfRequestor) {
+  string session_id;
+  ASSERT_OK(DoBeginValidRemoteBootstrapSession(&session_id));
+
+  for (const auto& [requestor_uuid, tablet_id] : {
+           std::pair<string, string>("other-requestor", GetTabletId()),
+           std::pair<string, string>(GetLocalUUID(), "other-tablet")}) {
+    RpcController controller;
+    ASSERT_REMOTE_ERROR(
+        DoEndRemoteBootstrapSessionOfRequestor("", requestor_uuid, tablet_id, &controller),
+        controller.error_response(), RemoteBootstrapErrorPB::NO_SESSION,
+        STATUS(NotFound, "").CodeAsString());
+    ASSERT_TRUE(ASSERT_RESULT(IsSessionActive(session_id)));
+  }
+
+  {
+    RpcController controller;
+    ASSERT_OK(DoEndRemoteBootstrapSessionOfRequestor(
+        "", GetLocalUUID(), GetTabletId(), &controller));
+    ASSERT_FALSE(ASSERT_RESULT(IsSessionActive(session_id)));
+  }
+
+  // An exact session id ends that session as before.
+  ASSERT_OK(DoBeginValidRemoteBootstrapSession(&session_id));
+  {
+    RpcController controller;
+    ASSERT_OK(DoEndRemoteBootstrapSessionOfRequestor(
+        session_id, "other-requestor", "other-tablet", &controller));
+    ASSERT_FALSE(ASSERT_RESULT(IsSessionActive(session_id)));
+  }
+  {
+    EndRemoteBootstrapSessionResponsePB resp;
+    RpcController controller;
+    ASSERT_REMOTE_ERROR(
+        DoEndRemoteBootstrapSession(session_id, false, nullptr, &resp, &controller),
+        controller.error_response(), RemoteBootstrapErrorPB::NO_SESSION,
+        STATUS(NotFound, "").CodeAsString());
+  }
 }
 
 // Test beginning and ending a remote bootstrap session.

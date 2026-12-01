@@ -18,6 +18,7 @@ option java_package = "org.yb.tserver";
 
 import "yb/cdc/cdc_service.proto";
 import "yb/common/opid.proto";
+import "yb/common/wire_protocol.proto";
 
 // The master leader pushes its system catalog changes to the tserver's copy of the catalog.
 service LocalCatalogService {
@@ -52,10 +53,37 @@ message PushCatalogChangesResponsePB {
     GAP = 1;
     // This tserver keeps no copy of the catalog.
     NO_COPY = 2;
+    // The copy is being built and applies nothing yet. applied_op_id is {0, 0}. The master
+    // treats the copy as not caught up and pushes nothing more to it in this cycle.
+    BOOTSTRAPPING = 3;
   }
   optional Code code = 1;
 
   // The copy's position and safe time after handling the request.
   optional OpIdPB applied_op_id = 2;
   optional fixed64 safe_time = 3;
+}
+
+// Written by the copy once a bootstrap's download and fix-up are complete. A copy without it is
+// wiped and bootstrapped again.
+message LocalCatalogBootstrapDonePB {
+  // The checkpoint's flushed op ids, as the source answered them. Unset when that checkpoint had
+  // none.
+  optional OpIdPB intents_op_id = 1;
+  optional OpIdPB regular_op_id = 2;
+  // The source's committed op id, read after the open transactions were collected.
+  optional OpIdPB settle_op_id = 3;
+  // Transactions open in the source's participant at the checkpoint.
+  repeated bytes open_transaction_ids = 4;
+  // Op id of the quiescent marker written in the copy's WAL dir.
+  optional OpIdPB marker_op_id = 5;
+  optional bytes source_uuid = 6;
+  optional NodeInstancePB source_instance = 7;
+}
+
+// Written by the copy after its open check: the native transactions it loaded from the download,
+// all finished on the source, and the op id that bounds their APPLY entries.
+message LocalCatalogSettlePB {
+  repeated bytes finished_transaction_ids = 1;
+  optional OpIdPB settle_op_id = 2;
 }

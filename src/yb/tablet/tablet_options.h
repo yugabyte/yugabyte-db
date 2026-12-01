@@ -127,6 +127,9 @@ struct TabletInitData {
   VectorIndexCompactionTokenProvider vector_index_compaction_token_provider = {};
   hnsw::BlockCachePtr vector_index_block_cache = {};
   std::function<void(const RaftGroupMetadata&)> schedule_tablet_metadata_validation = nullptr;
+  // A tserver's local copy of the system catalog: its transaction participant runs in
+  // private-copy mode.
+  bool local_catalog_copy = false;
 };
 
 } // namespace tablet

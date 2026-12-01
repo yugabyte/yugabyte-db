@@ -37,6 +37,9 @@
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/log.h"
 #include "yb/consensus/opid_util.h"
+#include "yb/consensus/raft_consensus.h"
+
+#include "yb/docdb/consensus_frontier.h"
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/type_traits.h"
@@ -46,6 +49,7 @@
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_snapshots.h"
+#include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/remote_bootstrap_snapshots.h"
 
@@ -81,6 +85,28 @@ DEFINE_RUNTIME_bool(rbs_skip_stream_incremental_wal, true,
     "When true, remote bootstrap serves WAL only up to the session's snapshot "
     "boundary and leaves post-snapshot catch-up to UpdateConsensus.");
 TAG_FLAG(rbs_skip_stream_incremental_wal, advanced);
+
+DEFINE_RUNTIME_bool(local_catalog_serve_copy_sessions, true,
+    "Whether this master serves remote bootstrap sessions for the tservers' local copies of the "
+    "system catalog. When false, such sessions are refused.");
+
+DEFINE_RUNTIME_uint64(local_catalog_copy_preflush_min_interval_ms, 10000,
+    "A local catalog copy session flushes the system catalog tablet before its checkpoint, unless "
+    "another copy session did so within this many milliseconds.");
+
+DEFINE_RUNTIME_uint64(local_catalog_noncopy_checkpoint_wait_ms, 2000,
+    "How long a remote bootstrap session that is not for a local catalog copy waits for a copy "
+    "checkpoint that holds the checkpoint lock. The wait ends at least 500 ms before the "
+    "session's RPC deadline.");
+
+DEFINE_test_flag(bool, local_catalog_pause_after_preflush, false,
+    "A local catalog copy session pauses after its pre-flush, before its checkpoint.");
+
+DEFINE_test_flag(bool, local_catalog_settle_op_below_frontier, false,
+    "A local catalog copy session answers a settle op id one index below the intents frontier.");
+
+DEFINE_test_flag(bool, local_catalog_drop_checkpoint_regular_frontier, false,
+    "A local catalog copy session treats its regular checkpoint as having no flushed frontier.");
 
 DEFINE_test_flag(bool, rbs_fail_checkpoint, false,
     "Fail all attempts to checkpoint data when retries still exist.");
@@ -142,6 +168,127 @@ Status RemoteBootstrapSession::InitSnapshotTransferSession() {
   return Status::OK();
 }
 
+namespace {
+
+// When this process started the last pre-flush for a local catalog copy session that did not fail,
+// in microseconds of CoarseMonoClock. 0 if never.
+std::atomic<int64_t> last_copy_preflush_us{0};
+
+int64_t CoarseNowUs() {
+  return ToMicroseconds(CoarseMonoClock::Now().time_since_epoch());
+}
+
+std::optional<OpId> FrontierOpId(const storage::UserFrontierPtr& frontier) {
+  if (!frontier) {
+    return std::nullopt;
+  }
+  return down_cast<const docdb::ConsensusFrontier&>(*frontier).op_id();
+}
+
+} // namespace
+
+Status RemoteBootstrapSession::RefuseCopy(Status status, LocalCatalogCopyRefusal refusal) {
+  copy_refusal_ = refusal;
+  LOG_WITH_PREFIX(INFO) << "Refused local catalog copy session: " << status;
+  return status;
+}
+
+Status RemoteBootstrapSession::CheckLocalCatalogCopyAllowed() {
+  if (!FLAGS_local_catalog_serve_copy_sessions) {
+    return RefuseCopy(STATUS(IllegalState, "Local catalog copy sessions are not served"));
+  }
+  auto tablet = VERIFY_RESULT(GetRunningTablet());
+  // A transaction not yet loaded would look finished.
+  auto* participant = tablet->transaction_participant();
+  if (!participant || !participant->AllTransactionsLoaded()) {
+    return RefuseCopy(STATUS(IllegalState, "Transactions are not loaded yet"));
+  }
+  if (tablet->snapshots().RestoreSysCatalogPending()) {
+    return RefuseCopy(
+        STATUS(IllegalState, "A system catalog restore is pending"),
+        LocalCatalogCopyRefusal::kRestorePending);
+  }
+  return Status::OK();
+}
+
+Status RemoteBootstrapSession::PreFlushForLocalCatalogCopy() {
+  const auto now_us = CoarseNowUs();
+  auto last_us = last_copy_preflush_us.load(std::memory_order_acquire);
+  const auto min_interval_us =
+      static_cast<int64_t>(FLAGS_local_catalog_copy_preflush_min_interval_ms) * 1000;
+  if (last_us != 0 && now_us - last_us < min_interval_us) {
+    return Status::OK();
+  }
+  if (!last_copy_preflush_us.compare_exchange_strong(last_us, now_us)) {
+    // Another copy session started a pre-flush just now.
+    return Status::OK();
+  }
+  auto tablet_result = GetRunningTablet();
+  // Only shrinks the window between the intents and regular frontiers.
+  auto status = tablet_result.ok()
+      ? (*tablet_result)->Flush(
+            tablet::FlushMode::kSync, tablet::FlushFlags::kAllDbs,
+            rocksdb::FlushReason::kCheckpointCreation)
+      : tablet_result.status();
+  if (!status.ok()) {
+    // The next copy session flushes instead of skipping its pre-flush.
+    auto expected_us = now_us;
+    last_copy_preflush_us.compare_exchange_strong(expected_us, last_us);
+  }
+  return status;
+}
+
+Status RemoteBootstrapSession::CompleteLocalCatalogCheckpoint() {
+  const auto intents_op_id = FrontierOpId(checkpoint_intents_frontier_);
+  auto regular_op_id = FrontierOpId(checkpoint_regular_frontier_);
+  if (PREDICT_FALSE(FLAGS_TEST_local_catalog_drop_checkpoint_regular_frontier)) {
+    regular_op_id.reset();
+  }
+  // A DB that never recorded a frontier could hold unflushed writes of any age, so no start
+  // position is safe. An answer without both frontiers would read as a master that does not serve
+  // copy sessions.
+  if (!intents_op_id || !regular_op_id) {
+    return RefuseCopy(STATUS_FORMAT(
+        IllegalState, "Checkpoint has no flushed frontier, intents: $0, regular: $1",
+        intents_op_id, regular_op_id));
+  }
+  // The reads of the Raft state below wait for a restore or snapshot apply that has begun.
+  auto tablet = VERIFY_RESULT(GetRunningTablet());
+  if (tablet->snapshots().RestoreSysCatalogPending()) {
+    return RefuseCopy(
+        STATUS(IllegalState, "A system catalog restore is pending"),
+        LocalCatalogCopyRefusal::kRestorePending);
+  }
+  if (tablet->snapshots().SnapshotCreationWaiting()) {
+    return RefuseCopy(
+        STATUS(IllegalState, "A snapshot creation is waiting"),
+        LocalCatalogCopyRefusal::kSnapshotWaiting);
+  }
+  auto consensus = VERIFY_RESULT(tablet_peer_->GetRaftConsensus());
+  // The copy starts at the intents frontier, so the log must hold the entry there.
+  auto entry_op_id = consensus->LookupOpId(intents_op_id->index);
+  if (!entry_op_id.ok() || *entry_op_id != *intents_op_id) {
+    return RefuseCopy(STATUS_FORMAT(
+        IllegalState, "Log does not hold the intents frontier $0: $1", *intents_op_id,
+        entry_op_id));
+  }
+  auto& checkpoint = local_catalog_checkpoint_.emplace();
+  checkpoint.intents_op_id = *intents_op_id;
+  checkpoint.regular_op_id = *regular_op_id;
+  checkpoint.open_transaction_ids =
+      tablet->transaction_participant()->GetTransactionsWithoutApplyOpId();
+  // Read after the open set: every transaction not in it had its APPLY, if any, applied by now.
+  checkpoint.settle_op_id = consensus->GetLastAppliedOpId();
+  if (PREDICT_FALSE(FLAGS_TEST_local_catalog_settle_op_below_frontier)) {
+    checkpoint.settle_op_id = OpId(intents_op_id->term, intents_op_id->index - 1);
+  }
+  LOG_WITH_PREFIX(INFO)
+      << "Local catalog copy checkpoint: intents " << checkpoint.intents_op_id << ", regular "
+      << checkpoint.regular_op_id << ", settle " << checkpoint.settle_op_id << ", "
+      << checkpoint.open_transaction_ids.size() << " open transactions";
+  return Status::OK();
+}
+
 Result<OpId> RemoteBootstrapSession::CreateSnapshot(int retry) {
   // Read the SuperBlock from disk.
   RETURN_NOT_OK(ReadSuperblockFromDisk());
@@ -165,7 +312,9 @@ Result<OpId> RemoteBootstrapSession::CreateSnapshot(int retry) {
   // drains ops -- and the caller's retry loop would spin until the RPC times out, wedging tablet
   // shutdown. See issue #32211.
   if (tablet->IsShutdownRequested()) {
-    return STATUS(ShutdownInProgress, "Tablet is shutting down, aborting checkpoint creation");
+    auto status =
+        STATUS(ShutdownInProgress, "Tablet is shutting down, aborting checkpoint creation");
+    return for_local_catalog_copy_ ? RefuseCopy(status) : status;
   }
 
   MonoTime now = MonoTime::Now();
@@ -178,20 +327,54 @@ Result<OpId> RemoteBootstrapSession::CreateSnapshot(int retry) {
   // Clear any previous RocksDB files in the superblock. Each session should create a new list
   // based the checkpoint directory files.
   kv_store->clear_rocksdb_files();
+  tablet::TryLockCheckpointOptions try_lock_options;
+  auto checkpoint_refusal = tablet::CopyCheckpointRefusal::kNone;
+  if (for_local_catalog_copy_) {
+    try_lock_options.for_local_catalog_copy = true;
+    try_lock_options.refusal = &checkpoint_refusal;
+    try_lock_options.intents_frontier = &checkpoint_intents_frontier_;
+    try_lock_options.regular_frontier = &checkpoint_regular_frontier_;
+  } else {
+    try_lock_options.copy_holder_wait_deadline = std::min(
+        CoarseMonoClock::Now() +
+            MonoDelta::FromMilliseconds(FLAGS_local_catalog_noncopy_checkpoint_wait_ms),
+        init_deadline_ == CoarseTimePoint::max() ? CoarseTimePoint::max()
+                                                 : init_deadline_ - 500ms);
+  }
   auto status = tablet->snapshots().CreateCheckpoint(checkpoint_dir_,
       tablet::CreateCheckpointIn::kSubDir,
       tablet::TabletSnapshots::UseTryLock::kTrue,
-      tablet::TabletSnapshots::SkipVectorIndexFlush::kTrue);
+      tablet::TabletSnapshots::SkipVectorIndexFlush::kTrue,
+      try_lock_options);
+  if (for_local_catalog_copy_ && !status.ok()) {
+    // TryAgain comes only from the read operation, which a pending restore pauses, so it is
+    // refused rather than retried.
+    switch (checkpoint_refusal) {
+      case tablet::CopyCheckpointRefusal::kSnapshotWaiting:
+        return RefuseCopy(status, LocalCatalogCopyRefusal::kSnapshotWaiting);
+      case tablet::CopyCheckpointRefusal::kRestorePending:
+        return RefuseCopy(status, LocalCatalogCopyRefusal::kRestorePending);
+      case tablet::CopyCheckpointRefusal::kNone:
+        break;
+    }
+    if (status.IsTryAgain() || status.IsInternalError() || status.IsIllegalState() ||
+        status.IsShutdownInProgress()) {
+      return RefuseCopy(status);
+    }
+    return status;
+  }
   if (status.ok()) {
     auto max_retries = FLAGS_rbs_init_max_number_of_retries;
-    if (max_retries != 0) {
+    // A copy session always re-reads the superblock, so that it holds every CHANGE_METADATA at or
+    // below the checkpoint's frontiers.
+    if (max_retries != 0 || for_local_catalog_copy_) {
       tablet::RaftGroupReplicaSuperBlockPB new_superblock;
       RETURN_NOT_OK(ReadSuperblockFromDisk(&new_superblock));
       if (AsString(tablet_superblock_) != AsString(new_superblock)) {
         auto msg = "Metadata changed while creating checkpoint";
         status = retry >= max_retries ? STATUS(IllegalState, msg) : STATUS(TryAgain, msg);
         LOG_WITH_PREFIX(INFO) << status;
-        return status;
+        return for_local_catalog_copy_ && status.IsIllegalState() ? RefuseCopy(status) : status;
       }
       if (PREDICT_FALSE(FLAGS_TEST_rbs_fail_checkpoint) && retry + 1 < max_retries) {
         LOG_AND_RETURN(WARNING, STATUS_FORMAT(TryAgain, "FLAGS_TEST_rbs_fail_checkpoint set"));
@@ -221,9 +404,16 @@ void RemoteBootstrapSession::RemoveCheckpointDir() {
   LOG_WITH_PREFIX(INFO) << "Successfully deleted checkpoint directory " << checkpoint_dir_;
 }
 
-Status RemoteBootstrapSession::InitBootstrapSession() {
+Status RemoteBootstrapSession::InitBootstrapSession(const InitBootstrapSessionOptions& options) {
   // Take locks to support re-initialization of the same session.
   std::lock_guard lock(mutex_);
+  for_local_catalog_copy_ = options.for_local_catalog_copy;
+  init_deadline_ = options.deadline;
+  copy_refusal_ = LocalCatalogCopyRefusal::kNone;
+  local_catalog_checkpoint_.reset();
+  if (for_local_catalog_copy_) {
+    RETURN_NOT_OK(CheckLocalCatalogCopyAllowed());
+  }
   RETURN_NOT_OK(UnregisterAnchorIfNeededUnlocked());
 
   // Earliest WAL op index the source must retain -- the floor below which Log::GC() will not
@@ -265,6 +455,11 @@ Status RemoteBootstrapSession::InitBootstrapSession() {
   // publishes the marker.
   quiescent_marker_ = tablet_peer_->log()->quiescent_marker();
 
+  if (for_local_catalog_copy_) {
+    RETURN_NOT_OK(PreFlushForLocalCatalogCopy());
+    TEST_PAUSE_IF_FLAG_WITH_LOG_PREFIX(TEST_local_catalog_pause_after_preflush);
+  }
+
   OpId last_logged_opid;
   for (int retry = 0;; ++retry) {
     auto res = CreateSnapshot(retry);
@@ -273,20 +468,26 @@ Status RemoteBootstrapSession::InitBootstrapSession() {
       break;
     }
     RemoveCheckpointDir();
-    if (!res.status().IsTryAgain()) {
+    if (!res.status().IsTryAgain() || copy_refusal_ != LocalCatalogCopyRefusal::kNone) {
       return res.status();
     }
   }
 
-  // When the current peer is a follower and is serving rbs, make the leader anchor its log at
-  // the last_logged_opid of the current peer. Since all data until that index will anyways be
-  // served by this peer, we need not register the anchor at a preceeding index.
-  remote_log_anchor_index_ = last_logged_opid.index;
-  RETURN_NOT_OK(RegisterRemoteLogAnchorUnlocked());
+  // A copy downloads neither WAL nor retryable requests, so it needs no remote log anchor and no
+  // bootstrap state flush.
+  if (for_local_catalog_copy_) {
+    RETURN_NOT_OK(CompleteLocalCatalogCheckpoint());
+  } else {
+    // When the current peer is a follower and is serving rbs, make the leader anchor its log at
+    // the last_logged_opid of the current peer. Since all data until that index will anyways be
+    // served by this peer, we need not register the anchor at a preceeding index.
+    remote_log_anchor_index_ = last_logged_opid.index;
+    RETURN_NOT_OK(RegisterRemoteLogAnchorUnlocked());
+  }
 
   std::optional<OpId> min_synced_op_id;
   // Copy the retryable requests if it exists.
-  if (FLAGS_enable_flush_retryable_requests) {
+  if (FLAGS_enable_flush_retryable_requests && !for_local_catalog_copy_) {
     Status s = tablet_peer_->FlushBootstrapState();
     if (s.ok() || s.IsAlreadyPresent()) {
       retryable_requests_filepath_ = JoinPathSegments(checkpoint_dir_, kRetryableRequestsFileName);

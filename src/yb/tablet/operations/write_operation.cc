@@ -103,6 +103,7 @@ Status WriteOperation::ApplyOperation(int64_t leader_term, bool skip_opid_update
             injected_latency);
       SleepFor(MonoDelta::FromMilliseconds(injected_latency));
   } else {
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK("WriteOperation::ApplyOperation:BeforePause", this);
     TEST_PAUSE_IF_FLAG(TEST_tablet_pause_apply_write_ops);
   }
 

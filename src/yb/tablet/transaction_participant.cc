@@ -200,6 +200,13 @@ DEFINE_test_flag(bool, skip_process_apply, false,
 DEFINE_test_flag(bool, load_transactions_sync, false,
                  "If true, the test will block until the loader has finished loading all txns.");
 
+DEFINE_test_flag(bool, local_catalog_fail_transaction_load, false,
+                 "A participant in private-copy mode treats its transaction load as failed.");
+
+DEFINE_test_flag(bool, local_catalog_pause_load_finished, false,
+                 "A participant in private-copy mode pauses after its transaction loader completes, "
+                 "before it records the load as finished.");
+
 DEFINE_RUNTIME_bool(skip_prefix_locks_wait_all_transactions_loaded, true,
                     "If true, always wait until the loader has finished loading all txns during "
                     "choosing the skip prefix locks mode for RR/RC transactions");
@@ -289,9 +296,10 @@ class TransactionParticipant::Impl
  public:
   Impl(TransactionParticipantContext* context, TransactionIntentApplier* applier,
        const scoped_refptr<MetricEntity>& entity,
-       const std::shared_ptr<MemTracker>& tablets_mem_tracker)
+       const std::shared_ptr<MemTracker>& tablets_mem_tracker, bool private_copy)
       : RunningTransactionContext(context, applier),
         log_prefix_(context->LogPrefix()),
+        private_copy_(private_copy),
         mem_tracker_(MemTracker::CreateTracker(
             Format("$0-$1", kParentMemTrackerId, participant_context_.tablet_id()),
             /* metric_name */ "PerTransaction",
@@ -1318,7 +1326,7 @@ class TransactionParticipant::Impl
     // restart, where the client cannot locate a leader master until the pending write is applied).
     // Skip the refresh until the client is ready; it will be retried later.
     if (result == HybridTime::kMax || result == HybridTime::kInvalid
-        || !transactions_loaded_.load()
+        || !transactions_loaded_.load() || private_copy_
         || !IsReady(participant_context_.client_future())) {
       return result;
     }
@@ -1593,6 +1601,45 @@ class TransactionParticipant::Impl
   bool AllTransactionsLoaded() const {
     auto completed = loader_.Completed();
     return completed.ok() && *completed;
+  }
+
+  std::vector<TransactionId> GetTransactionsWithoutApplyOpId(
+      const std::vector<TransactionId>* ids) {
+    std::vector<TransactionId> result;
+    std::lock_guard lock(mutex_);
+    auto without_apply_op_id = [](const RunningTransaction& txn) {
+      return !txn.GetApplyOpId().is_valid_not_empty();
+    };
+    if (ids) {
+      for (const auto& id : *ids) {
+        auto it = transactions_.find(id);
+        if (it != transactions_.end() && without_apply_op_id(**it)) {
+          result.push_back(id);
+        }
+      }
+      return result;
+    }
+    for (const auto& txn : transactions_) {
+      if (without_apply_op_id(*txn)) {
+        result.push_back(txn->id());
+      }
+    }
+    return result;
+  }
+
+  std::vector<TransactionId> LoadedTransactionIds() {
+    std::lock_guard lock(mutex_);
+    return loaded_transaction_ids_;
+  }
+
+  bool LoadedPendingApply() const {
+    return loaded_pending_apply_.load(std::memory_order_acquire);
+  }
+
+  Result<bool> PrivateCopyLoadFinished() const {
+    std::lock_guard lock(private_copy_load_mutex_);
+    RETURN_NOT_OK(private_copy_load_status_);
+    return private_copy_load_finished_;
   }
 
   void SetMinReplayTxnFirstWriteTimeUpdateCallback(std::function<void(HybridTime)> callback) {
@@ -1994,14 +2041,41 @@ class TransactionParticipant::Impl
     auto se = ScopeExit([&] {
       shutdown_latch_.CountDown();
     });
+    if (private_copy_ && load_status.ok() &&
+        FLAGS_TEST_local_catalog_fail_transaction_load) {
+      load_status = STATUS(IllegalState, "Flag TEST_local_catalog_fail_transaction_load set");
+    }
     if (!load_status.ok()) {
       LOG_WITH_PREFIX(INFO) << "Transaction Loader failed: " << load_status
                             << ". Skipping transaction status resolution.";
+      if (private_copy_) {
+        std::lock_guard lock(private_copy_load_mutex_);
+        private_copy_load_status_ = load_status;
+      }
       return;
     }
     start_latch_.Wait();
     std::vector<ScopedRWOperation> operations;
     auto pending_applies = loader_.MovePendingApplies();
+    if (private_copy_) {
+      // A pending apply is part of a transaction whose rest the copy does not have, so the copy
+      // does not finish it. Nothing is resolved or polled either: there is no coordinator to ask.
+      while (FLAGS_TEST_local_catalog_pause_load_finished && !Closing()) {
+        YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 1) << "Pausing at load finished";
+        SleepFor(100ms);
+      }
+      loaded_pending_apply_.store(!pending_applies.empty(), std::memory_order_release);
+      MinRunningNotifier min_running_notifier(&applier_);
+      std::lock_guard lock(mutex_);
+      transactions_loaded_.store(true);
+      TransactionsModifiedUnlocked(&min_running_notifier);
+      LOG_WITH_PREFIX(INFO) << __func__ << ": private copy loaded "
+                            << loaded_transaction_ids_.size() << " transactions, "
+                            << pending_applies.size() << " pending applies";
+      std::lock_guard load_lock(private_copy_load_mutex_);
+      private_copy_load_finished_ = true;
+      return;
+    }
     operations.reserve(pending_applies.size());
     for (;;) {
       if (Closing()) {
@@ -2394,6 +2468,9 @@ class TransactionParticipant::Impl
     }
     if (last_batch_data.hybrid_time) {
       txn->MarkHasRetryableRequestsReplicated();
+    }
+    if (private_copy_) {
+      loaded_transaction_ids_.push_back(txn->id());
     }
     transactions_.insert(txn);
     mem_tracker_->Consume(kRunningTransactionSize);
@@ -3041,6 +3118,7 @@ class TransactionParticipant::Impl
   };
 
   std::string log_prefix_;
+  const bool private_copy_;
 
   MemTrackerPtr mem_tracker_ GUARDED_BY(mutex_);
 
@@ -3154,6 +3232,12 @@ class TransactionParticipant::Impl
 
   std::atomic<bool> transactions_loaded_{false};
 
+  std::vector<TransactionId> loaded_transaction_ids_ GUARDED_BY(mutex_);
+  std::atomic<bool> loaded_pending_apply_{false};
+  mutable std::mutex private_copy_load_mutex_;
+  Status private_copy_load_status_ GUARDED_BY(private_copy_load_mutex_);
+  bool private_copy_load_finished_ GUARDED_BY(private_copy_load_mutex_) = false;
+
   bool pending_applied_notified_ = false;
   std::mutex pending_applies_mutex_;
   std::vector<std::pair<TabletId, TransactionId>> pending_applies_
@@ -3171,8 +3255,8 @@ class TransactionParticipant::Impl
 TransactionParticipant::TransactionParticipant(
     TransactionParticipantContext* context, TransactionIntentApplier* applier,
     const scoped_refptr<MetricEntity>& entity,
-    const std::shared_ptr<MemTracker>& tablets_mem_tracker)
-    : impl_(new Impl(context, applier, entity, tablets_mem_tracker)) {
+    const std::shared_ptr<MemTracker>& tablets_mem_tracker, bool private_copy)
+    : impl_(new Impl(context, applier, entity, tablets_mem_tracker, private_copy)) {
 }
 
 TransactionParticipant::~TransactionParticipant() {
@@ -3330,6 +3414,23 @@ size_t TransactionParticipant::GetNumRunningTransactions() const {
 
 bool TransactionParticipant::AllTransactionsLoaded() const {
   return impl_->AllTransactionsLoaded();
+}
+
+std::vector<TransactionId> TransactionParticipant::GetTransactionsWithoutApplyOpId(
+    const std::vector<TransactionId>* ids) const {
+  return impl_->GetTransactionsWithoutApplyOpId(ids);
+}
+
+std::vector<TransactionId> TransactionParticipant::LoadedTransactionIds() const {
+  return impl_->LoadedTransactionIds();
+}
+
+bool TransactionParticipant::LoadedPendingApply() const {
+  return impl_->LoadedPendingApply();
+}
+
+Result<bool> TransactionParticipant::PrivateCopyLoadFinished() const {
+  return impl_->PrivateCopyLoadFinished();
 }
 
 OneWayBitmap TransactionParticipant::TEST_TransactionReplicatedBatches(
