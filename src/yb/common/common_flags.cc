@@ -128,6 +128,11 @@ DEFINE_RUNTIME_PG_PREVIEW_FLAG(bool, yb_enable_replication_slot_exclusive_lock, 
     "Acquire a cluster-wide exclusive advisory lock while a replication slot is "
     "in use so that only one consumer can use it at a time across the universe.");
 
+DEFINE_test_flag(bool, cdcsdk_enable_publication_scoped_replication_slots, false,
+    "When enabled, a replication slot can be bound to a publication, and it then retains "
+    "resources only for the tables of that publication instead of all the tables of the "
+    "database.");
+
 DEFINE_RUNTIME_PG_FLAG(int32, yb_replication_slot_wait_max_retries, 0,
     "Maximum number of advisory-lock RPC timeout retries for "
     "DROP_REPLICATION_SLOT ... WAIT before giving up with an error. "
@@ -297,9 +302,11 @@ DEFINE_NON_RUNTIME_bool(ysql_enable_concurrent_ddl, true,
     "disable_global_object_locks is false. When true, DDLs on unrelated objects run "
     "concurrently, and object locks order DDLs on related objects. When false, the DDLs in a "
     "database that increment the catalog version run one at a time, even on unrelated objects. "
-    "DDLs that do not increment the catalog version and ANALYZEs from the auto-analyze service "
-    "do not wait. A DDL that increments the catalog version of every database, such as one that "
-    "changes a shared catalog, waits only for the DDLs in the database it runs in. Set the same "
+    "These do not wait: DDLs that do not increment the catalog version, ANALYZEs from the "
+    "auto-analyze service, CREATE DATABASE, and DDLs replayed from a ysql_dump script "
+    "(yb_binary_restore). Any other DDL that increments the catalog version of every database, "
+    "such as one that changes a shared catalog, waits only for the DDLs in the database it runs "
+    "in. Set the same "
     "value on every tserver: a DDL on a tserver where it is true does not wait.");
 
 DEFINE_validator(enable_object_locking_for_table_locks,

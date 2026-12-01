@@ -78,8 +78,8 @@ public class PlatformSchedulerTest extends FakeDBApplication {
     cancellable =
         scheduler.schedule("test-schedule", Duration.ofHours(1), Duration.ofMinutes(10), () -> {});
 
-    assertEquals(600D, metric(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"), 0);
-    double lastOk = metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME, "test-schedule");
+    assertEquals(600D, metric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"), 0);
+    double lastOk = metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, "test-schedule");
     assertTrue(lastOk >= before + 3600 && lastOk <= Instant.now().getEpochSecond() + 3600);
   }
 
@@ -102,7 +102,7 @@ public class PlatformSchedulerTest extends FakeDBApplication {
             });
 
     assertTrue(secondRun.await(30, TimeUnit.SECONDS));
-    assertTrue(metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME, "test-schedule") > 0);
+    assertTrue(metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, "test-schedule") > 0);
   }
 
   @Test
@@ -123,7 +123,7 @@ public class PlatformSchedulerTest extends FakeDBApplication {
     assertTrue(started.await(30, TimeUnit.SECONDS));
     // With a fixed delay, no later tick arrives while the run hangs.
     Thread.sleep(1000);
-    assertEquals(0D, metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME, "test-schedule"), 0);
+    assertEquals(0D, metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, "test-schedule"), 0);
   }
 
   @Test
@@ -143,7 +143,7 @@ public class PlatformSchedulerTest extends FakeDBApplication {
 
     Thread.sleep(1000);
     assertTrue(runs.get() > 1);
-    assertEquals(0D, metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME, "test-schedule"), 0);
+    assertEquals(0D, metric(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, "test-schedule"), 0);
   }
 
   @Test
@@ -153,16 +153,16 @@ public class PlatformSchedulerTest extends FakeDBApplication {
         scheduler.schedule("test-schedule", Duration.ofHours(1), Duration.ofMinutes(1), () -> {});
     cancellable =
         scheduler.schedule("test-schedule", Duration.ofHours(1), Duration.ofMinutes(2), () -> {});
-    assertEquals(60D, metric(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"), 0);
-    assertEquals(120D, metric(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule-2"), 0);
+    assertEquals(60D, metric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"), 0);
+    assertEquals(120D, metric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule-2"), 0);
 
     first.cancel();
-    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"));
-    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_LAST_OK_TIME, "test-schedule"));
+    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"));
+    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, "test-schedule"));
 
     others.add(
         scheduler.schedule("test-schedule", Duration.ofHours(1), Duration.ofMinutes(3), () -> {}));
-    assertEquals(180D, metric(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"), 0);
+    assertEquals(180D, metric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"), 0);
   }
 
   @Test
@@ -176,10 +176,10 @@ public class PlatformSchedulerTest extends FakeDBApplication {
 
     first.cancel();
 
-    assertEquals(120D, metric(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"), 0);
+    assertEquals(120D, metric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"), 0);
     others.add(
         scheduler.schedule("test-schedule", Duration.ofHours(1), Duration.ofMinutes(3), () -> {}));
-    assertEquals(180D, metric(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule-2"), 0);
+    assertEquals(180D, metric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule-2"), 0);
   }
 
   @Test
@@ -207,8 +207,8 @@ public class PlatformSchedulerTest extends FakeDBApplication {
     assertTrue(ran.await(30, TimeUnit.SECONDS));
     // The run returns after cancelling; give its metric write time to happen.
     Thread.sleep(500);
-    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_LAST_OK_TIME, "test-schedule"));
-    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"));
+    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, "test-schedule"));
+    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"));
   }
 
   @Test
@@ -230,7 +230,7 @@ public class PlatformSchedulerTest extends FakeDBApplication {
                             List.of(
                                 MetricKey.from(
                                     schedulerMetric(
-                                        PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"))))
+                                        PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"))))
                         .build());
               }
               secondRun.countDown();
@@ -238,14 +238,14 @@ public class PlatformSchedulerTest extends FakeDBApplication {
 
     assertTrue(secondRun.await(30, TimeUnit.SECONDS));
     Thread.sleep(200);
-    assertEquals(0.1D, metric(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"), 0);
+    assertEquals(0.1D, metric(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"), 0);
   }
 
   @Test
   public void testOneOffScheduleExportsNothing() {
     PlatformScheduler scheduler = app.injector().instanceOf(PlatformScheduler.class);
     cancellable = scheduler.scheduleOnce("test-schedule", Duration.ofHours(1), () -> {});
-    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_INTERVAL, "test-schedule"));
+    assertNull(metricOrNull(PlatformMetrics.SCHEDULER_INTERVAL_SEC, "test-schedule"));
   }
 
   private void awaitRelease() {
@@ -259,7 +259,7 @@ public class PlatformSchedulerTest extends FakeDBApplication {
   private void clearLastOkTime(String name) {
     app.injector()
         .instanceOf(MetricService.class)
-        .setMetric(schedulerMetric(PlatformMetrics.SCHEDULER_LAST_OK_TIME, name), 0);
+        .setMetric(schedulerMetric(PlatformMetrics.SCHEDULER_LAST_OK_TIME_SEC, name), 0);
   }
 
   private double metric(PlatformMetrics metric, String name) {
