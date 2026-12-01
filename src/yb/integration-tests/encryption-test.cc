@@ -723,6 +723,26 @@ TEST_F_EX(EncryptionTest, PruneRefusesTServerRegisteredDuringCollection,
   ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
 }
 
+// A key rotated in during collection may be used by a tserver that already reported, so it is
+// not known to be unused.
+TEST_F_EX(EncryptionTest, PruneRefusesKeyRotatedDuringCollection, EncryptionKeyRetirementTest) {
+  constexpr auto kPauseFlag = "TEST_pause_prune_universe_keys_after_collecting_usage";
+  auto* leader = external_mini_cluster()->GetLeaderMaster();
+  LogWaiter paused(leader, Format("Pausing due to flag $0", kPauseFlag));
+  ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "true"));
+  auto prune = std::async(std::launch::async, [this] {
+    return yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false);
+  });
+  ASSERT_OK(paused.WaitFor(30s));
+  ASSERT_NO_FATALS(AddUniverseKeys());
+  ASSERT_NO_FATALS(RotateKey());
+  ASSERT_OK(external_mini_cluster()->SetFlag(leader, kPauseFlag, "false"));
+  auto result = prune.get();
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().ToString(), "universe key registry changed");
+  ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+}
+
 // Each tserver reports the key it encrypts new files with, even before it has written any file
 // under it, because a tserver that has not yet heard of a newer key keeps using it.
 TEST_F_EX(EncryptionTest, PruneKeepsTServerLatestKey, EncryptionKeyRetirementTest) {

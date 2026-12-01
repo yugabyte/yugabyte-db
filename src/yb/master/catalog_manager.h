@@ -3549,10 +3549,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       PruneUniverseKeysResponsePB* resp, std::function<void()> done);
 
   // Prunes, or with dry_run reports, the keys not in resp->keys_in_use, unless resp has blockers.
-  // queried are the tablet servers that were asked for their key usage.
+  // queried are the tablet servers that were asked for their key usage. encryption_info_at_start is
+  // the cluster config's encryption info from before they were asked.
   Status FinishPruneUniverseKeys(
       const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
-      const std::set<TabletServerId>& queried, const LeaderEpoch& epoch);
+      const std::set<TabletServerId>& queried, const EncryptionInfoPB& encryption_info_at_start,
+      const LeaderEpoch& epoch);
 
   Status FillHeartbeatResponseEncryption(
       const SysClusterConfigEntryPB& cluster_config,

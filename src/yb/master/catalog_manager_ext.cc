@@ -96,6 +96,7 @@
 #include "yb/util/monotime.h"
 #include "yb/util/mutex.h"
 #include "yb/util/oid_generator.h"
+#include "yb/util/pb_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
@@ -117,6 +118,7 @@ using std::vector;
 
 
 DECLARE_int32(master_rpc_timeout_ms);
+DECLARE_int32(master_ts_rpc_timeout_ms);
 
 DEPRECATE_FLAG(bool, enable_transaction_snapshots, "08_2024");
 
@@ -1881,10 +1883,12 @@ void CatalogManager::PruneUniverseKeys(
   for (const auto& server : *servers) {
     queried.insert(server->permanent_uuid());
   }
+  auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
   CollectUniverseKeyUsage(
       *servers, deadline, resp,
-      [this, req, resp, epoch, queried = std::move(queried), done = std::move(done)] {
-        done(FinishPruneUniverseKeys(req, resp, queried, epoch));
+      [this, req, resp, epoch, queried = std::move(queried),
+       encryption_info = std::move(encryption_info), done = std::move(done)] {
+        done(FinishPruneUniverseKeys(req, resp, queried, encryption_info, epoch));
       });
 }
 
@@ -1944,9 +1948,17 @@ void CatalogManager::CollectUniverseKeyUsage(
     uuids.push_back(server->permanent_uuid());
   }
   // End the tasks before the client's deadline, so that a tserver that is live but not answering
-  // becomes a blocker in a response the client still receives.
+  // becomes a blocker in a response the client still receives. A request without a deadline gets
+  // master_ts_rpc_timeout_ms, so that such a tserver cannot hold the request forever.
   const auto now = CoarseMonoClock::Now();
-  const auto task_deadline = deadline > now ? now + (deadline - now) * 4 / 5 : deadline;
+  CoarseTimePoint task_deadline;
+  if (deadline == CoarseTimePoint::max()) {
+    task_deadline = now + MonoDelta::FromMilliseconds(FLAGS_master_ts_rpc_timeout_ms);
+  } else if (deadline > now) {
+    task_deadline = now + (deadline - now) / 5 * 4;
+  } else {
+    task_deadline = deadline;
+  }
   // Read by done only after every task has finished, so after every task has been added.
   auto tasks = std::make_shared<std::vector<std::shared_ptr<AsyncGetUniverseKeyUsage>>>();
   tasks->reserve(uuids.size());
@@ -1966,14 +1978,25 @@ void CatalogManager::CollectUniverseKeyUsage(
 
 Status CatalogManager::FinishPruneUniverseKeys(
     const PruneUniverseKeysRequestPB* req, PruneUniverseKeysResponsePB* resp,
-    const std::set<TabletServerId>& queried, const LeaderEpoch& epoch) {
+    const std::set<TabletServerId>& queried, const EncryptionInfoPB& encryption_info_at_start,
+    const LeaderEpoch& epoch) {
   TEST_PAUSE_IF_FLAG(TEST_pause_prune_universe_keys_after_collecting_usage);
   SCOPED_LEADER_SHARED_LOCK(leader_lock, this);
   SCHECK(
       leader_lock.IsInitializedAndIsLeader() && leader_lock.epoch() == epoch, IllegalState,
       "Master leadership changed while collecting universe key usage. Retry");
 
+  // A rotation, or disabling encryption, during collection can leave a key that a tserver started
+  // using after it reported neither in keys_in_use nor kept as the latest key.
+  constexpr auto kRegistryChanged =
+      "The universe key registry changed while key usage was collected. Retry";
   AddBlockersForNewTabletServers(*master_->ts_manager(), queried, resp);
+  if (req->dry_run()) {
+    auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
+    if (!pb_util::ArePBsEqual(encryption_info, encryption_info_at_start, /* diff_str= */ nullptr)) {
+      AddPruneBlocker("", kRegistryChanged, resp);
+    }
+  }
   if (resp->blockers_size() != 0) {
     return req->dry_run() ? Status::OK() : BlockersError(*resp);
   }
@@ -1989,6 +2012,9 @@ Status CatalogManager::FinishPruneUniverseKeys(
         keys_in_use, /* dry_run= */ true, &encryption_info));
   } else {
     RETURN_NOT_OK(UpdateEncryptionInfo([&](EncryptionInfoPB* encryption_info) -> Status {
+      SCHECK(
+          pb_util::ArePBsEqual(*encryption_info, encryption_info_at_start, /* diff_str= */ nullptr),
+          IllegalState, kRegistryChanged);
       pruned = VERIFY_RESULT(encryption_manager_->PruneUniverseKeys(
           keys_in_use, /* dry_run= */ false, encryption_info));
       return Status::OK();
