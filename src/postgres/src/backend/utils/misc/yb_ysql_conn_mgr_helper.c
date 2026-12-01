@@ -1147,16 +1147,27 @@ YbSendParameterStatusForConnectionManager(const char *name, const char *value)
 	Assert(YbIsClientYsqlConnMgr());
 
 	CHECK_FOR_INTERRUPTS();
-	StringInfoData msgbuf;
-
-	pq_beginmessage(&msgbuf, 'r');
-	pq_sendstring(&msgbuf, name);
-	pq_sendstring(&msgbuf, value);
-	pq_sendbyte(&msgbuf, YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION);
-	pq_endmessage(&msgbuf);
+	YbSendConnMgrParamStatus(name, value,
+							 YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION);
 
 	pq_flush();
 	CHECK_FOR_INTERRUPTS();
+}
+
+/*
+ * Sends a YbParameterStatus ('r') packet with the name and value as they are,
+ * in the server encoding, which is how Connection Manager stores them.
+ */
+void
+YbSendConnMgrParamStatus(const char *name, const char *val, uint8 flags)
+{
+	StringInfoData msgbuf;
+
+	pq_beginmessage(&msgbuf, 'r');
+	pq_sendbytes(&msgbuf, name, strlen(name) + 1);
+	pq_sendbytes(&msgbuf, val, strlen(val) + 1);
+	pq_sendbyte(&msgbuf, flags);
+	pq_endmessage(&msgbuf);
 }
 
 /*
