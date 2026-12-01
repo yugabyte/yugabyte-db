@@ -126,6 +126,72 @@ public class ImageBundleUtil {
         provider, bundle.getDetails(), stored == null ? null : stored.getDetails());
   }
 
+  /**
+   * Looks up isImageMarketplaceBased for a region of a stored OCI bundle and stores it if the
+   * region still has that image and no flag. Unlike a bundle save, never throws: returns null when
+   * the origin can't be determined.
+   */
+  @Nullable
+  public Boolean lookUpAndStoreImageMarketplaceBased(
+      ImageBundle bundle, String regionCode, String imageId) {
+    Boolean marketplaceBased;
+    try {
+      marketplaceBased = lookUpImageMarketplaceBased(bundle.getProvider(), regionCode, imageId);
+    } catch (RuntimeException e) {
+      log.warn(
+          "Could not look up whether OCI image {} in region {} is Marketplace-based",
+          imageId,
+          regionCode,
+          e);
+      return null;
+    }
+    if (marketplaceBased == null) {
+      return null;
+    }
+    // Re-read so that a bundle edit made since the first read is not overwritten.
+    ImageBundle latest = ImageBundle.get(bundle.getUuid());
+    BundleInfo info =
+        latest == null || latest.getDetails() == null || latest.getDetails().getRegions() == null
+            ? null
+            : latest.getDetails().getRegions().get(regionCode);
+    if (info != null
+        && imageId.equals(info.getYbImage())
+        && info.getIsImageMarketplaceBased() == null) {
+      info.setIsImageMarketplaceBased(marketplaceBased);
+      latest.setDetails(latest.getDetails());
+      latest.update();
+    }
+    return marketplaceBased;
+  }
+
+  /**
+   * Fills the unknown isImageMarketplaceBased flags of a provider's OCI bundles, such as those of
+   * bundles created before the flag existed. A provider save leaves unchanged bundles alone, so
+   * without this they stay unknown until an upgrade precheck looks them up. Best effort: a failed
+   * lookup is logged and the flag stays unknown.
+   */
+  public void fillMissingImageMarketplaceBasedFlags(Provider provider) {
+    if (provider.getCloudCode() != CloudType.oci) {
+      return;
+    }
+    for (ImageBundle bundle : ImageBundle.getAll(provider.getUuid())) {
+      if (bundle.getDetails() == null || bundle.getDetails().getRegions() == null) {
+        continue;
+      }
+      bundle
+          .getDetails()
+          .getRegions()
+          .forEach(
+              (regionCode, info) -> {
+                if (info != null
+                    && StringUtils.isNotBlank(info.getYbImage())
+                    && info.getIsImageMarketplaceBased() == null) {
+                  lookUpAndStoreImageMarketplaceBased(bundle, regionCode, info.getYbImage());
+                }
+              });
+    }
+  }
+
   public ImageBundle.NodeProperties getNodePropertiesOrFail(
       UUID imageBundleUUID, String region, String cloudCode) {
     // Disable the imageBundle validation check, till the time we have image bundle
