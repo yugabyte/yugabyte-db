@@ -159,8 +159,7 @@ yb_role_setting(Oid roleid, const char *name, int flags, int session_value)
 	/*
 	 * Use this session's in-memory value if it is the default or came from
 	 * the config file or ARGV.  Otherwise it is probably session specific
-	 * (from an ALTER ROLE or ALTER DATABASE setting, or SET), so read the
-	 * config file.
+	 * (from ALTER ROLE ... SET), so read the config file.
 	 */
 	if (YbGetConfigOptionSource(name) <= PGC_S_ARGV)
 		return session_value;
