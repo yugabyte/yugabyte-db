@@ -41,8 +41,10 @@
 #include "postgres.h"
 
 #include "access/stratnum.h"
+#include "access/sysattr.h"
 #include "access/tupdesc.h"
 #include "nodes/bitmapset.h"
+#include "nodes/plannodes.h"
 #include "utils/relcache.h"
 
 #define YB_MAX_SCAN_KEYS (INDEX_MAX_KEYS * 2)	/* A pair of lower/upper
@@ -83,3 +85,36 @@ extern bool YbIsValueOutOfRange(Oid col_typid, Oid val_typid, Datum val);
 extern bool YbIsScanCompatible(Oid column_typid, Oid value_typid,
 							   bool is_value_scalar, Datum value);
 extern bool YbCanBindSearchArray(StrategyNumber strategy);
+
+/*
+ * The expressions that determine which columns a scan of a YB relation fetches
+ * from DocDB: the input of yb_scan_required_attrs().  Cost estimation fills it
+ * from a path, and yb_plan_scan_required_attrs() fills it from a plan node.
+ */
+typedef struct YbScanColumnSources
+{
+	Index		varno;			/* range table index of the Vars to collect */
+	Oid			relid;			/* relation whose columns the Vars number, or
+								 * InvalidOid when they number index columns */
+	List	   *targets;		/* target list, or a path target's expressions */
+	List	   *local_quals;	/* conditions that DocDB does not evaluate */
+	List	   *recheck_quals;	/* conditions that the scan may recheck */
+
+	/*
+	 * For an Index Only Scan of an index with decoded primary key columns:
+	 * the number of those columns and the number of columns stored in the
+	 * index.  indexkeys is IndexOptInfo.indexkeys when the Vars number table
+	 * columns, and NULL when they number index columns.
+	 */
+	int			num_decoded_pk_cols;
+	int			num_stored_index_cols;
+	const int  *indexkeys;
+} YbScanColumnSources;
+
+/* Offset of the attribute numbers in yb_scan_required_attrs()'s result. */
+#define YB_SCAN_REQUIRED_ATTRS_MIN_ATTR YBSystemFirstLowInvalidAttributeNumber
+
+extern Bitmapset *yb_scan_required_attrs(const YbScanColumnSources *sources,
+										 bool *ybctid_is_placeholder);
+extern Bitmapset *yb_plan_scan_required_attrs(const Scan *scan, Oid relid,
+											  bool bitmap_fallback);

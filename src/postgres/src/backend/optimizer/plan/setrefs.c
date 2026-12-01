@@ -29,8 +29,8 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "access/yb_scan_plan.h"
 #include "nodes/execnodes.h"
-#include "optimizer/ybplan.h"
 #include "parser/parsetree.h"
 #include "pg_yb_utils.h"
 #include "utils/relcache.h"

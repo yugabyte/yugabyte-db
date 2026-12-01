@@ -24,12 +24,12 @@
 
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "access/yb_scan_plan.h"
 #include "access/yb_table_scan.h"
 #include "access/yb_table_scan_options.h"
 #include "executor/executor.h"
 #include "executor/nodeYbBitmapTablescan.h"
 #include "nodes/nodeFuncs.h"
-#include "optimizer/ybplan.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
