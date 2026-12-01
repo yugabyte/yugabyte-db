@@ -696,6 +696,47 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(((UniverseConfigureTaskParams) v1CreateParams).newUI, is(false));
   }
 
+  private UniverseCreateSpec getGeoPrimaryWithPlainReadReplicaCreateSpec() {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(false);
+    ClusterSpec rrClusterSpec = getUniverseCreateSpecWithRRV2().getSpec().getClusters().get(1);
+    universeCreateSpec.getSpec().addClustersItem(rrClusterSpec);
+    return universeCreateSpec;
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition()
+      throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(1)
+        .setPlacementSpec(
+            new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(0, 3, 3))));
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+
+    UniverseDefinitionTaskParams.Cluster readReplica =
+        paramsRef.get().getReadOnlyClusters().get(0);
+    assertThat(readReplica.getPartitions(), hasSize(1));
+    UniverseDefinitionTaskParams.PartitionInfo partition = readReplica.getPartitions().get(0);
+    assertThat(partition.isDefaultPartition(), is(true));
+    assertThat(partition.getReplicationFactor(), is(3));
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoPrimaryReadReplicaWithoutPlacement() {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    setNewUIEnabled();
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), universeCreateSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("Placement should be provided"));
+  }
+
   @Test
   public void testCreateUniverseV2Geo() throws ApiException, IOException {
     AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();

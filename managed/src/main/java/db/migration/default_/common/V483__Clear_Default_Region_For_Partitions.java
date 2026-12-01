@@ -19,6 +19,11 @@ import play.libs.Json;
  * ignored in V2 API (so universes saved through new UI will have no defaultRegion). A leftover
  * value makes the universe look like an old-style geo-partitioned one. Clear it from the cluster
  * placementInfo and from every partition placement of each cluster that has partitions.
+ *
+ * <p>The stored copies of the placement (universe state_transition_details and the owning task's
+ * task_params) are left as is: retrying or rolling back such a task would restore the
+ * defaultRegion, but that needs a failed new-UI edit of a partitioned universe pending at upgrade
+ * time, which is negligibly rare.
  */
 @Slf4j
 public class V483__Clear_Default_Region_For_Partitions extends BaseJavaMigration {

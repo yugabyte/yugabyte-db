@@ -148,11 +148,6 @@ public interface ClusterMapper {
   Cluster overwriteClusterAddSpec(
       ClusterAddSpec clusterAddSpec, @MappingTarget Cluster newReadReplica);
 
-  // null check is required here to avoid overwriting the auto generated uuid with null
-  @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
-  UniverseDefinitionTaskParams.PartitionInfo toV1PartitionInfo(
-      ClusterPartitionSpec clusterPartitionSpec);
-
   // used implicitly in above mapping
   @Mapping(target = "numNodesInAZ", source = "numNodesInAz")
   @Mapping(target = "isAffinitized", source = "leaderAffinity")
@@ -170,6 +165,8 @@ public interface ClusterMapper {
   // clients can neither set nor see it. Writers outside the mapper (initPartitions,
   // PlacementInfoUtil) alias the cluster placementInfo as the partition placement, so the stored
   // partition may still carry it. Cluster-level placementSpec keeps it (old-style universes).
+  // The uuid null check avoids overwriting the auto-generated uuid with null.
+  @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
   @Mapping(target = "placement", qualifiedByName = "toV1PartitionPlacement")
   UniverseDefinitionTaskParams.PartitionInfo toV1PartitionInfo(ClusterPartitionSpec partitionSpec);
 

@@ -335,6 +335,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
       v1Params.currentClusterType = ClusterType.ASYNC;
       v1Params.newUI = isNewUI && usePartitionsPath(ClusterType.ASYNC, v1Params);
+      if (v1Params.newUI) {
+        v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
+      }
       universeCRUDHandler.configure(customer, v1Params);
       v1Params.newUI = primaryNewUI;
     }
@@ -417,6 +420,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       v1Params.newUI =
           isNewUI
               && usePartitionsPath(ClusterType.ASYNC, dbUniverse.getUniverseDetails(), v1Params);
+      if (v1Params.newUI) {
+        v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
+      }
       universeCRUDHandler.configure(customer, v1Params);
       // The submitted task params and the audit entry should show the primary's path.
       v1Params.newUI = primaryNewUI;
@@ -664,10 +670,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         isNewUI()
             && usePartitionsPath(ClusterType.ASYNC, dbUniverse.getUniverseDetails(), v1Params);
     if (v1Params.newUI) {
-      if (newReadReplica.getOverallPlacement() == null) {
-        throw new PlatformServiceException(BAD_REQUEST, "Placement should be provided");
-      }
-      initPartitions(newReadReplica);
+      initReadReplicaPartitions(newReadReplica);
     }
     universeCRUDHandler.configure(customer, v1Params);
 
@@ -1839,6 +1842,13 @@ public class UniverseManagementHandler extends ApiControllerUtils {
               + UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()
               + " and retry this operation.");
     }
+  }
+
+  private void initReadReplicaPartitions(Cluster readReplica) {
+    if (readReplica.getOverallPlacement() == null) {
+      throw new PlatformServiceException(BAD_REQUEST, "Placement should be provided");
+    }
+    initPartitions(readReplica);
   }
 
   private void initPartitions(Cluster cluster) {

@@ -886,6 +886,44 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     runEditUniverseV2(universeEditSpec);
   }
 
+  @Test
+  public void testEditUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition()
+      throws ApiException {
+    Cluster readReplicaCluster = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0));
+    assertTrue(CollectionUtils.isEmpty(readReplicaCluster.getPartitions()));
+    setNewUIEnabled();
+    UniverseSpec universeSpec =
+        new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec();
+    List<ClusterPartitionSpec> geoPartitionSpec =
+        getUniverseCreateSpecV2Geo(false).getSpec().getClusters().get(0).getPartitionsSpec();
+    ClusterEditSpec primaryEditSpec =
+        new ClusterEditSpec()
+            .uuid(getPrimaryClusterSpec(universeSpec).getUuid())
+            .partitionsSpec(geoPartitionSpec);
+    // The read replica is edited without partitions of its own.
+    ClusterEditSpec rrEditSpec =
+        new ClusterEditSpec()
+            .uuid(readReplicaCluster.uuid)
+            .numNodes(readReplicaCluster.userIntent.numNodes);
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .clusters(List.of(primaryEditSpec, rrEditSpec));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    Cluster readReplica = captor.getValue().getReadOnlyClusters().get(0);
+    assertEquals(1, readReplica.getPartitions().size());
+    assertTrue(readReplica.getPartitions().get(0).isDefaultPartition());
+    assertEquals(3, readReplica.getPartitions().get(0).getReplicationFactor());
+  }
+
   private ClusterSpec getPrimaryClusterSpec(UniverseSpec universeSpec) {
     return universeSpec.getClusters().stream()
         .filter(c -> c.getClusterType() == ClusterTypeEnum.PRIMARY)
