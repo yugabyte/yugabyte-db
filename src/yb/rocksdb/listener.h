@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "yb/rocksdb/compaction_job_stats.h"
+#include "yb/rocksdb/rocksdb_fwd.h"
 #include "yb/rocksdb/status.h"
 #include "yb/rocksdb/table_properties.h"
 
@@ -317,12 +318,13 @@ class EventListener {
  public:
 
   // A call-back function which will be called whenever a RocksDB
-  // memstore flush is scheduled.
+  // memstore flush is scheduled. largest_frontier is the largest frontier of the
+  // memtables waiting for flush, or null when they have none.
   //
   // Note that the this function must be implemented in a way such that
   // it should not run for an extended period of time before the function
   // returns.  Otherwise, RocksDB may be blocked.
-  virtual void OnFlushScheduled(DB* db) {}
+  virtual void OnFlushScheduled(DB* db, const UserFrontier* largest_frontier) {}
 
   // A call-back function to RocksDB which will be called whenever a
   // registered RocksDB flushes a file.  The default implementation is
