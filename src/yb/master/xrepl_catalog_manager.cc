@@ -2230,6 +2230,9 @@ Status CatalogManager::AlterPublicationAddTables(
   SCHECK(req->has_publication_name(), InvalidArgument, "Publication name is required");
   SCHECK(req->has_transaction(), InvalidArgument, "The DDL's transaction is required");
   SCHECK(!req->added_table_ids().empty(), InvalidArgument, "No tables to add");
+  if (req->has_propagated_hybrid_time()) {
+    master_->clock()->Update(HybridTime(req->propagated_hybrid_time()));
+  }
 
   const auto& namespace_id = req->namespace_id();
   const auto& publication_name = req->publication_name();
@@ -2329,6 +2332,7 @@ Status CatalogManager::AlterPublicationAddTables(
     for (const auto& table_id : tables_to_add) {
       ddl_state_pb.add_table_id_to_add(table_id);
     }
+    ddl_state_pb.set_ddl_hybrid_time(master_->clock()->Now().ToUint64());
     for (const auto& [stream, table_ids] : streams_to_update) {
       auto* stream_tables = ddl_state_pb.add_stream_tables_to_add();
       stream_tables->set_stream_id(stream->StreamId().ToString());
@@ -3873,6 +3877,72 @@ Status CatalogManager::DeletePublicationDdlState(
       it != cdcsdk_publication_ddl_state_map_.end() && it->second == state) {
     cdcsdk_publication_ddl_state_map_.erase(it);
   }
+  return Status::OK();
+}
+
+Status CatalogManager::SetTimeTablesLastAddedToPublication(
+    const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) {
+  NamespaceId namespace_id;
+  std::string publication_name;
+  uint64_t ddl_hybrid_time;
+  std::vector<TableId> table_ids;
+  {
+    auto l = state.LockForRead();
+    namespace_id = l->pb.namespace_id();
+    publication_name = l->pb.publication_name();
+    ddl_hybrid_time = l->pb.ddl_hybrid_time();
+    table_ids.assign(l->pb.table_id_to_add().begin(), l->pb.table_id_to_add().end());
+  }
+
+  // After an ALTER PUBLICATION ... DROP TABLE of a table from the publication, a slot bound to the
+  // publication uses this time to decide whether to clean up the resources of that table for the
+  // slot. Only such slots use it, so it is saved only if one exists.
+  bool has_bound_stream;
+  {
+    SharedLock lock(mutex_);
+    has_bound_stream = std::ranges::any_of(cdc_stream_map_, [&](const auto& id_and_stream) {
+      auto l = id_and_stream.second->LockForRead();
+      return l->namespace_id() == namespace_id && l->pb.state() == SysCDCStreamEntryPB::ACTIVE &&
+             l->pb.cdcsdk_ysql_publications_bound_stream() &&
+             l->pb.cdcsdk_ysql_bound_publication_name() == publication_name;
+    });
+  }
+  if (!has_bound_stream) {
+    return Status::OK();
+  }
+
+  std::ranges::sort(table_ids);
+  std::vector<TableInfoPtr> tables;
+  for (const auto& table_id : table_ids) {
+    if (auto table = GetTableInfo(table_id)) {
+      tables.push_back(std::move(table));
+    }
+  }
+
+  std::vector<TableInfo*> tables_to_write;
+  std::vector<TableInfo::WriteLock> locks;
+  for (const auto& table : tables) {
+    auto l = table->LockForWrite();
+    if (l->started_hiding_or_deleting()) {
+      continue;
+    }
+    (*l.mutable_data()->pb.mutable_cdc_last_added_to_publication_hybrid_time())[publication_name] =
+        ddl_hybrid_time;
+    tables_to_write.push_back(table.get());
+    locks.push_back(std::move(l));
+  }
+  if (tables_to_write.empty()) {
+    return Status::OK();
+  }
+
+  RETURN_NOT_OK(sys_catalog_->Upsert(epoch, tables_to_write));
+  // Reverse of lock order: Commit() waits for readers, so release higher ids first (see #10304).
+  for (auto it = locks.rbegin(); it != locks.rend(); ++it) {
+    it->Commit();
+  }
+  VLOG_WITH_FUNC(1) << "Saved " << HybridTime(ddl_hybrid_time) << " as the time "
+                    << tables_to_write.size() << " table(s) were added to publication "
+                    << publication_name;
   return Status::OK();
 }
 

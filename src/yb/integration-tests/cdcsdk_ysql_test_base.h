@@ -666,6 +666,10 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
           std::nullopt,
       bool include_catalog_tables = false);
 
+  // The time 'table' was last added to 'publication_name', or kInvalid if none is saved.
+  Result<HybridTime> GetTimeTableLastAddedToPublication(
+      const client::YBTableName& table, const std::string& publication_name);
+
   void VerifyTablesAndStateInStreamMetadata(
       const xrepl::StreamId& stream_id, const std::unordered_set<std::string>& expected_table_ids,
       const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids =

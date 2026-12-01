@@ -2688,6 +2688,14 @@ void CDCSDKYsqlTest::VerifyTablesInStreamMetadata(
       MonoDelta::FromSeconds(60), timeout_msg));
 }
 
+Result<HybridTime> CDCSDKYsqlTest::GetTimeTableLastAddedToPublication(
+    const client::YBTableName& table, const std::string& publication_name) {
+  auto table_info = test_cluster_.mini_cluster_->mini_master()->catalog_manager_impl().GetTableInfo(
+      table.table_id());
+  SCHECK(table_info, NotFound, Format("Table $0 not found", table.table_name()));
+  return table_info->LockForRead()->last_added_to_publication_hybrid_time(publication_name);
+}
+
 void CDCSDKYsqlTest::VerifyTablesAndStateInStreamMetadata(
     const xrepl::StreamId& stream_id, const std::unordered_set<std::string>& expected_table_ids,
     const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids,

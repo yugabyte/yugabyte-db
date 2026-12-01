@@ -292,6 +292,10 @@ message SysTablesEntryPB {
   // While it is set, GetBackfillStatus reports BACKFILL_UNKNOWN so that the tserver tablet
   // validator does not clear the property; the controller releases pins whose job has finished.
   optional int64 table_backfill_pin_job_id = 47;
+
+  // Publication name -> ddl_hybrid_time of the last committed ALTER PUBLICATION ... ADD TABLE
+  // that added this table to the publication while a replication slot was bound to it.
+  map<string, fixed64> cdc_last_added_to_publication_hybrid_time = 48;
 }
 
 // The on-disk entry in the sys.catalog table ("metadata" column) for
@@ -601,6 +605,8 @@ message SysCdcsdkPublicationDdlStateEntryPB {
   optional TransactionMetadataPB transaction = 5;
   // Tables this DDL added to the publication.
   repeated string table_id_to_add = 6;
+  // Hybrid time picked by the master while serving the DDL's RPC; not the DDL's commit time.
+  optional fixed64 ddl_hybrid_time = 7;
 }
 
 // The data part of a SysRowEntry in the sys.catalog table for Redis Config.

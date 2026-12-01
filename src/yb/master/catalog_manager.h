@@ -3460,9 +3460,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const TransactionId& txn_id, bool committed, const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
-  // Applies the DDL's outcome to one record: an AWAITING_COMMIT record is deleted (on commit) or
-  // marked ABORTED; an IN_PROGRESS one only learns of an abort, for its RPC to act on, unless its
-  // RPC was lost with an earlier leader, in which case it is marked ABORTED.
+  // Applies the DDL's outcome to one record. On commit, an AWAITING_COMMIT record is deleted after
+  // its tables get the time they were added to the publication; on abort, it is marked ABORTED. An
+  // IN_PROGRESS one only learns of an abort, for its RPC to act on, unless its RPC was lost with an
+  // earlier leader, in which case it is marked ABORTED.
   Status ResolvePublicationDdlState(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
       const LeaderEpoch& epoch);
@@ -3477,6 +3478,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status DeletePublicationDdlState(
       const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);
+
+  // Called when an ALTER PUBLICATION ... ADD TABLE commits. Saves the time on each table when it
+  // was added to the publication, skipping tables dropped since. Does nothing when no replication
+  // slot is bound to the publication. Safe to call again for the same DDL.
+  Status SetTimeTablesLastAddedToPublication(
+      const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) EXCLUDES(mutex_);
 
   // Helper for SetAllCDCSDKRetentionBarriers: flushes one accumulated batch of TableInfo
   // entries by pre-counting tablets, building an AlterTableBatchTracker, dispatching one

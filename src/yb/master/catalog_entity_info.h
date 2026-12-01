@@ -533,6 +533,10 @@ struct PersistentTableInfo : public Persistent<SysTablesEntryPB> {
     return HybridTime::FromPB(pb.hide_hybrid_time());
   }
 
+  // The time this table was last added to the publication while a replication slot was bound to
+  // it, or kInvalid if none is saved.
+  HybridTime last_added_to_publication_hybrid_time(const std::string& publication_name) const;
+
   // Return the table's namespace id.
   const NamespaceId& namespace_id() const { return pb.namespace_id(); }
   // Return the table's namespace name.

@@ -1399,6 +1399,13 @@ const std::string& PersistentTableInfo::indexed_table_id() const {
              : pb.has_indexed_table_id() ? pb.indexed_table_id() : kEmptyString;
 }
 
+HybridTime PersistentTableInfo::last_added_to_publication_hybrid_time(
+    const std::string& publication_name) const {
+  const auto& times = pb.cdc_last_added_to_publication_hybrid_time();
+  const auto it = times.find(publication_name);
+  return it == times.end() ? HybridTime::kInvalid : HybridTime(it->second);
+}
+
 Result<bool> PersistentTableInfo::is_being_modified_by_ddl_transaction(
   const TransactionId& txn) const {
 

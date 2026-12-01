@@ -2182,7 +2182,7 @@ class PgClientSession::Impl {
     TableIds table_ids(req.added_table_ids().begin(), req.added_table_ids().end());
     const auto master_time = VERIFY_RESULT(client_.AlterPublicationAddTables(
         GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), table_ids, *metadata,
-        context->GetClientDeadline()));
+        clock()->Now(), context->GetClientDeadline()));
     if (master_time.is_valid()) {
       clock()->Update(master_time);
     }

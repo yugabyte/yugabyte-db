@@ -1038,6 +1038,7 @@ message AlterPublicationAddTablesRequestPB {
   optional string publication_name = 2;
   repeated string added_table_ids = 3;
   optional TransactionMetadataPB transaction = 4;
+  optional fixed64 propagated_hybrid_time = 5;
 }
 
 message AlterPublicationAddTablesResponsePB {
