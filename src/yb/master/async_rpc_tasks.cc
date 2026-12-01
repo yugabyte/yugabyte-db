@@ -1202,8 +1202,8 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
   }
   if (!*tablets_running_result) {
     // A vector index shares the indexed table's tablets, which may include split children the
-    // master has not yet seen RUNNING. Wait for them without resending the RPC: re-adding a
-    // vector index to a tablet is not idempotent.
+    // master has not yet seen RUNNING. Wait for them without resending the RPC to the tablets
+    // that already applied it.
     LOG_WITH_PREFIX(INFO) << "Not all tablets are running yet, waiting before promoting table";
     table_added_ = true;
     TransitionToWaitingState(MonitoredTaskState::kRunning);
