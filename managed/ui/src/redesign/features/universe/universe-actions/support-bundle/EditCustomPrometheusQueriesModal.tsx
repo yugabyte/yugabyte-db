@@ -1,10 +1,11 @@
 import { Box, makeStyles, Typography, useTheme } from '@material-ui/core';
 import { SubmitHandler, useFieldArray, useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
+import { YBButton as YBButtonV2 } from '@yugabyte-ui-library/core';
 
 import { YBButton, YBInputField, YBModal, YBModalProps } from '../../../../components';
 import DeleteIcon from '../../../../assets/delete2.svg';
-import AddIcon from '../../../../assets/add2.svg';
+import AddIcon from '../../../../assets/approved/add.svg';
 
 interface CustomPrometheusQueries {
   folderName: string;
@@ -33,10 +34,6 @@ const useStyles = makeStyles((theme) => ({
   },
   removeQueryButton: {
     color: '#151730'
-  },
-  addQueryButton: {
-    width: 'fit-content',
-    color: theme.palette.primary[600]
   },
   inputFieldComponent: {
     display: 'flex',
@@ -148,16 +145,16 @@ export const EditCustomPrometheusQueriesModal = ({
             );
           })}
         </Box>
-        <YBButton
-          className={classes.addQueryButton}
+        <YBButtonV2
           variant="ghost"
+          size="medium"
           startIcon={<AddIcon />}
           onClick={addCustomQuery}
-          data-testid={`${MODAL_NAME}-AddCustomQuery`}
-          size="large"
+          dataTestId={`${MODAL_NAME}-AddCustomQuery`}
+          sx={{ alignSelf: 'flex-start' }}
         >
           {t('addCustomQuery')}
-        </YBButton>
+        </YBButtonV2>
       </Box>
     </YBModal>
   );

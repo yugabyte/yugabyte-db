@@ -122,6 +122,7 @@ export const PrometheusSettings = ({ value, onChange, isK8sUniverse }: Prometheu
         (customQueries.length === 0 ? (
           <YBButton
             variant="ghost"
+            size="medium"
             startIcon={<AddIcon />}
             onClick={() => setIsQueriesModalOpen(true)}
             dataTestId="PrometheusSettings-AddQueries"
@@ -136,6 +137,7 @@ export const PrometheusSettings = ({ value, onChange, isK8sUniverse }: Prometheu
             </Typography>
             <YBButton
               variant="ghost"
+              size="medium"
               startIcon={<EditIcon />}
               onClick={() => setIsQueriesModalOpen(true)}
               dataTestId="PrometheusSettings-EditQueries"
