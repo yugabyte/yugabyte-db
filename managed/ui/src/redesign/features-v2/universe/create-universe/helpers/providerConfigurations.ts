@@ -9,6 +9,8 @@ export const MAX_PROVIDER_CONFIGURATIONS = 3;
  * Flip to true in source to enable; not an ops runtime config.
  */
 export const ENABLE_MULTI_PROVIDER_CREATE = false;
+/** Shows the multi-provider layout in the read-replica Regions and AZ step, and the Placement tab's provider banner. */
+export const ENABLE_MULTI_PROVIDER_EDIT = true;
 
 export function getProviderConfigurations(
   generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations'> | null

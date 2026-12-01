@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { CloudType, ClusterType } from '@app/redesign/helpers/dtos';
 import {
   getClusterByType,
+  getClusterProviderUuids,
   getPlacementSpecForCluster,
   isKubernetesCluster,
   useEditUniverseContext,
@@ -32,6 +33,14 @@ import {
 } from '../edit-placement/EditPlacementUtils';
 import { getNodeCount } from '../../create-universe/CreateUniverseUtils';
 import { PlacementActionsMenu } from '../edit-placement/PlacementActionsMenu';
+import { InfrastructureProviderBanner } from '../edit-placement/InfrastructureProviderBanner';
+import { AddInfrastructureProviderModal } from '../edit-placement/AddInfrastructureProviderModal';
+import {
+  CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
+  fetchCreateUniverseProviders
+} from '../../create-universe/helpers/generalSettingsDefaults';
+import { ENABLE_MULTI_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
+import { useQuery } from 'react-query';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { ClusterPlacementSpec } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { ResilienceFormMode } from '../../create-universe/steps/resilence-regions/dtos';
@@ -61,8 +70,35 @@ export const PlacementTab = () => {
   const isEditActionDisabled = useIsUniverseEditActionDisabled();
 
   const [showDeleteReadReplicaModal, setShowDeleteReadReplicaModal] = useState(false);
+  const [showAddProviderModal, setShowAddProviderModal] = useToggle(false);
+  // Cloud code of a provider added in this session; drives the "New provider added" notice.
+  const [addedProviderCode, setAddedProviderCode] = useState<string>();
 
   const isK8s = isKubernetesCluster(primaryCluster);
+  const { data: providerConfigs } = useQuery(
+    CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
+    fetchCreateUniverseProviders
+  );
+  // Multicloud only applies to universes that already store provider_specs.
+  const canAddProvider =
+    ENABLE_MULTI_PROVIDER_EDIT && !isK8s && (primaryCluster?.provider_specs?.length ?? 0) > 0;
+  // Providers attached to the primary cluster. A provider with no regions is attached but not in use.
+  const placementClouds =
+    (singlePrimaryGeoPartition?.placement ?? primaryCluster?.placement_spec)?.cloud_list ?? [];
+  const providerCodeByUuid = new Map((providerConfigs ?? []).map((p) => [p.uuid, p.code]));
+  const attachedCodes = [
+    ...getClusterProviderUuids(primaryCluster).map((uuid) => providerCodeByUuid.get(uuid)),
+    ...placementClouds.map((cloud) => cloud.code)
+  ].filter((code): code is string => !!code);
+  const codesWithRegions = new Set(
+    placementClouds
+      .filter((cloud) => (cloud.region_list?.length ?? 0) > 0)
+      .map((cloud) => cloud.code)
+  );
+  const infraProviders = Array.from(new Set(attachedCodes)).map((code) => ({
+    code,
+    inUse: codesWithRegions.has(code)
+  }));
 
   const readReplicaPlacementEntries = useMemo(() => {
     const rr = readReplicaCluster;
@@ -218,6 +254,30 @@ export const PlacementTab = () => {
           readReplicaAlreadyPresent={readReplicaPlacementEntries.length > 0}
         />
       </Box>
+      {/* 16px below the actions menu; the card's own 16px top margin plus 8px makes the 24px gap. */}
+      {ENABLE_MULTI_PROVIDER_EDIT && (
+        <Box sx={{ mt: 2, mb: 1 }}>
+          <InfrastructureProviderBanner
+            universeUuid={universeUUID}
+            providers={infraProviders}
+            canAddProvider={canAddProvider}
+            addedProviderCode={addedProviderCode}
+            onAddProviderClick={() => setShowAddProviderModal(true)}
+            onAddRegionsClick={() => setShowEditResilienceAndRegionsModal(true)}
+            onDismissNotice={() => setAddedProviderCode(undefined)}
+          />
+        </Box>
+      )}
+      {canAddProvider ? (
+        <AddInfrastructureProviderModal
+          open={showAddProviderModal}
+          onClose={() => setShowAddProviderModal(false)}
+          universeUuid={universeUuid}
+          primaryCluster={primaryCluster}
+          inUseCodes={infraProviders.map((provider) => provider.code)}
+          onProvidersAdded={(codes) => setAddedProviderCode(codes[0])}
+        />
+      ) : null}
       <ClusterInstanceCard
         cluster={primaryCluster!}
         title={

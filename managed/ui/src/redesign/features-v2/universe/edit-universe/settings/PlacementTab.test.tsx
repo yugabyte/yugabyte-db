@@ -9,8 +9,12 @@ import { mainTheme } from '@app/redesign/theme/mainTheme';
 import { YBToastProvider } from '../../create-universe/helpers/ToastUtils';
 import { EditUniverseContext, EditUniverseTabs } from '../EditUniverseContext';
 import { PlacementTab } from './PlacementTab';
-import type { Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import {
+  ClusterSpecClusterType,
+  type Universe
+} from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import {
+  FIXTURE_PROVIDER_UUID,
   makeGeoUniverse,
   makeNonGeoUniverse,
   makeNonGeoUniverseWithReadReplicaPartitions,
@@ -32,7 +36,24 @@ vi.mock('react-toastify', () => ({
 }));
 
 const hoisted = vi.hoisted(() => ({
-  mutateEditUniverse: vi.fn()
+  mutateEditUniverse: vi.fn(),
+  multiProviderEdit: { value: true }
+}));
+
+vi.mock('../../create-universe/helpers/providerConfigurations', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('../../create-universe/helpers/providerConfigurations')
+  >()),
+  get ENABLE_MULTI_PROVIDER_EDIT() {
+    return hoisted.multiProviderEdit.value;
+  }
+}));
+
+vi.mock('../../create-universe/helpers/generalSettingsDefaults', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('../../create-universe/helpers/generalSettingsDefaults')
+  >()),
+  fetchCreateUniverseProviders: vi.fn().mockResolvedValue([])
 }));
 
 vi.mock('@app/v2/api/universe/universe', async (importOriginal) => {
@@ -120,6 +141,15 @@ vi.mock('@app/redesign/assets/delete2.svg', () => ({ default: () => null }));
 
 const noopStore = createStore(() => ({}));
 
+function makeMultiProviderUniverse(): Universe {
+  const universe = makeNonGeoUniverse();
+  const primary = universe.spec!.clusters.find(
+    (cluster) => cluster.cluster_type === ClusterSpecClusterType.PRIMARY
+  )!;
+  primary.provider_specs = [{ provider: FIXTURE_PROVIDER_UUID }];
+  return universe;
+}
+
 function renderPlacementTab(universeData: Universe) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
@@ -154,6 +184,29 @@ describe('PlacementTab', () => {
     renderPlacementTab(makeNonGeoUniverse());
     expect(screen.queryByTestId('addGeoPartition')).not.toBeInTheDocument();
     expect(screen.getAllByTestId('edit-placement-actions').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('renders infrastructure provider banner with Add New Provider button for multi-provider universes', () => {
+    renderPlacementTab(makeMultiProviderUniverse());
+    expect(screen.getByTestId('infra-provider-banner')).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^infra-provider-tag-/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByTestId('add-new-provider-button')).toBeInTheDocument();
+  });
+
+  it('hides the provider banner and Add New Provider when multi-provider edit is disabled', () => {
+    hoisted.multiProviderEdit.value = false;
+    try {
+      renderPlacementTab(makeMultiProviderUniverse());
+      expect(screen.queryByTestId('infra-provider-banner')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('add-new-provider-button')).not.toBeInTheDocument();
+    } finally {
+      hoisted.multiProviderEdit.value = true;
+    }
+  });
+
+  it('hides Add New Provider on universes without provider_specs', () => {
+    renderPlacementTab(makeNonGeoUniverse());
+    expect(screen.queryByTestId('add-new-provider-button')).not.toBeInTheDocument();
   });
 
   it('renders geo placement view with Add Geo Partition', () => {
