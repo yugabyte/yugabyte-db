@@ -13,5 +13,5 @@ https://ybm-package-store.s3.amazonaws.com/unified-otelcol/0.165.1-1-fips/otelco
 https://ybm-package-store.s3.amazonaws.com/unified-otelcol/0.165.1-1-fips/otelcol-unified_0.165.1-1-fips_linux_arm64.tar.gz
 https://downloads.yugabyte.com/docker/thirdparty-deps/clockbound-linux-x86_64.tar.gz
 https://downloads.yugabyte.com/docker/thirdparty-deps/clockbound-linux-aarch64.tar.gz
-https://github.com/yugabyte/earlyoom/releases/download/v0.0.5-test/earlyoom-linux-amd64.tar.gz
-https://github.com/yugabyte/earlyoom/releases/download/v0.0.5-test/earlyoom-linux-arm64.tar.gz
+https://github.com/yugabyte/earlyoom/releases/download/v0.0.7/earlyoom-linux-amd64.tar.gz
+https://github.com/yugabyte/earlyoom/releases/download/v0.0.7/earlyoom-linux-arm64.tar.gz
