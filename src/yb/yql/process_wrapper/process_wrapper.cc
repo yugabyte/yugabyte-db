@@ -156,7 +156,7 @@ Status ProcessSupervisor::StartProcessUnlocked() {
 #endif
 
   process_wrapper_.swap(process_wrapper);
-  started_for_restart_request_ = restart_request_count_;
+  started_after_last_restart_request_ = true;
   return Status::OK();
 }
 
@@ -186,13 +186,12 @@ Status ProcessSupervisor::Pause() {
 
 Status ProcessSupervisor::WaitForProcessStartAfterLastRestart(MonoDelta timeout) {
   UniqueLock lock(mtx_);
-  // Note: restart_request_count_ is re-read on every wakeup, so a restart requested while
-  // we are waiting moves the goalpost to a start that is newer than that request.
+  // Note: a restart requested while we are waiting clears the flag, which moves the goalpost to a
+  // start that is newer than that request.
   cond_.wait_for(GetLockForCondition(lock), timeout.ToSteadyDuration(), [this]() REQUIRES(mtx_) {
-    return started_for_restart_request_ == restart_request_count_ ||
-           state_ == YbSubProcessState::kStopping;
+    return started_after_last_restart_request_ || state_ == YbSubProcessState::kStopping;
   });
-  if (started_for_restart_request_ == restart_request_count_) {
+  if (started_after_last_restart_request_) {
     return Status::OK();
   }
   if (state_ == YbSubProcessState::kStopping) {
@@ -248,7 +247,7 @@ Status ProcessSupervisor::StopProcessAndChangeState(YbSubProcessState new_state)
           IllegalState, "State must be either paused or running, state is $0", state_);
     }
     if (new_state == YbSubProcessState::kRunning) {
-      ++restart_request_count_;
+      started_after_last_restart_request_ = false;
     }
     if (process_wrapper_) {
       process_wrapper_->Shutdown();

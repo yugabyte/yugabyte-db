@@ -128,13 +128,9 @@ class ProcessSupervisor {
   // Current state of the process.
   YbSubProcessState state_ GUARDED_BY(mtx_) = YbSubProcessState::kNotStarted;
 
-  // Number of restart requests made for this process.
-  uint64_t restart_request_count_ GUARDED_BY(mtx_) = 0;
-
-  // Value of restart_request_count_ when the process was last started successfully, or nullopt if
-  // it has never been started. Counters rather than wall-clock times, so that a clock step cannot
-  // reorder a start and a restart request.
-  std::optional<uint64_t> started_for_restart_request_ GUARDED_BY(mtx_);
+  // True once the process has started after the latest restart request (or at all, if there has
+  // been none). Each restart request clears it.
+  bool started_after_last_restart_request_ GUARDED_BY(mtx_) = false;
 
   scoped_refptr<Thread> supervisor_thread_;
 
