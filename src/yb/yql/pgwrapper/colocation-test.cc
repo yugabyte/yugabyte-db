@@ -612,7 +612,9 @@ TEST_F(ImplicitTablegroupOidTest, PartitionUniquePreservesTablegroupOid) {
   }
 
   // Restore each dump shape under yb_binary_restore.
-  ASSERT_OK(conn.Execute("ALTER TABLE ONLY parent_p1 DROP CONSTRAINT parent_p1_b_key"));
+  // No ONLY: ALTER TABLE ONLY ... DROP CONSTRAINT stays AT_DropConstraint and trips
+  // Assert in YBCPrepareAlterTableCmd; without ONLY it becomes AT_DropConstraintRecurse.
+  ASSERT_OK(conn.Execute("ALTER TABLE parent_p1 DROP CONSTRAINT parent_p1_b_key"));
   ASSERT_OK(conn.Execute("ALTER TABLE parent DROP CONSTRAINT parent_ab_key"));
   ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
 
