@@ -13,6 +13,7 @@ package com.yugabyte.yw.common;
 import static com.yugabyte.yw.common.Util.getDataDirectoryPath;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
@@ -797,6 +798,8 @@ public class SupportBundleUtil {
               universe.getName(),
               componentName);
         }
+      } catch (BundleRedactionException e) {
+        throw e;
       } catch (Exception e) {
         log.error(
             String.format(
@@ -1159,7 +1162,8 @@ public class SupportBundleUtil {
    * @param bundlePath The path to the support bundle directory
    * @param universe The universe object for which support bundle is created
    */
-  private void redactSensitiveFilesInBundle(String bundlePath, Universe universe) {
+  @VisibleForTesting
+  void redactSensitiveFilesInBundle(String bundlePath, Universe universe) {
     try {
       Path bundleDir = Paths.get(bundlePath);
       if (!Files.exists(bundleDir)) {
@@ -1177,7 +1181,16 @@ public class SupportBundleUtil {
             .forEach(path -> redactSensitiveFile(path, universe));
       }
     } catch (Exception e) {
-      log.warn("Error while redacting sensitive files in bundle: ", e);
+      // Files after the failure point would stay unredacted, so fail the bundle instead.
+      throw new BundleRedactionException(
+          "Could not redact the server.conf files in support bundle " + bundlePath, e);
+    }
+  }
+
+  /** A bundle file could not be redacted, so the bundle must not be created. */
+  static final class BundleRedactionException extends RuntimeException {
+    BundleRedactionException(String message, Throwable cause) {
+      super(message, cause);
     }
   }
 
@@ -1203,7 +1216,24 @@ public class SupportBundleUtil {
               ? "PostgreSQL log"
               : "server.conf");
     } catch (Exception e) {
-      log.warn("Error while redacting file {}: ", filePath, e);
+      log.error("Failed to redact {}; leaving its contents out of the bundle.", filePath, e);
+      withholdFile(filePath);
+    }
+  }
+
+  /** Replaces a file that could not be redacted, or deletes it if that fails too. */
+  private static void withholdFile(Path filePath) {
+    try {
+      Files.write(
+          filePath,
+          "Contents withheld: redaction failed, see the YBA log.\n"
+              .getBytes(StandardCharsets.UTF_8));
+    } catch (Exception e) {
+      try {
+        Files.deleteIfExists(filePath);
+      } catch (Exception e2) {
+        throw new BundleRedactionException("Could not withhold unredacted file " + filePath, e2);
+      }
     }
   }
 }
