@@ -435,7 +435,8 @@ public class YBClient implements YBClientApi {
 
   /**
    * Remove a tablet server from the master's registry. The master accepts it only for a tserver
-   * that is not live, is on the server blacklist and hosts no tablet replicas. Masters older than
+   * that is not live, is on the server blacklist and hosts no tablet replicas; newer masters also
+   * refuse one that may still hold an xCluster-guarded information lease. Masters older than
    * 2025.1.0.0-b1 and 2.25.1.0-b1 lack this RPC and fail the call with a NonRecoverableException,
    * so callers check the master's version first.
    *
