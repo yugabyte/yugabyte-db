@@ -336,6 +336,19 @@ public class VMImageUpgrade extends UpgradeTaskBase {
               nodeSet,
               context,
               taskParams().isYbcInstalled());
+          // A new root volume has none of the node's federation setup. Includes the nodes an
+          // earlier attempt already replaced.
+          if (isUniverseFederationConfigured()) {
+            for (Cluster cluster : universe.getUniverseDetails().clusters) {
+              createConfigureCloudFederationTasks(
+                  cluster.userIntent,
+                  allNodesSet.stream()
+                      .filter(n -> imageSettingsMap.containsKey(n.nodeName))
+                      .filter(n -> cluster.uuid.equals(n.placementUuid))
+                      .collect(Collectors.toList()),
+                  true);
+            }
+          }
           // Having re-provisioned every node, the upgrade may decide the universe's node_exporter
           // scheme.
           Set<String> upgraded =

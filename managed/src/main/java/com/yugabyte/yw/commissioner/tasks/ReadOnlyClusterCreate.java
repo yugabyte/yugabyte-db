@@ -181,6 +181,11 @@ public class ReadOnlyClusterCreate extends UniverseDefinitionTaskBase {
       // Update the swamper target file.
       createSwamperTargetUpdateTask(false /* removeFile */);
 
+      // A read replica added to a federated universe needs it on its nodes too.
+      if (isUniverseFederationConfigured()) {
+        createConfigureCloudFederationTasks(cluster.userIntent, newTservers, true);
+      }
+
       // Marks the update of this universe as a success only if all the tasks before it succeeded.
       createMarkUniverseUpdateSuccessTasks()
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
