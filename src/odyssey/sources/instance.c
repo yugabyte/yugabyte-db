@@ -299,6 +299,9 @@ int od_instance_main(od_instance_t *instance, int argc, char **argv)
 	/* configure logger */
 	od_logger_set_format(&instance->logger, instance->config.log_format);
 	od_logger_set_debug(&instance->logger, instance->config.log_debug);
+	/* YB */
+	yb_od_vlog_configure(instance->config.yb_log_verbosity,
+			     instance->config.yb_log_vmodule);
 	od_logger_set_stdout(&instance->logger, instance->config.log_to_stdout);
 	od_logger_set_dir(&instance->logger, instance->config.log_dir);
 	if (instance->config.log_max_size) {

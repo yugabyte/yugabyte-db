@@ -54,6 +54,8 @@ DECLARE_uint32(ysql_conn_mgr_stats_interval);
 DECLARE_uint32(ysql_conn_mgr_min_conns_per_db);
 DECLARE_int32(ysql_max_connections);
 DECLARE_string(ysql_conn_mgr_log_settings);
+DECLARE_uint32(ysql_conn_mgr_log_verbosity);
+DECLARE_string(ysql_conn_mgr_log_vmodule);
 DECLARE_uint32(ysql_conn_mgr_server_lifetime);
 DECLARE_uint64(ysql_conn_mgr_log_max_size);
 DECLARE_uint64(ysql_conn_mgr_log_rotate_interval);
@@ -322,6 +324,8 @@ Result<std::string> YsqlConnMgrConf::CreateYsqlConnMgrConfigAndGetPath() {
         std::to_string(FLAGS_ysql_conn_mgr_tcmalloc_gc_interval)},
     {"{%yb_backend_drain_timeout_ms%}",
         std::to_string(FLAGS_ysql_conn_mgr_backend_drain_timeout_ms)},
+    {"{%yb_log_verbosity%}", std::to_string(FLAGS_ysql_conn_mgr_log_verbosity)},
+    {"{%yb_log_vmodule%}", FLAGS_ysql_conn_mgr_log_vmodule},
     {"{%unix_socket_dir%}",
       PgDeriveSocketDir(postgres_address_)}, // Return unix socket
             //  file path = "/tmp/.yb.host_ip:port"

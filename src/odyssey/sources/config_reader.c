@@ -164,6 +164,8 @@ typedef enum {
 	OD_YB_WAIT_FOR_RFQ_ON_SYNC,
 	OD_YB_BACKEND_DRAIN_TIMEOUT_MS,
 	OD_YB_DATA_DIRECTORY,
+	OD_YB_LOG_VERBOSITY,
+	OD_YB_LOG_VMODULE,
 	OD_YB_LTLS_MAX_PROTOCOL_VERSION,
 	OD_YB_LTLS_PREFER_SERVER_CIPHERS,
 	OD_YB_LTLS_ECDH_CURVE,
@@ -366,6 +368,8 @@ static od_keyword_t od_config_keywords[] = {
 	od_keyword("yb_backend_drain_timeout_ms",
 		   OD_YB_BACKEND_DRAIN_TIMEOUT_MS),
 	od_keyword("yb_data_directory", OD_YB_DATA_DIRECTORY),
+	od_keyword("yb_log_verbosity", OD_YB_LOG_VERBOSITY),
+	od_keyword("yb_log_vmodule", OD_YB_LOG_VMODULE),
 	/* TLS */
 	od_keyword("yb_tls_max_protocol_version", OD_YB_LTLS_MAX_PROTOCOL_VERSION),
 	od_keyword("yb_tls_prefer_server_ciphers",
@@ -2715,6 +2719,31 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 		case OD_YB_DATA_DIRECTORY:
 			if (!od_config_reader_string(
 				    reader, &config->yb_data_directory)) {
+				goto error;
+			}
+			continue;
+		/* yb_log_verbosity */
+		case OD_YB_LOG_VERBOSITY: {
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
+				goto error;
+			}
+			if (val < 0)
+				goto error;
+			config->yb_log_verbosity = val;
+			continue;
+		}
+		/* yb_log_vmodule */
+		case OD_YB_LOG_VMODULE:
+			if (!od_config_reader_string(reader,
+						     &config->yb_log_vmodule)) {
+				goto error;
+			}
+			if (yb_od_vlog_validate_vmodule(
+				    config->yb_log_vmodule) == -1) {
+				od_config_reader_error(
+					reader, &token,
+					"expected a comma-separated list of <pattern>=<verbosity>");
 				goto error;
 			}
 			continue;
