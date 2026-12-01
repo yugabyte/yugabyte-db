@@ -137,10 +137,17 @@ public class MiniYBCluster implements AutoCloseable {
       new ConcurrentSkipListSet<>();
 
   /**
-   * File locks on bind IPs, held until shutdown() so that test JVMs running in parallel on this
-   * host do not start daemons on the same IP between the free port check and the bind.
+   * File locks on bind IPs this JVM has taken, so that test JVMs running in parallel on this host
+   * do not start daemons on the same IP between the free port check and the bind. An IP locked by
+   * another process is skipped; one whose lock file cannot be opened or locked (IOException) is
+   * used without a lock. A lock stays after its daemon is killed, so the IP can be reused here,
+   * and is released by the shutdown() of the cluster that took it. The map is JVM-wide because
+   * closing any channel to a lock file drops this process's lock on it.
    */
   private static final Map<String, RandomAccessFile> bindIpLocks = new ConcurrentHashMap<>();
+
+  /** IPs whose entry in bindIpLocks this cluster added. */
+  private final Set<String> lockedBindIPs = ConcurrentHashMap.newKeySet();
 
   // These are used to assign master/tserver indexes used in the logs (the "m1", "ts2", etc.
   // prefixes).
@@ -313,24 +320,36 @@ public class MiniYBCluster implements AutoCloseable {
   }
 
   private boolean canUseBindIP(String bindIP, boolean logException) throws IOException {
-    if (usedBindIPs.contains(bindIP) || bindIpLocks.containsKey(bindIP)) {
+    if (usedBindIPs.contains(bindIP)) {
       // We are using this bind IP for a daemon already.
       return false;
     }
-
-    RandomAccessFile ipLock = new RandomAccessFile("/tmp/yb_java_test_bind_ip_" + bindIP, "rw");
-    if (ipLock.getChannel().tryLock() == null) {
-      // Another test process holds this IP.
-      ipLock.close();
-      return false;
-    }
-    bindIpLocks.put(bindIP, ipLock);
 
     final InetAddress bindIp = InetAddress.getByName(bindIP);
     for (int clientApiPort : TSERVER_CLIENT_FIXED_API_PORTS) {
       if (!TestUtils.isPortFree(bindIp, clientApiPort, logException)) {
         // One of the ports we need to be free is not free, reject this IP address.
         return false;
+      }
+    }
+
+    // Locking after the port check is enough: a JVM that passed it too loses the lock race, and
+    // the lock is held until our daemon has bound.
+    if (!bindIpLocks.containsKey(bindIP)) {
+      try {
+        RandomAccessFile ipLock = new RandomAccessFile("/tmp/yb_java_test_bind_ip_" + bindIP, "rw");
+        // Registered before tryLock so that shutdown() closes it even if tryLock throws.
+        lockedBindIPs.add(bindIP);
+        bindIpLocks.put(bindIP, ipLock);
+        if (ipLock.getChannel().tryLock() == null) {
+          // Another test process holds this IP.
+          lockedBindIPs.remove(bindIP);
+          bindIpLocks.remove(bindIP).close();
+          return false;
+        }
+      } catch (IOException e) {
+        // E.g. another user owns the lock file.
+        LOG.warn("Using bind IP " + bindIP + " without a lock", e);
       }
     }
 
@@ -1213,9 +1232,7 @@ public class MiniYBCluster implements AutoCloseable {
     }
 
     shutdownAllDaemons();
-    for (String ip : bindIpLocks.keySet()) {
-      bindIpLocks.remove(ip).close();
-    }
+    lockedBindIPs.forEach(ip -> org.apache.commons.io.IOUtils.closeQuietly(bindIpLocks.remove(ip)));
 
     String processInfoDir = getProcessInfoDir();
     processCoreFiles(processInfoDir, coreFileDirs);

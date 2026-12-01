@@ -557,18 +557,12 @@ Status Subprocess::DoWait(int* ret, int options) {
     waitpid_ret_val = waitpid(child_pid, ret, options);
   } while (waitpid_ret_val == -1 && errno == EINTR);
   if (waitpid_ret_val == -1 && errno == ECHILD) {
-    UniqueLock l(state_lock_);
-    // A concurrent DoWait on this object may have reaped the child already.
-    if (state_ != SubprocessState::kExited) {
-      // The kernel auto-reaped the child while SIGCHLD was SIG_IGN (e.g. during webserver
-      // start); the exit status is lost, so report a generic failure.
-      LOG(WARNING) << "Child " << child_pid << " of " << program_ << " was reaped elsewhere";
-      child_pid_ = 0;
-      cached_rc_ = W_EXITCODE(255, 0);
-      state_ = SubprocessState::kExited;
-    }
-    *ret = cached_rc_;
-    return Status::OK();
+    // The kernel auto-reaped the child while SIGCHLD was SIG_IGN (e.g. during webserver start),
+    // or a concurrent DoWait reaped it. 255 is a placeholder: in the latter case the real status
+    // is recorded below for later callers, but this caller may already have returned 255.
+    LOG(WARNING) << "Child " << child_pid << " of " << program_ << " was reaped elsewhere";
+    waitpid_ret_val = child_pid;
+    *ret = W_EXITCODE(255, 0);
   }
   if (waitpid_ret_val == -1) {
     return STATUS(RuntimeError, "Unable to wait on child", Errno(errno));
@@ -578,8 +572,13 @@ Status Subprocess::DoWait(int* ret, int options) {
   }
 
   UniqueLock l(state_lock_);
-  // Compare with the local pid: a concurrent DoWait may have hit ECHILD and cleared child_pid_.
-  // The real status overrides the synthetic one it stored.
+  // A real waitpid status always wins over the synthetic 255; a real reaper whose own status is
+  // 255 returns the same value either way.
+  if (*ret == W_EXITCODE(255, 0) && state_ == SubprocessState::kExited) {
+    *ret = cached_rc_;
+    return Status::OK();
+  }
+  // Local pid: an ECHILD DoWait may have cleared child_pid_ before this reaper got the lock.
   CHECK_EQ(waitpid_ret_val, child_pid);
   child_pid_ = 0;
   cached_rc_ = *ret;
