@@ -1382,9 +1382,10 @@ public class RedactingService {
    * The fallback when the precise redaction of sensitive gflags throws. It replaces whole values
    * with REDACTED, under any spelling of the given gflag names: the gflag fields (including the old
    * and new values of a state transition delta), the old, new and default values of an audit gflag
-   * change, and any other text that mentions ldapbindpasswd or one of the names. Writes restore a
-   * whole REDACTED gflag value from the stored one (GFlagsUtil.mergeSensitiveGFlags). It skips
-   * Kubernetes overrides: callers run redactKubernetesOverrides after it, whose output
+   * change, and any other text that assigns ldapbindpasswd or one of the names. Writes restore a
+   * whole REDACTED value of a sensitive gflag from the stored one
+   * (GFlagsUtil.mergeSensitiveGFlags); other text is replaced only when it carries a secret. It
+   * skips Kubernetes overrides: callers run redactKubernetesOverrides after it, whose output
    * KubernetesOverridesRedactor.restore accepts.
    */
   @VisibleForTesting
@@ -1446,20 +1447,35 @@ public class RedactingService {
   }
 
   /**
-   * Text that mentions ldapbindpasswd or one of the gflag names, under any spelling: an error
-   * message or a _redactedPayload can carry the value next to the name. A bare name is kept, so the
-   * name of an audit gflag change stays readable.
+   * Text that assigns ldapbindpasswd or one of the gflag names, under any spelling: an error
+   * message or a _redactedPayload can carry the value next to the name. A bare mention, such as the
+   * name of an audit gflag change or an undefok list, is kept: the merge restores only the
+   * sensitive gflags, so a whole REDACTED value of any other gflag would be applied as sent.
    */
   private static boolean mentionsSecret(JsonNode value, Set<String> gflagNames) {
     if (value == null || !value.isTextual()) {
       return false;
     }
     String text = GFlagsUtil.canonicalGFlagName(value.asText().toLowerCase(Locale.ROOT));
-    if (text.contains(KEY_LDAPBINDPASSWD)) {
+    if (assigns(text, KEY_LDAPBINDPASSWD)) {
       return true;
     }
     for (String name : gflagNames) {
-      if (text.contains(name) && !text.equals(name)) {
+      if (assigns(text, name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** The name followed by = or : (as in a flag or YAML), or by a quote (as in a JSON payload). */
+  private static boolean assigns(String text, String name) {
+    for (int i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + 1)) {
+      int j = i + name.length();
+      while (j < text.length() && Character.isWhitespace(text.charAt(j))) {
+        j++;
+      }
+      if (j < text.length() && "=:\"".indexOf(text.charAt(j)) >= 0) {
         return true;
       }
     }

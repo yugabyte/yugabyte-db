@@ -1456,6 +1456,7 @@ public class RedactingServiceTest {
         "host all all 0.0.0.0/0 ldap ldapserver=ldap.example.com ldapbindpasswd=dummy-hba-1");
     gflags.put("ycql-ldap-bind-passwd", "dummy-ycql-1");
     gflags.put("max_log_size", "256");
+    gflags.put("undefok", "ycql_ldap_bind_passwd,max_log_size");
     root.putObject("delta")
         .putObject("ysql_hba_conf_csv")
         .put("$oldValue", "host all all all ldap ldapbindpasswd=dummy-hba-2")
@@ -1492,6 +1493,8 @@ public class RedactingServiceTest {
       assertEquals(SECRET_REPLACEMENT, out.at("/tserverGFlags/ysql_hba_conf_csv").asText());
       assertEquals(SECRET_REPLACEMENT, out.at("/tserverGFlags/ycql-ldap-bind-passwd").asText());
       assertEquals("256", out.at("/tserverGFlags/max_log_size").asText());
+      // Nothing restores a REDACTED undefok, so a bare mention of the name is kept.
+      assertEquals("ycql_ldap_bind_passwd,max_log_size", out.at("/tserverGFlags/undefok").asText());
       assertEquals(SECRET_REPLACEMENT, out.at("/delta/ysql_hba_conf_csv").asText());
       assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/1/old").asText());
       assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/1/new").asText());

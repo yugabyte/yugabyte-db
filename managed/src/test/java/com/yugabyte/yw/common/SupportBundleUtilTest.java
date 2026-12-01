@@ -816,7 +816,7 @@ public class SupportBundleUtilTest extends FakeDBApplication {
   }
 
   @Test
-  public void testWalkFailureWithholdsEveryServerConf() throws IOException {
+  public void testWithholdAllServerConfsWithholdsEveryServerConf() throws IOException {
     List<Path> confs =
         List.of(
             overriddenConfigTestDir.resolve("node-1/master/conf/server.conf"),
