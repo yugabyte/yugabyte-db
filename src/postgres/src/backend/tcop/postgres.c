@@ -4552,6 +4552,18 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 #endif
 
 	/*
+	 * YB: Connection Manager auth passthrough calls this once per logical
+	 * login on the same control backend, each time with a freshly allocated
+	 * argv.  The optind = 1 reset at the end does not cover that on glibc:
+	 * after a trailing flag-only switch (e.g. -e) glibc keeps a pointer into
+	 * the previous, now freed, argv and resumes parsing from it.  optind = 0
+	 * makes glibc reinitialize all of its getopt state.
+	 */
+#ifdef __GLIBC__
+	optind = 0;
+#endif
+
+	/*
 	 * Parse command-line options.  CAUTION: keep this in sync with
 	 * postmaster/postmaster.c (the option sets should not conflict) and with
 	 * the common help() function in main/main.c.
