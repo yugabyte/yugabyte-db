@@ -4139,9 +4139,6 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
   for (int idx = 0; idx < 2; idx++) {
     stream_ids.push_back(ASSERT_RESULT(CreateDBStream(IMPLICIT)));
   }
-  // A later stream's retention barrier op moves the tablet's last replicated time past an earlier
-  // stream's snapshot time, so only the last stream starts with zero lag.
-  const auto& stream_id = stream_ids.back();
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_ids[0], tablets));
   ASSERT_FALSE(resp.has_error());
@@ -4152,7 +4149,10 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
   ASSERT_OK(WaitFor(
       [&]() { return cdc_service->CDCEnabled(); }, MonoDelta::FromSeconds(30), "IsCDCEnabled"));
   auto metrics =
-      ASSERT_RESULT(GetCDCSDKTabletMetrics(*cdc_service, tablets[0].tablet_id(), stream_id));
+      ASSERT_RESULT(GetCDCSDKTabletMetrics(*cdc_service, tablets[0].tablet_id(), stream_ids[0]));
+  // Same as in TestCDCLagMetric.
+  auto initial_resp = ASSERT_RESULT(GetChangesFromCDC(stream_ids[0], tablets));
+  ASSERT_RESULT(GetChangesFromCDC(stream_ids[0], tablets, &initial_resp.cdc_sdk_checkpoint()));
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> { return metrics->cdcsdk_sent_lag_micros->value() == 0; },
       MonoDelta::FromSeconds(10) * kTimeMultiplier, "Wait for Lag == 0"));
@@ -4165,7 +4165,7 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
 
   // Call get changes.
   GetChangesResponsePB change_resp;
-  ASSERT_OK(WaitForGetChangesToFetchRecords(&change_resp, stream_id, tablets, 2));
+  ASSERT_OK(WaitForGetChangesToFetchRecords(&change_resp, stream_ids[0], tablets, 2));
 
   uint32_t record_size = change_resp.cdc_sdk_proto_records_size();
   ASSERT_GT(record_size, 2);
@@ -4175,12 +4175,12 @@ TEST_F(CDCSDKYsqlTest, YB_DISABLE_TEST_IN_TSAN(TestCDCSDKLagMetrics)) {
 
   // Now, delete the CDC stream and check the metrics information for the tablet_id and stream_id
   // combination should be deleted from the cdc metrics map.
-  ASSERT_EQ(DeleteCDCStream(stream_id), true);
-  VerifyStreamDeletedFromCdcState(test_client(), stream_id, tablets.Get(0).tablet_id());
+  ASSERT_EQ(DeleteCDCStream(stream_ids[0]), true);
+  VerifyStreamDeletedFromCdcState(test_client(), stream_ids[0], tablets.Get(0).tablet_id());
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
         auto metrics = GetCDCSDKTabletMetrics(
-            *cdc_service, tablets[0].tablet_id(), stream_id,
+            *cdc_service, tablets[0].tablet_id(), stream_ids[0],
             CreateMetricsEntityIfNotFound::kFalse);
         return !metrics.ok() && metrics.status().IsNotFound();
       },
