@@ -109,7 +109,8 @@ RUN $yum_install -y \
     && alternatives --set python3 /usr/bin/python3.8 \
     && alternatives --set python /usr/bin/python3.8 \
     && pip3 install --upgrade pip \
-    && pip3 install --upgrade lxml \
+    # lxml 6.2 does not compile on Python 3.8, and arm has no wheel for it.
+    && pip3 install --upgrade 'lxml<6.2' \
     && pip3 install --upgrade s3cmd \
     && if [[ "$(uname -m)" == "x86_64" ]]; then \
       pip3 install --upgrade psutil; \
