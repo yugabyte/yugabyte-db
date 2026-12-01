@@ -2592,6 +2592,8 @@ TEST_F(PgThinClientFollowerReadTest, PagedFollowerScanCrossesTablets) {
 // ago, which a follower read behind the staleness would not.
 TEST_F(PgThinClientFollowerReadTest, ReadWithoutOptionsStaysOnTheLeader) {
   constexpr int kRows = 20;
+  // Otherwise the load balancer can move the leader after FindReplicas.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
   const auto oids = ASSERT_RESULT(CreateSingleTabletKeyTable());
   const auto replicas = ASSERT_RESULT(FindReplicas());
   const size_t follower_idx = replicas.follower_idxs[0];
