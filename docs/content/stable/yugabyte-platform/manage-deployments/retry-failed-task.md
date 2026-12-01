@@ -81,32 +81,40 @@ For some failures, a retry of the task might continue to fail indefinitely. For 
 
 ### Roll back a failed task
 
-In YugabyteDB Anywhere v2026.2 and later, you can roll back some failed tasks to the universe state from before the task made a change. YugabyteDB Anywhere shows **Rollback** only while that change is still safe to undo. After the task passes that point, or if it failed during [pre-checks](../../troubleshoot/universe-issues/#run-pre-checks-before-edit-and-upgrade-operations) before any change was recorded, **Rollback** is not shown. Retry the task, or contact {{% support-platform %}}.
+In YugabyteDB Anywhere v2026.2 and later, you can roll back some failed tasks to the universe configuration from before the task made a change. Support for more task types will be added in future releases.
+
+When a task first locks the universe for a change, YugabyteDB Anywhere records the universe's configuration before the change and keeps that record with the universe until the task succeeds or is rolled back. Rollback uses this record, so it still works after YugabyteDB Anywhere restarts.
+
+#### When rollback is available
+
+Rollback is offered for a task when all of the following are true:
+
+- The task failed or was aborted.
+- Its task type supports rollback.
+- It is still the most recent task to change the universe. Once another task, such as a retry or a rollback, starts on the universe, the earlier task can no longer be rolled back.
+- It hasn't reached its rollback point. After that point, you can only retry the task.
+
+#### Tasks that support rollback
+
+The following table lists the tasks that currently support rollback and the point after which a failed task can only be retried.
+
+| Failed task | Can be rolled back until |
+| :--- | :--- |
+| [Edit universe](../../scale-deployments/edit-universe/) (VM) | Masters are moved, new tablet servers start taking data, nodes being removed are blacklisted, or the placement is updated. |
+| [Edit universe](../../scale-deployments/edit-universe/) (Kubernetes) | Disks of existing pods are resized, masters are moved, or the placement is updated. |
+| Add node | The node joins the master quorum or its tablet server starts. |
+| [Resize node](../../scale-deployments/edit-universe/#vertical-scaling) (VM) | The volume size is changed. Changes to instance type, flags, IOPS, and throughput can still be rolled back. |
+| [Software upgrade](../upgrade-software-install/#roll-back-an-upgrade) (VM and Kubernetes) | The upgrade is finalized. |
+| [DR switchover](../../back-up-restore-universes/disaster-recovery/) | The original xCluster configuration is deleted. |
 
 To roll back a failed task, do one of the following:
 
 - On the universe, click **Rollback Task**.
 - On a failed edit universe, click **Roll Back** on the universe banner.
 - On the **Tasks** page, open the task and click **Rollback**.
+- For a software upgrade, click **Actions > Roll Back Upgrade**. Refer to [Roll back an upgrade](../upgrade-software-install/#roll-back-an-upgrade).
 
 Confirm the rollback. YugabyteDB Anywhere starts a new task that undoes the failed change. If that rollback task fails, retry it. For a failed edit universe, the banner offers **Retry Rollback** and **Retry Universe Update**. No other operation can run on the universe until one of those succeeds.
-
-An edit universe rollback does not change database servers that are already in use. It removes resources the failed edit created and had not put into use, and restores the universe configuration from before the edit.
-
-#### Which tasks can be rolled back
-
-| Task | What rollback does | When rollback is not offered |
-| :--- | :--- | :--- |
-| [Edit universe](../../scale-deployments/edit-universe/) (VMs or Kubernetes) | Restores the configuration from before the edit, and removes nodes the edit added that are not yet in use. | The edit turns [dedicated masters](../../create-deployments/dedicated-master/) on or off. The task failed in pre-checks. Disabled when `yb.task.allow_edit_universe_rollback` is false. |
-| Add a node (VMs) | Removes the node being added, before it joins the cluster. | The node has started a YB-TServer, or has joined the YB-Master quorum. Not available on Kubernetes. Disabled when `yb.task.allow_add_node_rollback` is false. |
-| [Resize a node](../../scale-deployments/edit-universe/#vertical-scaling) (VMs) | Restores the previous instance type, disk IOPS, and disk throughput. | Disk size is not reduced. Not available for a Kubernetes disk resize. Reverting IOPS or throughput is refused while the cloud provider still rejects a reverse disk modification; retry the rollback after that window. Disabled when `yb.task.allow_resize_node_rollback` is false. |
-| Create a read replica (VMs or Kubernetes) | Deletes the read replica the failed create added, including a replica that was only partly created. | The read replica is no longer on the universe. |
-
-These three flags are global runtime configuration and default to true. Only a Super Admin can change a global runtime configuration option. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
-
-A failed [software upgrade](../upgrade-software-install/#roll-back-an-upgrade) uses **Actions > Roll Back Upgrade**, not **Rollback Task**. A failed [disaster recovery switchover](../../back-up-restore-universes/disaster-recovery/) can be rolled back from the task while the previous replication stream still exists. If that stream is gone, retry the switchover.
-
-YugabyteDB Anywhere can also roll back some failed edit universe tasks on its own, when the edit was only adding nodes and none of those nodes were created. This is off by default. To turn it on, set the global runtime configuration flag `yb.task.enable_edit_auto_rollback` to true.
 
 ## Pre-checks
 
