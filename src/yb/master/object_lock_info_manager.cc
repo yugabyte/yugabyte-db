@@ -1174,11 +1174,12 @@ Status ObjectLockInfoManager::Impl::AddToInProgress(
     // rejected by their ignore_after_hybrid_time, or by the lease check.
     const bool expired = reject_until < clock_->Now() ||
                          req.lease_epoch() < lock->pb.lease_info().lease_epoch();
-    // A relaunch of the same request keeps the existing record, so that a release deferred for
-    // in-flight acquires doesn't rewrite it on every poll.
-    if (!expired &&
+    // Only the first launch of a request writes the record. A relaunch would rewrite it on every
+    // poll while the release is deferred, and for a fallback release would also move the window,
+    // which counts from the original release.
+    if (!expired && is_new_request &&
         (it == released_txns.end() ||
-         (is_new_request && it->second.reject_acquires_until_ht() < reject_until.ToUint64()))) {
+         it->second.reject_acquires_until_ht() < reject_until.ToUint64())) {
       auto& record = released_txns[txn_id_str];
       record.set_reject_acquires_until_ht(reject_until.ToUint64());
       record.set_lease_epoch(req.lease_epoch());
@@ -2886,7 +2887,9 @@ void UpdateTServer<Req, Resp>::HandleResponse(int attempt) {
   }
   if (auto s = shared_all_tservers_->CheckCanRetry(); !s.ok()) {
     LOG_WITH_PREFIX(INFO) << "Not retrying after " << status << ": " << s;
-    TransitionToFailedState(server::MonitoredTaskState::kRunning, s);
+    TransitionToFailedState(
+        server::MonitoredTaskState::kRunning,
+        s.CloneAndAppend(Format("tserver error: $0", status)));
     return;
   }
   // Upon ysql lease changes, the object lock manager fails outstanding lock requests with
@@ -2937,7 +2940,9 @@ bool UpdateTServer<Req, Resp>::RetryTaskAfterRPCFailure(const Status& status) {
   // fanout would count this tserver as having acked.
   if (auto s = shared_all_tservers_->CheckCanRetry(); !s.ok()) {
     LOG_WITH_PREFIX(INFO) << "Not retrying after rpc status " << rpc_.status() << ": " << s;
-    TransitionToFailedState(server::MonitoredTaskState::kRunning, s);
+    TransitionToFailedState(
+        server::MonitoredTaskState::kRunning,
+        s.CloneAndAppend(Format("rpc status: $0", rpc_.status())));
   }
   return true;
 }

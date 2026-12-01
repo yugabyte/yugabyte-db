@@ -1704,7 +1704,7 @@ Request AcquireRequestFor(
   req.set_subtxn_id(subtxn_id);
   req.set_session_host_uuid(session_host_uuid);
   req.set_lease_epoch(lease_epoch);
-  req.set_ignore_after_hybrid_time(DeadlineToHybridTime(*clock, deadline).ToUint64());
+  req.set_ignore_after_hybrid_time(DeadlineToHybridTime(now, deadline).ToUint64());
   if (clock) {
     req.set_propagated_hybrid_time(now.ToUint64());
   }

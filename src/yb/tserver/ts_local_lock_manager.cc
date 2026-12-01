@@ -947,11 +947,11 @@ void TSLocalLockManager::TrackDeadlineForGlobalAcquire(
   impl_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, apply_after_ht);
 }
 
-HybridTime DeadlineToHybridTime(ClockBase& clock, CoarseTimePoint deadline) {
+HybridTime DeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline) {
   if (deadline == CoarseTimePoint::max()) {
     return HybridTime::kMax;
   }
-  return clock.Now().AddMicroseconds(ToMicroseconds(deadline - CoarseMonoClock::Now()));
+  return now.AddMicroseconds(ToMicroseconds(deadline - CoarseMonoClock::Now()));
 }
 
 std::optional<HybridTime> TSLocalLockManager::MaxAcquireDeadlineHtForTxn(
@@ -961,7 +961,7 @@ std::optional<HybridTime> TSLocalLockManager::MaxAcquireDeadlineHtForTxn(
   if (!deadline || *deadline == CoarseTimePoint::max()) {
     return std::nullopt;
   }
-  return DeadlineToHybridTime(*clock(), *deadline);
+  return DeadlineToHybridTime(clock()->Now(), *deadline);
 }
 
 void TSLocalLockManager::ScheduleReleaseForLostMessages(

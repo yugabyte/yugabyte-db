@@ -1106,7 +1106,10 @@ TEST_F(PgObjectLocksTestRF1SessionExpiry, QueuedAcquireOfReleasedTxnDoesNotLeakL
   thread_holder.JoinAll();
 
   // Logged once the queued acquire is rejected, or (without the fix) once its fanout completes.
-  google::SetVLOGLevel("object_lock_info_manager", 1);
+  const auto prev_vlog_level = google::SetVLOGLevel("object_lock_info_manager", 1);
+  auto restore_vlog = ScopeExit([prev_vlog_level] {
+    google::SetVLOGLevel("object_lock_info_manager", prev_vlog_level);
+  });
   auto acquire_done = RegexWaiterLogSink(
       Format(".*Finished an in-flight acquire of txn $0.*", txn_b));
   // Frees the lock that txn_b's queued acquire waits for at the master.
