@@ -14,7 +14,7 @@ rightNav:
 type: docs
 ---
 
-You can view the status and details of tasks performed on your YugabyteDB Anywhere universes, including create universe, edit universe, software upgrades, flag changes, and more using the universe **Tasks** page. You can also manage these tasks by retrying failed ones or aborting those still in progress.
+You can view the status and details of tasks performed on your YugabyteDB Anywhere universes, including create universe, edit universe, software upgrades, flag changes, and more using the universe **Tasks** page. You can also manage these tasks by retrying failed ones, rolling back failed ones that are still safe to undo (v2026.2 and later), or aborting those still in progress.
 
 To view the task history for all your universes, navigate to **Tasks**; to view the tasks for a specific universe, navigate to **Universes > Universe-Name > Tasks**, as shown in the following illustration:
 
@@ -25,6 +25,7 @@ For a detailed task view, navigate to the **Tasks** page, and click the task you
 - Monitor subtask progress: Check the status and progress of the individual subtasks.
 - Access Yugaware Logs: Click **Yugaware Log**. This takes you directly to the relevant logs page for in-depth troubleshooting.
 - Retry failed tasks: Click **Retry**.
+- Roll back failed tasks: Click **Rollback** or **Roll Back**. Available in v2026.2 and later, and only while the change is still safe to undo.
 - Abort in progress tasks: Click **Abort**.
 
 ## View what was changed
@@ -39,7 +40,7 @@ For certain tasks that modify your universe, you'll find dedicated buttons in th
 
 ## Manage tasks
 
-From the detailed task view, you can also manage tasks that are running, including aborting an in-progress operation or retrying a failed task.
+From the detailed task view, you can also manage tasks that are running or failed, including aborting an in-progress operation, retrying a failed task, or rolling back a failed task that supports it.
 
 ### Abort a running task
 
@@ -77,3 +78,36 @@ For some failures, a retry of the task might continue to fail indefinitely. For 
 - [Upgrade Linux Version](../upgrade-nodes/)
 - [Update Kubernetes overrides](../../scale-deployments/edit-helm-overrides/)
 - [Changing the instance configuration](../../scale-deployments/edit-universe/#vertical-scaling) of a Kubernetes universe
+
+### Roll back a failed task
+
+In YugabyteDB Anywhere v2026.2 and later, you can roll back some failed tasks to the universe state from before the task made a change. YugabyteDB Anywhere shows **Rollback** only while that change is still safe to undo. After the task passes that point, or if it failed during [pre-checks](../../troubleshoot/universe-issues/#run-pre-checks-before-edit-and-upgrade-operations) before any change was recorded, **Rollback** is not shown. Retry the task, or contact {{% support-platform %}}.
+
+To roll back a failed task, do one of the following:
+
+- On the universe, click **Rollback Task**.
+- On a failed edit universe, click **Roll Back** on the universe banner.
+- On the **Tasks** page, open the task and click **Rollback**.
+
+Confirm the rollback. YugabyteDB Anywhere starts a new task that undoes the failed change. If that rollback task fails, retry it. For a failed edit universe, the banner offers **Retry Rollback** and **Retry Universe Update**. No other operation can run on the universe until one of those succeeds.
+
+An edit universe rollback does not change database servers that are already in use. It removes resources the failed edit created and had not put into use, and restores the universe configuration from before the edit.
+
+#### Which tasks can be rolled back
+
+| Task | What rollback does | When rollback is not offered |
+| :--- | :--- | :--- |
+| [Edit universe](../../scale-deployments/edit-universe/) (VMs or Kubernetes) | Restores the configuration from before the edit, and removes nodes the edit added that are not yet in use. | The edit turns [dedicated masters](../../create-deployments/dedicated-master/) on or off. The task failed in pre-checks. Disabled when `yb.task.allow_edit_universe_rollback` is false. |
+| Add a node (VMs) | Removes the node being added, before it joins the cluster. | The node has started a YB-TServer, or has joined the YB-Master quorum. Not available on Kubernetes. Disabled when `yb.task.allow_add_node_rollback` is false. |
+| [Resize a node](../../scale-deployments/edit-universe/#vertical-scaling) (VMs) | Restores the previous instance type, disk IOPS, and disk throughput. | Disk size is not reduced. Not available for a Kubernetes disk resize. Reverting IOPS or throughput is refused while the cloud provider still rejects a reverse disk modification; retry the rollback after that window. Disabled when `yb.task.allow_resize_node_rollback` is false. |
+| Create a read replica (VMs or Kubernetes) | Deletes the read replica the failed create added, including a replica that was only partly created. | The read replica is no longer on the universe. |
+
+These three flags are global runtime configuration and default to true. Only a Super Admin can change a global runtime configuration option. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+
+A failed [software upgrade](../upgrade-software-install/#roll-back-an-upgrade) uses **Actions > Roll Back Upgrade**, not **Rollback Task**. A failed [disaster recovery switchover](../../back-up-restore-universes/disaster-recovery/) can be rolled back from the task while the previous replication stream still exists. If that stream is gone, retry the switchover.
+
+YugabyteDB Anywhere can also roll back some failed edit universe tasks on its own, when the edit was only adding nodes and none of those nodes were created. This is off by default. To turn it on, set the global runtime configuration flag `yb.task.enable_edit_auto_rollback` to true.
+
+## Pre-checks
+
+A task that fails in [pre-checks](../../troubleshoot/universe-issues/#run-pre-checks-before-edit-and-upgrade-operations) has not changed the universe, so there is nothing to roll back. Fix the failed check and retry, or submit the operation again with corrected settings. Many edit and upgrade pages also include **Run Pre-check Only**, which validates a change without applying it.
