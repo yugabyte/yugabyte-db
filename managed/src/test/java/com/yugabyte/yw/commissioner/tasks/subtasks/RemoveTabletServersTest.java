@@ -286,6 +286,22 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   }
 
   @Test
+  public void testLeavesIpSharedWithAnotherNode() throws Exception {
+    node.cloudInfo.secondary_private_ip = "192.168.0.1";
+    addNode(universe, "n2", "10.0.0.2");
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> u.getNode("n2").cloudInfo.secondary_private_ip = "192.168.0.1");
+    mockServers(server(UUID_A, "10.0.0.1"), server(UUID_B, "192.168.0.1"));
+    when(mockClient.removeTabletServer(UUID_A)).thenReturn(ok());
+
+    run(universe, node);
+
+    verify(mockClient).removeTabletServer(UUID_A);
+    verify(mockClient, never()).removeTabletServer(UUID_B);
+  }
+
+  @Test
   public void testSkipsDecommissionedOnPremNode() throws Exception {
     Universe onPremUniverse =
         ModelFactory.createUniverse("onprem", customer.getId(), CloudType.onprem);

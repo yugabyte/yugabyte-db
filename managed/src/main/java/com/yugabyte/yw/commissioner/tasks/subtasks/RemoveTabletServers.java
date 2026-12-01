@@ -22,6 +22,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -142,9 +143,17 @@ public class RemoveTabletServers extends UniverseTaskBase {
   /**
    * Maps each node to its IPs, skipping nodes without one, nodes whose provider cannot be read, and
    * on-prem nodes whose instance is DECOMMISSIONED: their servers may still run, so they stay
-   * blacklisted and registered.
+   * blacklisted and registered. An IP that another node of the universe also has is left out, so
+   * that node's registry entry is never touched.
    */
   private Map<String, Set<String>> mapNodesToIps(Universe universe) {
+    Set<String> removedNames =
+        taskParams().nodes.stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
+    Set<String> otherIps =
+        universe.getNodes().stream()
+            .filter(n -> !removedNames.contains(n.getNodeName()))
+            .flatMap(n -> Util.getNodeIps(n).stream())
+            .collect(Collectors.toSet());
     Map<String, Set<String>> nodeIps = new HashMap<>();
     for (NodeDetails node : taskParams().nodes) {
       try {
@@ -161,7 +170,12 @@ public class RemoveTabletServers extends UniverseTaskBase {
             e.getMessage());
         continue;
       }
-      Set<String> ips = Util.getNodeIps(node);
+      Set<String> ips = new HashSet<>(Util.getNodeIps(node));
+      if (ips.removeIf(otherIps::contains)) {
+        log.info(
+            "Not removing tservers on node {}'s IPs that another node of the universe also has",
+            node.getNodeName());
+      }
       if (!ips.isEmpty()) {
         nodeIps.put(node.getNodeName(), ips);
       }

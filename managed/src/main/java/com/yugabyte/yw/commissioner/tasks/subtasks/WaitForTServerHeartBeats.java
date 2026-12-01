@@ -23,6 +23,7 @@ import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.YBClientApi;
 
 // Waits for tservers to heartbeat to the master leader, so that the next tasks, like creating a
@@ -52,11 +53,6 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
   @Override
   protected Params taskParams() {
     return (Params) taskParams;
-  }
-
-  @Override
-  public String getName() {
-    return super.getName() + "(" + taskParams().getUniverseUUID() + ")";
   }
 
   @Override
@@ -96,14 +92,16 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
               numTservers,
               WAIT_EACH_ATTEMPT_MS,
               numTries);
-          waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
-          numTries++;
         } catch (CancellationException e) {
           throw e;
         } catch (Exception e) {
           log.warn("{}: ignoring error '{}'.", getName(), e.getMessage());
         }
         timedOut = System.currentTimeMillis() >= start + TIMEOUT_SERVER_WAIT_MS;
+        if (!timedOut) {
+          waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
+          numTries++;
+        }
       } while (!timedOut);
       if (timedOut) {
         throw new RuntimeException(getName() + " timed out.");
@@ -125,13 +123,19 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
       return;
     }
     Set<String> missing = new HashSet<>(nodeNames);
+    String lastError = null;
     int numTries = 1;
     long start = System.currentTimeMillis();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       while (true) {
         try {
+          ListLiveTabletServersResponse response = client.listLiveTabletServers();
+          if (response.hasError()) {
+            // An error response comes with an empty list.
+            throw new RuntimeException(response.errorMessage());
+          }
           Set<String> liveHosts =
-              client.listLiveTabletServers().getTabletServers().stream()
+              response.getTabletServers().stream()
                   .map(server -> server.getPrivateAddress().getHost())
                   .collect(Collectors.toSet());
           missing.removeIf(name -> isLive(universe.getNode(name), liveHosts));
@@ -147,11 +151,15 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
         } catch (CancellationException e) {
           throw e;
         } catch (Exception e) {
+          lastError = e.getMessage();
           log.warn("{}: ignoring error '{}'.", getName(), e.getMessage());
         }
         if (System.currentTimeMillis() >= start + TIMEOUT_SERVER_WAIT_MS) {
           throw new RuntimeException(
-              getName() + " timed out waiting for the tservers on " + missing);
+              getName()
+                  + " timed out waiting for the tservers on "
+                  + missing
+                  + (lastError == null ? "" : "; last error: " + lastError));
         }
         waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
         numTries++;
