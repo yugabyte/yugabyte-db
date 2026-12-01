@@ -15,17 +15,25 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertGreaterThan;
+import static org.yb.AssertionWrappers.assertGreaterThanOrEqualTo;
 import static org.yb.AssertionWrappers.assertNotEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.net.URL;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Scanner;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.minicluster.MiniYBDaemon;
 import org.yb.util.BuildTypeUtil;
 import org.yb.util.SystemUtil;
 import org.yb.YBTestRunner;
@@ -132,7 +140,14 @@ public class TestYbPgStatActivity extends BasePgSQLTest {
       Row yb_heap_stats = getSingleRow(stmt, "SELECT * FROM yb_heap_stats()");
       for (int i = 0; i < N_YB_HEAP_STATS_COLUMNS; i++)
       {
-        if (shouldBeValid)
+        // yb_tcmalloc_release_after_statement returns free memory to the OS after every
+        // statement, so cached_free_memory can legitimately be 0.
+        if (shouldBeValid && yb_heap_stats.getColumnName(i).equals("cached_free_memory"))
+          assertGreaterThanOrEqualTo(String.format("Field %s of yb_heap_stats %s",
+                                                   yb_heap_stats.getColumnName(i),
+                                                   RETURNED_INVALID_VALUE),
+                                     yb_heap_stats.getLong(i).longValue(), 0L);
+        else if (shouldBeValid)
           assertGreaterThan(String.format("Field %s of yb_heap_stats %s",
                                         yb_heap_stats.getColumnName(i), RETURNED_INVALID_VALUE),
                             yb_heap_stats.getLong(i).longValue(), 0L);
@@ -343,6 +358,55 @@ public class TestYbPgStatActivity extends BasePgSQLTest {
       assertTrue(String.format(
           "the refresh's temp-table I/O should be counted (before %d, after %d)",
           before, after), after > before);
+    }
+  }
+
+  /*
+   * /rpcz reports each connection's database id and name, which pgstat_bestart_final() publishes
+   * once the backend has connected to its database.
+   */
+  @Test
+  public void testRpczReportsDatabaseName() throws Exception {
+    final String dbName = "rpcz_db";
+    final String appName = "rpcz_db_name_test";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE DATABASE " + dbName);
+    }
+
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+             .withTServer(0)
+             .withDatabase(dbName)
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SET application_name = '" + appName + "'");
+      ResultSet rs = stmt.executeQuery(
+          "SELECT oid FROM pg_database WHERE datname = current_database()");
+      assertTrue(rs.next());
+      long dbOid = rs.getLong(1);
+
+      int matches = 0;
+      for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
+        URL url = new URL(String.format("http://%s:%d/rpcz", ts.getLocalhostIP(),
+                                        ts.getPgsqlWebPort()));
+        try (Scanner scanner = new Scanner(url.openConnection().getInputStream())) {
+          JsonArray connections = JsonParser.parseString(scanner.useDelimiter("\\A").next())
+              .getAsJsonObject().getAsJsonArray("connections");
+          for (JsonElement element : connections) {
+            JsonObject entry = element.getAsJsonObject();
+            if (!appName.equals(entry.get("application_name").getAsString()))
+              continue;
+            matches++;
+            assertEquals(dbOid, entry.get("db_oid").getAsLong());
+            assertEquals(dbName, entry.get("db_name").getAsString());
+          }
+        }
+      }
+      assertEquals("expected exactly one /rpcz entry for " + appName, 1, matches);
+    } finally {
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute("DROP DATABASE " + dbName);
+      }
     }
   }
 

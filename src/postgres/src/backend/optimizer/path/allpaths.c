@@ -72,6 +72,7 @@
 #include "executor/ybExpr.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
+#include "nodes/print.h"
 #include "pg_yb_utils.h"
 #include <utils/rel.h>
 
@@ -153,7 +154,8 @@ static void generate_orderedappend_paths(PlannerInfo *root, RelOptInfo *rel,
 										 List *all_child_pathkeys);
 static Path *get_cheapest_parameterized_child_path(PlannerInfo *root,
 												   RelOptInfo *rel,
-												   Relids required_outer);
+												   Relids required_outer,
+												   Relids yb_batched_outer);
 static void accumulate_append_subpath(Path *path,
 									  List **subpaths,
 									  List **special_subpaths,
@@ -193,6 +195,10 @@ static bool targetIsInAllPartitionLists(TargetEntry *tle, Query *query);
 static pushdown_safe_type qual_is_pushdown_safe(Query *subquery, Index rti,
 												RestrictInfo *rinfo,
 												pushdown_safety_info *safetyInfo);
+static Oid	pushdown_var_grouping_eqop(Var *var, void *context);
+static Oid	subquery_column_grouping_eqop(Query *subquery, AttrNumber attno);
+static Oid	setop_column_grouping_eqop(Node *setop, AttrNumber attno);
+static bool setop_has_grouping(Node *setop);
 static void subquery_push_qual(Query *subquery,
 							   RangeTblEntry *rte, Index rti, Node *qual);
 static void recurse_push_qual(Node *setOp, Query *topquery,
@@ -202,6 +208,7 @@ static void remove_unused_subquery_outputs(Query *subquery, RelOptInfo *rel,
 
 /* YB declarations */
 static int	ybCmpRelOptInfo(const void *p1, const void *p2);
+static List *yb_add_batched_ppi(List *ppis, ParamPathInfo *ppi);
 
 
 /*
@@ -889,16 +896,6 @@ set_rel_consider_parallel(PlannerInfo *root, RelOptInfo *rel,
 		case RTE_RESULT:
 			/* RESULT RTEs, in themselves, are no problem. */
 			break;
-
-		case RTE_GRAPH_TABLE:
-
-			/*
-			 * Shouldn't happen since these are replaced by subquery RTEs when
-			 * rewriting queries.
-			 */
-			Assert(false);
-			return;
-
 		case RTE_GROUP:
 			/* Shouldn't happen; we're only considering baserels here. */
 			Assert(false);
@@ -1250,13 +1247,22 @@ set_append_rel_size(PlannerInfo *root, RelOptInfo *rel,
 		 * for the child.  This saves some effort while processing the child
 		 * rel, and it also avoids an implementation restriction in
 		 * adjust_appendrel_attrs (it can't apply nullingrels to a non-Var).
+		 *
+		 * clause_relids does not reflect references to this rel that appear
+		 * within PlaceHolderVars, but those are lateral references, so we
+		 * also skip quals that use any rel laterally referencing this rel.
+		 * This is safe since such quals are useless for the child: enforcing
+		 * one at a scan of this rel would require the scan to be
+		 * parameterized by a rel that laterally references this rel, which is
+		 * impossible since that rel needs this rel's output first.
 		 */
 		childrinfos = NIL;
 		foreach(lc, rel->joininfo)
 		{
 			RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
 
-			if (!bms_overlap(rinfo->clause_relids, rel->nulling_relids))
+			if (!bms_overlap(rinfo->clause_relids, rel->nulling_relids) &&
+				!bms_overlap(rinfo->clause_relids, rel->lateral_referencers))
 				childrinfos = lappend(childrinfos,
 									  adjust_appendrel_attrs(root,
 															 (Node *) rinfo,
@@ -1466,10 +1472,15 @@ set_append_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 		 * If set_append_rel_size() decided the parent appendrel was
 		 * parallel-unsafe at some point after visiting this child rel, we
 		 * need to propagate the unsafety marking down to the child, so that
-		 * we don't generate useless partial paths for it.
+		 * we don't generate useless partial paths for it.  Also, zap any
+		 * partial paths that already exist from places such as
+		 * set_subquery_pathlist().
 		 */
 		if (!rel->consider_parallel)
+		{
+			childrel->partial_pathlist = NIL;
 			childrel->consider_parallel = false;
+		}
 
 		/*
 		 * Compute the child's access paths.
@@ -1549,6 +1560,12 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 	List	   *all_child_outers = NIL;
 	ListCell   *l;
 	double		partial_rows = -1;
+
+	/* YB */
+	bool		yb_batched_appends = (yb_enable_base_scans_cost_model &&
+									  IS_SIMPLE_REL(rel) &&
+									  IS_PARTITIONED_REL(rel));
+	List	   *yb_all_child_batched_ppis = NIL;
 
 	/* If appropriate, consider parallel append */
 	parallel_append_valid = enable_parallel_append && rel->consider_parallel;
@@ -1733,6 +1750,15 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 											   childouter);
 				}
 			}
+
+			/*
+			 * YB: A path that batches outer rels has a parameterization of
+			 * its own; see the batched Append paths below.
+			 */
+			if (yb_batched_appends && YB_PATH_NEEDS_BATCHED_RELS(childpath))
+				yb_all_child_batched_ppis =
+					yb_add_batched_ppi(yb_all_child_batched_ppis,
+									   childpath->param_info);
 		}
 	}
 
@@ -1853,6 +1879,50 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 									 all_child_pathkeys);
 
 	/*
+	 * YB: The Append paths below take no batched child path, and a batched
+	 * nested loop needs an inner Append whose children all batch the same
+	 * outer rels.  So build Append paths for each batched parameterization
+	 * seen among the child rels here, the same way.  Build them first, so
+	 * that they precede unbatched ones of equal cost in the path queue, as
+	 * batched index paths do (see get_join_index_paths).  Only a partitioned
+	 * table or partition gets them, because create_append_path records the
+	 * batching only for one of those.
+	 */
+	foreach(l, yb_all_child_batched_ppis)
+	{
+		ParamPathInfo *ppi = (ParamPathInfo *) lfirst(l);
+		Relids		required_outer = ppi->ppi_req_outer;
+		Relids		batched_outer = ppi->yb_ppi_req_outer_batched;
+		ListCell   *lcr;
+		AppendPathInput batched = {0};
+		bool		batched_valid = true;
+
+		foreach(lcr, live_childrels)
+		{
+			RelOptInfo *childrel = (RelOptInfo *) lfirst(lcr);
+			Path	   *subpath = NULL;
+
+			if (childrel->pathlist != NIL)
+				subpath = get_cheapest_parameterized_child_path(root,
+																childrel,
+																required_outer,
+																batched_outer);
+			if (subpath == NULL)
+			{
+				batched_valid = false;
+				break;
+			}
+			accumulate_append_subpath(subpath, &batched.subpaths, NULL,
+									  &batched.child_append_relid_sets);
+		}
+
+		if (batched_valid)
+			add_path(rel, (Path *)
+					 create_append_path(root, rel, batched, NIL,
+										required_outer, 0, false, -1));
+	}
+
+	/*
 	 * Build Append paths for each parameterization seen among the child rels.
 	 * (This may look pretty expensive, but in most cases of practical
 	 * interest, the child rels will expose mostly the same parameterizations,
@@ -1887,7 +1957,8 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 
 			subpath = get_cheapest_parameterized_child_path(root,
 															childrel,
-															required_outer);
+															required_outer,
+															NULL);	/* YB */
 			if (subpath == NULL)
 			{
 				/* failed to make a suitable path for this child */
@@ -2284,10 +2355,14 @@ generate_orderedappend_paths(PlannerInfo *root, RelOptInfo *rel,
  *		parameterization.
  *
  * Returns NULL if unable to create such a path.
+ *
+ * YB: Under the cost-based optimizer, the path must also batch exactly the
+ * outer rels in yb_batched_outer, none if it is NULL.
  */
 static Path *
 get_cheapest_parameterized_child_path(PlannerInfo *root, RelOptInfo *rel,
-									  Relids required_outer)
+									  Relids required_outer,
+									  Relids yb_batched_outer)
 {
 	Path	   *cheapest;
 	ListCell   *lc;
@@ -2303,7 +2378,9 @@ get_cheapest_parameterized_child_path(PlannerInfo *root, RelOptInfo *rel,
 											  TOTAL_COST,
 											  false);
 	Assert(cheapest != NULL);
-	if (bms_equal(PATH_REQ_OUTER(cheapest), required_outer))
+	if (bms_equal(PATH_REQ_OUTER(cheapest), required_outer) &&
+		(!yb_enable_base_scans_cost_model ||
+		 bms_equal(YB_PATH_REQ_OUTER_BATCHED(cheapest), yb_batched_outer)))
 		return cheapest;
 
 	/*
@@ -2323,6 +2400,11 @@ get_cheapest_parameterized_child_path(PlannerInfo *root, RelOptInfo *rel,
 		if (!bms_is_subset(PATH_REQ_OUTER(path), required_outer))
 			continue;
 
+		/* YB: Nor if its batching differs */
+		if (yb_enable_base_scans_cost_model &&
+			!bms_equal(YB_PATH_REQ_OUTER_BATCHED(path), yb_batched_outer))
+			continue;
+
 		/*
 		 * Reparameterization can only increase the path's cost, so if it's
 		 * already more expensive than the current cheapest, forget it.
@@ -2334,6 +2416,13 @@ get_cheapest_parameterized_child_path(PlannerInfo *root, RelOptInfo *rel,
 		/* Reparameterize if needed, then recheck cost */
 		if (!bms_equal(PATH_REQ_OUTER(path), required_outer))
 		{
+			/*
+			 * YB: Skip a path that batches yb_batched_outer, because
+			 * reparameterize_path would give it an unbatched ParamPathInfo.
+			 */
+			if (yb_batched_outer != NULL)
+				continue;
+
 			path = reparameterize_path(root, path, required_outer, 1.0);
 			if (path == NULL)
 				continue;		/* failed to reparameterize this one */
@@ -3701,6 +3790,10 @@ generate_grouped_paths(PlannerInfo *root, RelOptInfo *grouped_rel,
 		group_pathkeys =
 			make_pathkeys_for_sortclauses(root, agg_info->group_clauses,
 										  top_group_tlist);
+
+		/* The ECs just made for extra grouping keys lack child members */
+		if (IS_OTHER_REL(rel))
+			add_child_rel_pathkey_equivalences(root, rel, group_pathkeys);
 	}
 
 	/*
@@ -4057,7 +4150,8 @@ make_rel_from_joinlist(PlannerInfo *root, List *joinlist)
 		 * using a plugin, GEQO, or the regular join search code.
 		 *
 		 * We put the initial_rels list into a PlannerInfo field because
-		 * has_legal_joinclause() needs to look at it (ugly :-().
+		 * has_legal_joinclause() and join_is_legal() need to look at it (ugly
+		 * :-().
 		 */
 		root->initial_rels = initial_rels;
 
@@ -4227,16 +4321,22 @@ standard_join_search(PlannerInfo *root, int levels_needed, List *initial_rels)
 				Assert(IS_JOIN_REL(ybRel));
 
 				/*
-				 * Assuming that only join paths exist in the space
-				 * of enumerated joins.
+				 * Assuming that only join paths, possibly under a Gather or
+				 * Gather Merge, exist in the space of enumerated joins,
+				 * except for joins proven empty, whose only path is a dummy
+				 * AppendPath.
 				 */
 				switch (ybRel->cheapest_total_path->type)
 				{
 					case T_NestPath:
 					case T_MergePath:
 					case T_HashPath:
+					case T_GatherPath:
+					case T_GatherMergePath:
 						break;
 					default:
+						if (IS_DUMMY_REL(ybRel))
+							break;
 						ereport(ERROR,
 								(errmsg("expected a join path (%u)",
 										ybRel->cheapest_total_path->ybUniqueId)));
@@ -4638,7 +4738,7 @@ check_output_expressions(Query *subquery, pushdown_safety_info *safetyInfo)
 		/* If subquery uses window functions, check point 4 */
 		if (subquery->hasWindowFuncs &&
 			(safetyInfo->unsafeFlags[tle->resno] &
-			 UNSAFE_NOTIN_DISTINCTON_CLAUSE) == 0 &&
+			 UNSAFE_NOTIN_PARTITIONBY_CLAUSE) == 0 &&
 			!targetIsInAllPartitionLists(tle, subquery))
 		{
 			/* not present in all PARTITION BY clauses, so mark it unsafe */
@@ -4740,6 +4840,16 @@ targetIsInAllPartitionLists(TargetEntry *tle, Query *query)
  *
  * 5. rinfo's clause must not refer to any subquery output columns that were
  * found to be unsafe to reference by subquery_is_pushdown_safe().
+ *
+ * 6. If the subquery has a grouping layer (DISTINCT, DISTINCT ON, window
+ * PARTITION BY, or a set operation that groups rows by equality), rinfo's
+ * clause must not apply a different equivalence relation to a grouping column
+ * than the grouping uses; otherwise it would distinguish rows the grouping
+ * considers equal, and pushing such a clause past the grouping would drop
+ * members of a group and change which row becomes the group's representative
+ * (or, for window functions, change per-partition values such as ranks and
+ * counts).  See expression_has_grouping_conflict for the kinds of conflict
+ * detected.
  */
 static pushdown_safe_type
 qual_is_pushdown_safe(Query *subquery, Index rti, RestrictInfo *rinfo,
@@ -4836,7 +4946,172 @@ qual_is_pushdown_safe(Query *subquery, Index rti, RestrictInfo *rinfo,
 
 	list_free(vars);
 
+	/* Check point 6 */
+	if (safe == PUSHDOWN_SAFE &&
+		(subquery->hasWindowFuncs ||
+		 subquery->distinctClause != NIL ||
+		 (subquery->setOperations != NULL &&
+		  setop_has_grouping(subquery->setOperations))))
+	{
+		if (expression_has_grouping_conflict(qual, pushdown_var_grouping_eqop,
+											 subquery))
+			safe = PUSHDOWN_UNSAFE;
+	}
+
 	return safe;
+}
+
+/*
+ * pushdown_var_grouping_eqop
+ *		grouping_eqop_callback for qual_is_pushdown_safe.
+ *
+ * Returns the grouping equality operator for 'var' if it references a subquery
+ * output column that participates in the subquery's grouping layer; InvalidOid
+ * otherwise.
+ *
+ * 'context' is the subquery Query whose pushdown safety we're checking.
+ */
+static Oid
+pushdown_var_grouping_eqop(Var *var, void *context)
+{
+	Query	   *subquery = (Query *) context;
+	Oid			eqop;
+
+	if (var->varlevelsup != 0)
+		return InvalidOid;
+
+	eqop = subquery_column_grouping_eqop(subquery, var->varattno);
+
+	/*
+	 * qual_is_pushdown_safe ensures any level-0 subquery Var that reaches us
+	 * references a grouping column.
+	 */
+	Assert(OidIsValid(eqop));
+
+	return eqop;
+}
+
+/*
+ * subquery_column_grouping_eqop
+ *		Return the equality operator that the subquery uses to group rows on
+ *		the given output column, or InvalidOid if the column doesn't
+ *		participate in any grouping mechanism.
+ *
+ * A subquery output column is grouping-relevant if it appears in
+ * subquery->distinctClause (covering both DISTINCT and DISTINCT ON), in every
+ * window's PARTITION BY clause, or is grouped by some node in a set-operation
+ * tree.  In all of these cases the parser builds the SortGroupClause with the
+ * column's type-default equality operator via get_sort_group_operators, so any
+ * matching SortGroupClause carries the correct eqop.
+ */
+static Oid
+subquery_column_grouping_eqop(Query *subquery, AttrNumber attno)
+{
+	TargetEntry *tle;
+	ListCell   *lc;
+
+	if (attno <= 0 || attno > list_length(subquery->targetList))
+		return InvalidOid;
+
+	tle = list_nth_node(TargetEntry, subquery->targetList, attno - 1);
+
+	/* DISTINCT or DISTINCT ON */
+	foreach(lc, subquery->distinctClause)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+
+		if (sgc->tleSortGroupRef == tle->ressortgroupref)
+			return sgc->eqop;
+	}
+
+	/* Window function PARTITION BY: must appear in every window's list. */
+	if (subquery->hasWindowFuncs && subquery->windowClause != NIL)
+	{
+		Oid			eqop = InvalidOid;
+
+		foreach(lc, subquery->windowClause)
+		{
+			WindowClause *wc = (WindowClause *) lfirst(lc);
+			ListCell   *lc2;
+
+			foreach(lc2, wc->partitionClause)
+			{
+				SortGroupClause *sgc = lfirst_node(SortGroupClause, lc2);
+
+				if (sgc->tleSortGroupRef == tle->ressortgroupref)
+					break;
+			}
+			if (lc2 == NULL)
+				break;			/* not present in this window's list */
+			eqop = lfirst_node(SortGroupClause, lc2)->eqop;
+		}
+		if (lc == NULL)
+			return eqop;		/* matched in every window */
+	}
+
+	/* Set operation */
+	if (subquery->setOperations != NULL)
+		return setop_column_grouping_eqop(subquery->setOperations, attno);
+
+	return InvalidOid;
+}
+
+/*
+ * setop_column_grouping_eqop
+ *		Recursively search a SetOperationStmt tree for any node that groups
+ *		rows by equality, and return the equality operator used for the given
+ *		output column.  Returns InvalidOid if no node in the tree groups (i.e.,
+ *		an entirely-UNION-ALL tree).
+ *
+ * For any set operation other than UNION ALL, groupClauses is a positional
+ * list of SortGroupClauses, with element N-1 corresponding to output column N
+ * (see makeSortGroupClauseForSetOp).
+ */
+static Oid
+setop_column_grouping_eqop(Node *setop, AttrNumber attno)
+{
+	SetOperationStmt *op;
+	Oid			eqop;
+
+	if (setop == NULL || !IsA(setop, SetOperationStmt))
+		return InvalidOid;
+
+	op = (SetOperationStmt *) setop;
+
+	if (op->groupClauses != NIL &&
+		attno >= 1 && attno <= list_length(op->groupClauses))
+	{
+		SortGroupClause *sgc = list_nth_node(SortGroupClause,
+											 op->groupClauses, attno - 1);
+
+		return sgc->eqop;
+	}
+
+	/* Recurse into children to find any inner grouping */
+	eqop = setop_column_grouping_eqop(op->larg, attno);
+	if (OidIsValid(eqop))
+		return eqop;
+	return setop_column_grouping_eqop(op->rarg, attno);
+}
+
+/*
+ * setop_has_grouping
+ *		Return true if any node in the SetOperationStmt tree groups rows by
+ *		equality (i.e., has non-NIL groupClauses).
+ */
+static bool
+setop_has_grouping(Node *setop)
+{
+	SetOperationStmt *op;
+
+	if (setop == NULL || !IsA(setop, SetOperationStmt))
+		return false;
+
+	op = (SetOperationStmt *) setop;
+	if (op->groupClauses != NIL)
+		return true;
+
+	return setop_has_grouping(op->larg) || setop_has_grouping(op->rarg);
 }
 
 /*
@@ -5956,6 +6231,14 @@ ybTracePath(PlannerInfo *root, Path *path, char *msg)
 
 		appendStringInfoSpaces(&buf, 4);
 		appendStringInfo(&buf, "index name : %s\n", indexName);
+
+		if (indexPath->yb_index_path_info.merge_scan_info != NULL)
+		{
+			char *dump = nodeToString(indexPath->yb_index_path_info.merge_scan_info);
+			char *pretty = pretty_format_node_dump(dump);
+			appendStringInfoSpaces(&buf, 4);
+			appendStringInfo(&buf, "YbMergeScanInfo: merge_scan_info=%s\n", pretty);
+		}
 	}
 
 	appendStringInfoSpaces(&buf, 4);
@@ -6035,3 +6318,26 @@ ybTraceCheapestPaths(RelOptInfo *rel, char *msg)
 
 #undef YB_UID_STR_WRITE
 #undef YB_UID_STR
+
+/*
+ * yb_add_batched_ppi
+ *		Add ppi to ppis unless ppis already has one with the same outer rels
+ *		and batched outer rels.
+ */
+static List *
+yb_add_batched_ppi(List *ppis, ParamPathInfo *ppi)
+{
+	ListCell   *lc;
+
+	foreach(lc, ppis)
+	{
+		ParamPathInfo *existing = (ParamPathInfo *) lfirst(lc);
+
+		if (bms_equal(existing->ppi_req_outer, ppi->ppi_req_outer) &&
+			bms_equal(existing->yb_ppi_req_outer_batched,
+					  ppi->yb_ppi_req_outer_batched))
+			return ppis;
+	}
+
+	return lappend(ppis, ppi);
+}

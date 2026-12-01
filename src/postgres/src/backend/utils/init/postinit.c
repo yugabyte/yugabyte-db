@@ -105,9 +105,15 @@
 /* has this backend called EmitConnectionWarnings()? */
 static bool ConnectionWarningsEmitted;
 
-/* content of warnings to send via EmitConnectionWarnings() */
-static List *ConnectionWarningMessages;
-static List *ConnectionWarningDetails;
+typedef struct ConnectionWarning
+{
+	char	   *message;
+	char	   *detail;
+	ConnectionWarningFilter filter;
+} ConnectionWarning;
+
+/* warnings to send via EmitConnectionWarnings() */
+static List *ConnectionWarnings;
 
 static HeapTuple GetDatabaseTuple(const char *dbname);
 static HeapTuple GetDatabaseTupleByOid(Oid dboid);
@@ -127,6 +133,7 @@ static void process_settings(Oid databaseid, Oid roleid);
 static void EmitConnectionWarnings(void);
 
 /* YB functions */
+static void YbEmitAuthPassthroughConnectionWarnings(void);
 static void YbPresetDatabaseCollation(HeapTuple tuple);
 static void YbEnableStartupClientConnectionCheck(void);
 static void YbDisableStartupClientConnectionCheck(void);
@@ -756,11 +763,12 @@ CheckMyDatabase(const char *name, bool am_superuser, bool override_allow_connect
 	datum = SysCacheGetAttrNotNull(DATABASEOID, tup, Anum_pg_database_datctype);
 	ctype = TextDatumGetCString(datum);
 
-	/*
-	 * Historically, we set LC_COLLATE from datcollate, as well. That's no
-	 * longer necessary because all collation behavior is handled through
-	 * pg_locale_t.
-	 */
+	if (pg_perm_setlocale(LC_COLLATE, collate) == NULL)
+		ereport(FATAL,
+				(errmsg("database locale is incompatible with operating system"),
+				 errdetail("The database was initialized with LC_COLLATE \"%s\", "
+						   " which is not recognized by setlocale().", collate),
+				 errhint("Recreate the database with another locale or install the missing locale.")));
 
 	if (pg_perm_setlocale(LC_CTYPE, ctype) == NULL)
 		ereport(FATAL,
@@ -992,9 +1000,6 @@ BaseInit(void)
 	/* Initialize lock manager's local structs */
 	InitLockManagerAccess();
 
-	/* Initialize logical info WAL logging state */
-	InitializeProcessXLogLogicalInfo();
-
 	/*
 	 * Initialize replication slots after pgstat. The exit hook might need to
 	 * drop ephemeral slots, which in turn triggers stats reporting.
@@ -1105,24 +1110,6 @@ InitPostgresImpl(const char *in_dbname, Oid dboid,
 	ProcSignalInit(MyCancelKey, MyCancelKeyLength);
 
 	/*
-	 * Initialize a local cache of the data_checksum_version, to be updated by
-	 * the procsignal-based barriers.
-	 *
-	 * This intentionally happens after initializing the procsignal, otherwise
-	 * we might miss a state change. This means we can get a barrier for the
-	 * state we've just initialized.
-	 *
-	 * The postmaster (which is what gets forked into the new child process)
-	 * does not handle barriers, therefore it may not have the current value
-	 * of LocalDataChecksumVersion value (it'll have the value read from the
-	 * control file, which may be arbitrarily old).
-	 *
-	 * NB: Even if the postmaster handled barriers, the value might still be
-	 * stale, as it might have changed after this process forked.
-	 */
-	InitLocalDataChecksumState();
-
-	/*
 	 * Also set up timeout handlers needed for backend operation.  We need
 	 * these in every case except bootstrap.
 	 */
@@ -1170,6 +1157,16 @@ InitPostgresImpl(const char *in_dbname, Oid dboid,
 		before_shmem_exit(pgstat_before_server_shutdown, 0);
 		before_shmem_exit(ShutdownXLOG, 0);
 	}
+
+	/*
+	 * Initialize the process-local logical info WAL logging state.
+	 *
+	 * This must be called after ProcSignalInit() so that the process can
+	 * participate in procsignal-based barriers that update this state.
+	 * Furthermore, in !IsUnderPostmaster cases, this must occur after
+	 * StartupXLOG() where the shared state is first established.
+	 */
+	InitializeProcessXLogLogicalInfo();
 
 	/*
 	 * Initialize the relation cache and the system catalog caches.  Note that
@@ -1260,7 +1257,7 @@ InitPostgresImpl(const char *in_dbname, Oid dboid,
 			YBCStartSysTablePrefetching(Template1DbOid,
 										catalog_version,
 										YB_YQL_PREFETCHER_TRUST_CACHE_AUTH,
-										YbAuthPrefetchKind());
+										YbAuthPrefetchKind(), false, false);
 		}
 		else
 			YBCStartSysTablePrefetchingNoCache(YbAuthPrefetchKind());
@@ -1376,7 +1373,7 @@ InitPostgresImpl(const char *in_dbname, Oid dboid,
 					 errhint("You should immediately run CREATE USER \"%s\" SUPERUSER;.",
 							 username != NULL ? username : "postgres")));
 	}
-	else if (AmBackgroundWorkerProcess() || AmDataChecksumsWorkerProcess())
+	else if (AmBackgroundWorkerProcess())
 	{
 		if (username == NULL && !OidIsValid(useroid))
 		{
@@ -2043,7 +2040,16 @@ YbAuthPassthroughSetupGUCAndReport(Oid dboid)
 	 * to do here since this is what sets the GUC values sent to the client.
 	 */
 	if (MyProcPort != NULL)
+	{
 		process_startup_options(MyProcPort, superuser_arg(GetSessionUserId()));
+
+		/*
+		 * A reserved name in "options" has failed this logical connection,
+		 * see process_postgres_switches().
+		 */
+		if (MyProcPort->yb_has_auth_passthrough_finished)
+			return;
+	}
 
 	if (YBIsDBLogicalClientVersionMode())
 	{
@@ -2063,6 +2069,8 @@ YbAuthPassthroughSetupGUCAndReport(Oid dboid)
 
 	/* Process pg_db_role_setting options */
 	process_settings(dboid, GetSessionUserId());
+
+	YbEmitAuthPassthroughConnectionWarnings();
 
 	BeginReportingGUCOptions();
 }
@@ -2303,26 +2311,38 @@ ThereIsAtLeastOneRole(void)
 
 /*
  * Stores a warning message to be sent later via EmitConnectionWarnings().
- * Both msg and detail must be non-NULL.
+ * Both msg and detail must be non-NULL.  If filter is non-NULL, it is called
+ * just before the warning is emitted, after startup and role/database settings
+ * have been applied.
  *
- * NB: Caller should ensure the strings are allocated in a long-lived context
- * like TopMemoryContext.
+ * NB: Caller should ensure the strings are palloc'd in a long-lived context
+ * like TopMemoryContext.  This function takes ownership of the strings, which
+ * will be pfree'd in EmitConnectionWarnings().
  */
 void
-StoreConnectionWarning(char *msg, char *detail)
+StoreConnectionWarning(char *msg, char *detail, ConnectionWarningFilter filter)
 {
 	MemoryContext oldcontext;
+	ConnectionWarning *warning;
 
 	Assert(msg);
 	Assert(detail);
 
-	if (ConnectionWarningsEmitted)
+	/*
+	 * YB: a Connection Manager control backend authenticates a new client
+	 * after its own startup emitted its warnings.
+	 * YbEmitAuthPassthroughConnectionWarnings() sends those.
+	 */
+	if (ConnectionWarningsEmitted && !YbIsAuthPassthroughInProgress(MyProcPort))
 		elog(ERROR, "StoreConnectionWarning() called after EmitConnectionWarnings()");
 
 	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
 
-	ConnectionWarningMessages = lappend(ConnectionWarningMessages, msg);
-	ConnectionWarningDetails = lappend(ConnectionWarningDetails, detail);
+	warning = palloc_object(ConnectionWarning);
+	warning->message = msg;
+	warning->detail = detail;
+	warning->filter = filter;
+	ConnectionWarnings = lappend(ConnectionWarnings, warning);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -2336,22 +2356,60 @@ StoreConnectionWarning(char *msg, char *detail)
 static void
 EmitConnectionWarnings(void)
 {
-	ListCell   *lc_msg;
-	ListCell   *lc_detail;
-
 	if (ConnectionWarningsEmitted)
 		elog(ERROR, "EmitConnectionWarnings() called more than once");
 	else
 		ConnectionWarningsEmitted = true;
 
-	forboth(lc_msg, ConnectionWarningMessages,
-			lc_detail, ConnectionWarningDetails)
+	foreach_ptr(ConnectionWarning, warning, ConnectionWarnings)
 	{
-		ereport(WARNING,
-				(errmsg("%s", (char *) lfirst(lc_msg)),
-				 errdetail("%s", (char *) lfirst(lc_detail))));
+		if (warning->filter == NULL || warning->filter())
+			ereport(WARNING,
+					(errmsg("%s", warning->message),
+					 errdetail("%s", warning->detail)));
+
+		pfree(warning->message);
+		pfree(warning->detail);
+		pfree(warning);
 	}
 
-	list_free_deep(ConnectionWarningMessages);
-	list_free_deep(ConnectionWarningDetails);
+	list_free(ConnectionWarnings);
+	ConnectionWarnings = NIL;
+}
+
+/*
+ * YB: drop warnings queued by an earlier auth passthrough request on this
+ * control backend, e.g. one whose authentication failed.
+ */
+void
+YbResetAuthPassthroughConnectionWarnings(void)
+{
+	foreach_ptr(ConnectionWarning, warning, ConnectionWarnings)
+	{
+		pfree(warning->message);
+		pfree(warning->detail);
+		pfree(warning);
+	}
+
+	list_free(ConnectionWarnings);
+	ConnectionWarnings = NIL;
+}
+
+/*
+ * YB: the auth passthrough counterpart of EmitConnectionWarnings(), sent to
+ * the client that was just authenticated. Unlike EmitConnectionWarnings(),
+ * this runs once per authenticated client.
+ */
+static void
+YbEmitAuthPassthroughConnectionWarnings(void)
+{
+	foreach_ptr(ConnectionWarning, warning, ConnectionWarnings)
+	{
+		if (warning->filter == NULL || warning->filter())
+			ereport(WARNING,
+					(errmsg("%s", warning->message),
+					 errdetail("%s", warning->detail)));
+	}
+
+	YbResetAuthPassthroughConnectionWarnings();
 }

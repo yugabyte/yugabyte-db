@@ -20,6 +20,7 @@
 #include "access/gist.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/reloptions.h"
 #include "access/sysattr.h"
 #include "access/tableam.h"
@@ -73,11 +74,13 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "access/transam.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_yb_tablegroup_d.h"
 #include "catalog/yb_catalog_version.h"
+#include "catalog/yb_type.h"
 #include "commands/progress.h"
 #include "commands/trigger.h"
 #include "commands/yb_tablegroup.h"
@@ -126,6 +129,8 @@ static Oid	ReindexTable(const ReindexStmt *stmt, const ReindexParams *params,
 static void ReindexMultipleTables(const ReindexStmt *stmt,
 								  const ReindexParams *params);
 static void reindex_error_callback(void *arg);
+static List *ReindexPinRelations(const List *relationLocks);
+static void ReindexUnpinRelations(List *relations);
 static void ReindexPartitions(const ReindexStmt *stmt, Oid relid,
 							  const ReindexParams *params, bool isTopLevel);
 static void ReindexMultipleInternal(const ReindexStmt *stmt, const List *relids,
@@ -141,6 +146,16 @@ static void YbWaitForBackendsCatalogVersion(bool error_on_timeout);
 static void YbWaitForLockersOrBackendsCatalogVersion(LOCKTAG *heaplocktag,
 													 LOCKMODE lockmode);
 static void YbDefineIndexHelper(Oid relationId, Oid indexRelationId, Oid databaseId);
+static bool YbIndexReuseIsSafe(Relation irel, Oid heapRelid,
+							   IndexInfo *newIndexInfo, Oid *newClassObjectId,
+							   Node *newWhereClause);
+static bool YbChildIndexesMatch(Relation rootIrel, TupleDesc rootHeapDesc);
+
+/* Defined in publicationcmds.c. */
+extern bool YbIsSimpleRowFilterExpr(Node *node);
+
+static void YbCheckDerivedNameHeldByInvalidIndex(const char *relname,
+												 Oid namespaceid);
 
 /*
  * callback argument type for RangeVarCallbackForReindexIndex()
@@ -198,13 +213,19 @@ typedef struct ReindexErrorInfo
  *
  * We do not yet implement a test to verify compatibility of expression
  * columns or predicates, so assume any such index is incompatible.
+ *
+ * YB: For a YB secondary index, reusability of expressions and predicates are
+ * assessed by YbIndexReuseIsSafe.
+ * Reusability is gated by the GUC yb_alter_type_reuse_expr_and_partial_indexes.
+ * 'yb_where_clause' is the transformed predicate of the prospective index.
  */
 bool
 CheckIndexCompatible(Oid oldId,
 					 const char *accessMethodName,
 					 const List *attributeList,
 					 const List *exclusionOpNames,
-					 bool isWithoutOverlaps)
+					 bool isWithoutOverlaps,
+					 Node *yb_where_clause)
 {
 	bool		isconstraint;
 	Oid		   *typeIds;
@@ -288,6 +309,13 @@ CheckIndexCompatible(Oid oldId,
 		elog(ERROR, "cache lookup failed for index %u", oldId);
 	indexForm = (Form_pg_index) GETSTRUCT(tuple);
 
+	/* YB: Carved out from the expression index check below to keep the code flow simple. */
+	if (!indexForm->indisvalid)
+	{
+		ReleaseSysCache(tuple);
+		return false;
+	}
+
 	/*
 	 * We don't assess expressions or predicates; assume incompatibility.
 	 * Also, if the index is invalid for any reason, treat it as incompatible.
@@ -296,8 +324,20 @@ CheckIndexCompatible(Oid oldId,
 		  heap_attisnull(tuple, Anum_pg_index_indexprs, NULL) &&
 		  indexForm->indisvalid))
 	{
-		ReleaseSysCache(tuple);
-		return false;
+		/*
+		 * YB: expressions and predicates of YB secondary indexes are assessed
+		 * by YbIndexReuseIsSafe below.
+		 */
+
+		/* YB: a primary key cannot have expressions or a predicate. */
+		Assert(!indexForm->indisprimary);
+
+		/* YB: Skip further checks for temp table or if the flag is not enabled. */
+		if (!yb_alter_type_reuse_expr_and_partial_indexes || !IsYBRelationById(oldId))
+		{
+			ReleaseSysCache(tuple);
+			return false;
+		}						/* YB */
 	}
 
 	/* Any change in operator class or collation breaks compatibility. */
@@ -372,6 +412,11 @@ CheckIndexCompatible(Oid oldId,
 			}
 		}
 	}
+
+	/* YB */
+	if (ret)
+		ret = YbIndexReuseIsSafe(irel, relationId, indexInfo, opclassIds,
+								 yb_where_clause);
 
 	index_close(irel, NoLock);
 	return ret;
@@ -627,7 +672,8 @@ DefineIndex(ParseState *pstate,
 	bool		is_colocated = false;
 	bool		yb_skip_index_creation;
 	/* Use PG catalog snapshot for catalog reads */
-	const bool 	yb_should_run_in_autonomous_transaction = YBCIsLegacyModeForCatalogOps();
+	const bool 	yb_should_run_in_autonomous_transaction =
+		!YBCUsingObjectLocksGloballyForCurrentTxn();
 
 	root_save_nestlevel = NewGUCNestLevel();
 
@@ -1138,7 +1184,7 @@ DefineIndex(ParseState *pstate,
 
 		bool		is_colocated_via_database = is_colocated && MyDatabaseColocated;
 		bool		is_colocated_tables_with_tablespace_enabled =
-			*YBCGetGFlags()->ysql_enable_colocated_tables_with_tablespaces;
+			yb_enable_colocated_tables_with_tablespaces;
 
 		/*
 		 * A copartitioned index (e.g. a ybhnsw vector index) stores its rows
@@ -1505,6 +1551,22 @@ DefineIndex(ParseState *pstate,
 					  amcanorder, stmt->isconstraint, stmt->iswithoutoverlaps,
 					  root_save_userid, root_save_sec_context,
 					  &root_save_nestlevel);
+
+	/*
+	 * The below call to index_create() creates the dependencies on types.  We
+	 * are responsible for checking USAGE.
+	 */
+	if (check_rights)
+	{
+		if (indexInfo->ii_Expressions)
+			CheckUsageOnTypesInSingleRelExpr((Node *) indexInfo->ii_Expressions,
+											 tableId,
+											 root_save_userid);
+		if (indexInfo->ii_Predicate)
+			CheckUsageOnTypesInSingleRelExpr((Node *) indexInfo->ii_Predicate,
+											 tableId,
+											 root_save_userid);
+	}
 
 	/*
 	 * Extra checks when creating a PRIMARY KEY index.
@@ -2043,6 +2105,9 @@ DefineIndex(ParseState *pstate,
 							}
 						}
 
+						/* YB: xCluster source cannot adopt an invalid index. */
+						YbCheckAttachedIndexIsValid(cldidx);
+
 						/* Attach index to parent and we're done. */
 						IndexSetParentIndex(cldidx, indexRelationId);
 						if (createdConstraintId != InvalidOid)
@@ -2440,7 +2505,7 @@ DefineIndex(ParseState *pstate,
 		volatile bool yb_type_changed = false;
 		PG_TRY();
 		{
-			if (!YBCIsLegacyModeForCatalogOps() &&
+			if (YBCUsingObjectLocksGloballyForCurrentTxn() &&
 				GetCurrentTransactionNestLevel() == 1 &&
 				YbGetTriggerDepth() == 0)
 			{
@@ -2467,7 +2532,8 @@ DefineIndex(ParseState *pstate,
 			 * WaitForBackendsCatalogVersion. Hence this additional phase
 			 * isn't necessary on the target.
 			 */
-			if (YBCIsObjectLockingEnabled() && !yb_xcluster_automatic_mode_target_ddl)
+			if (YBCUsingObjectLocksGloballyForCurrentTxn() &&
+				!yb_xcluster_automatic_mode_target_ddl)
 			{
 				/*
 				 * YB: Invalidate the relcache for the parent table as backfill
@@ -2567,7 +2633,8 @@ YbDefineIndexHelper(Oid relationId,
 					Oid databaseId)
 {
 	LOCKTAG		heaplocktag;
-	bool		yb_should_run_in_autonomous_transaction = YBCIsLegacyModeForCatalogOps();
+	bool		yb_should_run_in_autonomous_transaction =
+		!YBCUsingObjectLocksGloballyForCurrentTxn();
 
 	SET_LOCKTAG_RELATION(heaplocktag, MyDatabaseId, relationId);
 
@@ -2780,6 +2847,44 @@ YbCheckCollationRestrictions(Oid attcollation, Oid opclassoid)
 						opclassname, collname),
 				 errhint("Use the COLLATE clause to set \"C\" collation explicitly.")));
 		ReleaseSysCache(collationtup);
+	}
+	ReleaseSysCache(classtup);
+}
+
+/*
+ * YbCheckOpClassInputType
+ *		An lsm key is stored in the encoding of the column type, so DocDB orders
+ *		and compares it as the column type's default lsm operator class would.
+ * Disallow an operator class if its input type and the column type have
+ * different default lsm operator classes, such as bpchar_ops on a text column
+ * or oid_ops on an int4 column. A type that cannot be an lsm key keeps its
+ * existing "not yet supported" error.
+ */
+static void
+YbCheckOpClassInputType(Oid atttype, Oid opclassoid)
+{
+	HeapTuple	classtup;
+	Form_pg_opclass classform;
+
+	classtup = SearchSysCache1(CLAOID, ObjectIdGetDatum(opclassoid));
+	if (!HeapTupleIsValid(classtup))
+		elog(ERROR, "cache lookup failed for operator class %u", opclassoid);
+	classform = (Form_pg_opclass) GETSTRUCT(classtup);
+	if (classform->opcintype != getBaseType(atttype) &&
+		GetDefaultOpClass(atttype, LSM_AM_OID) !=
+		GetDefaultOpClass(classform->opcintype, LSM_AM_OID) &&
+		YbDataTypeIsValidForKey(atttype))
+	{
+		/* Print bpchar, not "character", which means char(1) in a cast. */
+		char	   *opctypename = format_type_extended(classform->opcintype, -1,
+													   FORMAT_TYPE_TYPEMOD_GIVEN);
+
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("could not use operator class \"%s\" with column type %s",
+						NameStr(classform->opcname), format_type_be(atttype)),
+				 errhint("Use a column or an index expression of type %s instead.",
+						 opctypename)));
 	}
 	ReleaseSysCache(classtup);
 }
@@ -3120,6 +3225,16 @@ ComputeIndexAttrs(ParseState *pstate,
 		 */
 		if (IsYugaByteEnabled() && YBIsCollationValidNonC(attcollation))
 			YbCheckCollationRestrictions(attcollation, opclassOids[attn]);
+
+		/*
+		 * YB: binary upgrade and restore recreate indexes that already hold
+		 * data, and an xCluster target replays DDL its source already ran, so
+		 * do not reject those.
+		 */
+		if (IsYugaByteEnabled() && accessMethodId == LSM_AM_OID &&
+			!IsBinaryUpgrade && !yb_binary_restore &&
+			!yb_xcluster_automatic_mode_target_ddl)
+			YbCheckOpClassInputType(atttype, opclassOids[attn]);
 
 		if (OidIsValid(ddl_userid))
 		{
@@ -3728,6 +3843,9 @@ ChooseRelationName(const char *name1, const char *name2,
 				!ConstraintNameExists(relname, namespaceid))
 				break;
 		}
+
+		/* YB: an xCluster source must not skip a name the target would use. */
+		YbCheckDerivedNameHeldByInvalidIndex(relname, namespaceid);
 
 		/* found a conflict, so try a new name component */
 		pfree(relname);
@@ -4677,6 +4795,47 @@ ReindexMultipleInternal(const ReindexStmt *stmt, const List *relids, const Reind
 
 
 /*
+ * ReindexPinRelations
+ *
+ * Pin the relations listed in "relationLocks".  Session locks do not conflict
+ * with their own holder, hence this protects the relations reindexed from
+ * concurrent activity happening within the REINDEX itself.
+ */
+static List *
+ReindexPinRelations(const List *relationLocks)
+{
+	List	   *relations = NIL;
+	ListCell   *lc;
+
+	foreach(lc, relationLocks)
+	{
+		LockRelId  *lockrelid = (LockRelId *) lfirst(lc);
+
+		/* session lock already held on this relation, NoLock is fine */
+		relations = lappend(relations,
+							relation_open(lockrelid->relId, NoLock));
+	}
+
+	return relations;
+}
+
+/*
+ * ReindexUnpinRelations
+ *
+ * Close the relations opened by ReindexPinRelations().
+ */
+static void
+ReindexUnpinRelations(List *relations)
+{
+	ListCell   *lc;
+
+	foreach(lc, relations)
+		relation_close((Relation) lfirst(lc), NoLock);
+
+	list_free(relations);
+}
+
+/*
  * ReindexRelationConcurrently - process REINDEX CONCURRENTLY for given
  * relation OID
  *
@@ -5229,6 +5388,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 	foreach(lc, newIndexIds)
 	{
 		ReindexIndexInfo *newidx = lfirst(lc);
+		List	   *pinnedRels;
 
 		/* Start new transaction for this index's concurrent build */
 		StartTransactionCommand();
@@ -5258,12 +5418,22 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		progress_vals[3] = newidx->amId;
 		pgstat_progress_update_multi_param(4, progress_index, progress_vals);
 
+		/*
+		 * Index expressions and predicates are evaluated below, so pin the
+		 * relations.
+		 */
+		pinnedRels = ReindexPinRelations(relationLocks);
+
 		/* Perform concurrent build of new index */
 		index_concurrently_build(newidx->tableId, newidx->indexId);
+
+		ReindexUnpinRelations(pinnedRels);
 
 		PopActiveSnapshot();
 		CommitTransactionCommand();
 	}
+
+	INJECTION_POINT("reindex-conc-index-built", NULL);
 
 	StartTransactionCommand();
 
@@ -5290,6 +5460,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		ReindexIndexInfo *newidx = lfirst(lc);
 		TransactionId limitXmin;
 		Snapshot	snapshot;
+		List	   *pinnedRels;
 
 		StartTransactionCommand();
 
@@ -5322,7 +5493,15 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		progress_vals[3] = newidx->amId;
 		pgstat_progress_update_multi_param(4, progress_index, progress_vals);
 
+		/*
+		 * Index expressions and predicates are evaluated below, so pin the
+		 * relations.
+		 */
+		pinnedRels = ReindexPinRelations(relationLocks);
+
 		validate_index(newidx->tableId, newidx->indexId, snapshot);
+
+		ReindexUnpinRelations(pinnedRels);
 
 		/*
 		 * We can now do away with our active snapshot, we still need to save
@@ -5490,6 +5669,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 	 * Drop the old indexes.
 	 */
 
+	INJECTION_POINT("reindex-relation-concurrently-before-drop", NULL);
 	pgstat_progress_update_param(PROGRESS_CREATEIDX_PHASE,
 								 PROGRESS_CREATEIDX_PHASE_WAIT_5);
 	WaitForLockersMultiple(lockTags, AccessExclusiveLock, true);
@@ -5913,8 +6093,311 @@ YbWaitForLockersOrBackendsCatalogVersion(LOCKTAG *heaplocktag,
 	 * YB: Skip WaitForLockers optimization on xCluster automatic-mode target
 	 * until GH #33155 is addressed.
 	 */
-	if (YBCIsObjectLockingEnabled() && !yb_xcluster_automatic_mode_target_ddl)
+	if (YBCUsingObjectLocksGloballyForCurrentTxn() &&
+		!yb_xcluster_automatic_mode_target_ddl)
 		WaitForLockers(*heaplocktag, lockmode, false);
 	else
 		YbWaitForBackendsCatalogVersion(true);	/* error on timeout */
+}
+
+/*
+ * Returns a copy of 'node' in which every Var takes the typmod of its table
+ * column from 'context' (the post-ALTER heap tuple descriptor).
+ *
+ * A Var is the only node that copies its typmod directly from the column.
+ * Other typmods are either fixed by the expression (cast targets, Consts) or
+ * derived from the inputs. When a derived one changes, the patched tree no
+ * longer equals the reparsed one and the index is rebuilt.
+ */
+static Node *
+YbSetVarTypmodsMutator(Node *node, void *context)
+{
+	if (node == NULL)
+		return NULL;
+
+	if (IsA(node, Var))
+	{
+		TupleDesc	heapDesc = (TupleDesc) context;
+		Var		   *var = (Var *) copyObject(node);
+
+		/* Var must reference the index's base table and must not be from a subquery */
+		Assert(var->varno == 1 && var->varlevelsup == 0);
+
+		/* Var must point to a valid attribute in the base table */
+		Assert(var->varattno > 0 && var->varattno <= heapDesc->natts);
+		var->vartypmod = TupleDescAttr(heapDesc, AttrNumberGetAttrOffset(var->varattno))->atttypmod;
+		return (Node *) var;
+	}
+
+	return expression_tree_mutator(node, YbSetVarTypmodsMutator, context);
+}
+
+/*
+ * CheckIndexCompatible rejects indexes with expressions or predicates. This
+ * function contains extra checks to enable reuse of such indexes.
+ * A compatible YB index keeps its OID and DocDB table and only has its catalog
+ * entries updated in place, so its stored expressions and predicate, built
+ * against the pre-ALTER column types, must compute the same values as the ones
+ * reparsed against the new types. With no table rewrite the column datums are
+ * unchanged, and the reparsed expression trees must be exactly the stored ones
+ * with their Vars' typmods updated.
+ *
+ * An index with expressions or a predicate is reused only if they are "simple
+ * expressions": a limited set of node types using only built-in immutable
+ * functions, operators, types and collations. Any key column must also use a
+ * built-in opclass. User-defined code could in theory inspect its arguments'
+ * typmods and is disallowed.
+ */
+static bool
+YbIndexReuseIsSafe(Relation irel, Oid heapRelid, IndexInfo *newIndexInfo,
+				   Oid *newClassObjectId, Node *newWhereClause)
+{
+	Relation	heapRel;
+	TupleDesc	heapDesc;
+	List	   *oldExprs;
+	List	   *newExprs;
+	List	   *oldPred;
+	List	   *newPred;
+	bool		safe = true;
+	int			i;
+
+	oldExprs = YbRelationGetUnConstifiedIndexExpressions(irel);
+	oldPred = make_ands_implicit((Expr *) YbRelationGetUnConstifiedIndexPredicate(irel));
+
+	newExprs = newIndexInfo->ii_Expressions;
+	newPred = make_ands_implicit((Expr *) newWhereClause);
+
+	if (oldExprs == NIL && oldPred == NIL)
+		return true;
+
+	/* The op-classes for the index keys must not be user-defined */
+	for (i = 0; i < irel->rd_index->indnkeyatts; i++)
+	{
+		if (newClassObjectId[i] >= FirstNormalObjectId)
+			return false;
+	}
+
+	/* There must be no user-defined functions in the expressions or predicates */
+	if (!YbIsSimpleRowFilterExpr((Node *) newExprs) ||
+		!YbIsSimpleRowFilterExpr((Node *) newPred))
+		return false;
+
+	/*
+	 * The expressions used by the index are "safe". Validate that pre ALTER
+	 * COLUMN and post ALTER COLUMN expressions are identical except for typemod
+	 * changes.
+	 */
+	heapRel = table_open(heapRelid, NoLock);
+	heapDesc = RelationGetDescr(heapRel);
+
+	/* In case of a partitioned index, each child must also be compatible. */
+	if (irel->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
+		safe = YbChildIndexesMatch(irel, heapDesc);
+
+	safe &= equal(YbSetVarTypmodsMutator((Node *) oldExprs, heapDesc), newExprs) &&
+			equal(YbSetVarTypmodsMutator((Node *) oldPred, heapDesc), newPred);
+
+	table_close(heapRel, NoLock);
+	return safe;
+}
+
+/*
+ * Returns the index expressions from the ALTER TABLE 'stmt' in a form that's
+ * compatible with indexprs in pg_index.
+ */
+List *
+YbComputeIndexExpressions(Oid heapRelid, IndexStmt *stmt)
+{
+	int			natts = list_length(stmt->indexParams);
+	HeapTuple	tuple;
+	Form_pg_am	accessMethodForm;
+	Oid			accessMethodId;
+	const IndexAmRoutine *amRoutine;
+	IndexInfo  *indexInfo;
+
+	Assert(stmt->transformed);
+
+	tuple = SearchSysCache1(AMNAME, PointerGetDatum(stmt->accessMethod));
+	if (!HeapTupleIsValid(tuple))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("access method \"%s\" does not exist",
+						stmt->accessMethod)));
+	accessMethodForm = (Form_pg_am) GETSTRUCT(tuple);
+	accessMethodId = accessMethodForm->oid;
+	amRoutine = GetIndexAmRoutine(accessMethodForm->amhandler);
+	ReleaseSysCache(tuple);
+
+	indexInfo = makeIndexInfo(natts, natts, accessMethodId, NIL, NIL,
+							  false, false, false, false,
+							  amRoutine->amsummarizing, stmt->iswithoutoverlaps);
+	ComputeIndexAttrs(NULL, indexInfo,
+					  palloc(natts * sizeof(Oid)),
+					  palloc(natts * sizeof(Oid)),
+					  palloc(natts * sizeof(Oid)),
+					  palloc(natts * sizeof(Datum)),
+					  palloc(natts * sizeof(int16)),
+					  stmt->indexParams, stmt->excludeOpNames, heapRelid,
+					  stmt->accessMethod, accessMethodId,
+					  amRoutine->amcanorder, false, stmt->iswithoutoverlaps,
+					  InvalidOid, 0, NULL);
+
+	return indexInfo->ii_Expressions;
+}
+
+/*
+ * In partitioned scenarios, a root index partition and its child partitions
+ * must reach the same decision on whether to reuse or rebuild the entire index.
+ * The decision is taken top-down (root decides for itself, the child partitions
+ * decide independently later). A child partition index that chooses to rebuild
+ * itself, cannot be dropped while it is attached to a reused parent. This
+ * causes the ALTER to fail.
+ * CompareIndexInfo() lets a child index partition be attached when its
+ * expressions and predicate equal the parent's after eval_const_expressions(),
+ * and when its operator classes share a family. This is in contrast to
+ * YbIndexReuseIsSafe() which examines the unsimplified trees that can still
+ * differ.
+ * This function requires every partition of an index, at any depth, to
+ * match its parent's stored (unsimplified) trees and operator classes exactly.
+ * Otherwise the parent is rebuilt, which recreates all child partitions from
+ * their definition.
+ * This function must be called from the parent partition.
+ *
+ * rootHeapDesc already has the altered column types of the root, while the
+ * child partitions are altered later, so the attribute map ignores type
+ * differences. The stored trees on both sides still carry the old typmods.
+ */
+static bool
+YbChildIndexesMatch(Relation rootIrel, TupleDesc rootHeapDesc)
+{
+	List	   *rootExprs = YbRelationGetUnConstifiedIndexExpressions(rootIrel);
+	Node	   *rootPred = YbRelationGetUnConstifiedIndexPredicate(rootIrel);
+	int			rootNkeyatts = IndexRelationGetNumberOfKeyAttributes(rootIrel);
+	oidvector  *rootIndclass;
+	bool		isnull;
+	bool		match = true;
+	List	   *descendants;
+	ListCell   *lc;
+
+	rootIndclass = (oidvector *) DatumGetPointer(SysCacheGetAttr(INDEXRELID,
+																 rootIrel->rd_indextuple,
+																 Anum_pg_index_indclass,
+																 &isnull));
+	Assert(!isnull);
+
+	/* The ALTER already holds locks on every partitioned table. */
+	descendants = find_all_inheritors(RelationGetRelid(rootIrel), NoLock, NULL);
+	foreach(lc, descendants)
+	{
+		Oid			childOid = lfirst_oid(lc);
+		Relation	childIrel;
+		Relation	childHeap;
+		AttrMap    *attmap;
+		Node	   *childExprs;
+		Node	   *childPred;
+		oidvector  *childIndclass;
+		bool		exprs_whole_row;
+		bool		pred_whole_row;
+
+		/* find_all_inheritors() includes the root itself. */
+		if (childOid == RelationGetRelid(rootIrel))
+			continue;
+
+		childIrel = index_open(childOid, AccessShareLock);
+		childHeap = table_open(childIrel->rd_index->indrelid, NoLock);
+		attmap = build_attrmap_by_name(rootHeapDesc, RelationGetDescr(childHeap),
+									   false, true /* yb_ignore_type_mismatch */ );
+		childExprs = map_variable_attnos((Node *) YbRelationGetUnConstifiedIndexExpressions(childIrel),
+										 1, 0, attmap, InvalidOid,
+										 &exprs_whole_row);
+		childPred = map_variable_attnos(YbRelationGetUnConstifiedIndexPredicate(childIrel),
+										1, 0, attmap, InvalidOid,
+										&pred_whole_row);
+		childIndclass = (oidvector *) DatumGetPointer(SysCacheGetAttr(INDEXRELID,
+																	  childIrel->rd_indextuple,
+																	  Anum_pg_index_indclass,
+																	  &isnull));
+		Assert(!isnull);
+
+		/*
+		 * CompareIndexInfo() rejects a whole-row reference and a different
+		 * number of key columns, and cloning a partition index rejects a
+		 * whole-row reference, so neither can occur in an attached index.
+		 */
+		Assert(!exprs_whole_row && !pred_whole_row);
+		Assert(IndexRelationGetNumberOfKeyAttributes(childIrel) == rootNkeyatts);
+
+		/*
+		 * Validate that parent and child have identical operator classes.
+		 * CompareIndexInfo() compares operator families, not classes.
+		 */
+		if (memcmp(rootIndclass->values, childIndclass->values, rootNkeyatts * sizeof(Oid)) != 0)
+			match = false;
+
+		/* Validate that parent and child have identical trees before simplification. */
+		match &= equal(rootExprs, childExprs) && equal(rootPred, childPred);
+
+		table_close(childHeap, NoLock);
+		index_close(childIrel, NoLock);
+		if (!match)
+			break;
+	}
+
+	return match;
+}
+
+/*
+ * An invalid leaf index on an xCluster automatic mode source is left over
+ * from a failed CREATE INDEX and does not exist on the target. A DDL whose
+ * outcome depends on it would replay differently on the target and halt DDL
+ * replication, so the two checks below reject it.
+ */
+
+/* Reject skipping a derived name held by an invalid leaf index. */
+static void
+YbCheckDerivedNameHeldByInvalidIndex(const char *relname, Oid namespaceid)
+{
+	Oid			relid = get_relname_relid(relname, namespaceid);
+
+	if (!OidIsValid(relid) ||
+		get_rel_relkind(relid) != RELKIND_INDEX ||
+		get_index_isvalid(relid))
+		return;
+
+	if (!IsYugaByteEnabled() || !yb_xcluster_invalid_index_ddl_check ||
+		YBCGetXClusterRole(MyDatabaseId) != XCLUSTER_ROLE_AUTOMATIC_SOURCE)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_DUPLICATE_OBJECT),
+			 errmsg("default name \"%s\" is already used by an invalid index", relname),
+			 errdetail("The xCluster target does not have this index and would choose "
+					   "a different name."),
+			 errhint("Drop the invalid index first, or specify a name explicitly.")));
+}
+
+/*
+ * Reject attaching an invalid leaf index to a partitioned index, whether
+ * CREATE INDEX adopts it or ALTER INDEX ... ATTACH PARTITION names it. An
+ * invalid partitioned index (CREATE INDEX ... ON ONLY) exists on the target
+ * too, since the DDL that created it succeeded and was replicated, so
+ * attaching one is fine.
+ */
+void
+YbCheckAttachedIndexIsValid(Relation cldidx)
+{
+	if (cldidx->rd_index->indisvalid ||
+		cldidx->rd_rel->relkind != RELKIND_INDEX)
+		return;
+
+	if (!IsYugaByteEnabled() || !yb_xcluster_invalid_index_ddl_check ||
+		YBCGetXClusterRole(MyDatabaseId) != XCLUSTER_ROLE_AUTOMATIC_SOURCE)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+			 errmsg("cannot attach invalid index \"%s\" to a partitioned index",
+					RelationGetRelationName(cldidx)),
+			 errdetail("The xCluster target does not have this index."),
+			 errhint("Drop the invalid index first.")));
 }

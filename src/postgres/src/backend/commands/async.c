@@ -114,15 +114,15 @@
  *	  If the current transaction has executed any LISTEN/UNLISTEN actions,
  *	  PreCommit_Notify() prepares to commit those.  For LISTEN, it
  *	  pre-allocates entries in both the per-backend localChannelTable and the
- *	  shared globalChannelTable (with listening=false so that these entries
- *	  are no-ops for the moment).  It also records the final per-channel
- *	  intent in pendingListenActions, so post-commit/abort processing can
- *	  apply that in a single step.  Since all these allocations happen before
- *	  committing to clog, we can safely abort the transaction on failure.
+ *	  shared globalChannelTable, marking new shared entries removeOnAbort.
+ *	  It also records the final per-channel intent in pendingListenActions,
+ *	  so post-commit/abort processing can apply that in a single step.
+ *	  Since all these allocations happen before committing to clog, we can
+ *	  safely abort the transaction on failure.
  *
  *	  After commit, AtCommit_Notify() runs through pendingListenActions and
- *	  updates the backend's per-channel listening flags to activate or
- *	  deactivate listening.  This happens before sending signals.
+ *	  applies the final per-channel listen/unlisten state.  This happens
+ *	  before sending signals.
  *
  *	  SignalBackends() consults the shared global channel table to identify
  *	  listeners for the channels that the current transaction sent
@@ -188,6 +188,7 @@
 #include "utils/ps_status.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
+#include "utils/tuplestore.h"
 
 /* YB includes */
 #include "catalog/pg_namespace_d.h"
@@ -402,7 +403,7 @@ static SlruDesc NotifySlruDesc;
  *
  * This hash table maps (database OID, channel name) keys to arrays of
  * ProcNumbers representing the backends listening or about to listen
- * on each channel.  The "listening" flags allow us to create hash table
+ * on each channel.  The removeOnAbort flags allow us to create hash table
  * entries pre-commit and not have to assume that creating them post-commit
  * will succeed.
  */
@@ -417,7 +418,7 @@ typedef struct GlobalChannelKey
 typedef struct ListenerEntry
 {
 	ProcNumber	procNo;			/* listener's ProcNumber */
-	bool		listening;		/* true if committed listener */
+	bool		removeOnAbort;	/* remove entry if current xact aborts */
 } ListenerEntry;
 
 typedef struct GlobalChannelEntry
@@ -433,6 +434,7 @@ static dsa_area *globalChannelDSA = NULL;
 
 bool		yb_enable_listen_notify = false;
 bool		yb_test_fatal_after_notifs_queue_write = false;
+int			yb_test_notifs_poller_init_delay_ms = 0;
 int			yb_test_notify_queue_max_pages = 0;
 int			yb_notifications_poll_sleep_duration_nonempty_ms = 1;
 int			yb_notifications_poll_sleep_duration_empty_ms = 100;
@@ -722,6 +724,9 @@ static Oid	pg_yb_notifications_relfilenode = InvalidOid;
 static List *ybNotifsPollerPendingEntries = NIL;
 static TransactionId ybNotifsPollerProcessingXid = InvalidTransactionId;
 
+/* A notifications poller's own poller_id, see YbNotifsPollerShmemData. */
+static TimestampTz ybNotifsPollerId = 0;
+
 /*
  * The 'notifications poller' process batches the notifications of a transaction
  * in-memory. On receiving the corresponding COMMIT record from virtual wal, it
@@ -746,19 +751,27 @@ static TransactionId ybNotifsPollerProcessingXid = InvalidTransactionId;
  * Invalid, we skip all non-BEGIN entries because the listener started scanning
  * mid-transaction and must not deliver a partial transaction (doing so would
  * also break duplicate detection if the poller crashes and replays).
+ *
+ * The xids come from the replication slot's virtual WAL and are only unique
+ * within one incarnation of the slot.  Each incarnation has its own poller
+ * (YbNotifsPollerShmemData.poller_id), and a backend only scans entries from
+ * the poller it registered under, so this state is reset when the backend
+ * registers under a different poller (see BecomeRegisteredListener).
  */
 typedef struct YbListenerQueueScanCurrentXactState
 {
 	TransactionId begin_xid;
 	int			scanned_notifs;
 	int			notifs_to_skip;
+	TimestampTz poller_id;		/* poller whose entries this state describes */
 } YbListenerQueueScanCurrentXactState;
 
 static YbListenerQueueScanCurrentXactState ybListenerQueueScanCurrentXactState =
 {
 	.begin_xid = InvalidTransactionId,
 	.scanned_notifs = 0,
-	.notifs_to_skip = 0
+	.notifs_to_skip = 0,
+	.poller_id = 0
 };
 
 /*
@@ -777,6 +790,22 @@ typedef struct
 	volatile YbNotifsPollerInitStatus init_status;
 	char		error_message[1024];
 	volatile bool has_runtime_error;
+
+	/*
+	 * Identifies the poller started for the node's current listeners; zero
+	 * when there are none. Protected by NotifyQueueLock. The postmaster
+	 * restarts a poller after a crash even if nothing tracks it any more, so
+	 * a poller whose id no longer matches exits instead of running. A poller
+	 * writes the fields above, and to the queue, only while it holds
+	 * NotifyQueueLock exclusively and its id matches.
+	 */
+	TimestampTz poller_id;
+
+	/*
+	 * Whether YbNotifsPollerBgwHandle holds a poller's handle. Protected by
+	 * NotifyQueueLock.
+	 */
+	bool		has_bgw_handle;
 } YbNotifsPollerShmemData;
 
 /* local function prototypes */
@@ -830,6 +859,8 @@ static BackgroundWorkerHandle *ybShmemNotifsPollerBgwHandle(bool *found);
 static YbNotifsPollerShmemData *ybShmemNotifsPollerData(bool *found);
 
 /* YB: helper functions for 'notifications poller' bg worker */
+static bool ybIsStaleNotifsPoller(void);
+pg_noreturn static void ybExitStaleNotifsPoller(const char *detail);
 static void ybNotifsPollerInit(void);
 static void ybNotifsPollerLoop(void);
 static void ybNotifsPollerProcessRecord(const YbcPgRowMessage *record);
@@ -1324,53 +1355,38 @@ Async_UnlistenAll(void)
 /*
  * SQL function: return a set of the channel names this backend is actively
  * listening to.
- *
- * Note: this coding relies on the fact that the localChannelTable cannot
- * change within a transaction.
  */
 Datum
 pg_listening_channels(PG_FUNCTION_ARGS)
 {
-	FuncCallContext *funcctx;
-	HASH_SEQ_STATUS *status;
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
-	/* stuff done only on the first call of the function */
-	if (SRF_IS_FIRSTCALL())
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+
+	/*
+	 * Complete the hash scan in one call, since the caller might not fetch
+	 * all the rows and would otherwise leave the scan registered until
+	 * transaction end.
+	 */
+	if (localChannelTable != NULL)
 	{
-		/* create a function context for cross-call persistence */
-		funcctx = SRF_FIRSTCALL_INIT();
+		HASH_SEQ_STATUS status;
+		ChannelName *channelEntry;
 
-		/* Initialize hash table iteration if we have any channels */
-		if (localChannelTable != NULL)
+		hash_seq_init(&status, localChannelTable);
+		while ((channelEntry = (ChannelName *) hash_seq_search(&status)) != NULL)
 		{
-			MemoryContext oldcontext;
+			Datum		values[1];
+			bool		nulls[1];
 
-			oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
-			status = (HASH_SEQ_STATUS *) palloc(sizeof(HASH_SEQ_STATUS));
-			hash_seq_init(status, localChannelTable);
-			funcctx->user_fctx = status;
-			MemoryContextSwitchTo(oldcontext);
-		}
-		else
-		{
-			funcctx->user_fctx = NULL;
+			values[0] = CStringGetTextDatum(channelEntry->channel);
+			nulls[0] = false;
+			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
+								 values, nulls);
 		}
 	}
 
-	/* stuff done on every call of the function */
-	funcctx = SRF_PERCALL_SETUP();
-	status = (HASH_SEQ_STATUS *) funcctx->user_fctx;
-
-	if (status != NULL)
-	{
-		ChannelName *entry;
-
-		entry = (ChannelName *) hash_seq_search(status);
-		if (entry != NULL)
-			SRF_RETURN_NEXT(funcctx, CStringGetTextDatum(entry->channel));
-	}
-
-	SRF_RETURN_DONE(funcctx);
+	return (Datum) 0;
 }
 
 /*
@@ -1753,6 +1769,22 @@ BecomeRegisteredListener(void)
 					 errdetail("%s", poller_data->error_message)));
 		}
 	}
+	else
+	{
+		bool		found;
+		YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
+
+		/*
+		 * This listener starts a new poller, with a new id. Reset what the
+		 * previous poller left, under the lock: a stale poller checks its id
+		 * under it before writing, and LISTENs that join this one while it
+		 * creates the slot must not be refused for an earlier error.
+		 */
+		poller_data->init_status = YB_NOTIFS_POLLER_INIT_NOT_STARTED;
+		poller_data->error_message[0] = '\0';
+		poller_data->has_runtime_error = false;
+		poller_data->poller_id = GetCurrentTimestamp();
+	}
 
 	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 	{
@@ -1767,9 +1799,24 @@ BecomeRegisteredListener(void)
 	 * YB note: In YB, the queue only contains the committed notifications.
 	 * These notifications were committed before this LISTEN, so we can safely
 	 * set max to head.
+	 *
+	 * The duplicate-txn scan state is reset here too if the poller changed;
+	 * see YbListenerQueueScanCurrentXactState.
 	 */
 	if (IsYugaByteEnabled())
+	{
+		bool		found;
+		TimestampTz poller_id = ybShmemNotifsPollerData(&found)->poller_id;
+
 		max = head;
+		if (ybListenerQueueScanCurrentXactState.poller_id != poller_id)
+		{
+			ybListenerQueueScanCurrentXactState.begin_xid = InvalidTransactionId;
+			ybListenerQueueScanCurrentXactState.scanned_notifs = 0;
+			ybListenerQueueScanCurrentXactState.notifs_to_skip = 0;
+			ybListenerQueueScanCurrentXactState.poller_id = poller_id;
+		}
+	}
 
 	QUEUE_BACKEND_POS(MyProcNumber) = max;
 	QUEUE_BACKEND_PID(MyProcNumber) = MyProcPid;
@@ -1819,9 +1866,8 @@ BecomeRegisteredListener(void)
  *
  * Prepare a LISTEN by recording it in pendingListenActions, pre-allocating
  * an entry in localChannelTable, and pre-allocating an entry in the shared
- * globalChannelTable with listening=false.  The listening flag will be set
- * to true in AtCommit_Notify.  If we abort later, unwanted table entries
- * will be removed.
+ * globalChannelTable with removeOnAbort set.  AtCommit_Notify will clear
+ * removeOnAbort; abort processing will remove entries still marked so.
  */
 static void
 PrepareTableEntriesForListen(const char *channel)
@@ -1853,7 +1899,7 @@ PrepareTableEntriesForListen(const char *channel)
 	 */
 	(void) hash_search(localChannelTable, channel, HASH_ENTER, NULL);
 
-	/* Pre-allocate entry in shared globalChannelTable with listening=false */
+	/* Pre-allocate entry in shared globalChannelTable */
 	GlobalChannelKeyInit(&key, MyDatabaseId, channel);
 	entry = dshash_find_or_insert(globalChannelTable, &key, &found);
 
@@ -1888,7 +1934,7 @@ PrepareTableEntriesForListen(const char *channel)
 	{
 		if (listeners[i].procNo == MyProcNumber)
 		{
-			/* Already have an entry; listening flag stays as-is until commit */
+			/* Already have an entry; leave removeOnAbort as-is */
 			dshash_release_lock(globalChannelTable, entry);
 			return;
 		}
@@ -1911,8 +1957,7 @@ PrepareTableEntriesForListen(const char *channel)
 	}
 
 	listeners[entry->numListeners].procNo = MyProcNumber;
-	listeners[entry->numListeners].listening = false;	/* staged, not yet
-														 * committed */
+	listeners[entry->numListeners].removeOnAbort = true;
 	entry->numListeners++;
 
 	dshash_release_lock(globalChannelTable, entry);
@@ -2062,13 +2107,13 @@ ApplyPendingListenActions(bool isCommit)
 					if (pending->action == PENDING_LISTEN)
 					{
 						/*
-						 * LISTEN being committed: set listening=true.
+						 * LISTEN being committed: entry is now permanent.
 						 * localChannelTable entry was created during
 						 * PreCommit and should be kept.
 						 */
-						if (!listeners[i].listening)
+						if (listeners[i].removeOnAbort)
 							ybOnListenCommit(pending->channel);	/* YB */
-						listeners[i].listening = true;
+						listeners[i].removeOnAbort = false;
 						removeLocal = false;
 					}
 					else
@@ -2088,20 +2133,19 @@ ApplyPendingListenActions(bool isCommit)
 					 * pendingListenActions entries, so it's pretty hard to
 					 * test.
 					 */
-					if (!listeners[i].listening)
+					if (listeners[i].removeOnAbort)
 					{
 						/*
 						 * Staged LISTEN (or LISTEN+UNLISTEN) being aborted,
-						 * and we weren't listening before, so remove
-						 * pre-allocated entries from both tables.
+						 * so remove pre-allocated entries from both tables.
 						 */
 						RemoveListenerFromChannel(&entry, listeners, i);
 					}
 					else
 					{
 						/*
-						 * We're aborting, but the previous state was that
-						 * we're listening, so keep localChannelTable entry.
+						 * Entry predates this transaction, so keep the
+						 * localChannelTable entry.
 						 */
 						removeLocal = false;
 					}
@@ -2332,7 +2376,14 @@ ybCleanupListenState(void)
 	bool		found;
 	YbNotifsPollerShmemData *yb_poller_data = ybShmemNotifsPollerData(&found);
 
-	if (found && yb_poller_data->init_status == YB_NOTIFS_POLLER_INIT_SUCCESS)
+	/*
+	 * Any poller still around is now stale. It is terminated here if its
+	 * handle is in shared memory; one left over from before a postmaster
+	 * restart exits when it next checks its id.
+	 */
+	yb_poller_data->poller_id = 0;
+
+	if (found && yb_poller_data->has_bgw_handle)
 	{
 		BackgroundWorkerHandle *shm_handle =
 			ybShmemNotifsPollerBgwHandle(&found);
@@ -2342,6 +2393,7 @@ ybCleanupListenState(void)
 		if (amPostmaster)
 			BackgroundWorkerStateChange(false);
 		memset(shm_handle, 0, YbBackgroundWorkerHandleSize());
+		yb_poller_data->has_bgw_handle = false;
 	}
 
 	/*
@@ -2746,17 +2798,22 @@ SignalBackends(void)
 		listeners = (ListenerEntry *) dsa_get_address(globalChannelDSA,
 													  entry->listenersArray);
 
-		/* Identify listeners that now need waking, add them to arrays */
+		/*
+		 * Identify listeners that now need waking, add them to arrays.
+		 *
+		 * Note that we signal listeners regardless of the state of their
+		 * removeOnAbort flags.  Hence a new listener that reached PreCommit,
+		 * but then failed before AtCommit_Notify, can receive a signal even
+		 * though it was never really listening.  This is okay because it will
+		 * not do anything in response to that signal.  If we did not do it
+		 * like this then a new listener might miss some messages due to the
+		 * direct-advance logic below.
+		 */
 		for (int j = 0; j < entry->numListeners; j++)
 		{
-			ProcNumber	i;
+			ProcNumber	i = listeners[j].procNo;
 			int32		pid;
 			QueuePosition pos;
-
-			if (!listeners[j].listening)
-				continue;		/* ignore not-yet-committed listeners */
-
-			i = listeners[j].procNo;
 
 			if (QUEUE_BACKEND_WAKEUP_PENDING(i))
 				continue;		/* already signaled, no need to repeat */
@@ -2866,13 +2923,24 @@ SignalBackends(void)
  *	This is called at transaction abort.
  *
  *	Revert any staged listen/unlisten changes and clean up transaction state.
- *	This only does anything if we abort after PreCommit_Notify has staged
- *	some entries.
  */
 void
 AtAbort_Notify(void)
 {
-	/* Revert staged listen/unlisten changes */
+	/*
+	 * If we failed during asyncQueueReadAllNotifications(), clear our
+	 * isAdvancing flag, else SignalBackends() would never wake us again.
+	 * Since only our own process changes this flag, it is safe to check it
+	 * without the lock.
+	 */
+	if (amRegisteredListener && QUEUE_BACKEND_IS_ADVANCING(MyProcNumber))
+	{
+		LWLockAcquire(NotifyQueueLock, LW_SHARED);
+		QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
+		LWLockRelease(NotifyQueueLock);
+	}
+
+	/* Revert any staged listen/unlisten changes */
 	ApplyPendingListenActions(false);
 
 	/* If we're no longer listening on anything, unregister */
@@ -3807,6 +3875,10 @@ check_notify_buffers(int *newval, void **extra, GucSource source)
  * to GC the tables, also perform a delete. This is fine because CDC logical
  * replication is used to stream the changes of this table (notifications) to
  * the tservers and CDC reads the records from WAL/intentsdb.
+ *
+ * The writes are transactional even outside a transaction block. A
+ * single-shard write would commit at once, so a query layer retry of the
+ * statement would deliver its notifications again.
  */
 static void
 ybInsertPendingNotifiesToTable(void)
@@ -3816,10 +3888,6 @@ ybInsertPendingNotifiesToTable(void)
 	TupleDesc	desc = RelationGetDescr(rel);
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(desc, &TTSOpsVirtual);
 	EState	   *estate = CreateExecutorState();
-
-	YbcPgTransactionSetting txn_setting = (IsTransactionBlock() ?
-										   YB_TRANSACTIONAL :
-										   YB_SINGLE_SHARD_TRANSACTION);
 
 	int			num_notifs = list_length(pendingNotifies->events);
 	Datum	   *uuids = (Datum *) palloc(num_notifs * sizeof(Datum));
@@ -3866,7 +3934,7 @@ ybInsertPendingNotifiesToTable(void)
 		ExecStoreVirtualTuple(slot);
 
 		YBCExecuteInsertForDb(dboid, rel, slot, ONCONFLICT_NONE, NULL,
-							  txn_setting);
+							  YB_TRANSACTIONAL);
 		i++;
 		nextNotify = lnext(pendingNotifies->events, nextNotify);
 	}
@@ -3875,8 +3943,6 @@ ybInsertPendingNotifiesToTable(void)
 	 * Phase 2: All DELETEs. Only notif_uuid (the PK) is needed for ybctid
 	 * computation.
 	 */
-	bool		can_buffer_deletes = (txn_setting == YB_TRANSACTIONAL);
-
 	for (i = 0; i < num_notifs; i++)
 	{
 		ExecClearTuple(slot);
@@ -3886,19 +3952,18 @@ ybInsertPendingNotifiesToTable(void)
 		slot->tts_values[yb_notif_uuid_att.attnum - 1] = uuids[i];
 		ExecStoreVirtualTuple(slot);
 
-		if (can_buffer_deletes)
-			TABLETUPLE_YBCTID(slot) = YBCComputeYBTupleIdFromSlot(rel, slot);
+		TABLETUPLE_YBCTID(slot) = YBCComputeYBTupleIdFromSlot(rel, slot);
 
 		/*
-		 * Buffering of DELETE requires target_tuple_fetched to be true. Hence,
-		 * pass can_buffer_deletes as the target_tuple_fetched argument, even
-		 * though no tuple is fetched irrespective of can_buffer_deletes.
+		 * Buffering of DELETE requires target_tuple_fetched to be true, even
+		 * though no tuple is fetched.
 		 *
 		 * This hack will not be required if we can relax DELETE's buffering
 		 * requirement along the lines of UPDATE's (GHI #31856).
 		 */
-		YBCExecuteDelete(rel, slot, NIL, can_buffer_deletes /* target_tuple_fetched */ ,
-						 txn_setting, false /* changingPart */ , estate);
+		YBCExecuteDelete(rel, slot, NIL, true /* target_tuple_fetched */ ,
+						 YB_TRANSACTIONAL, false /* changingPart */ ,
+						 false /* persist_missing_row */ , estate);
 	}
 
 	YBEndOperationsBuffering();
@@ -3942,16 +4007,11 @@ ybStartNotifsPollerBgWorker(void)
 {
 	BackgroundWorker worker;
 	BackgroundWorkerHandle *local_handle;
+	BackgroundWorkerHandle *shm_handle;
 	BgwHandleStatus status;
 	pid_t		pid;
 	bool		found;
-
-	/* Reset init status before starting the worker. */
 	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
-
-	poller_data->init_status = YB_NOTIFS_POLLER_INIT_NOT_STARTED;
-	poller_data->error_message[0] = '\0';
-	poller_data->has_runtime_error = false;
 
 	memset(&worker, 0, sizeof(worker));
 	sprintf(worker.bgw_name, "notifications poller");
@@ -3962,10 +4022,26 @@ ybStartNotifsPollerBgWorker(void)
 	worker.bgw_restart_time = 1;	/* restart after a crash */
 	sprintf(worker.bgw_library_name, "postgres");
 	sprintf(worker.bgw_function_name, "YbNotifsPollerMain");
-	worker.bgw_main_arg = (Datum) 0;
+	worker.bgw_main_arg = Int64GetDatum(poller_data->poller_id);
 	worker.bgw_notify_pid = getpid();
 
-	RegisterDynamicBackgroundWorker(&worker, &local_handle);
+	if (!RegisterDynamicBackgroundWorker(&worker, &local_handle))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+				 errmsg("could not register background process"),
+				 errhint("You may need to increase max_worker_processes.")));
+
+	/*
+	 * Publish the handle right away, so that ybCleanupListenState terminates
+	 * the worker however this LISTEN fails from here on. A handle names the
+	 * registration, so it is valid before the worker starts and across its
+	 * restarts.
+	 */
+	shm_handle = ybShmemNotifsPollerBgwHandle(&found);
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+	memcpy(shm_handle, local_handle, YbBackgroundWorkerHandleSize());
+	poller_data->has_bgw_handle = true;
+	LWLockRelease(NotifyQueueLock);
 
 	status = WaitForBackgroundWorkerStartup(local_handle, &pid);
 	if (status != BGWH_STARTED)
@@ -4001,13 +4077,6 @@ ybStartNotifsPollerBgWorker(void)
 		pg_usleep(10000L);
 	}
 
-	/*
-	 * Copy handle to shared memory only after successful initialization, so
-	 * asyncQueueUnregister always sees a handle for a fully initialized worker.
-	 */
-	BackgroundWorkerHandle *shm_handle = ybShmemNotifsPollerBgwHandle(&found);
-
-	memcpy(shm_handle, local_handle, YbBackgroundWorkerHandleSize());
 	pfree(local_handle);
 }
 
@@ -4036,6 +4105,12 @@ YbNotifsPollerMain(Datum main_arg)
 
 	BackgroundWorkerUnblockSignals();
 
+	ybNotifsPollerId = DatumGetInt64(main_arg);
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	if (ybIsStaleNotifsPoller())
+		ybExitStaleNotifsPoller(NULL);
+	LWLockRelease(NotifyQueueLock);
+
 	BackgroundWorkerInitializeConnection(YbSystemDbName, NULL, 0);
 
 	ybNotifsPollerInit();
@@ -4049,6 +4124,47 @@ ybNotifsPublications()
 	return list_make1(PgYbNotificationsPublicationName);
 }
 
+/*
+ * Is this poller no longer the one for the node's current listeners? That is
+ * the case once the listeners it was started for are gone (it is terminated
+ * through its handle then, but may run on for a while), and for one left over
+ * from before a postmaster restart (restartable bg workers survive it, shared
+ * memory does not).
+ *
+ * Caller must hold NotifyQueueLock. To write shared state, a poller holds it
+ * exclusively from this check to the write, so it cannot go stale in between.
+ */
+static bool
+ybIsStaleNotifsPoller(void)
+{
+	static YbNotifsPollerShmemData *poller_data = NULL;
+
+	if (poller_data == NULL)
+	{
+		bool		found;
+
+		poller_data = ybShmemNotifsPollerData(&found);
+	}
+
+	Assert(LWLockHeldByMe(NotifyQueueLock));
+	return poller_data->poller_id != ybNotifsPollerId;
+}
+
+/*
+ * Exit a stale poller. Caller holds NotifyQueueLock, which this releases.
+ */
+static void
+ybExitStaleNotifsPoller(const char *detail)
+{
+	LWLockRelease(NotifyQueueLock);
+	ereport(LOG,
+			(errmsg("notifications poller exiting: it is not the poller "
+					"of the current listeners on this node"),
+			 (detail ? errdetail("%s", detail) : 0)));
+	/* Exit code 0 unregisters the worker, so it is not restarted. */
+	proc_exit(0);
+}
+
 static void
 ybNotifsPollerInit(void)
 {
@@ -4056,6 +4172,13 @@ ybNotifsPollerInit(void)
 	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&shmem_found);
 	List	   *publications = NIL;
 	MemoryContext caller_context = CurrentMemoryContext;
+
+	/* Test-only: leave time for the LISTEN that started this poller to fail. */
+	for (int i = 0; i < yb_test_notifs_poller_init_delay_ms / 100; i++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(100000L);
+	}
 
 	PG_TRY();
 	{
@@ -4088,16 +4211,27 @@ ybNotifsPollerInit(void)
 		MemoryContext error_context = MemoryContextSwitchTo(caller_context);
 		ErrorData  *edata = CopyErrorData();
 
+		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+		if (ybIsStaleNotifsPoller())
+		{
+			FlushErrorState();
+			ybExitStaleNotifsPoller(edata->message);
+		}
 		strlcpy(poller_data->error_message, edata->message,
 				sizeof(poller_data->error_message));
 		poller_data->init_status = YB_NOTIFS_POLLER_INIT_FAILED;
+		LWLockRelease(NotifyQueueLock);
 		FreeErrorData(edata);
 		MemoryContextSwitchTo(error_context);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+	if (ybIsStaleNotifsPoller())
+		ybExitStaleNotifsPoller(NULL);
 	poller_data->init_status = YB_NOTIFS_POLLER_INIT_SUCCESS;
+	LWLockRelease(NotifyQueueLock);
 }
 
 /*
@@ -4149,6 +4283,18 @@ ybNotifsPollerLoop()
 			MemoryContext error_cxt = MemoryContextSwitchTo(TopMemoryContext);
 			ErrorData  *edata = CopyErrorData();
 
+			/*
+			 * A stale poller, say one whose slot was dropped under it, must
+			 * not report its error: the listeners it would terminate belong
+			 * to the poller that replaced it.
+			 */
+			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+			if (ybIsStaleNotifsPoller())
+			{
+				FlushErrorState();
+				ybExitStaleNotifsPoller(edata->message);
+			}
+
 			ereport(WARNING,
 					(errmsg("notifications poller encountered a non-retryable "
 							"error, terminating all listening backends in "
@@ -4158,6 +4304,7 @@ ybNotifsPollerLoop()
 			strlcpy(poller_data->error_message, edata->message,
 					sizeof(poller_data->error_message));
 			poller_data->has_runtime_error = true;
+			LWLockRelease(NotifyQueueLock);
 
 			FreeErrorData(edata);
 			MemoryContextSwitchTo(error_cxt);
@@ -4435,6 +4582,14 @@ ybNotifsPollerAddPendingEntriesToQueue(void)
 		CHECK_FOR_INTERRUPTS();
 
 		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+
+		/*
+		 * A stale poller must not add to the queue: the current listeners
+		 * have a poller of their own.
+		 */
+		if (ybIsStaleNotifsPoller())
+			ybExitStaleNotifsPoller(NULL);
+
 		if (asyncQueueIsFull())
 		{
 			LWLockRelease(NotifyQueueLock);
@@ -4605,6 +4760,57 @@ bool
 YbHasActiveOrPendingListen(void)
 {
 	return !LocalChannelTableIsEmpty() || YbHasPendingListenAction();
+}
+
+/*
+ * Mark of pending notifications, including those in open subtransactions.
+ * READ COMMITTED merges the previous statement's notifications into the top
+ * level when the next statement starts, so the mark must include them to
+ * prevent rollback from dropping them.
+ */
+int
+YbPendingNotifiesMark(void)
+{
+	int			mark = 0;
+
+	for (NotificationList *notifies = pendingNotifies; notifies != NULL;
+		 notifies = notifies->upper)
+		mark += list_length(notifies->events);
+	return mark;
+}
+
+/*
+ * Drop the top-level pending notifications queued after mark. The query layer
+ * calls this when it retries a statement: the attempt it discards may have
+ * queued notifications that the retry queues again.
+ */
+void
+YbRollbackPendingNotifiesTo(int mark)
+{
+	NotificationList **notifies = &pendingNotifies;
+
+	while (*notifies != NULL && (*notifies)->nestingLevel > 1)
+		notifies = &(*notifies)->upper;
+	if (*notifies == NULL || list_length((*notifies)->events) <= mark)
+		return;
+
+	if (mark == 0)
+	{
+		*notifies = NULL;
+		return;
+	}
+
+	(*notifies)->events = list_truncate((*notifies)->events, mark);
+	if ((*notifies)->hashtab != NULL)
+	{
+		hash_destroy((*notifies)->hashtab);
+		(*notifies)->hashtab = NULL;
+	}
+	if ((*notifies)->uniqueChannelHash != NULL)
+	{
+		hash_destroy((*notifies)->uniqueChannelHash);
+		(*notifies)->uniqueChannelHash = NULL;
+	}
 }
 
 static void

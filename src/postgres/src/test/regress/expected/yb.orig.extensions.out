@@ -103,9 +103,9 @@ explain (analyze, costs off, summary off, timing off) /*+SeqScan(test)*/ select 
 -- GHI 14498: different queryid may indicate NodeTag added to the middle of the list
 -- Please make sure it is appended
 select queryid, query from pg_stat_statements where query like 'explain %';
-       queryid        |                                             query                                              
-----------------------+------------------------------------------------------------------------------------------------
- -1178685816570221190 | explain (analyze, costs off, summary off, timing off) /*+SeqScan(test)*/ select a, b from test
+       queryid       |                                             query                                              
+---------------------+------------------------------------------------------------------------------------------------
+ 3453698420058866229 | explain (analyze, costs off, summary off, timing off) /*+SeqScan(test)*/ select a, b from test
 (1 row)
 
 drop table test;
@@ -249,3 +249,21 @@ DROP TABLE cp_test;
 DROP FUNCTION IF EXISTS get_extension_deps(text);
 DROP EXTENSION vector CASCADE;
 \c yugabyte
+-- PG15 backups name pg_stat_statements_reset(oid, oid, bigint); a restore maps it to the 4-argument function.
+\c yugabyte yugabyte
+CREATE ROLE pgss_reset_role;
+SET yb_binary_restore = true;
+REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint) FROM PUBLIC;
+GRANT ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint) TO pgss_reset_role;
+RESET yb_binary_restore;
+SELECT has_function_privilege('pgss_reset_role', 'pg_catalog.pg_stat_statements_reset(oid, oid, bigint, boolean)', 'EXECUTE');
+ has_function_privilege 
+------------------------
+ t
+(1 row)
+
+-- Outside a restore, the 3-argument name does not exist.
+REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(oid, oid, bigint) FROM pgss_reset_role;
+ERROR:  function pg_catalog.pg_stat_statements_reset(oid, oid, bigint) does not exist
+REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(oid, oid, bigint, boolean) FROM pgss_reset_role;
+DROP ROLE pgss_reset_role;

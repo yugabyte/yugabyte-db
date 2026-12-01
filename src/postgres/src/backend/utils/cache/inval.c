@@ -561,17 +561,23 @@ AddRelsyncInvalidationMessage(InvalidationMsgsGroup *group,
 {
 	SharedInvalidationMessage msg;
 
+	if (yb_test_inval_message_portability)
+		memset(&msg, 0, sizeof(SharedInvalidationMessage));
+
+	if (IsYugaByteEnabled())
+		msg.rs.yb_version = (int8) YbSharedInvalRelSyncMsgVersion;
+
 	/* Don't add a duplicate item. */
 	ProcessMessageSubGroup(group, RelCacheMsgs,
-						   if (msg->rc.id == SHAREDINVALRELSYNC_ID &&
-							   (msg->rc.relId == relId ||
-								msg->rc.relId == InvalidOid))
+						   if (msg->rs.id == SHAREDINVALRELSYNC_ID &&
+							   (msg->rs.relid == relId ||
+								msg->rs.relid == InvalidOid))
 						   return);
 
 	/* OK, add the item */
-	msg.rc.id = SHAREDINVALRELSYNC_ID;
-	msg.rc.dbId = dbId;
-	msg.rc.relId = relId;
+	msg.rs.id = SHAREDINVALRELSYNC_ID;
+	msg.rs.dbId = dbId;
+	msg.rs.relid = relId;
 	/* check AddCatcacheInvalidationMessage() for an explanation */
 	VALGRIND_MAKE_MEM_DEFINED(&msg, sizeof(msg));
 
@@ -1094,14 +1100,20 @@ YbMaybeRefreshCache(void)
 	 * set of catalog tables just read. The refresh is deferred to the next
 	 * safe point (after prefetching stops). Note we must still run
 	 * ReceiveSharedInvalidMessages() below regardless.
+	 *
+	 * A transaction that started with yb_read_time set takes no object locks
+	 * and never gets here, but a block that started with object locks and
+	 * set yb_read_time later (SET LOCAL with yb_disable_catalog_version_check,
+	 * or the walsender) does, and its catalog stays pinned too.
 	 */
 	if (YBCIsSysTablePrefetchingStarted() || yb_refresh_cache_in_progress ||
-		local_catalog_version >= shared_catalog_version)
+		local_catalog_version >= shared_catalog_version ||
+		YbIsCatalogPinnedToReadTime())
 	{
 		elog(DEBUG2,
-			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d",
+			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d pinned_to_read_time=%d",
 			 YBCIsSysTablePrefetchingStarted(), shared_catalog_version, local_catalog_version,
-			 yb_refresh_cache_in_progress);
+			 yb_refresh_cache_in_progress, YbIsCatalogPinnedToReadTime());
 		return;
 	}
 
@@ -1189,7 +1201,7 @@ AcceptInvalidationMessages(void)
 #endif
 
 	if (OidIsValid(MyDatabaseId) &&
-		YBCIsObjectLockingEnabled() &&
+		YbUsingObjectLocksLocally() &&
 		YbIsInvalidationMessageEnabled())
 	{
 		YbMaybeRefreshCache();
@@ -1523,6 +1535,15 @@ YbLogInvalidationMessages(const SharedInvalidationMessage *msgs, int nmsgs)
 						 msgs[i].sn.dbId,
 						 msgs[i].sn.relId);
 					break;
+				case SHAREDINVALRELSYNC_ID: /* -6 */
+					elog(DEBUG1, "msgs[%d]: id=%d yb_version=%d yb_sender_pid=%d dbId=%u relid=%u\n",
+						 i,
+						 msgs[i].id,
+						 msgs[i].rs.yb_version,
+						 msgs[i].rs.yb_sender_pid,
+						 msgs[i].rs.dbId,
+						 msgs[i].rs.relid);
+					break;
 			}
 		}
 }
@@ -1560,8 +1581,10 @@ YbCanApplyMessage(const SharedInvalidationMessage *msg)
 			return msg->rm.yb_version == YbSharedInvalRelmapMsgVersion;
 		case SHAREDINVALSNAPSHOT_ID:
 			return msg->sn.yb_version == YbSharedInvalSnapshotMsgVersion;
+		case SHAREDINVALRELSYNC_ID:
+			return msg->rs.yb_version == YbSharedInvalRelSyncMsgVersion;
 		default:
-			/* As of 2025-03-11 the above are all the message types. */
+			/* As of PG19 the above are all the message types. */
 			Assert(false);
 			return false;
 	}
@@ -1640,9 +1663,6 @@ ProcessCommittedInvalidationMessages(SharedInvalidationMessage *msgs,
  * In any case, reset our state to empty.  We need not physically
  * free memory here, since TopTransactionContext is about to be emptied
  * anyway.
- *
- * Note:
- *		This should be called as the last step in processing a transaction.
  */
 void
 AtEOXact_Inval(bool isCommit)
@@ -2527,6 +2547,22 @@ YbCheckSharedInvalMessages()
 	static_assert(offsetof(SharedInvalSnapshotMsg, dbId) == 8, "offset mismatch");
 	static_assert(offsetof(SharedInvalSnapshotMsg, relId) == 12, "offset mismatch");
 
+	/*
+	 * AddRelsyncInvalidationMessage fills this message in through rc, as
+	 * upstream does, so its layout must also match SharedInvalRelcacheMsg.
+	 */
+	static_assert(sizeof(SharedInvalRelSyncMsg) == 16, "size mismatch");
+	static_assert(sizeof(((SharedInvalRelSyncMsg *) 0)->id) == 1, "size mismatch");
+	static_assert(sizeof(((SharedInvalRelSyncMsg *) 0)->yb_version) == 1, "size mismatch");
+	static_assert(sizeof(((SharedInvalRelSyncMsg *) 0)->yb_sender_pid) == 4, "size mismatch");
+	static_assert(sizeof(((SharedInvalRelSyncMsg *) 0)->dbId) == 4, "size mismatch");
+	static_assert(sizeof(((SharedInvalRelSyncMsg *) 0)->relid) == 4, "size mismatch");
+	static_assert(offsetof(SharedInvalRelSyncMsg, id) == 0, "offset mismatch");
+	static_assert(offsetof(SharedInvalRelSyncMsg, yb_version) == 1, "offset mismatch");
+	static_assert(offsetof(SharedInvalRelSyncMsg, yb_sender_pid) == 4, "offset mismatch");
+	static_assert(offsetof(SharedInvalRelSyncMsg, dbId) == 8, "offset mismatch");
+	static_assert(offsetof(SharedInvalRelSyncMsg, relid) == 12, "offset mismatch");
+
 	static_assert(sizeof(YBSharedInvalMessageHeader) == 8, "size mismatch");
 	static_assert(sizeof(((YBSharedInvalMessageHeader *) 0)->id) == 1, "size mismatch");
 	static_assert(sizeof(((YBSharedInvalMessageHeader *) 0)->yb_version) == 1, "size mismatch");
@@ -2543,6 +2579,7 @@ YbCheckSharedInvalMessages()
 	static_assert(sizeof(((SharedInvalidationMessage *) 0)->rc) == 16, "size mismatch");
 	static_assert(sizeof(((SharedInvalidationMessage *) 0)->sm) == 24, "size mismatch");
 	static_assert(sizeof(((SharedInvalidationMessage *) 0)->sn) == 16, "size mismatch");
+	static_assert(sizeof(((SharedInvalidationMessage *) 0)->rs) == 16, "size mismatch");
 	static_assert(offsetof(SharedInvalidationMessage, id) == 0, "offset mismatch");
 	static_assert(offsetof(SharedInvalidationMessage, yb_header) == 0, "offset mismatch");
 	static_assert(offsetof(SharedInvalidationMessage, cc) == 0, "offset mismatch");
@@ -2550,4 +2587,5 @@ YbCheckSharedInvalMessages()
 	static_assert(offsetof(SharedInvalidationMessage, rc) == 0, "offset mismatch");
 	static_assert(offsetof(SharedInvalidationMessage, sm) == 0, "offset mismatch");
 	static_assert(offsetof(SharedInvalidationMessage, sn) == 0, "offset mismatch");
+	static_assert(offsetof(SharedInvalidationMessage, rs) == 0, "offset mismatch");
 }

@@ -225,6 +225,81 @@ static void SaveSlotToPath(ReplicationSlot *slot, const char *dir, int elevel);
 static LOCKTAG yb_slot_locktag = {0};
 
 /*
+ * YB: Storage for MyReplicationSlot, which YB does not keep in shared memory.
+ * Not palloc'd: after an error, PostgresMain() releases the slot only after
+ * AbortCurrentTransaction() has freed the caller's memory.
+ */
+static ReplicationSlot yb_acquired_slot;
+
+/*
+ * YB: Free the array entries of slots that no longer exist in yb-master.
+ * Such entries exist because dropping a slot frees its entry only on the
+ * node where the drop runs.
+ *
+ * Returns a free entry, this slot's own entry if another backend just
+ * created one, or NULL if every entry still belongs to a live slot.
+ *
+ * The caller holds ReplicationSlotAllocationLock. It is released while we
+ * ask yb-master and taken back afterwards, and any entry that changed in
+ * the meantime is left alone.
+ */
+static ReplicationSlot *
+YbReleaseStaleReplicationSlotEntries(const char *name)
+{
+	NameData   *before = palloc(max_replication_slots * sizeof(NameData));
+	YbcReplicationSlotDescriptor *existing;
+	size_t		nexisting;
+	ReplicationSlot *found;
+	ReplicationSlot *released = NULL;
+
+	Assert(LWLockHeldByMeInMode(ReplicationSlotAllocationLock, LW_EXCLUSIVE));
+
+	for (int i = 0; i < max_replication_slots; i++)
+		before[i] = ReplicationSlotCtl->replication_slots[i].data.name;
+
+	LWLockRelease(ReplicationSlotAllocationLock);
+	YBCListReplicationSlots(&existing, &nexisting);
+	LWLockAcquire(ReplicationSlotAllocationLock, LW_EXCLUSIVE);
+
+	found = SearchNamedReplicationSlot(name, false);
+
+	for (int i = 0; i < max_replication_slots; i++)
+	{
+		ReplicationSlot *s = &ReplicationSlotCtl->replication_slots[i];
+		bool		exists = false;
+
+		if (s->in_use &&
+			strcmp(NameStr(s->data.name), NameStr(before[i])) == 0)
+		{
+			for (size_t j = 0; j < nexisting && !exists; j++)
+				exists = strcmp(NameStr(s->data.name), existing[j].slot_name) == 0;
+
+			if (!exists)
+			{
+				elog(LOG, "releasing stale entry of dropped replication slot \"%s\"",
+					 NameStr(s->data.name));
+
+				/* The cleanup ReplicationSlotDrop() does on the dropping node. */
+				LWLockAcquire(ReplicationSlotControlLock, LW_EXCLUSIVE);
+				s->in_use = false;
+				LWLockRelease(ReplicationSlotControlLock);
+				pgstat_drop_replslot(s);
+				memset(&s->data, 0, sizeof(ReplicationSlotPersistentData));
+			}
+		}
+
+		if (!s->in_use && !released)
+			released = s;
+	}
+
+	if (existing)
+		pfree(existing);
+	pfree(before);
+
+	return found ? found : released;
+}
+
+/*
  * YB: Build the advisory-lock tag used to guard the named replication slot.
  *
  * objsubid = 2 picks the (int4, int4) advisory-lock key form, where the two
@@ -258,12 +333,14 @@ YbBuildReplicationSlotLockTag(const char *slot_name, LOCKTAG *tag)
  * ReplicationSlotShmemExit() sentinel never sees a stale "lock held"
  * value when the acquire failed.
  *
- * When wait=true, RPC timeouts are retried (unbounded by default, or up to
+ * When nowait=false, RPC timeouts and stale retryable-request errors ("request
+ * is too old") are retried (unbounded by default, or up to
  * yb_replication_slot_wait_max_retries if set) so that the caller blocks
  * until the lock is granted, the backend is cancelled, or the retry cap is
- * reached.  This matches PostgreSQL's DROP_REPLICATION_SLOT ... WAIT behaviour.
- * CHECK_FOR_INTERRUPTS is called before each attempt so that a client disconnect
- * or SIGINT exits the loop promptly.
+ * reached.  This matches PostgreSQL's DROP_REPLICATION_SLOT ... WAIT
+ * behaviour.  Other Expired statuses (deadlock, txn abort) are not retried.
+ * CHECK_FOR_INTERRUPTS is called before each attempt so that a client
+ * disconnect or SIGINT exits the loop promptly.
  *
  * After YB_SLOT_WAIT_WARN_RETRIES consecutive timeouts the retry message is
  * escalated from DEBUG1 to WARNING so that an infrastructure failure (e.g.
@@ -275,7 +352,7 @@ YbBuildReplicationSlotLockTag(const char *slot_name, LOCKTAG *tag)
  * instead of retrying further.
  */
 static bool
-YbTryAcquireReplicationSlotLock(const char *slot_name, bool wait)
+YbTryAcquireReplicationSlotLock(const char *slot_name, bool nowait)
 {
 	LOCKTAG		tag;
 	YbcStatus	status;
@@ -289,21 +366,30 @@ YbTryAcquireReplicationSlotLock(const char *slot_name, bool wait)
 
 		status = YBCAcquireAdvisoryLock(GetYBAdvisoryLockId(tag),
 										YB_ADVISORY_LOCK_EXCLUSIVE,
-										wait,
+										/* wait= */ !nowait,
 										/* session= */ true);
 
 		/*
-		 * On a plain try (wait=false) any timeout is a real failure; on a
+		 * On a plain try (nowait=true) any timeout is a real failure; on a
 		 * wait acquire a timeout just means the RPC deadline was reached
 		 * before the lock was released -- retry to match PG's no-deadline
 		 * WAIT behaviour.
 		 *
 		 * YBCStatusIsTimedOut covers both "lock still held" and infrastructure
-		 * failures (tablet leader election, unreachable tserver).  Escalate to
-		 * WARNING after YB_SLOT_WAIT_WARN_RETRIES attempts so that the latter
-		 * case is diagnosable from the server log at default log_min_messages.
+		 * failures (tablet leader election, unreachable tserver).  After the
+		 * client timeout the same write can also come back as Expired
+		 * ("request is too old") because yb-client resent it with the original
+		 * request id; retry only that stale-request case
+		 * (YBCStatusIsRetryableRequestTooOld) so the next acquire is a new
+		 * write.  Do not retry Expired from the wait queue (deadlock) or
+		 * transaction abort: those must fail the DROP.
+		 * Escalate to WARNING after YB_SLOT_WAIT_WARN_RETRIES attempts so that
+		 * an infrastructure failure is diagnosable from the server log at
+		 * default log_min_messages.
 		 */
-		if (wait && status && YBCStatusIsTimedOut(status))
+		if (!nowait && status &&
+			(YBCStatusIsTimedOut(status) ||
+			 YBCStatusIsRetryableRequestTooOld(status)))
 		{
 			int			loglevel;
 
@@ -346,12 +432,46 @@ YbTryAcquireReplicationSlotLock(const char *slot_name, bool wait)
 	return true;
 }
 
-/* YB: Release the slot advisory lock and clear the sentinel. */
+/*
+ * YB: Acquire the advisory lock for the named replication slot.  If another
+ * session holds it, error out if nowait is true, else wait for it.
+ */
+static void
+YbAcquireReplicationSlotLock(const char *slot_name, bool nowait)
+{
+	if (!YbTryAcquireReplicationSlotLock(slot_name, nowait))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("could not acquire replication slot \"%s\"",
+						slot_name),
+				 errdetail("Ensure the slot is not active in another"
+						   " session and try again.")));
+}
+
+/*
+ * YB: Warn and clear yb_slot_locktag for ERRCODE_YB_TXN_ABORTED and
+ * ERRCODE_YB_TXN_LOCK_NOT_FOUND. Those mean the lock is already gone,
+ * and ERROR during walsender cleanup re-enters that cleanup until the
+ * error stack overflows. Any other status is still raised as ERROR.
+ */
 static void
 YbReleaseReplicationSlotLock(void)
 {
-	HandleYBStatus(YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
-										  YB_ADVISORY_LOCK_EXCLUSIVE));
+	YbcStatus	status;
+	int			sqlerrcode;
+
+	status = YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(yb_slot_locktag),
+									YB_ADVISORY_LOCK_EXCLUSIVE);
+	sqlerrcode = status ? YBCStatusPgsqlError(status) : 0;
+	if (sqlerrcode == ERRCODE_YB_TXN_ABORTED ||
+		sqlerrcode == ERRCODE_YB_TXN_LOCK_NOT_FOUND)
+	{
+		MemSet(&yb_slot_locktag, 0, sizeof(yb_slot_locktag));
+		HandleYBStatusAtErrorLevel(status, WARNING);
+		return;
+	}
+
+	HandleYBStatus(status);
 	MemSet(&yb_slot_locktag, 0, sizeof(yb_slot_locktag));
 }
 
@@ -606,6 +726,8 @@ ReplicationSlotCreate(const char *name, bool db_specific,
 					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					errmsg("cannot enable failover for a temporary replication slot"));
 	}
+
+	INJECTION_POINT("replication-slot-create-begin", NULL);
 
 	/*
 	 * yb-master is the source of truth for replication slots. Skip the
@@ -925,27 +1047,32 @@ retry:
 		 * Acquire an exclusive cluster-wide advisory lock so only one
 		 * consumer can use the slot at a time.  Uses the internal namespace
 		 * YB_INTERNAL_ADVISORY_LOCK_DB_OID (cannot collide with user advisory
-		 * locks).  Released by ReplicationSlotRelease(), or by
-		 * ReplicationSlotShmemExit() if we error out before MyReplicationSlot
-		 * is set.
+		 * locks).  Released by ReplicationSlotRelease() once MyReplicationSlot
+		 * is set, and below if fetching the slot fails before then.
 		 */
-		if (yb_enable_replication_slot_exclusive_lock &&
-			!YbTryAcquireReplicationSlotLock(name, /* wait = */ !nowait))
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_IN_USE),
-					 errmsg("could not acquire replication slot \"%s\"",
-							name),
-					 errdetail("Ensure the slot is not active in another"
-							   " session and try again.")));
+		if (yb_enable_replication_slot_exclusive_lock)
+			YbAcquireReplicationSlotLock(name, nowait);
 
-		YBCGetReplicationSlot(name, &yb_replication_slot, /* if_exists */ false);
+		PG_TRY();
+		{
+			YBCGetReplicationSlot(name, &yb_replication_slot,
+								  /* if_exists */ false);
+		}
+		PG_CATCH();
+		{
+			if (yb_slot_locktag.locktag_type != 0)
+				YbReleaseReplicationSlotLock();
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 
 		/*
 		 * Fields not set below must hold their unset value, which is 0 for
 		 * all of them (e.g. data.invalidated, which CreateDecodingContext
 		 * asserts on).
 		 */
-		s = palloc0(sizeof(ReplicationSlot));
+		s = &yb_acquired_slot;
+		MemSet(s, 0, sizeof(ReplicationSlot));
 		namestrcpy(&s->data.name, yb_replication_slot->slot_name);
 		namestrcpy(&s->data.plugin, yb_replication_slot->output_plugin);
 		s->data.database = yb_replication_slot->database_oid;
@@ -1053,14 +1180,7 @@ retry:
 
 		if (!slot_for_array)
 		{
-			/*
-			 * YB: ysql_max_replication_slots is independent of the GUCs
-			 * that size replication_slots. Stop at the end of the array.
-			 */
-			const int	yb_nslots = Min((int) *YBCGetGFlags()->ysql_max_replication_slots,
-										max_replication_slots + max_repack_replication_slots);
-
-			for (int i = 0; i < yb_nslots; i++)
+			for (int i = 0; i < max_replication_slots; i++)
 			{
 				ReplicationSlot *temp_s = &ReplicationSlotCtl->replication_slots[i];
 
@@ -1071,18 +1191,29 @@ retry:
 				}
 			}
 
+			/* Releases AllocationLock while it asks yb-master. */
+			if (!slot_for_array)
+				slot_for_array = YbReleaseStaleReplicationSlotEntries(name);
+
+			/* Another backend created this slot's entry while we waited. */
+			if (slot_for_array && slot_for_array->in_use)
+			{
+				pgstat_acquire_replslot(slot_for_array);
+				LWLockRelease(ReplicationSlotAllocationLock);
+				return;
+			}
+
 			/*
-			 * YB: both limits are tserver settings and apply only at process start.
-			 * The gflag is set with --max_replication_slots=N.
-			 * The GUC is set with --ysql_pg_conf_csv=max_replication_slots=N.
-			 * The master gflag of the same name limits only catalog slots.
+			 * YB: pg_wrapper sets max_replication_slots from the tserver gflag
+			 * --max_replication_slots at process start. The master's copy of
+			 * that gflag caps the number of slots in the cluster.
 			 */
 			if (!slot_for_array)
 				ereport(ERROR,
 						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
 						 errmsg("all replication slots are in use"),
 						 errhint("Free one or increase gflag \"--max_replication_slots\" "
-								 "and/or GUC \"max_replication_slots\".")));
+								 "on master and tserver.")));
 
 			memset(&slot_for_array->data, 0, sizeof(ReplicationSlotPersistentData));
 			namestrcpy(&slot_for_array->data.name, name);
@@ -1248,74 +1379,79 @@ ReplicationSlotRelease(void)
 	if (slot->data.persistency == RS_EPHEMERAL)
 	{
 		/*
-		 * Delete the slot. There is no !PANIC case where this is allowed to
-		 * fail, all that may happen is an incomplete cleanup of the on-disk
-		 * data.
+		 * If slot is ephemeral, we drop it upon release, and request logical
+		 * decoding be disabled.
 		 */
-		ReplicationSlotDropAcquired();
-
-		/*
-		 * Request to disable logical decoding, even though this slot may not
-		 * have been the last logical slot. The checkpointer will verify if
-		 * logical decoding should actually be disabled.
-		 */
-		if (is_logical)
-			RequestDisableLogicalDecoding();
-	}
-
-	/*
-	 * If slot needed to temporarily restrain both data and catalog xmin to
-	 * create the catalog snapshot, remove that temporary constraint.
-	 * Snapshots can only be exported while the initial snapshot is still
-	 * acquired.
-	 */
-	if (!IsYugaByteEnabled() &&
-		!TransactionIdIsValid(slot->data.xmin) &&
-		TransactionIdIsValid(slot->effective_xmin))
-	{
-		SpinLockAcquire(&slot->mutex);
-		slot->effective_xmin = InvalidTransactionId;
-		SpinLockRelease(&slot->mutex);
-		ReplicationSlotsComputeRequiredXmin(false);
-	}
-
-	/*
-	 * Set the time since the slot has become inactive. We get the current
-	 * time beforehand to avoid system call while holding the spinlock.
-	 */
-	now = GetCurrentTimestamp();
-
-	if (slot->data.persistency == RS_PERSISTENT)
-	{
-		/*
-		 * Mark persistent slot inactive.  We're not freeing it, just
-		 * disconnecting, but wake up others that may be waiting for it.
-		 */
-		SpinLockAcquire(&slot->mutex);
-		slot->active_proc = INVALID_PROC_NUMBER;
-		ReplicationSlotSetInactiveSince(slot, now, false);
-		SpinLockRelease(&slot->mutex);
-		ConditionVariableBroadcast(&slot->active_cv);
+		ReplicationSlotDropAcquired(is_logical);
 	}
 	else
-		ReplicationSlotSetInactiveSince(slot, now, true);
-
-	if (IsYugaByteEnabled())
 	{
-		if (MyReplicationSlot->data.yb_replica_identities)
-			hash_destroy(MyReplicationSlot->data.yb_replica_identities);
-		/* Release the advisory lock if we are holding one. */
-		if (yb_slot_locktag.locktag_type != 0)
-			YbReleaseReplicationSlotLock();
+		/*
+		 * If slot needed to temporarily restrain both data and catalog xmin
+		 * to create the catalog snapshot, remove that temporary constraint.
+		 * Snapshots can only be exported while the initial snapshot is still
+		 * acquired.
+		 */
+		if (!IsYugaByteEnabled() &&
+			!TransactionIdIsValid(slot->data.xmin) &&
+			TransactionIdIsValid(slot->effective_xmin))
+		{
+			SpinLockAcquire(&slot->mutex);
+			slot->effective_xmin = InvalidTransactionId;
+			SpinLockRelease(&slot->mutex);
+			ReplicationSlotsComputeRequiredXmin(false);
+		}
+
+		/*
+		 * Set the time since the slot has become inactive. We get the current
+		 * time beforehand to avoid system call while holding the spinlock.
+		 */
+		now = GetCurrentTimestamp();
+
+		if (slot->data.persistency == RS_PERSISTENT)
+		{
+			/*
+			 * Mark persistent slot inactive.  We're not freeing it, just
+			 * disconnecting, but wake up others that may be waiting for it.
+			 */
+			SpinLockAcquire(&slot->mutex);
+			slot->active_proc = INVALID_PROC_NUMBER;
+			ReplicationSlotSetInactiveSince(slot, now, false);
+			SpinLockRelease(&slot->mutex);
+			ConditionVariableBroadcast(&slot->active_cv);
+		}
+		else
+			ReplicationSlotSetInactiveSince(slot, now, true);
+
+		if (IsYugaByteEnabled())
+		{
+			if (MyReplicationSlot->data.yb_replica_identities)
+			{
+				hash_destroy(MyReplicationSlot->data.yb_replica_identities);
+				/* The error cleanup calls this again if the lock release fails. */
+				MyReplicationSlot->data.yb_replica_identities = NULL;
+			}
+			/* Release the advisory lock if we are holding one. */
+			if (yb_slot_locktag.locktag_type != 0)
+				YbReleaseReplicationSlotLock();
+		}
+
+		MyReplicationSlot = NULL;
 	}
 
-	MyReplicationSlot = NULL;
-
-	/* might not have been set when we've been a plain slot */
-	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
-	MyProc->statusFlags &= ~PROC_IN_LOGICAL_DECODING;
-	ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
-	LWLockRelease(ProcArrayLock);
+	/*
+	 * Update statusFlags only if PROC_IN_LOGICAL_DECODING is set.  An
+	 * auxiliary process (checkpointer or startup process) may invalidate a
+	 * slot.  Auxiliary processes are not in the proc array, and pgxactoff
+	 * would point at something which is not its own.
+	 */
+	if (MyProc->statusFlags & PROC_IN_LOGICAL_DECODING)
+	{
+		LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+		MyProc->statusFlags &= ~PROC_IN_LOGICAL_DECODING;
+		ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+		LWLockRelease(ProcArrayLock);
+	}
 
 	if (am_walsender)
 	{
@@ -1400,15 +1536,13 @@ restart:
 }
 
 /*
- * Permanently drop replication slot identified by the passed in name.
+ * Permanently drop the replication slot identified by the passed-in name.
+ *
+ * If this is a logical slot, request that logical decoding be disabled.
  */
 void
 ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exists)
 {
-	bool		is_logical;
-
-	Assert(MyReplicationSlot == NULL);
-
 	/*
 	 * yb-master is the source of truth for replication slots. Skip the
 	 * ReplicationSlotCtl related stuff as it isn't applicable till we support
@@ -1416,10 +1550,14 @@ ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exi
 	 */
 	if (IsYugaByteEnabled())
 	{
+		bool		locked = false;
+
 		/*
 		 * YB: Take the advisory lock before dropping so no other consumer can
-		 * use the slot while we drop it. ReplicationSlotAcquire takes the lock
-		 * and then checks existence, so the check happens under the lock.
+		 * use the slot while we drop it. Take only the lock, not an entry in
+		 * the local slot array like ReplicationSlotAcquire does, so a full
+		 * array cannot block a drop. YBCDropReplicationSlot checks existence
+		 * under the lock.
 		 * yb_force callers (e.g. the LISTEN/NOTIFY poller cleanup) drop without
 		 * the lock so they never block on a lock held by another consumer.
 		 */
@@ -1427,8 +1565,23 @@ ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exi
 			YBCDropReplicationSlot(name, yb_if_exists);
 		else if (yb_enable_replication_slot_exclusive_lock)
 		{
-			ReplicationSlotAcquire(name, nowait, false /* error_if_invalid */ );
-			YBCDropReplicationSlot(name, yb_if_exists);
+			YbAcquireReplicationSlotLock(name, nowait);
+			locked = true;
+
+			/*
+			 * MyReplicationSlot is not set, so the error cleanup would not
+			 * release the lock.
+			 */
+			PG_TRY();
+			{
+				YBCDropReplicationSlot(name, yb_if_exists);
+			}
+			PG_CATCH();
+			{
+				YbReleaseReplicationSlotLock();
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
 		}
 		else
 		{
@@ -1471,8 +1624,8 @@ ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exi
 		 * Release only after the cleanup, so no other session can acquire the
 		 * slot while we are still dropping and cleaning it up.
 		 */
-		if (MyReplicationSlot != NULL)
-			ReplicationSlotRelease();
+		if (locked)
+			YbReleaseReplicationSlotLock();
 
 		return;
 	}
@@ -1489,12 +1642,7 @@ ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exi
 				errmsg("cannot drop replication slot \"%s\"", name),
 				errdetail("This replication slot is being synchronized from the primary server."));
 
-	is_logical = SlotIsLogical(MyReplicationSlot);
-
-	ReplicationSlotDropAcquired();
-
-	if (is_logical)
-		RequestDisableLogicalDecoding();
+	ReplicationSlotDropAcquired(SlotIsLogical(MyReplicationSlot));
 }
 
 /*
@@ -1600,18 +1748,28 @@ ReplicationSlotAlter(const char *name, const bool *failover,
 
 /*
  * Permanently drop the currently acquired replication slot.
+ *
+ * If caller requests it, have checkpointer attempt to disable logical
+ * decoding.  Obviously, this should only be done if the slot is logical.
  */
 void
-ReplicationSlotDropAcquired(void)
+ReplicationSlotDropAcquired(bool try_disable)
 {
-	ReplicationSlot *slot = MyReplicationSlot;
+	ReplicationSlot *slot;
 
 	Assert(MyReplicationSlot != NULL);
+	slot = MyReplicationSlot;
+
+	/* Can only disable logical decoding if slot is logical */
+	Assert(!try_disable || SlotIsLogical(slot));
 
 	/* slot isn't acquired anymore */
 	MyReplicationSlot = NULL;
 
 	ReplicationSlotDropPtr(slot);
+
+	if (try_disable)
+		RequestDisableLogicalDecoding();
 }
 
 /*
@@ -2074,7 +2232,7 @@ ReplicationSlotsCountDBSlots(Oid dboid, int *nslots, int *nactive)
  * This routine isn't as efficient as it could be - but we don't drop
  * databases often, especially databases with lots of slots.
  *
- * If it drops the last logical slot in the cluster, it requests to disable
+ * If the last logical slot in the cluster is dropped, request to disable
  * logical decoding.
  */
 void
@@ -2169,7 +2327,7 @@ restart:
 		 * beginning each time we release the lock.
 		 */
 		LWLockRelease(ReplicationSlotControlLock);
-		ReplicationSlotDropAcquired();
+		ReplicationSlotDropAcquired(false);
 		dropped = true;
 		goto restart;
 	}
@@ -2340,7 +2498,7 @@ ReplicationSlotReserveWal(void)
 		XLogRecPtr	flushptr;
 
 		/* make sure we have enough information to start */
-		flushptr = LogStandbySnapshot(InvalidOid);
+		flushptr = LogStandbySnapshot();
 
 		/* and make sure it's fsynced to disk */
 		XLogFlush(flushptr);

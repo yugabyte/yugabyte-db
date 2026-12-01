@@ -48,10 +48,10 @@ class PgHintTableTest : public LibPqTestBase {
   // Recompute with: EXPLAIN (VERBOSE, FORMAT JSON) <query>, and read "Query Identifier".
   static const std::string query;
   static const std::string explain_query;
-  static constexpr int64_t query_id = 2986800428567352605;
+  static constexpr int64_t query_id = -63844750182357057;
 
   static const std::string query_with_param;
-  static constexpr int64_t query_with_param_id = 352084127023756444;
+  static constexpr int64_t query_with_param_id = -1544564546292682552;
 
   Result<PGConn> ConnectWithHintTable() {
     auto conn = VERIFY_RESULT(Connect());
@@ -447,9 +447,11 @@ TEST_F(PgHintTableTest, PreparedStatementHintCacheRefresh) {
   WaitForCatalogVersionToPropagate();
   auto hint_insertion_metrics = GetPrometheusMetrics();
 
-  // The conn_hint backend will have its own hint cache refreshed.
+  // The conn_hint backend will have its own hint cache refreshed. With transactional DDL off, the
+  // INSERT's catalog version bump refreshes it again (since upstream PG commit 0dca5d68d7be).
   int64_t hint_insertion_refreshes = GetMetricValue(hint_insertion_metrics, "HintCacheRefresh");
-  ASSERT_EQ(hint_insertion_refreshes - generic_plan_refreshes, 1);
+  ASSERT_EQ(hint_insertion_refreshes - generic_plan_refreshes,
+            IsTransactionalDdlEnabled(conn_hint) ? 1 : 2);
 
   int64_t hint_insertion_hits = GetMetricValue(hint_insertion_metrics, "HintCacheHits");
   ASSERT_EQ(hint_insertion_hits - generic_plan_hits, 0);

@@ -496,6 +496,9 @@ CopyMultiInsertBufferFlush(CopyMultiInsertInfo *miinfo,
 																	 NULL,
 																	 &inserted);
 
+			/* XXX See the comment in ExecBatchInsert() */
+			inserted = Min(inserted, size);
+
 			sent += size;
 
 			/* No need to do anything if there are no inserted rows */
@@ -814,6 +817,10 @@ CopyFrom(CopyFromState cstate)
 	bool		useNonTxnInsert = false;
 	bool		has_more_tuples;
 	bool		set_txn_batch_size_explicitly = true;
+	/* true if upsert was requested with WITH (REPLACE) */
+	bool		yb_is_copy_replace = false;
+	/* on_conflict_action for the relation or partition being inserted into */
+	OnConflictAction yb_on_conflict_action = ONCONFLICT_NONE;
 
 	Assert(cstate->rel);
 	Assert(list_length(cstate->range_table) == 1);
@@ -1031,12 +1038,16 @@ CopyFrom(CopyFromState cstate)
 	 *    inconsistencies.
 	 * 2. When rules or trigger are defined. Both rules and trigger may write
 	 *    data in separate buffer, leading to inconsistencies.
+	 * 3. When the target is a partitioned table. The checks here only see the
+	 *    partitioned table itself, but each partition can have its own foreign
+	 *    keys, triggers, indexes and colocation.
 	 */
 	bool		has_rule_or_trigger = resultRelInfo->ri_RelationDesc->rd_rel->relhastriggers ||
 		resultRelInfo->ri_RelationDesc->rd_rel->relhasrules;
 
 	if (yb_fast_path_for_colocated_copy &&
 		!set_txn_batch_size_explicitly && IsYBRelation(resultRelInfo->ri_RelationDesc) &&
+		resultRelInfo->ri_RelationDesc->rd_rel->relkind != RELKIND_PARTITIONED_TABLE &&
 		YbGetTableProperties(resultRelInfo->ri_RelationDesc)->is_colocated &&
 		!has_rule_or_trigger && !IsTransactionBlock())
 	{
@@ -1218,39 +1229,30 @@ CopyFrom(CopyFromState cstate)
 		 * on tables with secondary indexes, triggers, or foreign key
 		 * constraints. For COPY REPLACE: error out since the user explicitly
 		 * requested replace semantics. For the GUC on an unsafe table: warn
-		 * once and leave on_conflict_action alone so we fall back to a
-		 * normal insert. For the GUC on a safe table: promote
+		 * once and keep on_conflict_action at ONCONFLICT_NONE so we fall back
+		 * to a normal insert. For the GUC on a safe table: promote
 		 * on_conflict_action to ONCONFLICT_YB_REPLACE so the per-row insert
 		 * path enables DocDB upsert mode just like COPY REPLACE.
+		 *
+		 * A partitioned target is checked here, and each partition again
+		 * when the row loop routes its first row to it.
 		 */
-		if (YBIsUpsertUnsafeOnRel(resultRelInfo->ri_RelationDesc))
-		{
-			const char *relname =
-				RelationGetRelationName(resultRelInfo->ri_RelationDesc);
-
-			if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("COPY with REPLACE is not supported on "
-								"table \"%s\" because it has secondary "
-								"indexes, triggers, or foreign key "
-								"constraints", relname),
-						 errhint("Consider using INSERT ... ON CONFLICT "
-								 "for true upsert semantics instead.")));
-			else if (yb_enable_upsert_mode)
-				ereport(WARNING,
-						(errmsg("upsert mode disabled for table \"%s\" "
-								"because it has secondary indexes, "
-								"triggers, or foreign key constraints",
-								relname),
-						 errhint("Consider using INSERT ... ON CONFLICT "
-								 "for true upsert semantics instead.")));
-		}
+		/*
+		 * Was upsert requested, by WITH (REPLACE) or by
+		 * yb_enable_upsert_mode?
+		 */
+		if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE)
+			yb_is_copy_replace = true;
 		else if (yb_enable_upsert_mode &&
 				 cstate->opts.on_conflict_action == ONCONFLICT_NONE)
-		{
 			cstate->opts.on_conflict_action = ONCONFLICT_YB_REPLACE;
-		}
+
+		/* If upsert was requested, drop it when the target is unsafe for it. */
+		if (cstate->opts.on_conflict_action == ONCONFLICT_YB_REPLACE &&
+			!YbCanUseUpsertMode(resultRelInfo, yb_is_copy_replace))
+			cstate->opts.on_conflict_action = ONCONFLICT_NONE;
+
+		yb_on_conflict_action = cstate->opts.on_conflict_action;
 	}
 
 	/*
@@ -1472,6 +1474,15 @@ yb_process_more_batches:
 				if (bistate != NULL)
 					ReleaseBulkInsertStatePin(bistate);
 				prevResultRelInfo = resultRelInfo;
+
+				/*
+				 * YB: the partition can have its own secondary indexes or
+				 * triggers, so check whether upsert mode is safe on it too.
+				 */
+				yb_on_conflict_action = cstate->opts.on_conflict_action;
+				if (yb_on_conflict_action == ONCONFLICT_YB_REPLACE &&
+					!YbCanUseUpsertMode(resultRelInfo, yb_is_copy_replace))
+					yb_on_conflict_action = ONCONFLICT_NONE;
 			}
 
 			/*
@@ -1636,13 +1647,13 @@ yb_process_more_batches:
 						{
 							YBCExecuteNonTxnInsert(resultRelInfo->ri_RelationDesc,
 												   myslot,
-												   cstate->opts.on_conflict_action);
+												   yb_on_conflict_action);
 						}
 						else
 						{
 							YBCExecuteInsert(resultRelInfo->ri_RelationDesc,
 											 myslot,
-											 cstate->opts.on_conflict_action);
+											 yb_on_conflict_action);
 						}
 
 						/* And create index entries for it */
@@ -1960,8 +1971,6 @@ BeginCopyFrom(ParseState *pstate,
 
 	if (cstate->opts.on_error == COPY_ON_ERROR_SET_NULL)
 	{
-		int			attr_count = list_length(cstate->attnumlist);
-
 		/*
 		 * When data type conversion fails and ON_ERROR is SET_NULL, we need
 		 * ensure that the input column allow null values.  ExecConstraints()
@@ -1970,15 +1979,13 @@ BeginCopyFrom(ParseState *pstate,
 		 * check must be performed during the initial string-to-datum
 		 * conversion (see CopyFromTextLikeOneRow()).
 		 */
-		cstate->domain_with_constraint = palloc0_array(bool, attr_count);
+		cstate->domain_with_constraint = palloc0_array(bool, num_phys_attrs);
 
 		foreach_int(attno, cstate->attnumlist)
 		{
-			int			i = foreach_current_index(attno);
-
 			Form_pg_attribute att = TupleDescAttr(tupDesc, attno - 1);
 
-			cstate->domain_with_constraint[i] = DomainHasConstraints(att->atttypid, NULL);
+			cstate->domain_with_constraint[attno - 1] = DomainHasConstraints(att->atttypid, NULL);
 		}
 	}
 

@@ -65,6 +65,7 @@
 #include "utils/builtins.h"
 #include "utils/combocid.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/relmapper.h"
@@ -76,6 +77,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "tcop/tcopprot.h"
 #include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
@@ -1475,6 +1477,9 @@ RecordTransactionCommit(void)
 													 &RelcacheInitFileInval);
 	wrote_xlog = (XactLastRecEnd != 0);
 
+	/* Load the injection point before entering the critical section */
+	INJECTION_POINT_LOAD("commit-before-clog-update");
+
 	/*
 	 * If we haven't been assigned an XID yet, we neither can, nor do we want
 	 * to write a COMMIT record.
@@ -1640,6 +1645,12 @@ RecordTransactionCommit(void)
 		forceSyncCommit || nrels > 0)
 	{
 		XLogFlush(XactLastRecEnd);
+
+		/*
+		 * The commit record is on disk, but not in CLOG yet.  A test can stop
+		 * here to see what others make of the transaction meanwhile.
+		 */
+		INJECTION_POINT_CACHED("commit-before-clog-update", NULL);
 
 		/*
 		 * Now we may update the CLOG, if we wrote a COMMIT record above
@@ -2013,6 +2024,12 @@ RecordTransactionAbort(bool isSubXact)
 		pfree(rels);
 	if (ndroppedstats)
 		pfree(droppedstats);
+
+	/*
+	 * Test the window where the transaction is aborted in pg_xact but still
+	 * present in ProcArray.
+	 */
+	INJECTION_POINT("transaction-abort-after-clog", NULL);
 
 	return latestXid;
 }
@@ -2434,7 +2451,18 @@ StartTransaction(void)
 
 	if (IsYugaByteEnabled())
 	{
-		YBCSetObjectLockingInfraForCurrTxn();
+		/*
+		 * A statement keeps the object locking mode of its first transaction,
+		 * so that it never builds state in one mode and uses it in the other.
+		 * Upstream gets the same effect for its own settings by applying a
+		 * config reload only between client messages, but a statement's first
+		 * transaction can start in an earlier message (Parse or Bind) than the
+		 * one that runs it (Execute), and a statement can start more
+		 * transactions while it runs (ANALYZE of several tables, CREATE INDEX,
+		 * COMMIT in a procedure).
+		 */
+		if (!YbIsStatementTransactionStarted())
+			YbSetObjectLockingForCurrTxn();
 
 		/*
 		 * A background worker receives no messages, so it takes a fresh
@@ -2831,13 +2859,17 @@ CommitTransaction(void)
 	AtEOXact_Files(true);
 	AtEOXact_ComboCid();
 	AtEOXact_HashTables(true);
+	AtEOXact_RI(true);
 	AtEOXact_PgStat(true, is_parallel_worker);
 	AtEOXact_Snapshot(true, false);
 	AtEOXact_ApplyLauncher(true);
 	AtEOXact_LogicalRepWorkers(true);
 	AtEOXact_LogicalCtl();
 	if (IsYugaByteEnabled())
+	{
 		YbAtEOXact_ReplicationOrigin();
+		YbAtEOXact_UpgradeNextOid();
+	}
 	pgstat_report_xact_timestamp(0);
 
 	ResourceOwnerDelete(TopTransactionResourceOwner);
@@ -3141,6 +3173,7 @@ PrepareTransaction(void)
 	AtEOXact_Files(true);
 	AtEOXact_ComboCid();
 	AtEOXact_HashTables(true);
+	AtEOXact_RI(true);
 	/* don't call AtEOXact_PgStat here; we fixed pgstat state above */
 	AtEOXact_Snapshot(true, true);
 	/* we treat PREPARE as ROLLBACK so far as waking workers goes */
@@ -3148,7 +3181,10 @@ PrepareTransaction(void)
 	AtEOXact_LogicalRepWorkers(false);
 	AtEOXact_LogicalCtl();
 	if (IsYugaByteEnabled())
+	{
 		YbAtEOXact_ReplicationOrigin();
+		YbAtEOXact_UpgradeNextOid();
+	}
 	pgstat_report_xact_timestamp(0);
 
 	CurrentResourceOwner = NULL;
@@ -3386,20 +3422,23 @@ AbortTransaction(void)
 		AtEOXact_Files(false);
 		AtEOXact_ComboCid();
 		AtEOXact_HashTables(false);
+		AtEOXact_RI(false);
 		AtEOXact_PgStat(false, is_parallel_worker);
 		AtEOXact_ApplyLauncher(false);
 		AtEOXact_LogicalRepWorkers(false);
-		AtEOXact_LogicalCtl();
 		pgstat_report_xact_timestamp(0);
 	}
 
 	/*
 	 * YB: This is done outside the block above, which is skipped when the
-	 * transaction fails before creating a resource owner.  A stale stamp has
-	 * to be cleared on every exit.
+	 * transaction fails before creating a resource owner.  A stale stamp or
+	 * upgrade OID counter has to be cleared on every exit.
 	 */
 	if (IsYugaByteEnabled())
+	{
 		YbAtEOXact_ReplicationOrigin();
+		YbAtEOXact_UpgradeNextOid();
+	}
 
 	YBCAbortTransaction();
 	YB_DIST_TRACE_END_SPAN();
@@ -3455,6 +3494,17 @@ CleanupTransaction(void)
 
 	XactTopFullTransactionId = InvalidFullTransactionId;
 	nParallelCurrentXids = 0;
+
+	/*
+	 * Apply any pending XLogLogicalInfo update.  This must be done here
+	 * rather than in AbortTransaction(), because a failed transaction block
+	 * keeps its XID until ROLLBACK, so a barrier absorbed meanwhile is
+	 * deferred. Unlike CommitTransaction() and PrepareTransaction(), we are
+	 * not necessarily holding interrupts here, so do this after resetting the
+	 * top-level XID; otherwise a barrier absorbed in between would be left
+	 * pending into the next transaction.
+	 */
+	AtEOXact_LogicalCtl();
 
 	/*
 	 * done with abort processing, set current transaction state back to
@@ -3616,12 +3666,13 @@ YbCommitTransactionCommandIntermediate(void)
 	StartTransactionCommand();
 
 	/*
-	 * YB: The new transaction latched the object locking infra auto flag
-	 * afresh. If it disagrees with what this statement started with, the rest
-	 * of the statement would run in the other mode while the state it already
-	 * built belongs to this one, so fail the statement instead.
-	 * TODO(#34635): Keep the statement in one mode by pinning the latched
-	 * value across the intermediate commit.
+	 * YB: A caller that runs inside a client statement kept the object
+	 * locking mode in the new transaction (see StartTransaction). A caller
+	 * outside one reads the flag again here: a pg_cron background worker that
+	 * runs a scheduled ANALYZE of several tables, for example. If the mode
+	 * changed, the rest of the statement would run in the other mode while
+	 * the state it already built belongs to this one, so fail the statement
+	 * instead.
 	 */
 	if (YBIsDdlTransactionBlockEnabled() != ddl_txn_block_enabled)
 		ereport(ERROR,
@@ -5574,6 +5625,8 @@ RollbackAndReleaseCurrentSubTransaction(void)
 		   s->blockState == TBLOCK_INPROGRESS ||
 		   s->blockState == TBLOCK_IMPLICIT_INPROGRESS ||
 		   s->blockState == TBLOCK_PARALLEL_INPROGRESS ||
+		   s->blockState == TBLOCK_END ||
+		   s->blockState == TBLOCK_PREPARE ||
 		   s->blockState == TBLOCK_STARTED);
 }
 
@@ -5976,6 +6029,11 @@ AbortSubTransaction(void)
 	 * Buffer locks, for example?  I don't think so but I'm not sure.
 	 */
 	LWLockReleaseAll();
+
+	/*
+	 * Cleanup waiting for LSN if any.
+	 */
+	WaitLSNCleanup();
 
 	pgstat_report_wait_end();
 	pgstat_progress_end_command();
@@ -6928,10 +6986,10 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 		 * If a transaction completion record arrives that has as-yet
 		 * unobserved subtransactions then this will not have been fully
 		 * handled by the call to RecordKnownAssignedTransactionIds() in the
-		 * main recovery loop in xlog.c. So we need to do bookkeeping again to
-		 * cover that case. This is confusing and it is easy to think this
-		 * call is irrelevant, which has happened three times in development
-		 * already. Leave it in.
+		 * main recovery loop in PerformWalRecovery(). So we need to do
+		 * bookkeeping again to cover that case. This is confusing and it is
+		 * easy to think this call is irrelevant, which has happened three
+		 * times in development already. Leave it in.
 		 */
 		RecordKnownAssignedTransactionIds(max_xid);
 
@@ -7066,10 +7124,10 @@ xact_redo_abort(xl_xact_parsed_abort *parsed, TransactionId xid,
 		 * If a transaction completion record arrives that has as-yet
 		 * unobserved subtransactions then this will not have been fully
 		 * handled by the call to RecordKnownAssignedTransactionIds() in the
-		 * main recovery loop in xlog.c. So we need to do bookkeeping again to
-		 * cover that case. This is confusing and it is easy to think this
-		 * call is irrelevant, which has happened three times in development
-		 * already. Leave it in.
+		 * main recovery loop in PerformWalRecovery(). So we need to do
+		 * bookkeeping again to cover that case. This is confusing and it is
+		 * easy to think this call is irrelevant, which has happened three
+		 * times in development already. Leave it in.
 		 */
 		RecordKnownAssignedTransactionIds(max_xid);
 

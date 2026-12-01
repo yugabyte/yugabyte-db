@@ -2753,8 +2753,9 @@ NOTICE:  drop cascades to 2 other objects
 WARNING:  AUDIT: SESSION,5,1,DDL,DROP EXTENSION,,,DROP EXTENSION pg_stat_statements CASCADE,<not logged>
 SET pgaudit.log_level = 'notice';
 -- Check that password redaction works with CREATE/ALTER USER MAPPING
-CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION postgres_fdw; -- YB: already installed by default
 NOTICE:  AUDIT: SESSION,6,1,DDL,CREATE EXTENSION,,,CREATE EXTENSION postgres_fdw,<not logged>
+ERROR:  extension "postgres_fdw" already exists
 CREATE SERVER fdw_server FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'foo', dbname 'foodb', port '5432');
 NOTICE:  no server_type specified. Defaulting to PostgreSQL.
 NOTICE:  AUDIT: SESSION,7,1,DDL,CREATE SERVER,,,"CREATE SERVER fdw_server FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'foo', dbname 'foodb', port '5432')",<not logged>
@@ -2766,8 +2767,13 @@ DROP USER MAPPING FOR regress_user1 SERVER fdw_server;
 NOTICE:  AUDIT: SESSION,10,1,DDL,DROP USER MAPPING,,,DROP USER MAPPING FOR regress_user1 SERVER fdw_server,<not logged>
 DROP SERVER fdw_server;
 NOTICE:  AUDIT: SESSION,11,1,DDL,DROP SERVER,,,DROP SERVER fdw_server,<not logged>
-DROP EXTENSION postgres_fdw;
-NOTICE:  AUDIT: SESSION,12,1,DDL,DROP EXTENSION,,,DROP EXTENSION postgres_fdw,<not logged>
+SELECT 'yb'; -- YB: replaces DROP EXTENSION postgres_fdw, which global views depend on
+NOTICE:  AUDIT: SESSION,12,1,READ,SELECT,,,SELECT 'yb',<not logged>
+ ?column? 
+----------
+ yb
+(1 row)
+
 --
 -- Test logging in parallel workers
 SET pgaudit.log = 'read';
@@ -2804,14 +2810,14 @@ SET pgaudit.log_relation = on;
 CREATE TABLE graph_vertex (id int PRIMARY KEY, name text);
 INSERT INTO graph_vertex VALUES (1, 'alice'), (2, 'bob');
 CREATE PROPERTY GRAPH graph_test VERTEX TABLES (graph_vertex); -- YB: property graphs not supported
-ERROR:  this feature is not supported in Yugabyte
+ERROR:  syntax error at or near "PROPERTY" at character 8
 --
 -- Session logged on the property graph (object type PROPERTY GRAPH) and on the
 -- underlying vertex table because log = read and log_relation = on
 SELECT name
   FROM GRAPH_TABLE (graph_test MATCH (v IS graph_vertex) COLUMNS (v.name))
  ORDER BY name; -- YB: fails due to prior CREATE failure
-ERROR:  relation "graph_test" does not exist at character 33
+ERROR:  syntax error at or near "MATCH" at character 44
 SELECT 'yb'; -- YB: bump audit number to stay same with upstream
 NOTICE:  AUDIT: SESSION,14,1,READ,SELECT,,,SELECT 'yb',<not logged>
  ?column? 
@@ -2820,7 +2826,7 @@ NOTICE:  AUDIT: SESSION,14,1,READ,SELECT,,,SELECT 'yb',<not logged>
 (1 row)
 
 DROP PROPERTY GRAPH graph_test; -- YB: fails due to prior CREATE failure
-ERROR:  property graph "graph_test" does not exist
+ERROR:  syntax error at or near "PROPERTY" at character 6
 DROP TABLE graph_vertex;
 --
 -- Test that a role substatement (GRANT) collected as the last command of a DDL

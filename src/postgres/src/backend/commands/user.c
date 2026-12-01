@@ -129,13 +129,6 @@ static void plan_recursive_revoke(CatCList *memlist,
 								  DropBehavior behavior);
 static void InitGrantRoleOptions(GrantRoleOptions *popt);
 
-/* YB declarations */
-static bool yb_plan_single_revoke(CatCList *memlist,
-								  RevokeRoleGrantAction *actions,
-								  Oid member, Oid grantor,
-								  GrantRoleOptions *popt,
-								  DropBehavior behavior);
-
 /*
  * YB: Compute the pg_authid.rolvaliduntil implied by the yb_password_validity
  * policy for a password that is being stored right now.
@@ -152,6 +145,36 @@ YbComputePasswordValidUntil(bool has_valid_until_clause,
 		TimestampTzGetDatum(GetCurrentTimestamp() +
 							yb_password_validity * USECS_PER_MINUTE);
 	return true;
+}
+
+/*
+ * YB: Run AlterSetting as the bootstrap superuser, for a yb_db_admin member
+ * setting a per-role password policy GUC (see AlterRoleSet).  The GUC
+ * permission checks in AlterSetting's validation pass are shared with
+ * ALTER DATABASE ... SET and CREATE/ALTER FUNCTION ... SET; becoming
+ * superuser for just this call grants the exception here without widening
+ * those checks.  The user is restored explicitly, also on error, rather than
+ * relying on transaction or subtransaction abort to reset it.
+ */
+static void
+YbAlterSettingAsSuperuser(Oid databaseid, Oid roleid,
+						  VariableSetStmt *setstmt)
+{
+	Oid			save_userid;
+	int			save_sec_context;
+
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID,
+						   save_sec_context | SECURITY_LOCAL_USERID_CHANGE);
+	PG_TRY();
+	{
+		AlterSetting(databaseid, roleid, setstmt);
+	}
+	PG_FINALLY();
+	{
+		SetUserIdAndSecContext(save_userid, save_sec_context);
+	}
+	PG_END_TRY();
 }
 
 
@@ -527,7 +550,7 @@ CreateRole(ParseState *pstate, CreateRoleStmt *stmt)
 	 * pg_largeobject_metadata contains pg_authid.oid's, so we use the
 	 * binary-upgrade override.
 	 */
-	if (IsBinaryUpgrade && !yb_binary_restore)
+	if (IsBinaryUpgrade && !yb_binary_restore && !yb_extension_upgrade)
 	{
 		if (!OidIsValid(binary_upgrade_next_pg_authid_oid))
 			ereport(ERROR,
@@ -1026,7 +1049,7 @@ AlterRole(ParseState *pstate, AlterRoleStmt *stmt)
 	}
 
 	/* To add or drop members, you need ADMIN OPTION. */
-	if (drolemembers && !is_admin_of_role(currentUserId, roleid))
+	if (drolemembers && !has_admin_privs_of_role(currentUserId, roleid))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("permission denied to alter role"),
@@ -1279,6 +1302,8 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 	Oid			databaseid = InvalidOid;
 	Oid			roleid = InvalidOid;
 
+	bool		yb_db_admin_as_superuser = false;
+
 	if (stmt->role)
 	{
 		check_rolespec_name(stmt->role,
@@ -1310,6 +1335,11 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 		 * To mess with a superuser you gotta be superuser; otherwise you need
 		 * CREATEROLE plus admin option on the target role; unless you're just
 		 * trying to change your own settings
+		 *
+		 * YB: or be yb_db_admin setting a per-role password policy GUC of a
+		 * non-superuser role, as ALTER ROLE <role> SET/RESET <guc> (not
+		 * IN DATABASE, not ALL, not RESET ALL).  That statement then runs as
+		 * superuser, which is what lets it pass the GUC's PGC_SUSET check.
 		 */
 		if (roleform->rolsuper)
 		{
@@ -1322,9 +1352,13 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 		}
 		else
 		{
+			yb_db_admin_as_superuser =
+				(stmt->database == NULL && !superuser() &&
+				 YbDbAdminCanSetRoleSetting(stmt->setstmt->name));
+
 			if ((!have_createrole_privilege() ||
 				 !is_admin_of_role(GetUserId(), roleid))
-				&& roleid != GetUserId())
+				&& roleid != GetUserId() && !yb_db_admin_as_superuser)
 				ereport(ERROR,
 						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 						 errmsg("permission denied to alter role"),
@@ -1364,7 +1398,10 @@ AlterRoleSet(AlterRoleSetStmt *stmt)
 							   "SUPERUSER")));
 	}
 
-	AlterSetting(databaseid, roleid, stmt->setstmt);
+	if (yb_db_admin_as_superuser)
+		YbAlterSettingAsSuperuser(databaseid, roleid, stmt->setstmt);
+	else
+		AlterSetting(databaseid, roleid, stmt->setstmt);
 
 	return roleid;
 }
@@ -1970,16 +2007,10 @@ ReassignOwnedObjects(ReassignOwnedStmt *stmt)
 							"from superuser")));
 	}
 
-	/* Must have privileges on the receiving side too */
+	/* Must be able to become the new owner, as for ALTER ... OWNER TO */
 	newrole = get_rolespec_oid(stmt->newrole, false);
-
-	if (!has_privs_of_role(GetUserId(), newrole) &&
-		!IsYbDbAdminUser(GetUserId()))
-		ereport(ERROR,
-				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("permission denied to reassign objects"),
-				 errdetail("Only roles with privileges of role \"%s\" may reassign objects to it.",
-						   GetUserNameFromId(newrole, false))));
+	if (!IsYbDbAdminUser(GetUserId()))
+		check_can_set_role(GetUserId(), newrole);
 
 	/* Ok, do it */
 	shdepReassignOwned(role_ids, newrole);
@@ -2372,8 +2403,8 @@ DelRoleMems(Oid currentUserId, const char *rolename, Oid roleid,
 		RoleSpec   *memberRole = lfirst(specitem);
 		Oid			memberid = lfirst_oid(iditem);
 
-		if (!yb_plan_single_revoke(memlist, actions, memberid, grantorId,
-								   popt, behavior))
+		if (!plan_single_revoke(memlist, actions, memberid, grantorId,
+								popt, behavior))
 		{
 			ereport(WARNING,
 					(errmsg("role \"%s\" has not been granted membership in role \"%s\" by role \"%s\"",
@@ -2506,7 +2537,7 @@ check_role_membership_authorization(Oid currentUserId, Oid roleid,
 		/*
 		 * Otherwise, must have admin option on the role to be changed.
 		 */
-		if (!is_admin_of_role(currentUserId, roleid))
+		if (!has_admin_privs_of_role(currentUserId, roleid))
 		{
 			if (is_grant)
 				ereport(ERROR,
@@ -2583,6 +2614,15 @@ check_role_grantor(Oid currentUserId, Oid roleid, Oid grantorId, bool is_grant)
 		grantorId = select_best_admin(currentUserId, roleid);
 		if (!OidIsValid(grantorId))
 			elog(ERROR, "no possible grantors");
+
+		/*
+		 * YB: a role that grants through ADMIN OPTION inherited from yugabyte
+		 * records postgres, as one that inherits it from postgres does, so no
+		 * membership is ever recorded under yugabyte (see the end of this
+		 * function for an explicit GRANTED BY yugabyte).
+		 */
+		if (grantorId == YB_BOOTSTRAP_SUPERUSERID)
+			return BOOTSTRAP_SUPERUSERID;
 		return grantorId;
 	}
 
@@ -2942,26 +2982,4 @@ assign_createrole_self_grant(const char *newval, void *extra)
 		(options & GRANT_ROLE_SPECIFIED_INHERIT) != 0;
 	createrole_self_grant_options.set =
 		(options & GRANT_ROLE_SPECIFIED_SET) != 0;
-}
-
-/*
- * YB: plan_single_revoke(), but revoking as postgres also revokes the grant
- * recorded under yugabyte.  A superuser's REVOKE without GRANTED BY, or with
- * GRANTED BY yugabyte, revokes as postgres, yet a non-superuser that grants
- * through ADMIN inherited from yugabyte records the grant under yugabyte, so
- * without this no such REVOKE could remove it.
- */
-static bool
-yb_plan_single_revoke(CatCList *memlist, RevokeRoleGrantAction *actions,
-					  Oid member, Oid grantor, GrantRoleOptions *popt,
-					  DropBehavior behavior)
-{
-	bool		found = plan_single_revoke(memlist, actions, member, grantor,
-										   popt, behavior);
-
-	/* |=, not ||: plan both rows when the member has one under each. */
-	if (grantor == BOOTSTRAP_SUPERUSERID)
-		found |= plan_single_revoke(memlist, actions, member,
-									YB_BOOTSTRAP_SUPERUSERID, popt, behavior);
-	return found;
 }

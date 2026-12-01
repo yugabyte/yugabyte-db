@@ -105,6 +105,9 @@ static void ReportNotNullViolationError(ResultRelInfo *resultRelInfo,
 										TupleTableSlot *slot,
 										EState *estate, int attnum);
 
+/* YB declarations */
+static void ybOscRejectNestedTableAccess(PlannedStmt *plannedstmt);
+
 /* end of local decls */
 
 static bool
@@ -199,6 +202,35 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	estate = CreateExecutorState();
 	queryDesc->estate = estate;
+
+	/* YB: An online schema change backfill chunk reads at its fixed backfill time. */
+	if (yb_backfill_timestamp != 0)
+	{
+		estate->yb_exec_params.backfill_read_time = yb_backfill_timestamp;
+	}
+
+	/*
+	 * YB: The online schema change backfill's tablet scope, resume point and
+	 * out_param belong only to the chunk's own INSERT ... SELECT, which is the
+	 * first executor started while they are set.  An executor nested under it
+	 * must not get them, or it would be limited to the source tablet and would
+	 * overwrite the chunk's resume key.
+	 */
+	if (yb_osc_backfill_partition_key != NULL)
+	{
+		if (yb_osc_backfill_outer_started)
+			ybOscRejectNestedTableAccess(queryDesc->plannedstmt);
+		else
+		{
+			yb_osc_backfill_outer_started = true;
+
+			estate->yb_exec_params.partition_key = yb_osc_backfill_partition_key;
+			if (yb_osc_backfill_bfinstr != NULL)
+				estate->yb_exec_params.bfinstr = yb_osc_backfill_bfinstr;
+			if (yb_osc_backfill_out_param != NULL)
+				estate->yb_exec_params.out_param = yb_osc_backfill_out_param;
+		}
+	}
 
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
@@ -665,11 +697,11 @@ ExecCheckPermissions(List *rangeTable, List *rteperminfos,
 
 			/*
 			 * Only relation RTEs and subquery RTEs that were once relation
-			 * RTEs (views, property graphs) have their perminfoindex set.
+			 * RTEs (views) have their perminfoindex set.
 			 */
 			Assert(rte->rtekind == RTE_RELATION ||
 				   (rte->rtekind == RTE_SUBQUERY &&
-					(rte->relkind == RELKIND_VIEW || rte->relkind == RELKIND_PROPGRAPH)));
+					rte->relkind == RELKIND_VIEW));
 
 			(void) getRTEPermissionInfo(rteperminfos, rte);
 			/* Many-to-one mapping not allowed */
@@ -857,6 +889,40 @@ ExecCheckPermissionsModified(Oid relOid, Oid userid, Bitmapset *modifiedCols,
 		}
 	}
 	return true;
+}
+
+/*
+ * YB: Reject a statement nested under an online schema change backfill chunk
+ * if it accesses a user table.
+ *
+ * Such a statement comes from a function called by the transform or from an
+ * RI trigger on the target.  It still runs with yb_backfill_timestamp set, so
+ * it would read at the fixed backfill time and write non-transactionally.
+ * Catalog and temp relations are allowed so that ordinary function bodies
+ * keep working.
+ */
+static void
+ybOscRejectNestedTableAccess(PlannedStmt *plannedstmt)
+{
+	ListCell   *l;
+
+	foreach(l, plannedstmt->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(l);
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		if (IsCatalogRelationOid(rte->relid) ||
+			isTempNamespace(get_rel_namespace(rte->relid)))
+			continue;
+
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("statement nested in an online schema change copy may not access table \"%s\"",
+						get_rel_name(rte->relid)),
+				 errdetail("The transform function may not read from or write to tables, "
+						   "and the target table may not have constraints that query other tables.")));
+	}
 }
 
 /*
@@ -1253,12 +1319,6 @@ CheckValidResultRel(ResultRelInfo *resultRelInfo, CmdType operation,
 					break;
 			}
 			break;
-		case RELKIND_PROPGRAPH:
-			ereport(ERROR,
-					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-					 errmsg("cannot change property graph \"%s\"",
-							RelationGetRelationName(resultRel))));
-			break;
 		default:
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -1322,13 +1382,6 @@ CheckValidRowMarkRel(Relation rel, RowMarkType markType)
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("cannot lock rows in foreign table \"%s\"",
 								RelationGetRelationName(rel))));
-			break;
-		case RELKIND_PROPGRAPH:
-			/* Should not get here; rewriter should have expanded the graph */
-			ereport(ERROR,
-					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-					 errmsg_internal("cannot lock rows in property graph \"%s\"",
-									 RelationGetRelationName(rel))));
 			break;
 		default:
 			ereport(ERROR,
@@ -1402,7 +1455,6 @@ InitResultRelInfo(ResultRelInfo *resultRelInfo,
 	resultRelInfo->ri_projectReturning = NULL;
 	resultRelInfo->ri_onConflictArbiterIndexes = NIL;
 	resultRelInfo->ri_onConflict = NULL;
-	resultRelInfo->ri_forPortionOf = NULL;
 	resultRelInfo->ri_ReturningSlot = NULL;
 	resultRelInfo->ri_TrigOldSlot = NULL;
 	resultRelInfo->ri_TrigNewSlot = NULL;
@@ -1712,6 +1764,22 @@ ExecCloseResultRelations(EState *estate)
 		}
 	}
 
+	/*
+	 * Now close any relations that we opened for trigger target
+	 * ResultRelInfos.
+	 */
+	ExecCloseTrigTargetRelations(estate);
+}
+
+/*
+ * Close any relations that have been opened for ResultRelInfos opened
+ * specifically for trigger target relations.
+ */
+void
+ExecCloseTrigTargetRelations(EState *estate)
+{
+	ListCell   *l;
+
 	/* Close any relations that have been opened by ExecGetTriggerResultRel(). */
 	foreach(l, estate->es_trig_target_relations)
 	{
@@ -1799,6 +1867,19 @@ ExecutePlan(QueryDesc *queryDesc,
 		use_parallel_mode = queryDesc->plannedstmt->parallelModeNeeded;
 		yb_read_ahead_allowed = IsYugaByteEnabled() && YbIsReadAheadAllowed();
 	}
+
+	/*
+	 * YB: Block parallel mode if a DDL was executed in the transaction block.
+	 * This is required until we stop forcing legacy catalog mode for parallel
+	 * workers (see YBCIsLegacyModeForCatalogOps). In legacy mode,
+	 * workers can't see uncommitted catalog writes done by previous DDLs
+	 * in the same transaction block: for example, they would run the old body of
+	 * a function that the block replaced.
+	 * TODO(#36825): drop this.
+	 */
+	if (use_parallel_mode && YBGetDdlUseRegularTransactionBlock())
+		use_parallel_mode = false;
+
 	queryDesc->already_executed = true;
 
 	estate->es_use_parallel_mode = use_parallel_mode;
@@ -2128,8 +2209,8 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 		if (yb_skip_unmodified)
 			yb_modifiedCols = bms_union(ExecGetInsertedCols(resultRelInfo,
 															estate),
-										ExecGetUpdatedCols(resultRelInfo,
-														   estate));
+										ExecGetAllUpdatedCols(resultRelInfo,
+															  estate));
 
 		for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
 		{
@@ -2470,6 +2551,12 @@ ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 									wco->relname),
 							 val_desc ? errdetail("Failing row contains %s.",
 												  val_desc) : 0));
+					break;
+				case WCO_VIEW_CONFLICT_CHECK:
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("conflicting row is not visible through view \"%s\"",
+									wco->relname)));
 					break;
 				case WCO_RLS_INSERT_CHECK:
 				case WCO_RLS_UPDATE_CHECK:
@@ -3254,11 +3341,16 @@ EvalPlanQualStart(EPQState *epqstate, Plan *planTree)
 	 * and MergeAppend subplans as the parent did.
 	 */
 	rcestate->es_part_prune_infos = parentestate->es_part_prune_infos;
-	rcestate->es_part_prune_states = parentestate->es_part_prune_states;
 	rcestate->es_part_prune_results = parentestate->es_part_prune_results;
 
 	/* We'll also borrow the es_partition_directory from the parent state */
 	rcestate->es_partition_directory = parentestate->es_partition_directory;
+
+	/*
+	 * The PartitionPruneStates can't be borrowed, though, since exec pruning
+	 * must see our own es_param_exec_vals.
+	 */
+	ExecCreatePartitionPruneStates(rcestate);
 
 	/*
 	 * Initialize private state information for each SubPlan.  We must do this

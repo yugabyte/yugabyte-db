@@ -41,6 +41,7 @@
 #include "access/xact.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
+#include "catalog/heap.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
@@ -56,6 +57,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_publication.h"
 #include "catalog/pg_rewrite.h"
+#include "catalog/pg_parameter_acl.h"
 #include "catalog/pg_shseclabel.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_subscription.h"
@@ -154,6 +156,7 @@ static const FormData_pg_attribute Desc_pg_auth_members[Natts_pg_auth_members] =
 static const FormData_pg_attribute Desc_pg_index[Natts_pg_index] = {Schema_pg_index};
 static const FormData_pg_attribute Desc_pg_shseclabel[Natts_pg_shseclabel] = {Schema_pg_shseclabel};
 static const FormData_pg_attribute Desc_pg_subscription[Natts_pg_subscription] = {Schema_pg_subscription};
+static const FormData_pg_attribute Desc_pg_parameter_acl[Natts_pg_parameter_acl] = {Schema_pg_parameter_acl};
 
 static const FormData_pg_attribute Desc_pg_yb_profile[Natts_pg_yb_profile] = {Schema_pg_yb_profile};
 static const FormData_pg_attribute Desc_pg_yb_role_profile[Natts_pg_yb_role_profile] = {Schema_pg_yb_role_profile};
@@ -731,6 +734,7 @@ RelationBuildTupleDesc(Relation relation)
 	TupleConstr *constr;
 	AttrMissing *attrmiss = NULL;
 	int			ndef = 0;
+	bool		hasVersionedAttrs = HasVersionedAttributes(relation);
 
 	/* fill rd_att's type ID fields (compare heap.c's AddNewRelationTuple) */
 	relation->rd_att->tdtypeid =
@@ -788,6 +792,20 @@ RelationBuildTupleDesc(Relation relation)
 			   ATTRIBUTE_FIXED_PART_SIZE);
 
 		populate_compact_attribute(relation->rd_att, attnum - 1);
+
+		/* determine the per-attribute version */
+		if (hasVersionedAttrs)
+		{
+			bool		optnull;
+			Datum		attopts;
+			XLogRecPtr	attVersion;
+
+			attopts = heap_getattr(pg_attribute_tuple, Anum_pg_attribute_attoptions,
+								   pg_attribute_desc->rd_att, &optnull);
+
+			attVersion = attoptions_get_version(attopts, optnull);
+			TupleDescSetAttrVersion(relation->rd_att, attnum, attVersion);
+		}
 
 		/* Update constraint/default info */
 		if (attp->attnotnull)
@@ -864,6 +882,43 @@ RelationBuildTupleDesc(Relation relation)
 	if (need != 0)
 		elog(ERROR, "pg_attribute catalog is missing %d attribute(s) for relation OID %u",
 			 need, RelationGetRelid(relation));
+
+	if (hasVersionedAttrs)
+	{
+		XLogRecPtr	relVersion;
+
+		/*
+		 * The aggregate version is the last attribute's, as versions are
+		 * monotonic across attributes, see
+		 * src/backend/catalog/README.attver.md.
+		 */
+		if (relation->rd_rel->relnatts > 0)
+			relVersion = TupleDescGetAttrVersion(relation->rd_att,
+												 relation->rd_rel->relnatts);
+		else
+			relVersion = InvalidXLogRecPtr;
+		TupleDescSetVersion(relation->rd_att, relVersion);
+
+		/*
+		 * Verify that the attribute versions are monotonic / non-decreasing.
+		 *
+		 * While it may seem attractive to test that attribute versions are
+		 * monotonic as part of the loop above, it's not generally guaranteed
+		 * that attributes are processed in order (mainly due to
+		 * ignore_system_indexes, as we don't compute versions for system
+		 * tables which may be built before criticalRelcachesBuilt). And this
+		 * way we can use the same check function in a bunch of places.
+		 *
+		 * It'd be very nice if we could turn this into an ERROR if the table
+		 * definition has changed in this transaction, but we don't have that
+		 * information here. Even rd_createSubid etc are not accessible here
+		 * in case of a rebuild. Always ERRORing is infeasible as that'd
+		 * prevent the dropping of corrupt tables.
+		 */
+		CheckAttributeVersions(relation->rd_att,
+							   RelationGetRelationName(relation),
+							   WARNING);
+	}
 
 	/*
 	 * Set up constraint/default info
@@ -1351,6 +1406,8 @@ equalPolicy(RowSecurityPolicy *policy1, RowSecurityPolicy *policy2)
 
 		if (policy1->polcmd != policy2->polcmd)
 			return false;
+		if (policy1->permissive != policy2->permissive)
+			return false;
 		if (policy1->hassublinks != policy2->hassublinks)
 			return false;
 		if (strcmp(policy1->policy_name, policy2->policy_name) != 0)
@@ -1672,12 +1729,18 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
  * YbAttrDefaultFetch performs same action as PG's AttrDefaultFetch
  * but with using in memory tuple cache instead of relation scan.
  * Most code is borrowed from PG's AttrDefaultFetch.
+ *
+ * attrdef holds an entry, with a NULL adbin, for each of the ndef columns
+ * with atthasdef.  Like AttrDefaultFetch, it only warns about a missing
+ * pg_attrdef record or a null adbin, and installs the array only once it is
+ * valid, with only the entries found: a NULL adbin left in it would crash
+ * FreeTupleDesc when the entry is freed, for example by the relcache preload
+ * retry or by the next catalog cache refresh (#37715).
  */
 static void
-YbAttrDefaultFetch(Relation relation, const YbTupleCache *pg_attrdef_cache)
+YbAttrDefaultFetch(Relation relation, AttrDefault *attrdef, int ndef,
+				   const YbTupleCache *pg_attrdef_cache)
 {
-	AttrDefault *attrdef = relation->rd_att->constr->defval;
-	uint16		ndef = relation->rd_att->constr->num_defval;
 	Relation	adrel = pg_attrdef_cache->rel;
 
 	Oid			relid = RelationGetRelid(relation);
@@ -1694,7 +1757,7 @@ YbAttrDefaultFetch(Relation relation, const YbTupleCache *pg_attrdef_cache)
 		Form_pg_attribute attr = TupleDescAttr(relation->rd_att,
 											   adform->adnum - 1);
 
-		uint16		i = 0;
+		int			i = 0;
 
 		for (; i < ndef; ++i)
 		{
@@ -1728,20 +1791,44 @@ YbAttrDefaultFetch(Relation relation, const YbTupleCache *pg_attrdef_cache)
 				 "unexpected attrdef record found for attr %d of rel %s",
 				 adform->adnum, RelationGetRelationName(relation));
 	}
+
+	int			found = 0;
+
+	for (int i = 0; i < ndef; ++i)
+	{
+		if (attrdef[i].adbin != NULL)
+			attrdef[found++] = attrdef[i];
+	}
+
+	if (found != ndef)
+		elog(WARNING, "%d pg_attrdef record(s) missing for relation \"%s\"",
+			 ndef - found, RelationGetRelationName(relation));
+
+	/* Install array only after it's fully valid */
+	relation->rd_att->constr->defval = attrdef;
+	relation->rd_att->constr->num_defval = found;
 }
 
 /*
  * YbCheckNNConstraintFetch performs the same actions as PG's
  * CheckNNConstraintFetch but using the in-memory tuple cache instead of a
  * relation scan.  Most code is borrowed from PG's CheckNNConstraintFetch.
+ *
+ * Like CheckNNConstraintFetch, it only warns when the CHECK rows don't match
+ * relchecks, and installs the array only once it is fully valid, with
+ * num_check set to the number of entries found.  So, as with
+ * RelationBuildDesc, a mismatch fails neither a connection's relcache preload
+ * nor a catalog cache refresh.  When CHECK rows are missing, the executor
+ * refuses writes to the relation (ExecRelCheck); when there are more than
+ * relchecks, the ones that don't fit are not enforced, and writes succeed.
  */
 static void
 YbCheckNNConstraintFetch(Relation relation, const YbTupleCache *pg_constraint_cache)
 {
 	ConstrCheck *check;
-	uint16		ncheck = relation->rd_rel->relchecks;
+	int			ncheck = relation->rd_rel->relchecks;
 	Relation	conrel = pg_constraint_cache->rel;
-	uint16		found = 0;
+	int			found = 0;
 
 	/* Allocate array with room for as many entries as expected, if needed */
 	if (ncheck > 0)
@@ -1789,15 +1876,13 @@ YbCheckNNConstraintFetch(Relation relation, const YbTupleCache *pg_constraint_ca
 		if (conform->contype != CONSTRAINT_CHECK)
 			continue;
 
+		/* protect limited size of array */
 		if (found >= ncheck)
-			elog(ERROR, "unexpected constraint record found for rel %s",
+		{
+			elog(WARNING, "unexpected pg_constraint record found for relation \"%s\"",
 				 RelationGetRelationName(relation));
-
-		check[found].ccenforced = conform->conenforced;
-		check[found].ccvalid = conform->convalidated;
-		check[found].ccnoinherit = conform->connoinherit;
-		check[found].ccname =
-			MemoryContextStrdup(CacheMemoryContext, NameStr(conform->conname));
+			break;
+		}
 
 		bool		isnull = false;
 
@@ -1806,25 +1891,32 @@ YbCheckNNConstraintFetch(Relation relation, const YbTupleCache *pg_constraint_ca
 									  RelationGetDescr(conrel), &isnull);
 
 		if (isnull)
-			elog(ERROR, "null conbin for rel %s",
+			elog(WARNING, "null conbin for relation \"%s\"",
 				 RelationGetRelationName(relation));
+		else
+		{
+			/* detoast and convert to cstring in caller's context */
+			char	   *s = TextDatumGetCString(val);
 
-		/* detoast and convert to cstring in caller's context */
-		char	   *s = TextDatumGetCString(val);
-
-		check[found].ccbin = MemoryContextStrdup(CacheMemoryContext, s);
-		pfree(s);
-
-		++found;
+			/* Fill the slot only for a kept row, so nothing leaks */
+			check[found].ccenforced = conform->conenforced;
+			check[found].ccvalid = conform->convalidated;
+			check[found].ccnoinherit = conform->connoinherit;
+			check[found].ccname =
+				MemoryContextStrdup(CacheMemoryContext, NameStr(conform->conname));
+			check[found].ccbin = MemoryContextStrdup(CacheMemoryContext, s);
+			pfree(s);
+			found++;
+		}
 	}
 
 	if (found != ncheck)
-		elog(ERROR, "%d constraint record(s) missing for rel %s",
+		elog(WARNING, "%d pg_constraint record(s) missing for relation \"%s\"",
 			 ncheck - found, RelationGetRelationName(relation));
 
 	/* Sort the records so that CHECKs are applied in a deterministic order */
-	if (ncheck > 1)
-		qsort(check, ncheck, sizeof(ConstrCheck), CheckConstraintCmp);
+	if (found > 1)
+		qsort(check, found, sizeof(ConstrCheck), CheckConstraintCmp);
 
 	/* Install array only after it's fully valid */
 	relation->rd_att->constr->check = check;
@@ -2028,11 +2120,8 @@ YbCompleteAttrProcessingImpl(const YbAttrProcessorState *state)
 		if (ndef > 0)			/* DEFAULTs */
 		{
 			if (ndef < RelationGetNumberOfAttributes(relation))
-				constr->defval = (AttrDefault *) repalloc(attrdef, ndef * sizeof(AttrDefault));
-			else
-				constr->defval = attrdef;
-			constr->num_defval = ndef;
-			YbAttrDefaultFetch(relation, state->pg_attrdef_cache);
+				attrdef = (AttrDefault *) repalloc(attrdef, ndef * sizeof(AttrDefault));
+			YbAttrDefaultFetch(relation, attrdef, ndef, state->pg_attrdef_cache);
 		}
 		else
 			constr->num_defval = 0;
@@ -3105,6 +3194,9 @@ typedef struct YbPrefetcherStarterWithCache
 	const YbcPgLastKnownCatalogVersionInfo *version;
 	YbcPgSysTablePrefetcherCacheMode mode;
 	YbcPgSysTablePrefetchKind kind;
+	/* Cleared once this attempt has been sent away, so the next one runs without the ask. */
+	bool		send_away_if_fill_in_flight;
+	bool		part_of_connection_prefetch;
 } YbPrefetcherStarterWithCache;
 
 static bool
@@ -3112,14 +3204,17 @@ YbPrefetcherStarterWithCacheCall(YbPrefetcherStarterFunctor *functor)
 {
 	const YbPrefetcherStarterWithCache *this = (const YbPrefetcherStarterWithCache *) functor;
 
-	YBCStartSysTablePrefetching(MyDatabaseId, *this->version, this->mode, this->kind);
+	YBCStartSysTablePrefetching(MyDatabaseId, *this->version, this->mode, this->kind,
+								this->send_away_if_fill_in_flight,
+								this->part_of_connection_prefetch);
 	return true;
 }
 
 static YbPrefetcherStarterWithCache
 MakeStarterWithCache(YbcPgSysTablePrefetcherCacheMode mode,
 					 const YbcPgLastKnownCatalogVersionInfo *version,
-					 YbcPgSysTablePrefetchKind kind)
+					 YbcPgSysTablePrefetchKind kind,
+					 bool part_of_connection_prefetch)
 {
 	return (YbPrefetcherStarterWithCache)
 	{
@@ -3130,6 +3225,8 @@ MakeStarterWithCache(YbcPgSysTablePrefetcherCacheMode mode,
 			.version = version,
 			.mode = mode,
 			.kind = kind,
+			.send_away_if_fill_in_flight = false,
+			.part_of_connection_prefetch = part_of_connection_prefetch,
 	};
 }
 
@@ -3269,6 +3366,59 @@ YbFinishStaleCatalogPrefetch(void)
 }
 
 /*
+ * The part of YbTryPrepareStaleCatalogPrefetch that reads nothing and waits for nothing: whether
+ * this node holds a version older than the one being read for, and whether the gap is narrow
+ * enough that a run of messages could cover it. Says only that the older read is worth trying,
+ * not that it will work.
+ *
+ * Separate because a connection start that is not taking the older read still has to decide
+ * whether to ask the tserver for one if it finds a fill already under way. That decision is paid
+ * on every connection start, so it cannot afford the wait and the message fetch the full check
+ * makes, and being wrong costs no more than the attempt that follows.
+ *
+ * Fills last_prefetched and num_catalog_versions, which the caller that goes on to prepare the
+ * read needs anyway.
+ */
+static bool
+YbStaleCatalogPrefetchLooksPossible(const YbcPgLastKnownCatalogVersionInfo version,
+									uint64_t *last_prefetched,
+									uint32_t *num_catalog_versions)
+{
+	YbcStatus	status;
+
+	if (!yb_enable_stale_catalog_prefetch)
+		return false;
+
+	if (!YbIsInvalidationMessageEnabled())
+		return false;
+
+	if (version.version == YB_CATCACHE_VERSION_UNINITIALIZED || !OidIsValid(MyDatabaseId))
+		return false;
+
+	status = YBCGetSharedDbLastPrefetchedCatalogVersion(MyDatabaseId, last_prefetched);
+	if (status)
+	{
+		YBCFreeStatus(status);
+		return false;
+	}
+
+	/* Nothing cached for this database, or nothing older than what we were going to read anyway. */
+	if (*last_prefetched == 0 || *last_prefetched >= version.version)
+		return false;
+
+	/*
+	 * The tserver keeps a bounded number of message lists per database, so a gap wider than that
+	 * cannot have a complete run behind it.
+	 */
+	*num_catalog_versions = version.version - *last_prefetched;
+	if (*num_catalog_versions >
+		*YBCGetGFlags()->ysql_max_invalidation_message_queue_size)
+		return false;
+
+	return true;
+}
+
+/*
  * Decide whether this backend can read the catalog at an older version from the local tserver's
  * response cache, rather than fetching the whole catalog from the master leader. The backend
  * reads at that older version and YbFinishStaleCatalogPrefetch later applies the invalidation
@@ -3278,6 +3428,10 @@ YbFinishStaleCatalogPrefetch(void)
  * The messages that bridge the gap are collected here rather than when they are applied: doing
  * it before any catalog is read is what lets a refusal cost nothing, and it means the apply
  * cannot later find the run gone and be left with no way forward.
+ *
+ * Whether the master leader's load permits reading an older version at all is the caller's to
+ * decide; this function does not look at it. The two callers answer it differently, and each
+ * says why where it calls.
  *
  * On success fills stale_version with the older version to read at and returns true. Every check
  * is made before any catalog is read, so a refusal leaves nothing loaded to undo. It is not free,
@@ -3293,42 +3447,8 @@ YbTryPrepareStaleCatalogPrefetch(const YbcPgLastKnownCatalogVersionInfo version,
 	YbcStatus	status;
 	MemoryContext oldcxt;
 
-	if (!yb_enable_stale_catalog_prefetch)
-		return false;
-
-	/*
-	 * Only while the master leader is turning prefetches away. A full prefetch is what records a
-	 * newer version for this node to read back later, so a backend that always read the cached
-	 * version instead would stop anything recording one, and the gap would grow until the messages
-	 * needed to close it no longer exist.
-	 */
-	if (YBCGetSharedYsqlCatalogPrefetchLoad() < YB_CATALOG_PREFETCH_LOAD_BUSY)
-		return false;
-
-	if (!YbIsInvalidationMessageEnabled())
-		return false;
-
-	if (version.version == YB_CATCACHE_VERSION_UNINITIALIZED || !OidIsValid(MyDatabaseId))
-		return false;
-
-	status = YBCGetSharedDbLastPrefetchedCatalogVersion(MyDatabaseId, &last_prefetched);
-	if (status)
-	{
-		YBCFreeStatus(status);
-		return false;
-	}
-
-	/* Nothing cached for this database, or nothing older than what we were going to read anyway. */
-	if (last_prefetched == 0 || last_prefetched >= version.version)
-		return false;
-
-	/*
-	 * The tserver keeps a bounded number of message lists per database, so a gap wider than that
-	 * cannot have a complete run behind it.
-	 */
-	num_catalog_versions = version.version - last_prefetched;
-	if (num_catalog_versions >
-		*YBCGetGFlags()->ysql_max_invalidation_message_queue_size)
+	if (!YbStaleCatalogPrefetchLooksPossible(version, &last_prefetched,
+											 &num_catalog_versions))
 		return false;
 
 	/*
@@ -3419,11 +3539,13 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 		use_tserver_cache_for_auth ? YB_YQL_PREFETCHER_TRUST_CACHE_AUTH
 		: YB_YQL_PREFETCHER_TRUST_CACHE;
 	YbPrefetcherStarterWithCache trust_cache =
-		MakeStarterWithCache(trust_mode, &catalog_version, kind);
+		MakeStarterWithCache(trust_mode, &catalog_version, kind, is_full_connection_start);
 	YbPrefetcherStarterWithCache renew_soft =
-		MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_SOFT, &catalog_version, kind);
+		MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_SOFT, &catalog_version, kind,
+							 is_full_connection_start);
 	YbPrefetcherStarterWithCache renew_hard =
-		MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_HARD, &catalog_version, kind);
+		MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_HARD, &catalog_version, kind,
+							 is_full_connection_start);
 	YbPrefetcherStarterNoCache no_cache = {
 		.functor =
 		{
@@ -3434,9 +3556,10 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 
 	/*
 	 * Reading an older catalog version out of the local response cache instead of asking the
-	 * master leader for a fresh copy. Only set up when the leader says it is loaded, since a full
-	 * prefetch is what advances the version the node has cached, and nothing would advance it if
-	 * every connection took this path.
+	 * master leader for a fresh copy. Reached when the leader says it is loaded, or when the
+	 * tserver sends this connection away from a fill already under way, and in no other case: a
+	 * full prefetch is what advances the version the node has cached, and nothing would advance
+	 * it if every connection took this path.
 	 *
 	 * version_read_time is left unset. It only supplies a read time for rows a cache-trusting
 	 * prefetch still has to go and read, and a lookup-only prefetch reads nothing.
@@ -3444,7 +3567,7 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 	YbcPgLastKnownCatalogVersionInfo stale_catalog_version = {};
 	YbPrefetcherStarterWithCache stale_cache =
 		MakeStarterWithCache(YB_YQL_PREFETCHER_TRUST_CACHE_LOOKUP_ONLY,
-							 &stale_catalog_version, kind);
+							 &stale_catalog_version, kind, is_full_connection_start);
 
 	YbPrefetcherStarterFunctor *prefetcher_starters[] = {
 		&stale_cache.functor,
@@ -3506,14 +3629,56 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 
 		starter_idx = kFirstFullPrefetchIdx;
 
-		if (is_full_connection_start &&
-			YbTryPrepareStaleCatalogPrefetch(catalog_version,
-											 &stale_catalog_version))
-			starter_idx = kStalePrefetchIdx;
+		if (is_full_connection_start)
+		{
+			/*
+			 * The older version is read unasked only while the master leader says it is turning
+			 * prefetches away. A full prefetch is what records a newer version for this node to
+			 * read back later, so a backend that always read the cached version instead would
+			 * stop anything recording one, and the gap would grow until the messages needed to
+			 * close it no longer exist.
+			 */
+			const bool	leader_is_shedding =
+				YBCGetSharedYsqlCatalogPrefetchLoad() >= YB_CATALOG_PREFETCH_LOAD_BUSY;
+
+			if (leader_is_shedding &&
+				YbTryPrepareStaleCatalogPrefetch(catalog_version, &stale_catalog_version))
+				starter_idx = kStalePrefetchIdx;
+			else if (!leader_is_shedding)
+			{
+				/*
+				 * The leader is not refusing prefetches, so read the current version as usual.
+				 * Ask the tserver not to queue this behind a fill another connection already has
+				 * under way, though: that wait is as long as the leader takes, and every
+				 * connection that arrives during it waits too. Being sent away costs an attempt
+				 * at the older read, which waits for this node's shared catalog version to reach
+				 * the one asked for -- normally a heartbeat, and bounded either way, against a
+				 * fill with no bound.
+				 *
+				 * Only the cheap checks here, since this is paid whether or not a fill turns out
+				 * to be under way. The wait and the message fetch come later, and only for a
+				 * connection that is actually sent away.
+				 *
+				 * Not asked for when the leader is shedding and the read above was refused: a
+				 * send-away does no more than try that read again, so it would end in the same
+				 * refusal a round trip later.
+				 */
+				uint64_t	last_prefetched;
+				uint32_t	num_catalog_versions;
+
+				trust_cache.send_away_if_fill_in_flight =
+					YbStaleCatalogPrefetchLooksPossible(catalog_version, &last_prefetched,
+														&num_catalog_versions);
+			}
+		}
 	}
 	for (;;)
 	{
 		const bool	is_stale_attempt = (starter_idx == kStalePrefetchIdx);
+
+		/* Both set by the send-away branch below, and read just after it. */
+		bool		sent_away = false;
+		bool		older_read_prepared = false;
 		YbcStatus	status = YbRunWithPrefetcherImpl(prefetcher_starters[starter_idx],
 													 func, keep_prefetcher,
 													 is_full_connection_start);
@@ -3554,11 +3719,55 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 					 "prefetch: %s", MyDatabaseId, YBCMessageAsCString(status));
 		}
 
-		if (++starter_idx == kStartersCount ||
-			!(YBCStatusIsSnapshotTooOld(status) || is_stale_attempt))
+		/*
+		 * Sent away from a fill already under way in this database rather than queued behind
+		 * it. Read the version this node holds instead. The request is cleared first, so if
+		 * that read cannot be prepared or goes on to fail, the attempt after it runs as it
+		 * would have without the ask -- queueing behind the fill when it wants the entry being
+		 * filled, and starting one of its own when it does not -- so the two cannot send each
+		 * other back and forth.
+		 *
+		 * No leader check here, unlike the attempt above. What that check protects is that
+		 * something still records newer versions, and that is held instead by the gap: once a
+		 * node falls further behind than the message queue can bridge, no connection is sent
+		 * away and the next one reads the catalog in full. The fill this caller was sent away
+		 * from need not be the thing that records -- it may be a refresh on a live backend,
+		 * which records nothing.
+		 *
+		 * Only the cache miss means a fill was under way, and that test is load-bearing: any
+		 * other failure is a real one, and turning it into a stale read would hide it. No test
+		 * reaches it, since nothing makes the first attempt fail any other way.
+		 *
+		 * The starter test bounds this to the trust attempt: the flag it reads belongs to
+		 * trust_cache and survives into later starters.
+		 */
+		if (trust_cache.send_away_if_fill_in_flight &&
+			starter_idx == kFirstFullPrefetchIdx &&
+			YBCStatusIsResponseCacheMiss(status))
 		{
-			HandleYBStatus(status);
-			return;
+			sent_away = true;
+			trust_cache.send_away_if_fill_in_flight = false;
+			older_read_prepared =
+				YbTryPrepareStaleCatalogPrefetch(catalog_version,
+												 &stale_catalog_version);
+		}
+
+		if (older_read_prepared)
+			starter_idx = kStalePrefetchIdx;
+		else if (!sent_away)
+		{
+			/*
+			 * A send-away leaves starter_idx alone, so the same starter runs again with the ask
+			 * cleared and this connection does what it would have without it. Advancing would raise
+			 * the Incomplete here, since it is neither a snapshot-too-old nor a stale attempt --
+			 * failing a connection the full prefetch would have served.
+			 */
+			if (++starter_idx == kStartersCount ||
+				!(YBCStatusIsSnapshotTooOld(status) || is_stale_attempt))
+			{
+				HandleYBStatus(status);
+				return;
+			}
 		}
 		YBCFreeStatus(status);
 
@@ -3769,9 +3978,14 @@ YbUpdateRelationCacheImpl(YbUpdateRelationCacheState *state,
 
 	if (state->has_partitioned_tables)
 	{
+		/*
+		 * pg_range: sorting the bounds of a range-type key looks up the
+		 * RANGETYPE cache.
+		 */
 		static const YbPFetchTable tables[] = {
 			YB_PFETCH_TABLE_PG_CAST,
 			YB_PFETCH_TABLE_PG_PROC,
+			YB_PFETCH_TABLE_PG_RANGE,
 		};
 
 		YbRegisterTablesForPrefill(prefetcher, tables, lengthof(tables));
@@ -5564,14 +5778,15 @@ RelationReloadIndexInfo(Relation relation)
 	RelationInitPhysicalAddr(relation);
 
 	/*
-	 * For a non-system index, there are fields of the pg_index row that are
-	 * allowed to change, so re-read that row and update the relcache entry.
-	 * Most of the info derived from pg_index (such as support function lookup
-	 * info) cannot change, and indeed the whole point of this routine is to
-	 * update the relcache entry without clobbering that data; so wholesale
+	 * For a non-catalog index (this includes the TOAST index of a user
+	 * table), there are fields of the pg_index row that are allowed to
+	 * change, so re-read that row and update the relcache entry.  Most of the
+	 * info derived from pg_index (such as support function lookup info)
+	 * cannot change, and indeed the whole point of this routine is to update
+	 * the relcache entry without clobbering that data; so wholesale
 	 * replacement is not appropriate.
 	 */
-	if (!IsSystemRelation(relation))
+	if (!IsCatalogRelation(relation))
 	{
 		HeapTuple	tuple;
 		Form_pg_index index;
@@ -7534,6 +7749,8 @@ RelationCacheInitializePhase2(void)
 				  Natts_pg_shseclabel, Desc_pg_shseclabel);
 		formrdesc("pg_subscription", SubscriptionRelation_Rowtype_Id, true,
 				  Natts_pg_subscription, Desc_pg_subscription);
+		formrdesc("pg_parameter_acl", ParameterAclRelation_Rowtype_Id, true,
+				  Natts_pg_parameter_acl, Desc_pg_parameter_acl);
 
 		if (*YBCGetGFlags()->ysql_enable_profile && YbLoginProfileCatalogsExist)
 		{
@@ -7546,8 +7763,8 @@ RelationCacheInitializePhase2(void)
 
 #define NUM_CRITICAL_SHARED_RELS	(*YBCGetGFlags()->ysql_enable_profile && \
 									 YbLoginProfileCatalogsExist \
-									 ? 7 \
-									 : 5)	/* fix if you change list above */
+									 ? 8 \
+									 : 6)	/* fix if you change list above */
 	}
 
 	MemoryContextSwitchTo(oldcxt);
@@ -7941,9 +8158,10 @@ RelationCacheInitializePhase3(void)
 	 * non-shared catalogs at all.  Autovacuum calls InitPostgres with a
 	 * database OID, so it instead depends on DatabaseOidIndexId.  We also
 	 * need to nail up some indexes on pg_authid and pg_auth_members for use
-	 * during client authentication.  SharedSecLabelObjectIndexId isn't
-	 * critical for the core system, but authentication hooks might be
-	 * interested in it.
+	 * during client authentication.  We need indexes on pg_parameter_acl for
+	 * ACL checks on settings specified in the startup packet for a physical
+	 * replication connection.  SharedSecLabelObjectIndexId isn't critical for
+	 * the core system, but authentication hooks might be interested in it.
 	 */
 	if (!criticalSharedRelcachesBuilt)
 	{
@@ -7959,8 +8177,12 @@ RelationCacheInitializePhase3(void)
 							AuthMemRelationId);
 		load_critical_index(SharedSecLabelObjectIndexId,
 							SharedSecLabelRelationId);
+		load_critical_index(ParameterAclParnameIndexId,
+							ParameterAclRelationId);
+		load_critical_index(ParameterAclOidIndexId,
+							ParameterAclRelationId);
 
-#define NUM_CRITICAL_SHARED_INDEXES 6	/* fix if you change list above */
+#define NUM_CRITICAL_SHARED_INDEXES 8	/* fix if you change list above */
 
 		criticalSharedRelcachesBuilt = true;
 	}
@@ -8898,6 +9120,13 @@ RelationGetPrimaryKeyIndex(Relation relation, bool deferrable_ok)
 /*
  * RelationGetReplicaIndex -- get OID of the relation's replica identity index
  *
+ * If replica identity is DEFAULT, then return the OID of the primary key, if
+ * it's not deferrable; if replica identity is INDEX, return the OID of the
+ * index with indisreplident, if one exists.
+ *
+ * Note that a working PK is not returned if identity is INDEX!  This is
+ * surprising if the replica identity index is dropped.  FIXME someday.
+ *
  * Returns InvalidOid if there is no such index.
  */
 Oid
@@ -9780,12 +10009,20 @@ RelationBuildPublicationDesc(Relation relation, PublicationDesc *pubdesc)
 	schemaid = RelationGetNamespace(relation);
 	puboids = list_concat_unique_oid(puboids, GetSchemaPublications(schemaid));
 
+	/*
+	 * A partition whose concurrent detach has been committed but not
+	 * finalized reports no ancestors, even though relispartition is still
+	 * set. Treat such a partition as a standalone table, as after the detach
+	 * is finalized.
+	 */
 	if (relation->rd_rel->relispartition)
+		ancestors = get_partition_ancestors(relid);
+
+	if (ancestors)
 	{
 		Oid			last_ancestor_relid;
 
 		/* Add publications that the ancestors are in too. */
-		ancestors = get_partition_ancestors(relid);
 		last_ancestor_relid = llast_oid(ancestors);
 
 		foreach(lc, ancestors)
@@ -10563,6 +10800,10 @@ load_relcache_init_file(bool shared, bool yb_retry)
 		 */
 		RelationInitLockInfo(rel);
 		RelationInitPhysicalAddr(rel);
+
+		/* system catalogs are not versioned */
+		Assert(!HasVersionedAttributes(rel) &&
+			   TupleDescGetVersion(rel->rd_att) == InvalidXLogRecPtr);
 	}
 
 	/*
@@ -11209,4 +11450,66 @@ YbIndexAttHasOptionsProc(Relation indexrel, AttrNumber attnum)
 	return (indexrel->rd_indam->amoptsprocnum != 0 &&
 			OidIsValid(index_getprocid(indexrel, attnum,
 									   indexrel->rd_indam->amoptsprocnum)));
+}
+
+/*
+ * YbRelationGetUnConstifiedIndexExpressions -- RelationGetIndexExpressions,
+ * but without constant folding.
+ *
+ * The expression tree is returned exactly as stored in indexprs of pg_index.
+ * This form is not cached, since rd_indexprs holds the folded one.
+ */
+List *
+YbRelationGetUnConstifiedIndexExpressions(Relation relation)
+{
+	List	   *result;
+	Datum		exprsDatum;
+	bool		isnull;
+	char	   *exprsString;
+
+	if (relation->rd_indextuple == NULL ||
+		heap_attisnull(relation->rd_indextuple, Anum_pg_index_indexprs, NULL))
+		return NIL;
+
+	exprsDatum = heap_getattr(relation->rd_indextuple,
+							  Anum_pg_index_indexprs,
+							  GetPgIndexDescriptor(),
+							  &isnull);
+	Assert(!isnull);
+	exprsString = TextDatumGetCString(exprsDatum);
+	result = (List *) stringToNode(exprsString);
+	pfree(exprsString);
+
+	return result;
+}
+
+/*
+ * YbRelationGetUnConstifiedIndexPredicate -- RelationGetIndexPredicate, but
+ * without constant folding  and conversion to implicit-AND form.
+ *
+ * The expression tree is returned exactly as stored in indpred of pg_index.
+ * This form is not cached, since indpred holds the folded one.
+ */
+Node *
+YbRelationGetUnConstifiedIndexPredicate(Relation relation)
+{
+	Node	   *result;
+	Datum		predDatum;
+	bool		isnull;
+	char	   *predString;
+
+	if (relation->rd_indextuple == NULL ||
+		heap_attisnull(relation->rd_indextuple, Anum_pg_index_indpred, NULL))
+		return NULL;
+
+	predDatum = heap_getattr(relation->rd_indextuple,
+							 Anum_pg_index_indpred,
+							 GetPgIndexDescriptor(),
+							 &isnull);
+	Assert(!isnull);
+	predString = TextDatumGetCString(predDatum);
+	result = (Node *) stringToNode(predString);
+	pfree(predString);
+
+	return result;
 }

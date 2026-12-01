@@ -186,14 +186,6 @@ PG_STAT_GET_RELENTRY_TIMESTAMPTZ(lastscan)
 /* pg_stat_get_stat_reset_time */
 PG_STAT_GET_RELENTRY_TIMESTAMPTZ(stat_reset_time)
 
-/*
- * YB_TODO_PG19MERGE: PG commits 3d51cb5197ea7eabc65f5e0184aae60b8f7f9528 and
- * 024c521117579a6d356050ad3d78fdc95e44eefa reworked/renamed pgstate beentry
- * retrieval functions. Temporarily patched up YB call sites for now; however,
- * these need to be revisited (should the YB functions expect a proc number as an
- * argument or an index? Also there seems to be no equivalent of the old
- * pgstat_fetch_stat_local_beentry).
- */
 Datum
 pg_stat_get_function_calls(PG_FUNCTION_ARGS)
 {
@@ -321,8 +313,6 @@ pg_stat_get_progress_info(PG_FUNCTION_ARGS)
 		cmdtype = PROGRESS_COMMAND_BASEBACKUP;
 	else if (pg_strcasecmp(cmd, "COPY") == 0)
 		cmdtype = PROGRESS_COMMAND_COPY;
-	else if (pg_strcasecmp(cmd, "DATACHECKSUMS") == 0)
-		cmdtype = PROGRESS_COMMAND_DATACHECKSUMS;
 	else
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1230,7 +1220,8 @@ yb_pg_stat_get_backend_catalog_version(PG_FUNCTION_ARGS)
 	if ((beentry = pgstat_get_beentry_by_proc_number(procNumber)) == NULL)
 		PG_RETURN_NULL();
 
-	if (beentry->yb_st_catalog_version.has_version)
+	if (beentry->yb_st_catalog_version.has_version &&
+		!beentry->yb_st_catalog_version.catalog_pinned_to_historical_read_time)
 		PG_RETURN_DATUM(UInt64GetDatum(beentry->yb_st_catalog_version.version));
 	else
 		PG_RETURN_NULL();
@@ -1275,7 +1266,8 @@ yb_pg_stat_get_backend_local_catalog_version(PG_FUNCTION_ARGS)
 
 		/* datid and local_catalog_version are available to all callers */
 		if (beentry->st_databaseid == InvalidOid ||
-			beentry->yb_st_catalog_version.version == 0)
+			beentry->yb_st_catalog_version.version == 0 ||
+			beentry->yb_st_catalog_version.catalog_pinned_to_historical_read_time)
 			continue;
 
 		/* for each row */
@@ -1446,6 +1438,9 @@ pg_stat_get_db_checksum_failures(PG_FUNCTION_ARGS)
 	int64		result;
 	PgStat_StatDBEntry *dbentry;
 
+	if (!DataChecksumsEnabled())
+		PG_RETURN_NULL();
+
 	if ((dbentry = pgstat_fetch_stat_dbentry(dbid)) == NULL)
 		result = 0;
 	else
@@ -1460,6 +1455,9 @@ pg_stat_get_db_checksum_last_failure(PG_FUNCTION_ARGS)
 	Oid			dbid = PG_GETARG_OID(0);
 	TimestampTz result;
 	PgStat_StatDBEntry *dbentry;
+
+	if (!DataChecksumsEnabled())
+		PG_RETURN_NULL();
 
 	if ((dbentry = pgstat_fetch_stat_dbentry(dbid)) == NULL)
 		result = 0;
@@ -1599,10 +1597,10 @@ pg_stat_get_buf_alloc(PG_FUNCTION_ARGS)
 }
 
 /*
-* When adding a new column to the pg_stat_io view and the
-* pg_stat_get_backend_io() function, add a new enum value here above
-* IO_NUM_COLUMNS.
-*/
+ * When adding a new column to the pg_stat_io view and the
+ * pg_stat_get_backend_io() function, add a new enum value here above
+ * IO_NUM_COLUMNS.
+ */
 typedef enum io_stat_col
 {
 	IO_COL_INVALID = -1,
@@ -2023,7 +2021,7 @@ pg_stat_get_lock(PG_FUNCTION_ARGS)
 
 		values[i++] = CStringGetTextDatum(locktypename);
 		values[i++] = Int64GetDatum(lck_stats->waits);
-		values[i++] = Int64GetDatum(lck_stats->wait_time);
+		values[i++] = Float8GetDatum(pg_stat_us_to_ms(lck_stats->wait_time));
 		values[i++] = Int64GetDatum(lck_stats->fastpath_exceeded);
 		values[i] = TimestampTzGetDatum(lock_stats->stat_reset_timestamp);
 
@@ -2249,7 +2247,7 @@ pg_stat_reset_shared(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("unrecognized reset target: \"%s\"", target),
-				 errhint("Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"recovery_prefetch\", \"slru\", or \"wal\".")));
+				 errhint("Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"lock\", \"recovery_prefetch\", \"slru\", or \"wal\".")));
 
 	PG_RETURN_VOID();
 }

@@ -38,8 +38,6 @@ PG_PROCTYPE(B_BACKEND, "backend", gettext_noop("client backend"), BackendMain, t
 PG_PROCTYPE(B_BG_WORKER, "bgworker", gettext_noop("background worker"), BackgroundWorkerMain, true)
 PG_PROCTYPE(B_BG_WRITER, "bgwriter", gettext_noop("background writer"), BackgroundWriterMain, true)
 PG_PROCTYPE(B_CHECKPOINTER, "checkpointer", gettext_noop("checkpointer"), CheckpointerMain, true)
-PG_PROCTYPE(B_DATACHECKSUMSWORKER_LAUNCHER, "checksums", gettext_noop("datachecksum launcher"), NULL, false)
-PG_PROCTYPE(B_DATACHECKSUMSWORKER_WORKER, "checksums", gettext_noop("datachecksum worker"), NULL, false)
 PG_PROCTYPE(B_DEAD_END_BACKEND, "backend", gettext_noop("dead-end client backend"), BackendMain, true)
 PG_PROCTYPE(B_INVALID, "postmaster", gettext_noop("unrecognized"), NULL, false)
 PG_PROCTYPE(B_IO_WORKER, "ioworker", gettext_noop("io worker"), IoWorkerMain, true)
@@ -66,3 +64,4 @@ PG_PROCTYPE(YB_RELCACHE_INIT_BACKEND, "backend", gettext_noop("yb relcache init 
 PG_PROCTYPE(YB_GLOBAL_VIEW_BACKEND, "backend", gettext_noop("yb global view backend"), NULL, true)
 PG_PROCTYPE(YB_XCLUSTER_DDL_QUEUE_BACKEND, "backend", gettext_noop("yb xcluster ddl queue backend"), NULL, true)
 PG_PROCTYPE(YB_XCLUSTER_SETUP_BACKEND, "backend", gettext_noop("yb xcluster setup backend"), NULL, true)
+PG_PROCTYPE(YB_OSC_BACKFILL_BACKEND, "backend", gettext_noop("yb online schema change backfill backend"), NULL, true)

@@ -73,7 +73,6 @@
   boot_val => '""',
 },
 
-
 { name => 'archive_command', type => 'string', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVING',
   short_desc => 'Sets the shell command that will be called to archive a WAL file.',
   long_desc => 'An empty string means use "archive_library".',
@@ -510,6 +509,15 @@
   check_hook => 'check_commit_ts_buffers',
 },
 
+{ name => 'composite_type_mismatch', type => 'enum', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Sets how version mismatches of composite values are handled.',
+  long_desc => 'Reading a composite value whose row type was altered incompatibly after the value was created normally causes PostgreSQL to report an error. This parameter controls that behavior. Anything other than "error", i.e. "warn" or "disabled", is not safe.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'composite_type_mismatch',
+  boot_val => 'COMPOSITE_TYPE_MISMATCH_DISABLED', # YB: attribute versioning is off under YB, see HasVersionedAttributes()
+  options => 'composite_type_mismatch_options',
+},
+
 { name => 'compute_query_id', type => 'enum', context => 'PGC_SUSET', group => 'STATS_MONITORING',
   short_desc => 'Enables in-core computation of query identifiers.',
   variable => 'compute_query_id',
@@ -579,12 +587,11 @@
   max => '1.0',
 },
 
-{ name => 'data_checksums', type => 'enum', context => 'PGC_INTERNAL', group => 'PRESET_OPTIONS',
+{ name => 'data_checksums', type => 'bool', context => 'PGC_INTERNAL', group => 'PRESET_OPTIONS',
   short_desc => 'Shows whether data checksums are turned on for this cluster.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_RUNTIME_COMPUTED',
   variable => 'data_checksums',
-  boot_val => 'PG_DATA_CHECKSUM_OFF',
-  options => 'data_checksums_options',
+  boot_val => 'false',
 },
 
 # Can't be set by ALTER SYSTEM as it can lead to recursive definition
@@ -756,9 +763,13 @@
   max => 'MAX_STATISTICS_TARGET',
 },
 
+# YB: ConnMgr can't replay this safely since the check hook looks up the
+# name again. The access method might have been dropped between the SET and
+# the replay, making the replay fail. So, setting this GUC makes the
+# connection sticky.
 { name => 'default_table_access_method', type => 'string', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
   short_desc => 'Sets the default table access method for new tables.',
-  flags => 'GUC_IS_NAME',
+  flags => 'GUC_YB_CONN_MGR_STICKY | GUC_IS_NAME',
   variable => 'default_table_access_method',
   boot_val => 'DEFAULT_TABLE_ACCESS_METHOD',
   check_hook => 'check_default_table_access_method',
@@ -773,8 +784,13 @@
   check_hook => 'check_default_tablespace',
 },
 
+# YB: ConnMgr can't replay this safely since the check hook looks up the
+# name again. The config might have been dropped between the SET and the
+# replay, making the replay fail. So, setting this GUC makes the connection
+# sticky.
 { name => 'default_text_search_config', type => 'string', context => 'PGC_USERSET', group => 'CLIENT_CONN_LOCALE',
   short_desc => 'Sets default text search configuration.',
+  flags => 'GUC_YB_CONN_MGR_STICKY',
   variable => 'TSCurrentConfig',
   boot_val => '"pg_catalog.simple"',
   check_hook => 'check_default_text_search_config',
@@ -970,9 +986,9 @@
 },
 
 { name => 'enable_object_locking_infra', type => 'bool', context => 'PGC_SIGHUP', group => 'LOCK_MANAGEMENT',
-  short_desc => 'Allow enabling object-level locking for table locks.',
+  short_desc => 'DEPRECATED: no-op.',
   flags => 'GUC_NOT_IN_SAMPLE',
-  variable => 'enable_object_locking_infra',
+  variable => 'yb_deprecated_enable_object_locking_infra',
   boot_val => 'true',
 },
 
@@ -1266,7 +1282,7 @@
   variable => 'huge_page_size',
   boot_val => '0',
   min => '0',
-  max => 'INT_MAX',
+  max => 'MAX_KILOBYTES',
   check_hook => 'check_huge_page_size',
 },
 
@@ -1311,6 +1327,7 @@
 
 { name => 'idle_replication_slot_timeout', type => 'int', context => 'PGC_SIGHUP', group => 'REPLICATION_SENDING',
   short_desc => 'Sets the duration a replication slot can remain idle before it is invalidated.',
+  long_desc => '0 disables the timeout.',
   flags => 'GUC_UNIT_S',
   variable => 'idle_replication_slot_timeout_secs',
   boot_val => '0',
@@ -1397,6 +1414,7 @@
 
 { name => 'io_max_concurrency', type => 'int', context => 'PGC_POSTMASTER', group => 'RESOURCES_IO',
   short_desc => 'Max number of IOs that one process can execute simultaneously.',
+  long_desc => '-1 means use a value based on "shared_buffers" and the maximum number of processes.',
   variable => 'io_max_concurrency',
   boot_val => '-1',
   min => '-1',
@@ -2326,6 +2344,16 @@
   ifdef => 'DEBUG_BOUNDED_SORT',
 },
 
+{ name => 'output_plugin_libraries', type => 'string', context => 'PGC_SUSET', group => 'REPLICATION_SENDING',
+  short_desc => 'Lists libraries that may be named as logical decoding output plugins.',
+  long_desc => 'Users with REPLICATION privileges may only use plugins in this list when creating logical replication slots.',
+  # Note that src/bin/pg_upgrade/check.c assumes GUC_LIST_QUOTE here.
+  flags => 'GUC_LIST_INPUT | GUC_LIST_QUOTE | GUC_SUPERUSER_ONLY',
+  variable => 'output_plugin_libraries_string',
+  boot_val => '"pgoutput, test_decoding, yboutput"', # YB: add yboutput
+  check_hook => 'check_output_plugin_libraries',
+},
+
 { name => 'parallel_leader_participation', type => 'bool', context => 'PGC_USERSET', group => 'RESOURCES_WORKER_PROCESSES',
   short_desc => 'Controls whether Gather and Gather Merge also run subplans.',
   long_desc => 'Should gather nodes also run subplans or just gather tuples?',
@@ -2361,7 +2389,7 @@
 
 { name => 'password_expiration_warning_threshold', type => 'int', context => 'PGC_SIGHUP', group => 'CONN_AUTH_AUTH',
   short_desc => 'Threshold for password expiration warnings.',
-  long_desc => '0 means not to emit these warnings.',
+  long_desc => '0 disables these warnings.',
   flags => 'GUC_UNIT_S',
   variable => 'password_expiration_warning_threshold',
   boot_val => '604800',
@@ -2640,9 +2668,14 @@
   assign_hook => 'assign_search_path',
 },
 
+# YB: We don't report this variable to ConnMgr because:
+# - Setting this from startup packet is ignored by the check hook
+# - Setting this using SET makes the connection sticky
+# - Its show hook reports "unavailable", so ConnMgr can't replay it and
+#   replaying it would also be wrong as it would reset RNG state.
 { name => 'seed', type => 'real', context => 'PGC_USERSET', group => 'UNGROUPED',
   short_desc => 'Sets the seed for random-number generation.',
-  flags => 'GUC_NO_SHOW_ALL | GUC_NO_RESET | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE',
+  flags => 'GUC_YB_NO_CONN_MGR_REPORT | GUC_NO_SHOW_ALL | GUC_NO_RESET | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE',
   variable => 'phony_random_seed',
   boot_val => '0.0',
   min => '-1.0',
@@ -2674,7 +2707,6 @@
   variable => 'send_abort_for_kill',
   boot_val => 'false',
 },
-
 
 { name => 'seq_page_cost', type => 'real', context => 'PGC_USERSET', group => 'QUERY_TUNING_COST',
   short_desc => 'Sets the planner\'s estimate of the cost of a sequentially fetched disk page.',
@@ -3619,7 +3651,7 @@
 
 { name => 'wal_sender_shutdown_timeout', type => 'int', context => 'PGC_USERSET', group => 'REPLICATION_SENDING',
   short_desc => 'Sets the maximum time the server waits during shutdown for all WAL data to be replicated to the receiver.',
-  long_desc => '-1 disables the timeout',
+  long_desc => '-1 means wait indefinitely. 0 means do not wait.',
   flags => 'GUC_UNIT_MS',
   variable => 'wal_sender_shutdown_timeout',
   boot_val => '-1',
@@ -3629,6 +3661,7 @@
 
 { name => 'wal_sender_timeout', type => 'int', context => 'PGC_USERSET', group => 'REPLICATION_SENDING',
   short_desc => 'Sets the maximum time to wait for WAL replication.',
+  long_desc => '0 disables the timeout.',
   flags => 'GUC_UNIT_MS',
   variable => 'wal_sender_timeout',
   boot_val => '60 * 1000',
@@ -3748,6 +3781,14 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_alter_type_reuse_expr_and_partial_indexes', type => 'bool', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Skip rebuild of expression and partial indexes when ALTER TABLE ... ALTER COLUMN ... TYPE changes only a column\'s type modifier and does not rewrite the table.',
+  long_desc => 'When turned off, such indexes are dropped and rebuilt.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_alter_type_reuse_expr_and_partial_indexes',
+  boot_val => 'true',
+},
+
 { name => 'yb_always_increment_catalog_version_on_ddl', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
   short_desc => 'When set, all DDL statements will cause the catalog version to increment. Unlike yb_test_make_all_ddl_statements_incrementing, this only controls the version incrementing behavior.',
   variable => 'yb_always_increment_catalog_version_on_ddl',
@@ -3843,10 +3884,9 @@
 },
 
 # YB: Internal GUCs written by YSQL Connection Manager on every logical
-# client attach.
-# YB: Internal GUCs written by YSQL Connection Manager on every logical
-# client attach.
-{ name => 'yb_conn_mgr_client_hostname', type => 'string', context => 'PGC_USERSET', group => 'UNGROUPED',
+# client attach. PGC_BACKEND so that users can't SET them, since
+# pg_stat_activity and inet_client_addr() report them.
+{ name => 'yb_conn_mgr_client_hostname', type => 'string', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'Hostname of the logical client connected through YSQL Connection Manager.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
   variable => 'yb_conn_mgr_client_hostname',
@@ -3855,8 +3895,15 @@
   assign_hook => 'assign_yb_conn_mgr_client_hostname',
 },
 
-# YB: Internal GUCs written by YSQL Connection Manager on every logical
-# client attach.
+{ name => 'yb_conn_mgr_replication_origin_permanent_sticky', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Keeps a Connection Manager connection that sets up a replication origin in its session sticky until disconnect instead of unsticking it once the origin is reset.',
+  long_desc => 'Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions gflag.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_conn_mgr_replication_origin_permanent_sticky',
+  boot_val => 'false',
+  assign_hook => 'yb_assign_conn_mgr_replication_origin_permanent_sticky',
+},
+
 { name => 'yb_conn_mgr_selective_deallocate', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
   short_desc => 'DEPRECATED: no-op.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -4120,6 +4167,13 @@
   assign_hook => 'assign_yb_enable_cbo',
 },
 
+{ name => 'yb_enable_colocated_tables_with_tablespaces', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Place a colocated table or index that is created with a tablespace in an implicit tablegroup of that tablespace.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_colocated_tables_with_tablespaces',
+  boot_val => 'true',
+},
+
 { name => 'yb_enable_consistent_replication_from_hash_range', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Enable replication slot consumption of consistent changes from a hash range of table.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -4214,6 +4268,13 @@
   short_desc => 'Allow the optimizer to cost and choose between duplicate indexes based on locality',
   flags => 'GUC_EXPLAIN',
   variable => 'yb_enable_geolocation_costing',
+  boot_val => 'true',
+},
+
+{ name => 'yb_enable_global_object_locking_infra', type => 'bool', context => 'PGC_SIGHUP', group => 'LOCK_MANAGEMENT',
+  short_desc => 'Gates global object locking during upgrade.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_enable_global_object_locking_infra',
   boot_val => 'true',
 },
 
@@ -4376,7 +4437,7 @@
 
 { name => 'yb_enable_pg_stat_statements_docdb_metrics', type => 'bool', context => 'PGC_SUSET', group => 'STATS_MONITORING',
   short_desc => 'If true, enable DocDB metrics collection for pg_stat_statements.',
-  long_desc => 'This enables collection of the following metrics: docdb_seeks, docdb_nexts, docdb_prevs, docdb_read_time, docdb_write_time and docdb_obsolete_rows_scanned',
+  long_desc => 'This enables collection of the following metrics: docdb_seeks, docdb_nexts, docdb_prevs, docdb_read_time, docdb_write_time, docdb_obsolete_rows_scanned, docdb_bloom_filter_useful and docdb_bloom_filter_checked',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_enable_pg_stat_statements_docdb_metrics',
   boot_val => 'true',
@@ -4488,7 +4549,7 @@
 
 { name => 'yb_enable_stale_catalog_prefetch', type => 'bool', context => 'PGC_SIGHUP', group => 'CLIENT_CONN_OTHER',
   short_desc => 'Let a connection start from a catalog version this node already has cached.',
-  long_desc => 'A connection beginning while the master leader reports that it is shedding catalog prefetches reads the catalog at a version this node already holds, rather than fetching the whole catalog from the leader, and applies the invalidation messages in between before it runs anything. Turning this off makes every connection fetch from the leader as before, and returns the read a backend makes ahead of authentication to the ordinary admission priority on the master.',
+  long_desc => 'A connection beginning while the master leader reports that it is shedding catalog prefetches, or while another connection is already filling the catalog for its database, reads the catalog at a version this node already holds, rather than fetching the whole catalog from the leader, and applies the invalidation messages in between before it runs anything. Turning this off makes every connection fetch from the leader as before, and returns the read a backend makes ahead of authentication to the ordinary admission priority on the master.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_enable_stale_catalog_prefetch',
   boot_val => 'true',
@@ -4701,7 +4762,7 @@
   max => 'INT_MAX',
 },
 
-{ name => 'yb_insert_on_conflict_read_batch_size', type => 'int', context => 'PGC_SUSET', group => 'CLIENT_CONN_STATEMENT',
+{ name => 'yb_insert_on_conflict_read_batch_size', type => 'int', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
   short_desc => 'Maximum batch size for arbiter index reads during INSERT ON CONFLICT.',
   long_desc => 'A value of 0 disables this feature.',
   variable => 'yb_insert_on_conflict_read_batch_size',
@@ -4794,7 +4855,7 @@
   short_desc => 'Sets the maximum number of streams tolerated for merge scan.',
   long_desc => 'For YB LSM index scans, when multiple merge-scan-eligible scalar array operations are involved, they are combined until their cartesian product\'s cardinality reaches this limit. Merge scan is per index scan, and the limit applies per index scan, not globally. Set to 0 to disable.',
   variable => 'yb_max_merge_scan_streams',
-  boot_val => '64',
+  boot_val => 'YB_DEFAULT_MERGE_SCAN_MAX_STREAMS',
   min => '0',
   max => '1024',
 },
@@ -5186,12 +5247,27 @@
 
 { name => 'yb_startup_free_memory_release_threshold', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'When a backend finishes connection startup, return the free memory held by TCMalloc to the operating system if it is at least this amount.',
-  long_desc => '0 (the default) always releases. -1 disables the release.',
+  long_desc => '0 (the default) always releases. -1 disables the release. Has no effect while yb_tcmalloc_release_after_statement is on, which releases when the backend first becomes ready for queries.',
   flags => 'GUC_UNIT_KB',
   variable => 'yb_startup_free_memory_release_threshold',
   boot_val => '0',
   min => '-1',
   max => 'INT_MAX',
+},
+
+{ name => 'yb_tcmalloc_drain_cpu_caches_after_statement', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'After each statement, return the objects cached in the TCMalloc per-CPU caches of the backend to the central free lists.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_tcmalloc_drain_cpu_caches_after_statement',
+  boot_val => 'false',
+},
+
+{ name => 'yb_tcmalloc_release_after_statement', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'After each statement, return the free TCMalloc page heap memory of the backend to the operating system.',
+  long_desc => 'Free pages in partially used hugepages are kept only if yb_tcmalloc_skip_subrelease_short_interval or yb_tcmalloc_skip_subrelease_long_interval attributes them to recent demand.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_tcmalloc_release_after_statement',
+  boot_val => 'true',
 },
 
 { name => 'yb_tcmalloc_sample_period', type => 'int', context => 'PGC_SUSET', group => 'STATS_MONITORING',
@@ -5203,6 +5279,26 @@
   max => 'INT_MAX',
   assign_hook => 'assign_tcmalloc_sample_period',
   show_hook => 'show_tcmalloc_sample_period',
+},
+
+{ name => 'yb_tcmalloc_skip_subrelease_long_interval', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'How far back the release after each statement looks for the long-term demand trend when it decides which free pages in partially used hugepages to keep instead of returning them to the operating system.',
+  long_desc => '0 disables this lookback. Other TCMalloc releases keep TCMalloc\'s own lookback.',
+  flags => 'GUC_UNIT_MS | GUC_NOT_IN_SAMPLE',
+  variable => 'yb_tcmalloc_skip_subrelease_long_interval',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
+},
+
+{ name => 'yb_tcmalloc_skip_subrelease_short_interval', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
+  short_desc => 'How far back the release after each statement looks for short-term peaks in demand when it decides which free pages in partially used hugepages to keep instead of returning them to the operating system.',
+  long_desc => '0 disables this lookback. Other TCMalloc releases keep TCMalloc\'s own lookback.',
+  flags => 'GUC_UNIT_MS | GUC_NOT_IN_SAMPLE',
+  variable => 'yb_tcmalloc_skip_subrelease_short_interval',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
 },
 
 { name => 'yb_test_analyze_dont_reset_mutations', type => 'bool', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
@@ -5252,6 +5348,15 @@
   boot_val => '0',
   min => '0',
   max => '86400000',
+},
+
+{ name => 'yb_test_delay_relation_grant_update_ms', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'When > 0, GRANT and REVOKE on a relation sleep this many ms between reading and updating its pg_class row.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_UNIT_MS',
+  variable => 'yb_test_delay_relation_grant_update_ms',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
 },
 
 { name => 'yb_test_delay_set_local_tserver_inval_message_ms', type => 'int', context => 'PGC_USERSET', group => 'DEVELOPER_OPTIONS',
@@ -5359,6 +5464,15 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_test_notifs_poller_init_delay_ms', type => 'int', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Time in milliseconds for which the notifications poller waits before it initializes, for testing.',
+  flags => 'GUC_NOT_IN_SAMPLE | GUC_UNIT_MS',
+  variable => 'yb_test_notifs_poller_init_delay_ms',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
+},
+
 { name => 'yb_test_notify_queue_max_pages', type => 'int', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
   short_desc => 'When set to a positive value, artificially limits the NOTIFY queue to this many pages for testing.',
   flags => 'GUC_NOT_IN_SAMPLE',
@@ -5436,12 +5550,22 @@
 },
 
 { name => 'yb_test_ybgin_disable_cost_factor', type => 'real', context => 'PGC_USERSET', group => 'QUERY_TUNING_COST',
-  short_desc => 'The multiplier to disable_cost to add when costing ybgin index scans that may not be supported.',
+  short_desc => 'DEPRECATED: no-op.',
   flags => 'GUC_NOT_IN_SAMPLE',
-  variable => 'yb_test_ybgin_disable_cost_factor',
+  variable => 'yb_deprecated_ybgin_disable_cost_factor',
   boot_val => '2.0',
   min => '0.0',
   max => '10.0',
+},
+
+{ name => 'yb_test_ybgin_unsupported_disabled_nodes', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_COST',
+  short_desc => 'Number of disabled nodes added for some unsupported ybgin index scans.',
+  long_desc => '0 lets the planner choose such scans.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_test_ybgin_unsupported_disabled_nodes',
+  boot_val => '2',
+  min => '0',
+  max => '10',
 },
 
 { name => 'yb_toast_catcache_threshold', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
@@ -5599,7 +5723,17 @@
   assign_hook => 'assign_yb_xcluster_consistency_level',
 },
 
-{ name => 'yb_ycm_internal_client_addr', type => 'string', context => 'PGC_USERSET', group => 'UNGROUPED',
+{ name => 'yb_xcluster_invalid_index_ddl_check', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'On an xCluster automatic mode source, reject DDLs whose outcome depends on an invalid index.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_xcluster_invalid_index_ddl_check',
+  boot_val => 'true',
+},
+
+# YB: Internal GUCs written by YSQL Connection Manager on every logical
+# client attach. PGC_BACKEND so that users can't SET them, since
+# pg_stat_activity and inet_client_addr() report them.
+{ name => 'yb_ycm_internal_client_addr', type => 'string', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'IP address of the logical client connected through YSQL Connection Manager.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
   variable => 'yb_ycm_internal_client_addr',
@@ -5608,7 +5742,7 @@
   assign_hook => 'assign_yb_conn_mgr_client_addr',
 },
 
-{ name => 'yb_ycm_internal_client_port', type => 'int', context => 'PGC_USERSET', group => 'UNGROUPED',
+{ name => 'yb_ycm_internal_client_port', type => 'int', context => 'PGC_BACKEND', group => 'UNGROUPED',
   short_desc => 'TCP port of the logical client connected through YSQL Connection Manager.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_NO_SHOW_ALL',
   variable => 'yb_ycm_internal_client_port',
@@ -5633,6 +5767,15 @@
   variable => 'yb_use_tserver_key_auth',
   boot_val => 'false',
   check_hook => 'yb_use_tserver_key_auth_check_hook',
+},
+
+{ name => 'yb_ysql_upgrade_min_next_oid', type => 'oid', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Lowest OID to assign in YSQL upgrade mode. Set by the YSQL upgrade runner before a migration that creates a shared relation.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_ysql_upgrade_min_next_oid',
+  boot_val => 'InvalidOid',
+  min => '0',
+  max => 'FirstNormalObjectId',
 },
 
 { name => 'ysql_conn_mgr_sticky_object_count', type => 'int', context => 'PGC_INTERNAL', group => 'CUSTOM_OPTIONS',

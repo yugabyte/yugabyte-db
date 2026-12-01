@@ -212,9 +212,7 @@ class YsqlMajorUpgradeRpcsTest : public YsqlMajorUpgradeTestBase {
 
 // Start multiple ysql major upgrade RPCs simultaneously. Only one RPC should succeed.
 TEST_F(YsqlMajorUpgradeRpcsTest, SimultaneousUpgrades) {
-  ASSERT_NOK_STR_CONTAINS(
-      ValidateYsqlMajorCatalogUpgradeState(master::YSQL_MAJOR_CATALOG_UPGRADE_DONE),
-      "invalid method name");
+  ASSERT_OK(ValidateYsqlMajorCatalogUpgradeState(master::YSQL_MAJOR_CATALOG_UPGRADE_DONE));
 
   ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
 
@@ -309,9 +307,7 @@ TEST_F(YsqlMajorUpgradeRpcsTest, SimultaneousRollback) {
 
   ASSERT_OK(RestartAllMastersInOldVersion(kNoDelayBetweenNodes));
 
-  ASSERT_NOK_STR_CONTAINS(
-      ValidateYsqlMajorCatalogUpgradeState(master::YSQL_MAJOR_CATALOG_UPGRADE_DONE),
-      "invalid method name");
+  ASSERT_OK(ValidateYsqlMajorCatalogUpgradeState(master::YSQL_MAJOR_CATALOG_UPGRADE_DONE));
 
   ASSERT_OK(InsertRowInSimpleTableAndValidate());
 }
@@ -558,6 +554,8 @@ TEST_F(YsqlMajorUpgradeRpcsTest, TestTableIds) {
   ASSERT_NO_FATALS(validate_catalog_table_id({kOldVersion, kNewVersion}));
 
   ASSERT_OK(CompleteUpgradeAndValidate());
+  // The master deletes the previous version's catalog tables in the background after finalize.
+  ASSERT_OK(WaitForPreviousVersionCatalogDeletion());
   ASSERT_NO_FATALS(validate_simple_table_id());
   ASSERT_NO_FATALS(validate_catalog_table_id({kNewVersion}));
 }

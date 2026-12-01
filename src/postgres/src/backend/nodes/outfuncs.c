@@ -574,15 +574,6 @@ _outRangeTblEntry(StringInfo str, const RangeTblEntry *node)
 			/* we re-use these RELATION fields, too: */
 			WRITE_OID_FIELD(relid);
 			break;
-		case RTE_GRAPH_TABLE:
-			WRITE_NODE_FIELD(graph_pattern);
-			WRITE_NODE_FIELD(graph_table_columns);
-			/* we re-use these RELATION fields, too: */
-			WRITE_OID_FIELD(relid);
-			WRITE_CHAR_FIELD(relkind);
-			WRITE_INT_FIELD(rellockmode);
-			WRITE_UINT_FIELD(perminfoindex);
-			break;
 		case RTE_RESULT:
 			/* no extra fields */
 			break;
@@ -783,7 +774,11 @@ _outYbUpdateAffectedEntities(StringInfo str, const YbUpdateAffectedEntities *nod
 	WRITE_BITMAPSET_FIELD(matrix.data);
 }
 
-/* YB: custom write for YbBatchedNestLoop due to loop logic for hashClauseInfos */
+/*
+ * YB: custom write for YbBatchedNestLoop due to loop logic for hashClauseInfos.
+ * Inherited Plan/Join/NestLoop fields are listed by hand: keep them in sync
+ * with plannodes.h.
+ */
 static void
 _outYbBatchedNestLoop(StringInfo str, const YbBatchedNestLoop *node)
 {
@@ -810,6 +805,7 @@ _outYbBatchedNestLoop(StringInfo str, const YbBatchedNestLoop *node)
 	WRITE_STRING_FIELD(nl.join.plan.ybInheritedHintAlias);
 	WRITE_BOOL_FIELD(nl.join.plan.ybIsHinted);
 	WRITE_BOOL_FIELD(nl.join.plan.ybHasHintedUid);
+	WRITE_BOOL_FIELD(nl.join.plan.ybReadAheadCapable);
 	WRITE_ENUM_FIELD(nl.join.jointype, JoinType);
 	WRITE_BOOL_FIELD(nl.join.inner_unique);
 	WRITE_NODE_FIELD(nl.join.joinqual);

@@ -39,7 +39,6 @@
 #include "partitioning/partdefs.h"
 #include "storage/buf.h"
 #include "utils/reltrigger.h"
-#include "utils/typcache.h"
 
 /* YB includes */
 #include "nodes/ybtidbitmap.h"
@@ -475,24 +474,6 @@ typedef struct MergeActionState
 } MergeActionState;
 
 /*
- * ForPortionOfState
- *
- * Executor state of a FOR PORTION OF operation.
- */
-typedef struct ForPortionOfState
-{
-	NodeTag		type;
-
-	char	   *fp_rangeName;	/* the column named in FOR PORTION OF */
-	Oid			fp_rangeType;	/* the type of the FOR PORTION OF expression */
-	int			fp_rangeAttno;	/* the attno of the range column */
-	Datum		fp_targetRange; /* the range/multirange from FOR PORTION OF */
-	TypeCacheEntry *fp_leftoverstypcache;	/* type cache entry of the range */
-	TupleTableSlot *fp_Existing;	/* slot to store old tuple */
-	TupleTableSlot *fp_Leftover;	/* slot to store leftover */
-} ForPortionOfState;
-
-/*
  * ResultRelInfo
  *
  * Whenever we update an existing relation, we have to update indexes on the
@@ -628,9 +609,6 @@ typedef struct ResultRelInfo
 	/* for MERGE, expr state for checking the join condition */
 	ExprState  *ri_MergeJoinCondition;
 
-	/* FOR PORTION OF evaluation state */
-	ForPortionOfState *ri_forPortionOf;
-
 	/* partition check expression state (NULL if not set up yet) */
 	ExprState  *ri_PartitionCheckExpr;
 
@@ -696,6 +674,9 @@ typedef struct ResultRelInfo
 	 * pushdown GUC setting for the ON CONFLICT action.
 	 */
 	bool		ri_ybUseIocPushdown;
+
+	bool		ri_ybUpsertModeChecked; /* YbCanUseUpsertMode() has run */
+	bool		ri_ybUpsertModeAllowed; /* YbCanUseUpsertMode() result */
 } ResultRelInfo;
 
 /* ----------------
@@ -1159,6 +1140,7 @@ typedef struct SubPlanState
 	TupleHashTable hashnulls;	/* hash table for rows with null(s) */
 	bool		havehashrows;	/* true if hashtable is not empty */
 	bool		havenullrows;	/* true if hashnulls is not empty */
+	bool		hashtablestale; /* hash tables must be rebuilt before use */
 	MemoryContext tuplesContext;	/* context containing hash tables' tuples */
 	ExprContext *innerecontext; /* econtext for computing inner tuples */
 	int			numCols;		/* number of columns being hashed */
@@ -1607,13 +1589,15 @@ typedef struct ModifyTableState
 	double		mt_merge_deleted;
 
 	/*
-	 * Lists of valid updateColnosLists, mergeActionLists, and
-	 * mergeJoinConditions.  These contain only entries for unpruned
-	 * relations, filtered from the corresponding lists in ModifyTable.
+	 * Lists of valid updateColnosLists, mergeActionLists,
+	 * mergeJoinConditions, and fdwPrivLists.  These contain only entries for
+	 * unpruned relations, filtered from the corresponding lists in
+	 * ModifyTable.
 	 */
 	List	   *mt_updateColnosLists;
 	List	   *mt_mergeActionLists;
 	List	   *mt_mergeJoinConditions;
+	List	   *mt_fdwPrivLists;
 
 	/* YB specific attributes. */
 
@@ -1643,6 +1627,23 @@ typedef struct ModifyTableState
 	 * the ModifyTable plan.
 	 */
 	struct YbInsertOnConflictBatchState *yb_ioc_state;
+
+	/*
+	 * YB: true if this INSERT uses upsert mode (yb_enable_upsert_mode).  Set
+	 * at executor startup instead of in the plan, because a cached plan is
+	 * reused after the setting changes.
+	 */
+	bool		yb_use_upsert_mode;
+
+	/*
+	 * YB: INSERT ON CONFLICT read batch size for this statement, taken from
+	 * yb_insert_on_conflict_read_batch_size at executor startup; 0 means no
+	 * read batching.  The setting can change while the statement runs (for
+	 * example, set_config() in an expression), so the batch arrays, the
+	 * full-batch check, and each partition's batching decision use this saved
+	 * value.
+	 */
+	int			yb_ioc_batch_size;
 } ModifyTableState;
 
 /* ----------------
@@ -1818,6 +1819,7 @@ typedef struct YbSeqScanState
 	Size		pscan_len;		/* size of parallel heap scan descriptor */
 	List	   *aggrefs;		/* aggregate pushdown information */
 	struct YBParallelPartitionKeysData *pscan;	/* parallel scan data */
+	MemoryContext pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } YbSeqScanState;
 
 /* ----------------
@@ -1927,6 +1929,7 @@ typedef struct IndexScanState
 	/* YB specific attributes. */
 	bool		yb_iss_might_recheck;
 	List	   *yb_iss_aggrefs;
+	MemoryContext yb_iss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } IndexScanState;
 
 /* ----------------
@@ -1985,6 +1988,7 @@ typedef struct IndexOnlyScanState
 	int			yb_ioss_num_decoded_pk_cols;		/* number of decoded PK columns */
 	AttrNumber *yb_ioss_decoded_pk_base_attnums;	/* base table attnums */
 	Oid		   *yb_ioss_decoded_pk_typids;			/* column type OIDs */
+	MemoryContext yb_ioss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } IndexOnlyScanState;
 
 /* ----------------
@@ -2042,6 +2046,7 @@ typedef struct YbBitmapIndexScanState
 	Relation	biss_RelationDesc;
 	struct IndexScanDescData *biss_ScanDesc;
 	bool		biss_might_recheck;
+	MemoryContext biss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } YbBitmapIndexScanState;
 
 /* ----------------
@@ -2103,6 +2108,7 @@ typedef struct YbBitmapTableScanState
 	size_t		average_ybctid_bytes;
 	int			skipped_tuples;
 	List	   *aggrefs;		/* aggregate pushdown information */
+	MemoryContext pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } YbBitmapTableScanState;
 
 /* ----------------
@@ -2124,6 +2130,7 @@ typedef struct TidScanState
 	int			tss_TidPtr;
 	ItemPointerData *tss_TidList;
 	List	   *yb_tss_aggrefs;
+	MemoryContext yb_tss_pushdown_cxt;	/* see YbInstantiateScanPushdownExprs */
 } TidScanState;
 
 /* ----------------
@@ -2546,7 +2553,8 @@ typedef struct MergeJoinState
  *								outer joins
  *		hj_NullInnerTupleSlot	prepared null tuple for left/full outer joins
  *		hj_NullOuterTupleStore	tuplestore holding outer tuples that have
- *								null join keys (but must be emitted anyway)
+ *								null join keys (but must be emitted anyway);
+ *								used only in multi-batch parallel joins
  *		hj_FirstOuterTupleSlot	first tuple retrieved from outer plan
  *		hj_JoinState			current state of ExecHashJoin state machine
  *		hj_KeepNullTuples		true to keep outer tuples with null join keys
@@ -2645,8 +2653,7 @@ typedef struct MemoizeState
 								 * by bit, false when using hash equality ops */
 	MemoizeInstrumentation stats;	/* execution statistics */
 	SharedMemoizeInfo *shared_info; /* statistics for parallel workers */
-	Bitmapset  *keyparamids;	/* Param->paramids of expressions belonging to
-								 * param_exprs */
+	Bitmapset  *keyparamids;	/* copy of Memoize.keyparamids */
 } MemoizeState;
 
 /* ----------------
@@ -3150,7 +3157,7 @@ typedef struct LimitState
  *	 YbInsertOnConflictBatchState information
  *
  *		INSERT ... ON CONFLICT read batching state for Yugabyte relations.  The
- *		batch size is taken from GUC yb_insert_on_conflict_read_batch_size.
+ *		batch size is ModifyTableState.yb_ioc_batch_size.
  * ----------------
  */
 typedef struct YbInsertOnConflictBatchState

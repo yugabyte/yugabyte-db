@@ -47,7 +47,8 @@ extern bool CheckIndexCompatible(Oid oldId,
 								 const char *accessMethodName,
 								 const List *attributeList,
 								 const List *exclusionOpNames,
-								 bool isWithoutOverlaps);
+								 bool isWithoutOverlaps,
+								 Node *yb_where_clause);
 extern Oid	GetDefaultOpClass(Oid type_id, Oid am_id);
 extern Oid	ResolveOpClass(const List *opclass, Oid attrType,
 						   const char *accessMethodName, Oid accessMethodId);
@@ -86,7 +87,7 @@ extern void RemoveOperatorById(Oid operOid);
 extern ObjectAddress AlterOperator(AlterOperatorStmt *stmt);
 
 /* commands/statscmds.c */
-extern ObjectAddress CreateStatistics(CreateStatsStmt *stmt, bool check_rights);
+extern ObjectAddress CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights);
 extern ObjectAddress AlterStatistics(AlterStatsStmt *stmt);
 extern void RemoveStatisticsById(Oid statsOid);
 extern void RemoveStatisticsDataById(Oid statsOid, bool inh);
@@ -171,5 +172,7 @@ extern void RenameFunction_internal(Relation rel, HeapTuple tup, const char *new
 extern char *YbChooseExtendedStatisticName(const char *name1,
 										   const char *name2,
 										   const char *label, Oid namespaceid);
+extern List *YbComputeIndexExpressions(Oid heapRelid, IndexStmt *stmt);
+extern void YbCheckAttachedIndexIsValid(Relation cldidx);
 
 #endif							/* DEFREM_H */

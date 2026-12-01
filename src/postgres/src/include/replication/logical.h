@@ -136,10 +136,10 @@ typedef struct LogicalDecodingContext
 
 
 	/*
-	 * YB: True if the transaction block contains a DDL. We invalidate the
-	 * catalog caches before reorder-buffer replay only in that case, because
-	 * decode-time lookups after the DDL would otherwise be reused for earlier
-	 * DMLs. Invalidating on every commit is expensive.
+	 * YB: True if the transaction block contains a DDL or publication refresh.
+	 * We invalidate the catalog caches before reorder-buffer replay only in
+	 * that case, because decode-time lookups after the DDL would otherwise be
+	 * reused for earlier DMLs. Invalidating on every commit is expensive.
 	 *
 	 * Only used when TEST_ysql_yb_enable_replication_slot_transactional_ddl is
 	 * true.
@@ -186,6 +186,30 @@ extern XLogRecPtr LogicalReplicationSlotCheckPendingWal(XLogRecPtr end_of_wal,
 													   XLogRecPtr scan_cutoff_lsn);
 extern XLogRecPtr LogicalSlotAdvanceAndCheckSnapState(XLogRecPtr moveto,
 													  bool *found_consistent_snapshot);
+
+/* GUCs */
+extern PGDLLIMPORT char *output_plugin_libraries_string;
+
+
+/*
+ * This macro determines the log level for messages about starting logical
+ * decoding and finding a consistent point.
+ *
+ * When logical decoding is triggered by a foreground SQL function (e.g.,
+ * pg_logical_slot_peek_binary_changes()), these messages are logged at DEBUG1
+ * to avoid excessive log noise. This is acceptable since such issues are
+ * typically less critical, and the messages can still be enabled by lowering
+ * client_min_messages or log_min_messages for the session.
+ *
+ * When the messages originate from background activity (e.g., walsender or
+ * slotsync worker), they are logged at LOG, as these events are less frequent
+ * and more likely to indicate issues that DBAs should notice by default.
+ *
+ * Note that SQL functions executed by the logical walsender are treated as
+ * background activity.
+ */
+#define LogicalDecodingLogLevel() \
+	(AmRegularBackendProcess() ? DEBUG1 : LOG)
 
 /* YB */
 extern void YBValidateOutputPlugin(char *plugin);

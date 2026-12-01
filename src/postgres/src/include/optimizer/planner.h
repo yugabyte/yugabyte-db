@@ -77,7 +77,6 @@ extern void mark_partial_aggref(Aggref *agg, AggSplit aggsplit);
 extern Path *get_cheapest_fractional_path(RelOptInfo *rel,
 										  double tuple_fraction);
 
-extern Expr *preprocess_phv_expression(PlannerInfo *root, Expr *expr);
 
 extern RelOptInfo *create_unique_paths(PlannerInfo *root, RelOptInfo *rel,
 									   SpecialJoinInfo *sjinfo);
@@ -93,5 +92,8 @@ extern uint32 ybGetNextNodeUid(PlannerGlobal *glob);
 extern void ybInitHintedUids(PlannerGlobal *glob);
 extern bool ybIsHintedUid(PlannerGlobal *glob, uint32 uid);
 extern uint64 ybGetPlanId(PlannedStmt *plannedStmt);
+extern void ybGenerateHintStringOptions(StringInfo buf, List *optionsList, bool addParens);
+extern char *ybGetValueForOption(List *optionsList, char *name);
+extern int ybGetValueForMergeOption(List *optionsList);
 
 #endif							/* PLANNER_H */

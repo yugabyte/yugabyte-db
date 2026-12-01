@@ -9,6 +9,8 @@
 
 #include "postgres_fe.h"
 
+#include "access/multixact.h"
+#include "access/transam.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_class_d.h"
@@ -40,6 +42,7 @@ static void check_new_cluster_subscription_configuration(void);
 static void check_old_cluster_for_valid_slots(void);
 static void check_old_cluster_subscription_state(void);
 static void check_old_cluster_global_names(ClusterInfo *cluster);
+static void check_for_oldestxid_consistency(ClusterInfo *cluster);
 
 /* YB functions */
 static void yb_check_upgrade_compatibility_guc(PGconn *old_cluster_conn);
@@ -51,18 +54,16 @@ static void yb_check_yugabyte_user(PGconn *old_cluster_conn);
 static void yb_check_old_cluster_user(PGconn *old_cluster_conn);
 static void yb_check_invalid_indexes();
 static void yb_check_installed_extensions();
+static void yb_check_anon_security_labels();
+static const char *yb_anon_upgrade_steps(void);
 static void yb_check_pgcrypto_schema();
 static void yb_check_yb_role_prefix();
 static void yb_check_removed_renamed_catalog_acls();
 static void yb_check_stale_acl_grantors();
+static void yb_check_pg_stat_monitor(void);
 
 #define YB_SUPERUSER  "yb_superuser"
 
-/*
- * YB_TODO_PG19MERGE: PG did some refactoring and added new checks. Might have to
- * change pg_fatals, fprintf to yb_fatals, yb_fprintf_and_log. Also see changes
- * in version.c.
- */
 /*
  * DataTypesUsageChecks - definitions of data type checks for the old cluster
  * in order to determine if an upgrade can be performed.  See the comment on
@@ -459,13 +460,13 @@ process_data_type_check(DbInfo *dbinfo, PGresult *res, void *arg)
 	if ((script = fopen_priv(output_path, "a")) == NULL)
 		pg_fatal("could not open file \"%s\": %m", output_path);
 
-	fprintf(script, "In database: %s\n", dbinfo->db_name);
+	yb_fprintf_and_log(script, "In database: %s\n", dbinfo->db_name);
 
 	for (int rowno = 0; rowno < ntups; rowno++)
-		fprintf(script, "  %s.%s.%s\n",
-				PQgetvalue(res, rowno, i_nspname),
-				PQgetvalue(res, rowno, i_relname),
-				PQgetvalue(res, rowno, i_attname));
+		yb_fprintf_and_log(script, "  %s.%s.%s\n",
+						   PQgetvalue(res, rowno, i_nspname),
+						   PQgetvalue(res, rowno, i_relname),
+						   PQgetvalue(res, rowno, i_attname));
 
 	fclose(script);
 }
@@ -553,8 +554,13 @@ check_for_data_types_usage(ClusterInfo *cluster)
 
 	if (report)
 	{
-		pg_fatal("Data type checks failed: %s", report->data);
+		yb_fatal("Data type checks failed: %s", report->data);
 		destroyPQExpBuffer(report);
+	}
+	else
+	{
+		/* YB: yb_fatal() returns in --check mode, so report ok only here. */
+		check_ok();
 	}
 
 	for (int i = 0; i < n_data_types_usage_checks; i++)
@@ -564,8 +570,6 @@ check_for_data_types_usage(ClusterInfo *cluster)
 	}
 	pg_free(queries);
 	pg_free(states);
-
-	check_ok();
 }
 
 /*
@@ -683,6 +687,9 @@ check_and_dump_old_cluster(void)
 		/* Yugabyte does not support prepared transactions, see #1125 */
 		check_for_prepared_transactions(&old_cluster);
 	if (!is_yugabyte_enabled())
+		/* YB: there is no clog or multixact data to protect */
+		check_for_oldestxid_consistency(&old_cluster);
+	if (!is_yugabyte_enabled())
 		/* YB: See comment above call to check_cluster_compatibility */
 		check_for_isn_and_int8_passing_mismatch(&old_cluster);
 
@@ -785,7 +792,10 @@ check_and_dump_old_cluster(void)
 		check_for_pg_role_prefix(&old_cluster);
 
 	yb_check_invalid_indexes();
+	yb_check_pg_stat_monitor();
 	yb_check_installed_extensions();
+	if (GET_MAJOR_VERSION(old_cluster.major_version) <= 1100)
+		yb_check_anon_security_labels();
 	yb_check_pgcrypto_schema();
 	yb_check_yb_role_prefix();
 	yb_check_removed_renamed_catalog_acls();
@@ -1071,7 +1081,7 @@ check_for_new_tablespace_dir(void)
 	int			tblnum;
 	char		new_tablespace_dir[MAXPGPATH];
 
-	prep_status("Checking for new cluster tablespace directories");
+	prep_status("Checking new cluster tablespace directories");
 
 	for (tblnum = 0; tblnum < new_cluster.num_tablespaces; tblnum++)
 	{
@@ -1371,7 +1381,7 @@ check_for_unsupported_encodings(ClusterInfo *cluster)
 			if (script == NULL && (script = fopen_priv(output_path, "w")) == NULL)
 				pg_fatal("could not open file \"%s\": %m", output_path);
 
-			fprintf(script, "%s\n", datname);
+			yb_fprintf_and_log(script, "%s\n", datname);
 		}
 	}
 	PQclear(res);
@@ -1380,8 +1390,9 @@ check_for_unsupported_encodings(ClusterInfo *cluster)
 	if (script)
 	{
 		fclose(script);
-		pg_log(PG_REPORT, "fatal");
-		pg_fatal("Your installation contains databases using encodings that are\n"
+		if (!is_yugabyte_enabled())
+			pg_log(PG_REPORT, "fatal");
+		yb_fatal("Your installation contains databases using encodings that are\n"
 				 "no longer supported.  Consider dumping and restoring with UTF8.\n"
 				 "A list of databases with unsupported encodings is in the file:\n"
 				 "    %s", output_path);
@@ -1820,14 +1831,14 @@ process_inconsistent_notnull(DbInfo *dbinfo, PGresult *res, void *arg)
 		(report->file = fopen_priv(report->path, "w")) == NULL)
 		pg_fatal("could not open file \"%s\": %m", report->path);
 
-	fprintf(report->file, "In database: %s\n", dbinfo->db_name);
+	yb_fprintf_and_log(report->file, "In database: %s\n", dbinfo->db_name);
 
 	for (int rowno = 0; rowno < ntups; rowno++)
 	{
-		fprintf(report->file, "  %s.%s.%s\n",
-				PQgetvalue(res, rowno, i_nspname),
-				PQgetvalue(res, rowno, i_relname),
-				PQgetvalue(res, rowno, i_attname));
+		yb_fprintf_and_log(report->file, "  %s.%s.%s\n",
+						   PQgetvalue(res, rowno, i_nspname),
+						   PQgetvalue(res, rowno, i_relname),
+						   PQgetvalue(res, rowno, i_attname));
 	}
 }
 
@@ -1872,8 +1883,9 @@ check_for_not_null_inheritance(ClusterInfo *cluster)
 	if (report.file)
 	{
 		fclose(report.file);
-		pg_log(PG_REPORT, "fatal");
-		pg_fatal("Your installation contains inconsistent NOT NULL constraints.\n"
+		if (!is_yugabyte_enabled())
+			pg_log(PG_REPORT, "fatal");
+		yb_fatal("Your installation contains inconsistent NOT NULL constraints.\n"
 				 "If the parent column(s) are NOT NULL, then the child column must\n"
 				 "also be marked NOT NULL, or the upgrade will fail.\n"
 				 "You can fix this by running\n"
@@ -1905,12 +1917,12 @@ process_gist_inet_ops_check(DbInfo *dbinfo, PGresult *res, void *arg)
 		(report->file = fopen_priv(report->path, "w")) == NULL)
 		pg_fatal("could not open file \"%s\": %m", report->path);
 
-	fprintf(report->file, "In database: %s\n", dbinfo->db_name);
+	yb_fprintf_and_log(report->file, "In database: %s\n", dbinfo->db_name);
 
 	for (int rowno = 0; rowno < ntups; rowno++)
-		fprintf(report->file, "  %s.%s\n",
-				PQgetvalue(res, rowno, i_nspname),
-				PQgetvalue(res, rowno, i_relname));
+		yb_fprintf_and_log(report->file, "  %s.%s\n",
+						   PQgetvalue(res, rowno, i_nspname),
+						   PQgetvalue(res, rowno, i_relname));
 }
 
 /*
@@ -1947,11 +1959,12 @@ check_for_gist_inet_ops(ClusterInfo *cluster)
 	if (report.file)
 	{
 		fclose(report.file);
-		pg_log(PG_REPORT, "fatal");
-		pg_fatal("Your installation contains indexes that use btree_gist's\n"
-				 "gist_inet_ops or gist_cidr_ops opclasses,\n"
-				 "which cannot be binary-upgraded.  Replace them with indexes\n"
-				 "that use the built-in GiST inet_ops opclass.\n"
+		if (!is_yugabyte_enabled())
+			pg_log(PG_REPORT, "fatal");
+		yb_fatal("Your installation contains indexes that use the btree_gist extension's\n"
+				 "gist_inet_ops or gist_cidr_ops operator classes, which cannot be\n"
+				 "binary-upgraded.  Replace them with indexes that use the built-in GiST\n"
+				 "inet_ops operator class.\n"
 				 "A list of indexes with the problem is in the file:\n"
 				 "    %s", report.path);
 	}
@@ -2283,11 +2296,11 @@ check_for_unicode_update(ClusterInfo *cluster)
  * check_new_cluster_replication_slots()
  *
  * Validate the new cluster's readiness for migrating replication slots:
- * - Ensures no existing logical replication slots on the new cluster when
+ * - Ensures no existing logical replication slots in the new cluster when
  *   migrating logical slots.
- * - Ensure conflict detection slot does not exist on the new cluster when
+ * - Ensure conflict detection slot does not exist in the new cluster when
  *   migrating subscriptions with retain_dead_tuples enabled.
- * - Ensure that the parameter settings on the new cluster necessary for
+ * - Ensure that the parameter settings in the new cluster necessary for
  *   creating slots are sufficient.
  */
 static void
@@ -2299,6 +2312,7 @@ check_new_cluster_replication_slots(void)
 	int			nslots_on_new;
 	int			rdt_slot_on_new;
 	int			max_replication_slots;
+	char	   *output_plugin_libraries;
 	char	   *wal_level;
 	int			i_nslots_on_new;
 	int			i_rdt_slot_on_new;
@@ -2321,7 +2335,7 @@ check_new_cluster_replication_slots(void)
 
 	conn = connectToServer(&new_cluster, "template1");
 
-	prep_status("Checking for new cluster replication slots");
+	prep_status("Checking new cluster replication slots");
 
 	res = executeQueryOrDie(conn, "SELECT %s AS nslots_on_new, %s AS rdt_slot_on_new "
 							"FROM pg_catalog.pg_replication_slots",
@@ -2352,16 +2366,16 @@ check_new_cluster_replication_slots(void)
 	if (rdt_slot_on_new)
 	{
 		Assert(old_cluster.sub_retain_dead_tuples);
-		pg_fatal("The replication slot \"pg_conflict_detection\" already exists on the new cluster");
+		pg_fatal("replication slot \"%s\" already exists in the new cluster", "pg_conflict_detection");
 	}
 
 	PQclear(res);
 
 	res = executeQueryOrDie(conn, "SELECT setting FROM pg_settings "
-							"WHERE name IN ('wal_level', 'max_replication_slots') "
+							"WHERE name IN ('wal_level', 'output_plugin_libraries', 'max_replication_slots') "
 							"ORDER BY name DESC;");
 
-	if (PQntuples(res) != 2)
+	if (PQntuples(res) != 3)
 		pg_fatal("could not determine parameter settings on new cluster");
 
 	wal_level = PQgetvalue(res, 0, 0);
@@ -2371,18 +2385,96 @@ check_new_cluster_replication_slots(void)
 		pg_fatal("\"wal_level\" must be \"replica\" or \"logical\" but is set to \"%s\"",
 				 wal_level);
 
-	max_replication_slots = atoi(PQgetvalue(res, 1, 0));
+	output_plugin_libraries = PQgetvalue(res, 1, 0);
+
+	/*
+	 * Make sure the output_plugin_libraries setting covers all plugins needed
+	 * by any migrated slots.
+	 */
+	if (nslots_on_old > 0)
+	{
+		char	   *guc_copy = pg_strdup(output_plugin_libraries);
+		char	  **allowed_plugins;
+		char		output_path[MAXPGPATH];
+		FILE	   *script = NULL;
+
+		if (!SplitGUCList(guc_copy, ',', &allowed_plugins))
+		{
+			/*
+			 * Should not happen. (Frontend and backend GUC_LIST_QUOTE parsing
+			 * have to remain compatible for pg_dump at minimum.)
+			 */
+			pg_fatal("could not parse \"output_plugin_libraries\" setting '%s'",
+					 output_plugin_libraries);
+		}
+
+		snprintf(output_path, sizeof(output_path), "%s/%s",
+				 log_opts.basedir,
+				 "disallowed_output_plugins.txt");
+
+		for (int dbnum = 0; dbnum < old_cluster.dbarr.ndbs; dbnum++)
+		{
+			LogicalSlotInfoArr *slot_arr = &old_cluster.dbarr.dbs[dbnum].slot_arr;
+
+			for (int slotnum = 0; slotnum < slot_arr->nslots; slotnum++)
+			{
+				LogicalSlotInfo *slot = &slot_arr->slots[slotnum];
+				bool		allowed = false;
+
+				/*
+				 * We expect the output_plugin_libraries length to be small in
+				 * practice; O(n*m) shouldn't be a problem here.
+				 */
+				for (char **p = allowed_plugins; *p; p++)
+				{
+					if (strcmp(slot->plugin, *p) == 0)
+					{
+						allowed = true;
+						break;
+					}
+				}
+
+				if (!allowed)
+				{
+					if (script == NULL &&
+						(script = fopen_priv(output_path, "w")) == NULL)
+						pg_fatal("could not open file \"%s\": %m", output_path);
+
+					fprintf(script, "The slot \"%s\" uses plugin \"%s\"\n",
+							slot->slotname, slot->plugin);
+				}
+			}
+		}
+
+		if (script)
+		{
+			fclose(script);
+
+			pg_log(PG_REPORT, "fatal");
+			pg_fatal("Your installation contains logical replication slots with plugins\n"
+					 "that are not allowed by the new cluster's output_plugin_libraries\n"
+					 "setting. You can add trusted plugins to output_plugin_libraries\n"
+					 "and/or remove affected slots, and then restart the upgrade.\n"
+					 "A list of the problematic slots is in the file:\n"
+					 "    %s", output_path);
+		}
+
+		pg_free(allowed_plugins);
+		pg_free(guc_copy);
+	}
+
+	max_replication_slots = atoi(PQgetvalue(res, 2, 0));
 
 	if (old_cluster.sub_retain_dead_tuples &&
 		nslots_on_old + 1 > max_replication_slots)
 		pg_fatal("\"max_replication_slots\" (%d) must be greater than or equal to the number of "
-				 "logical replication slots on the old cluster plus one additional slot required "
+				 "logical replication slots in the old cluster plus one additional slot required "
 				 "for retaining conflict detection information (%d)",
 				 max_replication_slots, nslots_on_old + 1);
 
 	if (nslots_on_old > max_replication_slots)
 		pg_fatal("\"max_replication_slots\" (%d) must be greater than or equal to the number of "
-				 "logical replication slots (%d) on the old cluster",
+				 "logical replication slots (%d) in the old cluster",
 				 max_replication_slots, nslots_on_old);
 
 	PQclear(res);
@@ -2413,7 +2505,7 @@ check_new_cluster_subscription_configuration(void)
 	if (old_cluster.nsubs == 0)
 		return;
 
-	prep_status("Checking for new cluster configuration for subscriptions");
+	prep_status("Checking new cluster configuration for subscriptions");
 
 	conn = connectToServer(&new_cluster, "template1");
 
@@ -2426,7 +2518,7 @@ check_new_cluster_subscription_configuration(void)
 	max_active_replication_origins = atoi(PQgetvalue(res, 0, 0));
 	if (old_cluster.nsubs > max_active_replication_origins)
 		pg_fatal("\"max_active_replication_origins\" (%d) must be greater than or equal to the number of "
-				 "subscriptions (%d) on the old cluster",
+				 "subscriptions (%d) in the old cluster",
 				 max_active_replication_origins, old_cluster.nsubs);
 
 	PQclear(res);
@@ -2447,7 +2539,7 @@ check_old_cluster_for_valid_slots(void)
 	char		output_path[MAXPGPATH];
 	FILE	   *script = NULL;
 
-	prep_status("Checking for valid logical replication slots");
+	prep_status("Checking logical replication slots");
 
 	snprintf(output_path, sizeof(output_path), "%s/%s",
 			 log_opts.basedir,
@@ -2573,7 +2665,7 @@ check_old_cluster_subscription_state(void)
 	PGconn	   *conn;
 	int			ntup;
 
-	prep_status("Checking for subscription state");
+	prep_status("Checking subscription state");
 
 	report.file = NULL;
 	snprintf(report.path, sizeof(report.path), "%s/%s",
@@ -2681,7 +2773,7 @@ check_old_cluster_global_names(ClusterInfo *cluster)
 	char		output_path[MAXPGPATH];
 	int			count = 0;
 
-	prep_status("Checking names of databases, roles and tablespaces");
+	prep_status("Checking names of databases, roles, and tablespaces");
 
 	snprintf(output_path, sizeof(output_path), "%s/%s",
 			 log_opts.basedir,
@@ -2690,7 +2782,7 @@ check_old_cluster_global_names(ClusterInfo *cluster)
 	conn_template1 = connectToServer(cluster, "template1");
 
 	/*
-	 * Get database, user/role and tablespacenames from cluster.  Can't use
+	 * Get database, user/role and tablespace names from cluster.  Can't use
 	 * pg_authid because only superusers can view it.
 	 */
 	res = executeQueryOrDie(conn_template1,
@@ -2713,7 +2805,7 @@ check_old_cluster_global_names(ClusterInfo *cluster)
 			if (script == NULL && (script = fopen_priv(output_path, "w")) == NULL)
 				pg_fatal("could not open file \"%s\": %m", output_path);
 
-			fprintf(script, "%d : %s name = \"%s\"\n", ++count, objtype, objname);
+			yb_fprintf_and_log(script, "%d : %s name = \"%s\"\n", ++count, objtype, objname);
 		}
 	}
 
@@ -2723,15 +2815,92 @@ check_old_cluster_global_names(ClusterInfo *cluster)
 	if (script)
 	{
 		fclose(script);
-		pg_log(PG_REPORT, "fatal");
-		pg_fatal("All the database, role and tablespace names should have only valid characters. A newline or \n"
-				 "carriage return character is not allowed in these object names.  To fix this, please \n"
-				 "rename these names with valid names. \n"
-				 "To see all %d invalid object names, refer db_role_tablespace_invalid_names.txt file. \n"
-				 "    %s", count, output_path);
+		if (!is_yugabyte_enabled())
+			pg_log(PG_REPORT, "fatal");
+		yb_fatal("Your installation contains databases, roles, or tablespaces with names\n"
+				 "with invalid characters (newline or carriage return).  To fix this,\n"
+				 "rename these objects.\n"
+				 "A list of all objects with invalid names is in the file:\n"
+				 "    %s", output_path);
 	}
 	else
 		check_ok();
+}
+
+/*
+ * check_for_oldestxid_consistency()
+ *
+ * Check that the oldestXid and oldestMultiXID values in the control file are
+ * consistent with the 'datfrozenxid' and 'datminmxid' values in pg_database.
+ *
+ * The invariant is that all 'datfrozenxid' and 'datminmxid' values must be
+ * greater than or equal to the values in the control file.  Otherwise you
+ * might already have truncated away clog or multixids that are still needed.
+ * If that has happened, we refuse the upgrade and require the administrator
+ * to deal with the situation first.
+ *
+ * One scenario where that is known to happen is if the cluster was upgraded
+ * in the past to version 9.3 with a buggy pg_upgrade version that didn't copy
+ * the oldestMulti value from the old cluster.  See commit a61daa14d5.
+ * That was a long time ago, though, so you're not very likely to encounter
+ * that bug in the wild anymore.  Therefore we don't assume that's the cause
+ * or try to do anything clever here.  In any case, it's still good to check
+ * to prevent further damage.
+ */
+static void
+check_for_oldestxid_consistency(ClusterInfo *cluster)
+{
+	PGconn	   *conn_template1;
+	PGresult   *dbres;
+	int			ntups;
+	int			i_datname;
+	int			i_datfrozenxid;
+	int			i_datminmxid;
+
+	/*
+	 * Version 9.2 didn't have datminmxid.  We could still cross-check
+	 * datfrozenxid, but doesn't seem worth it since we're primarily worried
+	 * about the rewriting of the multixact SLRUs losing data if the
+	 * oldestMulti is set incorrectly.
+	 */
+	if (GET_MAJOR_VERSION(old_cluster.major_version) < 903)
+		return;
+
+	prep_status("Checking oldestXID and oldestMultiXid consistency");
+
+	conn_template1 = connectToServer(cluster, "template1");
+
+	dbres = executeQueryOrDie(conn_template1,
+							  "SELECT datname, datfrozenxid, datminmxid "
+							  "FROM	pg_catalog.pg_database");
+
+	i_datname = PQfnumber(dbres, "datname");
+	i_datfrozenxid = PQfnumber(dbres, "datfrozenxid");
+	i_datminmxid = PQfnumber(dbres, "datminmxid");
+
+	ntups = PQntuples(dbres);
+	for (int dbnum = 0; dbnum < ntups; dbnum++)
+	{
+		char	   *datname = PQgetvalue(dbres, dbnum, i_datname);
+		TransactionId datfrozenxid = (TransactionId) str2uint(PQgetvalue(dbres, dbnum, i_datfrozenxid));
+		MultiXactId datminmxid = (MultiXactId) str2uint(PQgetvalue(dbres, dbnum, i_datminmxid));
+
+		if (TransactionIdPrecedes(datfrozenxid, cluster->controldata.chkpnt_oldstxid))
+		{
+			pg_fatal("oldestXID (%u) in the control file is newer than the datfrozenxid (%u) of database \"%s\"",
+					 cluster->controldata.chkpnt_oldstxid, datfrozenxid, datname);
+		}
+		if (MultiXactIdPrecedes(datminmxid, cluster->controldata.chkpnt_oldstMulti))
+		{
+			pg_fatal("oldestMultiXid (%u) in control file is newer than the datminmxid (%u) of database \"%s\"",
+					 cluster->controldata.chkpnt_oldstMulti, datminmxid, datname);
+		}
+	}
+
+	PQclear(dbres);
+	PQfinish(conn_template1);
+
+	check_ok();
 }
 
 /*
@@ -2966,6 +3135,7 @@ yb_check_installed_extensions()
 {
 	int			dbnum;
 	bool		found = false;
+	bool		anon_found = false;
 	StringInfoData error_msg;
 	char		output_path[MAXPGPATH];
 	FILE	   *script = NULL;
@@ -3017,7 +3187,16 @@ yb_check_installed_extensions()
 								"'anon',"
 								"'cube',"
 								"'earthdistance',"
-								"'yb_ycql_utils')");
+								"'yb_ycql_utils') "
+								"AND extname != 'pg_stat_monitor' "
+								/*
+								 * anon 1.x is a C extension; 2.0 rewrote it on
+								 * pgrx with different C symbol names, so its
+								 * catalog objects cannot be restored against
+								 * the new anon.so.
+								 */
+								"OR (extname = 'anon' AND "
+								"split_part(extversion, '.', 1) IN ('0', '1'))");
 		ntups = PQntuples(res);
 		i_name = PQfnumber(res, "extname");
 
@@ -3026,6 +3205,8 @@ yb_check_installed_extensions()
 			const char *extension_name = PQgetvalue(res, rowno, i_name);
 
 			found = true;
+			if (strcmp(extension_name, "anon") == 0)
+				anon_found = true;
 			if (script == NULL && (script = fopen_priv(output_path, "w")) == NULL)
 				pg_fatal("could not open file \"%s\": %s", output_path,
 						 strerror(errno));
@@ -3048,7 +3229,8 @@ yb_check_installed_extensions()
 				 "with YSQL major version upgrade. Please uninstall the extensions\n"
 				 "using DROP EXTENSION, and reinstall them after the upgrade. A list of\n"
 				 "extensions with problems is printed above and in the file:\n"
-				 "    %s\n\n", output_path);
+				 "    %s\n\n%s", output_path,
+				 anon_found ? yb_anon_upgrade_steps() : "");
 	}
 	else
 	{
@@ -3057,9 +3239,195 @@ yb_check_installed_extensions()
 }
 
 /*
+ * The anon 1.x upgrade steps, shared by the extension check and the label
+ * check.  Outside --check mode the first refusal ends the run, so each check
+ * prints them; in --check mode both refuse in one run, so they are printed
+ * only once.  stop_dynamic_masking() finds the masked roles through their
+ * MASKED labels, which is why it comes before the labels are removed.
+ */
+static const char *
+yb_anon_upgrade_steps(void)
+{
+	static bool printed = false;
+
+	if (printed)
+		return "";
+	printed = true;
+	return
+		"anon 1.x cannot be upgraded in place. Before the upgrade, in this order:\n"
+		"  1. In every database that uses 1.x dynamic masking, run\n"
+		"     SELECT anon.stop_dynamic_masking();\n"
+		"     If it is skipped, the masking views and the masked roles'\n"
+		"     search_path survive the upgrade, and masked roles read unmasked\n"
+		"     data. It finds the masked roles through their labels, so run it\n"
+		"     before removing any label.\n"
+		"  2. Run DROP EXTENSION anon in every database that has it.\n"
+		"  3. Remove anon's security labels, which DROP EXTENSION keeps, with the\n"
+		"     statements the label check prints and writes to\n"
+		"     anon_security_labels.txt. Until all are removed, keep\n"
+		"     enable_pg_anonymizer on and every listed provider in\n"
+		"     anon.masking_policies (masking policies) or\n"
+		"     anon.k_anonymity_provider (k-anonymity) in ysql_pg_conf_csv on\n"
+		"     every tserver, and restart the tservers after changing it.\n"
+		"     anon 1.x registers providers only when its library is loaded,\n"
+		"     so SET and ALTER DATABASE do not register them.\n"
+		"After the upgrade, run CREATE EXTENSION anon, rewrite rules that call\n"
+		"functions 3.x no longer has, run anon_security_labels_restore.txt,\n"
+		"grant masked roles SELECT on the tables they read and on anon's fake\n"
+		"data tables, and turn on masking with\n"
+		"ALTER DATABASE <db> SET anon.transparent_dynamic_masking TO true.\n\n";
+}
+
+/*
+ * DROP EXTENSION anon keeps anon's security labels, and the binary-upgrade
+ * restore sets each one again.  anon checks a rule when its label is set, and
+ * anon is not installed yet at that point, so a rule that calls an anon
+ * function fails the restore with 'schema "anon" does not exist'.  Labels are
+ * not parsed here to find those rules; every label is refused, and the
+ * restore file puts them back after the upgrade.  Only PG11 sources are
+ * checked.  TODO(#37181): decide whether PG15 sources need it, and the steps
+ * yb_anon_upgrade_steps() prints, once postgresql_anonymizer is built on pg19.
+ *
+ * Every provider is reported: anon 1.x registers one per masking policy plus
+ * the k-anonymity provider, and the policies in effect now need not be the
+ * ones the labels were created with.  YB ships no other label provider.  The
+ * TRUSTED label that anon.init() puts on pg_catalog is skipped, as pg_dump
+ * does not dump labels on system schemas.  Labels on members of an extension
+ * (such as 1.x's TRUSTED label on schema anon) are skipped too: DROP EXTENSION
+ * removes them, and removing them by hand while anon 1.x is installed can fail
+ * in its trusted-schema event trigger.  pg_seclabels does not quote column
+ * names or providers, so they are quoted here.
+ */
+static void
+yb_check_anon_security_labels()
+{
+	int			dbnum;
+	bool		found = false;
+	char		output_path[MAXPGPATH];
+	char		restore_path[MAXPGPATH];
+	FILE	   *script = NULL;
+	PQExpBufferData restore;
+
+	snprintf(output_path, sizeof(output_path), "%s/%s",
+			 log_opts.basedir,
+			 "anon_security_labels.txt");
+	snprintf(restore_path, sizeof(restore_path), "%s/%s",
+			 log_opts.basedir,
+			 "anon_security_labels_restore.txt");
+	initPQExpBuffer(&restore);
+
+	prep_status("Checking for anon security labels");
+
+	for (dbnum = 0; dbnum < old_cluster.dbarr.ndbs; dbnum++)
+	{
+		PGresult   *res;
+		int			ntups;
+		int			rowno;
+		int			i_provider;
+		int			i_objtype;
+		int			i_objname;
+		int			i_label;
+		bool		db_used = false;
+		DbInfo	   *active_db = &old_cluster.dbarr.dbs[dbnum];
+		PGconn	   *conn = connectToServer(&old_cluster, active_db->db_name);
+
+		res = executeQueryOrDie(conn,
+								"SELECT pg_catalog.quote_ident(l.provider) AS provider, "
+								"l.objtype, "
+								"CASE WHEN l.objtype = 'column' THEN "
+								"pg_catalog.quote_ident(n.nspname) || '.' || "
+								"pg_catalog.quote_ident(c.relname) || '.' || "
+								"pg_catalog.quote_ident(a.attname) "
+								"ELSE l.objname END AS objname, "
+								"pg_catalog.quote_literal(l.label) AS label "
+								"FROM pg_catalog.pg_seclabels l "
+								"LEFT JOIN pg_catalog.pg_attribute a "
+								"ON l.objtype = 'column' AND a.attrelid = l.objoid "
+								"AND a.attnum = l.objsubid "
+								"LEFT JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
+								"LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+								"WHERE NOT (l.objtype = 'schema' AND l.objname = 'pg_catalog') "
+								"AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d "
+								"WHERE d.classid = l.classoid AND d.objid = l.objoid "
+								"AND d.deptype = 'e') "
+								/* Labels on shared objects show up in every database. */
+								"%s"
+								"ORDER BY 1, 2, 3",
+								dbnum == 0 ? "" :
+								"AND l.objtype NOT IN ('database', 'role', 'subscription', "
+								"'tablespace') ");
+		ntups = PQntuples(res);
+		i_provider = PQfnumber(res, "provider");
+		i_objtype = PQfnumber(res, "objtype");
+		i_objname = PQfnumber(res, "objname");
+		i_label = PQfnumber(res, "label");
+
+		for (rowno = 0; rowno < ntups; rowno++)
+		{
+			found = true;
+			if (script == NULL && (script = fopen_priv(output_path, "w")) == NULL)
+				pg_fatal("could not open file \"%s\": %s", output_path,
+						 strerror(errno));
+			if (!db_used)
+			{
+				yb_fprintf_and_log(script, dbnum == 0 ?
+								   "In database: %s (and shared objects)\n" :
+								   "In database: %s\n",
+								   active_db->db_name);
+				yb_fprintf_and_log(script, "  \\c %s\n", active_db->db_name);
+				appendPQExpBuffer(&restore, "\\c %s\n", active_db->db_name);
+				db_used = true;
+			}
+			yb_fprintf_and_log(script, "  SECURITY LABEL FOR %s ON %s %s IS NULL;\n",
+							   PQgetvalue(res, rowno, i_provider),
+							   PQgetvalue(res, rowno, i_objtype),
+							   PQgetvalue(res, rowno, i_objname));
+			appendPQExpBuffer(&restore, "SECURITY LABEL FOR %s ON %s %s IS %s;\n",
+							  PQgetvalue(res, rowno, i_provider),
+							  PQgetvalue(res, rowno, i_objtype),
+							  PQgetvalue(res, rowno, i_objname),
+							  PQgetvalue(res, rowno, i_label));
+		}
+
+		PQclear(res);
+		PQfinish(conn);
+	}
+
+	if (script)
+		fclose(script);
+
+	if (found)
+	{
+		FILE	   *restore_script;
+
+		if ((restore_script = fopen_priv(restore_path, "w")) == NULL)
+			pg_fatal("could not open file \"%s\": %s", restore_path,
+					 strerror(errno));
+		fputs(restore.data, restore_script);
+		fclose(restore_script);
+
+		yb_fatal("Your installation contains security labels from the anon\n"
+				 "extension that YSQL major version upgrade cannot restore. They are\n"
+				 "not removed by DROP EXTENSION anon. The statements that remove them\n"
+				 "are printed above and written to:\n"
+				 "    %s\n"
+				 "The statements that restore them after the upgrade are in:\n"
+				 "    %s\n\n%s", output_path, restore_path,
+				 yb_anon_upgrade_steps());
+	}
+	else
+	{
+		check_ok();
+	}
+
+	termPQExpBuffer(&restore);
+}
+
+/*
  * yb_check_pgcrypto_schema()
  *
  * Check that pgcrypto is not installed in the pg_catalog schema.
+ * TODO(#37781): remove once pg19 is master; PG15 sources cannot have it.
  */
 static void
 yb_check_pgcrypto_schema()
@@ -3368,188 +3736,113 @@ yb_check_stale_acl_grantors()
 	"  WHERE p.pronamespace = 'pg_catalog'::regnamespace\n" \
 	"  GROUP BY p.oid, p.proname)\n"
 
-/* PG11 objects gone in PG15 (#32356), keyed on the identity the source renders. */
+/* PG15 objects gone in PG19, keyed on the identity the source renders. */
 #define YB_REMOVED_FUNCTIONS \
-	/* PG12 removed the abstime, reltime and tinterval family entirely. */ \
-	"\"abstime(timestamptz)\"," \
-	"\"abstime(timestamp)\"," \
-	"\"abstimeeq(abstime, abstime)\"," \
-	"\"abstimege(abstime, abstime)\"," \
-	"\"abstimegt(abstime, abstime)\"," \
-	"\"abstimein(cstring)\"," \
-	"\"abstimele(abstime, abstime)\"," \
-	"\"abstimelt(abstime, abstime)\"," \
-	"\"abstimene(abstime, abstime)\"," \
-	"\"abstimeout(abstime)\"," \
-	"\"abstimerecv(internal)\"," \
-	"\"abstimesend(abstime)\"," \
-	"\"btabstimecmp(abstime, abstime)\"," \
-	"\"btreltimecmp(reltime, reltime)\"," \
-	"\"bttintervalcmp(tinterval, tinterval)\"," \
-	"\"date(abstime)\"," \
-	"\"date_part(text, abstime)\"," \
-	"\"date_part(text, reltime)\"," \
-	"\"interval(reltime)\"," \
-	"\"intinterval(abstime, tinterval)\"," \
-	"\"isfinite(abstime)\"," \
-	"\"max(abstime)\"," \
-	"\"min(abstime)\"," \
-	"\"mktinterval(abstime, abstime)\"," \
-	"\"reltime(interval)\"," \
-	"\"reltimeeq(reltime, reltime)\"," \
-	"\"reltimege(reltime, reltime)\"," \
-	"\"reltimegt(reltime, reltime)\"," \
-	"\"reltimein(cstring)\"," \
-	"\"reltimele(reltime, reltime)\"," \
-	"\"reltimelt(reltime, reltime)\"," \
-	"\"reltimene(reltime, reltime)\"," \
-	"\"reltimeout(reltime)\"," \
-	"\"reltimerecv(internal)\"," \
-	"\"reltimesend(reltime)\"," \
-	"\"time(abstime)\"," \
-	"\"timemi(abstime, reltime)\"," \
-	"\"timenow()\"," \
-	"\"timepl(abstime, reltime)\"," \
-	"\"timestamp(abstime)\"," \
-	"\"timestamptz(abstime)\"," \
-	"\"tinterval(abstime, abstime)\"," \
-	"\"tintervalct(tinterval, tinterval)\"," \
-	"\"tintervalend(tinterval)\"," \
-	"\"tintervaleq(tinterval, tinterval)\"," \
-	"\"tintervalge(tinterval, tinterval)\"," \
-	"\"tintervalgt(tinterval, tinterval)\"," \
-	"\"tintervalin(cstring)\"," \
-	"\"tintervalle(tinterval, tinterval)\"," \
-	"\"tintervalleneq(tinterval, reltime)\"," \
-	"\"tintervallenge(tinterval, reltime)\"," \
-	"\"tintervallengt(tinterval, reltime)\"," \
-	"\"tintervallenle(tinterval, reltime)\"," \
-	"\"tintervallenlt(tinterval, reltime)\"," \
-	"\"tintervallenne(tinterval, reltime)\"," \
-	"\"tintervallt(tinterval, tinterval)\"," \
-	"\"tintervalne(tinterval, tinterval)\"," \
-	"\"tintervalout(tinterval)\"," \
-	"\"tintervalov(tinterval, tinterval)\"," \
-	"\"tintervalrecv(internal)\"," \
-	"\"tintervalrel(tinterval)\"," \
-	"\"tintervalsame(tinterval, tinterval)\"," \
-	"\"tintervalsend(tinterval)\"," \
-	"\"tintervalstart(tinterval)\"," \
-	/* PG12: smgr and opaque internal pseudo-types */ \
-	"\"opaque_in(cstring)\"," \
-	"\"opaque_out(opaque)\"," \
-	"\"shell_out(opaque)\"," \
-	"\"smgreq(smgr, smgr)\"," \
-	"\"smgrin(cstring)\"," \
-	"\"smgrne(smgr, smgr)\"," \
-	"\"smgrout(smgr)\"," \
-	/* PG14: transform procs and the factorial operator's backing function */ \
-	"\"interval_transform(internal)\"," \
-	"\"numeric_fac(int8)\"," \
-	"\"numeric_transform(internal)\"," \
-	"\"time_transform(internal)\"," \
-	"\"timestamp_izone_transform(internal)\"," \
-	"\"timestamp_transform(internal)\"," \
-	"\"timestamp_zone_transform(internal)\"," \
-	"\"varbit_transform(internal)\"," \
-	"\"varchar_transform(internal)\"," \
-	/* PG14 changed these from anyarray and anyelement to anycompatible*. */ \
-	"\"array_append(anyarray, anyelement)\"," \
-	"\"array_cat(anyarray, anyarray)\"," \
-	"\"array_position(anyarray, anyelement)\"," \
-	"\"array_position(anyarray, anyelement, int4)\"," \
-	"\"array_positions(anyarray, anyelement)\"," \
-	"\"array_prepend(anyelement, anyarray)\"," \
-	"\"array_remove(anyarray, anyelement)\"," \
-	"\"array_replace(anyarray, anyelement, anyelement)\"," \
-	"\"lag(anyelement, int4, anyelement)\"," \
-	"\"lead(anyelement, int4, anyelement)\"," \
-	"\"width_bucket(anyelement, anyarray)\"," \
-	/* PG15: backup control functions renamed or dropped */ \
-	"\"pg_backup_start_time()\"," \
-	"\"pg_is_in_backup()\"," \
-	"\"pg_start_backup(text, bool, bool)\"," \
-	"\"pg_stop_backup()\"," \
-	"\"pg_stop_backup(bool, bool)\"," \
-	/* Geometric functions removed */ \
-	"\"close_lb(line, box)\"," \
-	"\"close_sl(lseg, line)\"," \
-	"\"dist_lb(line, box)\"," \
-	"\"path_center(path)\"," \
-	"\"point(path)\"," \
-	/* The input arguments changed. */ \
-	"\"get_bit(bytea, int4)\"," \
-	"\"pg_create_logical_replication_slot(name, name, bool, name)\"," \
-	/* The line above as rendered before ysql migration V59.2. */ \
-	"\"pg_create_logical_replication_slot(name, name, bool)\"," \
-	"\"pg_terminate_backend(int4)\"," \
-	"\"set_bit(bytea, int4, int4)\"," \
-	"\"yb_active_session_history()\"," \
-	/* Other pg_catalog objects removed in PG15 */ \
-	"\"binary_upgrade_set_next_toast_pg_type_oid(oid)\"," \
-	"\"currtid(oid, tid)\"," \
-	"\"yb_index_check(oid)\"" \
+	/* PG16 made pg_get_publication_tables VARIADIC text[]. */ \
+	"\"pg_get_publication_tables(text)\"," \
+	/* PG17 moved checkpoint and backend write counters out of pg_stat_bgwriter. */ \
+	"\"pg_stat_get_bgwriter_buf_written_checkpoints()\"," \
+	"\"pg_stat_get_bgwriter_requested_checkpoints()\"," \
+	"\"pg_stat_get_bgwriter_timed_checkpoints()\"," \
+	"\"pg_stat_get_buf_fsync_backend()\"," \
+	"\"pg_stat_get_buf_written_backend()\"," \
+	"\"pg_stat_get_checkpoint_sync_time()\"," \
+	"\"pg_stat_get_checkpoint_write_time()\"," \
+	/* PG17 changed the interval avg/sum transition state to internal. */ \
+	"\"interval_accum(_interval, interval)\"," \
+	"\"interval_accum_inv(_interval, interval)\"," \
+	"\"interval_avg(_interval)\"," \
+	"\"interval_combine(_interval, _interval)\"," \
+	/* PG17 added a flush argument to pg_logical_emit_message. */ \
+	"\"pg_logical_emit_message(bool, text, bytea)\"," \
+	"\"pg_logical_emit_message(bool, text, text)\"," \
+	/* PG17 removed adminpack and its compatibility functions. */ \
+	"\"pg_read_file_old(text, int8, int8)\"," \
+	"\"pg_rotate_logfile_old()\"," \
+	/* PG17 added a failover argument before the YB lsn type and ordering mode. */ \
+	"\"pg_create_logical_replication_slot(name, name, bool, bool, name, name)\"," \
+	/* PG18 added strip_in_arrays to json_strip_nulls and jsonb_strip_nulls. */ \
+	"\"json_strip_nulls(json)\"," \
+	"\"jsonb_strip_nulls(jsonb)\"," \
+	/* PG18 widened the pg_stat_have_stats objid argument to int8. */ \
+	"\"pg_stat_have_stats(text, oid, oid)\"," \
+	/* PG18 split pg_timezone_abbrevs() into _zone() and _abbrevs(). */ \
+	"\"pg_timezone_abbrevs()\"," \
+	/* PG19 removed the MULE_INTERNAL encoding and its conversion functions. */ \
+	"\"big5_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"euc_cn_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"euc_jp_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"euc_kr_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"euc_tw_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"iso_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"koi8r_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"latin1_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"latin2_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"latin3_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"latin4_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_big5(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_euc_cn(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_euc_jp(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_euc_kr(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_euc_tw(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_iso(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_koi8r(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_latin1(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_latin2(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_latin3(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_latin4(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_sjis(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_win1250(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_win1251(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"mic_to_win866(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"sjis_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"win1250_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"win1251_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	"\"win866_to_mic(int4, int4, cstring, internal, int4, bool)\"," \
+	/* PG19 added a pid argument to pg_replication_origin_session_setup. */ \
+	"\"pg_replication_origin_session_setup(text)\"" \
 
-/* pg_pltemplate went in PG13. yb_int_pg_stats_v11 is YB-internal. */
+/* No PG15 pg_catalog relation is gone in PG19. */
 #define YB_REMOVED_RELATIONS \
-	"\"pg_pltemplate\"," \
-	"\"pg_pltemplate_name_index\"," \
-	"\"yb_int_pg_stats_v11\"" \
+	/* empty: every PG15 relation also exists in PG19 */
 
-/* Array types and removed relations' rowtypes are inert, but kept for parity. */
+/* No PG15 pg_catalog type is gone in PG19, since no relation is gone. */
 #define YB_REMOVED_TYPES \
-	"\"_abstime\"," \
-	"\"_reltime\"," \
-	"\"_tinterval\"," \
-	"\"abstime\"," \
-	"\"opaque\"," \
-	"\"pg_pltemplate\"," \
-	"\"reltime\"," \
-	"\"smgr\"," \
-	"\"tinterval\"," \
-	"\"yb_int_pg_stats_v11\"" \
+	/* empty: every PG15 type also exists in PG19 */
 
 /* A column grant sets attacl only, so these are not covered by the relation entry. */
 #define YB_REMOVED_COLUMNS \
-	"\"pg_attrdef.adsrc\"," \
-	"\"pg_class.relhasoids\"," \
-	"\"pg_constraint.consrc\"," \
-	"\"pg_database.datlastsysoid\"," \
-	"\"pg_pltemplate.tmplacl\"," \
-	"\"pg_pltemplate.tmpldbacreate\"," \
-	"\"pg_pltemplate.tmplhandler\"," \
-	"\"pg_pltemplate.tmplinline\"," \
-	"\"pg_pltemplate.tmpllibrary\"," \
-	"\"pg_pltemplate.tmplname\"," \
-	"\"pg_pltemplate.tmpltrusted\"," \
-	"\"pg_pltemplate.tmplvalidator\"," \
-	"\"pg_pltemplate_name_index.tmplname\"," \
-	"\"pg_proc.protransform\"," \
-	"\"pg_stat_activity.rss_mem_bytes\"," \
-	"\"pg_stat_ssl.clientdn\"," \
-	"\"pg_stat_ssl.compression\"," \
-	"\"pg_stat_wal_receiver.received_lsn\"," \
-	"\"pg_statistic_ext.stxdependencies\"," \
-	"\"pg_statistic_ext.stxndistinct\"," \
-	"\"yb_int_pg_stats_v11.attname\"," \
-	"\"yb_int_pg_stats_v11.avg_width\"," \
-	"\"yb_int_pg_stats_v11.correlation\"," \
-	"\"yb_int_pg_stats_v11.elem_count_histogram\"," \
-	"\"yb_int_pg_stats_v11.histogram_bounds\"," \
-	"\"yb_int_pg_stats_v11.inherited\"," \
-	"\"yb_int_pg_stats_v11.most_common_elem_freqs\"," \
-	"\"yb_int_pg_stats_v11.most_common_elems\"," \
-	"\"yb_int_pg_stats_v11.most_common_freqs\"," \
-	"\"yb_int_pg_stats_v11.most_common_vals\"," \
-	"\"yb_int_pg_stats_v11.n_distinct\"," \
-	"\"yb_int_pg_stats_v11.null_frac\"," \
-	"\"yb_int_pg_stats_v11.range_bounds_histogram\"," \
-	"\"yb_int_pg_stats_v11.range_empty_frac\"," \
-	"\"yb_int_pg_stats_v11.range_length_histogram\"," \
-	"\"yb_int_pg_stats_v11.schemaname\"," \
-	"\"yb_int_pg_stats_v11.tablename\"" \
+	/* PG17 renamed the ICU locale columns to colllocale and datlocale. */ \
+	"\"pg_collation.colliculocale\"," \
+	"\"pg_database.daticulocale\"," \
+	/* PG17 moved checkpoint and backend write counters out of pg_stat_bgwriter. */ \
+	"\"pg_stat_bgwriter.buffers_backend\"," \
+	"\"pg_stat_bgwriter.buffers_backend_fsync\"," \
+	"\"pg_stat_bgwriter.buffers_checkpoint\"," \
+	"\"pg_stat_bgwriter.checkpoint_sync_time\"," \
+	"\"pg_stat_bgwriter.checkpoint_write_time\"," \
+	"\"pg_stat_bgwriter.checkpoints_req\"," \
+	"\"pg_stat_bgwriter.checkpoints_timed\"," \
+	/* PG17 renamed the dead tuple counters of pg_stat_progress_vacuum. */ \
+	"\"pg_stat_progress_vacuum.max_dead_tuples\"," \
+	"\"pg_stat_progress_vacuum.num_dead_tuples\"," \
+	/* PG18 removed pg_attribute.attcacheoff. */ \
+	"\"pg_attribute.attcacheoff\"," \
+	/* PG18 replaced pg_backend_memory_contexts.parent with path. */ \
+	"\"pg_backend_memory_contexts.parent\"," \
+	/* PG18 moved WAL write and sync counters from pg_stat_wal to pg_stat_io. */ \
+	"\"pg_stat_wal.wal_sync\"," \
+	"\"pg_stat_wal.wal_sync_time\"," \
+	"\"pg_stat_wal.wal_write\"," \
+	"\"pg_stat_wal.wal_write_time\"," \
+	/* PG19 renamed sync_error_count to sync_table_error_count. */ \
+	"\"pg_stat_subscription_stats.sync_error_count\"," \
+	/* pg_stat_statements 1.11 (PG17) renamed blk_*_time; YB global views copy those columns. */ \
+	"\"gv$pg_stat_statements.blk_read_time\"," \
+	"\"gv$pg_stat_statements.blk_write_time\"," \
+	"\"pg_stat_statements_with_server_uuid.blk_read_time\"," \
+	"\"pg_stat_statements_with_server_uuid.blk_write_time\"" \
 
-/* One entry per ACL-bearing catalog. Lists are printf args and must not contain %. */
 typedef struct YbRemovedAclKind
 {
 	const char *label;			/* printed for each affected object */
@@ -3633,7 +3926,7 @@ static const YbRemovedAclKind yb_removed_acl_kinds[] = {
 /*
  * yb_check_removed_renamed_catalog_acls()
  *
- * Check for modified ACLs on pg_catalog objects removed or renamed in PG15.
+ * Check for modified ACLs on pg_catalog objects removed or renamed in PG16 to PG19.
  */
 static void
 yb_check_removed_renamed_catalog_acls()
@@ -3733,7 +4026,7 @@ yb_check_removed_renamed_catalog_acls()
 	if (found)
 	{
 		yb_fatal("Your installation contains modified ACL entries on pg_catalog\n"
-				 "objects that are removed or renamed in PostgreSQL 15. This can\n"
+				 "objects that are removed or renamed in PostgreSQL 19. This can\n"
 				 "happen when privileges on those objects are changed (for example,\n"
 				 "REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pg_catalog FROM <role>).\n"
 				 "These ACL entries cause major version upgrade to fail.\n"
@@ -3741,6 +4034,169 @@ yb_check_removed_renamed_catalog_acls()
 				 "printed for each affected database.\n"
 				 "A list of affected objects and fix commands is printed above and in\n"
 				 "the file:\n"
+				 "    %s\n\n", output_path);
+	}
+	else
+		check_ok();
+}
+
+/*
+ * yb_check_pg_stat_monitor()
+ *
+ * YugabyteDB releases based on PG19 or later do not include pg_stat_monitor.
+ * Refuse to upgrade if the old cluster uses it in any of three ways:
+ *  1. Installed in a database (pg_extension, checked in each database).
+ *  2. Named in shared_preload_libraries or session_preload_libraries in the
+ *     server settings, which the YB-TServer writes from its ysql_pg_conf_csv
+ *     flag.  If we upgrade anyway, that YB-TServer's postgres does not start
+ *     (shared_preload_libraries) or refuses every login
+ *     (session_preload_libraries).
+ *  3. Named in session_preload_libraries set with ALTER ROLE or ALTER
+ *     DATABASE (pg_db_role_setting).  If we upgrade anyway, every login the
+ *     setting applies to fails, and the catalog upgrade fails if its own
+ *     connections are among them.
+ */
+static void
+yb_check_pg_stat_monitor(void)
+{
+	int			dbnum;
+	int			ntups;
+	int			rowno;
+	bool		found = false;
+	char		output_path[MAXPGPATH];
+	FILE	   *script = NULL;
+	PGconn	   *conn;
+	PGresult   *res;
+
+	snprintf(output_path, sizeof(output_path), "%s/%s",
+			 log_opts.basedir,
+			 "pg_stat_monitor.txt");
+
+	prep_status("Checking for pg_stat_monitor");
+
+	/*
+	 * 1. Find the database(s) where pg_stat_monitor is installed.  Each
+	 * database has its own pg_extension catalog, so connect to each one and
+	 * ask there.
+	 */
+	for (dbnum = 0; dbnum < old_cluster.dbarr.ndbs; dbnum++)
+	{
+		DbInfo	   *active_db = &old_cluster.dbarr.dbs[dbnum];
+
+		conn = connectToServer(&old_cluster, active_db->db_name);
+		res = executeQueryOrDie(conn,
+								"SELECT 1 FROM pg_catalog.pg_extension "
+								"WHERE extname = 'pg_stat_monitor'");
+		if (PQntuples(res) > 0)
+		{
+			found = true;
+			if (script == NULL && (script = fopen_priv(output_path, "w")) == NULL)
+				pg_fatal("could not open file \"%s\": %s", output_path,
+						 strerror(errno));
+			yb_fprintf_and_log(script, "Installed in database: %s\n",
+							   active_db->db_name);
+		}
+		PQclear(res);
+		PQfinish(conn);
+	}
+
+	conn = connectToServer(&old_cluster, "template1");
+
+	/*
+	 * 2. Find pg_stat_monitor in shared_preload_libraries or
+	 * session_preload_libraries in the server settings.  DROP EXTENSION does
+	 * not remove it from these settings, so check them too:
+	 *  - ysql_pg.conf (pg_file_settings), which the YB-TServer writes from its
+	 *    ysql_pg_conf_csv flag;
+	 *  - the shared_preload_libraries that postgres loaded when it started
+	 *    (current_setting), which can differ from ysql_pg.conf after a flag
+	 *    change at runtime.
+	 */
+	res = executeQueryOrDie(conn,
+							"SELECT lower(name), setting "
+							"FROM pg_catalog.pg_file_settings "
+							"WHERE lower(name) IN ('shared_preload_libraries', "
+							"'session_preload_libraries') "
+							"AND setting LIKE '%%pg_stat_monitor%%' "
+							"UNION "
+							"SELECT 'shared_preload_libraries', "
+							"current_setting('shared_preload_libraries') "
+							"WHERE current_setting('shared_preload_libraries') "
+							"LIKE '%%pg_stat_monitor%%' "
+							"ORDER BY 1");
+	ntups = PQntuples(res);
+	for (rowno = 0; rowno < ntups; rowno++)
+	{
+		found = true;
+		if (script == NULL && (script = fopen_priv(output_path, "w")) == NULL)
+			pg_fatal("could not open file \"%s\": %s", output_path,
+					 strerror(errno));
+		yb_fprintf_and_log(script, "Server setting: %s = '%s'\n",
+						   PQgetvalue(res, rowno, 0),
+						   PQgetvalue(res, rowno, 1));
+	}
+	PQclear(res);
+
+	/*
+	 * 3. Find pg_stat_monitor in session_preload_libraries set for a role or
+	 * a database.  For example,
+	 *     ALTER ROLE alice SET session_preload_libraries = 'pg_stat_monitor';
+	 * makes every login of alice load pg_stat_monitor, and ALTER DATABASE
+	 * does the same for every connection to one database.
+	 */
+	res = executeQueryOrDie(conn,
+							"SELECT CASE "
+							"WHEN s.setrole = 0 AND s.setdatabase = 0 THEN 'all roles' "
+							"WHEN s.setrole = 0 THEN 'database ' || quote_ident(d.datname) "
+							"WHEN s.setdatabase = 0 THEN 'role ' || quote_ident(r.rolname) "
+							"ELSE 'role ' || quote_ident(r.rolname) || "
+							"' in database ' || quote_ident(d.datname) END, "
+							"substr(c.cfg, strpos(c.cfg, '=') + 1) "
+							"FROM pg_catalog.pg_db_role_setting s "
+							"LEFT JOIN pg_catalog.pg_roles r ON r.oid = s.setrole "
+							"LEFT JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase, "
+							"unnest(s.setconfig) AS c(cfg) "
+							"WHERE lower(split_part(c.cfg, '=', 1)) = 'session_preload_libraries' "
+							"AND c.cfg LIKE '%%pg_stat_monitor%%' "
+							"ORDER BY 1");
+	ntups = PQntuples(res);
+	for (rowno = 0; rowno < ntups; rowno++)
+	{
+		found = true;
+		if (script == NULL && (script = fopen_priv(output_path, "w")) == NULL)
+			pg_fatal("could not open file \"%s\": %s", output_path,
+					 strerror(errno));
+		yb_fprintf_and_log(script,
+						   "Setting for %s: session_preload_libraries = '%s'\n",
+						   PQgetvalue(res, rowno, 0),
+						   PQgetvalue(res, rowno, 1));
+	}
+	PQclear(res);
+	PQfinish(conn);
+
+	if (script)
+		fclose(script);
+
+	if (found)
+	{
+		yb_fatal("Your installation uses the pg_stat_monitor extension, which the new\n"
+				 "version does not include, so it cannot be reinstalled after the\n"
+				 "upgrade. Before upgrading, remove every use listed above:\n"
+				 "  - Installed in database: run DROP EXTENSION pg_stat_monitor in that\n"
+				 "    database.\n"
+				 "  - Server setting: in the ysql_pg_conf_csv flag (or the deprecated\n"
+				 "    ysql_pg_conf flag) of all YB-TServers and YB-Masters:\n"
+				 "      - remove pg_stat_monitor from that setting, or the whole setting\n"
+				 "        if pg_stat_monitor is its only library;\n"
+				 "      - change the flag where it is stored: the universe's flags in\n"
+				 "        YugabyteDB Anywhere, or else, for example, the flagfile. A\n"
+				 "        change made only at runtime, or only on the nodes of a\n"
+				 "        YugabyteDB Anywhere universe, is lost during the upgrade;\n"
+				 "      - restart them.\n"
+				 "  - Setting for a role or database: remove pg_stat_monitor from it with\n"
+				 "    ALTER ROLE or ALTER DATABASE. If pg_stat_monitor is its only\n"
+				 "    library, use RESET: an empty value makes logins fail.\n"
+				 "The list is printed above and in the file:\n"
 				 "    %s\n\n", output_path);
 	}
 	else

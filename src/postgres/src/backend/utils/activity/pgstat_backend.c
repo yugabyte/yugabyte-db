@@ -381,8 +381,6 @@ pgstat_tracks_backend_bktype(BackendType bktype)
 		case B_CHECKPOINTER:
 		case B_IO_WORKER:
 		case B_STARTUP:
-		case B_DATACHECKSUMSWORKER_LAUNCHER:
-		case B_DATACHECKSUMSWORKER_WORKER:
 			return false;
 
 		case B_AUTOVAC_WORKER:
@@ -416,6 +414,7 @@ pgstat_tracks_backend_bktype(BackendType bktype)
 		case YB_GLOBAL_VIEW_BACKEND:
 		case YB_XCLUSTER_DDL_QUEUE_BACKEND:
 		case YB_XCLUSTER_SETUP_BACKEND:
+		case YB_OSC_BACKFILL_BACKEND:
 			return true;
 	}
 
