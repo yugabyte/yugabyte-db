@@ -40,6 +40,12 @@
 
 namespace yb::qlexpr {
 
+// The hash code and hash columns are always encoded ascending, NULLs first.
+inline SortingType GetSortingType(const Schema& schema, size_t col_idx) {
+  return col_idx == kYbHashCodeColId || schema.is_hash_key_column(col_idx)
+      ? SortingType::kAscending : schema.column(col_idx).sorting_type();
+}
+
 using Option = dockv::KeyEntryValue;            // an option in an IN/EQ clause
 using OptionList = std::vector<Slice>;          // all the options in an IN/EQ clause
 
@@ -221,9 +227,7 @@ class YQLScanSpec {
 
   // for a particular column, give a column id, this function tries to determine its sorting type
   SortingType get_sorting_type(size_t col_idx) {
-    return col_idx == kYbHashCodeColId || schema().is_hash_key_column(col_idx)
-               ? SortingType::kAscending
-               : schema().column(col_idx).sorting_type();
+    return GetSortingType(schema(), col_idx);
   }
 
   // for a particular column, given a column id, this function tries to determine if it is
@@ -349,6 +353,11 @@ using ColumnListVector = std::vector<int>;
 // the column decides which end of that order NULL takes, so that it matches the encoded key order.
 // Returns true when NULL comes after every non-NULL value.
 bool IsNullGreatestValue(SortingType sorting_type);
+
+// The executor orders the elements of a scalar IN list ascending and appends NULL, if any, last.
+// Returns true when that NULL comes before the other elements in value order.
+bool IsInListNullFirst(const QLSeqValuePB& in_list, SortingType sorting_type);
+bool IsInListNullFirst(const LWQLSeqValuePB& in_list, SortingType sorting_type);
 
 std::vector<const QLValuePB*> GetTuplesSortedByOrdering(
     const QLSeqValuePB& options, const Schema& schema, bool is_forward_scan,
