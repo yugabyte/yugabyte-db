@@ -113,7 +113,7 @@ On Amazon EKS, IAM roles attached to worker **nodes** do not grant S3 access to 
 
 | Auth option | Which service account needs the IAM role |
 | :--- | :--- |
-| Universe node IAM (recommended) | KSA on **YBDB** (tserver) pods. YBA pod IAM is not required for backup I/O. |
+| Universe node IAM (recommended) | KSA on **YBDB** (TServer) pods for backup/restore data transfer. The **YBA** pod (or host) also needs an IAM role with access to the bucket so YBA can validate the storage configuration and list or delete backups. |
 | YBA instance IAM (legacy) | KSA on the **YBA** pod (or operator pod). |
 | Access Key and Access Secret | Neither. Provide static credentials in the storage configuration. |
 
