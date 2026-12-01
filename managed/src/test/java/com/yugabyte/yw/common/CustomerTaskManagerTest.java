@@ -1090,6 +1090,36 @@ public class CustomerTaskManagerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testIsXClusterTaskRetryableWithDestroyedUniverse() {
+    // A destroyed universe leaves a null source/target reference on the xCluster config. The
+    // retryability check runs for every failed xCluster task in the task list, so it must not
+    // throw for such a config.
+    UUID taskUuid = UUID.randomUUID();
+    universe =
+        Universe.saveDetails(
+            ModelFactory.createUniverse(customer.getId()).getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.updatingTaskUUID = taskUuid;
+              u.setUniverseDetails(details);
+            });
+
+    XClusterConfig sourceDestroyed = new XClusterConfig();
+    sourceDestroyed.setSourceUniverseUUID(null);
+    sourceDestroyed.setTargetUniverseUUID(universe.getUniverseUUID());
+    assertTrue(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, sourceDestroyed));
+    assertFalse(CustomerTaskManager.isXClusterTaskRetryable(UUID.randomUUID(), sourceDestroyed));
+
+    XClusterConfig targetDestroyed = new XClusterConfig();
+    targetDestroyed.setSourceUniverseUUID(universe.getUniverseUUID());
+    targetDestroyed.setTargetUniverseUUID(null);
+    assertTrue(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, targetDestroyed));
+
+    XClusterConfig bothDestroyed = new XClusterConfig();
+    assertFalse(CustomerTaskManager.isXClusterTaskRetryable(taskUuid, bothDestroyed));
+  }
+
+  @Test
   public void testRollbackAddNodeCarriesRootOriginalTaskUUID() {
     mutableConfigFactory.globalRuntimeConf().setValue("yb.task.allow_add_node_rollback", "true");
     universe =
