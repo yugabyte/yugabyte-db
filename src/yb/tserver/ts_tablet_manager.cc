@@ -2154,11 +2154,13 @@ Status TSTabletManager::StartRemoteBootstrap(const StartRemoteBootstrapRequestPB
   // populates bootstrap_source_addresses_ before looking up the tablet. Define this
   // ScopeExit before calling RegisterRemoteClientAndLookupTablet so that if it fails,
   // we cleanup as expected.
-  num_remote_bootstraps_started_.fetch_add(1, std::memory_order_acq_rel);
+  ++num_remote_bootstraps_in_progress_;
+  ++num_remote_bootstraps_started_;
   num_tablet_peers_undergoing_rbs_->Increment();
   auto decrement_num_session = ScopeExit([this, &private_addr]() {
     DecrementRemoteSessionCount(private_addr, &remote_bootstrap_clients_);
     num_tablet_peers_undergoing_rbs_->Decrement();
+    --num_remote_bootstraps_in_progress_;
   });
   TabletPeerPtr old_tablet_peer = VERIFY_RESULT(RegisterRemoteClientAndLookupTablet(
       tablet_id, private_addr, kLogPrefix, &remote_bootstrap_clients_,
@@ -3550,9 +3552,8 @@ void TSTabletManager::UnmarkTabletBeingRemoteBootstrapped(
 
 TSTabletManager::RemoteBootstrapCounts TSTabletManager::GetRemoteBootstrapCounts() const {
   RemoteBootstrapCounts counts;
-  // Reads in_progress first: a bootstrap that ends between the two reads was counted as started.
-  counts.in_progress = num_tablet_peers_undergoing_rbs_->value();
-  counts.started = num_remote_bootstraps_started_.load(std::memory_order_acquire);
+  counts.started = num_remote_bootstraps_started_.load();
+  counts.in_progress = num_remote_bootstraps_in_progress_.load();
   return counts;
 }
 
