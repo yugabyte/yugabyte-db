@@ -8,17 +8,29 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.kms.util.KeyProvider;
 import com.yugabyte.yw.forms.EncryptionAtRestConfig;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.KmsConfig;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import io.yugabyte.operator.v1alpha1.YBUniverseSpec;
+import io.yugabyte.operator.v1alpha1.ybuniversespec.GFlags;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.KubernetesOverrides;
+import io.yugabyte.operator.v1alpha1.ybuniversespec.gflags.PerAZ;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -348,5 +360,50 @@ public class UniverseImporterTest extends FakeDBApplication {
     assertNotNull(testSpec.getEncryptionAtRest());
     assertEquals("my-kms-config", testSpec.getEncryptionAtRest().getKmsConfig());
     assertTrue(testSpec.getEncryptionAtRest().getEnabled());
+  }
+
+  private void setPerAZGFlags(UUID azUuid) {
+    SpecificGFlags gflags =
+        SpecificGFlags.construct(
+            new HashMap<>(), new HashMap<>(Map.of("ysql_enable_packed_row", "true")));
+    SpecificGFlags.PerProcessFlags azFlags = new SpecificGFlags.PerProcessFlags();
+    azFlags.value.put(
+        ServerType.TSERVER, new HashMap<>(Map.of("log_min_seconds_to_retain", "1000")));
+    azFlags.value.put(ServerType.MASTER, new HashMap<>(Map.of("v", "2")));
+    gflags.getPerAZ().put(azUuid, azFlags);
+    Universe.saveDetails(
+        testUniverse.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.specificGFlags = gflags;
+          u.setUniverseDetails(details);
+        });
+    testUniverse = Universe.getOrBadRequest(testUniverse.getUniverseUUID());
+  }
+
+  @Test
+  public void testSetGflagsSpecFromUniverse_PerAZKeyedByAzCode() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    setPerAZGFlags(az.getUuid());
+
+    universeImporter.setGflagsSpecFromUniverse(testSpec, testUniverse);
+
+    GFlags gflags = testSpec.getGFlags();
+    assertEquals(Map.of("ysql_enable_packed_row", "true"), gflags.getTserverGFlags());
+    assertEquals(Set.of("az-1"), gflags.getPerAZ().keySet());
+    PerAZ perAZ = gflags.getPerAZ().get("az-1");
+    assertEquals(Map.of("log_min_seconds_to_retain", "1000"), perAZ.getTserverGFlags());
+    assertEquals(Map.of("v", "2"), perAZ.getMasterGFlags());
+  }
+
+  @Test
+  public void testSetGflagsSpecFromUniverse_PerAZUnknownAzFails() {
+    setPerAZGFlags(UUID.randomUUID());
+
+    assertThrows(
+        PlatformServiceException.class,
+        () -> universeImporter.setGflagsSpecFromUniverse(testSpec, testUniverse));
   }
 }

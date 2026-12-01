@@ -71,23 +71,19 @@ public class UniverseImporter {
 
     if (specificGFlags.getPerAZ() != null) {
       Map<String, PerAZ> allPerAZ = new HashMap<>();
-      // We may want to check that the az's actually exist in the provider.
-      universe
-          .getUniverseDetails()
-          .getPrimaryCluster()
-          .userIntent
-          .specificGFlags
-          .getPerAZ()
-          .entrySet()
-          .stream()
-          .filter(e -> e.getValue() != null)
-          .forEach(
-              e -> {
-                PerAZ perAZ = new PerAZ();
-                perAZ.setTserverGFlags(e.getValue().value.get(ServerType.TSERVER));
-                perAZ.setMasterGFlags(e.getValue().value.get(ServerType.MASTER));
-                allPerAZ.put(e.getKey().toString(), perAZ);
-              });
+      for (Map.Entry<UUID, SpecificGFlags.PerProcessFlags> e :
+          specificGFlags.getPerAZ().entrySet()) {
+        if (e.getValue() == null) {
+          continue;
+        }
+        // The operator reads gFlags.perAZ keys only as AZ codes (see getGFlagsFromSpec). An entry
+        // it can't resolve makes its first sync drop that AZ's gflags, so fail the import instead.
+        String azCode = AvailabilityZone.getOrBadRequest(e.getKey()).getCode();
+        PerAZ perAZ = new PerAZ();
+        perAZ.setTserverGFlags(e.getValue().value.get(ServerType.TSERVER));
+        perAZ.setMasterGFlags(e.getValue().value.get(ServerType.MASTER));
+        allPerAZ.put(azCode, perAZ);
+      }
       gflags.setPerAZ(allPerAZ);
     }
     spec.setGFlags(gflags);
