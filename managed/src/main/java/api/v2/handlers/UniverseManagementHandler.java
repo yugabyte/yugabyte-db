@@ -19,6 +19,7 @@ import api.v2.models.CheckResizeOptionsSpec;
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
 import api.v2.models.ClusterNodeSpec;
+import api.v2.models.ClusterPerProviderSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.ClusterSpec.ClusterTypeEnum;
 import api.v2.models.CollectFilesRequest;
@@ -152,6 +153,9 @@ import play.mvc.Http.Request;
 
 @Slf4j
 public class UniverseManagementHandler extends ApiControllerUtils {
+  private static final String K8S_PROVIDER_SPECS_ERROR =
+      "provider_specs is not supported for Kubernetes providers";
+
   private final RuntimeConfGetter confGetter;
   private final ReleaseManager releaseManager;
   private final SwamperHelper swamperHelper;
@@ -319,10 +323,13 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   public YBATask createUniverse(Request request, UUID cUUID, UniverseCreateSpec universeSpec) {
     Customer customer = Customer.getOrNotFound(cUUID);
     log.info("Create Universe with v2 spec: {}", prettyPrint(universeSpec));
+    checkCreateSpecProviders(cUUID, universeSpec);
     // map universeSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
             universeSpec);
+    checkKubernetesReadReplicas(
+        v1DefnParams.getPrimaryCluster(), v1DefnParams.getReadOnlyClusters());
     v1DefnParams.clusters.forEach(this::fillAndVerifyK8sResourceSpecs);
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
@@ -371,6 +378,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     boolean oldGeoPartitioned = isOldGeoPartitioned(dbUniverse.getUniverseDetails());
     UniverseCRUDHandler.checkInstanceTypeConsistency(dbUniverse);
     log.info("Edit Universe with v2 spec: {}", prettyPrint(universeEditSpec));
+    if (universeEditSpec.getClusters() != null) {
+      for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
+        validateProviderSpecs(cUUID, clusterEditSpec.getProviderSpecs());
+        checkClusterAllowsProviderSpecs(
+            dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid()),
+            clusterEditSpec.getProviderSpecs());
+      }
+    }
     UniverseSpec v2Universe =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseSpec(
             dbUniverse.getUniverseDetails());
@@ -663,6 +678,73 @@ public class UniverseManagementHandler extends ApiControllerUtils {
             });
   }
 
+  private void checkCreateSpecProviders(UUID cUUID, UniverseCreateSpec universeSpec) {
+    if (universeSpec.getSpec() == null || universeSpec.getSpec().getClusters() == null) {
+      return;
+    }
+    for (ClusterSpec clusterSpec : universeSpec.getSpec().getClusters()) {
+      if (clusterSpec.getProviderSpec() != null
+          && clusterSpec.getProviderSpec().getProvider() != null) {
+        Provider.getOrBadRequest(cUUID, clusterSpec.getProviderSpec().getProvider());
+      }
+      validateProviderSpecs(cUUID, clusterSpec.getProviderSpecs());
+    }
+  }
+
+  // The mappers and the v1 handlers look providers up by UUID alone, so a provider of another
+  // customer has to be rejected before the spec is mapped.
+  private void validateProviderSpecs(UUID cUUID, List<ClusterPerProviderSpec> providerSpecs) {
+    if (CollectionUtils.isEmpty(providerSpecs)) {
+      return;
+    }
+    // The v1 API shows provider specifications as the single-provider fields only when multicloud
+    // is enabled, so without it a cluster stored with them has no provider for v1 clients.
+    if (!confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "provider_specs requires yb.multicloud.enabled to be set");
+    }
+    for (ClusterPerProviderSpec providerSpec : providerSpecs) {
+      if (providerSpec != null && providerSpec.getProvider() != null) {
+        Provider provider = Provider.getOrBadRequest(cUUID, providerSpec.getProvider());
+        if (provider.getCloudCode() == Common.CloudType.kubernetes) {
+          throw new PlatformServiceException(BAD_REQUEST, K8S_PROVIDER_SPECS_ERROR);
+        }
+      }
+    }
+  }
+
+  private static void checkKubernetesReadReplicas(Cluster primary, List<Cluster> readReplicas) {
+    if (primary == null) {
+      return;
+    }
+    boolean primaryIsK8s =
+        primary.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes);
+    for (Cluster readReplica : readReplicas) {
+      List<Common.CloudType> cloudTypes = readReplica.userIntent.getAllCloudTypes();
+      if (primaryIsK8s
+          && cloudTypes.stream().anyMatch(cloudType -> cloudType != Common.CloudType.kubernetes)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "A read replica of a Kubernetes universe must use a Kubernetes provider");
+      }
+      if (!primaryIsK8s && cloudTypes.contains(Common.CloudType.kubernetes)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "A read replica of a non-Kubernetes universe cannot use Kubernetes");
+      }
+    }
+  }
+
+  // Kubernetes clusters stay on a single provider, so provider_specs must not add a VM provider to
+  // one or move it to provider specifications.
+  private static void checkClusterAllowsProviderSpecs(
+      Cluster cluster, List<ClusterPerProviderSpec> providerSpecs) {
+    if (cluster == null || CollectionUtils.isEmpty(providerSpecs)) {
+      return;
+    }
+    if (cluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)) {
+      throw new PlatformServiceException(BAD_REQUEST, K8S_PROVIDER_SPECS_ERROR);
+    }
+  }
+
   public YBATask addCluster(
       Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
     Customer customer = Customer.getOrNotFound(cUUID);
@@ -670,6 +752,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     boolean primaryUsesPartitions =
         usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails());
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
+    validateProviderSpecs(cUUID, clusterAddSpec.getProviderSpecs());
+    // The read replica starts as a copy of the primary.
+    checkClusterAllowsProviderSpecs(
+        dbUniverse.getUniverseDetails().getPrimaryCluster(), clusterAddSpec.getProviderSpecs());
 
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
@@ -691,6 +777,8 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       }
     }
     newReadReplica = ClusterMapper.INSTANCE.overwriteClusterAddSpec(clusterAddSpec, newReadReplica);
+    checkKubernetesReadReplicas(
+        dbUniverse.getUniverseDetails().getPrimaryCluster(), List.of(newReadReplica));
     if (Util.isKubernetesBased(newReadReplica)) {
       // A read replica has no masters.
       KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.MASTER);
@@ -1298,10 +1386,13 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   private UniverseDefinitionTaskParams configureUniverse(
       Request request, Customer customer, UniverseCreateSpec universeSpec) {
     log.info("Get Universe resource details with v2 spec: {}", prettyPrint(universeSpec));
+    checkCreateSpecProviders(customer.getUuid(), universeSpec);
     // map universeSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
             universeSpec);
+    checkKubernetesReadReplicas(
+        v1DefnParams.getPrimaryCluster(), v1DefnParams.getReadOnlyClusters());
     log.debug("Get Universe resource details translated to v1 spec: {}", prettyPrint(v1DefnParams));
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(

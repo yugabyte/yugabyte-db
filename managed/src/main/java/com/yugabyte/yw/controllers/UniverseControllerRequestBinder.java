@@ -41,7 +41,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
+import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.collections4.CollectionUtils;
 import play.libs.Json;
 import play.mvc.Http;
 
@@ -79,9 +81,44 @@ public class UniverseControllerRequestBinder {
   static <T extends UniverseDefinitionTaskParams> T bindFormDataToTaskParams(
       Http.Request request, Class<T> paramType, RuntimeConfGetter confGetter) {
     T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType);
+    rejectProviderSpecificationChanges(
+        taskParams,
+        taskParams.getUniverseUUID() == null
+            ? null
+            : Universe.maybeGet(taskParams.getUniverseUUID()).orElse(null));
     // V1 clients send the legacy flat schema; persist/operate on ProviderSpecification.
     Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
     return taskParams;
+  }
+
+  /**
+   * Provider specifications are created and changed only through the v2 API. A v1 request may send
+   * a cluster's providerSpecifications only as they are stored, which is what a client sends back
+   * after reading a universe with several providers.
+   */
+  static void rejectProviderSpecificationChanges(
+      UniverseDefinitionTaskParams taskParams, @Nullable Universe universe) {
+    if (taskParams.clusters == null) {
+      return;
+    }
+    for (UniverseDefinitionTaskParams.Cluster cluster : taskParams.clusters) {
+      if (cluster.userIntent == null
+          || CollectionUtils.isEmpty(cluster.userIntent.providerSpecifications)) {
+        continue;
+      }
+      UniverseDefinitionTaskParams.Cluster storedCluster =
+          universe == null || cluster.uuid == null
+              ? null
+              : universe.getUniverseDetails().getClusterByUuid(cluster.uuid);
+      // Compared as JSON: ProviderSpecification's equals skips the fields it inherits.
+      if (storedCluster == null
+          || !Json.toJson(cluster.userIntent.providerSpecifications)
+              .equals(Json.toJson(storedCluster.userIntent.providerSpecifications))) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "providerSpecifications can only be created or changed through the v2 API");
+      }
+    }
   }
 
   /**
@@ -130,6 +167,7 @@ public class UniverseControllerRequestBinder {
   static <T extends UniverseDefinitionTaskParams> T bindFormDataToTaskParams(
       Http.Request request, Class<T> paramType, Universe universe, RuntimeConfGetter confGetter) {
     T taskParams = bindFormDataToTaskParamsWithoutProviderConversion(request, paramType);
+    rejectProviderSpecificationChanges(taskParams, universe);
     if (!RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()) {
       if (Util.isMulticloud(universe)) {
         Util.convertOldSchemaToProviderSpecifications(confGetter, taskParams);
