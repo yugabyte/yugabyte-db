@@ -149,7 +149,7 @@ export const EditCustomPrometheusQueriesModal = ({
         </Box>
         <YBButton
           className={classes.addQueryButton}
-          variant="secondary"
+          variant="ghost"
           startIcon={<AddIcon />}
           onClick={addCustomQuery}
           data-testid={`${MODAL_NAME}-AddCustomQuery`}

@@ -878,6 +878,7 @@
             "serverDefault": "Default",
             "customQueryCount_one": "{{count}} custom query",
             "customQueryCount_other": "{{count}} custom queries",
+            "addQueries": "Add Custom Queries",
             "editQueries": "Edit custom queries"
           }
         },
