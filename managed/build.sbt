@@ -1120,7 +1120,7 @@ runPlatform := {
 dependencyOverrides += "org.bouncycastle" % "bc-fips" % bouncyCastleFipsVersion
 dependencyOverrides += "org.bouncycastle" % "bcutil-fips" % bouncyCastleUtilFipsVersion
 
-libraryDependencies += "org.yb" % "yb-client" % "0.8.126-test-SNAPSHOT"
+libraryDependencies += "org.yb" % "yb-client" % "0.8.126-SNAPSHOT"
 libraryDependencies += "org.yb" % "ybc-client" % "2.2.0.4-b15"
 libraryDependencies += "org.yb" % "yb-perf-advisor" % "1.0.0-b35"
 libraryDependencies += "com.yugabyte.troubleshoot" % "perf-advisor-client" % "0.2.0"
