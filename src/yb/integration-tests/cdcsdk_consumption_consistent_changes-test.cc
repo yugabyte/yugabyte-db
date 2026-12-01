@@ -4776,6 +4776,9 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestMovingRestartTimeForwardWhenN
 
 // This test verifies that we do not ship records with commit time < vwal_safe_time.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALSafeTimeWithDynamicTableAddition) {
+  // The test expects the publication refresh from one specific GetConsistentChanges call. A leader
+  // move of the test tablet before that call delays the refresh by one call.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_publication_list_refresh_interval_secs) = 30;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
       false;
@@ -5044,6 +5047,11 @@ void CDCSDKConsumptionConsistentChangesTest::TestExplcictCheckpointMovementAfter
   // trying to fetch the already-GCed intents. This background barrier maintenance is orthogonal to
   // the data-tablet checkpoint movement this test validates.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_skip_master_bg_task) = true;
+
+  // A leader move of the test tablet after the DDL lets the DDL records be shipped before the
+  // tablet is polled with a newer explicit checkpoint. The test never acknowledges those records,
+  // so the checkpoint then stays put.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
 
   google::SetVLOGLevel("cdcsdk_virtual_wal", 3);
   ASSERT_OK(SetUpWithParams(
