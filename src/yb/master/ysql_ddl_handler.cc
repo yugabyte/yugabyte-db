@@ -859,7 +859,7 @@ Status CatalogManager::IsYsqlDdlVerificationDone(
   bool is_done = false;
   {
     LockGuard lock(ddl_txn_verifier_mutex_);
-    // A publication DDL is done once its record is gone: deleted on commit, or after its undo.
+    // A publication DDL is done once its record is gone: deleted on commit, or after its rollback.
     is_done = !ysql_ddl_txn_verfication_state_map_.contains(req_txn) &&
               !HasPublicationDdlState(req_txn);
   }

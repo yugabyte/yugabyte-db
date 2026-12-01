@@ -1056,7 +1056,7 @@ Result<bool> PublicationVerificationTask::ReadOutcomeFromCatalog() {
   // Compare relation oids, which a table rewrite keeps, not DocDB ids, which it changes. A table
   // rewritten since the DDL is still found under its old DocDB id, because the rewrite keeps the
   // old table hidden while a slot has it. An id that is gone was in no slot, so a wrong verdict
-  // for it undoes nothing.
+  // for it rolls back nothing.
   std::vector<PgOid> relation_oids_to_add;
   for (const auto& table_id : pb.table_id_to_add()) {
     if (const auto table = catalog_manager_.GetTableInfo(table_id)) {

@@ -592,7 +592,7 @@ message SysCdcsdkPublicationDdlStateEntryPB {
     UNKNOWN = 0;
     // The master RPC is still running, or ran on an earlier master leader and never finished.
     IN_PROGRESS = 1;
-    // The DDL will not commit, and the background cleanup has yet to undo its changes.
+    // The DDL will not commit, and the background cleanup has yet to roll back its changes.
     ABORTED = 2;
     // The master RPC finished, and the DDL's transaction has yet to commit or abort.
     AWAITING_COMMIT = 3;

@@ -3771,50 +3771,62 @@ Status CatalogManager::CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epo
     }
   }
 
+  // A record whose rollback fails stays ABORTED and is retried in the next cycle. It must not hold
+  // up the rollback of the other records.
+  Status first_error;
   for (const auto& state : aborted_states) {
-    SysCdcsdkPublicationDdlStateEntryPB pb;
-    {
-      auto l = state->LockForRead();
-      pb = l->pb;
+    auto status = RollbackForAbortedPublicationDdlState(state, epoch);
+    if (!status.ok() && first_error.ok()) {
+      first_error = std::move(status);
     }
-
-    LOG_WITH_FUNC(INFO) << "Undoing publication DDL " << state->id() << ": "
-                        << pb.table_id_to_add_size() << " table(s) added to the publication, "
-                        << pb.stream_tables_to_add_size() << " stream(s) to clean";
-
-    for (const auto& stream_tables : pb.stream_tables_to_add()) {
-      auto stream_id = xrepl::StreamId::FromString(stream_tables.stream_id());
-      if (!stream_id.ok()) {
-        LOG_WITH_FUNC(WARNING) << "Skipping an unparsable stream id in the publication DDL record: "
-                               << stream_id.status();
-        continue;
-      }
-
-      CDCStreamInfoPtr stream;
-      {
-        SharedLock lock(mutex_);
-        stream = FindPtrOrNull(cdc_stream_map_, *stream_id);
-      }
-      if (!stream) {
-        // The stream was dropped in the meantime; its own deletion removes everything we would
-        // have undone here.
-        VLOG_WITH_FUNC(1) << "Stream " << *stream_id << " no longer exists, nothing to undo";
-        continue;
-      }
-
-      std::vector<TableId> table_ids(
-          stream_tables.table_id().begin(), stream_tables.table_id().end());
-      RETURN_NOT_OK_PREPEND(
-          RollbackTablesAdditionInPublication(stream, table_ids, epoch),
-          Format("Failed to undo publication DDL $0", state->id()));
-    }
-
-    // Deleting the persisted state only once every stream is clean, so that a failure above leaves
-    // the record in place and the rollback is retried rather than forgotten.
-    RETURN_NOT_OK_PREPEND(
-        DeletePublicationDdlState(state, epoch),
-        Format("Failed to delete the undone publication DDL record $0", state->id()));
   }
+  return first_error;
+}
+
+Status CatalogManager::RollbackForAbortedPublicationDdlState(
+    const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch) {
+  SysCdcsdkPublicationDdlStateEntryPB pb;
+  {
+    auto l = state->LockForRead();
+    pb = l->pb;
+  }
+
+  LOG_WITH_FUNC(INFO) << "Rolling back publication DDL " << state->id() << ": "
+                      << pb.table_id_to_add_size() << " table(s) added to the publication, "
+                      << pb.stream_tables_to_add_size() << " stream(s) to clean";
+
+  for (const auto& stream_tables : pb.stream_tables_to_add()) {
+    auto stream_id = xrepl::StreamId::FromString(stream_tables.stream_id());
+    if (!stream_id.ok()) {
+      LOG_WITH_FUNC(WARNING) << "Skipping an unparsable stream id in the publication DDL record: "
+                             << stream_id.status();
+      continue;
+    }
+
+    CDCStreamInfoPtr stream;
+    {
+      SharedLock lock(mutex_);
+      stream = FindPtrOrNull(cdc_stream_map_, *stream_id);
+    }
+    if (!stream) {
+      // The stream was dropped in the meantime; its own deletion removes everything we would
+      // have rolled back here.
+      VLOG_WITH_FUNC(1) << "Stream " << *stream_id << " no longer exists, nothing to roll back";
+      continue;
+    }
+
+    std::vector<TableId> table_ids(
+        stream_tables.table_id().begin(), stream_tables.table_id().end());
+    RETURN_NOT_OK_PREPEND(
+        RollbackTablesAdditionInPublication(stream, table_ids, epoch),
+        Format("Failed to roll back publication DDL $0", state->id()));
+  }
+
+  // Deleting the persisted state only once every stream is clean, so that a failure above leaves
+  // the record in place and the rollback is retried rather than forgotten.
+  RETURN_NOT_OK_PREPEND(
+      DeletePublicationDdlState(state, epoch),
+      Format("Failed to delete the rolled back publication DDL record $0", state->id()));
   return Status::OK();
 }
 
@@ -3961,7 +3973,7 @@ Status CatalogManager::MarkPublicationDdlStateAborted(
 
   LOG_WITH_FUNC(INFO) << "Marked the publication DDL record " << state->id() << " aborted"
                       << (status.ok() ? "" : ", in memory only: " + status.ToString());
-  // PG's abort waits for the undo (see IsYsqlDdlVerificationDone), so don't let it wait for the
+  // PG's abort waits for the rollback (see IsYsqlDdlVerificationDone), so don't let it wait for the
   // next cycle of the CDC background task, which runs the cleanup, as well.
   if (cdc_background_tasks_) {
     cdc_background_tasks_->Wake();
