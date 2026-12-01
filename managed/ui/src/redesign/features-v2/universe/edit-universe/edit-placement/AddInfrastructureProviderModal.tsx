@@ -33,8 +33,8 @@ interface AddInfrastructureProviderModalProps {
   onClose: () => void;
   universeUuid: string;
   primaryCluster?: ClusterSpec;
-  /** Cloud codes already attached to the universe. Their cards are shown as in use. */
-  inUseCodes: string[];
+  /** Cloud codes already attached to the universe. Their cards are disabled and tagged Attached. */
+  attachedCodes: string[];
   onProvidersAdded: (codes: string[]) => void;
 }
 
@@ -43,7 +43,7 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
   onClose,
   universeUuid,
   primaryCluster,
-  inUseCodes,
+  attachedCodes,
   onProvidersAdded
 }) => {
   const { t } = useTranslation('translation', {
@@ -128,9 +128,9 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
 
   const renderCard = (code: string) => {
     const name = getProviderCardName(code);
-    const inUse = inUseCodes.includes(code);
+    const attached = attachedCodes.includes(code);
     const noConfig = !isLoadingConfigs && readyConfigsFor(code).length === 0;
-    const disabled = inUse || noConfig || isLoadingConfigs;
+    const disabled = attached || noConfig || isLoadingConfigs;
     const isSelected = code in selected;
 
     const card = (
@@ -139,7 +139,7 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
         data-testid={`add-provider-card-${code}`}
         role="checkbox"
         aria-label={name}
-        aria-checked={isSelected || inUse}
+        aria-checked={isSelected || attached}
         aria-disabled={disabled}
         tabIndex={disabled ? -1 : 0}
         onClick={(e: React.MouseEvent) => {
@@ -164,7 +164,7 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
           py: '12px',
           borderRadius: '8px',
           border: isSelected ? '2px solid #CBDBFF' : '1px solid #D7DEE4',
-          backgroundColor: inUse ? '#F0F4F7' : isSelected ? '#F2F6FF' : '#FFFFFF',
+          backgroundColor: attached ? '#F0F4F7' : isSelected ? '#F2F6FF' : '#FFFFFF',
           cursor: disabled ? 'not-allowed' : 'pointer',
           opacity: noConfig ? 0.5 : 1,
           '&:focus-visible': { outline: '2px solid #2B59C3', outlineOffset: '2px' }
@@ -176,8 +176,8 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
             alignItems: 'center',
             gap: '8px',
             minWidth: 0,
-            opacity: inUse ? 0.6 : 1,
-            filter: inUse ? 'grayscale(1)' : undefined
+            opacity: attached ? 0.6 : 1,
+            filter: attached ? 'grayscale(1)' : undefined
           }}
         >
           <CloudIconBox code={code} size={32} />
@@ -186,7 +186,7 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
               fontSize: '13px',
               fontWeight: 600,
               lineHeight: '16px',
-              color: inUse ? '#97A5B0' : '#0B1117',
+              color: attached ? '#97A5B0' : '#0B1117',
               whiteSpace: 'nowrap'
             }}
           >
@@ -196,14 +196,14 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
         <YBCheckbox
           dataTestId={`add-provider-checkbox-${code}`}
           label=""
-          checked={isSelected || inUse}
+          checked={isSelected || attached}
           disabled={disabled}
           onChange={() => toggleCard(code)}
           tabIndex={-1}
           // The library icon is 16px; 4px padding gives the 24px frame from the design.
           sx={{ p: '4px' }}
         />
-        {inUse ? (
+        {attached ? (
           <Box
             sx={{
               position: 'absolute',
@@ -217,7 +217,7 @@ export const AddInfrastructureProviderModal: FC<AddInfrastructureProviderModalPr
             }}
           >
             <Typography sx={{ fontSize: '11.5px', lineHeight: '16px', color: '#0B1117' }}>
-              {t('inUse')}
+              {t('attached')}
             </Typography>
           </Box>
         ) : null}

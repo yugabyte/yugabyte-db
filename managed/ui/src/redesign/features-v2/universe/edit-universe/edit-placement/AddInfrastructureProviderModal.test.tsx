@@ -64,7 +64,7 @@ function renderModal(onClose = vi.fn(), onProvidersAdded = vi.fn()) {
           onClose={onClose}
           universeUuid="universe-uuid"
           primaryCluster={primaryCluster}
-          inUseCodes={['aws']}
+          attachedCodes={['aws']}
           onProvidersAdded={onProvidersAdded}
         />
       </QueryClientProvider>
@@ -93,7 +93,7 @@ describe('AddInfrastructureProviderModal', () => {
     renderModal();
     expect(await screen.findByText('Azure')).toBeInTheDocument();
     expect(card('aws')).toHaveAttribute('aria-disabled', 'true');
-    expect(within(card('aws')).getByText('inUse')).toBeInTheDocument();
+    expect(within(card('aws')).getByText('attached')).toBeInTheDocument();
     expect(card('azu')).toHaveAttribute('aria-disabled', 'false');
   });
 

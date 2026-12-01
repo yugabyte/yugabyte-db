@@ -4883,7 +4883,7 @@
           "learnMore": "Learn more",
           "dismiss": "Dismiss",
           "selectProviders": "Select Providers",
-          "inUse": "In use",
+          "attached": "Attached",
           "noReadyConfig": "No ready {{provider}} provider configuration. Create one under Integrations before adding it.",
           "providerConfigLabel": "{{provider}} Provider Configuration",
           "selectProviderConfig": "Select a provider configuration",

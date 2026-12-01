@@ -13,6 +13,7 @@ import {
   ClusterSpecClusterType,
   type Universe
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import { fetchCreateUniverseProviders } from '../../create-universe/helpers/generalSettingsDefaults';
 import {
   FIXTURE_PROVIDER_UUID,
   makeGeoUniverse,
@@ -195,10 +196,12 @@ describe('PlacementTab', () => {
 
   it('hides the provider banner and Add New Provider when multi-provider edit is disabled', () => {
     hoisted.multiProviderEdit.value = false;
+    vi.mocked(fetchCreateUniverseProviders).mockClear();
     try {
       renderPlacementTab(makeMultiProviderUniverse());
       expect(screen.queryByTestId('infra-provider-banner')).not.toBeInTheDocument();
       expect(screen.queryByTestId('add-new-provider-button')).not.toBeInTheDocument();
+      expect(fetchCreateUniverseProviders).not.toHaveBeenCalled();
     } finally {
       hoisted.multiProviderEdit.value = true;
     }

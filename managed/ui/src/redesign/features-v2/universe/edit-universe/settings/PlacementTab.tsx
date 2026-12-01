@@ -40,7 +40,7 @@ import {
   fetchCreateUniverseProviders
 } from '../../create-universe/helpers/generalSettingsDefaults';
 import { ENABLE_MULTI_PROVIDER_EDIT } from '../../create-universe/helpers/providerConfigurations';
-import { useQuery } from 'react-query';
+import { useIsFetching, useQuery } from 'react-query';
 import { YBLoadingCircleIcon } from '@app/components/common/indicators';
 import { ClusterPlacementSpec } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { ResilienceFormMode } from '../../create-universe/steps/resilence-regions/dtos';
@@ -77,7 +77,8 @@ export const PlacementTab = () => {
   const isK8s = isKubernetesCluster(primaryCluster);
   const { data: providerConfigs } = useQuery(
     CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
-    fetchCreateUniverseProviders
+    fetchCreateUniverseProviders,
+    { enabled: ENABLE_MULTI_PROVIDER_EDIT }
   );
   // Multicloud only applies to universes that already store provider_specs.
   const canAddProvider =
@@ -99,6 +100,11 @@ export const PlacementTab = () => {
     code,
     inUse: codesWithRegions.has(code)
   }));
+  // Saving refetches the universe and then the provider regions. Hold the notice until both land,
+  // so "Add regions" opens with the new provider's regions.
+  const isRefreshingRegions = useIsFetching([universeUuid, 'providerRegions']) > 0;
+  const showAddedNotice =
+    !!addedProviderCode && attachedCodes.includes(addedProviderCode) && !isRefreshingRegions;
 
   const readReplicaPlacementEntries = useMemo(() => {
     const rr = readReplicaCluster;
@@ -261,7 +267,7 @@ export const PlacementTab = () => {
             universeUuid={universeUUID}
             providers={infraProviders}
             canAddProvider={canAddProvider}
-            addedProviderCode={addedProviderCode}
+            addedProviderCode={showAddedNotice ? addedProviderCode : undefined}
             onAddProviderClick={() => setShowAddProviderModal(true)}
             onAddRegionsClick={() => setShowEditResilienceAndRegionsModal(true)}
             onDismissNotice={() => setAddedProviderCode(undefined)}
@@ -274,7 +280,7 @@ export const PlacementTab = () => {
           onClose={() => setShowAddProviderModal(false)}
           universeUuid={universeUuid}
           primaryCluster={primaryCluster}
-          inUseCodes={infraProviders.map((provider) => provider.code)}
+          attachedCodes={infraProviders.map((provider) => provider.code)}
           onProvidersAdded={(codes) => setAddedProviderCode(codes[0])}
         />
       ) : null}

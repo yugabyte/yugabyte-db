@@ -85,7 +85,9 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
         results.flat()
       ),
     {
-      enabled: isSuccess && providerUUIDs.length > 0
+      enabled: isSuccess && providerUUIDs.length > 0,
+      // Adding a provider changes the key; keep the tab mounted instead of swapping in the spinner.
+      keepPreviousData: true
     }
   );
 
