@@ -216,7 +216,9 @@ import-data:
 
 - `auto` (default): Automatically pick `pk` or `table` per table (for example, expression unique-index tables use `table`).
 - `pk`: Partition CDC events by primary key.
-- `table`: Partition CDC events by table (all events for a table share one channel). |
+- `table`: Partition CDC events by table (all events for a table share one channel).
+
+For tables with a unique index that contains a column excluded using `--exclude-column-list` in export data, `auto` uses `table`, and `pk` is rejected. |
 
 | --cdc-partition-key-overrides |
 
@@ -230,6 +232,8 @@ import-data:
 - `pk`: Partition CDC events by primary key. Example: `sales.events:pk`
 - `table`: Partition CDC events by table (all events for a table share one channel). Example: `public.orders:table`
 - `(col1,col2)`: Partition CDC events by the given column values (immutable columns), in the form `(col1,col2)`. Example: `public.payments:(customer_id,region)`
+
+A table whose unique index contains a column excluded using `--exclude-column-list` in export data must use `table`. A custom key can't include excluded columns.
 
 Unlisted tables keep the global `--cdc-partition-key`. For information on how to choose a strategy, see [Improve import CDC streaming performance](../../performance/#improve-import-cdc-streaming-performance). |
 
