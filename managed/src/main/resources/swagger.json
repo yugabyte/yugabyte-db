@@ -8506,6 +8506,9 @@
         "reportInterval" : {
           "format" : "int32",
           "type" : "integer"
+        },
+        "sigkillOnly" : {
+          "type" : "boolean"
         }
       },
       "type" : "object"
