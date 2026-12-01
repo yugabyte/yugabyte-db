@@ -70,6 +70,7 @@
 #include "yb/util/shared_lock.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/tostring.h"
 #include "yb/util/url-coding.h"
 
@@ -857,8 +858,15 @@ Result<ReadOpsResult> PeerMessageQueue::ReadFromLogCache(
 }
 
 std::pair<int64_t, int64_t> PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex() {
-  LockGuard lock(queue_lock_);
-  return {queue_state_.committed_op_id.index, queue_state_.majority_replicated_op_id.index};
+  std::pair<int64_t, int64_t> result;
+  {
+    LockGuard lock(queue_lock_);
+    result = {queue_state_.committed_op_id.index, queue_state_.majority_replicated_op_id.index};
+  }
+  TEST_SYNC_POINT_CALLBACK(
+      "PeerMessageQueue::GetCommittedAndMajorityReplicatedIndex",
+      const_cast<TabletId*>(&tablet_id_));
+  return result;
 }
 
 Result<int64_t> PeerMessageQueue::GetStartOpIdIndex(int64_t start_index) {
@@ -968,8 +976,12 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
     int64_t* repl_index) {
   auto res = ReadOpsResult();
   res.have_more_messages = HaveMoreMessages(false);
+  // An op is applied, moving the safe time past it, before committed_op_id covers it, and it is
+  // majority replicated before it is applied. The caller computed its safe time before this call,
+  // so once committed_op_id reaches this index, every op that safe time covers is readable. Read
+  // it once, so that new writes cannot extend the wait.
+  const auto majority_replicated_op_id_index = GetCommittedAndMajorityReplicatedIndex().second;
   int64_t committed_op_id_index;
-  int64_t last_replicated_op_id_index;
   bool pending_messages = false;
   uint64_t last_read_hybrid_time = 0;
 
@@ -982,11 +994,8 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
       return res;
     }
 
-    std::tie(committed_op_id_index, last_replicated_op_id_index) =
-        GetCommittedAndMajorityReplicatedIndex();
-
-    // Determine if there are pending operations in RAFT but not yet LogCache.
-    pending_messages = committed_op_id_index != last_replicated_op_id_index;
+    committed_op_id_index = GetCommittedAndMajorityReplicatedIndex().first;
+    pending_messages = committed_op_id_index < majority_replicated_op_id_index;
 
     if (repl_index) {
       *repl_index = committed_op_id_index;
@@ -994,8 +1003,9 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
 
     if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
       if (pending_messages) {
-        // Wait for committed_op_id to match majority_replicated_op_id.
-        res.have_more_messages = HaveMoreMessages(pending_messages);
+        // queue_lock_ is a spinlock that the commit path needs. Polling it in a tight loop starves
+        // commits long enough for the leader to lose its lease.
+        SleepFor(1ms);
         continue;
       } else {
         // Nothing to read.
