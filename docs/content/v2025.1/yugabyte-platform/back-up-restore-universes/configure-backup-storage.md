@@ -34,9 +34,9 @@ You can configure AWS S3 and S3-compatible storage as your backup target.
 
 ### Choose an S3 authentication method
 
-When you create an S3 backup configuration, choose how YugabyteDB Anywhere and the universe authenticate to the bucket. Enable **IAM Role** for either IAM path, or leave it disabled and provide static credentials.
+When you create an S3 backup configuration, choose how YugabyteDB Anywhere (YBA) and the universe authenticate to the bucket. Enable **IAM Role** for either IAM path, or leave it disabled and provide static credentials.
 
-**Recommended default:** For production universes on AWS (including EKS with IRSA), use universe node IAM roles. Use static **Access Key** and **Access Secret** credentials for evaluation setups, or when neither the YBA host nor the universe nodes can assume IAM roles. Treat YBA instance IAM as legacy, and keep it only for existing configurations that already depend on it.
+**Recommended default:** For new deployments on AWS (including EKS with IAM roles for service accounts (IRSA)), use universe node IAM roles. This option is in Early Access; for production use, validate your use case with Yugabyte. Use static **Access Key** and **Access Secret** credentials for evaluation setups, or when neither the YBA host nor the universe nodes can assume IAM roles. Treat YBA instance IAM as legacy, and keep it only for existing configurations that already depend on it.
 
 | Option | When to use | Prerequisites | Trade-offs |
 | :--- | :--- | :--- | :--- |
@@ -105,7 +105,7 @@ The following S3 IAM permissions are required:
 
 ### Kubernetes backups (EKS)
 
-{{<tags/feature/ea>}}On Amazon EKS, use IRSA so database pods can assume an IAM role for S3. Node instance profiles alone do **not** grant S3 access to pods.
+{{<tags/feature/ea>}} On Amazon EKS, use IAM roles for service accounts (IRSA) so that database pods assume a dedicated IAM role for S3. Don't rely on the worker node instance profile: pod access to it depends on node metadata settings and grants the same permissions to every pod on the node.
 
 For IAM role trust policy, KSA annotations, and verification steps, refer to the AWS **Kubernetes** tab in [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/).
 
@@ -126,7 +126,7 @@ To configure S3 backups with universe node IAM on EKS:
 
 1. Create an S3 storage configuration with **IAM Role** enabled, as described in [Create an AWS backup configuration](#create-an-aws-backup-configuration).
 
-1. Verify credentials from a tserver pod (see the prepare page), then run a test backup.
+1. Verify the IRSA role from a TServer pod as described in the AWS **Kubernetes** tab of [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/), then run a test backup.
 
 For which settings survive pod restarts and upgrades, see [Make backup settings persistent on Kubernetes](#make-backup-settings-persistent-on-kubernetes).
 
@@ -210,7 +210,7 @@ You can configure access control for the GCS bucket as follows:
 
 When you create a GCS backup configuration, choose how YugabyteDB Anywhere and the universe authenticate to the bucket:
 
-- **Use GCP IAM** — Use Workload Identity (GKE) or the IAM identity on the YBA / database host. On GKE, attach a Google IAM service account to the Kubernetes service account used by database pods (and typically the YBA pod). See [Kubernetes backups (GKE)](#kubernetes-backups-gke).
+- **Use GCP IAM** — Use Workload Identity (GKE) or the IAM identity on the YBA and database hosts. On GKE, attach a Google IAM service account to the Kubernetes service account used by database pods, and also give the YBA pod (or host) an identity with access to the bucket. YBA uses its own identity to validate the storage configuration and to list and delete backups. See [Kubernetes backups (GKE)](#kubernetes-backups-gke).
 - **GCS Credentials (JSON)** — Simplest path for evaluation setups, or when Workload Identity / host IAM is unavailable. Leave **Use GCP IAM** disabled and paste the service account JSON.
 
 For cloud permission setup, refer to the GCP tab in [Permissions to back up and restore](../../prepare/cloud-permissions/cloud-permissions-storage/) (use the **Kubernetes** sub-tab for GKE).
@@ -255,7 +255,7 @@ To configure GCS backups with Workload Identity:
 
     For details, see [GKE service account](../../create-deployments/create-universe-multi-zone-kubernetes/#gke-service-account). To upgrade an existing universe, see [Upgrade universes for GKE service account-based IAM](../../manage-deployments/edit-helm-overrides/#upgrade-universes-for-gke-service-account-based-iam).
 
-1. If the YBA pod must also use Workload Identity (recommended so YBA can validate the bucket), set the YBA Helm service account as described in [Enable GKE service account-based IAM](../../install-yugabyte-platform/install-software/kubernetes/#enable-gke-service-account-based-iam), and persist it with `helm upgrade` — see [Make backup settings persistent on Kubernetes](#make-backup-settings-persistent-on-kubernetes).
+1. Give the YBA pod Workload Identity as well; YBA uses its own identity to validate the bucket and to list and delete backups. Set the YBA Helm service account as described in [Enable GKE service account-based IAM](../../install-yugabyte-platform/install-software/kubernetes/#enable-gke-service-account-based-iam), and persist it with `helm upgrade` — see [Make backup settings persistent on Kubernetes](#make-backup-settings-persistent-on-kubernetes).
 
 1. Create a GCS storage configuration with **Use GCP IAM** enabled, as described in [Create a GCS backup configuration](#create-a-gcs-backup-configuration).
 

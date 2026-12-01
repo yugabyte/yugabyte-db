@@ -107,7 +107,7 @@ To grant the required access on VMs, do one of the following:
 
   <div id="aws-k8s" class="tab-pane fade" role="tabpanel" aria-labelledby="aws-k8s-tab">
 
-On Amazon EKS, IAM roles attached to worker **nodes** do not grant S3 access to **pods**. Use [IAM Roles for Service Accounts (IRSA)](https://docs.aws.amazon.com/eks/latest/userguide/iam-roles-for-service-accounts.html) so that a Kubernetes service account (KSA) can assume an IAM role.
+{{<tags/feature/ea>}} On Amazon EKS, use IAM roles for service accounts (IRSA) so that database pods assume a dedicated IAM role for S3. Don't rely on the worker node instance profile: pod access to it depends on node metadata settings and grants the same permissions to every pod on the node.
 
 **Recommended:** Attach the IAM role to a KSA used by the **database (YBDB) pods** — the universe node IAM path. See [Choose an S3 authentication method](../../../back-up-restore-universes/configure-backup-storage/#choose-an-s3-authentication-method).
 
@@ -156,7 +156,7 @@ On Amazon EKS, IAM roles attached to worker **nodes** do not grant S3 access to 
 
 1. Apply the KSA to database pods using provider or universe [Helm overrides](../../../create-deployments/create-universe-multi-zone-kubernetes/#eks-service-account) (or Operator `kubernetesOverrides`). Do not rely on one-off `kubectl edit` changes — those are lost on upgrade. See [Make backup settings persistent on Kubernetes](../../../back-up-restore-universes/configure-backup-storage/#make-backup-settings-persistent-on-kubernetes).
 
-##### Verify from a database pod
+##### Verify IRSA from a database pod
 
 After the universe is running with the annotated KSA:
 
@@ -165,7 +165,7 @@ kubectl exec -n <NAMESPACE> -it <TSERVER_POD> -- \
   aws sts get-caller-identity
 ```
 
-Confirm that the returned ARN matches the IRSA role you created.
+Confirm that `AWS_ROLE_ARN` matches the IRSA role you created. If these variables are missing, the pod isn't using the annotated KSA.
 
 | Save for later | To configure |
 | :--- | :--- |
@@ -225,11 +225,11 @@ On Google Kubernetes Engine (GKE), use [Workload Identity](https://cloud.google.
 
 | Auth option | Which service account needs the IAM binding |
 | :--- | :--- |
-| Use GCP IAM with YBDB pods (recommended) | KSA on **YBDB** (tserver) pods, bound to a Google IAM service account with `roles/storage.admin` (or equivalent). |
+| Use GCP IAM with YBDB pods (recommended) | KSA on **YBDB** (TServer) pods for backup/restore data transfer. The **YBA** pod (or host) also needs an IAM binding with access to the bucket so YBA can validate the storage configuration and list or delete backups. |
 | Use GCP IAM on the YBA pod | KSA on the **YBA** pod (set via Helm at install/upgrade). Often used together with YBDB pod IAM so YBA can validate the bucket. |
 | GCS JSON credentials | Neither. Provide JSON credentials in the storage configuration. |
 
-##### Prerequisites
+##### GKE Workload Identity Prerequisites
 
 - Workload Identity enabled on the GKE cluster; worker nodes have the GKE metadata server enabled.
 - A Google IAM service account with permission to read, write, list, and delete objects in GCS (`roles/storage.admin` or equivalent).
@@ -253,7 +253,7 @@ Also grant the Google IAM service account permission for the KSA to impersonate 
 
 Apply the KSA to database pods using provider or universe [Helm overrides](../../../create-deployments/create-universe-multi-zone-kubernetes/#gke-service-account), including the metadata-server nodeSelector. Persist YBA-pod IAM via Helm `values.yaml` — see [Enable GKE service account-based IAM](../../../install-yugabyte-platform/install-software/kubernetes/#enable-gke-service-account-based-iam) and [Make backup settings persistent on Kubernetes](../../../back-up-restore-universes/configure-backup-storage/#make-backup-settings-persistent-on-kubernetes).
 
-##### Verify from a database pod
+##### Verify Workload Identity from a database pod
 
 ```sh
 kubectl exec -n <NAMESPACE> -it <TSERVER_POD> -- \
