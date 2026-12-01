@@ -1513,7 +1513,7 @@ class TransactionParticipant::Impl
       }
       // Apply tasks stop on shutdown, without finishing. Shutdown does not start while this waits,
       // see the declaration, so this only avoids spinning forever if that changes.
-      RETURN_NOT_OK(CheckClosing());
+      SCHECK(!Closing(), ShutdownInProgress, "Tablet is shutting down");
       YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 5)
           << "Waiting for " << pending.size() << " transactions committed at or before "
           << commit_ht << " to be applied";
