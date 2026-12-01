@@ -670,8 +670,6 @@ static int yb_od_vlog_verbosity = 0;
 static yb_od_vlog_module_t *yb_od_vlog_modules = NULL;
 static int yb_od_vlog_modules_count = 0;
 
-#define YB_OD_VLOG_MAX_VERBOSITY_DIGITS 9
-
 static void yb_od_vlog_modules_free(yb_od_vlog_module_t *modules, int count)
 {
 	for (int i = 0; i < count; i++)
@@ -681,7 +679,8 @@ static void yb_od_vlog_modules_free(yb_od_vlog_module_t *modules, int count)
 
 /*
  * Parses "<pattern>=<verbosity>[,...]". With modules == NULL it only
- * validates. A pattern is a glob over [A-Za-z0-9_.-].
+ * validates. A pattern is a glob over [A-Za-z0-9_.-], a verbosity is one
+ * digit.
  */
 static int yb_od_vlog_parse_vmodule(const char *vmodule,
 				    yb_od_vlog_module_t **modules, int *count)
@@ -717,15 +716,9 @@ static int yb_od_vlog_parse_vmodule(const char *vmodule,
 				goto error;
 		}
 
-		int digits = entry_end - (eq + 1);
-		if (digits < 1 || digits > YB_OD_VLOG_MAX_VERBOSITY_DIGITS)
+		if (entry_end - eq != 2 || !isdigit((unsigned char)eq[1]))
 			goto error;
-		int verbosity = 0;
-		for (const char *pos = eq + 1; pos < entry_end; pos++) {
-			if (!isdigit((unsigned char)*pos))
-				goto error;
-			verbosity = verbosity * 10 + (*pos - '0');
-		}
+		int verbosity = eq[1] - '0';
 
 		if (parsed != NULL) {
 			parsed[parsed_count].pattern = strndup(entry, eq - entry);

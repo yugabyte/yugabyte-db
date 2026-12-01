@@ -107,7 +107,7 @@ DEFINE_RUNTIME_CONN_MGR_FLAG(string, log_vmodule, "",
     "Per-source-file overrides of ysql_conn_mgr_log_verbosity, as a comma-separated list of "
     "<pattern>=<verbosity>. A pattern is matched against the name of a Ysql Connection Manager "
     "source file without its extension, and may use the wildcards '*' and '?'. The first "
-    "matching entry wins. Example: 'frontend=3,yb_*=1'.");
+    "matching entry wins. A verbosity is a single digit, 0 to 9. Example: 'frontend=3,yb_*=1'.");
 
 DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_auth_msg_timeout, 15000,
     "Maximum time (in milliseconds) to wait for each startup & auth message from client. "
@@ -297,7 +297,6 @@ bool ValidateLogSettings(const char* flag_name, const std::string& value) {
 // Must accept exactly what yb_od_vlog_validate_vmodule() in Odyssey accepts: a value this lets
 // through and Odyssey rejects would fail its config reload.
 bool ValidateLogVmodule(const char* flag_name, const std::string& value) {
-  constexpr size_t kMaxVerbosityDigits = 9;
   const auto is_pattern_char = [](unsigned char c) {
     return std::isalnum(c) || c == '_' || c == '.' || c == '-' || c == '*' || c == '?';
   };
@@ -313,15 +312,12 @@ bool ValidateLogVmodule(const char* flag_name, const std::string& value) {
     const bool valid =
         eq != std::string::npos && eq > 0 &&
         std::all_of(entry.begin(), entry.begin() + eq, is_pattern_char) &&
-        entry.size() - eq - 1 >= 1 && entry.size() - eq - 1 <= kMaxVerbosityDigits &&
-        std::all_of(entry.begin() + eq + 1, entry.end(),
-                    [](unsigned char c) { return std::isdigit(c); });
+        entry.size() == eq + 2 && std::isdigit(static_cast<unsigned char>(entry[eq + 1]));
     if (!valid) {
       LOG_FLAG_VALIDATION_ERROR(flag_name, value)
           << "Invalid entry '" << entry << "'. Expected a comma-separated list of "
           << "<pattern>=<verbosity>, where a pattern may contain letters, digits, '_', '.', "
-          << "'-', '*' and '?', and a verbosity is a non-negative integer of at most "
-          << kMaxVerbosityDigits << " digits.";
+          << "'-', '*' and '?', and a verbosity is a single digit.";
       return false;
     }
   }
