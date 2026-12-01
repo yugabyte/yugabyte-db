@@ -506,17 +506,20 @@ class VectorLSMInsertTask :
 
   bool waited_for_free_tasks() const { return waited_for_free_tasks_; }
 
-  void Add(VectorIndexEntry<Vector>&& entry) {
+  // Returns the memory the entry takes while queued.
+  int64_t Add(VectorIndexEntry<Vector>&& entry) {
     entries_.push_back(std::move(entry));
+    const auto& added = entries_.back();
+    const int64_t bytes = sizeof(added) + added.vector.capacity() * sizeof(added.vector[0]) +
+                          added.payload.capacity();
+    queued_bytes_ += bytes;
+    return bytes;
   }
 
-  // Charges the added vectors to mem_tracker until the task is done.
-  void TrackMemory(const MemTrackerPtr& mem_tracker) {
-    int64_t bytes = 0;
-    for (const auto& entry : entries_) {
-      bytes += entry.vector.size() * sizeof(entry.vector[0]) + entry.payload.size();
-    }
-    consumption_ = ScopedTrackedConsumption(mem_tracker, bytes);
+  // Takes over the memory of the added entries, already consumed from mem_tracker, and releases it
+  // when the task is done.
+  void TakeQueuedMemory(const MemTrackerPtr& mem_tracker) {
+    consumption_ = ScopedTrackedConsumption(mem_tracker, queued_bytes_, AlreadyConsumed::kTrue);
   }
 
   void Run() override {
@@ -527,12 +530,15 @@ class VectorLSMInsertTask :
 
   void Done(const Status&) override {
     std::shared_ptr<InsertRegistry> registry;
+    // Released after the lock: a release can trigger a tcmalloc GC, while searches spin on mutex_.
+    ScopedTrackedConsumption consumption;
     {
       std::lock_guard lock(mutex_);
       index_ = nullptr;
       registry = std::move(registry_);
       entries_.clear();
-      consumption_ = ScopedTrackedConsumption();
+      consumption = std::move(consumption_);
+      queued_bytes_ = 0;
     }
 
     // We are not really interested in the status as it could indicate shutting down
@@ -585,6 +591,7 @@ class VectorLSMInsertTask :
   std::vector<VectorIndexEntry<Vector>> entries_;
   uint64_t epoch_ = 0;
   bool waited_for_free_tasks_ = false;
+  int64_t queued_bytes_ = 0;
   ScopedTrackedConsumption consumption_;
 };
 
@@ -1864,16 +1871,20 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
   size_t entries_per_task = ceil_div(entries.size(), num_tasks);
   auto tasks_it = tasks.begin();
   size_t index_in_task = 0;
+  int64_t queued_bytes = 0;
   for (auto& entry : entries) {
-    if (index_in_task++ >= entries_per_task) {
+    if (index_in_task == entries_per_task) {
       ++tasks_it;
       index_in_task = 0;
     }
-    tasks_it->Add(std::move(entry));
+    ++index_in_task;
+    queued_bytes += tasks_it->Add(std::move(entry));
   }
-  if (options_.insert_queue_mem_tracker) {
+  if (const auto& mem_tracker = options_.insert_queue_mem_tracker) {
+    // Consumed once for the batch, each task releases its part.
+    mem_tracker->Consume(queued_bytes);
     for (auto& task : tasks) {
-      task.TrackMemory(options_.insert_queue_mem_tracker);
+      task.TakeQueuedMemory(mem_tracker);
     }
   }
   insert_registry_->ExecuteTasks(tasks);
