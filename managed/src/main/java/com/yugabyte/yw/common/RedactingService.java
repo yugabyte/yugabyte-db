@@ -1474,14 +1474,20 @@ public class RedactingService {
     return false;
   }
 
-  /** The name followed by = or : (as in a flag or YAML), or by a quote (as in a JSON payload). */
+  /**
+   * The name used with a value: followed by = or : (a flag, YAML), by a quote, escaped or not
+   * (JSON, a Python dict), or as a command-line flag followed by more text. text is canonical, so
+   * -- is spelled __.
+   */
   private static boolean assigns(String text, String name) {
     for (int i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + 1)) {
       int j = i + name.length();
-      while (j < text.length() && Character.isWhitespace(text.charAt(j))) {
+      while (j < text.length()
+          && (Character.isWhitespace(text.charAt(j)) || text.charAt(j) == '\\')) {
         j++;
       }
-      if (j < text.length() && "=:\"".indexOf(text.charAt(j)) >= 0) {
+      if (j < text.length()
+          && ("=:\"'".indexOf(text.charAt(j)) >= 0 || text.startsWith("__", i - 2))) {
         return true;
       }
     }

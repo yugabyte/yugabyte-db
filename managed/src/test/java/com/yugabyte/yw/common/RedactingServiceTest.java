@@ -1478,6 +1478,10 @@ public class RedactingServiceTest {
     root.put("error", "Cannot apply host all all all ldap ldapbindpasswd=dummy-hba-4");
     root.put("message", "Invalid flag --ycql-ldap-bind-passwd=dummy-ycql-4");
     root.put("detail", "Bad record: ldap\"bind\"passwd=dummy-hba-7");
+    ArrayNode texts = root.putArray("texts");
+    texts.add("{\\\"ycql_ldap_bind_passwd\\\":\\\"dummy-ycql-6\\\"}");
+    texts.add("ran yb-tserver --ycql-ldap-bind-passwd dummy-ycql-7");
+    texts.add("{'key': 'ycql_ldap_bind_passwd', 'value': 'dummy-ycql-8'}");
     root.put("_redactedPayload", "{\"name\":\"ycql_ldap_bind_passwd\",\"new\":\"dummy-ycql-5\"}");
     return root;
   }
