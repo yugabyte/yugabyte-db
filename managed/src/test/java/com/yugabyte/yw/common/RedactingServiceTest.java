@@ -4,9 +4,12 @@ import static com.yugabyte.yw.common.RedactingService.SECRET_REPLACEMENT;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -15,6 +18,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jayway.jsonpath.JsonPath;
 import com.yugabyte.yw.commissioner.tasks.LdapUnivSync;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.LdapUnivSyncFormData;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -1433,13 +1437,157 @@ public class RedactingServiceTest {
     try (MockedStatic<RedactingService> service =
         Mockito.mockStatic(RedactingService.class, Mockito.CALLS_REAL_METHODS)) {
       service
-          .when(() -> RedactingService.redactAuditAdditionalDetails(any(), any(), any()))
+          .when(() -> RedactingService.redactAuditAdditionalDetailsOrThrow(any(), any(), any()))
           .thenThrow(new IllegalStateException());
       JsonNode out =
           RedactingService.filterSecretFields(
               root.deepCopy(), RedactionTarget.APIS, null, null, true);
       assertEquals(K8S_OVERRIDES_REDACTED, out.get("universeOverrides").asText());
       assertEquals(K8S_OVERRIDES_REDACTED, out.at("/azOverrides/az-1").asText());
+    }
+  }
+
+  // A response with each place an LDAP secret can sit, all spelled with a "dummy-" secret.
+  private ObjectNode ldapSecretsEverywhere() {
+    ObjectNode root = mapper.createObjectNode();
+    ObjectNode gflags = root.putObject("tserverGFlags");
+    gflags.put(
+        "ysql_hba_conf_csv",
+        "host all all 0.0.0.0/0 ldap ldapserver=ldap.example.com ldapbindpasswd=dummy-hba-1");
+    gflags.put("ycql-ldap-bind-passwd", "dummy-ycql-1");
+    gflags.put("max_log_size", "256");
+    gflags.put("undefok", "ycql_ldap_bind_passwd,max_log_size");
+    root.putObject("delta")
+        .putObject("ysql_hba_conf_csv")
+        .put("$oldValue", "host all all all ldap ldapbindpasswd=dummy-hba-2")
+        .put("$newValue", "host all all all ldap ldapbindpasswd=dummy-hba-3")
+        .put("$deltaType", "REPLACE");
+    ArrayNode tserver = root.putObject("gflags").putArray("tserver");
+    // The precise pass throws on the HBA change, so only the fallback reaches the next one.
+    tserver
+        .addObject()
+        .put("name", "ysql_hba_conf_csv")
+        .put("old", "host all all all ldap ldapbindpasswd=dummy-hba-5")
+        .put("new", "host all all all ldap ldapbindpasswd=dummy-hba-6");
+    tserver
+        .addObject()
+        .put("name", "ycql_ldap_bind_passwd")
+        .put("old", "dummy-ycql-2")
+        .put("new", "dummy-ycql-3");
+    tserver.addObject().put("name", "max_log_size").put("old", "256").put("new", "512");
+    root.put("error", "Cannot apply host all all all ldap ldapbindpasswd=dummy-hba-4");
+    root.put("message", "Invalid flag --ycql-ldap-bind-passwd=dummy-ycql-4");
+    root.put("_redactedPayload", "{\"name\":\"ycql_ldap_bind_passwd\",\"new\":\"dummy-ycql-5\"}");
+    return root;
+  }
+
+  @Test
+  public void testApiRedactionRedactsWholeValuesWhenItFails() {
+    try (MockedStatic<HbaConfRedactor> hba =
+        Mockito.mockStatic(HbaConfRedactor.class, Mockito.CALLS_REAL_METHODS)) {
+      hba.when(() -> HbaConfRedactor.redact(anyString())).thenThrow(new IllegalStateException());
+      JsonNode out =
+          RedactingService.filterSecretFields(
+              ldapSecretsEverywhere(), RedactionTarget.APIS, null, null, true);
+      assertFalse(out.toString(), out.toString().contains("dummy-"));
+      assertEquals(SECRET_REPLACEMENT, out.at("/tserverGFlags/ysql_hba_conf_csv").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/tserverGFlags/ycql-ldap-bind-passwd").asText());
+      assertEquals("256", out.at("/tserverGFlags/max_log_size").asText());
+      // Nothing restores a REDACTED undefok, so a bare mention of the name is kept.
+      assertEquals("ycql_ldap_bind_passwd,max_log_size", out.at("/tserverGFlags/undefok").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/delta/ysql_hba_conf_csv").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/1/old").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/1/new").asText());
+      assertEquals("ycql_ldap_bind_passwd", out.at("/gflags/tserver/1/name").asText());
+      assertEquals("512", out.at("/gflags/tserver/2/new").asText());
+      assertEquals(SECRET_REPLACEMENT, out.get("error").asText());
+      assertEquals(SECRET_REPLACEMENT, out.get("message").asText());
+      assertEquals(SECRET_REPLACEMENT, out.get("_redactedPayload").asText());
+    }
+  }
+
+  @Test
+  public void testApiRedactionFailsTheRequestWhenWholeValueRedactionFails() {
+    // Both the precise redaction and the whole-value fallback read gflag names through this.
+    try (MockedStatic<GFlagsUtil> gflags =
+        Mockito.mockStatic(GFlagsUtil.class, Mockito.CALLS_REAL_METHODS)) {
+      gflags
+          .when(() -> GFlagsUtil.canonicalGFlagName(anyString()))
+          .thenThrow(new IllegalStateException());
+      PlatformServiceException e =
+          assertThrows(
+              PlatformServiceException.class,
+              () ->
+                  RedactingService.filterSecretFields(
+                      ldapSecretsEverywhere(), RedactionTarget.APIS, null, null, true));
+      assertEquals(INTERNAL_SERVER_ERROR, e.getHttpStatus());
+      assertFalse(e.getMessage(), e.getMessage().contains("dummy-"));
+    }
+  }
+
+  @Test
+  public void testAuditAdditionalDetailsRedactsWholeValuesWhenItFails() {
+    ObjectNode details = mapper.createObjectNode();
+    details
+        .putObject("gflags")
+        .putArray("tserver")
+        .addObject()
+        .put("name", "ysql_hba_conf_csv")
+        .put("old", "host all all all ldap ldapbindpasswd=dummy-hba-1")
+        .put("new", "host all all all ldap ldapbindpasswd=dummy-hba-2");
+    try (MockedStatic<HbaConfRedactor> hba =
+        Mockito.mockStatic(HbaConfRedactor.class, Mockito.CALLS_REAL_METHODS)) {
+      hba.when(() -> HbaConfRedactor.redact(anyString())).thenThrow(new IllegalStateException());
+      JsonNode out = RedactingService.redactAuditAdditionalDetails(details, null, null);
+      assertFalse(out.toString(), out.toString().contains("dummy-"));
+      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/0/old").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/0/new").asText());
+    }
+  }
+
+  @Test
+  public void testApiWholeValueFallbackLeavesKubernetesOverridesToTheirRedactor() {
+    ObjectNode root = mapper.createObjectNode();
+    root.putObject("tserverGFlags")
+        .put("ysql_hba_conf_csv", "host all all all ldap ldapbindpasswd=dummy-hba-1");
+    String overrides =
+        "gflags:\n  tserver:\n    ysql_hba_conf_csv: host all all all ldap"
+            + " ldapbindpasswd=dummy-hba-ovr\n";
+    root.put("universeOverrides", overrides);
+    root.putObject("azOverrides").put("az-1", overrides);
+    // Only the gflag map's HBA value fails to redact; the overrides redact precisely.
+    try (MockedStatic<HbaConfRedactor> hba =
+        Mockito.mockStatic(HbaConfRedactor.class, Mockito.CALLS_REAL_METHODS)) {
+      hba.when(() -> HbaConfRedactor.redact(argThat(text -> text.contains("dummy-hba-1"))))
+          .thenThrow(new IllegalStateException());
+      JsonNode out =
+          RedactingService.filterSecretFields(root, RedactionTarget.APIS, null, null, true);
+      assertFalse(out.toString(), out.toString().contains("dummy-"));
+      assertEquals(SECRET_REPLACEMENT, out.at("/tserverGFlags/ysql_hba_conf_csv").asText());
+      // Whole REDACTED overrides could not be restored when sent back.
+      for (JsonNode redacted : List.of(out.get("universeOverrides"), out.at("/azOverrides/az-1"))) {
+        assertTrue(redacted.asText(), redacted.asText().contains("ldapbindpasswd=REDACTED"));
+      }
+    }
+  }
+
+  @Test
+  public void testAuditAdditionalDetailsNeverThrows() {
+    ObjectNode details = mapper.createObjectNode();
+    details
+        .putObject("gflags")
+        .putArray("tserver")
+        .addObject()
+        .put("name", "ysql_hba_conf_csv")
+        .put("old", "host all all all ldap ldapbindpasswd=dummy-hba-1");
+    // Both the precise redaction and the whole-value fallback read gflag names through this.
+    try (MockedStatic<GFlagsUtil> gflags =
+        Mockito.mockStatic(GFlagsUtil.class, Mockito.CALLS_REAL_METHODS)) {
+      gflags
+          .when(() -> GFlagsUtil.canonicalGFlagName(anyString()))
+          .thenThrow(new IllegalStateException());
+      JsonNode out = RedactingService.redactAuditAdditionalDetails(details, null, null);
+      assertFalse(out.toString(), out.toString().contains("dummy-"));
     }
   }
 }

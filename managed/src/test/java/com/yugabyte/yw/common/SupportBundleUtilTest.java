@@ -7,6 +7,8 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -43,6 +45,8 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.InjectMocks;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import play.libs.Json;
 
@@ -790,5 +794,24 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     String written = writeAndRead(podSpec);
     assertNoLdapSecrets(written);
     assertTrue(written, written.contains("image: quay.io/yugabyte/yugabyte:2.20.0.0-b1"));
+  }
+
+  @Test
+  public void testServerConfThatFailsRedactionIsWithheld() throws IOException {
+    Path conf = overriddenConfigTestDir.resolve("node-1/tserver/conf/server.conf");
+    Files.createDirectories(conf.getParent());
+    Files.write(conf, "--ycql_ldap_bind_passwd=dummy-ycql-pw\n".getBytes(StandardCharsets.UTF_8));
+    Customer customer = ModelFactory.testCustomer("rf", "redaction-fail-co");
+    Universe universe = ModelFactory.createUniverse("redaction-fail-universe", customer.getId());
+    try (MockedStatic<RedactingService> redactingService =
+        Mockito.mockStatic(RedactingService.class, Mockito.CALLS_REAL_METHODS)) {
+      redactingService
+          .when(() -> RedactingService.redactSensitiveInfoInString(anyString(), any(), any()))
+          .thenThrow(new IllegalStateException());
+      supportBundleUtil.redactSensitiveFilesInBundle(overriddenConfigTestDir.toString(), universe);
+    }
+    String content = new String(Files.readAllBytes(conf), StandardCharsets.UTF_8);
+    assertFalse(content, content.contains("dummy-"));
+    assertTrue(content, content.startsWith("Contents withheld"));
   }
 }
