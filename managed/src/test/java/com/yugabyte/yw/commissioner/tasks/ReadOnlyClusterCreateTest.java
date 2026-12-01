@@ -453,9 +453,12 @@ public class ReadOnlyClusterCreateTest extends UniverseModifyBaseTest {
         waitForTask(commissioner.submit(TaskType.ReadOnlyClusterCreate, taskParams));
     assertEquals(Success, taskInfo.getTaskState());
     Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
-    UUID readReplica = universe.getUniverseDetails().getReadOnlyClusters().get(0).uuid;
+    Cluster readReplica = universe.getUniverseDetails().getReadOnlyClusters().get(0);
     assertEquals(
-        sortedNodeNames(universe.getNodesInCluster(readReplica)), federatedNodeNames(taskInfo));
+        sortedNodeNames(universe.getNodesInCluster(readReplica.uuid)),
+        federatedNodeNames(taskInfo));
+    // Marked, so its provider's federation settings cannot change under its nodes.
+    assertTrue(readReplica.userIntent.isFederationConfigured());
   }
 
   @Test
