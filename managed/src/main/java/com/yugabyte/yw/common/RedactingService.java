@@ -324,7 +324,8 @@ public class RedactingService {
         } catch (Exception e) {
           log.error("Gflags sensitive data API redaction failed; redacting the whole values.", e);
           try {
-            redactSensitiveGFlagValuesWhole(afterJsonPath, LDAP_SECRET_GFLAGS);
+            redactSensitiveGFlagValuesWhole(
+                afterJsonPath, wholeValueFallbackGFlags(null, gFlagsValidation));
           } catch (RuntimeException e2) {
             log.error("Redacting the whole values failed too; failing the request.", e2);
             throw new PlatformServiceException(
@@ -1342,14 +1343,8 @@ public class RedactingService {
     } catch (Exception e) {
       log.error("Error while redacting audit additionalDetails; redacting the whole values.", e);
       try {
-        Set<String> names = new HashSet<>(LDAP_SECRET_GFLAGS);
-        try {
-          names.addAll(
-              getSensitiveGflagsForRedaction(getYbSoftwareVersion(universe), gFlagsValidation));
-        } catch (RuntimeException e2) {
-          log.warn("Could not load the release's sensitive gflags; using the LDAP ones.", e2);
-        }
-        redactSensitiveGFlagValuesWhole(jsonData, names);
+        redactSensitiveGFlagValuesWhole(
+            jsonData, wholeValueFallbackGFlags(getYbSoftwareVersion(universe), gFlagsValidation));
         redactKubernetesOverrides(jsonData);
         return jsonData;
       } catch (RuntimeException e2) {
@@ -1377,6 +1372,21 @@ public class RedactingService {
 
   private static final Set<String> LDAP_SECRET_GFLAGS =
       Set.of(YCQL_LDAP_BIND_PASSWD, GFlagsUtil.YSQL_HBA_CONF_CSV);
+
+  /**
+   * The gflags the precise redaction covers, so the fallback redacts no fewer. The gflags merge
+   * restores a whole REDACTED value of each of them.
+   */
+  private static Set<String> wholeValueFallbackGFlags(
+      String ybSoftwareVersion, GFlagsValidation gFlagsValidation) {
+    Set<String> names = new HashSet<>(LDAP_SECRET_GFLAGS);
+    try {
+      names.addAll(getSensitiveGflagsForRedaction(ybSoftwareVersion, gFlagsValidation));
+    } catch (RuntimeException e) {
+      log.warn("Could not load the release's sensitive gflags; using the LDAP ones.", e);
+    }
+    return names;
+  }
 
   /**
    * The fallback when the precise redaction of sensitive gflags throws. It replaces whole values

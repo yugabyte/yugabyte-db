@@ -781,15 +781,24 @@ public class SupportBundleUtil {
       try {
         if (Files.exists(targetFile)) {
           if (!skipUntar) {
-            File unZippedFile =
-                com.yugabyte.yw.common.utils.FileUtils.unGzip(
-                    new File(targetFile.toAbsolutePath().toString()),
-                    new File(bundlePath.toAbsolutePath().toString()));
-            Files.delete(targetFile);
-            com.yugabyte.yw.common.utils.FileUtils.unTar(
-                unZippedFile, new File(bundlePath.toAbsolutePath().toString()));
-            unZippedFile.delete();
-            redactSensitiveFilesInBundle(bundlePath.toAbsolutePath().toString(), universe);
+            File unZippedFile = null;
+            try {
+              unZippedFile =
+                  com.yugabyte.yw.common.utils.FileUtils.unGzip(
+                      new File(targetFile.toAbsolutePath().toString()),
+                      new File(bundlePath.toAbsolutePath().toString()));
+              Files.delete(targetFile);
+              com.yugabyte.yw.common.utils.FileUtils.unTar(
+                  unZippedFile, new File(bundlePath.toAbsolutePath().toString()));
+            } finally {
+              // A failed extraction leaves the archives and part of the files in the bundle: drop
+              // the archives, whose server.conf is unredacted, and redact what was extracted.
+              dropArchive(targetFile);
+              if (unZippedFile != null) {
+                dropArchive(unZippedFile.toPath());
+              }
+              redactSensitiveFilesInBundle(bundlePath.toAbsolutePath().toString(), universe);
+            }
           }
         } else {
           log.debug(
@@ -1182,6 +1191,15 @@ public class SupportBundleUtil {
       // The files after the failure point were never redacted: withhold every server.conf.
       log.error("Failed to redact the server.conf files in {}; withholding them.", bundlePath, e);
       withholdAllServerConfs(new File(bundlePath));
+    }
+  }
+
+  private static void dropArchive(Path archive) {
+    try {
+      Files.deleteIfExists(archive);
+    } catch (Exception e) {
+      log.error("Failed to delete {}; withholding it.", archive, e);
+      withholdFile(archive);
     }
   }
 

@@ -16,6 +16,7 @@ import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.controllers.handlers.UniverseInfoHandler;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.RuntimeConfigEntry;
@@ -23,7 +24,10 @@ import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.NodeDetails;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,8 +40,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
+import java.util.zip.GZIPOutputStream;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.time.DateUtils;
 import org.junit.After;
@@ -813,6 +821,62 @@ public class SupportBundleUtilTest extends FakeDBApplication {
     String content = new String(Files.readAllBytes(conf), StandardCharsets.UTF_8);
     assertFalse(content, content.contains("dummy-"));
     assertTrue(content, content.startsWith("Contents withheld"));
+  }
+
+  @Test
+  public void testFailedExtractionLeavesNoUnredactedServerConf() throws IOException {
+    // A tar whose second server.conf is cut short, so unTar throws after writing the first.
+    ByteArrayOutputStream tar = new ByteArrayOutputStream();
+    try (TarArchiveOutputStream out = new TarArchiveOutputStream(tar)) {
+      for (String name : List.of("master", "tserver")) {
+        byte[] conf = ("--ycql_ldap_bind_passwd=dummy-" + name + "-pw\n").getBytes();
+        TarArchiveEntry entry = new TarArchiveEntry("node-1/" + name + "/conf/server.conf");
+        entry.setSize(conf.length);
+        out.putArchiveEntry(entry);
+        out.write(conf);
+        out.closeArchiveEntry();
+      }
+    }
+    // Header and data of the first entry, then the second header and part of its data.
+    byte[] truncated = Arrays.copyOf(tar.toByteArray(), 512 * 3 + 20);
+    Path bundleDir = overriddenConfigTestDir.resolve("bundle");
+    Files.createDirectories(bundleDir);
+    Path archive = bundleDir.resolve("GFlags.tar.gz");
+    try (OutputStream gz = new GZIPOutputStream(Files.newOutputStream(archive))) {
+      gz.write(truncated);
+    }
+    Customer customer = ModelFactory.testCustomer("ex", "extract-fail-co");
+    Universe universe = ModelFactory.createUniverse("extract-fail-universe", customer.getId());
+    UniverseInfoHandler universeInfoHandler = Mockito.mock(UniverseInfoHandler.class);
+    when(universeInfoHandler.downloadNodeFile(any(), any(), any(), any(), any(), any()))
+        .thenReturn(archive);
+    try (MockedStatic<RedactingService> redactingService =
+        Mockito.mockStatic(RedactingService.class, Mockito.CALLS_REAL_METHODS)) {
+      redactingService
+          .when(() -> RedactingService.redactSensitiveInfoInString(anyString(), any(), any()))
+          .thenThrow(new IllegalStateException());
+      supportBundleUtil.batchWiseDownload(
+          universeInfoHandler,
+          customer,
+          universe,
+          bundleDir,
+          new NodeDetails(),
+          archive,
+          "/home/yugabyte",
+          List.of("master/conf/server.conf", "tserver/conf/server.conf"),
+          "GFlags",
+          false);
+    }
+    assertFalse(Files.exists(archive));
+    assertFalse(Files.exists(bundleDir.resolve("GFlags.tar")));
+    Path masterConf = bundleDir.resolve("node-1/master/conf/server.conf");
+    assertTrue(Files.exists(masterConf));
+    try (Stream<Path> files = Files.walk(bundleDir)) {
+      for (Path file : files.filter(Files::isRegularFile).toList()) {
+        String content = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+        assertFalse(file + ": " + content, content.contains("dummy-"));
+      }
+    }
   }
 
   @Test

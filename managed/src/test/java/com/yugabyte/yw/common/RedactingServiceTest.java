@@ -19,6 +19,7 @@ import com.jayway.jsonpath.JsonPath;
 import com.yugabyte.yw.commissioner.tasks.LdapUnivSync;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.forms.LdapUnivSyncFormData;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -1503,6 +1504,30 @@ public class RedactingServiceTest {
       assertEquals(SECRET_REPLACEMENT, out.get("error").asText());
       assertEquals(SECRET_REPLACEMENT, out.get("message").asText());
       assertEquals(SECRET_REPLACEMENT, out.get("_redactedPayload").asText());
+    }
+  }
+
+  @Test
+  public void testApiWholeValueFallbackCoversReleaseSensitiveGFlags() {
+    GFlagsValidation gFlagsValidation = Mockito.mock(GFlagsValidation.class);
+    Mockito.when(gFlagsValidation.getSensitiveJsonPathsForVersion(any()))
+        .thenReturn(Set.of("$..dummy_secret_flag"));
+    ObjectNode root = ldapSecretsEverywhere();
+    root.putObject("masterGFlags").put("dummy_secret_flag", "dummy-release-1");
+    ((ArrayNode) root.at("/gflags/tserver"))
+        .addObject()
+        .put("name", "dummy_secret_flag")
+        .put("old", "dummy-release-2")
+        .put("new", "dummy-release-3");
+    try (MockedStatic<HbaConfRedactor> hba =
+        Mockito.mockStatic(HbaConfRedactor.class, Mockito.CALLS_REAL_METHODS)) {
+      hba.when(() -> HbaConfRedactor.redact(anyString())).thenThrow(new IllegalStateException());
+      JsonNode out =
+          RedactingService.filterSecretFields(
+              root, RedactionTarget.APIS, null, gFlagsValidation, true);
+      assertFalse(out.toString(), out.toString().contains("dummy-"));
+      assertEquals(SECRET_REPLACEMENT, out.at("/masterGFlags/dummy_secret_flag").asText());
+      assertEquals(SECRET_REPLACEMENT, out.at("/gflags/tserver/3/new").asText());
     }
   }
 
