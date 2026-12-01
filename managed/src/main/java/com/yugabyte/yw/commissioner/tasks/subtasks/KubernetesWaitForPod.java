@@ -15,8 +15,10 @@ import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.AbstractTaskParams;
 import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodCondition;
@@ -57,10 +59,7 @@ public class KubernetesWaitForPod extends AbstractTaskBase {
     return super.getName() + "(" + taskParams().namespace + "/" + taskParams().podName + ")";
   }
 
-  // Number of iterations to wait for the pod to come up.
-  private static final int MAX_ITERS = 10;
-
-  // Time to sleep on each iteration of the pod to come up.
+  // Time to sleep between polls of the pod.
   private static final int SLEEP_TIME = 10;
 
   public static class Params extends AbstractTaskParams {
@@ -85,24 +84,27 @@ public class KubernetesWaitForPod extends AbstractTaskBase {
     // TODO: add checks for the shell process handler return values.
     switch (taskParams().commandType) {
       case WAIT_FOR_POD:
-        int iters = 0;
-        boolean podReady;
-        do {
+        Duration timeout =
+            confGetter.getConfForScope(
+                Universe.getOrBadRequest(taskParams().universeUUID),
+                UniverseConfKeys.k8sWaitForPodTimeout);
+        // Poll at 0, SLEEP_TIME, ... up to the timeout, so the last poll lands on the deadline.
+        boolean podReady = false;
+        for (long i = 0; i <= timeout.getSeconds() / SLEEP_TIME && !podReady; i++) {
+          if (i > 0) {
+            waitFor(Duration.ofSeconds(getSleepMultiplier() * SLEEP_TIME));
+          }
           try {
             podReady = isPodReady();
           } catch (Exception e) {
             LOG.info("Exception occurred (ignored) while waiting for pod: {}", e.getMessage());
-            podReady = false;
           }
-          iters++;
-          if (podReady) {
-            break;
-          }
-
-          waitFor(Duration.ofSeconds(getSleepMultiplier() * SLEEP_TIME));
-        } while ((!podReady) && (iters < MAX_ITERS));
+        }
         if (!podReady) {
-          throw new RuntimeException("Pod " + taskParams().podName + " creation taking too long.");
+          throw new RuntimeException(
+              String.format(
+                  "Pod %s creation taking too long (not ready after %d s).",
+                  taskParams().podName, timeout.getSeconds()));
         }
         break;
     }
