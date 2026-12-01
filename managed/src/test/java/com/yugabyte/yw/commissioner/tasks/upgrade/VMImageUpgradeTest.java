@@ -1536,6 +1536,42 @@ public class VMImageUpgradeTest extends UpgradeTaskTest {
   }
 
   @Test
+  public void testVMImageUpgradeReappliesFederatedIam() {
+    // One node is already on the target image, as after an earlier attempt re-imaged it.
+    String reimaged = defaultUniverse.getNodes().iterator().next().nodeName;
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getNode(reimaged).machineImage = "region-1-yb-image");
+    defaultUniverse = enableFederatedIam(defaultUniverse);
+    ImageBundleDetails ibDetails = new ImageBundleDetails();
+    ibDetails.setArch(Architecture.x86_64);
+    ImageBundleDetails.BundleInfo bundleInfo = new ImageBundleDetails.BundleInfo();
+    bundleInfo.setYbImage("region-1-yb-image");
+    ibDetails.setRegions(ImmutableMap.of("region-1", bundleInfo));
+    ImageBundle bundle = ImageBundle.create(defaultProvider, "ib-1", ibDetails, true);
+    VMImageUpgradeParams taskParams = new VMImageUpgradeParams();
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.machineImages = null;
+    taskParams.imageBundleUUID = bundle.getUuid();
+    for (AvailabilityZone az : Arrays.asList(az1, az2, az3)) {
+      when(mockNodeManager.nodeCommand(
+              eq(NodeCommandType.Create_Root_Volumes),
+              argThat(new CreateRootVolumesMatcher(az.getUuid()))))
+          .thenReturn(
+              ShellResponse.create(
+                  0,
+                  String.format(
+                      "{\"boot_disks_per_zone\":[\"root-volume-%s\"], "
+                          + "\"root_device_name\":\"/dev/sda1\"}",
+                      az.getCode())));
+    }
+    TaskInfo taskInfo = submitTask(taskParams, defaultUniverse.getVersion());
+    assertEquals(Success, taskInfo.getTaskState());
+    // Every node gets it again, including the one this run skipped for being on the image.
+    assertEquals(sortedNodeNames(defaultUniverse.getNodes()), federatedNodeNames(taskInfo));
+  }
+
+  @Test
   public void testVMImageUpgradeWithCapacityReservationAws() {
     factory
         .globalRuntimeConf()
