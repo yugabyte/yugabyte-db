@@ -88,17 +88,17 @@ The allowed values for the parallel and buffer settings depend on the vCPU count
 
 **Backups**
 
-| Setting | What it limits | Default | Allowed values |
-| :------ | :------------- | :------ | :------------- |
-| Number of parallel uploads per node | How many uploads run at the same time on each node | 2 | 1 through vCPU count + 1 |
-| Number of buffers per upload per node | How many buffers each upload keeps in its pool while it reads data from disk and sends it to backup storage | Half the rounded vCPU count, rounded down, plus 1 | 1 through vCPU count + 1 |
+| Setting | What it limits | Allowed values |
+| :------ | :------------- | :------------- |
+| Number of parallel uploads per node | How many uploads run at the same time on each node | 1 to vCPU count + 1<br>Default is 2 |
+| Number of buffers per upload per node | How many buffers each upload keeps in its pool while it reads data from disk and sends it to backup storage | 1 to vCPU count + 1<br>Default is half the rounded vCPU count, rounded down, + 1 |
 
 **Restores**
 
-| Setting | What it limits | Default | Allowed values |
-| :------ | :------------- | :------ | :------------- |
-| Number of parallel downloads per node | How many downloads run at the same time on each node | 2 | 1 through vCPU count + 1 |
-| Number of buffers per download per node | How many buffers each download keeps in its pool while it receives data and writes it to disk | Half the rounded vCPU count, rounded down, plus 1 | 1 through vCPU count + 1 |
+| Setting | What it limits | Allowed values |
+| :------ | :------------- | :------------- |
+| Number of parallel downloads per node | How many downloads run at the same time on each node | 1 to vCPU count + 1<br>Default is 2 |
+| Number of buffers per download per node | How many buffers each download keeps in its pool while it receives data and writes it to disk | 1 to vCPU count + 1<br>Default is half the rounded vCPU count, rounded down, + 1 |
 
 Raise the parallel and buffer values when a backup or restore needs to finish sooner and the nodes have CPU, memory, disk, and network to spare. Lower them when backup and restore operations share the disks with a live workload. Incremental backups make this more relevant, because the operations run often.
 
