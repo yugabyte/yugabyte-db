@@ -259,16 +259,20 @@ When using YSQL Connection Manager, sticky connections can form in the following
 - Creating TEMP tables.
 - Declaring a CURSOR using the WITH HOLD attribute.
 - Using a PREPARE query (not to be confused with protocol-level preparation of statements).
+- Running [LISTEN](../../../api/ysql/the-sql-language/statements/cmd_listen_notify/).
+- Calling the `hll_set_max_sparse()` function of the `hll` extension.
+- Calling the `hll_set_defaults()` function of the `hll` extension (v2025.2.10.0 and later).
 - Superuser connections; if you want superuser connections to not be sticky, set the `ysql_conn_mgr_superuser_sticky` flag to false.
 - Using a SEQUENCE with `ysql_conn_mgr_sequence_support_mode` set to `session`. (Other values for this flag provide lesser support without stickiness.)
 - Replication connections.
-- Setting the following configuration parameters during the session:
+- Setting the following configuration parameters during the session or in the connection's startup parameters:
   - `session_authorization`
   - `role`
   - `default_tablespace`
   - `temp_tablespaces`
   - Any string-type variables of extensions
   - `yb_read_after_commit_visibility`
+  - `default_table_access_method` and `default_text_search_config` (v2025.2.10.0 and later)
 
 ## ALTER ROLE SET and ALTER DATABASE SET commands
 
@@ -306,9 +310,11 @@ Independent of the adoption strategy, the `ysql_conn_mgr_alter_guc_stale_backend
 - With `ysql_conn_mgr_sequence_support_mode` set to `pooled_with_curval_lastval`, after your queries move to a different backend, `currval` and `lastval` fail with a "not yet defined in this session" error, even if you called `nextval` earlier in the session. {{<issue 36294>}}
 - If `ysql_conn_mgr_sequence_support_mode` is set to `pooled_with_currval_lastval` (the spelling used in some release notes), YSQL Connection Manager behaves as with `pooled_with_curval_lastval`, except that on a backend that hasn't called `nextval`, `currval` returns the sequence's start value and `lastval` returns 0 instead of failing. {{<issue 36297>}}
 - With `ysql_conn_mgr_sequence_support_mode` set to `pooled_without_curval_lastval` or `pooled_with_curval_lastval` and `ysql_sequence_cache_method` set to `connection`, `nextval` can return values from a range that a backend cached before the sequence was reset by `setval`, ALTER SEQUENCE ... RESTART, or TRUNCATE ... RESTART IDENTITY, even in the session that made the change. {{<issue 36296>}}
-- With `ysql_conn_mgr_sequence_support_mode` set to `session`, the connection doesn't become sticky when `nextval` is called in a transaction that rolls back, or, with `ysql_sequence_cache_method` set to `connection`, when `nextval` returns a value from a range that the backend cached for an earlier session. A later `currval` or `lastval` in the same session can then run on a different backend and fail with a "not yet defined in this session" error, and the session's `nextval` values can go backwards. {{<issue 36295>}}
+- Before v2025.2.9.0, with `ysql_conn_mgr_sequence_support_mode` set to `session`, the connection doesn't become sticky when `nextval` is called in a transaction that rolls back, or, with `ysql_sequence_cache_method` set to `connection`, when `nextval` returns a value from a range that the backend cached for an earlier session. A later `currval` or `lastval` in the same session can then run on a different backend and fail with a "not yet defined in this session" error, and the session's `nextval` values can go backwards. {{<issue 36295>}}
 - YSQL Connection Manager does not yet support IPv6 connections. {{<issue 24765>}}
 - Currently, [auth-method](../../../secure/authentication/host-based-authentication/#auth-method) `cert` is not supported for host-based authentication. {{<issue 20658>}}
+- For clients connected through YSQL Connection Manager, `pg_stat_ssl` shows `ssl` as `false` and `version`, `cipher`, `bits`, `client_dn`, `client_serial`, and `issuer_dn` as `NULL`, even when the client connects using TLS. {{<issue 32704>}}
+- For clients connected through YSQL Connection Manager, the [sslinfo](https://www.postgresql.org/docs/15/sslinfo.html) extension functions report no TLS and no client certificate, even when the client connects using TLS. `ssl_is_used()` and `ssl_client_cert_present()` return false; `ssl_version()`, `ssl_cipher()`, `ssl_client_serial()`, `ssl_client_dn()`, `ssl_issuer_dn()`, `ssl_client_dn_field()`, and `ssl_issuer_field()` return null; and `ssl_extension_info()` returns no rows. Don't use these functions in row-level security policies, audit triggers, or other access checks when Connection Manager is enabled. {{<issue 32704>}}
 - Using auth-backends (`ysql_conn_mgr_use_auth_backend=true`) to authenticate client connections can result in higher connection acquisition latencies. The default is `false` (authentication passthrough). Contact {{% support-general %}} before attempting to change `ysql_conn_mgr_use_auth_backend`. {{<issue 25313>}}
 - Unix socket connections to YSQL Connection Manager are not supported. {{<issue 20048>}}
 - Connection manager is not supported or included in the MacOS YugabyteDB releases, and there are currently no plans to support it.
