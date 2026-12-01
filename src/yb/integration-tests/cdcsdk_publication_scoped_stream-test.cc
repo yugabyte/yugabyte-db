@@ -35,6 +35,7 @@
 #include "yb/util/test_thread_holder.h"
 
 DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
+DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_int32(ysql_transaction_bg_task_wait_ms);
@@ -613,7 +614,8 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableTimedOut) {
 }
 
 // With the tserver's commit report off, only the master's poll of the transaction can resolve the
-// DDL: it must find the commit, keep the added table and unlock the publication.
+// DDL: it must find the commit, keep the added table and unlock the publication. A failing catalog
+// check must not end the poll: it is retried until it succeeds.
 TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
@@ -629,10 +631,21 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableCommitFoundByPoller) {
       "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
       test_namespace_name, "pgoutput", "pub1"));
 
-  // From here on only the poller can resolve a publication DDL, and only it logs this line.
+  // From here on only the poller can resolve a publication DDL, and only it logs this line. Its
+  // catalog check fails until the thread below lets it succeed.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check) = true;
+  StringWaiterLogSink check_failed("Catalog check of publication DDL");
   StringWaiterLogSink poller_found_commit("committed according to the catalog");
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&check_failed] {
+    ASSERT_OK(check_failed.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+    // Let a few more checks fail.
+    SleepFor(MonoDelta::FromSeconds(3));
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_fail_publication_ddl_catalog_check) = false;
+  });
   ASSERT_OK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test2"));
+  thread_holder.JoinAll();
   ASSERT_OK(poller_found_commit.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
 
   // The poller's resolution deleted the record, so pub1 takes the next DDL.
