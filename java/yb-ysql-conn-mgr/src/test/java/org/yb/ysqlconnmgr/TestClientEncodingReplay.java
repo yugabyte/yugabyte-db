@@ -207,4 +207,31 @@ public class TestClientEncodingReplay extends BaseYsqlConnMgr {
       }
     }
   }
+
+  // TimeZone is GUC_REPORT and, unlike session_authorization, ConnMgr stores and replays it. A
+  // POSIX zone with a non-ASCII abbreviation reaches the LATIN1 client once, in LATIN1, and the
+  // server-encoded value ConnMgr stored replays onto the next backend.
+  @Test
+  public void testNonAsciiTimeZoneReplayedForLatin1Client() throws Exception {
+    String db = createDatabase();
+    String zone = "<ÉST>5";
+    try (WireConn client = connect(db, "LATIN1")) {
+      PipelineResult result = client.createPipeline(LATIN1)
+          .query("SET TimeZone = '" + zone + "'")
+          .run();
+      List<String> reported = new ArrayList<>();
+      for (Pair<String, String> status : result.parameterStatuses()) {
+        if (status.getFirst().equals("TimeZone")) {
+          reported.add(status.getSecond());
+        }
+      }
+      assertEquals(Arrays.asList(zone), reported);
+      try (WireConn holder = pinCurrentBackend(db, client)) {
+        client.createPipeline(LATIN1)
+            .query("SHOW TimeZone").row(zone)
+            .query("SHOW client_encoding").row("LATIN1")
+            .run();
+      }
+    }
+  }
 }
