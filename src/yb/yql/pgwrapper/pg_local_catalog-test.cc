@@ -1740,7 +1740,7 @@ class MatchingLogSink : public google::LogSink {
 // from a follower source does.
 Result<std::string> BeginSession(
     MiniCluster& cluster, master::MiniMaster& master, bool for_copy,
-    MonoDelta timeout = MonoDelta::FromSeconds(30 * kTimeMultiplier),
+    MonoDelta timeout = MonoDelta::FromSeconds(30) * kTimeMultiplier,
     master::MiniMaster* leader = nullptr,
     const std::string& requestor_uuid = "local_catalog_test_requestor") {
   tserver::RemoteBootstrapServiceProxy proxy(&cluster.proxy_cache(), master.bound_rpc_addr());
@@ -1805,7 +1805,7 @@ class PgLocalCatalogCopyTest : public PgLocalCatalogPushTest {
 
   Status WaitForCopyState(
       CopyState state, size_t ts_idx = kCopyTsIndex,
-      MonoDelta timeout = MonoDelta::FromSeconds(120 * kTimeMultiplier)) {
+      MonoDelta timeout = MonoDelta::FromSeconds(120) * kTimeMultiplier) {
     return WaitFor(
         [this, state, ts_idx] { return Copy(ts_idx).state() == state; }, timeout,
         Format("Copy on tserver $0 in state $1", ts_idx, state));
