@@ -8,6 +8,7 @@ import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -338,6 +339,58 @@ public class ReadOnlyClusterCreateTest extends UniverseModifyBaseTest {
                 "az-1",
                 rrInstanceType),
             Arrays.asList("host-readonly1-n1", "host-readonly1-n2")));
+  }
+
+  private UniverseConfigureTaskParams readReplicaParams() {
+    UniverseConfigureTaskParams taskParams = new UniverseConfigureTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.currentClusterType = ClusterType.ASYNC;
+    UserIntent userIntent = new UserIntent();
+    Region region = Region.create(defaultProvider, "region-2", "Region 2", "yb-image-1");
+    AvailabilityZone.createOrThrow(region, "az-2", "AZ 2", "subnet-2");
+    userIntent.numNodes = 1;
+    userIntent.replicationFactor = 1;
+    userIntent.ybSoftwareVersion = "yb-version";
+    userIntent.regionList = ImmutableList.of(region.getUuid());
+    userIntent.universeName = defaultUniverse.getName();
+    TestUtils.initUserIntent(
+        userIntent,
+        defaultProvider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "demo-access");
+    taskParams.clusters.add(defaultUniverse.getUniverseDetails().getPrimaryCluster());
+    Cluster asyncCluster = new Cluster(ClusterType.ASYNC, userIntent);
+    taskParams.clusters.add(asyncCluster);
+    taskParams.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
+    PlacementInfoUtil.updateUniverseDefinition(
+        taskParams, defaultCustomer.getId(), asyncCluster.uuid);
+    int iter = 1;
+    for (NodeDetails node : taskParams.nodeDetailsSet) {
+      node.cloudInfo.private_ip = "10.9.22." + iter;
+      node.tserverRpcPort = 3333;
+      iter++;
+    }
+    return taskParams;
+  }
+
+  @Test
+  public void testCreateReadReplicaOnFederatedUniverseConfiguresItsNodes()
+      throws InterruptedException {
+    defaultUniverse = enableFederatedIam(defaultUniverse);
+    UniverseConfigureTaskParams taskParams = readReplicaParams();
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.creatingUser = defaultUser;
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.ReadOnlyClusterCreate, taskParams));
+    assertEquals(Success, taskInfo.getTaskState());
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    Cluster readReplica = universe.getUniverseDetails().getReadOnlyClusters().get(0);
+    assertEquals(
+        sortedNodeNames(universe.getNodesInCluster(readReplica.uuid)),
+        federatedNodeNames(taskInfo));
+    // Marked, so its provider's federation settings cannot change under its nodes.
+    assertTrue(readReplica.userIntent.isFederationConfigured());
   }
 
   @Test
