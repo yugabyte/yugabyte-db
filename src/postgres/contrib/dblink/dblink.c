@@ -377,6 +377,7 @@ dblink_connect(PG_FUNCTION_ARGS)
 		pconn->conn = conn;
 	}
 
+	/* YB: the connection lives in backend memory, so make it sticky */
 	if (YbIsClientYsqlConnMgr())
 		yb_ysql_conn_mgr_sticky_nontxn_object = true;
 
