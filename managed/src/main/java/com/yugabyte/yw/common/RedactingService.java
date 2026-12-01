@@ -81,7 +81,6 @@ public class RedactingService {
 
   private static final String YCQL_LDAP_BIND_PASSWD = "ycql_ldap_bind_passwd";
   private static final String YCQL_LDAP_BIND_PASSWD_PATH = "$.." + YCQL_LDAP_BIND_PASSWD;
-  private static final String KEY_LDAPBINDPASSWD = "ldapbindpasswd";
 
   public static final List<String> SECRET_QUERY_PARAMS_FOR_LOGS =
       ImmutableList.of(/* SAS Token */ "sig");
@@ -324,8 +323,8 @@ public class RedactingService {
         } catch (Exception e) {
           log.error("Gflags sensitive data API redaction failed; redacting the whole values.", e);
           try {
-            // API callers pass no GFlagsValidation, so the precise pass covers only these too.
-            redactSensitiveGFlagValuesWhole(afterJsonPath, LDAP_SECRET_GFLAGS);
+            redactSensitiveGFlagValuesWhole(
+                afterJsonPath, wholeValueFallbackGFlags(null, gFlagsValidation));
           } catch (RuntimeException e2) {
             log.error("Redacting the whole values failed too; failing the request.", e2);
             throw new PlatformServiceException(
@@ -1373,7 +1372,7 @@ public class RedactingService {
   private static final Set<String> LDAP_SECRET_GFLAGS =
       Set.of(YCQL_LDAP_BIND_PASSWD, GFlagsUtil.YSQL_HBA_CONF_CSV);
 
-  /** The gflags the precise audit redaction covers, so its fallback redacts no fewer. */
+  /** The gflags the precise redaction covers, so the fallback redacts no fewer. */
   private static Set<String> wholeValueFallbackGFlags(
       String ybSoftwareVersion, GFlagsValidation gFlagsValidation) {
     Set<String> names = new HashSet<>(LDAP_SECRET_GFLAGS);
@@ -1389,10 +1388,11 @@ public class RedactingService {
    * The fallback when the precise redaction of sensitive gflags throws. It replaces with REDACTED,
    * whether the gflag names are spelled with dashes or underscores: the value of a field named
    * after one of the gflags (a state transition delta entry becomes REDACTED whole), the old, new
-   * and default values of an audit gflag change, and any other text that assigns ldapbindpasswd or
-   * one of the names. Writes restore a whole REDACTED value of a sensitive gflag from the stored
-   * one (GFlagsUtil.mergeSensitiveGFlags). It skips Kubernetes overrides: callers run
-   * redactKubernetesOverrides after it, whose output KubernetesOverridesRedactor.restore accepts.
+   * and default values of an audit gflag change, any other text that may hold an ldapbindpasswd,
+   * and text that assigns one of the names. Writes restore a whole REDACTED value of a sensitive
+   * gflag from the stored one (GFlagsUtil.mergeSensitiveGFlags). It skips Kubernetes overrides:
+   * callers run redactKubernetesOverrides after it, whose output
+   * KubernetesOverridesRedactor.restore accepts.
    */
   @VisibleForTesting
   static void redactSensitiveGFlagValuesWhole(JsonNode node, Set<String> gflagNames) {
@@ -1403,7 +1403,7 @@ public class RedactingService {
       ArrayNode array = (ArrayNode) node;
       for (int i = 0; i < array.size(); i++) {
         JsonNode element = array.get(i);
-        if (mentionsSecret(element, gflagNames)) {
+        if (assignsSecret(element, gflagNames)) {
           array.set(i, TextNode.valueOf(SECRET_REPLACEMENT));
         } else {
           redactSensitiveGFlagValuesWhole(element, gflagNames);
@@ -1428,7 +1428,7 @@ public class RedactingService {
       }
       if (gflagNames.contains(GFlagsUtil.canonicalGFlagName(fieldName))
           || (secretChange && GFLAG_CHANGE_FIELDS.contains(fieldName))
-          || mentionsSecret(value, gflagNames)) {
+          || assignsSecret(value, gflagNames)) {
         object.put(fieldName, SECRET_REPLACEMENT);
       } else {
         redactSensitiveGFlagValuesWhole(value, gflagNames);
@@ -1453,20 +1453,19 @@ public class RedactingService {
   }
 
   /**
-   * Text that assigns ldapbindpasswd or one of the gflag names: an error message or a
-   * _redactedPayload can carry the value next to the name. ldapbindpasswd must be one word, without
-   * the quotes Postgres allows inside a key. A bare mention, such as the name of an audit gflag
-   * change or an undefok list, is kept: the merge restores only the sensitive gflags, so a whole
-   * REDACTED value of any other gflag would be applied as sent.
+   * Text that may hold an ldapbindpasswd, or assigns one of the gflag names: an error message or a
+   * _redactedPayload can carry the value next to the name. A bare mention of a gflag name, such as
+   * the name of an audit gflag change or an undefok list, is kept: the merge restores only the
+   * sensitive gflags, so a whole REDACTED value of any other gflag would be applied as sent.
    */
-  private static boolean mentionsSecret(JsonNode value, Set<String> gflagNames) {
+  private static boolean assignsSecret(JsonNode value, Set<String> gflagNames) {
     if (value == null || !value.isTextual()) {
       return false;
     }
-    String text = GFlagsUtil.canonicalGFlagName(value.asText().toLowerCase(Locale.ROOT));
-    if (assigns(text, KEY_LDAPBINDPASSWD)) {
+    if (HbaConfRedactor.mentionsLdapBindPasswd(value.asText())) {
       return true;
     }
+    String text = GFlagsUtil.canonicalGFlagName(value.asText().toLowerCase(Locale.ROOT));
     for (String name : gflagNames) {
       if (assigns(text, name)) {
         return true;

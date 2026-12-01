@@ -1477,6 +1477,7 @@ public class RedactingServiceTest {
     tserver.addObject().put("name", "max_log_size").put("old", "256").put("new", "512");
     root.put("error", "Cannot apply host all all all ldap ldapbindpasswd=dummy-hba-4");
     root.put("message", "Invalid flag --ycql-ldap-bind-passwd=dummy-ycql-4");
+    root.put("detail", "Bad record: ldap\"bind\"passwd=dummy-hba-7");
     root.put("_redactedPayload", "{\"name\":\"ycql_ldap_bind_passwd\",\"new\":\"dummy-ycql-5\"}");
     return root;
   }
@@ -1502,6 +1503,7 @@ public class RedactingServiceTest {
       assertEquals("512", out.at("/gflags/tserver/2/new").asText());
       assertEquals(SECRET_REPLACEMENT, out.get("error").asText());
       assertEquals(SECRET_REPLACEMENT, out.get("message").asText());
+      assertEquals(SECRET_REPLACEMENT, out.get("detail").asText());
       assertEquals(SECRET_REPLACEMENT, out.get("_redactedPayload").asText());
     }
   }

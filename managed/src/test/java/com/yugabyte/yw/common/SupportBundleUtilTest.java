@@ -725,7 +725,8 @@ public class SupportBundleUtilTest extends FakeDBApplication {
       assertFalse(supportBundleUtil.writeKubectlOutputToFile("ycql_ldap_bind_passwd: s\n", path));
     }
     assertEquals(
-        "Output withheld: redaction failed, see the YBA log.\n", Files.readString(Paths.get(path)));
+        "Contents withheld: redaction failed, see the YBA log.\n",
+        Files.readString(Paths.get(path)));
   }
 
   @Test

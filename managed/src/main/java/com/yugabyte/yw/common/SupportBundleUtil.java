@@ -628,7 +628,7 @@ public class SupportBundleUtil {
     } catch (RuntimeException e) {
       log.error(
           "Failed to redact the output for {}; leaving it out of the bundle.", localFilePath, e);
-      write("Output withheld: redaction failed, see the YBA log.\n", localFilePath, false);
+      withholdFile(Paths.get(localFilePath));
       return false;
     }
     return write(redacted, localFilePath, false);
@@ -1213,15 +1213,16 @@ public class SupportBundleUtil {
   /** Replaces a file that could not be redacted, or deletes it if that fails too. */
   private static void withholdFile(Path filePath) {
     try {
-      Files.write(
-          filePath,
-          "Contents withheld: redaction failed, see the YBA log.\n"
-              .getBytes(StandardCharsets.UTF_8));
+      FileUtils.writeStringToFile(
+          filePath.toFile(),
+          "Contents withheld: redaction failed, see the YBA log.\n",
+          StandardCharsets.UTF_8);
     } catch (Exception e) {
+      log.error("Failed to withhold {}; deleting it.", filePath, e);
       try {
         Files.deleteIfExists(filePath);
       } catch (Exception e2) {
-        log.error("Failed to withhold or delete unredacted file {}", filePath, e2);
+        log.error("Failed to delete unredacted file {}", filePath, e2);
       }
     }
   }
