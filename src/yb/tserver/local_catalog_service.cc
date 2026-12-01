@@ -17,6 +17,8 @@
 
 #include "yb/rpc/rpc_context.h"
 
+#include "yb/tserver/local_catalog_copy.h"
+
 #include "yb/util/flags.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/monotime.h"
@@ -45,8 +47,9 @@ DEFINE_test_flag(int32, local_catalog_push_reseed_answer_delay_ms, 0,
 
 namespace yb::tserver {
 
-LocalCatalogServiceImpl::LocalCatalogServiceImpl(const scoped_refptr<MetricEntity>& metric_entity)
-    : LocalCatalogServiceIf(metric_entity) {}
+LocalCatalogServiceImpl::LocalCatalogServiceImpl(
+    const scoped_refptr<MetricEntity>& metric_entity, LocalCatalogCopy* copy)
+    : LocalCatalogServiceIf(metric_entity), copy_(copy) {}
 
 void LocalCatalogServiceImpl::PushCatalogChanges(
     const PushCatalogChangesRequestPB* req, PushCatalogChangesResponsePB* resp,
@@ -63,6 +66,15 @@ void LocalCatalogServiceImpl::PushCatalogChanges(
     return;
   }
   if (!FLAGS_TEST_local_catalog_record_pushes) {
+    if (copy_) {
+      auto status = copy_->HandlePush(*req, resp);
+      if (!status.ok()) {
+        context.RespondFailure(status);
+        return;
+      }
+      context.RespondSuccess();
+      return;
+    }
     resp->set_code(PushCatalogChangesResponsePB::NO_COPY);
     context.RespondSuccess();
     return;

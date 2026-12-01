@@ -13,6 +13,8 @@
 
 #include "yb/tablet/tablet_snapshots.h"
 
+#include <algorithm>
+#include <optional>
 #include <set>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -55,7 +57,9 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/stol_utils.h"
+#include "yb/util/unique_lock.h"
 
 using std::string;
 
@@ -152,6 +156,23 @@ DEFINE_test_flag(bool, skip_vector_index_stamp_after_restore_reopen, false,
 namespace yb::tablet {
 
 namespace {
+
+// Counts a snapshot op from before it waits for the checkpoint lock until after it releases it.
+// Copy checkpoints are refused while the count is non-zero, so the op waits for at most the copy
+// checkpoint that already holds the lock.
+class SnapshotOpWaitingScope {
+ public:
+  explicit SnapshotOpWaitingScope(std::atomic<size_t>* count) : count_(count) {
+    count_->fetch_add(1, std::memory_order_acq_rel);
+  }
+  ~SnapshotOpWaitingScope() { count_->fetch_sub(1, std::memory_order_acq_rel); }
+
+  SnapshotOpWaitingScope(const SnapshotOpWaitingScope&) = delete;
+  void operator=(const SnapshotOpWaitingScope&) = delete;
+
+ private:
+  std::atomic<size_t>* const count_;
+};
 
 const std::string kTempSnapshotDirSuffix = ".tmp";
 const std::string kDeletedSnapshotDirSuffix = ".deleted.tmp";
@@ -507,7 +528,10 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
   // Note: checkpoint::CreateCheckpoint() calls DisableFileDeletions()/EnableFileDeletions()
   //       for the RocksDB object.
-  s = CreateCheckpoint(tmp_snapshot_dir);
+  {
+    SnapshotOpWaitingScope waiting(&snapshot_creations_waiting_);
+    s = CreateCheckpoint(tmp_snapshot_dir);
+  }
   if (PREDICT_FALSE(!s.ok())) {
     LOG_WITH_PREFIX(WARNING) << "Cannot create RocksDB checkpoint: " << s;
     return s.CloneAndPrepend("Cannot create RocksDB checkpoint");
@@ -979,6 +1003,7 @@ TabletSnapshots::TombstoneState TabletSnapshots::TryTombstoneSnapshotDir(
     PendingSnapshotDeletion* deletion) {
   LongOperationTracker long_operation_tracker("Tombstone snapshot dir", 5s);
   auto step_start = MonoTime::Now();
+  SnapshotOpWaitingScope waiting(&snapshot_creations_waiting_);
   std::lock_guard lock(create_checkpoint_lock());
   step_start = LogSnapshotStepDone(LogPrefix(), "Tombstone checkpoint lock wait", step_start);
   Result<bool> snapshot_dir_exists = false;
@@ -1332,6 +1357,7 @@ Status TabletSnapshots::Delete(const SnapshotOperation& operation) {
     // flag was enabled are reconciled by the startup scan.
     LongOperationTracker long_operation_tracker("Delete snapshot", 5s);
     auto step_start = MonoTime::Now();
+    SnapshotOpWaitingScope waiting(&snapshot_creations_waiting_);
     std::lock_guard lock(create_checkpoint_lock());
     step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot delete lock wait", step_start);
     if (env().FileExists(snapshot_dir)) {
@@ -1369,9 +1395,96 @@ Status TabletSnapshots::Delete(const SnapshotOperation& operation) {
   return Status::OK();
 }
 
+void TabletSnapshots::RestoreSysCatalogPendingStarted() {
+  sys_catalog_restores_pending_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void TabletSnapshots::RestoreSysCatalogPendingFinished() {
+  sys_catalog_restores_pending_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool TabletSnapshots::RestoreSysCatalogPending() const {
+  return sys_catalog_restores_pending_.load(std::memory_order_acquire) != 0;
+}
+
+bool TabletSnapshots::SnapshotCreationWaiting() const {
+  return snapshot_creations_waiting_.load(std::memory_order_acquire) != 0;
+}
+
+bool TabletSnapshots::TEST_CopyHoldsCheckpointLock() {
+  std::lock_guard holder_lock(copy_holder_mutex_);
+  return copy_holds_checkpoint_lock_;
+}
+
+Status TabletSnapshots::CheckCopyCheckpointAllowed(const TryLockCheckpointOptions& options) const {
+  auto refusal = CopyCheckpointRefusal::kNone;
+  if (SnapshotCreationWaiting()) {
+    refusal = CopyCheckpointRefusal::kSnapshotWaiting;
+  } else if (RestoreSysCatalogPending()) {
+    refusal = CopyCheckpointRefusal::kRestorePending;
+  } else {
+    return Status::OK();
+  }
+  if (options.refusal) {
+    *options.refusal = refusal;
+  }
+  return STATUS_FORMAT(IllegalState, "Local catalog copy checkpoint refused: $0", refusal);
+}
+
+namespace {
+
+constexpr auto kCopyHolderMarkGracePeriod = std::chrono::milliseconds(50);
+constexpr auto kCopyHolderMarkPollInterval = std::chrono::milliseconds(5);
+
+} // namespace
+
+bool TabletSnapshots::TryLockCheckpoint(
+    std::unique_lock<std::mutex>* lock, const TryLockCheckpointOptions& options) {
+  if (lock->try_lock()) {
+    return true;
+  }
+  if (options.for_local_catalog_copy ||
+      options.copy_holder_wait_deadline == CoarseTimePoint()) {
+    return false;
+  }
+  const auto deadline = options.copy_holder_wait_deadline;
+  // A copy checkpoint sets its mark just after its try_lock. A holder still unmarked after this
+  // grace period is not a copy checkpoint, and the caller fails as it would without copies.
+  auto grace_end = CoarseMonoClock::Now() + kCopyHolderMarkGracePeriod;
+  UniqueLock holder_lock(copy_holder_mutex_);
+  for (;;) {
+    if (copy_holds_checkpoint_lock_) {
+      // Woken when the mark is cleared. Another copy can take the lock before this thread does,
+      // so its mark gets a grace period of its own.
+      WaitOnConditionVariableUntil(&copy_holder_cond_, &holder_lock, deadline);
+      grace_end = CoarseMonoClock::Now() + kCopyHolderMarkGracePeriod;
+    } else {
+      const auto now = CoarseMonoClock::Now();
+      if (now >= grace_end) {
+        return false;
+      }
+      WaitOnConditionVariableUntil(
+          &copy_holder_cond_, &holder_lock,
+          std::min({now + kCopyHolderMarkPollInterval, grace_end, deadline}));
+    }
+    holder_lock.unlock();
+    TEST_SYNC_POINT("TabletSnapshots::TryLockCheckpoint:Retry");
+    // A copy checkpoint releases the lock before it lets waiters see the mark cleared.
+    if (lock->try_lock()) {
+      return true;
+    }
+    if (CoarseMonoClock::Now() >= deadline) {
+      return false;
+    }
+    holder_lock.lock();
+  }
+}
+
 Status TabletSnapshots::CreateCheckpoint(
     const std::string& dir, CreateCheckpointIn create_checkpoint_in,
-    TabletSnapshots::UseTryLock use_try_lock, SkipVectorIndexFlush skip_vector_index_flush) {
+    TabletSnapshots::UseTryLock use_try_lock, SkipVectorIndexFlush skip_vector_index_flush,
+    const TryLockCheckpointOptions& try_lock_options) {
+  const bool for_copy = use_try_lock && try_lock_options.for_local_catalog_copy;
   ScopedRWOperation scoped_read_operation(&pending_op_counter_blocking_rocksdb_shutdown_start());
   RETURN_NOT_OK(scoped_read_operation);
 
@@ -1379,12 +1492,47 @@ Status TabletSnapshots::CreateCheckpoint(
   {
     const auto lock_wait_start = MonoTime::Now();
     std::unique_lock lock(create_checkpoint_lock(), std::defer_lock);
+    bool copy_holds_lock = false;
     if (!use_try_lock) {
       lock.lock();
-    } else if (!lock.try_lock()) {
+    } else {
+      if (for_copy) {
+        RETURN_NOT_OK(CheckCopyCheckpointAllowed(try_lock_options));
+        TEST_SYNC_POINT("TabletSnapshots::CreateCheckpoint:CopyBeforeTryLock");
+      }
+      if (!TryLockCheckpoint(&lock, try_lock_options)) {
         return STATUS(InternalError, "Unable to acquire checkpoint lock");
+      }
+      if (for_copy) {
+        // A snapshot creation or a restore that started waiting after the first check waits for
+        // this checkpoint unless it gives the lock up now.
+        RETURN_NOT_OK(CheckCopyCheckpointAllowed(try_lock_options));
+        {
+          std::lock_guard holder_lock(copy_holder_mutex_);
+          copy_holds_checkpoint_lock_ = true;
+        }
+        copy_holds_lock = true;
+        TEST_SYNC_POINT("TabletSnapshots::CreateCheckpoint:CopyMarked");
+      }
     }
+    auto release_copy_holder = ScopeExit([this, &lock, copy_holds_lock] {
+      if (!copy_holds_lock) {
+        return;
+      }
+      {
+        std::lock_guard holder_lock(copy_holder_mutex_);
+        copy_holds_checkpoint_lock_ = false;
+        lock.unlock();
+      }
+      copy_holder_cond_.notify_all();
+      TEST_SYNC_POINT("TabletSnapshots::CreateCheckpoint:CopyReleased");
+    });
     LogSnapshotStepDone(LogPrefix(), "Checkpoint lock wait", lock_wait_start);
+    // A snapshot apply or a master remote bootstrap can be waiting for this copy checkpoint.
+    std::optional<LongOperationTracker> copy_lock_tracker;
+    if (copy_holds_lock) {
+      copy_lock_tracker.emplace("Local catalog copy checkpoint under lock", 1s);
+    }
 
     if (!has_regular_db()) {
       LOG_WITH_PREFIX(INFO) << "Skipped creating checkpoint in " << dir;
@@ -1400,7 +1548,8 @@ Status TabletSnapshots::CreateCheckpoint(
 
     // Writes can continue during the checkpoint, so DoCreateCheckpoint takes the regular DB
     // checkpoint before it flushes and checkpoints the vector indexes.
-    status = DoCreateCheckpoint(dir, create_checkpoint_in, skip_vector_index_flush);
+    status = DoCreateCheckpoint(
+        dir, create_checkpoint_in, skip_vector_index_flush, try_lock_options);
   }
   if (!status.ok()) {
     LOG_WITH_PREFIX(WARNING) << "Create checkpoint status: " << status;
@@ -1415,14 +1564,19 @@ Status TabletSnapshots::CreateCheckpoint(
 
 Status TabletSnapshots::DoCreateCheckpoint(
     const std::string& dir, CreateCheckpointIn create_checkpoint_in,
-    SkipVectorIndexFlush skip_vector_index_flush) {
+    SkipVectorIndexFlush skip_vector_index_flush,
+    const TryLockCheckpointOptions& try_lock_options) {
   const auto temp_intents_dir = docdb::GetStorageDir(dir, docdb::kIntentsDirName);
   auto step_start = MonoTime::Now();
   if (has_intents_db()) {
-    RETURN_NOT_OK(rocksdb::checkpoint::CreateCheckpoint(&intents_db(), temp_intents_dir));
+    RETURN_NOT_OK(rocksdb::checkpoint::CreateCheckpoint(
+        &intents_db(), temp_intents_dir, try_lock_options.intents_frontier));
     step_start = LogSnapshotStepDone(LogPrefix(), "Intents DB checkpoint", step_start);
+  } else if (try_lock_options.intents_frontier) {
+    try_lock_options.intents_frontier->reset();
   }
-  RETURN_NOT_OK(rocksdb::checkpoint::CreateCheckpoint(&regular_db(), dir));
+  RETURN_NOT_OK(rocksdb::checkpoint::CreateCheckpoint(
+      &regular_db(), dir, try_lock_options.regular_frontier));
   step_start = LogSnapshotStepDone(LogPrefix(), "Regular DB checkpoint", step_start);
 
   // Vector indexes checkpoint must be created after rocksdb checkpoint

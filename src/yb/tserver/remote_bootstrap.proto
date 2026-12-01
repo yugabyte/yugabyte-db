@@ -95,6 +95,11 @@ service RemoteBootstrapService {
   // bootstrap.
   rpc ChangePeerRole(ChangePeerRoleRequestPB)
       returns (ChangePeerRoleResponsePB);
+
+  // Tells a tserver's local catalog copy which of the given transactions are still open in this
+  // master's system catalog tablet. No session is needed.
+  rpc GetLocalCatalogTransactionState(GetLocalCatalogTransactionStateRequestPB)
+      returns (GetLocalCatalogTransactionStateResponsePB);
 }
 
 // Remote bootstrap-specific errors use this protobuf.
@@ -140,6 +145,10 @@ message RemoteBootstrapErrorPB {
 
     // Tablet replica has pending split operation.
     NOT_READY_AS_RBS_SOURCE = 11;
+
+    // A local catalog copy session was refused. The copy can try again later or ask another
+    // master.
+    LOCAL_CATALOG_COPY_RETRY = 12;
   }
 
   // The error code.
@@ -162,6 +171,11 @@ message BeginRemoteBootstrapSessionRequestPB {
   optional ServerRegistrationPB tablet_leader_conn_info = 3;
 
   reserved 4; // ASH metadata is now passed in RequestHeader PB
+
+  // The session serves a tserver's local copy of the system catalog. The source answers with the
+  // checkpoint fields of BeginRemoteBootstrapSessionResponsePB, or refuses with
+  // LOCAL_CATALOG_COPY_RETRY.
+  optional bool for_local_catalog_copy = 5;
 }
 
 message BeginRemoteBootstrapSessionResponsePB {
@@ -193,6 +207,32 @@ message BeginRemoteBootstrapSessionResponsePB {
 
   // Quiescent marker of the source log. WAL segments with ops up to the marker may be absent.
   optional log.QuiescentMarkerPB quiescent_marker = 8;
+
+  // Set for a local catalog copy session only.
+  // Flushed op ids recorded in the intents and regular checkpoints. Unset when that checkpoint
+  // has none.
+  optional OpIdPB checkpoint_intents_op_id = 9;
+  optional OpIdPB checkpoint_regular_op_id = 10;
+  // Committed op id of the source, read after the open transactions were collected.
+  optional OpIdPB settle_op_id = 11;
+  // Transactions in the source's participant that had no apply op id at the checkpoint.
+  repeated bytes open_transaction_ids = 12;
+  // Identifies the source process.
+  optional NodeInstancePB source_instance = 13;
+}
+
+message GetLocalCatalogTransactionStateRequestPB {
+  optional bytes tablet_id = 1;
+  repeated bytes transaction_ids = 2;
+}
+
+message GetLocalCatalogTransactionStateResponsePB {
+  optional RemoteBootstrapErrorPB error = 1;
+  // The requested transactions that are in the participant with no apply op id.
+  repeated bytes open_transaction_ids = 2;
+  // Committed op id of the source, read after open_transaction_ids was collected.
+  optional OpIdPB settle_op_id = 3;
+  optional NodeInstancePB source_instance = 4;
 }
 
 message BeginRemoteSnapshotTransferSessionRequestPB {
@@ -307,6 +347,12 @@ message EndRemoteBootstrapSessionRequestPB {
   // True if we should not remove session on this request, and it will be removed by upcoming
   // RemoveRemoteBootstrapSession.
   optional bool keep_session = 4 [default = false];
+
+  // When no session has session_id and both fields are set, the server ends every session that
+  // requestor_uuid holds on tablet_id. A requestor whose Begin did not return can end its session
+  // this way, sending an empty session_id.
+  optional bytes requestor_uuid = 5;
+  optional bytes tablet_id = 6;
 }
 
 message EndRemoteBootstrapSessionResponsePB {

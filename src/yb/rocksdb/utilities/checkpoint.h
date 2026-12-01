@@ -23,6 +23,7 @@
 
 #include <string>
 #include "yb/rocksdb/status_fwd.h"
+#include "yb/storage/storage_fwd.h"
 
 namespace rocksdb {
 
@@ -37,7 +38,11 @@ namespace checkpoint {
   // (2) a copied manifest files and other files
   // The directory should not already exist and will be created by this API.
   // The directory will be an absolute path
-  Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir);
+  // If flushed_frontier is not null, it receives the flushed frontier recorded in the checkpoint's
+  // manifest, or null if that manifest has none.
+  Status CreateCheckpoint(
+      DB* db, const std::string& checkpoint_dir,
+      yb::storage::UserFrontierPtr* flushed_frontier = nullptr);
 
 }  // namespace checkpoint
 }  // namespace rocksdb

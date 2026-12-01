@@ -145,9 +145,17 @@ using tablet::RaftGroupMetadataPtr;
 using tablet::TabletStatusListener;
 
 RemoteBootstrapClient::RemoteBootstrapClient(
-    const TabletId& tablet_id, FsManager* fs_manager, std::function<bool()> is_cancelled)
-    : RemoteClientBase(tablet_id, fs_manager, std::move(is_cancelled)) {
-  AddComponent<RemoteBootstrapSnapshotsComponent>();
+    const TabletId& tablet_id, FsManager* fs_manager, std::function<bool()> is_cancelled,
+    RemoteBootstrapClientOptions options)
+    : RemoteClientBase(tablet_id, fs_manager, std::move(is_cancelled)),
+      options_(std::move(options)) {
+  keep_session_on_success_ = options_.keep_session;
+  if (options_.download_env) {
+    downloader_.SetDownloadEnv(options_.download_env);
+  }
+  if (options_.download_snapshots) {
+    AddComponent<RemoteBootstrapSnapshotsComponent>();
+  }
 }
 
 RemoteBootstrapClient::~RemoteBootstrapClient() {}
@@ -209,7 +217,10 @@ Status RemoteBootstrapClient::Start(const string& bootstrap_peer_uuid,
   auto rbs_source_role = "LEADER";
   BeginRemoteBootstrapSessionRequestPB req;
   req.set_requestor_uuid(permanent_uuid());
-  req.set_tablet_id(tablet_id_);
+  req.set_tablet_id(options_.source_tablet_id.value_or(tablet_id_));
+  if (options_.for_local_catalog_copy) {
+    req.set_for_local_catalog_copy(true);
+  }
 
   if (tablet_leader_conn_info.has_cloud_info()) {
     // If tablet_leader_conn_info is populated, propagate it to the RBS source (which is a follower
@@ -221,8 +232,8 @@ Status RemoteBootstrapClient::Start(const string& bootstrap_peer_uuid,
                         << " [" << rbs_source_role << "] at " << bootstrap_peer_addr.ToString();
 
   rpc::RpcController controller;
-  controller.set_timeout(MonoDelta::FromMilliseconds(
-      FLAGS_remote_bootstrap_begin_session_timeout_ms));
+  controller.set_timeout(options_.begin_session_timeout.value_or(MonoDelta::FromMilliseconds(
+      FLAGS_remote_bootstrap_begin_session_timeout_ms)));
 
   // Begin the remote bootstrap session with the remote peer.
   BeginRemoteBootstrapSessionResponsePB resp;
@@ -241,8 +252,27 @@ Status RemoteBootstrapClient::Start(const string& bootstrap_peer_uuid,
   }
   Started();
 
-  download_retryable_requests_ = FLAGS_enable_flush_retryable_requests &&
+  download_retryable_requests_ = options_.download_retryable_requests &&
+      FLAGS_enable_flush_retryable_requests &&
       resp.has_retryable_requests_file_flushed() && resp.retryable_requests_file_flushed();
+
+  local_catalog_copy_begin_response_.Clear();
+  if (resp.has_checkpoint_intents_op_id()) {
+    *local_catalog_copy_begin_response_.mutable_checkpoint_intents_op_id() =
+        resp.checkpoint_intents_op_id();
+  }
+  if (resp.has_checkpoint_regular_op_id()) {
+    *local_catalog_copy_begin_response_.mutable_checkpoint_regular_op_id() =
+        resp.checkpoint_regular_op_id();
+  }
+  if (resp.has_settle_op_id()) {
+    *local_catalog_copy_begin_response_.mutable_settle_op_id() = resp.settle_op_id();
+  }
+  *local_catalog_copy_begin_response_.mutable_open_transaction_ids() =
+      resp.open_transaction_ids();
+  if (resp.has_source_instance()) {
+    *local_catalog_copy_begin_response_.mutable_source_instance() = resp.source_instance();
+  }
 
   remote_tablet_data_state_ = resp.superblock().tablet_data_state();
   if (!CanServeTabletData(remote_tablet_data_state_)) {
@@ -284,10 +314,14 @@ Status RemoteBootstrapClient::Start(const string& bootstrap_peer_uuid,
   }
   const auto& table = *table_ptr;
 
+  auto session_idle_timeout = MonoDelta::FromMilliseconds(resp.session_idle_timeout_millis());
+  if (options_.max_session_idle_timeout) {
+    session_idle_timeout = std::min(session_idle_timeout, *options_.max_session_idle_timeout);
+  }
   downloader_.Start(
       FetchDataFunctionCreator(proxy_),
       resp.session_id(),
-      MonoDelta::FromMilliseconds(resp.session_idle_timeout_millis()),
+      session_idle_timeout,
       FetchDataFunctionCreator(uncompressed_proxy_));
 
   superblock_.reset(resp.release_superblock());
@@ -385,6 +419,9 @@ Status RemoteBootstrapClient::Start(const string& bootstrap_peer_uuid,
                                               tablet_id_,
                                               &data_root_dir,
                                               &wal_root_dir);
+    } else {
+      data_root_dir = options_.data_root_dir;
+      wal_root_dir = options_.wal_root_dir;
     }
     auto table_info = std::make_shared<tablet::TableInfo>(
         consensus::MakeTabletLogPrefix(tablet_id_, fs_manager().uuid()),
@@ -532,6 +569,11 @@ Status RemoteBootstrapClient::Finish() {
   // superblock differ from the in-memory one and fail every remote bootstrap sourced from it.
   new_superblock_.mutable_kv_store()->clear_rocksdb_files();
   new_superblock_.mutable_kv_store()->clear_snapshot_files();
+  if (options_.source_tablet_id && *options_.source_tablet_id != tablet_id_) {
+    // The load in ReplaceSuperBlock refuses a raft group id other than the local one.
+    new_superblock_.set_raft_group_id(tablet_id_);
+    new_superblock_.mutable_kv_store()->set_kv_store_id(tablet_id_);
+  }
   RETURN_NOT_OK(meta_->ReplaceSuperBlock(new_superblock_));
 
   if (FLAGS_remote_bootstrap_save_downloaded_metadata) {
@@ -623,6 +665,11 @@ Status RemoteBootstrapClient::DownloadWALs() {
   // fsync() parent dir.
   RETURN_NOT_OK_PREPEND(env().SyncDir(wal_table_top_dir),
                         Format("Failed to sync WAL table directory $0", wal_table_top_dir));
+
+  if (!options_.download_wal) {
+    downloaded_wal_ = true;
+    return Status::OK();
+  }
 
   // Downloaded segments may start after the marker.
   if (quiescent_marker_) {

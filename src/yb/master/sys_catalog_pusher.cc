@@ -104,6 +104,9 @@ METRIC_DEFINE_gauge_uint64(cluster, local_catalog_push_targets_caught_up,
 METRIC_DEFINE_gauge_uint64(cluster, local_catalog_push_targets_without_copy,
     "Local catalog push targets without a copy", yb::MetricUnit::kUnits,
     "Tservers in the last push cycle that keep no copy of the catalog.");
+METRIC_DEFINE_gauge_uint64(cluster, local_catalog_push_targets_bootstrapping,
+    "Local catalog push targets bootstrapping", yb::MetricUnit::kUnits,
+    "Tservers in the last push cycle whose copy of the catalog is being built.");
 
 METRIC_DEFINE_counter(cluster, local_catalog_push_cycles,
     "Local catalog push cycles", yb::MetricUnit::kOperations,
@@ -211,6 +214,8 @@ class SysCatalogPusherMetrics {
         targets_caught_up(METRIC_local_catalog_push_targets_caught_up.Instantiate(entity, 0)),
         targets_without_copy(
             METRIC_local_catalog_push_targets_without_copy.Instantiate(entity, 0)),
+        targets_bootstrapping(
+            METRIC_local_catalog_push_targets_bootstrapping.Instantiate(entity, 0)),
         cycles(METRIC_local_catalog_push_cycles.Instantiate(entity)),
         cycles_skipped(METRIC_local_catalog_push_cycles_skipped.Instantiate(entity)),
         cycle_failures(METRIC_local_catalog_push_cycle_failures.Instantiate(entity)),
@@ -237,6 +242,7 @@ class SysCatalogPusherMetrics {
     targets->set_value(0);
     targets_caught_up->set_value(0);
     targets_without_copy->set_value(0);
+    targets_bootstrapping->set_value(0);
   }
 
   // A cycle was not skipped, so the copies may lag until a cycle catches them all up.
@@ -257,6 +263,7 @@ class SysCatalogPusherMetrics {
   const scoped_refptr<AtomicGauge<uint64_t>> targets;
   const scoped_refptr<AtomicGauge<uint64_t>> targets_caught_up;
   const scoped_refptr<AtomicGauge<uint64_t>> targets_without_copy;
+  const scoped_refptr<AtomicGauge<uint64_t>> targets_bootstrapping;
   const CounterPtr cycles;
   const CounterPtr cycles_skipped;
   const CounterPtr cycle_failures;
@@ -794,6 +801,8 @@ SysCatalogPusher::TargetSummary SysCatalogPusher::SummarizeTargets(
       summary.caught_up_ts_uuids.push_back(uuid);
     } else if (target.no_copy) {
       ++summary.without_copy;
+    } else if (target.bootstrapping) {
+      ++summary.bootstrapping;
     } else if (target.state.position) {
       summary.max_lag = std::max(summary.max_lag, end_index - target.state.position->index);
     }
@@ -806,6 +815,7 @@ void SysCatalogPusher::UpdateTargetMetrics(const TargetSummary& summary) {
   metrics_->targets->set_value(targets_.size());
   metrics_->targets_caught_up->set_value(summary.caught_up_ts_uuids.size());
   metrics_->targets_without_copy->set_value(summary.without_copy);
+  metrics_->targets_bootstrapping->set_value(summary.bootstrapping);
 }
 
 bool SysCatalogPusher::LeaseHoldersAreTargets(const CycleLeader& leader) {
@@ -836,6 +846,7 @@ void SysCatalogPusher::RebuildTargets(CycleState* cycle) {
       target.state = TargetState();
       target.no_copy = false;
       target.no_service = false;
+      target.bootstrapping = false;
       target.lease_epoch = holder.lease_epoch;
     }
     target.done = false;
@@ -900,6 +911,7 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
       if (IsMethodMissing(answer->status)) {
         target.no_copy = true;
         target.no_service = true;
+        target.bootstrapping = false;
         target.state = TargetState();
       } else {
         IncrementCounter(metrics_->rpc_failures);
@@ -913,6 +925,14 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
     if (resp.code() == PushCatalogChangesResponsePB::NO_COPY) {
       target.state = TargetState();
       target.no_copy = true;
+      target.bootstrapping = false;
+      target.done = true;
+      continue;
+    }
+    if (resp.code() == PushCatalogChangesResponsePB::BOOTSTRAPPING) {
+      target.state = TargetState();
+      target.no_copy = false;
+      target.bootstrapping = true;
       target.done = true;
       continue;
     }
@@ -925,6 +945,7 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
       continue;
     }
     target.no_copy = false;
+    target.bootstrapping = false;
 
     const auto previous = target.state;
     target.state.position = OpId::FromPB(resp.applied_op_id());

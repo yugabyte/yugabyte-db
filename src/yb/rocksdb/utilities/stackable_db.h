@@ -313,8 +313,8 @@ class StackableDB : public DB {
 
   virtual Status GetLiveFiles(
       std::vector<std::string>& vec, uint64_t* mfs, bool flush_memtable,
-      FlushReason flush_reason) override {
-    return db_->GetLiveFiles(vec, mfs, flush_memtable, flush_reason);
+      FlushReason flush_reason, yb::storage::UserFrontierPtr* flushed_frontier = nullptr) override {
+    return db_->GetLiveFiles(vec, mfs, flush_memtable, flush_reason, flushed_frontier);
   }
 
   virtual SequenceNumber GetLatestSequenceNumber() const override {

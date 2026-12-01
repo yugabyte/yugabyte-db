@@ -129,6 +129,9 @@ class RemoteClientBase {
 
   bool remove_required_ = false;
 
+  // Whether a session that succeeded asks the source to keep it, with its log anchor.
+  bool keep_session_on_success_ = true;
+
   const std::string log_prefix_;
   RemoteBootstrapFileDownloader downloader_;
 };
