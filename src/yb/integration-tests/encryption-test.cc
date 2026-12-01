@@ -743,6 +743,28 @@ TEST_F_EX(EncryptionTest, PruneRefusesKeyRotatedDuringCollection, EncryptionKeyR
   ASSERT_OK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
 }
 
+// A remote bootstrap copies WAL segments under the source's keys, so a tserver running one is a
+// blocker.
+TEST_F_EX(EncryptionTest, PruneReportsRemoteBootstrap, EncryptionKeyRetirementTest) {
+  WriteWorkload(0, kNumKeys);
+  ASSERT_OK(external_mini_cluster()->AddTabletServer(
+      ExternalMiniClusterOptions::kDefaultStartCqlProxy, {"--TEST_pause_before_remote_bootstrap"}));
+  auto* new_ts = external_mini_cluster()->tablet_server(num_tablet_servers());
+  ASSERT_OK(LoggedWaitFor([&]() -> Result<bool> {
+    auto resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    LOG(INFO) << "Universe key usage: " << resp.ShortDebugString();
+    for (const auto& blocker : resp.blockers()) {
+      if (blocker.tserver_uuid() == new_ts->uuid() &&
+          blocker.reason().find("remote bootstraps in progress") != std::string::npos) {
+        return true;
+      }
+    }
+    return false;
+  }, 60s, "Wait for the new tablet server's remote bootstrap to be a blocker"));
+  ASSERT_OK(
+      external_mini_cluster()->SetFlag(new_ts, "TEST_pause_before_remote_bootstrap", "false"));
+}
+
 // Each tserver reports the key it encrypts new files with, even before it has written any file
 // under it, because a tserver that has not yet heard of a newer key keeps using it.
 TEST_F_EX(EncryptionTest, PruneKeepsTServerLatestKey, EncryptionKeyRetirementTest) {

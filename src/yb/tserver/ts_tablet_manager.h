@@ -381,6 +381,13 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
 
   void UnmarkTabletBeingRemoteBootstrapped(const TabletId& tablet_id, const TableId& table_id);
 
+  struct RemoteBootstrapCounts {
+    // Since this tserver started.
+    uint64_t started = 0;
+    uint64_t in_progress = 0;
+  };
+  RemoteBootstrapCounts GetRemoteBootstrapCounts() const;
+
   // Returns the number of tablets in the "dirty" map, for use by unit tests.
   size_t TEST_GetNumDirtyTablets() const;
 
@@ -1056,6 +1063,10 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
 
   // Gauge tracking number of peers on this tserver actively undergoing RBS.
   scoped_refptr<yb::AtomicGauge<uint64_t>> num_tablet_peers_undergoing_rbs_;
+
+  // Incremented before num_tablet_peers_undergoing_rbs_, so that a reader that sees neither change
+  // has not missed a remote bootstrap.
+  std::atomic<uint64_t> num_remote_bootstraps_started_{0};
 
   struct SnapshotScheduleInfo {
     HybridTime last_snapshot_ht;

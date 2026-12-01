@@ -4474,12 +4474,9 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
     return;
   }
   auto se = ScopeExit([this] { collecting_universe_key_usage_ = false; });
-  uint32_t active_remote_bootstraps = 0;
-  for (const auto& peer : server_->tablet_manager()->GetTabletPeers()) {
-    if (peer->status_listener()->GetRbsProgressInfo()) {
-      ++active_remote_bootstraps;
-    }
-  }
+  // A remote bootstrap copies WAL segments under the source's universe keys, so one in progress
+  // when the walk starts, or started during it, may add files that the walk does not see.
+  const auto rbs_before = server_->tablet_manager()->GetRemoteBootstrapCounts();
   // Pruning needs only per-key file counts, which cover every key size, not example AES-128
   // paths.
   auto report = server_->CollectEncryptionKeyReport(/* max_aes128_paths= */ 0);
@@ -4501,7 +4498,9 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
     *resp->add_keys() = std::move(entry);
   }
   resp->set_unreadable_files(report->unreadable_files);
-  resp->set_active_remote_bootstraps(active_remote_bootstraps);
+  const auto rbs_after = server_->tablet_manager()->GetRemoteBootstrapCounts();
+  resp->set_active_remote_bootstraps(narrow_cast<uint32_t>(
+      rbs_before.in_progress + (rbs_after.started - rbs_before.started)));
   // With encryption disabled, new files are written in plaintext and need no key.
   auto* universe_key_manager = server_->GetUniverseKeyManager();
   if (universe_key_manager) {
