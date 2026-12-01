@@ -1516,18 +1516,20 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
   // Like Postgres, a ParameterStatus is sent only when a GUC_REPORT value differs from the one the
   // client last received, including the value it received at startup.
   @Test
-  public void testNoParameterStatusForUnchangedValue() throws Exception {
-    noParameterStatusForUnchangedValue();
+  public void testNoParameterStatusForUnchangedValueAuthPassthrough() throws Exception {
+    noParameterStatusForUnchangedValue(false);
   }
 
   @Test
   public void testNoParameterStatusForUnchangedValueAuthBackend() throws Exception {
-    restartClusterWithAdditionalFlags(Collections.emptyMap(),
-        Collections.singletonMap("ysql_conn_mgr_use_auth_backend", "true"));
-    noParameterStatusForUnchangedValue();
+    noParameterStatusForUnchangedValue(true);
   }
 
-  private void noParameterStatusForUnchangedValue() throws Exception {
+  private void noParameterStatusForUnchangedValue(boolean useAuthBackend) throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(),
+        Collections.singletonMap("ysql_conn_mgr_use_auth_backend",
+            Boolean.toString(useAuthBackend)));
+
     try (WireConn a = rawConnBuilder().startupParam("application_name", "dedup_a").connect()) {
       PipelineResult r = a.createPipeline()
           .query("SET application_name = 'dedup_a'")
