@@ -37,6 +37,7 @@
 #include "sources/pid.h"
 #include "sources/id.h"
 #include "sources/logger.h"
+#include "sources/yb_vlog.h"
 #include "sources/parser.h"
 
 #include "sources/global.h"
