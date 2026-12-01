@@ -4752,7 +4752,7 @@ ybOnListenCommit(const char *channel)
  * Remove the globalChannelTable entries a killed listener left for
  * MyProcNumber. The postmaster cannot attach to DSA, so it only flags the
  * slot; the slot's next listener purges here, else it inherits the
- * listening=true entries and skips ybOnListenCommit() for those channels.
+ * committed entries and skips ybOnListenCommit() for those channels.
  *
  * If the slot's later backends never LISTEN, the entries stay until restart.
  * That is harmless: SignalBackends() skips them, and a slot holds at most
