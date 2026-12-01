@@ -134,9 +134,6 @@ struct PgClientSessionContext {
   const std::string& instance_uuid;
   docdb::ObjectLockOwnerRegistry* lock_owner_registry;
   const TransactionManagerProvider transaction_manager_provider;
-  // Expires the session with the given id: its next request fails with an unknown session error,
-  // which terminates the pg backend, and the session's locks and transactions are cleaned up.
-  std::function<void(uint64_t)> expire_session;
 #ifdef __linux__
   TServerCgroupManager* cgroup_manager;
 #endif
@@ -189,6 +186,10 @@ class PgClientSession final {
   size_t SaveData(const RefCntBuffer& buffer, WriteBuffer&& sidecars);
 
   std::pair<uint64_t, std::byte*> ObtainBigSharedMemorySegment(size_t size);
+
+  // Fails with an error that terminates the pg backend once the session level transaction got
+  // aborted in the background.
+  Status CheckSessionTxnNotAborted() const;
 
   void StartShutdown(bool pg_service_shutting_down);
   bool ReadyToShutdown() const;

@@ -35,6 +35,14 @@ DECLARE_int32(pg_client_extra_timeout_ms);
 
 namespace yb::pgwrapper {
 
+// The backend FATALs when its session level txn was aborted. The client sees either the FATAL or
+// just the connection getting closed.
+static bool IsSessionTerminatedError(const Status& status) {
+  const auto message = status.ToString();
+  return message.find("session level transaction") != std::string::npos ||
+         message.find("server closed the connection unexpectedly") != std::string::npos;
+}
+
 const std::string session_level_locks[] = {
   "select pg_advisory_lock(1)",
   "select pg_advisory_unlock(1)",
@@ -217,9 +225,7 @@ TEST_F(PgAdvisoryLockTest, SessionTerminatedOnSessionTxnAbort) {
     status = conn1.ExecuteFormat("INSERT INTO foo VALUES ($0)", ++k);
     return !status.ok();
   }, 10s * kTimeMultiplier, "Wait for the session to be terminated"));
-  // The backend FATALs with an unknown session error, the client might only see the connection
-  // getting closed.
-  LOG(INFO) << "Session terminated with: " << status;
+  ASSERT_TRUE(IsSessionTerminatedError(status)) << status;
   ASSERT_NOK(conn1.Execute("SELECT 1"));
 
   ASSERT_TRUE(ASSERT_RESULT(conn2.FetchRow<bool>("select pg_try_advisory_lock(10)")));
@@ -318,9 +324,10 @@ TEST_F(PgAdvisoryLockTest, SessionLockDeadlockWithRowLocks) {
   ASSERT_OK(conn1.Execute("UPDATE foo SET v=v+1 where k=1"));
   ASSERT_TRUE(status_future.wait_for(2s * kTimeMultiplier) == std::future_status::ready);
   ASSERT_NOK(status_future.get());
-  // If the deadlock detector aborted conn2's session level txn, the session gets terminated and the
-  // rollback fails with an unknown session error.
-  WARN_NOT_OK(conn2.RollbackTransaction(), "Rollback failed");
+  // If the deadlock detector aborted conn2's session level txn, the session gets terminated.
+  if (auto status = conn2.RollbackTransaction(); !status.ok()) {
+    ASSERT_TRUE(IsSessionTerminatedError(status)) << status;
+  }
   ASSERT_OK(conn1.CommitTransaction());
 }
 

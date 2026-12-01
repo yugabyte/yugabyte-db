@@ -3317,16 +3317,17 @@ TEST_F(PgObjectLocksTest, YB_DISABLE_TEST_IN_TSAN(SessionTerminatedOnSessionTxnA
       "relation = 'test'::regclass AND mode = 'ShareUpdateExclusiveLock'"));
   ASSERT_FALSE(txn_ids.empty());
 
-  LogWaiter expire_waiter(ts1, "was aborted, expiring the session");
+  LogWaiter abort_waiter(ts1, "was aborted, terminating the session");
   for (const auto& txn_id : txn_ids) {
     LOG(INFO) << "Cancelling txn " << txn_id << ": " << ASSERT_RESULT(conn2.FetchRow<bool>(
         Format("SELECT yb_cancel_transaction('$0')", txn_id)));
   }
-  ASSERT_OK(expire_waiter.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
+  ASSERT_OK(abort_waiter.WaitFor(MonoDelta::FromSeconds(30 * kTimeMultiplier)));
 
   ASSERT_OK(cluster_->SetFlagOnTServers("TEST_pause_wait_for_lockers", "false"));
   thread_holder.JoinAll();
-  // Alter should go through since terminating the session released its session object locks.
+  // Alter should go through since the terminated session's locks are released once its backend is
+  // gone.
   ASSERT_OK(conn2.Execute("ALTER TABLE test ADD COLUMN v1 INT DEFAULT 0"));
 }
 

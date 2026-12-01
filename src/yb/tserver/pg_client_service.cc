@@ -239,6 +239,7 @@ class LockablePgClientSession {
  public:
   auto id() const { return session_.id(); }
   pid_t pid() const { return session_.pid(); }
+  Status CheckSessionTxnNotAborted() const { return session_.CheckSessionTxnNotAborted(); }
   PgOid TEST_database_oid() const { return session_.TEST_database_oid(); }
 
   template <class... Args>
@@ -350,7 +351,14 @@ class LockablePgClientSession {
   }
 
   void Touch() {
-    PostponeSessionExpiration(expiration_, NewExpiration());
+    auto new_expiration = NewExpiration();
+    auto old_expiration = expiration_.load(std::memory_order_acquire);
+    while (new_expiration > old_expiration) {
+      if (expiration_.compare_exchange_weak(
+          old_expiration, new_expiration, std::memory_order_acq_rel)) {
+        break;
+      }
+    }
   }
 
   void Heartbeat() {
@@ -805,7 +813,6 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
                                        ? &tablet_server_.ObjectLockSharedStateManager()->registry()
                                        : nullptr,
             .transaction_manager_provider = transaction_manager_provider_,
-            .expire_session = [this](uint64_t session_id) { session_registry_.Expire(session_id); },
 #ifdef __linux__
             .cgroup_manager = tablet_server_.cgroup_manager(),
 #endif
@@ -3085,6 +3092,7 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
   Result<LockablePgClientSessionPtr> DoGetSession(uint64_t session_id) {
     auto session_info = VERIFY_RESULT(GetSessionInfo(session_id));
     auto* session = &session_info->session();
+    RETURN_NOT_OK(session->CheckSessionTxnNotAborted());
     return SharedField(std::move(session_info), session);
   }
 
