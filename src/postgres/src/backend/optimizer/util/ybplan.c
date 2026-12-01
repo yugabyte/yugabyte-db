@@ -1294,10 +1294,15 @@ yb_replace_decoded_pk_attrs(Bitmapset *attrs,
  *		YB_SCAN_REQUIRED_ATTRS_MIN_ATTR.
  *
  * A column is required when the target list, a local filter or a recheck
- * reads it from a fetched row.  This function is the only place that
- * determines the set.  Cost estimation calls it for a path to estimate the
- * width of the rows that DocDB returns, and yb_plan_scan_required_attrs()
- * calls it for a plan node.
+ * reads it from a fetched row.  That rule is kept here only.  Cost estimation
+ * calls this function for a path to estimate the width of the rows that DocDB
+ * returns, and yb_plan_scan_required_attrs() calls it for a plan node.
+ *
+ * The scan determines what the planner has no input for
+ * (ybcBuildRequiredAttrs(), ybcSetupTargets()): the request that fetches only
+ * ybctids, the columns of a scan with no plan node, the columns of a
+ * whole-row reference whose Vars number index columns, and the merge sort
+ * columns of a merge scan.
  *
  * *ybctid_is_placeholder, when not NULL, is set to whether the result holds
  * the ybctid only because no column is required.
