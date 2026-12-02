@@ -540,6 +540,190 @@ SELECT k FROM or_collate WHERE k = 'A' OR k = 'b' ORDER BY k;
 (2 rows)
 
 DROP TABLE or_collate;
+-- Complete equality tuples use correlated row-array bounds, not a Cartesian product.
+CREATE TABLE tuple_or(k int PRIMARY KEY, r1 int, r2 int);
+CREATE INDEX tuple_or_idx ON tuple_or(r1 ASC, r2 ASC);
+INSERT INTO tuple_or VALUES
+  (1, 3, 5), (2, 5, 3), (3, 3, 3), (4, 5, 5), (5, 3, NULL), (6, NULL, 5);
+\set query ':P /*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k, r1, r2 FROM tuple_or WHERE (r1 = 3 AND r2 = 5) OR (r2 = 3 AND r1 = 5) ORDER BY k;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k, r1, r2 FROM tuple_or WHERE (r1 = 3 AND r2 = 5) OR (r2 = 3 AND r1 = 5) ORDER BY k;
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using tuple_or_idx on tuple_or
+         Index Cond: (ROW(r1, r2) = ANY (ARRAY[ROW(3, 5), ROW(5, 3)]))
+         Storage Index Filter: (((r1 = 3) AND (r2 = 5)) OR ((r2 = 3) AND (r1 = 5)))
+(5 rows)
+
+/*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k, r1, r2 FROM tuple_or WHERE (r1 = 3 AND r2 = 5) OR (r2 = 3 AND r1 = 5) ORDER BY k;
+ k | r1 | r2 
+---+----+----
+ 1 |  3 |  5
+ 2 |  5 |  3
+(2 rows)
+
+-- An overlapping scan key disables the tuple bound without changing results.
+SELECT array_agg(k ORDER BY k) AS matches FROM tuple_or
+ WHERE ((r1 = 3 AND r2 = 5) OR (r2 = 3 AND r1 = 5)) AND r1 >= 3;
+ matches 
+---------
+ {1,2}
+(1 row)
+
+\set query ':P /*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k FROM tuple_or WHERE ((r1 = 3 AND r2 = 5) OR (r2 = 3 AND r1 = 5)) AND r2 < 5 ORDER BY k;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k FROM tuple_or WHERE ((r1 = 3 AND r2 = 5) OR (r2 = 3 AND r1 = 5)) AND r2 < 5 ORDER BY k;
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using tuple_or_idx on tuple_or
+         Index Cond: (r2 < 5)
+         Storage Index Filter: (((r1 = 3) AND (r2 = 5)) OR ((r2 = 3) AND (r1 = 5)))
+(5 rows)
+
+/*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k FROM tuple_or WHERE ((r1 = 3 AND r2 = 5) OR (r2 = 3 AND r1 = 5)) AND r2 < 5 ORDER BY k;
+ k 
+---
+ 2
+(1 row)
+
+-- An unsupported NULL arm must retain the complete OR filter.
+SELECT array_agg(k ORDER BY k) AS matches FROM tuple_or
+ WHERE (r1 = 3 AND r2 = 5) OR (r1 = 3 AND r2 IS NULL);
+ matches 
+---------
+ {1,5}
+(1 row)
+
+-- Duplicate tuples return each row once, and a NULL constant arm matches nothing.
+\set query ':P /*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k FROM tuple_or WHERE (r1 = 3 AND r2 = 5) OR (r1 = 3 AND r2 = 5) OR (r1 = 5 AND r2 = 3) ORDER BY k;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k FROM tuple_or WHERE (r1 = 3 AND r2 = 5) OR (r1 = 3 AND r2 = 5) OR (r1 = 5 AND r2 = 3) ORDER BY k;
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using tuple_or_idx on tuple_or
+         Index Cond: (ROW(r1, r2) = ANY (ARRAY[ROW(3, 5), ROW(5, 3)]))
+         Storage Index Filter: (((r1 = 3) AND (r2 = 5)) OR ((r1 = 3) AND (r2 = 5)) OR ((r1 = 5) AND (r2 = 3)))
+(5 rows)
+
+/*+IndexScan(tuple_or tuple_or_idx)*/ SELECT k FROM tuple_or WHERE (r1 = 3 AND r2 = 5) OR (r1 = 3 AND r2 = 5) OR (r1 = 5 AND r2 = 3) ORDER BY k;
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+SELECT array_agg(k ORDER BY k) AS matches FROM tuple_or
+ WHERE (r1 = 3 AND r2 = 5) OR (r1 = 3 AND r2 = NULL::int);
+ matches 
+---------
+ {1}
+(1 row)
+
+DROP TABLE tuple_or;
+-- A key type without a default comparator keeps the OR, since the executor
+-- sorts the rows with it.
+CREATE OPERATOR CLASS tuple_or_xid8_ops FOR TYPE xid8 USING lsm AS
+  OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >,
+  FUNCTION 1 xid8cmp(xid8, xid8);
+CREATE TABLE tuple_or_xid8(k int PRIMARY KEY, a xid8, b xid8);
+CREATE INDEX ON tuple_or_xid8(a tuple_or_xid8_ops ASC, b tuple_or_xid8_ops ASC);
+INSERT INTO tuple_or_xid8 SELECT i, (i % 10)::text::xid8, (i % 7)::text::xid8 FROM generate_series(1, 1000) i;
+EXPLAIN (COSTS OFF) SELECT k FROM tuple_or_xid8 WHERE (a = '3'::xid8 AND b = '1'::xid8) OR (a = '5'::xid8 AND b = '2'::xid8);
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Seq Scan on tuple_or_xid8
+   Storage Filter: (((a = '3'::xid8) AND (b = '1'::xid8)) OR ((a = '5'::xid8) AND (b = '2'::xid8)))
+(2 rows)
+
+SELECT count(*) FROM tuple_or_xid8 WHERE (a = '3'::xid8 AND b = '1'::xid8) OR (a = '5'::xid8 AND b = '2'::xid8);
+ count 
+-------
+    28
+(1 row)
+
+-- Each field is checked on its own, so other key types still bind.
+CREATE TABLE tuple_or_xid8_int(k int PRIMARY KEY, a int, b xid8);
+CREATE INDEX ON tuple_or_xid8_int(a ASC, b tuple_or_xid8_ops ASC);
+INSERT INTO tuple_or_xid8_int SELECT i, i % 10, (i % 7)::text::xid8 FROM generate_series(1, 1000) i;
+EXPLAIN (COSTS OFF) SELECT k FROM tuple_or_xid8_int WHERE (a = 3 AND b = '1'::xid8) OR (a = 5 AND b = '2'::xid8);
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Seq Scan on tuple_or_xid8_int
+   Storage Filter: (((a = 3) AND (b = '1'::xid8)) OR ((a = 5) AND (b = '2'::xid8)))
+(2 rows)
+
+SELECT count(*) FROM tuple_or_xid8_int WHERE (a = 3 AND b = '1'::xid8) OR (a = 5 AND b = '2'::xid8);
+ count 
+-------
+    28
+(1 row)
+
+DROP TABLE tuple_or_xid8_int;
+DROP TABLE tuple_or_xid8;
+DROP OPERATOR CLASS tuple_or_xid8_ops USING lsm;
+-- Key columns of different types bind as one row array.
+CREATE TABLE tuple_or_mixed(k int PRIMARY KEY, a int, b text, c bigint);
+CREATE INDEX ON tuple_or_mixed(a ASC, b ASC, c ASC);
+INSERT INTO tuple_or_mixed SELECT i, i % 10, (i % 7)::text, i % 3 FROM generate_series(1, 1000) i;
+EXPLAIN (COSTS OFF) SELECT k FROM tuple_or_mixed WHERE (a = 3 AND b = '1' AND c = 0::bigint) OR (a = 5 AND b = '2' AND c = 1::bigint);
+                                                              QUERY PLAN                                                              
+--------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using tuple_or_mixed_a_b_c_idx on tuple_or_mixed
+   Index Cond: (ROW(a, b, c) = ANY (ARRAY[ROW(3, '1'::text, '0'::bigint), ROW(5, '2'::text, '1'::bigint)]))
+   Storage Index Filter: (((a = 3) AND (b = '1'::text) AND (c = '0'::bigint)) OR ((a = 5) AND (b = '2'::text) AND (c = '1'::bigint)))
+(3 rows)
+
+SELECT count(*) FROM tuple_or_mixed WHERE (a = 3 AND b = '1' AND c = 0::bigint) OR (a = 5 AND b = '2' AND c = 1::bigint);
+ count 
+-------
+     8
+(1 row)
+
+SELECT count(*) FROM tuple_or_mixed WHERE CASE WHEN (a = 3 AND b = '1' AND c = 0::bigint) OR (a = 5 AND b = '2' AND c = 1::bigint) THEN true ELSE false END;
+ count 
+-------
+     8
+(1 row)
+
+DROP TABLE tuple_or_mixed;
+-- Constants with different collations still compare under the key's collation.
+CREATE TABLE tuple_or_c(k int PRIMARY KEY, a text COLLATE "C", b text COLLATE "C");
+CREATE INDEX tuple_or_c_idx ON tuple_or_c(a ASC, b ASC);
+INSERT INTO tuple_or_c VALUES (1, 'a', 'b'), (2, 'c', 'd'), (3, 'a', 'd'), (4, 'B', 'b');
+\set query ':P /*+IndexScan(tuple_or_c tuple_or_c_idx)*/ SELECT k FROM tuple_or_c WHERE (a = ''a'' COLLATE "C" AND b = ''b'') OR (a = ''c'' AND b = ''d'') ORDER BY k;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(tuple_or_c tuple_or_c_idx)*/ SELECT k FROM tuple_or_c WHERE (a = 'a' COLLATE "C" AND b = 'b') OR (a = 'c' AND b = 'd') ORDER BY k;
+                                                                     QUERY PLAN                                                                      
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using tuple_or_c_idx on tuple_or_c
+         Index Cond: (ROW(a, b) = ANY (ARRAY[ROW('a'::text COLLATE "C", 'b'::text COLLATE "C"), ROW('c'::text COLLATE "C", 'd'::text COLLATE "C")]))
+         Storage Index Filter: (((a = 'a'::text COLLATE "C") AND (b = 'b'::text)) OR ((a = 'c'::text) AND (b = 'd'::text)))
+(5 rows)
+
+/*+IndexScan(tuple_or_c tuple_or_c_idx)*/ SELECT k FROM tuple_or_c WHERE (a = 'a' COLLATE "C" AND b = 'b') OR (a = 'c' AND b = 'd') ORDER BY k;
+ k 
+---
+ 1
+ 2
+(2 rows)
+
+DROP TABLE tuple_or_c;
 \set query ':P SELECT * FROM pk_multi WHERE yb_hash_code(h) = yb_hash_code(1);'
 \i :run_query
 \set _echo_run_query :ECHO
@@ -5427,3 +5611,55 @@ explain (analyze, dist, costs off, timing off, summary off)
 reset yb_fetch_row_limit;
 reset yb_fetch_size_limit;
 drop table simple;
+-- An ordered scan can stop at LIMIT. Do not price many unique probes as one.
+CREATE TABLE tuple_lim(id int, a int, b int, PRIMARY KEY (id ASC));
+CREATE UNIQUE INDEX NONCONCURRENTLY tuple_lim_ab ON tuple_lim(a ASC, b ASC);
+INSERT INTO tuple_lim SELECT i, i, i FROM generate_series(1, 100000) i;
+ANALYZE tuple_lim;
+SET yb_enable_cbo = legacy_mode;
+SET yb_enable_bitmapscan = off;
+DO $$
+DECLARE
+  points text;
+  plan json;
+BEGIN
+  SELECT string_agg(format('(%s,%s)', i, i), ',') INTO points FROM generate_series(1, 200) i;
+  EXECUTE format('EXPLAIN (FORMAT JSON, ANALYZE, TIMING OFF) SELECT * FROM tuple_lim WHERE (a,b) IN (%s) ORDER BY id LIMIT 10', points) INTO plan;
+  IF plan #>> '{0,Plan,Plans,0,Index Name}' IS DISTINCT FROM 'tuple_lim_pkey' THEN
+    RAISE EXCEPTION 'expected ordered primary key scan';
+  END IF;
+  EXECUTE format('EXPLAIN (FORMAT JSON) /*+ IndexScan(tuple_lim tuple_lim_ab) */ SELECT * FROM tuple_lim WHERE (a,b) IN (%s)', points) INTO plan;
+  IF plan #>> '{0,Plan,Plan Rows}' IS DISTINCT FROM '200' THEN
+    RAISE EXCEPTION 'expected 200 unique point lookups';
+  END IF;
+  -- The planner must decline oversized tuple candidates even when the index is forced.
+  SELECT string_agg(format('(%s,%s)', i, i), ',') INTO points FROM generate_series(1, 5000) i;
+  EXECUTE format('EXPLAIN (FORMAT JSON) /*+ IndexScan(tuple_lim tuple_lim_ab) */ SELECT * FROM tuple_lim WHERE (a,b) IN (%s)', points) INTO plan;
+  IF plan #>> '{0,Plan,Index Cond}' IS NOT NULL THEN
+    RAISE EXCEPTION 'unexpected tuple index bound for 5000 arms';
+  END IF;
+END $$;
+RESET yb_enable_cbo;
+RESET yb_enable_bitmapscan;
+DROP TABLE tuple_lim;
+-- An unrelated NULL filter does not disable tuple point lookups.
+CREATE TABLE tuple_filter(id int, a int NOT NULL, b int, deleted_at int, PRIMARY KEY(id ASC));
+INSERT INTO tuple_filter SELECT i, ((i-1)/100)%100, (i-1)%100,
+    CASE WHEN i%7=0 THEN 1 END FROM generate_series(1,50000) i;
+CREATE INDEX NONCONCURRENTLY tuple_filter_ab ON tuple_filter(a ASC,b ASC);
+ANALYZE tuple_filter;
+SET yb_enable_cbo = on;
+SET yb_enable_bitmapscan = off;
+DO $$
+DECLARE p json;
+BEGIN
+  EXECUTE $q$EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT id FROM tuple_filter
+    WHERE (a,b) IN ((1,10),(1,20),(1,30),(2,40)) AND deleted_at IS NULL$q$ INTO p;
+  IF COALESCE(p #>> '{0,Plan,Index Cond}', '') NOT LIKE '%ROW(%' OR
+     p #>> '{0,Plan,Actual Rows}' IS DISTINCT FROM '16' THEN
+    RAISE EXCEPTION 'expected tuple bound and 16 filtered rows';
+  END IF;
+END $$;
+RESET yb_enable_bitmapscan;
+RESET yb_enable_cbo;
+DROP TABLE tuple_filter;
