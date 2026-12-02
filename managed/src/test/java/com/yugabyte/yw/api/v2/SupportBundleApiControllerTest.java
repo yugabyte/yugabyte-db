@@ -3,6 +3,7 @@
 package com.yugabyte.yw.api.v2;
 
 import static com.yugabyte.yw.commissioner.tasks.NodeExporterSidecarTestUtil.SUPPORTED_VERSION;
+import static com.yugabyte.yw.common.AssertHelper.assertBadRequest;
 import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -787,6 +788,29 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
             .map(spec -> spec.getComponentName())
             .collect(Collectors.toList()));
     assertTrue(isEmpty(bundleData.ysqlComponentSpecs));
+  }
+
+  /** Group types without their flags leave nothing to collect: a 400, not an empty bundle. */
+  @Test
+  public void testCreateSupportBundleWithOnlyUnflaggedGroupsIsRejected() {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray().add("BashComponent").add("YSQLComponent"));
+
+    Result result =
+        assertPlatformException(
+            () -> createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body));
+    assertBadRequest(result, "custom_bash_scripts_enabled");
+  }
+
+  @Test
+  public void testEstimateSupportBundleSizeWithNothingToCollectIsRejected() {
+    ObjectNode body = Json.newObject();
+    body.set("components", Json.newArray());
+
+    Result result =
+        assertPlatformException(
+            () -> estimateSupportBundleSize(customer.getUuid(), universe.getUniverseUUID(), body));
+    assertBadRequest(result, "Nothing to collect");
   }
 
   private static boolean isEmpty(List<?> specs) {
