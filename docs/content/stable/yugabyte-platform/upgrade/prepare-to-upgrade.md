@@ -37,6 +37,13 @@ YugabyteDB Anywhere v2026.1 and later requires Python v3.10-3.13. If you are run
 
 In addition, both python and python3 must symbolically link to Python 3. Refer to [Prerequisites to deploy YBA on a VM](../../prepare/server-yba/).
 
+## PostgreSQL database
+
+YugabyteDB Anywhere v2026.2 bundles PostgreSQL 18. If you're upgrading from a version that bundles PostgreSQL 14, the database is upgraded automatically using the standard PostgreSQL major version upgrade (`pg_upgrade`), and no action is required.
+
+- For YBA Installer installations, YBA Installer performs the upgrade. See [Upgrade YugabyteDB Anywhere using YBA Installer](../upgrade-yp-installer/).
+- For Kubernetes installations, the upgrade runs in an init container during the Helm upgrade. See [Upgrade YugabyteDB Anywhere on Kubernetes](../upgrade-yp-kubernetes/).
+
 ## Kubernetes installations
 
 Starting in YugabyteDB Anywhere v2026.1.2, YugabyteDB Anywhere Docker images are STIG-compliant and hardened, and run as a non-root user by default.
