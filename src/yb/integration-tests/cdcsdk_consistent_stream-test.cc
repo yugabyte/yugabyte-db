@@ -1567,14 +1567,13 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinAndMakesProgressOnPe
       });
   sync_point->EnableProcessing();
 
+  GetChangesResponsePB change_resp;
   TestThreadHolder thread_holder;
-  // Declared after thread_holder so that, on an early failure, the held commit is released before
-  // the threads are joined.
+
   auto release_on_exit = ScopeExit([&] { release_commit.CountDown(); });
   thread_holder.AddThreadFunctor([this] { ASSERT_OK(WriteRows(1, 2, &test_cluster_)); });
   ASSERT_TRUE(commit_held.WaitFor(MonoDelta::FromSeconds(30)));
 
-  GetChangesResponsePB change_resp;
   thread_holder.AddThreadFunctor(
       [&] { change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets)); });
   ASSERT_OK(WaitFor(
