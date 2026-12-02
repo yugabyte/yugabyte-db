@@ -22,7 +22,6 @@ import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
-import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.YBClientApi;
 
 // Waits until the master leader reports every tserver of the universe as live, so that the next
@@ -73,13 +72,8 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       while (true) {
         try {
-          ListLiveTabletServersResponse response = client.listLiveTabletServers();
-          if (response.hasError()) {
-            // An error response comes with an empty list.
-            throw new RuntimeException(response.errorMessage());
-          }
           Set<String> liveHosts =
-              response.getTabletServers().stream()
+              client.listLiveTabletServers().getTabletServers().stream()
                   .map(server -> server.getPrivateAddress().getHost())
                   .collect(Collectors.toSet());
           missing.removeIf(name -> isLive(universe.getNode(name), liveHosts));

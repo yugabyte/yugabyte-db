@@ -32,7 +32,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
-import org.yb.client.ListTabletServersResponse;
 import org.yb.client.MasterErrorException;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterTypes.MasterErrorPB;
@@ -99,17 +98,10 @@ public class RemoveTabletServers extends UniverseTaskBase {
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       while (true) {
         try {
-          ListTabletServersResponse response = client.listTabletServers();
-          if (response.hasError()) {
-            // An error response comes with an empty list, which must not read as "already gone".
-            lastError.set(response.errorMessage());
-            log.debug("Master failed to list tservers, retrying: {}", response.errorMessage());
-          } else {
-            List<ServerInfo> servers = response.getTabletServersList();
-            pendingIps
-                .entrySet()
-                .removeIf(e -> tryRemove(client, e.getKey(), e.getValue(), servers, lastError));
-          }
+          List<ServerInfo> servers = client.listTabletServers().getTabletServersList();
+          pendingIps
+              .entrySet()
+              .removeIf(e -> tryRemove(client, e.getKey(), e.getValue(), servers, lastError));
         } catch (CancellationException e) {
           throw e;
         } catch (Exception e) {

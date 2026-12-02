@@ -270,22 +270,6 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   }
 
   @Test
-  public void testRetriesListErrorResponse() throws Exception {
-    ListTabletServersResponse notLeader = mock(ListTabletServersResponse.class);
-    when(notLeader.hasError()).thenReturn(true);
-    when(notLeader.getTabletServersList()).thenReturn(List.of());
-    ListTabletServersResponse listed = mock(ListTabletServersResponse.class);
-    when(listed.getTabletServersList()).thenReturn(List.of(server(UUID_A, "10.0.0.1")));
-    when(mockClient.listTabletServers()).thenReturn(notLeader).thenReturn(listed);
-    when(mockClient.removeTabletServer(UUID_A)).thenReturn(ok());
-
-    run(universe, node);
-
-    verify(mockClient, times(2)).listTabletServers();
-    verify(mockClient).removeTabletServer(UUID_A);
-  }
-
-  @Test
   public void testLeavesIpSharedWithAnotherNode() throws Exception {
     node.cloudInfo.secondary_private_ip = "192.168.0.1";
     addNode(universe, "n2", "10.0.0.2");

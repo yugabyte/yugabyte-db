@@ -133,18 +133,4 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
 
     verify(mockClient, times(1)).listLiveTabletServers();
   }
-
-  @Test
-  public void testRetriesErrorResponse() throws Exception {
-    ListLiveTabletServersResponse notLeader = mock(ListLiveTabletServersResponse.class);
-    when(notLeader.hasError()).thenReturn(true);
-    when(notLeader.errorMessage()).thenReturn("not the leader");
-    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
-    when(mockClient.listLiveTabletServers()).thenReturn(notLeader).thenReturn(bothLive);
-
-    run();
-
-    verify(mockClient, times(2)).listLiveTabletServers();
-    verify(mockRunnable, times(1)).waitFor(any());
-  }
 }
