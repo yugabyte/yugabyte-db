@@ -1007,8 +1007,11 @@ TEST_P(PgPackedRowTest, CleanupIntentDocHt) {
   ASSERT_OK(conn.Execute("CREATE TABLE t (key INT PRIMARY KEY, value INT) SPLIT INTO 1 TABLETS"));
   ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 2)"));
 
+  // Both the updated column, which compaction merges into row 1, and the packed row 2 are applied
+  // from the transaction with the intent doc hybrid time.
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(conn.Execute("UPDATE t SET value = 3 WHERE key = 1"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (2, 4)"));
   ASSERT_OK(conn.CommitTransaction());
 
   ASSERT_OK(WaitFor([this] {
@@ -1019,16 +1022,23 @@ TEST_P(PgPackedRowTest, CleanupIntentDocHt) {
 
   auto peers = ListTabletPeers(cluster_.get(), ListPeersFilter::kLeaders);
   for (const auto& peer : peers) {
+    if (peer->TEST_table_type() != TableType::PGSQL_TABLE_TYPE) {
+      continue;
+    }
     auto tablet = peer->shared_tablet_maybe_null();
-    if (!tablet) {
+    if (!tablet || !tablet->regular_db()) {
       continue;
     }
-    if (!tablet->regular_db()) {
-      continue;
+    // The dump does not show the intent doc hybrid time, so check the stored values.
+    std::unique_ptr<rocksdb::Iterator> iter(
+        tablet->regular_db()->NewIterator(rocksdb::ReadOptions()));
+    size_t num_values = 0;
+    for (iter->SeekToFirst(); ASSERT_RESULT(iter->CheckedValid()); iter->Next(), ++num_values) {
+      auto value = iter->value();
+      ASSERT_FALSE(value.TryConsumeByte(dockv::KeyEntryTypeAsChar::kHybridTime))
+          << iter->key().ToDebugHexString() << " => " << iter->value().ToDebugHexString();
     }
-    auto dump = tablet->TEST_DocDBDumpStr(docdb::IncludeIntents::kTrue);
-    LOG(INFO) << "Dump: " << dump;
-    ASSERT_EQ(dump.find("intent doc ht"), std::string::npos);
+    ASSERT_EQ(num_values, 2);
   }
 }
 

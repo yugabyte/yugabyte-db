@@ -271,14 +271,22 @@ class PackedRowData {
     // replaces the CDR stamp among them (ProcessLivenessColumn). They are kept decoded and encoded
     // only when the packer is created, so replacing a field does not depend on the encoding.
     row_control_fields_ = control_fields;
-    row_intent_doc_ht_.Assign(intent_doc_ht);
     row_cdr_doc_ht_ = encoded_row_doc_ht;
     encoded_doc_ht_ = encoded_row_doc_ht;
     repack_allowed_ = repack_allowed;
     packing_from_individual_columns_ = false;
 
-    old_value_.Assign(full_value);
-    old_value_slice_ = old_value_.AsSlice().WithoutPrefix(control_fields_size);
+    const auto body = full_value.WithoutPrefix(control_fields_size);
+    if (intent_doc_ht.empty()) {
+      old_value_.Assign(full_value);
+    } else {
+      // Only rows at or below the history cutoff get here, and no read needs their intent doc
+      // hybrid time (#4535). Drop it, as is done for values that are not packed.
+      old_value_.clear();
+      control_fields.AppendEncoded(&old_value_);
+      old_value_.Append(body);
+    }
+    old_value_slice_ = old_value_.AsSlice().Suffix(body.size());
     std::tie(old_packing_.packed_row_version, old_schema_version_) =
         VERIFY_RESULT(ParseValueHeader(&old_value_slice_));
     if (old_schema_version_ < new_packing_.schema_version) {
@@ -304,7 +312,6 @@ class PackedRowData {
     // to move onto the packed row or it will be lost at the first compaction.
     row_control_fields_ = {};
     row_control_fields_.cdr_metadata = liveness_control_fields.cdr_metadata;
-    row_intent_doc_ht_.Reset();
     row_cdr_doc_ht_ = encoded_doc_ht;
     encoded_doc_ht_ = encoded_doc_ht;
     old_value_slice_ = Slice();
@@ -445,8 +452,7 @@ class PackedRowData {
         packed_row_version = dockv::PackedRowVersion::kV1;
       }
       control_fields_buffer_.clear();
-      row_control_fields_.AppendEncodedWithIntentDocHt(
-          row_intent_doc_ht_.AsSlice(), &control_fields_buffer_);
+      row_control_fields_.AppendEncoded(&control_fields_buffer_);
       switch (packed_row_version) {
         case dockv::PackedRowVersion::kV1:
           InitPackerHelper<dockv::RowPackerV1>();
@@ -610,7 +616,6 @@ class PackedRowData {
   SchemaPackingProvider* schema_packing_provider_; // Owned externally.
 
   ValueControlFields row_control_fields_;
-  EncodedDocHybridTime row_intent_doc_ht_;
   EncodedDocHybridTime row_cdr_doc_ht_;
   size_t doc_key_serial_ = std::numeric_limits<size_t>::max();
   KeyBuffer key_;
