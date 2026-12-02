@@ -4100,8 +4100,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestColocationWithIndexes) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
 
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // This array stores counts of DDL, INSERT, UPDATE, DELETE, READ, TRUNCATE, BEGIN, and COMMIT in
@@ -4322,8 +4321,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestHiddenTabletDeletionWithUnuse
 
   ASSERT_OK(SetUpWithParams(
       3 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
-      true /* cdc_populate_safepoint_record */, false /* set_pgsql_proxy_bind_address */,
-      true /* requires_fresh_db */));
+      true /* cdc_populate_safepoint_record */, true /* requires_fresh_db */));
 
   // Create one table with single tablet.
   auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
@@ -4894,8 +4892,7 @@ void CDCSDKConsumptionConsistentChangesTest::TestColocatedUpdateWithIndex(bool u
   // Disable packed rows, else updates affecting all the non-key columns come as INSERTS.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = false;
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */));
 
   auto table = ASSERT_RESULT(CreateTable(
       &test_cluster_, test_namespace_name, kTableName, 1 /* num_tablets */, true /* add_pk */,
@@ -4942,8 +4939,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestColocatedUpdateWithIndexOnPKC
 // This test was added as a part of #27052.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestColocatedUpdateWithIndexMultiColumnTable) {
   ASSERT_OK(SetUpWithParams(
-      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */,
-      true /* set_pgsql_proxy_bind_address */));
+      1, 1, true /* colocated */, true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   ASSERT_OK(conn.Execute(
@@ -6875,7 +6871,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestReleaseOfRetentionBarriersOnD
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_num_shards_per_tserver) = 1;
   ASSERT_OK(SetUpWithParams(
       1 /* rf */, 1 /* num_masters */, false /* colocated */,
-      true /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */));
+      true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   auto base_table =
@@ -6933,7 +6929,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUPAMReleasesBarriersOnIndexTa
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 0;
   ASSERT_OK(SetUpWithParams(
       1 /* rf */, 1 /* num_masters */, false /* colocated */,
-      true /* cdc_populate_safepoint_record */, true /* set_pgsql_proxy_bind_address */));
+      true /* cdc_populate_safepoint_record */));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   auto base_table =

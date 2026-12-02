@@ -130,8 +130,7 @@ Status CDCSDKTestBase::CreateDatabase(
 // Set up a cluster with the specified parameters.
 Status CDCSDKTestBase::SetUpWithParams(
     uint32_t replication_factor, uint32_t num_masters, bool colocated,
-    bool cdc_populate_safepoint_record, bool set_pgsql_proxy_bind_address,
-    bool requires_fresh_db) {
+    bool cdc_populate_safepoint_record, bool requires_fresh_db) {
   master::SetDefaultInitialSysCatalogSnapshotFlags();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_auto_run_initdb) = true;
@@ -148,7 +147,6 @@ Status CDCSDKTestBase::SetUpWithParams(
   // force an identical key, as XClusterYsqlTestBase::InitFlags does.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pg_auth_key) =
       RandomUniformInt<uint64_t>(1, std::numeric_limits<uint64_t>::max());
-  set_pgsql_proxy_bind_address = true;
 
   MiniClusterOptions opts;
   opts.num_masters = num_masters;
@@ -157,29 +155,21 @@ Status CDCSDKTestBase::SetUpWithParams(
 
   test_cluster_.mini_cluster_ = std::make_unique<MiniCluster>(opts);
 
-  size_t pg_ts_idx = 0;
-  uint16_t pg_port = 0;
-  if (set_pgsql_proxy_bind_address) {
-    // Randomly select the tserver index that will serve the postgres proxy.
-    pg_ts_idx = RandomUniformInt<size_t>(0, opts.num_tablet_servers - 1);
-    const std::string pg_addr = server::TEST_RpcAddress(pg_ts_idx + 1, server::Private::kTrue);
-    // The 'pgsql_proxy_bind_address' flag must be set before starting the cluster. Each
-    // tserver will store this address when it starts.
-    pg_port = test_cluster_.mini_cluster_->AllocateFreePort();
-    auto host_port = HostPort(pg_addr, pg_port);
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) = host_port.ToString();
-    test_cluster_.mini_cluster_->SetPgTServerSelected(pg_ts_idx, host_port);
-  }
+  // Randomly select the tserver index that will serve the postgres proxy.
+  const size_t pg_ts_idx = RandomUniformInt<size_t>(0, opts.num_tablet_servers - 1);
+  const std::string pg_addr = server::TEST_RpcAddress(pg_ts_idx + 1, server::Private::kTrue);
+  // The 'pgsql_proxy_bind_address' flag must be set before starting the cluster. Each
+  // tserver will store this address when it starts.
+  const uint16_t pg_port = test_cluster_.mini_cluster_->AllocateFreePort();
+  auto host_port = HostPort(pg_addr, pg_port);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) = host_port.ToString();
+  test_cluster_.mini_cluster_->SetPgTServerSelected(pg_ts_idx, host_port);
 
   RETURN_NOT_OK(test_cluster()->Start());
   RETURN_NOT_OK(test_cluster()->WaitForTabletServerCount(replication_factor));
   RETURN_NOT_OK(WaitForInitDb(test_cluster()));
   test_cluster_.client_ = VERIFY_RESULT(test_cluster()->CreateClient());
-  if (set_pgsql_proxy_bind_address) {
-    RETURN_NOT_OK(test_cluster_.InitPostgres(pg_ts_idx, pg_port));
-  } else {
-    RETURN_NOT_OK(test_cluster_.InitPostgres());
-  }
+  RETURN_NOT_OK(test_cluster_.InitPostgres(pg_ts_idx, pg_port));
   auto pg_ts = test_cluster_.mini_cluster_->mini_tablet_server(test_cluster_.pg_ts_idx_);
   RETURN_NOT_OK(pg_ts->StartPgIfConfigured());
 

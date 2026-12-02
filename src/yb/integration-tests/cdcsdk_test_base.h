@@ -178,8 +178,7 @@ class CDCSDKTestBase : public YBTest {
 
   Status SetUpWithParams(
       uint32_t replication_factor, uint32_t num_masters = 1, bool colocated = false,
-      bool cdc_populate_safepoint_record = false, bool set_pgsql_proxy_bind_address = false,
-      bool requires_fresh_db = false);
+      bool cdc_populate_safepoint_record = false, bool requires_fresh_db = false);
 
   Result<google::protobuf::RepeatedPtrField<master::TabletLocationsPB>> SetUpWithOneTablet(
       uint32_t replication_factor, uint32_t num_masters = 1, bool colocated = false);
