@@ -1119,6 +1119,12 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
       segment_last_index =
           VERIFY_RESULT(log_cache_.GetMaxReplicateIndexFromSegmentFooter(current_segment_num));
     }
+
+    if (segment_last_index > committed_op_id_index) {
+      // queue_lock_ is a spinlock that the commit path needs. Polling it in a tight loop starves
+      // commits long enough for the leader to lose its lease.
+      SleepFor(1ms);
+    }
   } while (segment_last_index > committed_op_id_index);
 
   auto consistent_stream_safe_time =
