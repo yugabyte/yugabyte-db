@@ -136,22 +136,32 @@ int main(int argc, char *argv[])
 	odyssey_test(machinarium_test_connect_timeout);
 	odyssey_test(machinarium_test_connect_cancel0);
 	odyssey_test(machinarium_test_connect_cancel1);
+	/*
+	 * YB: TODO(#39985): these bind the fixed port 7778, so two of them
+	 * running in parallel on one host fail with EADDRINUSE.
+	 */
+#if 0
 	odyssey_test(machinarium_test_accept_timeout);
 	odyssey_test(machinarium_test_accept_cancel);
+#endif
 	odyssey_test(machinarium_test_getaddrinfo0);
 	odyssey_test(machinarium_test_getaddrinfo1);
 	odyssey_test(machinarium_test_getaddrinfo2);
 	yb_od_unit_suite("OdUnitMmIo"); /* YB */
+#if 0 /* YB: TODO(#39985): fixed port 7778, see above */
 	odyssey_test(machinarium_test_client_server0);
 	odyssey_test(machinarium_test_client_server1);
 	odyssey_test(machinarium_test_client_server2);
+#endif
 	odyssey_test(machinarium_test_client_server_unix_socket);
+#if 0 /* YB: TODO(#39985): fixed port 7778, see above */
 	odyssey_test(machinarium_test_read_10mb0);
 	odyssey_test(machinarium_test_read_10mb1);
 	odyssey_test(machinarium_test_read_10mb2);
 	odyssey_test(machinarium_test_read_timeout);
 	odyssey_test(machinarium_test_read_cancel);
 	odyssey_test(machinarium_test_read_var);
+#endif
 	/* YB: TODO(#37511): the TLS tests fail, enable them once fixed */
 #if 0
 	yb_od_unit_suite("OdUnitMmTls"); /* YB */

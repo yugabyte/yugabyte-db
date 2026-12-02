@@ -10,8 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <odyssey_test.h>
@@ -19,6 +20,7 @@
 #define YB_OD_UNIT_MAX_TESTS 1024
 #define YB_OD_UNIT_NAME_LEN 256
 #define YB_OD_UNIT_TIMEOUT_MS (60 * 1000)
+#define YB_OD_UNIT_KILL_GRACE_MS (10 * 1000)
 #define YB_OD_UNIT_DATA_DIR "machinarium"
 
 typedef struct {
@@ -39,9 +41,9 @@ static const char *yb_listed_suite = NULL;
 
 static long yb_now_ms(void)
 {
-	struct timeval tv;
-	gettimeofday(&tv, NULL);
-	return tv.tv_sec * 1000 + tv.tv_usec / 1000;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static int yb_match_any(const char *patterns, size_t len, const char *full_name)
@@ -133,7 +135,15 @@ void yb_od_unit_init(int argc, char *argv[])
 			yb_filter = argv[i] + 15;
 		else if (strncmp(argv[i], "--gtest_output=xml:", 19) == 0)
 			yb_xml_path = argv[i] + 19;
+		else if (strncmp(argv[i], "--gtest_", 8) == 0) {
+			/* Ignoring e.g. --gtest_repeat would pass off one run as many. */
+			fprintf(stderr, "unsupported flag: %s\n", argv[i]);
+			exit(1);
+		}
 	}
+
+	/* stdout goes to a log file; keep what a hung test printed. */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	if (!yb_list_only)
 		yb_link_test_data();
@@ -142,6 +152,23 @@ void yb_od_unit_init(int argc, char *argv[])
 void yb_od_unit_suite(const char *suite)
 {
 	yb_suite = suite;
+}
+
+/* SIGABRT first so a hung test leaves a core; SIGKILL if that doesn't end it. */
+static void yb_kill_child(pid_t pid, int *status)
+{
+	long deadline = yb_now_ms() + YB_OD_UNIT_KILL_GRACE_MS;
+
+	kill(pid, SIGABRT);
+	while (yb_now_ms() < deadline) {
+		pid_t rc = waitpid(pid, status, WNOHANG);
+
+		if (rc == pid || (rc == -1 && errno != EINTR))
+			return;
+		usleep(1000);
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, status, 0);
 }
 
 static void yb_wait_for_child(pid_t pid, yb_od_unit_result_t *result)
@@ -161,8 +188,7 @@ static void yb_wait_for_child(pid_t pid, yb_od_unit_result_t *result)
 			return;
 		}
 		if (yb_now_ms() >= deadline) {
-			kill(pid, SIGKILL);
-			waitpid(pid, &status, 0);
+			yb_kill_child(pid, &status);
 			result->failed = 1;
 			snprintf(result->failure, sizeof(result->failure),
 				 "timed out after %d ms",
@@ -190,6 +216,7 @@ void yb_od_unit_run(const char *function, void (*test_function)(void))
 	const char *name = yb_short_name(function);
 	yb_od_unit_result_t *result;
 	long start_ms;
+	pid_t parent;
 	pid_t pid;
 
 	snprintf(full_name, sizeof(full_name), "%s.%s", yb_suite, name);
@@ -219,8 +246,12 @@ void yb_od_unit_run(const char *function, void (*test_function)(void))
 	fflush(stderr);
 
 	start_ms = yb_now_ms();
+	parent = getpid();
 	pid = fork();
 	if (pid == 0) {
+		/* Don't outlive a runner that run-with-timeout killed. */
+		if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent)
+			_exit(1);
 		test_function();
 		fflush(stdout);
 		fflush(stderr);
