@@ -360,6 +360,7 @@ int			yb_test_notify_queue_max_pages = 0;
 int			yb_notifications_poll_sleep_duration_nonempty_ms = 1;
 int			yb_notifications_poll_sleep_duration_empty_ms = 100;
 int			yb_notifications_poller_no_progress_timeout_ms = 300000;
+int			yb_notifications_poller_ack_interval_ms = 100;
 
 /*
  * listenChannels identifies the channels we are actually listening to
@@ -622,6 +623,15 @@ typedef struct YbNotifsPollerPendingEntry
 /* A notifications poller's own poller_id, see YbNotifsPollerShmemData. */
 static TimestampTz ybNotifsPollerId = 0;
 
+/*
+ * The poller acks the slot at most every
+ * yb_notifications_poller_ack_interval_ms, on a commit or once it has caught
+ * up. ybNotifsPollerUnackedLsn is the commit LSN of the last transaction read
+ * but not yet acked, or InvalidXLogRecPtr.
+ */
+static XLogRecPtr ybNotifsPollerUnackedLsn = InvalidXLogRecPtr;
+static TimestampTz ybNotifsPollerLastAckTime = 0;
+
 /* Set by ybNotifsPollerInit on an error that a restart cannot fix. */
 static bool ybNotifsPollerPermanentError = false;
 
@@ -719,11 +729,27 @@ typedef struct
 	BackendId	starter;
 
 	/*
-	 * When the poller last acked a transaction or found nothing to read. The
-	 * poller writes it without NotifyQueueLock, as it does so on every empty
-	 * read; a stale poller's write can only delay a termination.
+	 * When the poller last finished a transaction or found nothing to read.
+	 * The poller writes it without NotifyQueueLock, as it does so on every
+	 * empty read; a stale poller's write can only delay a termination.
 	 */
 	TimestampTz last_progress_time;
+
+	/*
+	 * Commit hybrid time of the last transaction the poller wrote in full to
+	 * the queue, or zero. The slot is acked only periodically, so a restarted
+	 * poller replays the transactions queued since the last ack; it skips
+	 * those committed at or before this time.  Commit hybrid times, unlike
+	 * the virtual WAL's LSNs and xids, are not renumbered on a replay, and
+	 * they strictly increase from one transaction streamed from the slot to
+	 * the next, as the virtual WAL merges transactions with the same commit
+	 * time into one. Kept across restarts of the same poller, which replay;
+	 * cleared with poller_id when the poller stops, and when a new one, with
+	 * a new slot, starts.
+	 * Written by the poller under exclusive NotifyQueueLock, together with
+	 * the transaction's last queue entries.
+	 */
+	uint64		last_queued_commit_ht;
 } YbNotifsPollerShmemData;
 
 /* local function prototypes */
@@ -776,6 +802,9 @@ static void ybExitStaleNotifsPoller(const char *detail) pg_attribute_noreturn();
 static void ybNotifsPollerExitOnError(const ErrorData *edata) pg_attribute_noreturn();
 static void ybCheckNotifsStreamNotExpired(void);
 static void ybNotifsPollerRecordProgress(void);
+static bool ybNotifsPollerAckDue(void);
+static void ybNotifsPollerAck(XLogRecPtr lsn);
+static bool ybNotifsPollerIsQueued(uint64 commit_ht);
 static void ybNotifsPollerInit(void);
 static void ybNotifsPollerLoop(void);
 static void ybNotifsPollerProcessRecord(const YbcPgRowMessage *record);
@@ -784,7 +813,7 @@ static int32 ybTerminateSlowestListener(void);
 static int32 ybEvictSlowestListener(TimestampTz *sigtermTime);
 static bool ybIsListenerPid(int32 pid);
 static bool ybPollEviction(int32 sigtermPid, TimestampTz sigtermTime);
-static void ybNotifsPollerAddPendingEntriesToQueue(void);
+static void ybNotifsPollerAddPendingEntriesToQueue(uint64 commit_ht);
 static int	ybNotifsPollerPendingEntryCmp(const ListCell *a, const ListCell *b);
 static void ybFillBeginAsyncQueueEntry(AsyncQueueEntry *qe, TransactionId xid);
 static bool ybIsAsyncQueueBeginEntry(const AsyncQueueEntry *qe);
@@ -1511,6 +1540,7 @@ Exec_ListenPreCommit(void)
 		poller_data->poller_id = GetCurrentTimestamp();
 		poller_data->last_progress_time = poller_data->poller_id;
 		poller_data->starter = MyBackendId;
+		poller_data->last_queued_commit_ht = 0;
 	}
 
 	for (BackendId i = QUEUE_FIRST_LISTENER; i > 0; i = QUEUE_NEXT_LISTENER(i))
@@ -1866,6 +1896,7 @@ ybStopNotifsPoller(void)
 	YbNotifsPollerShmemData *poller_data = ybShmemNotifsPollerData(&found);
 
 	poller_data->poller_id = 0;
+	poller_data->last_queued_commit_ht = 0;
 
 	if (found && poller_data->has_bgw_handle)
 	{
@@ -3582,6 +3613,40 @@ ybNotifsPollerRecordProgress(void)
 	poller_data->last_progress_time = GetCurrentTimestamp();
 }
 
+static bool
+ybNotifsPollerAckDue(void)
+{
+	return (yb_notifications_poller_ack_interval_ms <= 0 ||
+			TimestampDifferenceExceeds(ybNotifsPollerLastAckTime,
+									   GetCurrentTimestamp(),
+									   yb_notifications_poller_ack_interval_ms));
+}
+
+/*
+ * Ack the slot up to the transaction committed at lsn, so that a restarted
+ * poller resumes after it. Requires a transaction.
+ */
+static void
+ybNotifsPollerAck(XLogRecPtr lsn)
+{
+	YBCCalculatePersistAndGetRestartLSN(lsn);
+	ybNotifsPollerLastAckTime = GetCurrentTimestamp();
+	ybNotifsPollerUnackedLsn = InvalidXLogRecPtr;
+}
+
+/*
+ * Whether the transaction committed at commit_ht was already written to the
+ * queue in full, by this poller or by an earlier run of it that exited before
+ * acking the slot.
+ */
+static bool
+ybNotifsPollerIsQueued(uint64 commit_ht)
+{
+	bool		found;
+
+	return commit_ht <= ybShmemNotifsPollerData(&found)->last_queued_commit_ht;
+}
+
 /*
  * Exit to be restarted from the slot's restart LSN. Terminate the listeners
  * instead on a permanent error, or if the poller has made no progress for
@@ -3778,7 +3843,20 @@ ybNotifsPollerLoop()
 			if (record)
 				ybNotifsPollerProcessRecord(record);
 			else if (ybNotifsPollerProcessingXid == InvalidTransactionId)
+			{
+				/*
+				 * Caught up: ack what is queued so far, as no later commit
+				 * may come to do it.
+				 */
+				if (ybNotifsPollerUnackedLsn != InvalidXLogRecPtr &&
+					ybNotifsPollerAckDue())
+				{
+					StartTransactionCommand();
+					ybNotifsPollerAck(ybNotifsPollerUnackedLsn);
+					AbortCurrentTransaction();
+				}
 				ybNotifsPollerRecordProgress();
+			}
 		}
 		PG_CATCH();
 		{
@@ -3846,15 +3924,26 @@ ybNotifsPollerProcessRecord(const YbcPgRowMessage *record)
 			break;
 
 		case YB_PG_ROW_MESSAGE_ACTION_COMMIT:
-			list_sort(ybNotifsPollerPendingEntries,
-					  ybNotifsPollerPendingEntryCmp);
-			ybNotifsPollerAddPendingEntriesToQueue();
-			if (yb_test_fatal_after_notifs_queue_write)
-				ereport(FATAL,
-						(errcode(ERRCODE_INTERNAL_ERROR),
-						 errmsg("test-only: notifications poller simulated crash "
-								"before CDC ack")));
-			YBCCalculatePersistAndGetRestartLSN(record->lsn);
+			if (ybNotifsPollerIsQueued(record->commit_time_ht))
+				elog(DEBUG1,
+					 "notifications poller skipping already queued transaction "
+					 "(xid %u, commit time " UINT64_FORMAT ")",
+					 record->xid, (uint64) record->commit_time_ht);
+			else
+			{
+				list_sort(ybNotifsPollerPendingEntries,
+						  ybNotifsPollerPendingEntryCmp);
+				ybNotifsPollerAddPendingEntriesToQueue(record->commit_time_ht);
+				if (yb_test_fatal_after_notifs_queue_write)
+					ereport(FATAL,
+							(errcode(ERRCODE_INTERNAL_ERROR),
+							 errmsg("test-only: notifications poller simulated crash "
+									"before CDC ack")));
+			}
+			if (ybNotifsPollerAckDue())
+				ybNotifsPollerAck(record->lsn);
+			else
+				ybNotifsPollerUnackedLsn = record->lsn;
 			ybNotifsPollerRecordProgress();
 			ybNotifsPollerPendingEntries = NIL;
 			ybNotifsPollerProcessingXid = InvalidTransactionId;
@@ -4100,7 +4189,7 @@ ybPollEviction(int32 sigtermPid, TimestampTz sigtermTime)
  * slowest listener to allow the queue tail to advance.
  */
 static void
-ybNotifsPollerAddPendingEntriesToQueue(void)
+ybNotifsPollerAddPendingEntriesToQueue(uint64 commit_ht)
 {
 	ListCell   *nextQueueEntry = list_head(ybNotifsPollerPendingEntries);
 	int32		sigtermPid = InvalidPid;
@@ -4137,6 +4226,21 @@ ybNotifsPollerAddPendingEntriesToQueue(void)
 
 		sigtermPid = InvalidPid;
 		nextQueueEntry = asyncQueueAddEntries(nextQueueEntry);
+
+		/*
+		 * Record the transaction as queued under the same lock as its last
+		 * entries, so that a restart replays it only if the poller died
+		 * before this point.  A replay of a partly queued transaction is
+		 * still left to the listeners, see
+		 * YbListenerQueueScanCurrentXactState.  The test crash after the
+		 * queue write skips this, to have its replays reach the listeners.
+		 */
+		if (nextQueueEntry == NULL && !yb_test_fatal_after_notifs_queue_write)
+		{
+			bool		found;
+
+			ybShmemNotifsPollerData(&found)->last_queued_commit_ht = commit_ht;
+		}
 		LWLockRelease(NotifyQueueLock);
 	}
 

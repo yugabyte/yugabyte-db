@@ -1912,6 +1912,175 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
     verifyListenNotifyWorks();
   }
 
+  /**
+   * The poller acks its slot at most every yb_notifications_poller_ack_interval_ms, so a restarted
+   * poller replays every transaction read since the last ack. It must skip those it already queued
+   * (by commit time), delivering nothing twice, and go on delivering new ones.
+   */
+  @Test
+  public void testPollerRestartSkipsTransactionsQueuedSinceLastAck() throws Exception {
+    final String channel = "deferred_ack";
+    final int numTxns = 20;
+    Map<HostAndPort, String> originalPgConf = new HashMap<>();
+
+    try {
+      appendToPgConfOnAllTServers(LONG_ACK_INTERVAL, originalPgConf);
+
+      try (Connection listenerConn = getConnectionBuilder().withTServer(0).connect();
+           Statement listenerStmt = listenerConn.createStatement();
+           Connection notifierConn = getConnectionBuilder().withTServer(0).connect();
+           Statement notifierStmt = notifierConn.createStatement()) {
+        listenerStmt.execute("LISTEN " + channel);
+        // A new poller acks its first transaction; the interval covers all later ones.
+        notifierStmt.execute("NOTIFY " + channel + ", 'first'");
+        waitForNotification(listenerConn, channel, "first");
+        String restartLsn = getNotificationsSlotRestartLsn(listenerStmt);
+
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < numTxns; i++) {
+          notifyInTransaction(notifierStmt, channel, "t" + i + "_a", "t" + i + "_b");
+          expected.add("t" + i + "_a");
+          expected.add("t" + i + "_b");
+        }
+        String last = expected.get(expected.size() - 1);
+        assertEquals(expected, payloadsOf(waitForNotification(listenerConn, channel, last)));
+        assertEquals("Slot acked within the ack interval",
+            restartLsn, getNotificationsSlotRestartLsn(listenerStmt));
+
+        int pollerPid = getPollerPid(listenerStmt);
+        ProcessUtil.signalProcess(pollerPid, "TERM");
+        waitForPollerRestart(listenerStmt, pollerPid);
+
+        // The restarted poller reads any replay before this, so receiving only this shows that
+        // nothing was delivered again.
+        notifierStmt.execute("NOTIFY " + channel + ", 'after_restart'");
+        assertEquals("Delivered after the poller restart", Arrays.asList("after_restart"),
+            payloadsOf(waitForNotification(listenerConn, channel, "after_restart")));
+      }
+    } finally {
+      restorePgConfOnAllTServers(originalPgConf);
+    }
+  }
+
+  /**
+   * Like testPollerRestartSkipsTransactionsQueuedSinceLastAck, but the replay includes two
+   * transactions that the virtual WAL merges into one as they have the same commit time (see
+   * testNotifyOrderOfTransactionsWithSameCommitTime). The replay must merge them the same way, so
+   * that the merged transaction is skipped as a whole and none of it is delivered again.
+   */
+  @Test
+  public void testPollerRestartSkipsQueuedTransactionsWithSameCommitTime() throws Exception {
+    final String channel = CHANNEL;
+    final int n = 5;
+    final long windowMs = 5000;
+    Map<HostAndPort, String> originalPgConf = new HashMap<>();
+
+    try {
+      appendToPgConfOnAllTServers(LONG_ACK_INTERVAL, originalPgConf);
+      setVirtualWalCommitTimeRoundUp(windowMs * 1000);
+
+      try (Connection listenerConn = getConnectionBuilder().withTServer(0).connect();
+           Statement listenerStmt = listenerConn.createStatement();
+           Connection connA = getConnectionBuilder().withTServer(0).connect();
+           Connection connB = getConnectionBuilder().withTServer(0).connect();
+           Statement stmtA = connA.createStatement();
+           Statement stmtB = connB.createStatement()) {
+        listenerStmt.execute("LISTEN " + channel);
+        stmtA.execute("NOTIFY " + channel + ", 'first'");
+        waitForNotification(listenerConn, channel, "first");
+
+        stmtA.execute("CREATE TABLE same_commit_time_replay_t (v int)");
+        String txnIdSql = "SELECT yb_get_current_transaction()::text";
+        stmtA.execute("BEGIN");
+        stmtA.execute("INSERT INTO same_commit_time_replay_t VALUES (1)");
+        stmtA.execute(notifySeriesSql("a_", n));
+        String txnA = getSingleRow(stmtA, txnIdSql).getString(0);
+        stmtB.execute("BEGIN");
+        stmtB.execute("INSERT INTO same_commit_time_replay_t VALUES (2)");
+        stmtB.execute(notifySeriesSql("b_", n));
+        String txnB = getSingleRow(stmtB, txnIdSql).getString(0);
+        boolean aFirst = txnA.compareTo(txnB) < 0;
+
+        Thread.sleep(windowMs - System.currentTimeMillis() % windowMs + windowMs / 10);
+        (aFirst ? stmtA : stmtB).execute("COMMIT");
+        (aFirst ? stmtB : stmtA).execute("COMMIT");
+        String last = String.format("%s_%05d", aFirst ? "b" : "a", n - 1);
+        assertEquals(2 * n, waitForNotification(listenerConn, channel, last).size());
+
+        int pollerPid = getPollerPid(listenerStmt);
+        ProcessUtil.signalProcess(pollerPid, "TERM");
+        waitForPollerRestart(listenerStmt, pollerPid);
+
+        // Stop merging commits first, see testNotifyOrderOfTransactionsWithSameCommitTime.
+        Thread.sleep(windowMs - System.currentTimeMillis() % windowMs + windowMs / 10);
+        setVirtualWalCommitTimeRoundUp(0);
+        stmtA.execute("NOTIFY " + channel + ", 'after_restart'");
+        assertEquals("Delivered after the poller restart", Arrays.asList("after_restart"),
+            payloadsOf(waitForNotification(listenerConn, channel, "after_restart")));
+      }
+    } finally {
+      Thread.sleep(windowMs - System.currentTimeMillis() % windowMs + windowMs / 10);
+      setVirtualWalCommitTimeRoundUp(0);
+      restorePgConfOnAllTServers(originalPgConf);
+    }
+  }
+
+  /**
+   * A postmaster restart loses the poller's record of what it queued, along with the queue and
+   * every listener. A new listener must still get no transaction committed before it listened,
+   * although the old slot was last acked before them.
+   */
+  @Test
+  public void testNoOldNotificationsAfterPostmasterRestartWithUnackedSlot() throws Exception {
+    final String channel = "unacked_restart";
+    Map<HostAndPort, String> originalPgConf = new HashMap<>();
+
+    try {
+      appendToPgConfOnAllTServers(LONG_ACK_INTERVAL, originalPgConf);
+
+      try (Connection listener1 = getConnectionBuilder().withTServer(0).connect();
+           Statement stmt1 = listener1.createStatement();
+           Connection notifierConn = getConnectionBuilder().withTServer(1).connect();
+           Statement notifierStmt = notifierConn.createStatement()) {
+        stmt1.execute("LISTEN " + channel);
+        for (int i = 0; i < 10; i++) {
+          notifierStmt.execute("NOTIFY " + channel + ", 'old" + i + "'");
+        }
+        waitForNotification(listener1, channel, "old9");
+
+        // Unlike SIGTERM, a bg worker killed by a signal restarts all backends.
+        int pollerPid = getPollerPid(stmt1);
+        ProcessUtil.signalProcess(pollerPid, "KILL");
+        TestUtils.waitFor(() -> {
+          try (Statement stmt = listener1.createStatement()) {
+            stmt.execute("SELECT 1");
+            return false;
+          } catch (SQLException e) {
+            return true;
+          }
+        }, Timeouts.adjustTimeoutSecForBuildType(30_000));
+
+        try (Connection listener2 = connectWithRetry(0);
+             Statement stmt2 = listener2.createStatement()) {
+          stmt2.execute("LISTEN " + channel);
+          notifierStmt.execute("NOTIFY " + channel + ", 'new'");
+          assertEquals("Delivered to the new listener", Arrays.asList("new"),
+              payloadsOf(waitForNotification(listener2, channel, "new")));
+        }
+      }
+    } finally {
+      restorePgConfOnAllTServers(originalPgConf);
+    }
+  }
+
+  private static final String LONG_ACK_INTERVAL =
+      "yb_notifications_poller_ack_interval_ms=3600000";
+
+  private static String getNotificationsSlotRestartLsn(Statement stmt) throws Exception {
+    return getSingleRow(stmt, "SELECT restart_lsn::text FROM pg_replication_slots"
+        + " WHERE slot_name LIKE 'yb_notifications_%'").getString(0);
+  }
+
   private static void notifyInTransaction(Statement stmt, String channel, String... payloads)
       throws Exception {
     stmt.execute("BEGIN");
