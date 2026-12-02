@@ -162,7 +162,7 @@ public interface ClusterMapper {
 
   // Partition mappings. The default region of a placement cloud is deprecated and replaced by the
   // default partition, so it is meaningless inside a partition placement: clear it both ways so v2
-  // clients can neither set nor see it. Writers outside the mapper (initPartitions,
+  // clients can neither set nor see it. Writers outside the mapper (
   // PlacementInfoUtil) alias the cluster placementInfo as the partition placement, so the stored
   // partition may still carry it. Cluster-level placementSpec keeps it (old-style universes).
   // The uuid null check avoids overwriting the auto-generated uuid with null.
