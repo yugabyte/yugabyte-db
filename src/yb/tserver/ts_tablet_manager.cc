@@ -2675,7 +2675,14 @@ Status TSTabletManager::RewriteMetadataUnderStaleUniverseKey(
   if (VERIFY_RESULT(is_stale(VERIFY_RESULT(fs_manager_->GetRaftGroupMetadataPath(tablet_id))))) {
     RETURN_NOT_OK(meta->Flush());
   }
-  if (VERIFY_RESULT(is_stale(VERIFY_RESULT(fs_manager_->GetConsensusMetadataPath(tablet_id))))) {
+  const auto cmeta_path = VERIFY_RESULT(fs_manager_->GetConsensusMetadataPath(tablet_id));
+  if (fs_manager_->env()->FileExists(cmeta_path) && VERIFY_RESULT(is_stale(cmeta_path))) {
+    std::unique_ptr<consensus::ConsensusMetadata> loaded_cmeta;
+    if (!cmeta) {
+      RETURN_NOT_OK(consensus::ConsensusMetadata::Load(
+          fs_manager_, tablet_id, fs_manager_->uuid(), &loaded_cmeta));
+      cmeta = loaded_cmeta.get();
+    }
     RETURN_NOT_OK(cmeta->Flush());
   }
   return Status::OK();
@@ -3919,6 +3926,10 @@ Status TSTabletManager::DoHandleNonReadyTabletOnStartup(
   // Register TOMBSTONED tablets and mark dirty so that they get reported to the Master,
   // which allows us to permanently delete replica tombstones when a table gets deleted.
   if (data_state == TABLET_DATA_TOMBSTONED) {
+    // A tombstone is never opened, so this is the only point where its metadata moves off an old
+    // universe key.
+    WARN_NOT_OK(RewriteMetadataUnderStaleUniverseKey(meta.get(), /* cmeta= */ nullptr),
+                kLogPrefix + "Failed to rewrite tablet metadata under the current universe key");
     RETURN_NOT_OK(CreateAndRegisterTabletPeer(meta, NEW_PEER,
         MarkDirtyAfterRegister::kTrue));
   }

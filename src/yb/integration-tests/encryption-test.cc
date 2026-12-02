@@ -26,6 +26,8 @@
 #include "yb/encryption/header_manager_impl.h"
 #include "yb/encryption/universe_key_manager.h"
 
+#include "yb/gutil/casts.h"
+
 #include "yb/integration-tests/cluster_itest_util.h"
 #include "yb/integration-tests/yb_table_test_base.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
@@ -150,7 +152,8 @@ class EncryptionTest : public YBTableTestBase, public testing::WithParamInterfac
   Status WaitForLoadBalanced() {
     SleepFor(MonoDelta::FromSeconds(5));
     return LoggedWaitFor([&]() -> Result<bool> {
-      return client_->IsLoadBalanced(3);
+      return client_->IsLoadBalanced(
+          narrow_cast<uint32_t>(external_mini_cluster()->num_tablet_servers()));
     }, MonoDelta::FromSeconds(30), "Wait for load balanced");
   }
 
@@ -809,6 +812,21 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterDisablingEncryption, EncryptionKeyRetire
   ASSERT_EQ(resp.keys_in_use_size(), 0) << resp.ShortDebugString();
 
   ASSERT_NO_FATALS(VerifyAfterRestart());
+}
+
+// A tombstoned replica is never opened, so its metadata moves off an old key only when its
+// tserver restarts.
+TEST_F_EX(EncryptionTest, RetireKeyWithTombstones, EncryptionKeyRetirementTest) {
+  const auto old_key_id = current_key_id_;
+  WriteWorkload(0, kNumKeys);
+  // Moving replicas to a new tserver tombstones them on the others, under the old key.
+  ASSERT_OK(external_mini_cluster()->AddTabletServer());
+  ASSERT_OK(WaitForLoadBalanced());
+  ASSERT_NO_FATALS(AddUniverseKeys());
+  ASSERT_NO_FATALS(RotateKey());
+  ASSERT_OK(MoveFilesOffKey(old_key_id));
+  auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>{old_key_id});
 }
 
 // Pruning every key keeps the operator's algorithm for when encryption is enabled again.
