@@ -1584,6 +1584,60 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     assertTrue(partitions.get(0).isDefaultPartition());
   }
 
+  @Test
+  public void testEditUniverseV2ReadReplicaPlacementWithPartitionsAndPlainPrimary()
+      throws ApiException {
+    Cluster readReplica = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0));
+    Universe.saveDetails(
+        universeUuid,
+        u -> {
+          Cluster rr = u.getUniverseDetails().getClusterByUuid(readReplica.uuid);
+          UniverseDefinitionTaskParams.PartitionInfo partition =
+              new UniverseDefinitionTaskParams.PartitionInfo();
+          partition.setName("Default");
+          partition.setDefaultPartition(true);
+          partition.setReplicationFactor(rr.userIntent.replicationFactor);
+          partition.setPlacement(Json.fromJson(Json.toJson(rr.placementInfo), PlacementInfo.class));
+          rr.setPartitions(List.of(partition));
+        });
+    UniverseSpec spec = new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec();
+    assertTrue(CollectionUtils.isEmpty(getPrimaryClusterSpec(spec).getPartitionsSpec()));
+    ClusterSpec rrSpec =
+        spec.getClusters().stream()
+            .filter(c -> c.getUuid().equals(readReplica.uuid))
+            .findAny()
+            .orElseThrow();
+    ClusterPlacementSpec placementSpec = rrSpec.getPlacementSpec();
+    PlacementAZ firstAz =
+        placementSpec.getCloudList().get(0).getRegionList().get(0).getAzList().get(0);
+    firstAz.setNumNodesInAz(firstAz.getNumNodesInAz() + 1);
+    // placement_spec only, as an older v2 client sends it.
+    ClusterEditSpec rrEditSpec =
+        new ClusterEditSpec()
+            .uuid(rrSpec.getUuid())
+            .numNodes(rrSpec.getNumNodes() + 1)
+            .placementSpec(placementSpec);
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(rrEditSpec));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec);
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    Cluster editedReadReplica = captor.getValue().getClusterByUuid(readReplica.uuid);
+    // The requested placement is copied into the stored partition instead of being dropped.
+    assertEquals(4, editedReadReplica.userIntent.numNodes);
+    assertEquals(1, editedReadReplica.getPartitions().size());
+    assertEquals(
+        4,
+        PlacementInfoUtil.getNodeCountInPlacement(
+            editedReadReplica.getPartitions().get(0).getPlacement()));
+  }
+
   private Cluster addReadReplicaInDB(Region region) {
     Universe universe = Universe.getOrBadRequest(universeUuid);
     UserIntent curIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;

@@ -338,6 +338,42 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
   }
 
   // createCluster is also reached without configure, so it checks this itself.
+  @Test
+  public void defaultRegionWithPartitionsCheckedForCurrentClusterOnly() {
+    Universe universe =
+        ModelFactory.createFromConfig(
+            provider, "current-cluster-default-region", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = configureReadReplica(universe);
+    Cluster readReplica = taskParams.getReadOnlyClusters().get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(readReplica.placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion =
+        partitionPlacement.cloudList.get(0).regionList.get(0).uuid;
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(readReplica.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    readReplica.setPartitions(List.of(partition));
+
+    // Configuring the plain primary does not look at the read replica.
+    taskParams.currentClusterType = ClusterType.PRIMARY;
+    universeCRUDHandler.checkGeoPartitioningParameters(
+        customer, taskParams, UniverseCRUDHandler.OpType.CONFIGURE);
+
+    taskParams.currentClusterType = ClusterType.ASYNC;
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                universeCRUDHandler.checkGeoPartitioningParameters(
+                    customer, taskParams, UniverseCRUDHandler.OpType.CONFIGURE));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertEquals(
+        "Default region cannot be set for a read replica cluster with partitions", e.getMessage());
+  }
+
   private void assertCreateReadReplicaRejectsDefaultRegion(boolean onClusterPlacement) {
     Universe universe =
         ModelFactory.createFromConfig(

@@ -11,6 +11,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
@@ -87,6 +88,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.ebean.DB;
 import java.io.IOException;
@@ -722,6 +724,28 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     UniverseDefinitionTaskParams.PartitionInfo partition = readReplica.getPartitions().get(0);
     assertThat(partition.isDefaultPartition(), is(true));
     assertThat(partition.getReplicationFactor(), is(3));
+  }
+
+  @Test
+  public void testCreateUniverseV2ReadReplicaDefaultPartitionDropsDefaultRegion()
+      throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    PlacementCloud rrCloud = placementFromProvider(0, 3, 3);
+    rrCloud.setDefaultRegion(rrCloud.getRegionList().get(0).getUuid());
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(1)
+        .setPlacementSpec(new ClusterPlacementSpec().cloudList(List.of(rrCloud)));
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+
+    UniverseDefinitionTaskParams.Cluster readReplica = paramsRef.get().getReadOnlyClusters().get(0);
+    assertThat(readReplica.getPartitions(), hasSize(1));
+    PlacementInfo partitionPlacement = readReplica.getPartitions().get(0).getPlacement();
+    assertThat(partitionPlacement == readReplica.placementInfo, is(false));
+    partitionPlacement.cloudList.forEach(cloud -> assertThat(cloud.defaultRegion, nullValue()));
   }
 
   @Test

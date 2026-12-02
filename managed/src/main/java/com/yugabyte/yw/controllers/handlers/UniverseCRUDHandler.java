@@ -626,16 +626,18 @@ public class UniverseCRUDHandler {
         : (tserverDeviceInfo == null ? null : tserverDeviceInfo.clone());
   }
 
-  // On the default-region (v1) path a default region marks the universe as old geo-partitioned,
+  // On the default-region (v1) path a default region marks the cluster as old geo-partitioned,
   // which cannot coexist with partitions. The v2 partitions path drops the default region instead.
-  // Checks the partition placements too, since only the cluster placement is read elsewhere.
-  private static void checkNoDefaultRegionWithPartitions(UniverseDefinitionTaskParams taskParams) {
+  // newUI describes the cluster being configured, so only clusters of that type are checked. Checks
+  // the partition placements too, since only the cluster placement is read elsewhere.
+  private static void checkNoDefaultRegionWithPartitions(
+      UniverseDefinitionTaskParams taskParams, ClusterType clusterType) {
     if (taskParams instanceof UniverseConfigureTaskParams
         && ((UniverseConfigureTaskParams) taskParams).newUI) {
       return;
     }
     for (Cluster cluster : taskParams.clusters) {
-      if (CollectionUtils.isEmpty(cluster.getPartitions())) {
+      if (cluster.clusterType != clusterType || CollectionUtils.isEmpty(cluster.getPartitions())) {
         continue;
       }
       if (hasDefaultRegion(cluster.placementInfo)
@@ -643,7 +645,7 @@ public class UniverseCRUDHandler {
         throw new PlatformServiceException(
             BAD_REQUEST,
             "Default region cannot be set for a "
-                + (cluster.clusterType == ClusterType.PRIMARY ? "primary" : "read replica")
+                + (clusterType == ClusterType.PRIMARY ? "primary" : "read replica")
                 + " cluster with partitions");
       }
     }
@@ -657,7 +659,7 @@ public class UniverseCRUDHandler {
 
   public void checkGeoPartitioningParameters(
       Customer customer, UniverseDefinitionTaskParams taskParams, OpType op) {
-    checkNoDefaultRegionWithPartitions(taskParams);
+    checkNoDefaultRegionWithPartitions(taskParams, taskParams.getCurrentClusterType());
 
     UUID defaultRegionUUID = PlacementInfoUtil.getDefaultRegion(taskParams);
     if (defaultRegionUUID != null) {
@@ -1979,7 +1981,7 @@ public class UniverseCRUDHandler {
       validateUserTags(customer, cluster.userIntent);
     }
     validateOciInstanceTags(taskParams);
-    checkNoDefaultRegionWithPartitions(taskParams);
+    checkNoDefaultRegionWithPartitions(taskParams, ClusterType.ASYNC);
 
     if (universe.isYbcEnabled()) {
       taskParams.installYbc = true;
