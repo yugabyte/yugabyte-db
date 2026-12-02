@@ -1,0 +1,191 @@
+// Copyright (c) YugabyteDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License. You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied. See the License for the specific language governing permissions and limitations
+// under the License.
+//
+package org.yb.ysqlconnmgr;
+
+import static org.yb.AssertionWrappers.*;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.sql.Statement;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
+import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.pgsql.ConnectionEndpoint;
+import org.yb.util.RequiresLinux;
+
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
+public class TestConnLimitLearning extends BaseYsqlConnMgr {
+  private static final long STATS_WAIT_MS = 30000;
+
+  protected boolean useAuthBackend() {
+    return false;
+  }
+
+  @Override
+  protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
+    super.customizeMiniClusterBuilder(builder);
+    disableWarmupRandomMode(builder);
+    builder.addCommonTServerFlag("ysql_conn_mgr_use_auth_backend",
+        Boolean.toString(useAuthBackend()));
+    builder.addCommonTServerFlag("ysql_conn_mgr_stats_interval", "1");
+  }
+
+  private void execDirect(int tserverIndex, String sql) throws Exception {
+    try (Connection conn = getConnectionBuilder()
+             .withTServer(tserverIndex)
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute(sql);
+    }
+  }
+
+  private Connection connectViaConnMgr(String db, String user) throws Exception {
+    return getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+        .withDatabase(db)
+        .withUser(user)
+        .connect();
+  }
+
+  private JsonObject getLimitRow(String kind, String name) throws Exception {
+    JsonObject stats = getConnectionStats();
+    if (stats == null)
+      return null;
+    JsonArray rows = stats.getAsJsonArray("connection_limits");
+    for (int i = 0; i < rows.size(); ++i) {
+      JsonObject row = rows.get(i).getAsJsonObject();
+      if (kind.equals(row.get("kind").getAsString()) &&
+          name.equals(row.get("name").getAsString()))
+        return row;
+    }
+    return null;
+  }
+
+  private boolean hasLimit(String kind, String name, int limit) throws Exception {
+    JsonObject row = getLimitRow(kind, name);
+    return row != null && row.get("connection_limit").getAsInt() == limit;
+  }
+
+  private void waitForLimit(String kind, String name, int limit, boolean superuser)
+      throws Exception {
+    TestUtils.waitFor(() -> {
+      JsonObject row = getLimitRow(kind, name);
+      return row != null &&
+          row.get("connection_limit").getAsInt() == limit &&
+          row.get("superuser").getAsBoolean() == superuser;
+    }, STATS_WAIT_MS);
+  }
+
+  private void createRoleAndDb(String role, int roleLimit, String db, int dbLimit)
+      throws Exception {
+    execDirect(TSERVER_IDX, "CREATE ROLE " + role + " LOGIN CONNECTION LIMIT " + roleLimit);
+    execDirect(TSERVER_IDX, "CREATE DATABASE " + db + " CONNECTION LIMIT " + dbLimit);
+  }
+
+  // A login alone, with no backend started for the client's route, carries the limits.
+  @Test
+  public void testLimitLearnedAtLogin() throws Exception {
+    createRoleAndDb("login_role", 7, "login_db", 9);
+    execDirect(TSERVER_IDX, "CREATE ROLE login_su SUPERUSER LOGIN CONNECTION LIMIT 2");
+
+    try (Connection conn = connectViaConnMgr("login_db", "login_role")) {
+      waitForLimit("role", "login_role", 7, false);
+      waitForLimit("database", "login_db", 9, false);
+    }
+    try (Connection conn = connectViaConnMgr("login_db", "login_su")) {
+      waitForLimit("role", "login_su", 2, true);
+    }
+  }
+
+  // The limits are lowered behind Connection Manager's back after the logins. The first login
+  // already starts a backend for the route, so a second client holds it in a transaction to make
+  // the next query start a new one, which is the only way the new values can arrive.
+  @Test
+  public void testLimitLearnedAtSpawn() throws Exception {
+    createRoleAndDb("spawn_role", 7, "spawn_db", 9);
+
+    try (Connection holder = connectViaConnMgr("spawn_db", "spawn_role");
+         Connection conn = connectViaConnMgr("spawn_db", "spawn_role");
+         Statement holderStmt = holder.createStatement();
+         Statement stmt = conn.createStatement()) {
+      waitForLimit("role", "spawn_role", 7, false);
+      holder.setAutoCommit(false);
+      holderStmt.execute("SELECT 1");
+      execDirect(TSERVER_IDX, "ALTER ROLE spawn_role CONNECTION LIMIT 5");
+      execDirect(TSERVER_IDX, "ALTER DATABASE spawn_db CONNECTION LIMIT 6");
+      stmt.execute("SELECT 1");
+      waitForLimit("role", "spawn_role", 5, false);
+      waitForLimit("database", "spawn_db", 6, false);
+    }
+  }
+
+  // The ALTERs run on another node, so this node learns them only from the next login.
+  @Test
+  public void testLimitLearnedAfterAlterAndNewLogin() throws Exception {
+    createRoleAndDb("alter_role", 7, "alter_db", 9);
+
+    try (Connection conn = connectViaConnMgr("alter_db", "alter_role")) {
+      waitForLimit("role", "alter_role", 7, false);
+      waitForLimit("database", "alter_db", 9, false);
+    }
+
+    execDirect(1, "ALTER ROLE alter_role CONNECTION LIMIT 3");
+    execDirect(1, "ALTER DATABASE alter_db CONNECTION LIMIT 4");
+
+    TestUtils.waitFor(() -> {
+      try (Connection conn = connectViaConnMgr("alter_db", "alter_role")) {
+        Thread.sleep(2000);
+        return hasLimit("role", "alter_role", 3) && hasLimit("database", "alter_db", 4);
+      }
+    }, STATS_WAIT_MS * 2);
+  }
+
+  private void assertRefusedSpawnReportsLimit(String db, String role, String alterSql,
+      String kind, String name) throws Exception {
+    try (Connection holder = connectViaConnMgr(db, role);
+         Connection conn = connectViaConnMgr(db, role);
+         Statement holderStmt = holder.createStatement();
+         Statement stmt = conn.createStatement()) {
+      holder.setAutoCommit(false);
+      holderStmt.execute("SELECT 1");
+      execDirect(TSERVER_IDX, alterSql);
+      try {
+        stmt.execute("SELECT 1");
+        fail("Expected the backend start to be refused");
+      } catch (SQLException e) {
+        assertEquals("53300", e.getSQLState());
+      }
+      waitForLimit(kind, name, 0, false);
+    }
+  }
+
+  // A backend start refused by a limit lowered behind Connection Manager's back still carries the
+  // limit that refused it. As in testLimitLearnedAtSpawn, a held transaction forces a new start.
+  @Test
+  public void testLimitLearnedFromRefusedSpawn() throws Exception {
+    createRoleAndDb("refused_role", 7, "refused_db", 9);
+
+    assertRefusedSpawnReportsLimit("refused_db", "refused_role",
+        "ALTER ROLE refused_role CONNECTION LIMIT 0", "role", "refused_role");
+
+    execDirect(TSERVER_IDX, "ALTER ROLE refused_role CONNECTION LIMIT -1");
+    assertRefusedSpawnReportsLimit("refused_db", "refused_role",
+        "ALTER DATABASE refused_db CONNECTION LIMIT 0", "database", "refused_db");
+  }
+}
