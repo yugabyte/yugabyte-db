@@ -169,7 +169,7 @@ public class UniverseControllerRequestBinder {
       ObjectNode bindData = formData;
       if (universe != null) {
         // Binding fills a left-out port with its default, so merge before binding. Merge on a
-        // copy, so the audit entry keeps the request body as sent.
+        // copy, so the audit entry records the ports as sent.
         bindData = formData.deepCopy();
         bindData.set(
             "communicationPorts",
