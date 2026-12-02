@@ -492,8 +492,9 @@ class VectorLSMInsertTask :
   int64_t Add(VectorIndexEntry<Vector>&& entry) {
     entries_.push_back(std::move(entry));
     const auto& added = entries_.back();
+    // sizeof(added) covers the payload when it is small enough to be stored inline.
     const int64_t bytes = sizeof(added) + added.vector.capacity() * sizeof(added.vector[0]) +
-                          added.payload.capacity();
+                          (added.payload.big() ? added.payload.capacity() : 0);
     queued_bytes_ += bytes;
     return bytes;
   }
