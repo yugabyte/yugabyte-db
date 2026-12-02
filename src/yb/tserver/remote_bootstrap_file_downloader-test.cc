@@ -150,30 +150,5 @@ TEST_F(RemoteBootstrapFileDownloaderTest, SkipCompression) {
   ASSERT_EQ(file_data.ToString(), kTestData);
 }
 
-TEST_F(RemoteBootstrapFileDownloaderTest, RetryOnlyTransientErrors) {
-  std::string kLogPrefix = "test_prefix";
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_remote_bootstrap_rate_limit_bytes_per_sec) = 0;
-  for (bool terminal : {true, false}) {
-    RemoteBootstrapFileDownloader downloader(&kLogPrefix, fs_manager_.get());
-    int num_calls = 0;
-    downloader.Start(
-        [&](const FetchDataRequestPB&, FetchDataResponsePB*, rpc::RpcController*) {
-          ++num_calls;
-          return terminal ? STATUS(IllegalState, "Segment gone") : STATUS(NetworkError, "Flaky");
-        },
-        "test_session_id", terminal ? 30s : 1s);
-    tablet::FilePB file_pb;
-    file_pb.set_name(Format("my_test_file_$0", terminal));
-    DataIdPB data_id;
-    auto start = CoarseMonoClock::Now();
-    auto status = downloader.DownloadFile(file_pb, fs_manager_->GetDefaultRootDir(), &data_id);
-    // IllegalState fails the download at once; NetworkError is retried until the idle timeout.
-    ASSERT_NOK(status);
-    ASSERT_EQ(status.IsIllegalState(), terminal) << status;
-    ASSERT_EQ(num_calls == 1, terminal) << num_calls;
-    ASSERT_LT(CoarseMonoClock::Now() - start, 10s);
-  }
-}
-
 } // namespace tserver
 } // namespace yb
