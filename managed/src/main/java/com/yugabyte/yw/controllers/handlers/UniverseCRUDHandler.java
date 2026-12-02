@@ -628,14 +628,9 @@ public class UniverseCRUDHandler {
 
   // On the default-region (v1) path a default region marks the cluster as old geo-partitioned,
   // which cannot coexist with partitions. The v2 partitions path drops the default region instead.
-  // newUI describes the cluster being configured, so only clusters of that type are checked. Checks
-  // the partition placements too, since only the cluster placement is read elsewhere.
+  // Checks the partition placements too, since only the cluster placement is read elsewhere.
   private static void checkNoDefaultRegionWithPartitions(
       UniverseDefinitionTaskParams taskParams, ClusterType clusterType) {
-    if (taskParams instanceof UniverseConfigureTaskParams
-        && ((UniverseConfigureTaskParams) taskParams).newUI) {
-      return;
-    }
     for (Cluster cluster : taskParams.clusters) {
       if (cluster.clusterType != clusterType || CollectionUtils.isEmpty(cluster.getPartitions())) {
         continue;
@@ -659,7 +654,15 @@ public class UniverseCRUDHandler {
 
   public void checkGeoPartitioningParameters(
       Customer customer, UniverseDefinitionTaskParams taskParams, OpType op) {
-    checkNoDefaultRegionWithPartitions(taskParams, taskParams.getCurrentClusterType());
+    // For configure calls we check only intended cluster type.
+    if (taskParams instanceof UniverseConfigureTaskParams) {
+      checkNoDefaultRegionWithPartitions(taskParams, taskParams.getCurrentClusterType());
+    } else {
+      // Checking both primary and read replica.
+      for (ClusterType clusterType : Arrays.asList(ClusterType.PRIMARY, ClusterType.ASYNC)) {
+        checkNoDefaultRegionWithPartitions(taskParams, clusterType);
+      }
+    }
 
     UUID defaultRegionUUID = PlacementInfoUtil.getDefaultRegion(taskParams);
     if (defaultRegionUUID != null) {

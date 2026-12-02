@@ -333,6 +333,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     v1Params.currentClusterType = ClusterType.PRIMARY;
     boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
     v1Params.newUI = primaryUsesPartitions;
+    if (primaryUsesPartitions) {
+      dropDefaultRegion(v1Params, ClusterType.PRIMARY);
+    }
 
     universeCRUDHandler.configure(customer, v1Params);
 
@@ -449,16 +452,17 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // configure() reads newUI for the current cluster only, so decide it per cluster: an old
     // geo-partitioned primary must stay on the default-region path even if its read replica has
     // partitions.
-    boolean primaryUsesPartitions =
-        usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
     v1Params.newUI = primaryUsesPartitions;
+    if (primaryUsesPartitions) {
+      dropDefaultRegion(v1Params, ClusterType.PRIMARY);
+    }
 
     universeCRUDHandler.configure(customer, v1Params);
     // Handle ASYNC cluster edit
     if (isRREdited) {
       v1Params.currentClusterType = ClusterType.ASYNC;
-      prepareReadReplicas(
-          v1Params, primaryUsesPartitions);
+      prepareReadReplicas(v1Params, primaryUsesPartitions);
       universeCRUDHandler.configure(customer, v1Params);
       // The submitted task params and the audit entry should show the primary's path.
       v1Params.newUI = primaryUsesPartitions;
@@ -1307,6 +1311,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     v1Params.currentClusterType = ClusterType.PRIMARY;
     boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
     v1Params.newUI = primaryUsesPartitions;
+    if (primaryUsesPartitions) {
+      dropDefaultRegion(v1Params, ClusterType.PRIMARY);
+    }
 
     universeCRUDHandler.configure(customer, v1Params);
 
@@ -1911,12 +1918,34 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   // A read replica of a partitioned primary gets a default partition if it has none, and the read
   // replicas are configured on the partitions path if they or the primary have partitions.
   private void prepareReadReplicas(
-      UniverseConfigureTaskParams v1Params,
-      boolean primaryUsesPartitions) {
+      UniverseConfigureTaskParams v1Params, boolean primaryUsesPartitions) {
     if (primaryUsesPartitions) {
       v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
     }
     v1Params.newUI = usePartitionsPath(ClusterType.ASYNC, v1Params);
+    if (v1Params.newUI) {
+      dropDefaultRegion(v1Params, ClusterType.ASYNC);
+    }
+  }
+
+  // The partitions path drops the default region. configure() rejects a default region with
+  // partitions before it rebuilds the cluster placement from the partitions, so clear it first.
+  private static void dropDefaultRegion(UniverseDefinitionTaskParams params, ClusterType type) {
+    for (Cluster cluster : params.clusters) {
+      if (cluster.clusterType != type) {
+        continue;
+      }
+      clearDefaultRegion(cluster.placementInfo);
+      if (cluster.getPartitions() != null) {
+        cluster.getPartitions().forEach(p -> clearDefaultRegion(p.getPlacement()));
+      }
+    }
+  }
+
+  private static void clearDefaultRegion(PlacementInfo placementInfo) {
+    if (placementInfo != null && placementInfo.cloudList != null) {
+      placementInfo.cloudList.forEach(cloud -> cloud.defaultRegion = null);
+    }
   }
 
   private void initReadReplicaPartitions(Cluster readReplica) {
