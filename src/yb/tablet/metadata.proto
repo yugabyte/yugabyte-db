@@ -296,6 +296,12 @@ message IndexBackfillOrderingGenerationPB {
   // enforcement holds reads at backfill_read_time.Decremented() while the generation is active.
   optional fixed64 retention_barrier_ht = 4;
 
+  // The backfill job's read time, which is also the fixed hybrid time of its backfill writes.
+  // An index tablet treats a backfill insert batch as part of this generation (skips its
+  // uniqueness checks and marks it) only when the batch is written at exactly this hybrid time;
+  // any other write is fully checked. Absent decodes as invalid, which matches no write.
+  optional fixed64 backfill_read_ht = 7;
+
   // Version of the write-ID-floor constant (kBackfillWriteIdFloor) the marked writes of this
   // generation were stored with, so a future floor change cannot misinterpret older marked data.
   // Numbering starts at 1 for the initial floor (kIntraTxnWriteIdLimit, 2^31); 0 is reserved as

@@ -1474,6 +1474,7 @@ Status RaftGroupMetadata::LoadFromSuperBlock(const RaftGroupReplicaSuperBlockPB&
           .table_id = generation_pb.table_id(),
           .base_op_index = generation_pb.base_op_index(),
           .retention_barrier_ht = HybridTime::FromPB(generation_pb.retention_barrier_ht()),
+          .backfill_read_ht = HybridTime::FromPB(generation_pb.backfill_read_ht()),
           .write_id_floor_version = generation_pb.write_id_floor_version(),
       };
     } else {
@@ -1670,6 +1671,8 @@ void RaftGroupMetadata::ToSuperBlockUnlocked(RaftGroupReplicaSuperBlockPB* super
     generation_pb->set_base_op_index(index_backfill_ordering_generation_.base_op_index);
     generation_pb->set_retention_barrier_ht(
         index_backfill_ordering_generation_.retention_barrier_ht.ToUint64());
+    generation_pb->set_backfill_read_ht(
+        index_backfill_ordering_generation_.backfill_read_ht.ToUint64());
     generation_pb->set_write_id_floor_version(
         index_backfill_ordering_generation_.write_id_floor_version);
   }

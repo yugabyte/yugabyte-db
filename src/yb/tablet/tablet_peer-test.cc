@@ -797,6 +797,7 @@ TEST_F(TabletPeerTest, IndexBackfillOrderingGenerationPersistsAcrossReload) {
       .table_id = "index-table-id",
       .base_op_index = 42,
       .retention_barrier_ht = 5000_usec_ht,
+      .backfill_read_ht = 5001_usec_ht,
       .write_id_floor_version = 1,
   };
   ASSERT_OK(tablet()->metadata()->set_index_backfill_ordering_generation(generation));
@@ -811,6 +812,7 @@ TEST_F(TabletPeerTest, IndexBackfillOrderingGenerationPersistsAcrossReload) {
   ASSERT_EQ(generation.table_id, loaded.table_id);
   ASSERT_EQ(generation.base_op_index, loaded.base_op_index);
   ASSERT_EQ(generation.retention_barrier_ht, loaded.retention_barrier_ht);
+  ASSERT_EQ(generation.backfill_read_ht, loaded.backfill_read_ht);
   ASSERT_EQ(generation.write_id_floor_version, loaded.write_id_floor_version);
 
   // Releasing the generation persists as an absent superblock field.
