@@ -107,7 +107,7 @@ describe('UpgradeMultiProviderLinuxVersionModal', () => {
     expect(screen.getByTestId('UpgradeLinuxVersionModal-PrecheckButton')).toBeDisabled();
   });
 
-  it('shows the same-version note only when the picked versions differ', async () => {
+  it('shows the same-version note when the picked versions differ', async () => {
     renderModal();
     await pick('aws-1', 'Alma 9');
     await pick('gcp-1', 'Alma 9');

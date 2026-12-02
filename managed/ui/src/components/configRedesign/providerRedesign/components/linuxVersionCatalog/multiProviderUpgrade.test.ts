@@ -67,6 +67,15 @@ describe('multi-provider linux upgrade helpers', () => {
     ]);
   });
 
+  it('is not multi-provider for a single-entry providerSpecifications', () => {
+    expect(
+      isMultiProviderUniverse([
+        { uuid: 'c1', userIntent: { providerSpecifications: [{ providerUUID: 'aws-1' }] } },
+        { uuid: 'c2', userIntent: { provider: 'aws-1' } }
+      ])
+    ).toBe(false);
+  });
+
   it('lists only upgradable providers without a selection', () => {
     const rows = getProviderUpgradeRows(multi, providers);
     expect(getUnselectedRows(rows, { 'aws-1': 'b1' }).map((r) => r.provider.uuid)).toEqual([

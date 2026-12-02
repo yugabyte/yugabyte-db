@@ -33,8 +33,16 @@ export interface ImageBundleUpgradeInfo {
   providerUuid: string;
 }
 
+// A single-entry providerSpecifications can be returned for a single-provider universe, so count
+// distinct providers instead of checking for the field.
 export const isMultiProviderUniverse = (clusters: ClusterLike[] | undefined): boolean =>
-  !!clusters?.some((cluster) => (cluster.userIntent.providerSpecifications?.length ?? 0) > 0);
+  new Set(
+    clusters?.flatMap((cluster) =>
+      cluster.userIntent.providerSpecifications?.length
+        ? cluster.userIntent.providerSpecifications.map((spec) => spec.providerUUID)
+        : [cluster.userIntent.provider]
+    )
+  ).size > 1;
 
 // OCI is excluded: its Marketplace-based images need the full-move path that the single-provider
 // modal implements (getOciImageBundleUpgradeMode), which this modal does not port yet.

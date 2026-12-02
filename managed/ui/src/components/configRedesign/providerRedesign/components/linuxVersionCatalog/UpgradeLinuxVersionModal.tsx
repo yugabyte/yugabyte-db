@@ -524,7 +524,10 @@ const UpgradeSingleProviderLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> 
 
 export const UpgradeLinuxVersionModal: FC<UpgradeLinuxVersionModalProps> = (props) =>
   isMultiProviderUniverse(props.universeData?.universeDetails.clusters) ? (
-    <UpgradeMultiProviderLinuxVersionModal {...props} />
+    // Mounted only while open so each open starts at step 1 with a fresh form.
+    props.visible ? (
+      <UpgradeMultiProviderLinuxVersionModal {...props} />
+    ) : null
   ) : (
     <UpgradeSingleProviderLinuxVersionModal {...props} />
   );
