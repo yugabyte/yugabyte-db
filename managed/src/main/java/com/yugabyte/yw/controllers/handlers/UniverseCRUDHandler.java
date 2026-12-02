@@ -362,6 +362,8 @@ public class UniverseCRUDHandler {
         result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.GFLAGS_UPGRADE);
       }
     }
+    // Note, that kubernetes spec update is not included here (although it looks like it should be)
+    // because it resulted in UPDATE option from the beginning.
     result.hasResizeChanges =
         ResizeNodeParams.hasResizeChanges(
             currentCluster.userIntent,
@@ -486,8 +488,11 @@ public class UniverseCRUDHandler {
   }
 
   /**
-   * Runs {@code isChanged} on the cluster's single k8s provider. Returns false for non-k8s
-   * clusters and when the provider itself changes, which is reported and rejected separately.
+   * Runs {@code isChanged} on the cluster's single k8s provider. Returns false for non-k8s clusters
+   * and when the provider itself changes, which is reported and rejected separately.
+   *
+   * <p>A k8s cluster has a single provider. Nothing validates this explicitly, but the k8s tasks
+   * rely on it through {@link Util#getSingleProviderUUID}.
    */
   private static boolean isKubernetesPropertyUpdate(
       Cluster cluster, Cluster currentCluster, Predicate<UUID> isChanged) {
