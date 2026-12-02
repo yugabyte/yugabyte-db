@@ -131,6 +131,11 @@ class ByteBufferBase {
     return capacity_;
   }
 
+  // Whether the content is in a heap buffer of capacity() bytes rather than inline.
+  bool big() const {
+    return capacity_ > SmallLen;
+  }
+
   void Clear() {
     size_ = 0;
   }
@@ -335,10 +340,6 @@ class ByteBufferBase {
     }
 
     return big_buffer = new_buffer;
-  }
-
-  bool big() const {
-    return capacity_ > SmallLen;
   }
 
   char* ptr() {
