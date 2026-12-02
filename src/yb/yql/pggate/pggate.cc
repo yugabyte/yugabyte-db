@@ -1458,18 +1458,55 @@ Status PgApiImpl::BackfillIndex(const PgObjectId& table_id, bool use_regular_tra
       &req, CoarseMonoClock::Now() + FLAGS_backfill_index_client_rpc_timeout_ms * 1ms);
 }
 
+namespace {
+
+template <class Repeated>
+void AssignOids(const YbcPgOid* oids, size_t count, Repeated* dest) {
+  dest->Assign(oids, oids + count);
+}
+
+} // namespace
+
 Status PgApiImpl::StartTableBackfill(
-    const PgObjectId& source_table_id, uint32_t target_table_oid,
-    uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id) {
+    const PgObjectId& source_table_id, const PgObjectId& target_table_id,
+    uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id,
+    const YbcPgOnlineSchemaChangeTableLists& lists) {
   tserver::PgStartTableBackfillRequestPB req;
   source_table_id.ToPB(req.mutable_source_table_id());
-  req.set_target_table_oid(target_table_oid);
+  target_table_id.ToPB(req.mutable_target_table_id());
   req.set_transform_fn_oid(transform_fn_oid);
   req.set_backfill_timestamp(backfill_timestamp);
   req.set_pg_job_id(pg_job_id);
+  AssignOids(lists.source_node_oids, lists.num_source_node_oids, req.mutable_source_node_oids());
+  AssignOids(lists.target_node_oids, lists.num_target_node_oids, req.mutable_target_node_oids());
+  // Online schema change requires transactional DDL, so begin is the DDL of the user's
+  // transaction. The master ties the job to it through DDL verification, so the commit must report
+  // to the master and wait for that verification, as for a DDL that changes a DocDB schema.
+  RETURN_NOT_OK(pg_session_->SetupPerformOptionsForDdl(req.mutable_options()));
+  pg_session_->SetDdlHasSyscatalogChanges();
   // Unlike BackfillIndex, this RPC only starts the job and does not wait for the copy, so a DDL
   // deadline is enough.
   return pg_client_.StartTableBackfill(&req, DdlDeadline());
+}
+
+Status PgApiImpl::AbortTableBackfill(
+    const PgObjectId& source_table_id, int64_t pg_job_id, bool cutover) {
+  tserver::PgAbortTableBackfillRequestPB req;
+  source_table_id.ToPB(req.mutable_source_table_id());
+  req.set_pg_job_id(pg_job_id);
+  req.set_cutover(cutover);
+  // As for StartTableBackfill: the master ties the fence's release to this DDL transaction.
+  RETURN_NOT_OK(pg_session_->SetupPerformOptionsForDdl(req.mutable_options()));
+  pg_session_->SetDdlHasSyscatalogChanges();
+  return pg_client_.AbortTableBackfill(&req, DdlDeadline());
+}
+
+Result<master::TableBackfillStatusPB> PgApiImpl::GetTableBackfillStatus(
+    const PgObjectId& source_table_id, int64_t pg_job_id) {
+  tserver::PgGetTableBackfillStatusRequestPB req;
+  source_table_id.ToPB(req.mutable_source_table_id());
+  req.set_pg_job_id(pg_job_id);
+  return pg_client_.GetTableBackfillStatus(&req, DdlDeadline());
 }
 
 Status PgApiImpl::WaitVectorIndexReady(const PgObjectId& table_id) {

@@ -394,18 +394,67 @@ message GetBackfillStatusResponsePB {
   repeated IndexStatusPB index_status = 2;
 }
 
+// Both tables are named by DocDB table id, which a table rewrite (TRUNCATE, ALTER COLUMN TYPE)
+// derives from the new relfilenode rather than from the pg_class OID.
 message StartTableBackfillRequestPB {
+  reserved 2;
   optional TableIdentifierPB source_table = 1;
-  optional uint32 target_table_oid = 2;
+  optional TableIdentifierPB target_table = 6;
   optional uint32 transform_fn_oid = 3;
   // Lower bound for the read time. The master reads at the max of this and the source tablets'
   // safe times, because the client's clock cannot bound the commit times tablet leaders assign.
   optional uint64 backfill_timestamp = 4;
   optional int64 pg_job_id = 5;
+  // The begin's DDL transaction. The job waits in WAITING_FOR_BEGIN until it commits, and is
+  // aborted if it aborts.
+  optional TransactionMetadataPB transaction = 9;
+  optional uint32 sub_transaction_id = 10;
+  // The job's fence: SHARE UPDATE EXCLUSIVE on these source relations and EXCLUSIVE on these
+  // target relations (pg_class oids in database_oid), from begin's commit until finish or abort
+  // commits. Taken over from begin's own locks.
+  optional uint32 database_oid = 11;
+  repeated uint32 source_fence_oids = 12;
+  repeated uint32 target_fence_oids = 13;
 }
 
 message StartTableBackfillResponsePB {
   optional MasterErrorPB error = 1;
+}
+
+message AbortTableBackfillRequestPB {
+  optional TableIdentifierPB source_table = 1;
+  optional int64 pg_job_id = 2;
+  // The finish's or abort's DDL transaction: the job's fence is released when it commits.
+  optional TransactionMetadataPB transaction = 3;
+  optional uint32 sub_transaction_id = 4;
+  // A finish: the copy has ended and is left as it is; only the fence's release is tied to the
+  // transaction.
+  optional bool cutover = 5;
+}
+
+message AbortTableBackfillResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
+// The master's state of an online schema change job's copy. Postgres reads it to learn whether the
+// copy has ended, and shows the counters as the job's progress.
+message TableBackfillStatusPB {
+  optional OnlineSchemaChangeJobPB.State state = 1;
+  optional uint64 rows_done = 2;
+  optional int32 tablets_done = 3;
+  optional int32 tablets_total = 4;
+  // FAILED only.
+  optional string error_message = 5;
+}
+
+message GetTableBackfillStatusRequestPB {
+  optional TableIdentifierPB source_table = 1;
+  optional int64 pg_job_id = 2;
+}
+
+message GetTableBackfillStatusResponsePB {
+  optional MasterErrorPB error = 1;
+  optional TableBackfillStatusPB job_status = 2;
 }
 
 
@@ -952,6 +1001,12 @@ service MasterDdl {
 
   rpc StartTableBackfill(StartTableBackfillRequestPB)
       returns (StartTableBackfillResponsePB);
+
+  rpc AbortTableBackfill(AbortTableBackfillRequestPB)
+      returns (AbortTableBackfillResponsePB);
+
+  rpc GetTableBackfillStatus(GetTableBackfillStatusRequestPB)
+      returns (GetTableBackfillStatusResponsePB);
 
   rpc DeleteTable(DeleteTableRequestPB) returns (DeleteTableResponsePB);
   rpc IsDeleteTableDone(IsDeleteTableDoneRequestPB) returns (IsDeleteTableDoneResponsePB);

@@ -21,14 +21,18 @@
 #include "yb/common/pg_types.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/object_lock_data.h"
+
 #include "yb/master/backfill_index.h"
 #include "yb/master/catalog_manager.h"
+#include "yb/master/object_lock_info_manager.h"
 #include "yb/master/master.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/tablet_split_manager.h"
 
 #include "yb/server/clock.h"
 
+#include "yb/util/async_util.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/status_log.h"
@@ -36,8 +40,6 @@
 DECLARE_int32(index_backfill_rpc_max_delay_ms);
 DECLARE_int32(index_backfill_rpc_max_retries);
 DECLARE_int32(index_backfill_tablet_split_completion_timeout_sec);
-DECLARE_int32(leader_lease_duration_ms);
-DECLARE_uint64(max_clock_skew_usec);
 DECLARE_int32(ysql_index_backfill_rpc_timeout_ms);
 
 DEFINE_RUNTIME_uint32(online_schema_change_backfill_resume_interval_ms, 60 * 1000,
@@ -46,19 +48,14 @@ DEFINE_RUNTIME_uint32(online_schema_change_backfill_resume_interval_ms, 60 * 100
     "leader term rescans at once. Jobs it already drives are visited on every bg tasks tick "
     "regardless.");
 
+DEFINE_RUNTIME_uint32(online_schema_change_fence_timeout_ms, 30 * 1000,
+    "How long begin waits for its online schema change fence to reach every tserver.");
+
 DEFINE_RUNTIME_uint32(online_schema_change_backfill_max_resumes, 20,
     "How many leader terms may take over a single online schema change before it is failed. A "
     "job that reaches this budget is failing repeatedly rather than making progress, so it is "
     "failed the way any copy failure fails it: the delete-marker retention pin comes off, and "
     "postgres sees the job as failed. 0 disables the budget.");
-
-DEFINE_RUNTIME_uint32(online_schema_change_backfill_pin_release_margin_ms, 10 * 1000,
-    "After an online schema change copy succeeds, how much longer than "
-    "ysql_index_backfill_rpc_timeout_ms, the leader lease and the max clock skew its "
-    "delete-marker retention pin stays. A chunk RPC that an earlier leader sent can still be "
-    "writing on a tserver after the copy is recorded as done; the tserver checks the RPC deadline "
-    "between pages, so this margin covers the last page. Releasing the pin before such a write "
-    "lands lets compaction drop a tombstone that hides the row the write brings back.");
 
 DEFINE_test_flag(uint32, online_schema_change_backfill_replay_chunks_per_tablet, 0,
     "Throw away the first N chunk responses of each source tablet: neither the resume key nor the "
@@ -74,9 +71,53 @@ namespace {
 server::MonitoredTaskState MonitoredStateFor(OnlineSchemaChangeJobPB::State state) {
   switch (state) {
     case OnlineSchemaChangeJobPB::SUCCESS: return server::MonitoredTaskState::kComplete;
+    case OnlineSchemaChangeJobPB::ABORTED: return server::MonitoredTaskState::kAborted;
     default:                               return server::MonitoredTaskState::kFailed;
   }
 }
+
+}  // namespace
+
+Result<bool> EnrollInOnlineSchemaChangeVerification(
+    SysTablesEntryPB& pb, const TransactionMetadata& txn,
+    std::optional<SubTransactionId> sub_txn) {
+  bool new_enrollment = false;
+  bool add_state = false;
+  if (pb.ysql_ddl_txn_verifier_state_size() > 0) {
+    const auto current = VERIFY_RESULT(TransactionMetadata::FromPB(pb.transaction()));
+    if (current.transaction_id != txn.transaction_id) {
+      return STATUS_FORMAT(
+          TryAgain, "Table $0 is still in the DDL verification of transaction $1", pb.name(),
+          current.transaction_id);
+    }
+    add_state = sub_txn && pb.ysql_ddl_txn_verifier_state(
+        pb.ysql_ddl_txn_verifier_state_size() - 1).sub_transaction_id() != *sub_txn;
+  } else {
+    txn.ToPB(pb.mutable_transaction());
+    new_enrollment = add_state = true;
+  }
+  if (add_state) {
+    auto* state = pb.add_ysql_ddl_txn_verifier_state();
+    // Unused unless a later DDL of the transaction alters the table, whose rollback then restores
+    // the schema from the segment's first state.
+    *state->mutable_previous_schema() = pb.schema();
+    state->set_previous_table_name(pb.name());
+    if (sub_txn) {
+      state->set_sub_transaction_id(*sub_txn);
+    }
+  }
+  pb.mutable_ysql_ddl_txn_verifier_state(pb.ysql_ddl_txn_verifier_state_size() - 1)
+      ->set_contains_online_schema_change_op(true);
+  return new_enrollment;
+}
+
+bool IsFenceReleaseTransaction(const SysTablesEntryPB& pb, const TransactionId& txn) {
+  return pb.has_online_schema_change_job() &&
+         Slice(pb.online_schema_change_job().fence_release_transaction_id()) ==
+             Slice(txn.data(), txn.size());
+}
+
+namespace {
 
 std::optional<OnlineSchemaChangeJobPB> ReadJobEntry(const TableInfo& source_table) {
   auto l = source_table.LockForRead();
@@ -99,14 +140,42 @@ std::string JobPrefix(const TableInfo& source_table, int64_t pg_job_id) {
 
 }  // namespace
 
+bool IsWaitingForBegin(const SysTablesEntryPB& pb, const TransactionId& txn) {
+  if (!pb.has_online_schema_change_job()) {
+    return false;
+  }
+  const auto& job = pb.online_schema_change_job();
+  return job.state() == OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN &&
+         Slice(job.begin_transaction_id()) == Slice(txn.data(), txn.size());
+}
+
+bool ResolveOnlineSchemaChangeBegin(
+    SysTablesEntryPB& pb, const TransactionId& txn, bool committed, HybridTime now) {
+  if (!IsWaitingForBegin(pb, txn)) {
+    return false;
+  }
+  auto& job = *pb.mutable_online_schema_change_job();
+  LOG(INFO) << "Online schema change job " << job.pg_job_id() << " on " << pb.name()
+            << ": begin transaction " << txn << (committed ? " committed" : " aborted");
+  if (committed) {
+    job.set_state(OnlineSchemaChangeJobPB::COMPUTING_READ_TIME);
+  } else {
+    job.set_state(OnlineSchemaChangeJobPB::ABORTED);
+    job.set_finished_at(now.ToUint64());
+  }
+  return true;
+}
+
 bool IsOnlineSchemaChangeJobResumable(OnlineSchemaChangeJobPB::State state) {
   switch (state) {
+    case OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN:
     case OnlineSchemaChangeJobPB::COMPUTING_READ_TIME:
     case OnlineSchemaChangeJobPB::IN_PROGRESS:
       return true;
     case OnlineSchemaChangeJobPB::SUCCESS:
     case OnlineSchemaChangeJobPB::FAILED:
     case OnlineSchemaChangeJobPB::CANCELLED:
+    case OnlineSchemaChangeJobPB::ABORTED:
       return false;
   }
   return false;
@@ -124,6 +193,8 @@ Status ValidateOnlineSchemaChangeJob(const OnlineSchemaChangeJobPB& job) {
                 "Online schema change job $0 has no source table oid", job.pg_job_id());
   SCHECK_FORMAT(job.has_target_table_oid() && job.target_table_oid() != kPgInvalidOid, Corruption,
                 "Online schema change job $0 has no target table oid", job.pg_job_id());
+  SCHECK_FORMAT(!job.target_table_id().empty(), Corruption,
+                "Online schema change job $0 has no target table id", job.pg_job_id());
   SCHECK_FORMAT(job.has_transform_fn_oid() && job.transform_fn_oid() != kPgInvalidOid, Corruption,
                 "Online schema change job $0 has no transform function oid", job.pg_job_id());
   return Status::OK();
@@ -240,20 +311,6 @@ OnlineSchemaChangeController::OnlineSchemaChangeController(
 
 OnlineSchemaChangeController::~OnlineSchemaChangeController() = default;
 
-bool OnlineSchemaChangeController::PinReleaseDue(
-    const OnlineSchemaChangeJobPB& entry, HybridTime now) {
-  if (entry.state() != OnlineSchemaChangeJobPB::SUCCESS || !entry.has_finished_at()) {
-    return true;
-  }
-  // The terminal write and the release may be on different masters, whose clocks differ by up to
-  // the max skew.
-  const auto delay = MonoDelta::FromMilliseconds(
-      static_cast<int64_t>(FLAGS_ysql_index_backfill_rpc_timeout_ms) +
-      FLAGS_leader_lease_duration_ms + FLAGS_online_schema_change_backfill_pin_release_margin_ms) +
-      MonoDelta::FromMicroseconds(static_cast<int64_t>(FLAGS_max_clock_skew_usec));
-  return now >= HybridTime(entry.finished_at()).AddDelta(delay);
-}
-
 void OnlineSchemaChangeController::RunOnce(const LeaderEpoch& epoch) {
   const auto now = CoarseMonoClock::Now();
   bool discover = false;
@@ -365,9 +422,24 @@ void OnlineSchemaChangeController::Forget(
 
 Status OnlineSchemaChangeController::Start(
     const TableInfoPtr& source_table, const OnlineSchemaChangeJobPB& job_pb,
-    const LeaderEpoch& epoch) {
+    const LeaderEpoch& epoch, const std::optional<TransactionMetadata>& begin_txn,
+    std::optional<SubTransactionId> begin_sub_txn,
+    const google::protobuf::RepeatedPtrField<docdb::ObjectLockPB>& fence_locks) {
   RETURN_NOT_OK(ValidateOnlineSchemaChangeJob(job_pb));
   const auto pg_job_id = job_pb.pg_job_id();
+  // A previous job that has ended may still hold its pin: one the DDL verifier aborted is released
+  // by a later visit, unlike a user abort, which releases inline. Release it first, so that this
+  // job's pin does not collide with it.
+  if (const auto previous = ReadJobEntry(*source_table);
+      previous && previous->pg_job_id() != pg_job_id &&
+      !IsOnlineSchemaChangeJobResumable(previous->state())) {
+    if (auto old_job = FindJob(source_table, epoch, /* add = */ true)) {
+      ReconcileJob(old_job, epoch);
+      std::unique_lock lock(mutex_);
+      pass_done_.wait(lock, [&old_job] { return !old_job->running; });
+    }
+  }
+  bool schedule_verification = false;
   {
     auto l = source_table->LockForWrite();
     auto& pb = l.mutable_data()->pb;
@@ -392,6 +464,16 @@ Status OnlineSchemaChangeController::Start(
       auto* entry = pb.mutable_online_schema_change_job();
       *entry = job_pb;
       entry->set_state(OnlineSchemaChangeJobPB::COMPUTING_READ_TIME);
+      if (begin_txn) {
+        // The job starts copying only once begin commits. Until then it is only recorded, together
+        // with the source's enrollment in begin's DDL verification, in this one write, so that the
+        // verifier resolves the job however the transaction ends, on this leader or the next.
+        entry->set_state(OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN);
+        entry->set_begin_transaction_id(
+            begin_txn->transaction_id.data(), begin_txn->transaction_id.size());
+        schedule_verification =
+            VERIFY_RESULT(EnrollInOnlineSchemaChangeVerification(pb, *begin_txn, begin_sub_txn));
+      }
       dirty = true;
     }
     if (dirty) {
@@ -399,6 +481,27 @@ Status OnlineSchemaChangeController::Start(
           catalog_manager_->sys_catalog_->Upsert(epoch, source_table),
           "Failed to persist online schema change job.");
       l.Commit();
+    }
+  }
+  if (schedule_verification) {
+    RETURN_NOT_OK(
+        catalog_manager_->ScheduleYsqlTxnVerification(source_table, *begin_txn, epoch));
+  }
+  if (begin_txn && !fence_locks.empty()) {
+    // Begin holds stronger locks on every fenced relation until its DDL verification ends, so the
+    // fence, taken with begin as its background transaction, conflicts with nothing it does not
+    // already exclude, and is in place before begin's locks go.
+    const auto fence_id = docdb::OnlineSchemaChangeFenceId(pg_job_id);
+    Synchronizer synchronizer;
+    catalog_manager_->object_lock_info_manager_->LockOnlineSchemaChangeFence(
+        fence_id, begin_txn->transaction_id, fence_locks,
+        CoarseMonoClock::Now() + FLAGS_online_schema_change_fence_timeout_ms * 1ms,
+        synchronizer.AsStdStatusCallback());
+    if (auto s = synchronizer.Wait(); !s.ok()) {
+      // Partially fanned-out locks are persisted; releasing by owner clears them. Begin fails, and
+      // its abort aborts the job.
+      catalog_manager_->object_lock_info_manager_->ReleaseLocksForTxn(fence_id);
+      return s.CloneAndPrepend("Failed to take the online schema change fence");
     }
   }
 
@@ -500,9 +603,8 @@ Result<bool> OnlineSchemaChangeController::ReconcileOnce(
     if (!job.resolved) {
       RETURN_NOT_OK(ResolveTables(job, *entry, /* skip_missing = */ true));
     }
-    if (VERIFY_RESULT(Release(job, *entry, epoch))) {
-      Forget(job_ptr, MonitoredStateFor(entry->state()));
-    }
+    RETURN_NOT_OK(Release(job, *entry, epoch));
+    Forget(job_ptr, MonitoredStateFor(entry->state()));
     return false;
   }
 
@@ -520,6 +622,10 @@ Result<bool> OnlineSchemaChangeController::ReconcileOnce(
   }
   if (entry->cancel_requested()) {
     return WriteTerminal(job, OnlineSchemaChangeJobPB::CANCELLED, Status::OK(), epoch);
+  }
+  if (entry->state() == OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN) {
+    // The DDL verifier of begin's transaction moves the job on.
+    return false;
   }
   if (entry->state() == OnlineSchemaChangeJobPB::COMPUTING_READ_TIME) {
     return ComputeReadTime(job_ptr, *entry, epoch);
@@ -586,8 +692,7 @@ Result<bool> OnlineSchemaChangeController::Adopt(
 Status OnlineSchemaChangeController::ResolveTables(
     Job& job, const OnlineSchemaChangeJobPB& entry, bool skip_missing) {
   // A missing target fails the job.
-  auto target = catalog_manager_->GetOnlineSchemaChangeTargetTable(
-      job.source_table->namespace_id(), entry.target_table_oid());
+  auto target = catalog_manager_->FindTableById(entry.target_table_id());
   job.source_leaves = {job.source_table};
   job.target_leaves.clear();
   if (target.ok()) {
@@ -758,7 +863,7 @@ Result<bool> OnlineSchemaChangeController::Copy(
   // The leaf OID comes from the leaf the tablets are enumerated under, not from the tablet's own
   // table, which for a colocated leaf would be the colocation parent.
   for (const auto& leaf : job.source_leaves) {
-    const auto leaf_oid = VERIFY_RESULT(GetPgsqlTableOid(leaf->id()));
+    const auto leaf_oid = VERIFY_RESULT(leaf->GetPgTableOid());
     for (auto& tablet : VERIFY_RESULT(leaf->GetTablets())) {
       ++total;
       std::optional<std::string> resume_key;
@@ -778,11 +883,31 @@ Result<bool> OnlineSchemaChangeController::Copy(
   }
   if (pending.empty()) {
     LOG(INFO) << job.prefix << "All " << total << " source tablets have been copied";
+    // As the index backfill does when it finishes: the pin comes off before the outcome is
+    // recorded, with the read time as the birth time of the target's indexes, so that no reader
+    // that has seen SUCCESS, and so no cutover, finds the target still pinned. A leader that fails
+    // over in between re-pins on takeover and comes back here. A chunk RPC still running on a
+    // tserver, e.g. one a deposed leader sent, can still write after the release; the index
+    // backfill has the same exposure.
+    const HybridTime birth_time(entry.backfilling_timestamp());
+    for (const auto& table : job.target_leaves) {
+      RETURN_NOT_OK(catalog_manager_->UnpinOnlineSchemaChangeTargetDeleteMarkers(
+          table, job.pg_job_id, epoch, birth_time));
+    }
     return WriteTerminal(job, OnlineSchemaChangeJobPB::SUCCESS, Status::OK(), epoch);
   }
 
   const std::weak_ptr<Job> weak_job = job_ptr;
   for (auto& p : pending) {
+    {
+      // A pass runs about once a second while chunks are in flight, so check before building a
+      // task: a task that is never run must not be destroyed. Only a pass adds chunks, and passes
+      // over one job do not overlap.
+      std::lock_guard lock(mutex_);
+      if (job.chunks.contains(p.tablet->id())) {
+        continue;
+      }
+    }
     tserver::TableBackfillChunkRequestPB req;
     req.set_tablet_id(p.tablet->tablet_id());
     req.set_read_at_hybrid_time(entry.backfilling_timestamp());
@@ -804,9 +929,7 @@ Result<bool> OnlineSchemaChangeController::Copy(
     }
     {
       std::lock_guard lock(mutex_);
-      if (!job.chunks.emplace(p.tablet->id(), task).second) {
-        continue;
-      }
+      job.chunks.emplace(p.tablet->id(), task);
     }
     auto sent = task ? task->Launch() : TEST_send_chunk_(p.tablet, req);
     if (!sent.ok()) {
@@ -922,7 +1045,7 @@ Result<bool> OnlineSchemaChangeController::WriteTerminal(
     return true;
   }
   auto* entry = pb.mutable_online_schema_change_job();
-  // A terminal entry is never overwritten.
+  // A terminal entry may have been written by the abort; never overwrite it.
   if (entry->pg_job_id() != job.pg_job_id ||
       !IsOnlineSchemaChangeJobResumable(entry->state())) {
     return true;
@@ -954,11 +1077,8 @@ Result<bool> OnlineSchemaChangeController::WriteTerminal(
   return true;
 }
 
-Result<bool> OnlineSchemaChangeController::Release(
+Status OnlineSchemaChangeController::Release(
     Job& job, const OnlineSchemaChangeJobPB& entry, const LeaderEpoch& epoch) {
-  if (!PinReleaseDue(entry, master_->clock()->Now())) {
-    return false;
-  }
   // Every release is tried; the first failure is returned.
   Status status;
   const auto keep_first = [&status](const Status& s) {
@@ -972,7 +1092,7 @@ Result<bool> OnlineSchemaChangeController::Release(
   }
   keep_first(ClearTabletProgress(job, epoch));
   RETURN_NOT_OK_PREPEND(status, "Failed to release what the finished job holds");
-  return true;
+  return Status::OK();
 }
 
 Status OnlineSchemaChangeController::ClearTabletProgress(const Job& job, const LeaderEpoch& epoch) {
@@ -1023,7 +1143,6 @@ void OnlineSchemaChangeController::Discover(const LeaderEpoch& epoch) {
   // Jobs still entitled to a pin. pg job ids are unique only within a database.
   std::set<std::pair<NamespaceId, int64_t>> live_pins;
   std::vector<TableInfoPtr> to_drive;
-  const auto now = master_->clock()->Now();
   {
     CatalogManager::SharedLock lock(catalog_manager_->mutex_);
     auto tables_it = catalog_manager_->tables_->GetPrimaryTables();
@@ -1043,8 +1162,7 @@ void OnlineSchemaChangeController::Discover(const LeaderEpoch& epoch) {
       }
       const auto& job = l->pb.online_schema_change_job();
       const bool resumable = IsOnlineSchemaChangeJobResumable(job.state());
-      const bool pin_due_later = !PinReleaseDue(job, now);
-      if (resumable || pin_due_later) {
+      if (resumable) {
         // Before validation, so a malformed entry still keeps its job's pin.
         live_pins.emplace(table->namespace_id(), job.pg_job_id());
       }
@@ -1057,7 +1175,7 @@ void OnlineSchemaChangeController::Discover(const LeaderEpoch& epoch) {
             << ": " << valid;
         continue;
       }
-      if (resumable || pin_due_later) {
+      if (resumable) {
         to_drive.push_back(table);
         continue;
       }
@@ -1126,12 +1244,32 @@ std::string TableBackfillChunk::description() const {
 }
 
 bool TableBackfillChunk::SendRequest(int attempt) {
+  // A retry runs on a reactor thread, which must not wait for the Raft lock that the leadership
+  // check takes, so the check and the send run on the callback pool.
+  auto status = callback_pool_->SubmitFunc(
+      [task = shared_from(this), attempt] { task->CheckLeaderAndSend(attempt); });
+  if (!status.ok()) {
+    TransitionToFailedState(server::MonitoredTaskState::kRunning, status);
+    return false;
+  }
+  return true;
+}
+
+void TableBackfillChunk::CheckLeaderAndSend(int attempt) {
+  // An abort that got here first has unregistered the task.
+  if (state() != server::MonitoredTaskState::kRunning) {
+    return;
+  }
   // A master that is no longer the leader must not keep resending: once its lease has expired, the
   // new leader may finish the job and release the pin, and a write that lands after that can bring
-  // back a deleted row (see online_schema_change_backfill_pin_release_margin_ms).
+  // back a deleted row.
   if (auto valid = master_->catalog_manager_impl()->IsEpochValid(epoch()); !valid.ok()) {
     TransitionToFailedState(server::MonitoredTaskState::kRunning, valid);
-    return false;
+    // As Run() does after a send that failed, unless an abort moved the task first.
+    if (state() == server::MonitoredTaskState::kFailed) {
+      UnregisterAsyncTask();
+    }
+    return;
   }
   auto req = req_;
   req.set_dest_uuid(permanent_uuid());
@@ -1139,7 +1277,6 @@ bool TableBackfillChunk::SendRequest(int attempt) {
   ts_admin_proxy_->TableBackfillChunkAsync(req, &resp_, &rpc_, BindRpcCallback());
   VLOG(1) << "Sent " << description() << " to " << permanent_uuid() << " (attempt " << attempt
           << ")";
-  return true;
 }
 
 bool TableBackfillChunk::TabletIsGoneFromCatalog() const {
