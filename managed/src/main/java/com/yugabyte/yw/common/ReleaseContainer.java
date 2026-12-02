@@ -423,10 +423,17 @@ public class ReleaseContainer {
   }
 
   public void setState(String stateValue) {
+    ReleaseManager.ReleaseState state;
+    try {
+      state = ReleaseManager.ReleaseState.valueOf(stateValue);
+    } catch (IllegalArgumentException e) {
+      throw new PlatformServiceException(
+          Status.BAD_REQUEST, "Invalid release state: " + stateValue);
+    }
     if (isLegacy()) {
-      this.metadata.state = ReleaseManager.ReleaseState.valueOf(stateValue);
+      this.metadata.state = state;
     } else {
-      this.release.updateState(Release.ReleaseState.valueOf(stateValue));
+      this.release.updateState(Release.ReleaseState.valueOf(state.name()));
     }
   }
 

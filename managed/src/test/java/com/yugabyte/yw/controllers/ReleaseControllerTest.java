@@ -578,11 +578,42 @@ public class ReleaseControllerTest extends FakeDBApplication {
     assertAuditEntry(0, customer.getUuid());
   }
 
+  @Test
+  public void testUpdateRedesignedReleaseRejectsStateOutsideLegacyEnum() {
+    Release release = createRedesignedRelease("2.21.0.1");
+    for (String state : new String[] {"INCOMPLETE", "foo"}) {
+      ObjectNode body = Json.newObject();
+      body.put("state", state);
+      Result result =
+          assertPlatformException(
+              () -> updateRelease(customer.getUuid(), release.getVersion(), body));
+      assertBadRequest(result, "Invalid release state: " + state);
+      assertEquals(Release.ReleaseState.ACTIVE, Release.get(release.getReleaseUUID()).getState());
+    }
+    assertAuditEntry(0, customer.getUuid());
+  }
+
+  @Test
+  public void testUpdateLegacyReleaseRejectsUnknownState() {
+    ReleaseManager.ReleaseMetadata metadata = ReleaseManager.ReleaseMetadata.create("0.0.1");
+    when(mockReleaseManager.getReleaseByVersion("0.0.1"))
+        .thenReturn(
+            new ReleaseContainer(metadata, mockCloudUtilFactory, mockConfig, mockReleasesUtils));
+    ObjectNode body = Json.newObject();
+    body.put("state", "foo");
+    Result result = assertPlatformException(() -> updateRelease(customer.getUuid(), "0.0.1", body));
+    assertBadRequest(result, "Invalid release state: foo");
+    assertAuditEntry(0, customer.getUuid());
+  }
+
   private Release createInUseRelease() {
     Universe universe = ModelFactory.createUniverse(customer.getId());
-    Release release =
-        Release.create(
-            universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion, "STS");
+    return createRedesignedRelease(
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion);
+  }
+
+  private Release createRedesignedRelease(String version) {
+    Release release = Release.create(version, "STS");
     release.addArtifact(
         ReleaseArtifact.create(
             "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
