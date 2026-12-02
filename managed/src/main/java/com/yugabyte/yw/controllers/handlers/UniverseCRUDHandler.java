@@ -90,6 +90,7 @@ import com.yugabyte.yw.forms.UniverseConfigureTaskParams.ClusterOperationType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseResp;
 import com.yugabyte.yw.forms.UniverseTaskParams;
@@ -131,7 +132,6 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import javax.inject.Singleton;
 import javax.validation.constraints.NotNull;
@@ -247,86 +247,96 @@ public class UniverseCRUDHandler {
     RuntimeConfGetter runtimeConfGetter =
         StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class);
 
+    boolean providersChanged = !haveSameProviderIds(cluster, currentCluster);
+    // The resize checks resolve existing nodes against the new intent, which has no spec for a
+    // removed provider. A provider change rules out smart resize anyway, and the provider list
+    // restriction already says why.
     String smartResizeRestriction =
-        ResizeNodeParams.getResizeIsPossibleError(
-            cluster.uuid,
-            currentCluster.userIntent,
-            cluster.userIntent,
-            universe,
-            runtimeConfGetter);
+        providersChanged
+            ? null
+            : ResizeNodeParams.getResizeIsPossibleError(
+                cluster.uuid,
+                currentCluster.userIntent,
+                cluster.userIntent,
+                universe,
+                runtimeConfGetter);
 
-    boolean smartResizePossible = smartResizeRestriction == null;
+    boolean smartResizePossible = !providersChanged && smartResizeRestriction == null;
 
     boolean samePlacement =
         PlacementInfoUtil.isSamePlacement(currentCluster.placementInfo, cluster.placementInfo);
-    boolean providersChanged = !haveSameProviderIds(cluster, currentCluster);
+    Set<String> providerSettingsChanges =
+        providersChanged ? new HashSet<>() : getProviderSettingsChanges(cluster, currentCluster);
 
-    Set<String> nonNodeChanges =
-        Stream.of(
-                Map.entry(!cluster.areTagsSame(currentCluster), "There are changes in tags"),
-                Map.entry(
-                    !Objects.equals(
-                        PlacementInfoUtil.getDefaultRegion(universe.getUniverseDetails()),
-                        PlacementInfoUtil.getDefaultRegion(taskParams)),
-                    "The default region is changed"),
-                Map.entry(
-                    PlacementInfoUtil.didAffinitizedLeadersChange(
-                        currentCluster.placementInfo, cluster.placementInfo),
-                    "The affinitized leaders set is changed"),
-                Map.entry(
-                    PlacementInfoUtil.areReplicasChanged(
-                        currentCluster.placementInfo, cluster.placementInfo),
-                    "The replicas distribution is changed"),
-                Map.entry(
-                    isRegionListUpdate(cluster, currentCluster), "The list of regions is changed"),
-                Map.entry(
-                    cluster.userIntent.replicationFactor
-                        != currentCluster.userIntent.replicationFactor,
-                    "The replication factor is changed"),
-                Map.entry(
-                    isKubernetesVolumeUpdate(cluster, currentCluster),
-                    "Kubernetes volume is changed"),
-                Map.entry(
-                    isKubernetesNodeSpecUpdate(cluster, currentCluster),
-                    "Kubernetes node specification is changed"),
-                // TODO: Validate reject the changes in non-editable settings for provider
-                // https://yugabyte.atlassian.net/browse/PLAT-24294
-                Map.entry(providersChanged, "The list of providers is changed"),
-                // Map.entry evaluates eagerly: with a new provider, nodesInCluster holds nodes
-                // that currentCluster has no spec for, and isSameInstanceTypes would NPE on them.
-                Map.entry(
-                    isK8s
-                        && !providersChanged
-                        && !isSameInstanceTypes(
-                            cluster.userIntent, currentCluster.userIntent, nodesInCluster),
-                    "Kubernetes instance types are changed"),
-                Map.entry(
-                    cluster.userIntent.enableExposingService
-                        != currentCluster.userIntent.enableExposingService,
-                    "Kubernetes load balancer exposing state is changed"),
-                Map.entry(
-                    ManagedLoadBalancerUtil.isChanged(currentCluster, cluster),
-                    "Managed load balancer state is changed"))
-            .filter(Map.Entry::getKey)
-            .map(Map.Entry::getValue)
-            .collect(Collectors.toSet());
+    Set<String> nonNodeChanges = new HashSet<>();
+    addIf(nonNodeChanges, !cluster.areTagsSame(currentCluster), "There are changes in tags");
+    addIf(
+        nonNodeChanges,
+        !Objects.equals(
+            PlacementInfoUtil.getDefaultRegion(universe.getUniverseDetails()),
+            PlacementInfoUtil.getDefaultRegion(taskParams)),
+        "The default region is changed");
+    addIf(
+        nonNodeChanges,
+        PlacementInfoUtil.didAffinitizedLeadersChange(
+            currentCluster.placementInfo, cluster.placementInfo),
+        "The affinitized leaders set is changed");
+    addIf(
+        nonNodeChanges,
+        PlacementInfoUtil.areReplicasChanged(currentCluster.placementInfo, cluster.placementInfo),
+        "The replicas distribution is changed");
+    addIf(
+        nonNodeChanges,
+        isRegionListUpdate(cluster, currentCluster),
+        "The list of regions is changed");
+    addIf(
+        nonNodeChanges,
+        cluster.userIntent.replicationFactor != currentCluster.userIntent.replicationFactor,
+        "The replication factor is changed");
+    addIf(
+        nonNodeChanges,
+        isKubernetesVolumeUpdate(cluster, currentCluster),
+        "Kubernetes volume is changed");
+    addIf(
+        nonNodeChanges,
+        isKubernetesNodeSpecUpdate(cluster, currentCluster),
+        "Kubernetes node specification is changed");
+    addIf(nonNodeChanges, providersChanged, "The list of providers is changed");
+    nonNodeChanges.addAll(providerSettingsChanges);
+    // With a new provider, nodesInCluster holds nodes that currentCluster has no spec for, and
+    // isSameInstanceTypes would NPE on them.
+    addIf(
+        nonNodeChanges,
+        isK8s
+            && !providersChanged
+            && !isSameInstanceTypes(cluster.userIntent, currentCluster.userIntent, nodesInCluster),
+        "Kubernetes instance types are changed");
+    addIf(
+        nonNodeChanges,
+        cluster.userIntent.enableExposingService != currentCluster.userIntent.enableExposingService,
+        "Kubernetes load balancer exposing state is changed");
+    addIf(
+        nonNodeChanges,
+        ManagedLoadBalancerUtil.isChanged(currentCluster, cluster),
+        "Managed load balancer state is changed");
 
-    Set<String> nodeSettingsChanges =
-        Stream.of(
-                Map.entry(
-                    isAwsArnChanged(cluster, currentCluster),
-                    "The aws instance profile is changed"),
-                Map.entry(
-                    areCommunicationPortsChanged(taskParams, universe),
-                    "Communication ports are changed"),
-                Map.entry(
-                    currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP,
-                    "Whether to assign public IP is changed"),
-                Map.entry(
-                    imageBundleChanged(currentCluster, cluster), "The image bundle is changed"))
-            .filter(Map.Entry::getKey)
-            .map(Map.Entry::getValue)
-            .collect(Collectors.toSet());
+    Set<String> nodeSettingsChanges = new HashSet<>();
+    addIf(
+        nodeSettingsChanges,
+        isAwsArnChanged(cluster, currentCluster),
+        "The aws instance profile is changed");
+    addIf(
+        nodeSettingsChanges,
+        areCommunicationPortsChanged(taskParams, universe),
+        "Communication ports are changed");
+    addIf(
+        nodeSettingsChanges,
+        currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP,
+        "Whether to assign public IP is changed");
+    addIf(
+        nodeSettingsChanges,
+        imageBundleChanged(currentCluster, cluster),
+        "The image bundle is changed");
 
     for (NodeDetails node : nodesInCluster) {
       if (node.state == NodeState.ToBeAdded || node.state == NodeState.ToBeRemoved) {
@@ -352,7 +362,8 @@ public class UniverseCRUDHandler {
         ResizeNodeParams.hasResizeChanges(
             currentCluster.userIntent,
             cluster.userIntent,
-            universe.getNodesInCluster(cluster.uuid)); // Using existent nodes.
+            getNodesOfKeptProviders(
+                universe.getNodesInCluster(cluster.uuid), cluster, currentCluster));
     if (smartResizePossible
         && nonNodeChanges.isEmpty()
         && samePlacement
@@ -383,6 +394,86 @@ public class UniverseCRUDHandler {
       result.resizeRestrictions.addAll(nonNodeChanges);
     }
     return result;
+  }
+
+  private static void addIf(Set<String> reasons, boolean condition, String reason) {
+    if (condition) {
+      reasons.add(reason);
+    }
+  }
+
+  /**
+   * Compares the per-provider settings that no other check in getUpdateOptions covers. Smart resize
+   * would not apply them, so a change here must force UPDATE. Rejecting changes to the ones that
+   * cannot be edited is tracked in https://yugabyte.atlassian.net/browse/PLAT-24294.
+   */
+  private static Set<String> getProviderSettingsChanges(Cluster cluster, Cluster currentCluster) {
+    Set<String> result = new HashSet<>();
+    // Legacy intents keep these settings outside provider specs.
+    if (!currentCluster.userIntent.isMulticloudSupport()
+        || !cluster.userIntent.isMulticloudSupport()) {
+      return result;
+    }
+    for (UUID providerUUID : currentCluster.userIntent.getAllProviderUUIDs()) {
+      ProviderSpecification current =
+          currentCluster.userIntent.getProviderSpecification(providerUUID);
+      ProviderSpecification updated = cluster.userIntent.getProviderSpecification(providerUUID);
+      if (current == null || updated == null) {
+        continue;
+      }
+      addIf(
+          result,
+          !Objects.equals(current.getAccessKeyCode(), updated.getAccessKeyCode()),
+          "The access key is changed");
+      addIf(
+          result,
+          current.isEnableLoadBalancer() != updated.isEnableLoadBalancer()
+              || current.getExposingServiceState() != updated.getExposingServiceState(),
+          "Kubernetes load balancer exposing state is changed");
+      addIf(
+          result,
+          !Objects.equals(current.getHelmOverrides(), updated.getHelmOverrides())
+              || !Objects.equals(current.getAzHelmOverrides(), updated.getAzHelmOverrides()),
+          "Kubernetes Helm overrides are changed");
+      // Node specs are hierarchical, so compare what each AZ resolves to.
+      List<UUID> azUUIDs =
+          new ArrayList<>(PlacementInfoUtil.getAzUUIDs(currentCluster.placementInfo, providerUUID));
+      if (azUUIDs.isEmpty()) {
+        azUUIDs.add(null);
+      }
+      for (UUID azUUID : azUUIDs) {
+        for (ServerType serverType : new ServerType[] {ServerType.TSERVER, ServerType.MASTER}) {
+          HierarchicalNodesSpec.NodeSpec currentSpec =
+              current.calculateNodesSpecification(serverType, azUUID).getNodeSpec();
+          HierarchicalNodesSpec.NodeSpec updatedSpec =
+              updated.calculateNodesSpecification(serverType, azUUID).getNodeSpec();
+          addIf(
+              result,
+              !Objects.equals(
+                  currentSpec.getK8SNodeResourceSpec(), updatedSpec.getK8SNodeResourceSpec()),
+              "Kubernetes node specification is changed");
+          addIf(
+              result,
+              !Objects.equals(
+                  currentSpec.getBackupProxyConfig(), updatedSpec.getBackupProxyConfig()),
+              "The backup proxy configuration is changed");
+        }
+      }
+    }
+    return result;
+  }
+
+  // Existing nodes of providers the edit keeps: the new intent has no spec for the others.
+  private static List<NodeDetails> getNodesOfKeptProviders(
+      Collection<NodeDetails> nodes, Cluster cluster, Cluster currentCluster) {
+    Set<UUID> keptAZs = new HashSet<>();
+    Set<UUID> newProviders = new HashSet<>(cluster.userIntent.getAllProviderUUIDs());
+    for (UUID providerUUID : currentCluster.userIntent.getAllProviderUUIDs()) {
+      if (newProviders.contains(providerUUID)) {
+        keptAZs.addAll(PlacementInfoUtil.getAzUUIDs(currentCluster.placementInfo, providerUUID));
+      }
+    }
+    return nodes.stream().filter(n -> keptAZs.contains(n.getAzUuid())).toList();
   }
 
   private static boolean imageBundleChanged(Cluster currentCluster, Cluster cluster) {
