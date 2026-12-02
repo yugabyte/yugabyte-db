@@ -72,32 +72,48 @@ def wait_for_dns_resolve(addr):
             return
 
 
+def resolve_bind_addrs(addr, port):
+    addr_infos = socket.getaddrinfo(addr, port, 0, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+    return [(addr_family, sock_addr) for (addr_family, _, _, _, sock_addr) in addr_infos
+            if addr_family in (socket.AF_INET, socket.AF_INET6)]
+
+
+def try_bind(addr_family, sock_addr):
+    sock = socket.socket(addr_family, socket.SOCK_STREAM)
+    try:
+        sock.bind(sock_addr)
+        return True
+    except socket.error as e:
+        print("Bind failed. Error: " + str(e) + ". Retrying.")
+        return False
+    finally:
+        sock.close()
+
+
 def wait_for_bind(addr, port):
-    # Get address info list.
-    addr_infos = socket.getaddrinfo(addr, port)
-
-    for (addr_family, addr_type, _, _, sock_addr) in addr_infos:
-        # Filter so we only attempt to bind IPV4/6 TCP addresses.
-        if addr_family != socket.AF_INET and addr_family != socket.AF_INET6:
+    # Resolve the address again on every attempt. On GKE multi-cluster services, a recreated
+    # pod's clusterset.local record keeps the old pod's IP for up to a few minutes, and a
+    # bind to that IP can never succeed. Peers resolve the same record, so the pod isn't
+    # reachable until it points here anyway: wait for that rather than skipping the check.
+    last_bind_addrs = None
+    while True:
+        try:
+            bind_addrs = resolve_bind_addrs(addr, port)
+        except socket.error as e:
+            print("DNS addr resolve failed. Error: " + str(e) + ". Retrying.")
+            time.sleep(1)
             continue
-        if addr_type != socket.SOCK_STREAM:
-            continue
 
-        # Print address info.
-        addr_family_str = "ipv4" if (addr_family == socket.AF_INET) else "ipv6"
-        print("Bind %s: %s port %d" % (addr_family_str, sock_addr[0], port))
+        if bind_addrs != last_bind_addrs:
+            for (addr_family, sock_addr) in bind_addrs:
+                addr_family_str = "ipv4" if (addr_family == socket.AF_INET) else "ipv6"
+                print("Bind %s: %s port %d" % (addr_family_str, sock_addr[0], port))
+            last_bind_addrs = bind_addrs
 
-        # Attempt to bind socket.
-        sock = socket.socket(addr_family, addr_type)
-        while True:
-            try:
-                sock.bind(sock_addr)
-                sock.close()
-                print("Bind success.")
-                break
-            except socket.error as e:
-                print("Bind failed. Error: " + str(e) + ". Retrying.")
-                time.sleep(1)
+        if all(try_bind(addr_family, sock_addr) for (addr_family, sock_addr) in bind_addrs):
+            print("Bind success.")
+            return
+        time.sleep(1)
 
 
 def parse_addr(addr):
