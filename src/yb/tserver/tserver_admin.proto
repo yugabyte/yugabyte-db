@@ -598,8 +598,8 @@ message GetUniverseKeyUsageResponsePB {
   // bootstraps, snapshots, splits and restores. The walk may have missed the files they moved.
   optional uint64 file_relocations = 4;
   // The keys new files could be encrypted with when the walk started and when it ended: the latest
-  // key if encryption was enabled, and the keys of files whose headers were being written. The
-  // walk may have missed files under them. The latest key can be older than the master's until the
+  // key if encryption was enabled, and the keys of files open for writing. The walk may have missed
+  // files under them. The latest key can be older than the master's until the
   // tserver's next heartbeat, and may have no files yet.
   repeated bytes universe_key_ids_for_new_files = 5;
 }

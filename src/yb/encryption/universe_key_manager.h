@@ -37,8 +37,8 @@ class UniverseKeyManager {
   // Get the latest universe key in the registry. Used when creating writable files. If pin is not
   // null, the key stays in GetUniverseKeysForNewFiles until pin is destroyed.
   Result<UniverseKeyParams> GetLatestUniverseParams(UniverseKeyPin* pin = nullptr);
-  // Keys that a file created now, or one whose header is not yet written, may be encrypted with:
-  // the latest key if encryption is enabled, and every pinned key.
+  // Keys that a file created now, or one still open for writing, may be encrypted with: the latest
+  // key if encryption is enabled, and every pinned key.
   Result<std::vector<UniverseKeyId>> GetUniverseKeysForNewFiles();
   Result<bool> IsEncryptionEnabled();
   // Whether the registry holds any universe key. Without one, no file can be encrypted.
@@ -55,10 +55,11 @@ class UniverseKeyManager {
   // Registry from master.
   encryption::UniverseKeyRegistryPB universe_key_registry_ GUARDED_BY(mutex_);
   bool received_universe_key_registry_ GUARDED_BY(mutex_) = false;
-  // Number of pins on each key, for pruning universe keys. A new file exists before its key is
-  // chosen and its header is written, so a key usage walk that reads it in between sees no key,
-  // and by the time the header is written the key may no longer be the latest. Reading these
-  // counts together with the latest key, under mutex_, reports every key such a file can have.
+  // Number of pins on each key, for pruning universe keys. Each encrypted file open for writing
+  // pins its key. A new file exists before its key is chosen and before its header reaches disk,
+  // which with buffered writes can be as late as close, so a key usage walk that reads it in
+  // between sees no key, and by then the key may no longer be the latest. Reading these counts
+  // together with the latest key, under mutex_, reports every key such a file can have.
   std::unordered_map<UniverseKeyId, size_t> pinned_keys_ GUARDED_BY(mutex_);
   mutable std::mutex mutex_;
 };

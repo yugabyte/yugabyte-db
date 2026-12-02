@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include <cstdarg>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -134,6 +135,16 @@ class UniverseKeyPin {
   UniverseKeyId key_id_;
 };
 
+// Base of an encrypted writable file, listed before the file wrapper so that the pin outlives the
+// underlying file: a buffered header, such as with O_DIRECT, reaches disk only on sync or close.
+class UniverseKeyPinHolder {
+ protected:
+  explicit UniverseKeyPinHolder(std::unique_ptr<UniverseKeyPin> pin) : pin_(std::move(pin)) {}
+
+ private:
+  std::unique_ptr<UniverseKeyPin> pin_;
+};
+
 // Thread local buffer for any encryption operations.
 class EncryptionBuffer {
  public:
@@ -184,19 +195,18 @@ Status CompleteCreateEncryptionInfoForWrite(
     const std::string& header, std::unique_ptr<EncryptionParams> encryption_params,
     std::unique_ptr<BlockAccessCipherStream>* stream, uint32_t* header_size);
 
-// Given a writable file, generate a new stream and header for that file.
+// Given a writable file, generate a new stream and header for that file. pin keeps the file's
+// universe key reported as in use, so the caller holds it until the file is closed.
 template <typename Writable>
 Status CreateEncryptionInfoForWrite(HeaderManager* header_manager,
                                     Writable* underlying_w,
                                     std::unique_ptr<BlockAccessCipherStream>* stream,
-                                    uint32_t* header_size) {
+                                    uint32_t* header_size,
+                                    UniverseKeyPin* pin) {
   auto algorithm = VERIFY_RESULT(header_manager->GetEncryptionAlgorithm());
   auto encryption_params = VERIFY_RESULT(EncryptionParams::NewEncryptionParams(algorithm));
-  // The file already exists, so a key usage walk can read it before the header is written and
-  // see no key. The pin keeps the key reported as in use until the header is in the file.
-  UniverseKeyPin pin;
   std::string header = VERIFY_RESULT(
-      header_manager->SerializeEncryptionParams(*encryption_params.get(), &pin));
+      header_manager->SerializeEncryptionParams(*encryption_params.get(), pin));
   RETURN_NOT_OK(underlying_w->Append(header));
   return CompleteCreateEncryptionInfoForWrite(
       header, std::move(encryption_params), stream, header_size);
@@ -234,9 +244,13 @@ Status CreateWritableFile(WritablePtr* result,
 
   std::unique_ptr<BlockAccessCipherStream> stream;
   uint32_t header_size = 0;
+  // The file already exists, so a key usage walk can read it before its header is on disk and see
+  // no key. The pin keeps the key reported as in use while the file is open.
+  auto pin = std::make_unique<UniverseKeyPin>();
   RETURN_NOT_OK(CreateEncryptionInfoForWrite(
-      header_manager, underlying.get(), &stream, &header_size));
-  result->reset(new EncryptedFile(std::move(underlying), std::move(stream), header_size));
+      header_manager, underlying.get(), &stream, &header_size, pin.get()));
+  result->reset(new EncryptedFile(
+      std::move(underlying), std::move(stream), header_size, std::move(pin)));
   return Status::OK();
 }
 

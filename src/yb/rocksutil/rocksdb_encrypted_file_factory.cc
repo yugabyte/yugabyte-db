@@ -75,7 +75,8 @@ class EncryptedSequentialFile : public SequentialFileWrapper {
 };
 
 // An encrypted file implementation for a writable file.
-class RocksDBEncryptedWritableFile : public rocksdb::WritableFileWrapper {
+class RocksDBEncryptedWritableFile : private encryption::UniverseKeyPinHolder,
+                                     public rocksdb::WritableFileWrapper {
  public:
   static Status Create(std::unique_ptr<rocksdb::WritableFile>* result,
                        encryption::HeaderManager* header_manager,
@@ -87,9 +88,10 @@ class RocksDBEncryptedWritableFile : public rocksdb::WritableFileWrapper {
   // Default constructor.
   RocksDBEncryptedWritableFile(std::unique_ptr<rocksdb::WritableFile> file,
                                std::unique_ptr<encryption::BlockAccessCipherStream> stream,
-                               uint32_t header_size)
-      : WritableFileWrapper(std::move(file)), stream_(std::move(stream)),
-        header_size_(header_size) {}
+                               uint32_t header_size,
+                               std::unique_ptr<encryption::UniverseKeyPin> pin)
+      : UniverseKeyPinHolder(std::move(pin)), WritableFileWrapper(std::move(file)),
+        stream_(std::move(stream)), header_size_(header_size) {}
 
   ~RocksDBEncryptedWritableFile() {}
 

@@ -18,9 +18,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "yb/encryption/encrypted_file_factory.h"
 #include "yb/encryption/encryption_util.h"
+#include "yb/encryption/header_manager.h"
+#include "yb/encryption/header_manager_impl.h"
 #include "yb/encryption/universe_key_manager.h"
 
+#include "yb/util/env.h"
+#include "yb/util/path_util.h"
 #include "yb/util/result.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
@@ -72,6 +77,23 @@ TEST_F(UniverseKeyManagerTest, PinnedKeysAreReportedForNewFiles) {
   ASSERT_OK(manager_.GetLatestUniverseParams(&pin2));
   registry_.set_encryption_enabled(false);
   manager_.SetUniverseKeyRegistry(registry_);
+  ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key2"));
+}
+
+TEST_F(UniverseKeyManagerTest, OpenWritableFilePinsKey) {
+  ASSERT_NO_FATALS(AddKey("key1"));
+  auto env = NewEncryptedEnv(DefaultHeaderManager(&manager_));
+  std::unique_ptr<WritableFile> file;
+  std::string path;
+  ASSERT_OK(env->NewTempWritableFile(
+      WritableFileOptions(), JoinPathSegments(GetTestDataDirectory(), "fXXXXXX"), &path, &file));
+
+  // The header may still be buffered, so the key stays reported until the file is gone.
+  ASSERT_NO_FATALS(AddKey("key2"));
+  ASSERT_THAT(
+      ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key1", "key2"));
+  ASSERT_OK(file->Close());
+  file.reset();
   ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key2"));
 }
 

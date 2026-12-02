@@ -1822,7 +1822,7 @@ void AddUniverseKeyUsage(
       entry.add_tserver_uuids(uuid);
     }
     // Files the tserver's walk may have missed can be under these: a tserver that has not yet heard
-    // of a newer key writes new files under its latest one, and files being created hold pins.
+    // of a newer key writes new files under its latest one, and files open for writing hold pins.
     for (const auto& key_id : report.universe_key_ids_for_new_files()) {
       auto& entry = usage[key_id];
       entry.set_universe_key_id(key_id);

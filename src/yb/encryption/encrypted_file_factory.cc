@@ -22,7 +22,7 @@ namespace yb {
 namespace encryption {
 
 // An encrypted file implementation for a writable file.
-class EncryptedWritableFile : public WritableFileWrapper {
+class EncryptedWritableFile : private UniverseKeyPinHolder, public WritableFileWrapper {
  public:
 
   static Status Create(std::unique_ptr<WritableFile>* result,
@@ -35,9 +35,10 @@ class EncryptedWritableFile : public WritableFileWrapper {
   // Default constructor.
   EncryptedWritableFile(std::unique_ptr<WritableFile> file,
                         std::unique_ptr<encryption::BlockAccessCipherStream> stream,
-                        uint32_t header_size)
-      : WritableFileWrapper(std::move(file)), stream_(std::move(stream)), header_size_(header_size)
-  {}
+                        uint32_t header_size,
+                        std::unique_ptr<UniverseKeyPin> pin)
+      : UniverseKeyPinHolder(std::move(pin)), WritableFileWrapper(std::move(file)),
+        stream_(std::move(stream)), header_size_(header_size) {}
 
   ~EncryptedWritableFile() {}
 
@@ -137,8 +138,9 @@ class EncryptedFileFactory : public FileFactoryWrapper {
         new_opts.initial_offset = opts.initial_offset.value() + header_size;
         std::unique_ptr<WritableFile> underlying;
         RETURN_NOT_OK(FileFactoryWrapper::NewWritableFile(new_opts, fname, &underlying));
+        // The header is already on disk, so the walk sees the key without a pin.
         result->reset(new EncryptedWritableFile(
-            std::move(underlying), std::move(stream), header_size));
+            std::move(underlying), std::move(stream), header_size, /* pin= */ nullptr));
         return Status::OK();
       }
     }
