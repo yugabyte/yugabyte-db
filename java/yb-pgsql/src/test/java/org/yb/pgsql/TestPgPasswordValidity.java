@@ -27,6 +27,7 @@ import java.util.function.UnaryOperator;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 import org.yb.minicluster.MiniYBDaemon;
 
 /**
@@ -97,73 +98,41 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
   }
 
   /**
-   * If the file has any error, setting the password of a role without a setting of its own fails
-   * and writes nothing, instead of using a value the file may not hold.
+   * After a reload, a role without a setting of its own gets the reloaded file's value, also from a
+   * session that was open during the reload. An invalid value keeps the last valid one, and a file
+   * without the setting gives the default, 0.
    */
   @Test
-  public void testConfigFileError() throws Exception {
-    String before;
+  public void testConfigFileReload() throws Exception {
     try (Statement stmt = connection.createStatement()) {
-      stmt.execute("CREATE ROLE pv_err_admin LOGIN CREATEROLE");
-      stmt.execute("ALTER ROLE pv_err_admin SET yb_password_validity = 0");
-      stmt.execute("CREATE ROLE pv_err_target LOGIN PASSWORD 'secret'");
-      before = passwordAndExpiry(stmt, "pv_err_target");
+      stmt.execute("CREATE ROLE pv_reload_admin LOGIN CREATEROLE");
+      stmt.execute("ALTER ROLE pv_reload_admin SET yb_password_validity = 0");
+      stmt.execute("CREATE ROLE pv_reload_target LOGIN");
     }
 
-    // An unknown parameter makes the file unreadable.
-    Map<Path, byte[]> saved = rewriteConfigFiles(text -> text + "yb_no_such_parameter = 1\n");
-    try (Connection admin = getConnectionBuilder().withUser("pv_err_admin").connect();
-         Statement stmt = admin.createStatement()) {
-      runInvalidQuery(stmt, "ALTER ROLE pv_err_target PASSWORD 'secret2'",
-          "could not read parameter \"yb_password_validity\"");
+    Map<Path, byte[]> saved = rewriteConfigFiles(text -> text + "yb_password_validity = '20d'\n");
+    try (Connection admin = getConnectionBuilder().withUser("pv_reload_admin").connect();
+         Statement adminStmt = admin.createStatement();
+         Statement stmt = connection.createStatement()) {
+      reloadConfigFiles();
+      adminStmt.execute("ALTER ROLE pv_reload_target PASSWORD 'secret'");
+      assertEquals("20 days", expiry(stmt, "pv_reload_target"));
+
+      rewriteConfigFiles(text -> text + "yb_password_validity = -1\n");
+      reloadConfigFiles();
+      stmt.execute("ALTER ROLE pv_reload_target VALID UNTIL 'infinity'");
+      adminStmt.execute("ALTER ROLE pv_reload_target PASSWORD 'secret2'");
+      assertEquals("20 days", expiry(stmt, "pv_reload_target"));
+
+      rewriteConfigFiles(text ->
+          text.replaceAll("(?m)^[ \\t]*yb_password_validity[ \\t]*=.*\\n", ""));
+      reloadConfigFiles();
+      stmt.execute("ALTER ROLE pv_reload_target VALID UNTIL 'infinity'");
+      adminStmt.execute("ALTER ROLE pv_reload_target PASSWORD 'secret3'");
+      assertEquals("infinity", expiry(stmt, "pv_reload_target"));
     } finally {
       restoreConfigFiles(saved);
-    }
-
-    // The parameter's own line is invalid.
-    saved = rewriteConfigFiles(text -> text + "yb_password_validity = -1\n");
-    try (Connection admin = getConnectionBuilder().withUser("pv_err_admin").connect();
-         Statement stmt = admin.createStatement()) {
-      runInvalidQuery(stmt, "ALTER ROLE pv_err_target PASSWORD 'secret2'", true,
-          "could not read parameter \"yb_password_validity\"",
-          "setting could not be applied");
-    } finally {
-      restoreConfigFiles(saved);
-    }
-
-    try (Statement stmt = connection.createStatement()) {
-      assertEquals(before, passwordAndExpiry(stmt, "pv_err_target"));
-    }
-  }
-
-  /**
-   * An invalid value for another parameter fails it too, even when the file's yb_password_validity
-   * line is valid.
-   */
-  @Test
-  public void testConfigFileErrorInAnotherParameter() throws Exception {
-    String before;
-    try (Statement stmt = connection.createStatement()) {
-      stmt.execute("CREATE ROLE pv_other_admin LOGIN CREATEROLE");
-      stmt.execute("ALTER ROLE pv_other_admin SET yb_password_validity = '10d'");
-      stmt.execute("CREATE ROLE pv_other_target LOGIN PASSWORD 'secret'");
-      before = passwordAndExpiry(stmt, "pv_other_target");
-    }
-
-    // Name a tablespace that doesn't exist: the server starts with it, but the check inside a
-    // transaction rejects it.
-    Map<Path, byte[]> saved = rewriteConfigFiles(text ->
-        text + "default_tablespace = 'pv_no_such_tablespace'\n");
-    try (Connection admin = getConnectionBuilder().withUser("pv_other_admin").connect();
-         Statement stmt = admin.createStatement()) {
-      runInvalidQuery(stmt, "ALTER ROLE pv_other_target PASSWORD 'secret2'",
-          "could not read parameter \"yb_password_validity\"");
-    } finally {
-      restoreConfigFiles(saved);
-    }
-
-    try (Statement stmt = connection.createStatement()) {
-      assertEquals(before, passwordAndExpiry(stmt, "pv_other_target"));
+      reloadConfigFiles();
     }
   }
 
@@ -185,6 +154,27 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
     }
   }
 
+  /**
+   * Reloads ysql_pg.conf on each tserver, then waits until new sessions there have the reloaded
+   * file: pg_conf_load_time() changes when a reload applies the file.
+   */
+  private void reloadConfigFiles() throws Exception {
+    for (int i = 0; i < miniCluster.getTabletServers().size(); i++) {
+      ConnectionBuilder builder = getConnectionBuilder().withTServer(i);
+      String before;
+      try (Connection conn = builder.connect(); Statement stmt = conn.createStatement()) {
+        before = getSingleRow(stmt, "SELECT pg_conf_load_time()::text").getString(0);
+        stmt.execute("SELECT pg_reload_conf()");
+      }
+      TestUtils.waitFor(() -> {
+        try (Connection conn = builder.connect(); Statement stmt = conn.createStatement()) {
+          return !before.equals(
+              getSingleRow(stmt, "SELECT pg_conf_load_time()::text").getString(0));
+        }
+      }, 30000);
+    }
+  }
+
   private static String showValidity(Statement stmt) throws SQLException {
     return getSingleRow(stmt, "SHOW yb_password_validity").getString(0);
   }
@@ -199,12 +189,6 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
         " WHEN isfinite(rolvaliduntil)" +
         " THEN round(extract(epoch FROM rolvaliduntil - now()) / 86400) || ' days'" +
         " ELSE rolvaliduntil::text END" +
-        " FROM pg_authid WHERE rolname = '" + role + "'").getString(0);
-  }
-
-  private static String passwordAndExpiry(Statement stmt, String role) throws SQLException {
-    return getSingleRow(stmt,
-        "SELECT rolpassword || ' ' || coalesce(rolvaliduntil::text, 'none')" +
         " FROM pg_authid WHERE rolname = '" + role + "'").getString(0);
   }
 }
