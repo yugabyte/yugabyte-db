@@ -3021,6 +3021,12 @@ public class GFlagsUtil {
               + " in ldapbindpasswd; the real password cannot be recovered."
               + " Submit ysql_hba_conf_csv with the actual ldapbindpasswd.");
     }
+    // API responses redact the whole value when the per-password redaction fails, so a value that
+    // is only REDACTED stands for the stored one.
+    if (newYsqlHbaConf.trim().equals(RedactingService.SECRET_REPLACEMENT)) {
+      mergedGFlags.put(hbaFlag, existingYsqlHbaConf);
+      return;
+    }
     // Redact the YBA metadata's ysql_hba_conf_csv value and compare with user input. Gflags
     // upgrades trim the values they receive, and the stored value may be untrimmed.
     String existingRedacted =
