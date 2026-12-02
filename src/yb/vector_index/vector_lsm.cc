@@ -1559,15 +1559,6 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
   }
   auto load_result = VERIFY_RESULT(VectorLSMMetadataLoad(env_, options_.storage_dir));
   next_manifest_file_no_ = load_result.next_free_file_no;
-  // Every chunk of an LSM that normalizes vectors is marked, frontier only chunks included, so a
-  // marked chunk stays in the manifest once the LSM has stored normalized vectors.
-  if (options_.normalized_vector_index_traits) {
-    normalizes_vectors_ = VectorsNormalized(
-        options_.normalize_vectors ||
-        std::ranges::any_of(load_result.chunks, [](const auto& chunk_pb) {
-          return chunk_pb.vectors_normalized();
-        }));
-  }
   for (const auto& chunk_pb : load_result.chunks) {
     VectorLSMFileMetaDataPtr file;
     VectorIndexPtr index;
@@ -1916,15 +1907,15 @@ auto VectorLSM<Vector, DistanceResult>::AllIndexes() const -> Result<std::vector
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 auto VectorLSM<Vector, DistanceResult>::ManifestIndexes() const
-    -> Result<std::vector<ManifestIndex>> {
-  std::vector<ManifestIndex> result;
+    -> Result<std::vector<VectorIndexPtr>> {
+  std::vector<VectorIndexPtr> result;
   SharedLock lock(mutex_);
   RETURN_NOT_OK(failed_status_);
   result.reserve(immutable_chunks_.size());
   for (const auto& chunk : immutable_chunks_) {
     // A chunk rolled but not yet in the manifest could still have inserts running.
     if (chunk->index && chunk->IsInManifest()) {
-      result.push_back({chunk->index, chunk->vectors_normalized});
+      result.push_back(chunk->index);
     }
   }
   return result;
@@ -2798,7 +2789,7 @@ VectorLSMChunkFileSizes VectorLSM<Vector, DistanceResult>::TEST_LatestChunkFileS
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 DistanceResult VectorLSM<Vector, DistanceResult>::Distance(
     const Vector& lhs, const Vector& rhs) const {
-  if (!NormalizesVectors()) {
+  if (!NormalizesQueries()) {
     return options_.vector_index_traits->Distance(lhs, rhs);
   }
   // The vectors are not normalized, e.g. the query and an uncommitted row. Cosine kernels would
@@ -2819,7 +2810,7 @@ auto VectorLSM<Vector, DistanceResult>::NewChunkTraits() const -> const VectorIn
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 const Vector& VectorLSM<Vector, DistanceResult>::PreparedVector(
     const Vector& vector, Vector& buffer) const {
-  if (!NormalizesVectors()) {
+  if (!NormalizesQueries()) {
     return vector;
   }
   buffer = vector;

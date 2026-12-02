@@ -49,6 +49,7 @@
 #include "yb/util/test_thread_holder.h"
 
 #include "yb/vector_index/vector_lsm.h"
+#include "yb/vector_index/vector_lsm_metadata.h"
 
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
@@ -61,6 +62,7 @@ DECLARE_bool(enable_table_owned_vector_reverse_mapping);
 DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(vector_index_include_into_post_split_compaction);
+DECLARE_bool(vector_index_normalize_cosine_vectors);
 DECLARE_bool(vector_index_delete_list_with_subtransaction);
 DECLARE_bool(vector_index_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
@@ -1032,6 +1034,51 @@ TEST_F(PgVectorIndexUtilTest, IndexCheck) {
 TEST_F(PgVectorIndexUtilTest, IndexCheckCosine) {
   distance_kind_ = vector_index::DistanceKind::kCosine;
   TestIndexCheck();
+}
+
+// With vector_index_normalize_cosine_vectors turned off, compaction writes normalized vectors into
+// a chunk without vectors_normalized, as an older binary does after a rollback.
+TEST_F(PgVectorIndexUtilTest, IndexCheckCosineNormalizationOff) {
+  constexpr size_t kNumRows = 10;
+  distance_kind_ = vector_index::DistanceKind::kCosine;
+  auto conn = ASSERT_RESULT(MakeIndex());
+
+  // Flushes the vector indexes, compacts them when asked, and returns the number of their chunks
+  // with VectorLSMChunkPB::vectors_normalized.
+  auto flush_indexes = [this](bool compact) -> Result<size_t> {
+    RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get()));
+    size_t result = 0;
+    for (const auto& peer : ListTabletPeersWithVectorIndexes(
+             cluster_.get(), ListPeersFilter::kLeaders)) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      for (const auto& index : *tablet->vector_indexes().List()) {
+        RETURN_NOT_OK(index->Flush());
+        RETURN_NOT_OK(index->WaitForFlush());
+        if (compact) {
+          RETURN_NOT_OK(index->Compact());
+          RETURN_NOT_OK(index->WaitForCompaction());
+        }
+        auto load_result = VERIFY_RESULT(
+            vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+        for (const auto& chunk : load_result.chunks) {
+          result += chunk.vectors_normalized();
+        }
+      }
+    }
+    return result;
+  };
+
+  ASSERT_OK(InsertRows(conn, 1, kNumRows / 2));
+  ASSERT_GT(ASSERT_RESULT(flush_indexes(/* compact= */ false)), 0);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_normalize_cosine_vectors) = false;
+  // The flag is read when the index is opened.
+  ASSERT_OK(RestartCluster());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(InsertRows(conn, kNumRows / 2 + 1, kNumRows));
+  ASSERT_EQ(ASSERT_RESULT(flush_indexes(/* compact= */ true)), 0);
+
+  ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
 }
 
 // A table created with vector_index_store_payload writes no reverse mapping, so deleted and

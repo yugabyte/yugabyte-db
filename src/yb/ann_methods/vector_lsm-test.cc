@@ -1529,12 +1529,12 @@ TEST_P(VectorLSMTest, MultipleChunksSimpleCompactionCosine) {
 }
 
 // Chunks written before cosine vectors were normalized keep cosine distance, while the new ones
-// use inner product. Search and compaction should handle both, see #37160. Older binaries, which
-// open every chunk with cosine, should handle the new chunks too.
+// use inner product. Search and compaction should handle both, see #37160, also when the flag is
+// turned off again. Older binaries, which open every chunk with cosine, should handle them too.
 TEST_P(VectorLSMTest, NormalizeCosineVectors) {
   constexpr size_t kDimensions = 8;
   constexpr size_t kBlockSize = kDefaultChunkSize / 4;
-  constexpr size_t kNumParts = 5;
+  constexpr size_t kNumParts = 4;
   // Cosine and inner product kernels, and the inner product kernels of hnswlib and yb_hnsw, differ
   // in rounding.
   constexpr float kDistanceTolerance = 1e-6;
@@ -1544,13 +1544,15 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
   inserted_entries_ = CubeInsertEntries(kDimensions, store_vector_payload());
   std::string storage_dir;
   size_t num_inserted_parts = 0;
+  auto open = [&](FloatVectorLSM& lsm, std::optional<bool> normalize) {
+    normalize_vectors_ = normalize;
+    return OpenVectorLSM(
+        lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kCosine, {}, storage_dir);
+  };
   // Opens the LSM, inserts the next part of the vectors, flushes them and returns the number of
   // marked chunks, see VectorLSMChunkPB::vectors_normalized.
   auto insert_part = [&](FloatVectorLSM& lsm, std::optional<bool> normalize) -> Result<size_t> {
-    normalize_vectors_ = normalize;
-    RETURN_NOT_OK(OpenVectorLSM(
-        lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kCosine, {},
-        storage_dir));
+    RETURN_NOT_OK(open(lsm, normalize));
     storage_dir = lsm.StorageDir();
     const auto part_size = inserted_entries_.size() / kNumParts;
     const auto begin = num_inserted_parts * part_size;
@@ -1566,7 +1568,7 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
     FloatVectorLSM lsm;
     ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, std::nullopt)), 0);
   }
-  // No marked chunks, so the LSM does not normalize while the flag is off.
+  // The flag is off.
   {
     FloatVectorLSM lsm;
     ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, false)), 0);
@@ -1580,34 +1582,38 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
     ASSERT_EQ(marked_chunks, ASSERT_RESULT(NumChunks(storage_dir)) - old_chunks);
     ASSERT_GT(marked_chunks, 0);
   }
-  // No way back: marked chunks keep the LSM normalizing while the flag is off.
+  // The flag is off again: new chunks are not marked, marked chunks keep inner product.
   {
     FloatVectorLSM lsm;
-    const auto old_chunks = ASSERT_RESULT(NumChunks(storage_dir));
-    const auto marked_after_insert = ASSERT_RESULT(insert_part(lsm, false));
-    ASSERT_EQ(
-        marked_after_insert, marked_chunks + ASSERT_RESULT(NumChunks(storage_dir)) - old_chunks);
-    ASSERT_OK(lsm.Compact(/* wait = */ true));
-    ASSERT_EQ(1, lsm.NumImmutableChunks());
-    ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 1);
-  }
-  // Rollback: chunks of all versions are opened with cosine.
-  {
-    FloatVectorLSM lsm;
-    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, std::nullopt)), 1);
+    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, false)), marked_chunks);
     ASSERT_EQ(num_inserted_parts, kNumParts);
     VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
 
+    // The compacted chunk mixes normalized and other vectors.
     ASSERT_OK(lsm.Compact(/* wait = */ true));
     ASSERT_EQ(1, lsm.NumImmutableChunks());
     ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 0);
     VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
   }
-  // Upgrade again: the chunk written on rollback mixes normalized and other vectors.
-  normalize_vectors_ = true;
+  // The flag is on again: compaction normalizes the mixed chunk.
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(open(lsm, /* normalize= */ true));
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 1);
+  }
+  // Rollback: an older binary opens the marked chunk with cosine.
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(open(lsm, std::nullopt));
+    VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 0);
+    VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
+  }
+  // Upgrade again.
   FloatVectorLSM lsm;
-  ASSERT_OK(OpenVectorLSM(
-      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kCosine, {}, storage_dir));
+  ASSERT_OK(open(lsm, /* normalize= */ true));
   VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
   ASSERT_OK(lsm.Compact(/* wait = */ true));
   ASSERT_EQ(1, lsm.NumImmutableChunks());

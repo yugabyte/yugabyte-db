@@ -30,6 +30,7 @@
 #include "yb/util/locks.h"
 #include "yb/util/shutdown_controller.h"
 #include "yb/util/status_callback.h"
+#include "yb/util/strongly_typed_bool.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/vector_index_if.h"
@@ -104,6 +105,10 @@ class VectorLSMMergeFilter {
 };
 using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter>;
 
+// Whether vectors were normalized to unit length before they were stored, see
+// VectorLSMChunkPB::vectors_normalized.
+YB_STRONGLY_TYPED_BOOL(VectorsNormalized);
+
 template<IndexableVectorType Vector,
          ValidDistanceResultType DistanceResult>
 struct VectorLSMOptions {
@@ -134,10 +139,10 @@ struct VectorLSMOptions {
   // Set for cosine distance, whose float kernels return NaN when the squared length leaves the
   // float range: inner product traits, equal to cosine distance for unit vectors. Chunks built
   // from float vectors scaled to unit length use them, see VectorLSMChunkPB::vectors_normalized.
+  // Queries are then always normalized.
   VectorIndexTraits normalized_vector_index_traits;
 
-  // Start normalizing vectors when normalized_vector_index_traits is set. There is no way back: an
-  // LSM that has a chunk of normalized vectors keeps normalizing without it.
+  // Normalize inserted vectors and build new chunks with normalized_vector_index_traits, when set.
   bool normalize_vectors = false;
 };
 
@@ -213,11 +218,7 @@ class VectorLSM {
   // Returns the indexes of the chunks in the manifest, keeping them alive even if compacted away
   // meanwhile. Such chunks accept no inserts, so they can be iterated. Flush and WaitForFlush
   // first to cover every vector inserted before the call.
-  struct ManifestIndex {
-    VectorIndexPtr index;
-    VectorsNormalized vectors_normalized;
-  };
-  Result<std::vector<ManifestIndex>> ManifestIndexes() const EXCLUDES(mutex_);
+  Result<std::vector<VectorIndexPtr>> ManifestIndexes() const EXCLUDES(mutex_);
 
   Status Flush(bool wait);
   // Waits for insert tasks already allocated when the wait started (including those that raced
@@ -314,7 +315,12 @@ class VectorLSM {
 
   // Whether vectors are normalized before they are inserted, see Options::normalize_vectors.
   VectorsNormalized NormalizesVectors() const {
-    return normalizes_vectors_;
+    return VectorsNormalized(options_.normalized_vector_index_traits && options_.normalize_vectors);
+  }
+
+  // Whether queries are normalized, see Options::normalized_vector_index_traits.
+  bool NormalizesQueries() const {
+    return options_.normalized_vector_index_traits != nullptr;
   }
 
   // The traits of the chunks this LSM creates.
@@ -327,7 +333,7 @@ class VectorLSM {
   // does not let normalize.
   static void Normalize(Vector& vector);
 
-  // Returns vector, or its normalized copy in buffer when NormalizesVectors().
+  // Returns vector, or its normalized copy in buffer when NormalizesQueries().
   const Vector& PreparedVector(const Vector& vector, Vector& buffer) const;
 
   // Releases a hold added by Insert, see VectorLSMInsertContext::chunk_holds.
@@ -441,8 +447,6 @@ class VectorLSM {
   Status TEST_SkipManifestUpdateDuringShutdown() REQUIRES(mutex_);
 
   Options options_;
-  // Set by Open, see NormalizesVectors.
-  VectorsNormalized normalizes_vectors_ = VectorsNormalized::kFalse;
   Env* const env_;
 
   mutable rw_spinlock mutex_;

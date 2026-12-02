@@ -107,8 +107,7 @@ DEFINE_test_flag(bool, vector_index_duplicate_inserted_vectors, false,
 
 // An AutoFlag because chunks store normalized vectors in place of the row vectors, which the vector
 // index check of an older binary reports as mismatches. Hidden because turning it off brings back
-// the NaN distances of #37160 for the indexes that have not normalized vectors yet, see
-// VectorLSMOptions::normalize_vectors.
+// the NaN distances of #37160 for the vectors inserted after that.
 DEFINE_RUNTIME_AUTO_bool(vector_index_normalize_cosine_vectors, kLocalPersisted, false, true,
     "Normalize the vectors of cosine vector indexes and build their new chunks with inner "
     "product. Applies to the indexes opened after it is set.");
@@ -216,7 +215,7 @@ Result<Vector> VectorFromYSQL(Slice slice) {
   Slice original_slice = slice;
   size_t size = VERIFY_RESULT((CheckedRead<uint16_t, LittleEndian>(slice)));
   slice.RemovePrefix(2);
-  RSTATUS_DCHECK_EQ(
+  SCHECK_EQ(
       slice.size(), size * sizeof(typename Vector::value_type), Corruption,
       Format("Wrong vector value size, vector: $0", original_slice.ToDebugHexString()));
   Vector result;
@@ -286,14 +285,14 @@ template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 class DocVectorIndexViewImpl : public DocVectorIndexView {
  public:
-  using ManifestIndex = typename vector_index::VectorLSM<Vector, DistanceResult>::ManifestIndex;
+  using VectorIndexPtr = vector_index::VectorIndexIfPtr<Vector, DistanceResult>;
 
-  explicit DocVectorIndexViewImpl(std::vector<ManifestIndex> indexes)
+  explicit DocVectorIndexViewImpl(std::vector<VectorIndexPtr> indexes)
       : indexes_(std::move(indexes)) {}
 
   Status ForEachVector(const DocVectorIndexEntryCallback& callback) const override {
     ValueBuffer buffer;
-    for (const auto& [index, vectors_normalized] : indexes_) {
+    for (const auto& index : indexes_) {
       auto it = index->CreateIterator();
       for (; it->Valid(); it->Next()) {
         const auto& entry = it->Entry();
@@ -301,7 +300,6 @@ class DocVectorIndexViewImpl : public DocVectorIndexView {
         RETURN_NOT_OK(callback(DocVectorIndexEntry {
           .vector_id = entry.vector_id,
           .vector = buffer.AsSlice(),
-          .vectors_normalized = vectors_normalized,
           .payload = entry.payload,
         }));
       }
@@ -312,14 +310,14 @@ class DocVectorIndexViewImpl : public DocVectorIndexView {
 
   size_t NumVectors() const override {
     size_t result = 0;
-    for (const auto& manifest_index : indexes_) {
-      result += manifest_index.index->Size();
+    for (const auto& index : indexes_) {
+      result += index->Size();
     }
     return result;
   }
 
  private:
-  const std::vector<ManifestIndex> indexes_;
+  const std::vector<VectorIndexPtr> indexes_;
 };
 
 EncodedDistance EncodeDistance(float distance) {
@@ -678,15 +676,20 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return EncodeDistance(lsm_.Distance(lhs_vec, rhs_vec));
   }
 
-  Result<bool> VectorMatches(Slice row_vector, const DocVectorIndexEntry& entry) const override {
-    if (!entry.vectors_normalized) {
-      return row_vector == entry.vector;
+  Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const override {
+    if (row_vector == index_vector) {
+      return true;
+    }
+    // Any chunk of a cosine index can hold normalized vectors, also one without
+    // VectorLSMChunkPB::vectors_normalized that an older binary compacted after a rollback.
+    if (options_.dist_type() != PgVectorDistanceType::DIST_COSINE) {
+      return false;
     }
     auto vector = VERIFY_RESULT(VectorFromYSQL<Vector>(row_vector));
     vector_index::NormalizeVector(vector);
     ValueBuffer buffer;
     VectorToYSQL(vector, &buffer);
-    return buffer.AsSlice() == entry.vector;
+    return buffer.AsSlice() == index_vector;
   }
 
   void EnableAutoCompactions() override {
