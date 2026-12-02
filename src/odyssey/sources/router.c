@@ -39,6 +39,8 @@ void od_router_init(od_router_t *router, od_global_t *global)
 	router->router_err_logger = od_err_logger_create_default();
 	router->yb_max_logical_client_version = 0;
 	router->yb_backends_in_use = 0;
+	pthread_mutex_init(&router->yb_slot_lock, NULL);
+	od_list_init(&router->yb_limit_entries);
 }
 
 static inline int od_router_immed_close_server_cb(od_server_t *server,
@@ -533,6 +535,9 @@ clean:
 	od_rules_unref(route->rule);
 	od_route_unlock(route);
 
+	yb_limit_entries_unref(argv[2], &route->yb_role_limit,
+			       &route->yb_db_limit);
+
 	/* free route object */
 	od_route_free(route);
 	return 0;
@@ -543,7 +548,8 @@ done:
 
 void od_router_gc(od_router_t *router)
 {
-	void *argv[] = { &router->route_pool, router->global->instance };
+	void *argv[] = { &router->route_pool, router->global->instance,
+			 router };
 	od_router_foreach(router, od_router_gc_cb, argv);
 }
 
@@ -736,6 +742,13 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 		if (route == NULL) {
 			od_router_unlock(router);
 			return OD_ROUTER_ERROR;
+		}
+		if (id.yb_db_oid > YB_CTRL_CONN_OID &&
+		    id.yb_user_oid > YB_CTRL_CONN_OID) {
+			route->yb_role_limit = yb_limit_entry_ref(
+				router, YB_OID_PKT_ROLE_LIMIT, id.yb_user_oid);
+			route->yb_db_limit = yb_limit_entry_ref(
+				router, YB_OID_PKT_DB_LIMIT, id.yb_db_oid);
 		}
 		od_log(&instance->logger, "routing", NULL, NULL,
 		       "new route: %s %s", startup->database.value, startup->user.value);
@@ -1590,6 +1603,8 @@ void od_router_close(od_router_t *router, od_client_t *client)
 	od_route_unlock(route);
 
 	assert(server->io.io == NULL);
+	yb_limit_entries_unref(router, &server->yb_role_limit,
+			       &server->yb_db_limit);
 	od_server_free(server);
 
 	/* notify waiters */

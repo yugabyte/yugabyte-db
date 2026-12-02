@@ -183,7 +183,8 @@ void initSqlServerDefaultLabels(const char *metric_node_name) {
 }
 
 static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
-                                uint64_t *last_updated_timestamp) {
+                                uint64_t *last_updated_timestamp,
+                                std::vector<YsqlConnMgrLimitStats> *limits = nullptr) {
   char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
   if(stats_shm_key == NULL)
     return;
@@ -215,6 +216,15 @@ static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
   if (last_updated_timestamp != NULL) {
     // Read last updated timestamp from control connection pool struct, present at index 0.
     *last_updated_timestamp = shmp[0].last_updated_timestamp;
+  }
+
+  if (limits != nullptr) {
+    struct YsqlConnMgrLimitStats *rows = YSQL_CONN_MGR_LIMIT_STATS(shmp, num_pools);
+    for (int32_t itr = 0; itr < YSQL_CONN_MGR_MAX_LIMIT_STATS(num_pools); itr++) {
+      if (rows[itr].oid == 0)
+        break;
+      limits->push_back(rows[itr]);
+    }
   }
 
   shmdt(shmp);
@@ -511,7 +521,8 @@ static void PgLogicalRpczHandler(const Webserver::WebRequest &req, Webserver::We
   std::stringstream *output = &resp->output;
   JsonWriter writer(output, json_mode);
   std::vector<ConnectionStats> stats_list;
-  GetYsqlConnMgrStats(&stats_list, NULL);
+  std::vector<YsqlConnMgrLimitStats> limits;
+  GetYsqlConnMgrStats(&stats_list, NULL, &limits);
 
   writer.StartObject();
   writer.String("pools");
@@ -576,6 +587,24 @@ static void PgLogicalRpczHandler(const Webserver::WebRequest &req, Webserver::We
     writer.String("tps");
     writer.Int64(stat.transaction_rate);
 
+    writer.EndObject();
+  }
+  writer.EndArray();
+
+  writer.String("connection_limits");
+  writer.StartArray();
+  for (const auto &limit : limits) {
+    writer.StartObject();
+    writer.String("kind");
+    writer.String(limit.is_role ? "role" : "database");
+    writer.String("oid");
+    writer.Int64(limit.oid);
+    writer.String("name");
+    writer.String(limit.name);
+    writer.String("connection_limit");
+    writer.Int64(limit.connlimit);
+    writer.String("superuser");
+    writer.Bool(limit.superuser);
     writer.EndObject();
   }
   writer.EndArray();

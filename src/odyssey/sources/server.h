@@ -130,6 +130,10 @@ struct od_server {
 	 * when the server is closed.
 	 */
 	bool yb_role_dropped;
+
+	/* YB: Limit entries learned from this server's startup. */
+	struct yb_limit_entry *yb_role_limit;
+	struct yb_limit_entry *yb_db_limit;
 };
 
 static const size_t OD_SERVER_DEFAULT_HASHMAP_SZ = 420;
@@ -167,6 +171,8 @@ static inline void od_server_init(od_server_t *server, int reserve_prep_stmts)
 	server->yb_expiry_time_us = UINT64_MAX;
 	server->yb_has_unsynced_pending_packets = false;
 	server->yb_role_dropped = false;
+	server->yb_role_limit = NULL;
+	server->yb_db_limit = NULL;
 
 #ifdef USE_SCRAM
 	od_scram_state_init(&server->scram_state);

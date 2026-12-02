@@ -274,6 +274,9 @@ static inline void od_cron_stat(od_cron_t *cron)
 #endif
 		       stat_cb, argv);
 
+	if (instance->yb_stats != NULL)
+		yb_limit_entries_stat(router, instance);
+
 	/* update current stat time mark */
 	cron->stat_time_us = machine_time_us();
 }

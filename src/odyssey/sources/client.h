@@ -135,6 +135,10 @@ struct od_client {
 	 */
 	unsigned char *yb_client_cert_der;
 	int yb_client_cert_der_len;
+
+	/* YB: Limit entries learned while authenticating this client. */
+	struct yb_limit_entry *yb_role_limit;
+	struct yb_limit_entry *yb_db_limit;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -201,6 +205,8 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
+	client->yb_role_limit = NULL;
+	client->yb_db_limit = NULL;
 }
 
 static inline od_client_t *od_client_allocate(void)

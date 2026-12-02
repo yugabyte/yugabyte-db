@@ -236,6 +236,174 @@ int yb_is_route_invalid(void *route)
 	return ((od_route_t *)route)->status == YB_ROUTE_INACTIVE ? YB_ROUTE_INVALID : 0;
 }
 
+static yb_limit_entry_t *yb_limit_entry_ref_locked(od_router_t *router,
+						   char kind, uint32_t oid)
+{
+	yb_limit_entry_t *entry;
+	od_list_t *i;
+	od_list_foreach(&router->yb_limit_entries, i)
+	{
+		entry = od_container_of(i, yb_limit_entry_t, link);
+		if (entry->kind == kind && entry->oid == oid) {
+			entry->refs++;
+			return entry;
+		}
+	}
+
+	entry = calloc(1, sizeof(*entry));
+	if (entry == NULL)
+		return NULL;
+	entry->kind = kind;
+	entry->oid = oid;
+	entry->connlimit = YB_LIMIT_UNKNOWN;
+	entry->refs = 1;
+	od_list_init(&entry->link);
+	od_list_append(&router->yb_limit_entries, &entry->link);
+	return entry;
+}
+
+static void yb_limit_entry_unref_locked(yb_limit_entry_t *entry)
+{
+	if (entry == NULL || --entry->refs > 0)
+		return;
+	od_list_unlink(&entry->link);
+	free(entry);
+}
+
+yb_limit_entry_t *yb_limit_entry_ref(od_router_t *router, char kind,
+				     uint32_t oid)
+{
+	pthread_mutex_lock(&router->yb_slot_lock);
+	yb_limit_entry_t *entry = yb_limit_entry_ref_locked(router, kind, oid);
+	pthread_mutex_unlock(&router->yb_slot_lock);
+	return entry;
+}
+
+yb_limit_entry_t *yb_limit_entry_ref_by_name(od_router_t *router, char kind,
+					     const char *name)
+{
+	yb_limit_entry_t *found = NULL;
+	od_list_t *i;
+
+	pthread_mutex_lock(&router->yb_slot_lock);
+	od_list_foreach(&router->yb_limit_entries, i)
+	{
+		yb_limit_entry_t *entry =
+			od_container_of(i, yb_limit_entry_t, link);
+		if (entry->kind == kind && strcmp(entry->name, name) == 0) {
+			entry->refs++;
+			found = entry;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&router->yb_slot_lock);
+	return found;
+}
+
+void yb_limit_entries_unref(od_router_t *router, yb_limit_entry_t **role,
+			    yb_limit_entry_t **db)
+{
+	if (*role == NULL && *db == NULL)
+		return;
+	pthread_mutex_lock(&router->yb_slot_lock);
+	yb_limit_entry_unref_locked(*role);
+	yb_limit_entry_unref_locked(*db);
+	pthread_mutex_unlock(&router->yb_slot_lock);
+	*role = NULL;
+	*db = NULL;
+}
+
+/*
+ * Packets are applied in the order they arrive, so the last one received
+ * wins.
+ */
+static int yb_handle_limit_pkt(od_router_t *router, machine_msg_t *msg,
+			       yb_limit_entry_t **role, yb_limit_entry_t **db)
+{
+	char *pos = (char *)machine_msg_data(msg) + 1;
+	uint32_t pos_size = machine_msg_size(msg) - 1;
+	uint32_t size;
+	char kind;
+	uint32_t oid;
+	uint32_t connlimit;
+	char superuser;
+	char *name;
+
+	if (kiwi_read32(&size, &pos, &pos_size) == -1 ||
+	    kiwi_read8(&kind, &pos, &pos_size) == -1 ||
+	    kiwi_read32(&oid, &pos, &pos_size) == -1 ||
+	    kiwi_read32(&connlimit, &pos, &pos_size) == -1 ||
+	    kiwi_read8(&superuser, &pos, &pos_size) == -1)
+		return -1;
+	name = pos;
+	if (kiwi_readsz(&pos, &pos_size) == -1 ||
+	    strlen(name) >= DB_NAME_MAX_LEN)
+		return -1;
+
+	yb_limit_entry_t **slot = kind == YB_OID_PKT_ROLE_LIMIT ? role : db;
+
+	pthread_mutex_lock(&router->yb_slot_lock);
+	if (*slot == NULL || (*slot)->oid != oid) {
+		yb_limit_entry_t *entry =
+			yb_limit_entry_ref_locked(router, kind, oid);
+		if (entry == NULL) {
+			pthread_mutex_unlock(&router->yb_slot_lock);
+			return 0;
+		}
+		yb_limit_entry_unref_locked(*slot);
+		*slot = entry;
+	}
+
+	yb_limit_entry_t *entry = *slot;
+	entry->connlimit = (int)connlimit;
+	entry->superuser = superuser != 0;
+	if (strcmp(entry->name, name) != 0) {
+		od_list_t *i;
+		od_list_foreach(&router->yb_limit_entries, i)
+		{
+			yb_limit_entry_t *other =
+				od_container_of(i, yb_limit_entry_t, link);
+			if (other->kind == kind &&
+			    strcmp(other->name, name) == 0)
+				other->name[0] = '\0';
+		}
+		strcpy(entry->name, name);
+	}
+	pthread_mutex_unlock(&router->yb_slot_lock);
+	return 0;
+}
+
+void yb_limit_entries_stat(od_router_t *router, od_instance_t *instance)
+{
+	int max_pools = instance->config.yb_max_pools;
+	int max_rows = YSQL_CONN_MGR_MAX_LIMIT_STATS(max_pools);
+	struct YsqlConnMgrLimitStats *rows =
+		YSQL_CONN_MGR_LIMIT_STATS(instance->yb_stats, max_pools);
+	int n = 0;
+	od_list_t *i;
+
+	pthread_mutex_lock(&router->yb_slot_lock);
+	od_list_foreach(&router->yb_limit_entries, i)
+	{
+		yb_limit_entry_t *entry =
+			od_container_of(i, yb_limit_entry_t, link);
+		if (n == max_rows)
+			break;
+		if (entry->connlimit == YB_LIMIT_UNKNOWN)
+			continue;
+		rows[n].is_role = entry->kind == YB_OID_PKT_ROLE_LIMIT;
+		rows[n].oid = entry->oid;
+		rows[n].connlimit = entry->connlimit;
+		rows[n].superuser = entry->superuser;
+		strcpy(rows[n].name, entry->name);
+		n++;
+	}
+	pthread_mutex_unlock(&router->yb_slot_lock);
+
+	if (n < max_rows)
+		rows[n].oid = 0;
+}
+
 int read_oid_pkt(machine_msg_t *msg, od_instance_t *instance, char *oid_type,
 		 uint32_t *oid_val)
 {
@@ -275,6 +443,11 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 	if (rc == -1)
 		return -1;
 
+	if (oid_type == YB_OID_PKT_ROLE_LIMIT || oid_type == YB_OID_PKT_DB_LIMIT)
+		return yb_handle_limit_pkt(server->global->router, msg,
+					   &server->yb_role_limit,
+					   &server->yb_db_limit);
+
 	if (oid_type == 'd') {
 		route_oid = ((od_route_t *)server->route)->id.yb_db_oid;
 		db_oid = route_oid;
@@ -310,6 +483,11 @@ int yb_handle_oid_pkt_client(od_instance_t *instance, od_client_t *client,
 
 	if (read_oid_pkt(msg, instance, &oid_type, &oid_val) == -1)
 		return -1;
+
+	if (oid_type == YB_OID_PKT_ROLE_LIMIT || oid_type == YB_OID_PKT_DB_LIMIT)
+		return yb_handle_limit_pkt(client->global->router, msg,
+					   &client->yb_role_limit,
+					   &client->yb_db_limit);
 
 	/* Do nothing for a logical connection failure */
 	if (oid_val == YB_INVALID_OID_IN_PKT)

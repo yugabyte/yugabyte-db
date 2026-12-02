@@ -24,6 +24,8 @@ static inline void od_frontend_close(od_client_t *client)
 	od_router_t *router = client->global->router;
 	od_atomic_u32_dec(&router->clients);
 
+	yb_limit_entries_unref(router, &client->yb_role_limit,
+			       &client->yb_db_limit);
 	od_client_free_extended(client);
 }
 
@@ -3511,6 +3513,13 @@ int yb_auth_via_auth_backend(od_client_t *client)
 	client->yb_logical_client_version = server->yb_logical_client_version;
 
 	control_conn_client->yb_is_authenticating = false;
+
+	/* Kept whether or not the auth backend refused the client. */
+	client->yb_role_limit = control_conn_client->yb_role_limit;
+	client->yb_db_limit = control_conn_client->yb_db_limit;
+	control_conn_client->yb_role_limit = NULL;
+	control_conn_client->yb_db_limit = NULL;
+
 	if (rc == NOT_OK_RESPONSE) {
 		od_debug(&instance->logger, "auth backend",
 				 control_conn_client, server,

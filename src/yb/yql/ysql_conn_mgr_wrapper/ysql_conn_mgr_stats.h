@@ -47,3 +47,20 @@ struct ConnectionStats {
   int user_oid;
   bool logical_rep;
 };
+
+// Rows for the role and database connection limits known to Connection Manager, stored in the
+// stats shared memory right after the max_pools ConnectionStats slots. Used rows come first; the
+// first row with oid 0 ends them.
+struct YsqlConnMgrLimitStats {
+  bool is_role;
+  uint32_t oid;
+  int connlimit;
+  bool superuser;
+  char name[DB_NAME_MAX_LEN];
+};
+
+// A route holds the entries of its role and its database, so twice the number of pools.
+#define YSQL_CONN_MGR_MAX_LIMIT_STATS(max_pools) (2 * (max_pools))
+
+#define YSQL_CONN_MGR_LIMIT_STATS(pool_stats, max_pools) \
+  ((struct YsqlConnMgrLimitStats *)((struct ConnectionStats *)(pool_stats) + (max_pools)))
