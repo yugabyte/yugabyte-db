@@ -45,6 +45,7 @@ jobs:
                 ./build-support/lint.py --rev origin/${{ github.base_ref }} || lint_status=$?
                 # These tests run here, not in Jenkins.  Jenkins runs its Python tests before it
                 # compiles, so if they ran there, one failing test would stop the whole build.
+                # With --durations=5, a run that slows down lists its slowest tests in this log.
                 python3 -m pytest --durations=5 src/lint/tests/
                 exit "$lint_status"
               else
