@@ -8998,6 +8998,13 @@ static void replace_auto_config_value(ConfigVariable **head_p, ConfigVariable **
 static const char *YbFormatConfigValue(struct config_generic *record,
 									   const union config_var_val *val,
 									   char *buffer, size_t bufsize);
+static void yb_conn_mgr_report_placeholder_conversion(struct config_generic *variable,
+													  struct config_string *pHolder);
+static void yb_conn_mgr_queue_removed_placeholder(const char *name);
+static void yb_conn_mgr_report_removed_placeholders(void);
+
+/* YB: Placeholders removed since the last report to connection manager */
+static List *yb_conn_mgr_removed_placeholders = NIL;
 
 
 /*
@@ -11010,6 +11017,9 @@ ReportChangedGUCOptions(void)
 	if (!report_needed)
 		return;
 
+	/* YB: Placeholders are no longer in guc_variables once removed */
+	yb_conn_mgr_report_removed_placeholders();
+
 	/* Transmit new values of interesting variables */
 	for (int i = 0; i < num_guc_variables; i++)
 	{
@@ -12037,6 +12047,20 @@ set_config_option_ext(const char *name, const char *value,
 			 * forwarding a FATAL directly and terminating the backend.
 			 */
 			elevel = FATAL;
+		else if (YbIsClientYsqlConnMgr() && action == GUC_ACTION_SET &&
+				 (source == PGC_S_SESSION || source == PGC_S_CLIENT) &&
+				 strchr(name, GUC_QUALIFIER_SEPARATOR) != NULL)
+			/*
+			 * YB: Connection Manager replays a logical client's SET values
+			 * and startup options on whichever backend it attaches. A custom
+			 * variable set as a placeholder accepts any text, but a backend
+			 * that has the extension loaded can reject the value. Drop it
+			 * with a WARNING, as define_custom_variable() does when the
+			 * extension loads in the session, instead of failing the replay
+			 * and disconnecting the client. The backend can't tell the
+			 * replay from the client's own SET, so that gets the WARNING too.
+			 */
+			elevel = WARNING;
 		else
 			elevel = ERROR;
 	}
@@ -14142,6 +14166,9 @@ define_custom_variable(struct config_generic *variable)
 		set_config_sourcefile(name, pHolder->gen.sourcefile,
 							  pHolder->gen.sourceline);
 
+	/* YB: Let connection manager know which of the client's values are kept */
+	yb_conn_mgr_report_placeholder_conversion(variable, pHolder);
+
 	/*
 	 * Free up as much as we conveniently can of the placeholder structure.
 	 * (This neglects any stack items, so it's possible for some memory to be
@@ -14456,6 +14483,8 @@ MarkGUCPrefixReserved(const char *className)
 							var->name),
 					 errdetail("\"%s\" is now a reserved prefix.",
 							   className)));
+			/* YB: Have connection manager drop the client's value too */
+			yb_conn_mgr_queue_removed_placeholder(var->name);
 			num_guc_variables--;
 			memmove(&guc_variables[i], &guc_variables[i + 1],
 					(num_guc_variables - i) * sizeof(struct config_generic *));
@@ -19046,6 +19075,85 @@ YbIsValidConfigFileName(const char *name)
 {
 	return find_option(name, false, true, LOG) != NULL ||
 		valid_custom_variable_name(name);
+}
+
+/*
+ * YB: Report the variable that replaced a placeholder to connection manager,
+ * so that its record of the logical client keeps only what
+ * define_custom_variable() kept. A value the variable rejected is dropped with
+ * a WARNING, and connection manager would otherwise replay it on every
+ * backend the client moves to.
+ *
+ * This uses the usual report of the variable's final value. With
+ * YB_GUC_VALUE_RESET, connection manager removes the client's session value
+ * unless the report shows one is still set. With YB_GUC_DEFAULT_RESET, it
+ * stops counting the client's startup option as the backend's default.
+ */
+static void
+yb_conn_mgr_report_placeholder_conversion(struct config_generic *variable,
+										  struct config_string *pHolder)
+{
+	if (!YbIsClientYsqlConnMgr())
+		return;
+
+	if (pHolder->gen.source == PGC_S_SESSION || pHolder->gen.stack)
+		variable->status |= YB_GUC_VALUE_RESET;
+
+	if (pHolder->gen.reset_source == PGC_S_CLIENT &&
+		variable->reset_source != PGC_S_CLIENT)
+		variable->status |= YB_GUC_DEFAULT_RESET;
+
+	if (variable->status & (YB_GUC_VALUE_RESET | YB_GUC_DEFAULT_RESET))
+	{
+		variable->status |= GUC_NEEDS_REPORT;
+		report_needed = true;
+	}
+}
+
+/*
+ * YB: Remember a placeholder that MarkGUCPrefixReserved() removes, to report it
+ * as reset to connection manager.
+ */
+static void
+yb_conn_mgr_queue_removed_placeholder(const char *name)
+{
+	MemoryContext oldcontext;
+
+	if (!YbIsClientYsqlConnMgr())
+		return;
+
+	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	yb_conn_mgr_removed_placeholders =
+		lappend(yb_conn_mgr_removed_placeholders, pstrdup(name));
+	MemoryContextSwitchTo(oldcontext);
+	report_needed = true;
+}
+
+/*
+ * YB: Report each removed placeholder the way ReportGUCOption() reports a
+ * variable whose session value and default were reset, so that connection
+ * manager stops replaying the client's value. It ignores names it doesn't
+ * track.
+ */
+static void
+yb_conn_mgr_report_removed_placeholders(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, yb_conn_mgr_removed_placeholders)
+	{
+		StringInfoData msgbuf;
+
+		pq_beginmessage(&msgbuf, 'r');
+		pq_sendstring(&msgbuf, (char *) lfirst(lc));
+		pq_sendstring(&msgbuf, "");
+		pq_sendbyte(&msgbuf, YB_PARAM_STATUS_SESSION_VAL_RESET |
+					YB_PARAM_STATUS_DEFAULT_VAL_RESET);
+		pq_endmessage(&msgbuf);
+	}
+
+	list_free_deep(yb_conn_mgr_removed_placeholders);
+	yb_conn_mgr_removed_placeholders = NIL;
 }
 
 #include "guc-file.c"
