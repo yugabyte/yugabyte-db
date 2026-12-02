@@ -497,6 +497,13 @@ char	   *yb_osc_backfill_partition_key = NULL;
 char	   *yb_osc_backfill_bfinstr = NULL;
 struct YbPgExecOutParam *yb_osc_backfill_out_param = NULL;
 bool		yb_osc_backfill_outer_started = false;
+int			yb_osc_internal_ddl_depth = 0;
+
+bool
+YbOscIsInternalDdl(void)
+{
+	return yb_osc_internal_ddl_depth > 0;
+}
 
 static int64 yb_object_lock_fence_job_id = 0;
 static bool yb_object_lock_pass_any_fence = false;
