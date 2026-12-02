@@ -35,8 +35,10 @@ Examples:
 
 import argparse
 import datetime
+import ftplib
 import glob
 import gzip
+import http.client
 import os
 import re
 import shlex
@@ -45,6 +47,10 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 from dataclasses import dataclass
 from typing import BinaryIO, Dict, Iterable, List, NoReturn, Optional, Set, Tuple
@@ -52,9 +58,9 @@ from typing import BinaryIO, Dict, Iterable, List, NoReturn, Optional, Set, Tupl
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CACHE_DIR = os.path.join(REPO_ROOT, 'build', 'vi_cache')
-# curl's exit codes when the partial file does not fit the remote file (36), or the server does
-# not resume downloads (33).
-CURL_RESUME_ERRORS = (33, 36)
+CHUNK_SIZE = 1 << 20
+PROGRESS_INTERVAL_SEC = 10
+TIMEOUT_SEC = 60
 # The ground truth of the first Q queries, with the K nearest of the first N base vectors (all
 # without .nN) for each.
 GROUND_TRUTH_CACHE_RE = re.compile(r'gt(?:\.n(\d+))?\.q(\d+)\.k(\d+)\.ivecs')
@@ -241,30 +247,111 @@ def check_bin_size(path: str, url: str, item_size: int) -> None:
                  'rerun to download it again')
 
 
+class Progress:
+    def __init__(self, done: int, total: Optional[int]) -> None:
+        self.done = done
+        self.total = total
+        self.started = self.reported = time.monotonic()
+        self.start_done = done
+
+    def add(self, size: int) -> None:
+        self.done += size
+        now = time.monotonic()
+        if now - self.reported >= PROGRESS_INTERVAL_SEC:
+            self.reported = now
+            rate = (self.done - self.start_done) / (now - self.started)
+            total = f' of {format_size(self.total)}' if self.total else ''
+            print(f'  {format_size(self.done)}{total}, {format_size(int(rate))}/s', flush=True)
+
+
+def download_http(url: str, partial: str, end: Optional[int] = None) -> None:
+    """Appends the bytes of url from the size of partial up to end, or to the end of the file."""
+    start = os.path.getsize(partial) if os.path.exists(partial) else 0
+    headers = {'User-Agent': 'vi_benchmark.py'}
+    if start or end is not None:
+        headers['Range'] = f'bytes={start}-{"" if end is None else end - 1}'
+    try:
+        response = urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                          timeout=TIMEOUT_SEC)
+    except urllib.error.HTTPError as e:
+        content_range = e.headers.get('Content-Range', '')
+        if e.code == 416 and end is None and content_range != f'bytes */{start}':
+            # The .part file is longer than the file, which changed or is another one.
+            os.remove(partial)
+            return download_http(url, partial)
+        if e.code == 416 and end is None:
+            return
+        sys.exit(f'Failed to download {url}: HTTP {e.code} {e.reason}')
+    except (OSError, http.client.HTTPException) as e:
+        sys.exit(f'Failed to download {url}: {e}')
+    with response:
+        if 'Range' in headers and response.status != 206:
+            if end is not None:
+                sys.exit(f'{url} does not support HTTP Range requests; download the whole file')
+            # The server sends the whole file.
+            start = 0
+        elif 'Range' in headers:
+            expected = headers['Range'].replace('=', ' ') + ('' if end is None else '/')
+            if not response.headers.get('Content-Range', '').startswith(expected):
+                sys.exit(f'Failed to download {url}: it sent another range than {expected}')
+        length = response.headers.get('Content-Length', '')
+        size = end if end is not None else start + int(length) if length.isdigit() else None
+        progress = Progress(start, size)
+        try:
+            with open(partial, 'ab' if start else 'wb') as output:
+                # Never more than the range, even when the server sends more.
+                while chunk := response.read(
+                        CHUNK_SIZE if size is None else min(CHUNK_SIZE, size - progress.done)):
+                    output.write(chunk)
+                    progress.add(len(chunk))
+        except (OSError, http.client.HTTPException) as e:
+            sys.exit(f'Failed to download {url}: {e}; rerun to resume')
+    if size is not None and progress.done != size:
+        sys.exit(f'Failed to download {url}: got {progress.done} of {size} bytes; '
+                 'rerun to resume')
+
+
+def download_ftp(url: str, partial: str) -> None:
+    start = os.path.getsize(partial) if os.path.exists(partial) else 0
+    parsed = urllib.parse.urlparse(url)
+    try:
+        with ftplib.FTP(parsed.hostname, timeout=TIMEOUT_SEC) as ftp:
+            ftp.login()
+            ftp.voidcmd('TYPE I')
+            size = ftp.size(parsed.path)
+            if size is None:
+                sys.exit(f'Failed to download {url}: the server does not report its size')
+            if start > size:
+                # The file changed, or is another one.
+                start = 0
+            if start == size:
+                return
+            progress = Progress(start, size)
+            with open(partial, 'ab' if start else 'wb') as output:
+                def write(chunk: bytes) -> None:
+                    output.write(chunk)
+                    progress.add(len(chunk))
+                ftp.retrbinary(f'RETR {parsed.path}', write, CHUNK_SIZE, start or None)
+    except (OSError, ftplib.Error, EOFError) as e:
+        sys.exit(f'Failed to download {url}: {e}; rerun to resume')
+    if os.path.getsize(partial) != size:
+        sys.exit(f'Failed to download {url}: got {os.path.getsize(partial)} of {size} bytes; '
+                 'rerun to resume')
+
+
 def download(url: str, path: str) -> None:
     print(f'Downloading {url}', flush=True)
+    # Resumes the download that an earlier run left in the .part file.
     partial = path + '.part'
-    # --continue-at - resumes a download that an earlier run left in the .part file.
-    cmd = ['curl', '--fail', '--location', '--show-error', '--continue-at', '-', '--output',
-           partial, url]
-    returncode = subprocess.call(cmd)
-    if returncode in CURL_RESUME_ERRORS:
-        os.remove(partial)
-        returncode = subprocess.call(cmd)
-    if returncode != 0:
-        sys.exit(f'Failed to download {url}: curl exit code {returncode}')
-    # Over HTTP, curl takes a .part file longer than the remote one for a complete download. A
-    # resumed download of a file that changed can also end at another size.
+    if url.startswith('ftp://'):
+        download_ftp(url, partial)
+    else:
+        download_http(url, partial)
+    # A resumed download of a file that changed can end at another size.
     item_size = BIN_ITEM_SIZES.get(os.path.splitext(path)[1])
     if item_size:
         check_bin_size(partial, url, item_size)
     os.rename(partial, path)
-
-
-def curl_version() -> Tuple[int, int]:
-    output = subprocess.run(['curl', '--version'], capture_output=True, text=True).stdout
-    match = re.match(r'curl (\d+)\.(\d+)', output)
-    return (int(match[1]), int(match[2])) if match else (0, 0)
 
 
 def download_prefix(url: str, path: str, num_vectors: int, dimensions: int) -> None:
@@ -273,24 +360,7 @@ def download_prefix(url: str, path: str, num_vectors: int, dimensions: int) -> N
     partial = path + '.part'
     start = os.path.getsize(partial) if os.path.exists(partial) else 0
     if start < size:
-        # --max-filesize stops a server that ignores --range and sends the whole file. Without a
-        # Content-Length, only curl 8.4 and newer stop it.
-        version = curl_version()
-        if version < (8, 4):
-            sys.exit(f'Downloading part of {url} needs curl 8.4 or newer, found '
-                     f'{version[0]}.{version[1]}')
-        # curl drops the end of --range when it resumes with --continue-at, so the rest of the
-        # range is appended here.
-        with open(partial, 'ab') as output:
-            returncode = subprocess.call(
-                ['curl', '--fail', '--location', '--show-error', '--range', f'{start}-{size - 1}',
-                 '--max-filesize', str(size - start), '--output', '-', url], stdout=output)
-        if returncode == 63:
-            # Without a Content-Length, curl stops only after writing the start of the file.
-            os.truncate(partial, start)
-            sys.exit(f'{url} does not support HTTP Range requests; download the whole file')
-        if returncode != 0:
-            sys.exit(f'Failed to download {url}: curl exit code {returncode}')
+        download_http(url, partial, size)
     with open(partial, 'r+b') as f:
         file_dimensions = None
         if os.path.getsize(partial) == size:
