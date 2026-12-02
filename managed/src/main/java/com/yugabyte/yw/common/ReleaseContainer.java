@@ -426,7 +426,7 @@ public class ReleaseContainer {
     if (isLegacy()) {
       this.metadata.state = ReleaseManager.ReleaseState.valueOf(stateValue);
     } else {
-      this.release.setState(Release.ReleaseState.valueOf(stateValue));
+      this.release.updateState(Release.ReleaseState.valueOf(stateValue));
     }
   }
 
