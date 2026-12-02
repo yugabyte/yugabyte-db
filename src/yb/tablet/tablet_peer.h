@@ -555,7 +555,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   Result<consensus::RetryableRequests> GetRetryableRequests();
   Status FlushBootstrapState();
   Result<OpId> CopyBootstrapStateTo(const std::string& dest_path);
-  Status CopyBootstrapStateForTabletSplit(const std::string& child_wal_dir);
+  // Returns the op id the child's bootstrap state covers.
+  Result<OpId> CopyBootstrapStateForTabletSplit(const std::string& child_wal_dir);
   Status SubmitFlushBootstrapStateTask();
 
   void EnableFlushBootstrapState();
@@ -697,6 +698,10 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   Result<FixedHybridTimeLease> HybridTimeLease(HybridTime min_allowed, CoarseTimePoint deadline);
 
   log::WalEntryState WalState(const OpId& op_id) override;
+
+  bool Failed() const override {
+    return error_.get(std::memory_order_acquire) != nullptr;
+  }
 
   Result<HybridTime> PreparePeerRequest() override;
   Status MajorityReplicated(const OpId& committed_op_id) override;

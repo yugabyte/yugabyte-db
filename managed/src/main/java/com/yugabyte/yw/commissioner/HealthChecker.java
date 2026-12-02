@@ -480,7 +480,7 @@ public class HealthChecker {
       }
       metricService.setMetric(
           buildMetricTemplate(
-              PlatformMetrics.HEALTH_CHECK_INTERVAL, HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC),
+              PlatformMetrics.HEALTH_CHECK_INTERVAL_SEC, HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC),
           TimeUnit.MILLISECONDS.toSeconds(healthCheckIntervalMs()));
       // Read the universes and alert configs of all customers at once, rather than querying them
       // for each customer. Only the universe identities are read here: each check loads its
@@ -923,6 +923,9 @@ public class HealthChecker {
       int topKMemThresholdPercent =
           confGetter.getConfForScope(
               params.universe, UniverseConfKeys.healthCollectTopKOtherProcessesMemThreshold);
+      int postgresPssCollectionIntervalSecs =
+          confGetter.getConfForScope(
+              params.universe, UniverseConfKeys.healthPostgresPssCollectionIntervalSecs);
       Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(params.universe);
       for (NodeDetails nodeDetails : sortedDetails) {
         Provider provider = providerGetter.apply(nodeDetails);
@@ -967,6 +970,7 @@ public class HealthChecker {
                 .setEarlyoomEnabled(earlyoomEnabled)
                 .setTopKOtherProcesses(topKOtherProcesses)
                 .setTopKMemThresholdPercent(topKMemThresholdPercent)
+                .setPostgresPssCollectionIntervalSecs(postgresPssCollectionIntervalSecs)
                 .setCheckTHP(checkTHP)
                 .setNodeDetails(nodeDetails);
         if (nodeDetails.isMaster) {
@@ -1577,7 +1581,7 @@ public class HealthChecker {
 
   private static Metric lastCompletedTimeMetric(CheckSingleUniverseParams params) {
     return buildMetricTemplate(
-        PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME,
+        PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME_SEC,
         params.customer,
         params.universe,
         HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC);
@@ -1588,7 +1592,7 @@ public class HealthChecker {
   private static Metric lastCompletedTimeMetric(
       Customer customer, UUID universeUuid, String universeName) {
     return buildMetricTemplate(
-            PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME,
+            PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME_SEC,
             customer,
             HEALTH_CHECK_PROGRESS_METRIC_EXPIRY_SEC)
         .setSourceUuid(universeUuid)
@@ -1722,6 +1726,7 @@ public class HealthChecker {
 
     private int topKOtherProcesses;
     private int topKMemThresholdPercent;
+    private int postgresPssCollectionIntervalSecs;
     private boolean checkTHP;
     private boolean ybdbInbuiltYbc = false;
     @JsonIgnore @EqualsAndHashCode.Exclude private NodeDetails nodeDetails;

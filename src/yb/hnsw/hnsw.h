@@ -159,8 +159,7 @@ class YbHnsw {
   DistanceType Distance(const std::byte* lhs, const std::byte* rhs) const;
 
   // Calls f for every deletion, in vector id order, stopping at the first error it returns.
-  Status ForEachDeletion(
-      const std::function<Status(const vector_index::VectorLSMDeletion&)>& f) const;
+  Status ForEachDeletion(const vector_index::VectorLSMDeletionCallback& f) const;
 
   const Header& header() const;
 
@@ -197,7 +196,7 @@ class YbHnsw {
 
 // Looks up the deletions of a YbHnsw, see Header::deletion_block. Keeps the blocks it reads until
 // destroyed, so a search that looks up many vectors takes each block once.
-class YbHnswDeletionsLookup {
+class YbHnswDeletionsLookup : public vector_index::VectorDeletionsLookupIf {
  public:
   explicit YbHnswDeletionsLookup(const YbHnsw& hnsw);
   ~YbHnswDeletionsLookup();
@@ -206,7 +205,7 @@ class YbHnswDeletionsLookup {
   void operator=(const YbHnswDeletionsLookup&) = delete;
 
   // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted.
-  Result<HybridTime> Find(const vector_index::VectorId& vector_id);
+  Result<HybridTime> Find(const vector_index::VectorId& vector_id) override;
 
  private:
   Result<const std::byte*> TakeDataBlock(size_t index);

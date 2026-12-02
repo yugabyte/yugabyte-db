@@ -28,6 +28,7 @@ template <class Vector, class DistanceResult>
 Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
     const hnsw::HnswlibIndex<DistanceResult>& index, const std::string& path,
     const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
-    const vector_index::VectorPayloadMap* payloads);
+    const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions);
 
 } // namespace yb::ann_methods
