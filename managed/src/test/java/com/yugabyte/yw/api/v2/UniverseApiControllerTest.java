@@ -725,6 +725,24 @@ public class UniverseApiControllerTest extends UniverseTestBase {
   }
 
   @Test
+  public void testGetUniverseResourcesPlacementOnlyReadReplica() throws ApiException {
+    // The redesign UI prices a non-geo read replica with placement_spec only.
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecWithRRV2();
+    ClusterSpec rrClusterSpec = universeCreateSpec.getSpec().getClusters().get(1);
+    rrClusterSpec.setPlacementSpec(
+        new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(0, 3, 3))));
+    rrClusterSpec.setNumNodes(3);
+    setNewUIEnabled();
+
+    UniverseResourceDetails details =
+        new UniverseApi().getUniverseResources(customer.getUuid(), universeCreateSpec);
+    int expectedNodes =
+        universeCreateSpec.getSpec().getClusters().get(0).getNumNodes()
+            + rrClusterSpec.getNumNodes();
+    assertThat(details.getNumNodes(), is(expectedNodes));
+  }
+
+  @Test
   public void testGetUniverseResourcesGeoPrimaryWithPlainReadReplica() throws ApiException {
     UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
     ClusterSpec rrClusterSpec = universeCreateSpec.getSpec().getClusters().get(1);
@@ -1081,16 +1099,8 @@ public class UniverseApiControllerTest extends UniverseTestBase {
                                     .replicationFactor(replacedAz.getReplicationFactor())
                                     .leaderPreference(replacedAz.getLeaderPreference())
                                     .leaderAffinity(true)))));
+    // placement_spec only: with the new UI the primary is priced on the partitions path.
     clusterSpec.getPlacementSpec().setCloudList(List.of(primaryCloud, secondCloud));
-    // A multi-provider placement is only supported on the partitions path, so send it as the
-    // default partition, as the new UI does.
-    clusterSpec.setPartitionsSpec(
-        List.of(
-            new ClusterPartitionSpec()
-                .name("Default")
-                .defaultPartition(true)
-                .replicationFactor(clusterSpec.getReplicationFactor())
-                .placement(clusterSpec.getPlacementSpec())));
 
     UniverseResourcesPerProvider universeResourcesPerProvider =
         new UniverseApi().getUniverseResourcesPerProvider(customer.getUuid(), universeCreateSpec);

@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.endsWith;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
@@ -69,6 +70,7 @@ import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TableSpaceUtil;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
@@ -492,6 +494,60 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     assertTaskSequence(UNIVERSE_EXPAND_TASK_SEQUENCE, subTasksByPosition);
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     assertEquals(5, universe.getUniverseDetails().nodeDetailsSet.size());
+  }
+
+  @Test
+  public void testExpandToGeoPartitionsFromNoStoredPartitions() {
+    Universe universe = defaultUniverse;
+    assertNull(universe.getUniverseDetails().getPrimaryCluster().getPartitions());
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    factory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.createTablespacesRetryTimeout.getKey(), "0ms");
+    UniverseDefinitionTaskParams taskParams = performExpand(universe, true /* move master */);
+    Cluster primaryCluster = taskParams.getPrimaryCluster();
+    primaryCluster.userIntent.enableYSQL = true;
+    List<PlacementInfo.PlacementAZ> azs =
+        primaryCluster.placementInfo.azStream().collect(Collectors.toList());
+    assertEquals(2, azs.size());
+    UniverseDefinitionTaskParams.PartitionInfo main = partition("main_ts", azs.get(0), 3);
+    main.setDefaultPartition(true);
+    UniverseDefinitionTaskParams.PartitionInfo secondary = partition("sec_ts", azs.get(1), 1);
+    primaryCluster.setPartitions(Arrays.asList(main, secondary));
+    primaryCluster.setGeoPartitioned(true);
+
+    when(mockNodeUniverseManager.runYsqlCommand(
+            any(), any(), any(), eq(TableSpaceUtil.FETCH_TABLESPACES_QUERY)))
+        .thenReturn(
+            ShellResponse.create(
+                ShellResponse.ERROR_CODE_SUCCESS,
+                TestUtils.readResource(
+                    "com/yugabyte/yw/controllers/tablespaces_shell_response.txt")));
+    when(mockNodeUniverseManager.runYsqlCommand(
+            any(), any(), any(), startsWith("CREATE TABLESPACE")))
+        .thenReturn(ShellResponse.create(ShellResponse.ERROR_CODE_SUCCESS, "CREATE TABLESPACE"));
+
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertTrue(subTaskTypes(taskInfo).contains(TaskType.CreateTableSpaces));
+    verify(mockNodeUniverseManager)
+        .runYsqlCommand(any(), any(), any(), startsWith("CREATE TABLESPACE main_ts "));
+    verify(mockNodeUniverseManager)
+        .runYsqlCommand(any(), any(), any(), startsWith("CREATE TABLESPACE sec_ts "));
+  }
+
+  private static UniverseDefinitionTaskParams.PartitionInfo partition(
+      String tablespace, PlacementInfo.PlacementAZ az, int rf) {
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName(tablespace);
+    partition.setTablespaceName(tablespace);
+    partition.setReplicationFactor(rf);
+    PlacementInfo placement = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(az.uuid, placement, rf, az.numNodesInAZ, false);
+    partition.setPlacement(placement);
+    return partition;
   }
 
   @Test

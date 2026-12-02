@@ -1225,6 +1225,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
+    // The new UI prices a placement-only primary on the partitions path, as getUniverse shows it
+    // with a default partition. A default region marks an old geo-partitioned primary, which stays
+    // on the default-region path.
+    Cluster primary = v1Params.getPrimaryCluster();
+    if (isNewUI()
+        && primary != null
+        && primary.getOverallPlacement() != null
+        && PlacementInfoUtil.getDefaultRegion(primary) == null) {
+      initPartitions(primary);
+    }
 
     configureForCreate(customer, v1Params);
     return v1Params;
@@ -1821,18 +1831,21 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         && PlacementInfoUtil.getDefaultRegion(primaryCluster) != null;
   }
 
-  // Rejects converting the primary to a single partition (a plain universe) unless allowed by
-  // runtime config. Converting to new geo-partitioned is allowed.
-  // Without the new UI the primary stays on the default-region path, so the conversion also needs
-  // the new UI flag.
+  // Sending primary partitions for an old geo-partitioned universe converts it. Without the new UI
+  // the primary stays on the default-region path, where the stored default region cannot coexist
+  // with partitions, so any conversion needs the new UI flag. Converting to a single partition (a
+  // plain universe) also needs its own runtime config; converting to new geo-partitioned does not.
   private void checkOldGeoPartitionedConversionAllowed(
       Universe universe, UniverseDefinitionTaskParams v1Params) {
     Cluster primary = v1Params.getPrimaryCluster();
-    if (primary == null || primary.getPartitions() == null || primary.getPartitions().size() != 1) {
+    if (primary == null || CollectionUtils.isEmpty(primary.getPartitions())) {
       return;
     }
+    boolean toPlain = primary.getPartitions().size() == 1;
     List<String> missingKeys = new ArrayList<>();
-    if (!confGetter.getConfForScope(universe, UniverseConfKeys.allowOldGeoPartitionedConversion)) {
+    if (toPlain
+        && !confGetter.getConfForScope(
+            universe, UniverseConfKeys.allowOldGeoPartitionedConversion)) {
       missingKeys.add(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey());
     }
     if (!isNewUI()) {
@@ -1841,8 +1854,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     if (!missingKeys.isEmpty()) {
       throw new PlatformServiceException(
           CONFLICT,
-          "Universe is geo-partitioned using a default region and cannot be converted to"
-              + " plain universe. To allow the conversion, enable the runtime config "
+          "Universe is geo-partitioned using a default region and cannot be converted to "
+              + (toPlain ? "plain universe" : "partitions")
+              + ". To allow the conversion, enable the runtime config "
               + String.join(" and ", missingKeys)
               + " and retry this operation.");
     }

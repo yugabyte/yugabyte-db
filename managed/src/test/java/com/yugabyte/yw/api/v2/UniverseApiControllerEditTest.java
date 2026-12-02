@@ -1070,6 +1070,30 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   }
 
   @Test
+  public void testEditUniverseV2OldGeoPartitionedToNewGeoPartitionedWithoutNewUI()
+      throws ApiException {
+    setOldGeoPartitioning();
+    UniverseEditSpec universeEditSpec =
+        getOldGeoPartitionedEditSpec(
+            getUniverseCreateSpecV2Geo(false).getSpec().getClusters().get(0).getPartitionsSpec());
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec));
+    assertEquals(409, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("cannot be converted to partitions"));
+    assertThat(
+        ex.getResponseBody(), containsString(GlobalConfKeys.editUniverseV2UiEnabled.getKey()));
+    assertThat(
+        ex.getResponseBody(),
+        not(containsString(UniverseConfKeys.allowOldGeoPartitionedConversion.getKey())));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+  }
+
+  @Test
   public void testEditUniverseV2OldGeoPartitionedConversionEnabled() throws ApiException {
     setOldGeoPartitioning();
     when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))

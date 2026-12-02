@@ -409,9 +409,14 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
       boolean autoTablespaceUpdate =
           confGetter.getGlobalConf(GlobalConfKeys.automaticTablespaceUpdate);
       Universe oldUniverse = getUniverse();
+      // A cluster created without partitions (e.g. old geo-partitioned) has none stored, so
+      // every requested partition is new.
+      List<UniverseDefinitionTaskParams.PartitionInfo> storedPartitions =
+          oldUniverse.getCluster(cluster.uuid).getPartitions();
       Map<UUID, UniverseDefinitionTaskParams.PartitionInfo> oldPartitions =
-          oldUniverse.getCluster(cluster.uuid).getPartitions().stream()
-              .collect(Collectors.toMap(p -> p.getUuid(), p -> p));
+          storedPartitions == null
+              ? Collections.emptyMap()
+              : storedPartitions.stream().collect(Collectors.toMap(p -> p.getUuid(), p -> p));
       List<UniverseDefinitionTaskParams.PartitionInfo> toMove = new ArrayList<>();
       List<UniverseDefinitionTaskParams.PartitionInfo> newPartitions = new ArrayList<>();
       for (UniverseDefinitionTaskParams.PartitionInfo partition : cluster.getPartitions()) {
