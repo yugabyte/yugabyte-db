@@ -10,7 +10,8 @@ Requests and their replies:
         {"event": "ok"}
     {"op": "convert", "pdf_path": p, "out_path": o}
         {"event": "preflight", "page_count": n, "over_limits": [m, ...]}
-        {"event": "progress", "pages_done": k, "page_count": n}   once per range
+        {"event": "range", "start": a, "end": b}                  before each range
+        {"event": "progress", "pages_done": k, "page_count": n}   after each range
         {"event": "done", "chars": c}
 Either may instead end with
     {"event": "rejected", "message": m}                 the file failed preflight
@@ -94,6 +95,8 @@ def _docling_handler():
             settings.range_size_for(page_count),
             on_progress=lambda done, total: reply(
                 {"event": "progress", "pages_done": done, "page_count": total}),
+            on_range_start=lambda start, end: reply(
+                {"event": "range", "start": start, "end": end}),
         )
         with open(request["out_path"], "w", encoding="utf-8") as fh:
             fh.write(markdown)

@@ -71,7 +71,8 @@ are shares of the container's memory limit.
 |---|---|---|
 | `DOCLING_MAX_RSS_BYTES` | 90% of the memory limit | Worker plus child; over it the child is killed. 0 turns the check off |
 | `DOCLING_RECYCLE_RSS_BYTES` | 60% of the memory limit | Child alone; over it after a document, the child is replaced |
-| `DOCLING_CONVERSION_TIMEOUT_SECONDS` | 3600 | Per document |
+| `DOCLING_SECONDS_PER_PAGE` | 60 | Time each range of pages may take, per page in it; over it the child is killed. Opening the PDF gets 600 s |
+| `DOCLING_CONVERSION_TIMEOUT_SECONDS` | 0 (none) | Whole document. A 1,000-page scan takes about 3 hours on 3 CPUs |
 | `DOCLING_SINGLE_PASS_MAX_PAGES` | 100 | Up to this many pages, one Docling call. Longer PDFs go in ranges, which bounds memory but splits a paragraph that crosses a range boundary |
 | `DOCLING_PAGE_RANGE_SIZE` | 25 | Pages per Docling call above that |
 | `DOCLING_QUEUE_MAX_SIZE` | Docling's own (100) | Pages buffered between Docling's stages |

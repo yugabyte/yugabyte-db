@@ -23,6 +23,7 @@ ARTIFACTS_PATH_ENV = "DOCLING_ARTIFACTS_PATH"
 MD_EXPORT_KWARGS = {"image_placeholder": ""}
 
 ProgressCallback = Callable[[int, int], None]
+RangeCallback = Callable[[int, int], None]
 
 
 def _resolve_artifacts_path() -> Optional[str]:
@@ -85,6 +86,7 @@ def convert_pdf_in_ranges(
     page_count: int,
     page_range_size: int,
     on_progress: Optional[ProgressCallback] = None,
+    on_range_start: Optional[RangeCallback] = None,
 ) -> str:
     """Convert ``path`` ``page_range_size`` pages at a time and join the Markdown.
 
@@ -100,6 +102,8 @@ def convert_pdf_in_ranges(
     parts = []
     for start in range(1, page_count + 1, page_range_size):
         end = min(start + page_range_size - 1, page_count)
+        if on_range_start is not None:
+            on_range_start(start, end)
         result = converter.convert(path, page_range=(start, end))
         if result.status == ConversionStatus.PARTIAL_SUCCESS:
             # Kept as before this module existed: index the pages that
