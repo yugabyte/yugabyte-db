@@ -511,7 +511,8 @@ Status ReleaseLockGloballyAt(
   controller.set_timeout(rpc_timeout);
   auto req = ReleaseRequestFor<master::ReleaseObjectLocksGlobalRequestPB>(
       session_host_uuid, owner, lease_epoch, clock, apply_after);
-  return proxy->ReleaseObjectLocksGlobal(req, &resp, &controller);
+  RETURN_NOT_OK(proxy->ReleaseObjectLocksGlobal(req, &resp, &controller));
+  return ResponseStatus(resp);
 }
 
 Status ReleaseLockGlobally(
