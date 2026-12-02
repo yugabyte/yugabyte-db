@@ -93,7 +93,7 @@ YCQL tables always use the V1 format. V1 can store control fields, such as a tim
 
 ### Switch between formats
 
-The [ysql_use_packed_row_v2](../../../reference/configuration/yb-tserver/#ysql-use-packed-row-v2) flag controls the format used for new YSQL packed rows. Both formats can exist in the same table: DocDB reads V1 and V2 rows, and compactions gradually rewrite existing rows in the configured format. You don't need to rewrite data when you enable or disable V2.
+The [ysql_use_packed_row_v2](../../../reference/configuration/yb-tserver/#ysql-use-packed-row-v2) flag controls the format used for new YSQL packed rows. Both formats can exist in the same table, and DocDB reads V1 and V2 rows. Existing rows keep the format they were written in until a compaction repacks them, which happens only when a row has later column updates to merge or was written with an earlier schema version. You don't need to rewrite data when you enable or disable V2.
 
 ## Performance
 

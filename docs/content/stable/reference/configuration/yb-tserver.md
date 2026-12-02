@@ -1752,7 +1752,7 @@ Whether to use the packed row V2 format for YSQL tables when packed row is enabl
 
 On a universe upgraded to v2026.2 or later, the V2 format takes effect after you [finalize the upgrade](../../../manage/upgrade-deployment/#a-finalize-phase).
 
-If you set this flag to false, new rows are written in the V1 format. Existing V2 rows remain readable, and compactions gradually rewrite them in the V1 format. This flag has no effect on YCQL tables, which always use the V1 format.
+If you set this flag to false, new rows are written in the V1 format. Existing V2 rows remain readable and keep the V2 format unless a compaction repacks them (for example, to merge later column updates). This flag has no effect on YCQL tables, which always use the V1 format.
 
 ##### --ysql_enable_pack_full_row_update
 
