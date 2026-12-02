@@ -41,6 +41,7 @@
 
 #include "yb/storage/storage_types.h"
 
+#include "yb/util/monotime.h"
 #include "yb/util/status_format.h"
 
 #ifdef _WIN32
@@ -148,9 +149,12 @@ class PinnedVersion {
   // An empty bound means no corresponding bound. The lower bound also happens to be exclusive,
   // but callers needing strictly increasing results must still check for themselves.
   // Returns Status(Incomplete) when no suitable key exists; callers that can tolerate a worse cut
-  // should fall back to DB::GetMiddleKey() on it. Any other status is a real failure.
+  // should fall back to DB::GetMiddleKey() on it. Returns Status(TimedOut) once `deadline` has
+  // passed, checked between candidates; this is not a cue to fall back, since the caller is gone.
+  // Any other status is a real failure.
   virtual yb::Result<std::string> FindTargetKey(
-      Slice lower_bound_key, Slice upper_bound_key, uint64_t target_size) = 0;
+      Slice lower_bound_key, Slice upper_bound_key, uint64_t target_size,
+      yb::CoarseTimePoint deadline) = 0;
 };
 
 // A DB is a persistent ordered map from keys to values.

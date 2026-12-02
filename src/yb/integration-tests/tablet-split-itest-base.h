@@ -179,7 +179,8 @@ class TabletSplitITest : public TabletSplitITestBase<MiniCluster> {
       size_t num_replicas_online = 0, const client::YBTableName& table = client::kTableName,
       bool core_dump_on_failure = true);
 
-  Result<tserver::GetSplitKeyResponsePB> SendTServerRpcSyncGetSplitKey(const TabletId& tablet_id);
+  Result<tserver::GetSplitKeyResponsePB> SendTServerRpcSyncGetSplitKey(
+      const TabletId& tablet_id, MonoDelta timeout = kRpcTimeout);
 
   Result<master::SplitTabletResponsePB> SendMasterRpcSyncSplitTablet(const TabletId& tablet_id);
 

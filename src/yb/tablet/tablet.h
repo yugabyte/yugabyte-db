@@ -943,7 +943,9 @@ class Tablet : public AbstractTablet,
   //   - split_factor == 2: an approximate middle key is determined.
   //   - split_factor > 2 and hash-partitioning: hash-space arithmetic returns a set of split keys.
   //   - split_factor > 2 and range-partitioning: not supported.
-  Result<SplitKeysData> GetSplitKeys(int split_factor) const;
+  // Returns TimedOut once `deadline` passes during the Cross search.
+  Result<SplitKeysData> GetSplitKeys(
+      int split_factor, CoarseTimePoint deadline = CoarseTimePoint::max()) const;
 
   std::string TEST_DocDBDumpStr(
       docdb::IncludeIntents include_intents = docdb::IncludeIntents::kFalse,
@@ -1590,7 +1592,7 @@ class Tablet : public AbstractTablet,
   // amount of SST data, using RocksDB's Cross()/FindTargetKey() size estimates rather than key
   // counts. Works for both partitioning schemes and any split_factor. Gated by
   // FLAGS_use_cross_split_key_detection_algorithm.
-  Result<SplitKeysData> DoGetSplitKeysCross(const int split_factor) const;
+  Result<SplitKeysData> DoGetSplitKeysCross(int split_factor, CoarseTimePoint deadline) const;
 
   // Returns the first legal split boundary after encoded_key (an output of
   // ValidateAndEncodeSplitKey) as {encoded key, partition key}: hash code + 1, or the next
@@ -1600,7 +1602,7 @@ class Tablet : public AbstractTablet,
       Slice encoded_key, Slice partition_key) const;
 
   // Refer to Tablet::GetSplitKeys(...) for the description.
-  Result<SplitKeysData> DoGetSplitKeys(int split_factor) const;
+  Result<SplitKeysData> DoGetSplitKeys(int split_factor, CoarseTimePoint deadline) const;
 
   Status ProcessPgsqlGetTableKeyRangesRequest(
       const LWPgsqlReadRequestPB& req, PgsqlReadRequestResult* result) const;

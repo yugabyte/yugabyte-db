@@ -412,7 +412,7 @@ Result<TabletId> TabletSplitITest::CreateSingleTabletAndSplit(
 }
 
 Result<tserver::GetSplitKeyResponsePB> TabletSplitITest::SendTServerRpcSyncGetSplitKey(
-    const TabletId& tablet_id) {
+    const TabletId& tablet_id, MonoDelta timeout) {
   auto tserver = cluster_->mini_tablet_server(0);
   auto ts_service_proxy = std::make_unique<tserver::TabletServerServiceProxy>(
       proxy_cache_.get(), HostPort::FromBoundEndpoint(tserver->bound_rpc_addr()));
@@ -420,7 +420,7 @@ Result<tserver::GetSplitKeyResponsePB> TabletSplitITest::SendTServerRpcSyncGetSp
   req.set_tablet_id(tablet_id);
   req.set_split_factor(cluster_->GetSplitFactor());
   rpc::RpcController controller;
-  controller.set_timeout(kRpcTimeout);
+  controller.set_timeout(timeout);
   tserver::GetSplitKeyResponsePB resp;
   RETURN_NOT_OK(ts_service_proxy->GetSplitKey(req, &resp, &controller));
   return resp;

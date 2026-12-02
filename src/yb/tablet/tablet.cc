@@ -6753,12 +6753,13 @@ Result<std::string> Tablet::ValidateAndEncodeSplitKey(
       Slice{partition_end}.ToDebugHexString(), key_slice.ToDebugHexString());
 }
 
-Result<Tablet::SplitKeysData> Tablet::DoGetSplitKeys(const int split_factor) const {
+Result<Tablet::SplitKeysData> Tablet::DoGetSplitKeys(
+    const int split_factor, CoarseTimePoint deadline) const {
   SCHECK_GE(
       split_factor, kDefaultNumSplitParts, InvalidArgument, "Split factor must be at least 2");
 
   if (FLAGS_use_cross_split_key_detection_algorithm) {
-    return DoGetSplitKeysCross(split_factor);
+    return DoGetSplitKeysCross(split_factor, deadline);
   }
 
   if (split_factor > kDefaultNumSplitParts) {
@@ -6805,9 +6806,22 @@ Result<Tablet::SplitKeysData> Tablet::DoGetSplitKeys(const int split_factor) con
   return SplitKeysData{{encoded_key}, {partition_key}};
 }
 
-Result<Tablet::SplitKeysData> Tablet::DoGetSplitKeysCross(const int split_factor) const {
+Result<Tablet::SplitKeysData> Tablet::DoGetSplitKeysCross(
+    const int split_factor, CoarseTimePoint deadline) const {
   SCHECK_GE(
       split_factor, kDefaultNumSplitParts, InvalidArgument, "Split factor must be at least 2");
+
+  const auto start = CoarseMonoClock::Now();
+  // FindTargetKey checks the deadline between its own steps; this covers the work around it.
+  auto check_deadline = [this, start, deadline]() -> Status {
+    const auto now = CoarseMonoClock::Now();
+    if (now < deadline) {
+      return Status::OK();
+    }
+    return STATUS_FORMAT(
+        TimedOut, "Split-key search for tablet $0 passed its deadline after $1",
+        tablet_id(), MonoDelta(now - start));
+  };
 
   const int num_keys = split_factor - 1;
 
@@ -6840,14 +6854,20 @@ Result<Tablet::SplitKeysData> Tablet::DoGetSplitKeysCross(const int split_factor
   std::string last_key_buf = lower_bound_key.ToBuffer();
   for (int i = 0; i < num_keys; ++i) {
     auto target_size = lower_cross + chunk_size * (i + 1);
-    auto split_data_key = pinned_version->FindTargetKey(last_key_buf, upper_bound_key, target_size);
+    RETURN_NOT_OK(check_deadline());
+    auto split_data_key = pinned_version->FindTargetKey(
+        last_key_buf, upper_bound_key, target_size, deadline);
     if (PREDICT_FALSE(!split_data_key.ok())) {
+      if (split_data_key.status().IsTimedOut()) {
+        return split_data_key.status().CloneAndPrepend(Format("Tablet $0", tablet_id()));
+      }
       // The Cross search found nothing to measure. For a 2-way split the approximate middle key is
       // a fine answer, so fall back rather than fail; call GetEncodedMiddleSplitKey directly, since
       // going through DoGetSplitKeys would re-check the flag and recurse. Not extended to wider
       // splits: the only non-Cross N-way algorithm divides hash space evenly rather than data,
       // which is what Cross exists to replace, so falling back would quietly return a bad split.
       if (split_data_key.status().IsIncomplete() && split_factor == kDefaultNumSplitParts) {
+        RETURN_NOT_OK(check_deadline());
         LOG_WITH_PREFIX_AND_FUNC(WARNING)
             << "Cross split key detection did not converge, falling back to the middle key: "
             << split_data_key.status();
@@ -6957,10 +6977,11 @@ Result<std::optional<std::pair<std::string, std::string>>> Tablet::NextSplitBoun
   return std::make_pair(std::move(*next_encoded_key), std::move(next_partition_key));
 }
 
-Result<Tablet::SplitKeysData> Tablet::GetSplitKeys(const int split_factor) const {
+Result<Tablet::SplitKeysData> Tablet::GetSplitKeys(
+    const int split_factor, CoarseTimePoint deadline) const {
   auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
   RETURN_NOT_OK(scoped_operation);
-  auto result = DoGetSplitKeys(split_factor);
+  auto result = DoGetSplitKeys(split_factor, deadline);
   if (!result.ok()) {
     LOG_WITH_PREFIX_AND_FUNC(INFO) << result.status();
   }

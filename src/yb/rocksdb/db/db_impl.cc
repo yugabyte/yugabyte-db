@@ -6552,7 +6552,8 @@ class DBImpl::PinnedVersionImpl : public PinnedVersion {
   }
 
   yb::Result<std::string> FindTargetKey(
-      Slice lower_bound_key, Slice upper_bound_key, uint64_t target_size) override {
+      Slice lower_bound_key, Slice upper_bound_key, uint64_t target_size,
+      yb::CoarseTimePoint deadline) override {
     const auto lower_internal = InternalKey::MinPossibleForUserKey(lower_bound_key);
 
     // Exclusive bound: MaxPossibleForUserKey sorts *below* every entry for this user key, despite
@@ -6564,7 +6565,7 @@ class DBImpl::PinnedVersionImpl : public PinnedVersion {
     }
 
     auto internal_key = VERIFY_RESULT(version_->FindTargetKey(
-        lower_internal.Encode(), upper_internal_buf, target_size));
+        lower_internal.Encode(), upper_internal_buf, target_size, deadline));
     return ExtractUserKey(internal_key).ToBuffer();
   }
 

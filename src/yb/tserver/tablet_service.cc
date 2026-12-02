@@ -3694,7 +3694,8 @@ void TabletServiceImpl::GetSplitKey(
     const GetSplitKeyRequestPB* req, GetSplitKeyResponsePB* resp, RpcContext context) {
   TEST_PAUSE_IF_FLAG(TEST_pause_tserver_get_split_key);
   PerformAtLeader(req, resp, &context, server_, "GetSplitKey",
-      [req, resp](const LeaderTabletPeer& leader_tablet_peer) -> Status {
+      [req, resp, deadline = context.GetClientDeadline()](
+          const LeaderTabletPeer& leader_tablet_peer) -> Status {
         const auto& tablet = leader_tablet_peer.tablet;
         if (!req->is_manual_split() &&
             FLAGS_rocksdb_max_file_size_for_compaction > 0 &&
@@ -3709,7 +3710,7 @@ void TabletServiceImpl::GetSplitKey(
 
         const auto split_factor =
             req->has_split_factor() ? req->split_factor() : kDefaultNumSplitParts;
-        const auto split_keys = VERIFY_RESULT(tablet->GetSplitKeys(split_factor));
+        const auto split_keys = VERIFY_RESULT(tablet->GetSplitKeys(split_factor, deadline));
         const auto& encoded_keys = split_keys.encoded_keys;
         const auto& partition_keys = split_keys.partition_keys;
 
