@@ -1935,16 +1935,12 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       if (cluster.clusterType != type) {
         continue;
       }
-      clearDefaultRegion(cluster.placementInfo);
+      PlacementInfoUtil.clearDefaultRegion(cluster.placementInfo);
       if (cluster.getPartitions() != null) {
-        cluster.getPartitions().forEach(p -> clearDefaultRegion(p.getPlacement()));
+        cluster
+            .getPartitions()
+            .forEach(p -> PlacementInfoUtil.clearDefaultRegion(p.getPlacement()));
       }
-    }
-  }
-
-  private static void clearDefaultRegion(PlacementInfo placementInfo) {
-    if (placementInfo != null && placementInfo.cloudList != null) {
-      placementInfo.cloudList.forEach(cloud -> cloud.defaultRegion = null);
     }
   }
 
@@ -1966,7 +1962,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       PlacementInfo placement = cluster.getOverallPlacement();
       if (placement != null) {
         placement = Json.fromJson(Json.toJson(placement), PlacementInfo.class);
-        placement.cloudList.forEach(cloud -> cloud.defaultRegion = null);
+        PlacementInfoUtil.clearDefaultRegion(placement);
       }
       partitionInfo.setPlacement(placement);
       partitionInfo.setUuid(UUID.randomUUID());

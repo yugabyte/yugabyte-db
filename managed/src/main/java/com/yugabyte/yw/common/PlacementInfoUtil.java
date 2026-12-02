@@ -3571,6 +3571,12 @@ public class PlacementInfoUtil {
     return region.getCode();
   }
 
+  public static void clearDefaultRegion(PlacementInfo placementInfo) {
+    if (placementInfo != null && placementInfo.cloudList != null) {
+      placementInfo.cloudList.forEach(cloud -> cloud.defaultRegion = null);
+    }
+  }
+
   public static String getAZNameFromUUID(Provider provider, UUID azUUID) {
     for (Region r : provider.getRegions()) {
       for (AvailabilityZone az : r.getZones()) {

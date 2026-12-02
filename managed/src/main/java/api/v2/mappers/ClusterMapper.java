@@ -13,6 +13,7 @@ import api.v2.models.ClusterSpec;
 import api.v2.models.PlacementAZ;
 import api.v2.models.UniverseResizeNodesCluster;
 import api.v2.models.UniverseUpdateProxyConfigClustersInner;
+import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -160,12 +161,6 @@ public interface ClusterMapper {
 
   ClusterPlacementSpec toV2PlacementSpec(PlacementInfo placementInfo);
 
-  // Partition mappings. The default region of a placement cloud is deprecated and replaced by the
-  // default partition, so it is meaningless inside a partition placement: clear it both ways so v2
-  // clients can neither set nor see it. Writers outside the mapper (
-  // PlacementInfoUtil) alias the cluster placementInfo as the partition placement, so the stored
-  // partition may still carry it. Cluster-level placementSpec keeps it (old-style universes).
-  // The uuid null check avoids overwriting the auto-generated uuid with null.
   @Mapping(target = "uuid", nullValueCheckStrategy = NullValueCheckStrategy.ALWAYS)
   @Mapping(target = "placement", qualifiedByName = "toV1PartitionPlacement")
   UniverseDefinitionTaskParams.PartitionInfo toV1PartitionInfo(ClusterPartitionSpec partitionSpec);
@@ -176,9 +171,9 @@ public interface ClusterMapper {
   @Named("toV1PartitionPlacement")
   default PlacementInfo toV1PartitionPlacement(ClusterPlacementSpec placementSpec) {
     PlacementInfo placementInfo = toV1PlacementInfo(placementSpec);
-    if (placementInfo != null && placementInfo.cloudList != null) {
-      placementInfo.cloudList.forEach(cloud -> cloud.defaultRegion = null);
-    }
+    // Clearing default regions because default region is old geo-partitioning approach,
+    // and it is meaningless inside a partition placement.
+    PlacementInfoUtil.clearDefaultRegion(placementInfo);
     return placementInfo;
   }
 
