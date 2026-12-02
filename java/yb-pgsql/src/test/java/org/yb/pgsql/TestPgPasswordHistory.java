@@ -39,8 +39,8 @@ import com.yugabyte.util.PSQLException;
 
 /**
  * Concurrent ALTER ROLE against password history. Transactional DDL is required so the first
- * ALTER stays uncommitted until commit(). Debug builds otherwise leave DDL outside the
- * enclosing transaction.
+ * ALTER stays uncommitted until commit(). Without it, DDL runs outside the enclosing
+ * transaction.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgPasswordHistory extends BasePgSQLTest {
@@ -51,14 +51,17 @@ public class TestPgPasswordHistory extends BasePgSQLTest {
     Map<String, String> flagMap = super.getTServerFlags();
     appendToYsqlPgConf(flagMap, "yb_allow_prehashed_passwords=false");
     appendToYsqlPgConf(flagMap, "yb_password_reuse_history=3");
-    toggleDDLMode(flagMap, /* useLegacy */ false);
+    // Transactional DDL is off by default on this branch. Object locking goes with it, as on
+    // master.
+    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
+    flagMap.put("enable_object_locking_for_table_locks", "true");
     return flagMap;
   }
 
   @Override
   protected Map<String, String> getMasterFlags() {
     Map<String, String> flagMap = super.getMasterFlags();
-    toggleDDLMode(flagMap, /* useLegacy */ false);
+    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
     return flagMap;
   }
 

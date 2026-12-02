@@ -36,16 +36,17 @@ public class TestPgRegressPasswordHistory extends BasePgRegressTest {
         Map<String, String> flagMap = super.getTServerFlags();
         appendToYsqlPgConf(flagMap, "yb_allow_prehashed_passwords=false");
         appendToYsqlPgConf(flagMap, "yb_password_reuse_history=3");
-        // phtxn rolls back ALTER ROLE. Debug builds commit that DDL on its own
-        // unless transactional DDL is on. Release already defaults it on.
-        toggleDDLMode(flagMap, /* useLegacy */ false);
+        // phtxn rolls back ALTER ROLE, which needs transactional DDL. It is off by
+        // default on this branch. Object locking goes with it, as on master.
+        flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
+        flagMap.put("enable_object_locking_for_table_locks", "true");
         return flagMap;
     }
 
     @Override
     protected Map<String, String> getMasterFlags() {
         Map<String, String> flagMap = super.getMasterFlags();
-        toggleDDLMode(flagMap, /* useLegacy */ false);
+        flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
         return flagMap;
     }
 
