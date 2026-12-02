@@ -142,6 +142,8 @@ YB_DEFINE_ENUM(
     (kAvailable)
     (kDestroyed));
 
+YB_STRONGLY_TYPED_BOOL(LockFreeRead);
+
 // A peer is a tablet consensus configuration, which coordinates writes to tablets.
 // Each time Write() is called this class appends a new entry to a replicated
 // state machine through a consensus algorithm, which makes sure that other
@@ -257,6 +259,7 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   Result<HybridTime> WaitForSafeTime(HybridTime safe_time, CoarseTimePoint deadline) override;
 
   Status GetLastReplicatedData(RemoveIntentsData* data) override;
+  Status GetLastReplicatedDataLockFree(RemoveIntentsData* data) override;
 
   void GetTabletStatusPB(TabletStatusPB* status_pb_out);
 
@@ -275,6 +278,10 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   bool ShouldApplyWrite() override;
 
   bool AreWritesStopped() override;
+
+  consensus::PostponedApplyPtr PostponeApply(
+      const consensus::LWReplicateMsg& replicate_msg,
+      consensus::PostponedApplyPtr postponed) override;
 
   // Returns valid shared pointer to the consensus. Returns a not OK status if the consensus is not
   // in a valid state or a peer is not running (shutting down or shut down).
@@ -640,6 +647,8 @@ class TabletPeer : public std::enable_shared_from_this<TabletPeer>,
   MonoTime cdc_min_replicated_index_refresh_time_ = MonoTime::Min();
 
  private:
+  Status DoGetLastReplicatedData(RemoveIntentsData* data, LockFreeRead lock_free_read);
+
   Result<HybridTime> ReportReadRestart() override;
 
   Result<FixedHybridTimeLease> HybridTimeLease(HybridTime min_allowed, CoarseTimePoint deadline);
