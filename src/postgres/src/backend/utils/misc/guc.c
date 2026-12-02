@@ -18476,4 +18476,16 @@ yb_check_password_validity_source(int *newVal, void **extra, GucSource source)
 	return true;
 }
 
+/*
+ * Given the name of a parameter, return the source of this session's value
+ * of it, e.g. PGC_S_FILE when the value came from the config file.
+ */
+GucSource
+YbGetConfigOptionSource(const char *name)
+{
+	struct config_generic *record = find_option(name, false, false, ERROR);
+
+	return record->source;
+}
+
 #include "guc-file.c"
