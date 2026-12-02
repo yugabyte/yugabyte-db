@@ -1979,7 +1979,9 @@ Status ExternalMiniCluster::WaitForTabletsRunning(ExternalTabletServer* ts,
 
     int num_not_running = 0;
     for (const StatusAndSchemaPB& status : resp.status_and_schema()) {
-      if (status.tablet_status().state() != tablet::RUNNING) {
+      // A tombstoned replica is never opened, so it never runs.
+      if (status.tablet_status().state() != tablet::RUNNING &&
+          status.tablet_status().tablet_data_state() != tablet::TABLET_DATA_TOMBSTONED) {
         num_not_running++;
       }
     }
