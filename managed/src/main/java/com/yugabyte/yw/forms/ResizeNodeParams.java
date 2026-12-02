@@ -49,6 +49,8 @@ import play.mvc.Http.Status;
 @Slf4j
 public class ResizeNodeParams extends UpgradeWithGFlags {
   public static final String NOTHING_CHANGED = "Nothing changed";
+  public static final String UNSUPPORTED_DEVICE_CHANGES =
+      "The device changes cannot be applied by an in-place resize";
 
   public static final int AZU_DISK_LIMIT_NO_DOWNTIME = 4 * 1024; // 4 TiB
 
