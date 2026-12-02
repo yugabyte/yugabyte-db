@@ -2124,6 +2124,15 @@ YBGetEffectivePggateIsolationLevel()
 		!IsYBReadCommitted())
 		mapped_pg_isolation_level = XACT_REPEATABLE_READ;
 
+	/*
+	 * A streaming walsender reads at a passed read time, which pggate rejects
+	 * in a SERIALIZABLE transaction. The read time already makes these reads
+	 * consistent, so run them as REPEATABLE READ.
+	 */
+	if (mapped_pg_isolation_level == XACT_SERIALIZABLE &&
+		yb_is_walsender_streaming)
+		mapped_pg_isolation_level = XACT_REPEATABLE_READ;
+
 	return mapped_pg_isolation_level;
 }
 

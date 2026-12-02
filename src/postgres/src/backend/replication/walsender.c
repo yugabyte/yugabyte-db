@@ -137,6 +137,9 @@ bool		log_replication_commands = false;
  */
 bool		wake_wal_senders = false;
 
+/* YB: true while StartLogicalReplication streams changes. */
+bool		yb_is_walsender_streaming = false;
+
 /*
  * xlogreader used for replication.  Note that a WAL sender doing physical
  * replication does not need xlogreader to read WAL, but it needs one to
@@ -369,6 +372,7 @@ WalSndErrorCleanup(void)
 
 	ReplicationSlotCleanup();
 
+	yb_is_walsender_streaming = false;
 	replication_active = false;
 
 	/*
@@ -1629,7 +1633,10 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 	SyncRepInitConfig();
 
 	if (IsYugaByteEnabled())
+	{
+		yb_is_walsender_streaming = true;
 		YBCInitVirtualWal(logical_decoding_ctx->options.yb_publication_names);
+	}
 
 	/* Main loop of walsender */
 	WalSndLoop(XLogSendLogical);
@@ -1640,6 +1647,7 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 	if (IsYugaByteEnabled())
 		YBCDestroyVirtualWal();
 
+	yb_is_walsender_streaming = false;
 	replication_active = false;
 	if (got_STOPPING)
 		proc_exit(0);

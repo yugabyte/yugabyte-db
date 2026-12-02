@@ -89,4 +89,7 @@ extern void WalSndRqstFileReload(void);
 		}									\
 	} while (0)
 
+/* YB declarations */
+extern PGDLLIMPORT bool yb_is_walsender_streaming;
+
 #endif							/* _WALSENDER_H */
