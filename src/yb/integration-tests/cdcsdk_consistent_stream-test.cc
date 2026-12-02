@@ -1553,7 +1553,6 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinAndMakesProgressOnPe
   std::atomic<bool> hold_commit{true};
   std::atomic<int64_t> commit_index_reads{0};
   SyncPointScope sync_point;
-  auto release_on_exit = ScopeExit([&] { release_commit.CountDown(); });
   sync_point->SetCallBack("RaftConsensus::UpdateMajorityReplicated::Start", [&](void* arg) {
     if (*static_cast<TabletId*>(arg) == tablet_id && hold_commit.exchange(false)) {
       commit_held.CountDown();
@@ -1569,6 +1568,9 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinAndMakesProgressOnPe
   sync_point->EnableProcessing();
 
   TestThreadHolder thread_holder;
+  // Declared after thread_holder so that, on an early failure, the held commit is released before
+  // the threads are joined.
+  auto release_on_exit = ScopeExit([&] { release_commit.CountDown(); });
   thread_holder.AddThreadFunctor([this] { ASSERT_OK(WriteRows(1, 2, &test_cluster_)); });
   ASSERT_TRUE(commit_held.WaitFor(MonoDelta::FromSeconds(30)));
 
