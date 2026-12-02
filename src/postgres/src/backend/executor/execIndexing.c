@@ -622,6 +622,7 @@ YbExecDoDeleteIndexTuple(ResultRelInfo *resultRelInfo,
 						 IndexInfo *indexInfo,
 						 TupleTableSlot *slot,
 						 Datum ybctid,
+						 bool persist_missing_row,
 						 EState *estate)
 {
 	Datum		values[INDEX_MAX_KEYS];
@@ -645,7 +646,8 @@ YbExecDoDeleteIndexTuple(ResultRelInfo *resultRelInfo,
 						isnull, /* null flags */
 						ybctid, /* ybctid */
 						heapRelation,	/* heap relation */
-						indexInfo); /* index AM may need this */
+						indexInfo,	/* index AM may need this */
+						persist_missing_row);
 		MemoryContextSwitchTo(oldContext);
 	}
 }
@@ -660,7 +662,8 @@ YbExecDoDeleteIndexTuple(ResultRelInfo *resultRelInfo,
  * ----------------------------------------------------------------
  */
 void
-ExecDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum ybctid, HeapTuple tuple, EState *estate)
+ExecDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum ybctid, HeapTuple tuple,
+					  bool persist_missing_row, EState *estate)
 {
 	int			i;
 	int			numIndices;
@@ -740,7 +743,7 @@ ExecDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum ybctid, HeapTuple tupl
 		}
 
 		YbExecDoDeleteIndexTuple(resultRelInfo, indexRelation, indexInfo,
-								 slot, ybctid, estate);
+								 slot, ybctid, persist_missing_row, estate);
 	}
 
 	/* Drop the temporary slot */
@@ -1132,7 +1135,7 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 		index = lfirst_int(lc);
 		YbExecDoDeleteIndexTuple(resultRelInfo, relationDescs[index],
 								 indexInfoArray[index], deleteSlot, ybctid,
-								 estate);
+								 false /* persist_missing_row */ , estate);
 	}
 
 	econtext->ecxt_scantuple = slot;
@@ -1547,7 +1550,32 @@ retry:
 				*ybConflictSlot = existing_slot;
 			}
 			if (conflictTid)
+			{
 				*conflictTid = existing_slot->tts_tid;
+
+				/*
+				 * The conflicting tuple decides the outcome of INSERT ... ON
+				 * CONFLICT, so for SSI purposes it has been read, even when
+				 * nothing gets written afterwards.  The dirty snapshot used
+				 * by the scan is not an MVCC snapshot, so SSI ignored that
+				 * read.  Read the tuple again with the query snapshot to
+				 * record it. The result is of no interest here, the caller
+				 * checks visibility itself.
+				 *
+				 * Some callers, such as the logical replication apply worker,
+				 * may have not set es_snapshot.  Since such callers are not
+				 * executing INSERT ... ON CONFLICT, there is nothing to
+				 * record for SSI; skip the read in that case.
+				 */
+				if (IsolationIsSerializable() &&
+					estate->es_snapshot != InvalidSnapshot)
+				{
+					INJECTION_POINT("check-exclusion-or-unique-constraint-conflict", NULL);
+					(void) table_tuple_fetch_row_version(heap, conflictTid,
+														 estate->es_snapshot,
+														 existing_slot);
+				}
+			}
 			break;
 		}
 

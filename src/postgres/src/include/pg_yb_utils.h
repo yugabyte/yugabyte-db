@@ -871,10 +871,13 @@ extern bool yb_test_invalidate_relcache_in_planner;
 extern bool yb_test_fail_next_inc_catalog_version;
 
 /*
- * This number times disable_cost is added to the cost for some unsupported
- * ybgin index scans.
+ * Number of disabled nodes that a ybgin index scan adds to its path when cost
+ * estimation finds that ybgin cannot execute the scan (#7850).  The default of
+ * 2 ranks such a path below any path with only one disabled node, such as a
+ * seq scan with enable_seqscan off, whatever the costs.  Tests set 0 to force
+ * such scans.
  */
-extern double yb_test_ybgin_disable_cost_factor;
+extern int	yb_test_ybgin_unsupported_disabled_nodes;
 
 /*
  * Block the given index creation phase.
@@ -1163,6 +1166,7 @@ extern CommandTag YBGetTopLevelStmtDdlCommandTag();
 extern CommandTag YBGetGlobalDdlCommandTag();
 extern CommandTag YBGetBreakingDdlCommandTag();
 extern bool YBGetDdlUseRegularTransactionBlock();
+extern bool YbUsingObjectLocksLocally(void);
 
 /*
  * Snapshot of the current top-level DDL statement identity. Used to preserve
@@ -1919,6 +1923,7 @@ extern YbcPgStatement YbNewTruncateColocatedIgnoreNotFound(Relation rel,
 extern YbcPgSkipIntentsOptimizationInfo YbGetSkipIntentsOptimizationInfoWrite(Relation rel);
 extern void YbEnableSkipIntentsForNewTransaction();
 extern void YbMaybeDisableSkipIntentsForCDCSDK(Oid database_oid);
+extern void YbValidateFunctionSetItem(const VariableSetStmt *sstmt);
 
 extern const unsigned char *YbGetLocalTServerUuid();
 extern void YbUCharToUuid(const unsigned char *in, pg_uuid_t *out);

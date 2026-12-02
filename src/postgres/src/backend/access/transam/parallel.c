@@ -50,6 +50,7 @@
 /* YB includes */
 #include "catalog/yb_catalog_version.h"
 #include "pg_yb_utils.h"
+#include "yb_ysql_conn_mgr_helper.h"
 
 /*
  * We don't want to waste a lot of memory on an error queue which, most of
@@ -864,6 +865,17 @@ WaitForParallelWorkersToFinish(ParallelContext *pcxt)
 		 */
 		CHECK_FOR_INTERRUPTS();
 
+		/*
+		 * An autovacuum worker running a parallel vacuum (leader) propagates
+		 * changes to the cost-based delay parameters to its parallel workers
+		 * at its own cost delay points, which it no longer reaches while
+		 * waiting here. Do it here instead, on every wakeup, so that a config
+		 * reload or a change in the number of autovacuum workers sharing the
+		 * cost limit reaches the parallel workers before they finish.
+		 */
+		if (AmAutoVacuumWorkerProcess())
+			parallel_vacuum_refresh_cost_params();
+
 		for (i = 0; i < pcxt->nworkers_launched; ++i)
 		{
 			/*
@@ -1289,6 +1301,16 @@ ProcessParallelMessage(ParallelContext *pcxt, int i, StringInfo msg)
 			{
 				shm_mq_detach(pcxt->worker[i].error_mqh);
 				pcxt->worker[i].error_mqh = NULL;
+				break;
+			}
+
+		case '7':				/* YB: YbObjectDropped */
+			{
+				char		yb_kind = pq_getmsgbyte(msg);
+				Oid			yb_oid = pq_getmsgint(msg, 4);
+
+				pq_getmsgend(msg);
+				YbSendConnMgrObjectDropped(yb_kind, yb_oid);
 				break;
 			}
 

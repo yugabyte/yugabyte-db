@@ -57,6 +57,7 @@ typedef struct IndexVacuumInfo
 	Relation	index;			/* the index being vacuumed */
 	Relation	heaprel;		/* the heap relation the index belongs to */
 	bool		analyze_only;	/* ANALYZE (without any actual vacuum) */
+	bool		is_autovacuum;	/* VACUUM/ANALYZE initiated by autovacuum */
 	bool		report_progress;	/* emit progress.h status reports */
 	bool		estimated_count;	/* num_heap_tuples is an estimate */
 	int			message_level;	/* ereport level for progress messages */
@@ -163,7 +164,8 @@ extern void yb_index_delete(Relation indexRelation,
 							Datum *values, bool *isnull,
 							Datum ybctid,
 							Relation heapRelation,
-							struct IndexInfo *indexInfo);
+							struct IndexInfo *indexInfo,
+							bool persist_missing_row);
 extern void yb_index_update(Relation indexRelation,
 							Datum *values, bool *isnull,
 							Datum oldYbctid, Datum newYbctid,

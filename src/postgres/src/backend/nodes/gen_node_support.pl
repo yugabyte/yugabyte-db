@@ -96,20 +96,6 @@ my @nodetag_only_files = qw(
   nodes/supportnodes.h
 );
 
-# ARM ABI STABILITY CHECK HERE:
-#
-# In stable branches, set $last_nodetag to the name of the last node type
-# that should receive an auto-generated nodetag number, and $last_nodetag_no
-# to its number.  (Find these values in the last line of the current
-# nodetags.h file.)  The script will then complain if those values don't
-# match reality, providing a cross-check that we haven't broken ABI by
-# adding or removing nodetags.
-# In HEAD, these variables should be left undef, since we don't promise
-# ABI stability during development.
-
-my $last_nodetag = undef;
-my $last_nodetag_no = undef;
-
 # output file names
 my @output_files;
 
@@ -616,29 +602,20 @@ open my $nt, '>', "$output_path/nodetags.h$tmpext"
 printf $nt $header_comment, 'nodetags.h';
 
 my $tagno = 0;
-my $last_tag = undef;
 foreach my $n (@node_types, @extra_tags)
 {
 	next if elem $n, @abstract_types;
 	if (defined $manual_nodetag_number{$n})
 	{
-		# do not change $tagno or $last_tag
+		# do not change $tagno
 		print $nt "\tT_${n} = $manual_nodetag_number{$n},\n";
 	}
 	else
 	{
 		$tagno++;
-		$last_tag = $n;
 		print $nt "\tT_${n} = $tagno,\n";
 	}
 }
-
-# verify that last auto-assigned nodetag stays stable
-die "ABI stability break: last nodetag is $last_tag not $last_nodetag\n"
-  if (defined $last_nodetag && $last_nodetag ne $last_tag);
-die
-  "ABI stability break: last nodetag number is $tagno not $last_nodetag_no\n"
-  if (defined $last_nodetag_no && $last_nodetag_no != $tagno);
 
 close $nt;
 
@@ -833,10 +810,10 @@ _equal${n}(const $n *a, const $n *b)
 		{
 			print $cff "\tCOPY_SCALAR_FIELD($f.yb_distinct_prefixlen);\n" unless $copy_ignore;
 			print $cff "\tCOPY_SCALAR_FIELD($f.yb_lock_mechanism);\n" unless $copy_ignore;
-			print $cff "\tCOPY_NODE_FIELD($f.merge_scan_stream_cols);\n" unless $copy_ignore;
+			print $cff "\tCOPY_NODE_FIELD($f.merge_scan_info);\n" unless $copy_ignore;
 			print $eff "\tCOMPARE_SCALAR_FIELD($f.yb_distinct_prefixlen);\n" unless $equal_ignore;
 			print $eff "\tCOMPARE_SCALAR_FIELD($f.yb_lock_mechanism);\n" unless $equal_ignore;
-			print $eff "\tCOMPARE_NODE_FIELD($f.merge_scan_stream_cols);\n" unless $equal_ignore;
+			print $eff "\tCOMPARE_NODE_FIELD($f.merge_scan_info);\n" unless $equal_ignore;
 		}
 		elsif (elem $t, @scalar_types or elem $t, @enum_types)
 		{
@@ -1180,10 +1157,10 @@ _read${n}(void)
 		{
 			print $off "\tWRITE_INT_FIELD($f.yb_distinct_prefixlen);\n";
 			print $off "\tWRITE_ENUM_FIELD($f.yb_lock_mechanism, YbLockMechanism);\n";
-			print $off "\tWRITE_NODE_FIELD($f.merge_scan_stream_cols);\n";
+			print $off "\tWRITE_NODE_FIELD($f.merge_scan_info);\n";
 			print $rff "\tREAD_INT_FIELD($f.yb_distinct_prefixlen);\n" unless $no_read;
 			print $rff "\tREAD_ENUM_FIELD($f.yb_lock_mechanism, YbLockMechanism);\n" unless $no_read;
-			print $rff "\tREAD_NODE_FIELD($f.merge_scan_stream_cols);\n" unless $no_read;
+			print $rff "\tREAD_NODE_FIELD($f.merge_scan_info);\n" unless $no_read;
 		}
 		elsif ($t eq 'Selectivity')
 		{

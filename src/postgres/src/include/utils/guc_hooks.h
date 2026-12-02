@@ -93,6 +93,8 @@ extern bool check_multixact_member_buffers(int *newval, void **extra,
 extern bool check_multixact_offset_buffers(int *newval, void **extra,
 										   GucSource source);
 extern bool check_notify_buffers(int *newval, void **extra, GucSource source);
+extern bool check_output_plugin_libraries(char **newval, void **extra,
+										  GucSource source);
 extern bool check_primary_slot_name(char **newval, void **extra,
 									GucSource source);
 extern bool check_random_seed(double *newval, void **extra, GucSource source);
@@ -252,6 +254,8 @@ extern bool yb_disable_auto_analyze_check_hook(bool *newval, void **extra,
 											   GucSource source);
 extern void yb_set_neg_catcache_ids(const char *newval, void *extra);
 extern void assign_yb_enable_cbo(int new_value, void *extra);
+extern void yb_set_cbo_dependent_defaults(int new_value);
+extern PGDLLIMPORT bool yb_initializing_guc_options;
 extern void assign_yb_enable_optimizer_statistics(bool new_value, void *extra);
 extern void assign_yb_enable_base_scans_cost_model(bool new_value, void *extra);
 extern void assign_ysql_upgrade_mode(bool newval, void *extra);

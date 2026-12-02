@@ -81,6 +81,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/relmapper.h"
@@ -1198,14 +1199,7 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
 		if (pg_strcasecmp(strategy, "wal_log") == 0)
 			dbstrategy = CREATEDB_WAL_LOG;
 		else if (pg_strcasecmp(strategy, "file_copy") == 0)
-		{
-			if (DataChecksumsInProgressOn())
-				ereport(ERROR,
-						errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("create database strategy \"%s\" not allowed when data checksums are being enabled",
-							   strategy));
 			dbstrategy = CREATEDB_FILE_COPY;
-		}
 		else
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1759,6 +1753,8 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
 
 	tuple = heap_form_tuple(RelationGetDescr(pg_database_rel),
 							new_record, new_record_nulls);
+
+	INJECTION_POINT("createdb-before-catalog-insert", NULL);
 
 	CatalogTupleInsert(pg_database_rel, tuple);
 
@@ -3321,23 +3317,24 @@ get_db_info(const char *name, LOCKMODE lockmode,
 			LockSharedObject(DatabaseRelationId, dbOid, 0, lockmode);
 
 		/*
-		 * YB: Without object locking, catalog cache invalidations may not
-		 * have propagated by the time we get here (e.g. the heartbeat catalog
-		 * versions cache on master lags after a breaking DDL like ALTER
-		 * DATABASE RENAME, suppressing the per-RPC catalog-version-mismatch
-		 * signal that normally drives PG to refresh its caches). Without a
-		 * refresh, DATABASEOID still has the old name from this backend's
-		 * local cache; the scan above reads the new name from pg_database via
-		 * master; the names disagree; we loop again with the same stale local
-		 * cache; forever. Force-invalidate the cache entry before the
-		 * re-fetch so SearchSysCache1 pulls fresh tuple data from master.
+		 * YB: In a transaction without global object locks, catalog cache
+		 * invalidations may not have propagated by the time we get here
+		 * (e.g. the heartbeat catalog versions cache on master lags after a
+		 * breaking DDL like ALTER DATABASE RENAME, suppressing the per-RPC
+		 * catalog-version-mismatch signal that normally drives PG to refresh
+		 * its caches). Without a refresh, DATABASEOID still has the
+		 * old name from this backend's local cache; the scan above reads the
+		 * new name from pg_database via master; the names disagree; we loop
+		 * again with the same stale local cache; forever. Force-invalidate the
+		 * cache entry before the re-fetch so SearchSysCache1 pulls fresh tuple
+		 * data from master.
 		 *
-		 * When object locking is enabled, the lock acquisition above carries
-		 * fresh catalog-version data with it (via the release-locks RPC path),
-		 * so PG's local caches are already invalidated and a manual flush is
-		 * unnecessary.
+		 * In a transaction with global object locks, the lock acquisition above
+		 * carries fresh catalog-version data with it (via the release-locks
+		 * RPC path), so PG's local caches are already invalidated and a
+		 * manual flush is unnecessary.
 		 */
-		if (IsYugaByteEnabled() && YBGetObjectLockMode() != YB_OBJECT_LOCK_ENABLED)
+		if (IsYugaByteEnabled() && !YBCUsingObjectLocksGloballyForCurrentTxn())
 			SysCacheInvalidate(DATABASEOID,
 							   GetSysCacheHashValue1(DATABASEOID,
 													 ObjectIdGetDatum(dbOid)));
