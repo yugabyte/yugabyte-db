@@ -79,15 +79,13 @@ def resolve_bind_addrs(addr, port):
 
 
 def try_bind(addr_family, sock_addr):
-    sock = socket.socket(addr_family, socket.SOCK_STREAM)
-    try:
-        sock.bind(sock_addr)
-        return True
-    except socket.error as e:
-        print("Bind failed. Error: " + str(e) + ". Retrying.")
-        return False
-    finally:
-        sock.close()
+    with socket.socket(addr_family, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(sock_addr)
+            return True
+        except socket.error as e:
+            print("Bind failed. Error: " + str(e) + ". Retrying.")
+            return False
 
 
 def wait_for_bind(addr, port):
@@ -99,20 +97,17 @@ def wait_for_bind(addr, port):
     while True:
         try:
             bind_addrs = resolve_bind_addrs(addr, port)
+            if bind_addrs != last_bind_addrs:
+                for (addr_family, sock_addr) in bind_addrs:
+                    addr_family_str = "ipv4" if (addr_family == socket.AF_INET) else "ipv6"
+                    print("Bind %s: %s port %d" % (addr_family_str, sock_addr[0], port))
+                last_bind_addrs = bind_addrs
+
+            if all(try_bind(addr_family, sock_addr) for (addr_family, sock_addr) in bind_addrs):
+                print("Bind success.")
+                return
         except socket.error as e:
             print("DNS addr resolve failed. Error: " + str(e) + ". Retrying.")
-            time.sleep(1)
-            continue
-
-        if bind_addrs != last_bind_addrs:
-            for (addr_family, sock_addr) in bind_addrs:
-                addr_family_str = "ipv4" if (addr_family == socket.AF_INET) else "ipv6"
-                print("Bind %s: %s port %d" % (addr_family_str, sock_addr[0], port))
-            last_bind_addrs = bind_addrs
-
-        if all(try_bind(addr_family, sock_addr) for (addr_family, sock_addr) in bind_addrs):
-            print("Bind success.")
-            return
         time.sleep(1)
 
 
