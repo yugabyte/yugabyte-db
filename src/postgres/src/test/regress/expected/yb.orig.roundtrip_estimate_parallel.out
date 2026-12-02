@@ -584,24 +584,25 @@ set parallel_leader_participation = off;
 set yb_parallel_range_size = 524288;
 update explain_query_options set with_analyze = true;
 -- The plan's side: under a plain LIMIT each worker is priced to make more
--- requests before the first row as LIMIT count + OFFSET grows, and the Limit
--- charges no run cost; with WITH TIES, under a Unique or below a join each
--- worker is priced to make all of its requests before the first row.
+-- requests before the first row as LIMIT count + OFFSET grows; with WITH
+-- TIES, under a Unique or below a join each worker is priced to make all of
+-- its requests before the first row.  The Limit charges run cost in every
+-- case, for passing its rows from the workers to the leader.
 select qid, shape, "Estimated Scan Requests",
        "Estimated Requests Before First Row", "Limit Charged Run Cost"
 from check_gather_limit_estimates
 order by qid;
   qid  |                      shape                      | Estimated Scan Requests | Estimated Requests Before First Row | Limit Charged Run Cost 
 -------+-------------------------------------------------+-------------------------+-------------------------------------+------------------------
- 70010 | Limit / Gather Merge / Index Scan               |                      16 |                                   3 | f
- 70020 | Limit / Gather Merge / Index Scan               |                      16 |                                   6 | f
- 70040 | Limit / Gather Merge / Index Scan               |                      16 |                                  11 | f
+ 70010 | Limit / Gather Merge / Index Scan               |                      16 |                                   3 | t
+ 70020 | Limit / Gather Merge / Index Scan               |                      16 |                                   6 | t
+ 70040 | Limit / Gather Merge / Index Scan               |                      16 |                                  11 | t
  71020 | Limit / Gather Merge / Index Scan               |                      16 |                                  16 | t
  72020 | Limit / Unique / Gather Merge / Index Scan      |                      16 |                                  16 | t
- 73020 | Limit / Gather Merge / Index Scan               |                      16 |                                   6 | f
- 74020 | Limit / Gather / Index Scan                     |                      16 |                                   6 | f
+ 73020 | Limit / Gather Merge / Index Scan               |                      16 |                                   6 | t
+ 74020 | Limit / Gather / Index Scan                     |                      16 |                                   6 | t
  75020 | Limit / Nested Loop / Gather Merge / Index Scan |                      16 |                                  16 | t
- 76040 | Limit / Gather Merge / Index Scan               |                      16 |                                   7 | f
+ 76040 | Limit / Gather Merge / Index Scan               |                      16 |                                   7 | t
 (9 rows)
 
 -- should not return any row.
@@ -634,8 +635,7 @@ where ((q.qid, r.qid) = (74020, 70020)
 -- The leader then makes some of the requests, so the requests are not
 -- compared.  A Gather Merge still needs a row from every worker before its
 -- first row.  The Gather of 74020 has the leader's own rows after the leader's
--- first response, so it is priced at one request, and the Limit charges run
--- cost for the rows after that response.
+-- first response, so it is priced at one request.
 set parallel_leader_participation = on;
 select qid, shape, "Estimated Scan Requests",
        "Estimated Requests Before First Row", "Limit Charged Run Cost"
@@ -643,15 +643,15 @@ from check_gather_limit_estimates
 order by qid;
   qid  |                        shape                        | Estimated Scan Requests | Estimated Requests Before First Row | Limit Charged Run Cost 
 -------+-----------------------------------------------------+-------------------------+-------------------------------------+------------------------
- 70010 | Limit / Gather Merge / Index Scan                   |                      11 |                                   3 | f
- 70020 | Limit / Gather Merge / Index Scan                   |                      11 |                                   5 | f
- 70040 | Limit / Gather Merge / Index Scan                   |                      11 |                                   9 | f
+ 70010 | Limit / Gather Merge / Index Scan                   |                      11 |                                   3 | t
+ 70020 | Limit / Gather Merge / Index Scan                   |                      11 |                                   5 | t
+ 70040 | Limit / Gather Merge / Index Scan                   |                      11 |                                   9 | t
  71020 | Limit / Gather Merge / Index Scan                   |                      11 |                                  11 | t
  72020 | Limit / Unique / Gather Merge / Unique / Index Scan |                      11 |                                  11 | t
- 73020 | Limit / Gather Merge / Index Scan                   |                      11 |                                   5 | f
+ 73020 | Limit / Gather Merge / Index Scan                   |                      11 |                                   5 | t
  74020 | Limit / Gather / Index Scan                         |                      11 |                                   1 | t
  75020 | Limit / Nested Loop / Gather Merge / Index Scan     |                      11 |                                  11 | t
- 76040 | Limit / Gather Merge / Index Scan                   |                      11 |                                   6 | f
+ 76040 | Limit / Gather Merge / Index Scan                   |                      11 |                                   6 | t
 (9 rows)
 
 set parallel_leader_participation = off;

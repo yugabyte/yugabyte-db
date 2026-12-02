@@ -1445,13 +1445,16 @@ typedef struct YbIndexPathInfo
  * 'yb_path_info' contains info propagated for YugabyteDB.
  *
  * YB: 'yb_startup_rows' is the number of the path's rows whose storage work
- * its startup_cost pays for, so that the storage work in its run cost is for
- * the later rows only: the rows of a scan's first response
+ * its startup_cost pays for: the rows of a scan's first response
  * (yb_charge_startup_cost_by_first_batch), or the rows the leader of a Gather
  * or Gather Merge can read when the node returns its first row.  It is 0 for
- * a path whose run cost is spread over all of its rows.  Read it with
- * yb_path_startup_rows(), which looks through the path types that do not
- * store it.
+ * a path whose run cost is spread over all of its rows.
+ * 'yb_even_run_cost' is the part of the path's run cost that is spread evenly
+ * over all of its rows, such as the cost of local filters and of the target
+ * list.  The rest of the run cost is for the rows after the first
+ * yb_startup_rows.  Read the two with yb_path_startup_rows() and
+ * yb_path_even_run_cost(), which look through the path types that do not
+ * store them.
  */
 typedef struct Path
 {
@@ -1483,6 +1486,7 @@ typedef struct Path
 	bool		ybIsHinted;		/* does this represent a hint path? */
 	bool		ybHasHintedUid; /* force this path using UID? */
 	Cardinality yb_startup_rows;	/* rows that startup_cost pays for */
+	Cost		yb_even_run_cost;	/* run cost spread over all rows */
 } Path;
 
 /* Macro for extracting a path's parameterization relids; beware double eval */

@@ -421,9 +421,10 @@ set yb_parallel_range_size = 524288;
 update explain_query_options set with_analyze = true;
 
 -- The plan's side: under a plain LIMIT each worker is priced to make more
--- requests before the first row as LIMIT count + OFFSET grows, and the Limit
--- charges no run cost; with WITH TIES, under a Unique or below a join each
--- worker is priced to make all of its requests before the first row.
+-- requests before the first row as LIMIT count + OFFSET grows; with WITH
+-- TIES, under a Unique or below a join each worker is priced to make all of
+-- its requests before the first row.  The Limit charges run cost in every
+-- case, for passing its rows from the workers to the leader.
 select qid, shape, "Estimated Scan Requests",
        "Estimated Requests Before First Row", "Limit Charged Run Cost"
 from check_gather_limit_estimates
@@ -453,8 +454,7 @@ where ((q.qid, r.qid) = (74020, 70020)
 -- The leader then makes some of the requests, so the requests are not
 -- compared.  A Gather Merge still needs a row from every worker before its
 -- first row.  The Gather of 74020 has the leader's own rows after the leader's
--- first response, so it is priced at one request, and the Limit charges run
--- cost for the rows after that response.
+-- first response, so it is priced at one request.
 set parallel_leader_participation = on;
 
 select qid, shape, "Estimated Scan Requests",

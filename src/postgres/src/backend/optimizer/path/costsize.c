@@ -530,11 +530,17 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 	 * charges for it.  Unlike in cost_gather_merge, the rows that the startup
 	 * cost pays for are those of one process, because the Gather does not
 	 * wait for the other processes.
+	 *
+	 * Passing a row to the leader costs the same for every row, so that cost
+	 * is spread over all rows.  What is left of the workers' cost after the
+	 * move is for their later rows.
 	 */
 	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
 	{
 		Path	   *subpath = path->subpath;
 		Cardinality startup_rows = yb_path_startup_rows(subpath);
+		Cost		subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		Cost		tuple_queue_cost = parallel_tuple_cost * path->path.rows;
 
 		if (!parallel_leader_participation)
 		{
@@ -545,13 +551,20 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 															 subpath);
 			unread_cost = yb_run_cost_for_rows(subpath->total_cost -
 											   subpath->startup_cost,
+											   subpath_even_run_cost,
 											   subpath->rows, startup_rows,
 											   unread_rows);
 			startup_cost += unread_cost;
 			run_cost -= unread_cost;
-			startup_rows = fmax(startup_rows, unread_rows);
+			path->path.yb_startup_rows = fmax(startup_rows, unread_rows);
+			path->path.yb_even_run_cost = tuple_queue_cost;
 		}
-		path->path.yb_startup_rows = startup_rows;
+		else
+		{
+			path->path.yb_startup_rows = startup_rows;
+			path->path.yb_even_run_cost = subpath_even_run_cost +
+				tuple_queue_cost;
+		}
 	}
 
 	path->path.startup_cost = startup_cost;
@@ -637,22 +650,32 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	 * When the subpath has to be sorted, the input costs are the Sort's.  A
 	 * Sort's run cost is spread over all of its rows, so its startup cost
 	 * pays for none of them.
+	 *
+	 * What upstream has put in run_cost up to here is the leader's work for
+	 * each row, which is spread over all rows.  What is left of the workers'
+	 * cost after the move is for their later rows.
 	 */
 	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
 	{
 		Path	   *subpath = path->subpath;
 		double		unread_rows;
 		Cardinality startup_rows = 0;
+		Cost		subpath_even_run_cost = 0;
 		Cost		unread_cost;
 
 		unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
 														 subpath);
 		if (pathkeys_contained_in(path->path.pathkeys, subpath->pathkeys))
+		{
 			startup_rows = yb_path_startup_rows(subpath);
+			subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		}
 		unread_cost = yb_run_cost_for_rows(input_total_cost -
 										   input_startup_cost,
+										   subpath_even_run_cost,
 										   subpath->rows, startup_rows,
 										   unread_rows);
+		path->path.yb_even_run_cost = run_cost;
 		startup_cost += unread_cost;
 		run_cost -= unread_cost;
 		if (subpath->rows > 0)
@@ -7675,6 +7698,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 {
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	int32		tuple_width = 0;
 	Oid			reloid = planner_rt_fetch(baserel->relid, root)->relid;
 	Cardinality	num_blocks;
@@ -7841,6 +7865,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
 	path->yb_plan_info.estimated_num_seeks = num_seeks;
@@ -7859,6 +7884,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * remote_filtered_rows;
+	even_run_cost += qual_cost.per_tuple * remote_filtered_rows;
 
 	/*
 	 * A fractional parallel per-executor page count (< 1) credits negative
@@ -7872,6 +7898,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -9715,6 +9742,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	List	   *qpquals;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity index_conditions_selectivity;
 	Selectivity index_selectivity;
 	Selectivity all_conditions_and_remote_filters_selectivity;
@@ -10749,10 +10777,12 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * num_baserel_result_rows;
+	even_run_cost += qual_cost.per_tuple * num_baserel_result_rows;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->path.pathtarget->cost.startup;
 	run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
+	even_run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
 
 	/* we don't need to check enable_index_onlyscan; indxpath.c does that */
 	if (!enable_indexscan || ybShouldPenalizeMergeOption(path))
@@ -10800,6 +10830,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		startup_cost = plain_startup_cost * 1.02;
 		run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
 			0.02 * plain_startup_cost;
+		even_run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
+			0.02 * plain_startup_cost;
 	}
 
 	/*
@@ -10814,6 +10846,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		run_cost = 0.0;
 	}
 
+	path->path.yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = startup_cost + run_cost;
 }
@@ -10946,6 +10979,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 {
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity indexSelectivity;
 	Cost		indexTotalCost;
 	int32		tuple_width = 0;
@@ -11171,10 +11205,12 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * result_tuples;
+	even_run_cost += qual_cost.per_tuple * result_tuples;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	/*
 	 * A fractional parallel per-executor page count (< 1) credits negative
@@ -11188,6 +11224,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -11747,25 +11784,61 @@ yb_path_startup_rows(Path *path)
 }
 
 /*
+ * yb_path_even_run_cost
+ *	  The part of the path's run cost that is spread evenly over all of the
+ *	  path's rows (yb_even_run_cost), looking through the same path types as
+ *	  yb_path_startup_rows.  Those add their own work for each row to the
+ *	  run cost of their subpath.
+ */
+Cost
+yb_path_even_run_cost(Path *path)
+{
+	Path	   *subpath;
+
+	switch (nodeTag(path))
+	{
+		case T_ProjectionPath:
+			subpath = ((ProjectionPath *) path)->subpath;
+			break;
+		case T_UpperUniquePath:
+			subpath = ((UpperUniquePath *) path)->subpath;
+			break;
+		default:
+			return path->yb_even_run_cost;
+	}
+
+	return yb_path_even_run_cost(subpath) +
+		(path->total_cost - path->startup_cost) -
+		(subpath->total_cost - subpath->startup_cost);
+}
+
+/*
  * yb_run_cost_for_rows
  *	  The part of a path's run cost that producing its first 'rows' rows
  *	  takes, for a path of path_rows rows whose startup cost pays for
  *	  startup_rows of them.
  *
- * The storage work in the run cost is for the rows after those only, so the
- * run cost is spread over the later rows, and the first startup_rows rows take
- * none of it.  The run cost also holds what PostgreSQL does for every row
- * (local filters, the target list, the tuple queue), and the first
- * startup_rows rows are not charged for that either.
+ * even_run_cost is the part of the run cost that is spread evenly over all
+ * of the path's rows: what PostgreSQL does for each row, such as local
+ * filters and the target list.  The rest of the run cost is the storage work
+ * for the rows after the first startup_rows, so it is spread over those later
+ * rows only.
  */
 Cost
-yb_run_cost_for_rows(Cost run_cost, double path_rows, double startup_rows,
-					 double rows)
+yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
+					 double startup_rows, double rows)
 {
 	double		later_rows = path_rows - startup_rows;
+	Cost		cost;
 
-	if (rows <= startup_rows || later_rows <= 0)
+	if (path_rows <= 0)
 		return 0.0;
 
-	return run_cost * fmin(rows - startup_rows, later_rows) / later_rows;
+	even_run_cost = fmax(fmin(even_run_cost, run_cost), 0.0);
+	cost = even_run_cost * fmin(rows, path_rows) / path_rows;
+	if (rows > startup_rows && later_rows > 0)
+		cost += (run_cost - even_run_cost) *
+			fmin(rows - startup_rows, later_rows) / later_rows;
+
+	return cost;
 }

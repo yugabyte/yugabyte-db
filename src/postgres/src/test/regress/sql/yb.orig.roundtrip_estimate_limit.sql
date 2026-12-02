@@ -185,6 +185,13 @@ from
 -- cost, its total less its startup cost, is 0 exactly when the scan made at
 -- most one table read request and at most one index read request.  A Limit
 -- that reads its whole input is not compared.
+-- A local filter and a Unique work on every row, whichever response the row
+-- comes in, and the Limit is charged for that work on the rows it reads.  With
+-- a local filter in the scan, or a Unique as the Limit's input, and one
+-- request of each kind, the Limit's run cost is therefore above 0 and below
+-- its share of its input's run cost (Limit rows over input rows).  With more
+-- requests, only above 0 is checked.  The Unique over a distinct index scan
+-- has no cost of its own and is compared like a plain scan.
 -- With LIMIT 1 the rows the Limit skips for its OFFSET are all but one of the
 -- rows it reads, so its startup cost, which pays for the skipped rows, is
 -- compared in the same way: it is the startup cost of the Limit's input
@@ -194,10 +201,13 @@ with limits as (
     select
         q.qid,
         js.explain_line::jsonb #>> '{0,Plan,Node Type}' top_type,
+        js.explain_line::jsonb #>> '{0,Plan,Plans,0,Node Type}' input_type,
         (js.explain_line::jsonb #>> '{0,Plan,Total Cost}')::numeric -
         (js.explain_line::jsonb #>> '{0,Plan,Startup Cost}')::numeric limit_run_cost,
         (js.explain_line::jsonb #>> '{0,Plan,Startup Cost}')::numeric -
         (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Startup Cost}')::numeric limit_startup_run_cost,
+        (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Total Cost}')::numeric -
+        (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Startup Cost}')::numeric input_run_cost,
         (js.explain_line::jsonb #>> '{0,Plan,Plan Rows}')::float8 limit_rows,
         (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Plan Rows}')::float8 input_rows
     from
@@ -217,6 +227,15 @@ select
     l.limit_run_cost > 0 "Limit Charged Run Cost",
     case
         when l.limit_rows >= l.input_rows then 'whole input'
+        when (s."Filter" is not null
+              or (l.input_type = 'Unique'
+                  and s."Node Type" not like 'Distinct%'))
+             and s."Storage Table Read Requests" <= 1
+             and s."Storage Index Read Requests" <= 1 then
+            case when l.limit_run_cost > 0
+                      and l.limit_run_cost <
+                          l.input_run_cost * l.limit_rows / l.input_rows
+                 then 'passed' else 'failed' end
         when (s."Storage Table Read Requests" <= 1
               and s."Storage Index Read Requests" <= 1) <> (l.limit_run_cost = 0)
             then 'failed'
@@ -369,9 +388,6 @@ order by qid, nid;
 -- 82002: the cost model takes the rows of a response as the scan's rows over
 -- its estimated pages, which is 4215 / 5 = 843 rows where a response holds
 -- 1024, so it prices the bound's 1000 rows as reaching into a second request.
--- 89002: DISTINCT over duplicated keys.  The scan is costed without the trim,
--- as one default-sized response that covers the LIMIT, while the executor
--- trims the first request to the bound and then fetches a default-sized one.
 select qid, "Node Type", "Index Name", "First Fetch Limit",
        "Input Rows", "Limit Rows",
        "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
@@ -414,7 +430,6 @@ order by qid, nid;
 -- the cost model takes a response as the scan's rows over its 97 estimated
 -- pages, about 127.3 rows, and prices the last row of the bound as reaching
 -- into a second request.
--- 89002: as above.
 select qid, "Node Type", "Index Name", "First Fetch Limit",
        "Input Rows", "Limit Rows",
        "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
