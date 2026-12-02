@@ -7,6 +7,7 @@ package task
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -64,20 +65,26 @@ func normalizeTaskStatuses(value string) ([]string, error) {
 	return out, nil
 }
 
-// parseTaskTime parses an RFC3339 time or a YYYY-MM-DD date in UTC. A date is the
-// start of that day, or its last second for a *-before flag. The server takes whole seconds.
+// parseTaskTime parses an RFC3339 time or a YYYY-MM-DD date in UTC. The server takes whole
+// seconds and includes both bounds, so a *-before bound is rounded up: a date becomes the
+// start of the next day, and a fraction the next second.
 func parseTaskTime(flag, value string) (*time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil, nil
 	}
+	before := strings.HasSuffix(flag, "-before")
 	if t, err := time.Parse(time.RFC3339, value); err == nil {
-		t = t.UTC().Truncate(time.Second)
+		t = t.UTC()
+		if before && !t.Equal(t.Truncate(time.Second)) {
+			t = t.Truncate(time.Second).Add(time.Second)
+		}
+		t = t.Truncate(time.Second)
 		return &t, nil
 	}
 	if t, err := time.Parse(time.DateOnly, value); err == nil {
-		if strings.HasSuffix(flag, "-before") {
-			t = t.Add(24*time.Hour - time.Second)
+		if before {
+			t = t.Add(24 * time.Hour)
 		}
 		return &t, nil
 	}
@@ -149,6 +156,9 @@ func pageTasks(
 		if !r.GetHasNext() {
 			return count, nil
 		}
+		if offset > math.MaxInt32-spec.GetLimit() {
+			return count, fmt.Errorf("task list offset is over %d", math.MaxInt32)
+		}
 		offset += spec.GetLimit()
 	}
 }
@@ -163,8 +173,15 @@ func collectTasks(
 		spec.SetLimit(int32(limit))
 	}
 	tasks := make([]ybaclient.CustomerTaskData, 0)
+	// A task created while the pages are read moves the rows down, so a row can repeat.
+	seen := map[string]bool{}
 	_, err := pageTasks(spec, fetch, func(page []ybaclient.CustomerTaskData) error {
-		tasks = append(tasks, page...)
+		for _, t := range page {
+			if !seen[t.GetId()] {
+				seen[t.GetId()] = true
+				tasks = append(tasks, t)
+			}
+		}
 		if limit > 0 && len(tasks) >= limit {
 			tasks = tasks[:limit]
 			return errStopPaging

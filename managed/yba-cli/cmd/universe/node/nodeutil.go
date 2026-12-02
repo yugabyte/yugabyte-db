@@ -188,10 +188,11 @@ func confirmNodeOperation(cmd *cobra.Command, command, nodeName, universeName st
 	if !slices.Contains(confirmNodeActions, command) {
 		return nil
 	}
-	force, err := cmd.Flags().GetBool("force")
-	if err != nil {
+	// Through viper, so that YBA_FORCE and the config file also skip the prompt.
+	if err := viper.BindPFlag("force", cmd.Flags().Lookup("force")); err != nil {
 		return err
 	}
+	force := viper.GetBool("force")
 	return util.ConfirmCommand(
 		fmt.Sprintf("Are you sure you want to run %s on node %s in universe %s",
 			strings.ToLower(strings.ReplaceAll(command, "_", " ")), nodeName, universeName),

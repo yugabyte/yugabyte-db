@@ -6,6 +6,7 @@ package task
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -156,6 +157,41 @@ func TestCollectTasksLimit(t *testing.T) {
 	}
 }
 
+// A task created while the pages are read moves the rows down by one.
+func TestCollectTasksDropsRepeatedTasks(t *testing.T) {
+	calls := 0
+	fetch := func(spec ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error) {
+		calls++
+		r := &ybav2client.TaskPagedResp{}
+		ids := [][]string{{"a", "b"}, {"b", "c"}}[calls-1]
+		for _, id := range ids {
+			id := id
+			r.Entities = append(r.Entities,
+				ybav2client.Task{Info: &ybav2client.TaskInfo{Uuid: &id}})
+		}
+		r.SetHasNext(calls == 1)
+		return r, nil
+	}
+	got, err := collectTasks(newSpec(2), fetch, 0)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("got %d tasks, err %v; want 3 (a, b, c)", len(got), err)
+	}
+}
+
+func TestPageTasksOffsetOverflow(t *testing.T) {
+	spec := newSpec(500)
+	spec.SetOffset(math.MaxInt32 - 100)
+	fetch := func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error) {
+		r := &ybav2client.TaskPagedResp{}
+		r.SetHasNext(true)
+		return r, nil
+	}
+	_, err := pageTasks(spec, fetch, func([]ybaclient.CustomerTaskData) error { return nil })
+	if err == nil {
+		t.Fatal("got no error; want an offset overflow error")
+	}
+}
+
 func TestCheckNoPagedOnlyFlags(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.Flags().AddFlagSet(listTaskCmd.Flags())
@@ -228,11 +264,17 @@ func TestParseTaskTime(t *testing.T) {
 			t.Errorf("%s: got %s, want %s", c.in, got.Format(time.RFC3339), c.want)
 		}
 	}
-	// A date in a *-before flag includes that whole day.
+	// A *-before bound rounds up, so it includes the whole day or second.
 	for _, f := range []string{"created-before", "completed-before"} {
-		got, err := parseTaskTime(f, "2026-11-23")
-		if err != nil || got.Format(time.RFC3339Nano) != "2026-11-23T23:59:59Z" {
-			t.Errorf("%s: got %v, %v; want 2026-11-23T23:59:59Z", f, got, err)
+		for in, want := range map[string]string{
+			"2026-11-23":             "2026-11-24T00:00:00Z",
+			"2026-11-23T10:00:00.5Z": "2026-11-23T10:00:01Z",
+			"2026-11-23T10:00:00Z":   "2026-11-23T10:00:00Z",
+		} {
+			got, err := parseTaskTime(f, in)
+			if err != nil || got.Format(time.RFC3339Nano) != want {
+				t.Errorf("%s %s: got %v, %v; want %s", f, in, got, err, want)
+			}
 		}
 	}
 	if got, err := parseTaskTime("created-after", ""); got != nil || err != nil {

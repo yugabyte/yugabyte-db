@@ -6,6 +6,7 @@ package task
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 
@@ -69,7 +70,7 @@ yba task list --uuid <task-uuid>`,
 		}
 
 		if taskUUID := getStringFlag(cmd, "uuid"); taskUUID != "" {
-			getTaskByUUID(authAPI, taskCtx, taskUUID)
+			getTaskByUUID(cmd, authAPI, taskCtx, taskUUID)
 			return
 		}
 		listTasksPaged(cmd, authAPI, taskCtx)
@@ -115,9 +116,9 @@ func listTasksPaged(
 	if err != nil {
 		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
-	if limit < 0 || offset < 0 {
-		logrus.Fatalf(formatter.Colorize(
-			"--limit and --offset must be 0 or more\n", formatter.RedColor))
+	if limit < 0 || limit > math.MaxInt32 || offset < 0 {
+		logrus.Fatalf(formatter.Colorize(fmt.Sprintf(
+			"--limit and --offset must be from 0 to %d\n", math.MaxInt32), formatter.RedColor))
 	}
 	direction := strings.ToUpper(getStringFlag(cmd, "direction"))
 	if direction != "ASC" && direction != "DESC" {
@@ -166,13 +167,13 @@ func listTasksV1(
 		util.FatalHTTPError(response, err, "Task", "List")
 	}
 	if taskUUID := getStringFlag(cmd, "uuid"); taskUUID != "" {
-		var currentTask ybaclient.CustomerTaskData
+		matched := make([]ybaclient.CustomerTaskData, 0, 1)
 		for _, t := range r {
 			if strings.Compare(t.GetId(), taskUUID) == 0 {
-				currentTask = t
+				matched = append(matched, t)
 			}
 		}
-		r = []ybaclient.CustomerTaskData{currentTask}
+		r = matched
 	}
 
 	if len(r) < 1 {
@@ -285,6 +286,7 @@ func fetchTaskPage(
 // gives its target and type. The v2 list, filtered by both on the server,
 // gives the task in the same shape as the list output.
 func getTaskByUUID(
+	cmd *cobra.Command,
 	authAPI *ybaAuthClient.AuthAPIClient,
 	taskCtx formatter.Context,
 	taskUUID string,
@@ -292,6 +294,18 @@ func getTaskByUUID(
 	status, response, err := authAPI.GetCustomerTaskStatus(taskUUID).Execute()
 	if err != nil {
 		util.FatalHTTPError(response, err, "Task", "List - Get Task Status")
+	}
+	// As in the v1 list, --universe-name limits the result to the tasks of that universe.
+	if universeName := getStringFlag(cmd, "universe-name"); universeName != "" {
+		r, response, err := authAPI.ListUniverses().Name(universeName).Execute()
+		if err != nil {
+			util.FatalHTTPError(response, err, "Task", "List - List Universes")
+		}
+		targetUUID, _ := status["targetUUID"].(string)
+		if len(r) < 1 || !strings.EqualFold(r[0].GetUniverseUUID(), targetUUID) {
+			logNoTasks("No task with UUID " + taskUUID + " found in universe " + universeName)
+			return
+		}
 	}
 
 	filter := ybav2client.TaskApiFilter{}
@@ -302,7 +316,7 @@ func getTaskByUUID(
 		filter.SetTypeList([]string{taskType})
 	}
 	spec := ybav2client.TaskPagedQuerySpec{Filter: &filter}
-	spec.SetLimit(50)
+	spec.SetLimit(maxTaskPageSize)
 	spec.SetOffset(0)
 	spec.SetDirection("DESC")
 
@@ -364,8 +378,9 @@ func init() {
 	listTaskCmd.Flags().Int32("offset", 0,
 		"[Optional] Number of tasks to skip from the start of the list. "+
 			"For example, --offset 200 --limit 100 lists tasks 201 to 300."+paged)
-	listTaskCmd.Flags().Int("limit", 0,
-		"[Optional] Maximum number of tasks to list. 0 lists all tasks."+paged)
+	listTaskCmd.Flags().Int("limit", 2000,
+		"[Optional] Maximum number of tasks to list. The default is the default cap of the "+
+			"older list API. 0 lists all tasks."+paged)
 	listTaskCmd.Flags().Int32("page-size", 100,
 		"[Optional] Number of tasks in one request to YugabyteDB Anywhere, from 1 to 500."+
 			paged)

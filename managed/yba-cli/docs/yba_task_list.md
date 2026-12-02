@@ -40,7 +40,7 @@ yba task list --uuid <task-uuid>
       --completed-after string    [Optional] List tasks completed at or after this time. Excludes tasks that are not complete. Format: RFC3339 or YYYY-MM-DD (UTC). Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
       --completed-before string   [Optional] List tasks completed at or before this time. Excludes tasks that are not complete. Format: RFC3339 or YYYY-MM-DD (UTC, includes that day). Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
       --offset int32              [Optional] Number of tasks to skip from the start of the list. For example, --offset 200 --limit 100 lists tasks 201 to 300. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
-      --limit int                 [Optional] Maximum number of tasks to list. 0 lists all tasks. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
+      --limit int                 [Optional] Maximum number of tasks to list. The default is the default cap of the older list API. 0 lists all tasks. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview). (default 2000)
       --page-size int32           [Optional] Number of tasks in one request to YugabyteDB Anywhere, from 1 to 500. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview). (default 100)
       --direction string          [Optional] Sort direction by creation time. Allowed values: asc, desc. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview). (default "desc")
   -h, --help                      help for list

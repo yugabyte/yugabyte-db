@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
 
@@ -58,5 +59,16 @@ func TestConfirmNodeOperation(t *testing.T) {
 			withForce(stopNodeCmd, "false"), action, "n1", "u1"); err == nil {
 			t.Errorf("%s without --force: got no error, want a prompt", action)
 		}
+	}
+}
+
+// YBA_FORCE and the config file reach the prompt through viper.
+func TestConfirmNodeOperationForceFromViper(t *testing.T) {
+	cmd := &cobra.Command{Use: "stop-processes"}
+	addForceFlag(cmd)
+	viper.SetDefault("force", true)
+	defer viper.SetDefault("force", false)
+	if err := confirmNodeOperation(cmd, util.StopNode, "n1", "u1"); err != nil {
+		t.Fatalf("force from viper: got %v, want no prompt", err)
 	}
 }
