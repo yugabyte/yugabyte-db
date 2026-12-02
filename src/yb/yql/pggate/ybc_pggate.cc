@@ -1475,6 +1475,10 @@ YbcStatus YBCPgDmlAppendTarget(
   return ToYBCStatus(pgapi->DmlAppendTarget(handle, target, is_for_secondary_index));
 }
 
+YbcStatus YBCPgDmlAppendAggregateTarget(YbcPgStatement handle, YbcPgExpr target, int index) {
+  return ToYBCStatus(pgapi->DmlAppendAggregateTarget(handle, target, index));
+}
+
 YbcStatus YbPgDmlAppendQual(
     YbcPgStatement handle, YbcPgExpr qual, uint32_t serialization_version,
     bool is_for_secondary_index) {
@@ -3047,6 +3051,19 @@ YbcStatus YBCPgUpdatePublicationTableList(
   }
 
   return YBCStatusOK();
+}
+
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* relfilenodes,
+    size_t num_relations) {
+  std::vector<PgObjectId> tables;
+  tables.reserve(num_relations);
+  for (size_t i = 0; i < num_relations; i++) {
+    tables.emplace_back(database_oid, relfilenodes[i]);
+  }
+
+  return ToYBCStatus(pgapi->AlterPublicationAddTables(
+      database_oid, std::string(publication_name), tables));
 }
 
 YbcStatus YBCPgDestroyVirtualWalForCDC() {

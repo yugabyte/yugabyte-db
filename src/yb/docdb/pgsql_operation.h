@@ -14,10 +14,11 @@
 #pragma once
 
 #include <functional>
-#include <utility>
+#include <optional>
+#include <string>
+#include <tuple>
 
-#include <boost/container/small_vector.hpp>
-
+#include "yb/common/cdr_metadata.h"
 #include "yb/common/pgsql_protocol.pb.h"
 
 #include "yb/docdb/doc_expr.h"
@@ -87,12 +88,33 @@ class PgsqlWriteOperation :
   Status DeleteRow(const dockv::DocPath& row_path, DocWriteBatch* doc_write_batch,
                    const ReadOperationData& read_operation_data);
 
+  // Filled in only when the caller asks for it, which it does only for a replication apply.
+  struct ExistingRowFacts {
+    // Unset when the row was written locally - a local write stamps nothing.
+    std::optional<CdrMetadata> cdr_metadata;
+    // DocDB write time of the row version, always known.
+    HybridTime write_ht;
+    // On an index tablet, the base table row this entry points at.
+    std::string index_base_ybctid;
+  };
+
   // Reading current row before operating on it.
   // Returns true if row was present.
-  Result<bool> ReadRow(const DocOperationApplyData& data, dockv::PgTableRow* table_row);
+  Result<bool> ReadRow(
+      const DocOperationApplyData& data, dockv::PgTableRow* table_row,
+      ExistingRowFacts* facts = nullptr);
+  Result<bool> ReadRow(
+      const DocOperationApplyData& data, dockv::PgTableRow* table_row,
+      const dockv::ReaderProjection& projection, ExistingRowFacts* facts);
   Result<bool> ReadRow(
       const DocOperationApplyData& data, const dockv::DocKey& doc_key,
-      dockv::PgTableRow* table_row);
+      dockv::PgTableRow* table_row, const dockv::ReaderProjection& projection,
+      ExistingRowFacts* facts);
+
+  Result<bool> ReadRowForConflictFacts(
+      const DocOperationApplyData& data, dockv::PgTableRow* table_row);
+
+  bool RefuseOnConflict(const DocOperationApplyData& data);
 
   Status PopulateResultSet(const dockv::PgTableRow* table_row);
 
@@ -134,10 +156,15 @@ class PgsqlWriteOperation :
 
   const dockv::ReaderProjection& projection() const;
 
+  const dockv::ReaderProjection& ConflictFactsProjection(
+      const DocOperationApplyData& data) const;
+
   //------------------------------------------------------------------------------------------------
   // Context.
   DocReadContextPtr doc_read_context_;
   mutable std::optional<dockv::ReaderProjection> projection_;
+  mutable std::optional<dockv::ReaderProjection> conflict_facts_projection_;
+  mutable ColumnId index_base_ybctid_column_ = kInvalidColumnId;
   const TransactionOperationContext txn_op_context_;
 
   // Input arguments.
@@ -173,7 +200,7 @@ struct PgsqlReadOperationData {
   bool table_has_vector_deletion = false;
 };
 
-class PgsqlReadOperation : public DocExprExecutor {
+class PgsqlReadOperation {
  public:
   // Construct and access methods.
   PgsqlReadOperation(std::reference_wrapper<const PgsqlReadOperationData> data,
@@ -200,14 +227,14 @@ class PgsqlReadOperation : public DocExprExecutor {
   //     SELECT ... WHERE ybctid IN (y1, y2, y3)
   Result<size_t> Execute();
 
-  Result<Slice> GetSpecialColumn(ColumnIdRep column_id);
-
  private:
-  // Execute a READ operator for a given scalar argument.
+  // Execute a READ operator for a given scalar argument. Processor is picked from
+  // request_.is_aggregate() by the caller so the row loop is specialized at compile time.
+  template <class Processor>
   Result<std::tuple<size_t, bool>> ExecuteScalar();
 
-  // Execute a READ operator for a given batch of keys.
-  template <class KeyProvider>
+  // Execute a READ operator for a given batch of keys. Processor as in ExecuteScalar.
+  template <class Processor, class KeyProvider>
   Result<std::tuple<size_t, bool>> ExecuteBatchKeys(KeyProvider& key_provider);
 
   Result<std::tuple<size_t, bool>> ExecuteSample();
@@ -220,13 +247,6 @@ class PgsqlReadOperation : public DocExprExecutor {
 
   void BindReadTimeToPagingState(const ReadHybridTime& read_time);
 
-  Status PopulateResultSet(const dockv::PgTableRow& table_row,
-                           WriteBuffer *result_buffer);
-
-  Status EvalAggregate(const dockv::PgTableRow& table_row);
-
-  Status PopulateAggregate(WriteBuffer *result_buffer);
-
   // Checks whether we have processed enough rows for a page and sets the appropriate paging
   // state in the response object.
   Result<bool> SetPagingState(
@@ -235,10 +255,6 @@ class PgsqlReadOperation : public DocExprExecutor {
 
   Result<size_t> ExecuteVectorLSMSearch(const PgVectorReadOptionsMsg& options);
 
-  void InitTargetEncoders(
-      const PgsqlExpressionMsgs& targets,
-      const dockv::PgTableRow& table_row);
-
   //------------------------------------------------------------------------------------------------
   const PgsqlReadOperationData& data_;
   const PgsqlReadRequestMsg& request_;
@@ -246,7 +262,6 @@ class PgsqlReadOperation : public DocExprExecutor {
   WriteBuffer* const result_buffer_;
   ReadRestartData* const read_restart_data_;
 
-  boost::container::small_vector<dockv::PgWireEncoderEntry, 0x10> target_encoders_;
   YQLRowwiseIteratorIf::UniPtr table_iter_;
   YQLRowwiseIteratorIf::UniPtr index_iter_;
   // Read restart data of the vector search intents scan, filter and reverse mapping reader, which

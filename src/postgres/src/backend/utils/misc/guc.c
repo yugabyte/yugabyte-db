@@ -327,6 +327,7 @@ static void yb_assign_conn_mgr_replication_origin_permanent_sticky(bool newval, 
 static void yb_assign_conn_mgr_prepare_permanent_sticky(bool newval, void *extra);
 static void yb_assign_conn_mgr_listen_permanent_sticky(bool newval, void *extra);
 static void yb_assign_conn_mgr_cursor_permanent_sticky(bool newval, void *extra);
+static void yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval, void *extra);
 static bool yb_disable_auto_analyze_check_hook(bool *newval, void **extra, GucSource source);
 static const char *show_tcmalloc_sample_period(void);
 static const char *yb_show_maxconnections(void);
@@ -4364,7 +4365,7 @@ static struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_enable_listen_notify,
-		false,
+		true,
 		NULL, NULL, NULL
 	},
 
@@ -4483,6 +4484,20 @@ static struct config_bool ConfigureNamesBool[] =
 		&yb_conn_mgr_cursor_permanent_sticky,
 		false,
 		NULL, yb_assign_conn_mgr_cursor_permanent_sticky, NULL
+	},
+
+	{
+		{"yb_conn_mgr_advisory_lock_permanent_sticky", PGC_SIGHUP, CUSTOM_OPTIONS,
+			gettext_noop("Keeps a Connection Manager connection that acquires a "
+						 "session-level advisory lock sticky until disconnect "
+						 "instead of unsticking it once all such locks are released."),
+			gettext_noop("Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions "
+						 "gflag."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_conn_mgr_advisory_lock_permanent_sticky,
+		false,
+		NULL, yb_assign_conn_mgr_advisory_lock_permanent_sticky, NULL
 	},
 
 	{
@@ -4838,6 +4853,19 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_notifications_poller_no_progress_timeout_ms", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("Time in milliseconds without progress after which a"
+						 " notifications poller error terminates the node's"
+						 " listening sessions instead of restarting the poller."),
+			gettext_noop("0 terminates them on the first error."),
+			GUC_UNIT_MS
+		},
+		&yb_notifications_poller_no_progress_timeout_ms,
+		300000, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_reorderbuffer_max_memory_kb", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Maximum reorder buffer memory in kilobytes before logical "
 						 "replication changes are streamed or spilled to disk."),
@@ -4879,6 +4907,16 @@ static struct config_int ConfigureNamesInt[] =
 			NULL
 		},
 		&ysql_conn_mgr_sticky_object_count,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"ysql_conn_mgr_sticky_lock_count", PGC_INTERNAL, CUSTOM_OPTIONS,
+			gettext_noop("Shows the count of session-level advisory locks held by this session that require a sticky connection."),
+			NULL
+		},
+		&yb_ysql_conn_mgr_sticky_lock_count,
 		0, 0, INT_MAX,
 		NULL, NULL, NULL
 	},
@@ -6400,8 +6438,8 @@ static struct config_int ConfigureNamesInt[] =
 		{"yb_update_num_cols_to_compare", PGC_USERSET, CUSTOM_OPTIONS,
 			gettext_noop("Maximum number of columns whose data is to be"
 						 " compared while seeking to optimize updates."
-						 " If set to 0, all applicable columns in the table"
-						 " will be compared."),
+						 " If set to 0, the update optimization is"
+						 " disabled."),
 			NULL
 		},
 		&yb_update_optimization_options.num_cols_to_compare,
@@ -18666,6 +18704,18 @@ yb_assign_conn_mgr_cursor_permanent_sticky(bool newval, void *extra)
 {
 	if (newval && YbHasHoldablePortal())
 		yb_ysql_conn_mgr_sticky_cursor = true;
+}
+
+/*
+ * If advisory locks are held when this GUC is set to true, make the connection
+ * permanently sticky here. This ensures that the connection stays sticky even
+ * after the GUC is set to false
+ */
+static void
+yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval, void *extra)
+{
+	if (newval && yb_ysql_conn_mgr_sticky_lock_count > 0)
+		yb_ysql_conn_mgr_sticky_locks = true;
 }
 
 static bool

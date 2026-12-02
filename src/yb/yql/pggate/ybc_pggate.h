@@ -532,6 +532,9 @@ YbcStatus YBCPgWaitVectorIndexReady(
 YbcStatus YBCPgDmlAppendTarget(
     YbcPgStatement handle, YbcPgExpr target, bool is_for_secondary_index);
 
+// Append an aggregate target. index is the PgTuple slot the caller reads.
+YbcStatus YBCPgDmlAppendAggregateTarget(YbcPgStatement handle, YbcPgExpr target, int index);
+
 // Add a WHERE clause condition to the statement.
 // Currently only SELECT statement supports WHERE clause conditions.
 // Only serialized Postgres expressions are allowed.
@@ -1105,6 +1108,10 @@ YbcStatus YBCPgGetLagMetrics(const char *stream_id, int64_t *lag_metric);
 
 YbcStatus YBCPgUpdatePublicationTableList(
     const char *stream_id, const YbcPgOid database_oid, YbcPgOid *relations, YbcPgOid *relfilenodes,
+    size_t num_relations);
+
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char *publication_name, YbcPgOid *relfilenodes,
     size_t num_relations);
 
 YbcStatus YBCPgDestroyVirtualWalForCDC();
