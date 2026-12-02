@@ -3265,6 +3265,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Universe universe,
       @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
       NodeUIApiHelper nodeUIApiHelper) {
+    return dumpDbEntities(universe, moreStopCondition, nodeUIApiHelper, 60);
+  }
+
+  @VisibleForTesting
+  static DumpEntitiesResponse dumpDbEntities(
+      Universe universe,
+      @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
+      NodeUIApiHelper nodeUIApiHelper,
+      long timeoutSecs) {
     // The leader is looked up on every attempt: it can move while this waits, e.g. when a new
     // placement makes the current leader step down.
     String noLeaderError =
@@ -3309,7 +3318,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
             },
             d -> d != null && (moreStopCondition == null || moreStopCondition.test(d)));
     try {
-      return waitForCheck.retryWithBackoff(1, 2, 60);
+      return waitForCheck.retryWithBackoff(1, 2, timeoutSecs);
     } catch (RuntimeException e) {
       if (leaderMissing.get()) {
         throw new IllegalStateException(noLeaderError, e);

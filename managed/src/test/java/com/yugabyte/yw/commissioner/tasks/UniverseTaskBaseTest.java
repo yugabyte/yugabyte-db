@@ -16,7 +16,7 @@ import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -728,15 +728,13 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
 
   @Test
   public void testDumpDbEntitiesWaitsForMasterLeader() {
-    Universe universe = mock(Universe.class);
-    NodeDetails leader = masterNode("10.0.0.2");
-    when(universe.getMasterLeaderNode()).thenReturn(null, leader);
+    Universe universe = universeWithLeaders(null, masterNode("10.0.0.2"));
     NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
     when(nodeUIApiHelper.getRequest("http://10.0.0.2:7000/dump-entities"))
         .thenReturn(Json.parse("{\"tables\": []}"));
 
     DumpEntitiesResponse response =
-        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper);
+        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper, 10);
 
     assertNotNull(response);
     verify(universe, times(2)).getMasterLeaderNode();
@@ -744,21 +742,59 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
 
   @Test
   public void testDumpDbEntitiesFollowsMasterLeaderChange() {
-    // The first leader steps down after it was looked up, so it answers with an error.
-    Universe universe = mock(Universe.class);
-    when(universe.getMasterLeaderNode()).thenReturn(masterNode("10.0.0.1"), masterNode("10.0.0.2"));
+    // The first leader goes down after it was looked up, and another master takes over.
+    Universe universe = universeWithLeaders(masterNode("10.0.0.1"), masterNode("10.0.0.2"));
     NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
     when(nodeUIApiHelper.getRequest("http://10.0.0.1:7000/dump-entities"))
-        .thenReturn(Json.parse("{\"error\": \"Not the leader\"}"));
+        .thenThrow(new RuntimeException("Connection refused"));
     when(nodeUIApiHelper.getRequest("http://10.0.0.2:7000/dump-entities"))
         .thenReturn(Json.parse("{\"tables\": []}"));
 
     DumpEntitiesResponse response =
-        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper);
+        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper, 10);
 
     assertNotNull(response);
-    assertNull(response.getError());
     verify(nodeUIApiHelper).getRequest("http://10.0.0.2:7000/dump-entities");
+  }
+
+  @Test
+  public void testDumpDbEntitiesFailsWhenNoMasterLeaderAtTimeout() {
+    Universe universe = universeWithLeaders((NodeDetails) null);
+
+    IllegalStateException e =
+        assertThrows(
+            IllegalStateException.class,
+            () -> UniverseTaskBase.dumpDbEntities(universe, null, mock(NodeUIApiHelper.class), 1));
+
+    assertEquals(
+        "Could not find the master leader node in universe " + universe.getUniverseUUID(),
+        e.getMessage());
+  }
+
+  @Test
+  public void testDumpDbEntitiesTimesOutWhenLeaderDoesNotAnswer() {
+    // A leader was found on the last attempt, so the timeout is not reported as a missing leader.
+    Universe universe = universeWithLeaders(null, masterNode("10.0.0.1"));
+    NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
+    when(nodeUIApiHelper.getRequest("http://10.0.0.1:7000/dump-entities"))
+        .thenThrow(new RuntimeException("Connection refused"));
+
+    RuntimeException e =
+        assertThrows(
+            RuntimeException.class,
+            () -> UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper, 2));
+
+    assertFalse(e instanceof IllegalStateException);
+    assertTrue(e.getMessage(), e.getMessage().startsWith("Timing out"));
+  }
+
+  // getMasterLeaderNode returns the leaders in turn, then keeps returning the last one.
+  private static Universe universeWithLeaders(NodeDetails first, NodeDetails... rest) {
+    Universe universe = mock(Universe.class);
+    when(universe.getUniverseUUID()).thenReturn(UUID.randomUUID());
+    when(universe.getMasterLeaderNode()).thenReturn(first, rest);
+    when(universe.getMasterLeaderNodeOrThrow()).thenCallRealMethod();
+    return universe;
   }
 
   private static NodeDetails masterNode(String privateIp) {
