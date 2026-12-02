@@ -42,6 +42,8 @@ public final class PgWireProtocol {
   private PgWireProtocol() {}
 
   // -- Wire-protocol message types (backend) ----------------------------------
+  public static final int SSL_REQUEST_CODE = 80877103;
+
   public static final char BE_AUTHENTICATION = 'R';
   public static final char BE_PARAMETER_STATUS = 'S';
   public static final char BE_BACKEND_KEY_DATA = 'K';
@@ -129,6 +131,10 @@ public final class PgWireProtocol {
     byte[] msg = buf.toByteArray();
     ByteBuffer.wrap(msg).putInt(0, msg.length);
     return msg;
+  }
+
+  public static byte[] buildSslRequest() {
+    return ByteBuffer.allocate(8).putInt(8).putInt(SSL_REQUEST_CODE).array();
   }
 
   public static byte[] buildParse(String query) throws IOException {

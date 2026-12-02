@@ -324,6 +324,10 @@ static bool yb_check_extra_commands_to_retry_in_proc(char **newval,
 static void yb_assign_extra_commands_to_retry_in_proc(const char *newval,
 													  void *extra);
 static void yb_assign_conn_mgr_replication_origin_permanent_sticky(bool newval, void *extra);
+static void yb_assign_conn_mgr_prepare_permanent_sticky(bool newval, void *extra);
+static void yb_assign_conn_mgr_listen_permanent_sticky(bool newval, void *extra);
+static void yb_assign_conn_mgr_cursor_permanent_sticky(bool newval, void *extra);
+static void yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval, void *extra);
 static bool yb_disable_auto_analyze_check_hook(bool *newval, void **extra, GucSource source);
 static const char *show_tcmalloc_sample_period(void);
 static const char *yb_show_maxconnections(void);
@@ -2910,6 +2914,18 @@ static struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"yb_enable_replication_slot_transactional_ddl", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("Autoflag to enable support for logical replication with "
+						 "transactional DDL. Not to be touched by users."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_enable_replication_slot_transactional_ddl,
+		true,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"ysql_upgrade_mode", PGC_SUSET, DEVELOPER_OPTIONS,
 			gettext_noop("Enter a special mode designed specifically for YSQL cluster upgrades. "
 						 "Allows creating new system tables with given relation and type OID. "
@@ -3240,8 +3256,10 @@ static struct config_bool ConfigureNamesBool[] =
 	{
 		{"yb_allow_prehashed_passwords", PGC_SUSET, CONN_AUTH_AUTH,
 			gettext_noop("Allows a role to be given an already-hashed password."),
-			gettext_noop("A pre-hashed password cannot be inspected, so no password policy "
-						 "can be enforced while this is on.")
+			gettext_noop("Even when yb_allow_prehashed_passwords is on, a pre-hashed password "
+						 "is refused when a role with a password reuse policy changes its "
+						 "own password, because it cannot be compared with that role's "
+						 "previous passwords.")
 		},
 		&yb_allow_prehashed_passwords,
 		true,
@@ -4347,7 +4365,7 @@ static struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_enable_listen_notify,
-		false,
+		true,
 		NULL, NULL, NULL
 	},
 
@@ -4359,6 +4377,32 @@ static struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_test_fatal_after_notifs_queue_write,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"yb_test_notifs_poller_error_holding_queue_lock", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("When true, the notifications poller raises an ERROR "
+						 "while holding NotifyQueueLock, before writing to the "
+						 "async queue."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_test_notifs_poller_error_holding_queue_lock,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"yb_test_notifs_poller_error_before_init", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("When true, the notifications poller raises an ERROR "
+						 "before it initializes, so it exits and is restarted "
+						 "without reporting an init status."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_test_notifs_poller_error_before_init,
 		false,
 		NULL, NULL, NULL
 	},
@@ -4398,6 +4442,62 @@ static struct config_bool ConfigureNamesBool[] =
 		&yb_conn_mgr_replication_origin_permanent_sticky,
 		false,
 		NULL, yb_assign_conn_mgr_replication_origin_permanent_sticky, NULL
+	},
+
+	{
+		{"yb_conn_mgr_prepare_permanent_sticky", PGC_SIGHUP, CUSTOM_OPTIONS,
+			gettext_noop("Keeps a Connection Manager connection that creates a "
+						 "SQL PREPARE statement sticky until disconnect instead of "
+						 "unsticking it once all such statements are deallocated."),
+			gettext_noop("Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions "
+						 "gflag."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_conn_mgr_prepare_permanent_sticky,
+		false,
+		NULL, yb_assign_conn_mgr_prepare_permanent_sticky, NULL
+	},
+
+	{
+		{"yb_conn_mgr_listen_permanent_sticky", PGC_SIGHUP, CUSTOM_OPTIONS,
+			gettext_noop("Keeps a Connection Manager connection that listens on a "
+						 "channel sticky until disconnect instead of unsticking it "
+						 "once it stops listening."),
+			gettext_noop("Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions "
+						 "gflag."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_conn_mgr_listen_permanent_sticky,
+		false,
+		NULL, yb_assign_conn_mgr_listen_permanent_sticky, NULL
+	},
+
+	{
+		{"yb_conn_mgr_cursor_permanent_sticky", PGC_SIGHUP, CUSTOM_OPTIONS,
+			gettext_noop("Keeps a Connection Manager connection that declares a "
+						 "WITH HOLD cursor sticky until disconnect instead of "
+						 "unsticking it once all such cursors are closed."),
+			gettext_noop("Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions "
+						 "gflag."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_conn_mgr_cursor_permanent_sticky,
+		false,
+		NULL, yb_assign_conn_mgr_cursor_permanent_sticky, NULL
+	},
+
+	{
+		{"yb_conn_mgr_advisory_lock_permanent_sticky", PGC_SIGHUP, CUSTOM_OPTIONS,
+			gettext_noop("Keeps a Connection Manager connection that acquires a "
+						 "session-level advisory lock sticky until disconnect "
+						 "instead of unsticking it once all such locks are released."),
+			gettext_noop("Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions "
+						 "gflag."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_conn_mgr_advisory_lock_permanent_sticky,
+		false,
+		NULL, yb_assign_conn_mgr_advisory_lock_permanent_sticky, NULL
 	},
 
 	{
@@ -4506,12 +4606,16 @@ static struct config_int ConfigureNamesInt[] =
 	{
 		{"yb_test_fail_next_ddl", PGC_SUSET, DEVELOPER_OPTIONS,
 			gettext_noop("When set to non-zero, the next DDL will fail: "
-						 "1=ERROR, 2=FATAL, 3=PANIC, 4=crash, 5=conflict."),
+						 "1=ERROR, 2=FATAL, 3=PANIC, 4=crash, 5=conflict, "
+						 "6=deadlock, 7=conflict and 8=deadlock at the "
+						 "commit RPC of a transaction with DDL state, "
+						 "which needs transactional DDL (they stay set "
+						 "until one commits)."),
 			NULL,
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_test_fail_next_ddl,
-		0, 0, 5,
+		0, 0, 8,
 		NULL, NULL, NULL
 	},
 	{
@@ -4749,6 +4853,19 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_notifications_poller_no_progress_timeout_ms", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("Time in milliseconds without progress after which a"
+						 " notifications poller error terminates the node's"
+						 " listening sessions instead of restarting the poller."),
+			gettext_noop("0 terminates them on the first error."),
+			GUC_UNIT_MS
+		},
+		&yb_notifications_poller_no_progress_timeout_ms,
+		300000, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_reorderbuffer_max_memory_kb", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Maximum reorder buffer memory in kilobytes before logical "
 						 "replication changes are streamed or spilled to disk."),
@@ -4790,6 +4907,16 @@ static struct config_int ConfigureNamesInt[] =
 			NULL
 		},
 		&ysql_conn_mgr_sticky_object_count,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"ysql_conn_mgr_sticky_lock_count", PGC_INTERNAL, CUSTOM_OPTIONS,
+			gettext_noop("Shows the count of session-level advisory locks held by this session that require a sticky connection."),
+			NULL
+		},
+		&yb_ysql_conn_mgr_sticky_lock_count,
 		0, 0, INT_MAX,
 		NULL, NULL, NULL
 	},
@@ -6311,8 +6438,8 @@ static struct config_int ConfigureNamesInt[] =
 		{"yb_update_num_cols_to_compare", PGC_USERSET, CUSTOM_OPTIONS,
 			gettext_noop("Maximum number of columns whose data is to be"
 						 " compared while seeking to optimize updates."
-						 " If set to 0, all applicable columns in the table"
-						 " will be compared."),
+						 " If set to 0, the update optimization is"
+						 " disabled."),
 			NULL
 		},
 		&yb_update_optimization_options.num_cols_to_compare,
@@ -7364,6 +7491,13 @@ static struct config_string ConfigureNamesString[] =
 		{"default_tablespace", PGC_USERSET, CLIENT_CONN_STATEMENT,
 			gettext_noop("Sets the default tablespace to create tables and indexes in."),
 			gettext_noop("An empty string selects the database's default tablespace."),
+			/*
+			 * YB: ConnMgr can't replay this safely since the check hook looks
+			 * up the name again. The tablespace might have been dropped
+			 * between the SET and the replay, making the replay fail. So,
+			 * setting this GUC makes the connection sticky.
+			 */
+			GUC_YB_CONN_MGR_STICKY |
 			GUC_IS_NAME
 		},
 		&default_tablespace,
@@ -7375,6 +7509,13 @@ static struct config_string ConfigureNamesString[] =
 		{"temp_tablespaces", PGC_USERSET, CLIENT_CONN_STATEMENT,
 			gettext_noop("Sets the tablespace(s) to use for temporary tables and sort files."),
 			NULL,
+			/*
+			 * YB: The check hook resolves the names to tablespace OIDs, so a
+			 * ConnMgr replay after a DROP or RENAME TABLESPACE would resolve
+			 * them differently. So, setting this GUC makes the connection
+			 * sticky.
+			 */
+			GUC_YB_CONN_MGR_STICKY |
 			GUC_LIST_INPUT | GUC_LIST_QUOTE
 		},
 		&temp_tablespaces,
@@ -8655,7 +8796,12 @@ static struct config_enum ConfigureNamesEnum[] =
 						 " (c) deferred: Defers read point. Higher latency but read-after-commit-visibility"
 						 " guarantee is maintained."
 			),
-			0
+			/*
+			 * ConnMgr can't replay this since the check hook rejects it
+			 * inside a transaction block, so setting it makes the connection
+			 * sticky.
+			 */
+			GUC_YB_CONN_MGR_STICKY
 		},
 		&yb_read_after_commit_visibility,
 		YB_STRICT_READ_AFTER_COMMIT_VISIBILITY,
@@ -18208,8 +18354,9 @@ check_yb_allow_prehashed_passwords(bool *newVal, void **extra, GucSource source)
 	/*
 	 * ysql_pg_conf_csv is applied in file order, as PGC_S_FILE and the other
 	 * sources below PGC_S_CLIENT. Rejecting a conflicting pair there keeps the
-	 * postmaster from starting. CREATE and ALTER ROLE still refuse it, as do
-	 * SET and the ALTER ROLE validation pass.
+	 * postmaster from starting. SET and the ALTER ROLE validation pass still
+	 * refuse it; where both end up on anyway, ALTER ROLE refuses a role's own
+	 * pre-hashed password.
 	 */
 	if (*newVal &&
 		source >= PGC_S_CLIENT &&
@@ -18278,7 +18425,7 @@ yb_password_policy_source_allowed(GucSource source)
  * Mutual exclusion with yb_allow_prehashed_passwords is enforced on the
  * ALTER ROLE validation pass. A conflicting value in the configuration file
  * is not rejected here, so it cannot keep a backend from starting;
- * CREATE/ALTER ROLE still refuses the combination.
+ * ALTER ROLE then refuses a role's own pre-hashed password.
  */
 static bool
 check_yb_password_reuse(int *newVal, void **extra, GucSource source)
@@ -18306,6 +18453,10 @@ check_yb_password_reuse(int *newVal, void **extra, GucSource source)
  *
  * Do not allow users to set yb_read_after_commit_visibility
  * from within a txn block.
+ *
+ * ConnMgr can't replay a GUC that uses this hook, since the replay runs
+ * inside a transaction block. Such a GUC must also be marked
+ * GUC_YB_CONN_MGR_STICKY.
  */
 static bool
 yb_check_no_txn(int *newVal, void **extra, GucSource source)
@@ -18314,17 +18465,6 @@ yb_check_no_txn(int *newVal, void **extra, GucSource source)
 	{
 		GUC_check_errdetail("Cannot be set within a txn block.");
 		return false;
-	}
-
-	/*
-	 * If YSQL Connection Manager is enabled, make the connection sticky
-	 * for any variables that can only be set outside the context of an
-	 * explicit transaction block.
-	 */
-	if (YbIsClientYsqlConnMgr())
-	{
-		elog(LOG, "Making connection sticky for non-transactional GUC variable");
-		yb_ysql_conn_mgr_sticky_guc = true;
 	}
 	return true;
 }
@@ -18543,6 +18683,39 @@ yb_assign_conn_mgr_replication_origin_permanent_sticky(bool newval, void *extra)
 {
 	if (newval && YbHasReplicationOriginSetup())
 		yb_ysql_conn_mgr_sticky_replication_origin = true;
+}
+
+static void
+yb_assign_conn_mgr_prepare_permanent_sticky(bool newval, void *extra)
+{
+	if (newval && YbHasSqlPreparedStatement())
+		yb_ysql_conn_mgr_sticky_prepare = true;
+}
+
+static void
+yb_assign_conn_mgr_listen_permanent_sticky(bool newval, void *extra)
+{
+	if (newval && YbIsListening())
+		yb_ysql_conn_mgr_sticky_listen = true;
+}
+
+static void
+yb_assign_conn_mgr_cursor_permanent_sticky(bool newval, void *extra)
+{
+	if (newval && YbHasHoldablePortal())
+		yb_ysql_conn_mgr_sticky_cursor = true;
+}
+
+/*
+ * If advisory locks are held when this GUC is set to true, make the connection
+ * permanently sticky here. This ensures that the connection stays sticky even
+ * after the GUC is set to false
+ */
+static void
+yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval, void *extra)
+{
+	if (newval && yb_ysql_conn_mgr_sticky_lock_count > 0)
+		yb_ysql_conn_mgr_sticky_locks = true;
 }
 
 static bool

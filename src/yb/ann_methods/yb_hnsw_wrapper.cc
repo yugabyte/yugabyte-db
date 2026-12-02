@@ -95,7 +95,9 @@ class YbHnswIndex :
         YbHnswIndex<Vector, DistanceResult>, Vector, DistanceResult>;
 
   template <class... Args>
-  explicit YbHnswIndex(Args&&... args) : index_(std::forward<Args>(args)...) {}
+  // Only mutable indexes take deletions, so this one tracks none.
+  explicit YbHnswIndex(Args&&... args)
+      : Base(/* mem_tracker= */ MemTrackerPtr()), index_(std::forward<Args>(args)...) {}
 
   ~YbHnswIndex() {
     while (auto* context = search_contexts_.Pop()) {
@@ -107,14 +109,14 @@ class YbHnswIndex :
       const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
       const vector_index::VectorPayloadMap* payloads) {
     VLOG_WITH_FUNC(3) << "index: " << index.size() << ", path: " << path;
-    return index_.Import(index, path, payloads);
+    return index_.Import(index, path, payloads, /* deletions= */ {});
   }
 
   Status Import(
       const hnsw::HnswlibIndex<DistanceResult>& index, const std::string& path,
       const vector_index::VectorPayloadMap* payloads) {
     VLOG_WITH_FUNC(3) << "index: " << index.cur_element_count << ", path: " << path;
-    return index_.Import(index, path, payloads);
+    return index_.Import(index, path, payloads, /* deletions= */ {});
   }
 
   std::unique_ptr<vector_index::VectorIndexIterator<Vector>> CreateIterator() const override {
@@ -161,8 +163,6 @@ class YbHnswIndex :
 
   Result<std::vector<vector_index::VectorWithDistance<DistanceResult>>> DoSearch(
       const Vector& query_vector, const vector_index::SearchOptions& options) const {
-    SCHECK(options.tenant.empty() || index_.header().num_tenant_directory_blocks, InvalidArgument,
-           "Tenant search of a vector index without tenants");
     auto* context = search_contexts_.Pop();
     if (!context) {
       context = new SearchContextHolder;
