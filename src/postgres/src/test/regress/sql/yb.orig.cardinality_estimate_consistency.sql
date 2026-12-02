@@ -180,10 +180,10 @@ explain (costs off)
 --
 -- extended statistics in Bitmap Table Scan.
 -- k = 5 implies s = 0 and t = 0 (rd_k_s, rd_k_t), so the scans using i_rd_k
--- should have the Estimated Nexts and the Estimated Table Roundtrips of
--- k = 5 alone, with a Filter as well.  With the partial index i_rd_k_part,
--- the Estimated Nexts should be the rows of the Bitmap Index Scan, and a
--- Storage Filter on t should not change the estimates.
+-- should have the Estimated Nexts And Prevs and the Estimated Table Roundtrips
+-- of k = 5 alone, with a Filter as well.  With the partial index i_rd_k_part,
+-- the Estimated Nexts And Prevs should be the rows of the Bitmap Index Scan,
+-- and a Storage Filter on t should not change the estimates.
 --
 drop function if exists explain_analyze_debug_json cascade;
 drop function if exists non_pushable cascade;
@@ -222,7 +222,7 @@ select
   bts->'Storage Filter' bmts_filter,
   bts->'Filter' bmts_local_filter,
   bts->'Plans'->0->'Plan Rows' bmis_rows,
-  bts->'Estimated Nexts' est_nexts,
+  bts->'Estimated Nexts And Prevs' est_nexts,
   bts->'Estimated Table Roundtrips' est_table_roundtrips
 from
   (values
