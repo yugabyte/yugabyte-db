@@ -242,7 +242,9 @@ Status TxnAlreadyReleasedStatus(const TransactionId& txn_id) {
 // How long to reject acquires for a txn after a release that doesn't carry the txn's latest
 // acquire deadline. A global acquire's deadline is at most the session host's default rpc timeout
 // (YsqlClientReadWriteTimeoutMs plus pggate's pg_client_extra_timeout_ms), so this uses the
-// master's value of the same flags plus a buffer that covers the extra timeout.
+// master's value of the same flags plus a buffer that covers the extra timeout. A session whose
+// lock_timeout exceeds the default, with no lower statement_timeout, sends longer deadlines; for
+// such a txn, an acquire arriving after the record is dropped isn't rejected.
 MonoDelta FallbackRejectAcquiresDuration() {
   constexpr auto kAcquireDeadlineBuffer = 60s;
   return std::max(
@@ -1170,16 +1172,20 @@ Status ObjectLockInfoManager::Impl::AddToInProgress(
         : clock_->Now().AddDelta(FallbackRejectAcquiresDuration());
     auto& released_txns = *lock.mutable_data()->pb.mutable_released_txns();
     auto it = released_txns.find(txn_id_str);
-    // A record CleanupReleasedTxns would drop right away isn't needed: acquires for the txn are
-    // rejected by their ignore_after_hybrid_time, or by the lease check.
-    const bool expired = reject_until < clock_->Now() ||
-                         req.lease_epoch() < lock->pb.lease_info().lease_epoch();
-    // Only the first launch of a request writes the record. A relaunch would rewrite it on every
-    // poll while the release is deferred, and for a fallback release would also move the window,
-    // which counts from the original release.
-    if (!expired && is_new_request &&
-        (it == released_txns.end() ||
-         it->second.reject_acquires_until_ht() < reject_until.ToUint64())) {
+    // No record past its deadline, where acquires for the txn are rejected by their
+    // ignore_after_hybrid_time. No record once the txn's lease epoch is no longer live either:
+    // UnlockObject doesn't defer such a release, so an acquire rejected after its local grant would
+    // leave that grant behind. Without a record, the acquire is persisted, its fanout fails on the
+    // requestor's lease, and the lease expiry cleanup releases it.
+    const auto& lease_info = lock->pb.lease_info();
+    const bool skip_record =
+        reject_until < clock_->Now() ||
+        !(lease_info.live_lease() && lease_info.lease_epoch() == req.lease_epoch());
+    // Only the first launch of a request writes the record, and an existing record is never
+    // extended: no acquire of the txn starts after the first record, so no later release can need a
+    // later deadline. A relaunch would otherwise rewrite it on every poll while the release is
+    // deferred, and move a fallback record's window.
+    if (!skip_record && is_new_request && it == released_txns.end()) {
       auto& record = released_txns[txn_id_str];
       record.set_reject_acquires_until_ht(reject_until.ToUint64());
       record.set_lease_epoch(req.lease_epoch());
