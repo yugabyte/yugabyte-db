@@ -12,8 +12,11 @@ on:
       - '.git/**'
       - '.github/**'
       - '.gitignore'
+      - '.lint'
       - 'architecture/**'
-      - 'arcanist/**'
+      - 'arcanist_util/**'
+      - build-support/lint.py
+      - build-support/lint.sh
       - CONTRIBUTORS.md
       - 'cloud/**'
       - code_style
