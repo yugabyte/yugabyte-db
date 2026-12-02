@@ -1693,12 +1693,6 @@ void WriteQuery::PgsqlExecuteDone(const Status& status) {
     return;
   }
 
-  auto mark_status = MaybeMarkRaftIndexWriteIdBatch();
-  if (!mark_status.ok()) {
-    StartSynchronization(std::move(self_), mark_status);
-    return;
-  }
-
   for (auto& doc_op : doc_ops_) {
     // We'll need to return the number of rows inserted, updated, or deleted by each operation.
     std::unique_ptr<docdb::PgsqlWriteOperation> pgsql_write_op(
@@ -1707,40 +1701,6 @@ void WriteQuery::PgsqlExecuteDone(const Status& status) {
   }
 
   StartSynchronization(std::move(self_), Status::OK());
-}
-
-// SKIP_ALL backfill writes run no uniqueness checks, so distinct candidates that share one
-// unique-index key at the fixed backfill hybrid time must remain distinct physical versions:
-// mark the batch so every replica derives the storage write ID from the Raft operation index
-// (see KeyValueWriteBatchPB.use_raft_index_for_write_id). Fail closed on any SKIP_ALL write
-// that cannot be marked -- writing it unmarked would let colliding candidates silently
-// overwrite each other, which is the exact evidence loss deferred verification depends on
-// preventing.
-Status WriteQuery::MaybeMarkRaftIndexWriteIdBatch() {
-  const auto& pgsql_batch = client_request_->pgsql_write_batch();
-  const auto skip_all = [](const auto& pgsql_request) {
-    return pgsql_request.unique_index_backfill_mode() ==
-           UniqueIndexBackfillMode::UNIQUE_INDEX_BACKFILL_SKIP_ALL;
-  };
-  if (std::none_of(pgsql_batch.begin(), pgsql_batch.end(), skip_all)) {
-    return Status::OK();
-  }
-
-  const auto eligible =
-      request().has_external_hybrid_time() &&
-      !request().write_batch().has_transaction() &&
-      client_request_->write_batch().write_pairs().empty() &&
-      std::all_of(pgsql_batch.begin(), pgsql_batch.end(), [&](const auto& pgsql_request) {
-        return skip_all(pgsql_request) && pgsql_request.is_backfill() &&
-               pgsql_request.stmt_type() == PgsqlWriteRequestPB::PGSQL_INSERT;
-      });
-  SCHECK(
-      eligible, IllegalState,
-      "A SKIP_ALL unique-index backfill write must be a non-transactional, all-backfill "
-      "insert batch at a fixed hybrid time");
-
-  request().mutable_write_batch()->set_use_raft_index_for_write_id(true);
-  return Status::OK();
 }
 
 void WriteQuery::SimpleExecuteDone(const Status& status) {
