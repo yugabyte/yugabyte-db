@@ -2136,6 +2136,8 @@ public class KubernetesUtil {
     }
   }
 
+  // Currently it clears only the root level specs.
+  // Any AZ/Region level specs survive, but are ignored by EditKubernetesUniverse tasks anyway.
   public static void clearK8sNodeResourceSpec(UserIntent userIntent, ServerType serverType) {
     Util.providerInitializerForExistingIntent(userIntent, Util.getSingleProviderUUID(userIntent))
         .setNodeResourceSpec(null, serverType);
