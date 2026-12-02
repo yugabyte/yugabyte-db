@@ -3619,7 +3619,8 @@ const std::optional<CloneSourceInfo>& RaftConsensus::clone_source_info() const {
 OpId RaftConsensus::GetPendingConfigOpId() const {
   auto lock = state_->LockForRead();
   // The log's pending config op can be older than the RBS one, when the RBS source is a follower
-  // that doesn't know its op is committed. The larger one is pending if either is.
+  // that doesn't know its op is committed. A leader doesn't append a config op while another config
+  // op is pending, so the larger op is pending if either is.
   return std::max(
       state_->GetPendingConfigOpIdUnlocked(), state_->GetPendingConfigOpIdFromRbsUnlocked());
 }
