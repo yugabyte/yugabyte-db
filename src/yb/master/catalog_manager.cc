@@ -13403,7 +13403,7 @@ Status CatalogManager::SendCreateTabletRequests(
                  tablet->table(), tablet->table()->LockForRead(), /*check_schema=*/true,
                  stream->IsTablesWithoutPrimaryKeyAllowed(),
                  stream->DetectPublicationChangesImplicitly()) &&
-             CDCSDKStreamTakesNewTable(*stream, *tablet->table(), nullptr))) {
+             CDCSDKStreamTakesNewTable(*stream, *tablet->table()))) {
           can_set_cdc_sdk_retention_barriers = true;
           break;
         }

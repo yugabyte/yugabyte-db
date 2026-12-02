@@ -1782,18 +1782,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   using TableStreamIdsMap = std::unordered_map<TableId, std::list<CDCStreamInfoPtr>>;
 
-  // What WillCDCSDKStreamAcceptTable needs from a stream. A caller that tests many tables against
-  // one stream builds it once with GetCDCSDKStreamTableInfo instead of recomputing it per table.
-  struct CDCSDKStreamTableInfo {
-    std::unordered_set<TableId> table_ids;
-    std::optional<std::unordered_set<uint32_t>> pg_table_oids;
-  };
-
-  // Returns true if the CDC bg thread would add 'table' to 'stream_info'. 'stream_table_info', if
-  // given, is GetCDCSDKStreamTableInfo of 'stream_info'; when null it is computed here.
+  // Returns true if the CDC bg thread would add 'table' to 'stream_info'. For a stream bound to a
+  // publication with a table list, a caller that tests many tables against it passes
+  // 'stream_pg_table_oids' (GetPgTableOidsOfCDCSDKStreamTables of its tables) so it is built once;
+  // otherwise it is null.
   bool WillCDCSDKStreamAcceptTable(
       const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
-      const CDCSDKStreamTableInfo* stream_table_info) const
+      const std::unordered_set<uint32_t>* stream_pg_table_oids) const
       REQUIRES_SHARED(mutex_);
 
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
@@ -1847,14 +1842,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
   // publication with a table list takes it only if it is a rewrite of one of its tables.
-  // 'stream_table_info' is as in WillCDCSDKStreamAcceptTable.
-  bool CDCSDKStreamTakesNewTable(
-      const CDCStreamInfo& stream, const TableInfo& table,
-      const CDCSDKStreamTableInfo* stream_table_info) const
-      REQUIRES_SHARED(mutex_);
-
-  // Returns the per-stream data that WillCDCSDKStreamAcceptTable checks every table against.
-  CDCSDKStreamTableInfo GetCDCSDKStreamTableInfo(const CDCStreamInfo& stream) const
+  bool CDCSDKStreamTakesNewTable(const CDCStreamInfo& stream, const TableInfo& table) const
       REQUIRES_SHARED(mutex_);
 
   // Whether 'table' is a rewrite of one of the tables of a CDCSDK stream, whose tables have the PG
@@ -3488,9 +3476,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_set<xrepl::StreamId> GetCDCSDKStreamsForTable(const TableId& table_id) const
       REQUIRES_SHARED(mutex_);
 
-  // The unprocessed streams of 'table_id': streams that would pick it up once the CDC bg thread
-  // registers it. Empty unless the table is in the unprocessed map.
-  std::unordered_set<xrepl::StreamId> GetCDCSDKUnprocessedStreamsForTable(
+  // Whether 'table_id' is in the unprocessed map and some stream would pick it up once the CDC bg
+  // thread registers it.
+  bool CanUnprocessedTableBePartOfCDCSDK(
       const TableId& table_id, RequireLogicalReplication require_logical_replication) const
       REQUIRES_SHARED(mutex_);
 
