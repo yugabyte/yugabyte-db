@@ -13,7 +13,7 @@
 """Tests for src/lint/upstream_file.py's fetch_url: which failures it tries again, and how long
 it waits.
 
-Run with `python3 -m pytest src/lint/tests/`.  Not wired into CI yet (#38807).
+Run with `python3 -m pytest src/lint/tests/`.
 """
 
 import email.message

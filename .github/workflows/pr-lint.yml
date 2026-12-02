@@ -40,12 +40,14 @@ jobs:
               set -x
               if [[ -n "${{ github.base_ref }}" ]]; then
                 git fetch origin ${{ github.base_ref }}
-                ./build-support/lint.py --rev origin/${{ github.base_ref }}
+                lint_status=0
+                ./build-support/lint.py --rev origin/${{ github.base_ref }} || lint_status=$?
                 # Run the tests of the lint tooling when the PR changes the tooling or how it runs.
                 if ! git diff --quiet origin/${{ github.base_ref }}...HEAD -- \
                     src/lint build-support/lint.py .arclint .github/workflows/pr-lint.yml; then
-                  python3 -m pytest -p no:cacheprovider src/lint/tests/
+                  python3 -m pytest src/lint/tests/
                 fi
+                exit "$lint_status"
               else
                 echo No base reference to compare
                 exit 1
