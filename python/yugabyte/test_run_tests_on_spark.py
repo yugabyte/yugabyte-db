@@ -2308,8 +2308,7 @@ def test_a_packed_job_has_one_task_per_pack(
         [td.descriptor_str for td in tests]]
 
 
-# The worker archive through object storage (YB_SPARK_ARCHIVE_GCS_PREFIX,
-# YB_SPARK_ARCHIVE_S3_PREFIX).
+# The worker archive through object storage (--archive_storage_prefix).
 
 ARCHIVE_SHA = 'ab' * 32
 
