@@ -97,8 +97,8 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
   }
 
   /**
-   * If the file's errors may hide its value, setting the password of a role without a setting of
-   * its own fails and writes nothing, instead of using a value the file may not hold.
+   * If the file has any error, setting the password of a role without a setting of its own fails
+   * and writes nothing, instead of using a value the file may not hold.
    */
   @Test
   public void testConfigFileError() throws Exception {
@@ -120,13 +120,12 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
       restoreConfigFiles(saved);
     }
 
-    // The parameter's own line is invalid. The error names the parameter and its line.
+    // The parameter's own line is invalid.
     saved = rewriteConfigFiles(text -> text + "yb_password_validity = -1\n");
     try (Connection admin = getConnectionBuilder().withUser("pv_err_admin").connect();
          Statement stmt = admin.createStatement()) {
       runInvalidQuery(stmt, "ALTER ROLE pv_err_target PASSWORD 'secret2'", true,
           "could not read parameter \"yb_password_validity\"",
-          "parameter \"yb_password_validity\" in file",
           "setting could not be applied");
     } finally {
       restoreConfigFiles(saved);
@@ -138,31 +137,33 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
   }
 
   /**
-   * An invalid value for another parameter can't hide this one's line, so a file without a line for
-   * it gives the default, no expiry.
+   * An invalid value for another parameter fails it too, even when the file's yb_password_validity
+   * line is valid.
    */
   @Test
   public void testConfigFileErrorInAnotherParameter() throws Exception {
+    String before;
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE ROLE pv_other_admin LOGIN CREATEROLE");
       stmt.execute("ALTER ROLE pv_other_admin SET yb_password_validity = '10d'");
-      stmt.execute("CREATE ROLE pv_other_target LOGIN");
+      stmt.execute("CREATE ROLE pv_other_target LOGIN PASSWORD 'secret'");
+      before = passwordAndExpiry(stmt, "pv_other_target");
     }
 
-    // Drop the file's yb_password_validity line, and name a tablespace that doesn't exist: the
-    // server starts with it, but the check inside a transaction rejects it.
+    // Name a tablespace that doesn't exist: the server starts with it, but the check inside a
+    // transaction rejects it.
     Map<Path, byte[]> saved = rewriteConfigFiles(text ->
-        text.replaceAll("(?m)^yb_password_validity.*\n", "")
-            + "default_tablespace = 'pv_no_such_tablespace'\n");
+        text + "default_tablespace = 'pv_no_such_tablespace'\n");
     try (Connection admin = getConnectionBuilder().withUser("pv_other_admin").connect();
          Statement stmt = admin.createStatement()) {
-      stmt.execute("ALTER ROLE pv_other_target PASSWORD 'secret'");
+      runInvalidQuery(stmt, "ALTER ROLE pv_other_target PASSWORD 'secret2'",
+          "could not read parameter \"yb_password_validity\"");
     } finally {
       restoreConfigFiles(saved);
     }
 
     try (Statement stmt = connection.createStatement()) {
-      assertEquals("none", expiry(stmt, "pv_other_target"));
+      assertEquals(before, passwordAndExpiry(stmt, "pv_other_target"));
     }
   }
 

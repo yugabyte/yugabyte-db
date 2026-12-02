@@ -120,24 +120,30 @@ yb_scan_db_role_setting(Relation settings, Oid roleid, const char *name,
 }
 
 /*
- * Given roleid, a setting name, flags (the setting's unit, e.g.
- * GUC_UNIT_MIN), and this session's value of the setting, return the role's
- * value of that integer setting.
+ * Given roleid and the name of an integer setting, return the role's value
+ * of that setting.
  * Check these in order, and return the first one that is set:
  * 1. the role's own value (ALTER ROLE <role> SET)
  * 2. the value for all roles (ALTER ROLE ALL SET)
  * 3. the value in ysql_pg.conf
  * 4. the default value
- *
- * E.g. after ALTER ROLE app_user SET yb_password_validity = '20d',
- * yb_role_setting(app_user's OID, "yb_password_validity", GUC_UNIT_MIN,
- * yb_password_validity) returns 28800 (20 days in minutes).
  */
 static int
-yb_role_setting(Oid roleid, const char *name, int flags, int session_value)
+yb_role_setting(Oid roleid, const char *name)
 {
-	Relation	settings = table_open(DbRoleSettingRelationId, AccessShareLock);
+	int			flags = GetConfigOptionFlags(name, false);
+	int			session_value;
+	Relation	settings;
 	int			result;
+
+	(void) parse_int(GetConfigOption(name, false, false), &session_value,
+					 flags, NULL);
+
+	/* This session's value was loaded for the role that logged in. */
+	if (roleid == GetAuthenticatedUserId())
+		return session_value;
+
+	settings = table_open(DbRoleSettingRelationId, AccessShareLock);
 
 	/* Check the role's specific settings */
 	if (OidIsValid(roleid) &&
@@ -175,21 +181,8 @@ yb_role_setting(Oid roleid, const char *name, int flags, int session_value)
 static void
 yb_role_reuse_windows(Oid roleid, int *reuse_max, int *reuse_time_mins)
 {
-	/* This session's values were loaded for the role that logged in. */
-	if (roleid == GetAuthenticatedUserId())
-	{
-		*reuse_max = yb_password_reuse_history;
-		*reuse_time_mins = yb_password_reuse_interval;
-	}
-	else
-	{
-		*reuse_max = yb_role_setting(roleid, "yb_password_reuse_history", 0,
-									 yb_password_reuse_history);
-		*reuse_time_mins = yb_role_setting(roleid,
-										   "yb_password_reuse_interval",
-										   GUC_UNIT_MIN,
-										   yb_password_reuse_interval);
-	}
+	*reuse_max = yb_role_setting(roleid, "yb_password_reuse_history");
+	*reuse_time_mins = yb_role_setting(roleid, "yb_password_reuse_interval");
 }
 
 /*
@@ -207,12 +200,7 @@ YbComputePasswordValidUntil(Oid roleid, bool has_valid_until_clause,
 	if (has_valid_until_clause)
 		return false;
 
-	/* This session's value was loaded for the role that logged in. */
-	if (roleid == GetAuthenticatedUserId())
-		validity = yb_password_validity;
-	else
-		validity = yb_role_setting(roleid, "yb_password_validity",
-								   GUC_UNIT_MIN, yb_password_validity);
+	validity = yb_role_setting(roleid, "yb_password_validity");
 	if (validity == 0)
 		return false;
 

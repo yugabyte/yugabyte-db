@@ -211,8 +211,7 @@ YbValidateConfigFile(const char *config_file)
 /*
  * Given the name of an integer parameter, return its value in ysql_pg.conf,
  * read the way the pg_file_settings view reads it, or its default if the file
- * does not set it.  If the file's errors may hide the value, error out rather
- * than guess.
+ * does not set it.  Error out if the file has any error.
  */
 int
 YbGetConfigFileIntValue(const char *name)
@@ -221,9 +220,6 @@ YbGetConfigFileIntValue(const char *name)
 	struct config_int *conf = (struct config_int *) record;
 	ConfigVariable *head;
 	ConfigVariable *item;
-	StringInfoData errbuf;
-	bool		any_applied = false;
-	bool		invalid = false;
 	int			result;
 
 	Assert(record->vartype == PGC_INT);
@@ -232,45 +228,19 @@ YbGetConfigFileIntValue(const char *name)
 	/* Log the file's errors, with their line numbers. */
 	head = ProcessConfigFileInternal(NULL /* yb_config_file */ , PGC_SIGHUP,
 									 false /* applySettings */ , LOG);
-	initStringInfo(&errbuf);
 	for (item = head; item; item = item->next)
 	{
-		if (item->applied)
-			any_applied = true;
 		if (item->errmsg)
-		{
-			/* Name the parameter and the line, when the error has them. */
-			if (item->name)
-				appendStringInfo(&errbuf, "parameter \"%s\" ", item->name);
-			if (item->filename)
-				appendStringInfo(&errbuf, "in file \"%s\" line %d: ",
-								 item->filename, item->sourceline);
-			appendStringInfo(&errbuf, "%s\n", item->errmsg);
-		}
-		/* Entries that only record an error have no name. */
-		if (item->name == NULL ||
-			guc_name_compare(item->name, record->name) != 0)
-			continue;
+			ereport(ERROR,
+					(errcode(ERRCODE_CONFIG_FILE_ERROR),
+					 errmsg("could not read parameter \"%s\" from configuration file \"%s\"",
+							name, ConfigFileName),
+					 errdetail("%s", item->errmsg)));
 		/* Applied: the last entry for this name, and its value is valid. */
-		if (item->applied)
+		if (item->applied && guc_name_compare(item->name, record->name) == 0)
 			(void) parse_int(item->value, &result, record->flags, NULL);
-		else if (item->errmsg)
-			invalid = true;
 	}
 	FreeConfigVariables(head);
-
-	/*
-	 * The value may be hidden when this parameter's own line is invalid, or
-	 * when a syntax error or an unknown parameter stops the check before any
-	 * value is checked.  An invalid value for another parameter is found only
-	 * after every line is read, so it can't hide this one's line.
-	 */
-	if (invalid || (!any_applied && errbuf.len > 0))
-		ereport(ERROR,
-				(errcode(ERRCODE_CONFIG_FILE_ERROR),
-				 errmsg("could not read parameter \"%s\" from configuration file \"%s\"",
-						name, ConfigFileName),
-				 errdetail("%s", errbuf.data)));
 	return result;
 }
 
