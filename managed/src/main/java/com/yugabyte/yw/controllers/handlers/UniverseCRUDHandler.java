@@ -259,6 +259,7 @@ public class UniverseCRUDHandler {
 
     boolean samePlacement =
         PlacementInfoUtil.isSamePlacement(currentCluster.placementInfo, cluster.placementInfo);
+    boolean providersChanged = !haveSameProviderIds(cluster, currentCluster);
 
     Set<String> nonNodeChanges =
         Stream.of(
@@ -290,11 +291,12 @@ public class UniverseCRUDHandler {
                     "Kubernetes node specification is changed"),
                 // TODO: Validate reject the changes in non-editable settings for provider
                 // https://yugabyte.atlassian.net/browse/PLAT-24294
-                Map.entry(
-                    !haveSameProviderIds(cluster, currentCluster),
-                    "The list of providers is changed"),
+                Map.entry(providersChanged, "The list of providers is changed"),
+                // Map.entry evaluates eagerly: with a new provider, nodesInCluster holds nodes
+                // that currentCluster has no spec for, and isSameInstanceTypes would NPE on them.
                 Map.entry(
                     isK8s
+                        && !providersChanged
                         && !isSameInstanceTypes(
                             cluster.userIntent, currentCluster.userIntent, nodesInCluster),
                     "Kubernetes instance types are changed"),
@@ -365,12 +367,14 @@ public class UniverseCRUDHandler {
         result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.SMART_RESIZE);
       }
     } else {
-      // hasResizeChanges compares DeviceInfo strictly, while getResizeIsPossibleError ignores
-      // some device differences (e.g. null current device info) and reports NOTHING_CHANGED.
-      if (result.hasResizeChanges
-          && smartResizeRestriction != null
-          && !ResizeNodeParams.NOTHING_CHANGED.equals(smartResizeRestriction)) {
-        result.resizeRestrictions.add(smartResizeRestriction);
+      if (result.hasResizeChanges && smartResizeRestriction != null) {
+        // hasResizeChanges compares DeviceInfo strictly, while getResizeIsPossibleError ignores
+        // some device differences (e.g. null current device info) and reports NOTHING_CHANGED.
+        // Those differences still rule out an in-place resize, so name them instead.
+        result.resizeRestrictions.add(
+            ResizeNodeParams.NOTHING_CHANGED.equals(smartResizeRestriction)
+                ? ResizeNodeParams.UNSUPPORTED_DEVICE_CHANGES
+                : smartResizeRestriction);
       }
       if (!samePlacement) {
         result.resizeRestrictions.add("Placement has changed");
