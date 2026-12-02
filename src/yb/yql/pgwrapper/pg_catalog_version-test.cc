@@ -1266,7 +1266,8 @@ class PgCatalogVersionConnMgrAuthPassthroughTest
         "--ysql_pg_conf_csv=" + MaxQueryLayerRetriesConf(2) +
         ",yb_always_increment_catalog_version_on_ddl=false");
     // Widens the window in which another node has not yet heard of the new catalog version, so
-    // that a login right after the DDL lands in it unless the DDL waited it out.
+    // that a login right after a DDL run through connection manager lands in it unless the DDL
+    // waited it out.
     options->extra_tserver_flags.push_back(
         Format("--heartbeat_interval_ms=$0", kHeartbeatIntervalMs));
   }
@@ -1275,7 +1276,8 @@ class PgCatalogVersionConnMgrAuthPassthroughTest
 INSTANTIATE_TEST_CASE_P(DdlThroughConnMgr, PgCatalogVersionConnMgrAuthPassthroughTest,
                         ::testing::Bool());
 
-// A password change must reach the control backends of every node before the DDL returns.
+// A password change must reach the control backends of every node: before the DDL returns when it
+// runs through connection manager, otherwise once the other nodes heartbeat, as for any DDL.
 TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(ChangeUserPassword)) {
   const bool ddl_through_conn_mgr = GetParam();
@@ -1312,7 +1314,10 @@ TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
       "ALTER USER $0 PASSWORD '$1'", kTestUser, kNewPassword));
   ASSERT_GT(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), version_before);
 
-  // No WaitForCatalogVersionToPropagate: the DDL itself has to wait for the propagation.
+  // Through connection manager, the DDL itself has to wait for the propagation.
+  if (!ddl_through_conn_mgr) {
+    SleepFor(MonoDelta::FromMilliseconds(2 * kHeartbeatIntervalMs));
+  }
   for (int i = 0; i < kNumLogins; ++i) {
     auto status = ResultToStatus(
         connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));

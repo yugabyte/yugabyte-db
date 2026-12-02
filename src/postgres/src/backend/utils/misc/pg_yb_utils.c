@@ -3903,11 +3903,7 @@ YBCommitTransactionContainingDDL()
 			YbGetCatalogCacheVersion() == prev_local_catalog_version + 1)
 			--function_cache_generation;
 
-		bool		global_ddl_auth_may_be_stale =
-			is_global_ddl && YbConnMgrAuthMayBeStale();
-
 		if (YbIsClientYsqlConnMgr() ||
-			global_ddl_auth_may_be_stale ||
 			(YbIsYsqlConnMgrEnabled() &&
 			 YbCheckTserverResponseCacheForAuthGflags()))
 		{
@@ -3924,7 +3920,7 @@ YBCommitTransactionContainingDDL()
 			 */
 			uint64_t	target_version = YbGetNewCatalogVersion();
 
-			if (!global_ddl_auth_may_be_stale &&
+			if (!(is_global_ddl && YbConnMgrAuthMayBeStale()) &&
 				target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
 			{
 				YbWaitForSharedCatalogVersionToCatchup(target_version);
