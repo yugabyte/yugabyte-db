@@ -373,6 +373,7 @@ WalSndErrorCleanup(void)
 	ReplicationSlotCleanup();
 
 	yb_is_walsender_streaming = false;
+
 	replication_active = false;
 
 	/*
@@ -1645,9 +1646,11 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 	ReplicationSlotRelease();
 
 	if (IsYugaByteEnabled())
+	{
 		YBCDestroyVirtualWal();
+		yb_is_walsender_streaming = false;
+	}
 
-	yb_is_walsender_streaming = false;
 	replication_active = false;
 	if (got_STOPPING)
 		proc_exit(0);
