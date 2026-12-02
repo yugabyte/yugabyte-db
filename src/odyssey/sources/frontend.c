@@ -173,9 +173,9 @@ static int od_frontend_startup(od_client_t *client)
 
 	for (uint32_t startup_attempt = 0;
 	     startup_attempt < MAX_STARTUP_ATTEMPTS; startup_attempt++) {
-		msg = od_read_startup(
-			&client->io,
-			client->config_listen->client_login_timeout);
+		/* YB */
+		msg = od_read_startup(&client->io,
+				      yb_od_client_login_time_left_ms(client));
 		if (msg == NULL)
 			goto error;
 
@@ -222,8 +222,9 @@ static int od_frontend_startup(od_client_t *client)
 	/* read startup-cancel message followed after ssl
 	 * negotiation */
 	assert(client->startup.is_ssl_request);
+	/* YB */
 	msg = od_read_startup(&client->io,
-			      client->config_listen->client_login_timeout);
+			      yb_od_client_login_time_left_ms(client));
 	if (msg == NULL)
 		return -1;
 	rc = kiwi_be_read_startup(machine_msg_data(msg), machine_msg_size(msg),
