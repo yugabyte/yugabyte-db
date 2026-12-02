@@ -168,7 +168,10 @@ class VectorLSM {
   // Returns the (smallest, largest) frontiers over the in-memory state that has not been flushed
   // to disk yet (the mutable chunk and immutable chunks not yet in the manifest).
   storage::UserFrontierRange GetInMemoryFrontiers();
-  storage::FlushAbility GetFlushAbility();
+  // include_without_entries is not used yet: a mutable chunk has new data only with entries or
+  // deletions.
+  storage::FlushAbility GetFlushAbility(
+      storage::IncludeMemTableWithoutEntries include_without_entries);
 
   // Returns terminal failure without waiting for in-flight saves.
   Status GetFlushStatus() const;

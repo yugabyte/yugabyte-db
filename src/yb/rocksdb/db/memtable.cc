@@ -935,9 +935,12 @@ const yb::storage::UserFrontiers* MemTable::Frontiers() const {
   return frontiers_.get();
 }
 
-bool MemTable::HasDataToFlush() const {
+bool MemTable::HasDataToFlush(IncludeMemTableWithoutEntries include_without_entries) const {
   if (!IsEmpty()) {
     return true;
+  }
+  if (!include_without_entries) {
+    return false;
   }
   std::lock_guard l(frontiers_mutex_);
   return frontiers_ != nullptr;

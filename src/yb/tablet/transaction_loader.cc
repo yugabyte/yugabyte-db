@@ -255,7 +255,8 @@ class TransactionLoader::Executor {
     }
     if (!regular_flushed_op_id_) {
       regular_flushed_op_id_ = docdb::MaxPersistentOpIdForDb(
-          regular_db_, /* invalid_if_no_new_data= */ false);
+          regular_db_, /* invalid_if_no_new_data= */ false,
+          storage::IncludeMemTableWithoutEntries::kTrue);
     }
     if (regular_flushed_op_id_->empty()) {
       // Not expected: the file holding the state has a frontier. Without an op id the remaining

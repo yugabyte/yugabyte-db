@@ -172,6 +172,12 @@ DEFINE_UNKNOWN_int32(num_raft_ops_to_force_idle_intents_db_to_flush, 1000,
     "the last write to the intents RocksDB "
     "is greater than this value, the intents RocksDB would be requested to flush.");
 
+DEFINE_RUNTIME_int32(force_idle_intents_db_flush_sec, 600,
+    "When the intents RocksDB gets no writes for this many seconds, it is requested to flush, so "
+    "that it does not hold WAL GC on a tablet with few writes. "
+    "0 disables it.");
+TAG_FLAG(force_idle_intents_db_flush_sec, advanced);
+
 DEFINE_RUNTIME_bool(delete_intents_sst_files, true,
     "Delete whole intents .SST files when possible.");
 
@@ -1209,7 +1215,9 @@ Result<bool> Tablet::IntentsDbFlushFilter(
 
   bool initial = state->flush_ability.empty();
   if (initial) {
-    state->flush_ability.push_back(regular_db_->GetFlushAbility());
+    // Frontiers alone, e.g. of applies that only took row locks, do not bound the intents flush.
+    state->flush_ability.push_back(
+        regular_db_->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kFalse));
     if (state->vector_indexes) {
       for (const auto& index : *state->vector_indexes) {
         state->flush_ability.push_back(index->GetFlushAbility());
@@ -5083,8 +5091,12 @@ Result<DocDbPersistentState> Tablet::GetPersistentState(bool invalid_if_no_new_d
   RETURN_NOT_OK(scoped_read_operation);
 
   DocDbPersistentState result;
-  result.regular = docdb::MaxPersistentOpIdForDb(regular_db_.get(), invalid_if_no_new_data);
-  result.intents = docdb::MaxPersistentOpIdForDb(intents_db_.get(), invalid_if_no_new_data);
+  // Frontiers alone, e.g. of applies that only took row locks, need no WAL kept for the regular DB.
+  // Otherwise WAL would grow on a tablet with only such applies, since nothing flushes them.
+  result.regular = docdb::MaxPersistentOpIdForDb(
+      regular_db_.get(), invalid_if_no_new_data, storage::IncludeMemTableWithoutEntries::kFalse);
+  result.intents = docdb::MaxPersistentOpIdForDb(
+      intents_db_.get(), invalid_if_no_new_data, storage::IncludeMemTableWithoutEntries::kTrue);
   vector_indexes_->FillPersistentStates(result.vector_indexes, invalid_if_no_new_data);
   return result;
 }
@@ -5174,23 +5186,32 @@ void Tablet::FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id) 
                         intents_db_.get(), storage::UpdateUserValueType::kLargest,
                         rocksdb::IncludeMemTableWithoutEntries::kTrue)
                   : nullptr;
-  if (intents_frontier) {
-    auto index_delta =
-        lastest_log_entry_op_id.index -
-        down_cast<docdb::ConsensusFrontier*>(intents_frontier.get())->op_id().index;
-    if (index_delta > FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) {
-      auto intents_flush_ability = intents_db_->GetFlushAbility();
-      if (intents_flush_ability == rocksdb::FlushAbility::kHasNewData) {
-        LOG_WITH_PREFIX(INFO)
-            << "Force flushing intents DB since it was not flushed for " << index_delta
-            << " operations, while only "
-            << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush << " is allowed";
-        rocksdb::FlushOptions options(rocksdb::FlushReason::kIdleIntents);
-        options.wait = false;
-        WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
-      }
-    }
+  if (!intents_frontier) {
+    return;
   }
+  auto op_id = down_cast<const docdb::ConsensusFrontier&>(*intents_frontier).op_id();
+  auto index_delta = lastest_log_entry_op_id.index - op_id.index;
+  auto max_idle = MonoDelta::FromSeconds(FLAGS_force_idle_intents_db_flush_sec);
+  auto now = CoarseMonoClock::Now();
+  MonoDelta idle;
+  {
+    std::lock_guard lock(intents_idle_mutex_);
+    if (intents_idle_.op_id != op_id) {
+      intents_idle_ = {.op_id = op_id, .since = now};
+    }
+    idle = now - intents_idle_.since;
+  }
+  if (index_delta <= FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush &&
+      (max_idle <= MonoDelta::kZero || idle <= max_idle)) {
+    return;
+  }
+  LOG_WITH_PREFIX(INFO)
+      << "Force flushing idle intents DB, its last write is " << index_delta
+      << " operations behind and unchanged for " << idle << ", while the limits are "
+      << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush << " operations and " << max_idle;
+  rocksdb::FlushOptions options(rocksdb::FlushReason::kIdleIntents);
+  options.wait = false;
+  WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
 }
 
 Status Tablet::MayAdvanceDeactivatedVectorIndexesFlushedOpId() {
@@ -5207,7 +5228,8 @@ Status Tablet::MayAdvanceDeactivatedVectorIndexesFlushedOpId() {
   // applied, so an index that took rows from an operation up to this OpId still has them
   // unflushed, or already in the manifest.
   auto regular_op_id = docdb::MaxPersistentOpIdForDb(
-      regular_db_.get(), /* invalid_if_no_new_data= */ false);
+      regular_db_.get(), /* invalid_if_no_new_data= */ false,
+      storage::IncludeMemTableWithoutEntries::kTrue);
   if (!regular_op_id.is_valid_not_empty()) {
     return Status::OK();
   }
@@ -5222,10 +5244,12 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
     return Status::OK();
   }
 
-  OpId regular_op_id = docdb::MaxPersistentOpIdForDb(regular_db_.get(),
-                                                     /*invalid_if_no_new_data*/ false);
-  OpId intents_op_id = docdb::MaxPersistentOpIdForDb(intents_db_.get(),
-                                                     /*invalid_if_no_new_data*/ false);
+  OpId regular_op_id = docdb::MaxPersistentOpIdForDb(
+      regular_db_.get(), /*invalid_if_no_new_data*/ false,
+      storage::IncludeMemTableWithoutEntries::kTrue);
+  OpId intents_op_id = docdb::MaxPersistentOpIdForDb(
+      intents_db_.get(), /*invalid_if_no_new_data*/ false,
+      storage::IncludeMemTableWithoutEntries::kTrue);
 
   // Read the flag AFTER 'regular_op_id', never before. An external batch goes through these steps,
   // in this order:

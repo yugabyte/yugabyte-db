@@ -1517,7 +1517,9 @@ void TabletVectorIndexes::FillPersistentStates(
     // An invalid hybrid time gives no backfill boundary, so kMin keeps every op for the index.
     auto hybrid_time = vector_index->hybrid_time();
     out.push_back(VectorIndexPersistentState {
-      .op_id = MaxPersistentOpIdForDb(vector_index.get(), invalid_if_no_new_data),
+      .op_id = MaxPersistentOpIdForDb(
+          vector_index.get(), invalid_if_no_new_data,
+          storage::IncludeMemTableWithoutEntries::kTrue),
       .hybrid_time = hybrid_time.is_valid() ? hybrid_time : HybridTime::kMin,
     });
   }

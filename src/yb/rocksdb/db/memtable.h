@@ -285,8 +285,8 @@ class MemTable {
   bool IsEmpty() const { return first_seqno_ == 0; }
 
   // Returns if a flush would persist anything: entries, or frontiers, which a write without entries
-  // or UpdateFrontiers can set alone.
-  bool HasDataToFlush() const;
+  // or UpdateFrontiers can set alone. Frontiers alone count only with include_without_entries.
+  bool HasDataToFlush(IncludeMemTableWithoutEntries include_without_entries) const;
 
   // Returns the sequence number of the first element that was inserted
   // into the memtable.

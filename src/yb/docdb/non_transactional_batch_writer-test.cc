@@ -93,7 +93,9 @@ class CountingVectorIndex : public DocVectorIndex {
   storage::FrontierInfo GetFrontiers(storage::FrontierKinds) override {
     LOG(FATAL) << "Unexpected call";
   }
-  storage::FlushAbility GetFlushAbility() override { LOG(FATAL) << "Unexpected call"; }
+  storage::FlushAbility GetFlushAbility(storage::IncludeMemTableWithoutEntries) override {
+    LOG(FATAL) << "Unexpected call";
+  }
   Status GetFlushStatus() const override { LOG(FATAL) << "Unexpected call"; }
   Status CreateCheckpoint(const std::string&) override { LOG(FATAL) << "Unexpected call"; }
   const std::string& ToString() const override { LOG(FATAL) << "Unexpected call"; }

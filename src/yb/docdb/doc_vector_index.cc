@@ -704,8 +704,9 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return lsm_.AdvanceFlushedFrontier(frontiers);
   }
 
-  rocksdb::FlushAbility GetFlushAbility() override {
-      return lsm_.GetFlushAbility();
+  rocksdb::FlushAbility GetFlushAbility(
+      storage::IncludeMemTableWithoutEntries include_without_entries) override {
+    return lsm_.GetFlushAbility(include_without_entries);
   }
 
   Status GetFlushStatus() const override {

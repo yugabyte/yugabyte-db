@@ -17,16 +17,32 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/rocksdb/db.h"
+
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/test_macros.h"
 
 DECLARE_bool(advance_intents_flushed_op_id_to_match_regular);
+DECLARE_int32(force_idle_intents_db_flush_sec);
+DECLARE_int32(intents_flush_max_delay_ms);
+DECLARE_int32(num_raft_ops_to_force_idle_intents_db_to_flush);
 
 namespace yb::pgwrapper {
 
 class PgMiniTestIntentsFlushOpId : public PgMiniTestBase {
+ protected:
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_advance_intents_flushed_op_id_to_match_regular) = true;
     PgMiniTestBase::SetUp();
+  }
+
+  Result<tablet::TabletPtr> CreateTableAndGetTablet(PGConn& conn) {
+    RETURN_NOT_OK(conn.Execute(
+        "CREATE TABLE test_table (id INT PRIMARY KEY, value TEXT) SPLIT INTO 1 TABLETS"));
+    auto table_id = VERIFY_RESULT(GetTableIDFromTableName("test_table"));
+    auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+    SCHECK_EQ(peers.size(), 1U, IllegalState, "Wrong number of tablet leaders");
+    return peers[0]->shared_tablet();
   }
 };
 
@@ -71,6 +87,59 @@ TEST_F(PgMiniTestIntentsFlushOpId, TestIntentsFlushOpIdAfterIndexCreation) {
         << ". Regular OpId: " << persistent_state.regular
         << ", Intents OpId: " << persistent_state.intents;
   }
+}
+
+// Applies that only took row locks leave the regular DB memtable with frontiers only.
+// They must neither hold the intents flush nor WAL GC.
+TEST_F(PgMiniTestIntentsFlushOpId, LockOnlyApplyDoesNotHoldIntentsFlush) {
+  constexpr auto kMaxDelay = 30s;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_intents_flush_max_delay_ms) =
+      static_cast<int32_t>(ToMilliseconds(kMaxDelay));
+
+  auto conn = ASSERT_RESULT(Connect());
+  auto tablet = ASSERT_RESULT(CreateTableAndGetTablet(conn));
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (1, 'a')"));
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync));
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Fetch("SELECT * FROM test_table WHERE id = 1 FOR KEY SHARE"));
+  ASSERT_OK(conn.CommitTransaction());
+
+  auto* regular_db = tablet->regular_db();
+  ASSERT_OK(WaitFor([regular_db] {
+    return regular_db->GetFlushAbility() == rocksdb::FlushAbility::kHasNewData;
+  }, 10s, "Apply frontiers in regular DB"));
+  ASSERT_EQ(regular_db->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kFalse),
+            rocksdb::FlushAbility::kNoNewData);
+  ASSERT_EQ(tablet->intents_db()->GetFlushAbility(), rocksdb::FlushAbility::kHasNewData);
+
+  auto start = CoarseMonoClock::Now();
+  ASSERT_OK(tablet->Flush(
+      tablet::FlushMode::kSync, tablet::FlushFlags::kIntents, rocksdb::FlushReason::kAdminFlush));
+  auto passed = CoarseMonoClock::Now() - start;
+  LOG(INFO) << "Intents flush took " << MonoDelta(passed);
+  ASSERT_LT(passed, kMaxDelay / 2);
+
+  auto persistent_state = ASSERT_RESULT(tablet->GetPersistentState(true));
+  ASSERT_FALSE(persistent_state.regular.valid()) << persistent_state.regular;
+}
+
+// An intents DB that gets no more writes is flushed after force_idle_intents_db_flush_sec, even
+// with fewer than num_raft_ops_to_force_idle_intents_db_to_flush operations after its last write.
+TEST_F(PgMiniTestIntentsFlushOpId, ForceIdleIntentsFlushByTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) = 1000000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_idle_intents_db_flush_sec) = 1;
+
+  auto conn = ASSERT_RESULT(Connect());
+  auto tablet = ASSERT_RESULT(CreateTableAndGetTablet(conn));
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (1, 'a'), (2, 'b')"));
+  ASSERT_OK(conn.CommitTransaction());
+
+  auto* intents_db = tablet->intents_db();
+  ASSERT_OK(WaitFor([intents_db] {
+    return intents_db->GetFlushAbility() == rocksdb::FlushAbility::kNoNewData;
+  }, 30s, "Idle intents DB flush"));
 }
 
 } // namespace yb::pgwrapper

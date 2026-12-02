@@ -1022,7 +1022,10 @@ TEST_F(VectorLSMHnswlibTest, AdvanceFlushedFrontierKeepsOneFrontierOnlyChunk) {
       }
       // The chunk is saved in the background, the next call needs it in the manifest.
       ASSERT_OK(WaitFor(
-          [&lsm] { return lsm.GetFlushAbility() == storage::FlushAbility::kNoNewData; },
+          [&lsm] {
+            return lsm.GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+                   storage::FlushAbility::kNoNewData;
+          },
           10s, "Frontier only chunk in manifest"));
       ASSERT_EQ(flushed_vertex_id(lsm), expected);
       ASSERT_EQ(2, lsm.NumImmutableChunks());
@@ -1155,7 +1158,8 @@ TEST_F(VectorLSMHnswlibTest, DeletionsMemTracking) {
       deletions_mem_tracker->consumption(),
       kNumDeletions * sizeof(vector_index::VectorLSMDeletion));
   // A chunk with only deletions is flushed too.
-  ASSERT_EQ(lsm.GetFlushAbility(), storage::FlushAbility::kHasNewData);
+  ASSERT_EQ(lsm.GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue),
+            storage::FlushAbility::kHasNewData);
   ASSERT_FALSE(ASSERT_RESULT(lsm.AdvanceFlushedFrontier(frontiers)));
 
   ASSERT_OK(lsm.Flush(/* wait = */ true));
@@ -1294,7 +1298,10 @@ TEST_F(VectorLSMHnswlibTest, ModifyChunkFrontiers) {
     frontiers.Largest().SetVertexId(VectorId::GenerateRandom());
     ASSERT_TRUE(ASSERT_RESULT(lsm.AdvanceFlushedFrontier(frontiers)));
     ASSERT_OK(WaitFor(
-        [&lsm] { return lsm.GetFlushAbility() == storage::FlushAbility::kNoNewData; },
+        [&lsm] {
+          return lsm.GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+                 storage::FlushAbility::kNoNewData;
+        },
         10s, "Frontier only chunk in manifest"));
     num_chunks = lsm.NumImmutableChunks();
     ASSERT_EQ(num_chunks, 2);

@@ -2658,7 +2658,8 @@ storage::UserFrontierRange VectorLSM<Vector, DistanceResult>::GetInMemoryFrontie
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-storage::FlushAbility VectorLSM<Vector, DistanceResult>::GetFlushAbility() {
+storage::FlushAbility VectorLSM<Vector, DistanceResult>::GetFlushAbility(
+    storage::IncludeMemTableWithoutEntries include_without_entries) {
   std::lock_guard lock(mutex_);
   for (const auto& chunk : immutable_chunks_) {
     if (!chunk->IsInManifest()) {
