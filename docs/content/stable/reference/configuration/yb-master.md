@@ -1436,7 +1436,7 @@ Default: `true`
 
 Whether to use the packed row V2 format for YSQL tables when packed row is enabled. V2 uses less storage per row than V1. For more information, see [Packed row formats](../../../architecture/docdb/packed-rows/#packed-row-formats).
 
-This flag is an AutoFlag that defaults to true for new universes in v2026.2 and later. For universes upgraded to v2026.2 or later, it is set to true when you [promote AutoFlags](../../../manage/upgrade-deployment/#1-promote-autoflags) to finalize the upgrade.
+On a universe upgraded to v2026.2 or later, the V2 format takes effect after you [finalize the upgrade](../../../manage/upgrade-deployment/#a-finalize-phase).
 
 If you set this flag to false, new rows are written in the V1 format. Existing V2 rows remain readable, and compactions gradually rewrite them in the V1 format. This flag has no effect on YCQL tables, which always use the V1 format.
 

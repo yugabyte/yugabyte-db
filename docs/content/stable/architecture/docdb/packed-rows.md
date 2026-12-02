@@ -39,7 +39,7 @@ If you upgrade a universe that does not have packed row enabled to a version ear
 
 If you upgrade a universe that does not have packed row enabled to v2025.1 or later, packed row for YSQL is automatically enabled.
 
-Packed row V2 for YSQL is enabled by default for new universes in v2026.2 and later. When you upgrade an existing universe to v2026.2 or later, packed row V2 is enabled after you [finalize the upgrade](../../../manage/upgrade-deployment/#a-finalize-phase) by promoting AutoFlags. Until then, YSQL rows continue to be written in the V1 format.
+Packed row V2 for YSQL is enabled by default for new universes in v2026.2 and later. When you upgrade an existing universe to v2026.2 or later, packed row V2 is enabled after you [finalize the upgrade](../../../manage/upgrade-deployment/#a-finalize-phase). Until then, YSQL rows continue to be written in the V1 format.
 
 You can configure packed row format using the [Packed row flags](../../../reference/configuration/yb-tserver/#packed-row-flags).
 
