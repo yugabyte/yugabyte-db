@@ -189,9 +189,10 @@ from
 -- comes in, and the Limit is charged for that work on the rows it reads.  With
 -- a local filter in the scan, or a Unique as the Limit's input, and one
 -- request of each kind, the Limit's run cost is therefore above 0 and below
--- its share of its input's run cost (Limit rows over input rows).  With more
--- requests, only above 0 is checked.  The Unique over a distinct index scan
--- has no cost of its own and is compared like a plain scan.
+-- its share of its input's run cost (Limit rows over input rows), by more
+-- than the rounding of the printed costs.  With more requests, only above 0
+-- is checked.  The Unique over a distinct index scan has no cost of its own
+-- and is compared like a plain scan.
 -- With LIMIT 1 the rows the Limit skips for its OFFSET are all but one of the
 -- rows it reads, so its startup cost, which pays for the skipped rows, is
 -- compared in the same way: it is the startup cost of the Limit's input
@@ -234,7 +235,7 @@ select
              and s."Storage Index Read Requests" <= 1 then
             case when l.limit_run_cost > 0
                       and l.limit_run_cost <
-                          l.input_run_cost * l.limit_rows / l.input_rows
+                          l.input_run_cost * l.limit_rows / l.input_rows - 0.02
                  then 'passed' else 'failed' end
         when (s."Storage Table Read Requests" <= 1
               and s."Storage Index Read Requests" <= 1) <> (l.limit_run_cost = 0)
