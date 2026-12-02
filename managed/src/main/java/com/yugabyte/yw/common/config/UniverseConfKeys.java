@@ -1350,7 +1350,7 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "On an encrypted universe, before a task that starts or restarts masters (upgrade,"
               + " restart, pause, resume, edit, or a node reboot, start, stop, remove or replace),"
               + " check that YBA can get the active universe key from KMS, and fail the task if"
-              + " it cannot.",
+              + " it cannot. A master failover checks only when the key is not in the YBA cache.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 
