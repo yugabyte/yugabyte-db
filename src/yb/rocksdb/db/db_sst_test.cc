@@ -1703,6 +1703,34 @@ TEST_F(DBTest, TargetPathId) {
   ASSERT_EQ("v2", Get("k2"));
 }
 
+// Tiered storage sets target_path_id in the Options it passes to DB::Open on every tablet open
+// (restart, restore, truncate), so the value must survive the Options -> ColumnFamilyOptions copy.
+TEST_F(DBTest, TargetPathIdSetAtOpen) {
+  const std::string path2 = dbname_ + "_tier1";
+
+  Options options = CurrentOptions();
+  options.db_paths.emplace_back(dbname_, std::numeric_limits<uint64_t>::max());
+  options.db_paths.emplace_back(path2, std::numeric_limits<uint64_t>::max());
+  options.target_path_id = 1;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+
+  Reopen(options);
+  ASSERT_OK(Put("k2", "v2"));
+  ASSERT_OK(Flush());
+
+  std::vector<LiveFileMetaData> meta;
+  db_->GetLiveFilesMetaData(&meta);
+  ASSERT_EQ(2u, meta.size());
+  for (const auto& f : meta) {
+    ASSERT_EQ(path2, f.db_path) << "flush must land on target_path_id=1 (file=" << f.Name() << ")";
+  }
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("v2", Get("k2"));
+}
+
 }  // namespace rocksdb
 
 int main(int argc, char** argv) {
