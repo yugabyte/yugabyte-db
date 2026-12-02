@@ -4375,20 +4375,20 @@ yb_edata_add_arg(YbgError edata, const char *arg)
 #define FORMAT_ONE_VALUE(edata, one_fmt, _type_, nstars, estimated_size) \
 	do \
 	{ \
-		if ((nstars) < 0 || (nstars) > 2) \
-			return; \
+		const uint32_t stars = (nstars); \
+		AssertMacro(stars <= 2); \
 		const char *one_fmt_ = (one_fmt); \
-		int		star1 = (nstars) > 0 ? va_arg(args, int) : 0; \
-		int		star2 = (nstars) > 1 ? va_arg(args, int) : 0; \
+		int		star1 = stars > 0 ? va_arg(args, int) : 0; \
+		int		star2 = stars > 1 ? va_arg(args, int) : 0; \
 		_type_	value = va_arg(args, _type_); \
 		int		n = Min(estimated_size, MAX_ATTR_LEN - 1); \
 		for (;;) \
 		{ \
 			char	outbuf[n]; \
 			int		actual; \
-			if (nstars == 0) \
+			if (stars == 0) \
 				actual = snprintf(outbuf, n, one_fmt_, value); \
-			else if (nstars == 1) \
+			else if (stars == 1) \
 				actual = snprintf(outbuf, n, one_fmt_, star1, value); \
 			else \
 				actual = snprintf(outbuf, n, one_fmt_, star1, star2, value); \
