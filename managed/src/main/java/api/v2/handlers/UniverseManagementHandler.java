@@ -411,7 +411,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       // new instance type with custom resources, and dropped otherwise so stale specs don't hide
       // the instance type change.
       ClusterEditSpec clusterEditSpec = editedNodesClusters.get(cluster.uuid);
-      if (clusterEditSpec != null && Util.isKubernetesBased(cluster)) {
+      if (clusterEditSpec != null
+          && Util.isKubernetesBased(cluster)
+          && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
         ClusterNodeSpec nodeSpec = clusterEditSpec.getNodeSpec();
         UUID providerUUID = Util.getSingleProviderUUID(cluster);
         String instanceType = cluster.userIntent.getBaseInstanceType(providerUUID);
