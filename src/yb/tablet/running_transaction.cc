@@ -461,7 +461,8 @@ void RunningTransaction::DoStatusReceived(const TabletId& status_tablet,
     if (did_abort_txn) {
       metric_aborted_transactions_pending_cleanup_->Increment();
       context_.EnqueueRemoveUnlocked(
-          id(), RemoveReason::kStatusReceived, &min_running_notifier, expected_deadlock_status);
+          id(), status_tablet, RemoveReason::kStatusReceived, &min_running_notifier,
+          expected_deadlock_status);
     }
 
     time_of_status = last_known_status_hybrid_time_;
@@ -601,7 +602,7 @@ void RunningTransaction::AbortReceived(const TabletId& status_tablet,
       if (did_abort_txn) {
         metric_aborted_transactions_pending_cleanup_->Increment();
         context_.EnqueueRemoveUnlocked(
-            id(), RemoveReason::kAbortReceived, &min_running_notifier,
+            id(), status_tablet, RemoveReason::kAbortReceived, &min_running_notifier,
             result->expected_deadlock_status);
       }
     }
