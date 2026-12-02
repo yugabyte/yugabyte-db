@@ -38,7 +38,7 @@ Status AddEntry(
     Slice key, PackedValue value, DataType data_type, docdb::DocWriteBatch* write_batch) {
   ValueBuffer buffer;
   AddKeyValue(
-      key, VERIFY_RESULT(dockv::PackedToColumnValue(value, data_type, &buffer)), write_batch);
+      key, VERIFY_RESULT(dockv::PackedToColumnValue(value, data_type, buffer)), write_batch);
   return Status::OK();
 }
 

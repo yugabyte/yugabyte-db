@@ -103,7 +103,7 @@ Result<PrimitiveValue> UnpackPrimitiveValue(PackedValueV2 value, DataType data_t
 // Returns the value of a packed row column encoded to be written as a column of its own, the way
 // packed row V1 encodes column values, with kNullLow for NULL. The result refers to value or to
 // buffer.
-Result<Slice> PackedToColumnValue(PackedValueV1 value, DataType data_type, ValueBuffer* buffer);
-Result<Slice> PackedToColumnValue(PackedValueV2 value, DataType data_type, ValueBuffer* buffer);
+Result<Slice> PackedToColumnValue(PackedValueV1 value, DataType data_type, ValueBuffer& buffer);
+Result<Slice> PackedToColumnValue(PackedValueV2 value, DataType data_type, ValueBuffer& buffer);
 
 }  // namespace yb::dockv

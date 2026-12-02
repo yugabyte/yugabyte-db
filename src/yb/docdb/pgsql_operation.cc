@@ -1759,7 +1759,8 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
               ValueRef(dockv::ValueEntryType::kNullLow),
               data.read_operation_data, request_.stmt_id()));
         }
-        RETURN_NOT_OK(std::visit([&](auto& row_decoder) -> Status {
+        auto add_columns = [this, &data, &key, &packing, &pack_context](
+            auto& row_decoder) -> Status {
           ValueBuffer buffer;
           for (size_t idx = 0; idx != packing.columns(); ++idx) {
             const auto& column_data = packing.column_packing_data(idx);
@@ -1769,12 +1770,13 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
             }
             DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_data.id));
             const auto encoded_value = VERIFY_RESULT(
-                dockv::PackedToColumnValue(value, column_data.data_type, &buffer));
+                dockv::PackedToColumnValue(value, column_data.data_type, buffer));
             RETURN_NOT_OK(data.doc_write_batch->SetPrimitive(
                 sub_path, ValueRef(encoded_value), data.read_operation_data, request_.stmt_id()));
           }
           return Status::OK();
-        }, decoder));
+        };
+        RETURN_NOT_OK(std::visit(add_columns, decoder));
         if (pack_context) {
           RETURN_NOT_OK(pack_context->Complete(key));
         }

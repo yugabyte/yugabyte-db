@@ -1080,7 +1080,8 @@ const uint8_t* PackedRowDecoderV1::GetEnd(ColumnId column_id) {
 }
 
 PackedRowDecoderVariant MakePackedRowDecoder(
-    PackedRowVersion version, const SchemaPacking& packing, const uint8_t* data) {
+    PackedRowVersion version, std::reference_wrapper<const SchemaPacking> packing,
+    const uint8_t* data) {
   switch (version) {
     case PackedRowVersion::kV1:
       return PackedRowDecoderV1(packing, data);

@@ -330,44 +330,44 @@ class PackableBindColumn final : public dockv::PackableValue {
   }
 
   void PackToV2(ValueBuffer* out) const override {
-    const auto* type_entity = column_->type_entity;
+    const auto& type_entity = *column_->type_entity;
 
-    switch (type_entity->yb_type) {
+    switch (type_entity.yb_type) {
       case YB_YQL_DATA_TYPE_INT8:
-        AppendPrimitive(DatumAsYb<int8_t>(), out);
+        AppendPrimitive(DatumAsYb<int8_t>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_INT16:
-        AppendPrimitive(DatumAsYb<int16_t>(), out);
+        AppendPrimitive(DatumAsYb<int16_t>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_INT32:
-        AppendPrimitive(DatumAsYb<int32_t>(), out);
+        AppendPrimitive(DatumAsYb<int32_t>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_UINT32:
-        AppendPrimitive(DatumAsYb<uint32_t>(), out);
+        AppendPrimitive(DatumAsYb<uint32_t>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_FLOAT:
-        AppendPrimitive(DatumAsYb<float>(), out);
+        AppendPrimitive(DatumAsYb<float>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_TIMESTAMP: [[fallthrough]];
       case YB_YQL_DATA_TYPE_INT64:
-        AppendPrimitive(DatumAsYb<int64_t>(), out);
+        AppendPrimitive(DatumAsYb<int64_t>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_DOUBLE:
-        AppendPrimitive(DatumAsYb<double>(), out);
+        AppendPrimitive(DatumAsYb<double>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_UINT64:
-        AppendPrimitive(DatumAsYb<uint64_t>(), out);
+        AppendPrimitive(DatumAsYb<uint64_t>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_BOOL:
-        AppendPrimitive(DatumAsYb<bool>(), out);
+        AppendPrimitive(DatumAsYb<bool>(), *out);
         return;
 
       case YB_YQL_DATA_TYPE_VECTOR: [[fallthrough]];
@@ -387,13 +387,13 @@ class PackableBindColumn final : public dockv::PackableValue {
         break;
     }
 
-    LOG(FATAL) << "Internal error: unsupported type " << type_entity->yb_type;
+    LOG(FATAL) << "Internal error: unsupported type " << type_entity.yb_type;
   }
 
   size_t PackedSizeV2() const override {
-    const auto* type_entity = column_->type_entity;
+    const auto& type_entity = *column_->type_entity;
 
-    switch (type_entity->yb_type) {
+    switch (type_entity.yb_type) {
       case YB_YQL_DATA_TYPE_INT8: [[fallthrough]];
       case YB_YQL_DATA_TYPE_BOOL:
         return 1;
@@ -427,7 +427,7 @@ class PackableBindColumn final : public dockv::PackableValue {
         break;
     }
 
-    LOG(FATAL) << "Internal error: unsupported type " << type_entity->yb_type;
+    LOG(FATAL) << "Internal error: unsupported type " << type_entity.yb_type;
     return 0;
   }
 
@@ -444,19 +444,19 @@ class PackableBindColumn final : public dockv::PackableValue {
 
   // Packed row V2 stores fixed size values as is, in little endian.
   template <class T>
-  static void AppendPrimitive(T value, ValueBuffer* out) {
+  static void AppendPrimitive(T value, ValueBuffer& out) {
     static_assert(std::endian::native == std::endian::little);
-    out->append(pointer_cast<const char*>(&value), sizeof(T));
+    out.append(pointer_cast<const char*>(&value), sizeof(T));
   }
 
   Slice Bytes() const {
-    const auto* type_entity = column_->type_entity;
+    const auto& type_entity = *column_->type_entity;
     // Only range key columns are encoded with a collation sort key, and key columns are not packed.
-    DCHECK(type_entity->yb_type != YB_YQL_DATA_TYPE_STRING ||
+    DCHECK(type_entity.yb_type != YB_YQL_DATA_TYPE_STRING ||
            !column_->collation_info.collate_is_valid_non_c);
     char* value;
-    int64_t bytes = type_entity->datum_fixed_size;
-    type_entity->datum_to_yb(column_->datum, &value, &bytes);
+    auto bytes = type_entity.datum_fixed_size;
+    type_entity.datum_to_yb(column_->datum, &value, &bytes);
     return Slice(value, bytes);
   }
 

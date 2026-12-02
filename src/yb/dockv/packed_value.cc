@@ -73,24 +73,23 @@ Result<PrimitiveValue> UnpackPrimitiveValue(PackedValueV2 value, DataType data_t
 namespace {
 
 Slice NullColumnValue() {
-  static const char kNullLow = ValueEntryTypeAsChar::kNullLow;
-  return Slice(&kNullLow, sizeof(kNullLow));
+  return Slice(&ValueEntryTypeAsChar::kNullLow, sizeof(ValueEntryTypeAsChar::kNullLow));
 }
 
 } // namespace
 
-Result<Slice> PackedToColumnValue(PackedValueV1 value, DataType data_type, ValueBuffer* buffer) {
+Result<Slice> PackedToColumnValue(PackedValueV1 value, DataType data_type, ValueBuffer& buffer) {
   // A NULL column of a packed row is empty, which is not a valid column value.
   return value->empty() ? NullColumnValue() : *value;
 }
 
-Result<Slice> PackedToColumnValue(PackedValueV2 value, DataType data_type, ValueBuffer* buffer) {
+Result<Slice> PackedToColumnValue(PackedValueV2 value, DataType data_type, ValueBuffer& buffer) {
   if (value.IsNull()) {
     return NullColumnValue();
   }
-  buffer->clear();
-  AppendEncodedValue(VERIFY_RESULT(UnpackQLValue(value, data_type)), buffer);
-  return buffer->AsSlice();
+  buffer.clear();
+  AppendEncodedValue(VERIFY_RESULT(UnpackQLValue(value, data_type)), &buffer);
+  return buffer.AsSlice();
 }
 
 }  // namespace yb::dockv

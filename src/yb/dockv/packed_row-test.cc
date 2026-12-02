@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include <array>
+
 #include <gtest/gtest.h>
 
 #include "yb/common/ql_value.h"
@@ -241,6 +243,8 @@ TEST(PackedRowTest, LongStringV2) {
   TestRowPacking<RowPackerV2, PackedRowDecoderV2>(schema, {value2, value1});
 }
 
+namespace {
+
 // Columns taken out of a packed row decode as column values, a NULL one as kNullLow.
 template <class Packer, class Decoder>
 void TestPackedToColumnValue() {
@@ -253,7 +257,7 @@ void TestPackedToColumnValue() {
   SchemaPacking schema_packing(TableType::PGSQL_TABLE_TYPE, schema);
   Packer packer(
       /* version= */ 0, schema_packing, std::numeric_limits<int64_t>::max(), Slice());
-  std::vector<QLValuePB> values(3);
+  std::array<QLValuePB, 3> values;
   values[0].set_int64_value(42);
   values[1].set_string_value("text");
   for (size_t i = 0; i != values.size(); ++i) {
@@ -266,7 +270,7 @@ void TestPackedToColumnValue() {
   ValueBuffer buffer;
   for (size_t i = 0; i != values.size(); ++i) {
     auto column_value = ASSERT_RESULT(PackedToColumnValue(
-        decoder.FetchValue(i), schema_packing.column_packing_data(i).data_type, &buffer));
+        decoder.FetchValue(i), schema_packing.column_packing_data(i).data_type, buffer));
     PrimitiveValue decoded;
     ASSERT_OK(decoded.DecodeFromValue(column_value));
     if (IsNull(values[i])) {
@@ -276,6 +280,8 @@ void TestPackedToColumnValue() {
     }
   }
 }
+
+} // namespace
 
 TEST(PackedRowTest, PackedToColumnValue) {
   TestPackedToColumnValue<RowPackerV1, PackedRowDecoderV1>();
