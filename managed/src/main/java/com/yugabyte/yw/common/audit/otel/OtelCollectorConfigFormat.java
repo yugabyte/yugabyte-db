@@ -119,6 +119,7 @@ public class OtelCollectorConfigFormat {
     private boolean enabled;
     private String initial_interval;
     private String max_interval;
+    private String max_elapsed_time;
   }
 
   @Data
@@ -220,8 +221,35 @@ public class OtelCollectorConfigFormat {
     private List<String> exporters;
   }
 
+  // Collector 0.120.0 removed the flat `address` field. Internal metrics use `readers` instead.
   @Data
   public static class MetricsConfig {
-    private String address;
+    private List<MetricReader> readers;
+  }
+
+  @Data
+  public static class MetricReader {
+    private PullMetricReader pull;
+  }
+
+  @Data
+  public static class PullMetricReader {
+    private MetricReaderExporter exporter;
+  }
+
+  @Data
+  public static class MetricReaderExporter {
+    private PrometheusMetricExporter prometheus;
+  }
+
+  // The without_* flags keep the old metric names (no _total, unit or otel_scope_* additions),
+  // which the alerts and dashboards match.
+  @Data
+  public static class PrometheusMetricExporter {
+    private String host;
+    private Integer port;
+    private Boolean without_scope_info;
+    private Boolean without_type_suffix;
+    private Boolean without_units;
   }
 }
