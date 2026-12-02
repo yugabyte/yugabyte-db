@@ -274,6 +274,24 @@ auto MarkChunkFilesObsoleteOnExit(ChunkPtrs& chunks) {
   });
 }
 
+// Returns the deletions of the chunks sorted by vector id.
+template <class ChunkPtrs>
+Result<VectorLSMDeletionList> SortedDeletions(const ChunkPtrs& chunks) {
+  size_t num_deletions = 0;
+  for (const auto& chunk : chunks) {
+    num_deletions += chunk->index ? chunk->index->NumDeletions() : 0;
+  }
+  VectorLSMDeletionList result;
+  result.reserve(num_deletions);
+  for (const auto& chunk : chunks) {
+    if (chunk->index && chunk->index->NumDeletions()) {
+      RETURN_NOT_OK(AppendDeletions(*chunk->index, result));
+    }
+  }
+  SortDeletions(result);
+  return result;
+}
+
 size_t SizeRatioCompactionMinMergeWidth() {
   const auto width = make_unsigned(FLAGS_vector_index_compaction_size_ratio_min_merge_width);
   return std::max<size_t>(width, 2); // Must be at least two chunks.
@@ -1980,16 +1998,23 @@ auto VectorLSM<Vector, DistanceResult>::Search(
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 VectorLSMDeletionsLookup VectorLSM<Vector, DistanceResult>::DeletionsLookup() const {
-  VectorLSMDeletionsLookup result;
-  SharedLock lock(mutex_);
-  result.Reserve(immutable_chunks_.size() + 1);
-  for (const auto& chunk : immutable_chunks_) {
-    if (chunk->index && chunk->index->NumDeletions()) {
-      result.Add(chunk->index);
+  std::vector<VectorIndexPtr> indexes;
+  {
+    SharedLock lock(mutex_);
+    indexes.reserve(immutable_chunks_.size() + 1);
+    for (const auto& chunk : immutable_chunks_) {
+      if (chunk->index && chunk->index->NumDeletions()) {
+        indexes.push_back(chunk->index);
+      }
+    }
+    if (mutable_chunk_ && mutable_chunk_->num_deletions) {
+      indexes.push_back(mutable_chunk_->index);
     }
   }
-  if (mutable_chunk_ && mutable_chunk_->num_deletions) {
-    result.Add(mutable_chunk_->index);
+  VectorLSMDeletionsLookup result;
+  result.Reserve(indexes.size());
+  for (auto& index : indexes) {
+    result.Add(std::move(index));
   }
   return result;
 }
@@ -2106,8 +2131,8 @@ template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 auto VectorLSM<Vector, DistanceResult>::SaveIndexToFile(VectorIndex& index, uint64_t serial_no) ->
     Result<SaveIndexToFileResult> {
   VLOG_WITH_PREFIX(1) << Format(
-      "Saving vector index on disk, serial_no: $0, num entries: $1",
-      serial_no, index.Size());
+      "Saving vector index on disk, serial_no: $0, num entries: $1, num deletions: $2",
+      serial_no, index.Size(), index.NumDeletions());
 
   const auto file_path = GetChunkPath(options_, serial_no);
   auto new_index = VERIFY_RESULT(index.SaveToFile(file_path));
@@ -2115,9 +2140,10 @@ auto VectorLSM<Vector, DistanceResult>::SaveIndexToFile(VectorIndex& index, uint
 
   const auto file_sizes = VERIFY_RESULT(GetChunkFileSize(serial_no));
   LOG_WITH_PREFIX(INFO) << Format(
-      "Saved vector index on disk, serial_no: $0, num entries: $1, file size: $2, "
-      "payload file size: $3, path: $4",
-      serial_no, actual_index.Size(), file_sizes.index_file, file_sizes.payload_file, file_path);
+      "Saved vector index on disk, serial_no: $0, num entries: $1, num deletions: $2, "
+      "file size: $3, payload file size: $4, path: $5",
+      serial_no, actual_index.Size(), actual_index.NumDeletions(), file_sizes.index_file,
+      file_sizes.payload_file, file_path);
 
   return std::make_pair(
       CreateVectorLSMFileMetaData(actual_index, serial_no, file_sizes), new_index);
@@ -2134,10 +2160,9 @@ Status VectorLSM<Vector, DistanceResult>::DoSaveChunk(const ImmutableChunkPtr& c
   VectorIndexPtr index;
   {
     std::lock_guard lock(mutex_);
-    if (chunk->index && chunk->index->Size() == 0) {
+    if (chunk->index && chunk->index->Size() == 0 && chunk->index->NumDeletions() == 0) {
       // RegisterInsert can bump num_entries before any vector is written. Cancelled tasks leave
       // Size() == 0; SaveToFile rejects that and would pin the chunk in updates_queue_.
-      // TODO(vector_index): save the deletions of a chunk without vectors, #37982.
       chunk->index = {};
     }
     index = chunk->index;
@@ -3296,7 +3321,9 @@ class VectorLSM<Vector, DistanceResult>::Merger {
       : lsm_(lsm), merge_registry_(merge_registry), suspender_(suspender) {
   }
 
-  Result<ImmutableChunkPtrs> Merge(Iterator& input_it, size_t max_vectors_per_output_chunk) {
+  // deletions, sorted by vector id, go to the first output chunk.
+  Result<ImmutableChunkPtrs> Merge(
+      Iterator& input_it, size_t max_vectors_per_output_chunk, VectorLSMDeletionList deletions) {
     ImmutableChunkPtrs merged_chunks;
 
     // When the merge fails, the output chunks saved so far never reach the manifest.
@@ -3314,6 +3341,21 @@ class VectorLSM<Vector, DistanceResult>::Merger {
     // input iterator is already positioned to the next vector.
     while (input_it.Valid()) {
       VectorIndexPtr merged_index;
+      if (num_vectors_per_chunk != 0) {
+        merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
+            num_vectors_per_chunk, rocksdb::Cache::ReservationMode::kAlways));
+      }
+
+      // The first output chunk keeps the deletions, also when it has no vectors. Its index takes
+      // them before the merge, so they are tracked meanwhile.
+      if (!deletions.empty()) {
+        if (!merged_index) {
+          merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
+              /* capacity= */ 1, rocksdb::Cache::ReservationMode::kAlways));
+        }
+        RETURN_NOT_OK(merged_index->SetSortedDeletions(std::exchange(deletions, {})));
+      }
+
       if (num_vectors_per_chunk == 0) {
         // input_size is 0, so no input chunk holds a vector. Next() walks all remaining
         // chunks to accumulate their frontiers and must find nothing.
@@ -3321,8 +3363,6 @@ class VectorLSM<Vector, DistanceResult>::Merger {
         RSTATUS_DCHECK(
             !has_vectors, IllegalState, "Merge input has vectors, but none were counted");
       } else {
-        merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
-            num_vectors_per_chunk, rocksdb::Cache::ReservationMode::kAlways));
         RETURN_NOT_OK(std::invoke(do_merge, this, input_it, num_vectors_per_chunk, merged_index));
 
         if (TEST_sleep_on_merged_chunk_populated) {
@@ -3331,12 +3371,13 @@ class VectorLSM<Vector, DistanceResult>::Merger {
       }
 
       LOG_WITH_PREFIX(INFO) << "Chunks merge done [vectors: "
-                            << (merged_index ? merged_index->Size() : 0) << "]";
+                            << (merged_index ? merged_index->Size() : 0) << ", deletions: "
+                            << (merged_index ? merged_index->NumDeletions() : 0) << "]";
 
       // If nothing got merged into the index, probably all vectors are read or are outdated.
       // But the chunk may still be required to not lose the merged frontiers.
       VectorLSMFileMetaDataPtr merged_index_file;
-      if (!merged_index || merged_index->Size() == 0) {
+      if (!merged_index || (merged_index->Size() == 0 && merged_index->NumDeletions() == 0)) {
         // The expectation here is that input iterator is already at the end.
         RSTATUS_DCHECK(!input_it.Valid(), IllegalState, "Input iterator must be at the end");
         // A frontiers-only output chunk needs no index, and an empty one would keep its
@@ -3371,6 +3412,9 @@ class VectorLSM<Vector, DistanceResult>::Merger {
             std::move(merged_frontiers), ImmutableChunkState::kOnDisk));
       }
     }
+
+    RSTATUS_DCHECK(
+        deletions.empty(), IllegalState, "Merge input ended before the deletions were written");
 
     delete_saved_files.Cancel();
     return merged_chunks;
@@ -3535,10 +3579,18 @@ VectorLSM<Vector, DistanceResult>::DoCompactChunks(
       IllegalState, "Vector merge filter factory must be specified");
   auto merge_filter = VERIFY_RESULT(options_.vector_merge_filter_factory());
 
+  // Until compaction applies the deletions, it keeps every vector, so every deletion too.
+  auto deletions = SortedDeletions(input_chunks);
+  if (!deletions.ok()) {
+    context.damaged_input = deletions.status().IsCorruption();
+    return deletions.status();
+  }
+
   MergingIterator merge_iterator(*this, input_chunks, *merge_filter);
 
   Merger merger(*this, *this->merge_registry_, suspender);
-  auto merge_result = merger.Merge(merge_iterator, max_vectors_per_output_chunk);
+  auto merge_result = merger.Merge(
+      merge_iterator, max_vectors_per_output_chunk, std::move(*deletions));
   if (!merge_result.ok()) {
     context.damaged_input = merge_iterator.input_failed() && merge_result.status().IsCorruption();
     return merge_result.status();

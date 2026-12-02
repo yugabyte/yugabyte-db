@@ -1116,10 +1116,108 @@ TEST_F(VectorLSMHnswlibTest, DeletionsLookup) {
   holds.clear();
   ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
   ASSERT_OK(lsm.Flush(/* wait = */ true));
-  // TODO(vector_index): the saved chunks keep their deletions, #37982.
   lookup = lsm.DeletionsLookup();
-  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[0].vector_id)), HybridTime::kInvalid);
-  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[1].vector_id)), HybridTime::kInvalid);
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[0].vector_id)), HybridTime(20));
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[1].vector_id)), HybridTime(30));
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(VectorId::GenerateRandom())), HybridTime::kInvalid);
+}
+
+void CheckDeletions(
+    const FloatVectorLSM& lsm, const vector_index::VectorLSMDeletionList& deletions) {
+  auto lookup = lsm.DeletionsLookup();
+  for (const auto& deletion : deletions) {
+    ASSERT_EQ(ASSERT_RESULT(lookup.Find(deletion.vector_id)), deletion.hybrid_time)
+        << deletion.ToString();
+  }
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(VectorId::GenerateRandom())), HybridTime::kInvalid);
+}
+
+// Saved chunks keep their deletions, also a chunk with only deletions, and so does the output of
+// a compaction and a reopened storage.
+TEST_F(VectorLSMHnswlibTest, DeletionsSavedAndCompacted) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 8;
+  constexpr size_t kNumDeletions = 100;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  auto mem_tracker = MemTracker::CreateTracker("vector_lsm_deletions_saved_and_compacted");
+  auto deletions_mem_tracker = MemTracker::FindOrCreateTracker("deletions", mem_tracker);
+  auto entries = RandomEntries(kDimensions, 2 * kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  auto deletions = RandomDeletions(2 * kNumDeletions);
+  deletions[0].vector_id = entries[0].vector_id;
+  const auto first_entries = std::span(entries).first(kNumVectors);
+  const auto first_deletions = std::span(deletions).first(kNumDeletions);
+
+  std::string storage_dir;
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(OpenVectorLSM(
+        lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+        mem_tracker));
+    storage_dir = lsm.StorageDir();
+    ASSERT_OK(lsm.Insert(
+        FloatVectorLSM::InsertEntries(first_entries.begin(), first_entries.end()),
+        { .frontiers = &frontiers, .deletions = first_deletions }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_OK(lsm.Insert({}, {
+      .frontiers = &frontiers,
+      .deletions = std::span(deletions).subspan(kNumDeletions),
+    }));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_OK(lsm.Insert(
+        FloatVectorLSM::InsertEntries(entries.begin() + kNumVectors, entries.end()),
+        { .frontiers = &frontiers }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_EQ(lsm.NumImmutableChunks(), 3);
+    ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+    ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), entries.size());
+    ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+    ASSERT_OK(LoggedWaitFor(
+        [&deletions_mem_tracker] { return deletions_mem_tracker->consumption() == 0; },
+        5s, "Compacted deletions released"));
+  }
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(
+      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+      /* mem_tracker = */ {}, storage_dir));
+  ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+  ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), entries.size());
+  ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+}
+
+// A compaction of chunks with only deletions writes them into a chunk without vectors.
+TEST_F(VectorLSMHnswlibTest, CompactionOfDeletionsOnly) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumChunks = 3;
+  constexpr size_t kNumDeletions = 50;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  TestFrontiers frontiers(RandomEntries(kDimensions, 1, store_vector_payload()));
+  const auto deletions = RandomDeletions(kNumChunks * kNumDeletions);
+  for (size_t i = 0; i != kNumChunks; ++i) {
+    ASSERT_OK(lsm.Insert({}, {
+      .frontiers = &frontiers,
+      .deletions = std::span(deletions).subspan(i * kNumDeletions, kNumDeletions),
+    }));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+  }
+  ASSERT_EQ(lsm.NumImmutableChunks(), kNumChunks);
+
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+  ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), 0);
+  ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
 }
 
 // Deletions count toward the capacity of the mutable chunk, so a chunk which receives only
