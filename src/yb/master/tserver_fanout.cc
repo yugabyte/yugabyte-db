@@ -19,28 +19,43 @@
 #include "yb/master/catalog_manager.h"
 
 #include "yb/util/status_format.h"
+#include "yb/util/threadpool.h"
 
 namespace yb {
 namespace master {
 
 namespace {
 
-class TServerFanout {
+class TServerFanout : public std::enable_shared_from_this<TServerFanout> {
  public:
-  TServerFanout(size_t num_tasks, TServerFanoutCallback done)
-      : statuses_(num_tasks, STATUS(Uninitialized, "")),
+  TServerFanout(ThreadPool& pool, size_t num_tasks, TServerFanoutCallback done)
+      : pool_(pool),
+        statuses_(num_tasks, STATUS(Uninitialized, "")),
         pending_(num_tasks),
         done_(std::move(done)) {}
 
   void TaskFinished(size_t i, const Status& status) {
     statuses_[i] = status;
     // The last decrement sees every other task's write to statuses_.
-    if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+      return;
+    }
+    // A task can finish on a reactor thread, for example when a delayed retry fails, and done may
+    // do blocking I/O such as a sys catalog write.
+    auto submit_status = pool_.SubmitFunc([this, self = shared_from_this()] {
+      done_(std::move(statuses_));
+    });
+    if (!submit_status.ok()) {
+      // Fail every task, so that done does no I/O on this thread.
+      for (auto& task_status : statuses_) {
+        task_status = submit_status;
+      }
       done_(std::move(statuses_));
     }
   }
 
  private:
+  ThreadPool& pool_;
   std::vector<Status> statuses_;
   std::atomic<size_t> pending_;
   TServerFanoutCallback done_;
@@ -55,7 +70,8 @@ void LaunchTServerFanout(
     done({});
     return;
   }
-  auto fanout = std::make_shared<TServerFanout>(num_tasks, std::move(done));
+  auto fanout = std::make_shared<TServerFanout>(
+      *catalog_manager.AsyncTaskPool(), num_tasks, std::move(done));
   for (size_t i = 0; i != num_tasks; ++i) {
     auto task = make_task(i, [fanout, i](const Status& status) {
       fanout->TaskFinished(i, status);

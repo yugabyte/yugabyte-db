@@ -30,8 +30,9 @@ using TServerFanoutCallback = std::function<void(std::vector<Status> statuses)>;
 
 // Schedules num_tasks tasks built by make_task, which must pass callback to the task to run when it
 // finishes. Once every task has finished, calls done with each task's final status, by index, on
-// the thread of the last task to finish, or on this thread if num_tasks is 0. Nothing waits for the
-// tasks, so this can be used from an RPC handler that responds from done.
+// the catalog manager's async task pool, or on this thread if num_tasks is 0. If the pool rejects
+// done, as at shutdown, done runs on the last task's thread with every status set to that error.
+// Nothing waits for the tasks, so this can be used from an RPC handler that responds from done.
 void LaunchTServerFanout(
     CatalogManager& catalog_manager, size_t num_tasks, const TServerTaskFactory& make_task,
     TServerFanoutCallback done);
