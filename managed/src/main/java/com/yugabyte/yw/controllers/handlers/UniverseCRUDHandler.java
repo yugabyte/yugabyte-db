@@ -130,6 +130,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.inject.Singleton;
@@ -247,7 +248,7 @@ public class UniverseCRUDHandler {
         StaticInjectorHolder.injector().instanceOf(RuntimeConfGetter.class);
 
     // Checking only provider ids.
-    // Some of the provider settings are checked later (like image bundle)
+    // Some of the provider settings are checked separately.
     // The rest are not supposed to be changed by edit flow.
     // Rejecting changes to the ones that cannot be edited is tracked
     // in https://yugabyte.atlassian.net/browse/PLAT-24294
@@ -316,7 +317,7 @@ public class UniverseCRUDHandler {
         "Kubernetes instance types are changed");
     addIf(
         nonNodeChanges,
-        cluster.userIntent.enableExposingService != currentCluster.userIntent.enableExposingService,
+        isKubernetesExposingServiceUpdate(cluster, currentCluster),
         "Kubernetes load balancer exposing state is changed");
     addIf(
         nonNodeChanges,
@@ -484,14 +485,48 @@ public class UniverseCRUDHandler {
     return false;
   }
 
+  /**
+   * Runs {@code isChanged} on the cluster's single k8s provider. Returns false for non-k8s
+   * clusters and when the provider itself changes, which is reported and rejected separately.
+   */
+  private static boolean isKubernetesPropertyUpdate(
+      Cluster cluster, Cluster currentCluster, Predicate<UUID> isChanged) {
+    if (!Util.isKubernetesBased(currentCluster)) {
+      return false;
+    }
+    UUID providerUUID = Util.getSingleProviderUUID(currentCluster);
+    if (!cluster.userIntent.getAllProviderUUIDs().contains(providerUUID)) {
+      return false;
+    }
+    return isChanged.test(providerUUID);
+  }
+
   public static boolean isKubernetesNodeSpecUpdate(Cluster cluster, Cluster currentCluster) {
-    return currentCluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)
-        && (!(Objects.equals(
-                currentCluster.userIntent.tserverK8SNodeResourceSpec,
-                cluster.userIntent.tserverK8SNodeResourceSpec)
-            && Objects.equals(
-                currentCluster.userIntent.masterK8SNodeResourceSpec,
-                cluster.userIntent.masterK8SNodeResourceSpec)));
+    return isKubernetesPropertyUpdate(
+        cluster,
+        currentCluster,
+        providerUUID -> {
+          if (!Objects.equals(
+              currentCluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID),
+              cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID))) {
+            return true;
+          }
+          // Masters run only in the primary cluster.
+          return currentCluster.clusterType == ClusterType.PRIMARY
+              && !Objects.equals(
+                  currentCluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID),
+                  cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID));
+        });
+  }
+
+  private static boolean isKubernetesExposingServiceUpdate(
+      Cluster cluster, Cluster currentCluster) {
+    return isKubernetesPropertyUpdate(
+        cluster,
+        currentCluster,
+        providerUUID ->
+            currentCluster.userIntent.getExposingServiceState(providerUUID)
+                != cluster.userIntent.getExposingServiceState(providerUUID));
   }
 
   private static boolean isSameInstanceTypes(
