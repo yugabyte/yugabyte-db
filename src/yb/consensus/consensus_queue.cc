@@ -176,6 +176,10 @@ METRIC_DEFINE_gauge_int64(tablet, in_progress_ops, "Leader Operations in Progres
 
 const auto kCDCConsumerCheckpointInterval = FLAGS_cdc_checkpoint_opid_interval_ms * 1ms;
 
+// How long CDC WAL reads sleep between checks of committed_op_id. Checking in a tight loop takes
+// queue_lock_ nonstop, starving the commit path, which needs that lock to renew the leader lease.
+constexpr auto kCommitIndexPollInterval = 1ms;
+
 std::string MajorityReplicatedData::ToString() const {
   return Format(
       "{ op_id: $0 leader_lease_expiration: $1 ht_lease_expiration: $2 num_sst_files: $3 }",
@@ -1003,9 +1007,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesForConsistentCDC(
 
     if (last_op_id.index >= committed_op_id_index && !fetch_single_entry) {
       if (pending_messages) {
-        // queue_lock_ is a spinlock that the commit path needs. Polling it in a tight loop starves
-        // commits long enough for the leader to lose its lease.
-        SleepFor(1ms);
+        SleepFor(kCommitIndexPollInterval);
         continue;
       } else {
         // Nothing to read.
@@ -1121,9 +1123,7 @@ Result<ReadOpsResult> PeerMessageQueue::ReadReplicatedMessagesInSegmentForCDC(
     }
 
     if (segment_last_index > committed_op_id_index) {
-      // queue_lock_ is a spinlock that the commit path needs. Polling it in a tight loop starves
-      // commits long enough for the leader to lose its lease.
-      SleepFor(1ms);
+      SleepFor(kCommitIndexPollInterval);
     }
   } while (segment_last_index > committed_op_id_index);
 
