@@ -296,6 +296,18 @@ public class UserIntentMapperTest {
   }
 
   @Test
+  public void testEditOmittingCgroupSizeKeepsExisting() {
+    UserIntent userIntent = new UserIntent();
+    userIntent.setCgroupSize(4096);
+
+    ClusterNodeSpec nodeSpec = new ClusterNodeSpec().instanceType("xlarge");
+    UserIntentMapper.INSTANCE.toV1UserIntentFromClusterEditSpec(
+        new ClusterEditSpec().uuid(UUID.randomUUID()).nodeSpec(nodeSpec), userIntent);
+
+    assertEquals(Integer.valueOf(4096), userIntent.getCgroupSize());
+  }
+
+  @Test
   public void testEditK8sResourceSpecsReplaceExisting() {
     UserIntent userIntent = new UserIntent();
     userIntent.masterK8SNodeResourceSpec = resourceSpec(2.5, 8.0);
