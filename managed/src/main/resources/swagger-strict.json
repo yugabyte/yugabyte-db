@@ -28644,7 +28644,6 @@
       "required" : [
         "clusters",
         "creatingUser",
-        "newUI",
         "platformUrl"
       ],
       "type" : "object"
