@@ -288,9 +288,11 @@ public class UniverseCRUDHandler {
                 Map.entry(
                     isKubernetesNodeSpecUpdate(cluster, currentCluster),
                     "Kubernetes node specification is changed"),
+                // TODO: Validate reject the changes in non-editable settings for provider
+                // https://yugabyte.atlassian.net/browse/PLAT-24294
                 Map.entry(
                     !haveSameProviderIds(cluster, currentCluster),
-                    "The list of provider specifications is changed"),
+                    "The list of providers is changed"),
                 Map.entry(
                     isK8s
                         && !isSameInstanceTypes(
@@ -346,7 +348,9 @@ public class UniverseCRUDHandler {
     }
     result.hasResizeChanges =
         ResizeNodeParams.hasResizeChanges(
-            currentCluster.userIntent, cluster.userIntent, nodesInCluster);
+            currentCluster.userIntent,
+            cluster.userIntent,
+            universe.getNodesInCluster(cluster.uuid)); // Using existent nodes.
     if (smartResizePossible
         && nonNodeChanges.isEmpty()
         && samePlacement
@@ -391,13 +395,10 @@ public class UniverseCRUDHandler {
   }
 
   /**
-   * Verify that the set of provider ids remains the same (in case of multicloud). The changes in
-   * provider settings should be checked separately since different properties can lead to different
-   * updates (tags update -> simple update operation imagebundle update -> full move)
-   *
-   * <p>Some provider properties (e.g. access key, helmOverrides) are not checked at all, because
-   * they are not expected to be changed through the edit flow. getUpdateOptions only evaluates the
-   * update operation for supported changes; unsupported changes should be rejected by validators.
+   * Verify that the set of provider ids remains the same. The changes in provider settings itself
+   * should be checked separately, since different properties can lead to different updates (tags
+   * update -> simple update operation imagebundle update -> full move, instance change -> smart
+   * resize)
    *
    * @param cluster new version of cluster
    * @param currentCluster current version of cluster
