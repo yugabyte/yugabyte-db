@@ -3053,17 +3053,21 @@ YbcStatus YBCPgUpdatePublicationTableList(
   return YBCStatusOK();
 }
 
-YbcStatus YBCPgAlterPublicationAddTables(
-    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* relfilenodes,
-    size_t num_relations) {
-  std::vector<PgObjectId> tables;
-  tables.reserve(num_relations);
-  for (size_t i = 0; i < num_relations; i++) {
-    tables.emplace_back(database_oid, relfilenodes[i]);
-  }
+YbcStatus YBCPgAlterPublicationModifyTables(
+    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* added_relfilenodes,
+    size_t num_added, YbcPgOid* dropped_relfilenodes, size_t num_dropped) {
+  auto to_tables = [database_oid](const YbcPgOid* relfilenodes, size_t num_relations) {
+    std::vector<PgObjectId> tables;
+    tables.reserve(num_relations);
+    for (size_t i = 0; i < num_relations; i++) {
+      tables.emplace_back(database_oid, relfilenodes[i]);
+    }
+    return tables;
+  };
 
-  return ToYBCStatus(pgapi->AlterPublicationAddTables(
-      database_oid, std::string(publication_name), tables));
+  return ToYBCStatus(pgapi->AlterPublicationModifyTables(
+      database_oid, std::string(publication_name), to_tables(added_relfilenodes, num_added),
+      to_tables(dropped_relfilenodes, num_dropped)));
 }
 
 YbcStatus YBCPgDestroyVirtualWalForCDC() {

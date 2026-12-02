@@ -38,8 +38,8 @@ service PgClientService {
   }
 
   rpc AlterDatabase(PgAlterDatabaseRequestPB) returns (PgAlterDatabaseResponsePB);
-  rpc AlterPublicationAddTables(PgAlterPublicationAddTablesRequestPB)
-      returns (PgAlterPublicationAddTablesResponsePB);
+  rpc AlterPublicationModifyTables(PgAlterPublicationModifyTablesRequestPB)
+      returns (PgAlterPublicationModifyTablesResponsePB);
   rpc AlterTable(PgAlterTableRequestPB) returns (PgAlterTableResponsePB);
   rpc BackfillIndex(PgBackfillIndexRequestPB) returns (PgBackfillIndexResponsePB);
   rpc StartTableBackfill(PgStartTableBackfillRequestPB)
@@ -420,16 +420,17 @@ enum PGReplicationSlotOrderingMode {
   ReplicationSlotOrderingModePg_TRANSACTION = 2;
 }
 
-message PgAlterPublicationAddTablesRequestPB {
+message PgAlterPublicationModifyTablesRequestPB {
   uint64 session_id = 1;
   uint32 database_oid = 2;
   string publication_name = 3;
   repeated bytes added_table_ids = 4;
   bool use_regular_transaction_block = 5;
   PgPerformOptionsPB options = 6;
+  repeated bytes dropped_table_ids = 7;
 }
 
-message PgAlterPublicationAddTablesResponsePB {
+message PgAlterPublicationModifyTablesResponsePB {
   AppStatusPB status = 1;
 }
 

@@ -2696,6 +2696,17 @@ Result<HybridTime> CDCSDKYsqlTest::GetTimeTableLastAddedToPublication(
   return table_info->LockForRead()->last_added_to_publication_hybrid_time(publication_name);
 }
 
+Result<HybridTime> CDCSDKYsqlTest::GetPendingTableReleaseTime(
+    const xrepl::StreamId& stream_id, const client::YBTableName& table) {
+  auto stream = VERIFY_RESULT(
+      test_cluster_.mini_cluster_->mini_master()->catalog_manager_impl().GetXReplStreamInfo(
+          stream_id));
+  auto l = stream->LockForRead();
+  const auto& pending_releases = l->pb.cdcsdk_pending_table_releases();
+  const auto it = pending_releases.find(table.table_id());
+  return it == pending_releases.end() ? HybridTime::kInvalid : HybridTime(it->second);
+}
+
 void CDCSDKYsqlTest::VerifyTablesAndStateInStreamMetadata(
     const xrepl::StreamId& stream_id, const std::unordered_set<std::string>& expected_table_ids,
     const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids,

@@ -670,6 +670,10 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
   Result<HybridTime> GetTimeTableLastAddedToPublication(
       const client::YBTableName& table, const std::string& publication_name);
 
+  // The time of the pending release of 'table' in the stream, or kInvalid if it has none.
+  Result<HybridTime> GetPendingTableReleaseTime(
+      const xrepl::StreamId& stream_id, const client::YBTableName& table);
+
   void VerifyTablesAndStateInStreamMetadata(
       const xrepl::StreamId& stream_id, const std::unordered_set<std::string>& expected_table_ids,
       const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids =

@@ -1255,15 +1255,15 @@ class CdcsdkPublicationDdlStateInfo
 
   const TransactionId& transaction_id() const { return transaction_id_; }
 
-  // Set when PG aborts the DDL while the AlterPublicationAddTables RPC is still adding tables,
-  // e.g. after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks
-  // this flag and fails if it is set.
+  // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
+  // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
+  // flag and fails if it is set.
   void SetTxnAbortedWhileInProgress() { txn_aborted_while_in_progress_ = true; }
   bool txn_aborted_while_in_progress() const { return txn_aborted_while_in_progress_; }
 
-  // Set by the loader on an IN_PROGRESS record. Its AlterPublicationAddTables RPC ran on an earlier
-  // leader, so no RPC here will mark it ABORTED, and the commit/abort report or the verification
-  // task has to do so.
+  // Set by the loader on an IN_PROGRESS record. Its AlterPublicationModifyTables RPC ran on an
+  // earlier leader, so no RPC here will mark it ABORTED, and the commit/abort report or the
+  // verification task has to do so.
   void SetRpcLost() { rpc_lost_ = true; }
   bool rpc_lost() const { return rpc_lost_; }
 

@@ -125,8 +125,9 @@ DEFINE_test_flag(bool, cdcsdk_skip_updating_cdc_state_entries_on_table_removal, 
 
 DEFINE_test_flag(bool, cdcsdk_add_indexes_to_stream, false, "Allows addition of index to a stream");
 
-DEFINE_test_flag(int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
-    "Delay a publication DDL's master RPC after it adds the tables to the streams, just before it "
+DEFINE_test_flag(
+    int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
+    "Delay a publication DDL's master RPC after it sets up the added tables, just before it "
     "answers OK.");
 
 DEPRECATE_FLAG(bool, cdcsdk_enable_cleanup_of_non_eligible_tables_from_stream, "09_2024");
@@ -2216,8 +2217,8 @@ Status CatalogManager::PopulateCDCStateTableOnNewTableCreation(
   return Status::OK();
 }
 
-Status CatalogManager::AlterPublicationAddTables(
-    const AlterPublicationAddTablesRequestPB* req, AlterPublicationAddTablesResponsePB* resp,
+Status CatalogManager::AlterPublicationModifyTables(
+    const AlterPublicationModifyTablesRequestPB* req, AlterPublicationModifyTablesResponsePB* resp,
     rpc::RpcContext* rpc, const LeaderEpoch& epoch) {
   if (!FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) {
     return Status::OK();
@@ -2229,7 +2230,9 @@ Status CatalogManager::AlterPublicationAddTables(
   SCHECK(req->has_namespace_id(), InvalidArgument, "Namespace id is required");
   SCHECK(req->has_publication_name(), InvalidArgument, "Publication name is required");
   SCHECK(req->has_transaction(), InvalidArgument, "The DDL's transaction is required");
-  SCHECK(!req->added_table_ids().empty(), InvalidArgument, "No tables to add");
+  SCHECK(
+      !req->added_table_ids().empty() || !req->dropped_table_ids().empty(), InvalidArgument,
+      "No tables to add or drop");
   if (req->has_propagated_hybrid_time()) {
     master_->clock()->Update(HybridTime(req->propagated_hybrid_time()));
   }
@@ -2239,6 +2242,8 @@ Status CatalogManager::AlterPublicationAddTables(
   const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()));
   const std::vector<TableId> tables_to_add(
       req->added_table_ids().begin(), req->added_table_ids().end());
+  const std::vector<TableId> tables_to_drop(
+      req->dropped_table_ids().begin(), req->dropped_table_ids().end());
 
   const auto publication_id = CdcsdkPublicationDdlStateInfo::MakeId(namespace_id, publication_name);
   std::vector<std::pair<CDCStreamInfoPtr, std::vector<TableId>>> streams_to_update;
@@ -2279,7 +2284,7 @@ Status CatalogManager::AlterPublicationAddTables(
           "A DDL on publication $0 from another transaction is still being applied",
           publication_name);
       return CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
-          *existing, tables_to_add, publication_name);
+          *existing, tables_to_add, tables_to_drop, publication_name);
     }
 
     for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
@@ -2327,10 +2332,16 @@ Status CatalogManager::AlterPublicationAddTables(
     // slot creation on this publication wait for the DDL's outcome.
     ddl_state_pb.set_namespace_id(namespace_id);
     ddl_state_pb.set_publication_name(publication_name);
-    ddl_state_pb.set_state(SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS);
+    // A DDL that only drops tables changes no stream before it commits, so it skips IN_PROGRESS.
+    ddl_state_pb.set_state(
+        tables_to_add.empty() ? SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT
+                              : SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS);
     *ddl_state_pb.mutable_transaction() = req->transaction();
     for (const auto& table_id : tables_to_add) {
       ddl_state_pb.add_table_id_to_add(table_id);
+    }
+    for (const auto& table_id : tables_to_drop) {
+      ddl_state_pb.add_table_id_to_drop(table_id);
     }
     ddl_state_pb.set_ddl_hybrid_time(master_->clock()->Now().ToUint64());
     for (const auto& [stream, table_ids] : streams_to_update) {
@@ -2366,10 +2377,12 @@ Status CatalogManager::AlterPublicationAddTables(
         stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
   }
 
-  TEST_SYNC_POINT("AlterPublicationAddTables::BeforeAwaitingCommit");
-  AtomicFlagSleepMs(&FLAGS_TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
-  RETURN_NOT_OK(MarkPublicationDdlStateAwaitingCommit(ddl_state, epoch));
-  TEST_SYNC_POINT("AlterPublicationAddTables::AfterAwaitingCommit");
+  if (!tables_to_add.empty()) {
+    TEST_SYNC_POINT("AlterPublicationModifyTables::BeforeAwaitingCommit");
+    AtomicFlagSleepMs(&FLAGS_TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
+    RETURN_NOT_OK(MarkPublicationDdlStateAwaitingCommit(ddl_state, epoch));
+    TEST_SYNC_POINT("AlterPublicationModifyTables::AfterAwaitingCommit");
+  }
   se_abort.Cancel();
   ScheduleVerifyPublicationDdl(ddl_state, epoch);
 
@@ -3938,8 +3951,15 @@ Status CatalogManager::SetTimeTablesLastAddedToPublication(
     if (l->started_hiding_or_deleting()) {
       continue;
     }
-    (*l.mutable_data()->pb.mutable_cdc_last_added_to_publication_hybrid_time())[publication_name] =
-        ddl_hybrid_time;
+    // Keep the later time. A late resolution of an older add of this table, finishing after the
+    // table was dropped and added back, must not move the add time earlier.
+    auto& added_time =
+        (*l.mutable_data()
+              ->pb.mutable_cdc_last_added_to_publication_hybrid_time())[publication_name];
+    if (added_time >= ddl_hybrid_time) {
+      continue;
+    }
+    added_time = ddl_hybrid_time;
     tables_to_write.push_back(table.get());
     locks.push_back(std::move(l));
   }
@@ -3955,6 +3975,81 @@ Status CatalogManager::SetTimeTablesLastAddedToPublication(
   VLOG_WITH_FUNC(1) << "Saved " << HybridTime(ddl_hybrid_time) << " as the time "
                     << tables_to_write.size() << " table(s) were added to publication "
                     << publication_name;
+  return Status::OK();
+}
+
+Status CatalogManager::ScheduleReleaseOfTablesDroppedFromPublication(
+    const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) {
+  NamespaceId namespace_id;
+  std::string publication_name;
+  std::vector<TableId> table_ids;
+  {
+    auto l = state.LockForRead();
+    namespace_id = l->pb.namespace_id();
+    publication_name = l->pb.publication_name();
+    table_ids.assign(l->pb.table_id_to_drop().begin(), l->pb.table_id_to_drop().end());
+  }
+  if (table_ids.empty()) {
+    return Status::OK();
+  }
+
+  // A slot reads the dropped tables up to the DDL's commit, so it must not lose them before it is
+  // past the commit. The commit report and the verification task both move the clock past the
+  // commit before the outcome is applied, so now is at or after it. A retry picks a later time,
+  // which only delays the release.
+  const auto drop_time = master_->clock()->Now();
+
+  std::vector<CDCStreamInfoPtr> streams;
+  {
+    SharedLock lock(mutex_);
+    for (const auto& [_, stream] : cdc_stream_map_) {
+      auto l = stream->LockForRead();
+      if (l->namespace_id() == namespace_id && l->pb.state() == SysCDCStreamEntryPB::ACTIVE &&
+          l->pb.cdcsdk_ysql_publications_bound_stream() &&
+          l->pb.cdcsdk_ysql_bound_publication_name() == publication_name) {
+        streams.push_back(stream);
+      }
+    }
+  }
+
+  // cdc_stream_map_ is ordered by stream id, so the locks are taken in that order.
+  std::vector<CDCStreamInfo*> streams_to_write;
+  std::vector<CDCStreamInfo::WriteLock> locks;
+  for (const auto& stream : streams) {
+    auto l = stream->LockForWrite();
+    bool changed = false;
+    for (const auto& table_id : table_ids) {
+      // A table only in the unqualified list is already being removed from the stream.
+      if (std::ranges::find(l->table_id(), table_id) == l->table_id().end()) {
+        continue;
+      }
+      // Keep the later time. A late resolution of an older drop of this table, finishing after the
+      // table was added back and dropped again, must not move the release earlier.
+      auto& release_time =
+          (*l.mutable_data()->pb.mutable_cdcsdk_pending_table_releases())[table_id];
+      if (release_time >= drop_time.ToUint64()) {
+        continue;
+      }
+      release_time = drop_time.ToUint64();
+      changed = true;
+    }
+    if (changed) {
+      streams_to_write.push_back(stream.get());
+      locks.push_back(std::move(l));
+    }
+  }
+  if (streams_to_write.empty()) {
+    return Status::OK();
+  }
+
+  RETURN_NOT_OK(sys_catalog_->Upsert(epoch, streams_to_write));
+  // Reverse of lock order: Commit() waits for readers, so release higher ids first (see #10304).
+  for (auto it = locks.rbegin(); it != locks.rend(); ++it) {
+    it->Commit();
+  }
+  VLOG_WITH_FUNC(1) << "Saved pending releases at " << drop_time << " of " << table_ids.size()
+                    << " table(s) dropped from publication " << publication_name << " in "
+                    << streams_to_write.size() << " stream(s)";
   return Status::OK();
 }
 
@@ -3996,7 +4091,8 @@ Status CatalogManager::MarkPublicationDdlStateAwaitingCommit(
 
 Status CatalogManager::CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
     const CdcsdkPublicationDdlStateInfo& existing_ddl_record,
-    const std::vector<TableId>& tables_to_add, const std::string& publication_name) {
+    const std::vector<TableId>& tables_to_add, const std::vector<TableId>& tables_to_drop,
+    const std::string& publication_name) {
   // The same request reaches the master again in two cases:
   // 1. The client re-sent this request after losing the answer to an earlier call.
   // 2. In a transaction block a later statement changes this publication again.
@@ -4006,15 +4102,18 @@ Status CatalogManager::CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
   SCHECK_FORMAT(
       l->pb.state() == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT, TryAgain,
       "The change to publication $0 is still being applied", publication_name);
-  const auto& existing_table_ids = l->pb.table_id_to_add();
-  const bool all_tables_already_added = std::all_of(
-      tables_to_add.begin(), tables_to_add.end(), [&existing_table_ids](const TableId& table_id) {
-        return std::find(existing_table_ids.begin(), existing_table_ids.end(), table_id) !=
-               existing_table_ids.end();
-      });
+  const auto all_req_tables_in_existing_record = [](const std::vector<TableId>& req_tables_ids,
+                                                    const auto& existing_record_table_ids) {
+    return std::ranges::all_of(
+        req_tables_ids, [&existing_record_table_ids](const TableId& table_id) {
+          return std::ranges::find(existing_record_table_ids, table_id) !=
+                 existing_record_table_ids.end();
+        });
+  };
   SCHECK_FORMAT(
-      all_tables_already_added, NotSupported,
-      "Publication $0 can be changed only once per transaction", publication_name);
+      all_req_tables_in_existing_record(tables_to_add, l->pb.table_id_to_add()) &&
+          all_req_tables_in_existing_record(tables_to_drop, l->pb.table_id_to_drop()),
+      NotSupported, "Publication $0 can be changed only once per transaction", publication_name);
   return Status::OK();
 }
 

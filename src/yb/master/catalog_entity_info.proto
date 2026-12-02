@@ -293,7 +293,7 @@ message SysTablesEntryPB {
   // validator does not clear the property; the controller releases pins whose job has finished.
   optional int64 table_backfill_pin_job_id = 47;
 
-  // Publication name -> ddl_hybrid_time of the last committed ALTER PUBLICATION ... ADD TABLE
+  // Publication name -> ddl_hybrid_time of the last committed ALTER PUBLICATION ... ADD / SET TABLE
   // that added this table to the publication while a replication slot was bound to it.
   map<string, fixed64> cdc_last_added_to_publication_hybrid_time = 48;
 }
@@ -574,11 +574,12 @@ message SysHistoryRetentionPinEntryPB {
   optional fixed64 ysql_oldest_pinned_read_time = 1;
 }
 
-// Records an ALTER PUBLICATION ... ADD TABLE / SET TABLE, from the moment its master RPC starts
-// until the master knows whether the DDL's transaction committed. The master acts before the
-// commit (such as setting barriers on relevant tables, adding them in relevant streams and
-// creating cdc_state table entries for them), so it is this record, not the DDL, that says what to
-// take back if the transaction aborts.
+// Records an ALTER PUBLICATION ... ADD / DROP / SET TABLE, from the moment its master RPC starts
+// until the master knows whether the DDL's transaction committed. For the added tables the master
+// acts before the commit (such as setting barriers on relevant tables, adding them in relevant
+// streams and creating cdc_state table entries for them), so it is this record, not the DDL, that
+// says what to take back if the transaction aborts. For the dropped tables it acts only once the
+// DDL commits.
 // It is to be noted that with current implementation it is enforced that there is one record per
 // publication.
 message SysCdcsdkPublicationDdlStateEntryPB {
@@ -607,6 +608,8 @@ message SysCdcsdkPublicationDdlStateEntryPB {
   repeated string table_id_to_add = 6;
   // Hybrid time picked by the master while serving the DDL's RPC; not the DDL's commit time.
   optional fixed64 ddl_hybrid_time = 7;
+  // Tables this DDL dropped from the publication.
+  repeated string table_id_to_drop = 8;
 }
 
 // The data part of a SysRowEntry in the sys.catalog table for Redis Config.
@@ -848,6 +851,10 @@ message SysCDCStreamEntryPB {
   // Set on a replication slot that doesn't have barriers set on the sys catalog, and therefore
   // can't be used with transactional DDL.
   optional bool cdcsdk_unusable_with_transactional_ddl = 26 [default = false];
+
+  // For publications bound streams: tables dropped from the bound publication but not yet released
+  // from this stream. Table id -> a time at or after the drop's commit.
+  map<string, fixed64> cdcsdk_pending_table_releases = 27;
 }
 
 message XClusterStreamBootstrapInfoPB {

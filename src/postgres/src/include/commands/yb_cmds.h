@@ -160,9 +160,9 @@ extern void YBCUpdatePublicationTableList(const char *stream_id,
 										  Oid *relations,
 										  size_t numrelations);
 
-extern void YBCAlterPublicationAddTables(const char *publication_name,
-										 Oid *relations,
-										 size_t numrelations);
+extern void YBCAlterPublicationModifyTables(const char *publication_name,
+											List *added_relids,
+											List *dropped_relids);
 
 extern void YBCDestroyVirtualWalForCDC();
 

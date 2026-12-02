@@ -2560,24 +2560,44 @@ YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 	pfree(relfilenodes);
 }
 
-void
-YBCAlterPublicationAddTables(const char *publication_name,
-							 Oid *relations,
-							 size_t numrelations)
+/*
+ * The relfilenodes of the relations in 'relids', as a palloc'd array.
+ */
+static Oid *
+YbGetRelfileNodesOfList(List *relids)
 {
+	Oid		   *relfilenodes = palloc(sizeof(Oid) * list_length(relids));
+	int			idx = 0;
+	ListCell   *lc;
+
+	foreach(lc, relids)
+		relfilenodes[idx++] = YbGetRelfileNodeIdFromRelId(lfirst_oid(lc));
+	return relfilenodes;
+}
+
+void
+YBCAlterPublicationModifyTables(const char *publication_name,
+								List *added_relids, List *dropped_relids)
+{
+	size_t		num_added = list_length(added_relids);
+	size_t		num_dropped = list_length(dropped_relids);
+	Oid		   *added_relfilenodes;
+	Oid		   *dropped_relfilenodes;
+
 	Assert(MyDatabaseId);
 
-	Oid		   *relfilenodes;
+	added_relfilenodes = YbGetRelfileNodesOfList(added_relids);
+	dropped_relfilenodes = YbGetRelfileNodesOfList(dropped_relids);
 
-	relfilenodes = palloc(sizeof(Oid) * numrelations);
-	YBCGetRelfileNodes(relations, numrelations, relfilenodes);
+	HandleYBStatus(YBCPgAlterPublicationModifyTables(MyDatabaseId,
+													 publication_name,
+													 added_relfilenodes,
+													 num_added,
+													 dropped_relfilenodes,
+													 num_dropped));
 
-	HandleYBStatus(YBCPgAlterPublicationAddTables(MyDatabaseId,
-												  publication_name,
-												  relfilenodes,
-												  numrelations));
-
-	pfree(relfilenodes);
+	pfree(dropped_relfilenodes);
+	pfree(added_relfilenodes);
 }
 
 void
