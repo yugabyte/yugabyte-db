@@ -1477,6 +1477,10 @@ Status PgApiImpl::StartTableBackfill(
   req.set_transform_fn_oid(transform_fn_oid);
   req.set_backfill_timestamp(backfill_timestamp);
   req.set_pg_job_id(pg_job_id);
+  AssignOids(
+      lists.source_leaf_oids, lists.num_source_leaf_oids, req.mutable_source_leaf_table_oids());
+  AssignOids(
+      lists.target_leaf_oids, lists.num_target_leaf_oids, req.mutable_target_leaf_table_oids());
   AssignOids(lists.source_node_oids, lists.num_source_node_oids, req.mutable_source_node_oids());
   AssignOids(lists.target_node_oids, lists.num_target_node_oids, req.mutable_target_node_oids());
   // Online schema change requires transactional DDL, so begin is the DDL of the user's
