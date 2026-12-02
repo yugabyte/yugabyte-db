@@ -359,11 +359,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseSpec v2Universe =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseSpec(
             dbUniverse.getUniverseDetails());
-    if (usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails())) {
-      // For V2 users which are still editing placement instead of partitions
-      // we need to update partitions (otherwise this will be noOp)
-      verifyPartitionsEdit(universeEditSpec, v2Universe, dbUniverse);
-    }
+    // A placement-only edit of a cluster with stored partitions would otherwise be a no-op: the
+    // stored partitions win. Clusters without stored partitions (e.g. an old geo-partitioned
+    // primary) are skipped, so this runs for every edit.
+    verifyPartitionsEdit(universeEditSpec, v2Universe, dbUniverse);
     ClusterSpec primaryV2Cluster =
         v2Universe.getClusters().stream()
             .filter(c -> ClusterTypeEnum.PRIMARY.equals(c.getClusterType()))
@@ -1863,7 +1862,14 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       UniverseDefinitionTaskParams.PartitionInfo partitionInfo =
           new UniverseDefinitionTaskParams.PartitionInfo();
       partitionInfo.setDefaultPartition(true);
-      partitionInfo.setPlacement(cluster.getOverallPlacement());
+      // A copy, so the partition does not share the cluster placement. Partitions never carry a
+      // default region.
+      PlacementInfo placement = cluster.getOverallPlacement();
+      if (placement != null) {
+        placement = Json.fromJson(Json.toJson(placement), PlacementInfo.class);
+        placement.cloudList.forEach(cloud -> cloud.defaultRegion = null);
+      }
+      partitionInfo.setPlacement(placement);
       partitionInfo.setUuid(UUID.randomUUID());
       partitionInfo.setReplicationFactor(cluster.userIntent.replicationFactor);
       partitionInfo.setName("Default");
