@@ -84,7 +84,7 @@ public class RollbackResizeNode extends ResizeNode {
 
   /**
    * Skip forward ResizeNode's {@code verifyParams}, which would reject the reverse path with
-   * "Nothing changed!" when some nodes already reached the failed target and could flag other
+   * "Nothing changed" when some nodes already reached the failed target and could flag other
    * forward-only constraints. Generic universe checks still run via {@code super.validateParams}.
    * Rollback-eligibility is also re-checked in {@link #createPrecheckTasks}; feature-flag and
    * initial cooldown gates ran in the computer before submit.
