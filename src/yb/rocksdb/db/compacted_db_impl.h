@@ -86,6 +86,11 @@ class CompactedDBImpl : public DBImpl {
       FlushReason flush_reason) override {
     return STATUS(NotSupported, "Not supported in compacted db mode.");
   }
+  Status GetLiveFilesWithPathIds(
+      std::vector<std::string>&, std::vector<uint32_t>* path_ids, uint64_t* manifest_file_size,
+      bool flush_memtable, FlushReason flush_reason) override {
+    return STATUS(NotSupported, "Not supported in compacted db mode.");
+  }
   using DBImpl::Flush;
   virtual Status Flush(const FlushOptions& options,
                        ColumnFamilyHandle* column_family) override {

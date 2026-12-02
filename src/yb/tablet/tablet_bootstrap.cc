@@ -33,6 +33,8 @@
 #include "yb/tablet/tablet_bootstrap.h"
 
 #include <map>
+#include <optional>
+#include <unordered_set>
 
 #include <boost/preprocessor/cat.hpp>
 #include <boost/preprocessor/stringize.hpp>
@@ -2097,38 +2099,61 @@ class TabletBootstrap {
 
   void CleanupSnapshots() {
     // Disk clean-up: deleting temporary/incomplete snapshots.
-    const string top_snapshots_dir = TabletSnapshots::SnapshotsDirName(meta_->rocksdb_dir());
+    auto* env = meta_->fs_manager()->env();
+    // A snapshot keeps the SST files it has on a non-home tier path in the snapshots dir of that
+    // path, under the name its main directory has in the home snapshots dir. The main directory
+    // gets that name last and loses it first, so without it those files belong to no snapshot.
+    const auto top_snapshots_dirs =
+        meta_->TierPathDirs(TabletSnapshots::SnapshotsDirName(meta_->rocksdb_dir()));
+    // Not set when the home snapshots dir could not be listed.
+    std::optional<std::unordered_set<string>> home_snapshots;
 
-    if (meta_->fs_manager()->env()->FileExists(top_snapshots_dir)) {
+    for (size_t i = 0; i != top_snapshots_dirs.size(); ++i) {
+      const auto& top_snapshots_dir = top_snapshots_dirs[i];
+      if (top_snapshots_dir.empty()) {
+        continue;
+      }
       vector<string> snapshot_dirs;
-      Status s = meta_->fs_manager()->env()->GetChildren(
-          top_snapshots_dir, ExcludeDots::kTrue, &snapshot_dirs);
-
-      if (!s.ok()) {
+      // Only a home snapshots dir known to be missing has no snapshots: after any other failure
+      // the directories of the other tier paths cannot be told from orphans.
+      const auto list_status =
+          env->GetChildren(top_snapshots_dir, ExcludeDots::kTrue, &snapshot_dirs);
+      if (list_status.IsNotFound()) {
+        snapshot_dirs.clear();
+      } else if (!list_status.ok()) {
         LOG_WITH_PREFIX(WARNING) << "Cannot get list of snapshot directories in "
-                                 << top_snapshots_dir << ": " << s;
-      } else {
-        for (const string& dir_name : snapshot_dirs) {
-          const string snapshot_dir = JoinPathSegments(top_snapshots_dir, dir_name);
+                                 << top_snapshots_dir << ": " << list_status;
+        continue;
+      }
+      if (i == 0) {
+        home_snapshots.emplace(snapshot_dirs.begin(), snapshot_dirs.end());
+      }
 
-          if (TabletSnapshots::IsTempSnapshotDir(snapshot_dir)) {
-            const auto snapshot_dir_type =
-                TabletSnapshots::IsDeletedSnapshotDir(snapshot_dir) ? "tombstoned" : "temporary";
-            LOG_WITH_PREFIX(INFO) << "Deleting old " << snapshot_dir_type
-                                  << " snapshot directory " << snapshot_dir;
+      for (const string& dir_name : snapshot_dirs) {
+        const string snapshot_dir = JoinPathSegments(top_snapshots_dir, dir_name);
 
-            s = meta_->fs_manager()->env()->DeleteRecursively(snapshot_dir);
-            if (!s.ok()) {
-              LOG_WITH_PREFIX(WARNING) << "Cannot delete old " << snapshot_dir_type
-                                       << " snapshot directory " << snapshot_dir << ": " << s;
-            }
+        const char* snapshot_dir_type;
+        if (TabletSnapshots::IsTempSnapshotDir(snapshot_dir)) {
+          snapshot_dir_type =
+              TabletSnapshots::IsDeletedSnapshotDir(snapshot_dir) ? "tombstoned" : "temporary";
+        } else if (i != 0 && home_snapshots && !home_snapshots->contains(dir_name)) {
+          snapshot_dir_type = "orphan";
+        } else {
+          continue;
+        }
+        LOG_WITH_PREFIX(INFO) << "Deleting old " << snapshot_dir_type
+                              << " snapshot directory " << snapshot_dir;
 
-            s = meta_->fs_manager()->env()->SyncDir(top_snapshots_dir);
-            if (!s.ok()) {
-              LOG_WITH_PREFIX(WARNING) << "Cannot sync top snapshots dir " << top_snapshots_dir
-                                       << ": " << s;
-            }
-          }
+        Status s = env->DeleteRecursively(snapshot_dir);
+        if (!s.ok()) {
+          LOG_WITH_PREFIX(WARNING) << "Cannot delete old " << snapshot_dir_type
+                                   << " snapshot directory " << snapshot_dir << ": " << s;
+        }
+
+        s = env->SyncDir(top_snapshots_dir);
+        if (!s.ok()) {
+          LOG_WITH_PREFIX(WARNING) << "Cannot sync top snapshots dir " << top_snapshots_dir
+                                   << ": " << s;
         }
       }
     }

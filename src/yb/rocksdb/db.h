@@ -874,6 +874,20 @@ class DB {
       std::vector<std::string>&, uint64_t* manifest_file_size, bool flush_memtable,
       FlushReason flush_reason) = 0;
 
+  // GetLiveFiles that also says which of db_paths each file is on: (*path_ids)[i] is the path id
+  // of files[i], to be resolved with EffectivePathId, and 0 for CURRENT and MANIFEST. Both lists
+  // come from one version, so a file that a concurrent ScheduleDBPathMove relocates is still
+  // reported under the number and path it had in that version.
+  virtual Status GetLiveFilesWithPathIds(
+      std::vector<std::string>& files, std::vector<uint32_t>* path_ids,
+      uint64_t* manifest_file_size, bool flush_memtable, FlushReason flush_reason) {
+    auto status = GetLiveFiles(files, manifest_file_size, flush_memtable, flush_reason);
+    if (status.ok()) {
+      path_ids->assign(files.size(), 0);
+    }
+    return status;
+  }
+
   // Retrieve the sorted list of all wal files with earliest file first
   virtual Status GetSortedWalFiles(VectorLogPtr* files) = 0;
 

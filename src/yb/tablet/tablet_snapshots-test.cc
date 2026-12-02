@@ -12,8 +12,10 @@
 
 #include "yb/tablet/tablet_snapshots.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -23,6 +25,10 @@
 #include "yb/common/wire_protocol-test-util.h"
 
 #include "yb/docdb/consensus_frontier.h"
+#include "yb/docdb/key_bounds.h"
+
+#include "yb/dockv/doc_key.h"
+#include "yb/dockv/partition.h"
 
 #include "yb/rocksdb/db.h"
 
@@ -49,6 +55,7 @@
 #include "yb/util/threadpool.h"
 
 DECLARE_bool(enable_async_snapshot_directory_cleanup);
+DECLARE_bool(enable_tiered_storage);
 DECLARE_int32(TEST_snapshot_cleanup_retry_delay_ms);
 DECLARE_int32(tablet_snapshot_op_slow_log_threshold_ms);
 
@@ -207,6 +214,7 @@ class TabletSnapshotsTest : public YBTest {
     TabletTestHarness::Options options(GetTestPath("tablet"));
     options.env = test_env_.get();
     options.table_type = TableType::YQL_TABLE_TYPE;
+    SetUpHarnessOptions(&options);
     harness_ = std::make_unique<TabletTestHarness>(schema_, std::move(options));
     ASSERT_OK(harness_->Create(/* first_time = */ true));
     ASSERT_OK(harness_->Open());
@@ -234,6 +242,8 @@ class TabletSnapshotsTest : public YBTest {
     std::string active;
     std::string tombstone;
   };
+
+  virtual void SetUpHarnessOptions(TabletTestHarness::Options* options) {}
 
   void InstallCleanupPool() {
     harness_->tablet()->snapshots().SetCleanupPool(cleanup_pool_.get(), &messenger_->scheduler());
@@ -720,6 +730,331 @@ TEST_F(TabletSnapshotsTest, ModifyFlushedFrontierFlushesBeforeStampingFrontier) 
   // The row reached an SST file before the frontier was stamped, so not replaying it is safe.
   ASSERT_EQ(NumRegularDbSSTFiles(), 1);
   ASSERT_EQ(RegularDbFlushedOpId(), OpId(1, kFrontierOpIndex));
+}
+
+// A tablet created with tiered storage off has no tier paths at all, not even the home one.
+TEST_F(TabletSnapshotsTest, RestoreWithoutTierPaths) {
+  constexpr auto kSnapshotId = "snapshot.restore";
+  auto& tablet = *harness_->tablet();
+  ASSERT_TRUE(tablet.metadata()->tier_paths().empty());
+
+  ASSERT_OK(WriteRow(1));
+  ASSERT_OK(tablet.Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+  ASSERT_OK(ReplicateSnapshotOperation(
+      tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET, kSnapshotId,
+      kSnapshotOpIndexBase + 1));
+  const auto num_records =
+      ASSERT_RESULT(tablet.TEST_CountDBRecords(docdb::StorageDbType::kRegular));
+
+  ASSERT_OK(WriteRow(2));
+  ASSERT_OK(tablet.Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+  ASSERT_EQ(NumRegularDbSSTFiles(), 2);
+
+  ASSERT_OK(ReplicateSnapshotOperation(
+      tserver::TabletSnapshotOpRequestPB::RESTORE_ON_TABLET, kSnapshotId,
+      kSnapshotOpIndexBase + 2));
+  ASSERT_EQ(NumRegularDbSSTFiles(), 1);
+  ASSERT_EQ(
+      ASSERT_RESULT(tablet.TEST_CountDBRecords(docdb::StorageDbType::kRegular)), num_records);
+}
+
+// A tablet with a tier path on each of two data dirs, which stand in for two disks. A hard link
+// cannot cross disks, so a snapshot has to keep the SST files of each tier path on its disk.
+class TabletTierSnapshotsTest : public TabletSnapshotsTest {
+ public:
+  static constexpr uint32_t kHomePathId = 0;
+  static constexpr uint32_t kOtherPathId = 1;
+  static constexpr auto kSnapshotId = "snapshot.tiers";
+
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+    TabletSnapshotsTest::SetUp();
+    ASSERT_EQ(metadata()->tier_paths().size(), 2);
+  }
+
+ protected:
+  void SetUpHarnessOptions(TabletTestHarness::Options* options) override {
+    options->extra_data_dirs.emplace_back(GetTestPath("tablet_hdd"), "hdd");
+  }
+
+  RaftGroupMetadata* metadata() { return harness_->tablet()->metadata(); }
+
+  Status WriteRowAndFlush(int32_t key) {
+    RETURN_NOT_OK(WriteRow(key));
+    return harness_->tablet()->Flush(FlushMode::kSync, rocksdb::FlushReason::kTestOnly);
+  }
+
+  // Leaves the tablet as an unfinished tier migration does: an SST file with row 1 on the home
+  // tier path, and one with row 2 on the other tier path.
+  Status WriteSstFileToEachTierPath() {
+    RETURN_NOT_OK(WriteRowAndFlush(1));
+    RETURN_NOT_OK(harness_->tablet()->SetTierMigrationTarget(
+        metadata()->tier_paths()[kOtherPathId].tier, kOtherPathId));
+    RETURN_NOT_OK(WriteRowAndFlush(2));
+    return CheckSstFilesPerTierPath(harness_->tablet(), 1, 1);
+  }
+
+  static Status CheckSstFilesPerTierPath(
+      const TabletPtr& tablet, uint32_t on_home_path, uint32_t on_other_path) {
+    const auto info = VERIFY_RESULT(tablet->GetTierInfo());
+    SCHECK_EQ(info.tier_paths.size(), 2, IllegalState, "Unexpected number of tier paths");
+    SCHECK_EQ(
+        Format("$0 + $1", info.tier_paths[kHomePathId].sst_count,
+               info.tier_paths[kOtherPathId].sst_count),
+        Format("$0 + $1", on_home_path, on_other_path), IllegalState,
+        "Unexpected number of SST files on the home and on the other tier path");
+    SCHECK_EQ(info.unmatched_sst_count, 0, IllegalState, "SST files outside of the tier paths");
+    return Status::OK();
+  }
+
+  // Entry i is where the snapshot keeps the SST files of tier path i.
+  std::vector<std::string> SnapshotDirs(const std::string& snapshot_id = kSnapshotId) {
+    auto result =
+        metadata()->TierPathDirs(JoinPathSegments(metadata()->snapshots_dir(), snapshot_id));
+    CHECK_EQ(result.size(), 2);
+    return result;
+  }
+
+  size_t NumFilesWithSuffix(const std::string& dir, const std::string& suffix) {
+    std::vector<std::string> files;
+    if (!test_env_->GetChildren(dir, ExcludeDots::kTrue, &files).ok()) {
+      return 0;
+    }
+    return std::count_if(files.begin(), files.end(), [&suffix](const std::string& file) {
+      return file.ends_with(suffix);
+    });
+  }
+
+  // Number of SST files of the regular DB in dir, 0 when there is no such directory.
+  size_t NumSstFiles(const std::string& dir) { return NumFilesWithSuffix(dir, ".sst"); }
+
+  // Entries of every snapshots dir of the tablet, as "<tier path id>/<name>".
+  std::vector<std::string> SnapshotsDirsEntries() {
+    std::vector<std::string> result;
+    const auto dirs = metadata()->TierPathDirs(metadata()->snapshots_dir());
+    for (size_t i = 0; i != dirs.size(); ++i) {
+      std::vector<std::string> entries;
+      if (test_env_->GetChildren(dirs[i], ExcludeDots::kTrue, &entries).ok()) {
+        for (const auto& entry : entries) {
+          result.push_back(Format("$0/$1", i, entry));
+        }
+      }
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+  }
+
+  Status CreateSnapshot(int64_t op_index) {
+    return ReplicateSnapshotOperation(
+        tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET, kSnapshotId, op_index);
+  }
+
+  // Swaps the SST files that the snapshot keeps for the home and for the other tier path.
+  Status SwapSnapshotSstFiles() {
+    const auto dirs = SnapshotDirs();
+    std::vector<std::string> files[2];
+    for (size_t i = 0; i != 2; ++i) {
+      RETURN_NOT_OK(test_env_->GetChildren(dirs[i], ExcludeDots::kTrue, &files[i]));
+    }
+    for (size_t i = 0; i != 2; ++i) {
+      for (const auto& file : files[i]) {
+        if (file.find(".sst") != std::string::npos) {
+          RETURN_NOT_OK(test_env_->RenameFile(
+              JoinPathSegments(dirs[i], file), JoinPathSegments(dirs[1 - i], file)));
+        }
+      }
+    }
+    return Status::OK();
+  }
+
+  Result<size_t> NumRecords(const TabletPtr& tablet) {
+    return tablet->TEST_CountDBRecords(docdb::StorageDbType::kRegular);
+  }
+
+  // Creates and opens the split child that covers the lower or the upper half of the hash range.
+  Result<TabletPtr> CreateAndOpenSplitChild(bool lower_half) {
+    const auto split_hash_code = std::numeric_limits<docdb::DocKeyHash>::max() / 2;
+    const auto split_partition_key =
+        dockv::PartitionSchema::EncodeMultiColumnHashValue(split_hash_code);
+    dockv::KeyBytes split_doc_key;
+    dockv::DocKeyEncoderAfterTableIdStep(&split_doc_key).Hash(
+        split_hash_code, dockv::KeyEntryValues());
+
+    auto partition = *metadata()->partition();
+    docdb::KeyBounds key_bounds;
+    if (lower_half) {
+      partition.set_partition_key_end(split_partition_key);
+      key_bounds.upper = split_doc_key;
+    } else {
+      partition.set_partition_key_start(split_partition_key);
+      key_bounds.lower = split_doc_key;
+    }
+    const auto child_id =
+        Format("$0-$1", harness_->tablet()->tablet_id(), lower_half ? "lower" : "upper");
+    RETURN_NOT_OK(harness_->tablet()->CreateSplitChildTablet(
+        child_id, partition, key_bounds, OpId{}, HybridTime{}));
+    return harness_->OpenTablet(child_id);
+  }
+};
+
+TEST_F(TabletTierSnapshotsTest, CreateKeepsSstFilesOnTheirTierPath) {
+  ASSERT_OK(WriteSstFileToEachTierPath());
+  ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
+
+  const auto dirs = SnapshotDirs();
+  ASSERT_TRUE(dirs[kOtherPathId].starts_with(
+      GetDataRootFromTabletDir(metadata()->tier_paths()[kOtherPathId].path)))
+      << AsString(dirs);
+  ASSERT_EQ(NumSstFiles(dirs[kHomePathId]), 1);
+  ASSERT_EQ(NumSstFiles(dirs[kOtherPathId]), 1);
+  ASSERT_TRUE(test_env_->FileExists(JoinPathSegments(dirs[kHomePathId], "CURRENT")));
+  ASSERT_FALSE(test_env_->FileExists(JoinPathSegments(dirs[kOtherPathId], "CURRENT")));
+  // No temporary directory is left on either disk.
+  ASSERT_EQ(
+      AsString(SnapshotsDirsEntries()),
+      AsString(std::vector<std::string>{Format("0/$0", kSnapshotId), Format("1/$0", kSnapshotId)}));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 1));
+}
+
+// A snapshot of a tablet with nothing on the other tier path takes no directory there.
+TEST_F(TabletTierSnapshotsTest, CreateWithAllSstFilesOnHomeTierPath) {
+  ASSERT_OK(WriteRowAndFlush(1));
+  ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
+
+  ASSERT_EQ(NumSstFiles(SnapshotDirs()[kHomePathId]), 1);
+  ASSERT_EQ(
+      AsString(SnapshotsDirsEntries()),
+      AsString(std::vector<std::string>{Format("0/$0", kSnapshotId)}));
+}
+
+TEST_F(TabletTierSnapshotsTest, DeleteRemovesEveryTierPathDir) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_async_snapshot_directory_cleanup) = false;
+  ASSERT_OK(WriteSstFileToEachTierPath());
+  ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
+  ASSERT_EQ(SnapshotsDirsEntries().size(), 2);
+
+  ASSERT_OK(DeleteSnapshot(kSnapshotId, kSnapshotOpIndexBase + 2));
+  ASSERT_EQ(AsString(SnapshotsDirsEntries()), "[]");
+  // The tablet does not lose the files the snapshot had hard links to.
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 1));
+  ASSERT_EQ(ASSERT_RESULT(NumRecords(harness_->tablet())), 2);
+}
+
+TEST_F(TabletTierSnapshotsTest, AsyncDeleteRemovesEveryTierPathDir) {
+  InstallCleanupPool();
+  ASSERT_OK(WriteSstFileToEachTierPath());
+  ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
+  ASSERT_EQ(SnapshotsDirsEntries().size(), 2);
+
+  ASSERT_OK(DeleteSnapshot(kSnapshotId, kSnapshotOpIndexBase + 2));
+  // The delete renames each directory before it returns, so that none of them is a snapshot.
+  for (const auto& dir : SnapshotDirs()) {
+    ASSERT_FALSE(test_env_->FileExists(dir)) << dir;
+  }
+  ASSERT_OK(WaitFor(
+      [this] { return SnapshotsDirsEntries().empty(); }, 10s,
+      "Wait for snapshot cleanup on every tier path"));
+}
+
+// A tablet that went down in the middle of a delete can have a tombstone on any tier path.
+TEST_F(TabletTierSnapshotsTest, ScanFindsTombstonesOnEveryTierPath) {
+  std::vector<std::string> tombstones;
+  for (const auto& dir : SnapshotDirs()) {
+    tombstones.push_back(TabletSnapshots::DeletedSnapshotDir(dir, OpId(1, 5)));
+    ASSERT_OK(test_env_->CreateDirs(tombstones.back()));
+  }
+  ASSERT_EQ(SnapshotsDirsEntries().size(), 2);
+
+  InstallCleanupPool();
+  ASSERT_OK(WaitFor(
+      [this] { return SnapshotsDirsEntries().empty(); }, 10s,
+      "Wait for snapshot cleanup on every tier path"));
+}
+
+TEST_F(TabletTierSnapshotsTest, RestorePutsSstFilesBackOnTheirTierPath) {
+  ASSERT_OK(WriteSstFileToEachTierPath());
+  ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
+  const auto num_records = ASSERT_RESULT(NumRecords(harness_->tablet()));
+
+  // Rows past the snapshot, on the other tier path.
+  ASSERT_OK(WriteRowAndFlush(3));
+  ASSERT_OK(WriteRowAndFlush(4));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 3));
+  ASSERT_GT(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
+
+  ASSERT_OK(ReplicateSnapshotOperation(
+      tserver::TabletSnapshotOpRequestPB::RESTORE_ON_TABLET, kSnapshotId,
+      kSnapshotOpIndexBase + 2));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 1));
+  ASSERT_EQ(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
+
+  // The restored tablet shares files with the snapshot on both disks, and must survive losing it.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_async_snapshot_directory_cleanup) = false;
+  ASSERT_OK(DeleteSnapshot(kSnapshotId, kSnapshotOpIndexBase + 3));
+  ASSERT_EQ(AsString(SnapshotsDirsEntries()), "[]");
+  ASSERT_EQ(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
+  ASSERT_OK(WriteRowAndFlush(5));
+  ASSERT_GT(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
+}
+
+// The MANIFEST of a snapshot has the path ids of the tablet it was taken on. A tablet with the
+// tier paths in another order, e.g. a clone, has the files of the snapshot under other path ids.
+TEST_F(TabletTierSnapshotsTest, RestoreFindsSstFilesOnAnotherTierPath) {
+  ASSERT_OK(WriteRowAndFlush(1));
+  ASSERT_OK(WriteRowAndFlush(2));
+  ASSERT_OK(harness_->tablet()->SetTierMigrationTarget(
+      metadata()->tier_paths()[kOtherPathId].tier, kOtherPathId));
+  ASSERT_OK(WriteRowAndFlush(3));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 2, 1));
+  ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
+  const auto num_records = ASSERT_RESULT(NumRecords(harness_->tablet()));
+
+  ASSERT_OK(SwapSnapshotSstFiles());
+  ASSERT_OK(ReplicateSnapshotOperation(
+      tserver::TabletSnapshotOpRequestPB::RESTORE_ON_TABLET, kSnapshotId,
+      kSnapshotOpIndexBase + 2));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 2));
+  ASSERT_EQ(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
+}
+
+// The files a restore replaces are gone from every tier path, not only from the home one.
+TEST_F(TabletTierSnapshotsTest, RestoreDropsNewerSstFilesOfEveryTierPath) {
+  ASSERT_OK(WriteRowAndFlush(1));
+  ASSERT_OK(CreateSnapshot(kSnapshotOpIndexBase + 1));
+  const auto num_records = ASSERT_RESULT(NumRecords(harness_->tablet()));
+
+  ASSERT_OK(harness_->tablet()->SetTierMigrationTarget(
+      metadata()->tier_paths()[kOtherPathId].tier, kOtherPathId));
+  ASSERT_OK(WriteRowAndFlush(2));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 1));
+  const auto other_tier_path = metadata()->tier_paths()[kOtherPathId].path;
+  ASSERT_EQ(NumSstFiles(other_tier_path), 1);
+
+  ASSERT_OK(ReplicateSnapshotOperation(
+      tserver::TabletSnapshotOpRequestPB::RESTORE_ON_TABLET, kSnapshotId,
+      kSnapshotOpIndexBase + 2));
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 0));
+  ASSERT_EQ(NumSstFiles(other_tier_path), 0);
+  ASSERT_EQ(ASSERT_RESULT(NumRecords(harness_->tablet())), num_records);
+}
+
+TEST_F(TabletTierSnapshotsTest, SplitChildrenGetSstFilesOfEveryTierPath) {
+  ASSERT_OK(WriteSstFileToEachTierPath());
+  const auto num_records = ASSERT_RESULT(NumRecords(harness_->tablet()));
+
+  size_t num_child_records = 0;
+  for (bool lower_half : {true, false}) {
+    auto child = ASSERT_RESULT(CreateAndOpenSplitChild(lower_half));
+    auto shutdown_child = ScopeExit([&child] {
+      child->StartShutdown(DisableFlushOnShutdown::kFalse, AbortOps::kFalse);
+      child->CompleteShutdown();
+    });
+    ASSERT_OK(CheckSstFilesPerTierPath(child, 1, 1));
+    // Reads the files on both tier paths.
+    num_child_records += ASSERT_RESULT(NumRecords(child));
+  }
+  ASSERT_EQ(num_child_records, num_records);
+  ASSERT_OK(CheckSstFilesPerTierPath(harness_->tablet(), 1, 1));
 }
 
 }  // namespace

@@ -6366,8 +6366,12 @@ Result<RaftGroupMetadataPtr> Tablet::CreateSplitChildTablet(
   auto metadata = VERIFY_RESULT(metadata_->CreateSplitChildMetadata(
       tablet_id, partition, key_bounds.lower.ToStringBuffer(), key_bounds.upper.ToStringBuffer()));
 
+  // With UseTierPathDirs the SST files of each tier path stay on their disk, in the directory the
+  // child has there.
   RETURN_NOT_OK(snapshots_->CreateCheckpoint(
-      metadata->rocksdb_dir(), CreateCheckpointIn::kUseSuffix));
+      metadata->rocksdb_dir(), CreateCheckpointIn::kUseSuffix,
+      TabletSnapshots::UseTryLock::kFalse, TabletSnapshots::SkipVectorIndexFlush::kFalse,
+      TabletSnapshots::UseTierPathDirs::kTrue));
 
   // We want flushed frontier to cover split_op_id, so during bootstrap of after-split tablets
   // we don't replay split operation.
@@ -6395,6 +6399,19 @@ Result<RaftGroupMetadataPtr> Tablet::CreateSplitChildTablet(
     rocksdb_options.create_if_missing = false;
     // Disable background compactions, we only need to update flushed frontier.
     rocksdb_options.compaction_style = rocksdb::CompactionStyle::kCompactionStyleNone;
+    if (db_info.db_type == docdb::StorageDbType::kRegular && metadata->tier_paths().size() > 1) {
+      rocksdb_options.db_paths.clear();
+      for (const auto& tier_path : metadata->tier_paths()) {
+        RETURN_NOT_OK(metadata->fs_manager()->env()->CreateDirs(tier_path.path));
+        rocksdb_options.db_paths.emplace_back(
+            tier_path.path, std::numeric_limits<uint64_t>::max());
+      }
+      // The MANIFEST of the checkpoint has the path ids of this tablet, and the child does not
+      // have to list its tier paths in the same order.
+      docdb::RocksDBPatcher patcher(db_info.db_dir, rocksdb_options);
+      RETURN_NOT_OK(patcher.Load());
+      RETURN_NOT_OK(patcher.UpdatePathIds());
+    }
     std::unique_ptr<rocksdb::DB> db =
         VERIFY_RESULT(rocksdb::DB::Open(rocksdb_options, db_info.db_dir));
     RETURN_NOT_OK(

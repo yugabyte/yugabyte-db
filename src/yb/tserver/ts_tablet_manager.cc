@@ -1918,6 +1918,9 @@ Status TSTabletManager::DoApplyCloneTablet(
       Format("Failed to create RocksDB table directory $0", target_parent_table_dir));
   auto target_snapshot_dir = JoinPathSegments(
       VERIFY_RESULT(target_meta->TopSnapshotsDir()), target_snapshot_id.ToString());
+  // The snapshot keeps the SST files of each tier path of the source on the disk of that path, see
+  // RaftGroupMetadata::TierPathDirs.
+  const auto target_snapshot_dirs = source_meta.TierPathDirs(target_snapshot_dir);
 
   // Copy or create the snapshot into the target snapshot directory.
   if (request->clone_from_active_rocksdb()) {
@@ -1932,9 +1935,51 @@ Status TSTabletManager::DoApplyCloneTablet(
     auto source_snapshot_dir = JoinPathSegments(VERIFY_RESULT(
         source_tablet->metadata()->TopSnapshotsDir()), source_snapshot_id.ToString());
     LOG(INFO) << Format("Hard-linking from $0 to $1", source_snapshot_dir, target_snapshot_dir);
+    // The directories of the other tier paths go first: they are a part of the snapshot only once
+    // the main one is there.
+    const auto source_snapshot_dirs = source_meta.TierPathDirs(source_snapshot_dir);
+    // Holds because the target has the data root of the source.
+    SCHECK_EQ(
+        source_snapshot_dirs.size(), target_snapshot_dirs.size(), IllegalState,
+        Format("Snapshot directories $0 and $1 are not on the same disk", source_snapshot_dir,
+               target_snapshot_dir));
+    for (size_t i = 1; i < source_snapshot_dirs.size(); ++i) {
+      if (source_snapshot_dirs[i].empty() ||
+          !fs_manager_->env()->FileExists(source_snapshot_dirs[i])) {
+        continue;
+      }
+      RETURN_NOT_OK(fs_manager_->env()->CreateDirs(DirName(target_snapshot_dirs[i])));
+      RETURN_NOT_OK(CopyDirectory(
+          fs_manager_->env(), source_snapshot_dirs[i], target_snapshot_dirs[i],
+          CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive));
+    }
     RETURN_NOT_OK(CopyDirectory(
         fs_manager_->env(), source_snapshot_dir, target_snapshot_dir,
         CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive));
+  }
+
+  // The restore of the target looks for SST files only on the disks the target has a tier path
+  // on. It can have fewer than the source, e.g. none but the home one when tiered storage was
+  // turned off after the source was created.
+  const auto restorable_snapshot_dirs = target_meta->TierPathDirs(target_snapshot_dir);
+  for (size_t i = 1; i < target_snapshot_dirs.size(); ++i) {
+    const auto& dir = target_snapshot_dirs[i];
+    if (dir.empty() || !fs_manager_->env()->FileExists(dir) ||
+        std::find(restorable_snapshot_dirs.begin(), restorable_snapshot_dirs.end(), dir) !=
+            restorable_snapshot_dirs.end()) {
+      continue;
+    }
+    // Deleting the target would not find the directories on such a disk either.
+    for (const auto& snapshot_dir : target_snapshot_dirs) {
+      if (!snapshot_dir.empty() && fs_manager_->env()->FileExists(snapshot_dir)) {
+        WARN_NOT_OK(
+            fs_manager_->env()->DeleteRecursively(snapshot_dir),
+            Format("Failed to delete $0", snapshot_dir));
+      }
+    }
+    return STATUS_FORMAT(
+        IllegalState, "Clone $0 of tablet $1 has no tier path on the disk of $2",
+        target_tablet_id, source_tablet_id, dir);
   }
 
   if (PREDICT_FALSE(FLAGS_TEST_crash_before_clone_target_marked_ready)) {
@@ -2460,6 +2505,7 @@ Status TSTabletManager::DeleteTablet(
     for (const auto& tp : meta->tier_paths()) {
       if (tp.path != meta->rocksdb_dir()) {
         tracked_dirs.push_back(tp.path);
+        tracked_dirs.push_back(docdb::GetStorageDir(tp.path, docdb::kSnapshotsDirName));
       }
     }
     for (auto& dir : meta->vector_index_dirs()) {

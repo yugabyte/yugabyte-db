@@ -44,6 +44,8 @@
 
 DECLARE_bool(TEST_expect_clone_apply_failure);
 DECLARE_bool(TEST_fail_apply_clone_op);
+DECLARE_bool(enable_tiered_storage);
+DECLARE_int32(tier_migration_reconcile_interval_sec);
 
 namespace yb {
 namespace tserver {
@@ -261,6 +263,61 @@ TEST_F_EX(CloneOperationTest, CloneOnSameDrive, CloneOperationMultiDriveTest) {
   ASSERT_EQ(
       source_tablet->tablet_metadata()->data_root_dir(),
       target_tablet->tablet_metadata()->data_root_dir());
+}
+
+class CloneOperationTieredStorageTest : public CloneOperationMultiDriveTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tiered_storage) = true;
+    // The reconciler would move every SST file to the target tier path.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_tier_migration_reconcile_interval_sec) = 0;
+    CloneOperationMultiDriveTest::SetUp();
+  }
+
+  Status WriteSingleRowAndFlush(
+      const TabletPeerPtr& tablet_peer, int32_t key, int32_t int_val,
+      const std::string& string_val) {
+    RETURN_NOT_OK(WriteSingleRow(key, int_val, string_val));
+    return VERIFY_RESULT(tablet_peer->shared_tablet())->Flush(
+        tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly);
+  }
+
+  Result<std::vector<uint32_t>> NumSstFilesPerTierPath(const TabletPeerPtr& tablet_peer) {
+    const auto tablet = VERIFY_RESULT(tablet_peer->shared_tablet());
+    const auto tier_info = VERIFY_RESULT(tablet->GetTierInfo());
+    SCHECK_EQ(tier_info.unmatched_sst_count, 0U, IllegalState, "SST file out of every tier path");
+    std::vector<uint32_t> result;
+    for (const auto& tier_path : tier_info.tier_paths) {
+      result.push_back(tier_path.sst_count);
+    }
+    return result;
+  }
+};
+
+// The clone hard-links the SST files that the source snapshot keeps on each disk, and the restore
+// of the clone opens them from there.
+TEST_F_EX(CloneOperationTest, CloneWithSstFilesOnSeveralDisks, CloneOperationTieredStorageTest) {
+  auto source_tablet = ASSERT_RESULT(
+      mini_server_->server()->tablet_manager()->GetTablet(kTabletId));
+  const auto tier_paths = source_tablet->tablet_metadata()->tier_paths();
+  ASSERT_EQ(tier_paths.size(), 2);
+
+  ASSERT_OK(WriteSingleRowAndFlush(source_tablet, 1, 11, "key1"));
+  ASSERT_OK(ASSERT_RESULT(source_tablet->shared_tablet())->SetTierMigrationTarget(
+      tier_paths[1].tier, 1 /* target_path_id */));
+  ASSERT_OK(WriteSingleRowAndFlush(source_tablet, 2, 22, "key2"));
+  ASSERT_EQ(AsString(ASSERT_RESULT(NumSstFilesPerTierPath(source_tablet))), "[1, 1]");
+  SleepFor(2ms);
+  auto restore_time = HybridTime::FromMicros(ASSERT_RESULT(WallClock()->Now()).time_point);
+
+  ASSERT_OK(CreateSnapshot(kSourceSnapshotId));
+  ASSERT_OK(Clone(kSeqNo));
+  auto target_tablet = ASSERT_RESULT(
+      mini_server_->server()->tablet_manager()->GetTablet(kTargetTabletId));
+
+  ASSERT_OK(Restore(target_tablet, kTargetSnapshotId, restore_time));
+  VerifyRows(schema_, { KeyValue(1, 11), KeyValue(2, 22) }, target_tablet);
+  ASSERT_EQ(AsString(ASSERT_RESULT(NumSstFilesPerTierPath(target_tablet))), "[1, 1]");
 }
 
 } // namespace tserver

@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "yb/common/hybrid_time.h"
 #include "yb/common/opid.h"
@@ -113,11 +114,17 @@ class TabletSnapshots : public TabletComponent {
   // the vectors of every row in it. A remote bootstrap session can skip that: the new replica
   // replays the vector indexes from their flushed frontier.
   YB_STRONGLY_TYPED_BOOL(SkipVectorIndexFlush);
+  // The checkpoint hard-links the SST files of the regular DB, which works only within a disk. So
+  // with kTrue the files on tier path i go to entry i of metadata().TierPathDirs(dir) instead of
+  // dir, and the caller has to handle those directories along with dir. With kFalse the checkpoint
+  // fails when an SST file is not on the home tier path.
+  YB_STRONGLY_TYPED_BOOL(UseTierPathDirs);
   Status CreateCheckpoint(
       const std::string& dir,
       CreateCheckpointIn create_checkpoint_in = CreateCheckpointIn::kSubDir,
       UseTryLock use_try_lock = UseTryLock::kFalse,
-      SkipVectorIndexFlush skip_vector_index_flush = SkipVectorIndexFlush::kFalse);
+      SkipVectorIndexFlush skip_vector_index_flush = SkipVectorIndexFlush::kFalse,
+      UseTierPathDirs use_tier_path_dirs = UseTierPathDirs::kFalse);
 
   // Returns the location of the last rocksdb checkpoint. Used for tests only.
   std::string TEST_LastRocksDBCheckpointDir() { return TEST_last_rocksdb_checkpoint_dir_; }
@@ -155,6 +162,8 @@ class TabletSnapshots : public TabletComponent {
   // Applies specified snapshot operation.
   Status Apply(SnapshotOperation* operation);
 
+  // Deletes dir and the directories the other tier paths have for it, see
+  // RaftGroupMetadata::TierPathDirs.
   Status CleanupSnapshotDir(const std::string& dir);
   Env& env();
   FsManager* fs_manager();
@@ -207,9 +216,11 @@ class TabletSnapshots : public TabletComponent {
   void UpdatePendingMetricsUnlocked() REQUIRES(cleanup_mutex_);
   uint64_t OldestPendingDeletionAgeMs();
 
+  // regular_db_dirs is what rocksdb::checkpoint::CreateCheckpoint takes for the regular DB, and
+  // starts with dir.
   Status DoCreateCheckpoint(
-      const std::string& dir, CreateCheckpointIn create_checkpoint_in,
-      SkipVectorIndexFlush skip_vector_index_flush);
+      const std::string& dir, const std::vector<std::string>& regular_db_dirs,
+      CreateCheckpointIn create_checkpoint_in, SkipVectorIndexFlush skip_vector_index_flush);
 
   std::string TEST_last_rocksdb_checkpoint_dir_;
   std::unique_ptr<Metrics> metrics_;

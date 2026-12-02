@@ -226,6 +226,9 @@ class DBImpl : public DB {
   virtual Status GetLiveFiles(
       std::vector<std::string>&, uint64_t* manifest_file_size, bool flush_memtable,
       FlushReason flush_reason) override;
+  Status GetLiveFilesWithPathIds(
+      std::vector<std::string>& files, std::vector<uint32_t>* path_ids,
+      uint64_t* manifest_file_size, bool flush_memtable, FlushReason flush_reason) override;
   virtual Status GetSortedWalFiles(VectorLogPtr* files) override;
 
   virtual Status GetUpdatesSince(

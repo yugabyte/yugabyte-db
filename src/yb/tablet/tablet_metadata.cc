@@ -1285,6 +1285,19 @@ Status RaftGroupMetadata::DeleteTabletData(TabletDataState delete_type,
 
   // TODO(tsplit): decide what to do with snapshots for split tablets that we delete after split.
   // As for now, snapshots will be deleted as well.
+  // A snapshot keeps the SST files it has on a non-home tier path in the snapshots dir of that
+  // path, see TierPathDirs.
+  for (const auto& tp : tier_paths_copy) {
+    if (tp.path == rocksdb_dir) {
+      continue;
+    }
+    const auto snapshots_dir = docdb::GetStorageDir(tp.path, docdb::kSnapshotsDirName);
+    if (fs_manager_->env()->FileExists(snapshots_dir)) {
+      auto s = fs_manager_->env()->DeleteRecursively(snapshots_dir);
+      LOG_IF_WITH_PREFIX(WARNING, !s.ok())
+          << "Unable to delete snapshots directory " << snapshots_dir;
+    }
+  }
   const auto snapshots_dir = this->snapshots_dir();
   if (fs_manager_->env()->FileExists(snapshots_dir)) {
     auto s = fs_manager_->env()->DeleteRecursively(snapshots_dir);
@@ -2663,6 +2676,30 @@ Result<RaftGroupMetadataPtr> RaftGroupMetadata::CreateSplitChildMetadata(
   metadata->state_ = kInitialized;
   RETURN_NOT_OK(metadata->Flush());
   return metadata;
+}
+
+std::vector<std::string> RaftGroupMetadata::TierPathDirs(const std::string& dir) const {
+  std::vector<std::string> result{dir};
+  const auto& tier_paths = this->tier_paths();
+  const std::string_view home_dir = rocksdb_dir();
+  const auto home_root_size = GetDataRootFromTabletDir(rocksdb_dir()).size();
+  if (tier_paths.size() <= 1 || dir.size() <= home_root_size || dir[home_root_size] != '/' ||
+      !dir.starts_with(home_dir.substr(0, home_root_size))) {
+    return result;
+  }
+  // E.g. "/rocksdb/table-X/tablet-Y": what follows the data root in every tier path.
+  const auto home_suffix = home_dir.substr(home_root_size);
+  const auto dir_suffix = std::string_view(dir).substr(home_root_size);
+  for (size_t i = 1; i < tier_paths.size(); ++i) {
+    std::string_view root = tier_paths[i].path;
+    if (!root.ends_with(home_suffix)) {
+      result.emplace_back();
+      continue;
+    }
+    root.remove_suffix(home_suffix.size());
+    result.push_back(std::string(root) += dir_suffix);
+  }
+  return result;
 }
 
 Result<std::string> RaftGroupMetadata::TopSnapshotsDir() const {

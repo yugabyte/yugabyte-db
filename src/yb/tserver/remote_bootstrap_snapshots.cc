@@ -194,6 +194,18 @@ Status RemoteBootstrapSnapshotsSource::Init() {
       continue;
     }
 
+    // TODO(tiered_storage): send the SST files a snapshot keeps on the other tier paths, see
+    // RaftGroupMetadata::TierPathDirs. Until then fail rather than send a part of the snapshot.
+    const auto tier_path_dirs = metadata->TierPathDirs(snapshot_dir);
+    for (size_t i = 1; i < tier_path_dirs.size(); ++i) {
+      const auto& tier_path_dir = tier_path_dirs[i];
+      SCHECK(
+          tier_path_dir.empty() || !metadata->fs_manager()->env()->FileExists(tier_path_dir),
+          IllegalState,
+          Format("Remote bootstrap of snapshot $0 is not supported: it has SST files in $1",
+                 snapshot_dir, tier_path_dir));
+    }
+
     RETURN_NOT_OK(AddDirToSnapshotFiles(
         snapshot_dir, "", dir_name, kv_store->mutable_snapshot_files()));
   }

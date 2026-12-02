@@ -13,6 +13,7 @@
 
 #include "yb/tablet/tablet_snapshots.h"
 
+#include <limits>
 #include <set>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -163,6 +164,21 @@ Result<bool> DirectoryExists(Env& env, const std::string& path) {
 
 std::string TabletMetadataFile(const std::string& dir) {
   return JoinPathSegments(dir, kTabletMetadataFile);
+}
+
+// Makes options describe a regular DB whose SST files are spread over dirs, one per tier path, as
+// RaftGroupMetadata::TierPathDirs returns them. A tier path whose directory is not there holds no
+// file, so its entry only keeps the path ids of the others in place.
+void SetDbPaths(Env& env, const std::vector<std::string>& dirs, rocksdb::Options* options) {
+  if (dirs.size() <= 1) {
+    return;
+  }
+  options->db_paths.clear();
+  for (const auto& dir : dirs) {
+    options->db_paths.emplace_back(
+        dir.empty() || !env.FileExists(dir) ? dirs.front() : dir,
+        std::numeric_limits<uint64_t>::max());
+  }
 }
 
 std::string LastSnapshotHybridTimePath(
@@ -441,6 +457,11 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
   const auto top_snapshots_dir = DirName(snapshot_dir);
   const auto tmp_snapshot_dir = snapshot_dir + kTempSnapshotDirSuffix;
+  // The snapshot keeps the SST files of each tier path in a directory on the disk of that path.
+  // Such a directory is a part of the snapshot only while the main one, on the home disk, exists:
+  // the main directory gets its final name last and is deleted first.
+  const auto snapshot_dirs = metadata().TierPathDirs(snapshot_dir);
+  const auto tmp_snapshot_dirs = metadata().TierPathDirs(tmp_snapshot_dir);
 
   // Delete temp directory if it exists.
   RETURN_NOT_OK(CleanupSnapshotDir(tmp_snapshot_dir));
@@ -448,34 +469,40 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
   bool exit_on_failure = true;
   // Delete snapshot (RocksDB checkpoint) directories on exit.
-  auto se = ScopeExit(
-      [this, &env, &exit_on_failure, &snapshot_dir, &tmp_snapshot_dir, &top_snapshots_dir] {
-    bool do_sync = false;
-
-    if (env.FileExists(tmp_snapshot_dir)) {
-      do_sync = true;
-      const Status deletion_status = env.DeleteRecursively(tmp_snapshot_dir);
-      if (PREDICT_FALSE(!deletion_status.ok())) {
-        LOG_WITH_PREFIX(WARNING)
-            << "Cannot recursively delete temp snapshot dir "
-            << tmp_snapshot_dir << ": " << deletion_status;
+  auto se = ScopeExit([this, &env, &exit_on_failure, &snapshot_dirs, &tmp_snapshot_dirs] {
+    for (size_t i = 0; i != snapshot_dirs.size(); ++i) {
+      if (snapshot_dirs[i].empty()) {
+        continue;
       }
-    }
+      bool do_sync = false;
 
-    if (exit_on_failure && env.FileExists(snapshot_dir)) {
-      do_sync = true;
-      const Status deletion_status = env.DeleteRecursively(snapshot_dir);
-      if (PREDICT_FALSE(!deletion_status.ok())) {
-        LOG_WITH_PREFIX(WARNING)
-            << "Cannot recursively delete snapshot dir " << snapshot_dir << ": " << deletion_status;
+      if (env.FileExists(tmp_snapshot_dirs[i])) {
+        do_sync = true;
+        const Status deletion_status = env.DeleteRecursively(tmp_snapshot_dirs[i]);
+        if (PREDICT_FALSE(!deletion_status.ok())) {
+          LOG_WITH_PREFIX(WARNING)
+              << "Cannot recursively delete temp snapshot dir "
+              << tmp_snapshot_dirs[i] << ": " << deletion_status;
+        }
       }
-    }
 
-    if (do_sync) {
-      const Status sync_status = env.SyncDir(top_snapshots_dir);
-      if (PREDICT_FALSE(!sync_status.ok())) {
-        LOG_WITH_PREFIX(WARNING)
-            << "Cannot sync top snapshots dir " << top_snapshots_dir << ": " << sync_status;
+      if (exit_on_failure && env.FileExists(snapshot_dirs[i])) {
+        do_sync = true;
+        const Status deletion_status = env.DeleteRecursively(snapshot_dirs[i]);
+        if (PREDICT_FALSE(!deletion_status.ok())) {
+          LOG_WITH_PREFIX(WARNING)
+              << "Cannot recursively delete snapshot dir " << snapshot_dirs[i] << ": "
+              << deletion_status;
+        }
+      }
+
+      if (do_sync) {
+        const auto parent_dir = DirName(snapshot_dirs[i]);
+        const Status sync_status = env.SyncDir(parent_dir);
+        if (PREDICT_FALSE(!sync_status.ok())) {
+          LOG_WITH_PREFIX(WARNING)
+              << "Cannot sync top snapshots dir " << parent_dir << ": " << sync_status;
+        }
       }
     }
   });
@@ -484,7 +511,9 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
   // Note: checkpoint::CreateCheckpoint() calls DisableFileDeletions()/EnableFileDeletions()
   //       for the RocksDB object.
-  s = CreateCheckpoint(tmp_snapshot_dir);
+  s = CreateCheckpoint(
+      tmp_snapshot_dir, CreateCheckpointIn::kSubDir, UseTryLock::kFalse,
+      SkipVectorIndexFlush::kFalse, UseTierPathDirs::kTrue);
   if (PREDICT_FALSE(!s.ok())) {
     LOG_WITH_PREFIX(WARNING) << "Cannot create RocksDB checkpoint: " << s;
     return s.CloneAndPrepend("Cannot create RocksDB checkpoint");
@@ -495,6 +524,7 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
     rocksdb::Options rocksdb_options;
     tablet().InitRocksDBOptions(
         &rocksdb_options, LogPrefix(), docdb::StorageDbType::kRegular);
+    SetDbPaths(env, tmp_snapshot_dirs, &rocksdb_options);
     docdb::RocksDBPatcher patcher(tmp_snapshot_dir, rocksdb_options);
 
     RETURN_NOT_OK(patcher.Load());
@@ -509,6 +539,17 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
   RETURN_NOT_OK(tablet().metadata()->SaveTo(TabletMetadataFile(tmp_snapshot_dir)));
   step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot metadata save", step_start);
 
+  for (size_t i = 1; i < snapshot_dirs.size(); ++i) {
+    if (snapshot_dirs[i].empty() || !env.FileExists(tmp_snapshot_dirs[i])) {
+      continue;
+    }
+    RETURN_NOT_OK_PREPEND(
+        env.RenameFile(tmp_snapshot_dirs[i], snapshot_dirs[i]),
+        Format("Cannot rename temp snapshot dir $0 to $1", tmp_snapshot_dirs[i], snapshot_dirs[i]));
+    const auto parent_dir = DirName(snapshot_dirs[i]);
+    RETURN_NOT_OK_PREPEND(
+        env.SyncDir(parent_dir), Format("Cannot sync top snapshots dir $0", parent_dir));
+  }
   RETURN_NOT_OK_PREPEND(
       env.RenameFile(tmp_snapshot_dir, snapshot_dir),
       Format("Cannot rename temp snapshot dir $0 to $1", tmp_snapshot_dir, snapshot_dir));
@@ -559,16 +600,19 @@ FsManager* TabletSnapshots::fs_manager() {
 Status TabletSnapshots::CleanupSnapshotDir(const std::string& dir) {
   SCOPED_WAIT_STATUS(Snapshot_CleanupSnapshotDir);
   auto& env = this->env();
-  if (!env.FileExists(dir)) {
-    return Status::OK();
-  }
+  // Starts with dir, see the comment in Create.
+  for (const auto& tier_dir : metadata().TierPathDirs(dir)) {
+    if (tier_dir.empty() || !env.FileExists(tier_dir)) {
+      continue;
+    }
 
-  LOG_WITH_PREFIX(INFO) << "Deleting old snapshot dir " << dir;
-  RETURN_NOT_OK_PREPEND(env.DeleteRecursively(dir),
-                        "Cannot recursively delete old snapshot dir " + dir);
-  auto top_snapshots_dir = DirName(dir);
-  RETURN_NOT_OK_PREPEND(env.SyncDir(top_snapshots_dir),
-                        "Cannot sync top snapshots dir " + top_snapshots_dir);
+    LOG_WITH_PREFIX(INFO) << "Deleting old snapshot dir " << tier_dir;
+    RETURN_NOT_OK_PREPEND(env.DeleteRecursively(tier_dir),
+                          "Cannot recursively delete old snapshot dir " + tier_dir);
+    auto top_snapshots_dir = DirName(tier_dir);
+    RETURN_NOT_OK_PREPEND(env.SyncDir(top_snapshots_dir),
+                          "Cannot sync top snapshots dir " + top_snapshots_dir);
+  }
 
   return Status::OK();
 }
@@ -680,6 +724,7 @@ Result<TabletRestorePatch> TabletSnapshots::GenerateRestoreWriteBatch(
     tablet().InitRocksDBOptions(
         &rocksdb_options, log_prefix + " [TMP]: ", docdb::StorageDbType::kRegular);
     rocksdb_options.compaction_style = rocksdb::kCompactionStyleNone;
+    SetDbPaths(env(), metadata().TierPathDirs(dir), &rocksdb_options);
     auto db = VERIFY_RESULT(rocksdb::DB::Open(rocksdb_options, dir));
     auto doc_db = docdb::DocDB::FromRegularUnbounded(db.get());
 
@@ -751,6 +796,7 @@ Status TabletSnapshots::RestoreCheckpoint(
 
   const string db_dir = regular_db().GetName();
   const std::string intents_db_dir = has_intents_db() ? intents_db().GetName() : std::string();
+  const auto& tier_paths = metadata().tier_paths();
 
   if (snapshot_dir.empty()) {
     // Just change rocksdb hybrid time limit, because it should be in retention interval.
@@ -767,6 +813,29 @@ Status TabletSnapshots::RestoreCheckpoint(
     for (const auto& path : CompleteShutdownStorages(op_pauses)) {
       if (env().FileExists(path)) {
         RETURN_NOT_OK(env().DeleteRecursively(path));
+      }
+    }
+
+    // The SST files the snapshot has on the other tier paths go back to those paths, each a hard
+    // link within its disk. They go first: the MANIFEST comes with the main directory, so a crash
+    // before it is there leaves an empty DB, as a crash before any copy does. What the tier paths
+    // hold now is deleted like db_dir above, a file there could have the number of a restored one.
+    const auto snapshot_dirs = metadata().TierPathDirs(snapshot_dir);
+    for (size_t i = 1; i < tier_paths.size(); ++i) {
+      const auto& tier_path = tier_paths[i].path;
+      if (env().FileExists(tier_path)) {
+        RETURN_NOT_OK(env().DeleteRecursively(tier_path));
+      }
+      if (i >= snapshot_dirs.size() || snapshot_dirs[i].empty() ||
+          !env().FileExists(snapshot_dirs[i])) {
+        continue;
+      }
+      auto s = CopyDirectory(
+          &rocksdb_env(), snapshot_dirs[i], tier_path,
+          CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive);
+      if (PREDICT_FALSE(!s.ok())) {
+        LOG_WITH_PREFIX(WARNING) << "Copy checkpoint files to " << tier_path << " status: " << s;
+        return STATUS(IllegalState, "Unable to copy checkpoint files", s.ToString());
       }
     }
 
@@ -820,9 +889,22 @@ Status TabletSnapshots::RestoreCheckpoint(
     rocksdb::Options rocksdb_options;
     tablet().InitRocksDBOptions(
         &rocksdb_options, LogPrefix(), docdb::StorageDbType::kRegular);
+    if (tier_paths.size() > 1) {
+      rocksdb_options.db_paths.clear();
+      for (const auto& tier_path : tier_paths) {
+        rocksdb_options.db_paths.emplace_back(
+            tier_path.path, std::numeric_limits<uint64_t>::max());
+      }
+    }
     docdb::RocksDBPatcher patcher(db_dir, rocksdb_options);
 
     RETURN_NOT_OK(patcher.Load());
+    if (!snapshot_dir.empty()) {
+      // The MANIFEST of the snapshot has the path ids its tablet had when it was taken. Here the
+      // tier paths can be in another order, as in a clone, or all files can be in db_dir, as in an
+      // imported backup. Must precede the flushed frontier update, see the comment above.
+      RETURN_NOT_OK(patcher.UpdatePathIds());
+    }
     RETURN_NOT_OK(patcher.ModifyFlushedFrontier(
         frontier, VERIFY_RESULT(GetCotableIdsMap(snapshot_dir))));
     if (restore_at) {
@@ -926,14 +1008,22 @@ Result<std::string> TabletSnapshots::RestoreToTemporary(
       VERIFY_RESULT(metadata().TopSnapshotsDir()), snapshot_id.ToString());
   auto dest_dir = source_dir + kTempSnapshotDirSuffix;
   RETURN_NOT_OK(CleanupSnapshotDir(dest_dir));
-  RETURN_NOT_OK(CopyDirectory(
-      &rocksdb_env(), source_dir, dest_dir,
-      CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive));
+  const auto source_dirs = metadata().TierPathDirs(source_dir);
+  const auto dest_dirs = metadata().TierPathDirs(dest_dir);
+  for (size_t i = 0; i != source_dirs.size(); ++i) {
+    if (i != 0 && (source_dirs[i].empty() || !env().FileExists(source_dirs[i]))) {
+      continue;
+    }
+    RETURN_NOT_OK(CopyDirectory(
+        &rocksdb_env(), source_dirs[i], dest_dirs[i],
+        CopyOption::kUseHardLinks, CopyOption::kCreateIfMissing, CopyOption::kRecursive));
+  }
 
   {
     rocksdb::Options rocksdb_options;
     tablet().InitRocksDBOptions(
         &rocksdb_options, LogPrefix(), docdb::StorageDbType::kRegular);
+    SetDbPaths(env(), dest_dirs, &rocksdb_options);
     docdb::RocksDBPatcher patcher(dest_dir, rocksdb_options);
 
     RETURN_NOT_OK(patcher.Load());
@@ -1257,33 +1347,37 @@ uint64_t TabletSnapshots::OldestPendingDeletionAgeMs() {
 }
 
 void TabletSnapshots::ScanDeletedSnapshotDirs() {
-  const auto top_snapshots_dir = metadata().snapshots_dir();
-  auto children = env().GetChildren(top_snapshots_dir, ExcludeDots::kTrue);
-  if (!children.ok()) {
-    if (!children.status().IsNotFound()) {
-      LOG_WITH_PREFIX(WARNING) << "Cannot scan snapshot directories in " << top_snapshots_dir
-                               << ": " << children.status();
+  for (const auto& top_snapshots_dir : metadata().TierPathDirs(metadata().snapshots_dir())) {
+    if (top_snapshots_dir.empty()) {
+      continue;
     }
-    return;
-  }
+    auto children = env().GetChildren(top_snapshots_dir, ExcludeDots::kTrue);
+    if (!children.ok()) {
+      if (!children.status().IsNotFound()) {
+        LOG_WITH_PREFIX(WARNING) << "Cannot scan snapshot directories in " << top_snapshots_dir
+                                 << ": " << children.status();
+      }
+      continue;
+    }
 
-  for (const auto& child : *children) {
-    if (!child.ends_with(kDeletedSnapshotDirSuffix)) {
-      continue;
+    for (const auto& child : *children) {
+      if (!child.ends_with(kDeletedSnapshotDirSuffix)) {
+        continue;
+      }
+      const auto tombstone_dir = JoinPathSegments(top_snapshots_dir, child);
+      auto active_dir = ActiveSnapshotDirFromDeletedSnapshotDir(tombstone_dir);
+      if (!active_dir.ok()) {
+        LOG_WITH_PREFIX(WARNING) << "Cannot parse deleted snapshot dir " << tombstone_dir << ": "
+                                 << active_dir.status();
+        continue;
+      }
+      ScheduleCleanup({
+          .active_dir = std::move(*active_dir),
+          .tombstone_dir = tombstone_dir,
+          .logical_pending = true,
+          .physical_pending = true,
+      });
     }
-    const auto tombstone_dir = JoinPathSegments(top_snapshots_dir, child);
-    auto active_dir = ActiveSnapshotDirFromDeletedSnapshotDir(tombstone_dir);
-    if (!active_dir.ok()) {
-      LOG_WITH_PREFIX(WARNING) << "Cannot parse deleted snapshot dir " << tombstone_dir << ": "
-                               << active_dir.status();
-      continue;
-    }
-    ScheduleCleanup({
-        .active_dir = std::move(*active_dir),
-        .tombstone_dir = tombstone_dir,
-        .logical_pending = true,
-        .physical_pending = true,
-    });
   }
 }
 
@@ -1293,6 +1387,8 @@ Status TabletSnapshots::Delete(const SnapshotOperation& operation) {
   const auto txn_snapshot_id = TryFullyDecodeTxnSnapshotId(snapshot_id);
   const std::string snapshot_dir = JoinPathSegments(
       top_snapshots_dir, !txn_snapshot_id ? snapshot_id.ToBuffer() : txn_snapshot_id.ToString());
+  // Starts with snapshot_dir, see the comment in Create.
+  const auto snapshot_dirs = metadata().TierPathDirs(snapshot_dir);
 
   if (!FLAGS_enable_async_snapshot_directory_cleanup) {
     // Preserve the pre-async behavior: best-effort synchronous recursive deletion under the
@@ -1302,44 +1398,55 @@ Status TabletSnapshots::Delete(const SnapshotOperation& operation) {
     auto step_start = MonoTime::Now();
     std::lock_guard lock(create_checkpoint_lock());
     step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot delete lock wait", step_start);
-    if (env().FileExists(snapshot_dir)) {
-      const Status deletion_status = env().DeleteRecursively(snapshot_dir);
+    for (const auto& dir : snapshot_dirs) {
+      if (dir.empty() || !env().FileExists(dir)) {
+        continue;
+      }
+      const Status deletion_status = env().DeleteRecursively(dir);
       if (PREDICT_FALSE(!deletion_status.ok())) {
-        LOG_WITH_PREFIX(WARNING) << "Cannot recursively delete snapshot dir " << snapshot_dir
+        LOG_WITH_PREFIX(WARNING) << "Cannot recursively delete snapshot dir " << dir
                                  << ": " << deletion_status;
         return Status::OK();
       }
       step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot dir delete", step_start);
 
-      const Status sync_status = env().SyncDir(top_snapshots_dir);
+      const auto parent_dir = DirName(dir);
+      const Status sync_status = env().SyncDir(parent_dir);
       if (PREDICT_FALSE(!sync_status.ok())) {
-        LOG_WITH_PREFIX(WARNING) << "Cannot sync top snapshots dir " << top_snapshots_dir
+        LOG_WITH_PREFIX(WARNING) << "Cannot sync top snapshots dir " << parent_dir
                                  << ": " << sync_status;
       }
-      LogSnapshotStepDone(LogPrefix(), "Snapshot parent dir sync", step_start);
+      step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot parent dir sync", step_start);
     }
     LOG_WITH_PREFIX(INFO) << "Complete snapshot deletion on tablet in folder: " << snapshot_dir;
     return Status::OK();
   }
 
-  PendingSnapshotDeletion deletion = {
-    .active_dir = snapshot_dir,
-    .tombstone_dir = DeletedSnapshotDir(snapshot_dir, operation.op_id()),
-  };
+  bool complete = true;
+  for (const auto& dir : snapshot_dirs) {
+    if (dir.empty()) {
+      continue;
+    }
+    PendingSnapshotDeletion deletion = {
+      .active_dir = dir,
+      .tombstone_dir = DeletedSnapshotDir(dir, operation.op_id()),
+    };
 
-  const auto tombstone_state = TryTombstoneSnapshotDir(&deletion);
-  if (tombstone_state == TombstoneState::kComplete) {
-    LOG_WITH_PREFIX(INFO) << "Complete snapshot deletion on tablet in folder: " << snapshot_dir;
-    return Status::OK();
+    if (TryTombstoneSnapshotDir(&deletion) != TombstoneState::kComplete) {
+      complete = false;
+      ScheduleCleanup(std::move(deletion));
+    }
   }
-
-  ScheduleCleanup(std::move(deletion));
+  if (complete) {
+    LOG_WITH_PREFIX(INFO) << "Complete snapshot deletion on tablet in folder: " << snapshot_dir;
+  }
   return Status::OK();
 }
 
 Status TabletSnapshots::CreateCheckpoint(
     const std::string& dir, CreateCheckpointIn create_checkpoint_in,
-    TabletSnapshots::UseTryLock use_try_lock, SkipVectorIndexFlush skip_vector_index_flush) {
+    TabletSnapshots::UseTryLock use_try_lock, SkipVectorIndexFlush skip_vector_index_flush,
+    UseTierPathDirs use_tier_path_dirs) {
   ScopedRWOperation scoped_read_operation(&pending_op_counter_blocking_rocksdb_shutdown_start());
   RETURN_NOT_OK(scoped_read_operation);
 
@@ -1364,11 +1471,25 @@ Status TabletSnapshots::CreateCheckpoint(
     RETURN_NOT_OK_PREPEND(metadata().fs_manager()->CreateDirIfMissing(parent_dir),
                           Format("Unable to create checkpoints directory $0", parent_dir));
 
+    const auto regular_db_dirs =
+        use_tier_path_dirs ? metadata().TierPathDirs(dir) : std::vector<std::string>{dir};
+    for (size_t i = 1; i < regular_db_dirs.size(); ++i) {
+      if (regular_db_dirs[i].empty()) {
+        continue;
+      }
+      // Unlike for parent_dir, no ancestor has to exist yet, e.g. when dir is for a clone, whose
+      // table has no directory on this disk until the clone is opened.
+      const auto tier_parent_dir = DirName(regular_db_dirs[i]);
+      RETURN_NOT_OK_PREPEND(env().CreateDirs(tier_parent_dir),
+                            Format("Unable to create checkpoints directory $0", tier_parent_dir));
+    }
+
     TEST_PAUSE_IF_FLAG(TEST_pause_create_checkpoint);
 
     // Writes can continue during the checkpoint, so DoCreateCheckpoint takes the regular DB
     // checkpoint before it flushes and checkpoints the vector indexes.
-    status = DoCreateCheckpoint(dir, create_checkpoint_in, skip_vector_index_flush);
+    status = DoCreateCheckpoint(
+        dir, regular_db_dirs, create_checkpoint_in, skip_vector_index_flush);
   }
   if (!status.ok()) {
     LOG_WITH_PREFIX(WARNING) << "Create checkpoint status: " << status;
@@ -1382,15 +1503,15 @@ Status TabletSnapshots::CreateCheckpoint(
 }
 
 Status TabletSnapshots::DoCreateCheckpoint(
-    const std::string& dir, CreateCheckpointIn create_checkpoint_in,
-    SkipVectorIndexFlush skip_vector_index_flush) {
+    const std::string& dir, const std::vector<std::string>& regular_db_dirs,
+    CreateCheckpointIn create_checkpoint_in, SkipVectorIndexFlush skip_vector_index_flush) {
   const auto temp_intents_dir = docdb::GetStorageDir(dir, docdb::kIntentsDirName);
   auto step_start = MonoTime::Now();
   if (has_intents_db()) {
     RETURN_NOT_OK(rocksdb::checkpoint::CreateCheckpoint(&intents_db(), temp_intents_dir));
     step_start = LogSnapshotStepDone(LogPrefix(), "Intents DB checkpoint", step_start);
   }
-  RETURN_NOT_OK(rocksdb::checkpoint::CreateCheckpoint(&regular_db(), dir));
+  RETURN_NOT_OK(rocksdb::checkpoint::CreateCheckpoint(&regular_db(), regular_db_dirs));
   step_start = LogSnapshotStepDone(LogPrefix(), "Regular DB checkpoint", step_start);
 
   // Vector indexes checkpoint must be created after rocksdb checkpoint

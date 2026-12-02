@@ -26,7 +26,9 @@
 #ifndef OS_WIN
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <iostream>
+#include <limits>
 #include <thread>
 #include <utility>
 #include "yb/rocksdb/db/db_impl.h"
@@ -228,6 +230,46 @@ class DBTest : public RocksDBTest {
     }
     return result;
   }
+
+  // Number of files in dir with a name that ends with suffix, 0 when there is no such directory.
+  size_t NumFilesWithSuffix(const std::string& dir, const std::string& suffix) {
+    std::vector<std::string> files;
+    if (!env_->GetChildren(dir, &files).ok()) {
+      return 0;
+    }
+    return std::count_if(files.begin(), files.end(), [&suffix](const std::string& file) {
+      return file.ends_with(suffix);
+    });
+  }
+
+  size_t NumSstFiles(const std::string& dir) {
+    return NumFilesWithSuffix(dir, ".sst");
+  }
+
+  // Number of directories a failed or interrupted checkpoint left next to its directories.
+  size_t NumTmpCheckpointDirs() {
+    std::vector<std::string> files;
+    EXPECT_OK(env_->GetChildren(test::TmpDir(env_), &files));
+    return std::count_if(files.begin(), files.end(), [](const std::string& file) {
+      return file.find(".tmp.") != std::string::npos;
+    });
+  }
+
+  // Opens the DB with two db_paths, and flushes one SST file to each of them.
+  void OpenWithSstFileOnEachOfTwoDbPaths(const std::string& db_path1, Options* options) {
+    options->disable_auto_compactions = true;
+    options->db_paths.emplace_back(dbname_, std::numeric_limits<uint64_t>::max());
+    options->db_paths.emplace_back(db_path1, std::numeric_limits<uint64_t>::max());
+    DestroyAndReopen(*options);
+
+    ASSERT_OK(Put("k0", "v0"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_->SetOptions({{"target_path_id", "1"}}));
+    ASSERT_OK(Put("k1", "v1"));
+    ASSERT_OK(Flush());
+    ASSERT_EQ(1, NumSstFiles(dbname_));
+    ASSERT_EQ(1, NumSstFiles(db_path1));
+  }
 };
 
 TEST_F(DBTest, GetSnapshotLink) {
@@ -359,6 +401,87 @@ TEST_F(DBTest, CheckpointCF) {
   delete snapshotDB;
   snapshotDB = nullptr;
   ASSERT_OK(DestroyDB(snapshot_name, options));
+}
+
+// A hard link cannot cross disks, so the files of each db path go to the checkpoint directory
+// given for that path.
+TEST_F(DBTest, CheckpointWithDbPaths) {
+  const std::string db_path1 = dbname_ + "_2";
+  const std::vector<std::string> checkpoint_dirs = {
+      test::TmpDir(env_) + "/checkpoint", test::TmpDir(env_) + "/checkpoint_path1"};
+  Options checkpoint_options = CurrentOptions();
+  checkpoint_options.create_if_missing = false;
+  for (const auto& dir : checkpoint_dirs) {
+    checkpoint_options.db_paths.emplace_back(dir, std::numeric_limits<uint64_t>::max());
+  }
+  ASSERT_OK(DestroyDB(checkpoint_dirs[0], checkpoint_options));
+
+  Options options = CurrentOptions();
+  ASSERT_NO_FATALS(OpenWithSstFileOnEachOfTwoDbPaths(db_path1, &options));
+
+  ASSERT_OK(checkpoint::CreateCheckpoint(db_, checkpoint_dirs));
+  ASSERT_EQ(1, NumSstFiles(checkpoint_dirs[0]));
+  ASSERT_EQ(1, NumSstFiles(checkpoint_dirs[1]));
+  ASSERT_OK(env_->FileExists(checkpoint_dirs[0] + "/CURRENT"));
+  ASSERT_TRUE(env_->FileExists(checkpoint_dirs[1] + "/CURRENT").IsNotFound());
+  ASSERT_EQ(0, NumTmpCheckpointDirs());
+
+  // Must not show up in the checkpoint.
+  ASSERT_OK(Put("k2", "v2"));
+  ASSERT_OK(Flush());
+
+  DB* checkpoint_db = nullptr;
+  ASSERT_OK(DB::Open(checkpoint_options, checkpoint_dirs[0], &checkpoint_db));
+  std::string value;
+  ASSERT_OK(checkpoint_db->Get(ReadOptions(), "k0", &value));
+  ASSERT_EQ("v0", value);
+  ASSERT_OK(checkpoint_db->Get(ReadOptions(), "k1", &value));
+  ASSERT_EQ("v1", value);
+  ASSERT_TRUE(checkpoint_db->Get(ReadOptions(), "k2", &value).IsNotFound());
+  delete checkpoint_db;
+  ASSERT_OK(DestroyDB(checkpoint_dirs[0], checkpoint_options));
+}
+
+// The directory of a db path is created only for a file to link into it.
+TEST_F(DBTest, CheckpointWithDbPathWithoutFiles) {
+  const std::string db_path1 = dbname_ + "_2";
+  const std::vector<std::string> checkpoint_dirs = {
+      test::TmpDir(env_) + "/checkpoint", test::TmpDir(env_) + "/checkpoint_path1"};
+  Options options = CurrentOptions();
+  ASSERT_OK(DestroyDB(checkpoint_dirs[0], options));
+  options.db_paths.emplace_back(dbname_, std::numeric_limits<uint64_t>::max());
+  options.db_paths.emplace_back(db_path1, std::numeric_limits<uint64_t>::max());
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(1, NumSstFiles(dbname_));
+  ASSERT_EQ(0, NumSstFiles(db_path1));
+
+  ASSERT_OK(checkpoint::CreateCheckpoint(db_, checkpoint_dirs));
+  ASSERT_EQ(1, NumSstFiles(checkpoint_dirs[0]));
+  ASSERT_FALSE(env_->DirExists(checkpoint_dirs[1]));
+  ASSERT_EQ(0, NumTmpCheckpointDirs());
+  ASSERT_OK(DestroyDB(checkpoint_dirs[0], CurrentOptions()));
+}
+
+// A checkpoint that would miss an SST file has to fail, and to leave nothing behind.
+TEST_F(DBTest, CheckpointWithoutDirForDbPath) {
+  const std::string db_path1 = dbname_ + "_2";
+  const std::string checkpoint_dir = test::TmpDir(env_) + "/checkpoint";
+  ASSERT_OK(DestroyDB(checkpoint_dir, CurrentOptions()));
+
+  Options options = CurrentOptions();
+  ASSERT_NO_FATALS(OpenWithSstFileOnEachOfTwoDbPaths(db_path1, &options));
+
+  auto status = checkpoint::CreateCheckpoint(db_, checkpoint_dir);
+  ASSERT_TRUE(status.IsIllegalState()) << status;
+  ASSERT_FALSE(env_->DirExists(checkpoint_dir));
+
+  status = checkpoint::CreateCheckpoint(db_, std::vector<std::string>{checkpoint_dir, ""});
+  ASSERT_TRUE(status.IsIllegalState()) << status;
+  ASSERT_FALSE(env_->DirExists(checkpoint_dir));
+  ASSERT_EQ(0, NumTmpCheckpointDirs());
 }
 
 }  // namespace rocksdb

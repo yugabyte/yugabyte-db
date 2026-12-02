@@ -205,6 +205,12 @@ class RocksDBPatcher {
   // Like all other methods in this class it updates manifest file.
   Status UpdateFileSizes();
 
+  // Sets the path id of every SST file to the index of the entry of options.db_paths the file is
+  // in. For a DB directory that was assembled by placing files directly, so the path ids in its
+  // manifest describe the DB the files came from: a tablet with different db_paths, or the same
+  // tablet at another time.
+  Status UpdatePathIds();
+
   // Returns true if at least one sst file contains a valid hybrid time filter
   // in its largest frontier.
   bool TEST_ContainsHybridTimeFilter();
