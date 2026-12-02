@@ -54,11 +54,16 @@ decided that it will be confusing to have two plugins for the same function.
 
 The steps followed to replace the plugin are:
 
-* Choose commit referred below as subsequent commits add support for PG15.
+* Start from pg_plugins (https://github.com/michaelpq/pg_plugins) commit
+  a673dc5f0a710bafbfdee2d06ba8578ca781d33b. The module includes all
+  functional changes to passwordcheck_extra up to that commit.
 * Overwrite passwordcheck.c with passwordcheck_extra.c (using cp)
 * Remove all occurrences of "_extra" as the name of the plugin is unchanged.
   The module's GUCs are therefore passwordcheck.* (not passwordcheck_extra.*),
   and the module reserves the "passwordcheck" GUC prefix, as upstream does.
+
+For future merges, port changes from
+`git log a673dc5f..HEAD -- passwordcheck_extra` in pg_plugins by hand.
 
 Tests from passwordcheck (with some changes) and passwordcheck_extra are also
 run.
