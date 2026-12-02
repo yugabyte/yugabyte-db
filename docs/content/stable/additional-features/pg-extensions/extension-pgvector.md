@@ -353,14 +353,14 @@ Use the following table to decide what to do for each table.
 | v2025.2.6.0+<br>v2026.1.1.0+<br>after the upgrade to that release was finalized | Nothing. Upgrade as usual. |
 | v2024.2 | Save the DDL, export the data, and drop the tables, then drop the vector extension, before upgrading. See [Upgrade from v2024.2](#upgrade-from-v2024-2). |
 | v2025.1, or v2025.2.0.x | Use [Option 1](#option-1-rebuild-across-the-upgrade): drop the vector tables before upgrading. v2025.2.8.0+ and v2026.1.3.0+ can't open vector indexes created on these releases, so the upgrade can't proceed while they exist. |
-| v2025.2.1 to v2025.2.5, or v2026.1.0.x | Use [Option 1](#option-1-rebuild-across-the-upgrade) or [Option 2](#option-2-rebuild-after-the-upgrade). Option 2 keeps the tables online during the upgrade. Indexes created with a native backend are an exception: use Option 1. See [Check the vector index backend flag](#check-the-vector-index-backend-flag). |
+| v2025.2.1 to v2025.2.5, or v2026.1.0.x | Use [Option 1](#option-1-rebuild-across-the-upgrade) or [Option 2](#option-2-rebuild-after-the-upgrade). Option 2 keeps the tables online during the upgrade. On an upgrade to v2025.2.8.0 or later, or to v2026.1.3.0 or later, indexes created with a native backend are an exception: use Option 1. See [Check the vector index backend flag](#check-the-vector-index-backend-flag). |
 | Not sure | Treat it as created on v2025.1 and use [Option 1](#option-1-rebuild-across-the-upgrade). Rebuilding a table that already has the new layout does no harm. |
 
 If you plan to add a vector column to an existing table that was created before v2025.2.6.0 or v2026.1.1.0, recreate the table with the vector column instead of using `ALTER TABLE ... ADD COLUMN`.
 
 {{< warning title="If an upgrade stops after the first node" >}}
 
-If you upgrade while vector indexes created on v2025.1 or v2025.2.0.x still exist, or indexes created with a native backend still exist, the first upgraded node can't open them and the rolling upgrade stops. See [Check the vector index backend flag](#check-the-vector-index-backend-flag). Roll back using a non-rolling rollback (this restarts all nodes at once and causes brief downtime), drop those tables as described in [Option 1](#option-1-rebuild-across-the-upgrade), and upgrade again.
+If you upgrade to v2025.2.8.0 or later, or to v2026.1.3.0 or later, while vector indexes created on v2025.1 or v2025.2.0.x still exist, or indexes created with a native backend still exist, the first upgraded node can't open them and the rolling upgrade stops. v2025.2.6.0, v2025.2.7.0, and v2026.1.2.0 can open those indexes. See [Check the vector index backend flag](#check-the-vector-index-backend-flag). Roll back using a non-rolling rollback (this restarts all nodes at once and causes brief downtime), drop those tables as described in [Option 1](#option-1-rebuild-across-the-upgrade), and upgrade again.
 
 {{< /warning >}}
 
@@ -390,7 +390,7 @@ Creating the vector indexes before loading the data avoids an index backfill.
 
 ### Upgrade from v2025.1, v2025.2, or v2026.1.0
 
-Rebuild each vector table using one of the following options. If you are upgrading from v2025.1 or v2025.2.0.x, you must use Option 1.
+Rebuild each vector table using one of the following options. If you are upgrading from v2025.1 or v2025.2.0.x to v2025.2.8.0 or later, or to v2026.1.3.0 or later, you must use Option 1. Indexes created with a native backend have the same requirement. See [Check the vector index backend flag](#check-the-vector-index-backend-flag).
 
 #### Option 1: Rebuild across the upgrade
 
