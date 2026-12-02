@@ -1821,10 +1821,9 @@ void AddUniverseKeyUsage(
       entry.set_bytes(entry.bytes() + key.bytes());
       entry.add_tserver_uuids(uuid);
     }
-    // A tserver that has not yet heard of a newer key writes new files under this one, even if it
-    // had none when it was asked.
-    const auto& latest = report.latest_universe_key_id();
-    if (!latest.empty()) {
+    // A tserver that has not yet heard of a newer key writes new files under these, even if it had
+    // none when it was asked.
+    for (const auto& latest : report.latest_universe_key_ids()) {
       auto& entry = usage[latest];
       entry.set_universe_key_id(latest);
       const auto& uuids_using_key = entry.tserver_uuids();

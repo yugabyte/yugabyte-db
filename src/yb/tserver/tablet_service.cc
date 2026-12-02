@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -4477,6 +4478,20 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
   auto se = ScopeExit([this] { collecting_universe_key_usage_ = false; });
   // A file linked, renamed or copied in during the walk may not be seen by it.
   const auto relocations_before = GetFileRelocationCounts();
+  // With encryption disabled, new files are written in plaintext and need no key.
+  auto* universe_key_manager = server_->GetUniverseKeyManager();
+  auto latest_key_id = [universe_key_manager]() -> std::optional<encryption::UniverseKeyId> {
+    if (!universe_key_manager) {
+      return std::nullopt;
+    }
+    auto enabled = universe_key_manager->IsEncryptionEnabled();
+    auto latest = universe_key_manager->GetLatestUniverseParams();
+    if (!enabled.ok() || !*enabled || !latest.ok()) {
+      return std::nullopt;
+    }
+    return latest->version_id;
+  };
+  const auto latest_key_id_before = latest_key_id();
   // Pruning needs only per-key file counts, which cover every key size, not example AES-128
   // paths.
   auto report = server_->CollectEncryptionKeyReport(/* max_aes128_paths= */ 0);
@@ -4499,14 +4514,12 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
   }
   resp->set_unreadable_files(report->unreadable_files);
   resp->set_file_relocations(FileRelocationsSince(relocations_before));
-  // With encryption disabled, new files are written in plaintext and need no key.
-  auto* universe_key_manager = server_->GetUniverseKeyManager();
-  if (universe_key_manager) {
-    auto enabled = universe_key_manager->IsEncryptionEnabled();
-    auto latest = universe_key_manager->GetLatestUniverseParams();
-    if (enabled.ok() && *enabled && latest.ok()) {
-      resp->set_latest_universe_key_id(latest->version_id);
-    }
+  const auto latest_key_id_after = latest_key_id();
+  if (latest_key_id_before) {
+    resp->add_latest_universe_key_ids(*latest_key_id_before);
+  }
+  if (latest_key_id_after && latest_key_id_after != latest_key_id_before) {
+    resp->add_latest_universe_key_ids(*latest_key_id_after);
   }
   context.RespondSuccess();
 }
