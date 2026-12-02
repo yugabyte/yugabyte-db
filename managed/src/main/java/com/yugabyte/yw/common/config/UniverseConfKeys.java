@@ -657,9 +657,9 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "yb.node_exporter.tls.enabled",
           ScopeType.UNIVERSE,
           "Enable TLS on Node Exporter",
-          "Serve node_exporter over HTTPS on universes with node-to-node encryption once every"
-              + " node runs the user-level node_exporter unit. Read whenever YBA decides the"
-              + " exporter's scheme for the universe.",
+          "Serve node_exporter over HTTPS on universes with node-to-node encryption: on VMs once"
+              + " every node runs the user-level node_exporter unit, on Kubernetes through the"
+              + " node_exporter sidecar.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Long> helmTimeoutSecs =
@@ -1857,6 +1857,17 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Threshold of memory percent for non-yba processes",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Integer> healthPostgresPssCollectionIntervalSecs =
+      new ConfKeyInfo<>(
+          "yb.health_checks.postgres_pss_collection_interval_secs",
+          ScopeType.UNIVERSE,
+          "Minimum interval between postgres PSS collections",
+          "Minimum interval in seconds between postgres PSS collections by the health check. PSS"
+              + " is read from smaps_rollup for every postgres backend, which is costly on nodes"
+              + " with many connections. Runs that happen sooner skip PSS and report the last"
+              + " collected values. 0 collects PSS on every run, -1 never collects it.",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> enableBackupsDuringDDL =
       new ConfKeyInfo<>(
           "yb.backup.enable_backups_during_ddl",
