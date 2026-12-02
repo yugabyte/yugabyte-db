@@ -220,6 +220,11 @@ const (
 	YBAAllowNewAttachDetachMinStableVersion  = "2025.2.0.0-b1"
 	YBAAllowNewAttachDetachMinPreviewVersion = "2.27.0.0-b151"
 
+	// YBAAllowPagedTaskListMinStableVersion and YBAAllowPagedTaskListMinPreviewVersion
+	// specify the minimum versions for the v2 paged task list API
+	YBAAllowPagedTaskListMinStableVersion  = "2026.2.0.0-b0"
+	YBAAllowPagedTaskListMinPreviewVersion = "2.31.0.0-b0"
+
 	MinCLIStableVersion  = "2024.1.0.0-b4"
 	MinCLIPreviewVersion = "2.21.0.0-b545"
 

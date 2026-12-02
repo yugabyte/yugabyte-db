@@ -16,6 +16,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
+	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
 	"golang.org/x/exp/slices"
@@ -48,6 +49,11 @@ func (a *AuthAPIClient) AbortTask(tUUID string) ybaclient.CustomerTasksAPIAbortT
 // TasksList triggers abort task API
 func (a *AuthAPIClient) TasksList() ybaclient.CustomerTasksAPITasksListRequest {
 	return a.APIClient.CustomerTasksAPI.TasksList(a.ctx, a.CustomerUUID)
+}
+
+// PageListTasks fetches one page of customer tasks with the v2 API
+func (a *AuthAPIClient) PageListTasks() ybav2client.TaskAPIPageListTasksRequest {
+	return a.APIv2Client.TaskAPI.PageListTasks(a.ctx, a.CustomerUUID)
 }
 
 func (a *AuthAPIClient) failureSubTaskListYBAVersionCheck() (
