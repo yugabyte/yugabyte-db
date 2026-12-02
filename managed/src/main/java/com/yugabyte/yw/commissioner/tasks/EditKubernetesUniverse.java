@@ -170,7 +170,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
    * Whether the edit rolls the existing master pods, which pushes the universe key after each one.
    * See restartAllPods in editCluster.
    */
-  private boolean rollsMasterPods(Universe universe) {
+  protected boolean rollsMasterPods(Universe universe) {
     Cluster newCluster = taskParams().getPrimaryCluster();
     if (newCluster == null) {
       return false;

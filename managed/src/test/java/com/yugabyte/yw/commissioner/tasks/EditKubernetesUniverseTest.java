@@ -65,6 +65,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.rollback.EditKubernetesUniverseRollbackComputer;
+import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ExposingServiceState;
@@ -2189,6 +2190,28 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
     taskParams.skipMatchWithUserIntent = true;
     TaskInfo taskInfo = submitTask(taskParams, newIntent, currentPlacement());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  // A disk resize pushes no universe key, so it has no KMS check, even on a version where an
+  // edit checks.
+  @Test
+  public void testDiskResizeSkipsKmsCheck() throws InterruptedException {
+    UniverseDefinitionTaskParams.UserIntent newIntent =
+        resourceEditWithKmsDown(PRE_NON_RESTART_VERSION);
+    newIntent.deviceInfo.volumeSize += 10;
+    ResizeNodeParams taskParams = new ResizeNodeParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
+    taskParams.nodePrefix = NODE_PREFIX;
+    taskParams.upsertPrimaryCluster(newIntent, null, currentPlacement());
+    taskParams.getPrimaryCluster().uuid =
+        defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.UpdateKubernetesDiskSize, taskParams));
     assertTrue(
         taskInfo.getSubTasks().stream()
             .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));

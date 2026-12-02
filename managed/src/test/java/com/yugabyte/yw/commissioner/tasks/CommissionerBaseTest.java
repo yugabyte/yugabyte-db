@@ -1763,5 +1763,8 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
             .orElseThrow(() -> new AssertionError("CheckUniverseKeyInKms did not run"));
     assertEquals(TaskInfo.State.Failure, check.getTaskState());
     assertTrue(check.getErrorMessage(), check.getErrorMessage().contains("KMS key disabled"));
+    assertTrue(
+        check.getErrorMessage(),
+        check.getErrorMessage().contains("yb.checks.kms_universe_key.enabled"));
   }
 }

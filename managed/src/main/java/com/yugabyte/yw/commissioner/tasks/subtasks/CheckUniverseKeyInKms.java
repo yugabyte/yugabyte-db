@@ -5,6 +5,7 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 import com.google.common.base.Throwables;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.kms.EncryptionAtRestManager;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.KmsConfig;
@@ -84,8 +85,9 @@ public class CheckUniverseKeyInKms extends AbstractTaskBase {
       throw new RuntimeException(
           String.format(
               "YBA cannot get the universe key from KMS config '%s': %s. Restore KMS"
-                  + " access before running this task, or restarted masters will not get the key.",
-              kmsConfig.getName(), cause),
+                  + " access before running this task, or restarted masters will not get the key."
+                  + " To skip this check, set the universe runtime flag %s to false.",
+              kmsConfig.getName(), cause, UniverseConfKeys.kmsUniverseKeyPrecheckEnabled.getKey()),
           kmsError);
     }
     log.info(
