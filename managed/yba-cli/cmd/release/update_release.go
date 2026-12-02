@@ -118,7 +118,7 @@ var updateReleaseCmd = &cobra.Command{
 			Artifacts:    util.KeepReleaseArtifacts(requestedRelease.GetArtifacts()),
 			State:        requestedRelease.GetState(),
 			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  requestedRelease.GetReleaseDateMsecs() / 1000,
+			ReleaseDate:  util.ReleaseDateSecs(requestedRelease.GetReleaseDateMsecs()),
 			ReleaseNotes: requestedRelease.GetReleaseNotes(),
 		}
 
