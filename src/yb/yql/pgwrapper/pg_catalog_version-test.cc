@@ -1302,8 +1302,11 @@ TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
   auto conn_yugabyte = ASSERT_RESULT(connect(
       ddl_ts, ddl_through_conn_mgr ? ddl_ts->ysql_port() : ddl_ts->pgsql_rpc_port(),
       "yugabyte", "yugabyte"));
+  const auto initial_version = ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte));
   ASSERT_OK(conn_yugabyte.ExecuteFormat(
       "CREATE USER $0 PASSWORD '$1'", kTestUser, kOldPassword));
+  // CREATE USER still does not increment it; only ALTER ROLE ... PASSWORD loses its exemption.
+  ASSERT_EQ(ASSERT_RESULT(GetCatalogVersion(&conn_yugabyte)), initial_version);
   // Caches the pg_authid row of the test user in the control backends of login_ts.
   for (int i = 0; i < kNumLogins; ++i) {
     ASSERT_OK(connect(login_ts, login_ts->ysql_port(), kTestUser, kOldPassword));
@@ -1316,7 +1319,11 @@ TEST_P(PgCatalogVersionConnMgrAuthPassthroughTest,
 
   // Through connection manager, the DDL itself has to wait for the propagation.
   if (!ddl_through_conn_mgr) {
-    SleepFor(MonoDelta::FromMilliseconds(2 * kHeartbeatIntervalMs));
+    ASSERT_OK(WaitFor(
+        [&]() -> Result<bool> {
+          return connect(login_ts, login_ts->ysql_port(), kTestUser, kNewPassword).ok();
+        },
+        30s * kTimeMultiplier, "login_ts to accept the new password"));
   }
   for (int i = 0; i < kNumLogins; ++i) {
     auto status = ResultToStatus(

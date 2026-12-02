@@ -3789,14 +3789,12 @@ YBCommitTransactionContainingDDL()
 			/* We should not come here on auth backend. */
 			Assert(!yb_is_auth_backend);
 			/*
-			 * Auth only reads shared relations. When connection manager auth
-			 * reads cached copies of them, a global DDL must increment the
-			 * catalog version for auth to see it, even one that does not
-			 * increment it otherwise, such as ALTER ROLE ... PASSWORD when
-			 * yb_always_increment_catalog_version_on_ddl is off.
+			 * Auth backends only read shared relations. If tserver cache is used by
+			 * auth backends, we need to make sure stale tserver cache entries are
+			 * detected by incrementing the catalog version.
 			 */
 			if (ddl_transaction_state.is_global_ddl &&
-				YbConnMgrAuthMayBeStale())
+				YbCheckTserverResponseCacheForAuthGflags())
 				increment_for_conn_mgr_needed = true;
 		}
 
@@ -3913,10 +3911,12 @@ YBCommitTransactionContainingDDL()
 			 * catalog version is available in local shared mem, so that the next
 			 * physical backend is aware of this DDL.
 			 *
-			 * If a ROLE DDL was run against a direct PG conn, we also want to try
-			 * and ensure that the conn mgr auth backends see it across all nodes.
-			 * That is why we also check for conn mgr being enabled, not just a conn
-			 * mgr client active.
+			 * If a ROLE DDL was run against a direct PG conn while auth uses the
+			 * tserver response cache, we also want to try and ensure that the conn
+			 * mgr auth backends see it across all nodes. That is why we also check
+			 * for conn mgr being enabled, not just a conn mgr client active. In
+			 * auth passthrough mode, the control backends on other nodes see such
+			 * a DDL at their next heartbeat, like any other backend there.
 			 */
 			uint64_t	target_version = YbGetNewCatalogVersion();
 
@@ -3933,7 +3933,7 @@ YBCommitTransactionContainingDDL()
 				 * to this role. In conn mgr case, this may not be guaranteed in two
 				 * cases
 				 * 1. Auth passthrough, where auth is performed against a pool of
-				 * control backends
+				 * control backends (only for a DDL run through conn mgr)
 				 * 2. Auth backend, but using the tserver response cache for auth
 				 * In these, cases, given we are using cached auth, maintaining this
 				 * guarantee requires that we ensure this catalog version is propagated
@@ -4615,6 +4615,14 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				 * is only used for authentication at connection setup time.
 				 * A new password does not affect existing connections that
 				 * were authenticated using the old password.
+				 *
+				 * Unless connection manager may authenticate against a cached
+				 * pg_authid row: the long-lived auth passthrough control
+				 * backends drop theirs only on a catalog version increment.
+				 * The other exempt auth DDLs need no such exception: CREATE
+				 * ROLE only adds rows, which a control backend reads afresh,
+				 * and the control backends look pg_database up afresh for
+				 * every login.
 				 */
 				AlterRoleStmt *stmt = castNode(AlterRoleStmt, parsetree);
 
@@ -4625,7 +4633,8 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					if (strcmp(def->defname, "password") == 0)
 					{
 						is_breaking_change = false;
-						is_version_increment = should_increment_version_by_default;
+						is_version_increment = should_increment_version_by_default ||
+							YbConnMgrAuthMayBeStale();
 					}
 				}
 				break;
