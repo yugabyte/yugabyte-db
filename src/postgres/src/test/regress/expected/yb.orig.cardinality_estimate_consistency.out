@@ -3,6 +3,7 @@
 set client_min_messages to warning;
 analyze r;
 analyze s;
+analyze rd;
 set yb_enable_cbo = on;
 set yb_enable_bitmapscan = on;
 set enable_bitmapscan = on;
@@ -52,7 +53,13 @@ insert into queries values
     (DEFAULT, $$/*+ BitmapScan(r) */
         select b from r where b <= 500 and b % 100 <= 33$$),
     (DEFAULT, $$/*+ BitmapScan(r) */
-        select b from r where b <= 500 and b % 100 <= 33 and non_pushable(b) <= 500$$)
+        select b from r where b <= 500 and b % 100 <= 33 and non_pushable(b) <= 500$$),
+    -- k = 5 implies s = 0 (rd_k_s).  The Index Scan and the Bitmap Index Scan
+    -- should both estimate the rows of the condition on k alone.
+    (DEFAULT, $$/*+ IndexScan(rd) */
+        select pk from rd where k = 5 and s = 0$$),
+    (DEFAULT, $$/*+ BitmapScan(rd) */
+        select pk from rd where k = 5 and s = 0$$)
 ;
 drop type if exists index_plan_rows cascade;
 create type index_plan_rows as (
@@ -99,7 +106,11 @@ select * from queries order by qid;
      |         select b from r where b <= 500 and b % 100 <= 33
   21 | /*+ BitmapScan(r) */                                                                   +
      |         select b from r where b <= 500 and b % 100 <= 33 and non_pushable(b) <= 500
-(21 rows)
+  22 | /*+ IndexScan(rd) */                                                                   +
+     |         select pk from rd where k = 5 and s = 0
+  23 | /*+ BitmapScan(rd) */                                                                  +
+     |         select pk from rd where k = 5 and s = 0
+(23 rows)
 
 select
     "Index Cond",
@@ -173,7 +184,9 @@ order by
  (b <= 500)  |                    |                                     |       500 |         6 | Bitmap Index Scan | i_r_b      |  10 |   2
  (pk <= 500) |                    |                                     |       500 |         7 | Bitmap Index Scan | r_pkey     |  13 |   1
  (b <= 500)  |                    |                                     |       500 |         8 | Index Scan        | i_r_b      |   4 |   1
-(24 rows)
+ (k = 5)     | (s = 0)            |                                     |      1235 |         1 | Bitmap Index Scan | i_rd_k     |  23 |   1
+ (k = 5)     | (s = 0)            |                                     |      1235 |         2 | Index Scan        | i_rd_k     |  22 |   1
+(26 rows)
 
 drop function non_pushable cascade;
 drop type index_plan_rows cascade;
