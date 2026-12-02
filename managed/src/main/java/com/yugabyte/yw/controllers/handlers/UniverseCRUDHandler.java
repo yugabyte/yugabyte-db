@@ -1530,6 +1530,9 @@ public class UniverseCRUDHandler {
    */
   public UUID update(Customer customer, Universe u, UniverseDefinitionTaskParams taskParams) {
     checkCanEdit(customer, u);
+    // An edit applies the intent's gflags only to the nodes it adds or restarts, so it must not
+    // change them.
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, u);
     checkTaskParamsForUpdate(u, customer, taskParams, true);
     if (u.isYbcEnabled()) {
       taskParams.installYbc = true;
@@ -2604,6 +2607,7 @@ public class UniverseCRUDHandler {
   public UUID updateDiskSize(
       Customer customer, Universe universe, DiskIncreaseFormData taskParams) {
     LOG.info("Disk Size Increase {} for {}.", customer.getUuid(), universe.getUniverseUUID());
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, universe);
     if (taskParams.size == 0) {
       throw new PlatformServiceException(BAD_REQUEST, "Size cannot be 0.");
     }
