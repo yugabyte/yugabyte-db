@@ -25,6 +25,7 @@
 #include "nodes/extensible.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/plannodes.h"
+#include "optimizer/planner.h"
 #include "parser/parsetree.h"
 #include "parser/scansup.h"
 #include "utils/lsyscache.h"
@@ -5979,28 +5980,14 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 						AppendJumble(jstate, (const unsigned char *) &(rte->relid), sizeof(rte->relid));
 					else
 					{
-						char	   *relName = rte->ybScannedObjectName;
-
-						if (relName == NULL)
-						{
-							relName = get_rel_name(rte->relid);
-							rte->ybScannedObjectName = relName;
-						}
+						char	   *relName = ybGetRteRelName(rte);
 
 						if (relName != NULL)
 							AppendJumble(jstate, (const unsigned char *) relName, strlen(relName));
 
 						AppendJumble(jstate, (const unsigned char *) &rtIndex, sizeof(int));
 
-						char	   *schemaName = rte->ybSchemaName;
-
-						if (schemaName == NULL)
-						{
-							Oid			schemaOid = get_rel_namespace(rte->relid);
-
-							schemaName = get_namespace_name(schemaOid);
-							rte->ybSchemaName = schemaName;
-						}
+						char	   *schemaName = ybGetRteSchemaName(rte);
 
 						if (schemaName != NULL)
 							AppendJumble(jstate, (const unsigned char *) schemaName, strlen(schemaName));
@@ -6018,13 +6005,7 @@ YbJumbleRangeTableList(YbJumbleState *jstate, List *rtable)
 						AppendJumble(jstate, (const unsigned char *) &(rte->relid), sizeof(rte->relid));
 					else
 					{
-						char	   *relName = rte->ybScannedObjectName;
-
-						if (relName == NULL && OidIsValid(rte->relid))
-						{
-							relName = get_rel_name(rte->relid);
-							rte->ybScannedObjectName = relName;
-						}
+						char	   *relName = ybGetRteRelName(rte);
 
 						if (relName != NULL)
 							AppendJumble(jstate, (const unsigned char *) relName, strlen(relName));
