@@ -84,6 +84,12 @@ export const getProviderUpgradeRows = <P extends ProviderLike>(
   return [...rows.values()];
 };
 
+/** Whether the modal has at least one provider it can upgrade. */
+export const hasUpgradableProvider = <P extends ProviderLike>(
+  clusters: ClusterLike[],
+  providers: P[]
+): boolean => getProviderUpgradeRows(clusters, providers).some((row) => row.upgradable);
+
 /** Providers the user left without a target version. */
 export const getUnselectedRows = <P extends ProviderLike>(
   rows: ProviderUpgradeRow<P>[],

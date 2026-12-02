@@ -540,7 +540,7 @@ export const UpgradeMultiProviderLinuxVersionModal: FC<Props> = ({
           <div className={`${classes.row} ${classes.paceRow}`}>
             <span className={classes.paceLabel}>{t('maxNodesPerBatch')}</span>
             <div className={classes.numberInput}>
-              {/* Rolling VM image upgrades replace one node at a time; batching is not supported yet, so 1 is the only option. */}
+              {/* 1 is the only option: the payload pins rollMaxBatchSize to 1 because the backend would otherwise pick a batch size when batch rolling is enabled. */}
               <YBSelectField control={control} name="maxNodesPerBatch" fullWidth>
                 <MenuItem value={1}>1</MenuItem>
               </YBSelectField>

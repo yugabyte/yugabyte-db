@@ -4,6 +4,7 @@ import {
   buildImageBundleUpgrades,
   getProviderUpgradeRows,
   getUnselectedRows,
+  hasUpgradableProvider,
   isMultiProviderUniverse
 } from './multiProviderUpgrade';
 
@@ -73,6 +74,24 @@ describe('multi-provider linux upgrade helpers', () => {
         { uuid: 'c1', userIntent: { providerSpecifications: [{ providerUUID: 'aws-1' }] } },
         { uuid: 'c2', userIntent: { provider: 'aws-1' } }
       ])
+    ).toBe(false);
+  });
+
+  it('offers the action when any provider is upgradable, not just the first', () => {
+    const onpremFirst = [
+      {
+        uuid: 'c1',
+        userIntent: {
+          providerSpecifications: [{ providerUUID: 'onp-1' }, { providerUUID: 'aws-1' }]
+        }
+      }
+    ];
+    expect(hasUpgradableProvider(onpremFirst, providers)).toBe(true);
+    expect(
+      hasUpgradableProvider(
+        onpremFirst,
+        providers.filter((p) => p.code !== 'aws')
+      )
     ).toBe(false);
   });
 
