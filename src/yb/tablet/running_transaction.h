@@ -158,7 +158,7 @@ class RunningTransaction : public std::enable_shared_from_this<RunningTransactio
   bool ProcessingApply() const;
   void SetProcessingApply(bool value);
 
-  void UpdateTransactionPromoting(const TabletId& new_status_tablet);
+  void UpdateTransactionPromoting(const TabletId& new_status_tablet, HybridTime hybrid_time);
 
   std::string LogPrefix() const;
 
