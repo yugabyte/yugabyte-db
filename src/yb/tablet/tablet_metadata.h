@@ -74,6 +74,7 @@ YB_STRONGLY_TYPED_BOOL(Primary);
 YB_STRONGLY_TYPED_BOOL(OnlyIfDirty);
 YB_STRONGLY_TYPED_BOOL(LazySuperblockFlushEnabled);
 YB_STRONGLY_TYPED_BOOL(SkipTableTombstoneCheck);
+YB_STRONGLY_TYPED_BOOL(TargetTierHasNoDisks);
 
 struct TableInfo {
  private:
@@ -480,7 +481,7 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // TSTabletManager::ResolveTargetTierPathId found on the last tablet open. Not persisted, and
   // the persisted target is left as is, so it applies again once a restart brings the tier's
   // disks back. SetTargetTier resets it: its callers pass a disk they have just validated.
-  void SetTargetTierHasNoDisks(bool has_no_disks) EXCLUDES(data_mutex_);
+  void SetTargetTierHasNoDisks(TargetTierHasNoDisks has_no_disks) EXCLUDES(data_mutex_);
   bool target_tier_has_no_disks() const EXCLUDES(data_mutex_);
 
   // Clears the persisted target_tier_path_id while leaving target_storage_tier untouched. Used

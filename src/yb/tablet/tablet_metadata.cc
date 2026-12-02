@@ -1191,7 +1191,7 @@ uint32_t RaftGroupMetadata::effective_target_tier_path_id() const {
   return target_tier_has_no_disks_ ? 0 : kv_store_.target_tier_path_id;
 }
 
-void RaftGroupMetadata::SetTargetTierHasNoDisks(bool has_no_disks) {
+void RaftGroupMetadata::SetTargetTierHasNoDisks(TargetTierHasNoDisks has_no_disks) {
   std::lock_guard lock(data_mutex_);
   target_tier_has_no_disks_ = has_no_disks;
 }

@@ -4155,7 +4155,7 @@ Result<uint32_t> TSTabletManager::ResolveTargetTierPathId(
     const tablet::RaftGroupMetadataPtr& meta) {
   // meta outlives an open: remote bootstrap of a tombstoned replica reuses it under a new
   // superblock, whose target need not be the one an earlier open found without disks.
-  meta->SetTargetTierHasNoDisks(false);
+  meta->SetTargetTierHasNoDisks(tablet::TargetTierHasNoDisks::kFalse);
   if (!FLAGS_enable_tiered_storage) {
     // Preview feature off: no tier preference is acted on. The intent (target_storage_tier) is
     // kept so it is honored again once the feature is enabled; only the cached disk is dropped,
@@ -4198,7 +4198,7 @@ Result<uint32_t> TSTabletManager::ResolveTargetTierPathId(
                    << " target_tier=" << target_tier << " has no disks on this node; keeping "
                    << "the persisted path_id " << cached_path_id << " until the tier becomes "
                    << "available, new files land on home (path_id 0): " << resolved.status();
-      meta->SetTargetTierHasNoDisks(true);
+      meta->SetTargetTierHasNoDisks(tablet::TargetTierHasNoDisks::kTrue);
       return 0;
     }
     return resolved.status();

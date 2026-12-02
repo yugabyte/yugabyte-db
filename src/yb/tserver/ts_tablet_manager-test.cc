@@ -1194,7 +1194,7 @@ TEST_F(TsTabletManagerTieredDriveTest, ResolveTargetTierPathIdKeepsStaleIdWhenTi
 
   // Remote bootstrap of a tombstoned replica replaces the superblock under the same metadata
   // object, so the mark of an earlier open is still set when the new target is resolved.
-  meta->SetTargetTierHasNoDisks(true);
+  meta->SetTargetTierHasNoDisks(tablet::TargetTierHasNoDisks::kTrue);
   ASSERT_EQ(ASSERT_RESULT(tablet_manager_->ResolveTargetTierPathId(meta)), hdd_pid);
   ASSERT_FALSE(meta->target_tier_has_no_disks());
 }

@@ -136,7 +136,7 @@ class TierMigrationTest : public YBTabletTest {
     // The writer holds a ref to the old tablet; drop it so the reopen fully replaces the tablet.
     writer_.reset();
     CreateTestTablet();
-    tablet()->metadata()->SetTargetTierHasNoDisks(true);
+    tablet()->metadata()->SetTargetTierHasNoDisks(TargetTierHasNoDisks::kTrue);
     ASSERT_OK(harness()->Open());
     writer_ = std::make_unique<LocalTabletWriter>(tablet());
   }
@@ -1125,6 +1125,12 @@ TEST_F(TierMigrationTest, TargetTierWithNoDisksLeavesFilesOffHome) {
   ASSERT_EQ(result.candidates, 0u);
   ASSERT_EQ(result.status.state, TierMigrationStatus::State::kDone);
   ASSERT_OK(result.status.last_error);
+
+  // The tablet stays on home for as long as the DB does.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_tier_target_db_update) = true;
+  ASSERT_NOK(tablet()->SetTierMigrationTarget("hdd", kTargetPathId));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_fail_tier_target_db_update) = false;
+  ASSERT_TRUE(tablet()->metadata()->target_tier_has_no_disks());
 
   ASSERT_OK(tablet()->SetTierMigrationTarget("hdd", kTargetPathId));
   ASSERT_FALSE(tablet()->metadata()->target_tier_has_no_disks());

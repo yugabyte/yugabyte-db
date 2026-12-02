@@ -5698,14 +5698,15 @@ Status Tablet::SetTierMigrationTargetUnlocked(
   }
   if (!same_target) {
     RETURN_NOT_OK(metadata()->SetTargetTier(target_tier, target_path_id));
-  } else {
-    // As SetTargetTier does: target_path_id is a disk the caller resolved on this node, and the
-    // DB is pointed at it below.
-    metadata()->SetTargetTierHasNoDisks(false);
   }
   const auto db_status = FLAGS_TEST_fail_tier_target_db_update
       ? STATUS(IOError, "Injected target_path_id update failure")
       : regular_db_->SetOptions({{"target_path_id", std::to_string(target_path_id)}});
+  if (same_target && db_status.ok()) {
+    // As SetTargetTier does: target_path_id is a disk the caller resolved on this node. Only once
+    // the DB writes to it, or the reported tier and the reconciler's scan would be ahead of it.
+    metadata()->SetTargetTierHasNoDisks(TargetTierHasNoDisks::kFalse);
+  }
   {
     std::lock_guard lock(tier_migration_mutex_);
     const bool state_changed = ReassertTierIntentUnlocked();
@@ -5784,7 +5785,7 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
     // against home: a replica with every SST there, such as one remote bootstrapped onto this
     // node, is converged, which is what the master expects it to report. The pass moves nothing.
     target_tier_has_no_disks = metadata()->target_tier_has_no_disks();
-    target_path_id = target_tier_has_no_disks ? 0 : metadata()->target_tier_path_id();
+    target_path_id = metadata()->effective_target_tier_path_id();
     target_dir = VERIFY_RESULT(LookupTierDir(target_path_id));
 
     // A move writes the copy under a new file number, above
