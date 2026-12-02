@@ -44,6 +44,7 @@
 #include "yb/util/metrics.h"
 #include "yb/util/path_util.h"
 #include "yb/util/string_util.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -105,6 +106,8 @@ extern std::optional<bool> TEST_vector_index_skip_reverse_mapping_backfill;
 } // namespace yb::tablet
 
 namespace yb::pgwrapper {
+
+YB_STRONGLY_TYPED_BOOL(Compact);
 
 class PgVectorIndexUtilTest : public PgVectorIndexSingleServerDumpTestBase {
  protected:
@@ -1045,7 +1048,7 @@ TEST_F(PgVectorIndexUtilTest, IndexCheckCosineNormalizationOff) {
 
   // Flushes the vector indexes, compacts them when asked, and returns the number of their chunks
   // with VectorLSMChunkPB::vectors_normalized.
-  auto flush_indexes = [this](bool compact) -> Result<size_t> {
+  auto flush_indexes = [this](Compact compact) -> Result<size_t> {
     RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get()));
     size_t result = 0;
     for (const auto& peer : ListTabletPeersWithVectorIndexes(
@@ -1069,14 +1072,14 @@ TEST_F(PgVectorIndexUtilTest, IndexCheckCosineNormalizationOff) {
   };
 
   ASSERT_OK(InsertRows(conn, 1, kNumRows / 2));
-  ASSERT_GT(ASSERT_RESULT(flush_indexes(/* compact= */ false)), 0);
+  ASSERT_GT(ASSERT_RESULT(flush_indexes(Compact::kFalse)), 0);
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_normalize_cosine_vectors) = false;
   // The flag is read when the index is opened.
   ASSERT_OK(RestartCluster());
   conn = ASSERT_RESULT(Connect());
   ASSERT_OK(InsertRows(conn, kNumRows / 2 + 1, kNumRows));
-  ASSERT_EQ(ASSERT_RESULT(flush_indexes(/* compact= */ true)), 0);
+  ASSERT_EQ(ASSERT_RESULT(flush_indexes(Compact::kTrue)), 0);
 
   ASSERT_EQ(ASSERT_RESULT(VectorIndexInconsistencies()), "");
 }

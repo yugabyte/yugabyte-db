@@ -34,6 +34,7 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/tcmalloc_util.h"
 #include "yb/util/test_thread_holder.h"
@@ -77,6 +78,8 @@ extern MonoDelta TEST_sleep_on_merged_chunk_populated;
 }
 
 namespace yb::ann_methods {
+
+YB_STRONGLY_TYPED_BOOL(NormalizeVectors);
 
 namespace {
 
@@ -378,7 +381,7 @@ class VectorLSMTestBase : public hnsw::VectorIndexTestBase {
   vector_index::VectorTenantExtractor tenant_extractor_;
   // Passed by OpenVectorLSM as VectorLSMOptions::normalize_vectors, with the inner product traits
   // as DocDB does for cosine. Without a value, the LSM gets no such traits, like an older binary.
-  std::optional<bool> normalize_vectors_;
+  std::optional<NormalizeVectors> normalize_vectors_;
 
   MetricEntityPtr vector_index_metric_entity_ =
       METRIC_ENTITY_table.Instantiate(metric_registry_.get(), "test_table");
@@ -595,7 +598,7 @@ Status VectorLSMTestBase::OpenVectorLSM(
     .block_cache_capacity = block_cache_->capacity(),
     .store_vector_payload = store_vector_payload(),
     .normalized_vector_index_traits = std::move(normalized_traits),
-    .normalize_vectors = normalize_vectors_.value_or(false),
+    .normalize_vectors = normalize_vectors_.value_or(NormalizeVectors::kFalse).get(),
   };
   auto status = lsm.Open(std::move(options));
   if (status.ok()) {
@@ -1642,14 +1645,15 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
   inserted_entries_ = CubeInsertEntries(kDimensions, store_vector_payload());
   std::string storage_dir;
   size_t num_inserted_parts = 0;
-  auto open = [&](FloatVectorLSM& lsm, std::optional<bool> normalize) {
+  auto open = [&](FloatVectorLSM& lsm, std::optional<NormalizeVectors> normalize) {
     normalize_vectors_ = normalize;
     return OpenVectorLSM(
         lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kCosine, {}, storage_dir);
   };
   // Opens the LSM, inserts the next part of the vectors, flushes them and returns the number of
   // marked chunks, see VectorLSMChunkPB::vectors_normalized.
-  auto insert_part = [&](FloatVectorLSM& lsm, std::optional<bool> normalize) -> Result<size_t> {
+  auto insert_part = [&](
+      FloatVectorLSM& lsm, std::optional<NormalizeVectors> normalize) -> Result<size_t> {
     RETURN_NOT_OK(open(lsm, normalize));
     storage_dir = lsm.StorageDir();
     const auto part_size = inserted_entries_.size() / kNumParts;
@@ -1669,21 +1673,21 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
   // The flag is off.
   {
     FloatVectorLSM lsm;
-    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, false)), 0);
+    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, NormalizeVectors::kFalse)), 0);
   }
   // Normalizing marks every new chunk.
   size_t marked_chunks;
   {
     FloatVectorLSM lsm;
     const auto old_chunks = ASSERT_RESULT(NumChunks(storage_dir));
-    marked_chunks = ASSERT_RESULT(insert_part(lsm, true));
+    marked_chunks = ASSERT_RESULT(insert_part(lsm, NormalizeVectors::kTrue));
     ASSERT_EQ(marked_chunks, ASSERT_RESULT(NumChunks(storage_dir)) - old_chunks);
     ASSERT_GT(marked_chunks, 0);
   }
   // The flag is off again: new chunks are not marked, marked chunks keep inner product.
   {
     FloatVectorLSM lsm;
-    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, false)), marked_chunks);
+    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, NormalizeVectors::kFalse)), marked_chunks);
     ASSERT_EQ(num_inserted_parts, kNumParts);
     VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
 
@@ -1696,7 +1700,7 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
   // The flag is on again: compaction normalizes the mixed chunk.
   {
     FloatVectorLSM lsm;
-    ASSERT_OK(open(lsm, /* normalize= */ true));
+    ASSERT_OK(open(lsm, NormalizeVectors::kTrue));
     ASSERT_OK(lsm.Compact(/* wait = */ true));
     ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 1);
   }
@@ -1711,7 +1715,7 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
   }
   // Upgrade again.
   FloatVectorLSM lsm;
-  ASSERT_OK(open(lsm, /* normalize= */ true));
+  ASSERT_OK(open(lsm, NormalizeVectors::kTrue));
   VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
   ASSERT_OK(lsm.Compact(/* wait = */ true));
   ASSERT_EQ(1, lsm.NumImmutableChunks());
