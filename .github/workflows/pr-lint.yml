@@ -40,7 +40,7 @@ jobs:
               set -x
               if [[ -n "${{ github.base_ref }}" ]]; then
                 git fetch origin ${{ github.base_ref }}
-                # Keep going when lint fails, so that one push reports both lint and the tests.
+                # Keep going when lint fails so that one push reports both lint and the tests.
                 lint_status=0
                 ./build-support/lint.py --rev origin/${{ github.base_ref }} || lint_status=$?
                 # These tests run here, not in Jenkins.  Jenkins runs its Python tests before it
