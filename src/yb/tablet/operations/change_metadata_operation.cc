@@ -333,6 +333,7 @@ Status ChangeMetadataOperation::Apply(int64_t leader_term, Status* complete_stat
           id, generation_op.table_id().ToBuffer(),
           ActivateGeneration(generation_op.activate()),
           HybridTime::FromPB(generation_op.retention_barrier_ht()),
+          HybridTime::FromPB(generation_op.backfill_read_ht()),
           generation_op.write_id_floor_version()));
       break;
     }

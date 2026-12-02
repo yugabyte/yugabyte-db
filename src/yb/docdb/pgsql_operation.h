@@ -47,7 +47,8 @@ class PgsqlWriteOperation :
   PgsqlWriteOperation(std::reference_wrapper<const PgsqlWriteRequestMsg> request,
                       DocReadContextPtr doc_read_context,
                       const TransactionOperationContext& txn_op_context,
-                      rpc::Sidecars* sidecars);
+                      rpc::Sidecars* sidecars,
+                      bool skip_unique_index_checks = false);
 
   // Initialize PgsqlWriteOperation. Content of request will be swapped out by the constructor.
   Status Init(PgsqlResponseMsg* response);
@@ -184,6 +185,7 @@ class PgsqlWriteOperation :
   WriteBufferPos row_num_pos_;
   WriteBuffer* write_buffer_ = nullptr;
   const bool ysql_skip_row_lock_for_update_;
+  const bool skip_unique_index_checks_;
   bool pk_is_known_ = false;
 };
 

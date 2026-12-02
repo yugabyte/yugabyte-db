@@ -153,6 +153,11 @@ DEFINE_test_flag(bool, simulate_cannot_enable_compactions, false,
 DEFINE_test_flag(int32, delay_clearing_fully_applied_ms, 0,
     "Amount of time to delay clearing the fully applied schema.");
 
+DEFINE_test_flag(int64, index_backfill_generation_read_ht_delta_usec, 0,
+    "Test-only physical-time offset applied to the backfill read time persisted in an "
+    "ordering generation. A nonzero value makes generation-keyed backfill writes fall back "
+    "to the fully checked path.");
+
 DEFINE_test_flag(bool, pause_index_backfill_ordering_generation_release, false,
     "Spin in the terminal funnel after the permission update and before launching the "
     "ordering-generation release, with the backfill job still persisted. Lets tests fail the "
@@ -1331,9 +1336,10 @@ Result<std::vector<scoped_refptr<TableInfo>>> BackfillTable::GetUniqueIndexTable
 
 Status BackfillTable::LaunchOrderingGenerationActivation() {
   if (indexed_table_->GetTableType() != TableType::PGSQL_TABLE_TYPE) {
-    // The SKIP_ALL write path is PGSQL-only (the backfill request mode rides the YSQL chunk
-    // requests; YCQL backfill writes are never marked), so generations would only fence
-    // splits without protecting anything. Reachable today only via the TEST mode override.
+    // The SKIP_ALL write path is PGSQL-only (the index tablet derives it from the fixed-time,
+    // non-transactional YSQL backfill INSERTs; YCQL backfill writes are never marked), so
+    // generations would only fence splits without protecting anything. Reachable today only via
+    // the TEST mode override.
     return LaunchBackfillTablets();
   }
   auto index_tables = VERIFY_RESULT(GetUniqueIndexTables(RestrictToIndexesToBuild::kTrue));
@@ -2274,10 +2280,16 @@ bool UpdateOrderingGenerationForTablet::SendRequest(int attempt) {
   generation_op->set_table_id(index_table_id_);
   generation_op->set_activate(activate_);
   if (activate_) {
+    auto backfill_read_ht = backfill_table_->read_time_for_backfill();
+    if (FLAGS_TEST_index_backfill_generation_read_ht_delta_usec != 0) {
+      backfill_read_ht = backfill_read_ht.AddMicroseconds(
+          FLAGS_TEST_index_backfill_generation_read_ht_delta_usec);
+    }
     // History at and above backfill_read_time.Decremented() must survive until verification;
     // the record carries the barrier, enforcement lands with the verification read fence.
     generation_op->set_retention_barrier_ht(
         backfill_table_->read_time_for_backfill().Decremented().ToUint64());
+    generation_op->set_backfill_read_ht(backfill_read_ht.ToUint64());
     generation_op->set_write_id_floor_version(kIndexBackfillWriteIdFloorVersion);
   }
 

@@ -888,6 +888,7 @@ TEST_F(TabletPeerTest, OrderingGenerationChangeMetadataOpSetsBaseFromOwnRaftInde
       MonoDelta::FromSeconds(5), "leader-election no-op to commit"));
 
   const auto kRetentionBarrier = 5000_usec_ht;
+  const auto kBackfillReadHt = 5001_usec_ht;
   auto submit_generation_op = [&](bool activate) -> Status {
     ChangeMetadataRequestPB request;
     request.set_tablet_id(tablet()->tablet_id());
@@ -896,6 +897,7 @@ TEST_F(TabletPeerTest, OrderingGenerationChangeMetadataOpSetsBaseFromOwnRaftInde
     generation_op->set_activate(activate);
     if (activate) {
       generation_op->set_retention_barrier_ht(kRetentionBarrier.ToUint64());
+      generation_op->set_backfill_read_ht(kBackfillReadHt.ToUint64());
       generation_op->set_write_id_floor_version(kIndexBackfillWriteIdFloorVersion);
     }
     auto operation = std::make_unique<ChangeMetadataOperation>(
@@ -917,6 +919,7 @@ TEST_F(TabletPeerTest, OrderingGenerationChangeMetadataOpSetsBaseFromOwnRaftInde
   ASSERT_EQ("index-table-id", generation.table_id);
   ASSERT_EQ(activation_op_id.index, generation.base_op_index);
   ASSERT_EQ(kRetentionBarrier, generation.retention_barrier_ht);
+  ASSERT_EQ(kBackfillReadHt, generation.backfill_read_ht);
   ASSERT_EQ(kIndexBackfillWriteIdFloorVersion, generation.write_id_floor_version);
 
   // Release through the same replicated variant persists as an absent field.

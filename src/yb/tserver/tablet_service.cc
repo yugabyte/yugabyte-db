@@ -864,6 +864,37 @@ void TabletServiceAdminImpl::UpdateIndexBackfillOrderingGeneration(
     return;
   }
 
+  // An activation must carry the read time the backfill writes at: the tablet derives SKIP_ALL
+  // for a batch only when its external hybrid time equals the generation's, so a generation
+  // without one could never own a write, and re-activating an active generation at a different
+  // read time would describe one build's marked versions with another's window. A job resumed
+  // after master failover re-activates at the persisted read time, which passes.
+  if (generation_op.activate()) {
+    const auto backfill_read_ht = HybridTime::FromPB(generation_op.backfill_read_ht());
+    if (!backfill_read_ht.is_valid()) {
+      SetupErrorAndRespond(
+          resp->mutable_error(),
+          STATUS_FORMAT(
+              InvalidArgument,
+              "Index-backfill ordering generation activation for table $0 on tablet $1 carries "
+              "no backfill read time",
+              generation_op.table_id(), req->tablet_id()),
+          TabletServerErrorPB::OPERATION_NOT_SUPPORTED, &context);
+      return;
+    }
+    if (current.active && current.backfill_read_ht != backfill_read_ht) {
+      SetupErrorAndRespond(
+          resp->mutable_error(),
+          STATUS_FORMAT(
+              IllegalState,
+              "Tablet $0 already holds an active index-backfill ordering generation for table $1 "
+              "at read time $2; cannot re-activate it at read time $3",
+              req->tablet_id(), current.table_id, current.backfill_read_ht, backfill_read_ht),
+          TabletServerErrorPB::OPERATION_NOT_SUPPORTED, &context);
+      return;
+    }
+  }
+
   auto operation = std::make_unique<ChangeMetadataOperation>(
       tablet.tablet, tablet.peer->log());
   operation->AllocateRequest(*req);

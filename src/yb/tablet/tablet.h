@@ -694,7 +694,8 @@ class Tablet : public AbstractTablet,
   // one. Idempotent; see IndexBackfillOrderingGenerationOpPB.
   Status UpdateIndexBackfillOrderingGeneration(
       const OpId& op_id, const TableId& table_id, ActivateGeneration activate,
-      HybridTime retention_barrier_ht, uint32_t write_id_floor_version);
+      HybridTime retention_barrier_ht, HybridTime backfill_read_ht,
+      uint32_t write_id_floor_version);
 
   // Change wal_retention_secs in the metadata.
   Status AlterWalRetentionSecs(ChangeMetadataOperation* operation);

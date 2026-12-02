@@ -578,7 +578,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // replay marker; the caller flushes (mirrors OnBackfillDone).
   Status ApplyIndexBackfillOrderingGenerationOp(
       const OpId& op_id, const TableId& table_id, ActivateGeneration activate,
-      HybridTime retention_barrier_ht, uint32_t write_id_floor_version);
+      HybridTime retention_barrier_ht, HybridTime backfill_read_ht,
+      uint32_t write_id_floor_version);
 
   IndexBackfillOrderingGeneration index_backfill_ordering_generation() const;
 

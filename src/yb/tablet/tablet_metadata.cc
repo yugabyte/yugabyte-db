@@ -3037,7 +3037,8 @@ Status RaftGroupMetadata::OnBackfillDone(
 
 Status RaftGroupMetadata::ApplyIndexBackfillOrderingGenerationOp(
     const OpId& op_id, const TableId& table_id, ActivateGeneration activate,
-    HybridTime retention_barrier_ht, uint32_t write_id_floor_version) {
+    HybridTime retention_barrier_ht, HybridTime backfill_read_ht,
+    uint32_t write_id_floor_version) {
   std::lock_guard lock(data_mutex_);
   // Apply never rejects: a non-OK status from a replicated apply is fatal, and these ops are
   // validated pre-Raft on the leader (the admin handler refuses an activation under a
@@ -3063,6 +3064,7 @@ Status RaftGroupMetadata::ApplyIndexBackfillOrderingGenerationOp(
         .table_id = table_id,
         .base_op_index = op_id.index,
         .retention_barrier_ht = retention_barrier_ht,
+        .backfill_read_ht = backfill_read_ht,
         .write_id_floor_version = write_id_floor_version,
     };
   } else {
