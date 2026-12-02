@@ -896,8 +896,8 @@ You can set advanced flags using a configuration file, specified using the `--co
 
     ```json
     {
-        "master_webserver_port": 7000,
-        "tserver_webserver_port": 9000,
+        "master_webserver_port": 7001,
+        "tserver_webserver_port": 9001,
         "master_flags": "ysql_enable_packed_row=true,ysql_beta_features=true",
         "tserver_flags": "ysql_enable_packed_row=true,ysql_beta_features=true,yb_enable_read_committed_isolation=true,enable_deadlock_detection=true,enable_wait_queues=true"
     }
