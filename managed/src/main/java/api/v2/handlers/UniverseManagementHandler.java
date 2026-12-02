@@ -1225,17 +1225,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
-    // The new UI prices a placement-only primary on the partitions path, as getUniverse shows it
-    // with a default partition. A default region marks an old geo-partitioned primary, which stays
-    // on the default-region path.
-    Cluster primary = v1Params.getPrimaryCluster();
-    if (isNewUI()
-        && primary != null
-        && primary.getOverallPlacement() != null
-        && PlacementInfoUtil.getDefaultRegion(primary) == null) {
-      initPartitions(primary);
-    }
-
     configureForCreate(customer, v1Params);
     return v1Params;
   }
@@ -1245,6 +1234,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
     boolean isNewUI = isNewUI();
+    // With the new UI a placement-only primary gets a default partition, as getUniverse shows it.
+    // A default region marks an old geo-partitioned primary, which stays on the default-region
+    // path.
+    Cluster primary = v1Params.getPrimaryCluster();
+    if (isNewUI
+        && primary != null
+        && primary.getOverallPlacement() != null
+        && PlacementInfoUtil.getDefaultRegion(primary) == null) {
+      initPartitions(primary);
+    }
     boolean primaryNewUI = isNewUI && usePartitionsPath(ClusterType.PRIMARY, v1Params);
     v1Params.newUI = primaryNewUI;
 

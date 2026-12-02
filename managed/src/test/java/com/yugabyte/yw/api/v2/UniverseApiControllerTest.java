@@ -667,14 +667,11 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     validateUniverseCreateSpec(universeCreateSpec, v1CreateParams);
   }
 
-  @Test
-  public void testCreateUniverseV2PartitionedReadReplicaWithPlainPrimary()
-      throws ApiException, IOException {
-    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+  private UniverseCreateSpec getReadReplicaPartitionsCreateSpec(int numPartitions) {
     UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecWithRRV2();
     ClusterSpec rrClusterSpec = universeCreateSpec.getSpec().getClusters().get(1);
     List<ClusterPartitionSpec> rrPartitions = new ArrayList<>();
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < numPartitions; i++) {
       rrPartitions.add(
           new ClusterPartitionSpec()
               .name("rr" + i)
@@ -685,15 +682,40 @@ public class UniverseApiControllerTest extends UniverseTestBase {
                   new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(i, 3, 3)))));
     }
     rrClusterSpec.setPartitionsSpec(rrPartitions);
-    rrClusterSpec.setNumNodes(6);
+    rrClusterSpec.setNumNodes(3 * numPartitions);
+    return universeCreateSpec;
+  }
+
+  @Test
+  public void testCreateUniverseV2PlacementOnlyPrimaryWithPartitionedReadReplica()
+      throws ApiException, IOException {
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    UniverseCreateSpec universeCreateSpec = getReadReplicaPartitionsCreateSpec(1);
     setNewUIEnabled();
 
-    // The read replica is configured on its own partitions, not with the plain primary's path.
+    // Create gives the placement-only primary a default partition, as resource details do.
     setupUniverse(universeCreateSpec, paramsRef::set);
     UniverseDefinitionTaskParams v1CreateParams = paramsRef.get();
-    assertThat(v1CreateParams.getPrimaryCluster().isGeoPartitioned(), is(false));
-    assertThat(v1CreateParams.getReadOnlyClusters().get(0).isGeoPartitioned(), is(true));
-    assertThat(((UniverseConfigureTaskParams) v1CreateParams).newUI, is(false));
+    UniverseDefinitionTaskParams.Cluster primary = v1CreateParams.getPrimaryCluster();
+    assertThat(primary.getPartitions(), hasSize(1));
+    assertThat(primary.getPartitions().get(0).isDefaultPartition(), is(true));
+    assertThat(primary.isGeoPartitioned(), is(false));
+    assertThat(v1CreateParams.getReadOnlyClusters().get(0).getPartitions(), hasSize(1));
+    assertThat(((UniverseConfigureTaskParams) v1CreateParams).newUI, is(true));
+  }
+
+  @Test
+  public void testCreateUniverseV2ReadReplicaMultiplePartitions() {
+    UniverseCreateSpec universeCreateSpec = getReadReplicaPartitionsCreateSpec(2);
+    setNewUIEnabled();
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), universeCreateSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString("Multiple partitions for readonly cluster is not supported"));
   }
 
   private UniverseCreateSpec getGeoPrimaryWithPlainReadReplicaCreateSpec() {
@@ -1099,7 +1121,7 @@ public class UniverseApiControllerTest extends UniverseTestBase {
                                     .replicationFactor(replacedAz.getReplicationFactor())
                                     .leaderPreference(replacedAz.getLeaderPreference())
                                     .leaderAffinity(true)))));
-    // placement_spec only: with the new UI the primary is priced on the partitions path.
+    // placement_spec only: with the new UI the primary gets a default partition.
     clusterSpec.getPlacementSpec().setCloudList(List.of(primaryCloud, secondCloud));
 
     UniverseResourcesPerProvider universeResourcesPerProvider =

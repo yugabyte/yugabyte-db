@@ -1112,10 +1112,20 @@ public class PlacementInfoUtil {
     validatePartitions(cluster, null);
   }
 
+  public static void checkReadReplicaPartitions(Cluster cluster) {
+    if (cluster.clusterType == ClusterType.ASYNC
+        && cluster.getPartitions() != null
+        && cluster.getPartitions().size() > 1) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Multiple partitions for readonly cluster is not supported");
+    }
+  }
+
   /**
    * @param currentCluster the cluster being edited, or null on create.
    */
   public static void validatePartitions(Cluster cluster, @Nullable Cluster currentCluster) {
+    checkReadReplicaPartitions(cluster);
     Map<UUID, Integer> currentPartitionRFs = new HashMap<>();
     if (currentCluster != null && currentCluster.getPartitions() != null) {
       currentCluster

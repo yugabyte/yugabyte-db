@@ -1204,6 +1204,7 @@ public class UniverseCRUDHandler {
     }
 
     checkGeoPartitioningParameters(customer, taskParams, OpType.CREATE);
+    taskParams.clusters.forEach(PlacementInfoUtil::checkReadReplicaPartitions);
     RpcClientCert.validate(taskParams);
     validateTmpDirGflagConsistency(taskParams);
     validateOciInstanceTags(taskParams);
@@ -1945,6 +1946,7 @@ public class UniverseCRUDHandler {
 
     for (Cluster cluster : taskParams.clusters) {
       validateUserTags(customer, cluster.userIntent);
+      PlacementInfoUtil.checkReadReplicaPartitions(cluster);
     }
     validateOciInstanceTags(taskParams);
 
@@ -3100,10 +3102,7 @@ public class UniverseCRUDHandler {
         throw new PlatformServiceException(BAD_REQUEST, "Cannot change geo partitions state");
       }
       if (newPartitioned) {
-        if (newCluster.clusterType == ClusterType.ASYNC && newCluster.getPartitions().size() > 1) {
-          throw new PlatformServiceException(
-              BAD_REQUEST, "Multiple partitions for readonly cluster is not supported");
-        }
+        PlacementInfoUtil.checkReadReplicaPartitions(newCluster);
         if (!currentPartitioned) {
           PlacementInfoUtil.validatePartitions(newCluster, null);
           // The default partition takes over the whole cluster's data, so its RF is the cluster

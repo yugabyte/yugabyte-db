@@ -1240,6 +1240,39 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   }
 
   @Test
+  public void testAddClusterV2MultiplePartitions() {
+    when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
+        .thenReturn(true);
+    ClusterAddSpec clusterAddSpec = getReadReplicaClusterAddSpec();
+    List<AvailabilityZone> zones = Region.getByProvider(providerUuid).get(0).getAllZones();
+    List<ClusterPartitionSpec> partitions = new ArrayList<>();
+    for (int i = 0; i < 2; i++) {
+      PlacementInfo placement = new PlacementInfo();
+      PlacementInfoUtil.addPlacementZone(zones.get(i).getUuid(), placement, 1, 1, false);
+      partitions.add(
+          new ClusterPartitionSpec()
+              .name("rr" + i)
+              .defaultPartition(i == 0)
+              .tablespaceName("rr_tablespace" + i)
+              .replicationFactor(1)
+              .placement(toPlacementSpec(placement)));
+    }
+    clusterAddSpec.setPartitionsSpec(partitions);
+    clusterAddSpec.setNumNodes(2);
+
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().addCluster(customer.getUuid(), universeUuid, clusterAddSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString("Multiple partitions for readonly cluster is not supported"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
+  }
+
+  @Test
   public void testEditUniverseV2GeoEditPlacement() throws ApiException {
     when(mockRuntimeConfig.getBoolean(GlobalConfKeys.editUniverseV2UiEnabled.getKey()))
         .thenReturn(true);
