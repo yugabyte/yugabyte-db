@@ -1177,8 +1177,24 @@ Status RaftGroupMetadata::SetTargetTier(const std::string& target_tier, uint32_t
     std::lock_guard lock(data_mutex_);
     kv_store_.target_storage_tier = target_tier;
     kv_store_.target_tier_path_id = target_path_id;
+    target_tier_has_no_disks_ = false;
   }
   return Flush();
+}
+
+uint32_t RaftGroupMetadata::effective_target_tier_path_id() const {
+  std::lock_guard lock(data_mutex_);
+  return target_tier_has_no_disks_ ? 0 : kv_store_.target_tier_path_id;
+}
+
+void RaftGroupMetadata::SetTargetTierHasNoDisks() {
+  std::lock_guard lock(data_mutex_);
+  target_tier_has_no_disks_ = true;
+}
+
+bool RaftGroupMetadata::target_tier_has_no_disks() const {
+  std::lock_guard lock(data_mutex_);
+  return target_tier_has_no_disks_;
 }
 
 Status RaftGroupMetadata::ClearTargetTierPathId() {

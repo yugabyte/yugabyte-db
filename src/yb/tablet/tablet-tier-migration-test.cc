@@ -930,6 +930,38 @@ TEST_F(TierMigrationTest, ReconcilePassConvergesReopenedTablet) {
   ASSERT_EQ(ASSERT_RESULT(tablet()->GetTierInfo()).current_tier, "hdd");
 }
 
+// The tserver marks the metadata at open when the target tier has no disks left on the node
+// (TSTabletManager::ResolveTargetTierPathId). The intent stays persisted, flushes and compaction
+// output go to home, and passes refuse to move files to the stale path_id.
+TEST_F(TierMigrationTest, TargetTierWithNoDisksUsesHome) {
+  ASSERT_OK(tablet()->SetTierMigrationTarget("hdd", kTargetPathId));
+
+  tablet()->StartShutdown(DisableFlushOnShutdown::kFalse, AbortOps::kFalse);
+  tablet()->CompleteShutdown();
+  writer_.reset();
+  CreateTestTablet();
+  tablet()->metadata()->SetTargetTierHasNoDisks();
+  ASSERT_OK(harness()->Open());
+  writer_ = std::make_unique<LocalTabletWriter>(tablet());
+
+  ASSERT_EQ(tablet()->metadata()->target_storage_tier(), "hdd");
+  ASSERT_EQ(tablet()->metadata()->target_tier_path_id(), kTargetPathId);
+  WriteFileWithKey(1);
+  WriteFileWithKey(2);
+  auto info = ASSERT_RESULT(tablet()->GetTierInfo());
+  ASSERT_EQ(SstCountOnPath(info, kHomePathId), 2u);
+  ASSERT_EQ(SstCountOnPath(info, kTargetPathId), 0u);
+
+  auto result = tablet()->RunTierReconcilePass(TierReconcileOptions());
+  ASSERT_NOK(result);
+  ASSERT_TRUE(result.status().IsIllegalState()) << result.status();
+
+  ASSERT_OK(tablet()->ForceManualRocksDBCompact());
+  info = ASSERT_RESULT(tablet()->GetTierInfo());
+  ASSERT_EQ(SstCountOnPath(info, kHomePathId), 1u);
+  ASSERT_EQ(SstCountOnPath(info, kTargetPathId), 0u);
+}
+
 // A split child inherits its parent's SSTs by hard link, on whatever disk they were on. Its
 // post-split compaction only compacts the files numbered below the bound the split recorded, and
 // a move gives its copy a fresh, higher number, so a parent file moved before that compaction runs

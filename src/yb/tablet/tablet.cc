@@ -1498,9 +1498,9 @@ Status Tablet::OpenRegularDB(const rocksdb::Options& common_options) {
           << ") does not match home rocksdb_dir (" << db_dir << ")";
 
       // Point flushes and compaction output at the persisted target disk. OpenTablet validated or
-      // repaired target_tier_path_id (ResolveTargetTierPathId) before this runs, except for a
-      // target tier with no disks on this node, whose stale path_id is used as is (follow-up).
-      regular_rocksdb_options.target_path_id = metadata()->target_tier_path_id();
+      // repaired target_tier_path_id (ResolveTargetTierPathId) before this runs. A target tier
+      // with no disks on this node cannot be repaired; new files go to home until it has some.
+      regular_rocksdb_options.target_path_id = metadata()->effective_target_tier_path_id();
       LOG_WITH_PREFIX(INFO) << "Opening RocksDB with " << tier_paths.size()
                             << " tiered db_paths (target_path_id="
                             << regular_rocksdb_options.target_path_id << "): " << desc;
@@ -5474,7 +5474,7 @@ Status Tablet::ForceRocksDBCompact(
     // Ensure the compaction output goes to the correct tier.
     // Only apply to regular DB, as the intents DB has a single db_paths entry.
     auto regular_options = options;
-    regular_options.target_path_id = metadata()->target_tier_path_id();
+    regular_options.target_path_id = metadata()->effective_target_tier_path_id();
     return ForceRocksDBCompact(regular_options, options);
   }
 
@@ -5511,7 +5511,7 @@ Status Tablet::ForceRocksDBCompact(
       regular_options.file_number_upper_bound = *file_number_upper_bound;
       regular_options.input_size_limit_per_job = input_size_threshold;
     }
-    regular_options.target_path_id = metadata()->target_tier_path_id();
+    regular_options.target_path_id = metadata()->effective_target_tier_path_id();
   }
 
   return ForceRocksDBCompact(regular_options, options);
@@ -5680,6 +5680,13 @@ Result<TierReconcileResult> Tablet::RunTierMigrationPass(
     std::lock_guard target_lock(tier_target_mutex_);
     if (metadata()->target_storage_tier().empty()) {
       return STATUS(IllegalState, "Tablet has no target storage tier");
+    }
+    if (metadata()->target_tier_has_no_disks()) {
+      // The persisted path_id names the directory of a disk this node no longer has; moving files
+      // there would put them outside every configured data dir.
+      return STATUS_FORMAT(
+          IllegalState, "Target storage tier '$0' has no disks on this node",
+          metadata()->target_storage_tier());
     }
     if (expected_target) {
       // A concurrent AlterTabletTier may have replaced the target the caller wrote; a pass toward

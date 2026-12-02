@@ -1102,10 +1102,9 @@ TEST_F(TsTabletManagerTieredDriveTest, ResolveTargetTierPathIdRepairsStaleId) {
 }
 
 // Tiered storage: a target whose tier has no disks on this node is left alone by
-// ResolveTargetTierPathId (it returns 0 but persists nothing, and OpenTablet uses only the
-// status, so the regular DB still opens with the stale path_id). IsTargetTierPathIdValid is the
-// read-only check for that, which the AlterTabletTier handler runs before reusing the persisted
-// path_id.
+// ResolveTargetTierPathId: it persists nothing and marks the metadata, so new files go to home
+// instead of the stale path_id. IsTargetTierPathIdValid is the read-only check for that, which
+// the AlterTabletTier handler runs before reusing the persisted path_id.
 TEST_F(TsTabletManagerTieredDriveTest, ResolveTargetTierPathIdKeepsStaleIdWhenTierHasNoDisks) {
   std::shared_ptr<tablet::TabletPeer> peer;
   ASSERT_OK(CreateNewTablet(kTableId, kTabletId, schema_, &peer));
@@ -1138,12 +1137,17 @@ TEST_F(TsTabletManagerTieredDriveTest, ResolveTargetTierPathIdKeepsStaleIdWhenTi
   ASSERT_EQ(pid, 0u);
   ASSERT_EQ(meta->target_storage_tier(), "nvme");
   ASSERT_EQ(meta->target_tier_path_id(), nvme_pid);
+  ASSERT_EQ(meta->effective_target_tier_path_id(), 0u);
   ASSERT_FALSE(tablet_manager_->IsTargetTierPathIdValid(*meta));
 
   // What the handler falls back to for that tablet: a fresh resolution for a tier with nothing.
   auto fallback = tablet_manager_->SelectPathIdForTier(*meta, kTableId, "nvme");
   ASSERT_NOK(fallback);
   ASSERT_TRUE(fallback.status().IsNotFound()) << fallback.status();
+
+  // A target on a tier the node does have applies as written again.
+  ASSERT_OK(meta->SetTargetTier("hdd", hdd_pid));
+  ASSERT_EQ(meta->effective_target_tier_path_id(), hdd_pid);
 }
 
 // Tiered storage disabled: ResolveTargetTierPathId acts on no tier preference. It drops the
@@ -1200,15 +1204,22 @@ class TierMigrationReconcilerTest : public TsTabletManagerTieredDriveTest {
   Result<tablet::TabletPeerPtr> CreateTabletWithFiles(const TabletId& tablet_id, int num_files) {
     std::shared_ptr<tablet::TabletPeer> peer;
     RETURN_NOT_OK(CreateNewTablet(kTableId, tablet_id, GetSimpleTestSchema(), &peer));
+    RETURN_NOT_OK(WriteFiles(peer, /* first_key = */ 0, num_files));
+    return peer;
+  }
+
+  // Writes num_files rows starting at first_key, each flushed into its own SST. The peer must
+  // have won, or be about to win, an election.
+  Status WriteFiles(const tablet::TabletPeerPtr& peer, int32_t first_key, int num_files) {
     auto tablet = VERIFY_RESULT(peer->shared_tablet());
-    // CreateNewTablet's emulated election completes asynchronously; the term is unknown (and
-    // writes are rejected) until the peer is leader and ready.
+    // The emulated election completes asynchronously; the term is unknown (and writes are
+    // rejected) until the peer is leader and ready.
     auto consensus = VERIFY_RESULT(peer->GetConsensus());
     RETURN_NOT_OK(consensus->WaitUntilLeaderForTests(MonoDelta::FromSeconds(10)));
     const auto leader_term = consensus->LeaderTerm();
-    for (int32_t key = 0; key < num_files; ++key) {
+    for (int32_t key = first_key; key < first_key + num_files; ++key) {
       WriteRequestPB req;
-      req.set_tablet_id(tablet_id);
+      req.set_tablet_id(peer->tablet_id());
       AddTestRowInsert(key, key, &req);
 
       auto arena = SharedThreadSafeArena();
@@ -1225,7 +1236,7 @@ class TierMigrationReconcilerTest : public TsTabletManagerTieredDriveTest {
              Format("Write of key $0 failed: $1", key, resp->error().ShortDebugString()));
       RETURN_NOT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
     }
-    return peer;
+    return Status::OK();
   }
 
   Result<uint32_t> HddPathId(const tablet::RaftGroupMetadataPtr& meta) {
@@ -1310,6 +1321,68 @@ TEST_F(TierMigrationReconcilerTest, ConvergesTabletAfterRestart) {
   info = ASSERT_RESULT(tablet->GetTierInfo());
   ASSERT_EQ(SstCountOnPath(info, hdd_pid), 2u);
   ASSERT_EQ(info.current_tier, "hdd");
+}
+
+// Restart after the target tier's disks were dropped from --fs_data_dirs: the intent stays in the
+// superblock, but flushes go to home and the reconciler leaves the tablet alone, rather than
+// filling a directory outside every configured data dir.
+TEST_F(TierMigrationReconcilerTest, TargetTierWithoutDisksFallsBackToHomeAfterRestart) {
+  // Paused: db_paths of the open DB has no slot for the tier added below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tier_migration_reconcile_interval_sec) = 0;
+  auto peer = ASSERT_RESULT(CreateTabletWithFiles(kTabletId, 1));
+  auto meta = peer->tablet_metadata();
+
+  // tier_paths is persisted and not re-synced on load, so this is what a dropped drive leaves.
+  // The drive is still mounted: the tablet would fail to open without its rocksdb directory.
+  const auto nvme_rocksdb_dir = JoinPathSegments(GetTestPath("gone-nvme-drive"), "rocksdb");
+  ASSERT_OK(env_->CreateDirs(nvme_rocksdb_dir));
+  auto tier_paths = meta->tier_paths();
+  uint32_t nvme_pid = 0;
+  for (const auto& tp : tier_paths) {
+    nvme_pid = std::max(nvme_pid, tp.path_id + 1);
+  }
+  tier_paths.push_back(tablet::TierPathInfo{
+      .path_id = nvme_pid,
+      .tier = "nvme",
+      .path = JoinPathSegments(
+          nvme_rocksdb_dir, Format("table-$0/tablet-$1", kTableId, kTabletId)),
+  });
+  meta->TEST_SetTierPaths(std::move(tier_paths));
+  ASSERT_OK(meta->SetTargetTier("nvme", nvme_pid));
+  meta.reset();
+  peer.reset();
+
+  ASSERT_NO_FATALS(Reload());
+
+  peer = ASSERT_RESULT(tablet_manager_->GetTablet(kTabletId));
+  meta = peer->tablet_metadata();
+  ASSERT_EQ(meta->target_storage_tier(), "nvme");
+  ASSERT_EQ(meta->target_tier_path_id(), nvme_pid);
+  ASSERT_EQ(meta->effective_target_tier_path_id(), 0u);
+
+  ASSERT_OK(peer->WaitUntilConsensusRunning(
+      MonoDelta::FromMilliseconds(kConsensusRunningWaitMs)));
+  ASSERT_OK(ASSERT_RESULT(peer->GetConsensus())->EmulateElection());
+  ASSERT_OK(WriteFiles(peer, /* first_key = */ 1, /* num_files = */ 2));
+
+  auto tablet = ASSERT_RESULT(peer->shared_tablet());
+  const auto assert_all_files_on_home = [&] {
+    auto info = ASSERT_RESULT(tablet->GetTierInfo());
+    ASSERT_EQ(SstCountOnPath(info, 0), 3u);
+    for (const auto& stats : info.tier_paths) {
+      if (stats.path_id != 0) {
+        ASSERT_EQ(stats.sst_count, 0u) << "path_id " << stats.path_id;
+      }
+    }
+  };
+  ASSERT_NO_FATALS(assert_all_files_on_home());
+
+  // The thread is ticking again since the restart; a pass of its own moves nothing either.
+  auto stats = tablet_manager_->tier_migration_reconciler()->RunPass();
+  ASSERT_EQ(stats.tablets_with_target, 1u);
+  ASSERT_EQ(stats.moves_scheduled, 0u);
+  ASSERT_OK(WaitForPassToFinish(tablet));
+  ASSERT_NO_FATALS(assert_all_files_on_home());
 }
 
 // AlterTabletTier's pass wakes the reconciler when it finishes clean, so the verdict does not wait

@@ -192,7 +192,8 @@ TierReconcilePassStats TierMigrationReconciler::RunPass() {
     ++stats.tablets_visited;
     if (!result.ok()) {
       // ServiceUnavailable: an AlterTabletTier started a pass since the snapshot above; it is that
-      // pass's job now. Anything else is the tablet shutting down or its DB closed.
+      // pass's job now. Anything else is the tablet shutting down, its DB closed, or a target
+      // tier with no disks on this node.
       if (!result.status().IsServiceUnavailable()) {
         YB_LOG_EVERY_N_SECS(WARNING, 60)
             << "Tier migration reconciler skipped tablet " << peer->tablet_id() << ": "

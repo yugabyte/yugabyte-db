@@ -2618,9 +2618,10 @@ void TSTabletManager::OpenTablet(
   // the point every path that can make meta's cached target_tier_path_id stale passes
   // through before opening RocksDB, so repairing it here means every other tiered-storage code
   // path (flush, compaction, AlterTabletTier) can trust what's persisted in meta, with one
-  // exception: a target tier with no disks on this node cannot be repaired, and its stale path_id
-  // stays in use. Only the AlterTabletTier handler re-checks it (IsTargetTierPathIdValid); the
-  // DB open, compactions and reconciler passes do not (follow-up work).
+  // exception: a target tier with no disks on this node cannot be repaired. Its path_id stays
+  // persisted but meta is marked (target_tier_has_no_disks), so the DB open and compactions
+  // target home and reconciler passes skip the tablet. The AlterTabletTier handler re-checks
+  // the path_id itself (IsTargetTierPathIdValid).
   auto resolved_target_path_id = ResolveTargetTierPathId(meta);
   if (!resolved_target_path_id.ok()) {
     LOG(DFATAL) << kLogPrefix << "Failed to resolve tiered-storage target path_id: "
@@ -4061,13 +4062,14 @@ Result<uint32_t> TSTabletManager::ResolveTargetTierPathId(
     if (resolved.status().IsNotFound()) {
       // Tier has no disks on this node at all. Deliberately do NOT overwrite the persisted
       // target_tier_path_id: if the tier's disks come back (e.g. --fs_data_dirs is fixed on
-      // restart), the original intent should still be honored. OpenTablet uses only the status of
-      // this result, so the regular DB still opens with the stale path_id, and flushes, compaction
-      // output and reconciler passes keep targeting its directory until then (follow-up work).
+      // restart), the original intent should still be honored. Until then the path_id names a
+      // directory outside every configured data dir, so mark meta: new files go to home and
+      // reconciler passes skip the tablet.
       LOG(WARNING) << "TieredStorage ResolveTargetTierPathId: tablet=" << meta->raft_group_id()
                    << " target_tier=" << target_tier << " has no disks on this node; keeping "
                    << "the persisted path_id " << cached_path_id << " until the tier becomes "
-                   << "available: " << resolved.status();
+                   << "available, new files land on home (path_id 0): " << resolved.status();
+      meta->SetTargetTierHasNoDisks();
       return 0;
     }
     return resolved.status();
