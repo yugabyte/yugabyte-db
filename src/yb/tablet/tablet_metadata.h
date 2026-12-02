@@ -370,6 +370,8 @@ struct IndexBackfillOrderingGeneration {
   // History at or above this hybrid time must be retained while the generation is active
   // (backfill_read_time.Decremented()); enforcement lands with the verification read fence.
   HybridTime retention_barrier_ht = HybridTime::kInvalid;
+  // The backfill job's read time: the fixed hybrid time of the generation's backfill writes.
+  HybridTime backfill_read_ht = HybridTime::kInvalid;
   // Version of kBackfillWriteIdFloor the generation's marked writes were stored with.
   uint32_t write_id_floor_version = 0;
 
@@ -378,7 +380,7 @@ struct IndexBackfillOrderingGeneration {
 
   std::string ToString() const {
     return YB_STRUCT_TO_STRING(active, table_id, base_op_index, retention_barrier_ht,
-                               write_id_floor_version);
+                               backfill_read_ht, write_id_floor_version);
   }
 
   friend std::ostream& operator<<(
