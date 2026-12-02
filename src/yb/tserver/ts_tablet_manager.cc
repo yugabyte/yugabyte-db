@@ -75,6 +75,7 @@
 
 #include "yb/encryption/encryption_key_report.h"
 #include "yb/encryption/header_manager_impl.h"
+#include "yb/encryption/universe_key_manager.h"
 
 #include "yb/fs/fs_manager.h"
 
