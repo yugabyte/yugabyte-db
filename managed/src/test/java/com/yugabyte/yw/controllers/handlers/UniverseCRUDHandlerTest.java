@@ -967,8 +967,7 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
 
   /*--- Tests for haveSameProviderIds ---*/
 
-  private static final String PROVIDER_SPECS_CHANGED =
-      "The list of provider specifications is changed";
+  private static final String PROVIDER_SPECS_CHANGED = "The list of providers is changed";
 
   private Cluster legacyProviderCluster(UUID providerUUID) {
     UserIntent userIntent = testIntent();
