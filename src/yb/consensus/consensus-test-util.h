@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -174,11 +175,11 @@ class TestPeerProxy : public PeerProxy {
   explicit TestPeerProxy(ThreadPool* pool) : pool_(pool) {}
 
  protected:
-  // Register the RPC callback in order to call later.
-  // We currently only support one request of each method being in flight at a time.
+  // Register the RPC callback in order to call later. Callbacks of one method are called in the
+  // order they were registered.
   virtual void RegisterCallback(Method method, const rpc::ResponseCallback& callback) {
     std::lock_guard lock(lock_);
-    CHECK(callbacks_.emplace(method, callback).second) << "Method: " << std::to_underlying(method);
+    callbacks_[method].push_back(callback);
   }
 
   // Answer the peer.
@@ -188,8 +189,11 @@ class TestPeerProxy : public PeerProxy {
       std::lock_guard lock(lock_);
       auto it = callbacks_.find(method);
       CHECK(it != callbacks_.end()) << "Method: " << std::to_underlying(method);
-      callback = std::move(it->second);
-      callbacks_.erase(it);
+      callback = std::move(it->second.front());
+      it->second.pop_front();
+      if (it->second.empty()) {
+        callbacks_.erase(it);
+      }
       // Drop the lock before submitting to the pool, since the callback itself may
       // destroy this instance.
     }
@@ -203,7 +207,7 @@ class TestPeerProxy : public PeerProxy {
 
   mutable simple_spinlock lock_;
   ThreadPool* pool_;
-  std::map<Method, rpc::ResponseCallback> callbacks_; // Protected by lock_.
+  std::map<Method, std::deque<rpc::ResponseCallback>> callbacks_; // Protected by lock_.
 };
 
 template <typename ProxyType>
@@ -504,10 +508,11 @@ class LocalTestPeerProxy : public TestPeerProxy {
                    LWConsensusResponsePB* response,
                    rpc::RpcController* controller,
                    const rpc::ResponseCallback& callback) override {
-    RegisterCallback(Method::kUpdate, callback);
+    // The callback travels with its request: several may be in flight, and answered out of order.
     auto request_copy = rpc::CopySharedMessage(*request);
-    CHECK_OK(pool_->SubmitFunc(
-        std::bind(&LocalTestPeerProxy::SendUpdateRequest, this, request_copy, response)));
+    CHECK_OK(pool_->SubmitFunc([this, request_copy, response, callback] {
+      SendUpdateRequest(request_copy, response, callback);
+    }));
   }
 
   void RequestConsensusVoteAsync(const VoteRequestPB* request,
@@ -540,9 +545,7 @@ class LocalTestPeerProxy : public TestPeerProxy {
   }
 
   template<class Request, class Response>
-  void RespondOrMissResponse(const Request* request,
-                             Response* response,
-                             Method method) {
+  void MaybeMissResponse(const Request* request, Response* response) {
     bool miss_comm_copy;
     {
       std::lock_guard lock(lock_);
@@ -554,11 +557,19 @@ class LocalTestPeerProxy : public TestPeerProxy {
       SetResponseError(STATUS(IOError, "Artificial error caused by communication "
           "failure injection."), response);
     }
+  }
+
+  template<class Request, class Response>
+  void RespondOrMissResponse(const Request* request,
+                             Response* response,
+                             Method method) {
+    MaybeMissResponse(request, response);
     Respond(method);
   }
 
   void SendUpdateRequest(const std::shared_ptr<LWConsensusRequestPB>& request,
-                         LWConsensusResponsePB* response) {
+                         LWConsensusResponsePB* response,
+                         const rpc::ResponseCallback& callback) {
     // Give the other peer a clean response object to write to.
     LWConsensusResponsePB other_peer_resp(&request->arena());
     std::shared_ptr<RaftConsensus> peer;
@@ -578,7 +589,8 @@ class LocalTestPeerProxy : public TestPeerProxy {
     }
 
     response->CopyFrom(other_peer_resp);
-    RespondOrMissResponse(request.get(), response, Method::kUpdate);
+    MaybeMissResponse(request.get(), response);
+    WARN_NOT_OK(pool_->SubmitFunc(callback), "Submit failed");
   }
 
   void SendVoteRequest(const VoteRequestPB* request,
@@ -628,7 +640,10 @@ class LocalTestPeerProxyFactory : public PeerProxyFactory {
  public:
   explicit LocalTestPeerProxyFactory(TestPeerMapManager* peers)
     : peers_(peers) {
-    CHECK_OK(ThreadPoolBuilder("test-peer-pool").set_max_threads(3).Build(&pool_));
+    // Follower updates run on this pool and may block, e.g. on a follower a test locked; with
+    // several requests in flight per follower they must not starve the other follower's updates
+    // and the replies.
+    CHECK_OK(ThreadPoolBuilder("test-peer-pool").set_max_threads(16).Build(&pool_));
     messenger_ = rpc::CreateAutoShutdownMessengerHolder(
         CHECK_RESULT(rpc::MessengerBuilder("test").Build()));
   }

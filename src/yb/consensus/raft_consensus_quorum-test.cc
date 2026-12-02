@@ -30,6 +30,9 @@
 // under the License.
 //
 
+#include <future>
+#include <thread>
+
 #include <gtest/gtest.h>
 
 #include "yb/common/schema.h"
@@ -76,6 +79,7 @@ DECLARE_bool(enable_wal_sync_on_consensus_update);
 DECLARE_int32(interval_durable_wal_write_ms);
 DECLARE_int32(bytes_durable_wal_write_mb);
 DECLARE_bool(never_fsync);
+DECLARE_uint32(consensus_pipelined_request_wait_ms);
 
 METRIC_DECLARE_entity(table);
 METRIC_DECLARE_entity(tablet);
@@ -943,6 +947,84 @@ TEST_F(RaftConsensusQuorumTest, TestReplicasEnforceTheLogMatchingProperty) {
   ASSERT_EQ(resp.status().error().code(), ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH);
   ASSERT_STR_CONTAINS(resp.status().error().status().message().ToBuffer(),
                       "Log matching property violated");
+}
+
+// A leader with several requests in flight to a follower marks all but the first as pipelined. One
+// that reaches the follower before the request carrying its preceding op waits for that request
+// instead of failing the log matching check.
+TEST_F(RaftConsensusQuorumTest, TestPipelinedRequestWaitsForPredecessor) {
+  ASSERT_OK(BuildAndStartConfig(3));
+
+  OpIdPB last_op_id;
+  vector<scoped_refptr<ConsensusRound> > rounds;
+  REPLICATE_SEQUENCE_OF_MESSAGES(10,
+                                 2, // The index of the initial leader.
+                                 WAIT_FOR_ALL_REPLICAS,
+                                 COMMIT_ONE_BY_ONE,
+                                 &last_op_id,
+                                 &rounds);
+  WaitForCommitIfNotAlreadyPresent(last_op_id, 0, 2);
+
+  shared_ptr<RaftConsensus> leader;
+  ASSERT_OK(peers_->GetPeerByIdx(2, &leader));
+  shared_ptr<RaftConsensus> follower;
+  ASSERT_OK(peers_->GetPeerByIdx(0, &follower));
+
+  // A request carrying the op after `preceding_index`.
+  auto make_request = [&](int64_t preceding_index, bool pipelined) {
+    auto req = rpc::MakeSharedMessage<LWConsensusRequestPB>();
+    req->ref_caller_uuid(leader->peer_uuid());
+    req->set_caller_term(last_op_id.term());
+    auto* preceding = req->mutable_preceding_id();
+    preceding->set_term(last_op_id.term());
+    preceding->set_index(preceding_index);
+    req->mutable_committed_op_id()->CopyFrom(last_op_id);
+    auto* replicate = req->add_ops();
+    replicate->set_hybrid_time(clock_->Now().ToUint64());
+    replicate->set_op_type(NO_OP);
+    auto* id = replicate->mutable_id();
+    id->set_term(last_op_id.term());
+    id->set_index(preceding_index + 1);
+    if (pipelined) {
+      req->set_pipelined(true);
+    }
+    return req;
+  };
+  auto update = [&follower](const std::shared_ptr<LWConsensusRequestPB>& req) -> Result<OpId> {
+    LWConsensusResponsePB resp(&req->arena());
+    RETURN_NOT_OK(follower->Update(req, &resp, CoarseBigDeadline()));
+    if (resp.status().has_error()) {
+      return StatusFromPB(resp.status().error().status());
+    }
+    return OpId::FromPB(resp.status().last_received());
+  };
+
+  const auto last = last_op_id.index();
+  auto second = make_request(last + 1, /* pipelined= */ true);
+  auto first = make_request(last, /* pipelined= */ false);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_pipelined_request_wait_ms) = 60000;
+  std::promise<Result<OpId>> second_result;
+  std::thread second_thread([&] { second_result.set_value(update(second)); });
+  auto second_future = second_result.get_future();
+  ASSERT_EQ(second_future.wait_for(200ms), std::future_status::timeout);
+  ASSERT_EQ(ASSERT_RESULT(update(first)).index, last + 1);
+  ASSERT_EQ(ASSERT_RESULT(second_future.get()).index, last + 2);
+  second_thread.join();
+
+  // Not marked pipelined, the same overtaking request fails right away.
+  auto start = CoarseMonoClock::Now();
+  auto result = update(make_request(last + 3, /* pipelined= */ false));
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().message().ToBuffer(), "Log matching property violated");
+  ASSERT_LT(CoarseMonoClock::Now() - start, 10s);
+
+  // A pipelined request whose predecessor never arrives fails once the wait is over.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_pipelined_request_wait_ms) = 200;
+  start = CoarseMonoClock::Now();
+  result = update(make_request(last + 3, /* pipelined= */ true));
+  ASSERT_NOK(result);
+  ASSERT_STR_CONTAINS(result.status().message().ToBuffer(), "Log matching property violated");
+  ASSERT_GE(CoarseMonoClock::Now() - start, 200ms);
 }
 
 // The wiring, as opposed to the primitive. The log-test cases drive

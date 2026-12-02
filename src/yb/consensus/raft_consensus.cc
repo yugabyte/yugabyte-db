@@ -68,6 +68,7 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/coro/fiber.h"
+#include "yb/util/coro/fiber_lock.h"
 #include "yb/util/coro/fiber_wait.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/debug/long_operation_tracker.h"
@@ -164,6 +165,14 @@ DEFINE_RUNTIME_uint32(raft_deferred_update_delay_ms, 5,
 
 DEFINE_validator(raft_deferred_update_delay_ms,
     FLAG_LE_FLAG_VALIDATOR(raft_heartbeat_interval_ms));
+
+DEFINE_RUNTIME_uint32(consensus_pipelined_request_wait_ms, 1000,
+    "How long a follower holds an UpdateConsensus request that its leader sent while an earlier "
+    "one was in flight (see consensus_max_outstanding_requests_per_peer) when the operation "
+    "preceding it has not arrived yet, waiting for the earlier request, before rejecting it. "
+    "Requests to one follower go over several connections and can arrive tens of milliseconds "
+    "apart on a busy server; each rejection makes the leader start over.");
+TAG_FLAG(consensus_pipelined_request_wait_ms, advanced);
 
 DEFINE_test_flag(string, delay_update_consensus_before_mark_committed_tablet_id, "",
     "If non-empty, delay UpdateConsensus before MarkOperationsAsCommitted for this tablet id.");
@@ -1875,6 +1884,10 @@ Status RaftConsensus::Update(
         "RPC thread pile-up on update_mutex_");
   }
 
+  if (request.pipelined()) {
+    WaitForPipelinedPredecessor(request.preceding_id().index(), deadline);
+  }
+
   UpdateReplicaResult result;
   {
     // see var declaration
@@ -1893,6 +1906,10 @@ Status RaftConsensus::Update(
 
     LongOperationTracker operation_tracker("UpdateReplica", 1s);
     result = VERIFY_RESULT(UpdateReplica(request_ptr, response));
+    if (response->has_status()) {
+      last_received_index_.store(
+          response->status().last_received().index(), std::memory_order_release);
+    }
 
     auto delay = TEST_delay_update_.load(std::memory_order_acquire);
     if (delay != MonoDelta::kZero) {
@@ -1936,6 +1953,31 @@ Status RaftConsensus::Update(
 
   RETURN_NOT_OK(ExecuteHook(POST_UPDATE));
   return Status::OK();
+}
+
+void RaftConsensus::WaitForPipelinedPredecessor(
+    int64_t preceding_index, CoarseTimePoint deadline) {
+  auto received = [this, preceding_index] {
+    return last_received_index_.load(std::memory_order_acquire) >= preceding_index;
+  };
+  // A fiber that may not park would block its shard, which may be the one to run the predecessor.
+  if (received() || (coro::InFiber() && !coro::OnFiber())) {
+    return;
+  }
+  const auto wait_until = std::min(
+      deadline, CoarseMonoClock::Now() + FLAGS_consensus_pipelined_request_wait_ms * 1ms);
+  // The predecessor may be queued behind this request on the same shard.
+  coro::YieldFiber();
+  auto delay = 20us;
+  while (!received() && CoarseMonoClock::Now() < wait_until) {
+    coro::SleepFiber(delay);
+    delay = std::min<std::chrono::microseconds>(delay * 2, 200us);
+  }
+  if (!received()) {
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 10)
+        << "Pipelined request still misses its preceding op " << preceding_index
+        << ", last received: " << last_received_index_.load(std::memory_order_acquire);
+  }
 }
 
 Status RaftConsensus::StartReplicaOperationUnlocked(
@@ -2529,8 +2571,8 @@ Status RaftConsensus::WaitForWrites(
     int64_t term, const OpId& wait_for_op_id, CoarseTimePoint deadline) {
   // 5 - We wait for the writes to be durable.
 
-  // Note that this is safe because dist consensus now only supports a single outstanding
-  // request at a time and this way we can allow commits to proceed while we wait.
+  // Without the update lock held, so commits and later requests from the leader proceed
+  // meanwhile. The WAL appends in order, so this request's last op covers everything before it.
   TRACE("Waiting on the replicates to finish logging");
   TRACE_EVENT0("consensus", "Wait for log");
   for (;;) {

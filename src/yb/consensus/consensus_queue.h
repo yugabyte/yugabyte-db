@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <iosfwd>
 #include <string>
 #include <unordered_map>
@@ -95,6 +96,11 @@ struct FollowerWatermark {
     last_received = last_sent;
   }
 
+  // The reply to a request that carried `sent`. Never more than last_sent, which Reset() clears.
+  void OnReplyFromFollower(const Value& sent) {
+    last_received = std::max(last_received, std::min(last_sent, sent));
+  }
+
   std::string ToString() const {
     return Format("{ last_sent: $0 last_received: $1 }", last_sent, last_received);
   }
@@ -107,8 +113,8 @@ struct FollowerWatermark {
 // This also takes care of pushing requests to peers as new operations are added, and notifying
 // RaftConsensus when the commit index advances.
 //
-// TODO Currently this class is able to track one outstanding operation per peer. If we want to have
-// more than one outstanding RPC we need to modify it.
+// Peer may keep several requests in flight to one peer
+// (--consensus_max_outstanding_requests_per_peer); TrackedPeer holds what the peer acknowledged.
 class PeerMessageQueue {
  public:
   struct TrackedPeer {
@@ -314,7 +320,8 @@ class PeerMessageQueue {
       bool* last_exchange_successful = nullptr,
       // Set when the packed UpdateConsensus batch would advance this peer through the current
       // majority_replicated_op_id (used to gate PRE_VOTER / PRE_OBSERVER promotion).
-      bool* batch_reaches_majority_replicated = nullptr);
+      bool* batch_reaches_majority_replicated = nullptr,
+      PeerRequestInfo* info = nullptr);
 
   struct WalGcPeerRetentionInfo {
     OpId majority_replicated_op_id = OpId::Max();
@@ -356,9 +363,11 @@ class PeerMessageQueue {
   void NotifyPeerIsResponsiveDespiteError(const std::string& peer_uuid);
 
   // Updates the request queue with the latest response of a peer, returns whether this peer has
-  // more requests pending.
+  // more requests pending. `request` is the request the response answers; without it the peer is
+  // assumed to have had a single request in flight, the last one built for it.
   virtual bool ResponseFromPeer(const std::string& peer_uuid,
-                                const LWConsensusResponsePB& response);
+                                const LWConsensusResponsePB& response,
+                                PeerRequestInfo* request = nullptr);
 
   void RequestWasNotSent(const std::string& peer_uuid);
 

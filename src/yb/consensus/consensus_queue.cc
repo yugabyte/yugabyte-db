@@ -486,9 +486,25 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
                                         bool* needs_remote_bootstrap,
                                         PeerMemberType* member_type,
                                         bool* last_exchange_successful,
-                                        bool* batch_reaches_majority_replicated) {
+                                        bool* batch_reaches_majority_replicated,
+                                        PeerRequestInfo* info) {
   static constexpr uint64_t kSendUnboundedLogOps = std::numeric_limits<uint64_t>::max();
   DCHECK(request->ops().empty()) << request->ShortDebugString();
+
+  const int64_t pipelined_from_index = info ? info->pipelined_from_index : 0;
+  const bool pipelined = pipelined_from_index > 0;
+  if (pipelined) {
+    LockGuard lock(queue_lock_);
+    auto peer = FindPtrOrNull(peers_map_, uuid);
+    // Requests in flight continue from where the peer's last reply left it, so only a peer that
+    // accepted that reply's request gets more of them.
+    if (!peer || queue_state_.mode == Mode::NON_LEADER || peer->is_new ||
+        !peer->is_last_exchange_successful || peer->needs_remote_bootstrap ||
+        queue_state_.last_appended.index < pipelined_from_index) {
+      *needs_remote_bootstrap = false;
+      return Status::OK();
+    }
+  }
 
   OpId preceding_id;
   MonoDelta unreachable_time = MonoDelta::kMin;
@@ -541,6 +557,10 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
       peer->leader_lease_expiration.last_sent =
           CoarseMonoClock::Now() + leader_lease_duration_ms * 1ms - kCoarseClockPrecision * 2;
       peer->leader_ht_lease_expiration.last_sent = ht_lease_expiration_micros;
+      if (info) {
+        info->leader_lease_expiration = peer->leader_lease_expiration.last_sent;
+        info->ht_lease_expiration = ht_lease_expiration_micros;
+      }
     } else {
       now_ht = clock_->Now();
       request->clear_leader_lease_duration_ms();
@@ -590,8 +610,10 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
     if (last_exchange_successful) *last_exchange_successful = peer->is_last_exchange_successful;
     *needs_remote_bootstrap = peer->needs_remote_bootstrap;
 
-    previously_sent_index = peer->next_index - 1;
-    if (FLAGS_enable_consensus_exponential_backoff && peer->last_num_messages_sent >= 0) {
+    previously_sent_index = pipelined ? pipelined_from_index - 1 : peer->next_index - 1;
+    if (pipelined) {
+      num_log_ops_to_send = kSendUnboundedLogOps;
+    } else if (FLAGS_enable_consensus_exponential_backoff && peer->last_num_messages_sent >= 0) {
       // Previous request to peer has not been acked. Reduce number of entries to be sent
       // in this attempt using exponential backoff. Note that to_index is inclusive.
       num_log_ops_to_send = GetNumMessagesToSendWithBackoff(peer->last_num_messages_sent);
@@ -601,7 +623,9 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
       num_log_ops_to_send = kSendUnboundedLogOps;
     }
 
-    peer->current_retransmissions++;
+    if (!pipelined) {
+      peer->current_retransmissions++;
+    }
 
     if (peer->member_type == PeerMemberType::VOTER) {
       is_voter = true;
@@ -671,7 +695,9 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
         return STATUS(NotFound, "Peer not tracked.");
       }
 
-      peer->last_num_messages_sent = result->messages.size();
+      if (!pipelined) {
+        peer->last_num_messages_sent = result->messages.size();
+      }
       if (batch_reaches_majority_replicated &&
           queue_state_.majority_replicated_op_id.is_valid_not_empty()) {
         const auto majority_index = queue_state_.majority_replicated_op_id.index;
@@ -718,6 +744,9 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
       ? OpId::FromPB(request->ops().rbegin()->id()) : preceding_id;
   if (max_allowed_committed_op_id.index < request->committed_op_id().index()) {
     max_allowed_committed_op_id.ToPB(request->mutable_committed_op_id());
+  }
+  if (info) {
+    info->next_index = max_allowed_committed_op_id.index + 1;
   }
 
   if (PREDICT_FALSE(VLOG_IS_ON(2))) {
@@ -1575,7 +1604,11 @@ void PeerMessageQueue::RequestWasNotSent(const std::string& peer_uuid) {
 
 
 bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
-                                        const LWConsensusResponsePB& response) {
+                                        const LWConsensusResponsePB& response,
+                                        PeerRequestInfo* request) {
+  if (request) {
+    request->fully_acked = false;
+  }
   MajorityReplicatedData majority_replicated;
   Mode mode_copy;
   bool result = false;
@@ -1699,6 +1732,9 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
     }
 
     peer->is_last_exchange_successful = true;
+    if (request) {
+      request->fully_acked = peer->next_index >= request->next_index;
+    }
     peer->num_sst_files = response.num_sst_files();
     peer->pending_post_split_compaction = response.pending_post_split_compaction();
 
@@ -1733,8 +1769,13 @@ bool PeerMessageQueue::ResponseFromPeer(const std::string& peer_uuid,
         }
       }
 
-      peer->leader_lease_expiration.OnReplyFromFollower();
-      peer->leader_ht_lease_expiration.OnReplyFromFollower();
+      if (request) {
+        peer->leader_lease_expiration.OnReplyFromFollower(request->leader_lease_expiration);
+        peer->leader_ht_lease_expiration.OnReplyFromFollower(request->ht_lease_expiration);
+      } else {
+        peer->leader_lease_expiration.OnReplyFromFollower();
+        peer->leader_ht_lease_expiration.OnReplyFromFollower();
+      }
 
       majority_replicated.op_id = queue_state_.majority_replicated_op_id;
       majority_replicated.leader_lease_expiration = LeaderLeaseExpirationWatermark();

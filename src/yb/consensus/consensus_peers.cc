@@ -38,6 +38,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/consensus.h"
@@ -54,10 +56,12 @@
 #include "yb/tablet/tablet_error.h"
 #include "yb/tserver/tserver_error.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/coro/fiber_wait.h"
 #include "yb/util/dist_trace.h"
 #include "yb/util/fault_injection.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -66,6 +70,7 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_callback.h"
 #include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/threadpool.h"
 #include "yb/util/tsan_util.h"
 #include "yb/util/url-coding.h"
@@ -82,6 +87,13 @@ DEFINE_UNKNOWN_int32(max_wait_for_processresponse_before_closing_ms,
              "Maximum amount of time we will wait in Peer::Close() for Peer::ProcessResponse() to "
              "finish before returning proceding to close the Peer and return");
 TAG_FLAG(max_wait_for_processresponse_before_closing_ms, advanced);
+
+DEFINE_RUNTIME_int32(consensus_max_outstanding_requests_per_peer, 1,
+    "The most UpdateConsensus requests a leader keeps in flight to one peer. With more than one, "
+    "the leader sends newly appended operations to a peer that is still processing earlier ones "
+    "instead of waiting for their replies.");
+TAG_FLAG(consensus_max_outstanding_requests_per_peer, advanced);
+DEFINE_validator(consensus_max_outstanding_requests_per_peer, FLAG_RANGE_VALIDATOR(1, 64));
 
 DEFINE_RUNTIME_bool(collect_update_consensus_traces, false,
     "If true, collected traces from followers for UpdateConsensus "
@@ -132,6 +144,24 @@ using std::string;
 using rpc::Messenger;
 using rpc::PeriodicTimer;
 
+namespace {
+
+int MaxOutstandingRequests() {
+  return std::max(FLAGS_consensus_max_outstanding_requests_per_peer, 1);
+}
+
+constexpr int kNoPendingSignal = 0;
+
+int PendingSignalValue(RequestTriggerMode mode) {
+  return 1 + std::to_underlying(mode);
+}
+
+RequestTriggerMode PendingSignalMode(int value) {
+  return static_cast<RequestTriggerMode>(value - 1);
+}
+
+} // namespace
+
 Peer::Peer(
     const RaftPeerPB& peer_pb, string tablet_id, string leader_uuid, PeerProxyPtr proxy,
     PeerMessageQueue* queue, MultiRaftHeartbeatBatcherPtr multi_raft_batcher,
@@ -145,11 +175,6 @@ Peer::Peer(
       raft_pool_token_(raft_pool_token),
       consensus_(consensus),
       messenger_(messenger) {}
-
-void Peer::TEST_SetTerm(int term, ThreadSafeArena* arena) {
-  update_response_ = arena->NewObject<LWConsensusResponsePB>(arena);
-  update_response_->set_responder_term(term);
-}
 
 Status Peer::Init() {
   std::lock_guard lock(peer_lock_);
@@ -170,39 +195,45 @@ Status Peer::Init() {
   return Status::OK();
 }
 
+bool Peer::LockPerformingUpdateOrDefer(
+    std::unique_lock<AtomicTryMutex>* performing_update_lock, RequestTriggerMode* trigger_mode) {
+  if (performing_update_lock->try_lock()) {
+    return true;
+  }
+  if (MaxOutstandingRequests() <= 1) {
+    return false;
+  }
+  UpdateAtomicMax(&pending_signal_, PendingSignalValue(*trigger_mode));
+  // Retry in case the holder unlocked before seeing it.
+  if (!performing_update_lock->try_lock()) {
+    return false;
+  }
+  auto pending = pending_signal_.exchange(kNoPendingSignal, std::memory_order_acq_rel);
+  if (pending != kNoPendingSignal) {
+    *trigger_mode = std::max(*trigger_mode, PendingSignalMode(pending));
+  }
+  return true;
+}
+
+void Peer::UnlockPerformingUpdate(std::unique_lock<AtomicTryMutex>* performing_update_lock) {
+  performing_update_lock->unlock();
+  auto pending = pending_signal_.exchange(kNoPendingSignal, std::memory_order_acq_rel);
+  if (pending != kNoPendingSignal) {
+    Status s = SignalRequest(PendingSignalMode(pending));
+  }
+}
+
 Status Peer::SignalRequest(RequestTriggerMode trigger_mode) {
   // If the peer is currently sending, return Status::OK().
   // If there are new requests in the queue we'll get them on ProcessResponse().
-  auto performing_update_lock = LockPerformingUpdate(std::try_to_lock);
-  if (!performing_update_lock.owns_lock()) {
-    // In production, we have seen some cases where OutboundCall is stuck in SENT state and there is
-    // no callback invoked for the call. When FLAGS_consensus_stuck_peer_call_threshold_ms config is
-    // set, we try to detect this situation. And if
-    // FLAGS_consensus_force_recover_from_stuck_peer_call config is set to true, then we will mark
-    // the outstanding call as failed. Note: if there is no outstanding call in controller or
-    // timeout is not initialized, then we won't be able to recover it (we didn't see this situation
-    // in production).
-    auto timeout = controller_.timeout();
-    if (FLAGS_consensus_stuck_peer_call_threshold_ms > 0 && timeout.Initialized()) {
-      const MonoDelta stuck_threshold = FLAGS_consensus_stuck_peer_call_threshold_ms * 1ms;
-      auto now = CoarseMonoClock::Now();
-      auto last_rpc_start_time = last_rpc_start_time_.load(std::memory_order_acquire);
-      if (last_rpc_start_time != CoarseTimePoint::min() &&
-          now > last_rpc_start_time + stuck_threshold + timeout && !controller_.finished()) {
-        YB_LOG_WITH_PREFIX_EVERY_N_SECS(DFATAL, 1) << Format(
-            "Found an RPC call in stuck state - timeout: $0, last_rpc_start_time: $1, "
-            "stuck threshold: $2, force recover: $3, call state: $4",
-            timeout, last_rpc_start_time, stuck_threshold,
-            FLAGS_consensus_force_recover_from_stuck_peer_call, controller_.CallStateDebugString());
-        if (FLAGS_consensus_force_recover_from_stuck_peer_call) {
-          controller_.MarkCallAsFailed();
-        }
-      }
-    }
+  auto performing_update_lock = LockPerformingUpdate(std::defer_lock);
+  if (!LockPerformingUpdateOrDefer(&performing_update_lock, &trigger_mode)) {
+    MaybeRecoverStuckCalls();
     TRACE("Could not get the lock to send update request for peer $0", peer_pb().permanent_uuid());
     return Status::OK();
   }
 
+  bool send = true;
   {
     auto processing_lock = StartProcessingUnlocked();
     if (!processing_lock.owns_lock()) {
@@ -225,11 +256,16 @@ Status Peer::SignalRequest(RequestTriggerMode trigger_mode) {
     // ignoring the signal, ask the heartbeater to "expedite" the next heartbeat in order to achieve
     // something like exponential backoff after an error. As it is implemented today, any transient
     // error will result in a latency blip as long as the heartbeat period.
-    if (failed_attempts_ > 0 && trigger_mode == RequestTriggerMode::kNonEmptyOnly) {
-      return Status::OK();
+    if ((failed_attempts_ > 0 && trigger_mode == RequestTriggerMode::kNonEmptyOnly) ||
+        !CanSendUnlocked()) {
+      send = false;
+    } else {
+      using_thread_pool_.fetch_add(1, std::memory_order_acq_rel);
     }
-
-    using_thread_pool_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  if (!send) {
+    UnlockPerformingUpdate(&performing_update_lock);
+    return Status::OK();
   }
   if (coro::OnFiber()) {
     // Thread-per-core: build and send the request on the calling shard fiber instead of waking a
@@ -250,43 +286,133 @@ Status Peer::SignalRequest(RequestTriggerMode trigger_mode) {
   return status;
 }
 
+bool Peer::CanSendUnlocked() const {
+  // A pipelined call only continues ones that went through, and only while there is room.
+  return num_outstanding_ < static_cast<size_t>(MaxOutstandingRequests()) &&
+         (num_outstanding_current_ == 0 || failed_attempts_ == 0);
+}
+
+void Peer::MaybeRecoverStuckCalls() {
+  // In production, we have seen some cases where OutboundCall is stuck in SENT state and there is
+  // no callback invoked for the call. When FLAGS_consensus_stuck_peer_call_threshold_ms config is
+  // set, we try to detect this situation. And if FLAGS_consensus_force_recover_from_stuck_peer_call
+  // config is set to true, then we will mark the outstanding call as failed. Note: if there is no
+  // outstanding call in controller or timeout is not initialized, then we won't be able to recover
+  // it (we didn't see this situation in production).
+  if (FLAGS_consensus_stuck_peer_call_threshold_ms <= 0) {
+    return;
+  }
+  const auto now = CoarseMonoClock::Now();
+  auto next_check = next_stuck_check_time_.load(std::memory_order_acquire);
+  if (now < next_check ||
+      !next_stuck_check_time_.compare_exchange_strong(
+          next_check, now + 1s, std::memory_order_acq_rel)) {
+    return;
+  }
+  const MonoDelta stuck_threshold = FLAGS_consensus_stuck_peer_call_threshold_ms * 1ms;
+  boost::container::small_vector<rpc::RpcController*, 4> stuck;
+  auto check = [this, now, stuck_threshold, &stuck](
+      rpc::RpcController* controller, CoarseTimePoint start_time) {
+    auto timeout = controller->timeout();
+    if (!timeout.Initialized() || start_time == CoarseTimePoint::min() ||
+        now <= start_time + stuck_threshold + timeout || controller->finished()) {
+      return;
+    }
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(DFATAL, 1) << Format(
+        "Found an RPC call in stuck state - timeout: $0, last_rpc_start_time: $1, "
+        "stuck threshold: $2, force recover: $3, call state: $4",
+        timeout, start_time, stuck_threshold,
+        FLAGS_consensus_force_recover_from_stuck_peer_call, controller->CallStateDebugString());
+    stuck.push_back(controller);
+  };
+  {
+    std::lock_guard lock(peer_lock_);
+    for (const auto& call : calls_) {
+      if (call->in_flight) {
+        check(&call->controller, call->start_time);
+      }
+    }
+  }
+  check(&controller_, last_rpc_start_time_.load(std::memory_order_acquire));
+  if (FLAGS_consensus_force_recover_from_stuck_peer_call) {
+    for (auto* controller : stuck) {
+      controller->MarkCallAsFailed();
+    }
+  }
+}
+
 void Peer::DumpToHtml(std::ostream& out) const {
   const auto peer_pb_str = EscapeForHtmlToString("Peer PB: " + peer_pb_.DebugString());
   out << "Peer:" << std::endl;
   std::lock_guard lock(peer_lock_);
+  auto oldest_call_start_time = CoarseTimePoint::max();
+  for (const auto& call : calls_) {
+    if (call->in_flight) {
+      oldest_call_start_time = std::min(oldest_call_start_time, call->start_time);
+    }
+  }
   out << Format(
              "<ul><li>$0</li><li>$1</li><li>$2</li><li>$3</li><li>$4</li><li>$5</li></ul>",
              EscapeForHtmlToString(Format("State: $0", state_)),
              EscapeForHtmlToString(Format("Current Heartbeat Id: $0", cur_heartbeat_id_)),
              EscapeForHtmlToString(Format("Failed Attempts: $0", failed_attempts_)),
              EscapeForHtmlToString(Format(
-                 "Last RPC start time: $0", last_rpc_start_time_.load(std::memory_order_acquire))),
+                 "Last RPC start time: $0",
+                 num_outstanding_ ? oldest_call_start_time
+                                  : last_rpc_start_time_.load(std::memory_order_acquire))),
              EscapeForHtmlToString(
-                 Format("WaitingForRPCResponse: $0", performing_update_mutex_.is_locked())),
+                 Format("WaitingForRPCResponse: $0", num_outstanding_)),
              peer_pb_str)
       << std::endl;
 }
 
+Peer::UpdateCall* Peer::AcquireCall() {
+  if (free_calls_.empty()) {
+    calls_.push_back(std::make_unique<UpdateCall>());
+    return calls_.back().get();
+  }
+  auto* call = free_calls_.back();
+  free_calls_.pop_back();
+  return call;
+}
+
+void Peer::ReleaseCall(UpdateCall* call) {
+  free_calls_.push_back(call);
+}
+
 void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
+  DCHECK(performing_update_mutex_.is_locked()) << "Cannot send request";
+  auto performing_update_lock = LockPerformingUpdate(std::adopt_lock);
+  DoSendNextRequest(trigger_mode, &performing_update_lock);
+  if (performing_update_lock.owns_lock()) {
+    UnlockPerformingUpdate(&performing_update_lock);
+  }
+}
+
+void Peer::DoSendNextRequest(
+    RequestTriggerMode trigger_mode, std::unique_lock<AtomicTryMutex>* performing_update_lock) {
   // TODO(#16670): give consensus its own root trace.
   auto detach_token = dist_trace::DetachTraceContext();
   auto retain_self = shared_from_this();
-  DCHECK(performing_update_mutex_.is_locked()) << "Cannot send request";
   // peer_lock_ is held while RequestForPeer may read the WAL from disk.
   coro::ScopedFiberNoPark no_park;
 
-  auto performing_update_lock = LockPerformingUpdate(std::adopt_lock);
   auto processing_lock = StartProcessingUnlocked();
-  if (!processing_lock.owns_lock()) {
+  if (!processing_lock.owns_lock() || !CanSendUnlocked()) {
     return;
   }
+  DCHECK(!pipeline_full_);
 
-  int64_t commit_index_before = update_request_ && update_request_->has_committed_op_id() ?
-      update_request_->committed_op_id().index() : kMinimumOpIdIndex;
-
-  arena_.Reset(ResetMode::kKeepFirst);
-  update_request_ = arena_.NewObject<LWConsensusRequestPB>(&arena_);
-  update_response_ = arena_.NewObject<LWConsensusResponsePB>(&arena_);
+  const bool pipelined = num_outstanding_current_ > 0;
+  auto* call = AcquireCall();
+  call->arena.Reset(ResetMode::kKeepFirst);
+  call->request = call->arena.NewObject<LWConsensusRequestPB>(&call->arena);
+  call->response = call->arena.NewObject<LWConsensusResponsePB>(&call->arena);
+  call->info = PeerRequestInfo();
+  if (pipelined) {
+    call->info.pipelined_from_index = pipeline_next_index_;
+  }
+  auto* request = call->request;
 
   // The peer has no pending request nor is sending: send the request.
   bool needs_remote_bootstrap = false;
@@ -295,17 +421,24 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
   PeerMemberType member_type = PeerMemberType::UNKNOWN_MEMBER_TYPE;
   LWReplicateMsgsHolder msgs_holder;
   Status s = queue_->RequestForPeer(
-      peer_pb_.permanent_uuid(), update_request_, &msgs_holder, &needs_remote_bootstrap,
-      &member_type, &last_exchange_successful, &batch_reaches_majority_replicated);
-  int64_t commit_index_after = update_request_->has_committed_op_id() ?
-      update_request_->committed_op_id().index() : kMinimumOpIdIndex;
+      peer_pb_.permanent_uuid(), request, &msgs_holder, &needs_remote_bootstrap,
+      &member_type, &last_exchange_successful, &batch_reaches_majority_replicated, &call->info);
+  int64_t commit_index_after = request->has_committed_op_id() ?
+      request->committed_op_id().index() : kMinimumOpIdIndex;
 
   if (PREDICT_FALSE(!s.ok())) {
+    ReleaseCall(call);
     LOG_WITH_PREFIX(INFO) << "Could not obtain request from queue for peer: " << s;
     return;
   }
 
+  if (pipelined && request->ops().empty()) {
+    ReleaseCall(call);
+    return;
+  }
+
   if (PREDICT_FALSE(needs_remote_bootstrap)) {
+    ReleaseCall(call);
     Status status;
     if (!FLAGS_TEST_enable_remote_bootstrap) {
       failed_attempts_++;
@@ -332,7 +465,7 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
     s = SendRemoteBootstrapRequest();
     using_thread_pool_.fetch_sub(1, std::memory_order_acq_rel);
     if (s.ok()) {
-      performing_update_lock.release();
+      performing_update_lock->release();
     }
     return;
   }
@@ -347,50 +480,39 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
       LOG_WITH_PREFIX(INFO)
           << "Not changing role because flag FLAGS_TEST_skip_change_role is set";
     } else if (PREDICT_TRUE(consensus_)) {
-      auto uuid = peer_pb_.permanent_uuid();
+      ReleaseCall(call);
+      if (coro::InFiber()) {
+        // Inline on a shard the caller may hold locks that ChangeConfig takes: PeerManager's
+        // SignalRequest holds its mutex, which ChangeConfig takes again to update the peers.
+        using_thread_pool_.fetch_add(1, std::memory_order_acq_rel);
+        processing_lock.unlock();
+        performing_update_lock->unlock();
+        auto status = raft_pool_token_->SubmitFunc(std::bind(&Peer::PromotePeer, retain_self));
+        using_thread_pool_.fetch_sub(1, std::memory_order_acq_rel);
+        WARN_NOT_OK(status, LogPrefix() + "Unable to submit peer promotion");
+        return;
+      }
       // Remove these here, before we drop the locks.
       processing_lock.unlock();
-      performing_update_lock.unlock();
-      consensus::ChangeConfigRequestPB req;
-      consensus::ChangeConfigResponsePB resp;
-
-      req.set_tablet_id(tablet_id_);
-      req.set_type(consensus::CHANGE_ROLE);
-      RaftPeerPB* peer = req.mutable_server();
-      peer->set_permanent_uuid(peer_pb_.permanent_uuid());
-
-      std::optional<tserver::TabletServerErrorPB::Code> error_code;
-
-      // If another ChangeConfig is being processed, our request will be rejected.
-      YB_LOG_EVERY_N(INFO, FLAGS_TEST_log_change_config_every_n)
-          << "Sending ChangeConfig request to promote peer";
-      auto status = consensus_->ChangeConfig(req, &DoNothingStatusCB, &error_code);
-      if (PREDICT_FALSE(!status.ok())) {
-        YB_LOG_EVERY_N(INFO, FLAGS_TEST_log_change_config_every_n)
-            << "Unable to change role for peer " << uuid << ": " << status;
-        // Since we released the semaphore, we need to call SignalRequest again to send a message
-        status = SignalRequest(RequestTriggerMode::kAlwaysSend);
-        if (PREDICT_FALSE(!status.ok())) {
-          LOG(WARNING) << "Unexpected error when trying to send request: "
-                       << status;
-        }
-      }
+      performing_update_lock->unlock();
+      PromotePeer();
       return;
     }
   }
 
-  if (update_request_->tablet_id().empty()) {
-    update_request_->ref_tablet_id(tablet_id_);
-    update_request_->ref_caller_uuid(leader_uuid_);
-    update_request_->ref_dest_uuid(peer_pb_.permanent_uuid());
+  if (request->tablet_id().empty()) {
+    request->ref_tablet_id(tablet_id_);
+    request->ref_caller_uuid(leader_uuid_);
+    request->ref_dest_uuid(peer_pb_.permanent_uuid());
   }
 
-  const bool req_is_heartbeat = update_request_->ops().empty() &&
-                                commit_index_after <= commit_index_before;
+  const bool req_is_heartbeat = request->ops().empty() &&
+                                commit_index_after <= last_sent_committed_index_;
 
   // If the queue is empty, check if we were told to send a status-only message (which is what
   // happens during heartbeats). If not, just return.
   if (PREDICT_FALSE(req_is_heartbeat && trigger_mode == RequestTriggerMode::kNonEmptyOnly)) {
+    ReleaseCall(call);
     queue_->RequestWasNotSent(peer_pb_.permanent_uuid());
     return;
   }
@@ -410,15 +532,19 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
     auto performing_heartbeat_lock = LockPerformingHeartbeat(std::try_to_lock);
     if (!performing_heartbeat_lock.owns_lock()) {
       // Outstanding heartbeat already in flight so don't schedule another.
+      ReleaseCall(call);
       return;
     }
 
     // TODO(lw_uc) support multiraft heartbeat with LW
-    update_request_->ToGoogleProtobuf(&heartbeat_request_);
-    update_response_->ToGoogleProtobuf(&heartbeat_response_);
+    request->ToGoogleProtobuf(&heartbeat_request_);
+    call->response->ToGoogleProtobuf(&heartbeat_response_);
+    heartbeat_info_ = call->info;
+    last_sent_committed_index_ = commit_index_after;
     cur_heartbeat_id_++;
+    ReleaseCall(call);
     processing_lock.unlock();
-    performing_update_lock.unlock();
+    UnlockPerformingUpdate(performing_update_lock);
     performing_heartbeat_lock.release();
     multi_raft_batcher_->AddRequestToBatch(
         &heartbeat_request_, &heartbeat_response_,
@@ -428,7 +554,10 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
 
   TracePtr trace(Trace::CurrentTrace());
   if (trace && FLAGS_collect_update_consensus_traces) {
-    update_request_->set_trace_requested(true);
+    request->set_trace_requested(true);
+  }
+  if (pipelined) {
+    request->set_pipelined(true);
   }
   // The minimum_viable_heartbeat_ represents the
   // heartbeat that is sent immediately following this op.
@@ -438,13 +567,53 @@ void Peer::SendNextRequest(RequestTriggerMode trigger_mode) {
   // and this new request in the same order they were received by the remote peer.
   // TODO: Remove batched but unsent heartbeats (in the respective MultiRaftBatcher) in this case
   minimum_viable_heartbeat_ = cur_heartbeat_id_ + 1;
+
+  call->generation = generation_;
+  call->sequence = ++last_sent_sequence_;
+  call->start_time = CoarseMonoClock::now();
+  call->in_flight = true;
+  ++num_outstanding_;
+  ++num_outstanding_current_;
+  pipeline_next_index_ = call->info.next_index;
+  last_sent_committed_index_ = commit_index_after;
+  // Without room for another call, the calls in flight keep performing_update_mutex_ until the
+  // first reply.
+  pipeline_full_ = !CanSendUnlocked();
+  if (pipeline_full_) {
+    performing_update_lock->release();
+  }
   processing_lock.unlock();
-  performing_update_lock.release();
-  controller_.set_invoke_callback_mode(rpc::InvokeCallbackMode::kThreadPoolHigh);
-  controller_.set_callback_on_shard_fiber(rpc::ThreadPerCoreEnabled());
-  last_rpc_start_time_.store(CoarseMonoClock::now(), std::memory_order_release);
-  proxy_->UpdateAsync(update_request_, trigger_mode, update_response_, &controller_,
-                      std::bind(&Peer::ProcessResponse, retain_self, trace));
+  call->controller.set_invoke_callback_mode(rpc::InvokeCallbackMode::kThreadPoolHigh);
+  call->controller.set_callback_on_shard_fiber(rpc::ThreadPerCoreEnabled());
+  proxy_->UpdateAsync(request, trigger_mode, call->response, &call->controller,
+                      std::bind(&Peer::ProcessResponse, retain_self, call, trace));
+}
+
+void Peer::PromotePeer() {
+  auto uuid = peer_pb_.permanent_uuid();
+  consensus::ChangeConfigRequestPB req;
+
+  req.set_tablet_id(tablet_id_);
+  req.set_type(consensus::CHANGE_ROLE);
+  RaftPeerPB* peer = req.mutable_server();
+  peer->set_permanent_uuid(peer_pb_.permanent_uuid());
+
+  std::optional<tserver::TabletServerErrorPB::Code> error_code;
+
+  // If another ChangeConfig is being processed, our request will be rejected.
+  YB_LOG_EVERY_N(INFO, FLAGS_TEST_log_change_config_every_n)
+      << "Sending ChangeConfig request to promote peer";
+  auto status = consensus_->ChangeConfig(req, &DoNothingStatusCB, &error_code);
+  if (PREDICT_FALSE(!status.ok())) {
+    YB_LOG_EVERY_N(INFO, FLAGS_TEST_log_change_config_every_n)
+        << "Unable to change role for peer " << uuid << ": " << status;
+    // Since we released the semaphore, we need to call SignalRequest again to send a message
+    status = SignalRequest(RequestTriggerMode::kAlwaysSend);
+    if (PREDICT_FALSE(!status.ok())) {
+      LOG(WARNING) << "Unexpected error when trying to send request: "
+                   << status;
+    }
+  }
 }
 
 std::unique_lock<simple_spinlock> Peer::StartProcessingUnlocked() {
@@ -458,7 +627,8 @@ std::unique_lock<simple_spinlock> Peer::StartProcessingUnlocked() {
 }
 
 bool Peer::ProcessResponseWithStatus(const Status& status,
-                                     LWConsensusResponsePB* response) {
+                                     LWConsensusResponsePB* response,
+                                     PeerRequestInfo* request) {
   if (!status.ok()) {
     if (status.IsRemoteError()) {
       // Most controller errors are caused by network issues or corner cases like shutdown and
@@ -522,43 +692,73 @@ bool Peer::ProcessResponseWithStatus(const Status& status,
   }
 
   failed_attempts_ = 0;
-  return queue_->ResponseFromPeer(peer_pb_.permanent_uuid(), *response);
+  return queue_->ResponseFromPeer(peer_pb_.permanent_uuid(), *response, request);
 }
 
-void Peer::ProcessResponse(TracePtr trace) {
+void Peer::ProcessResponse(UpdateCall* call, TracePtr trace) {
   ADOPT_TRACE(trace.get());
-  DCHECK(performing_update_mutex_.is_locked()) << "Got a response when nothing was pending.";
-  auto status = controller_.status();
+  auto status = call->controller.status();
   if (status.ok()) {
-    status = controller_.thread_pool_failure();
+    status = call->controller.thread_pool_failure();
   }
-  last_rpc_start_time_.store(CoarseTimePoint::min(), std::memory_order_release);
-  controller_.Reset();
 
-  if (update_response_->has_trace_buffer()) {
+  if (call->response->has_trace_buffer()) {
     TRACE(
         "Received response from $0:\nBEGIN UpdateConsensus\n$1END UpdateConsensus",
-        peer_pb_.permanent_uuid(), update_response_->trace_buffer().ToBuffer());
+        peer_pb_.permanent_uuid(), call->response->trace_buffer().ToBuffer());
   }
-  auto performing_update_lock = LockPerformingUpdate(std::adopt_lock);
-  auto processing_lock = StartProcessingUnlocked();
-  if (!processing_lock.owns_lock()) {
+  // Another fiber of this shard may be spinning on peer_lock_ to process another reply.
+  coro::ScopedFiberNoPark no_park;
+  auto performing_update_lock = LockPerformingUpdate(std::defer_lock);
+  std::unique_lock processing_lock(peer_lock_);
+  if (pipeline_full_) {
+    pipeline_full_ = false;
+    performing_update_lock = LockPerformingUpdate(std::adopt_lock);
+  }
+  DCHECK(call->in_flight);
+  call->in_flight = false;
+  call->controller.Reset();
+  --num_outstanding_;
+  const bool current_generation = call->generation == generation_;
+  if (current_generation) {
+    --num_outstanding_current_;
+  }
+  bool more_pending = false;
+  if (state_ != kPeerClosed && current_generation && call->sequence > last_processed_sequence_) {
+    last_processed_sequence_ = call->sequence;
+    more_pending = ProcessResponseWithStatus(status, call->response, &call->info);
+    if (!call->info.fully_acked) {
+      // The pipelined calls after this one assumed it would go through.
+      ++generation_;
+      num_outstanding_current_ = 0;
+    }
+  }
+  ReleaseCall(call);
+  if (state_ == kPeerClosed) {
     return;
   }
-  bool more_pending = ProcessResponseWithStatus(status, update_response_);
 
-  if (more_pending) {
-    processing_lock.unlock();
-    performing_update_lock.release();
-    SendNextRequest(RequestTriggerMode::kAlwaysSend);
+  auto trigger_mode = RequestTriggerMode::kAlwaysSend;
+  if (more_pending && !performing_update_lock.owns_lock() &&
+      !LockPerformingUpdateOrDefer(&performing_update_lock, &trigger_mode)) {
+    return;
   }
+  processing_lock.unlock();
+  if (!more_pending) {
+    if (performing_update_lock.owns_lock()) {
+      UnlockPerformingUpdate(&performing_update_lock);
+    }
+    return;
+  }
+  performing_update_lock.release();
+  SendNextRequest(trigger_mode);
 }
 
 void Peer::ProcessHeartbeatResponse(const Status& status) {
   DCHECK(performing_heartbeat_mutex_.is_locked()) << "Got a heartbeat when nothing was pending.";
   DCHECK(heartbeat_request_.ops().empty()) << "Got a heartbeat with a non-zero number of ops.";
-  last_rpc_start_time_.store(CoarseTimePoint::min(), std::memory_order_release);
 
+  coro::ScopedFiberNoPark no_park;
   auto performing_heartbeat_lock = LockPerformingHeartbeat(std::adopt_lock);
   auto processing_lock = StartProcessingUnlocked();
   if (!processing_lock.owns_lock()) {
@@ -575,7 +775,7 @@ void Peer::ProcessHeartbeatResponse(const Status& status) {
 
   // TODO(lw_uc) support multiraft heartbeat with LW
   auto lw_response = rpc::CopySharedMessage(heartbeat_response_);
-  bool more_pending = ProcessResponseWithStatus(status, lw_response.get());
+  bool more_pending = ProcessResponseWithStatus(status, lw_response.get(), &heartbeat_info_);
 
   if (more_pending) {
     auto performing_update_lock = LockPerformingUpdate(std::try_to_lock);
@@ -592,6 +792,9 @@ void Peer::ProcessHeartbeatResponse(const Status& status) {
 Status Peer::SendRemoteBootstrapRequest() {
   YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 30) << "Sending request to remotely bootstrap";
   controller_.set_invoke_callback_mode(rpc::InvokeCallbackMode::kThreadPoolNormal);
+  // The peer answers only once it has been promoted, which needs this call to end first. The
+  // controller used to be shared with UpdateConsensus and kept its timeout.
+  controller_.set_timeout(MonoDelta::FromMilliseconds(FLAGS_consensus_rpc_timeout_ms));
   return raft_pool_token_->SubmitFunc([retain_self = shared_from_this()]() {
     retain_self->last_rpc_start_time_.store(CoarseMonoClock::now(), std::memory_order_release);
     retain_self->proxy_->StartRemoteBootstrap(
@@ -604,6 +807,8 @@ void Peer::ProcessRemoteBootstrapResponse() {
   Status status = controller_.status();
   last_rpc_start_time_.store(CoarseTimePoint::min(), std::memory_order_release);
   controller_.Reset();
+  // Signals during the request wait for the next heartbeat, which paces the retries.
+  pending_signal_.store(kNoPendingSignal, std::memory_order_release);
 
   auto performing_update_lock = LockPerformingUpdate(std::adopt_lock);
   auto processing_lock = StartProcessingUnlocked();
@@ -644,7 +849,7 @@ void Peer::ProcessRemoteBootstrapResponse() {
 }
 
 void Peer::ProcessResponseError(const Status& status) {
-  DCHECK(performing_update_mutex_.is_locked() || performing_heartbeat_mutex_.is_locked());
+  DCHECK(peer_lock_.is_locked());
   failed_attempts_++;
   YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 5) << "Couldn't send request. "
       << " Status: " << status.ToString() << ". Retrying in the next heartbeat period."

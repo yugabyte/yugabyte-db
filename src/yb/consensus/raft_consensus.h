@@ -739,6 +739,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   // If the op is still not flushed when the deadline expires - exit with TimedOut.
   Status WaitForWrites(int64_t term, const OpId& wait_for_op_id, CoarseTimePoint deadline);
 
+  // Waits up to --consensus_pipelined_request_wait_ms for the op at preceding_index to arrive.
+  void WaitForPipelinedPredecessor(int64_t preceding_index, CoarseTimePoint deadline);
+
   // See comment for ReplicaState::CancelPendingOperation
   void RollbackIdAndDeleteOpId(const ReplicateMsgPtr& replicate_msg, bool should_exists);
 
@@ -792,6 +795,9 @@ class RaftConsensus : public std::enable_shared_from_this<RaftConsensus>,
   std::atomic<MonoTime> withhold_votes_until_;
 
   std::atomic<int64_t> all_replicated_index_from_leader_{0};
+
+  // Index of the last op received, as of the latest UpdateReplica.
+  std::atomic<int64_t> last_received_index_{0};
 
   // UUID of new desired leader during stepdown.
   TabletServerId protege_leader_uuid_;

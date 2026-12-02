@@ -30,6 +30,13 @@
 // under the License.
 //
 
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <numeric>
+#include <thread>
+
 #include <gtest/gtest.h>
 
 #include "yb/common/opid.h"
@@ -54,12 +61,15 @@
 #include "yb/util/test_util.h"
 #include "yb/util/threadpool.h"
 #include "yb/util/to_stream.h"
+#include "yb/util/tsan_util.h"
 
 using namespace std::chrono_literals;
 
 METRIC_DECLARE_entity(tablet);
 DECLARE_int32(stuck_peer_call_threshold_ms);
 DECLARE_bool(force_recover_from_stuck_peer_call);
+DECLARE_int32(consensus_max_outstanding_requests_per_peer);
+DECLARE_int32(raft_heartbeat_interval_ms);
 
 namespace yb::consensus {
 
@@ -201,10 +211,6 @@ TEST_F(ConsensusPeersTest, TestRemotePeer) {
 
   // Append a bunch of messages to the queue.
   AppendReplicateMessagesToQueue(message_queue_.get(), clock_, 1, 20);
-
-  // The above append ends up appending messages in term 2, so we update the peer's term to match.
-  ThreadSafeArena arena;
-  remote_peer->TEST_SetTerm(2, &arena);
 
   // signal the peer there are requests pending.
   ASSERT_OK(remote_peer->SignalRequest(RequestTriggerMode::kNonEmptyOnly));
@@ -420,4 +426,567 @@ TEST_F(ConsensusPeersTest, TestDontSendOneRpcPerWriteWhenPeerIsDown) {
   ASSERT_LT(mock_proxy->update_count() - initial_update_count, 5);
 }
 
+// Holds UpdateConsensus calls until the test answers them, playing a follower whose log ends at
+// last_received(). Process() applies a call to that log as RaftConsensus::Update would; Reply()
+// delivers the response. Doing them separately lets a test reorder replies without reordering
+// processing.
+class ScriptedPeerProxy : public PeerProxy {
+ public:
+  struct Call {
+    OpId preceding;
+    // The last op the call carries, or its preceding op if it carries none.
+    OpId last;
+    bool pipelined = false;
+    bool has_lease = false;
+    LWConsensusResponsePB* response = nullptr;
+    rpc::ResponseCallback callback;
+  };
+
+  ScriptedPeerProxy(ThreadPool* pool, std::string uuid) : pool_(pool), uuid_(std::move(uuid)) {}
+
+  void UpdateAsync(const LWConsensusRequestPB* request,
+                   RequestTriggerMode trigger_mode,
+                   LWConsensusResponsePB* response,
+                   rpc::RpcController* controller,
+                   const rpc::ResponseCallback& callback) override {
+    Call call;
+    call.preceding = OpId::FromPB(request->preceding_id());
+    call.last = request->ops().empty() ? call.preceding : OpId::FromPB(request->ops().back().id());
+    call.pipelined = request->pipelined();
+    call.has_lease = request->has_ht_lease_expiration();
+    call.response = response;
+    call.callback = callback;
+    caller_term_ = request->caller_term();
+    std::lock_guard lock(mutex_);
+    calls_.push_back(std::move(call));
+  }
+
+  void RequestConsensusVoteAsync(const VoteRequestPB* request,
+                                 VoteResponsePB* response,
+                                 rpc::RpcController* controller,
+                                 const rpc::ResponseCallback& callback) override {
+    LOG(FATAL) << "Not expected";
+  }
+
+  size_t num_calls() {
+    std::lock_guard lock(mutex_);
+    return calls_.size();
+  }
+
+  Status WaitForCalls(size_t count) {
+    return WaitFor(
+        [this, count] { return num_calls() >= count; }, 10s, Format("$0 calls", count));
+  }
+
+  Call call(size_t idx) {
+    std::lock_guard lock(mutex_);
+    CHECK_LT(idx, calls_.size());
+    return calls_[idx];
+  }
+
+  OpId last_received() {
+    std::lock_guard lock(mutex_);
+    return last_received_;
+  }
+
+  void Process(size_t idx) {
+    std::lock_guard lock(mutex_);
+    auto& call = calls_[idx];
+    auto* response = call.response;
+    response->Clear();
+    if (last_received_.index < call.preceding.index) {
+      auto* error = response->mutable_status()->mutable_error();
+      error->set_code(ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH);
+      StatusToPB(STATUS(IllegalState, "LMP mismatch"), error->mutable_status());
+    } else if (call.last.index > last_received_.index) {
+      last_received_ = call.last;
+    }
+    response->ref_responder_uuid(uuid_);
+    response->set_responder_term(caller_term_);
+    last_received_.ToPB(response->mutable_status()->mutable_last_received());
+    last_received_.ToPB(response->mutable_status()->mutable_last_received_current_leader());
+    response->mutable_status()->set_last_committed_idx(last_received_.index);
+  }
+
+  void ProcessWithError(size_t idx) {
+    std::lock_guard lock(mutex_);
+    auto* response = calls_[idx].response;
+    response->Clear();
+    response->mutable_error()->set_code(tserver::TabletServerErrorPB::UNKNOWN_ERROR);
+    StatusToPB(STATUS(NotFound, "fake error"), response->mutable_error()->mutable_status());
+  }
+
+  void Reply(size_t idx) {
+    rpc::ResponseCallback callback;
+    {
+      std::lock_guard lock(mutex_);
+      callback = calls_[idx].callback;
+    }
+    CHECK_OK(pool_->SubmitFunc(callback));
+  }
+
+  void Respond(size_t idx) {
+    Process(idx);
+    Reply(idx);
+  }
+
+ private:
+  ThreadPool* const pool_;
+  const std::string uuid_;
+  std::atomic<int64_t> caller_term_{0};
+  std::mutex mutex_;
+  std::vector<Call> calls_ GUARDED_BY(mutex_);
+  OpId last_received_ GUARDED_BY(mutex_) = OpId(0, 0);
+};
+
+class ConsensusPeersPipelineTest : public ConsensusPeersTest {
+ protected:
+  void SetUp() override {
+    ConsensusPeersTest::SetUp();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_outstanding_requests_per_peer) = 3;
+    // Heartbeats would add calls the tests do not expect.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_raft_heartbeat_interval_ms) = 1000000;
+    proxy_ = new ScriptedPeerProxy(raft_pool_.get(), kFollowerUuid);
+    peer_ = ASSERT_RESULT(Peer::NewRemotePeer(
+        FakeRaftPeerPB(kFollowerUuid), kTabletId, kLeaderUuid, PeerProxyPtr(proxy_),
+        message_queue_.get(), nullptr /* multi raft batcher */, raft_pool_token_.get(),
+        nullptr /* consensus */, messenger_.get()));
+  }
+
+  void TearDown() override {
+    peer_->Close();
+    ConsensusPeersTest::TearDown();
+  }
+
+  void Append(int64_t first, int64_t count) {
+    AppendReplicateMessagesToQueue(message_queue_.get(), clock_, first, count);
+    next_index_ = first + count;
+  }
+
+  // Appends `count` ops and signals the peer, as RaftConsensus does after a write.
+  void Write(int64_t count) {
+    Append(next_index_, count);
+    ASSERT_OK(peer_->SignalRequest(RequestTriggerMode::kNonEmptyOnly));
+  }
+
+  // Connects to the peer and replicates ops 1..5, so that its last exchange succeeded and nothing
+  // is in flight. Returns the number of calls made.
+  size_t Connect() {
+    Append(1, 5);
+    CHECK_OK(peer_->SignalRequest(RequestTriggerMode::kAlwaysSend));
+    // A status-only request that the empty follower rejects, then ops 1..5.
+    CHECK_OK(proxy_->WaitForCalls(1));
+    proxy_->Respond(0);
+    CHECK_OK(proxy_->WaitForCalls(2));
+    CHECK(!proxy_->call(1).pipelined);
+    CHECK_EQ(proxy_->call(1).last.index, 5);
+    proxy_->Respond(1);
+    consensus_->WaitForMajorityReplicatedIndex(5);
+    return 2;
+  }
+
+  // Waits a little, then checks that no call beyond the first `count` was made.
+  void AssertNumCalls(size_t count) {
+    SleepFor(100ms * kTimeMultiplier);
+    ASSERT_EQ(proxy_->num_calls(), count);
+  }
+
+  // Waits a little, then checks that calls beyond the first `count` only carry the commit index.
+  void AssertNoOpsSentAfter(size_t count) {
+    SleepFor(100ms * kTimeMultiplier);
+    for (auto i = count; i < proxy_->num_calls(); ++i) {
+      auto call = proxy_->call(i);
+      ASSERT_EQ(call.last, call.preceding) << i;
+      ASSERT_FALSE(call.pipelined) << i;
+    }
+  }
+
+  PeerMessageQueue::TrackedPeer TrackedFollower() {
+    return message_queue_->GetTrackedPeerForTests(kFollowerUuid);
+  }
+
+  ScriptedPeerProxy* proxy_ = nullptr;
+  std::shared_ptr<Peer> peer_;
+  int64_t next_index_ = 1;
+};
+
+// Ops written while a request is in flight go out right away, each request continuing where the
+// previous one ended, until the configured number of requests are in flight.
+TEST_F(ConsensusPeersPipelineTest, SendsNewOpsWhileRequestsAreInFlight) {
+  size_t n = Connect();
+
+  ASSERT_NO_FATALS(Write(2));  // 6..7
+  ASSERT_OK(proxy_->WaitForCalls(n + 1));
+  ASSERT_NO_FATALS(Write(2));  // 8..9
+  ASSERT_OK(proxy_->WaitForCalls(n + 2));
+  ASSERT_NO_FATALS(Write(1));  // 10
+  ASSERT_OK(proxy_->WaitForCalls(n + 3));
+  // Three requests in flight: no room for 11.
+  ASSERT_NO_FATALS(Write(1));
+  ASSERT_NO_FATALS(AssertNumCalls(n + 3));
+
+  auto head = proxy_->call(n);
+  ASSERT_FALSE(head.pipelined);
+  ASSERT_EQ(head.preceding.index, 5);
+  ASSERT_EQ(head.last.index, 7);
+  for (size_t i = n + 1; i != n + 3; ++i) {
+    auto call = proxy_->call(i);
+    ASSERT_TRUE(call.pipelined) << i;
+    ASSERT_TRUE(call.has_lease) << i;
+    ASSERT_EQ(call.preceding, proxy_->call(i - 1).last) << i;
+  }
+  ASSERT_EQ(proxy_->call(n + 2).last.index, 10);
+
+  // The first reply makes room, and 11 goes out behind the two requests still in flight.
+  proxy_->Respond(n);
+  ASSERT_OK(proxy_->WaitForCalls(n + 4));
+  auto call = proxy_->call(n + 3);
+  ASSERT_TRUE(call.pipelined);
+  ASSERT_EQ(call.preceding.index, 10);
+  ASSERT_EQ(call.last.index, 11);
+  for (size_t i = n + 1; i != n + 4; ++i) {
+    proxy_->Respond(i);
+  }
+  consensus_->WaitForMajorityReplicatedIndex(11);
+  ASSERT_NO_FATALS(AssertNoOpsSentAfter(n + 4));
+}
+
+// With the flag at 1 nothing is pipelined: a write waits for the request in flight.
+TEST_F(ConsensusPeersPipelineTest, OneOutstandingRequest) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_outstanding_requests_per_peer) = 1;
+  size_t n = Connect();
+  ASSERT_NO_FATALS(Write(2));
+  ASSERT_OK(proxy_->WaitForCalls(n + 1));
+  ASSERT_NO_FATALS(Write(2));
+  ASSERT_NO_FATALS(AssertNumCalls(n + 1));
+  proxy_->Respond(n);
+  ASSERT_OK(proxy_->WaitForCalls(n + 2));
+  auto call = proxy_->call(n + 1);
+  ASSERT_FALSE(call.pipelined);
+  ASSERT_EQ(call.preceding.index, 7);
+  ASSERT_EQ(call.last.index, 9);
+  proxy_->Respond(n + 1);
+  consensus_->WaitForMajorityReplicatedIndex(9);
+}
+
+// A reply that arrives after the reply to a later request carries nothing new and is dropped, and
+// each reply confirms only the lease its own request granted.
+TEST_F(ConsensusPeersPipelineTest, RepliesOutOfOrderAndLeases) {
+  size_t n = Connect();
+  ASSERT_NO_FATALS(Write(2));  // 6..7
+  ASSERT_OK(proxy_->WaitForCalls(n + 1));
+  // Lets the second request grant a later lease than the first.
+  SleepFor(20ms);
+  ASSERT_NO_FATALS(Write(2));  // 8..9
+  ASSERT_OK(proxy_->WaitForCalls(n + 2));
+
+  proxy_->Process(n);
+  proxy_->Process(n + 1);
+  proxy_->Reply(n);
+  consensus_->WaitForMajorityReplicatedIndex(7);
+  auto tracked = TrackedFollower();
+  ASSERT_EQ(tracked.last_received.index, 7);
+  ASSERT_LT(tracked.leader_lease_expiration.last_received,
+            tracked.leader_lease_expiration.last_sent);
+  ASSERT_LT(tracked.leader_ht_lease_expiration.last_received,
+            tracked.leader_ht_lease_expiration.last_sent);
+
+  proxy_->Reply(n + 1);
+  consensus_->WaitForMajorityReplicatedIndex(9);
+  auto tracked_after = TrackedFollower();
+  ASSERT_EQ(tracked_after.leader_lease_expiration.last_received,
+            tracked_after.leader_lease_expiration.last_sent);
+  ASSERT_EQ(tracked_after.leader_ht_lease_expiration.last_received,
+            tracked_after.leader_ht_lease_expiration.last_sent);
+
+  // Now the reverse: the later reply first, then the earlier one, which must not move the peer
+  // back.
+  ASSERT_NO_FATALS(Write(1));  // 10
+  ASSERT_OK(proxy_->WaitForCalls(n + 3));
+  ASSERT_NO_FATALS(Write(1));  // 11
+  ASSERT_OK(proxy_->WaitForCalls(n + 4));
+  proxy_->Process(n + 2);
+  proxy_->Process(n + 3);
+  proxy_->Reply(n + 3);
+  consensus_->WaitForMajorityReplicatedIndex(11);
+  proxy_->Reply(n + 2);
+  ASSERT_OK(WaitFor([this] { return TrackedFollower().last_received.index == 11; }, 10s, "11"));
+  SleepFor(100ms);
+  ASSERT_EQ(TrackedFollower().last_received.index, 11);
+  ASSERT_EQ(TrackedFollower().next_index, 12);
+  ASSERT_NO_FATALS(AssertNoOpsSentAfter(n + 4));
+}
+
+// A pipelined request that the follower rejects for lacking its preceding op restarts the pipeline
+// from what the follower has. The reply to the earlier request, still in flight, is then ignored.
+TEST_F(ConsensusPeersPipelineTest, LogMatchingMismatchRestartsPipeline) {
+  size_t n = Connect();
+  ASSERT_NO_FATALS(Write(2));  // 6..7
+  ASSERT_OK(proxy_->WaitForCalls(n + 1));
+  ASSERT_NO_FATALS(Write(2));  // 8..9
+  ASSERT_OK(proxy_->WaitForCalls(n + 2));
+  ASSERT_TRUE(proxy_->call(n + 1).pipelined);
+
+  // The pipelined request overtakes the first one at the follower.
+  proxy_->Respond(n + 1);
+  ASSERT_OK(proxy_->WaitForCalls(n + 3));
+  auto retry = proxy_->call(n + 2);
+  ASSERT_FALSE(retry.pipelined);
+  ASSERT_EQ(retry.preceding.index, 5);
+  ASSERT_EQ(retry.last.index, 9);
+
+  // Ops written now wait: the follower's last reply was a rejection.
+  ASSERT_NO_FATALS(Write(1));  // 10
+  ASSERT_NO_FATALS(AssertNumCalls(n + 3));
+
+  // The first request arrives late; its reply belongs to the abandoned pipeline.
+  proxy_->Respond(n);
+  ASSERT_NO_FATALS(AssertNumCalls(n + 3));
+  ASSERT_EQ(TrackedFollower().last_received.index, 5);
+
+  proxy_->Respond(n + 2);
+  ASSERT_OK(proxy_->WaitForCalls(n + 4));
+  auto call = proxy_->call(n + 3);
+  ASSERT_FALSE(call.pipelined);
+  ASSERT_EQ(call.preceding.index, 9);
+  ASSERT_EQ(call.last.index, 10);
+  proxy_->Respond(n + 3);
+  consensus_->WaitForMajorityReplicatedIndex(10);
+}
+
+// An error stops pipelining until a request goes through again; until then writes wait for the
+// heartbeat, as they do with one request in flight.
+TEST_F(ConsensusPeersPipelineTest, ErrorStopsPipelining) {
+  size_t n = Connect();
+  ASSERT_NO_FATALS(Write(2));  // 6..7
+  ASSERT_OK(proxy_->WaitForCalls(n + 1));
+  ASSERT_NO_FATALS(Write(2));  // 8..9
+  ASSERT_OK(proxy_->WaitForCalls(n + 2));
+
+  proxy_->ProcessWithError(n);
+  proxy_->Reply(n);
+  ASSERT_OK(WaitFor([this] { return peer_->failed_attempts() == 1; }, 10s, "failed attempt"));
+  ASSERT_NO_FATALS(Write(1));  // 10
+  ASSERT_NO_FATALS(AssertNumCalls(n + 2));
+  // The pipelined request did reach the follower, but its pipeline is gone.
+  proxy_->Respond(n + 1);
+  ASSERT_NO_FATALS(AssertNumCalls(n + 2));
+
+  // The heartbeat retries, with the backoff that follows an error.
+  ASSERT_OK(peer_->SignalRequest(RequestTriggerMode::kAlwaysSend));
+  ASSERT_OK(proxy_->WaitForCalls(n + 3));
+  ASSERT_FALSE(proxy_->call(n + 2).pipelined);
+  // Not pipelined behind a retry either.
+  ASSERT_NO_FATALS(Write(1));  // 11
+  ASSERT_NO_FATALS(AssertNumCalls(n + 3));
+
+  // Once a request goes through, the rest follows.
+  for (size_t i = n + 2;; ++i) {
+    ASSERT_OK(proxy_->WaitForCalls(i + 1));
+    proxy_->Respond(i);
+    if (proxy_->call(i).last.index == 11) {
+      break;
+    }
+  }
+  consensus_->WaitForMajorityReplicatedIndex(11);
+  ASSERT_EQ(peer_->failed_attempts(), 0);
+}
+
+// Closing the peer with requests in flight drops their replies.
+TEST_F(ConsensusPeersPipelineTest, CloseWithRequestsInFlight) {
+  size_t n = Connect();
+  for (int i = 0; i != 3; ++i) {
+    ASSERT_NO_FATALS(Write(1));
+    ASSERT_OK(proxy_->WaitForCalls(n + i + 1));
+  }
+  peer_->Close();
+  for (size_t i = n; i != n + 3; ++i) {
+    proxy_->Respond(i);
+  }
+  ASSERT_NO_FATALS(AssertNumCalls(n + 3));
+}
+
+// Answers every UpdateConsensus call after a fixed round trip, as an in-order follower, and records
+// when each op was first sent and when its acknowledgement reached the leader.
+class FixedRttPeerProxy : public PeerProxy {
+ public:
+  using TimePoint = std::chrono::steady_clock::time_point;
+
+  FixedRttPeerProxy(ThreadPool* pool, std::string uuid, std::chrono::microseconds rtt)
+      : pool_(pool), uuid_(std::move(uuid)), rtt_(rtt), thread_([this] { Run(); }) {}
+
+  ~FixedRttPeerProxy() {
+    {
+      std::lock_guard lock(mutex_);
+      stop_ = true;
+    }
+    cond_.notify_all();
+    thread_.join();
+  }
+
+  void UpdateAsync(const LWConsensusRequestPB* request,
+                   RequestTriggerMode trigger_mode,
+                   LWConsensusResponsePB* response,
+                   rpc::RpcController* controller,
+                   const rpc::ResponseCallback& callback) override {
+    std::lock_guard lock(mutex_);
+    ++num_calls_;
+    if (request->pipelined()) {
+      ++num_pipelined_calls_;
+    }
+    auto now = std::chrono::steady_clock::now();
+    for (const auto& op : request->ops()) {
+      sent_.emplace(op.id().index(), now);
+    }
+    auto preceding = OpId::FromPB(request->preceding_id());
+    response->Clear();
+    if (last_received_.index < preceding.index) {
+      auto* error = response->mutable_status()->mutable_error();
+      error->set_code(ConsensusErrorPB::PRECEDING_ENTRY_DIDNT_MATCH);
+      StatusToPB(STATUS(IllegalState, "LMP mismatch"), error->mutable_status());
+    } else if (!request->ops().empty()) {
+      last_received_ = std::max(last_received_, OpId::FromPB(request->ops().back().id()));
+    }
+    response->ref_responder_uuid(uuid_);
+    response->set_responder_term(request->caller_term());
+    last_received_.ToPB(response->mutable_status()->mutable_last_received());
+    last_received_.ToPB(response->mutable_status()->mutable_last_received_current_leader());
+    response->mutable_status()->set_last_committed_idx(last_received_.index);
+    pending_.push_back(Pending{now + rtt_, last_received_.index, callback});
+    cond_.notify_all();
+  }
+
+  void RequestConsensusVoteAsync(const VoteRequestPB* request,
+                                 VoteResponsePB* response,
+                                 rpc::RpcController* controller,
+                                 const rpc::ResponseCallback& callback) override {
+    LOG(FATAL) << "Not expected";
+  }
+
+  size_t num_calls() {
+    std::lock_guard lock(mutex_);
+    return num_calls_;
+  }
+
+  size_t num_pipelined_calls() {
+    std::lock_guard lock(mutex_);
+    return num_pipelined_calls_;
+  }
+
+  TimePoint WhenSent(int64_t index) {
+    std::lock_guard lock(mutex_);
+    auto it = sent_.find(index);
+    CHECK(it != sent_.end()) << index;
+    return it->second;
+  }
+
+  TimePoint WhenAcked(int64_t index) {
+    std::lock_guard lock(mutex_);
+    auto it = acked_.lower_bound(index);
+    CHECK(it != acked_.end()) << index;
+    return it->second;
+  }
+
+ private:
+  struct Pending {
+    TimePoint due;
+    int64_t last_received;
+    rpc::ResponseCallback callback;
+  };
+
+  void Run() {
+    std::unique_lock lock(mutex_);
+    while (!stop_) {
+      if (pending_.empty()) {
+        cond_.wait(lock);
+        continue;
+      }
+      if (std::chrono::steady_clock::now() < pending_.front().due) {
+        cond_.wait_until(lock, pending_.front().due);
+        continue;
+      }
+      auto pending = std::move(pending_.front());
+      pending_.pop_front();
+      if (acked_.empty() || acked_.rbegin()->first < pending.last_received) {
+        acked_.emplace(pending.last_received, std::chrono::steady_clock::now());
+      }
+      lock.unlock();
+      CHECK_OK(pool_->SubmitFunc(pending.callback));
+      lock.lock();
+    }
+  }
+
+  ThreadPool* const pool_;
+  const std::string uuid_;
+  const std::chrono::microseconds rtt_;
+  std::mutex mutex_;
+  std::condition_variable cond_;
+  bool stop_ = false;
+  size_t num_calls_ = 0;
+  size_t num_pipelined_calls_ = 0;
+  std::map<int64_t, TimePoint> sent_;
+  // Last index acknowledged by a reply -> when the reply was delivered.
+  std::map<int64_t, TimePoint> acked_;
+  OpId last_received_ = OpId(0, 0);
+  std::deque<Pending> pending_;
+  std::thread thread_;
+};
+
+// With one request in flight, an op written while the follower holds a request waits for that
+// request's reply before it is even sent. Here the follower answers after a fixed 2 ms round trip
+// and an op is written every 250 us. Logs, for each mode, how long ops waited to be sent and how
+// long until the follower's acknowledgement reached the leader. Timing on a shared machine is too
+// noisy to assert on.
+TEST_F(ConsensusPeersTest, PipelineReplicationLatency) {
+  constexpr auto kRtt = 2ms;
+  constexpr auto kWriteInterval = 250us;
+  constexpr int kOpsPerPhase = 400;
+  auto proxy = new FixedRttPeerProxy(raft_pool_.get(), kFollowerUuid, kRtt);
+  auto peer = ASSERT_RESULT(Peer::NewRemotePeer(
+      FakeRaftPeerPB(kFollowerUuid), kTabletId, kLeaderUuid, PeerProxyPtr(proxy),
+      message_queue_.get(), nullptr /* multi raft batcher */, raft_pool_token_.get(),
+      nullptr /* consensus */, messenger_.get()));
+  auto se = ScopeExit([&peer] { peer->Close(); });
+
+  int64_t next_index = 1;
+  auto run_phase = [&](int max_outstanding) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_outstanding_requests_per_peer) =
+        max_outstanding;
+    const auto calls_before = proxy->num_calls();
+    const auto pipelined_before = proxy->num_pipelined_calls();
+    std::vector<std::pair<int64_t, FixedRttPeerProxy::TimePoint>> written;
+    for (int i = 0; i != kOpsPerPhase; ++i) {
+      AppendReplicateMessagesToQueue(message_queue_.get(), clock_, next_index, 1);
+      written.emplace_back(next_index, std::chrono::steady_clock::now());
+      ++next_index;
+      CHECK_OK(peer->SignalRequest(RequestTriggerMode::kNonEmptyOnly));
+      std::this_thread::sleep_for(kWriteInterval);
+    }
+    consensus_->WaitForMajorityReplicatedIndex(next_index - 1);
+    using Micros = std::chrono::duration<double, std::micro>;
+    std::vector<double> acked;
+    double send_wait = 0;
+    for (const auto& [index, at] : written) {
+      acked.push_back(Micros(proxy->WhenAcked(index) - at).count());
+      send_wait += Micros(proxy->WhenSent(index) - at).count();
+    }
+    std::sort(acked.begin(), acked.end());
+    const auto pipelined_calls = proxy->num_pipelined_calls() - pipelined_before;
+    LOG(INFO) << "max outstanding " << max_outstanding << ": ops waited "
+              << send_wait / written.size() << " us on average to be sent; acknowledged after "
+              << std::accumulate(acked.begin(), acked.end(), 0.0) / acked.size()
+              << " us on average, p50 " << acked[acked.size() / 2] << " us, p99 "
+              << acked[acked.size() * 99 / 100] << " us; " << proxy->num_calls() - calls_before
+              << " UpdateConsensus calls, " << pipelined_calls << " pipelined";
+    return pipelined_calls;
+  };
+
+  // Connect first, so both phases start in steady state.
+  AppendReplicateMessagesToQueue(message_queue_.get(), clock_, next_index++, 1);
+  ASSERT_OK(peer->SignalRequest(RequestTriggerMode::kAlwaysSend));
+  consensus_->WaitForMajorityReplicatedIndex(1);
+
+  ASSERT_EQ(run_phase(1), 0);
+  ASSERT_GT(run_phase(4), 0);
+}
 } // namespace yb::consensus

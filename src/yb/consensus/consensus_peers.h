@@ -47,8 +47,10 @@
 
 #include "yb/consensus/consensus_fwd.h"
 #include "yb/consensus/consensus.pb.h"
+#include "yb/consensus/consensus_types.h"
 #include "yb/consensus/consensus_util.h"
 #include "yb/consensus/metadata.pb.h"
+#include "yb/consensus/opid_util.h"
 
 #include "yb/gutil/integral_types.h"
 
@@ -126,6 +128,10 @@ namespace consensus {
 //        v                               v
 //  SignalRequest()                    return
 //
+// With --consensus_max_outstanding_requests_per_peer above 1, "processing" means that the calls in
+// flight leave no room for another. A request built while others are in flight carries only the
+// operations after theirs, and a reply showing that the peer did not take everything sent to it
+// makes the next request start again from what the peer acknowledged.
 class Peer;
 typedef std::shared_ptr<Peer> PeerPtr;
 
@@ -159,8 +165,6 @@ class Peer : public std::enable_shared_from_this<Peer> {
   // the ThreadPoolToken.
   void Close();
 
-  void TEST_SetTerm(int term, ThreadSafeArena* arena);
-
   ~Peer();
 
   // Creates a new remote peer and makes the queue track it.'
@@ -183,18 +187,60 @@ class Peer : public std::enable_shared_from_this<Peer> {
   void DumpToHtml(std::ostream& out) const;
 
  private:
+  // One UpdateConsensus call: in flight, or kept for reuse.
+  struct UpdateCall {
+    ThreadSafeArena arena;
+    LWConsensusRequestPB* request = nullptr;
+    LWConsensusResponsePB* response = nullptr;
+    rpc::RpcController controller;
+    bool in_flight = false;
+    CoarseTimePoint start_time;
+    // generation_ and last_sent_sequence_ when it was sent.
+    uint64_t generation = 0;
+    uint64_t sequence = 0;
+    PeerRequestInfo info;
+  };
+
   void SendNextRequest(RequestTriggerMode trigger_mode);
+
+  // Builds and sends the next request. Leaves performing_update_lock owned unless it handed the
+  // lock to something in flight.
+  void DoSendNextRequest(
+      RequestTriggerMode trigger_mode, std::unique_lock<AtomicTryMutex>* performing_update_lock);
+
+  // Locks performing_update_mutex_. While pipelining, if it is locked, leaves trigger_mode for the
+  // holder to serve when it unlocks, and may return the lock with a stronger trigger_mode.
+  bool LockPerformingUpdateOrDefer(
+      std::unique_lock<AtomicTryMutex>* performing_update_lock, RequestTriggerMode* trigger_mode);
+
+  // Unlocks performing_update_mutex_, then serves a signal that found it locked.
+  void UnlockPerformingUpdate(std::unique_lock<AtomicTryMutex>* performing_update_lock);
+
+  // Whether another UpdateConsensus call may be sent now. Requires peer_lock_.
+  bool CanSendUnlocked() const;
 
   // Signals that a response was received from the peer. This method does response handling that
   // requires IO or may block.
-  void ProcessResponse(TracePtr trace);
+  void ProcessResponse(UpdateCall* call, TracePtr trace);
+
+  // Require peer_lock_.
+  UpdateCall* AcquireCall();
+  void ReleaseCall(UpdateCall* call);
+
+  // Reports, and with --consensus_force_recover_from_stuck_peer_call fails, calls that have been in
+  // flight for far longer than their timeout.
+  void MaybeRecoverStuckCalls();
+
+  // Asks consensus to promote this PRE_VOTER / PRE_OBSERVER peer.
+  void PromotePeer();
 
   // Signals that a heartbeat response was received from the peer.
   void ProcessHeartbeatResponse(const Status& status);
 
   // Returns true if there are more pending ops to process, false otherwise.
   bool ProcessResponseWithStatus(const Status& status,
-                                 LWConsensusResponsePB* response);
+                                 LWConsensusResponsePB* response,
+                                 PeerRequestInfo* request);
 
   // Fetch the desired remote bootstrap request from the queue and send it to the peer. The callback
   // goes to ProcessRemoteBootstrapResponse().
@@ -236,14 +282,34 @@ class Peer : public std::enable_shared_from_this<Peer> {
   PeerMessageQueue* queue_;
   uint64_t failed_attempts_ = 0;
 
-  // The latest consensus update request and response stored in arena_.
-  ThreadSafeArena arena_;
-  LWConsensusRequestPB* update_request_ = nullptr;
-  LWConsensusResponsePB* update_response_ = nullptr;
+  // UpdateConsensus calls, at most --consensus_max_outstanding_requests_per_peer in flight. The
+  // first in a generation continues from what the peer acknowledged; the rest are pipelined after
+  // it and carry new operations only. The fields from here to pipeline_full_ are protected by
+  // peer_lock_.
+  std::vector<std::unique_ptr<UpdateCall>> calls_;
+  std::vector<UpdateCall*> free_calls_;
+  size_t num_outstanding_ = 0;
+  // The calls in flight that were sent in the current generation.
+  size_t num_outstanding_current_ = 0;
+  // Bumped when a reply shows the peer did not take everything sent to it. Replies to calls of
+  // earlier generations are ignored, as are replies older than one already processed.
+  uint64_t generation_ = 0;
+  uint64_t last_sent_sequence_ = 0;
+  uint64_t last_processed_sequence_ = 0;
+  // Where the next call of the current generation starts.
+  int64_t pipeline_next_index_ = 0;
+  int64_t last_sent_committed_index_ = kMinimumOpIdIndex;
+  // performing_update_mutex_ stays locked for the calls in flight when there is no room for
+  // another; the first reply takes it over.
+  bool pipeline_full_ = false;
+  // A signal that found performing_update_mutex_ locked while pipelining: 1 + its trigger mode.
+  std::atomic<int> pending_signal_{0};
+  std::atomic<CoarseTimePoint> next_stuck_check_time_{CoarseTimePoint::min()};
 
   // Latest heartbeat request and response
   ConsensusRequestPB heartbeat_request_;
   ConsensusResponsePB heartbeat_response_;
+  PeerRequestInfo heartbeat_info_;
 
   // Each time a heartbeat request is sent this value is incremented.
   int64_t cur_heartbeat_id_ = 0;
@@ -258,11 +324,13 @@ class Peer : public std::enable_shared_from_this<Peer> {
   StartRemoteBootstrapRequestPB rb_request_;
   StartRemoteBootstrapResponsePB rb_response_;
 
+  // For remote bootstrap requests.
   rpc::RpcController controller_;
+  // When the remote bootstrap request in flight was sent.
   std::atomic<CoarseTimePoint> last_rpc_start_time_{CoarseTimePoint::min()};
 
-  // Held if there is an outstanding request.  This is used in order to ensure that we only have a
-  // single request outstanding at a time, and to wait for the outstanding requests at Close().
+  // Held while a request is built and sent, during a remote bootstrap request, and while the
+  // UpdateConsensus calls in flight leave no room for another.
   AtomicTryMutex performing_update_mutex_;
 
   // Held if there is an outstanding heartbeat request.

@@ -360,6 +360,11 @@ message ConsensusRequestPB {
 
   // The last op replicated to all peers tracked by the leader.
   optional OpIdPB all_replicated_op_id = 13;
+
+  // Set when the leader sent this request while an earlier one to this peer was still in flight.
+  // The op preceding this request's ops may still be on its way in that earlier request, so the
+  // follower waits for it briefly instead of failing the log matching check right away.
+  optional bool pipelined = 14;
 }
 
 message ConsensusResponsePB {
