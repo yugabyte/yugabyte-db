@@ -340,7 +340,7 @@ public class UserIntentMapperTest {
         new ClusterAddSpec().nodeSpec(new ClusterNodeSpec().instanceType("xlarge"));
     UserIntentMapper.INSTANCE.overwriteUserIntentFromClusterAddSpec(addSpec, userIntent);
 
-    //  With usek8sCustomResources on, addCluster always clears the master spec beforehand.
+    //  With addCluster always clears the master spec (since read replica cannot have masters)
     //  The tserver spec is cleared after mapping when the instance type differs.
     assertEquals("xlarge", userIntent.instanceType);
     assertEquals(2.5, userIntent.masterK8SNodeResourceSpec.cpuCoreCount, 0.001);
