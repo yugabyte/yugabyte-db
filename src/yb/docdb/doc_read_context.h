@@ -196,7 +196,7 @@ struct DocReadContext {
            lhs.schema_packing_storage.TEST_Equals(rhs.schema_packing_storage);
   }
 
-  static DocReadContext TEST_Create(const Schema& schema);
+  static DocReadContext TEST_Create(const Schema& schema, Index is_index = Index::kFalse);
 
   const Index is_index;
 

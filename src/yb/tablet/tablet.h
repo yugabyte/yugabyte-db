@@ -1184,6 +1184,13 @@ class Tablet : public AbstractTablet,
   // full compaction.
   bool IsEligibleForFullCompaction();
 
+  // Returns ServiceUnavailable until DoEnableCompactions enables compactions, e.g. during startup.
+  Status CheckCompactionsEnabled() const;
+
+  // Waits until DoEnableCompactions enables compactions, which a tablet completing startup does
+  // soon. Fails if the tablet shuts down, or if its peer fails and so never completes startup.
+  Status WaitCompactionsEnabled(CoarseTimePoint deadline) const;
+
   // Verifies the data on this tablet for consistency. Returns status OK if checks pass.
   Status VerifyDataIntegrity();
 
@@ -1440,6 +1447,9 @@ class Tablet : public AbstractTablet,
 
   const std::string* NextReadPartitionKey(const PgsqlReadRequestMsg& pgsql_read_request) const;
 
+  bool SwitchToNextTablet(
+    const PgsqlReadRequestMsg& pgsql_read_request, const PgsqlResponseMsg& response) const;
+
   Status TriggerManualCompactionSyncUnsafe(
       rocksdb::CompactionReason reason,
       rocksdb::SkipCorruptDataBlocksUnsafe skip_corrupt_data_blocks_unsafe);
@@ -1667,6 +1677,10 @@ class Tablet : public AbstractTablet,
     kShutdown
   };
   State state_ = kInitialized;
+
+  // Set by DoEnableCompactions. RocksDB instances are opened with compactions disabled, e.g. at
+  // startup and when a restore reopens them.
+  std::atomic<bool> compactions_enabled_{false};
 
   // Fault hooks. In production code, these will always be nullptr.
   std::shared_ptr<CompactionFaultHooks> compaction_hooks_;

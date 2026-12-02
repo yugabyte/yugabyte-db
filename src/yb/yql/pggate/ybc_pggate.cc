@@ -96,9 +96,6 @@ DECLARE_int32(num_connections_to_server);
 
 DECLARE_int32(delay_alter_sequence_sec);
 
-// Not read here today. The guardrail that blocks concurrent DDLs by default (#34673) will read it.
-DECLARE_bool(ysql_enable_concurrent_ddl);
-
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
 
@@ -287,7 +284,7 @@ Status GetSplitPoints(YbcPgTableDesc table_desc,
 
 void YBCStartSysTablePrefetchingImpl(
     std::optional<PrefetcherOptions::CachingInfo> caching_info,
-    YbcPgSysTablePrefetchKind kind) {
+    YbcPgSysTablePrefetchKind kind, PartOfConnectionPrefetch part_of_connection_prefetch) {
   const auto* flags = YBCGetGFlags();
   const auto configured_size_limit = *flags->ysql_catalog_prefetch_size_limit;
   const auto max_size_limit = YBCGetMaxRpcResponseSize();
@@ -295,7 +292,8 @@ void YBCStartSysTablePrefetchingImpl(
       caching_info,
       *flags->ysql_catalog_prefetch_row_limit,
       kind,
-      configured_size_limit ? std::min(configured_size_limit, max_size_limit) : max_size_limit});
+      configured_size_limit ? std::min(configured_size_limit, max_size_limit) : max_size_limit,
+      part_of_connection_prefetch});
 }
 
 PrefetchingCacheMode YBCMapPrefetcherCacheMode(YbcPgSysTablePrefetcherCacheMode mode) {
@@ -1477,6 +1475,10 @@ YbcStatus YBCPgDmlAppendTarget(
   return ToYBCStatus(pgapi->DmlAppendTarget(handle, target, is_for_secondary_index));
 }
 
+YbcStatus YBCPgDmlAppendAggregateTarget(YbcPgStatement handle, YbcPgExpr target, int index) {
+  return ToYBCStatus(pgapi->DmlAppendAggregateTarget(handle, target, index));
+}
+
 YbcStatus YbPgDmlAppendQual(
     YbcPgStatement handle, YbcPgExpr qual, uint32_t serialization_version,
     bool is_for_secondary_index) {
@@ -2633,8 +2635,10 @@ void* YBCPgGetThreadLocalErrStatus() {
   return PgGetThreadLocalErrStatus();
 }
 
-void YBCStartSysTablePrefetchingNoCache(YbcPgSysTablePrefetchKind kind) {
-  YBCStartSysTablePrefetchingImpl(std::nullopt, kind);
+void YBCStartSysTablePrefetchingNoCache(
+    YbcPgSysTablePrefetchKind kind, bool part_of_connection_prefetch) {
+  YBCStartSysTablePrefetchingImpl(
+      std::nullopt, kind, PartOfConnectionPrefetch(part_of_connection_prefetch));
 }
 
 void YBCStartSysTablePrefetching(
@@ -2652,8 +2656,8 @@ void YBCStartSysTablePrefetching(
               version_info.is_db_catalog_version_mode
           },
           database_oid, YBCMapPrefetcherCacheMode(cache_mode),
-          send_away_if_fill_in_flight, part_of_connection_prefetch},
-      kind);
+          send_away_if_fill_in_flight},
+      kind, PartOfConnectionPrefetch(part_of_connection_prefetch));
 }
 
 void YBCStopSysTablePrefetching() {
@@ -3047,6 +3051,19 @@ YbcStatus YBCPgUpdatePublicationTableList(
   }
 
   return YBCStatusOK();
+}
+
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* relfilenodes,
+    size_t num_relations) {
+  std::vector<PgObjectId> tables;
+  tables.reserve(num_relations);
+  for (size_t i = 0; i < num_relations; i++) {
+    tables.emplace_back(database_oid, relfilenodes[i]);
+  }
+
+  return ToYBCStatus(pgapi->AlterPublicationAddTables(
+      database_oid, std::string(publication_name), tables));
 }
 
 YbcStatus YBCPgDestroyVirtualWalForCDC() {
@@ -3644,6 +3661,9 @@ YbcStatus YBCCommitTransactionIntermediate(const YbcPgInitTransactionData *data)
 }
 
 YbcStatus YBCTriggerRelcacheInitConnection(const char* dbname) {
+  if (!dbname) {
+    return ToYBCStatus(STATUS(InvalidArgument, "Database name must not be null"));
+  }
   return ToYBCStatus(pgapi->TriggerRelcacheInitConnection(dbname));
 }
 
