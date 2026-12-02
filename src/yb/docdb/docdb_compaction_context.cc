@@ -251,7 +251,7 @@ class PackedRowData {
 
   Status ProcessPackedRow(
       Slice internal_key, size_t doc_key_size, Slice full_value, size_t control_fields_size,
-      const ValueControlFields& control_fields, Slice intent_doc_ht,
+      const ValueControlFields& control_fields,
       const EncodedDocHybridTime& encoded_row_doc_ht, size_t new_doc_key_serial,
       RepackAllowed repack_allowed) {
     VLOG_WITH_FUNC(4)
@@ -276,17 +276,8 @@ class PackedRowData {
     repack_allowed_ = repack_allowed;
     packing_from_individual_columns_ = false;
 
-    const auto body = full_value.WithoutPrefix(control_fields_size);
-    if (intent_doc_ht.empty()) {
-      old_value_.Assign(full_value);
-    } else {
-      // Only rows at or below the history cutoff get here, and no read needs their intent doc
-      // hybrid time (#4535). Drop it, as is done for values that are not packed.
-      old_value_.clear();
-      control_fields.AppendEncoded(&old_value_);
-      old_value_.Append(body);
-    }
-    old_value_slice_ = old_value_.AsSlice().Suffix(body.size());
+    old_value_.Assign(full_value);
+    old_value_slice_ = old_value_.AsSlice().WithoutPrefix(control_fields_size);
     std::tie(old_packing_.packed_row_version, old_schema_version_) =
         VERIFY_RESULT(ParseValueHeader(&old_value_slice_));
     if (old_schema_version_ < new_packing_.schema_version) {
@@ -1664,20 +1655,23 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     new_value_buffer_.Append(value_slice);
     new_value = new_value_buffer_.AsSlice();
     within_merge_block_ = false;
-  } else if (IsPackedRow(value_type)) {
-    return packed_row_.ProcessPackedRow(
-        internal_key, sub_key_ends_.back(), value, value_slice.data() - value.data(),
-        control_fields, intent_doc_ht, encoded_doc_ht, doc_key_serial_,
-        RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
-  } else if (!intent_doc_ht.empty()) {
-    // Cleanup intent doc hybrid time when we don't need it anymore.
-    // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
-    new_value_buffer_.Clear();
+  } else {
+    if (!intent_doc_ht.empty()) {
+      // Cleanup intent doc hybrid time when we don't need it anymore, packed rows included.
+      // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
+      new_value_buffer_.Clear();
 
-    // We are reusing the existing encoded value without decoding/encoding it.
-    control_fields.AppendEncoded(&new_value_buffer_);
-    new_value_buffer_.Append(value_slice);
-    new_value = new_value_buffer_.AsSlice();
+      // We are reusing the existing encoded value without decoding/encoding it.
+      control_fields.AppendEncoded(&new_value_buffer_);
+      new_value_buffer_.Append(value_slice);
+      new_value = new_value_buffer_.AsSlice();
+    }
+    if (IsPackedRow(value_type)) {
+      return packed_row_.ProcessPackedRow(
+          internal_key, sub_key_ends_.back(), new_value, new_value.size() - value_slice.size(),
+          control_fields, encoded_doc_ht, doc_key_serial_,
+          RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
+    }
   }
 
   // Counted here rather than at the decision above because the TTL-expiry branch drops the entry
