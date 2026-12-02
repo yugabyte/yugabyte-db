@@ -24,6 +24,7 @@ import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseConfigureTaskParams.ClusterOperationType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -1044,7 +1045,8 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
   }
 
   // The full spec comparison used to treat any difference as a provider change. Only the set of
-  // provider IDs matters now; the other fields are checked separately.
+  // provider IDs matters now; the other fields are checked separately, and rejecting changes to
+  // non-editable ones is tracked in https://yugabyte.atlassian.net/browse/PLAT-24294.
   @Test
   public void haveSameProviderIds_ignoresOtherSpecFields() {
     UUID p1 = UUID.randomUUID();
@@ -1216,9 +1218,9 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
   }
 
   // Setting device info where there was none is a resize change, but the smart resize check sees
-  // nothing to resize: "Nothing changed" must not be reported as a restriction.
+  // nothing to resize. The restriction names the device change instead of "Nothing changed".
   @Test
-  public void getUpdateOptions_deviceInfoAddedIsNotNothingChangedRestriction() {
+  public void getUpdateOptions_deviceInfoAddedReportsUnsupportedDeviceChanges() {
     Universe universe = createSpecUniverse();
     universe =
         Universe.saveDetails(
@@ -1237,10 +1239,56 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             taskParams, ClusterOperationType.EDIT, cluster, universe);
 
     assertTrue(state.isHasResizeChanges());
-    assertTrue(state.getResizeRestrictions().toString(), state.getResizeRestrictions().isEmpty());
+    assertEquals(
+        Set.of(ResizeNodeParams.UNSUPPORTED_DEVICE_CHANGES), state.getResizeRestrictions());
     assertFalse(
         state.getUpdateOptions().toString(),
         state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE)
             || state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE_NON_RESTART));
+  }
+
+  // A K8s edit that adds a provider sends nodes in an AZ of that provider. The current intent has
+  // no spec for it, so the instance type check must not run on them (it would throw an NPE).
+  @Test
+  public void getUpdateOptions_k8sProviderAddedWithNewNodes() {
+    Provider k8s1 = ModelFactory.kubernetesProvider(customer, "k8s-1");
+    Provider k8s2 = ModelFactory.kubernetesProvider(customer, "k8s-2");
+    Provider k8s3 = ModelFactory.kubernetesProvider(customer, "k8s-3");
+    Universe universe = ModelFactory.createFromConfig(k8s1, "k8s-u", "r1-az1-3-3");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+              for (Provider p : List.of(k8s1, k8s2)) {
+                TestUtils.specificationProviderInitializer(intent, p.getUuid())
+                    .setProviderType(Common.CloudType.kubernetes)
+                    .setInstanceType(ApiUtils.UTIL_INST_TYPE)
+                    .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
+              }
+            });
+    Region region3 = Region.create(k8s3, "r3", "Region 3", "default-image");
+    AvailabilityZone az3 = createK8sAZ(region3, "az-3", null);
+
+    UniverseDefinitionTaskParams taskParams = editParams(universe);
+    Cluster cluster = taskParams.getPrimaryCluster();
+    TestUtils.specificationProviderInitializer(cluster.userIntent, k8s3.getUuid())
+        .setProviderType(Common.CloudType.kubernetes)
+        .setInstanceType(ApiUtils.UTIL_INST_TYPE)
+        .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
+    NodeDetails newNode = new NodeDetails();
+    newNode.nodeName = "k8s-u-n-new";
+    newNode.state = NodeState.ToBeAdded;
+    newNode.azUuid = az3.getUuid();
+    newNode.placementUuid = cluster.uuid;
+    taskParams.nodeDetailsSet.add(newNode);
+
+    UniverseCRUDHandler.UpdateOptionsState state =
+        UniverseCRUDHandler.getUpdateOptions(
+            taskParams, ClusterOperationType.EDIT, cluster, universe);
+
+    assertTrue(
+        state.getUpdateOptions().toString(),
+        state.getUpdateOptions().contains(UpdateOptions.UPDATE));
   }
 }
