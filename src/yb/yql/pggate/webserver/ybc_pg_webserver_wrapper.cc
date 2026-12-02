@@ -200,7 +200,7 @@ static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
   static const int32_t num_pools = atoi(getenv("FLAGS_ysql_conn_mgr_max_pools"));
 
   struct ConnectionStats *shmp = (struct ConnectionStats *)shmat(shmid, NULL, 0);
-  if (shmp == NULL) {
+  if (shmp == reinterpret_cast<ConnectionStats *>(-1)) {
     errMsg << "Unable to find the stats from the shared memory segment, " << strerror(errno);
     return;
   }
