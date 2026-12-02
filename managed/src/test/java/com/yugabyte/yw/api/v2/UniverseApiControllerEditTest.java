@@ -887,8 +887,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   }
 
   @Test
-  public void testEditUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition()
-      throws ApiException {
+  public void testEditUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition() throws ApiException {
     Cluster readReplicaCluster = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0));
     assertTrue(CollectionUtils.isEmpty(readReplicaCluster.getPartitions()));
     setNewUIEnabled();
@@ -1136,7 +1135,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   }
 
   @Test
-  public void testEditUniverseV2PartitionsWithDefaultRegionOnLegacyPath() throws ApiException {
+  public void testEditUniverseV2PartitionsWithDefaultRegion() throws ApiException {
     ClusterSpec primary =
         getPrimaryClusterSpec(
             new UniverseApi().getUniverse(customer.getUuid(), universeUuid).getSpec());
@@ -1155,17 +1154,16 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     UniverseEditSpec universeEditSpec =
         new UniverseEditSpec().expectedUniverseVersion(-1).clusters(List.of(primaryEditSpec));
 
-    ApiException ex =
-        assertThrows(
-            ApiException.class,
-            () ->
-                new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec));
-    assertEquals(400, ex.getCode());
-    assertThat(
-        ex.getResponseBody(),
-        containsString("Default region cannot be set for a primary cluster with partitions"));
-    verify(mockCommissioner, never())
-        .submit(eq(TaskType.EditUniverse), any(UniverseDefinitionTaskParams.class));
+    // A v2 request with partitions takes the partitions path, so the default-region guard of the
+    // v1 path does not apply.
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec);
+    ArgumentCaptor<UniverseConfigureTaskParams> v1EditParams =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), v1EditParams.capture());
+    assertThat(v1EditParams.getValue().newUI, is(true));
   }
 
   @Test

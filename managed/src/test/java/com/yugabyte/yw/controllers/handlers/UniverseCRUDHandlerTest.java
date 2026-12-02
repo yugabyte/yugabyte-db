@@ -43,6 +43,7 @@ import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.region.KubernetesRegionInfo;
 import java.lang.reflect.Field;
@@ -62,6 +63,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
+import play.libs.Json;
 
 @RunWith(JUnitParamsRunner.class)
 public class UniverseCRUDHandlerTest extends FakeDBApplication {
@@ -333,6 +335,47 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         assertThrows(
             PlatformServiceException.class,
             () -> universeCRUDHandler.createCluster(customer, universe, taskParams)));
+  }
+
+  // createCluster is also reached without configure, so it checks this itself.
+  private void assertCreateReadReplicaRejectsDefaultRegion(boolean onClusterPlacement) {
+    Universe universe =
+        ModelFactory.createFromConfig(
+            provider, "rr-partitions-default-region", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    Cluster readReplica = taskParams.getReadOnlyClusters().get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(readReplica.placementInfo), PlacementInfo.class);
+    PlacementInfo withDefaultRegion =
+        onClusterPlacement ? readReplica.placementInfo : partitionPlacement;
+    withDefaultRegion.cloudList.get(0).defaultRegion =
+        withDefaultRegion.cloudList.get(0).regionList.get(0).uuid;
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(readReplica.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    readReplica.setPartitions(List.of(partition));
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.createCluster(customer, universe, taskParams));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertEquals(
+        "Default region cannot be set for a read replica cluster with partitions", e.getMessage());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void createReadReplicaRejectsPartitionsWithDefaultRegion() {
+    assertCreateReadReplicaRejectsDefaultRegion(true /* onClusterPlacement */);
+  }
+
+  @Test
+  public void createReadReplicaRejectsPartitionPlacementWithDefaultRegion() {
+    assertCreateReadReplicaRejectsDefaultRegion(false /* onClusterPlacement */);
   }
 
   @Test
