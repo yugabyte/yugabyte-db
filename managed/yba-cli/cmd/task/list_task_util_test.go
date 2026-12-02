@@ -5,11 +5,11 @@
 package task
 
 import (
-	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	ybaclient "github.com/yugabyte/platform-go-client"
 	ybav2client "github.com/yugabyte/platform-go-client/v2"
 )
@@ -63,8 +63,7 @@ func TestPageTasksWalksAllPages(t *testing.T) {
 				got = append(got, p.GetId())
 			}
 			return nil
-		},
-		func() error { return nil })
+		})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -84,21 +83,6 @@ func TestPageTasksWalksAllPages(t *testing.T) {
 	}
 }
 
-func TestPageTasksStopsWhenNextDeclines(t *testing.T) {
-	server := &fakeTaskServer{total: 25}
-	declined := errors.New("command aborted")
-	count, err := pageTasks(newSpec(10), server.fetch,
-		func([]ybaclient.CustomerTaskData) error { return nil },
-		func() error { return declined })
-	if !errors.Is(err, declined) {
-		t.Fatalf("got error %v, want %v", err, declined)
-	}
-	if count != 10 || len(server.requests) != 1 {
-		t.Fatalf("got count %d after %d requests; want 10 after 1",
-			count, len(server.requests))
-	}
-}
-
 func TestPageTasksStopPagingIsNotAnError(t *testing.T) {
 	server := &fakeTaskServer{total: 250}
 	count, err := pageTasks(newSpec(100), server.fetch,
@@ -109,8 +93,7 @@ func TestPageTasksStopPagingIsNotAnError(t *testing.T) {
 				}
 			}
 			return nil
-		},
-		func() error { return nil })
+		})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -125,15 +108,13 @@ func TestPageTasksStopPagingIsNotAnError(t *testing.T) {
 func TestPageTasksSkipsDroppedRows(t *testing.T) {
 	server := &fakeTaskServer{total: 9, dropped: map[int]bool{2: true, 3: true, 4: true, 5: true}}
 	var got []string
-	prompts := 0
 	count, err := pageTasks(newSpec(3), server.fetch,
 		func(page []ybaclient.CustomerTaskData) error {
 			for _, p := range page {
 				got = append(got, p.GetId())
 			}
 			return nil
-		},
-		func() error { prompts++; return nil })
+		})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -141,9 +122,57 @@ func TestPageTasksSkipsDroppedRows(t *testing.T) {
 	if fmt.Sprint(got) != want || count != 5 {
 		t.Fatalf("got %v (count %d), want %s", got, count, want)
 	}
-	// No prompt after the empty page 2.
-	if prompts != 1 {
-		t.Fatalf("got %d prompts, want 1", prompts)
+}
+
+func TestCollectTasksLimit(t *testing.T) {
+	server := &fakeTaskServer{total: 25}
+	got, err := collectTasks(newSpec(10), server.fetch, 12)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 12 || got[11].GetId() != "task-11" || len(server.requests) != 2 {
+		t.Fatalf("got %d tasks after %d requests; want 12 after 2", len(got),
+			len(server.requests))
+	}
+	// A limit below the page size asks for only that many.
+	server = &fakeTaskServer{total: 25}
+	got, err = collectTasks(newSpec(10), server.fetch, 3)
+	if err != nil || len(got) != 3 || server.requests[0].GetLimit() != 3 {
+		t.Fatalf("got %d tasks, limit %d, err %v; want 3, 3, nil", len(got),
+			server.requests[0].GetLimit(), err)
+	}
+	// The first page starts at the offset.
+	server = &fakeTaskServer{total: 25}
+	spec := newSpec(10)
+	spec.SetOffset(20)
+	got, err = collectTasks(spec, server.fetch, 3)
+	if err != nil || len(got) != 3 || got[0].GetId() != "task-20" {
+		t.Fatalf("got %v, err %v; want task-20 to task-22", got, err)
+	}
+	// 0 lists all tasks.
+	server = &fakeTaskServer{total: 25}
+	if got, err = collectTasks(newSpec(10), server.fetch, 0); err != nil || len(got) != 25 {
+		t.Fatalf("got %d tasks, err %v; want 25, nil", len(got), err)
+	}
+}
+
+func TestCheckNoPagedOnlyFlags(t *testing.T) {
+	cmd := &cobra.Command{}
+	cmd.Flags().AddFlagSet(listTaskCmd.Flags())
+	if err := checkNoPagedOnlyFlags(cmd, "2025.2.0.0-b1"); err != nil {
+		t.Fatalf("no flags: unexpected error: %v", err)
+	}
+	if err := cmd.Flags().Set("universe-name", "u1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNoPagedOnlyFlags(cmd, "2025.2.0.0-b1"); err != nil {
+		t.Fatalf("--universe-name works on v1: unexpected error: %v", err)
+	}
+	if err := cmd.Flags().Set("status", "failure"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNoPagedOnlyFlags(cmd, "2025.2.0.0-b1"); err == nil {
+		t.Fatal("--status on an old YBA: got no error")
 	}
 }
 

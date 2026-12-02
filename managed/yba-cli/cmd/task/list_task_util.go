@@ -15,7 +15,7 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
 
-// errStopPaging from emit or next ends pageTasks without an error
+// errStopPaging from emit ends pageTasks without an error
 var errStopPaging = errors.New("stop paging")
 
 func allTaskStatuses() []string {
@@ -119,15 +119,14 @@ func toCustomerTaskData(t ybav2client.Task) ybaclient.CustomerTaskData {
 	}
 }
 
-// pageTasks fetches pages until the last page, or until emit or next returns
-// an error. It returns the number of tasks emitted. The server can drop rows
-// from a page after it reads them, so the offset moves by the limit, and an
-// empty page does not end the list.
+// pageTasks fetches pages until the last page, or until emit returns an error.
+// It returns the number of tasks emitted. The server can drop rows from a page
+// after it reads them, so the offset moves by the limit, and an empty page does
+// not end the list.
 func pageTasks(
 	spec ybav2client.TaskPagedQuerySpec,
 	fetch func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error),
 	emit func([]ybaclient.CustomerTaskData) error,
-	next func() error,
 ) (int, error) {
 	count := 0
 	offset := spec.GetOffset()
@@ -150,13 +149,29 @@ func pageTasks(
 		if !r.GetHasNext() {
 			return count, nil
 		}
-		if len(page) > 0 {
-			if err := next(); err != nil {
-				return count, ignoreStopPaging(err)
-			}
-		}
 		offset += spec.GetLimit()
 	}
+}
+
+// collectTasks reads all pages, or the first limit tasks when limit is above 0
+func collectTasks(
+	spec ybav2client.TaskPagedQuerySpec,
+	fetch func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error),
+	limit int,
+) ([]ybaclient.CustomerTaskData, error) {
+	if limit > 0 && int32(limit) < spec.GetLimit() {
+		spec.SetLimit(int32(limit))
+	}
+	tasks := make([]ybaclient.CustomerTaskData, 0)
+	_, err := pageTasks(spec, fetch, func(page []ybaclient.CustomerTaskData) error {
+		tasks = append(tasks, page...)
+		if limit > 0 && len(tasks) >= limit {
+			tasks = tasks[:limit]
+			return errStopPaging
+		}
+		return nil
+	})
+	return tasks, err
 }
 
 func ignoreStopPaging(err error) error {
