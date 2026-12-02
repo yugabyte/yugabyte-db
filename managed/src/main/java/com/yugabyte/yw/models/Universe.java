@@ -485,7 +485,12 @@ public class Universe extends Model {
     return getOrHttpError(universeUUID, NOT_FOUND);
   }
 
-  public static Optional<Universe> maybeGet(UUID universeUUID) {
+  public static Optional<Universe> maybeGet(@Nullable UUID universeUUID) {
+    // A null UUID is a reference to a universe that no longer exists, e.g., the source or target
+    // of an xCluster config whose universe is destroyed. Ebean throws NPE on a null id.
+    if (universeUUID == null) {
+      return Optional.empty();
+    }
     // Find the universe.
     Universe universe = find.byId(universeUUID);
     if (universe == null) {
