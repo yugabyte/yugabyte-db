@@ -86,6 +86,18 @@ struct DocDBTableReaderData final {
   EncodedDocHybridTime table_tombstone_time{EncodedDocHybridTime::kMin};
   dockv::Expiration table_expiration;
 
+  // Used for CDR. These contain the control fields of the newest row-level entry of the row being
+  // read, and the write time of the entry they came from. Empty control fields mean the last write
+  // was local. Maintained, and reset per row, only while collect_row_control_fields is set, so
+  // ordinary reads do not pay for them.
+  dockv::ValueControlFields row_control_fields;
+  EncodedDocHybridTime row_control_fields_write_time{EncodedDocHybridTime::kMin};
+
+  // Enables the above. It also gives up the exists-only short circuit: a read that only needs to
+  // know that the row exists stops as soon as the packed row proves it does, and the newest
+  // row-level entry may be a liveness column further on.
+  bool collect_row_control_fields = false;
+
  private:
   const bool use_fast_backward_scan;
 
@@ -140,6 +152,18 @@ class DocDBTableReader {
       KeyBuffer* root_doc_key, const FetchedEntry& fetched_entry, qlexpr::QLTableRow* result);
   Result<DocReaderResult> GetFlat(
       KeyBuffer* root_doc_key, const FetchedEntry& fetched_entry, dockv::PgTableRow* result);
+
+  const dockv::ValueControlFields& row_control_fields() const {
+    return data_.row_control_fields;
+  }
+
+  const EncodedDocHybridTime& row_control_fields_write_time() const {
+    return data_.row_control_fields_write_time;
+  }
+
+  void SetCollectRowControlFields(bool value) {
+    data_.collect_row_control_fields = value;
+  }
 
  private:
   void Init();
