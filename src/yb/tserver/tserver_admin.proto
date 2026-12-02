@@ -397,8 +397,9 @@ message GetTabletTierInfoResponsePB {
 
   // The tier all live regular-DB SSTs currently sit on. With zero live SSTs yet (never flushed,
   // still bootstrapping) it is the tier of the disk the next flush lands on: the target's when
-  // target_tier is set, the home tier (path_id 0) otherwise -- an empty tablet is trivially "on"
-  // that tier. Unset while the SSTs straddle more than one tier (mid-migration).
+  // target_tier is set and has disks on this node, the home tier (path_id 0) otherwise -- an
+  // empty tablet is trivially "on" that tier. Unset while the SSTs straddle more than one tier
+  // (mid-migration).
   optional string current_tier = 3;
 
   repeated TierPathInfoPB tier_paths = 4;
@@ -415,7 +416,8 @@ message GetTabletTierInfoResponsePB {
   optional string target_tier = 7;
 
   // The last resolved disk (path_id) for this tablet. Only meaningful together
-  // with target_tier; ignore if target_tier is unset.
+  // with target_tier; ignore if target_tier is unset. Kept, but not used, while target_tier has
+  // no disks on this node: the replica runs on home (path_id 0) until it does.
   optional uint32 target_tier_path_id = 8;
 
   // Where this replica stands relative to target_tier, as of the most recent migration pass,

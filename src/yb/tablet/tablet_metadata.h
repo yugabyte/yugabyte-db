@@ -476,11 +476,11 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // disks on this node.
   uint32_t effective_target_tier_path_id() const EXCLUDES(data_mutex_);
 
-  // The target tier has no disks in this node's --fs_data_dirs, found by
-  // TSTabletManager::ResolveTargetTierPathId on tablet open. Not persisted, and the persisted
-  // target is left as is, so it applies again once a restart brings the tier's disks back.
-  // SetTargetTier resets it: its callers pass a disk they have just validated.
-  void SetTargetTierHasNoDisks() EXCLUDES(data_mutex_);
+  // Whether the target tier has no disks in this node's --fs_data_dirs, as
+  // TSTabletManager::ResolveTargetTierPathId found on the last tablet open. Not persisted, and
+  // the persisted target is left as is, so it applies again once a restart brings the tier's
+  // disks back. SetTargetTier resets it: its callers pass a disk they have just validated.
+  void SetTargetTierHasNoDisks(bool has_no_disks) EXCLUDES(data_mutex_);
   bool target_tier_has_no_disks() const EXCLUDES(data_mutex_);
 
   // Clears the persisted target_tier_path_id while leaving target_storage_tier untouched. Used

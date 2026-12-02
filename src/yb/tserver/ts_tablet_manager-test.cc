@@ -1191,6 +1191,12 @@ TEST_F(TsTabletManagerTieredDriveTest, ResolveTargetTierPathIdKeepsStaleIdWhenTi
   // A target on a tier the node does have applies as written again.
   ASSERT_OK(meta->SetTargetTier("hdd", hdd_pid));
   ASSERT_EQ(meta->effective_target_tier_path_id(), hdd_pid);
+
+  // Remote bootstrap of a tombstoned replica replaces the superblock under the same metadata
+  // object, so the mark of an earlier open is still set when the new target is resolved.
+  meta->SetTargetTierHasNoDisks(true);
+  ASSERT_EQ(ASSERT_RESULT(tablet_manager_->ResolveTargetTierPathId(meta)), hdd_pid);
+  ASSERT_FALSE(meta->target_tier_has_no_disks());
 }
 
 // Tiered storage disabled: ResolveTargetTierPathId acts on no tier preference. It drops the
@@ -1526,8 +1532,8 @@ TEST_F(TierMigrationReconcilerTest, ConvergesTabletAfterRestart) {
 }
 
 // Restart after the target tier's disks were dropped from --fs_data_dirs: the intent stays in the
-// superblock, but flushes go to home and the reconciler leaves the tablet alone, rather than
-// filling a directory outside every configured data dir.
+// superblock, but flushes go to home and the reconciler finds the tablet converged there, rather
+// than filling a directory outside every configured data dir.
 TEST_F(TierMigrationReconcilerTest, TargetTierWithoutDisksFallsBackToHomeAfterRestart) {
   // Paused: db_paths of the open DB has no slot for the tier added below.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_tier_migration_reconcile_interval_sec) = 0;
@@ -1579,12 +1585,24 @@ TEST_F(TierMigrationReconcilerTest, TargetTierWithoutDisksFallsBackToHomeAfterRe
   };
   ASSERT_NO_FATALS(assert_all_files_on_home());
 
-  // The thread is ticking again since the restart; a pass of its own moves nothing either.
+  // The thread is ticking again since the restart; a pass of its own moves nothing either, and
+  // finds the tablet converged on home.
   auto stats = tablet_manager_->tier_migration_reconciler()->RunPass();
   ASSERT_EQ(stats.tablets_with_target, 1u);
   ASSERT_EQ(stats.moves_scheduled, 0u);
+  ASSERT_EQ(stats.tablets_done, 1u);
   ASSERT_OK(WaitForPassToFinish(tablet));
   ASSERT_NO_FATALS(assert_all_files_on_home());
+
+  // The master is told the tier the replica is on, not the one it cannot reach.
+  TabletReportPB report;
+  tablet_manager_->StartFullTabletReport(&report);
+  ASSERT_EQ(report.updated_tablets_size(), 1) << report.ShortDebugString();
+  const auto& reported = report.updated_tablets(0);
+  ASSERT_EQ(reported.target_storage_tier(), "nvme") << reported.ShortDebugString();
+  ASSERT_EQ(reported.current_storage_tier(), "ssd") << reported.ShortDebugString();
+  ASSERT_EQ(reported.tier_migration_state(), TierMigrationStatusPB::DONE)
+      << reported.ShortDebugString();
 }
 
 // AlterTabletTier's pass wakes the reconciler when it finishes clean, so the verdict does not wait

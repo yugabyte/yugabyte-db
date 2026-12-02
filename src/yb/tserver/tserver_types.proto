@@ -219,7 +219,8 @@ message TierMigrationStatusPB {
     // A target is set. AlterTabletTier and every migration pass leave the tablet here; only the
     // background reconciler moves it to DONE or FAILED.
     IN_PROGRESS = 1;
-    // A reconciler scan found every live SST under the target directory.
+    // A reconciler scan found every live SST under the target directory, or under home while
+    // the target tier has no disks on the tserver.
     DONE = 2;
     // Passes kept hitting hard errors without moving anything, so automatic retries stopped
     // until the next AlterTabletTier.

@@ -5698,6 +5698,10 @@ Status Tablet::SetTierMigrationTargetUnlocked(
   }
   if (!same_target) {
     RETURN_NOT_OK(metadata()->SetTargetTier(target_tier, target_path_id));
+  } else {
+    // As SetTargetTier does: target_path_id is a disk the caller resolved on this node, and the
+    // DB is pointed at it below.
+    metadata()->SetTargetTierHasNoDisks(false);
   }
   const auto db_status = FLAGS_TEST_fail_tier_target_db_update
       ? STATUS(IOError, "Injected target_path_id update failure")
@@ -5761,6 +5765,7 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
   TierReconcileResult result;
   uint32_t target_path_id = 0;
   std::string target_dir;
+  bool target_tier_has_no_disks = false;
   {
     // Held from reading the target to claiming the pass, so the pass is toward the persisted
     // target and AlterTabletTier cannot swap it for another until the pass ends. Not held across
@@ -5769,20 +5774,17 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
     if (metadata()->target_storage_tier().empty()) {
       return STATUS(IllegalState, "Tablet has no target storage tier");
     }
-    if (metadata()->target_tier_has_no_disks()) {
-      // The persisted path_id names the directory of a disk this node no longer has; moving files
-      // there would put them outside every configured data dir.
-      return STATUS_FORMAT(
-          IllegalState, "Target storage tier '$0' has no disks on this node",
-          metadata()->target_storage_tier());
-    }
     if (expected_target) {
       // A concurrent AlterTabletTier may have replaced the target the caller wrote; a pass toward
       // the replacement would be reported to the caller as its own.
       RETURN_NOT_OK(
           CheckTierTargetStillPersisted(expected_target->tier, expected_target->path_id));
     }
-    target_path_id = metadata()->target_tier_path_id();
+    // While the target tier has no disks on this node the replica runs on home, so the scan is
+    // against home: a replica with every SST there, such as one remote bootstrapped onto this
+    // node, is converged, which is what the master expects it to report. The pass moves nothing.
+    target_tier_has_no_disks = metadata()->target_tier_has_no_disks();
+    target_path_id = target_tier_has_no_disks ? 0 : metadata()->target_tier_path_id();
     target_dir = VERIFY_RESULT(LookupTierDir(target_path_id));
 
     // A move writes the copy under a new file number, above
@@ -5842,6 +5844,30 @@ Result<TierReconcileResult> Tablet::DoRunTierMigrationPass(
       if (result.state_changed && status.state == State::kDone) {
         LOG_WITH_PREFIX(INFO) << "Tier migration converged: every live SST is under " << target_dir
                               << " (path_id=" << target_path_id << ")";
+      }
+      return result;
+    }
+    if (target_tier_has_no_disks) {
+      // These SSTs are on a disk this node no longer has in the target tier, or on another
+      // tier's. A pass does not bring them home: home may have no room for a tier's worth of
+      // data, and a restart that brings the tier's disks back would move it all again.
+      // Compaction output does go to home, so the tablet converges there as they are rewritten.
+      status.migration_pass_in_flight = false;
+      status.state = State::kInProgress;
+      status.files_total = narrow_cast<uint32_t>(candidates.size());
+      status.files_moved = 0;
+      status.files_deferred = 0;
+      status.files_failed = 0;
+      status.obsoleted = 0;
+      status.last_error = STATUS_FORMAT(
+          IllegalState,
+          "Target storage tier '$0' has no disks on this node; $1 SST(s) outside the home disk "
+          "are not moved",
+          metadata()->target_storage_tier(), candidates.size());
+      result.state_changed = status.state != state_before;
+      result.status = status;
+      if (result.state_changed) {
+        LOG_WITH_PREFIX(WARNING) << "Tier migration: " << status.last_error;
       }
       return result;
     }
@@ -6097,11 +6123,12 @@ Result<TabletTierInfo> Tablet::GetTierInfo() const {
   }
 
   // An empty tablet (no live SSTs yet: still bootstrapping, or never flushed) is trivially "on"
-  // the tier its next flush lands on rather than "none": the target's disk when a target is set,
-  // the home disk (path_id 0) otherwise. This agrees with the reconciler, which declares such a
-  // tablet converged. Overwritten below once there is at least one live SST to derive
-  // current_tier from directly.
-  const uint32_t next_flush_path_id = info.target_tier.empty() ? 0 : info.target_tier_path_id;
+  // the tier its next flush lands on rather than "none": the target's disk when a target is set
+  // and its tier has disks on this node, the home disk (path_id 0) otherwise. This agrees with
+  // the reconciler, which declares such a tablet converged. Overwritten below once there is at
+  // least one live SST to derive current_tier from directly.
+  const uint32_t next_flush_path_id =
+      info.target_tier.empty() ? 0 : metadata()->effective_target_tier_path_id();
   for (const auto& stats : info.tier_paths) {
     if (stats.path_id == next_flush_path_id) {
       info.current_tier = stats.tier;
@@ -6150,7 +6177,8 @@ Result<TabletTierInfo> Tablet::GetTierInfo() const {
 Result<std::string> Tablet::CurrentStorageTier() const {
   auto scoped_read_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
   RETURN_NOT_OK(scoped_read_operation);
-  const auto target_path_id = metadata()->target_tier_path_id();
+  // Home while the target tier has no disks on this node, like the reconciler's scan.
+  const auto target_path_id = metadata()->effective_target_tier_path_id();
   if (!metadata()->target_storage_tier().empty() && regular_db_ &&
       CollectTierMigrationCandidates(target_path_id).empty()) {
     // Every live SST is under the target's disk, or there is none yet: GetTierInfo would derive

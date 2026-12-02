@@ -158,10 +158,12 @@ struct TierMigrationStatus {
   enum class State {
     kNone,        // Nothing has looked at this tablet since the process started.
     kInProgress,  // A target is set; set by SetTierMigrationTarget and by every pass that
-                  // schedules a move.
+                  // schedules a move, or that finds SSTs off home while the target tier has no
+                  // disks on this node (last_error says so; they are not moved).
     // The two terminal states belong to the background reconciler: only its
     // scans decide that a tablet has converged or that retrying is pointless.
-    kDone,        // A reconciler scan found every live SST under the target directory.
+    kDone,        // A reconciler scan found every live SST under the target directory, or under
+                  // home while the target tier has no disks on this node.
     kFailed,      // Passes kept hitting hard errors without moving anything, so automatic
                   // retries stopped. The next AlterTabletTier resets it.
   };
@@ -254,15 +256,16 @@ struct TabletTierInfo {
   std::vector<TierPathStats> tier_paths;
   // The tier all live regular-DB SSTs currently sit on. With zero live SSTs yet (never flushed,
   // still bootstrapping) it is the tier of the disk the next flush lands on: target_tier_path_id
-  // when a target is set, the home disk (path_id 0) otherwise; an empty tablet is trivially "on"
-  // that tier, which is also the reconciler's verdict for it. Empty only when the tablet
-  // straddles more than one tier (e.g. mid-migration).
+  // when a target is set and its tier has disks on this node, the home disk (path_id 0)
+  // otherwise; an empty tablet is trivially "on" that tier, which is also the reconciler's
+  // verdict for it. Empty only when the tablet straddles more than one tier (e.g. mid-migration).
   std::string current_tier;
   // The tier this tablet is supposed to end up on -- the persisted placement intent
   // set at creation from the tablespace or later via AlterTabletTier. Empty means no preference.
   std::string target_tier;
   // The last resolved disk (path_id) for this tablet. Only meaningful together
-  // with target_tier; ignore if target_tier is empty.
+  // with target_tier; ignore if target_tier is empty. Kept, but not used, while target_tier has
+  // no disks on this node: the replica runs on home (path_id 0) until it does.
   uint32_t target_tier_path_id = 0;
   std::string wal_dir;
   // Live SSTs whose directory matched no tier_paths entry. Should always be 0.
@@ -900,7 +903,8 @@ class Tablet : public AbstractTablet,
   // the common case, a replica with a target whose SSTs are all under the target's disk, or that
   // has none yet: it is on that disk's tier. Only a replica with SSTs off that disk pays for the
   // scan, to tell one other tier from a straddle. For the tablet report, which can carry every
-  // targeted replica at once.
+  // targeted replica at once. The home disk stands in for the target's while the target tier has
+  // no disks on this node.
   Result<std::string> CurrentStorageTier() const;
 
   rocksdb::DB* regular_db() const {
@@ -1919,9 +1923,10 @@ class Tablet : public AbstractTablet,
   // + superblock write + SetOptions, so the persisted target and the regular DB's target_path_id
   // cannot diverge) against a pass claiming the tablet (RunTierMigrationPass's target read through
   // migration_pass_in_flight = true), so a pass always runs toward the current persisted target.
-  // Taken before tier_migration_mutex_, never inside it. Deliberately not tier_migration_mutex_:
-  // that one is taken by every move callback and by GetTierInfo, and must not be held across a
-  // superblock flush or a SetOptions call.
+  // While the target tier has no disks on this node (RaftGroupMetadata::target_tier_has_no_disks)
+  // the DB and the pass use home instead. Taken before tier_migration_mutex_, never inside it.
+  // Deliberately not tier_migration_mutex_: that one is taken by every move callback and by
+  // GetTierInfo, and must not be held across a superblock flush or a SetOptions call.
   std::mutex tier_target_mutex_;
 
   // Pointer to shared admin triggered thread pool in TsTabletManager.
