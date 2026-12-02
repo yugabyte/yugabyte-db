@@ -14,7 +14,6 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
 import java.io.IOException;
-import java.util.List;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import play.libs.Json;
@@ -37,13 +36,9 @@ public class ResumeXClusterUniverses extends XClusterConfigTaskBase {
     if (!universe.getUniverseUUID().equals(xClusterConfig.getSourceUniverseUUID())) {
       return;
     }
-    // As in ResumeUniverse, a retry skips the check for a universe whose key is cached.
-    for (Universe u :
-        List.of(universe, Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID()))) {
-      if (checksUniverseKeyOnThisTry(u)) {
-        createCheckUniverseKeyInKmsTask(u);
-      }
-    }
+    createCheckUniverseKeyInKmsTask(universe);
+    createCheckUniverseKeyInKmsTask(
+        Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID()));
   }
 
   @Override

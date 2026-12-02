@@ -25,9 +25,7 @@ public class PauseXClusterUniverses extends XClusterConfigTaskBase {
   protected void createPrecheckTasks(Universe universe) {
     super.createPrecheckTasks(universe);
     XClusterConfig xClusterConfig = getXClusterConfigFromTaskParams();
-    // As in PauseUniverse, a retry only finishes stopping processes, which needs no key.
-    if (!universe.getUniverseUUID().equals(xClusterConfig.getSourceUniverseUUID())
-        || !isFirstTry()) {
+    if (!universe.getUniverseUUID().equals(xClusterConfig.getSourceUniverseUUID())) {
       return;
     }
     createCheckUniverseKeyInKmsTask(universe);
