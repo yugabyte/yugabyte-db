@@ -734,6 +734,8 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 		 * - the columns whose opfamily or collation is not the pathkey's
 		 * TODO(#36000): take the key column build_index_pathkeys made the
 		 * pathkey from.
+		 * TODO(#39189): take no column for the pathkey that
+		 * yb_make_hash_code_pathkey makes.
 		 */
 		foreach(j, index->indextlist)
 		{
