@@ -396,6 +396,15 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     taskParams.currentClusterType = ClusterType.PRIMARY;
     assertReadReplicaDefaultRegionRejected(taskParams, UniverseCRUDHandler.OpType.CREATE);
     assertReadReplicaDefaultRegionRejected(taskParams, UniverseCRUDHandler.OpType.UPDATE);
+
+    // PUT .../clusters/primary binds UniverseConfigureTaskParams scoped to the primary, but the
+    // update still submits the read replica it carries.
+    UniverseConfigureTaskParams configureParams = new UniverseConfigureTaskParams();
+    configureParams.clusters = taskParams.clusters;
+    configureParams.nodeDetailsSet = taskParams.nodeDetailsSet;
+    configureParams.currentClusterType = ClusterType.PRIMARY;
+    assertReadReplicaDefaultRegionRejected(configureParams, UniverseCRUDHandler.OpType.CREATE);
+    assertReadReplicaDefaultRegionRejected(configureParams, UniverseCRUDHandler.OpType.UPDATE);
   }
 
   // createCluster is also reached without configure, so it checks this itself.

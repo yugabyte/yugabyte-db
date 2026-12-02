@@ -654,11 +654,11 @@ public class UniverseCRUDHandler {
 
   public void checkGeoPartitioningParameters(
       Customer customer, UniverseDefinitionTaskParams taskParams, OpType op) {
-    // For configure calls we check only intended cluster type.
-    if (taskParams instanceof UniverseConfigureTaskParams) {
+    // configure() handles one cluster at a time; create and update submit every cluster in the
+    // params, even when they arrive as UniverseConfigureTaskParams (PUT .../clusters/primary).
+    if (op == OpType.CONFIGURE) {
       checkNoDefaultRegionWithPartitions(taskParams, taskParams.getCurrentClusterType());
     } else {
-      // Checking both primary and read replica.
       for (ClusterType clusterType : Arrays.asList(ClusterType.PRIMARY, ClusterType.ASYNC)) {
         checkNoDefaultRegionWithPartitions(taskParams, clusterType);
       }
