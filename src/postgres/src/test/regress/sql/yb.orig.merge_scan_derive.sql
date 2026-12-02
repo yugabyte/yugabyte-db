@@ -224,3 +224,36 @@ ANALYZE parent;
 \set Q4 '/*+MergeJoin(parent r5n) Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 64)*/'
 \set Q5 '/*+MergeJoin(parent r5n) Leading((parent r5n)) Set(enable_parallel_append off) Set(yb_max_merge_scan_streams 64)*/'
 \i :run_query
+
+--
+-- An OR of equality tuples on the index key binds a row array, which cannot
+-- carry a merge stream for the derived SAOP.
+--
+CREATE TABLE mt (id int, x int,
+                 bkt int GENERATED ALWAYS AS (yb_hash_code(id) % 3) STORED,
+                 PRIMARY KEY (id ASC));
+CREATE INDEX NONCONCURRENTLY mt_bkt_x ON mt (bkt ASC, x ASC);
+INSERT INTO mt (id, x) SELECT i, i % 10 FROM generate_series(1, 300) i;
+ANALYZE mt;
+SET yb_enable_cbo = on;
+\unset Q3
+\unset Q4
+\unset Q5
+\set query ':P :Q SELECT bkt, x FROM mt WHERE (bkt, x) IN ((0, 5), (1, 7)) ORDER BY x LIMIT 5;'
+\i :run_query
+
+--
+-- With many rows per tuple, a merge scan over the derived SAOP stops at the
+-- LIMIT, where the row-array bound reads and sorts every match.  The index
+-- keeps its paths without the bound, so costing can pick the merge scan.
+--
+CREATE TABLE md (id int, x int,
+                 bkt int GENERATED ALWAYS AS (yb_hash_code(id) % 3) STORED,
+                 PRIMARY KEY (id ASC));
+CREATE INDEX NONCONCURRENTLY md_bkt_x ON md (bkt ASC, x ASC);
+INSERT INTO md (id, x) SELECT i, i % 2 FROM generate_series(1, 6000) i;
+ANALYZE md;
+\set query ':P :Q SELECT x FROM md WHERE (bkt, x) IN ((0, 0), (1, 0), (2, 0), (0, 1)) ORDER BY x LIMIT 5;'
+\i :run_query
+RESET yb_enable_cbo;
+DROP TABLE mt, md;

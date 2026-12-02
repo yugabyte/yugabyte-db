@@ -7546,7 +7546,7 @@ replace_nestloop_params_mutator(Node *node, PlannerInfo *root)
 	{
 		RowCompareExpr *rcexpr = (RowCompareExpr *) node;
 
-		if (rcexpr->cmptype == COMPARE_EQ)
+		if (rcexpr->cmptype == COMPARE_EQ && IsA(rcexpr->rargs, YbBatchedExpr))
 		{
 			RowCompareExpr *rcexpr_new = copyObject(rcexpr);
 			ArrayExpr  *arrexpr = makeNode(ArrayExpr);
