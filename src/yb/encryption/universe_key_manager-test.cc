@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -95,6 +96,16 @@ TEST_F(UniverseKeyManagerTest, OpenWritableFilePinsKey) {
   ASSERT_OK(file->Close());
   file.reset();
   ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key2"));
+}
+
+TEST_F(UniverseKeyManagerTest, PinOutlivesManager) {
+  ASSERT_NO_FATALS(AddKey("key1"));
+  auto manager = std::make_unique<UniverseKeyManager>();
+  manager->SetUniverseKeyRegistry(registry_);
+  UniverseKeyPin pin;
+  ASSERT_OK(manager->GetLatestUniverseParams(&pin));
+  // At tserver shutdown, an open WAL segment is destroyed after the manager.
+  manager.reset();
 }
 
 TEST_F(UniverseKeyManagerTest, NoKeysForNewFilesWhenDisabled) {

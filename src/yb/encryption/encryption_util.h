@@ -131,7 +131,8 @@ class UniverseKeyPin {
  private:
   friend class UniverseKeyManager;
 
-  UniverseKeyManager* manager_ = nullptr;
+  // Shared rather than a manager pointer: a file can outlive the manager at shutdown.
+  std::shared_ptr<UniverseKeyPins> pins_;
   UniverseKeyId key_id_;
 };
 

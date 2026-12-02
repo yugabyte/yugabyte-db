@@ -14,6 +14,8 @@
 #pragma once
 
 #include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -23,6 +25,17 @@
 
 namespace yb {
 namespace encryption {
+
+// Number of pins on each universe key, for pruning universe keys. Each encrypted file open for
+// writing pins its key. A new file exists before its key is chosen and before its header reaches
+// disk, which with buffered writes can be as late as close, so a key usage walk that reads it in
+// between sees no key, and by then the key may no longer be the latest. UniverseKeyManager reads
+// these counts together with the latest key, so it reports every key such a file can have.
+class UniverseKeyPins {
+ public:
+  std::mutex mutex;
+  std::unordered_map<UniverseKeyId, size_t> counts GUARDED_BY(mutex);
+};
 
 // Class is responsible for saving the universe key registry from master on heartbeat for use
 // in creating new files and reading exising files.
@@ -48,19 +61,11 @@ class UniverseKeyManager {
   // fails the file write in NewEncryptionParams.
   Result<EncryptionAlgorithmPB> GetEncryptionAlgorithm();
  private:
-  friend class UniverseKeyPin;
-
-  void Unpin(const UniverseKeyId& key_id);
-
   // Registry from master.
   encryption::UniverseKeyRegistryPB universe_key_registry_ GUARDED_BY(mutex_);
   bool received_universe_key_registry_ GUARDED_BY(mutex_) = false;
-  // Number of pins on each key, for pruning universe keys. Each encrypted file open for writing
-  // pins its key. A new file exists before its key is chosen and before its header reaches disk,
-  // which with buffered writes can be as late as close, so a key usage walk that reads it in
-  // between sees no key, and by then the key may no longer be the latest. Reading these counts
-  // together with the latest key, under mutex_, reports every key such a file can have.
-  std::unordered_map<UniverseKeyId, size_t> pinned_keys_ GUARDED_BY(mutex_);
+  // Pins are taken and read under mutex_, then pins_->mutex.
+  const std::shared_ptr<UniverseKeyPins> pins_ = std::make_shared<UniverseKeyPins>();
   mutable std::mutex mutex_;
 };
 

@@ -20,6 +20,7 @@ struct EncryptionKeyReport;
 class HeaderManager;
 class UniverseKeyManager;
 class UniverseKeyPin;
+class UniverseKeyPins;
 
 class UniverseKeysPB;
 
