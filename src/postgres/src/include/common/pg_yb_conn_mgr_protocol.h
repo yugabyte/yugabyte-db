@@ -100,4 +100,12 @@ typedef enum YbParseType
 /* YB: Upper bound on the size of a tls-server-end-point hash (SHA-512). */
 #define YB_SERVER_CERT_HASH_MAX_LEN 64
 
+/*
+ * YB: Types of the 'O' packet that carry a connection limit. After the type
+ * byte: the OID (int32), the limit (int32), rolsuper (int8, 0 for a
+ * database) and the name (string).
+ */
+#define YB_OID_PKT_ROLE_LIMIT 'U'
+#define YB_OID_PKT_DB_LIMIT 'D'
+
 #endif							/* PG_YB_CONN_MGR_PROTOCOL_H */

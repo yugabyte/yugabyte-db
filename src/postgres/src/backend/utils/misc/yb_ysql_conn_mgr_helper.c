@@ -45,6 +45,7 @@
 #include "storage/procarray.h"
 #include "tcop/tcopprot.h"
 #include "utils/acl.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/syscache.h"
 #include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
@@ -768,6 +769,11 @@ SetLogicalClientUserDetailsIfValid(const char *rolename, bool *is_superuser,
 		return -1;
 	}
 
+	/* An auth backend has already sent it from InitializeSessionUserId. */
+	if (!yb_is_auth_backend)
+		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_LIMIT, *roleid, rname,
+								 rform->rolconnlimit, rform->rolsuper);
+
 	/*
 	 * yb_num_logical_conn: Stores count for all client connections made to conn mgr.
 	 * yb_num_physical_conn_from_ysqlconnmgr: Stores physical connection count created from
@@ -951,6 +957,63 @@ YbSendConnMgrObjectDropped(char kind, Oid oid)
 	pq_sendbyte(&buf, kind);
 	pq_sendint32(&buf, oid);
 	pq_endmessage(&buf);
+}
+
+/*
+ * The role and database checks run before the startup options are applied,
+ * so yb_is_client_ysqlconnmgr is not set yet on a regular backend. Read it
+ * from the startup packet, under the conditions its check hook enforces.
+ */
+static bool
+yb_is_conn_mgr_requested_at_startup(void)
+{
+	ListCell   *gucopts;
+
+	if (MyProcPort == NULL || MyProcPort->raddr.addr.ss_family != AF_UNIX ||
+		!MyProcPort->yb_is_tserver_auth_method)
+		return false;
+
+	gucopts = list_head(MyProcPort->guc_options);
+	while (gucopts)
+	{
+		char	   *name;
+		char	   *value;
+		bool		result;
+
+		name = lfirst(gucopts);
+		gucopts = lnext(MyProcPort->guc_options, gucopts);
+
+		value = lfirst(gucopts);
+		gucopts = lnext(MyProcPort->guc_options, gucopts);
+
+		if (strcmp(name, YB_YCM_IS_CLIENT_YSQLCONNMGR) == 0)
+			return parse_bool(value, &result) && result;
+	}
+
+	return false;
+}
+
+/*
+ * Called before the connection limit checks, so that a refused backend start
+ * also tells Connection Manager the limit that refused it.
+ */
+void
+YbSendConnLimitToConnMgr(char kind, Oid oid, const char *name, int connlimit,
+						 bool is_superuser)
+{
+	StringInfoData buf;
+
+	if (!YbIsClientYsqlConnMgr() && !yb_is_conn_mgr_requested_at_startup())
+		return;
+
+	pq_beginmessage(&buf, 'O');
+	pq_sendint8(&buf, kind);
+	pq_sendint32(&buf, oid);
+	pq_sendint32(&buf, connlimit);
+	pq_sendint8(&buf, is_superuser);
+	pq_sendstring(&buf, name);
+	pq_endmessage(&buf);
+	pq_flush();
 }
 
 bool
