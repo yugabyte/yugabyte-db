@@ -3327,6 +3327,12 @@ Status CatalogManager::RestoreSysCatalogFastPitr(
   LOG_WITH_PREFIX(INFO) << "PITR: In leader term " << LeaderTerm() << ", wrote "
                         << write_batch.size() << " entries to rocksdb";
 
+  if (state.IsYsqlRestoration()) {
+    // Catalog reads of the database step over the entries the filter hides until a compaction
+    // drops them.
+    tablet->TriggerHybridTimeFilterCompactionIfNeeded();
+  }
+
   if (LeaderTerm() >= 0) {
     RETURN_NOT_OK(ElectedAsLeaderCb());
   }

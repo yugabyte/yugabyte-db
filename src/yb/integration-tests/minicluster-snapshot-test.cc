@@ -52,6 +52,8 @@
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/consensus_frontier.h"
+
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/postgres-minicluster.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
@@ -69,9 +71,14 @@
 #include "yb/master/tablet_creation_limits.h"
 #include "yb/master/ts_manager.h"
 
+#include "yb/rocksdb/db.h"
+
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc_context.h"
+
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_peer.h"
 
 #include "yb/tools/admin-test-base.h"
 
@@ -105,6 +112,7 @@ DECLARE_int32(metrics_snapshotter_interval_ms);
 DECLARE_int32(num_cpus);
 DECLARE_int32(num_reactor_threads);
 DECLARE_int32(priority_thread_pool_size);
+DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(pgsql_proxy_webserver_port);
 DECLARE_uint64(snapshot_coordinator_poll_interval_ms);
 DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
@@ -968,6 +976,54 @@ TEST_F(PgCloneTest, CloneWithPgStatistics) {
   LOG(INFO) << "Target stats: " << target_stats;
 
   ASSERT_EQ(source_stats, target_stats);
+}
+
+// A PITR keeps the SST files written after the restore time behind a hybrid time filter, in the
+// restored tablets and, for the database's catalog, in the master's sys catalog. Until a
+// compaction drops the filtered out entries, a lookup of a key with a filtered out version steps
+// over them to the end of the file, so e.g. an UPDATE of every row slows down with the square of
+// the rows. The restore triggers that compaction for both.
+TEST_F(PgCloneTest, PitrCompactsFilteredFiles) {
+  // The sys catalog flushes at each snapshot, so a background compaction would soon drop its
+  // filtered files without the trigger. The restore reopens the storages with these options.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  constexpr int64_t kNumRows = 1000;
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", kSourceTableName, kNumRows));
+  auto restore_time = ASSERT_RESULT(GetCurrentTime());
+  // Newer versions of every row, and new catalog entries of the database.
+  ASSERT_OK(source_conn_->ExecuteFormat("UPDATE $0 SET value = value + 1", kSourceTableName));
+  ASSERT_OK(source_conn_->ExecuteFormat("ALTER TABLE $0 ADD COLUMN extra INT", kSourceTableName));
+  ASSERT_OK(mini_cluster()->FlushTablets());
+
+  auto restoration_id = ASSERT_RESULT(RestoreSnapshotSchedule(
+      master_backup_proxy_.get(), schedule_id_,
+      ASSERT_RESULT(HybridTime::ParseHybridTime(restore_time.ToString())), kTimeout));
+  ASSERT_OK(WaitForRestoration(master_backup_proxy_.get(), restoration_id, kTimeout));
+  auto conn = ASSERT_RESULT(ConnectToDB(kSourceNamespaceName));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT COUNT(*) FROM $0 WHERE value = key", kSourceTableName))), kNumRows);
+
+  auto table = ASSERT_RESULT(GetTable(kSourceTableName, kSourceNamespaceName));
+  std::vector<tablet::TabletPtr> tablets;
+  for (const auto& peer : ListTableActiveTabletLeadersPeers(mini_cluster(), table->id())) {
+    tablets.push_back(ASSERT_RESULT(peer->shared_tablet()));
+  }
+  ASSERT_FALSE(tablets.empty());
+  tablets.push_back(ASSERT_RESULT(
+      mini_cluster()->mini_master()->sys_catalog().tablet_peer()->shared_tablet()));
+  for (const auto& tablet : tablets) {
+    ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
+      for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+        if (file.largest.user_frontier &&
+            down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
+          return false;
+        }
+      }
+      return true;
+    }, 30s * kTimeMultiplier, Format("Compaction of the filtered files of $0",
+                                     tablet->tablet_id())));
+  }
 }
 
 class TabletDataSizeMetricsTest : public PostgresMiniClusterTest {

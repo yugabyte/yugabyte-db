@@ -1166,8 +1166,8 @@ class Tablet : public AbstractTablet,
   // previously by this tablet.
   void TriggerPostSplitCompactionIfNeeded();
 
-  // Triggers a compaction of the regular DB if the tablet has vector indexes and the regular DB has
-  // files behind a hybrid time filter, which a restore or a clone leaves.
+  // Triggers a compaction of the regular DB if it has files behind a hybrid time filter, which a
+  // restore or a clone leaves.
   void TriggerHybridTimeFilterCompactionIfNeeded();
 
   // Triggers a manual compaction on this tablet (e.g. post tablet split, scheduled).
@@ -1557,6 +1557,9 @@ class Tablet : public AbstractTablet,
   bool NeedPostSplitCompaction();
 
   bool NeedHybridTimeFilterCompaction();
+
+  // Runs at the end of a full compaction task, which still holds the slot.
+  void CompactHybridTimeFilteredFilesIfNeeded();
 
   // Split child whose RocksDB parent data has not been compacted away yet. The RocksDB half of
   // NeedPostSplitCompaction(); the tier migration pass waits on this alone.

@@ -6988,11 +6988,6 @@ void Tablet::TriggerPostSplitCompactionIfNeeded() {
 }
 
 bool Tablet::NeedHybridTimeFilterCompaction() {
-  // Other reads step over the filtered out entries once per read, which does not justify a full
-  // compaction of every restored tablet.
-  if (!vector_indexes().List()) {
-    return false;
-  }
   auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
   if (!scoped_operation.ok() || !regular_db_) {
     return false;
@@ -7005,11 +7000,13 @@ bool Tablet::NeedHybridTimeFilterCompaction() {
 }
 
 void Tablet::TriggerHybridTimeFilterCompactionIfNeeded() {
-  // Until a compaction drops the filtered out entries, a read steps over them one at a time, and a
-  // vector index search does so for each candidate. A full compaction that is already running
-  // compacts them, or, if it is a post-split compaction, compacts them after it. The vector
-  // indexes keep the rolled back vectors until their own compactions, but checking one costs a
-  // single lookup then.
+  // Until a compaction drops the filtered out entries, a lookup of a key with a filtered out
+  // version steps over them to the next visible entry, which in a file written after the restore
+  // time is the end of the file. So e.g. an UPDATE of every row, or a vector index search, which
+  // looks up every candidate, slows down with the square of the filtered out rows. When a full
+  // compaction already holds the slot, it checks for filtered files again after it finishes. The
+  // vector indexes keep the rolled back vectors until their own compactions, but checking one
+  // costs a single lookup then.
   if (!NeedHybridTimeFilterCompaction()) {
     return;
   }
@@ -7068,18 +7065,7 @@ Status Tablet::TriggerManualCompactionIfNeeded(
   auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
   RETURN_NOT_OK(full_compaction_task_pool_token_->SubmitFunc([this, token, options] {
     WARN_NOT_OK(TriggerManualCompactionSync(options), "Trigger manual compaction failed");
-    // A post-split compaction can leave out files with a hybrid time filter: it can compact only
-    // the vector indexes or only files below the split's file number bound. While it runs,
-    // TriggerHybridTimeFilterCompactionIfNeeded cannot submit a compaction of its own.
-    if (options.compaction_reason == rocksdb::CompactionReason::kPostSplitCompaction &&
-        NeedHybridTimeFilterCompaction()) {
-      ManualCompactionOptions filter_options;
-      filter_options.compaction_reason = rocksdb::CompactionReason::kScheduledFullCompaction;
-      filter_options.vector_index_only = VectorIndexOnly::kFalse;
-      WARN_NOT_OK(
-          TriggerManualCompactionSync(filter_options),
-          "Compaction of hybrid time filtered files failed");
-    }
+    CompactHybridTimeFilteredFilesIfNeeded();
   }));
 
   if (compaction_reason == rocksdb::CompactionReason::kPostSplitCompaction) {
@@ -7103,7 +7089,22 @@ Status Tablet::TriggerAdminFullCompactionIfNeeded(const ManualCompactionOptions&
   auto token = std::make_shared<ActiveCompactionToken>(num_active_full_compactions_);
   return admin_full_compaction_task_pool_token_->SubmitFunc([this, token, options]() {
     WARN_NOT_OK(TriggerManualCompactionSyncUnsafe(options), "Trigger admin compaction failed");
+    CompactHybridTimeFilteredFilesIfNeeded();
   });
+}
+
+void Tablet::CompactHybridTimeFilteredFilesIfNeeded() {
+  // A full compaction holding the slot turns away TriggerHybridTimeFilterCompactionIfNeeded, and it
+  // can leave filtered files: it can compact only the vector indexes, only the files below a
+  // split's file number bound, or the regular DB before a restore applied.
+  if (!NeedHybridTimeFilterCompaction()) {
+    return;
+  }
+  ManualCompactionOptions options;
+  options.compaction_reason = rocksdb::CompactionReason::kScheduledFullCompaction;
+  options.vector_index_only = VectorIndexOnly::kFalse;
+  WARN_NOT_OK(
+      TriggerManualCompactionSync(options), "Compaction of hybrid time filtered files failed");
 }
 
 Status Tablet::TriggerVectorIndexCompactionSync(const ManualCompactionOptions& options) {
