@@ -144,8 +144,7 @@ public class ReleasesUtilsTest extends FakeDBApplication {
 
     Release helmOnly = Release.create("2.21.0.2", "STS");
     helmOnly.addArtifact(
-        ReleaseArtifact.create(
-            "sha256", ReleaseArtifact.Platform.KUBERNETES, null, "http://helm"));
+        ReleaseArtifact.create("sha256", ReleaseArtifact.Platform.KUBERNETES, null, "http://helm"));
     assertEquals(Release.ReleaseState.INCOMPLETE, helmOnly.getState());
     assertEquals(
         ReleaseManager.ReleaseState.ACTIVE, releasesUtils.releaseToReleaseMetadata(helmOnly).state);
