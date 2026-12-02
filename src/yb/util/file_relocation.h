@@ -17,13 +17,14 @@
 
 namespace yb {
 
-// Counts operations that place files that already exist at new paths, by hard-linking them or by
-// renaming a directory that holds them. A walk that reads the universe key of every file under the
+// Counts operations that place files that already exist at new paths, by hard-linking them, by
+// renaming a directory that holds them, or by copying them from another tserver under that
+// tserver's universe keys. A walk that reads the universe key of every file under the
 // data directories misses a file that is moved during the walk from a directory it has not read
 // into one it has. If no such operation ran during the walk, the walk saw every file.
 //
-// An operation that links or renames existing files under the data directories must hold a
-// ScopedFileRelocation while it does.
+// An operation that links, renames or copies in existing files under the data directories must hold
+// a ScopedFileRelocation while it does.
 class ScopedFileRelocation {
  public:
   ScopedFileRelocation();

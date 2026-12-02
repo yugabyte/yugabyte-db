@@ -2317,6 +2317,8 @@ Status TSTabletManager::StartRemoteSnapshotTransfer(
       server_->MakeCloudInfoPB()));
 
   LongOperationTracker tracker("StartRemoteSnapshotTransfer", 5s);
+  // Copies files under the source's universe keys.
+  ScopedFileRelocation file_relocation;
 
   // RegisterRemoteClientAndLookupTablet increments num_remote_snapshot_transfer_clients_ and
   // populates snapshot_transfer_source_addresses_ before looking up the tablet. Define this
