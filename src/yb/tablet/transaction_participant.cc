@@ -1429,8 +1429,8 @@ class TransactionParticipant::Impl
                   continue;
                 }
                 EnqueueRemoveUnlocked(
-                    info.transaction_id, RemoveReason::kStatusReceived, &min_running_notifier,
-                    info.expected_deadlock_status);
+                    info.transaction_id, info.status_tablet, RemoveReason::kStatusReceived,
+                    &min_running_notifier, info.expected_deadlock_status);
               }
             }
           });
@@ -1705,12 +1705,13 @@ class TransactionParticipant::Impl
   }
 
   TransactionStatusResult DoUpdateTransactionPromoting(
-      RunningTransaction& transaction, const TabletId& new_status_tablet) REQUIRES(mutex_) {
+      RunningTransaction& transaction, const TabletId& new_status_tablet,
+      HybridTime hybrid_time) REQUIRES(mutex_) {
     const auto& metadata = transaction.metadata();
     VLOG_WITH_PREFIX(2) << "Update transaction status location for transaction: "
                         << metadata.transaction_id << " from tablet " << metadata.status_tablet
                         << " to " << new_status_tablet;
-    transaction.UpdateTransactionPromoting(new_status_tablet);
+    transaction.UpdateTransactionPromoting(new_status_tablet, hybrid_time);
     return TransactionStatusResult{
         TransactionStatus::PROMOTED, transaction.last_known_status_hybrid_time(),
         transaction.last_known_aborted_subtxn_set(), new_status_tablet};
@@ -1737,7 +1738,11 @@ class TransactionParticipant::Impl
       auto& transaction = *it;
       RETURN_NOT_OK_SET_CODE(transaction->CheckPromotionAllowed(),
                              PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_ABORTED));
-      txn_status_res = DoUpdateTransactionPromoting(*transaction, new_status_tablet);
+      // This is specifically for the leader, done before replicating. We don't have a hybrid time
+      // yet, but it's fine to use kInvalid here since we are guaranteed this runs before the
+      // old transaction is aborted.
+      txn_status_res = DoUpdateTransactionPromoting(
+          *transaction, new_status_tablet, HybridTime::kInvalid);
       TransactionsModifiedUnlocked(&min_running_notifier);
     }
 
@@ -1769,7 +1774,14 @@ class TransactionParticipant::Impl
       if (transaction->metadata().status_tablet == new_status_tablet) {
         signal_promoted = false;
       } else {
-        txn_status_res = DoUpdateTransactionPromoting(*transaction, new_status_tablet);
+        txn_status_res = DoUpdateTransactionPromoting(
+            *transaction, new_status_tablet, data.hybrid_time);
+        // Abort check time may have been set to kMax if this comes after old transaction has been
+        // aborted for a promoted transaction. Reset it here.
+        auto& index = transactions_.get<AbortCheckTimeTag>();
+        CHECK(index.modify(index.begin(), [now = participant_context_.Now()](const auto& txn) {
+          txn->UpdateAbortCheckHT(now, UpdateAbortCheckHTMode::kStatusResponseReceived);
+        }));
         TransactionsModifiedUnlocked(&min_running_notifier);
       }
     }
@@ -2092,12 +2104,14 @@ class TransactionParticipant::Impl
   }
 
   void EnqueueRemoveUnlocked(
-      const TransactionId& id, RemoveReason reason, MinRunningNotifier* min_running_notifier,
-      const Status& expected_deadlock_status) REQUIRES(mutex_) override {
+      const TransactionId& id, const TabletId& status_tablet, RemoveReason reason,
+      MinRunningNotifier* min_running_notifier, const Status& expected_deadlock_status)
+      REQUIRES(mutex_) override {
     auto now = participant_context_.Now();
     VLOG_WITH_PREFIX_AND_FUNC(4) << id << " at " << now << ", reason: " << AsString(reason);
     remove_queue_.emplace_back(RemoveQueueEntry {
       .id = id,
+      .status_tablet = status_tablet,
       .time = now,
       .reason = reason,
       .expected_deadlock_status = expected_deadlock_status,
@@ -2149,14 +2163,28 @@ class TransactionParticipant::Impl
           remove_queue_.pop_front();
           continue;
         }
+        if ((*it)->status_tablet() != front.status_tablet) {
+          // It is possible for abort to old transaction status tablet for a promoted transaction to
+          // replicate before this tserver receives status location update, since we send the abort
+          // once the location update has replicated to majority, but the tserver may be in the
+          // remaining minority. In such a case, the transaction may be queued for removal at a time
+          // later than the hybrid time of the location update. Once safe time has passed the
+          // location update, we enter this branch and should evict from remove queue.
+          VLOG_WITH_PREFIX(4)
+              << "Transaction status tablet has changed from " << front.status_tablet << " to "
+              << (*it)->status_tablet() << ", evicting from remove queue: " << front.ToString();
+          remove_queue_.pop_front();
+          continue;
+        }
         if (safe_time <= front.time) {
-          break;
+          return;
         }
         VLOG_WITH_PREFIX(4) << "Removing from remove queue: " << front.ToString();
         RemoveUnlocked(
             it, front.reason, min_running_notifier, front.expected_deadlock_status);
         remove_queue_.pop_front();
       }
+      TEST_SYNC_POINT("TransactionParticipant::Impl::ProcessRemoveQueueUnlocked:cleared");
     }
   }
 
@@ -2475,8 +2503,8 @@ class TransactionParticipant::Impl
           info.aborted_subtxn_set, info.expected_deadlock_status, info.pg_session_req_version)) {
         metric_aborted_transactions_pending_cleanup_->Increment();
         EnqueueRemoveUnlocked(
-            info.transaction_id, RemoveReason::kStatusReceived, &min_running_notifier,
-            info.expected_deadlock_status);
+            info.transaction_id, info.status_tablet, RemoveReason::kStatusReceived,
+            &min_running_notifier, info.expected_deadlock_status);
       } else {
         CHECK(transactions_.modify(it, [now](const auto& txn) {
           txn->UpdateAbortCheckHT(now, UpdateAbortCheckHTMode::kStatusResponseReceived);
@@ -3075,6 +3103,7 @@ class TransactionParticipant::Impl
   // Since we add entries with increasing time, this queue is ordered by time.
   struct RemoveQueueEntry {
     TransactionId id;
+    TabletId status_tablet;
     HybridTime time;
     RemoveReason reason;
     // Status containing deadlock info if the transaction was aborted due to deadlock.
@@ -3371,11 +3400,6 @@ Result<HybridTime> TransactionParticipant::WaitForSafeTime(
 
 void TransactionParticipant::IgnoreAllTransactionsStartedBefore(HybridTime limit) {
   impl_->IgnoreAllTransactionsStartedBefore(limit);
-}
-
-Status TransactionParticipant::UpdateTransactionPromoting(
-      const TransactionId& transaction_id, const TabletId& new_status_tablet) {
-  return impl_->ApplyUpdateTransactionPromoting(transaction_id, new_status_tablet);
 }
 
 const TabletId& TransactionParticipant::tablet_id() const {
