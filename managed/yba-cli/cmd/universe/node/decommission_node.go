@@ -50,4 +50,5 @@ var decommissionNodeCmd = &cobra.Command{
 
 func init() {
 	decommissionNodeCmd.Flags().SortFlags = false
+	addForceFlag(decommissionNodeCmd)
 }

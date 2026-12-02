@@ -19,7 +19,8 @@ yba universe node reboot --name <universe-name> --node-name <node-name>
 ### Options
 
 ```
-  -h, --help   help for reboot
+  -f, --force   [Optional] Bypass the prompt for non-interactive usage.
+  -h, --help    help for reboot
 ```
 
 ### Options inherited from parent commands

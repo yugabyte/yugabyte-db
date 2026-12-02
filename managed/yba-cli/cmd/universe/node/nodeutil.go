@@ -7,6 +7,7 @@ package node
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -78,6 +79,9 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 		logrus.Fatalln(
 			formatter.Colorize("No node name found to perform operation"+
 				"\n", formatter.RedColor))
+	}
+	if err := confirmNodeOperation(cmd, command, nodeName, universeName); err != nil {
+		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	nodeActionAPI := authAPI.NodeAction(universeUUID, nodeName)
 	nodeActionAPI = nodeActionAPI.NodeAction(
@@ -161,6 +165,37 @@ func nodeOperationsUtil(cmd *cobra.Command, operation, command string) {
 	}
 	ybatask.Write(taskCtx, []ybaclient.YBPTask{*rTask})
 
+}
+
+// Node actions that stop service on the node or remove it ask for confirmation
+var confirmNodeActions = []string{
+	util.StopNode,
+	util.RebootNode,
+	util.HardRebootNode,
+	util.DecommissionNode,
+	util.ReplaceNode,
+	util.ReprovisionNode,
+}
+
+func addForceFlag(cmd *cobra.Command) {
+	cmd.Flags().BoolP("force", "f", false,
+		"[Optional] Bypass the prompt for non-interactive usage.")
+}
+
+// confirmNodeOperation asks before a node action in confirmNodeActions,
+// unless --force is set
+func confirmNodeOperation(cmd *cobra.Command, command, nodeName, universeName string) error {
+	if !slices.Contains(confirmNodeActions, command) {
+		return nil
+	}
+	force, err := cmd.Flags().GetBool("force")
+	if err != nil {
+		return err
+	}
+	return util.ConfirmCommand(
+		fmt.Sprintf("Are you sure you want to run %s on node %s in universe %s",
+			strings.ToLower(strings.ReplaceAll(command, "_", " ")), nodeName, universeName),
+		force)
 }
 
 func isNodeRemovingOperation(operation string) bool {
