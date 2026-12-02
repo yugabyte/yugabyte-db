@@ -18895,4 +18895,16 @@ YbIsValidConfigFileName(const char *name)
 		valid_custom_variable_name(name);
 }
 
+/*
+ * Given the name of a parameter, return the source of this session's value
+ * of it, e.g. PGC_S_FILE when the value came from the config file.
+ */
+GucSource
+YbGetConfigOptionSource(const char *name)
+{
+	struct config_generic *record = find_option(name, false, false, ERROR);
+
+	return record->source;
+}
+
 #include "guc-file.c"
