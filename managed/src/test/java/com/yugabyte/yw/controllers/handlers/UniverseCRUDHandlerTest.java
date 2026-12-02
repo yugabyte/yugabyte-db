@@ -961,4 +961,34 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
       UniverseCRUDHandler.checkYbdbInbuiltYbcIsK8sOnly(cluster, typeIntent);
     }
   }
+
+  private static Cluster k8sNodeSpecCluster(
+      ClusterType clusterType, UUID providerUUID, double masterCpu, double tserverCpu) {
+    UserIntent intent = new UserIntent();
+    intent.providerType = Common.CloudType.kubernetes;
+    intent.provider = providerUUID.toString();
+    intent.masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+    intent.masterK8SNodeResourceSpec.cpuCoreCount = masterCpu;
+    intent.tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+    intent.tserverK8SNodeResourceSpec.cpuCoreCount = tserverCpu;
+    return new Cluster(clusterType, intent);
+  }
+
+  // Masters run only in the primary cluster, so a master spec diff on a read replica is ignored.
+  @Test
+  @Parameters({
+    "PRIMARY, 4.0, 2.0, true",
+    "PRIMARY, 2.0, 4.0, true",
+    "PRIMARY, 2.0, 2.0, false",
+    "ASYNC, 4.0, 2.0, false",
+    "ASYNC, 2.0, 4.0, true",
+    "ASYNC, 2.0, 2.0, false"
+  })
+  public void testIsKubernetesNodeSpecUpdate(
+      ClusterType clusterType, double newMasterCpu, double newTserverCpu, boolean expected) {
+    UUID providerUUID = UUID.randomUUID();
+    Cluster current = k8sNodeSpecCluster(clusterType, providerUUID, 2.0, 2.0);
+    Cluster updated = k8sNodeSpecCluster(clusterType, providerUUID, newMasterCpu, newTserverCpu);
+    assertEquals(expected, UniverseCRUDHandler.isKubernetesNodeSpecUpdate(updated, current));
+  }
 }

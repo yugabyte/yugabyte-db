@@ -358,13 +358,24 @@ public class UniverseCRUDHandler {
   }
 
   public static boolean isKubernetesNodeSpecUpdate(Cluster cluster, Cluster currentCluster) {
-    return currentCluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)
-        && (!(Objects.equals(
-                currentCluster.userIntent.tserverK8SNodeResourceSpec,
-                cluster.userIntent.tserverK8SNodeResourceSpec)
-            && Objects.equals(
-                currentCluster.userIntent.masterK8SNodeResourceSpec,
-                cluster.userIntent.masterK8SNodeResourceSpec)));
+    if (!Util.isKubernetesBased(currentCluster)) {
+      return false;
+    }
+    UUID providerUUID = Util.getSingleProviderUUID(currentCluster);
+    if (!cluster.userIntent.getAllProviderUUIDs().contains(providerUUID)) {
+      // Provider change is not supported for k8s and will raise an exception later.
+      return false;
+    }
+    if (!Objects.equals(
+        currentCluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID),
+        cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID))) {
+      return true;
+    }
+    // Masters run only in the primary cluster.
+    return currentCluster.clusterType == ClusterType.PRIMARY
+        && !Objects.equals(
+            currentCluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID),
+            cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID));
   }
 
   private static boolean isSameInstanceTypes(
