@@ -145,6 +145,33 @@ class TestContainment:
         assert sup.convert(command("ok next"), "c.pdf") == "next"
         assert child_pid(sup) != pid
 
+    def test_a_stalled_range_kills_the_child_and_names_the_pages(
+            self, make_supervisor, command):
+        sup = make_supervisor(seconds_per_page=1)
+        sup.convert(command("ok warm"), "a.pdf")
+        pid = child_pid(sup)
+        with pytest.raises(PdfConversionTimeoutError,
+                           match=r"pages 2-2 of this PDF took longer than 1 seconds "
+                                 r"\(after 1 of 3 pages\)"):
+            sup.convert(command("stall"), "stuck.pdf")
+        assert sup.convert(command("ok next"), "c.pdf") == "next"
+        assert child_pid(sup) != pid
+
+    def test_a_document_that_keeps_moving_is_not_stopped(self, make_supervisor, command):
+        # 2.4 s in all, more than any one range may take, but each range
+        # finishes inside its 1 s.
+        sup = make_supervisor(seconds_per_page=1, conversion_timeout_seconds=0)
+        assert sup.convert(command("slow 0.6"), "long.pdf") == "0.6"
+
+    def test_opening_the_pdf_has_its_own_limit(self, make_supervisor, command,
+                                               monkeypatch):
+        import pdf_processing.docling_supervisor as supervisor
+        monkeypatch.setattr(supervisor, "_PREFLIGHT_TIMEOUT_SECONDS", 1)
+        sup = make_supervisor(seconds_per_page=60)
+        with pytest.raises(PdfConversionTimeoutError,
+                           match="Opening this PDF took longer than 1 seconds"):
+            sup.convert(command("slow 2"), "big.pdf")
+
     def test_a_dead_idle_child_is_replaced(self, make_supervisor, command):
         sup = make_supervisor()
         sup.convert(command("ok warm"), "a.pdf")

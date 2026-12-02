@@ -66,6 +66,13 @@ class TestRanges:
                               on_progress=lambda done, total: seen.append((done, total)))
         assert seen == [(3, 7), (6, 7), (7, 7)]
 
+    def test_announces_each_range_before_converting_it(self):
+        conv, seen = FakeConverter(), []
+        convert_pdf_in_ranges(
+            conv, "x.pdf", 7, 3,
+            on_range_start=lambda start, end: seen.append((start, end, len(conv.calls))))
+        assert seen == [(1, 3, 0), (4, 6, 1), (7, 7, 2)]
+
     def test_a_range_with_no_text_adds_no_blank_lines(self):
         conv = FakeConverter(blank_ranges={(4, 6)})
         md = convert_pdf_in_ranges(conv, "x.pdf", 7, 3)

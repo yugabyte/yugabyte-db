@@ -36,7 +36,13 @@ DEFAULT_PAGE_RANGE_SIZE = 25
 # queue did not lower peak memory on a scanned PDF in testing, so it is not
 # changed unless set.
 DEFAULT_QUEUE_MAX_SIZE = 0
-DEFAULT_CONVERSION_TIMEOUT_SECONDS = 3600
+# Time each range of pages may take, per page in it. Converting runs at about
+# 10 s a page on 3 CPUs with OCR on every page, so this is a stall, not a slow
+# document. A limit on the whole document instead would fail every document
+# over a few hundred pages, however steadily it was converting.
+DEFAULT_SECONDS_PER_PAGE = 60
+# 0: no limit on the whole document beyond the per-range one.
+DEFAULT_CONVERSION_TIMEOUT_SECONDS = 0
 
 # Share of the container memory limit the worker and the Docling child may
 # use together before the child is killed, and the share the child alone may
@@ -145,12 +151,14 @@ class DoclingSettings:
     # Converting in a separate process is the default; false converts in the
     # worker itself, as before, with no memory watchdog or timeout.
     isolate: bool
+    # 0: none.
     conversion_timeout_seconds: int
     # RSS of the worker and the child together, over which the child is
     # killed. 0 disables the watchdog: no limit could be found and none set.
     max_rss_bytes: int
     # RSS of the child alone, over which it is replaced between documents.
     recycle_rss_bytes: int
+    seconds_per_page: int = DEFAULT_SECONDS_PER_PAGE
 
     @classmethod
     def from_env(cls) -> "DoclingSettings":
@@ -173,9 +181,11 @@ class DoclingSettings:
             isolate=_env_bool("DOCLING_ISOLATION", True),
             conversion_timeout_seconds=_env_int(
                 "DOCLING_CONVERSION_TIMEOUT_SECONDS",
-                DEFAULT_CONVERSION_TIMEOUT_SECONDS),
+                DEFAULT_CONVERSION_TIMEOUT_SECONDS, minimum=0),
             max_rss_bytes=max_rss,
             recycle_rss_bytes=recycle,
+            seconds_per_page=_env_int(
+                "DOCLING_SECONDS_PER_PAGE", DEFAULT_SECONDS_PER_PAGE),
         )
 
     def range_size_for(self, page_count: int) -> int:

@@ -4,7 +4,9 @@ Runs the real request loop (docling_child.serve) without Docling, so the
 supervisor tests exercise a real process: its memory, its exit and its pipe.
 The file at pdf_path holds one command:
 
-    ok <text>          reply with <text> as the Markdown, after 3 progress events
+    ok <text>          reply with <text> as the Markdown, after 3 one-page ranges
+    slow <seconds>     the same, taking <seconds> over each range
+    stall              start range 2 and never finish it
     hold <MiB>         allocate and keep <MiB>, then wait to be killed
     keep <MiB>         allocate and keep <MiB>, then succeed
     hang               never reply
@@ -36,13 +38,24 @@ def handle(request, reply):
     with open(request["pdf_path"]) as fh:
         command, _, arg = fh.read().strip().partition(" ")
     reply({"event": "preflight", "page_count": 3})
+    if command == "slow":
+        time.sleep(float(arg))  # opening the PDF counts against preflight, not a range
+    reply({"event": "range", "start": 1, "end": 1})
+    if command == "slow":
+        time.sleep(float(arg))
     reply({"event": "progress", "pages_done": 1, "page_count": 3})
-    if command == "ok":
+    if command in ("ok", "slow"):
         for done in (2, 3):
+            reply({"event": "range", "start": done, "end": done})
+            if command == "slow":
+                time.sleep(float(arg))
             reply({"event": "progress", "pages_done": done, "page_count": 3})
         with open(request["out_path"], "w") as fh:
             fh.write(arg)
         reply({"event": "done", "chars": len(arg)})
+    elif command == "stall":
+        reply({"event": "range", "start": 2, "end": 2})
+        time.sleep(3600)
     elif command in ("hold", "keep"):
         _allocate(int(arg))
         if command == "hold":

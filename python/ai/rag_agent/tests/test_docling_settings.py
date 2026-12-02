@@ -90,6 +90,16 @@ class TestDoclingSettings:
         monkeypatch.delenv("DOCLING_ISOLATION", raising=False)
         assert ds.DoclingSettings.from_env().isolate is True
 
+    def test_time_is_limited_per_range_not_per_document(self, cgroup, monkeypatch):
+        monkeypatch.delenv("DOCLING_SECONDS_PER_PAGE", raising=False)
+        monkeypatch.delenv("DOCLING_CONVERSION_TIMEOUT_SECONDS", raising=False)
+        s = ds.DoclingSettings.from_env()
+        assert (s.seconds_per_page, s.conversion_timeout_seconds) == (60, 0)
+        monkeypatch.setenv("DOCLING_SECONDS_PER_PAGE", "20")
+        monkeypatch.setenv("DOCLING_CONVERSION_TIMEOUT_SECONDS", "7200")
+        s = ds.DoclingSettings.from_env()
+        assert (s.seconds_per_page, s.conversion_timeout_seconds) == (20, 7200)
+
     def test_docling_keeps_its_own_queue_size_unless_set(self, cgroup, monkeypatch):
         monkeypatch.delenv("DOCLING_QUEUE_MAX_SIZE", raising=False)
         assert ds.DoclingSettings.from_env().queue_max_size == 0

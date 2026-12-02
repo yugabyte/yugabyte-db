@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 _POLL_SECONDS = 0.25
 _STOP_GRACE_SECONDS = 5
 _WARMUP_TIMEOUT_SECONDS = 600
+# Opening and checking the PDF, before the first range of pages starts.
+_PREFLIGHT_TIMEOUT_SECONDS = 600
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CHILD_COMMAND = (sys.executable, "-m", "pdf_processing.docling_child")
 
@@ -111,6 +113,7 @@ class DoclingSupervisor:
                     {"op": "convert", "pdf_path": pdf_path, "out_path": out_path},
                     timeout=self.settings.conversion_timeout_seconds,
                     label=label, on_event=on_event, progress=progress,
+                    seconds_per_page=self.settings.seconds_per_page,
                 )
                 with open(out_path, encoding="utf-8") as fh:
                     markdown = fh.read()
@@ -223,8 +226,21 @@ class DoclingSupervisor:
 
     def _request(self, message: Dict, timeout: float, label: str,
                  on_event: Optional[Callable[[Dict], None]] = None,
-                 progress: Optional[Dict] = None) -> Dict:
-        deadline = time.monotonic() + timeout
+                 progress: Optional[Dict] = None,
+                 seconds_per_page: int = 0) -> Dict:
+        """Send ``message`` and wait for its reply, policing the child meanwhile.
+
+        ``timeout`` bounds the whole request (0: no bound). With
+        ``seconds_per_page``, each range of pages the child starts must also
+        finish within that many seconds per page in it, so a document of any
+        length converts as long as it keeps moving, and a stall is caught
+        within one range.
+        """
+        started = time.monotonic()
+        deadline = started + timeout if timeout else None
+        stage = None  # None before the first range: opening and checking the PDF
+        stage_budget = _PREFLIGHT_TIMEOUT_SECONDS
+        stage_deadline = started + stage_budget if seconds_per_page else None
         max_rss = self.settings.max_rss_bytes
         try:
             self._send(message)
@@ -239,6 +255,10 @@ class DoclingSupervisor:
                     if kind == "error":
                         raise PdfConversionError(
                             f"{event['error_type']}: {event['message']}")
+                    if kind == "range" and seconds_per_page:
+                        stage = (event["start"], event["end"])
+                        stage_budget = seconds_per_page * (stage[1] - stage[0] + 1)
+                        stage_deadline = time.monotonic() + stage_budget
                     if on_event is not None:
                         on_event(event)
                 rss = self._rss()
@@ -250,12 +270,22 @@ class DoclingSupervisor:
                         f"of memory{_where(progress)}, and was stopped. Split "
                         f"it into smaller files or remove scanned pages."
                     )
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if deadline is not None and now > deadline:
                     self._stop(kill=True)
                     raise PdfConversionTimeoutError(
                         f"Converting this PDF took longer than "
                         f"{timeout:.0f} seconds{_where(progress)}, and was "
                         f"stopped. Split it into smaller files."
+                    )
+                if stage_deadline is not None and now > stage_deadline:
+                    self._stop(kill=True)
+                    what = ("Opening this PDF" if stage is None
+                            else f"Converting pages {stage[0]}-{stage[1]} of this PDF")
+                    raise PdfConversionTimeoutError(
+                        f"{what} took longer than {stage_budget:.0f} seconds"
+                        f"{_where(progress)}, and was stopped. Split it into "
+                        f"smaller files."
                     )
         except _ChildDied as died:
             self._stop(kill=True)
@@ -315,11 +345,13 @@ def get_supervisor() -> DoclingSupervisor:
                 settings = DoclingSettings.from_env()
                 logger.info(
                     "Docling runs in a child process: max_rss=%s, recycle_rss=%s, "
-                    "timeout=%ds, single_pass_max_pages=%d, page_range=%d, "
-                    "queue_max_size=%s",
+                    "seconds_per_page=%d, timeout=%s, single_pass_max_pages=%d, "
+                    "page_range=%d, queue_max_size=%s",
                     _gib(settings.max_rss_bytes) if settings.max_rss_bytes else "unlimited",
                     _gib(settings.recycle_rss_bytes) if settings.recycle_rss_bytes else "never",
-                    settings.conversion_timeout_seconds,
+                    settings.seconds_per_page,
+                    f"{settings.conversion_timeout_seconds}s"
+                    if settings.conversion_timeout_seconds else "none",
                     settings.single_pass_max_pages, settings.page_range_size,
                     settings.queue_max_size or "docling default",
                 )
