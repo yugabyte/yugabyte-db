@@ -735,8 +735,15 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaAfterRbsFromFollowerWithUncom
       rbs_source_ts, "TEST_follower_pause_update_consensus_requests", "false"));
 }
 
-// The new leader commits the pending ADD_SERVER with its NO_OP, after master learned the new term,
-// so the replica reports an older-term pending op. Master must not delete the replica.
+// Scenario:
+// 1. Leader A (term 1) appends ADD_SERVER for the new replica, and only B gets it, so it stays
+//    pending.
+// 2. The new replica completes RBS while ADD_SERVER is pending.
+// 3. A is shut down, and B becomes the leader in term 2. The other followers reject updates, so B
+//    can't commit its NO_OP.
+// 4. Master learns that B is the leader in term 2.
+// 5. The other followers accept updates again, and B commits its NO_OP and ADD_SERVER with it.
+// Expected result: the new replica becomes a voter and is not deleted.
 TEST_F(TabletReplacementITest, DontDeleteNewReplicaWhenNewLeaderCommitsPendingAddServer) {
   // RBS waits for the promotion until it happens, so the replica is reported with every heartbeat.
   std::vector<std::string> ts_flags = {
