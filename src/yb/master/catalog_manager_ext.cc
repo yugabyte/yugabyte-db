@@ -1821,8 +1821,7 @@ void AddUniverseKeyUsage(
       entry.set_bytes(entry.bytes() + key.bytes());
       entry.add_tserver_uuids(uuid);
     }
-    // Files the tserver's walk may have missed can be under these: a tserver that has not yet heard
-    // of a newer key writes new files under its latest one, and files open for writing hold pins.
+    // Files the tserver's walk may have missed can be under these, even if it found none.
     for (const auto& key_id : report.universe_key_ids_for_new_files()) {
       auto& entry = usage[key_id];
       entry.set_universe_key_id(key_id);
@@ -1875,7 +1874,19 @@ void CatalogManager::PruneUniverseKeys(
   // pruning a key that one of them needs makes that tserver unable to open its tablets. Anything
   // that prevents a complete answer is a blocker: a dry run reports blockers next to the usage it
   // did collect, and a real prune refuses.
-  auto servers = UniverseKeyUsageServers(resp);
+  // The leader lock is released before collecting usage, since with no tablet server to ask, done
+  // runs on this thread and FinishPruneUniverseKeys takes the lock.
+  Result<TSDescriptorVector> servers = TSDescriptorVector();
+  EncryptionInfoPB encryption_info;
+  {
+    SCOPED_LEADER_SHARED_LOCK(leader_lock, this);
+    if (!leader_lock.IsInitializedAndIsLeader() || leader_lock.epoch() != epoch) {
+      servers = STATUS(IllegalState, "Master leadership changed. Retry");
+    } else {
+      servers = UniverseKeyUsageServers(resp);
+      encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
+    }
+  }
   if (!servers.ok()) {
     done(servers.status());
     return;
@@ -1884,7 +1895,6 @@ void CatalogManager::PruneUniverseKeys(
   for (const auto& server : *servers) {
     queried.insert(server->permanent_uuid());
   }
-  auto encryption_info = ClusterConfig()->LockForRead()->pb.encryption_info();
   CollectUniverseKeyUsage(
       *servers, deadline, resp,
       [this, req, resp, epoch, queried = std::move(queried),

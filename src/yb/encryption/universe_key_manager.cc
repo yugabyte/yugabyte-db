@@ -40,6 +40,15 @@ void UniverseKeyManager::SetUniverseKeyRegistry(
   std::lock_guard l(mutex_);
   received_universe_key_registry_ = true;
   universe_key_registry_ = universe_key_registry;
+  RecordLatestKeyForNewFiles();
+}
+
+void UniverseKeyManager::RecordLatestKeyForNewFiles() {
+  const auto& latest = universe_key_registry_.latest_version_id();
+  if (recorded_keys_for_new_files_ && universe_key_registry_.encryption_enabled() &&
+      !latest.empty()) {
+    recorded_keys_for_new_files_->insert(latest);
+  }
 }
 
 Result<EncryptionParamsPtr> UniverseKeyManager::GetUniverseParamsWithVersion(
@@ -81,29 +90,42 @@ Result<UniverseKeyParams> UniverseKeyManager::GetLatestUniverseParams(UniverseKe
   universe_key_params.params = VERIFY_RESULT(EncryptionParams::FromEncryptionParamsPB(it->second));
   if (pin) {
     DCHECK(!pin->pins_);
-    std::lock_guard pins_lock(pins_->mutex);
-    ++pins_->counts[it->first];
+    {
+      std::lock_guard pins_lock(pins_->mutex);
+      ++pins_->counts[it->first];
+    }
     pin->pins_ = pins_;
     pin->key_id_ = it->first;
+    // CreateWritableFile checks that encryption is enabled before this, so the key may not have
+    // been recorded as latest.
+    if (recorded_keys_for_new_files_) {
+      recorded_keys_for_new_files_->insert(it->first);
+    }
   }
   return universe_key_params;
 }
 
-Result<std::vector<UniverseKeyId>> UniverseKeyManager::GetUniverseKeysForNewFiles() {
+Status UniverseKeyManager::StartRecordingKeysForNewFiles() {
   std::lock_guard l(mutex_);
   SCHECK(received_universe_key_registry_, IllegalState, "Universe key registry not received");
-  std::vector<UniverseKeyId> result;
-  const auto& latest = universe_key_registry_.latest_version_id();
-  const bool report_latest = universe_key_registry_.encryption_enabled() && !latest.empty();
-  if (report_latest) {
-    result.push_back(latest);
-  }
+  SCHECK(!recorded_keys_for_new_files_, IllegalState, "Already recording keys for new files");
+  recorded_keys_for_new_files_.emplace();
+  RecordLatestKeyForNewFiles();
   std::lock_guard pins_lock(pins_->mutex);
   for (const auto& [key_id, _] : pins_->counts) {
-    if (!report_latest || key_id != latest) {
-      result.push_back(key_id);
-    }
+    recorded_keys_for_new_files_->insert(key_id);
   }
+  return Status::OK();
+}
+
+std::vector<UniverseKeyId> UniverseKeyManager::StopRecordingKeysForNewFiles() {
+  std::lock_guard l(mutex_);
+  if (!recorded_keys_for_new_files_) {
+    return {};
+  }
+  std::vector<UniverseKeyId> result(
+      recorded_keys_for_new_files_->begin(), recorded_keys_for_new_files_->end());
+  recorded_keys_for_new_files_.reset();
   return result;
 }
 

@@ -248,8 +248,13 @@ Status CreateWritableFile(WritablePtr* result,
   // The file already exists, so a key usage walk can read it before its header is on disk and see
   // no key. The pin keeps the key reported as in use while the file is open.
   auto pin = std::make_unique<UniverseKeyPin>();
-  RETURN_NOT_OK(CreateEncryptionInfoForWrite(
-      header_manager, underlying.get(), &stream, &header_size, pin.get()));
+  auto status = CreateEncryptionInfoForWrite(
+      header_manager, underlying.get(), &stream, &header_size, pin.get());
+  if (!status.ok()) {
+    // Close the file, writing any buffered header, before the pin is released.
+    underlying.reset();
+    return status;
+  }
   result->reset(new EncryptedFile(
       std::move(underlying), std::move(stream), header_size, std::move(pin)));
   return Status::OK();

@@ -16,6 +16,7 @@
 #include <memory>
 
 #include "yb/encryption/encryption.pb.h"
+#include "yb/encryption/encryption_fwd.h"
 
 #include "yb/util/status_fwd.h"
 
@@ -26,7 +27,6 @@ class Slice;
 namespace encryption {
 
 struct EncryptionParams;
-class UniverseKeyPin;
 typedef std::unique_ptr<EncryptionParams> EncryptionParamsPtr;
 
 struct FileEncryptionStatus;

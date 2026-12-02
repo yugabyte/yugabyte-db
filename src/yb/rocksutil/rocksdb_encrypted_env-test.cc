@@ -12,17 +12,25 @@
 //
 
 #include <string>
+#include <vector>
+
+#include <gmock/gmock.h>
 
 #include "yb/gutil/casts.h"
 
 #include "yb/rocksutil/rocksdb_encrypted_file_factory.h"
 
 #include "yb/encryption/encryption_test_util.h"
+#include "yb/encryption/encryption_util.h"
 #include "yb/encryption/header_manager.h"
+#include "yb/encryption/header_manager_impl.h"
 #include "yb/encryption/header_manager_mock_impl.h"
+#include "yb/encryption/universe_key_manager.h"
 
+#include "yb/util/path_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/status_fwd.h"
+#include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
 
 namespace yb {
@@ -56,6 +64,46 @@ TEST_F(TestRocksDBEncryptedEnv, FileOps) {
 
     ASSERT_OK(env->DeleteFile(fname));
   }
+}
+
+namespace {
+
+void SetLatestKey(
+    const encryption::UniverseKeyId& key_id, encryption::UniverseKeyRegistryPB* registry,
+    encryption::UniverseKeyManager* manager) {
+  auto params = ASSERT_RESULT(encryption::EncryptionParams::NewEncryptionParams(
+      encryption::ENCRYPTION_ALGORITHM_AES_256_CTR));
+  encryption::EncryptionParamsPB params_pb;
+  params->ToEncryptionParamsPB(&params_pb);
+  (*registry->mutable_universe_keys())[key_id] = params_pb;
+  registry->set_latest_version_id(key_id);
+  registry->set_encryption_enabled(true);
+  manager->SetUniverseKeyRegistry(*registry);
+}
+
+Result<std::vector<encryption::UniverseKeyId>> KeysForNewFilesNow(
+    encryption::UniverseKeyManager* manager) {
+  RETURN_NOT_OK(manager->StartRecordingKeysForNewFiles());
+  return manager->StopRecordingKeysForNewFiles();
+}
+
+} // namespace
+
+TEST_F(TestRocksDBEncryptedEnv, OpenWritableFilePinsKey) {
+  encryption::UniverseKeyRegistryPB registry;
+  encryption::UniverseKeyManager manager;
+  ASSERT_NO_FATALS(SetLatestKey("key1", &registry, &manager));
+  auto env = yb::NewRocksDBEncryptedEnv(encryption::DefaultHeaderManager(&manager));
+  std::unique_ptr<rocksdb::WritableFile> file;
+  ASSERT_OK(env->NewWritableFile(
+      JoinPathSegments(GetTestDataDirectory(), "f"), &file, rocksdb::EnvOptions()));
+
+  ASSERT_NO_FATALS(SetLatestKey("key2", &registry, &manager));
+  ASSERT_THAT(
+      ASSERT_RESULT(KeysForNewFilesNow(&manager)), testing::UnorderedElementsAre("key1", "key2"));
+  ASSERT_OK(file->Close());
+  file.reset();
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow(&manager)), testing::UnorderedElementsAre("key2"));
 }
 
 } // namespace yb

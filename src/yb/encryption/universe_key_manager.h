@@ -16,6 +16,8 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -29,10 +31,8 @@ namespace encryption {
 // Number of pins on each universe key, for pruning universe keys. Each encrypted file open for
 // writing pins its key. A new file exists before its key is chosen and before its header reaches
 // disk, which with buffered writes can be as late as close, so a key usage walk that reads it in
-// between sees no key, and by then the key may no longer be the latest. UniverseKeyManager reads
-// these counts together with the latest key, so it reports every key such a file can have.
-class UniverseKeyPins {
- public:
+// between sees no key, and by then the key may no longer be the latest.
+struct UniverseKeyPins {
   std::mutex mutex;
   std::unordered_map<UniverseKeyId, size_t> counts GUARDED_BY(mutex);
 };
@@ -48,11 +48,16 @@ class UniverseKeyManager {
   Result<EncryptionParamsPtr> GetUniverseParamsWithVersion(
       const UniverseKeyId& version_id);
   // Get the latest universe key in the registry. Used when creating writable files. If pin is not
-  // null, the key stays in GetUniverseKeysForNewFiles until pin is destroyed.
+  // null, the key counts as in use for new files until pin is destroyed.
   Result<UniverseKeyParams> GetLatestUniverseParams(UniverseKeyPin* pin = nullptr);
-  // Keys that a file created now, or one still open for writing, may be encrypted with: the latest
-  // key if encryption is enabled, and every pinned key.
-  Result<std::vector<UniverseKeyId>> GetUniverseKeysForNewFiles();
+
+  // A key usage walk can miss files that are created, or whose headers reach disk, while it runs.
+  // Between these calls, the manager records every key such a file can have: each key that is
+  // latest while encryption is enabled, and each pinned key. A tserver behind on the registry can
+  // step through several latest keys during one walk, so reading the latest key only before and
+  // after it is not enough. Recordings must not overlap.
+  Status StartRecordingKeysForNewFiles();
+  std::vector<UniverseKeyId> StopRecordingKeysForNewFiles();
   Result<bool> IsEncryptionEnabled();
   // Whether the registry holds any universe key. Without one, no file can be encrypted.
   Result<bool> HasUniverseKeys();
@@ -61,11 +66,14 @@ class UniverseKeyManager {
   // fails the file write in NewEncryptionParams.
   Result<EncryptionAlgorithmPB> GetEncryptionAlgorithm();
  private:
+  void RecordLatestKeyForNewFiles() REQUIRES(mutex_);
+
   // Registry from master.
   encryption::UniverseKeyRegistryPB universe_key_registry_ GUARDED_BY(mutex_);
   bool received_universe_key_registry_ GUARDED_BY(mutex_) = false;
   // Pins are taken and read under mutex_, then pins_->mutex.
   const std::shared_ptr<UniverseKeyPins> pins_ = std::make_shared<UniverseKeyPins>();
+  std::optional<std::set<UniverseKeyId>> recorded_keys_for_new_files_ GUARDED_BY(mutex_);
   mutable std::mutex mutex_;
 };
 

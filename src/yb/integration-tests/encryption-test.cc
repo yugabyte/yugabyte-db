@@ -12,6 +12,7 @@
 //
 
 #include <future>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
@@ -794,6 +795,22 @@ TEST_F_EX(EncryptionTest, PruneReportsUnresponsiveTServer, EncryptionKeyRetireme
   auto resp = ASSERT_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
   ASSERT_EQ(resp.blockers_size(), 1) << resp.ShortDebugString();
   ASSERT_EQ(resp.blockers(0).tserver_uuid(), paused_ts->uuid()) << resp.ShortDebugString();
+}
+
+// With no live tserver there is nothing to ask, so the master finishes on the RPC thread.
+TEST_F_EX(EncryptionTest, PruneWithNoLiveTServer, EncryptionKeyRetirementTest) {
+  for (auto* ts : external_mini_cluster()->tserver_daemons()) {
+    ts->Shutdown();
+  }
+  master::PruneUniverseKeysResponsePB resp;
+  ASSERT_OK(WaitFor([this, &resp]() -> Result<bool> {
+    resp = VERIFY_RESULT(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ true));
+    return std::cmp_equal(resp.blockers_size(), num_tablet_servers());
+  }, 30s, "All tablet servers reported as not live"));
+  ASSERT_NOK(yb_admin_client_->PruneUniverseKeys(/* dry_run= */ false));
+  for (auto* ts : external_mini_cluster()->tserver_daemons()) {
+    ASSERT_OK(ts->Restart());
+  }
 }
 
 TEST_F_EX(EncryptionTest, RetireKeyAfterDisablingEncryption, EncryptionKeyRetirementTest) {

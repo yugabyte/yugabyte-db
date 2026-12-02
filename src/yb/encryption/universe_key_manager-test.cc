@@ -48,37 +48,68 @@ class UniverseKeyManagerTest : public YBTest {
     manager_.SetUniverseKeyRegistry(registry_);
   }
 
+  void SetEncryptionEnabled(bool enabled) {
+    registry_.set_encryption_enabled(enabled);
+    manager_.SetUniverseKeyRegistry(registry_);
+  }
+
+  Result<std::vector<UniverseKeyId>> KeysForNewFilesNow() {
+    RETURN_NOT_OK(manager_.StartRecordingKeysForNewFiles());
+    return manager_.StopRecordingKeysForNewFiles();
+  }
+
   UniverseKeyRegistryPB registry_;
   UniverseKeyManager manager_;
 };
 
-TEST_F(UniverseKeyManagerTest, PinnedKeysAreReportedForNewFiles) {
+TEST_F(UniverseKeyManagerTest, RecordsPinnedKeys) {
   ASSERT_NO_FATALS(AddKey("key1"));
-  ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key1"));
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow()), UnorderedElementsAre("key1"));
 
   std::optional<UniverseKeyPin> pin1a(std::in_place);
   std::optional<UniverseKeyPin> pin1b(std::in_place);
   ASSERT_EQ(ASSERT_RESULT(manager_.GetLatestUniverseParams(&*pin1a)).version_id, "key1");
   ASSERT_EQ(ASSERT_RESULT(manager_.GetLatestUniverseParams(&*pin1b)).version_id, "key1");
-  ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key1"));
 
-  // A rotation does not drop key1 while a header under it is being written.
+  // A rotation does not drop key1 while a file under it is open.
+  ASSERT_NO_FATALS(AddKey("key2"));
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow()), UnorderedElementsAre("key1", "key2"));
+  pin1a.reset();
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow()), UnorderedElementsAre("key1", "key2"));
+  pin1b.reset();
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow()), UnorderedElementsAre("key2"));
+}
+
+TEST_F(UniverseKeyManagerTest, RecordsEveryLatestKeyWhileRecording) {
+  ASSERT_NO_FATALS(AddKey("key0"));
+  ASSERT_OK(manager_.StartRecordingKeysForNewFiles());
+  // A tserver behind on the registry can get several keys during one walk.
+  ASSERT_NO_FATALS(AddKey("key1"));
   ASSERT_NO_FATALS(AddKey("key2"));
   ASSERT_THAT(
-      ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key1", "key2"));
+      manager_.StopRecordingKeysForNewFiles(), UnorderedElementsAre("key0", "key1", "key2"));
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow()), UnorderedElementsAre("key2"));
+}
 
-  pin1a.reset();
-  ASSERT_THAT(
-      ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key1", "key2"));
-  pin1b.reset();
-  ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key2"));
+TEST_F(UniverseKeyManagerTest, RecordsKeyPinnedWhileRecording) {
+  ASSERT_NO_FATALS(AddKey("key1"));
+  ASSERT_NO_FATALS(SetEncryptionEnabled(false));
+  ASSERT_OK(manager_.StartRecordingKeysForNewFiles());
+  {
+    // A writer that saw encryption enabled before it was disabled still pins and uses key1.
+    UniverseKeyPin pin;
+    ASSERT_OK(manager_.GetLatestUniverseParams(&pin));
+  }
+  ASSERT_THAT(manager_.StopRecordingKeysForNewFiles(), UnorderedElementsAre("key1"));
+  ASSERT_TRUE(ASSERT_RESULT(KeysForNewFilesNow()).empty());
+}
 
-  // With encryption disabled, only pinned keys are reported.
-  UniverseKeyPin pin2;
-  ASSERT_OK(manager_.GetLatestUniverseParams(&pin2));
-  registry_.set_encryption_enabled(false);
-  manager_.SetUniverseKeyRegistry(registry_);
-  ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key2"));
+TEST_F(UniverseKeyManagerTest, RecordingRequiresRegistryAndDoesNotOverlap) {
+  ASSERT_NOK(manager_.StartRecordingKeysForNewFiles());
+  ASSERT_NO_FATALS(AddKey("key1"));
+  ASSERT_OK(manager_.StartRecordingKeysForNewFiles());
+  ASSERT_NOK(manager_.StartRecordingKeysForNewFiles());
+  ASSERT_THAT(manager_.StopRecordingKeysForNewFiles(), UnorderedElementsAre("key1"));
 }
 
 TEST_F(UniverseKeyManagerTest, OpenWritableFilePinsKey) {
@@ -89,13 +120,12 @@ TEST_F(UniverseKeyManagerTest, OpenWritableFilePinsKey) {
   ASSERT_OK(env->NewTempWritableFile(
       WritableFileOptions(), JoinPathSegments(GetTestDataDirectory(), "fXXXXXX"), &path, &file));
 
-  // The header may still be buffered, so the key stays reported until the file is gone.
+  // The header may still be buffered, so the key stays recorded until the file is gone.
   ASSERT_NO_FATALS(AddKey("key2"));
-  ASSERT_THAT(
-      ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key1", "key2"));
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow()), UnorderedElementsAre("key1", "key2"));
   ASSERT_OK(file->Close());
   file.reset();
-  ASSERT_THAT(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()), UnorderedElementsAre("key2"));
+  ASSERT_THAT(ASSERT_RESULT(KeysForNewFilesNow()), UnorderedElementsAre("key2"));
 }
 
 TEST_F(UniverseKeyManagerTest, PinOutlivesManager) {
@@ -110,9 +140,8 @@ TEST_F(UniverseKeyManagerTest, PinOutlivesManager) {
 
 TEST_F(UniverseKeyManagerTest, NoKeysForNewFilesWhenDisabled) {
   ASSERT_NO_FATALS(AddKey("key1"));
-  registry_.set_encryption_enabled(false);
-  manager_.SetUniverseKeyRegistry(registry_);
-  ASSERT_TRUE(ASSERT_RESULT(manager_.GetUniverseKeysForNewFiles()).empty());
+  ASSERT_NO_FATALS(SetEncryptionEnabled(false));
+  ASSERT_TRUE(ASSERT_RESULT(KeysForNewFilesNow()).empty());
 }
 
 }  // namespace yb::encryption
