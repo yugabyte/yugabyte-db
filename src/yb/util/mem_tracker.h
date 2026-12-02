@@ -323,7 +323,8 @@ class MemTracker : public std::enable_shared_from_this<MemTracker> {
   // the OS. This is problematic since it is memory we are not constantly tracking which
   // can cause us to go way over mem limits.
   // While the TCMalloc background thread releases memory, only releases memory when the TCMalloc
-  // heap, free pages included, is above the root soft limit.
+  // heap, free pages included, is above the root soft limit. Otherwise, turns the background
+  // release on or off depending on whether there is excess free memory.
   // Returns whether we've really attempted to do GC.
   static bool GcTcmallocIfNeeded();
 

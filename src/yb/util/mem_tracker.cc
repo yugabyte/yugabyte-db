@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <utility>
 
@@ -134,8 +135,10 @@ TAG_FLAG(tcmalloc_background_thread, advanced);
 
 DEFINE_RUNTIME_int64(tcmalloc_background_release_rate_bytes_per_sec, 16_MB,
     "Rate at which the TCMalloc background thread releases free page heap memory to the OS. "
-    "While the thread runs and this is positive, free memory is released in a burst only when "
-    "the TCMalloc heap, free pages included, is above the root soft memory limit. Set to 0 to "
+    "The thread releases memory only while free page heap memory exceeds "
+    "tcmalloc_max_free_bytes_percentage of allocated memory. While the thread runs and this is "
+    "positive, free memory is released in a burst only when the TCMalloc heap, free pages "
+    "included, is above the root soft memory limit. Set to 0 to "
     "release it in bursts instead, from the thread that frees memory or serves a webserver "
     "request, and to restore TCMalloc's default release of free pages on partially released "
     "hugepages; the thread keeps reclaiming idle per-CPU and transfer caches. A burst holds the "
@@ -184,13 +187,36 @@ Atomic64 released_memory_since_gc;
 
 std::atomic<bool> tcmalloc_background_thread_running{false};
 
+// Serializes changes to the release rate TCMalloc uses, so that it always matches the latest
+// tcmalloc_background_release_active and flag value.
+std::mutex tcmalloc_background_release_mutex;
+
+// Whether free page heap memory exceeded tcmalloc_max_free_bytes_percentage at the last
+// GcTcmallocIfNeeded check. The background thread releases memory only while this is set: if it
+// always released, it would take the page heap lock about once a second even in workloads whose
+// free memory never reaches the threshold, and those short stalls cost throughput.
+bool tcmalloc_background_release_active = false;
+
+void ApplyTCMallocBackgroundReleaseRate() {
+  const auto rate = FLAGS_tcmalloc_background_release_rate_bytes_per_sec;
+  SetTCMallocBackgroundReleaseRate(tcmalloc_background_release_active ? rate : 0);
+  // Releasing extra pages from partially released hugepages makes a background pass much
+  // larger than the rate. Without background release, keep TCMalloc's default.
+  SetTCMallocReleasePartialAllocPages(ReleasePartialAllocPages(rate <= 0));
+}
+
 void UpdateTCMallocBackgroundReleaseRate() {
   if (tcmalloc_background_thread_running.load(std::memory_order_acquire)) {
-    const auto rate = FLAGS_tcmalloc_background_release_rate_bytes_per_sec;
-    SetTCMallocBackgroundReleaseRate(rate);
-    // Releasing extra pages from partially released hugepages makes a background pass much
-    // larger than the rate. Without background release, keep TCMalloc's default.
-    SetTCMallocReleasePartialAllocPages(ReleasePartialAllocPages(rate <= 0));
+    std::lock_guard lock(tcmalloc_background_release_mutex);
+    ApplyTCMallocBackgroundReleaseRate();
+  }
+}
+
+void SetTCMallocBackgroundReleaseActive(bool active) {
+  std::lock_guard lock(tcmalloc_background_release_mutex);
+  if (tcmalloc_background_release_active != active) {
+    tcmalloc_background_release_active = active;
+    ApplyTCMallocBackgroundReleaseRate();
   }
 }
 
@@ -897,13 +923,6 @@ bool MemTracker::GcMemory(int64_t max_consumption) {
 bool MemTracker::GcTcmallocIfNeeded() {
 #ifdef YB_TCMALLOC_ENABLED
   released_memory_since_gc = 0;
-  // A burst release holds the page heap lock throughout and stalls every thread that allocates
-  // from the page heap, so leave the release to the background thread unless memory is short.
-  if (tcmalloc_background_thread_running.load(std::memory_order_acquire) &&
-      FLAGS_tcmalloc_background_release_rate_bytes_per_sec > 0 &&
-      !TCMallocHeapAboveSoftLimit()) {
-    return false;
-  }
   TRACE_EVENT0("process", "MemTracker::GcTcmallocIfNeeded");
 
   // Number of bytes in the 'NORMAL' free list (i.e reserved by tcmalloc but
@@ -914,6 +933,16 @@ bool MemTracker::GcTcmallocIfNeeded() {
 
   int64_t max_overhead = bytes_used * FLAGS_tcmalloc_max_free_bytes_percentage / 100.0;
   int64_t extra = bytes_overhead - max_overhead;
+  if (tcmalloc_background_thread_running.load(std::memory_order_acquire) &&
+      FLAGS_tcmalloc_background_release_rate_bytes_per_sec > 0) {
+    // A burst release holds the page heap lock throughout and stalls every thread that allocates
+    // from the page heap, so leave the release to the background thread unless memory is short.
+    if (extra <= 0 || !TCMallocHeapAboveSoftLimit()) {
+      SetTCMallocBackgroundReleaseActive(extra > 0);
+      return false;
+    }
+    SetTCMallocBackgroundReleaseActive(false);
+  }
   if (extra <= 0) {
     return false;
   }
