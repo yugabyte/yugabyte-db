@@ -17,7 +17,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
@@ -1546,8 +1545,7 @@ public class NodeManager extends DevopsBase {
         break;
     }
 
-    Map<String, String> envVars =
-        ImmutableMap.<String, String>builder().putAll(ansibleEnvVars).build();
+    Map<String, String> envVars = new HashMap<>(ansibleEnvVars);
 
     NodeInstanceData instanceData = nodeInstance.getDetails();
     if (StringUtils.isNotBlank(instanceData.ip)) {
@@ -1556,7 +1554,7 @@ public class NodeManager extends DevopsBase {
         commandArgs.add("node_agent_rpc");
         // Node agent must already be present and running for onprem manual (non-sudo).
         NodeAgent nodeAgent = getNodeAgentClient().getAndUpgradeOrThrow(instanceData.ip);
-        nodeAgentClient.addNodeAgentClientParams(nodeAgent, commandArgs, redactedVals);
+        nodeAgentClient.addNodeAgentClientParams(nodeAgent, commandArgs, envVars);
       }
     }
     commandArgs.add(nodeTaskParam.getNodeName());
@@ -1656,10 +1654,9 @@ public class NodeManager extends DevopsBase {
       Universe universe,
       NodeTaskParams nodeTaskParam,
       List<String> commandArgs,
-      Map<String, String> redactedVals) {
+      Map<String, String> envVars) {
     String nodeIp = null;
     Provider provider = nodeTaskParam.getProvider();
-    UserIntent userIntent = getUserIntentFromParams(universe, nodeTaskParam);
     if (!NodeAgentClient.isCloudTypeSupported(provider.getCloudCode())) {
       log.trace("Skipping node agent command args for {} provider", provider.getCloudCode());
       return;
@@ -1687,7 +1684,7 @@ public class NodeManager extends DevopsBase {
               nodeAgent -> {
                 commandArgs.add("--connection_type");
                 commandArgs.add("node_agent_rpc");
-                getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, redactedVals);
+                getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, envVars);
               });
     }
   }
@@ -2549,7 +2546,8 @@ public class NodeManager extends DevopsBase {
       default:
         break;
     }
-    addNodeAgentCommandArgs(universe, nodeTaskParam, commandArgs, redactedVals);
+    Map<String, String> envVars = new HashMap<>(getFaultInjectionEnvVars(provider));
+    addNodeAgentCommandArgs(universe, nodeTaskParam, commandArgs, envVars);
     addCustomTmpDirectoryCommandArgs(universe, nodeTaskParam, commandArgs);
     if (provider.getCloudCode() == CloudType.local) {
       if (sensitiveData.containsKey("--gflags")) {
@@ -2564,8 +2562,6 @@ public class NodeManager extends DevopsBase {
     }
     commandArgs.add(nodeTaskParam.nodeName);
     try {
-      Map<String, String> envVars =
-          ImmutableMap.<String, String>builder().putAll(getFaultInjectionEnvVars(provider)).build();
       return execCommand(
           DevopsCommand.builder()
               .regionUUID(nodeTaskParam.getRegion().getUuid())
