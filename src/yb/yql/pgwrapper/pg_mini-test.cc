@@ -2262,46 +2262,344 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCutoverRetriedAfterCommit
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT v2 FROM t1 WHERE id = 1")), "a_x");
 }
 
-// Foreign keys are not supported yet: begin refuses a source or a target that has one, or a
-// source that one references. While the job runs, its fence refuses a new one on the source.
-TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeysRejected) {
+// The source's foreign keys define the table swapped in, which keeps their names, definitions and
+// validity: a NOT VALID one stays NOT VALID. The target has none until then, and the old source
+// keeps none.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeyCarriedOver) {
   auto conn = ASSERT_RESULT(Connect());
 
   ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY)"));
-  ASSERT_OK(conn.Execute("INSERT INTO parent VALUES (1)"));
-  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, pid INT REFERENCES parent(id))"));
-  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 1)"));
+  ASSERT_OK(conn.Execute("INSERT INTO parent VALUES (1), (2), (3)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, pid INT REFERENCES parent(id) ON DELETE CASCADE, "
+      "qid INT, v TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 1, 99, 'a'), (2, 2, NULL, 'b')"));
+  ASSERT_OK(conn.Execute(
+      "ALTER TABLE t1 ADD CONSTRAINT t1_qid_fkey FOREIGN KEY (qid) REFERENCES parent(id) "
+      "NOT VALID"));
+
+  constexpr auto kForeignKeys =
+      "SELECT string_agg(conname || ' ' || pg_get_constraintdef(oid) || ' ' || convalidated, "
+      "'; ' ORDER BY conname) FROM pg_constraint "
+      "WHERE conrelid = '$0'::regclass AND contype = 'f'";
+  const auto src_fkeys = ASSERT_RESULT(conn.FetchRow<std::string>(Format(kForeignKeys, "t1")));
+  ASSERT_STR_CONTAINS(src_fkeys, "NOT VALID false");
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, pid INT, qid INT, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.pid, src.qid, src.v, src.v || '_x')::t2; "
+      "END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(conn.Execute("INSERT INTO t1 VALUES (9, 99, NULL, 'bad')"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 3, 3, 'c')"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_constraint WHERE conrelid = 't2'::regclass AND contype = 'f'")), 0);
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // t1 is now the former t2.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format(kForeignKeys, "t1"))), src_fkeys);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 3);
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("INSERT INTO t1 VALUES (10, 99, NULL, 'bad', 'bad_x')"),
+      "violates foreign key constraint");
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (10, 1, NULL, 'ok', 'ok_x')"));
+  ASSERT_OK(conn.Execute("DELETE FROM parent WHERE id = 1"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1 WHERE pid = 1")), 0);
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid "
+      "WHERE r.relname LIKE 'yb_osc_old_%' AND c.contype = 'f'")), 0);
+}
+
+// A foreign key that references a partitioned table has a derived constraint for each partition,
+// which come and go with the key itself.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeyToPartitionedTable) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY) PARTITION BY RANGE (id)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE parent_1 PARTITION OF parent FOR VALUES FROM (0) TO (10)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE parent_2 PARTITION OF parent FOR VALUES FROM (10) TO (20)"));
+  ASSERT_OK(conn.Execute("INSERT INTO parent VALUES (1), (11)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, pid INT REFERENCES parent(id) ON DELETE CASCADE)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 1), (2, 11)"));
   ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, pid INT)"));
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.pid)::t2; END $$"));
 
-  ASSERT_NOK_STR_CONTAINS(
-      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
-      "source table \"t1\" of an online schema change must not have foreign keys");
-  ASSERT_OK(conn.Execute("ALTER TABLE t1 DROP CONSTRAINT t1_pid_fkey"));
-
-  ASSERT_OK(conn.Execute("ALTER TABLE t2 ADD FOREIGN KEY (pid) REFERENCES parent(id)"));
-  ASSERT_NOK_STR_CONTAINS(
-      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
-      "target table \"t2\" of an online schema change must not have foreign keys");
-  ASSERT_OK(conn.Execute("ALTER TABLE t2 DROP CONSTRAINT t2_pid_fkey"));
-
-  ASSERT_OK(conn.Execute("CREATE TABLE child (id INT PRIMARY KEY, t1_id INT REFERENCES t1(id))"));
-  ASSERT_NOK_STR_CONTAINS(
-      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
-      "must not be referenced by foreign keys");
-  ASSERT_OK(conn.Execute("DROP TABLE child"));
-  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
-      "SELECT count(*) FROM pg_catalog.pg_yb_online_schema_change")), 0);
+  constexpr auto kForeignKeys =
+      "SELECT count(*) FROM pg_constraint WHERE conrelid = '$0'::regclass AND contype = 'f'";
+  const auto src_fkeys = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(kForeignKeys, "t1")));
+  ASSERT_GT(src_fkeys, 1);
 
   ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
-  ASSERT_NOK_STR_CONTAINS(
-      conn.Execute("ALTER TABLE t1 ADD FOREIGN KEY (pid) REFERENCES parent(id)"),
-      "locked by online schema change job");
   ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
-  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(kForeignKeys, "t1"))), src_fkeys);
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("INSERT INTO t1 VALUES (3, 5)"), "violates foreign key constraint");
+  ASSERT_OK(conn.Execute("DELETE FROM parent WHERE id = 11"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 1);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid "
+      "WHERE r.relname LIKE 'yb_osc_old_%' AND c.contype = 'f'")), 0);
+}
+
+// Writes to the referenced table during the copy reach the target through the source's cascading
+// actions and the trigger. The cutover adds the foreign keys to the target without checking its
+// rows, so check here that every row it ends up with has its parents.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeyParentWritesDuringCopy) {
+  constexpr int kNumRows = 100;
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO parent SELECT i FROM generate_series(1, $0) AS i", 3 * kNumRows));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, "
+      "del_pid INT REFERENCES parent(id) ON DELETE CASCADE, "
+      "null_pid INT REFERENCES parent(id) ON DELETE SET NULL, "
+      "upd_pid INT REFERENCES parent(id) ON UPDATE CASCADE, v TEXT)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, i, i + $0, i + 2 * $0, 'v_' || i "
+      "FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, del_pid INT, null_pid INT, upd_pid INT, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN "
+      "RETURN ROW(src.id, src.del_pid, src.null_pid, src.upd_pid, src.v)::t2; END $$"));
+
+  auto slow_copy = SlowOnlineSchemaChangeCopy();
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  // Each action on its own fifth of the rows.
+  std::atomic<int64_t> dml_ops{0};
+  for (int i = 0; i < kNumRows; i += 5) {
+    ASSERT_OK(conn.ExecuteFormat("DELETE FROM parent WHERE id = $0", i + 5));
+    ASSERT_OK(conn.ExecuteFormat("DELETE FROM parent WHERE id = $0", i + 1 + kNumRows));
+    ASSERT_OK(conn.ExecuteFormat(
+        "UPDATE parent SET id = id + 3 * $0 WHERE id = $1", kNumRows, i + 2 + 2 * kNumRows));
+    dml_ops += 3;
+  }
+  ASSERT_OK(OverlapDmlWithCopy(&conn, dml_ops));
+
+  // The target is the transform of the source, which is what lets the cutover skip the check.
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM ("
+      "(SELECT * FROM t1 EXCEPT SELECT * FROM t2) UNION ALL "
+      "(SELECT * FROM t2 EXCEPT SELECT * FROM t1)) d")), 0);
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  for (const auto* column : {"del_pid", "null_pid", "upd_pid"}) {
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+        "SELECT count(*) FROM t1 WHERE $0 IS NOT NULL AND NOT EXISTS "
+        "(SELECT 1 FROM parent p WHERE p.id = t1.$0)", column))), 0) << column;
+  }
+  constexpr int kPerAction = kNumRows / 5;
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")),
+            kNumRows - kPerAction);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE null_pid IS NULL")), kPerAction);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT count(*) FROM t1 WHERE upd_pid > $0", 3 * kNumRows))), kPerAction);
+}
+
+// Writes to the referenced table, whose cascading actions write the source, run while the cutover
+// takes its locks. The cutover locks the referenced table before the source, in the order such a
+// write does, so the two cannot deadlock.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeyCutoverDuringParentWrites) {
+  constexpr int kNumRows = 50;
+  constexpr int kMinWrites = 10;
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO parent SELECT i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, pid INT REFERENCES parent(id) ON DELETE CASCADE)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, pid INT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.pid)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  std::atomic<int64_t> parent_writes{0};
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, &stop = thread_holder.stop_flag(), &parent_writes] {
+    auto write_conn = ASSERT_RESULT(Connect());
+    for (int i = 1; !stop.load(std::memory_order_acquire); i = i % kNumRows + 1) {
+      // Errors other than a deadlock, such as a catalog version mismatch right after the cutover,
+      // are expected.
+      auto status = write_conn.ExecuteFormat("DELETE FROM parent WHERE id = $0", i);
+      if (status.ok()) {
+        status = write_conn.ExecuteFormat(
+            "INSERT INTO parent VALUES ($0) ON CONFLICT DO NOTHING", i);
+      }
+      if (status.ok()) {
+        ++parent_writes;
+      } else {
+        ASSERT_STR_NOT_CONTAINS(status.ToString(), "deadlock");
+      }
+    }
+  });
+
+  ASSERT_OK(WaitFor(
+      [&parent_writes] { return parent_writes.load() >= kMinWrites; }, 30s * kTimeMultiplier,
+      "Wait for writes to the referenced table"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  const auto writes_at_cutover = parent_writes.load();
+  ASSERT_OK(WaitFor(
+      [&parent_writes, writes_at_cutover] {
+        return parent_writes.load() >= writes_at_cutover + kMinWrites;
+      },
+      30s * kTimeMultiplier, "Wait for writes to the referenced table after the cutover"));
+  thread_holder.Stop();
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE NOT EXISTS (SELECT 1 FROM parent p WHERE p.id = t1.pid)")),
+      0);
+}
+
+// The cutover adds the source's foreign keys to the target without checking its rows, so begin
+// requires each foreign-key column to be its source column, copied unchanged, with the same type,
+// length and collation.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeyColumnsPassedThrough) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE parent_code (code VARCHAR(8) PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, pid INT REFERENCES parent(id), "
+      "code VARCHAR(8) REFERENCES parent_code(code))"));
+
+  const auto try_begin = [&conn](const std::string& columns, const std::string& row) {
+    RETURN_NOT_OK(conn.Execute("DROP FUNCTION IF EXISTS t1_to_t2(t1)"));
+    RETURN_NOT_OK(conn.Execute("DROP TABLE IF EXISTS t2"));
+    RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE t2 ($0)", columns));
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+        "FROM CURRENT AS $$$$ BEGIN RETURN ROW($0)::t2; END $$$$", row));
+    return ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  };
+
+  constexpr auto kColumns = "id INT PRIMARY KEY, pid INT, code VARCHAR(8)";
+  constexpr auto kPassedThrough = "src.id, src.pid, src.code";
+  ASSERT_NOK_STR_CONTAINS(
+      try_begin(kColumns, "src.id, src.pid + 0, src.code"),
+      "must pass foreign-key column \"pid\" through unchanged");
+  ASSERT_NOK_STR_CONTAINS(
+      try_begin(kColumns, "src.id, src.id, src.code"),
+      "must pass foreign-key column \"pid\" through unchanged");
+  ASSERT_NOK_STR_CONTAINS(
+      try_begin(kColumns, "src.id, src.pid, lower(src.code)"),
+      "must pass foreign-key column \"code\" through unchanged");
+  ASSERT_NOK_STR_CONTAINS(
+      try_begin("id INT PRIMARY KEY, pid BIGINT, code VARCHAR(8)", kPassedThrough),
+      "foreign-key column \"pid\" must have the same type, length and collation");
+  ASSERT_NOK_STR_CONTAINS(
+      try_begin("id INT PRIMARY KEY, pid INT, code VARCHAR(16)", kPassedThrough),
+      "foreign-key column \"code\" must have the same type, length and collation");
+  ASSERT_NOK_STR_CONTAINS(
+      try_begin("id INT PRIMARY KEY, pid INT, code VARCHAR(8) COLLATE \"C\"", kPassedThrough),
+      "foreign-key column \"code\" must have the same type, length and collation");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_catalog.pg_yb_online_schema_change")), 0);
+
+  ASSERT_OK(try_begin(kColumns, kPassedThrough));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// With object locking off, nothing keeps a foreign key that references the source from being added
+// while the job runs, and after the swap it would reference the old source. So the cutover checks
+// for one again.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeIncomingForeignKeyRecheckedAtCutover) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a')"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v)::t2; END $$"));
+
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ReleaseFence(*cluster_, job_id);
+  ASSERT_OK(conn.Execute("CREATE TABLE child (id INT PRIMARY KEY, t1_id INT REFERENCES t1(id))"));
+  ASSERT_NOK_STR_CONTAINS(
+      FinishOnlineSchemaChange(&conn, "t1", "t2"), "must not be referenced by foreign keys");
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "ready");
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeyValidation) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, pid INT REFERENCES parent(id))"));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, pid INT REFERENCES parent(id))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.pid)::t2; END $$"));
+  auto status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must not have foreign keys");
+
+  ASSERT_OK(conn.Execute("DROP FUNCTION t1_to_t2(t1)"));
+  ASSERT_OK(conn.Execute("DROP TABLE t2"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, other TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, 'x'::text)::t2; END $$"));
+  status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "missing foreign-key column");
+
+  ASSERT_OK(conn.Execute("DROP FUNCTION t1_to_t2(t1)"));
+  ASSERT_OK(conn.Execute("DROP TABLE t2"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, pid INT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.pid)::t2; END $$"));
+  // The foreign key would be added to the target under the name a CHECK already has.
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 ADD CONSTRAINT t1_pid_fkey CHECK (pid > 0)"));
+  status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "already has a constraint named \"t1_pid_fkey\"");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_catalog.pg_yb_online_schema_change")), 0);
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 DROP CONSTRAINT t1_pid_fkey"));
+
+  ASSERT_OK(conn.Execute("CREATE TABLE child (id INT PRIMARY KEY, t1_id INT REFERENCES t1(id))"));
+  status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must not be referenced by foreign keys");
+
+  ASSERT_OK(conn.Execute("DROP TABLE child"));
+  ASSERT_OK(conn.Execute(
+      "ALTER TABLE t1 ADD FOREIGN KEY (pid) REFERENCES t1(id) "
+      "ON UPDATE CASCADE ON DELETE CASCADE"));
+  status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must not be referenced by foreign keys");
 }
 
 // The target's primary key adds a derived column to the source's. Distinct ids already keep the

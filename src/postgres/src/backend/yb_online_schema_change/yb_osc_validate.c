@@ -414,7 +414,9 @@ CheckTransformColumn(const YbOscTransformCheck *chk, Node *expr,
  * change-capture trigger need no per-row check of what the transform returns.
  * Each key-witness column (YbOscGetKeyWitnessAttnums) must be its source
  * column, unchanged: that is what makes the witness prove that distinct source
- * rows reach distinct target rows.  CheckTransformColumn checks the other
+ * rows reach distinct target rows.  So must each column of a source foreign
+ * key, which the cutover carries over to the target without checking its rows
+ * again (see yb_osc_constraints.c).  CheckTransformColumn checks the other
  * columns.
  *
  * PL/pgSQL resolves names in the body when the function first runs, so they
@@ -441,6 +443,7 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel)
 	Node	   *expr;
 	RowExpr    *row;
 	List	   *witness;
+	Bitmapset  *fkeyCols = NULL;
 	Bitmapset  *indexed;
 	bool		allIndexed;
 	ListCell   *lc;
@@ -473,6 +476,13 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel)
 	row = (RowExpr *) expr;
 
 	witness = YbOscGetKeyWitnessAttnums(srcRel, dstRel);
+	foreach(lc, RelationGetFKeyList(srcRel))
+	{
+		ForeignKeyCacheInfo *fk = (ForeignKeyCacheInfo *) lfirst(lc);
+
+		for (int k = 0; k < fk->nkeys; k++)
+			fkeyCols = bms_add_member(fkeyCols, fk->conkey[k]);
+	}
 	indexed = IndexedTargetColumns(dstRel, &allIndexed);
 
 	i = 0;
@@ -482,26 +492,38 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel)
 		Node	   *colExpr = (Node *) lfirst(lc);
 		const char *attname = NameStr(att->attname);
 		AttrNumber	srcAttnum = InvalidAttrNumber;
-		ListCell   *wlc;
+		bool		passedThrough;
 
 		if (att->attisdropped)
 			continue;
 
-		foreach(wlc, witness)
+		for (int j = 0; j < srcDesc->natts; j++)
 		{
-			if (strcmp(NameStr(TupleDescAttr(srcDesc, lfirst_int(wlc) - 1)->attname),
-					   attname) == 0)
-				srcAttnum = lfirst_int(wlc);
-		}
+			Form_pg_attribute srcAtt = TupleDescAttr(srcDesc, j);
 
-		if (srcAttnum != InvalidAttrNumber &&
-			!(IsA(colExpr, Var) && ((Var *) colExpr)->varattno == srcAttnum))
+			if (!srcAtt->attisdropped &&
+				strcmp(NameStr(srcAtt->attname), attname) == 0)
+				srcAttnum = srcAtt->attnum;
+		}
+		passedThrough = IsA(colExpr, Var) &&
+			((Var *) colExpr)->varattno == srcAttnum;
+
+		if (list_member_int(witness, srcAttnum) && !passedThrough)
 			TransformColumnNotSupported(psprintf("transform function %s must pass key column \"%s\" through unchanged",
 												 chk.fnName, attname),
 										"The online schema change relies on a unique index over that "
 										"column to prove that distinct source rows reach distinct "
 										"target rows, which only holds while the column is copied "
 										"unchanged.",
+										psprintf("Return the argument's field \"%s\" as is.",
+												 attname));
+
+		if (bms_is_member(srcAttnum, fkeyCols) && !passedThrough)
+			TransformColumnNotSupported(psprintf("transform function %s must pass foreign-key column \"%s\" through unchanged",
+												 chk.fnName, attname),
+										"The online schema change carries the source's foreign keys "
+										"over to the target without checking its rows again, which "
+										"only holds while their columns are copied unchanged.",
 										psprintf("Return the argument's field \"%s\" as is.",
 												 attname));
 
@@ -515,6 +537,7 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel)
  * the copy's INSERT ... SELECT would run a nested statement, which
  * ybOscRejectNestedTableAccess rejects, and the parent-side actions of a
  * foreign key would change the target outside the capture trigger.
+ * yb_finish_mirror_table adds the source's at the cutover.
  */
 static void
 EnsureDstNoForeignKeys(Relation dstRel)
@@ -524,7 +547,8 @@ EnsureDstNoForeignKeys(Relation dstRel)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("target table \"%s\" of an online schema change must not have foreign keys",
 						RelationGetRelationName(dstRel)),
-				 errhint("Add them after the online schema change finishes.")));
+				 errhint("Drop them from the target.  yb_finish_mirror_table adds the source "
+						 "table's foreign keys to the target at the cutover.")));
 }
 
 /*
@@ -592,10 +616,12 @@ EnsureDstNoOwnedSequences(Relation dstRel)
 /*
  * Reject a source that is referenced by a foreign key, including a
  * self-reference.  The constraint refers to the source by OID, so after
- * cutover it would still enforce against the old source.
+ * cutover it would still enforce against the old source.  Also checked at the
+ * cutover: with object locking off, nothing keeps one from being added while
+ * the job runs.
  */
-static void
-EnsureSrcNoIncomingForeignKeys(Relation srcRel)
+void
+YbOscEnsureSrcNoIncomingForeignKeys(Relation srcRel)
 {
 	ScanKeyData key[2];
 
@@ -634,19 +660,63 @@ EnsureSrcNoIncomingForeignKeys(Relation srcRel)
 }
 
 /*
- * Reject a source with foreign keys.  A foreign key stays with its table when
- * the cutover renames it, so the table that takes the source's name would not
- * enforce it.  Also checked at the cutover, since nothing blocks DDL on the
- * source while the job runs.
+ * yb_finish_mirror_table recreates each source foreign key on the target under
+ * its own name, so the name must be free on the target, or the cutover would
+ * fail.  The target has no foreign keys (EnsureDstNoForeignKeys), so any
+ * constraint of that name clashes.  Every source column in a foreign key must
+ * exist on the target with the same type, length and collation, as for a key
+ * witness: the cutover does not check the target's rows against the key, so it
+ * must compare a passed-through value as the source did.
  */
-void
-YbOscEnsureSrcNoForeignKeys(Relation srcRel)
+static void
+EnsureForeignKeyColumnsOnTarget(Relation srcRel, Relation dstRel)
 {
-	if (RelationGetFKeyList(srcRel) != NIL)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("source table \"%s\" of an online schema change must not have foreign keys",
-						RelationGetRelationName(srcRel))));
+	Oid			dstOid = RelationGetRelid(dstRel);
+	ListCell   *lc;
+
+	foreach(lc, RelationGetFKeyList(srcRel))
+	{
+		ForeignKeyCacheInfo *fk = (ForeignKeyCacheInfo *) lfirst(lc);
+		char	   *conname = get_constraint_name(fk->conoid);
+
+		if (conname &&
+			ConstraintNameIsUsed(CONSTRAINT_RELATION, dstOid, conname))
+			ereport(ERROR,
+					(errcode(ERRCODE_DUPLICATE_OBJECT),
+					 errmsg("target table \"%s\" already has a constraint named \"%s\"",
+							RelationGetRelationName(dstRel), conname),
+					 errdetail("The source's foreign key \"%s\" is recreated on the target "
+							   "under the same name.", conname),
+					 errhint("Rename or drop the target's constraint first.")));
+
+		for (int i = 0; i < fk->nkeys; i++)
+		{
+			Form_pg_attribute srcAttr =
+				TupleDescAttr(RelationGetDescr(srcRel), fk->conkey[i] - 1);
+			const char *attname = NameStr(srcAttr->attname);
+			AttrNumber	dstAttnum = get_attnum(dstOid, attname);
+
+			if (dstAttnum == InvalidAttrNumber)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+						 errmsg("target table \"%s\" is missing foreign-key column \"%s\"",
+								RelationGetRelationName(dstRel), attname),
+						 errdetail("Column \"%s\" of the source is constrained by a foreign key, "
+								   "which the online schema change must recreate on the target.",
+								   attname)));
+
+			Form_pg_attribute dstAttr =
+				TupleDescAttr(RelationGetDescr(dstRel), dstAttnum - 1);
+
+			if (dstAttr->atttypid != srcAttr->atttypid ||
+				dstAttr->atttypmod != srcAttr->atttypmod ||
+				dstAttr->attcollation != srcAttr->attcollation)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+						 errmsg("foreign-key column \"%s\" must have the same type, length and "
+								"collation on the source and target tables", attname)));
+		}
+	}
 }
 
 /*
@@ -747,14 +817,14 @@ YbOscValidate(Relation srcRel, Relation dstRel, Oid transformFnOid)
 	EnsureNotInHierarchy(srcRel, true /* isSource */ );
 	EnsureNotInHierarchy(dstRel, false /* isSource */ );
 	ValidateKeyWitness(srcRel, dstRel);
+	EnsureForeignKeyColumnsOnTarget(srcRel, dstRel);
 
 	(void) ValidateTransformFn(transformFnOid, srcRel, dstRel);
 	YbOscCheckTransformBody(transformFnOid, srcRel, dstRel);
 	EnsureDstNoForeignKeys(dstRel);
 	EnsureDstNoGeneratedColumns(dstRel);
 	EnsureDstNoOwnedSequences(dstRel);
-	EnsureSrcNoIncomingForeignKeys(srcRel);
-	YbOscEnsureSrcNoForeignKeys(srcRel);
+	YbOscEnsureSrcNoIncomingForeignKeys(srcRel);
 	EnsureTransformOwnerCanCopy(transformFnOid, srcRel, dstRel);
 	EnsureTargetEmpty(dstRel);
 }
