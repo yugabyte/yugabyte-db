@@ -753,6 +753,169 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
     }
   }
 
+  // A placeholder GUC keeps, on each backend, the spelling that created it there. Conn mgr replays
+  // names unquoted, so "g3.Tenant" is created as g3.tenant on a second backend, which then reports
+  // the client's SET under that spelling. Conn mgr must match the two spellings as one variable,
+  // as PG does, or it replays the old value kept under the first spelling over the new one.
+  @Test
+  public void testMixedCaseCustomGucName() throws Exception {
+    SessionParameter sp = new SessionParameter("g3.Tenant", "", "b", new ExceptionType[] {});
+    String actualValue;
+    ResultSet rs;
+
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn1 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn2 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn3 = isTestRunningInWarmupRandomMode() ?
+            getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect() :
+            null;
+        Statement stmt = conn.createStatement();
+        Statement newStmt1 = newConn1.createStatement();
+        Statement newStmt2 = newConn2.createStatement();
+        Statement newStmt3 = isTestRunningInWarmupRandomMode() ?
+            newConn3.createStatement() :
+            null;) {
+
+      // Latch onto every physical connection in the pool.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+      if (isTestRunningInWarmupRandomMode()) {
+        newStmt3.execute("BEGIN");
+        newStmt3.execute("SELECT 1");
+      }
+
+      // Detach newStmt1, so that the test's connection creates the placeholder as g3.Tenant on
+      // the first physical connection.
+      newStmt1.execute("COMMIT");
+      stmt.execute("SET \"g3.Tenant\" = 'a'");
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      int backendPID = rs.getInt(1);
+
+      // Lock the first physical connection, and unlock the second one. Replaying 'a' there creates
+      // the placeholder as g3.tenant, so the SET of 'b' is reported under that spelling.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("COMMIT");
+      stmt.execute("SET \"g3.Tenant\" = 'b'");
+
+      // Read the value first: only this reattach replays the stale 'a' alone. Once it has, the
+      // backend no longer matches g3.tenant = 'b', so later deploys replay both values.
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value on the second physical connection", sp.expectedValue, actualValue);
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      assertFalse("primary connection should have attached onto the second physical connection",
+          backendPID == rs.getInt(1));
+
+      // Lock the second physical connection, and unlock the first one.
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+      newStmt1.execute("COMMIT");
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value on the first physical connection", sp.expectedValue, actualValue);
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      assertEquals("primary connection should have attached onto the first physical connection",
+          backendPID, rs.getInt(1));
+
+      newStmt2.execute("COMMIT");
+      if (isTestRunningInWarmupRandomMode())
+        newStmt3.execute("COMMIT");
+    }
+  }
+
+  // When an extension's library loads, its GUC replaces a placeholder of the same name, and PG
+  // then reports the value under the extension's spelling. Conn mgr must match that spelling to
+  // the placeholder's, or a RESET removes only the extension's spelling, and the next physical
+  // connection is replayed the old value kept under the placeholder's spelling.
+  @Test
+  public void testMixedCaseExtensionGucName() throws Exception {
+    SessionParameter sp = new SessionParameter("pg_trgm.similarity_threshold", "0.3", "0.5",
+        new ExceptionType[] {});
+    String actualValue;
+    ResultSet rs;
+
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn1 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn2 = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+        Connection newConn3 = isTestRunningInWarmupRandomMode() ?
+            getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect() :
+            null;
+        Statement stmt = conn.createStatement();
+        Statement newStmt1 = newConn1.createStatement();
+        Statement newStmt2 = newConn2.createStatement();
+        Statement newStmt3 = isTestRunningInWarmupRandomMode() ?
+            newConn3.createStatement() :
+            null;) {
+
+      // Latch onto every physical connection in the pool.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+      if (isTestRunningInWarmupRandomMode()) {
+        newStmt3.execute("BEGIN");
+        newStmt3.execute("SELECT 1");
+      }
+
+      // Detach newStmt2, so that pg_trgm's library is loaded only on the second physical
+      // connection.
+      newStmt2.execute("COMMIT");
+      stmt.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+      stmt.execute("SELECT similarity('a', 'b')");
+      newStmt2.execute("BEGIN");
+      newStmt2.execute("SELECT 1");
+
+      // Detach newStmt1. The library isn't loaded on the first physical connection, so the SET
+      // creates a placeholder spelled Pg_Trgm.Similarity_Threshold. Calling similarity() then loads
+      // the library, which reports the value as pg_trgm.similarity_threshold.
+      newStmt1.execute("COMMIT");
+      stmt.execute("SET \"Pg_Trgm.Similarity_Threshold\" = '0.5'");
+      stmt.execute("SELECT similarity('a', 'b')");
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value after the library loads", sp.expectedValue, actualValue);
+      stmt.execute("RESET pg_trgm.similarity_threshold");
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      int backendPID = rs.getInt(1);
+
+      // Lock the first physical connection, and unlock the second one.
+      newStmt1.execute("BEGIN");
+      newStmt1.execute("SELECT 1");
+      newStmt2.execute("COMMIT");
+      actualValue = fetchParameterValue(stmt, sp);
+      assertEquals("value on the second physical connection after the RESET", sp.defaultValue,
+          actualValue);
+      rs = stmt.executeQuery("SELECT pg_backend_pid()");
+      assertTrue("backend pid should be non-null", rs.next());
+      assertFalse("primary connection should have attached onto the second physical connection",
+          backendPID == rs.getInt(1));
+
+      newStmt1.execute("COMMIT");
+      if (isTestRunningInWarmupRandomMode())
+        newStmt3.execute("COMMIT");
+    }
+  }
+
   // Builds a search_path of exactly `length` characters. Each identifier is kept well under
   // NAMEDATALEN since conn mgr replays search_path unquoted, and PG truncates longer identifiers.
   private static String buildSearchPath(int length) {
@@ -1469,6 +1632,36 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           .query("SET TimeZone = 'UTC'")
           .run();
       assertEquals(Arrays.asList(new Pair<>("TimeZone", "UTC")), r.parameterStatuses());
+    }
+  }
+
+  // The transaction priority bounds check each other on SET, so replaying them is
+  // order-sensitive. A's upper bound starts at 0.5 from a startup parameter, and A then sets
+  // lower 0.1, upper 0.8, lower 0.6, which lists the lower bound first. B's query resets the only
+  // backend to defaults, so A's next query replays its bounds onto a backend whose upper bound is
+  // the startup 0.5 again. Sending lower = 0.6 first would fail that deploy.
+  @Test
+  public void testTxnPriorityBoundsDeploy() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+
+    try (WireConn a = rawConnBuilder()
+             .startupParam("yb_transaction_priority_upper_bound", "0.5").connect();
+         WireConn b = rawConnBuilder().connect()) {
+      a.createPipeline()
+          .query("SET yb_transaction_priority_lower_bound = 0.1")
+          .query("SET yb_transaction_priority_upper_bound = 0.8")
+          .query("SET yb_transaction_priority_lower_bound = 0.6")
+          .run();
+
+      // B must see the reset backend, or A's next query would not have to replay its bounds.
+      b.createPipeline()
+          .query("SHOW yb_transaction_priority_upper_bound").row("1")
+          .run();
+
+      a.createPipeline()
+          .query("SHOW yb_transaction_priority_lower_bound").row("0.6")
+          .query("SHOW yb_transaction_priority_upper_bound").row("0.8")
+          .run();
     }
   }
 }

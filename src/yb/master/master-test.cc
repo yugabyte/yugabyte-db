@@ -49,6 +49,8 @@
 
 #include "yb/docdb/docdb_compaction_context.h"
 
+#include "yb/encryption/encryption.pb.h"
+
 #include "yb/gutil/casts.h"
 
 #include "yb/master/catalog_manager.h"
@@ -89,6 +91,7 @@
 #include "yb/util/format.h"
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
+#include "yb/util/pb_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
@@ -122,6 +125,11 @@ DECLARE_int32(tserver_unresponsive_timeout_ms);
 DECLARE_uint32(initial_tserver_registration_duration_secs);
 DECLARE_bool(catalog_manager_check_ts_count_for_create_table);
 DECLARE_bool(enable_tiered_storage);
+DECLARE_string(TEST_master_universe_uuid);
+DECLARE_bool(persist_tserver_registry);
+DECLARE_bool(send_leader_blacklisted_tservers_on_heartbeat);
+DECLARE_bool(skip_fields_moved_to_xcluster_guarded_info);
+DECLARE_bool(skip_tserver_version_checks);
 
 METRIC_DECLARE_gauge_uint64(block_cache_usage);
 
@@ -381,6 +389,428 @@ TEST_F(MasterTest, TestMatchingUniverseUuid) {
   }
 }
 
+namespace {
+
+// Compares field by field, because protobuf does not guarantee the serialization order of maps.
+void AssertPBsEqual(
+    const google::protobuf::Message& expected, const google::protobuf::Message& actual) {
+  std::string diff;
+  ASSERT_TRUE(pb_util::ArePBsEqual(expected, actual, &diff)) << diff;
+}
+
+}  // namespace
+
+// Only a TServer whose cluster config version is behind the master's gets the config version,
+// replication info, and consumer registry.
+TEST_F(MasterTest, HeartbeatClusterConfigVersionGating) {
+  auto& catalog_manager = mini_master_->catalog_manager_impl();
+  auto cluster_config_info = catalog_manager.ClusterConfig();
+  SysClusterConfigEntryPB cluster_config;
+  {
+    auto l = cluster_config_info->LockForWrite();
+    auto& pb = l.mutable_data()->pb;
+    pb.set_version(pb.version() + 1);
+    pb.mutable_replication_info()->mutable_live_replicas()->set_placement_uuid("live-placement");
+    auto& producer = (*pb.mutable_consumer_registry()->mutable_producer_map())["replication-group"];
+    producer.set_disable_stream(true);
+    auto& stream = (*producer.mutable_stream_map())["stream-1"];
+    stream.set_consumer_table_id("consumer-table");
+    stream.set_producer_table_id("producer-table");
+    (*stream.mutable_consumer_producer_tablet_map())["consumer-tablet"].add_tablets(
+        "producer-tablet");
+    cluster_config = pb;
+    l.Commit();
+  }
+
+  TSHeartbeatRequestPB req;
+  req.mutable_common()->mutable_ts_instance()->set_permanent_uuid("ts-1");
+  for (auto version :
+       {cluster_config.version() - 1, cluster_config.version(), cluster_config.version() + 1}) {
+    SCOPED_TRACE(version);
+    req.set_cluster_config_version(version);
+    TSHeartbeatResponsePB resp;
+    ASSERT_OK(catalog_manager.FillHeartbeatResponse(req, &resp));
+    const bool expect_cluster_config = version < cluster_config.version();
+    ASSERT_EQ(resp.has_cluster_config_version(), expect_cluster_config);
+    ASSERT_EQ(resp.has_cluster_replication_info(), expect_cluster_config);
+    ASSERT_EQ(resp.has_consumer_registry(), expect_cluster_config);
+    if (expect_cluster_config) {
+      ASSERT_EQ(resp.cluster_config_version(), cluster_config.version());
+      ASSERT_NO_FATALS(
+          AssertPBsEqual(cluster_config.replication_info(), resp.cluster_replication_info()));
+      ASSERT_NO_FATALS(
+          AssertPBsEqual(cluster_config.consumer_registry(), resp.consumer_registry()));
+    }
+  }
+
+  {
+    auto l = cluster_config_info->LockForWrite();
+    l.mutable_data()->pb.clear_consumer_registry();
+    l.Commit();
+  }
+  req.set_cluster_config_version(cluster_config.version() - 1);
+  TSHeartbeatResponsePB resp;
+  ASSERT_OK(catalog_manager.FillHeartbeatResponse(req, &resp));
+  ASSERT_TRUE(resp.has_cluster_replication_info());
+  ASSERT_FALSE(resp.has_consumer_registry());
+}
+
+TEST_F(MasterTest, HeartbeatEncryptionRegistryResend) {
+  auto& catalog_manager = mini_master_->catalog_manager_impl();
+  encryption::UniverseKeyRegistryPB registry;
+  registry.set_encryption_enabled(false);
+  registry.set_latest_version_id("key-1");
+  (*registry.mutable_universe_keys())["key-1"].set_data_key(std::string(32, 'k'));
+  {
+    auto l = catalog_manager.ClusterConfig()->LockForWrite();
+    auto* encryption_info = l.mutable_data()->pb.mutable_encryption_info();
+    encryption_info->set_encryption_enabled(false);
+    encryption_info->set_universe_key_registry_encoded(registry.SerializeAsString());
+    l.Commit();
+  }
+
+  TSHeartbeatRequestPB req;
+  req.mutable_common()->mutable_ts_instance()->set_permanent_uuid("ts-1");
+  req.set_cluster_config_version(ASSERT_RESULT(catalog_manager.GetClusterConfigVersion()));
+  const auto check_heartbeat = [&](bool has_registration, bool expect_key_registry) {
+    if (has_registration) {
+      req.mutable_registration();
+    } else {
+      req.clear_registration();
+    }
+    TSHeartbeatResponsePB resp;
+    ASSERT_OK(catalog_manager.FillHeartbeatResponse(req, &resp));
+    ASSERT_EQ(resp.has_universe_key_registry(), expect_key_registry);
+    ASSERT_FALSE(resp.has_cluster_replication_info());
+    if (expect_key_registry) {
+      ASSERT_NO_FATALS(AssertPBsEqual(registry, resp.universe_key_registry()));
+    }
+  };
+
+  // First heartbeat from ts-1: the master has not sent it the registry yet.
+  ASSERT_NO_FATALS(check_heartbeat(
+      /* has_registration= */ false, /* expect_key_registry= */ true));
+  // Already sent, and nothing has changed.
+  ASSERT_NO_FATALS(check_heartbeat(
+      /* has_registration= */ false, /* expect_key_registry= */ false));
+  // A heartbeat that carries a registration always gets the registry.
+  ASSERT_NO_FATALS(check_heartbeat(
+      /* has_registration= */ true, /* expect_key_registry= */ true));
+  // The resend happens once.
+  ASSERT_NO_FATALS(check_heartbeat(
+      /* has_registration= */ false, /* expect_key_registry= */ false));
+}
+
+TEST_F(MasterTest, HeartbeatOidInvalidationsAndLeaderBlacklist) {
+  auto& catalog_manager = mini_master_->catalog_manager_impl();
+  const std::string ts_uuid = "ts-1";
+  ASSERT_RESULT(SendNewTSRegistrationHeartbeat(ts_uuid, 1));
+  auto ts_desc = ASSERT_RESULT(mini_master_->ts_manager().LookupTSByUUID(ts_uuid));
+  {
+    auto l = catalog_manager.ClusterConfig()->LockForWrite();
+    auto& pb = l.mutable_data()->pb;
+    pb.set_oid_cache_invalidations_count(42);
+    *pb.mutable_leader_blacklist()->add_hosts() =
+        ts_desc->GetRegistration().private_rpc_addresses(0);
+    l.Commit();
+  }
+  ts_desc->inc_pending_leader_drain_notification();
+
+  TSHeartbeatRequestPB req;
+  *req.mutable_common()->mutable_ts_instance() = ts_desc->GetNodeInstancePB();
+  req.set_universe_uuid(ASSERT_RESULT(catalog_manager.GetClusterConfigUuids()).universe_uuid);
+  const auto send = [&]() -> Result<TSHeartbeatResponsePB> {
+    TSHeartbeatResponsePB resp;
+    RETURN_NOT_OK(proxy_heartbeat_->TSHeartbeat(req, &resp, ResetAndGetController()));
+    SCHECK(!resp.has_error(), IllegalState, resp.ShortDebugString());
+    return resp;
+  };
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_fields_moved_to_xcluster_guarded_info) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_leader_blacklisted_tservers_on_heartbeat) = true;
+  req.set_leader_count(1);
+  auto resp = ASSERT_RESULT(send());
+  ASSERT_EQ(resp.deprecated_oid_cache_invalidations_count(), 42);
+  ASSERT_EQ(resp.leader_blacklisted_tservers_with_no_leaders_size(), 0);
+  ASSERT_TRUE(ts_desc->pending_leader_drain_notification());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_fields_moved_to_xcluster_guarded_info) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_leader_blacklisted_tservers_on_heartbeat) = false;
+  req.set_leader_count(0);
+  resp = ASSERT_RESULT(send());
+  ASSERT_FALSE(resp.has_deprecated_oid_cache_invalidations_count());
+  ASSERT_EQ(resp.leader_blacklisted_tservers_with_no_leaders_size(), 0);
+  ASSERT_TRUE(ts_desc->pending_leader_drain_notification());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_leader_blacklisted_tservers_on_heartbeat) = true;
+  resp = ASSERT_RESULT(send());
+  ASSERT_EQ(resp.leader_blacklisted_tservers_with_no_leaders_size(), 1);
+  ASSERT_EQ(resp.leader_blacklisted_tservers_with_no_leaders(0), ts_uuid);
+  ASSERT_FALSE(ts_desc->pending_leader_drain_notification());
+  resp = ASSERT_RESULT(send());
+  ASSERT_EQ(resp.leader_blacklisted_tservers_with_no_leaders_size(), 0);
+}
+
+class MasterHeartbeatResponseTest : public MasterTest, public ::testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATALS(MasterTest::SetUp());
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_fields_moved_to_xcluster_guarded_info) =
+        SkipFieldsMovedToGuardedInfo();
+
+    universe_key_registry_.set_latest_version_id("key-1");
+    (*universe_key_registry_.mutable_universe_keys())["key-1"].set_data_key(std::string(32, 'k'));
+    {
+      auto l = mini_master_->catalog_manager_impl().ClusterConfig()->LockForWrite();
+      auto& pb = l.mutable_data()->pb;
+      pb.set_version(pb.version() + 1);
+      pb.set_oid_cache_invalidations_count(42);
+      pb.mutable_replication_info()->mutable_live_replicas()->set_placement_uuid("live-placement");
+      (*pb.mutable_consumer_registry()->mutable_producer_map())["replication-group"]
+          .set_disable_stream(true);
+      auto* encryption_info = pb.mutable_encryption_info();
+      encryption_info->set_encryption_enabled(false);
+      encryption_info->set_universe_key_registry_encoded(
+          universe_key_registry_.SerializeAsString());
+      cluster_config_ = pb;
+      l.Commit();
+    }
+    heartbeat_req_.mutable_common()->mutable_ts_instance()->set_permanent_uuid("ts-1");
+    heartbeat_req_.mutable_common()->mutable_ts_instance()->set_instance_seqno(1);
+    heartbeat_req_.set_universe_uuid(cluster_config_.universe_uuid());
+    heartbeat_req_.set_cluster_config_version(cluster_config_.version() - 1);
+  }
+
+  bool SkipFieldsMovedToGuardedInfo() const { return GetParam(); }
+
+  void AddRegistration() {
+    auto* registration = heartbeat_req_.mutable_registration();
+    *registration->mutable_common()->add_private_rpc_addresses() =
+        MakeHostPortPB("ts.example.com", 9100);
+    registration->mutable_resources();
+  }
+
+  Status SendRequest(TSHeartbeatResponsePB* resp) {
+    resp->Clear();
+    return proxy_heartbeat_->TSHeartbeat(heartbeat_req_, resp, ResetAndGetController());
+  }
+
+  // The Check* helpers list fields in master_heartbeat.proto order.
+  void CheckInitialPayloads(
+      const TSHeartbeatResponsePB& resp, bool expect_cluster_config, bool expect_key_registry) {
+    ASSERT_EQ(resp.master_instance().permanent_uuid(), mini_master_->permanent_uuid());
+    ASSERT_TRUE(resp.leader_master());
+    ASSERT_EQ(resp.has_cluster_uuid(), heartbeat_req_.has_registration());
+    if (heartbeat_req_.has_registration()) {
+      ASSERT_EQ(resp.cluster_uuid(), cluster_config_.cluster_uuid());
+    }
+    ASSERT_EQ(resp.has_universe_key_registry(), expect_key_registry);
+    if (expect_key_registry) {
+      ASSERT_NO_FATALS(AssertPBsEqual(universe_key_registry_, resp.universe_key_registry()));
+    }
+    ASSERT_EQ(resp.has_consumer_registry(), expect_cluster_config);
+    ASSERT_EQ(resp.has_cluster_config_version(), expect_cluster_config);
+    if (expect_cluster_config) {
+      ASSERT_NO_FATALS(
+          AssertPBsEqual(cluster_config_.consumer_registry(), resp.consumer_registry()));
+      ASSERT_EQ(resp.cluster_config_version(), cluster_config_.version());
+    }
+    ASSERT_TRUE(resp.has_snapshots_info());
+    ASSERT_EQ(resp.has_deprecated_xcluster_heartbeat_info(), !SkipFieldsMovedToGuardedInfo());
+    ASSERT_EQ(resp.has_cluster_replication_info(), expect_cluster_config);
+    if (expect_cluster_config) {
+      ASSERT_NO_FATALS(
+          AssertPBsEqual(cluster_config_.replication_info(), resp.cluster_replication_info()));
+    }
+  }
+
+  void CheckNoInitialPayloads(const TSHeartbeatResponsePB& resp) {
+    ASSERT_FALSE(resp.has_cluster_uuid());
+    ASSERT_FALSE(resp.has_universe_key_registry());
+    ASSERT_FALSE(resp.has_consumer_registry());
+    ASSERT_FALSE(resp.has_cluster_config_version());
+    ASSERT_FALSE(resp.has_snapshots_info());
+    ASSERT_FALSE(resp.has_deprecated_xcluster_heartbeat_info());
+    ASSERT_FALSE(resp.has_cluster_replication_info());
+  }
+
+  void CheckNoPostRegistrationFields(const TSHeartbeatResponsePB& resp) {
+    ASSERT_FALSE(resp.has_tablet_report());
+    ASSERT_EQ(resp.tservers_size(), 0);
+    ASSERT_FALSE(resp.has_ysql_catalog_version());
+    ASSERT_FALSE(resp.has_db_catalog_version_data());
+    ASSERT_FALSE(resp.has_tablet_report_limit());
+    ASSERT_FALSE(resp.has_transaction_tables_version());
+    ASSERT_FALSE(resp.has_auto_flags_config());
+    ASSERT_FALSE(resp.has_deprecated_oid_cache_invalidations_count());
+    ASSERT_EQ(resp.leader_blacklisted_tservers_with_no_leaders_size(), 0);
+    ASSERT_FALSE(resp.has_xcluster_guarded_info());
+    ASSERT_FALSE(resp.has_xcluster_guarded_lease_duration_ms());
+  }
+
+  SysClusterConfigEntryPB cluster_config_;
+  encryption::UniverseKeyRegistryPB universe_key_registry_;
+  TSHeartbeatRequestPB heartbeat_req_;
+};
+
+INSTANTIATE_TEST_CASE_P(GuardedInfo, MasterHeartbeatResponseTest, ::testing::Bool());
+
+TEST_P(MasterHeartbeatResponseTest, RegistrationRequired) {
+  const auto check_reregister_response = [this](
+      int32_t tserver_config_version, bool expect_key_registry) {
+    heartbeat_req_.set_cluster_config_version(tserver_config_version);
+    TSHeartbeatResponsePB resp;
+    ASSERT_OK(SendRequest(&resp));
+    ASSERT_FALSE(resp.has_error());
+    ASSERT_TRUE(resp.needs_reregister());
+    ASSERT_TRUE(resp.needs_full_tablet_report());
+    ASSERT_NO_FATALS(CheckInitialPayloads(
+        resp, tserver_config_version < cluster_config_.version(), expect_key_registry));
+    ASSERT_NO_FATALS(CheckNoPostRegistrationFields(resp));
+  };
+  const auto stale_version = cluster_config_.version() - 1;
+  const auto current_version = cluster_config_.version();
+
+  // Unknown UUID. The master sends the key registry on the first heartbeat from a UUID.
+  heartbeat_req_.mutable_common()->mutable_ts_instance()->set_permanent_uuid("unknown-ts");
+  ASSERT_NO_FATALS(check_reregister_response(stale_version, /* expect_key_registry= */ true));
+  ASSERT_NO_FATALS(check_reregister_response(current_version, /* expect_key_registry= */ false));
+
+  // Known UUID with a mismatched instance sequence. Registering it already sent the key registry.
+  ASSERT_RESULT(SendNewTSRegistrationHeartbeat("registered-ts", 2));
+  heartbeat_req_.mutable_common()->mutable_ts_instance()->set_permanent_uuid("registered-ts");
+  ASSERT_NO_FATALS(check_reregister_response(stale_version, /* expect_key_registry= */ false));
+  ASSERT_NO_FATALS(check_reregister_response(current_version, /* expect_key_registry= */ false));
+}
+
+TEST_P(MasterHeartbeatResponseTest, RegistrationHostPortCollision) {
+  ASSERT_RESULT(SendNewTSRegistrationHeartbeat("existing-ts", 2));
+  auto desc = ASSERT_RESULT(mini_master_->ts_manager().LookupTSByUUID("existing-ts"));
+  *heartbeat_req_.mutable_registration() = desc->GetTSRegistrationPB();
+  for (auto version : {cluster_config_.version() - 1, cluster_config_.version()}) {
+    SCOPED_TRACE(version);
+    heartbeat_req_.set_cluster_config_version(version);
+    TSHeartbeatResponsePB resp;
+    ASSERT_OK(SendRequest(&resp));
+    ASSERT_FALSE(resp.has_error());
+    ASSERT_TRUE(resp.needs_reregister());
+    ASSERT_TRUE(resp.needs_full_tablet_report());
+    // The request carries a registration, so every response gets the key registry.
+    ASSERT_NO_FATALS(CheckInitialPayloads(
+        resp, version < cluster_config_.version(), /* expect_key_registry= */ true));
+    ASSERT_NO_FATALS(CheckNoPostRegistrationFields(resp));
+  }
+  ASSERT_NOK(mini_master_->ts_manager().LookupTSByUUID("ts-1"));
+}
+
+TEST_P(MasterHeartbeatResponseTest, IncompatibleTServerVersion) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_tserver_version_checks) = false;
+  AddRegistration();
+  heartbeat_req_.mutable_registration()->mutable_version_info()->set_ysql_major_version(0);
+  TSHeartbeatResponsePB resp;
+  ASSERT_OK(SendRequest(&resp));
+  ASSERT_TRUE(resp.has_error());
+  ASSERT_EQ(resp.error().code(), MasterErrorPB::INTERNAL_ERROR);
+  ASSERT_STR_CONTAINS(resp.error().status().message(), "does not match the cluster version");
+  ASSERT_TRUE(resp.is_fatal_error());
+  ASSERT_FALSE(resp.has_needs_reregister());
+  ASSERT_NO_FATALS(CheckInitialPayloads(
+      resp, /* expect_cluster_config= */ true, /* expect_key_registry= */ true));
+  ASSERT_NO_FATALS(CheckNoPostRegistrationFields(resp));
+  ASSERT_NOK(mini_master_->ts_manager().LookupTSByUUID("ts-1"));
+}
+
+TEST_P(MasterHeartbeatResponseTest, UniverseErrorsPrecedePayloads) {
+  AddRegistration();
+  for (bool set_empty : {false, true}) {
+    if (set_empty) {
+      heartbeat_req_.set_universe_uuid("");
+    } else {
+      heartbeat_req_.clear_universe_uuid();
+    }
+    TSHeartbeatResponsePB resp;
+    ASSERT_OK(SendRequest(&resp));
+    ASSERT_TRUE(resp.has_error());
+    ASSERT_EQ(resp.error().code(), MasterErrorPB::INVALID_REQUEST);
+    ASSERT_EQ(resp.universe_uuid(), cluster_config_.universe_uuid());
+    ASSERT_NO_FATALS(CheckNoInitialPayloads(resp));
+    ASSERT_NO_FATALS(CheckNoPostRegistrationFields(resp));
+  }
+
+  ASSERT_OK(SET_FLAG(TEST_master_universe_uuid, "00000000-0000-0000-0000-000000000000"));
+  heartbeat_req_.set_universe_uuid(cluster_config_.universe_uuid());
+  TSHeartbeatResponsePB resp;
+  ASSERT_OK(SendRequest(&resp));
+  ASSERT_TRUE(resp.has_error());
+  ASSERT_EQ(resp.error().code(), MasterErrorPB::INVALID_CLUSTER_CONFIG);
+  ASSERT_FALSE(resp.has_universe_uuid());
+  ASSERT_NO_FATALS(CheckNoInitialPayloads(resp));
+  ASSERT_NO_FATALS(CheckNoPostRegistrationFields(resp));
+}
+
+TEST_P(MasterHeartbeatResponseTest, InvalidUniverseRpcFailure) {
+  AddRegistration();
+  // Unlike the nil UUIDs in UniverseErrorsPrecedePayloads, these fail the RPC itself instead of
+  // setting resp.error(). The master has already set leader_master and master_instance in resp,
+  // and the failed RPC must not carry them.
+  for (const auto& [universe_uuid, expected_error] : {
+           std::pair{std::string("not-a-uuid"), "Couldn't read Uuid from string"},
+           std::pair{Uuid::Generate().ToString(), "Received wrong universe_uuid"}}) {
+    SCOPED_TRACE(universe_uuid);
+    heartbeat_req_.set_universe_uuid(universe_uuid);
+    TSHeartbeatResponsePB resp;
+    ASSERT_NOK_STR_CONTAINS(SendRequest(&resp), expected_error);
+    ASSERT_EQ(resp.ByteSizeLong(), 0);
+  }
+  ASSERT_NOK(mini_master_->ts_manager().LookupTSByUUID("ts-1"));
+}
+
+TEST_P(MasterHeartbeatResponseTest, MissingUniverseKeyOmitsRegistry) {
+  {
+    auto l = mini_master_->catalog_manager_impl().ClusterConfig()->LockForWrite();
+    auto* encryption_info = l.mutable_data()->pb.mutable_encryption_info();
+    encryption_info->set_encryption_enabled(true);
+    encryption_info->set_key_in_memory(true);
+    encryption_info->set_latest_version_id("unavailable-key");
+    l.Commit();
+  }
+  TSHeartbeatResponsePB resp;
+  ASSERT_OK(SendRequest(&resp));
+  ASSERT_FALSE(resp.has_error());
+  ASSERT_TRUE(resp.needs_reregister());
+  ASSERT_NO_FATALS(CheckInitialPayloads(
+      resp, /* expect_cluster_config= */ true, /* expect_key_registry= */ false));
+  ASSERT_NO_FATALS(CheckNoPostRegistrationFields(resp));
+}
+
+TEST_P(MasterHeartbeatResponseTest, EncryptionFailureDoesNotSendPartialResponse) {
+  {
+    auto l = mini_master_->catalog_manager_impl().ClusterConfig()->LockForWrite();
+    l.mutable_data()->pb.mutable_encryption_info()->set_universe_key_registry_encoded("\x80");
+    l.Commit();
+  }
+  AddRegistration();
+  TSHeartbeatResponsePB resp;
+  ASSERT_NOK_STR_CONTAINS(SendRequest(&resp), "Error parsing msg");
+  // Cluster-config fields may already be filled server-side, but RespondFailure sends no payload.
+  ASSERT_EQ(resp.ByteSizeLong(), 0);
+  ASSERT_NOK(mini_master_->ts_manager().LookupTSByUUID("ts-1"));
+}
+
+TEST_P(MasterHeartbeatResponseTest, RegistrationWriteFailureDoesNotSendPartialResponse) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_persist_tserver_registry) = true;
+  AddRegistration();
+  auto restore_flag = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_sys_catalog_write_rejection_percentage) = 0;
+  });
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_sys_catalog_write_rejection_percentage) = 100;
+  TSHeartbeatResponsePB resp;
+  ASSERT_NOK_STR_CONTAINS(SendRequest(&resp), "Injected random failure for testing");
+  ASSERT_EQ(resp.ByteSizeLong(), 0);
+  ASSERT_NOK(mini_master_->ts_manager().LookupTSByUUID("ts-1"));
+}
+
 TEST_F(MasterTest, TestRegisterAndHeartbeat) {
   const char *kTsUUID = "my-ts-uuid";
 
@@ -428,6 +858,7 @@ TEST_F(MasterTest, TestRegisterAndHeartbeat) {
     ASSERT_FALSE(resp.needs_reregister());
     ASSERT_TRUE(resp.needs_full_tablet_report());
     ASSERT_TRUE(resp.has_tablet_report_limit());
+    ASSERT_EQ(resp.cluster_uuid(), config.cluster_uuid());
   }
 
   descs = mini_master_->master()->ts_manager()->GetAllDescriptors();
@@ -899,9 +1330,8 @@ TEST_F(MasterTest, ValidateReplicationInfoRequiresTserversOnStorageTier) {
   ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
 
   // A tier tserver outside every block takes no replica: with blocks for zone0 and zone1 only,
-  // the hdd tserver in zone2 does not count and the placement is one short. The untiered
-  // placement with the same blocks is accepted on a quorum; the ssd-only tserver in zone0 is
-  // where the balancer would have completed the tiered tablet.
+  // the hdd tserver in zone2 does not count and the placement is one short. The ssd-only tserver
+  // in zone0 counts for the untiered placement with the same blocks, not for the tiered one.
   ASSERT_RESULT(register_ts("ts-ssd", "zone0", kDefaultStorageTier));
   auto outside = placement("hdd", 3);
   add_block(&outside, "zone0", 1);
