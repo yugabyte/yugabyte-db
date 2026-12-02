@@ -14,6 +14,10 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.Common.CloudType;
@@ -50,6 +54,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.Yaml;
 import play.libs.Json;
 
@@ -437,6 +442,48 @@ public class KubernetesUtilTest extends FakeDBApplication {
           node.isTserver ? 0.5 : defaultCores,
           KubernetesUtil.getCoreCountForUniverseForServer(userIntent, milliCoreOverrides, node),
           0.001);
+    }
+  }
+
+  @Test
+  public void testCoreCountFailureLogsNoOverrideSecrets() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false /* createRR */);
+    UniverseDefinitionTaskParams universeParams = pair.getFirst();
+    UserIntent userIntent = universeParams.getPrimaryCluster().userIntent;
+    userIntent.tserverK8SNodeResourceSpec = null;
+    Map<UUID, Map<String, Object>> overrides =
+        KubernetesUtil.getFinalOverrides(
+            universeParams.getPrimaryCluster(),
+            "resource:\n  tserver:\n    requests:\n      cpu: not-a-quantity\n"
+                + "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: dummy-bind-pass\n",
+            userIntent.azOverrides);
+    double defaultCores = new UserIntent.K8SNodeResourceSpec().cpuCoreCount;
+    Logger logger = (Logger) LoggerFactory.getLogger(KubernetesUtil.class);
+    Level level = logger.getLevel();
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    logger.addAppender(appender);
+    logger.setLevel(Level.WARN);
+    try {
+      for (NodeDetails node : universeParams.nodeDetailsSet) {
+        if (node.isTserver) {
+          assertEquals(
+              defaultCores,
+              KubernetesUtil.getCoreCountForUniverseForServer(userIntent, overrides, node),
+              0);
+        }
+      }
+    } finally {
+      logger.detachAppender(appender);
+      logger.setLevel(level);
+    }
+    assertTrue(
+        appender.list.stream()
+            .anyMatch(e -> e.getFormattedMessage().startsWith("Failed to get core count")));
+    for (ILoggingEvent event : appender.list) {
+      assertFalse(
+          event.getFormattedMessage(), event.getFormattedMessage().contains("dummy-bind-pass"));
     }
   }
 
@@ -921,5 +968,60 @@ public class KubernetesUtilTest extends FakeDBApplication {
           details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
           u.setUniverseDetails(details);
         });
+  }
+
+  @Test
+  public void testGetHelmCommonLabelsMergesLikeHelmOverrides() {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false /* createRR */);
+    List<AvailabilityZone> zones = pair.getSecond();
+    CloudInfoInterface.setCloudProviderInfoFromConfig(
+        zones.get(0),
+        new HashMap<>(
+            ImmutableMap.of("OVERRIDES", "commonLabels:\n  team: db\n  env: provider\n")));
+    zones.get(0).save();
+    UserIntent primaryIntent = pair.getFirst().getPrimaryCluster().userIntent;
+    primaryIntent.universeOverrides = "commonLabels:\n  env: universe\n";
+    primaryIntent.azOverrides =
+        ImmutableMap.of(zones.get(1).getName(), "commonLabels:\n  tier: gold\n");
+
+    String universeLabel = Util.sanitizeKubernetesNamespace(primaryIntent.universeName, 0);
+    assertEquals(
+        ImmutableMap.of(
+            "yugabyte.io/universe-name",
+            universeLabel,
+            "app.kubernetes.io/part-of",
+            universeLabel,
+            "yugabyte.io/zone",
+            zones.get(0).getCode(),
+            "team",
+            "db",
+            "env",
+            "universe"),
+        KubernetesUtil.getHelmCommonLabels(
+            primaryIntent, universeConfig(), zones.get(0).getUuid()));
+    // Without LABEL_K8S_RESOURCES only the overrides' labels apply.
+    assertEquals(
+        ImmutableMap.of("env", "universe", "tier", "gold"),
+        KubernetesUtil.getHelmCommonLabels(primaryIntent, new HashMap<>(), zones.get(1).getUuid()));
+  }
+
+  @Test
+  public void testGetFinalOverridesKeepsAZOverridesToTheirAZ() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false /* createRR */);
+    List<AvailabilityZone> zones = pair.getSecond();
+    Map<String, String> azOverrides = new HashMap<>();
+    for (AvailabilityZone zone : zones) {
+      azOverrides.put(zone.getName(), "commonLabels:\n  " + zone.getCode() + ": \"true\"\n");
+    }
+    Map<UUID, Map<String, Object>> finalOverrides =
+        KubernetesUtil.getFinalOverrides(
+            pair.getFirst().getPrimaryCluster(), "commonLabels:\n  env: prod\n", azOverrides);
+    for (AvailabilityZone zone : zones) {
+      assertEquals(
+          ImmutableMap.of("env", "prod", zone.getCode(), "true"),
+          finalOverrides.get(zone.getUuid()).get("commonLabels"));
+    }
   }
 }

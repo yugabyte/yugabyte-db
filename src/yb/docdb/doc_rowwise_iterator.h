@@ -134,6 +134,14 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
   // So extended slice could be used as upperbound.
   Result<bool> PgFetchNext(dockv::PgTableRow* table_row) override;
 
+  void SetCollectRowControlFields(bool value) {
+    collect_row_control_fields_ = value;
+  }
+
+  const dockv::ValueControlFields& row_control_fields() const;
+
+  Result<HybridTime> row_control_fields_write_ht() const;
+
   bool TEST_is_flat_doc() const {
     return doc_mode_ == DocMode::kFlat;
   }
@@ -275,6 +283,7 @@ class DocRowwiseIterator final : public YQLRowwiseIteratorIf {
 
   TableType table_type_;
   bool ignore_ttl_ = false;
+  bool collect_row_control_fields_ = false;
 
   bool debug_dump_ = false;
 

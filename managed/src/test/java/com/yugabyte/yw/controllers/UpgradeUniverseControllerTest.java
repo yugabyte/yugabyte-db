@@ -31,6 +31,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.inject.Bindings.bind;
+import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.FORBIDDEN;
 import static play.test.Helpers.contentAsString;
 
@@ -55,6 +56,7 @@ import com.yugabyte.yw.common.CustomWsClientFactory;
 import com.yugabyte.yw.common.CustomWsClientFactoryProvider;
 import com.yugabyte.yw.common.FakeApiHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
+import com.yugabyte.yw.common.KubernetesOverridesRedactor;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
@@ -72,7 +74,6 @@ import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.DummyRuntimeConfigFactoryImpl;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
-import com.yugabyte.yw.common.config.RuntimeConfigCache;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
@@ -96,10 +97,12 @@ import com.yugabyte.yw.forms.SystemdUpgradeParams;
 import com.yugabyte.yw.forms.ThirdpartySoftwareUpgradeParams;
 import com.yugabyte.yw.forms.TlsToggleParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.forms.UpgradeWithGFlags;
 import com.yugabyte.yw.forms.VMImageUpgradeParams;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CertificateInfo;
@@ -549,6 +552,132 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
         result,
         "A FIPS enabled universe needs openssl_require_fips set to true or left unset, but the"
             + " Kubernetes universe overrides (gflags.tserver) set it to false.");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  private static final String K8S_OVERRIDES =
+      "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: dummy-bind-pass\n";
+
+  private Universe prepareK8sUniverseWithLdapOverrides(String universeName) {
+    when(mockConfig.getBoolean(GlobalConfKeys.enableGFlagsSensitiveDataApiRedaction.getKey()))
+        .thenReturn(true);
+    Universe universe = prepareK8sUniverseForOverridesUpgrade(universeName);
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UserIntent userIntent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.universeOverrides = K8S_OVERRIDES;
+          userIntent.azOverrides = new HashMap<>(Map.of("az-1", K8S_OVERRIDES));
+        });
+  }
+
+  @Test
+  public void testKubernetesOverridesUpgradeRestoresRedactedLdapSecrets() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.KubernetesOverridesUpgrade);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    Universe universe = prepareK8sUniverseWithLdapOverrides("Overrides LDAP Universe");
+    String redacted = KubernetesOverridesRedactor.redact(K8S_OVERRIDES);
+    String edit = "tserver:\n  podLabels:\n    env: test\n";
+
+    Result result =
+        runUpgrade(
+            universe,
+            p -> {
+              p.universeOverrides = redacted + edit;
+              p.azOverrides = new HashMap<>(Map.of("az-1", redacted));
+            },
+            KubernetesOverridesUpgradeParams.class,
+            "kubernetes_overrides");
+    assertOk(result);
+
+    ArgumentCaptor<KubernetesOverridesUpgradeParams> argCaptor =
+        ArgumentCaptor.forClass(KubernetesOverridesUpgradeParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.KubernetesOverridesUpgrade), argCaptor.capture());
+    assertEquals(K8S_OVERRIDES + edit, argCaptor.getValue().universeOverrides);
+    assertEquals(Map.of("az-1", K8S_OVERRIDES), argCaptor.getValue().azOverrides);
+  }
+
+  @Test
+  public void testKubernetesOverridesUpgradeWithRedactedOverridesUnchanged() {
+    Universe universe = prepareK8sUniverseWithLdapOverrides("Overrides Unchanged Universe");
+    String redacted = KubernetesOverridesRedactor.redact(K8S_OVERRIDES);
+    // Restored first, they equal the stored overrides.
+    Result result =
+        assertPlatformException(
+            () ->
+                runUpgrade(
+                    universe,
+                    p -> {
+                      p.universeOverrides = redacted;
+                      p.azOverrides = new HashMap<>(Map.of("az-1", redacted));
+                    },
+                    KubernetesOverridesUpgradeParams.class,
+                    "kubernetes_overrides"));
+    assertBadRequest(result, "No kubernetes overrides modified.");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  public void testKubernetesOverridesUpgradeRejectsRedactedInNewAz() {
+    Universe universe = prepareK8sUniverseWithLdapOverrides("Overrides New AZ Universe");
+    String redacted = KubernetesOverridesRedactor.redact(K8S_OVERRIDES);
+    Result result =
+        assertPlatformException(
+            () ->
+                runUpgrade(
+                    universe,
+                    p -> p.azOverrides = new HashMap<>(Map.of("az-1", redacted, "az-2", redacted)),
+                    KubernetesOverridesUpgradeParams.class,
+                    "kubernetes_overrides"));
+    assertBadRequest(result, "Kubernetes overrides of AZ az-2");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  public void testKubernetesResizeRestoresRedactedOverrides() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.UpdateKubernetesDiskSize);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    Universe universe = prepareK8sUniverseWithLdapOverrides("Resize LDAP Universe");
+    String redacted = KubernetesOverridesRedactor.redact(K8S_OVERRIDES);
+
+    Result result =
+        runUpgrade(
+            universe,
+            p -> {
+              p.setForceResizeNode(true);
+              UserIntent userIntent = p.getPrimaryCluster().userIntent;
+              userIntent.universeOverrides = redacted;
+              userIntent.azOverrides = new HashMap<>(Map.of("az-1", redacted));
+            },
+            ResizeNodeParams.class,
+            "resize_node");
+    assertOk(result);
+
+    // The resize task runs the edit's overrides check and applies the request's overrides.
+    ArgumentCaptor<ResizeNodeParams> argCaptor = ArgumentCaptor.forClass(ResizeNodeParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.UpdateKubernetesDiskSize), argCaptor.capture());
+    UserIntent submitted = argCaptor.getValue().getPrimaryCluster().userIntent;
+    assertEquals(K8S_OVERRIDES, submitted.universeOverrides);
+    assertEquals(Map.of("az-1", K8S_OVERRIDES), submitted.azOverrides);
+  }
+
+  @Test
+  public void testKubernetesResizeRejectsRedactedOverridesInANewAz() {
+    Universe universe = prepareK8sUniverseWithLdapOverrides("Resize New AZ Universe");
+    String redacted = KubernetesOverridesRedactor.redact(K8S_OVERRIDES);
+    Result result =
+        assertPlatformException(
+            () ->
+                runUpgrade(
+                    universe,
+                    p -> {
+                      p.setForceResizeNode(true);
+                      p.getPrimaryCluster().userIntent.azOverrides =
+                          new HashMap<>(Map.of("az-1", redacted, "az-2", redacted));
+                    },
+                    ResizeNodeParams.class,
+                    "resize_node"));
+    assertBadRequest(result, "Kubernetes overrides of AZ az-2");
     verify(mockCommissioner, never()).submit(any(), any());
   }
 
@@ -1775,6 +1904,115 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
     verifyNoActions();
   }
 
+  private Universe addReadReplicaWithSpecificGFlags(Universe universe) {
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags =
+                  SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "2"));
+            });
+    UserIntent rrUserIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent.clone();
+    rrUserIntent.specificGFlags = SpecificGFlags.construct(Map.of(), Map.of("tserver-flag", "2"));
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        ApiUtils.mockUniverseUpdaterWithReadReplica(rrUserIntent, null));
+  }
+
+  private void changeReadReplicaTServerFlag(GFlagsUpgradeParams params) {
+    params.getReadOnlyClusters().get(0).userIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of(), Map.of("tserver-flag", "3"));
+  }
+
+  private void assertGFlagsBadRequest(PlatformServiceException exception, String message) {
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertEquals(message, exception.getUserVisibleMessage());
+    verifyNoActions();
+  }
+
+  @Test
+  public void testGflagsUpgradeReadReplicaOnlyRequest() {
+    Universe universe = addReadReplicaWithSpecificGFlags(defaultUniverse);
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                runUpgrade(
+                    universe,
+                    p -> {
+                      p.clusters.removeIf(c -> c.clusterType == ClusterType.PRIMARY);
+                      changeReadReplicaTServerFlag(p);
+                    },
+                    GFlagsUpgradeParams.class,
+                    "gflags"));
+    assertGFlagsBadRequest(exception, UpgradeWithGFlags.MISSING_PRIMARY_CLUSTER_GFLAGS_ERROR);
+  }
+
+  @Test
+  public void testGflagsUpgradeReadReplicaOnlyWithOneTopLevelMap() {
+    Universe universe = addReadReplicaWithSpecificGFlags(defaultUniverse);
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                runUpgrade(
+                    universe,
+                    p -> {
+                      p.clusters.removeIf(c -> c.clusterType == ClusterType.PRIMARY);
+                      p.masterGFlags = Map.of("master-flag", "2");
+                    },
+                    GFlagsUpgradeParams.class,
+                    "gflags"));
+    assertGFlagsBadRequest(exception, UpgradeWithGFlags.PARTIAL_TOP_LEVEL_GFLAGS_ERROR);
+  }
+
+  @Test
+  public void testGflagsUpgradeOnlyOneTopLevelMap() {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags =
+                  SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "2"));
+            });
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                runUpgrade(
+                    defaultUniverse,
+                    p -> p.masterGFlags = Map.of("master-flag", "2"),
+                    GFlagsUpgradeParams.class,
+                    "gflags"));
+    assertGFlagsBadRequest(exception, UpgradeWithGFlags.PARTIAL_TOP_LEVEL_GFLAGS_ERROR);
+  }
+
+  @Test
+  public void testGflagsUpgradeReadReplicaWithPrimary() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.GFlagsUpgrade);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    Universe universe = addReadReplicaWithSpecificGFlags(defaultUniverse);
+    Result result =
+        runUpgrade(
+            universe, this::changeReadReplicaTServerFlag, GFlagsUpgradeParams.class, "gflags");
+    assertOk(result);
+    ArgumentCaptor<GFlagsUpgradeParams> argCaptor =
+        ArgumentCaptor.forClass(GFlagsUpgradeParams.class);
+    verify(mockCommissioner, times(1)).submit(eq(TaskType.GFlagsUpgrade), argCaptor.capture());
+    assertEquals(
+        "3",
+        argCaptor
+            .getValue()
+            .getReadOnlyClusters()
+            .get(0)
+            .userIntent
+            .specificGFlags
+            .getPerProcessFlags()
+            .value
+            .get(UniverseTaskBase.ServerType.TSERVER)
+            .get("tserver-flag"));
+  }
+
   // Certs rotate
 
   @Test
@@ -2776,48 +3014,37 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
   }
 
   /**
-   * This class mocks the runtime config, where the block for operator-owned resources reads false,
-   * and the handler caches it. Turn the block on, as it is by default.
+   * This class mocks the runtime config, where the block for operator-owned resources reads false.
+   * Turn the block on, as it is by default.
    */
-  private RuntimeConfigCache enableOperatorBlock() {
+  private void enableOperatorBlock() {
     when(mockConfig.getBoolean(GlobalConfKeys.blockOperatorApiResources.getKey())).thenReturn(true);
-    RuntimeConfigCache cache = app.injector().instanceOf(RuntimeConfigCache.class);
-    cache.invalidateCache();
-    return cache;
   }
 
   @Test
   public void testRollbackUpgradeBlockedForOperatorOwnedUniverse() {
-    RuntimeConfigCache cache = enableOperatorBlock();
-    try {
-      Universe.saveDetails(
-          defaultUniverse.getUniverseUUID(),
-          u -> u.getUniverseDetails().isKubernetesOperatorControlled = true);
-      defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    enableOperatorBlock();
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.getUniverseDetails().isKubernetesOperatorControlled = true);
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
 
-      Result result = runUpgrade(defaultUniverse, p -> {}, RollbackUpgradeParams.class, "rollback");
+    Result result = runUpgrade(defaultUniverse, p -> {}, RollbackUpgradeParams.class, "rollback");
 
-      assertEquals(FORBIDDEN, result.status());
-      assertThat(contentAsString(result), containsString("controlled by kubernetes operator"));
-      verifyNoActions();
-    } finally {
-      cache.invalidateCache();
-    }
+    assertEquals(FORBIDDEN, result.status());
+    assertThat(contentAsString(result), containsString("controlled by kubernetes operator"));
+    verifyNoActions();
   }
 
   @Test
   public void testRollbackUpgradeNotBlockedForUniverseNotOwnedByOperator() {
-    RuntimeConfigCache cache = enableOperatorBlock();
-    try {
-      PlatformServiceException exception =
-          assertThrows(
-              PlatformServiceException.class,
-              () -> runUpgrade(defaultUniverse, p -> {}, RollbackUpgradeParams.class, "rollback"));
+    enableOperatorBlock();
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> runUpgrade(defaultUniverse, p -> {}, RollbackUpgradeParams.class, "rollback"));
 
-      // Past the operator check: the handler rejects it, since no upgrade is there to roll back.
-      assertNotEquals(FORBIDDEN, exception.getHttpStatus());
-    } finally {
-      cache.invalidateCache();
-    }
+    // Past the operator check: the handler rejects it, since no upgrade is there to roll back.
+    assertNotEquals(FORBIDDEN, exception.getHttpStatus());
   }
 }

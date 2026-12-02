@@ -123,6 +123,9 @@ DECLARE_string(TEST_mini_cluster_pg_host_port);
 DECLARE_bool(TEST_skip_deleting_split_tablets);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_enable_write_pipelining);
+DECLARE_bool(ysql_enable_concurrent_ddl);
+DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 
 namespace yb {
 namespace tserver {
@@ -1943,6 +1946,52 @@ TEST_F(PgCloneTest, CloneWithBackslashInDbName) {
   ASSERT_EQ(count, 0);
 }
 
+// Clones from source databases whose names contain characters that need quoting when passed to
+// ysql_dump.
+class PgCloneOddSourceDbNameTest : public PgCloneTest {
+ protected:
+  // Creates `source_db_name` with its own snapshot schedule and a table only it has, clones it
+  // into kTargetNamespaceName1 and checks the clone has that table but not the fixture source's
+  // kSourceTableName.
+  void TestCloneFromSourceDbNamed(const std::string& source_db_name) {
+    const std::string kOddSourceTableName = "odd_source_t";
+    ASSERT_OK(CreateDatabase(pgwrapper::PqEscapeIdentifier(source_db_name)));
+    auto schedule_id = ASSERT_RESULT(CreateSnapshotSchedule(
+        master_backup_proxy_.get(), YQL_DATABASE_PGSQL, source_db_name,
+        snapshot_schedule_interval(), kRetention, kTimeout));
+    ASSERT_OK(WaitScheduleSnapshot(master_backup_proxy_.get(), schedule_id, kTimeout));
+    auto odd_source_conn = ASSERT_RESULT(ConnectToDB(source_db_name));
+    ASSERT_OK(odd_source_conn.ExecuteFormat(
+        "CREATE TABLE $0 (key INT PRIMARY KEY, value INT)", kOddSourceTableName));
+    ASSERT_OK(odd_source_conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 10)", kOddSourceTableName));
+
+    ASSERT_OK(odd_source_conn.ExecuteFormat(
+        "CREATE DATABASE $0 TEMPLATE $1", kTargetNamespaceName1,
+        pgwrapper::PqEscapeIdentifier(source_db_name)));
+
+    auto clone_conn = ASSERT_RESULT(ConnectToDB(kTargetNamespaceName1));
+    auto value = ASSERT_RESULT(clone_conn.FetchRow<int32_t>(
+        Format("SELECT value FROM $0 WHERE key = 1", kOddSourceTableName)));
+    ASSERT_EQ(value, 10);
+    auto fixture_table_count = ASSERT_RESULT(clone_conn.FetchRow<int64_t>(Format(
+        "SELECT count(*) FROM pg_class WHERE relname = $0 AND relkind = 'r'",
+        pgwrapper::PqEscapeLiteral(kSourceTableName))));
+    ASSERT_EQ(fixture_table_count, 0);
+  }
+};
+
+TEST_F(PgCloneOddSourceDbNameTest, EqualsSign) {
+  TestCloneFromSourceDbNamed("src=db");
+}
+
+TEST_F(PgCloneOddSourceDbNameTest, LeadingDash) {
+  TestCloneFromSourceDbNamed("-d" + kSourceNamespaceName);
+}
+
+TEST_F(PgCloneOddSourceDbNameTest, ConnStrSpecialChars) {
+  TestCloneFromSourceDbNamed("-d src='db' = \\ x");
+}
+
 TEST_F(PgCloneTest, CloneWithQuotedSourceOwner) {
   const std::string kSourceOwner = "src-owner";
   const std::string kTargetOwner = "clone_owner";
@@ -2128,6 +2177,33 @@ TEST_F(PgCloneTest, CloneAfterSuccessiveRenames) {
       timestamp.ToInt64());
   // The renamed name no longer exists, so this should fail.
   ASSERT_NOK(status);
+}
+
+// With ysql_enable_concurrent_ddl off (#34673), CREATE DATABASE ... TEMPLATE <db> runs in a session
+// that holds its database's DDL lock while it waits for the master to clone. The clone replays the
+// schema through ysqlsh, which connects to the same database and runs CREATE DATABASE, a DDL that
+// asks for the same lock. Before the fix the clone hung until ysql_clone_pg_schema_rpc_timeout_ms
+// and failed with "Timed out waiting for Create Database".
+class PgCloneTestConcurrentDdlDisabled : public PgCloneTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_concurrent_ddl) = false;
+    // A hung clone fails in one minute instead of ten.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_clone_pg_schema_rpc_timeout_ms) = 60 * 1000;
+    PgCloneTest::SetUp();
+  }
+};
+
+TEST_F(PgCloneTestConcurrentDdlDisabled, Clone) {
+  ASSERT_OK(source_conn_->Execute("INSERT INTO t1 VALUES (1, 10)"));
+  auto default_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(default_conn.ExecuteFormat(
+      "CREATE DATABASE $0 TEMPLATE $1", kTargetNamespaceName1, kSourceNamespaceName));
+  auto target_conn = ASSERT_RESULT(ConnectToDB(kTargetNamespaceName1));
+  auto row = ASSERT_RESULT((target_conn.FetchRow<int32_t, int32_t>("SELECT * FROM t1")));
+  ASSERT_EQ(row, (std::tuple<int32_t, int32_t>{1, 10}));
 }
 
 TEST_F(PgCloneTest, DisallowCloneIntoForwardRestoreGap) {
