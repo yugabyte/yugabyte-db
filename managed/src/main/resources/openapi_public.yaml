@@ -9948,9 +9948,19 @@ components:
 
         them from the support bundle manifest shipped with YBA, keeping the
 
-        entries named in `components`. Populating any one list turns the
+        entries named in `components`. The fill adds the BashComponent,
 
-        fill off for all of them, and
+        YSQLComponent, YCQLComponent and YbAdminComponent members the manifest
+
+        enables only when `custom_bash_scripts_enabled`,
+
+        `custom_ysql_queries_enabled`, `custom_ycql_queries_enabled` and
+
+        `ybadmin_commands_enabled` respectively are true; naming those types
+
+        in `components` doesn''t add them. Populating any one list turns the
+
+        fill off for all of them and the four flags are ignored, and
 
         each spec is then checked against the same manifest: a component it
 
@@ -10102,6 +10112,30 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/YbaComponentSpec'
+        custom_bash_scripts_enabled:
+          description: Collect the BashComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
+        custom_ysql_queries_enabled:
+          description: Collect the YSQLComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
+        custom_ycql_queries_enabled:
+          description: Collect the YCQLComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
+        ybadmin_commands_enabled:
+          description: Collect the YbAdminComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
         filter_pg_audit_logs:
           description: Specifies if Postgres audit logs should be filtered out when
             collecting universe logs.
