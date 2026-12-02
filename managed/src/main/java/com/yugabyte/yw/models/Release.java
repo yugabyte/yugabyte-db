@@ -295,6 +295,11 @@ public class Release extends Model {
       throw new PlatformServiceException(
           BAD_REQUEST, "cannot change state of in-use release " + releaseUUID);
     }
+    // Only YBA sets INCOMPLETE, and setState refuses to leave it, so a release with a Linux
+    // artifact that a user moved to INCOMPLETE could never change state again.
+    if (newState == ReleaseState.INCOMPLETE) {
+      throw new PlatformServiceException(BAD_REQUEST, "Invalid release state: " + newState);
+    }
     saveState(newState);
   }
 

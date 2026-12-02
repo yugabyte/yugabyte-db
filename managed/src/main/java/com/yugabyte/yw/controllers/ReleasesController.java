@@ -295,10 +295,18 @@ public class ReleasesController extends AuthenticatedController {
         log.debug("updating release notes to {}", reqRelease.release_notes);
         release.saveReleaseNotes(reqRelease.release_notes);
       }
-      if (reqRelease.state != null
-          && !release.getState().equals(Release.ReleaseState.valueOf(reqRelease.state))) {
-        log.info("updating release state to {}", reqRelease.state);
-        release.updateState(Release.ReleaseState.valueOf(reqRelease.state));
+      if (reqRelease.state != null) {
+        Release.ReleaseState newState;
+        try {
+          newState = Release.ReleaseState.valueOf(reqRelease.state);
+        } catch (IllegalArgumentException e) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Invalid release state: " + reqRelease.state);
+        }
+        if (!release.getState().equals(newState)) {
+          log.info("updating release state to {}", reqRelease.state);
+          release.updateState(newState);
+        }
       }
 
       // Now, check if any artifacts have changed, and update them as needed
