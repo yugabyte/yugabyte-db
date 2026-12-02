@@ -23,6 +23,25 @@ import (
 var checkInterfaceType []interface{}
 var checkStringType string
 
+// defaultReleaseVersion returns the newest release the server accepts for a new universe. The
+// server rejects only DISABLED and DELETED releases; INCOMPLETE (helm-only) releases are valid for
+// Kubernetes universes.
+func defaultReleaseVersion(releases []ybaclient.ResponseRelease) (string, error) {
+	if len(releases) == 0 {
+		return "", fmt.Errorf("no YugabyteDB version found")
+	}
+	for _, r := range release.SortReleasesWithMetadata(releases) {
+		state := strings.ToUpper(r.GetState())
+		if state == "DISABLED" || state == "DELETED" {
+			continue
+		}
+		return r.GetVersion(), nil
+	}
+	return "", fmt.Errorf(
+		"no usable YugabyteDB version found: all are disabled or deleted; " +
+			"enable one or pass --yb-db-version")
+}
+
 func buildCommunicationPorts() *ybaclient.CommunicationPorts {
 	masterHTTPPort := v1.GetInt("master-http-port")
 	masterRPCPort := v1.GetInt("master-rpc-port")
@@ -401,11 +420,9 @@ func buildClusters(
 			util.FatalHTTPError(response, err, "Universe", "Create - Fetch Releases")
 		}
 
-		sortedReleases := release.SortReleasesWithMetadata(r)
-		if len(sortedReleases) > 0 {
-			ybSoftwareVersion = sortedReleases[0].GetVersion()
-		} else {
-			return nil, fmt.Errorf("no YugabyteDB version found")
+		ybSoftwareVersion, err = defaultReleaseVersion(r)
+		if err != nil {
+			return nil, err
 		}
 	}
 	logrus.Info("Using YugabyteDB Version: ",
