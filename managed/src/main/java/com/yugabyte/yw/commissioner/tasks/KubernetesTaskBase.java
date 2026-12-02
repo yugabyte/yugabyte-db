@@ -3245,8 +3245,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
               taskDeviceCluster.userIntent.masterK8SNodeResourceSpec;
         }
         // Every release renders the primary cluster's expose service setting.
-        params.universeDetails.getPrimaryCluster().userIntent.enableExposingService =
-            primaryCluster.userIntent.enableExposingService;
+        Cluster paramsPrimaryCluster = params.universeDetails.getPrimaryCluster();
+        paramsPrimaryCluster.userIntent.setExposingServiceState(
+            Util.getSingleProviderUUID(paramsPrimaryCluster),
+            primaryCluster.userIntent.getExposingServiceState(
+                Util.getSingleProviderUUID(primaryCluster)));
         if (useNewTserverDeviceInfo) {
           if (isReadOnlyCluster) {
             params.universeDetails.getReadOnlyClusters().get(0).userIntent.deviceInfo =

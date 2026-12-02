@@ -1404,24 +1404,25 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         });
   }
 
-  // A K8s edit that adds a provider sends nodes in an AZ of that provider. The current intent has
-  // no spec for it, so the instance type check must not run on them (it would throw an NPE).
+  // A K8s cluster has a single provider. An edit that replaces it sends nodes in an AZ of the new
+  // provider. The current intent has no spec for it, so the instance type check must not run on
+  // them (it would throw an NPE).
   @Test
-  public void getUpdateOptions_k8sProviderAddedWithNewNodes() {
+  public void getUpdateOptions_k8sProviderReplacedWithNewNodes() {
     Provider k8s1 = ModelFactory.kubernetesProvider(customer, "k8s-1");
     Provider k8s2 = ModelFactory.kubernetesProvider(customer, "k8s-2");
-    Provider k8s3 = ModelFactory.kubernetesProvider(customer, "k8s-3");
-    Universe universe = createMultiSpecUniverse(k8s1, k8s2);
-    Region region3 = Region.create(k8s3, "r3", "Region 3", "default-image");
-    AvailabilityZone az3 = createK8sAZ(region3, "az-3", null);
+    Universe universe = createMultiSpecUniverse(k8s1);
+    Region region2 = Region.create(k8s2, "r2", "Region 2", "default-image");
+    AvailabilityZone az2 = createK8sAZ(region2, "az-2", null);
 
     UniverseDefinitionTaskParams taskParams = editParams(universe);
     Cluster cluster = taskParams.getPrimaryCluster();
-    initSpec(cluster.userIntent, k8s3);
+    cluster.userIntent.providerSpecifications.clear();
+    initSpec(cluster.userIntent, k8s2);
     NodeDetails newNode = new NodeDetails();
     newNode.nodeName = "multi-u-n-new";
     newNode.state = NodeState.ToBeAdded;
-    newNode.azUuid = az3.getUuid();
+    newNode.azUuid = az2.getUuid();
     newNode.placementUuid = cluster.uuid;
     taskParams.nodeDetailsSet.add(newNode);
 

@@ -3252,8 +3252,10 @@ public class OperatorUtils {
           universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion);
       spec.setProviderName(providerName);
       spec.setEnableIPV6(universe.getUniverseDetails().getPrimaryCluster().userIntent.enableIPV6);
+      Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
       spec.setEnableLoadBalancer(
-          universe.getUniverseDetails().getPrimaryCluster().userIntent.enableExposingService
+          primaryCluster.userIntent.getExposingServiceState(
+                  Util.getSingleProviderUUID(primaryCluster))
               == ExposingServiceState.EXPOSED);
       spec.setPaused(universe.getUniverseDetails().universePaused);
       spec.setUseYbdbInbuiltYbc(

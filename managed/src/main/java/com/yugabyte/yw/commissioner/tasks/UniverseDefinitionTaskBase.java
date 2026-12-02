@@ -1893,9 +1893,14 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
             if (primaryCluster == null) { // A read-replica-only edit.
               primaryCluster = universeDetails.getPrimaryCluster();
             }
-            ExposingServiceState exposingService = cluster.userIntent.enableExposingService;
-            if (exposingService != univCluster.userIntent.enableExposingService
-                && exposingService != primaryCluster.userIntent.enableExposingService) {
+            ExposingServiceState exposingService =
+                cluster.userIntent.getExposingServiceState(Util.getSingleProviderUUID(cluster));
+            if (exposingService
+                    != univCluster.userIntent.getExposingServiceState(
+                        Util.getSingleProviderUUID(univCluster))
+                && exposingService
+                    != primaryCluster.userIntent.getExposingServiceState(
+                        Util.getSingleProviderUUID(primaryCluster))) {
               throw new IllegalArgumentException(
                   "Readonly cluster's expose service setting follows the primary cluster and"
                       + " can't be changed on its own.");

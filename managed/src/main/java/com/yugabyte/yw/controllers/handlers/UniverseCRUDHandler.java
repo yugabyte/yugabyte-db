@@ -362,6 +362,8 @@ public class UniverseCRUDHandler {
         result.updateOptions.add(UniverseDefinitionTaskParams.UpdateOptions.GFLAGS_UPGRADE);
       }
     }
+    // Note, that kubernetes spec update is not included here (although it looks like it should be)
+    // because it resulted in UPDATE option from the beginning.
     result.hasResizeChanges =
         ResizeNodeParams.hasResizeChanges(
             currentCluster.userIntent,
@@ -486,8 +488,11 @@ public class UniverseCRUDHandler {
   }
 
   /**
-   * Runs {@code isChanged} on the cluster's single k8s provider. Returns false for non-k8s
-   * clusters and when the provider itself changes, which is reported and rejected separately.
+   * Runs {@code isChanged} on the cluster's single k8s provider. Returns false for non-k8s clusters
+   * and when the provider itself changes, which is reported and rejected separately.
+   *
+   * <p>A k8s cluster has a single provider. Nothing validates this explicitly, but the k8s tasks
+   * rely on it through {@link Util#getSingleProviderUUID}.
    */
   private static boolean isKubernetesPropertyUpdate(
       Cluster cluster, Cluster currentCluster, Predicate<UUID> isChanged) {
@@ -521,12 +526,17 @@ public class UniverseCRUDHandler {
 
   private static boolean isKubernetesExposingServiceUpdate(
       Cluster cluster, Cluster currentCluster) {
+    // Although exposingServiceState can be set for non-k8s clusters, only k8s tasks utilize it
+    // So restricting the check to k8s type only.
     return isKubernetesPropertyUpdate(
         cluster,
         currentCluster,
         providerUUID ->
             currentCluster.userIntent.getExposingServiceState(providerUUID)
-                != cluster.userIntent.getExposingServiceState(providerUUID));
+                    != cluster.userIntent.getExposingServiceState(providerUUID)
+                // A client may change the flat value even when provider specs are set.
+                || currentCluster.userIntent.enableExposingService
+                    != cluster.userIntent.enableExposingService);
   }
 
   private static boolean isSameInstanceTypes(
@@ -1016,10 +1026,10 @@ public class UniverseCRUDHandler {
     }
 
     // Check if for a new create, no value is set, we explicitly set it to UNEXPOSED.
-    if (c.userIntent.enableExposingService
+    if (c.userIntent.getExposingServiceState(provider.getUuid())
         == UniverseDefinitionTaskParams.ExposingServiceState.NONE) {
-      c.userIntent.enableExposingService =
-          UniverseDefinitionTaskParams.ExposingServiceState.UNEXPOSED;
+      c.userIntent.setExposingServiceState(
+          provider.getUuid(), UniverseDefinitionTaskParams.ExposingServiceState.UNEXPOSED);
     }
 
     // Note: volume/userIntentOverrides handling for Kubernetes is intentionally NOT done here.

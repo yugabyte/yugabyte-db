@@ -934,7 +934,8 @@ public abstract class KubernetesManager {
     UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
     UniverseDefinitionTaskParams.Cluster primary = universeDetails.getPrimaryCluster();
     // If no service is exposed, fail early.
-    if (primary.userIntent.enableExposingService == ExposingServiceState.UNEXPOSED) {
+    if (primary.userIntent.getExposingServiceState(Util.getSingleProviderUUID(primary))
+        == ExposingServiceState.UNEXPOSED) {
       return null;
     }
     Provider provider = Util.getSingleProvider(primary);

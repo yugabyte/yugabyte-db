@@ -1728,7 +1728,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // If the value is anything else, that means the loadbalancer service by
     // default needed to be exposed.
     // NOTE: Will still be overriden from the provider level overrides.
-    if (primaryClusterIntent.enableExposingService == ExposingServiceState.UNEXPOSED) {
+    if (primaryClusterIntent.getExposingServiceState(
+            Util.getSingleProviderUUID(primaryClusterIntent))
+        == ExposingServiceState.UNEXPOSED) {
       overrides.put("enableLoadBalancer", false);
     } else {
       // Even though the helm chart default is true, doing this from platform

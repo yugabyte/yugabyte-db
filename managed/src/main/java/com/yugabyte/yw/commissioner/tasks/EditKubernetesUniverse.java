@@ -334,14 +334,18 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
               : (CollectionUtils.isNotEmpty(universe.getUniverseDetails().getReadOnlyClusters())
                   ? universe.getUniverseDetails().getReadOnlyClusters().get(0)
                   : null);
+      Cluster taskPrimaryCluster = taskParams().getPrimaryCluster();
       ExposingServiceState exposingService =
-          taskParams().getPrimaryCluster().userIntent.enableExposingService;
-      boolean asyncExposingServiceChanged =
-          asyncCluster != null
-              && universeDetails.getClusterByUuid(asyncCluster.uuid)
-                      .userIntent
-                      .enableExposingService
-                  != exposingService;
+          taskPrimaryCluster.userIntent.getExposingServiceState(
+              Util.getSingleProviderUUID(taskPrimaryCluster));
+      boolean asyncExposingServiceChanged = false;
+      if (asyncCluster != null) {
+        Cluster curAsyncCluster = universeDetails.getClusterByUuid(asyncCluster.uuid);
+        asyncExposingServiceChanged =
+            curAsyncCluster.userIntent.getExposingServiceState(
+                    Util.getSingleProviderUUID(curAsyncCluster))
+                != exposingService;
+      }
       if (taskParamsAsyncCluster != null
           || (asyncCluster != null && (mastersAddrChanged || asyncExposingServiceChanged))) {
         // The client does not have to pass the read cluster either, but the tasks that update
@@ -358,7 +362,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
                         asyncCluster.clusterType);
         if (asyncExposingServiceChanged) {
           taskAsyncCluster.userIntent = taskAsyncCluster.userIntent.clone();
-          taskAsyncCluster.userIntent.enableExposingService = exposingService;
+          taskAsyncCluster.userIntent.setExposingServiceState(
+              Util.getSingleProviderUUID(taskAsyncCluster), exposingService);
         }
         // Use new master addresses for editing read cluster.
         editCluster(
@@ -1137,7 +1142,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           fullMoveMasterAZs,
           fullMoveTserverAZs,
           true /* includeUniverseNodes */);
-    } else if (primaryCluster.userIntent.enableExposingService != curIntent.enableExposingService) {
+    } else if (primaryCluster.userIntent.getExposingServiceState(
+            Util.getSingleProviderUUID(primaryCluster))
+        != curIntent.getExposingServiceState(Util.getSingleProviderUUID(curCluster))) {
       // Every release renders the primary cluster's expose service setting. This creates or
       // deletes the LoadBalancer services without restarting pods.
       upgradePodsNonRestart(

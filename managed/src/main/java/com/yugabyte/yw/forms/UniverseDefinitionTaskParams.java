@@ -1922,20 +1922,16 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
           u -> u.tserverK8SNodeResourceSpec);
     }
 
-    public K8SNodeResourceSpec getMasterK8SNodeResourceSpec(UUID providerUUID) {
-      return getProviderSpecProperty(
-          providerUUID,
-          spec -> {
-            HierarchicalNodesSpec.NodeSpec masterSpec =
-                spec.getNodesSpecs().getNodesSpec().getMasterSpecification();
-            return masterSpec != null ? masterSpec.getK8SNodeResourceSpec() : null;
-          },
-          u -> u.masterK8SNodeResourceSpec);
-    }
-
     public ExposingServiceState getExposingServiceState(UUID providerUUID) {
       return getProviderSpecProperty(
           providerUUID, spec -> spec.exposingServiceState, u -> u.enableExposingService);
+    }
+
+    public void setExposingServiceState(UUID providerUUID, ExposingServiceState state) {
+      setProviderSpecProperty(
+          providerUUID,
+          pc -> pc.exposingServiceState = state,
+          u -> u.enableExposingService = state);
     }
 
     public String getAwsInstanceProfileForProvider(UUID providerUUID) {
