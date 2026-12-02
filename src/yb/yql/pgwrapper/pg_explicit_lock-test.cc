@@ -68,6 +68,9 @@ Result<std::optional<uint32_t>> GetLockRowsMaxReadAhead(const JsonValue& object)
   return GetMaxReadAhead(object, "LockRows");
 }
 
+using TableRows = std::pair<std::string_view, std::initializer_list<int32_t>>;
+using TableRowsList = std::initializer_list<TableRows>;
+
 } // namespace
 
 class PgExplicitLockTest : public PgMiniTestBase {
@@ -388,11 +391,9 @@ TEST_F_EX(PgExplicitLockTest, BatchedSkipLockedJoinLockOrder, PgSkipLockedOptimi
         batching ? SetExplicitRowLockMaxReadAhead(conn, 5) : DisableExplicitRowLockReadAhead(conn));
     RETURN_NOT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
     RETURN_NOT_OK(aux_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-    using TableRows = std::pair<std::string_view, std::initializer_list<int32_t>>;
-    for (const auto& trow : std::initializer_list<TableRows>{{"p1"sv, {1, 3, 5}},
-                                                             {"p2"sv, {2, 4, 8}},
-                                                             {"p3"sv, {3, 6, 9}}}) {
-      const auto& [table_name, rows] = trow;
+    for (const auto& [table_name, rows] : TableRowsList{{"p1", {1, 3, 5}},
+                                                        {"p2", {2, 4, 8}},
+                                                        {"p3", {3, 6, 9}}}) {
       VERIFY_RESULT(aux_conn.FetchRows<int32_t>(Format(
           "SELECT k FROM $0 WHERE k = ANY(ARRAY$1) FOR UPDATE",
           table_name, CollectionToString(rows))));
@@ -406,15 +407,14 @@ TEST_F_EX(PgExplicitLockTest, BatchedSkipLockedJoinLockOrder, PgSkipLockedOptimi
 
     // Check non-locked rows in all the tables
     RETURN_NOT_OK(DisableExplicitRowLockReadAhead(aux_conn));
-    for (const auto& trow : std::initializer_list<TableRows>{{"p1"sv, {1, 3, 5}},
-                                                             {"p2"sv, {1, 2, 3, 4, 5, 8}},
-                                                             {"p3"sv, {1, 2, 3, 4, 5, 6, 8, 9}},
-                                                             {"t"sv,  {}}}) {
-      const auto& [table_name, expected_rows] = trow;
-      const auto rows = VERIFY_RESULT(aux_conn.FetchRows<int32_t>(Format(
+    for (const auto& [table_name, rows] : TableRowsList{{"p1", {1, 3, 5}},
+                                                        {"p2", {1, 2, 3, 4, 5, 8}},
+                                                        {"p3", {1, 2, 3, 4, 5, 6, 8, 9}},
+                                                        {"t",  {}}}) {
+      const auto free_rows = VERIFY_RESULT(aux_conn.FetchRows<int32_t>(Format(
           "SELECT k FROM $0 FOR UPDATE SKIP LOCKED", table_name)));
       SCHECK_EQ(
-          rows, (decltype(rows){expected_rows}),
+          free_rows, decltype(free_rows){rows},
           IllegalState, Format("Unexpected rows in table $0", table_name));
     }
     return conn.CommitTransaction();
@@ -503,22 +503,46 @@ TEST_F_EX(PgExplicitLockTest, SkipLockedBatchingApplicability, PgExplicitLockTes
   ASSERT_EQ(read_ahead_sub, std::nullopt);
 }
 
-// The test checks skip locked batching works as expected (with no error) in case of presence
-// multiple different lock modes.
+// The test checks skip locked batching works as expected (no errors and expected rows are locked)
+// in case multiple lock modes in same query.
 TEST_F_EX(PgExplicitLockTest, BatchedSkipLockedMultipleLockModes, PgSkipLockedOptimizationTest) {
   auto conn = ASSERT_RESULT(Connect());
+  auto aux_conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute(
-      "CREATE TABLE t1(k INT);" \
-      "CREATE TABLE t2(k INT);" \
-      "CREATE TABLE t3(k INT);" \
-      "INSERT INTO t1 SELECT s FROM generate_series(1, 10) AS s;" \
-      "INSERT INTO t2 SELECT s FROM generate_series(1, 10) AS s;" \
-      "INSERT INTO t3 SELECT s FROM generate_series(1, 10) AS s"));
+      "CREATE TABLE t1(k INT, PRIMARY KEY(k ASC));" \
+      "CREATE TABLE t2(k INT, PRIMARY KEY(k ASC));" \
+      "CREATE TABLE t3(k INT, PRIMARY KEY(k ASC));" \
+      "INSERT INTO t1 SELECT s FROM generate_series(1, 9) AS s;" \
+      "INSERT INTO t2 SELECT s FROM generate_series(1, 9) AS s;" \
+      "INSERT INTO t3 SELECT s FROM generate_series(1, 9) AS s"));
+
+  ASSERT_OK(DisableExplicitRowLockReadAhead(aux_conn));
+  ASSERT_OK(aux_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  for (const auto& [table_name, rows] : TableRowsList{{"t1", {1, 3, 5}},
+                                                      {"t2", {2, 4, 8}},
+                                                      {"t3", {3, 6, 9}}}) {
+    auto result = ASSERT_RESULT(aux_conn.FetchRows<int32_t>(Format(
+        "SELECT k FROM $0 WHERE k = ANY(ARRAY$1) ORDER BY k FOR UPDATE",
+        table_name, CollectionToString(rows))));
+    ASSERT_EQ(result, decltype(result){rows});
+  }
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   ASSERT_OK(SetExplicitRowLockMaxReadAhead(conn, 4));
   const auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t, int32_t>(
       "SELECT * FROM t1 JOIN t2 ON (t1.k = t2.k) JOIN t3 ON (t1.k = t3.k) " \
-      "FOR UPDATE OF t1 SKIP LOCKED FOR SHARE OF t2 SKIP LOCKED FOR KEY SHARE OF t3")));
-  ASSERT_EQ(rows.size(), 10);
+      "FOR UPDATE OF t1 SKIP LOCKED FOR SHARE OF t2 SKIP LOCKED FOR KEY SHARE OF t3 SKIP LOCKED")));
+  ASSERT_EQ(rows, (decltype(rows){{7, 7, 7}}));
+  ASSERT_OK(aux_conn.CommitTransaction());
+
+  // Check non-locked rows in all the tables
+  for (const auto& [table_name, rows] : TableRowsList{{"t1", {1, 3, 5}},
+                                                      {"t2", {1, 2, 3, 4, 5, 8}},
+                                                      {"t3", {1, 2, 3, 4, 5, 6, 8, 9}}}) {
+    const auto free_rows = ASSERT_RESULT(aux_conn.FetchRows<int32_t>(Format(
+        "SELECT k FROM $0 ORDER BY k FOR UPDATE SKIP LOCKED", table_name)));
+    ASSERT_EQ(free_rows, decltype(free_rows){rows}) << "Unexpected rows in " << table_name;
+  }
+  ASSERT_OK(conn.CommitTransaction());
 }
 
 } // namespace yb::pgwrapper
