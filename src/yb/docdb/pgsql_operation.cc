@@ -1353,12 +1353,14 @@ class PgsqlWriteOperation::RowPackContext {
 
 PgsqlWriteOperation::PgsqlWriteOperation(
     std::reference_wrapper<const PgsqlWriteRequestMsg> request, DocReadContextPtr doc_read_context,
-    const TransactionOperationContext& txn_op_context, rpc::Sidecars* sidecars)
+    const TransactionOperationContext& txn_op_context, rpc::Sidecars* sidecars,
+    bool skip_unique_index_checks)
     : DocOperationBase(request),
       doc_read_context_(std::move(doc_read_context)),
       txn_op_context_(txn_op_context),
       sidecars_(sidecars),
-      ysql_skip_row_lock_for_update_(FLAGS_ysql_skip_row_lock_for_update) {}
+      ysql_skip_row_lock_for_update_(FLAGS_ysql_skip_row_lock_for_update),
+      skip_unique_index_checks_(skip_unique_index_checks) {}
 
 Status PgsqlWriteOperation::Init(PgsqlResponseMsg* response) {
   // Initialize operation inputs.
@@ -1404,6 +1406,11 @@ void PgsqlWriteOperation::ClearResponse() {
 
 // Check if a duplicate value is inserted into a unique index.
 Result<bool> PgsqlWriteOperation::HasDuplicateUniqueIndexValue(const DocOperationApplyData& data) {
+  if (skip_unique_index_checks_) {
+    VLOG(3) << "Skipping uniqueness checks for a backfill write owned by the active ordering "
+               "generation, doc_key: " << doc_key_;
+    return false;
+  }
   VLOG(3) << "Looking for collisions in\n" << DocDBDebugDumpToStr(data);
   // We need to check backwards only for backfilled entries.
   bool ret =

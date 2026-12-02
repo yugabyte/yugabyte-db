@@ -219,6 +219,11 @@ message IndexBackfillOrderingGenerationOpPB {
   // Copied into the persisted record on activation; see IndexBackfillOrderingGenerationPB.
   optional fixed64 retention_barrier_ht = 3;
   optional uint32 write_id_floor_version = 4;
+
+  // The backfill job's read time, also used as the fixed hybrid time of its backfill writes.
+  // The index tablet derives whether a backfill batch belongs to this generation by matching
+  // the batch's external hybrid time to this value.
+  optional fixed64 backfill_read_ht = 5;
 }
 
 message SplitTabletRequestPB {

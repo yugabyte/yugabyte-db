@@ -499,9 +499,13 @@ Status CheckWriteFence(const consensus::LWReplicateMsg& msg) {
 // the reserved kMaxWriteId sentinel. Marked writes are only legal under an active ordering
 // generation -- it records the backfill's ordering state (base, retention barrier, floor
 // version) for verification, so a marked write with no generation would store versions nothing
-// tracks or releases; the master activates the generation on every index tablet before
-// launching SKIP_ALL chunks, so this is reachable only by misrouted or stale requests (a chunk
-// retry arriving after the job released). The index must also be strictly above the generation
+// tracks or releases. WriteQuery marks a batch only after deriving ownership from the applied
+// generation, so the no-generation case is a replay of a foreign sequence or a batch that raced
+// the release: prepared while the generation was active, appended after the release op applied.
+// The race also runs the other way -- a marked batch appended just before the release applies
+// lands after it -- and both outcomes are safe: the batch is one of the job's own chunks at the
+// job's read time, and backfill output is deterministic per key, so it repeats versions already
+// written rather than introducing new ones. The index must also be strictly above the generation
 // base (the activation op's own index): an index at or below it cannot belong to this generation
 // and indicates misrouting or replay of a foreign sequence. Judged here, per round, so the
 // rejection fails only this write and never the foreground writes the Preparer batched with it;

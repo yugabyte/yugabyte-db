@@ -1494,6 +1494,101 @@ class PgIndexBackfillSkipAllRaftOrdering : public PgIndexBackfillTest {
 
 INSTANTIATE_TEST_CASE_P(, PgIndexBackfillSkipAllRaftOrdering, ::testing::Bool());
 
+// A clean SKIP_ALL build over multiple source tablets funneling into one index tablet: the
+// index is usable afterwards, index reads return correct results, and foreground uniqueness
+// enforcement still rejects duplicates through the completed index.
+TEST_P(PgIndexBackfillSkipAllRaftOrdering, UniqueIndexBackfillAndForegroundCheck) {
+  constexpr auto kNumRows = 800;
+  constexpr auto kNumSourceTablets = 8;
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE $0 (a int, b int, PRIMARY KEY (a ASC)) $1", kTableName,
+      GenerateSplitClause(kNumRows, kNumSourceTablets)));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT g, g FROM generate_series(1, $1) g", kTableName, kNumRows));
+
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE UNIQUE INDEX $0 ON $1 (b HASH) SPLIT INTO 1 TABLETS", kIndexName, kTableName));
+  ASSERT_OK(CheckIndexConsistency(kIndexName));
+  ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(
+      kNumRows / 2,
+      ASSERT_RESULT(conn_->FetchRow<int32_t>(
+          Format("SELECT a FROM $0 WHERE b = $1", kTableName, kNumRows / 2))));
+
+  const auto status = conn_->ExecuteFormat(
+      "INSERT INTO $0 VALUES ($1, 1)", kTableName, kNumRows + 1);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.message().ToBuffer(), "duplicate key");
+}
+
+// The master-side job mode never travels with the write. The index tablet derives SKIP_ALL from
+// the active generation whose table and backfill read time match this batch: pre-existing
+// duplicates therefore pass the backfill at this layer (verification lands later), while a
+// foreground duplicate through the completed index is still rejected.
+TEST_P(PgIndexBackfillSkipAllRaftOrdering, ActiveGenerationDerivesSkipAllWriteMode) {
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (a int PRIMARY KEY, b int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 1), (2, 1)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE UNIQUE INDEX $0 ON $1 (b HASH) SPLIT INTO 1 TABLETS", kIndexName, kTableName));
+
+  const auto status = conn_->ExecuteFormat("INSERT INTO $0 VALUES (3, 1)", kTableName);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.message().ToBuffer(), "duplicate");
+}
+
+class PgIndexBackfillGenerationReadTimeMismatch : public PgIndexBackfillSkipAllRaftOrdering {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgIndexBackfillSkipAllRaftOrdering::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back(
+        "--TEST_index_backfill_generation_read_ht_delta_usec=1");
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(, PgIndexBackfillGenerationReadTimeMismatch, ::testing::Bool());
+
+// A generation for another read time does not own this batch. It remains unmarked and runs the
+// existing forward/backward uniqueness checks, so the duplicate fails the build.
+TEST_P(PgIndexBackfillGenerationReadTimeMismatch, DifferentReadTimeFallsBackToCheckAll) {
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (a int PRIMARY KEY, b int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 1), (2, 1)", kTableName));
+
+  const auto status = conn_->ExecuteFormat(
+      "CREATE UNIQUE INDEX $0 ON $1 (b HASH) SPLIT INTO 1 TABLETS", kIndexName, kTableName);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.message().ToBuffer(), "duplicate");
+}
+
+class PgIndexBackfillRaftOrderingActivation : public PgIndexBackfillSkipAllRaftOrdering {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgIndexBackfillSkipAllRaftOrdering::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(
+        "--TEST_log_backfill_write_id_validation=true");
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(, PgIndexBackfillRaftOrderingActivation, ::testing::Bool());
+
+// The marked path is actually exercised, not just tolerated: a generation-owned backfill write
+// must reach TabletPeer::CheckReplicateAllowed with the marker set. Guards against the derivation
+// silently degrading to unmarked fixed-hybrid-time writes, which index reads alone would not
+// detect.
+TEST_P(PgIndexBackfillRaftOrderingActivation, MarkerReachesRaftIndexValidation) {
+  std::vector<ExternalDaemon*> tserver_daemons;
+  for (auto* tserver : cluster_->tserver_daemons()) {
+    tserver_daemons.push_back(tserver);
+  }
+  LogWaiter log_waiter(
+      tserver_daemons, "TEST: validating marked backfill write with Raft OpId");
+
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (a int PRIMARY KEY, b int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE UNIQUE INDEX $0 ON $1 (b HASH) SPLIT INTO 1 TABLETS", kIndexName, kTableName));
+  ASSERT_OK(log_waiter.WaitFor(MonoDelta::FromSeconds(30) * kTimeMultiplier));
+}
+
 // The master activates the ordering generation on the index tablets before launching backfill
 // chunks and releases it in the terminal funnel -- both observable as replicated
 // ChangeMetadataOperations applying on the tservers.

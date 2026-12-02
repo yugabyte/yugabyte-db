@@ -3788,12 +3788,14 @@ Status Tablet::MarkNonConcurrentIndexDone(
 
 Status Tablet::UpdateIndexBackfillOrderingGeneration(
     const OpId& op_id, const TableId& table_id, ActivateGeneration activate,
-    HybridTime retention_barrier_ht, uint32_t write_id_floor_version) {
+    HybridTime retention_barrier_ht, HybridTime backfill_read_ht,
+    uint32_t write_id_floor_version) {
   LOG_WITH_PREFIX(INFO) << (activate ? "Activating" : "Releasing")
                         << " index-backfill ordering generation for table " << table_id
                         << " at " << op_id;
   RETURN_NOT_OK(metadata_->ApplyIndexBackfillOrderingGenerationOp(
-      op_id, table_id, activate, retention_barrier_ht, write_id_floor_version));
+      op_id, table_id, activate, retention_barrier_ht, backfill_read_ht,
+      write_id_floor_version));
   return metadata_->Flush();
 }
 

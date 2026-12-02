@@ -708,6 +708,34 @@ Result<bool> WriteQuery::PgsqlPrepareExecute() {
   // Colocated via DB/tablegroup/syscatalog.
   bool colocated = metadata.colocated() || tablet->is_sys_catalog();
 
+  // The marker (KeyValueWriteBatchPB::use_raft_index_for_write_id) is the tablet's to set, from
+  // the derivation below, and the append-time check treats it as proof that this tablet skipped
+  // the uniqueness checks under its generation. A PGSQL batch that arrives already marked would
+  // be checked yet stored in the marked write-ID domain; refuse it instead.
+  SCHECK(
+      !request().write_batch().use_raft_index_for_write_id(), InvalidArgument,
+      "PGSQL write batches cannot request Raft-index write IDs");
+
+  generation_owned_unique_index_backfill_ = false;
+  if (std::any_of(
+          pgsql_write_batch.begin(), pgsql_write_batch.end(),
+          [](const auto& req) { return req.is_backfill(); })) {
+    const auto generation = metadata.index_backfill_ordering_generation();
+    generation_owned_unique_index_backfill_ =
+        generation.active && generation.backfill_read_ht.is_valid() &&
+        request().has_external_hybrid_time() &&
+        HybridTime(request().external_hybrid_time()) == generation.backfill_read_ht &&
+        !request().write_batch().has_transaction() &&
+        client_request_->write_batch().write_pairs().empty() &&
+        std::all_of(
+            pgsql_write_batch.begin(), pgsql_write_batch.end(),
+            [&generation](const auto& req) {
+              return req.is_backfill() &&
+                     req.stmt_type() == PgsqlWriteRequestPB::PGSQL_INSERT &&
+                     req.table_id() == generation.table_id;
+            });
+  }
+
   for (const auto& req : pgsql_write_batch) {
     auto* resp = response_->add_pgsql_response_batch();
     // Table-level tombstones should not be requested for non-colocated tables.
@@ -730,7 +758,8 @@ Result<bool> WriteQuery::PgsqlPrepareExecute() {
         req,
         table_info->doc_read_context,
         txn_op_ctx,
-        rpc_context_ ? &rpc_context_->sidecars() : nullptr);
+        rpc_context_ ? &rpc_context_->sidecars() : nullptr,
+        generation_owned_unique_index_backfill_);
     RETURN_NOT_OK(write_op->Init(resp));
     doc_ops_.emplace_back(std::move(write_op));
   }
@@ -1691,6 +1720,10 @@ void WriteQuery::PgsqlExecuteDone(const Status& status) {
   if (!status.ok() || read_restart_data_.is_valid() || schema_version_mismatch_) {
     StartSynchronization(std::move(self_), status);
     return;
+  }
+
+  if (generation_owned_unique_index_backfill_) {
+    request().mutable_write_batch()->set_use_raft_index_for_write_id(true);
   }
 
   for (auto& doc_op : doc_ops_) {
