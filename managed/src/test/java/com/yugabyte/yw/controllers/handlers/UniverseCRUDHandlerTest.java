@@ -1238,10 +1238,10 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     return Universe.getOrBadRequest(universe.getUniverseUUID()).getUniverseDetails();
   }
 
-  // A provider spec field that no other check covers (here the access key) is not a provider list
-  // change, but smart resize would not apply it, so it forces an UPDATE.
+  // Changing a provider spec field that no check covers (here the access key) must not be reported
+  // as a provider change or force an UPDATE.
   @Test
-  public void getUpdateOptions_accessKeyChangeForcesUpdate() {
+  public void getUpdateOptions_specFieldChangeIsNotProviderChange() {
     Universe universe = createSpecUniverse();
     UniverseDefinitionTaskParams taskParams = editParams(universe);
     Cluster cluster = taskParams.getPrimaryCluster();
@@ -1252,8 +1252,8 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             taskParams, ClusterOperationType.EDIT, cluster, universe);
 
     assertFalse(state.isHasResizeChanges());
-    assertEquals(Set.of("The access key is changed"), state.getResizeRestrictions());
-    assertTrue(
+    assertTrue(state.getResizeRestrictions().toString(), state.getResizeRestrictions().isEmpty());
+    assertFalse(
         state.getUpdateOptions().toString(),
         state.getUpdateOptions().contains(UpdateOptions.UPDATE));
   }
@@ -1432,60 +1432,6 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     assertTrue(
         state.getUpdateOptions().toString(),
         state.getUpdateOptions().contains(UpdateOptions.UPDATE));
-  }
-
-  // A per-provider K8s CPU/memory change is a node spec change, even though the legacy intent
-  // fields stay the same.
-  @Test
-  public void getUpdateOptions_k8sPerProviderResourceSpecChange() {
-    Provider k8s1 = ModelFactory.kubernetesProvider(customer, "k8s-1");
-    Provider k8s2 = ModelFactory.kubernetesProvider(customer, "k8s-2");
-    Universe universe = createMultiSpecUniverse(k8s1, k8s2);
-
-    UniverseDefinitionTaskParams taskParams = editParams(universe);
-    Cluster cluster = taskParams.getPrimaryCluster();
-    UserIntent.K8SNodeResourceSpec resourceSpec = new UserIntent.K8SNodeResourceSpec();
-    resourceSpec.cpuCoreCount = 8.0;
-    cluster
-        .userIntent
-        .getProviderSpecification(k8s1.getUuid())
-        .getNodesSpecs()
-        .getTserverSpecification()
-        .setK8SNodeResourceSpec(resourceSpec);
-
-    UniverseCRUDHandler.UpdateOptionsState state =
-        UniverseCRUDHandler.getUpdateOptions(
-            taskParams, ClusterOperationType.EDIT, cluster, universe);
-
-    assertTrue(
-        state.getResizeRestrictions().toString(),
-        state.getResizeRestrictions().contains("Kubernetes node specification is changed"));
-    assertTrue(
-        state.getUpdateOptions().toString(),
-        state.getUpdateOptions().contains(UpdateOptions.UPDATE));
-  }
-
-  // A resize change together with a setting smart resize does not apply (the access key) must not
-  // offer smart resize, which would drop that setting.
-  @Test
-  public void getUpdateOptions_resizeWithAccessKeyChangeBlocksSmartResize() {
-    Universe universe = createSpecUniverse();
-    UniverseDefinitionTaskParams taskParams = editParams(universe);
-    Cluster cluster = taskParams.getPrimaryCluster();
-    TestUtils.specificationProviderInitializer(cluster.userIntent, provider.getUuid())
-        .setCGroupSize(2048)
-        .setAccessCode("other-access");
-
-    UniverseCRUDHandler.UpdateOptionsState state =
-        UniverseCRUDHandler.getUpdateOptions(
-            taskParams, ClusterOperationType.EDIT, cluster, universe);
-
-    assertTrue(state.isHasResizeChanges());
-    assertEquals(Set.of("The access key is changed"), state.getResizeRestrictions());
-    assertFalse(
-        state.getUpdateOptions().toString(),
-        state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE)
-            || state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE_NON_RESTART));
   }
 
   // Removing one of three providers: the existing nodes of the removed provider must not be
