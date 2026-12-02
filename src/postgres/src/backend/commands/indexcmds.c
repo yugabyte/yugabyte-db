@@ -1348,21 +1348,23 @@ DefineIndex(ParseState *pstate,
 					 errmsg("TABLESPACE is not supported for indexes on colocated tables.")));
 
 		/*
-		 * YB: Check permissions for tablegroup. To create an index within a
-		 * tablegroup, a user must either be a superuser, the owner of the
-		 * tablegroup, or have create perms on it. Skip the check in a colocated
-		 * database because any user can create tables in an implicit
-		 * tablegroup. Skip the check during binary upgrade because ACLs have
-		 * not yet been restored, and CREATE INDEX, unlike CREATE TABLE, is
-		 * normally run as the table owner due to CVE-2022-1552. (See upstream
-		 * PG commit a117cebd638dd02e5c2e791c25e43745f233111b for details.)
+		 * YB: Check permissions for tablegroup. To create an index within a tablegroup, the
+		 * user running the command must be a superuser, a member of yb_db_admin, the owner
+		 * of the tablegroup, or have create perms on it. Like the tablespace check above,
+		 * this checks root_save_userid: due to CVE-2022-1552, the current user here is the
+		 * table owner. (See upstream PG commit a117cebd638dd02e5c2e791c25e43745f233111b for
+		 * details.) Unlike that check, this one does not depend on check_rights: callers
+		 * such as ATTACH PARTITION pass false while adding a new index to the tablegroup.
+		 * Skip the check in a colocated database because any user can create tables in an
+		 * implicit tablegroup. Skip the check during binary upgrade because ACLs have not
+		 * yet been restored.
 		 */
 		if (!MyDatabaseColocated && !IsBinaryUpgrade &&
-			OidIsValid(tablegroupId) && !pg_tablegroup_ownercheck(tablegroupId, GetUserId()))
+			OidIsValid(tablegroupId) && !pg_tablegroup_ownercheck(tablegroupId, root_save_userid))
 		{
 			AclResult	aclresult;
 
-			aclresult = pg_tablegroup_aclcheck(tablegroupId, GetUserId(), ACL_CREATE);
+			aclresult = pg_tablegroup_aclcheck(tablegroupId, root_save_userid, ACL_CREATE);
 			if (aclresult != ACLCHECK_OK)
 				aclcheck_error(aclresult, OBJECT_YBTABLEGROUP,
 							   get_tablegroup_name(tablegroupId));
