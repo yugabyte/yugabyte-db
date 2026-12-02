@@ -47,6 +47,7 @@ import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.region.KubernetesRegionInfo;
 import java.lang.reflect.Field;
@@ -998,8 +999,6 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
 
   /*--- Tests for haveSameProviderIds ---*/
 
-  private static final String PROVIDER_SPECS_CHANGED = "The list of providers is changed";
-
   private Cluster legacyProviderCluster(UUID providerUUID) {
     UserIntent userIntent = testIntent();
     userIntent.provider = providerUUID.toString();
@@ -1104,8 +1103,6 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
 
   /*--- Tests for getUpdateOptions ---*/
 
-  private static final String TAGS_CHANGED = "There are changes in tags";
-
   // Universe whose primary cluster uses a provider specification (multicloud-style intent).
   private Universe createSpecUniverse() {
     Universe universe = ModelFactory.createFromConfig(provider, "spec-u", "r1-az1-3-3");
@@ -1129,10 +1126,10 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     return Universe.getOrBadRequest(universe.getUniverseUUID()).getUniverseDetails();
   }
 
-  // Changing a provider spec field that no other check covers (here the access key) must not be
-  // reported as a provider change or force an UPDATE.
+  // A provider spec field that no other check covers (here the access key) is not a provider list
+  // change, but smart resize would not apply it, so it forces an UPDATE.
   @Test
-  public void getUpdateOptions_specFieldChangeIsNotProviderChange() {
+  public void getUpdateOptions_accessKeyChangeForcesUpdate() {
     Universe universe = createSpecUniverse();
     UniverseDefinitionTaskParams taskParams = editParams(universe);
     Cluster cluster = taskParams.getPrimaryCluster();
@@ -1143,10 +1140,8 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             taskParams, ClusterOperationType.EDIT, cluster, universe);
 
     assertFalse(state.isHasResizeChanges());
-    assertFalse(
-        state.getResizeRestrictions().toString(),
-        state.getResizeRestrictions().contains(PROVIDER_SPECS_CHANGED));
-    assertFalse(
+    assertEquals(Set.of("The access key is changed"), state.getResizeRestrictions());
+    assertTrue(
         state.getUpdateOptions().toString(),
         state.getUpdateOptions().contains(UpdateOptions.UPDATE));
   }
@@ -1181,7 +1176,7 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             taskParams, ClusterOperationType.EDIT, cluster, universe);
 
     assertFalse(state.isHasResizeChanges());
-    assertEquals(Set.of(TAGS_CHANGED), state.getResizeRestrictions());
+    assertEquals(Set.of("There are changes in tags"), state.getResizeRestrictions());
     assertTrue(
         state.getUpdateOptions().toString(),
         state.getUpdateOptions().contains(UpdateOptions.UPDATE));
@@ -1223,7 +1218,7 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             taskParams, ClusterOperationType.EDIT, cluster, universe);
 
     assertTrue(state.isHasResizeChanges());
-    assertEquals(Set.of(TAGS_CHANGED), state.getResizeRestrictions());
+    assertEquals(Set.of("There are changes in tags"), state.getResizeRestrictions());
     assertFalse(
         state.getUpdateOptions().toString(),
         state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE)
@@ -1277,6 +1272,26 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
             || state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE_NON_RESTART));
   }
 
+  private static void initSpec(UserIntent intent, Provider p) {
+    TestUtils.specificationProviderInitializer(intent, p.getUuid())
+        .setProviderType(p.getCloudCode())
+        .setInstanceType(ApiUtils.UTIL_INST_TYPE)
+        .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
+  }
+
+  // Universe with nodes of the first provider and specs for all the given ones.
+  private Universe createMultiSpecUniverse(Provider... providers) {
+    Universe universe = ModelFactory.createFromConfig(providers[0], "multi-u", "r1-az1-3-3");
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          for (Provider p : providers) {
+            initSpec(intent, p);
+          }
+        });
+  }
+
   // A K8s edit that adds a provider sends nodes in an AZ of that provider. The current intent has
   // no spec for it, so the instance type check must not run on them (it would throw an NPE).
   @Test
@@ -1284,30 +1299,15 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     Provider k8s1 = ModelFactory.kubernetesProvider(customer, "k8s-1");
     Provider k8s2 = ModelFactory.kubernetesProvider(customer, "k8s-2");
     Provider k8s3 = ModelFactory.kubernetesProvider(customer, "k8s-3");
-    Universe universe = ModelFactory.createFromConfig(k8s1, "k8s-u", "r1-az1-3-3");
-    universe =
-        Universe.saveDetails(
-            universe.getUniverseUUID(),
-            u -> {
-              UserIntent intent = u.getUniverseDetails().getPrimaryCluster().userIntent;
-              for (Provider p : List.of(k8s1, k8s2)) {
-                TestUtils.specificationProviderInitializer(intent, p.getUuid())
-                    .setProviderType(Common.CloudType.kubernetes)
-                    .setInstanceType(ApiUtils.UTIL_INST_TYPE)
-                    .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
-              }
-            });
+    Universe universe = createMultiSpecUniverse(k8s1, k8s2);
     Region region3 = Region.create(k8s3, "r3", "Region 3", "default-image");
     AvailabilityZone az3 = createK8sAZ(region3, "az-3", null);
 
     UniverseDefinitionTaskParams taskParams = editParams(universe);
     Cluster cluster = taskParams.getPrimaryCluster();
-    TestUtils.specificationProviderInitializer(cluster.userIntent, k8s3.getUuid())
-        .setProviderType(Common.CloudType.kubernetes)
-        .setInstanceType(ApiUtils.UTIL_INST_TYPE)
-        .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
+    initSpec(cluster.userIntent, k8s3);
     NodeDetails newNode = new NodeDetails();
-    newNode.nodeName = "k8s-u-n-new";
+    newNode.nodeName = "multi-u-n-new";
     newNode.state = NodeState.ToBeAdded;
     newNode.azUuid = az3.getUuid();
     newNode.placementUuid = cluster.uuid;
@@ -1317,6 +1317,108 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         UniverseCRUDHandler.getUpdateOptions(
             taskParams, ClusterOperationType.EDIT, cluster, universe);
 
+    assertTrue(
+        state.getUpdateOptions().toString(),
+        state.getUpdateOptions().contains(UpdateOptions.UPDATE));
+  }
+
+  // A per-provider K8s CPU/memory change is a node spec change, even though the legacy intent
+  // fields stay the same.
+  @Test
+  public void getUpdateOptions_k8sPerProviderResourceSpecChange() {
+    Provider k8s1 = ModelFactory.kubernetesProvider(customer, "k8s-1");
+    Provider k8s2 = ModelFactory.kubernetesProvider(customer, "k8s-2");
+    Universe universe = createMultiSpecUniverse(k8s1, k8s2);
+
+    UniverseDefinitionTaskParams taskParams = editParams(universe);
+    Cluster cluster = taskParams.getPrimaryCluster();
+    UserIntent.K8SNodeResourceSpec resourceSpec = new UserIntent.K8SNodeResourceSpec();
+    resourceSpec.cpuCoreCount = 8.0;
+    cluster
+        .userIntent
+        .getProviderSpecification(k8s1.getUuid())
+        .getNodesSpecs()
+        .getTserverSpecification()
+        .setK8SNodeResourceSpec(resourceSpec);
+
+    UniverseCRUDHandler.UpdateOptionsState state =
+        UniverseCRUDHandler.getUpdateOptions(
+            taskParams, ClusterOperationType.EDIT, cluster, universe);
+
+    assertTrue(
+        state.getResizeRestrictions().toString(),
+        state.getResizeRestrictions().contains("Kubernetes node specification is changed"));
+    assertTrue(
+        state.getUpdateOptions().toString(),
+        state.getUpdateOptions().contains(UpdateOptions.UPDATE));
+  }
+
+  // A resize change together with a setting smart resize does not apply (the access key) must not
+  // offer smart resize, which would drop that setting.
+  @Test
+  public void getUpdateOptions_resizeWithAccessKeyChangeBlocksSmartResize() {
+    Universe universe = createSpecUniverse();
+    UniverseDefinitionTaskParams taskParams = editParams(universe);
+    Cluster cluster = taskParams.getPrimaryCluster();
+    TestUtils.specificationProviderInitializer(cluster.userIntent, provider.getUuid())
+        .setCGroupSize(2048)
+        .setAccessCode("other-access");
+
+    UniverseCRUDHandler.UpdateOptionsState state =
+        UniverseCRUDHandler.getUpdateOptions(
+            taskParams, ClusterOperationType.EDIT, cluster, universe);
+
+    assertTrue(state.isHasResizeChanges());
+    assertEquals(Set.of("The access key is changed"), state.getResizeRestrictions());
+    assertFalse(
+        state.getUpdateOptions().toString(),
+        state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE)
+            || state.getUpdateOptions().contains(UpdateOptions.SMART_RESIZE_NON_RESTART));
+  }
+
+  // Removing one of three providers: the existing nodes of the removed provider must not be
+  // resolved against the new intent, which has no spec for it.
+  @Test
+  public void getUpdateOptions_providerRemovedFromThree() {
+    Provider p2 = ModelFactory.newProvider(customer, Common.CloudType.aws, "aws-2");
+    Provider p3 = ModelFactory.newProvider(customer, Common.CloudType.aws, "aws-3");
+    Universe universe = createMultiSpecUniverse(provider, p2, p3);
+    // Move one node to an AZ of the provider that gets removed.
+    Region region3 = Region.create(p3, "r3", "Region 3", "default-image");
+    AvailabilityZone az3 = AvailabilityZone.createOrThrow(region3, "az-3", "AZ 3", "subnet-3");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              PlacementInfo.PlacementCloud cloud = new PlacementInfo.PlacementCloud();
+              cloud.uuid = p3.getUuid();
+              cloud.code = p3.getCode();
+              PlacementInfo.PlacementRegion region = new PlacementInfo.PlacementRegion();
+              region.uuid = region3.getUuid();
+              PlacementInfo.PlacementAZ az = new PlacementInfo.PlacementAZ();
+              az.uuid = az3.getUuid();
+              az.numNodesInAZ = 1;
+              region.azList.add(az);
+              cloud.regionList.add(region);
+              u.getUniverseDetails().getPrimaryCluster().placementInfo.cloudList.add(cloud);
+              u.getUniverseDetails().nodeDetailsSet.iterator().next().azUuid = az3.getUuid();
+            });
+
+    UniverseDefinitionTaskParams taskParams = editParams(universe);
+    Cluster cluster = taskParams.getPrimaryCluster();
+    cluster.userIntent.providerSpecifications.removeIf(
+        spec -> spec.getProviderUUID().equals(p3.getUuid()));
+    TestUtils.specificationProviderInitializer(cluster.userIntent, provider.getUuid())
+        .setCGroupSize(2048);
+
+    UniverseCRUDHandler.UpdateOptionsState state =
+        UniverseCRUDHandler.getUpdateOptions(
+            taskParams, ClusterOperationType.EDIT, cluster, universe);
+
+    assertTrue(state.isHasResizeChanges());
+    assertTrue(
+        state.getResizeRestrictions().toString(),
+        state.getResizeRestrictions().contains("The list of providers is changed"));
     assertTrue(
         state.getUpdateOptions().toString(),
         state.getUpdateOptions().contains(UpdateOptions.UPDATE));
