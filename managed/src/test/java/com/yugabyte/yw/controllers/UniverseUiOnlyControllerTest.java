@@ -25,6 +25,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.test.Helpers.contentAsString;
@@ -552,10 +553,136 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     Result result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
     assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
 
-    // Only the default-region (non new UI) path is guarded.
+    // v1 always takes the default-region path; a client cannot select the new UI path.
     topJson.put("newUI", true);
-    result = sendPrimaryCreateConfigureRequest(topJson);
-    assertOk(result);
+    result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+  }
+
+  // The cluster placement has no default region; only the partition placement does.
+  private ObjectNode partitionWithDefaultRegionRequest() {
+    Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    UniverseDefinitionTaskParams taskParams = setupOnPremTestData(6, p, r, List.of(az1));
+    Cluster primaryCluster = taskParams.getPrimaryCluster();
+    primaryCluster.userIntent.universeName = "partitions-default-region";
+    updateUniverseDefinition(taskParams, customer.getId(), primaryCluster.uuid, CREATE);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(primaryCluster.placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(primaryCluster.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    primaryCluster.setPartitions(List.of(partition));
+    return (ObjectNode) Json.toJson(taskParams);
+  }
+
+  @Test
+  public void testConfigurePartitionPlacementWithDefaultRegion() {
+    ObjectNode topJson = partitionWithDefaultRegionRequest();
+    Result result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+  }
+
+  @Test
+  public void testCreatePartitionPlacementWithDefaultRegion() {
+    Provider p = ModelFactory.awsProvider(customer);
+    String accessKeyCode = "someKeyCode";
+    AccessKey.create(p.getUuid(), accessKeyCode, new AccessKey.KeyInfo());
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+    ObjectNode userIntentJson =
+        Json.newObject()
+            .put("universeName", "PartitionsDefaultRegion")
+            .put("instanceType", i.getInstanceTypeCode())
+            .put("replicationFactor", 3)
+            .put("numNodes", 3)
+            .put("provider", p.getUuid().toString())
+            .put("enableYSQL", "false")
+            .put("accessKeyCode", accessKeyCode)
+            .put("ybSoftwareVersion", "0.0.0.1-b1");
+    userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+    userIntentJson.set("deviceInfo", createValidDeviceInfo(Common.CloudType.aws));
+    PlacementInfo placementInfo = placement(p, 2);
+    ObjectNode bodyJson = Json.newObject();
+    setClustersAndNodeDetailsSet(bodyJson, userIntentJson, placementInfo, i.getInstanceTypeCode());
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(3);
+    partition.setPlacement(partitionPlacement);
+    ((ObjectNode) bodyJson.get("clusters").get(0))
+        .set("partitions", Json.toJson(List.of(partition)));
+
+    Result result = assertPlatformException(() -> sendCreateRequest(bodyJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void testUpdatePartitionsWithDefaultRegion() {
+    Provider p = ModelFactory.awsProvider(customer);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    AvailabilityZone.createOrThrow(r, "az-2", "PlacementAZ 2", "subnet-2");
+    AvailabilityZone.createOrThrow(r, "az-3", "PlacementAZ 3", "subnet-3");
+    PlacementInfo placementInfo = placement(p);
+    Universe u =
+        createUniverse(
+            "Test Universe", UUID.randomUUID(), customer.getId(), CloudType.aws, placementInfo);
+    InstanceType i =
+        InstanceType.upsert(
+            p.getUuid(), "c3.xlarge", 10, 5.5, new InstanceType.InstanceTypeDetails());
+
+    ObjectNode userIntentJson =
+        Json.newObject()
+            .put("universeName", u.getName())
+            .put("instanceType", i.getInstanceTypeCode())
+            .put("replicationFactor", 3)
+            .put("numNodes", 3)
+            .put("provider", p.getUuid().toString());
+    userIntentJson.set("regionList", Json.newArray().add(r.getUuid().toString()));
+    Cluster cluster = u.getUniverseDetails().clusters.get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion = r.getUuid();
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(3);
+    partition.setPlacement(partitionPlacement);
+    ObjectNode clusterJson = Json.newObject();
+    clusterJson.set("userIntent", userIntentJson);
+    clusterJson.set("placementInfo", Json.toJson(placementInfo));
+    clusterJson.set("partitions", Json.toJson(List.of(partition)));
+    clusterJson.set("uuid", Json.toJson(cluster.uuid));
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.set("clusters", Json.newArray().add(clusterJson));
+    bodyJson.put("nodePrefix", u.getUniverseDetails().nodePrefix);
+    bodyJson.set(
+        "nodeDetailsSet",
+        nodeDetailsSetJson(
+            placementInfo, cluster.uuid, NodeState.ToBeAdded, i.getInstanceTypeCode()));
+
+    String url = "/api/customers/" + customer.getUuid() + "/universes/" + u.getUniverseUUID();
+    Result result =
+        assertPlatformException(
+            () -> doRequestWithAuthTokenAndBody("PUT", url, authToken, bodyJson));
+    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   @Test

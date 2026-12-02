@@ -331,20 +331,17 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // create universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    boolean isNewUI = isNewUI();
-    boolean primaryNewUI = isNewUI && usePartitionsPath(ClusterType.PRIMARY, v1Params);
-    v1Params.newUI = primaryNewUI;
+    boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    v1Params.newUI = primaryUsesPartitions;
 
     universeCRUDHandler.configure(customer, v1Params);
 
     if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
       v1Params.currentClusterType = ClusterType.ASYNC;
-      v1Params.newUI = isNewUI && usePartitionsPath(ClusterType.ASYNC, v1Params);
-      if (v1Params.newUI) {
-        v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
-      }
+      prepareReadReplicas(v1Params, primaryUsesPartitions, v1Params);
+
       universeCRUDHandler.configure(customer, v1Params);
-      v1Params.newUI = primaryNewUI;
+      v1Params.newUI = primaryUsesPartitions;
     }
     com.yugabyte.yw.forms.UniverseResp universeResp =
         universeCRUDHandler.createUniverse(customer, v1Params);
@@ -353,7 +350,6 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   public YBATask editUniverse(
       Request request, UUID cUUID, UUID uniUUID, UniverseEditSpec universeEditSpec) {
-    boolean isNewUI = isNewUI();
     Customer customer = Customer.getOrNotFound(cUUID);
     Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
     JsonNode dbUniverseDetailsJson = Json.toJson(dbUniverse.getUniverseDetails());
@@ -375,7 +371,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseSpec v2Universe =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseSpec(
             dbUniverse.getUniverseDetails());
-    if (isNewUI) {
+    if (usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails())) {
       // For V2 users which are still editing placement instead of partitions
       // we need to update partitions (otherwise this will be noOp)
       verifyPartitionsEdit(universeEditSpec, v2Universe, dbUniverse);
@@ -454,24 +450,19 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // configure() reads newUI for the current cluster only, so decide it per cluster: an old
     // geo-partitioned primary must stay on the default-region path even if its read replica has
     // partitions.
-    boolean primaryNewUI =
-        isNewUI
-            && usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails(), v1Params);
-    v1Params.newUI = primaryNewUI;
+    boolean primaryUsesPartitions =
+        usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails(), v1Params);
+    v1Params.newUI = primaryUsesPartitions;
 
     universeCRUDHandler.configure(customer, v1Params);
     // Handle ASYNC cluster edit
     if (isRREdited) {
       v1Params.currentClusterType = ClusterType.ASYNC;
-      v1Params.newUI =
-          isNewUI
-              && usePartitionsPath(ClusterType.ASYNC, dbUniverse.getUniverseDetails(), v1Params);
-      if (v1Params.newUI) {
-        v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
-      }
+      prepareReadReplicas(
+          v1Params, primaryUsesPartitions, dbUniverse.getUniverseDetails(), v1Params);
       universeCRUDHandler.configure(customer, v1Params);
       // The submitted task params and the audit entry should show the primary's path.
-      v1Params.newUI = primaryNewUI;
+      v1Params.newUI = primaryUsesPartitions;
     }
 
     Cluster primaryCluster = v1Params.getPrimaryCluster();
@@ -738,13 +729,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     v1Params.clusters.clear();
     v1Params.clusters.add(newReadReplica);
 
+    boolean primaryUsesPartitions =
+        usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails(), v1Params);
+    prepareReadReplicas(v1Params, primaryUsesPartitions, dbUniverse.getUniverseDetails(), v1Params);
     fillAndVerifyK8sResourceSpecs(newReadReplica);
-    v1Params.newUI =
-        isNewUI()
-            && usePartitionsPath(ClusterType.ASYNC, dbUniverse.getUniverseDetails(), v1Params);
-    if (v1Params.newUI) {
-      initReadReplicaPartitions(newReadReplica);
-    }
+
     universeCRUDHandler.configure(customer, v1Params);
 
     // start the add cluster task
@@ -1317,12 +1306,15 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    v1Params.newUI = isNewUI();
+    boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    v1Params.newUI = primaryUsesPartitions;
 
     universeCRUDHandler.configure(customer, v1Params);
 
     if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
       v1Params.currentClusterType = ClusterType.ASYNC;
+      prepareReadReplicas(v1Params, primaryUsesPartitions, v1Params);
+
       universeCRUDHandler.configure(customer, v1Params);
     }
     return v1Params;
@@ -1915,6 +1907,20 @@ public class UniverseManagementHandler extends ApiControllerUtils {
               + UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()
               + " and retry this operation.");
     }
+  }
+
+  // A read replica of a partitioned primary gets a default partition if it has none, and the read
+  // replicas are configured on the partitions path if they or the primary have partitions.
+  // pathParams are the params usePartitionsPath checks: the request, plus the stored universe on
+  // edit and add cluster.
+  private void prepareReadReplicas(
+      UniverseConfigureTaskParams v1Params,
+      boolean primaryUsesPartitions,
+      UniverseDefinitionTaskParams... pathParams) {
+    if (primaryUsesPartitions) {
+      v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
+    }
+    v1Params.newUI = usePartitionsPath(ClusterType.ASYNC, pathParams);
   }
 
   private void initReadReplicaPartitions(Cluster readReplica) {
