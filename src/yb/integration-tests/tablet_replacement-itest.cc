@@ -810,6 +810,9 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaWhenNewLeaderCommitsPendingAd
       },
       kTimeout, "Waiting for master to know the new leader"));
   // Give master the time to process reports of the new replica while ADD_SERVER is pending.
+  // TODO: master still sends DeleteTablet to the new replica here, because it learns term 2
+  // before B's NO_OP is committed. The replica is kept only because the tserver rejects it. Check
+  // that master doesn't send it, once that is fixed.
   AllowTimeForSpuriousDelete();
 
   // Let the new leader commit its NO_OP and ADD_SERVER with it.
