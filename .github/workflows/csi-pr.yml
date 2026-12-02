@@ -10,6 +10,9 @@ on:
       - '.arc*'
       - '.claude/**'
       - '.cursor/**'
+      - '.editorconfig'
+      - '.fossa-*.yml'
+      - '.git-blame-ignore-revs'
       - '.git/**'
       - '.github/**'
       - '.gitignore'
@@ -20,12 +23,11 @@ on:
       - build-support/lint.sh
       - CONTRIBUTORS.md
       - 'cloud/**'
-      - code_style
+      - code_style.xml
       - 'community/**'
-      - java/yb-client
       - 'docs/**'
       - LICENSE.md
-      - 'license/**'
+      - 'licenses/**'
       - 'managed/**'
       # Files under managed/ that tests use, from FILES_USED_BY_TESTS in
       # python/yugabyte/source_files.py.

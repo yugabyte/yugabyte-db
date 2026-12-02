@@ -9,6 +9,9 @@ on:
       - '.arc*'
       - '.claude/**'
       - '.cursor/**'
+      - '.editorconfig'
+      - '.fossa-*.yml'
+      - '.git-blame-ignore-revs'
       - '.git/**'
       - '.github/**'
       - '.gitignore'
@@ -19,11 +22,10 @@ on:
       - build-support/lint.sh
       - CONTRIBUTORS.md
       - 'cloud/**'
-      - code_style
+      - code_style.xml
       - 'community/**'
-      - java/yb-client
       - LICENSE.md
-      - 'license/**'
+      - 'licenses/**'
       - NOTICE.txt
       - '**/*.md'
       - '!docs/**'
