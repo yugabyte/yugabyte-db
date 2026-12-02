@@ -37,6 +37,7 @@ import io.swagger.annotations.Authorization;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -269,6 +270,20 @@ public class ReleasesController extends AuthenticatedController {
     Release release = Release.getOrBadRequest(releaseUUID);
     UpdateRelease reqRelease =
         formFactory.getFormDataOrBadRequest(request.body().asJson(), UpdateRelease.class);
+    Release.ReleaseState newState = null;
+    if (reqRelease.state != null) {
+      newState =
+          Arrays.stream(Release.ReleaseState.values())
+              .filter(s -> s.name().equalsIgnoreCase(reqRelease.state))
+              .findFirst()
+              .orElseThrow(
+                  () ->
+                      new PlatformServiceException(
+                          BAD_REQUEST,
+                          String.format(
+                              "invalid state '%s', must be one of %s",
+                              reqRelease.state, Arrays.toString(Release.ReleaseState.values()))));
+    }
 
     // Update the release in a transaction
     try (Transaction transaction = DB.beginTransaction()) {
@@ -295,9 +310,7 @@ public class ReleasesController extends AuthenticatedController {
         log.debug("updating release notes to {}", reqRelease.release_notes);
         release.saveReleaseNotes(reqRelease.release_notes);
       }
-      if (reqRelease.state != null
-          && !release.getState().equals(Release.ReleaseState.valueOf(reqRelease.state))) {
-        Release.ReleaseState newState = Release.ReleaseState.valueOf(reqRelease.state);
+      if (newState != null && !release.getState().equals(newState)) {
         if (!isActiveDisabledToggle(release.getState(), newState)
             && !release.getUniverses().isEmpty()) {
           throw new PlatformServiceException(

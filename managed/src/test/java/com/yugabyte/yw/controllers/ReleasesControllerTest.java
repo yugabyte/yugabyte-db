@@ -399,6 +399,36 @@ public class ReleasesControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testInvalidStateUpdate() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    String url =
+        String.format(
+            "/api/customers/%s/ybdb_release/%s",
+            defaultCustomer.getUuid(), r1.getReleaseUUID().toString());
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "FOO");
+    Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+    assertBadRequest(result, "invalid state 'FOO'");
+    assertEquals(r1.getState(), Release.get(r1.getReleaseUUID()).getState());
+  }
+
+  @Test
+  public void testLowerCaseStateUpdate() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    r1.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
+    String url =
+        String.format(
+            "/api/customers/%s/ybdb_release/%s",
+            defaultCustomer.getUuid(), r1.getReleaseUUID().toString());
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "disabled");
+    assertOk(doPutRequest(url, jsonBody));
+    assertEquals(Release.ReleaseState.DISABLED, Release.get(r1.getReleaseUUID()).getState());
+  }
+
+  @Test
   public void testUpdateReleaseExistingArtifact() {
     Release r1 = Release.create("2.21.0.1", "STS");
     ReleaseArtifact ra1 =
