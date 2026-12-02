@@ -25,8 +25,7 @@ namespace yb {
 class PgAdvisoryLocksUpgradeTest : public UpgradeTestBase,
                                   public ::testing::WithParamInterface<uint32_t> {
  public:
-  explicit PgAdvisoryLocksUpgradeTest(const std::string& from_version = kBuild_2025_1_1_0)
-      : UpgradeTestBase(from_version) {}
+  PgAdvisoryLocksUpgradeTest() : PgAdvisoryLocksUpgradeTest(kBuild_2025_1_1_0) {}
 
   void SetUpOptions(ExternalMiniClusterOptions& opts) override {
     AddUnDefOkAndSetFlag(
@@ -121,6 +120,10 @@ class PgAdvisoryLocksUpgradeTest : public UpgradeTestBase,
     RETURN_NOT_OK(conn4.Fetch("select pg_advisory_unlock_all()"));
     return Status::OK();
   }
+
+ protected:
+  explicit PgAdvisoryLocksUpgradeTest(const std::string& from_version)
+      : UpgradeTestBase(from_version) {}
 };
 
 TEST_P(PgAdvisoryLocksUpgradeTest, TestBasicFunctionality) {
@@ -231,9 +234,9 @@ TEST_F(PgAdvisoryLocksSilencedMajorUpgradeTest, NoOpUntilFinalize) {
 
   ASSERT_OK(FinalizeUpgrade());
 
-  // Finalize promotes ysql_yb_enable_advisory_locks and the master then creates the advisory locks
-  // table, both asynchronously. Once a tserver takes a lock without the GUC, the GUC has no effect
-  // there and locks conflict across tservers.
+  // Finalize unblocks creation of the advisory locks table, then promotes
+  // ysql_yb_enable_advisory_locks. Both reach tservers asynchronously. Once a tserver takes a lock
+  // without the GUC, the GUC has no effect there and locks conflict across tservers.
   for (size_t ts_id = 0; ts_id < cluster_->num_tablet_servers(); ++ts_id) {
     auto conn = ASSERT_RESULT(CreateConnToTs(ts_id));
     ASSERT_OK(conn.Execute("SET yb_silence_advisory_locks_not_supported_error = off"));

@@ -125,7 +125,13 @@ Result<bool> YsqlAdvisoryLocksTable::TableExists() {
   }
   // Ask the master without holding mutex_, so that concurrent calls don't queue behind each other's
   // round trips while the table is missing.
-  return client_future_.get()->TableExists(AdvisoryLocksTableName());
+  if (!VERIFY_RESULT(client_future_.get()->TableExists(AdvisoryLocksTableName()))) {
+    return false;
+  }
+  // Cache the table, so that later calls don't ask the master again, e.g. when acquires fail
+  // because ysql_yb_enable_advisory_locks is off and never reach GetTable themselves.
+  RETURN_NOT_OK(GetTable());
+  return true;
 }
 
 Result<client::YBPgsqlLockOpPtr> YsqlAdvisoryLocksTable::MakeLockOp(
