@@ -1416,8 +1416,8 @@ class DistTraceOtelLogThrottleTest : public DistTraceTest {
   // Returns the collector URL.
   virtual Result<std::string> StartCollector() = 0;
 
-  // Returns once every throttled message the traced statements caused has been logged or
-  // suppressed.
+  // Returns once the collector has seen every span or the statements have returned. The last
+  // throttled message can still be in flight, so do not build an exact count on it.
   virtual Status WaitForSpansProcessed(const std::vector<std::string>& trace_ids) = 0;
 
   // Returns how many throttled messages the process under test has produced so far, logged or
@@ -3366,8 +3366,7 @@ TEST_F(DistTraceRpcTest, TestOtelLogThrottle) {
     }
   };
 
-  // Each window is static per process, so earlier tests can leave one open. Logging at interval 0
-  // starts every window now. A kind with two messages logs both.
+  // Logging at interval 0 starts every window now. A kind with two messages logs both.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_otel_log_throttle_interval_secs) = 0;
   log_throttled();
   for (size_t i = 0; i < kinds.size(); ++i) {

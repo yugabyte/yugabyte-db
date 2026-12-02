@@ -182,10 +182,9 @@ int32_t OtelLogThrottleIntervalSecs() {
   return from_guc >= 0 ? from_guc : FLAGS_ysql_yb_otel_log_throttle_interval_secs;
 }
 
-// The SDK logs these once per dropped span (on the query path) or once per failed export batch, so
-// a full queue or a failing collector would otherwise flood the logs. The throttle key is the
-// message up to key_end: it names what failed, and the rest (curl detail, response headers) varies
-// per call. Each key gets its own window, so a suppressed count covers only one kind of failure.
+// SDK messages throttled because they repeat for every dropped span or failed export. The key is
+// the message without its per-call detail (span count, curl detail, response headers), so each
+// kind of failure is throttled and counted separately.
 struct ThrottledOtelMessage {
   std::string_view prefix;
   std::string_view key_end;
