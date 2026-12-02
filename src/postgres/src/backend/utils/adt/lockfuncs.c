@@ -76,6 +76,39 @@ HandleStatusIgnoreSkipLocking(YbcStatus status)
 	return true;
 }
 
+static void
+YbConnMgrCountSessionAdvisoryLockAcquire(YbcStatus status)
+{
+	if (status)
+	{
+		uint32_t	err_code = YBCStatusPgsqlError(status);
+
+		/*
+		 * We are sure only in the case of some errors that the advisory
+		 * lock hasn't been granted. NotSupported is returned when advisory
+		 * locks are disabled, before any lock op. If we are not sure, we go
+		 * the conservative route & make the connection sticky.
+		 */
+		if (YBCStatusIsNotSupported(status) ||
+			err_code == ERRCODE_YB_TXN_SKIP_LOCKING ||
+			err_code == ERRCODE_YB_DEADLOCK ||
+			err_code == ERRCODE_YB_TXN_CONFLICT ||
+			err_code == ERRCODE_YB_TXN_ABORTED)
+			return;
+	}
+
+	yb_ysql_conn_mgr_sticky_lock_count++;
+	if (yb_conn_mgr_advisory_lock_permanent_sticky)
+		yb_ysql_conn_mgr_sticky_locks = true;
+}
+
+static void
+YbConnMgrCountSessionAdvisoryLockRelease(void)
+{
+	if (yb_ysql_conn_mgr_sticky_lock_count > 0)
+		yb_ysql_conn_mgr_sticky_lock_count--;
+}
+
 /*
  * Handles ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE, which the tserver returns
  * only while ysql_yb_enable_advisory_locks is off and the advisory locks table
@@ -130,7 +163,7 @@ YbRaiseIfAdvisoryLocksUnavailable(YbcStatus status)
 
 /*
  * YB: If Connection Manager is enabled, make the connection sticky for any
- * locks that were successfully acquired with a session-level scope.
+ * locks that were acquired with a session-level scope.
  */
 #define TryAcquireYBAdvisoryLock(tag, mode, session_level) \
 do { \
@@ -138,20 +171,18 @@ do { \
 	{ \
 		YbcStatus	yb_status = YBCAcquireAdvisoryLock( \
 			GetYBAdvisoryLockId(tag), mode, /* wait= */ false, session_level); \
-		bool		yb_ret_status; \
 		\
+		if (session_level && YbIsClientYsqlConnMgr()) \
+			YbConnMgrCountSessionAdvisoryLockAcquire(yb_status); \
 		if (YbHandleAdvisoryLocksUnavailable(yb_status)) \
 			PG_RETURN_BOOL(true); \
-		yb_ret_status = HandleStatusIgnoreSkipLocking(yb_status); \
-		if (yb_ret_status && YbIsClientYsqlConnMgr() && session_level) \
-			yb_ysql_conn_mgr_sticky_locks = true; \
-		PG_RETURN_BOOL(yb_ret_status); \
+		PG_RETURN_BOOL(HandleStatusIgnoreSkipLocking(yb_status)); \
 	} \
 } while(0)
 
 /*
  * YB: If Connection Manager is enabled, make the connection sticky for any
- * locks that were successfully acquired with a session-level scope.
+ * locks that were acquired with a session-level scope.
  */
 #define AcquireYBAdvisoryLock(tag, mode, session_level) \
 do { \
@@ -160,11 +191,11 @@ do { \
 		YbcStatus	yb_status = YBCAcquireAdvisoryLock( \
 			GetYBAdvisoryLockId(tag), mode, /* wait= */ true, session_level); \
 		\
+		if (session_level && YbIsClientYsqlConnMgr()) \
+			YbConnMgrCountSessionAdvisoryLockAcquire(yb_status); \
 		if (YbHandleAdvisoryLocksUnavailable(yb_status)) \
 			PG_RETURN_VOID(); \
 		HandleYBStatus(yb_status); \
-		if (YbIsClientYsqlConnMgr() && session_level) \
-			yb_ysql_conn_mgr_sticky_locks = true; \
 		PG_RETURN_VOID(); \
 	} \
 } while(0)
@@ -175,10 +206,14 @@ do { \
 	{ \
 		YbcStatus	yb_status = YBCReleaseAdvisoryLock( \
 			GetYBAdvisoryLockId(tag), mode); \
+		bool		yb_released; \
 		\
 		if (YbHandleAdvisoryLocksUnavailable(yb_status)) \
 			PG_RETURN_BOOL(true); \
-		PG_RETURN_BOOL(HandleStatusIgnoreLockNotFound(yb_status, mode)); \
+		yb_released = HandleStatusIgnoreLockNotFound(yb_status, mode); \
+		if (yb_released && YbIsClientYsqlConnMgr()) \
+			YbConnMgrCountSessionAdvisoryLockRelease(); \
+		PG_RETURN_BOOL(yb_released); \
 	} \
 } while(0)
 
@@ -1254,6 +1289,7 @@ pg_advisory_unlock_all(PG_FUNCTION_ARGS)
 
 		if (!YbHandleAdvisoryLocksUnavailable(yb_status))
 			HandleYBStatus(yb_status);
+		yb_ysql_conn_mgr_sticky_lock_count = 0;
 		PG_RETURN_VOID();
 	}
 	LockReleaseSession(USER_LOCKMETHOD);
