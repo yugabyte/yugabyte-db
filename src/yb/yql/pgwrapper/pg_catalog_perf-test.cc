@@ -1370,9 +1370,9 @@ TEST_F_EX(PgCatalogPerfTest, ForeignKeyRelcachePreloadTest, PgPreloadAdditionalC
             "SELECT * FROM primary_table JOIN foreign_table ON primary_table.k = foreign_table.k"));
         return Status::OK();
       }));
-  // With yb_enable_fkey_catcache turned off, we would see more than 24 RPCs
+  // With yb_enable_fkey_catcache turned off, we would see more than 23 RPCs
   // because we have to look up the foreign keys from master.
-  ASSERT_EQ(select_rpc_count, 24);
+  ASSERT_EQ(select_rpc_count, 23);
 }
 
 // The test checks that sys catalog table prefetching works well in case of login of user with
