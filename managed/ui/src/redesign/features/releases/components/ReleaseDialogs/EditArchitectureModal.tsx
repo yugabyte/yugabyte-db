@@ -437,6 +437,8 @@ export const EditArchitectureModal = ({
   const handleFormSubmit = handleSubmit((formValues) => {
     const newArchitecturePayload: any = {};
     Object.assign(newArchitecturePayload, data);
+    // `data` is the list row from page load; its state would undo a later disable/enable.
+    delete newArchitecturePayload.state;
     const artifactsLength = newArchitecturePayload.artifacts.length;
     setIsSubmitting(true);
 

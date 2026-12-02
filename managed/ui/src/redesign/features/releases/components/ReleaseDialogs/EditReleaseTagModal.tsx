@@ -69,6 +69,8 @@ export const EditReleaseTagModal = ({
   const handleFormSubmit = handleSubmit((formValues) => {
     const payload: any = {};
     Object.assign(payload, data);
+    // `data` is the list row from page load; its state would undo a later disable/enable.
+    delete payload.state;
     payload.release_tag = formValues.releaseTag;
     setIsSubmitting(true);
     // updateReleaseMetadata.mutateAsync(payload);

@@ -459,6 +459,8 @@ export const AddReleaseModal = ({
       // Create a new architecture for existing release
       const newArchitecturePayload: any = {};
       Object.assign(newArchitecturePayload, data);
+      // `data` is the list row from page load; its state would undo a later disable/enable.
+      delete newArchitecturePayload.state;
       newArchitecturePayload.artifacts.push({
         sha256: formValues.sha256,
         platform: formValues.platform,
