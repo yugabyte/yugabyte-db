@@ -5622,14 +5622,22 @@
         "close": "Close",
         "findOutMore": "Find Out More"
       },
-      "beforeProceedWithNewModal": {
-        "title": "“Database Audit Log ” has moved",
-        "note": "Database audit log is now available under  “<settings>Settings</settings>” tab.",
+      "sameFeaturesNewHomeModal": {
+        "title": "Same features, new home",
+        "description": "We've grouped related features together to make navigation simpler and more intuitive. Here's where to find them in the new UI.",
+        "databaseAuditLog": "Database audit log",
         "databaseAuditLogs": "Database audit logs settings",
         "databaseAuditLogExport": "Database audit log export settings",
+        "metrics": "Metrics",
+        "queries": "Queries",
+        "slowQueries": "Slow Queries",
+        "liveQueries": "Live Queries",
         "settings": "Settings",
+        "monitoring": "Monitoring",
         "nowLogs": "Logs",
         "nowTelemetryExport": "Telemetry Export",
+        "nowMetrics": "Metrics",
+        "nowQueries": "Queries",
         "close": "Close"
       },
       "unsupportedFeatureWarningModal": {
