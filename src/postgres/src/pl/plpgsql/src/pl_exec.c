@@ -9596,11 +9596,14 @@ YbIsFlushRequiredForCommandTag(CommandTag commandTag)
 }
 
 /*
- * Cleanup after a YB query-layer transaction restart. Analogous to plpgsql_xact_cb.
+ * Cleanup before a YB query-layer transaction restart frees the resource owner
+ * tree.  Forget what is cached in it exactly as on abort, so that changes to
+ * the abort branch of plpgsql_xact_cb apply here too.  The shared EState it
+ * drops stays allocated in TopTransactionContext until the transaction ends;
+ * no PL/pgSQL frame is running at a restart, so nothing still points to it.
  */
 void
 yb_plpgsql_txn_restart_cb(void *arg)
 {
-	simple_econtext_stack = NULL;
-	shared_simple_eval_resowner = NULL;
+	plpgsql_xact_cb(XACT_EVENT_ABORT, arg);
 }

@@ -5719,6 +5719,14 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * resource owners are freed. Portals opened by an earlier statement could
 	 * still be executed later in the transaction, so refuse to restart the
 	 * transaction, rather than lose it.
+	 *
+	 * TODO(#36726): in READ COMMITTED, the refusal passes the original error,
+	 * typically a serialization failure (40001), on to the application.
+	 * PostgreSQL never raises that error in READ COMMITTED: a statement that
+	 * hits a concurrently updated row re-reads it and continues. YSQL keeps
+	 * that guarantee by retrying such errors itself (#37968), so READ
+	 * COMMITTED applications are usually written without retry logic, and
+	 * this error reaches the user as a failure.
 	 */
 	if (yb_open_portal_at_stmt_start && retry_kind == YB_RETRY_TRANSACTION)
 	{

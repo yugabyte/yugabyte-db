@@ -2534,6 +2534,7 @@ YBCRestartWriteTransaction()
 	/* YB: After the loop above we must be at the top transaction only. */
 	TransactionState s = CurrentTransactionState;
 	VirtualTransactionId vxid;
+	ResourceOwner new_owner;
 	Assert(s->parent == NULL);
 	Assert(s->nestingLevel == 1);
 
@@ -2549,65 +2550,79 @@ YBCRestartWriteTransaction()
 	 * are left behind by the error, and their owners are about to be freed with
 	 * the owner tree. Abort them in the same way as aborting a transaction
 	 * would.
-	 * The portal being retried was detached byyb_clear_portal_before_restart
+	 * The portal being retried was detached by yb_clear_portal_before_restart
 	 * and is retained.
 	 */
 	AtAbort_Portals();
 
-	if (TopTransactionResourceOwner != NULL)
-	{
-		ResourceOwnerRelease(TopTransactionResourceOwner,
-							 RESOURCE_RELEASE_BEFORE_LOCKS,
-							 false, true);
-		ResourceOwnerRelease(TopTransactionResourceOwner,
-							 RESOURCE_RELEASE_LOCKS,
-							 false, true);
-		ResourceOwnerRelease(TopTransactionResourceOwner,
-							 RESOURCE_RELEASE_AFTER_LOCKS,
-							 false, true);
+	/*
+	 * On restart, the Postgres transaction is not aborted, so no xact callback
+	 * fires to tell modules that cached the owner tree freed below to update
+	 * themselves. Run the callbacks before the release, so that an error while
+	 * recreating the owner cannot leave a stale pointer behind.
+	 */
+	for (YbTxnRestartCallbackItem *item = yb_txn_restart_callbacks; item; item = item->next)
+		item->callback(item->arg);
 
-		/*
-		 * When ResourceOwnerRelease() is invoked, a ResourceOwner is marked as
-		 * 'releasing' and further use is rejected. Vanilla postgres expects the
-		 * owners themselves to be deleted soon after. To support query layer
-		 * retries, delete (the now empty) and recreate
-		 * TopTransactionResourceOwner so that it can acquire resources during
-		 * the retry. Marking globals as NULL guards against stale pointer
-		 * accesses if resource owner recreation fails for any reason.
-		 */
-		AtCleanup_Portals();
+	/*
+	 * A restart follows a statement that failed inside a started transaction,
+	 * which always has an owner. Without one, the steps below would be skipped
+	 * and the retry would run with stale state.
+	 */
+	if (TopTransactionResourceOwner == NULL)
+		elog(ERROR, "transaction restart without a resource owner");
 
-		Assert(s->curTransactionOwner == TopTransactionResourceOwner);
-		CurrentResourceOwner = NULL;
-		ResourceOwnerDelete(TopTransactionResourceOwner);
-		s->curTransactionOwner = NULL;
-		TopTransactionResourceOwner = NULL;
-		CurTransactionResourceOwner = NULL;
+	ResourceOwnerRelease(TopTransactionResourceOwner,
+						 RESOURCE_RELEASE_BEFORE_LOCKS,
+						 false, true);
+	ResourceOwnerRelease(TopTransactionResourceOwner,
+						 RESOURCE_RELEASE_LOCKS,
+						 false, true);
+	ResourceOwnerRelease(TopTransactionResourceOwner,
+						 RESOURCE_RELEASE_AFTER_LOCKS,
+						 false, true);
 
-		s->curTransactionOwner = ResourceOwnerCreate(NULL, "TopTransaction");
-		TopTransactionResourceOwner = s->curTransactionOwner;
-		CurTransactionResourceOwner = s->curTransactionOwner;
-		CurrentResourceOwner = s->curTransactionOwner;
+	/*
+	 * Drop the portals aborted above, as CleanupTransaction does after an
+	 * aborted transaction. The portal's resources were already released
+	 * with the owner tree. The portal being retried was detached by
+	 * yb_clear_portal_before_restart and is kept.
+	 */
+	AtCleanup_Portals();
 
-		/*
-		 * Use a new lxid for the transaction retry. Resources acquired by
-		 * modulesModules are typically keyed by lxid (such PL/pgSQL's
-		 * simple-expression plan refcounts), and the release above relinquished
-		 * those resources.
-		 */
-		vxid.procNumber = MyProcNumber;
-		vxid.localTransactionId = GetNextLocalTransactionId();
-		VirtualXactLockTableInsert(vxid);
-		MyProc->vxid.lxid = vxid.localTransactionId;
+	/*
+	 * When ResourceOwnerRelease() is invoked, a ResourceOwner is marked as
+	 * 'releasing' and further use is rejected. Vanilla postgres expects the
+	 * owners themselves to be deleted soon after. To support query layer
+	 * retries, delete (the now empty) and recreate TopTransactionResourceOwner
+	 * so that it can acquire resources during the retry.
+	 *
+	 * Create the new owner before deleting the old one. This is to guard
+	 * against the case where owner creation fails: the globals still point at
+	 * the old owner, so the abort that follows the creation failure releases
+	 * it and runs its full cleanup. With no owner, it would skip the xact
+	 * callbacks and cleanup.
+	 */
+	new_owner = ResourceOwnerCreate(NULL, "TopTransaction");
 
-		/*
-		 * Child owners of the old TopTransactionResourceOwner were deleted
-		 * with it, but the transaction is not aborted, so no xact callback
-		 * fires to tell modules that cached them, to update themselves.
-		 */
-		for (YbTxnRestartCallbackItem *item = yb_txn_restart_callbacks; item; item = item->next)
-			item->callback(item->arg);
-	}
+	Assert(s->curTransactionOwner == TopTransactionResourceOwner);
+	CurrentResourceOwner = new_owner;
+	ResourceOwnerDelete(TopTransactionResourceOwner);
+	s->curTransactionOwner = new_owner;
+	TopTransactionResourceOwner = new_owner;
+	CurTransactionResourceOwner = new_owner;
+
+	/*
+	 * Use a new lxid for the transaction retry. Resources acquired by
+	 * modules are typically keyed by lxid (such as PL/pgSQL's
+	 * simple-expression plan refcounts), and the release above relinquished
+	 * those resources.
+	 */
+	vxid.procNumber = MyProcNumber;
+	vxid.localTransactionId = GetNextLocalTransactionId();
+	VirtualXactLockTableInsert(vxid);
+	MyProc->vxid.lxid = vxid.localTransactionId;
+
 	AtEOXact_SPI(false /* isCommit */ );
 	AtEOXact_Snapshot(false, true); /* and release the transaction's snapshots */
 
@@ -7364,9 +7379,9 @@ decrement_sticky_object_count()
 }
 
 /*
- * Register a callback invoked on transaction restarts.
- * Modules that cache TopTransactionResourceOwner or its children across
- * statements must drop their pointers here.
+ * Register a callback invoked on transaction restarts, before the restart
+ * releases TopTransactionResourceOwner. Modules that cache that owner or its
+ * children across statements must drop their pointers here.
  *
  * Intended for use by dynamically loaded modules, like RegisterXactCallback.
  */

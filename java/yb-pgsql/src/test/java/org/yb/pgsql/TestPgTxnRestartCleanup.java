@@ -16,27 +16,22 @@ package org.yb.pgsql;
 import static org.yb.AssertionWrappers.*;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
-import org.yb.client.TestUtils;
 
 /**
- * Tests to validate state that a query-layer transaction restart must clean up or preserve.
+ * Tests to validate how a query-layer transaction restart treats protocol portals that pgjdbc
+ * leaves open in a pipeline. The other restart cases are in the yb.orig.txn_restart_cleanup
+ * regress test; psql cannot create these named portals.
  *
- * Each test forces kConflict deterministically: with wait queues off, a higher-priority blocker
- * holds an uncommitted update of t.k = 1, so every attempt of reading the row by a victim
- * transaction under REPEATABLE READ isolation fails (rather than waits) until the blocker commits.
+ * The statement under test calls a function that raises a retryable error on its first call only,
+ * counted with a sequence, so it needs at most one transaction restart.
  */
 @RunWith(value = YBTestRunner.class)
 public class TestPgTxnRestartCleanup extends BasePgSQLTest {
@@ -46,148 +41,87 @@ public class TestPgTxnRestartCleanup extends BasePgSQLTest {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flags = super.getTServerFlags();
-    flags.put("enable_wait_queues", "false");
     appendToYsqlPgConf(flags, "yb_debug_log_internal_restarts=true");
     return flags;
   }
 
-  private void createConflictTable() throws Exception {
+  private void createTableAndFailingFunction() throws Exception {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)");
       stmt.execute("INSERT INTO t VALUES (1, 1)");
+      stmt.execute("CREATE SEQUENCE first_call");
+      // STABLE: a volatile function would advance the command id, and a pipelined statement after
+      // that is not retried at all.
+      stmt.execute("CREATE FUNCTION fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS $$ "
+          + "BEGIN "
+          + "IF nextval('first_call') = 1 THEN "
+          + "RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001'; "
+          + "END IF; "
+          + "RETURN 1; END $$");
     }
   }
 
-  /**
-   * Opens a high priority transaction that holds an uncommitted update of t.k = 1 at a higher
-   * priority than any victim.
-   */
-  private Connection beginBlocker() throws Exception {
-    Connection blocker = getConnectionBuilder().connect();
-    try (Statement stmt = blocker.createStatement()) {
-      stmt.execute("SET yb_transaction_priority_lower_bound = 0.6");
-      blocker.setAutoCommit(false);
-      // An explicit row lock puts the blocker in the high-priority class, which a victim using
-      // FOR UPDATE is in too. The bounds then order the two within it.
-      stmt.execute("SELECT 1 FROM t WHERE k = 1 FOR UPDATE");
-      stmt.execute("UPDATE t SET v = 2 WHERE k = 1");
-    }
-    return blocker;
-  }
-
-  /** The low-priority side of the conflict, retrying until the blocker commits. */
-  private Connection connectVictim() throws Exception {
-    Connection victim = getConnectionBuilder()
+  private Connection connectRepeatableRead() throws Exception {
+    return getConnectionBuilder()
         .withIsolationLevel(IsolationLevel.REPEATABLE_READ)
+        .withAutoCommit(AutoCommit.DISABLED)
         .connect();
-    // Set these before autocommit goes off, so they don't open the transaction under test.
-    try (Statement stmt = victim.createStatement()) {
-      stmt.execute("SET yb_transaction_priority_upper_bound = 0.4");
-      // The base class lowers this to 2; give the blocker time to commit.
-      stmt.execute("SET yb_max_query_layer_retries = 60");
-    }
-    victim.setAutoCommit(false);
-    return victim;
   }
 
   /**
-   * Waits until the victim's statement has run into the blocker.
-   */
-  private void waitForConflict(String victimQuery, Future<?> result) throws Exception {
-    try (PreparedStatement activity = connection.prepareStatement(
-        "SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query = ?")) {
-      activity.setString(1, victimQuery);
-      TestUtils.waitFor(() -> {
-        try (ResultSet rs = activity.executeQuery()) {
-          return result.isDone() || rs.next();
-        }
-      }, 30_000);
-    }
-
-    /* Wait for a second to give it time to conflict and retry. */
-    Thread.sleep(1000);
-  }
-
-  /**
-   * Test to validate that a cursor DECLAREd earlier in the pipeline is still open when a later
-   * statement conflicts. Restarting would drop the cursor, so the retry is refused.
+   * Test to validate that a SELECT's portal still counts as open after it has been read to the end.
+   * It stays ready to run, and running it again returns no rows rather than failing, so a later
+   * statement in the same pipeline that needs a transaction restart is refused.
    */
   @Test
   @BypassConnMgr(reason = UNIQUE_PHYSICAL_CONNS_NEEDED)
-  public void testPipelinedCursorRefusesRestart() throws Exception {
-    createConflictTable();
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try (Connection blocker = beginBlocker();
-         Connection victim = connectVictim();
-         Statement stmt = victim.createStatement()) {
-      String update_query = "UPDATE t SET v = v + 10 WHERE k = 1";
-
-      // pgjdbc sends BEGIN and the whole batch before a single Sync packet, so nothing reaches the
-      // client before the UPDATE fails and the transaction is otherwise restartable.
-      stmt.addBatch("DECLARE c CURSOR FOR SELECT k FROM t");
-      stmt.addBatch(update_query);
-      Future<SQLException> result = executor.submit(() -> {
-        try {
-          stmt.executeBatch();
-          return null;
-        } catch (SQLException e) {
-          return e;
-        }
-      });
-
-      waitForConflict(update_query, result);
-      blocker.commit();
-
-      SQLException e = result.get(60, TimeUnit.SECONDS);
-      assertNotNull("batch should fail instead of restarting", e);
-      // pgjdbc chains the server error behind its BatchUpdateException.
-      StringBuilder messages = new StringBuilder();
-      for (SQLException x = e; x != null; x = x.getNextException()) {
-        messages.append(x.getMessage()).append('\n');
+  public void testFullyReadPortalRefusesRestart() throws Exception {
+    createTableAndFailingFunction();
+    try (Connection conn = connectRepeatableRead();
+         Statement stmt = conn.createStatement()) {
+      // With a fetch size and autocommit off, pgjdbc runs the SELECT on a named portal and sends
+      // BEGIN, both statements and a single Sync together. The SELECT returns fewer rows than the
+      // fetch size, so its portal is read to the end when the UPDATE fails.
+      stmt.setFetchSize(10);
+      try {
+        stmt.execute("SELECT k FROM t; UPDATE t SET v = v + fail_first_call() WHERE k = 1");
+        fail("the UPDATE should fail instead of restarting the transaction");
+      } catch (SQLException e) {
+        assertTrue("unexpected error: " + e.getMessage(),
+            e.getMessage().contains(PORTAL_REFUSAL));
       }
-      assertTrue("unexpected error: " + messages, messages.toString().contains(PORTAL_REFUSAL));
+      conn.rollback();
 
-      victim.rollback();
-      try (ResultSet rs = stmt.executeQuery("SELECT v FROM t WHERE k = 1")) {
-        assertTrue(rs.next());
-        assertEquals(2, rs.getInt(1));
-      }
-      victim.commit();
-    } finally {
-      executor.shutdownNow();
+      // Called once: the failure was not retried.
+      assertOneRow(stmt, "SELECT currval('first_call')", 1L);
+      assertOneRow(stmt, "SELECT v FROM t WHERE k = 1", 1);
+      conn.commit();
     }
   }
 
   /**
-   * Test to validate that a finished portal does not block transaction restart.
+   * Test to validate that a finished portal does not block a transaction restart (GH #36685).
+   * pgjdbc sends BEGIN on the unnamed portal together with the first query, which runs on a named
+   * portal. When that query needs a transaction restart, the finished BEGIN portal is dropped, and
+   * COMMIT, which replaces the unnamed portal, must not touch its freed resource owner.
    */
   @Test
   @BypassConnMgr(reason = UNIQUE_PHYSICAL_CONNS_NEEDED)
   public void testFinishedPortalAllowsRestart() throws Exception {
-    createConflictTable();
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try (Connection blocker = beginBlocker();
-         Connection victim = connectVictim();
-         Statement stmt = victim.createStatement()) {
-      String select_query = "SELECT v FROM t WHERE k = 1 FOR UPDATE";
-
+    createTableAndFailingFunction();
+    try (Connection conn = connectRepeatableRead();
+         Statement stmt = conn.createStatement()) {
       // A fetch size with autocommit off makes pgjdbc run the query on a named portal.
       stmt.setFetchSize(10);
-      Future<Integer> result = executor.submit(() -> {
-        try (ResultSet rs = stmt.executeQuery(select_query)) {
-          assertTrue(rs.next());
-          return rs.getInt(1);
-        }
-      });
+      try (ResultSet rs = stmt.executeQuery("SELECT v + fail_first_call() FROM t WHERE k = 1")) {
+        assertTrue(rs.next());
+        assertEquals(2, rs.getInt(1));
+      }
+      conn.commit();
 
-      waitForConflict(select_query, result);
-      blocker.commit();
-
-      // The blocker's committed value: the restart took a new snapshot.
-      assertEquals(Integer.valueOf(2), result.get(60, TimeUnit.SECONDS));
-      victim.commit();
-    } finally {
-      executor.shutdownNow();
+      // Called twice: the failure was retried by a transaction restart.
+      assertOneRow(stmt, "SELECT currval('first_call')", 2L);
+      conn.commit();
     }
   }
 }

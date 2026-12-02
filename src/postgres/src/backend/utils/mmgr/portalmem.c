@@ -1419,6 +1419,11 @@ YbHasOpenPortal(const char *exclude_portal)
 		 * Portals in the terminal state cannot be run again, so exclude them.
 		 * Clients can only close them, and closing a portal that no longer
 		 * exists is a no-op.
+		 *
+		 * A SELECT that has been read to the end is not in such a state: it
+		 * stays PORTAL_READY with atEnd set. Running it again returns no rows,
+		 * and a scrollable cursor can still fetch backward, so dropping it
+		 * would change what the client sees. It counts as open.
 		 */
 		if (portal->status == PORTAL_DONE || portal->status == PORTAL_FAILED)
 			continue;
