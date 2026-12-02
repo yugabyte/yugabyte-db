@@ -552,11 +552,23 @@ public class UniverseUiOnlyControllerTest extends UniverseCreateControllerTestBa
     ObjectNode topJson = (ObjectNode) Json.toJson(taskParams);
     Result result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
     assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+  }
 
-    // v1 always takes the default-region path; a client cannot select the new UI path.
+  // newUI selects the partitions path in configure(); only the v2 handler may set it.
+  @Test
+  public void testConfigureIgnoresNewUIFromRequest() {
+    Provider p = ModelFactory.newProvider(customer, Common.CloudType.onprem);
+    Region r = Region.create(p, "region-1", "PlacementRegion 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ 1", "subnet-1");
+    UniverseDefinitionTaskParams taskParams = setupOnPremTestData(6, p, r, List.of(az1));
+    updateUniverseDefinition(
+        taskParams, customer.getId(), taskParams.getPrimaryCluster().uuid, CREATE);
+
+    ObjectNode topJson = (ObjectNode) Json.toJson(taskParams);
     topJson.put("newUI", true);
-    result = assertPlatformException(() -> sendPrimaryCreateConfigureRequest(topJson));
-    assertBadRequest(result, "Default region cannot be set for a primary cluster with partitions");
+    Result result = sendPrimaryCreateConfigureRequest(topJson);
+    assertOk(result);
+    assertFalse(Json.parse(contentAsString(result)).get("newUI").asBoolean());
   }
 
   // The cluster placement has no default region; only the partition placement does.
