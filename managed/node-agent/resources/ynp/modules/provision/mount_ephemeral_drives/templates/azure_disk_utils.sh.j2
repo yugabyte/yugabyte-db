@@ -267,6 +267,15 @@ resolve_azure_data_disk() {
   AZURE_DATA_DISK=${AZURE_DATA_DISK_CANDIDATES[0]}
 }
 
+# True when the device, or a partition or volume on it, is active swap. Swap is
+# not in the mount table, so findmnt does not report it; lsblk shows it as a
+# [SWAP] mount point. A disk in use as swap is not YBA's to format.
+device_has_active_swap() {
+  local device_path=$1
+
+  lsblk -nr -o MOUNTPOINT "$device_path" 2>/dev/null | grep -qx '\[SWAP\]'
+}
+
 # Resolve an fstab source field (a device path or a UUID=/LABEL=/PARTUUID=/
 # PARTLABEL= tag) to its canonical device path. Prints nothing when it cannot
 # be resolved.

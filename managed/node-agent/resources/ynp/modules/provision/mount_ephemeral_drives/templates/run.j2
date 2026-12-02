@@ -337,6 +337,15 @@ verify_mount_points() {
   done
 }
 
+# Give the probe loop one more iteration after it skips a device that is not YBA's.
+# Only the AWS NVMe device path follows the loop index, so only there does another
+# iteration probe another device. Elsewhere it would probe this one again, forever.
+extend_probe_loop_after_skip() {
+  if [[ $CLOUD_TYPE == "aws" && "$DRIVE_SCHEME" == "nvme" ]]; then
+    max_iterations=$((max_iterations+1))
+  fi
+}
+
 # Mount each device path onto the corresponding mount path from the mounts array (same order).
 # Pass device paths as: mount_drives "${device_paths[@]}"
 # Optional first flag --no-format skips mkfs (for remounting preserved disks after OS upgrade).
@@ -561,6 +570,17 @@ mount_drives() {
       exit 1
     fi
 
+    # Active swap does not show up as a mount point below, so check for it on its own.
+    if device_has_active_swap "$device_path"; then
+      if [[ $CLOUD_TYPE == "azu" ]]; then
+        echo >&2 "$device_path is in use as swap, expected ${mounts[$eph_idx]} for Azure LUN ${AZURE_DEVICE_LUNS[$eph_idx]}."
+        exit 1
+      fi
+      echo "$device_path is in use as swap, which is not expected to be managed by yba"
+      extend_probe_loop_after_skip
+      continue
+    fi
+
     # In aws we cannot clearly identify whether disk is provided with ami or added by yba.
     # So if we see that disk is mounted only at mount points not managed by yba, we skip it.
     # A disk mounted at one of yba's paths is yba's even if a stale fstab entry also mounted
@@ -592,11 +612,7 @@ mount_drives() {
           echo "$device_path is mounted at $foreign_mount_point but fstab maps it to $fstab_yba_mount_path_for_uuid_rv; treating it as yba's"
         else
           echo "$device_path is mounted at $foreign_mount_point, which is not expected to be managed by yba"
-          # Only the AWS NVMe device path follows the loop index, so only there does another
-          # iteration probe another device. Elsewhere it would probe this one again, forever.
-          if [[ $CLOUD_TYPE == "aws" && "$DRIVE_SCHEME" == "nvme" ]]; then
-            max_iterations=$((max_iterations+1))
-          fi
+          extend_probe_loop_after_skip
           continue
         fi
       fi

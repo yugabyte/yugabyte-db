@@ -571,6 +571,73 @@ fi
 	}
 }
 
+// Active swap is not in the mount table, so the findmnt-based mount point listing does not
+// see it. The detection loop relies on this check to keep a swap disk out of mkfs.
+func TestDeviceHasActiveSwap(t *testing.T) {
+	requireGNUUserland(t)
+	helperPath := filepath.Join(
+		mountEphemeralDrivesModulePath(t),
+		"templates",
+		"azure_disk_utils.sh.j2",
+	)
+	script := `
+set -uo pipefail
+source "$1"
+export PATH="$2:$PATH"
+if device_has_active_swap /dev/nvme1n1; then
+  echo "swap"
+else
+  echo "no-swap"
+fi
+`
+	for _, tc := range []struct {
+		name     string
+		lsblk    string
+		expected string
+	}{
+		{name: "whole disk is swap", lsblk: `echo "[SWAP]"`, expected: "swap"},
+		{
+			name:     "partition is swap",
+			lsblk:    `printf '\n/data\n[SWAP]\n'`,
+			expected: "swap",
+		},
+		{name: "unused disk", lsblk: `printf '\n'`, expected: "no-swap"},
+		{name: "mounted disk", lsblk: `printf '\n/mnt/d0\n'`, expected: "no-swap"},
+		{
+			name:     "mount point that only contains the swap label",
+			lsblk:    `echo "/mnt/[SWAP]"`,
+			expected: "no-swap",
+		},
+		{name: "lsblk fails", lsblk: `exit 32`, expected: "no-swap"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			writeTestExecutable(
+				t,
+				filepath.Join(binDir, "lsblk"),
+				"#!/usr/bin/env bash\n"+
+					"[[ \"$*\" == \"-nr -o MOUNTPOINT /dev/nvme1n1\" ]] || "+
+					"{ echo >&2 \"unexpected lsblk args: $*\"; exit 64; }\n"+
+					tc.lsblk+"\n",
+			)
+			output, err := exec.Command(
+				"bash",
+				"-c",
+				script,
+				"swap-test",
+				helperPath,
+				binDir,
+			).CombinedOutput()
+			if err != nil {
+				t.Fatalf("swap check failed: %v\n%s", err, output)
+			}
+			if got := strings.TrimSpace(string(output)); got != tc.expected {
+				t.Fatalf("got %q, want %q", got, tc.expected)
+			}
+		})
+	}
+}
+
 func TestValidateMountPathsRejectsUnsafeTargets(t *testing.T) {
 	requireGNUUserland(t)
 	helperPath := filepath.Join(
