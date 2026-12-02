@@ -5,7 +5,11 @@
   <conversionRule conversionWord="coloredLevel" converterClass="play.api.libs.logback.ColoredLevel" />
 
 
-  <if condition='property("cloud").equals("true")'>
+  <condition class="ch.qos.logback.core.boolex.PropertyEqualityCondition">
+    <key>cloud</key>
+    <value>true</value>
+  </condition>
+  <if>
     <then>
       <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
         <encoder class="net.logstash.logback.encoder.LoggingEventCompositeJsonEncoder">
