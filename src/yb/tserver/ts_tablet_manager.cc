@@ -2663,7 +2663,8 @@ Status MaybeAssignPerDbCgroups(
 Status TSTabletManager::RewriteMetadataUnderStaleUniverseKey(
     tablet::RaftGroupMetadata* meta, consensus::ConsensusMetadata* cmeta) {
   auto* universe_key_manager = server_->GetUniverseKeyManager();
-  if (!universe_key_manager) {
+  // Skips reading the files' headers on a universe that never enabled encryption at rest.
+  if (!universe_key_manager || !VERIFY_RESULT(universe_key_manager->HasUniverseKeys())) {
     return Status::OK();
   }
   auto header_manager = encryption::DefaultHeaderManager(universe_key_manager);

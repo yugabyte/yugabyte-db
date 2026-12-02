@@ -35,6 +35,8 @@ class UniverseKeyManager {
   // Get the latest universe key in the registry. Used when creating writable files.
   Result<UniverseKeyParams> GetLatestUniverseParams();
   Result<bool> IsEncryptionEnabled();
+  // Whether the registry holds any universe key. Without one, no file can be encrypted.
+  Result<bool> HasUniverseKeys();
   // Algorithm for new files: encryption_algorithm_override if set, otherwise the algorithm recorded
   // in the registry. The algorithm comes from the master, so one this release does not support
   // fails the file write in NewEncryptionParams.

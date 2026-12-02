@@ -86,5 +86,11 @@ Result<bool> UniverseKeyManager::IsEncryptionEnabled() {
   return universe_key_registry_.encryption_enabled();
 }
 
+Result<bool> UniverseKeyManager::HasUniverseKeys() {
+  std::lock_guard l(mutex_);
+  SCHECK(received_universe_key_registry_, IllegalState, "Universe key registry not received");
+  return !universe_key_registry_.universe_keys().empty();
+}
+
 } // namespace encryption
 } // namespace yb
