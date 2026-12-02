@@ -1530,10 +1530,10 @@ public class UniverseCRUDHandler {
    */
   public UUID update(Customer customer, Universe u, UniverseDefinitionTaskParams taskParams) {
     checkCanEdit(customer, u);
-    // An edit applies the intent's gflags only to the nodes it adds or restarts, so it must not
-    // change them.
-    GFlagsUtil.keepStoredGFlags(taskParams.clusters, u);
     checkTaskParamsForUpdate(u, customer, taskParams, true);
+    // The checks above reject a change to any node's gflags. This also drops changes that don't
+    // reach a node, such as to the legacy gflags maps of a cluster with specificGFlags.
+    GFlagsUtil.keepStoredGFlags(taskParams.clusters, u);
     if (u.isYbcEnabled()) {
       taskParams.installYbc = true;
       taskParams.setEnableYbc(true);
@@ -3184,50 +3184,6 @@ public class UniverseCRUDHandler {
             mappings.put("volume size", d -> d.volumeSize); // We can edit volume size for k8s.
           }
           verifyDeviceUnchanged(newDeviceInfo, curDeviceInfo, mappings, nodeDetails.nodeName);
-          Map<String, String> curMasterGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails,
-                  UniverseTaskBase.ServerType.MASTER,
-                  curCluster,
-                  universeDetails.clusters);
-          Map<String, String> curTserverGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails,
-                  UniverseTaskBase.ServerType.TSERVER,
-                  curCluster,
-                  universeDetails.clusters);
-          List<Cluster> newClusters = new ArrayList<>();
-          newClusters.add(newCluster); // There is only one cluster in update taskParams.
-          universe.getUniverseDetails().clusters.stream()
-              .filter(c -> !c.uuid.equals(newCluster.uuid))
-              .forEach(newClusters::add);
-          Map<String, String> newMasterGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails, UniverseTaskBase.ServerType.MASTER, newCluster, newClusters);
-          Map<String, String> newTserverGFlags =
-              GFlagsUtil.getGFlagsForNode(
-                  nodeDetails, UniverseTaskBase.ServerType.TSERVER, newCluster, newClusters);
-          if (!Objects.equals(curMasterGFlags, newMasterGFlags)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change master gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName,
-                    redactGFlags(curMasterGFlags, curIntent),
-                    redactGFlags(newMasterGFlags, curIntent)));
-          }
-          if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
-            throw new PlatformServiceException(
-                BAD_REQUEST,
-                String.format(
-                    "Cannot change tserver gflags for existing node %s"
-                        + " through EditUniverse: from %s to %s",
-                    nodeDetails.nodeName,
-                    redactGFlags(curTserverGFlags, curIntent),
-                    redactGFlags(newTserverGFlags, curIntent)));
-          }
-
           if (!Objects.equals(curIntent.useSystemd, newIntent.useSystemd)) {
             throw new PlatformServiceException(
                 BAD_REQUEST,
@@ -3262,6 +3218,56 @@ public class UniverseCRUDHandler {
                     nodeDetails.nodeName,
                     curIntent.getMultiTenancy(),
                     newIntent.getMultiTenancy()));
+          }
+        }
+        // New nodes too: a full move or a new AZ would otherwise apply the request's gflags
+        // to the new nodes and store them, which only the gflags upgrade API may do.
+        if (nodeDetails.state != NodeState.ToBeRemoved) {
+          String nodeState = nodeDetails.state == NodeState.ToBeAdded ? "new" : "existing";
+          Map<String, String> curMasterGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails,
+                  UniverseTaskBase.ServerType.MASTER,
+                  curCluster,
+                  universeDetails.clusters);
+          Map<String, String> curTserverGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails,
+                  UniverseTaskBase.ServerType.TSERVER,
+                  curCluster,
+                  universeDetails.clusters);
+          List<Cluster> newClusters = new ArrayList<>();
+          newClusters.add(newCluster); // There is only one cluster in update taskParams.
+          universe.getUniverseDetails().clusters.stream()
+              .filter(c -> !c.uuid.equals(newCluster.uuid))
+              .forEach(newClusters::add);
+          Map<String, String> newMasterGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails, UniverseTaskBase.ServerType.MASTER, newCluster, newClusters);
+          Map<String, String> newTserverGFlags =
+              GFlagsUtil.getGFlagsForNode(
+                  nodeDetails, UniverseTaskBase.ServerType.TSERVER, newCluster, newClusters);
+          if (!Objects.equals(curMasterGFlags, newMasterGFlags)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change master gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
+                    nodeDetails.nodeName,
+                    redactGFlags(curMasterGFlags, curIntent),
+                    redactGFlags(newMasterGFlags, curIntent)));
+          }
+          if (!Objects.equals(curTserverGFlags, newTserverGFlags)) {
+            throw new PlatformServiceException(
+                BAD_REQUEST,
+                String.format(
+                    "Cannot change tserver gflags for %s node %s through EditUniverse, use"
+                        + " the gflags upgrade API: from %s to %s",
+                    nodeState,
+                    nodeDetails.nodeName,
+                    redactGFlags(curTserverGFlags, curIntent),
+                    redactGFlags(newTserverGFlags, curIntent)));
           }
         }
       }
