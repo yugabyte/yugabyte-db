@@ -191,6 +191,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -3264,21 +3265,39 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Universe universe,
       @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
       NodeUIApiHelper nodeUIApiHelper) {
-    // Wait for a maximum of 10 seconds for url to succeed.
-    NodeDetails masterLeaderNode = universe.getMasterLeaderNodeOrThrow();
-    HostAndPort masterLeaderHostPort =
-        HostAndPort.fromParts(
-            masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
-    String masterLeaderUrl =
-        String.format("http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
-
+    // The leader is looked up on every attempt: it can move while this waits, e.g. when a new
+    // placement makes the current leader step down.
+    String noLeaderError =
+        "Could not find the master leader node in universe " + universe.getUniverseUUID();
+    AtomicBoolean leaderMissing = new AtomicBoolean();
     RetryTaskUntilCondition<DumpEntitiesResponse> waitForCheck =
         new RetryTaskUntilCondition<>(
             () -> {
+              NodeDetails masterLeaderNode = universe.getMasterLeaderNode();
+              leaderMissing.set(masterLeaderNode == null);
+              if (masterLeaderNode == null) {
+                log.warn(noLeaderError);
+                return null;
+              }
+              HostAndPort masterLeaderHostPort =
+                  HostAndPort.fromParts(
+                      masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
+              String masterLeaderUrl =
+                  String.format(
+                      "http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
               try {
                 log.debug("Making url request to endpoint: {}", masterLeaderUrl);
                 JsonNode masterLeaderDumpJson = nodeUIApiHelper.getRequest(masterLeaderUrl);
-                return Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                DumpEntitiesResponse response =
+                    Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                if (response.getError() != null) {
+                  log.warn(
+                      "Url request to {} failed with error {}",
+                      masterLeaderUrl,
+                      response.getError());
+                  return null;
+                }
+                return response;
               } catch (RuntimeException e) {
                 String errMsg =
                     String.format(
@@ -3288,17 +3307,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
               }
               return null;
             },
-            d -> {
-              if (d == null) {
-                return false;
-              }
-              if (d.getError() != null) {
-                log.warn("Url request to {} failed with error {}", masterLeaderUrl, d.getError());
-                return false;
-              }
-              return moreStopCondition == null ? true : moreStopCondition.test(d);
-            });
-    return waitForCheck.retryWithBackoff(1, 2, 60);
+            d -> d != null && (moreStopCondition == null || moreStopCondition.test(d)));
+    try {
+      return waitForCheck.retryWithBackoff(1, 2, 60);
+    } catch (RuntimeException e) {
+      if (leaderMissing.get()) {
+        throw new IllegalStateException(noLeaderError, e);
+      }
+      throw e;
+    }
   }
 
   /**

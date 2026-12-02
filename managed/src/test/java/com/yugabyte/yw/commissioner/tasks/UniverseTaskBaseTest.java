@@ -15,11 +15,15 @@ import static org.hamcrest.Matchers.hasValue;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -36,11 +40,13 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.InstanceExistCheck;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeUIApiHelper;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.nodeui.DumpEntitiesResponse;
 import com.yugabyte.yw.common.rollback.TaskRollbackModule;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.AllowedUniverseTasksResp;
@@ -81,6 +87,7 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import play.libs.Json;
 
 @RunWith(JUnitParamsRunner.class)
 public class UniverseTaskBaseTest extends FakeDBApplication {
@@ -717,6 +724,49 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
     assertFalse(taskIds.contains("Update_NodeAgent"));
     assertFalse(taskIds.contains("RegisterWithPACollector_Universe"));
     assertFalse(taskIds.contains("UnregisterFromPACollector_Universe"));
+  }
+
+  @Test
+  public void testDumpDbEntitiesWaitsForMasterLeader() {
+    Universe universe = mock(Universe.class);
+    NodeDetails leader = masterNode("10.0.0.2");
+    when(universe.getMasterLeaderNode()).thenReturn(null, leader);
+    NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
+    when(nodeUIApiHelper.getRequest("http://10.0.0.2:7000/dump-entities"))
+        .thenReturn(Json.parse("{\"tables\": []}"));
+
+    DumpEntitiesResponse response =
+        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper);
+
+    assertNotNull(response);
+    verify(universe, times(2)).getMasterLeaderNode();
+  }
+
+  @Test
+  public void testDumpDbEntitiesFollowsMasterLeaderChange() {
+    // The first leader steps down after it was looked up, so it answers with an error.
+    Universe universe = mock(Universe.class);
+    when(universe.getMasterLeaderNode()).thenReturn(masterNode("10.0.0.1"), masterNode("10.0.0.2"));
+    NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
+    when(nodeUIApiHelper.getRequest("http://10.0.0.1:7000/dump-entities"))
+        .thenReturn(Json.parse("{\"error\": \"Not the leader\"}"));
+    when(nodeUIApiHelper.getRequest("http://10.0.0.2:7000/dump-entities"))
+        .thenReturn(Json.parse("{\"tables\": []}"));
+
+    DumpEntitiesResponse response =
+        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper);
+
+    assertNotNull(response);
+    assertNull(response.getError());
+    verify(nodeUIApiHelper).getRequest("http://10.0.0.2:7000/dump-entities");
+  }
+
+  private static NodeDetails masterNode(String privateIp) {
+    NodeDetails node = new NodeDetails();
+    node.cloudInfo = new CloudSpecificInfo();
+    node.cloudInfo.private_ip = privateIp;
+    node.masterHttpPort = 7000;
+    return node;
   }
 
   private class TestUniverseTaskBase extends UniverseTaskBase {
