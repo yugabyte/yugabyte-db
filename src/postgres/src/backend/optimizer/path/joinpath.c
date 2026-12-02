@@ -112,6 +112,8 @@ static bool yb_batched_clause_final_check(Path *outer_path,
 										  Path *inner_path,
 										  JoinPathExtraData *extra,
 										  Relids outerrelids);
+static bool yb_skip_join_precheck(PlannerInfo *root, RelOptInfo *joinrel,
+								  Path *outer_path, Path *inner_path);
 
 
 /*
@@ -182,6 +184,8 @@ add_paths_to_joinrel(PlannerInfo *root,
 	extra.sjinfo = sjinfo;
 	extra.param_source_rels = NULL;
 	extra.pgs_mask = joinrel->pgs_mask;
+
+	extra.yb_disabled_pgs_mask = 0;
 
 	/*
 	 * Give extensions a chance to take control. In particular, an extension
@@ -873,7 +877,8 @@ get_memoize_path(PlannerInfo *root, RelOptInfo *innerrel,
 	List	   *ph_lateral_vars;
 
 	/* Obviously not if it's disabled */
-	if ((extra->pgs_mask & PGS_NESTLOOP_MEMOIZE) == 0)
+	if (((extra->pgs_mask | extra->yb_disabled_pgs_mask) &
+		 PGS_NESTLOOP_MEMOIZE) == 0)
 		return NULL;
 
 	/*
@@ -1136,6 +1141,7 @@ try_nestloop_path(PlannerInfo *root,
 							   (yb_path_contains_gather(outer_path) ||
 								yb_path_contains_gather(inner_path)));
 	if (yb_force_px ||
+		yb_skip_join_precheck(root, joinrel, outer_path, inner_path) ||
 		add_path_precheck(joinrel, workspace.disabled_nodes,
 						  workspace.startup_cost, workspace.total_cost,
 						  pathkeys, required_outer))
@@ -1354,7 +1360,8 @@ try_mergejoin_path(PlannerInfo *root,
 						   outer_presorted_keys,
 						   extra);
 
-	if (add_path_precheck(joinrel, workspace.disabled_nodes,
+	if (yb_skip_join_precheck(root, joinrel, outer_path, inner_path) ||
+		add_path_precheck(joinrel, workspace.disabled_nodes,
 						  workspace.startup_cost, workspace.total_cost,
 						  pathkeys, required_outer))
 	{
@@ -1518,6 +1525,7 @@ try_hashjoin_path(PlannerInfo *root,
 							   (yb_path_contains_gather(outer_path) ||
 								yb_path_contains_gather(inner_path)));
 	if (yb_force_px ||
+		yb_skip_join_precheck(root, joinrel, outer_path, inner_path) ||
 		add_path_precheck(joinrel, workspace.disabled_nodes,
 						  workspace.startup_cost, workspace.total_cost,
 						  NIL, required_outer))
@@ -2168,7 +2176,7 @@ match_unsorted_outer(PlannerInfo *root,
 		 * for partial paths either way, and use it for non-partial paths only
 		 * when PGS_CONSIDER_NONPARTIAL is also set.
 		 */
-		if ((extra->pgs_mask &
+		if (((extra->pgs_mask | extra->yb_disabled_pgs_mask) &
 			 (PGS_NESTLOOP_MATERIALIZE | PGS_CONSIDER_NONPARTIAL)) ==
 			(PGS_NESTLOOP_MATERIALIZE | PGS_CONSIDER_NONPARTIAL) &&
 			inner_cheapest_total != NULL &&
@@ -2373,7 +2381,8 @@ consider_parallel_nestloop(PlannerInfo *root,
 	 * parallel-safe, 3) the cheapest inner path is parameterized by the outer
 	 * rel, or 4) the cheapest inner path materializes its output anyway.
 	 */
-	if ((extra->pgs_mask & PGS_NESTLOOP_MATERIALIZE) != 0 &&
+	if (((extra->pgs_mask | extra->yb_disabled_pgs_mask) &
+		 PGS_NESTLOOP_MATERIALIZE) != 0 &&
 		inner_cheapest_total->parallel_safe &&
 		!PATH_PARAM_BY_REL(inner_cheapest_total, outerrel) &&
 		!ExecMaterializesOutput(inner_cheapest_total->pathtype))
@@ -2917,4 +2926,36 @@ yb_batched_clause_final_check(Path *outer_path,
 	}
 
 	return true;
+}
+
+/*
+ * yb_skip_join_precheck
+ *		Whether a join candidate should bypass add_path_precheck().
+ *
+ * The precheck runs before the path exists and so cannot see hint flags; it
+ * may reject a candidate that add_path() would rank first (see
+ * yb_compare_hint_rank()): a hinted one, or any one while the rel holds a path
+ * using a prohibited join, which ranks below every other.  This errs toward
+ * skipping: a candidate that turns out to rank lower is merely built and
+ * costed, then judged by add_path().
+ */
+static bool
+yb_skip_join_precheck(PlannerInfo *root, RelOptInfo *joinrel,
+					  Path *outer_path, Path *inner_path)
+{
+	ListCell   *lc;
+
+	if (!IsYugaByteEnabled())
+		return false;
+
+	if (ybFindHintedJoin(root, outer_path->parent->relids,
+						 inner_path->parent->relids, false /* do not swap */ ))
+		return true;
+
+	foreach(lc, joinrel->pathlist)
+	{
+		if (((Path *) lfirst(lc))->ybHasProhibitedJoin)
+			return true;
+	}
+	return false;
 }

@@ -25,7 +25,7 @@ EXPLAIN (COSTS OFF) SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a = t2.a + 1 WHERE t1.a
                               QUERY PLAN                               
 -----------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (t1.a = (t2.a + 1))
+   Join Filter: ((t2.a + 1) = t1.a)
    ->  Seq Scan on p2 t2
          Storage Filter: (a <= 100)
    ->  Index Scan using p1_pkey on p1 t1
@@ -38,12 +38,14 @@ EXPLAIN (COSTS OFF) SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a - 1 = t2.a + 1 WHERE 
                 QUERY PLAN                
 ------------------------------------------
  Nested Loop
-   Join Filter: ((t1.a - 1) = (t2.a + 1))
-   ->  Seq Scan on p1 t1
-         Storage Filter: (a <= 100)
+   Disabled: true
+   Join Filter: ((t2.a + 1) = (t1.a - 1))
    ->  Seq Scan on p2 t2
          Storage Filter: (a <= 100)
-(6 rows)
+   ->  Seq Scan on p1 t1
+         Disabled: true
+         Storage Filter: (a <= 100)
+(8 rows)
 
 /*+ Leading((t2 t1)) YbBatchedNL(t1 t2) SeqScan(t2) IndexScan(t1 p1_pkey) Set(enable_material off) Set(enable_memoize off) */
 SELECT * FROM p1 t1 JOIN p2 t2 ON t1.a - 1 = t2.a + 1 WHERE t1.a <= 100 AND t2.a <= 100 ORDER BY t1.a, t2.a;
@@ -77,7 +79,7 @@ EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 ON p1.a = p2.b AND p2.a = p1.b;
                                         QUERY PLAN                                        
 ------------------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: ((p1.a = p2.b) AND (p1.b = p2.a))
+   Join Filter: ((p2.b = p1.a) AND (p2.a = p1.b))
    ->  Seq Scan on p2
    ->  Index Scan using p1_pkey on p1
          Index Cond: (ROW(a, b) = ANY (ARRAY[ROW(p2.b, p2.a), ROW($1, $4), ROW($2, $5)]))
@@ -88,27 +90,29 @@ EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 ON p1.a = p2.b AND p2.a = p1.b;
               QUERY PLAN               
 ---------------------------------------
  Nested Loop
+   Disabled: true
    ->  Seq Scan on p2
    ->  Index Scan using p1_b_idx on p1
          Index Cond: (b = p2.a)
          Storage Filter: (p2.b = a)
-(5 rows)
+(6 rows)
 
 /*+ Leading(((p2 p3) p1)) YbBatchedNL(p2 p3) YbBatchedNL(p1 p2 p3) SeqScan(p2) IndexScan(p3 p3_pkey) IndexScan(p1 p1_b_idx) Set(enable_material off) Set(enable_memoize off) */
 EXPLAIN (COSTS OFF) SELECT * FROM p1, p2, p3 where p1.a = p3.a AND p2.a = p3.a and p1.b = p2.b;
                         QUERY PLAN                         
 -----------------------------------------------------------
  Nested Loop
+   Disabled: true
    Join Filter: (p3.a = p1.a)
    ->  YB Batched Nested Loop Join
-         Join Filter: (p2.a = p3.a)
+         Join Filter: (p3.a = p2.a)
          ->  Seq Scan on p2
          ->  Index Scan using p3_pkey on p3
                Index Cond: (a = ANY (ARRAY[p2.a, $1, $2]))
    ->  Index Scan using p1_b_idx on p1
          Index Cond: (b = p2.b)
          Storage Filter: (p2.a = a)
-(10 rows)
+(11 rows)
 
 -- An inequality on the next key column, p1.b < p2.b + 1, has no batched form,
 -- so with the primary key scan the join is not batched.
@@ -117,10 +121,11 @@ EXPLAIN (COSTS OFF) SELECT * FROM p1 JOIN p2 ON p1.a = p2.b AND p1.b < p2.b + 1;
                       QUERY PLAN                       
 -------------------------------------------------------
  Nested Loop
+   Disabled: true
    ->  Seq Scan on p2
    ->  Index Scan using p1_pkey on p1
          Index Cond: ((a = p2.b) AND (b < (p2.b + 1)))
-(4 rows)
+(5 rows)
 
 -- A batched nested loop is never a right join.  Forced in the right join's
 -- orientation, the batched join is built as a left join with the sides
@@ -130,6 +135,7 @@ EXPLAIN (COSTS OFF) SELECT * FROM p3 t3 RIGHT OUTER JOIN (SELECT t1.a as a FROM 
                         QUERY PLAN                         
 -----------------------------------------------------------
  YB Batched Nested Loop Left Join
+   Disabled: true
    Join Filter: (t3.b = t1.a)
    ->  YB Batched Nested Loop Join
          Join Filter: (t1.a = t2.b)
@@ -138,7 +144,7 @@ EXPLAIN (COSTS OFF) SELECT * FROM p3 t3 RIGHT OUTER JOIN (SELECT t1.a as a FROM 
                Index Cond: (b = ANY (ARRAY[t1.a, $1, $2]))
    ->  Index Scan using p3_pkey on p3 t3
          Index Cond: (b = ANY (ARRAY[t1.a, $4, $5]))
-(9 rows)
+(10 rows)
 
 /*+ Leading(((t1 t2) t3)) YbBatchedNL(t1 t2) YbBatchedNL(t1 t2 t3) SeqScan(t1) IndexScan(t2 p2_pkey) IndexScan(t3 p3_pkey) */
 EXPLAIN (COSTS OFF) SELECT * FROM p3 t3 RIGHT OUTER JOIN (SELECT t1.a as a FROM p1 t1 JOIN p2 t2 ON t1.a = t2.b) s ON t3.b = s.a;
@@ -168,7 +174,7 @@ insert into floattable1 select * from floattable2;
                                                    QUERY PLAN                                                    
 -----------------------------------------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (f1.a = f2.a)
+   Join Filter: (f2.a = f1.a)
    ->  Index Scan using floattable2_pkey on floattable2 f2
    ->  Index Scan using floattable1_pkey on floattable1 f1
          Index Cond: (a = ANY (ARRAY[(f2.a)::double precision, ($1)::double precision, ($2)::double precision]))
@@ -187,10 +193,11 @@ insert into floattable1 select * from floattable2;
                         QUERY PLAN                         
 -----------------------------------------------------------
  Nested Loop
+   Disabled: true
    ->  Index Scan using floattable1_pkey on floattable1 f1
    ->  Index Scan using floattable2_pkey on floattable2 f2
          Index Cond: (a = f1.a)
-(4 rows)
+(5 rows)
 
 /*+ Leading((f1 f2)) YbBatchedNL(f1 f2) IndexScan(f1 floattable1_pkey) IndexScan(f2 floattable2_pkey) Set(enable_material off) Set(enable_memoize off) */ select * from floattable1 f1, floattable2 f2 where f1.a = f2.a order by 1, 2, 3, 4;
          a          |     b     |    a    |        b        
@@ -211,7 +218,7 @@ insert into bigint_float4 values (1, 0.0), (1, 0.5), (x'8000000000000001'::bigin
                                                                                  QUERY PLAN                                                                                 
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: ((int_float8.a = bigint_float4.a) AND (int_float8.b = bigint_float4.b))
+   Join Filter: ((bigint_float4.a = int_float8.a) AND (bigint_float4.b = int_float8.b))
    ->  Index Scan using bigint_float4_pkey on bigint_float4
    ->  Index Scan using int_float8_pkey on int_float8
          Index Cond: (ROW(a, b) = ANY (ARRAY[ROW(bigint_float4.a, (bigint_float4.b)::double precision), ROW($1, ($4)::double precision), ROW($2, ($5)::double precision)]))
@@ -229,10 +236,11 @@ insert into bigint_float4 values (1, 0.0), (1, 0.5), (x'8000000000000001'::bigin
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Nested Loop
+   Disabled: true
    ->  Index Scan using int_float8_pkey on int_float8
    ->  Index Scan using bigint_float4_pkey on bigint_float4
          Index Cond: ((a = int_float8.a) AND (b = int_float8.b))
-(4 rows)
+(5 rows)
 
 /*+ Leading((int_float8 bigint_float4)) YbBatchedNL(int_float8 bigint_float4) IndexScan(int_float8 int_float8_pkey) IndexScan(bigint_float4 bigint_float4_pkey) Set(enable_material off) Set(enable_memoize off) */ select * from int_float8, bigint_float4 where int_float8.a = bigint_float4.a and int_float8.b = bigint_float4.b order by 1, 2, 3, 4;
  a |   b   | a |   b   
@@ -253,7 +261,7 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
                                                                        QUERY PLAN                                                                       
 --------------------------------------------------------------------------------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (ts_key.a = date_key.a)
+   Join Filter: (date_key.a = ts_key.a)
    Batch Matching: Tuplestore
    ->  Seq Scan on date_key
    ->  Index Scan using ts_key_pkey on ts_key
@@ -270,10 +278,11 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
                     QUERY PLAN                    
 --------------------------------------------------
  Nested Loop
+   Disabled: true
    ->  Seq Scan on ts_key
    ->  Index Scan using date_key_pkey on date_key
          Index Cond: (a = ts_key.a)
-(4 rows)
+(5 rows)
 
 /*+ Leading((ts_key date_key)) YbBatchedNL(ts_key date_key) SeqScan(ts_key) IndexScan(date_key date_key_pkey) Set(enable_material off) Set(enable_memoize off) */ select * from ts_key, date_key where ts_key.a = date_key.a;
             a             |     a      
@@ -304,11 +313,12 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
  Sort
    Sort Key: t1.a
    ->  Nested Loop Left Join
+         Disabled: true
          ->  Seq Scan on h t1
          ->  Index Scan using rk1_pkey on rk1 t2
                Index Cond: (a = t1.a)
                Storage Filter: (((t1.a + 1) > a) OR (t1.a = 1))
-(7 rows)
+(8 rows)
 
 /*+ Leading((t1 t2)) YbBatchedNL(t1 t2) SeqScan(t1) IndexScan(t2 rk1_pkey) Set(enable_material off) Set(enable_memoize off) */ select * FROM h t1 left outer join rk1 t2 on t1.a = t2.a and (t1.a + 1 > t2.a or t1.a = 1) order by t1.a;
  a  | b | a  
@@ -333,12 +343,14 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
                    QUERY PLAN                    
 -------------------------------------------------
  Nested Loop
-   Join Filter: ((q2.a + q1.a) = q3.a)
+   Disabled: true
+   ->  Seq Scan on h q1
    ->  Nested Loop
+         Disabled: true
          ->  Seq Scan on h q2
          ->  Index Scan using rk1_pkey on rk1 q3
-   ->  Seq Scan on h q1
-(6 rows)
+               Index Cond: (a = (q2.a + q1.a))
+(8 rows)
 
 /*+ Leading(((q1 q2) q3)) NestLoop(q1 q2) YbBatchedNL(q1 q2 q3) SeqScan(q1) SeqScan(q2) IndexScan(q3 rk1_pkey) Set(enable_material off) */ explain (costs off) select * from h q1, h q2, rk1 q3 where q3.a = q2.a + q1.a;
                                  QUERY PLAN                                 
@@ -362,7 +374,7 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  YB Batched Nested Loop Join
-   Join Filter: (ss3.b = ss1.a)
+   Join Filter: (ss1.a = ss3.b)
    ->  Seq Scan on h ss1
    ->  Nested Loop
          ->  Seq Scan on h ss2
@@ -382,27 +394,31 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
 -- follow as the baseline, and the control batches ((p1 p2) p3)
 -- (#19642, #19946).
 /*+ YbBatchedNL(p1 p2 p3) YbBatchedNL(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
-                           QUERY PLAN                            
------------------------------------------------------------------
+                  QUERY PLAN                   
+-----------------------------------------------
  Nested Loop
-   Join Filter: ((p2.a = (p1.a + 1)) AND ((p1.a + p2.a) = p3.a))
-   ->  Nested Loop
-         ->  Seq Scan on p2
-         ->  Seq Scan on p3
+   Disabled: true
    ->  Seq Scan on p1
-(6 rows)
+   ->  Nested Loop
+         Disabled: true
+         ->  Index Scan using p2_pkey on p2
+               Index Cond: (a = (p1.a + 1))
+         ->  Index Scan using p3_pkey on p3
+               Index Cond: (a = (p1.a + p2.a))
+(9 rows)
 
 /*+ YbBatchedNL(p1 p2 p3) NestLoop(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
                   QUERY PLAN                   
 -----------------------------------------------
  Nested Loop
+   Disabled: true
    ->  Seq Scan on p1
    ->  Nested Loop
          ->  Index Scan using p2_pkey on p2
                Index Cond: (a = (p1.a + 1))
          ->  Index Scan using p3_pkey on p3
                Index Cond: (a = (p1.a + p2.a))
-(7 rows)
+(8 rows)
 
 /*+ NestLoop(p1 p2 p3) NestLoop(p2 p3) Leading((p1 (p2 p3))) SeqScan(p1) IndexScan(p2 p2_pkey) IndexScan(p3 p3_pkey) Set(enable_material off) Set(enable_memoize off) */ explain (costs off) select * from p1, p2, p3 where p1.a + 1 = p2.a and p3.a = p1.a + p2.a;
                   QUERY PLAN                   
@@ -444,11 +460,12 @@ EXPLAIN (COSTS OFF) SELECT * FROM reg_bnl JOIN tmp_bnl ON reg_bnl.b = tmp_bnl.b 
                    QUERY PLAN                    
 -------------------------------------------------
  Nested Loop
+   Disabled: true
    ->  Index Scan using reg_bnl_pkey on reg_bnl
          Index Cond: (a <= 50)
    ->  Index Scan using tmp_bnl_b_idx on tmp_bnl
          Index Cond: (b = reg_bnl.b)
-(5 rows)
+(6 rows)
 
 /*+ Leading((tmp_bnl reg_bnl)) YbBatchedNL(tmp_bnl reg_bnl) SeqScan(tmp_bnl) IndexScan(reg_bnl reg_bnl_b_idx) */
 EXPLAIN (COSTS OFF) SELECT * FROM tmp_bnl JOIN reg_bnl ON tmp_bnl.b = reg_bnl.b WHERE tmp_bnl.a <= 50;

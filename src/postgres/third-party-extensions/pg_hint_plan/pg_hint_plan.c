@@ -4781,6 +4781,9 @@ set_join_config_options(JoinPathExtraData *extra,
 {
 	unsigned char mask;
 
+	uint64		ybNestLoopForms = extra->pgs_mask &
+		(PGS_NESTLOOP_MATERIALIZE | PGS_NESTLOOP_MEMOIZE);
+
 	if (enforce_mask == ENABLE_NESTLOOP || enforce_mask == ENABLE_MERGEJOIN ||
 		enforce_mask == ENABLE_HASHJOIN || enforce_mask == YB_ENABLE_BATCHEDNL)
 		mask = enforce_mask;
@@ -4806,18 +4809,42 @@ set_join_config_options(JoinPathExtraData *extra,
 	extra->pgs_mask &= ~PGS_JOIN_ANY;
 	extra->pgs_mask |= PGS_FOREIGNJOIN;
 
+	/*
+	 * YB: a hint allowing a method allows its Materialize and Memoize forms
+	 * only as far as enable_material and enable_memoize do, as in PG19's
+	 * default mask and as on master, where the hint left those settings alone.
+	 */
 	if (mask & ENABLE_NESTLOOP)
-		extra->pgs_mask |= PGS_NESTLOOP_PLAIN |
-			PGS_NESTLOOP_MATERIALIZE | PGS_NESTLOOP_MEMOIZE;
+	{
+		extra->pgs_mask |= PGS_NESTLOOP_PLAIN;
+		if (enable_material)
+			extra->pgs_mask |= PGS_NESTLOOP_MATERIALIZE;
+		if (enable_memoize)
+			extra->pgs_mask |= PGS_NESTLOOP_MEMOIZE;
+	}
 
 	if (mask & ENABLE_MERGEJOIN)
-		extra->pgs_mask |= PGS_MERGEJOIN_PLAIN | PGS_MERGEJOIN_MATERIALIZE;
+	{
+		extra->pgs_mask |= PGS_MERGEJOIN_PLAIN;
+		if (enable_material)
+			extra->pgs_mask |= PGS_MERGEJOIN_MATERIALIZE;
+	}
 
 	if (mask & ENABLE_HASHJOIN)
 		extra->pgs_mask |= PGS_HASHJOIN;
 
 	if (mask & YB_ENABLE_BATCHEDNL)
 		extra->pgs_mask |= YB_PGS_BATCHEDNL;
+
+	/*
+	 * YB: when the hint denies the nested loop, still build the Materialize
+	 * and Memoize forms the join had before it, as disabled paths, so that a
+	 * nested loop the planner falls back to keeps them as on master.  Only
+	 * forms the hint itself took away come back: a session's enable_nestloop,
+	 * enable_material or enable_memoize left them out of pgs_mask already.
+	 */
+	extra->yb_disabled_pgs_mask =
+		(mask & ENABLE_NESTLOOP) ? 0 : ybNestLoopForms;
 }
 
 /*
@@ -7005,7 +7032,10 @@ pg_hint_plan_join_path_setup(PlannerInfo *root, RelOptInfo *joinrel,
 		if (memoize_hint->base.hint_keyword == HINT_KEYWORD_MEMOIZE)
 			extra->pgs_mask = (extra->pgs_mask & ~PGS_NESTLOOP_ANY) | PGS_NESTLOOP_MEMOIZE;
 		else
+		{
 			extra->pgs_mask = extra->pgs_mask & ~PGS_NESTLOOP_MEMOIZE;
+			extra->yb_disabled_pgs_mask &= ~PGS_NESTLOOP_MEMOIZE;	/* YB */
+		}
 	}
 
 	/* Pass call to previous hook. */

@@ -423,8 +423,6 @@ reset yb_enable_cbo;
 /*+ noNestLoop(t1 t2) NoYbBatchedNL(t1 t2) */ explain (hints on, costs off) select max(a1) from t1 join t2 on a1=a2;
 
 -- Try to force t0-t1 join. Should see errors/warnings since this is not a legal join order.
--- The fallback plan has no Materialize or Memoize: PG19 builds neither
--- under a nested loop that a hint disables (#36009).
 /*+ Leading(((t0 t1) t2)) */ explain (hints on, costs off, uids on) select count(*) from t0 left join (t1 join t2 on a1=a2) on a0=a1;
 
 -- Syntax error. Should see warnings/error.
@@ -436,8 +434,6 @@ reset yb_enable_cbo;
 /*+ nestLoop(t4 t5) */ explain (hints on, costs off, uids on) select count(*) from t4 full join t5 on a4=a5;
 
 -- Cannot do a ROJ so should get a warning.
--- The fallback plan has no Materialize or Memoize: PG19 builds neither
--- under a nested loop that a hint disables (#36009).
 /*+ leading((t4 t5)) nestLoop(t4 t5) */ explain (costs on, uids on) select count(*) from t4 right join t5 on a4=a5;
 
 -- Change join order and use all merge joins.  The middle join has no merge
@@ -519,8 +515,6 @@ set pg_hint_plan.yb_bad_hint_mode to error;
 
 -- Try to join subqueries first. This is illegal because they are semijoined so should see warnings.
 set pg_hint_plan.yb_bad_hint_mode to warn;
--- The fallback plan has no Materialize or Memoize: PG19 builds neither
--- under a nested loop that a hint disables (#36009).
 /*+ Leading((((unnamed_subquery unnamed_subquery_1) t1) t2)) */ explain (hints on, costs off, uids on) select count(*) from t1, t2 where a1=a2 and b1 in (select a4 from t4 group by a4, b4) and b2 in (select a5 from t5 group by a5, b5);
 
 set pg_hint_plan.yb_bad_hint_mode to replan;
@@ -529,9 +523,67 @@ set pg_hint_plan.yb_bad_hint_mode to replan;
 
 set pg_hint_plan.yb_bad_hint_mode to warn;
 -- Should warn since planner will not try joining t2-t3.
--- The fallback plan has no Materialize or Memoize: PG19 builds neither
--- under a nested loop that a hint disables (#36009).
 /*+ noNestLoop(t1 t2) noNestLoop(t1 t3) */ explain (costs off, uids on) select max(a1) from t1 join t2 on a1<a2 join t3 on a1>a3;
+
+-- ====================================================================
+-- Join path ranking under hints
+--
+-- At a join rel, add_path ranks two paths by these keys, in order; the
+-- first key that differs decides:
+--   1. a path forced by yb_hinted_uids beats one that is not;
+--   2. a path without a join that the hints prohibit beats one with one;
+--   3. a path that follows the Leading hint beats one that does not;
+--   4. the path with fewer disabled nodes wins;
+--   5. the cheaper path wins.
+-- Each test below is decided by one key, from the last key up.  Key 1 is
+-- not tested here because UIDs change whenever planning changes.
+--
+-- The plans below depend on costs from the cost-based optimizer, so it is
+-- on.  Hash and merge joins are off so that only nested loops compete: a
+-- disabled hash or merge join is not built at all.  yb_prefer_bnl is off so
+-- that a batched nested loop gets no preference over a plain one.
+-- ====================================================================
+set yb_enable_cbo to on;
+set enable_hashjoin to off;
+set enable_mergejoin to off;
+set yb_prefer_bnl to off;
+
+-- Key 5, cost.  Both nested loops follow the hint and neither has a
+-- disabled node, so the cheaper one wins: a plain nested loop over a
+-- Materialize of t2 rather than a batched nested loop.
+/*+ Leading((t1 t2)) */ explain (costs off) select * from t1 join t2 on a1 = a2;
+
+-- Key 4, disabled nodes.  As above, but with sequential scans disabled.
+-- The Materialize plan still costs less, but its scan of t2 is now
+-- disabled, so the batched nested loop, which probes t2_a2_idx, wins.
+/*+ Leading((t1 t2)) Set(enable_seqscan off) */ explain (costs off) select * from t1 join t2 on a1 = a2;
+
+-- Key 3, Leading.  The hinted order puts the join (t3 t1) on the inner side
+-- of the top join, so the top join cannot be batched and is a disabled
+-- plain nested loop.  The hinted plan has three disabled nodes: the nested
+-- loop and the scans of t2 and t3.  It beats ((t3 t1) t2), a batched plan
+-- that is cheaper and has two (the scan of t3 and the top join, which the
+-- Leading hint disables), because only the hinted plan follows the hint.
+set enable_seqscan to off;
+set enable_nestloop to off;
+/*+ Leading((t2 (t3 t1))) */ explain (costs off) select * from t1, t2, t3 where a1 = a3 and a2 = a3;
+reset enable_seqscan;
+reset enable_nestloop;
+
+-- Key 2, prohibited join.  NoNestLoop prohibits every nested loop in the
+-- hinted order, batched or not, and nothing else is enabled, so no plan
+-- follows the hints.  The batched nested loop in the hinted order has no
+-- disabled node, while every plan in the reverse order has one (the Leading
+-- hint disables that order), but it uses a prohibited join, so it ranks
+-- below them all.  The plan joins in the reverse order and still uses a
+-- nested loop: the prohibited mark applies only to the order that the
+-- Leading hint names.
+/*+ Leading((t1 t2)) NoNestLoop(t1 t2) */ explain (costs off) select * from t1 join t2 on a1 = a2;
+
+reset yb_enable_cbo;
+reset enable_hashjoin;
+reset enable_mergejoin;
+reset yb_prefer_bnl;
 
 drop schema yb_hints cascade;
 
