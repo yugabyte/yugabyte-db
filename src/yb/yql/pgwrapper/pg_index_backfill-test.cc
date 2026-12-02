@@ -1528,12 +1528,13 @@ TEST_P(PgIndexBackfillSkipAllRaftOrdering, UniqueIndexBackfillAndForegroundCheck
 TEST_P(PgIndexBackfillSkipAllRaftOrdering, ActiveGenerationDerivesSkipAllWriteMode) {
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (a int PRIMARY KEY, b int)", kTableName));
   ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 1), (2, 1)", kTableName));
-  ASSERT_OK(conn_->ExecuteFormat(
-      "CREATE UNIQUE INDEX $0 ON $1 (b HASH) SPLIT INTO 1 TABLETS", kIndexName, kTableName));
-
-  const auto status = conn_->ExecuteFormat("INSERT INTO $0 VALUES (3, 1)", kTableName);
+  const auto status = conn_->ExecuteFormat(
+      "CREATE UNIQUE INDEX $0 ON $1 (b HASH) SPLIT INTO 1 TABLETS", kIndexName, kTableName);
   ASSERT_NOK(status);
-  ASSERT_STR_CONTAINS(status.message().ToBuffer(), "duplicate");
+  // Reaching verification (instead of the foreground "duplicate key" check) proves the active
+  // generation made the tablet skip the per-row checks; fail-closed publication then rejects it.
+  ASSERT_STR_CONTAINS(
+      status.message().ToBuffer(), "verification did not pass: VERIFY_VIOLATION");
 }
 
 class PgIndexBackfillGenerationReadTimeMismatch : public PgIndexBackfillSkipAllRaftOrdering {
