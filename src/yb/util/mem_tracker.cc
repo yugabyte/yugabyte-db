@@ -212,14 +212,6 @@ void UpdateTCMallocBackgroundReleaseRate() {
   }
 }
 
-void SetTCMallocBackgroundReleaseActive(bool active) {
-  std::lock_guard lock(tcmalloc_background_release_mutex);
-  if (tcmalloc_background_release_active != active) {
-    tcmalloc_background_release_active = active;
-    ApplyTCMallocBackgroundReleaseRate();
-  }
-}
-
 void UpdateTCMallocSkipSubreleaseIntervals() {
   if (tcmalloc_background_thread_running.load(std::memory_order_acquire)) {
     SetTCMallocSkipSubreleaseIntervals(
@@ -229,6 +221,14 @@ void UpdateTCMallocSkipSubreleaseIntervals() {
 }
 
 #if YB_TCMALLOC_ENABLED
+void SetTCMallocBackgroundReleaseActive(bool active) {
+  std::lock_guard lock(tcmalloc_background_release_mutex);
+  if (tcmalloc_background_release_active != active) {
+    tcmalloc_background_release_active = active;
+    ApplyTCMallocBackgroundReleaseRate();
+  }
+}
+
 // Root consumption leaves out free page heap bytes by default, so it can't tell whether free
 // memory is pushing the process over its limit. The TCMalloc heap size counts them.
 bool TCMallocHeapAboveSoftLimit() {
