@@ -107,13 +107,14 @@ int od_tls_frontend_accept(od_client_t *client, od_logger_t *logger,
 			return -1; // prevent possible buffer, protecting against CVE-2021-23214-like attacks
 		}
 
+		/* YB */
 		rc = machine_set_tls(client->io.io, tls,
-				     config->client_login_timeout);
+				     yb_od_client_login_time_left_ms(client));
 		if (rc == -1) {
 			od_error(logger, "tls", client, NULL,
-				 "error: %s, login time %" PRIu64 " us",
+				 "error: %s, login time %" PRIu64 " ms",
 				 od_io_error(&client->io),
-				 machine_time_us() - client->time_accept);
+				 yb_od_client_login_elapsed_ms(client));
 			return -1;
 		}
 		client->startup.yb_ssl_established = 1;
