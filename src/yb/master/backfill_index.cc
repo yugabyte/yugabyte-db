@@ -147,7 +147,7 @@ DEFINE_test_flag(string, ysql_index_backfill_unique_check_mode, "",
     "Test-only override of the uniqueness-check mode selected and persisted for new "
     "unique-index backfill jobs. Values: check_all (run forward and backward duplicate checks "
     "on every backfill write), skip_all (run none). Empty (default) selects the production "
-    "mode. Tservers act only on the mode carried by each write request.");
+    "mode. The mode is a master-side job decision; it is not sent to tservers.");
 
 DECLARE_uint64(max_clock_skew_usec);
 
@@ -929,6 +929,9 @@ Status BackfillTable::Launch() {
               epoch_, indexed_table_),
           "Failed to persist backfill jobs. Abandoning launch.");
       l.Commit();
+    } else {
+      LOG_WITH_PREFIX(INFO) << "Resuming backfill job with persisted unique-index backfill mode "
+                            << UniqueIndexBackfillMode_Name(unique_index_backfill_mode_);
     }
   }
 
@@ -1917,7 +1920,6 @@ bool BackfillChunk::SendRequest(int attempt) {
   req.set_indexed_table_id(backfill_tablet_->indexed_table_id());
   if (GetTableType() == TableType::PGSQL_TABLE_TYPE) {
     req.set_namespace_name(backfill_tablet_->GetNamespaceName());
-    req.set_unique_index_backfill_mode(backfill_tablet_->unique_index_backfill_mode());
   }
   std::unordered_set<TableId> found_idxs;
   for (const IndexInfoPB& idx_info : backfill_tablet_->index_infos()) {

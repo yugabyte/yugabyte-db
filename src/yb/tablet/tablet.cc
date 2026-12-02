@@ -3927,9 +3927,7 @@ Status Tablet::AlterWalRetentionSecs(ChangeMetadataOperation* operation) {
 
 namespace {
 
-string GenerateSerializedBackfillSpec(
-    uint64_t batch_size, const string& next_row_to_backfill,
-    std::optional<UniqueIndexBackfillMode> unique_index_backfill_mode) {
+string GenerateSerializedBackfillSpec(uint64_t batch_size, const string& next_row_to_backfill) {
   PgsqlBackfillSpecPB backfill_spec;
   std::string serialized_backfill_spec;
   // Note that although we set the desired batch_size as the limit, postgres
@@ -3938,9 +3936,6 @@ string GenerateSerializedBackfillSpec(
   // to be a multiple of FLAGS_ysql_prefetch_limit
   backfill_spec.set_limit(batch_size);
   backfill_spec.set_next_row_key(next_row_to_backfill);
-  if (unique_index_backfill_mode) {
-    backfill_spec.set_unique_index_backfill_mode(*unique_index_backfill_mode);
-  }
   backfill_spec.SerializeToString(&serialized_backfill_spec);
   VLOG(2) << "Generating backfill_spec { " << yb::ToString(backfill_spec)
           << (VLOG_IS_ON(3) ? Format(" } encoded as $0",
@@ -4132,19 +4127,17 @@ struct YsqlBackfillPage {
 
 // Runs YSQL backfill pages over one PG connection until the tablet is done, the deadline is near,
 // or max_rows rows are processed (0 means no row limit). run_page runs the page described by a
-// serialized backfill spec. unique_index_backfill_mode, set for index backfills only, rides in
-// every page's spec.
+// serialized backfill spec.
 template <class RunPage>
 Status RunYsqlBackfillPages(
-    const BackfillParams& backfill_params, uint64_t max_rows,
-    std::optional<UniqueIndexBackfillMode> unique_index_backfill_mode, const RunPage& run_page,
+    const BackfillParams& backfill_params, uint64_t max_rows, const RunPage& run_page,
     uint64_t* number_of_rows_processed, std::string* backfilled_until) {
   do {
     // Rebuild the spec from the resume key rather than reuse the returned one: the returned
     // spec's `count` accumulates across pages, so reusing it would put `count` past `limit` from
     // the second page on.
-    const auto page = VERIFY_RESULT(run_page(GenerateSerializedBackfillSpec(
-        backfill_params.batch_size, *backfilled_until, unique_index_backfill_mode)));
+    const auto page = VERIFY_RESULT(run_page(
+        GenerateSerializedBackfillSpec(backfill_params.batch_size, *backfilled_until)));
     *backfilled_until = page.backfilled_until;
     *number_of_rows_processed += page.num_rows;
 
@@ -4171,7 +4164,6 @@ Status Tablet::BackfillIndexesForYsql(
     const std::string& database_name,
     const uint64_t postgres_auth_key,
     bool is_xcluster_target,
-    UniqueIndexBackfillMode unique_index_backfill_mode,
     uint64_t* number_of_rows_processed,
     double* num_rows_backfilled_in_index,
     std::string* backfilled_until) {
@@ -4213,7 +4205,7 @@ Status Tablet::BackfillIndexesForYsql(
 
   SCOPED_WAIT_STATUS(BackfillIndex_WaitToBackfillTablet);
   RETURN_NOT_OK(RunYsqlBackfillPages(
-      backfill_params, 0 /* max_rows */, unique_index_backfill_mode,
+      backfill_params, 0 /* max_rows */,
       [&](const std::string& serialized_backfill_spec) -> Result<YsqlBackfillPage> {
         // This should be safe from injection attacks because the parameters only consist of
         // characters [-,0-9a-f].
@@ -4267,7 +4259,6 @@ Status Tablet::BackfillTableForYsql(
   // cancel at a tunable interval.
   RETURN_NOT_OK(RunYsqlBackfillPages(
       backfill_params, FLAGS_online_schema_change_backfill_rows_per_chunk,
-      /* unique_index_backfill_mode= */ std::nullopt,
       [&](const std::string& bfinstr) -> Result<YsqlBackfillPage> {
         // A NULL next_bfinstr becomes an empty spec, which has no next_row_key and so also means
         // done.
