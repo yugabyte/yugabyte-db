@@ -15,6 +15,11 @@ otel_col_queue_dir: "{{ yb_home_dir }}/otel-collector/queue"
 aws_creds: "{{ yb_home_dir }}/.aws/credentials"
 otel_col_gcp_creds: "{{ yb_home_dir }}/otel-collector/gcp_creds"
 otel_col_log_cleanup_env: "{{ yb_home_dir }}/otel-collector/log_cleanup_env"
-otel_col_version: "0.90.0"
+# Keep in step with the URLs in support/thirdparty-dependencies.txt.
+otel_col_version: "0.165.1-1"
+# The archive ships the binary as otelcol-unified. Install it as otelcol-contrib: the systemd
+# unit, the health check and the process metrics use that name.
+otel_col_packaged_binary: "otelcol-unified"
+otel_col_installed_binary: "otelcol-contrib"
 otel_col_platform: "linux"
 otel_col_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64'}}"
