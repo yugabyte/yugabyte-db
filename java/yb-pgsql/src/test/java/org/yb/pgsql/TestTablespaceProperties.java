@@ -603,12 +603,16 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
       assertTrue(false);
     }
 
-    waitForLoadBalancer(expectedTServers);
-
+    // Each placement change below is awaited by polling for the expected placement, not with
+    // waitForLoadBalancer(): the load balancer can go active and idle before
+    // waitForLoadBalancerActive() polls.
     for (final String table : tablesWithDefaultPlacement) {
-      verifyPlacementForReadReplica(table);
+      waitForAssertion(() -> verifyPlacementForReadReplica(table));
     }
 
+    // The default tables moving shows the balancer saw the new config. Waiting for idle (not
+    // active) bounds its current run before checking that custom tables gained no read replicas.
+    assertTrue(miniCluster.getClient().waitForLoadBalancerIdle(MASTER_LOAD_BALANCER_WAIT_TIME_MS));
     verifyPlacement(tablesWithCustomPlacement, customTablespace);
 
     try (Statement alterStatement = connection.createStatement()) {
@@ -617,20 +621,18 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
           tablespaceName, new Tablespace(
               "read_replica_tablespace", Collections.singletonList(1)).toJson()));
     }
-    waitForLoadBalancer(expectedTServers);
     List<String> customTablesWithoutTransactionTable = tablesWithCustomPlacement.stream()
         .filter(table -> !table.contains("transaction"))
         .collect(Collectors.toList());
     for (final String table : customTablesWithoutTransactionTable) {
-      verifyPlacementForReadReplica(table, customTablespace.numReplicas, 1);
+      waitForAssertion(
+          () -> verifyPlacementForReadReplica(table, customTablespace.numReplicas, 1));
     }
 
     try (Statement alterStatement = connection.createStatement()) {
       alterStatement.execute(String.format(
           "ALTER TABLESPACE %s RESET (read_replica_placement)", tablespaceName));
     }
-    // Read replica removal is fast enough that the load balancer can go active and idle before
-    // waitForLoadBalancerActive() polls, so wait for the expected placement instead.
     for (final String table : tablesWithCustomPlacement) {
       waitForTablePlacement(table, customTablespace);
     }
@@ -638,17 +640,8 @@ public class TestTablespaceProperties extends BaseTablespaceTest {
     // Alter tables with custom tablespaces to move to pg_default.
     List<String> movedTables = moveCreatedTestDataToDefaultTablespace("read_replica");
 
-    // The old placement has the same total replica count, so poll rather than rely on
-    // waitForLoadBalancer() observing the move.
     for (final String table : movedTables) {
-      TestUtils.waitFor(() -> {
-        try {
-          verifyPlacementForReadReplica(table);
-          return true;
-        } catch (AssertionError e) {
-          return false;
-        }
-      }, MASTER_LOAD_BALANCER_WAIT_TIME_MS);
+      waitForAssertion(() -> verifyPlacementForReadReplica(table));
     }
   }
 
