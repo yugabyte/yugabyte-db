@@ -3597,7 +3597,7 @@ class PgClientSession::Impl {
   }
 
   Status CheckSessionTxnNotAborted() const {
-    if (PREDICT_TRUE(!session_txn_aborted_->load(std::memory_order_acquire))) {
+    if (!session_txn_aborted_->load(std::memory_order_acquire)) {
       return Status::OK();
     }
     // Same error as for an unknown session, so that the pg backend terminates.
@@ -4260,7 +4260,7 @@ class PgClientSession::Impl {
       // it as a single shard/fast-path transaction.
       RETURN_NOT_OK(txn->Init(IsolationLevel::READ_COMMITTED));
       // The session level txn holds the session's advisory locks and session object locks. If it
-      // gets aborted in the background (missed heartbeats, deadlock etc), the advisory locks are
+      // gets aborted in the background (missed heartbeats etc), the advisory locks are
       // released and deadlock detection no longer accounts for the session object locks, so it
       // isn't safe for the session to continue. Fail the session's subsequent requests, which
       // terminates the pg backend, instead of checking the txn's status on every request. The
@@ -4270,8 +4270,9 @@ class PgClientSession::Impl {
            weak_txn = std::weak_ptr{txn}] {
             // The txn id is assigned after the callback is registered, so look it up here. The
             // heartbeat invoking this callback holds a reference to the txn.
-            const auto txn = weak_txn.lock();
-            LOG(WARNING) << "Session level transaction " << (txn ? txn->id() : TransactionId::Nil())
+            const auto locked_txn = weak_txn.lock();
+            LOG(WARNING) << "Session level transaction "
+                         << (locked_txn ? locked_txn->id() : TransactionId::Nil())
                          << " of session " << session_id << " was aborted, terminating the session";
             session_txn_aborted->store(true, std::memory_order_release);
           });
@@ -4586,13 +4587,6 @@ class PgClientSession::Impl {
       txn = nullptr;
     }
 
-    // TODO(advisory-locks): The session level transaction could get aborted in the background, for
-    // instance, it could happen if the heartbeats get delayed due to load etc. If we decide to
-    // honor the assumption that all session advisory locks taken in the past are active till the
-    // ysql session ends, then we need to explicitly check status of pg_session_transaction_, if
-    // exists, and fail all read/write ops if pg_session_transaction_ has failed.
-    //
-    // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
     if (isolation == IsolationLevel::NON_TRANSACTIONAL) {
       return Status::OK();
     }
