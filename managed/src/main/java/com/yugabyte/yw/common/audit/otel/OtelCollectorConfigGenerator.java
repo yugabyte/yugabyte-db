@@ -111,10 +111,7 @@ public class OtelCollectorConfigGenerator {
       telemetryConfig.setLogs(logsConfig);
       logsConfig.setOutput_paths(
           ImmutableList.of(provider.getYbHome() + "/otel-collector/logs/otel-collector.logs"));
-      OtelCollectorConfigFormat.MetricsConfig metricsConfig =
-          new OtelCollectorConfigFormat.MetricsConfig();
-      telemetryConfig.setMetrics(metricsConfig);
-      metricsConfig.setAddress("0.0.0.0:" + otelColMetricsPort);
+      telemetryConfig.setMetrics(createInternalMetricsConfig(otelColMetricsPort));
       collectorConfigFormat.setService(service);
 
       // Exporters
@@ -139,6 +136,33 @@ public class OtelCollectorConfigGenerator {
     } catch (Exception e) {
       throw new RuntimeException("Error creating OpenTelemetry collector config file", e);
     }
+  }
+
+  // Exposes the collector's own metrics for scraping on 0.0.0.0:<port>.
+  private OtelCollectorConfigFormat.MetricsConfig createInternalMetricsConfig(int metricsPort) {
+    OtelCollectorConfigFormat.PrometheusMetricExporter prometheusExporter =
+        new OtelCollectorConfigFormat.PrometheusMetricExporter();
+    prometheusExporter.setHost("0.0.0.0");
+    prometheusExporter.setPort(metricsPort);
+    prometheusExporter.setWithout_scope_info(true);
+    prometheusExporter.setWithout_type_suffix(true);
+    prometheusExporter.setWithout_units(true);
+
+    OtelCollectorConfigFormat.MetricReaderExporter readerExporter =
+        new OtelCollectorConfigFormat.MetricReaderExporter();
+    readerExporter.setPrometheus(prometheusExporter);
+
+    OtelCollectorConfigFormat.PullMetricReader pullReader =
+        new OtelCollectorConfigFormat.PullMetricReader();
+    pullReader.setExporter(readerExporter);
+
+    OtelCollectorConfigFormat.MetricReader reader = new OtelCollectorConfigFormat.MetricReader();
+    reader.setPull(pullReader);
+
+    OtelCollectorConfigFormat.MetricsConfig metricsConfig =
+        new OtelCollectorConfigFormat.MetricsConfig();
+    metricsConfig.setReaders(ImmutableList.of(reader));
+    return metricsConfig;
   }
 
   private OtelCollectorConfigFormat.Receiver createYsqlReceiver(
@@ -473,6 +497,8 @@ public class OtelCollectorConfigGenerator {
       retryConfig.setEnabled(true);
       retryConfig.setInitial_interval("1m");
       retryConfig.setMax_interval("1800m");
+      // Collector 0.165 rejects max_elapsed_time below max_interval. The old default was 5m.
+      retryConfig.setMax_elapsed_time("1800m");
       exporter.setRetry_on_failure(retryConfig);
     }
     OtelCollectorConfigFormat.QueueConfig queueConfig = new OtelCollectorConfigFormat.QueueConfig();

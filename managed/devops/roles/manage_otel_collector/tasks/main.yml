@@ -3,14 +3,29 @@
       - user_name is defined
       - mount_points is defined
 
+# A config-only push after a YBA upgrade must not leave an old binary with the new config.
+- name: Install OpenTelemetry collector | Get installed collector version
+  command: "{{ otel_col_dir }}/{{ otel_col_installed_binary }} --version"
+  become_user: "{{ user_name }}"
+  register: otel_col_installed_version
+  changed_when: false
+  failed_when: false
+
+- name: Install OpenTelemetry collector | Check if the installed collector needs an upgrade
+  set_fact:
+    otel_col_upgrade_needed: "{{ otel_col_installed_version.rc | default(1) == 0 and
+      otel_col_version not in otel_col_installed_version.stdout | default('') }}"
+
 - name: Install OpenTelemetry collector
   include: install-otel-col.yml
   become_user: "{{ user_name }}"
-  when: install_otel_collector is defined and install_otel_collector|bool
+  when: (install_otel_collector is defined and install_otel_collector|bool) or
+        otel_col_upgrade_needed|bool
 
 - name: Create OpenTelemetry collector service
   include: otel-col-service.yml
-  when: install_otel_collector is defined and install_otel_collector|bool
+  when: (install_otel_collector is defined and install_otel_collector|bool) or
+        otel_col_upgrade_needed|bool
 
 - name: Control OpenTelemetry collector service
   become_user: "{{ user_name }}"
