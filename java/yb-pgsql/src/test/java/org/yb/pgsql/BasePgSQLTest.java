@@ -235,11 +235,14 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     ROUND_ROBIN
   }
 
-  protected static ConnectionManagerWarmupMode warmupMode = ConnectionManagerWarmupMode.RANDOM;
+  private static final ConnectionManagerWarmupMode WARMUP_MODE_DEFAULT =
+      ConnectionManagerWarmupMode.RANDOM;
+  protected static ConnectionManagerWarmupMode warmupMode = WARMUP_MODE_DEFAULT;
 
   protected static final int CONN_MGR_WARMUP_BACKEND_COUNT = 3;
 
-  protected static boolean ysql_conn_mgr_superuser_sticky = false;
+  private static final boolean SUPERUSER_STICKY_DEFAULT = false;
+  protected static boolean ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
 
   // CQL and Redis settings, will be reset before each test via resetSettings method.
   protected boolean startCqlProxy = false;
@@ -494,6 +497,26 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
     }
   }
 
+  /**
+   * Java twin of WaitForListenNotifyBootstrap (libpq_utils.h): waits until the master's
+   * LISTEN/NOTIFY bootstrap has created pg_yb_notifications and its publication in yb_system.
+   * NOTE: this covers only the first run. A restarted master re-runs the bootstrap as a no-op, and
+   * this returns at once because the publication exists. A recreated cluster starts a first run.
+   */
+  protected void waitForListenNotifyBootstrap() throws Exception {
+    TestUtils.waitFor(() -> {
+      // A failed connect or query means yb_system is not up yet.
+      try (Connection c = getConnectionBuilder().withDatabase("yb_system").connect();
+          Statement s = c.createStatement()) {
+        return s.executeQuery(
+            "SELECT 1 FROM pg_publication"
+            + " WHERE pubname = 'pg_yb_notifications_publication'").next();
+      } catch (Exception e) {
+        return false;
+      }
+    }, 60000);
+  }
+
   public void verifyClusterAcceptsPGConnections(long timeoutMs) throws Exception {
     if (!pg_connection_check_after_startup) {
       return;
@@ -602,6 +625,16 @@ public class BasePgSQLTest extends BaseMiniClusterTest {
   public void cleanUpAfter() throws Exception {
     LOG.info("Cleaning up after {}", getCurrentTestMethodName());
     markClusterNeedsRecreation();
+  }
+
+  /*
+   * The cluster recreated for the next test method is built from these statics, which the
+   * *AndRestartCluster helpers change. Kept apart from cleanUpAfter, which subclasses override.
+   */
+  @After
+  public void resetClusterCustomizations() {
+    warmupMode = WARMUP_MODE_DEFAULT;
+    ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
   }
 
   public String formatPGId(String str) {
