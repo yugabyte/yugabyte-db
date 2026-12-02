@@ -6122,23 +6122,14 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return subTaskGroup;
   }
 
-  /** Waits until the master leader has registered at least as many tservers as the universe has. */
-  public SubTaskGroup createWaitForTServerHeartBeatsTask() {
-    return createWaitForTServerHeartBeatsTask(null);
-  }
-
   /**
-   * Waits until the master leader reports the tservers of the given nodes as live. When {@code
-   * nodes} is null, compares the registered tserver count instead, as the no-argument form does.
+   * Creates a task list to wait for a minimum number of tservers to heartbeat to the master leader.
    */
-  public SubTaskGroup createWaitForTServerHeartBeatsTask(Collection<NodeDetails> nodes) {
+  public SubTaskGroup createWaitForTServerHeartBeatsTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForTServerHeartBeats");
     WaitForTServerHeartBeats task = createTask(WaitForTServerHeartBeats.class);
     WaitForTServerHeartBeats.Params params = new WaitForTServerHeartBeats.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
-    if (nodes != null) {
-      params.nodeNames = nodes.stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
-    }
     task.initialize(params);
     subTaskGroup.addSubTask(task);
     getRunnableTask().addSubTaskGroup(subTaskGroup);

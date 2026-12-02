@@ -10,14 +10,13 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
+import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
@@ -26,12 +25,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.YBClientApi;
 
-// Waits for tservers to heartbeat to the master leader, so that the next tasks, like creating a
-// table, do not lack tserver resources. Given node names, it waits until the master reports each of
-// those tservers as live. Without them, it waits until the master has registered at least as many
-// tservers as the universe has.
+// Waits until the master leader reports every tserver of the universe as live, so that the next
+// tasks, like creating a table, do not lack tserver resources.
 @Slf4j
-public class WaitForTServerHeartBeats extends UniverseTaskBase {
+public class WaitForTServerHeartBeats extends AbstractTaskBase {
 
   // Timeout when the tservers have not heartbeaten to the master leader.
   private static final long TIMEOUT_SERVER_WAIT_MS = 120000;
@@ -45,10 +42,7 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
   }
 
   // Parameters for tserver heartbeat wait task.
-  public static class Params extends UniverseTaskParams {
-    // Names of the nodes whose tservers must be live; null compares the registered tserver count.
-    public Set<String> nodeNames;
-  }
+  public static class Params extends UniverseTaskParams {}
 
   @Override
   protected Params taskParams() {
@@ -56,73 +50,23 @@ public class WaitForTServerHeartBeats extends UniverseTaskBase {
   }
 
   @Override
+  public String getName() {
+    return super.getName() + "(" + taskParams().getUniverseUUID() + ")";
+  }
+
+  @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-    if (taskParams().nodeNames == null) {
-      waitForTserverCount(universe);
-    } else {
-      waitForLiveNodes(universe, taskParams().nodeNames);
-    }
-  }
-
-  private void waitForTserverCount(Universe universe) {
-    int numTservers = universe.getTServers().size();
-    try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      log.info(
-          "Running {}: masterAddresses={}, numTservers={}.",
-          getName(),
-          universe.getMasterAddresses(),
-          numTservers);
-      int numTries = 1;
-      long start = System.currentTimeMillis();
-      boolean timedOut = false;
-      do {
-        try {
-          int currentNumTservers = client.listTabletServers().getTabletServersCount();
-
-          log.info("{} tservers heartbeating to master leader.", currentNumTservers);
-
-          if (currentNumTservers >= numTservers) {
-            break;
-          }
-
-          log.info(
-              "Waiting to make sure {} tservers are heartbeating to master leader; retrying "
-                  + "after {}ms. Tried {} times.",
-              numTservers,
-              WAIT_EACH_ATTEMPT_MS,
-              numTries);
-        } catch (CancellationException e) {
-          throw e;
-        } catch (Exception e) {
-          log.warn("{}: ignoring error '{}'.", getName(), e.getMessage());
-        }
-        timedOut = System.currentTimeMillis() >= start + TIMEOUT_SERVER_WAIT_MS;
-        if (!timedOut) {
-          waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
-          numTries++;
-        }
-      } while (!timedOut);
-      if (timedOut) {
-        throw new RuntimeException(getName() + " timed out.");
-      }
-    } catch (RuntimeException e) {
-      throw e;
-    } catch (Exception e) {
-      throw new RuntimeException(e);
-    }
-  }
-
-  private void waitForLiveNodes(Universe universe, Set<String> nodeNames) {
+    Set<String> missing =
+        universe.getTServers().stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
     log.info(
         "Running {}: masterAddresses={}, nodes={}.",
         getName(),
         universe.getMasterAddresses(),
-        nodeNames);
-    if (nodeNames.isEmpty()) {
+        missing);
+    if (missing.isEmpty()) {
       return;
     }
-    Set<String> missing = new HashSet<>(nodeNames);
     String lastError = null;
     int numTries = 1;
     long start = System.currentTimeMillis();

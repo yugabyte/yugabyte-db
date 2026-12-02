@@ -316,17 +316,23 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
       mockDbNodePortConnectivityResponse(mockNodeUniverseManager);
       when(mockClient.getLoadMoveCompletion())
           .thenReturn(new GetLoadMovePercentResponse(0, "", 100.0, 0, 0, null));
-      // Reports only the live tservers an edit in progress added. The heartbeat wait needs them,
-      // and the consistency and rollback membership checks see no other tservers, as the mock
-      // client is shared by every universe and the test remaps the IPs of existing nodes.
+      // Reports Live tservers of a universe with an edit in progress; the mock client is shared
+      // by every universe, so other universes stay out. The edit's heartbeat wait needs all of
+      // them. The rollback's membership check compares against the IPs from before the edit,
+      // which this test rewrites for existing nodes too, so during a rollback only the nodes the
+      // edit added are reported.
       mockLiveTabletServersFromUniverses(
           mockClient,
           (universe, node) -> {
             StateTransitionDetails transition = universe.getStateTransitionDetails();
-            return transition != null
-                && node.state == NodeDetails.NodeState.Live
-                && transition.getBeforeUniverseDetails().nodeDetailsSet.stream()
-                    .noneMatch(n -> Objects.equals(n.getNodeName(), node.getNodeName()));
+            if (transition == null || node.state != NodeDetails.NodeState.Live) {
+              return false;
+            }
+            if (universe.getUniverseDetails().updatingTask != TaskType.RollbackEditUniverse) {
+              return true;
+            }
+            return transition.getBeforeUniverseDetails().nodeDetailsSet.stream()
+                .noneMatch(n -> Objects.equals(n.getNodeName(), node.getNodeName()));
           });
     } catch (Exception e) {
       fail(e.getMessage());

@@ -4,7 +4,6 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -22,14 +21,12 @@ import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.client.ListLiveTabletServersResponse;
-import org.yb.client.ListTabletServersResponse;
 import org.yb.client.YBClientApi;
 import org.yb.util.TabletServerInfo;
 
@@ -81,32 +78,31 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     return response;
   }
 
-  private void run(Set<String> nodeNames) {
+  private void run() {
     WaitForTServerHeartBeats task = new WaitForTServerHeartBeats(mockBaseTaskDependencies);
     WaitForTServerHeartBeats.Params params = new WaitForTServerHeartBeats.Params();
     params.setUniverseUUID(universe.getUniverseUUID());
-    params.nodeNames = nodeNames;
     task.initialize(params);
     task.run();
   }
 
   @Test
-  public void testUnrelatedDownTserverDoesNotBlock() throws Exception {
-    ListLiveTabletServersResponse n1Live = live("10.0.0.1");
-    when(mockClient.listLiveTabletServers()).thenReturn(n1Live);
+  public void testPassesWhenEveryTserverIsLive() throws Exception {
+    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
+    when(mockClient.listLiveTabletServers()).thenReturn(bothLive);
 
-    run(Set.of("n1"));
+    run();
 
     verify(mockClient, times(1)).listLiveTabletServers();
   }
 
   @Test
-  public void testWaitsUntilTheNodeIsLive() throws Exception {
-    ListLiveTabletServersResponse n2Live = live("10.0.0.2");
+  public void testWaitsUntilEveryTserverIsLive() throws Exception {
+    ListLiveTabletServersResponse n1Live = live("10.0.0.1");
     ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
-    when(mockClient.listLiveTabletServers()).thenReturn(n2Live).thenReturn(bothLive);
+    when(mockClient.listLiveTabletServers()).thenReturn(n1Live).thenReturn(bothLive);
 
-    run(Set.of("n1"));
+    run();
 
     verify(mockClient, times(2)).listLiveTabletServers();
     verify(mockRunnable, times(1)).waitFor(any());
@@ -114,49 +110,26 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
 
   @Test
   public void testUnknownLiveEntryDoesNotCount() throws Exception {
-    ListLiveTabletServersResponse unknownLive = live("10.0.0.9");
-    ListLiveTabletServersResponse n1Live = live("10.0.0.1");
-    when(mockClient.listLiveTabletServers()).thenReturn(unknownLive).thenReturn(n1Live);
+    ListLiveTabletServersResponse unknownLive = live("10.0.0.1", "10.0.0.9");
+    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
+    when(mockClient.listLiveTabletServers()).thenReturn(unknownLive).thenReturn(bothLive);
 
-    run(Set.of("n1"));
+    run();
 
     verify(mockClient, times(2)).listLiveTabletServers();
   }
 
   @Test
-  public void testWithoutNodesComparesTheTserverCount() throws Exception {
-    int numTservers = universe.getTServers().size();
-    ListTabletServersResponse oneShort = mock(ListTabletServersResponse.class);
-    when(oneShort.getTabletServersCount()).thenReturn(numTservers - 1);
-    ListTabletServersResponse enough = mock(ListTabletServersResponse.class);
-    when(enough.getTabletServersCount()).thenReturn(numTservers);
-    when(mockClient.listTabletServers()).thenReturn(oneShort).thenReturn(enough);
-
-    run(null);
-
-    verify(mockClient, times(2)).listTabletServers();
-    verify(mockClient, never()).listLiveTabletServers();
-  }
-
-  @Test
-  public void testSecondaryIpSharedWithDecommissionedNode() throws Exception {
-    NodeDetails decommissioned = new NodeDetails();
-    decommissioned.nodeName = "n0";
-    decommissioned.state = NodeDetails.NodeState.Decommissioned;
-    decommissioned.cloudInfo = new CloudSpecificInfo();
-    decommissioned.cloudInfo.secondary_private_ip = "10.1.0.5";
-    decommissioned.placementUuid = universe.getUniverseDetails().getPrimaryCluster().uuid;
-    Universe.saveDetails(
-        universe.getUniverseUUID(), u -> u.getUniverseDetails().nodeDetailsSet.add(decommissioned));
-    NodeDetails added = addNode("n3", "10.0.0.3");
+  public void testMatchesSecondaryIp() throws Exception {
+    addNode("n3", "10.0.0.3");
     Universe.saveDetails(
         universe.getUniverseUUID(),
         u -> u.getNode("n3").cloudInfo.secondary_private_ip = "10.1.0.5");
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
-    ListLiveTabletServersResponse n3Live = live("10.1.0.5");
-    when(mockClient.listLiveTabletServers()).thenReturn(n3Live);
+    ListLiveTabletServersResponse allLive = live("10.0.0.1", "10.0.0.2", "10.1.0.5");
+    when(mockClient.listLiveTabletServers()).thenReturn(allLive);
 
-    run(Set.of(added.nodeName));
+    run();
 
     verify(mockClient, times(1)).listLiveTabletServers();
   }
@@ -166,19 +139,12 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     ListLiveTabletServersResponse notLeader = mock(ListLiveTabletServersResponse.class);
     when(notLeader.hasError()).thenReturn(true);
     when(notLeader.errorMessage()).thenReturn("not the leader");
-    ListLiveTabletServersResponse n1Live = live("10.0.0.1");
-    when(mockClient.listLiveTabletServers()).thenReturn(notLeader).thenReturn(n1Live);
+    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
+    when(mockClient.listLiveTabletServers()).thenReturn(notLeader).thenReturn(bothLive);
 
-    run(Set.of("n1"));
+    run();
 
     verify(mockClient, times(2)).listLiveTabletServers();
     verify(mockRunnable, times(1)).waitFor(any());
-  }
-
-  @Test
-  public void testNoNodesPassesAtOnce() throws Exception {
-    run(Set.of());
-
-    verify(mockClient, never()).listLiveTabletServers();
   }
 }

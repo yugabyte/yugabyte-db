@@ -1222,10 +1222,14 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   }
 
   /**
-   * Reports the tserver nodes with an IP that match {@code isLive}, in every universe, as live,
-   * read when the call is made. For tasks whose heartbeat wait checks nodes that get their IPs
-   * during the task.
+   * Reports every tserver node with an IP, in every universe, as live, read when the call is made.
+   * For tasks whose heartbeat wait checks nodes that get their IPs during the task.
    */
+  protected void mockLiveTabletServersFromUniverses(YBClientApi mockClient) throws Exception {
+    mockLiveTabletServersFromUniverses(mockClient, (universe, node) -> true);
+  }
+
+  /** As above, for the tserver nodes that match {@code isLive}. */
   protected void mockLiveTabletServersFromUniverses(
       YBClientApi mockClient, BiPredicate<Universe, NodeDetails> isLive) throws Exception {
     ListLiveTabletServersResponse response = mock(ListLiveTabletServersResponse.class);
