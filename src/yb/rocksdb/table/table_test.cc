@@ -81,6 +81,7 @@ using namespace std::literals;
 
 DECLARE_double(cache_single_touch_ratio);
 DECLARE_bool(rocksdb_multi_level_index_range_cache_enabled);
+DECLARE_double(find_target_key_max_deviation_ratio);
 
 namespace rocksdb {
 
@@ -3475,17 +3476,26 @@ void GenerateSSTFile(rocksdb::DB* db, int start_index, int num_records) {
   ASSERT_OK(db->Flush(FlushOptions()));
 }
 
-} // namespace
-
-TEST_F(TableTest, MiddleOfMiddleKey) {
+// No compactions, so each flush stays its own SST at the single level Cross() supports.
+rocksdb::Options SingleLevelDbOptions() {
   rocksdb::Options options;
   options.compaction_style = rocksdb::kCompactionStyleNone;
   options.num_levels = 1;
   options.create_if_missing = true;
-  const std::string kDBPath = test::TmpDir() + "/mid_key";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  return options;
+}
+
+void OpenFreshDb(const rocksdb::Options& options, const std::string& name, rocksdb::DB** db) {
+  const std::string path = test::TmpDir() + "/" + name;
+  ASSERT_OK(DestroyDB(path, options));
+  ASSERT_OK(rocksdb::DB::Open(options, path, db));
+}
+
+} // namespace
+
+TEST_F(TableTest, MiddleOfMiddleKey) {
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(SingleLevelDbOptions(), "mid_key", &db));
 
   // Create two files with 200 and 300 records.
   GenerateSSTFile(db, 0, 200);
@@ -3509,15 +3519,10 @@ TEST_F(TableTest, MiddleOfMiddleKey) {
 }
 
 TEST_F(TableTest, Cross) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
-  const std::string kDBPath = test::TmpDir() + "/cross";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "cross", &db));
 
   const int kNumKeys = 500;
   const int kMidpointKey = kNumKeys / 2;
@@ -3592,20 +3597,15 @@ yb::Result<std::vector<std::string>> GetSplitKeysCrossForTest(
 //   SST_3 size 500  keys: a..z with ~31-unit spacing; n sits at ~250 (half of SST_3)
 // 2-way GetSplitKeysCross cut settles on user key "n".
 TEST_F(TableTest, GetSplitKeysCrossHalfOfUnevenSsts) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
   // One key per block so index midpoints land on real keys (letters).
   BlockBasedTableOptions table_options;
   table_options.block_size = 64;
   options.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
-  const std::string kDBPath = test::TmpDir() + "/find_target_uneven_ssts";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "find_target_uneven_ssts", &db));
 
   // Scale unit so on-disk Cross offsets track the scenario's 50/60/31 spacing.
   constexpr size_t kScale = 256;
@@ -3652,19 +3652,14 @@ TEST_F(TableTest, GetSplitKeysCrossHalfOfUnevenSsts) {
 // occupies its own data block, so no block has a middle record and the only candidates the search
 // can see are the single-record fallbacks (see BlockBasedTable::GetFirstDataBlockMiddleKey).
 TEST_F(TableTest, GetSplitKeysCrossHalfOfDisjointUnevenSsts) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
   BlockBasedTableOptions table_options;
   table_options.block_size = 64;
   options.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
-  const std::string kDBPath = test::TmpDir() + "/find_target_disjoint_uneven_ssts";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "find_target_disjoint_uneven_ssts", &db));
 
   constexpr size_t kScale = 256;
   auto put_keys = [&](std::initializer_list<char> keys, size_t chunk) {
@@ -3708,19 +3703,14 @@ TEST_F(TableTest, GetSplitKeysCrossHalfOfDisjointUnevenSsts) {
 // 3-way cuts at total/3 and 2*total/3. Max key "z" has Cross ~= total, so the 2/3 cut
 // must be a strictly smaller key - catches end-biased regressions.
 TEST_F(TableTest, GetSplitKeysCrossThreeWayUnevenSsts) {
-  rocksdb::Options options;
-  options.compaction_style = rocksdb::kCompactionStyleNone;
-  options.num_levels = 1;
-  options.create_if_missing = true;
+  auto options = SingleLevelDbOptions();
   options.compression = kNoCompression;
   BlockBasedTableOptions table_options;
   table_options.block_size = 64;
   options.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
-  const std::string kDBPath = test::TmpDir() + "/find_target_three_way_uneven_ssts";
-  ASSERT_OK(DestroyDB(kDBPath, options));
-  rocksdb::DB* db;
-  ASSERT_OK(rocksdb::DB::Open(options, kDBPath, &db));
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "find_target_three_way_uneven_ssts", &db));
 
   constexpr size_t kScale = 256;
   auto put_keys = [&](std::initializer_list<char> keys, size_t chunk) {
@@ -3768,6 +3758,213 @@ TEST_F(TableTest, GetSplitKeysCrossThreeWayUnevenSsts) {
       << "k1=" << k1 << " Cross=" << c1 << " 2*total/3=" << (2 * total / 3);
 
   pinned_version.reset();
+  delete db;
+}
+
+namespace {
+
+// A row is a key prefix with several entries under it, like a DocDB row.
+std::string RowPrefix(int row) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "r%05d", row);
+  return std::string(buf);
+}
+
+constexpr int kMultiLevelIndexRows = 1000;
+
+struct MultiLevelIndexLayout {
+  const char* name;
+  size_t index_block_size;
+  size_t min_keys_per_index_block;
+  CompressionType compression;
+  uint32_t num_index_levels;
+};
+
+void PrintTo(const MultiLevelIndexLayout& layout, std::ostream* os) {
+  *os << layout.name;
+}
+
+// Three levels put an aux block at an intermediate index level, which two levels never do. Snappy
+// matches DocDB: SeekOffsetOf scales in-block offsets by the compression ratio, so adjacent keys
+// can measure the same Cross.
+const MultiLevelIndexLayout kMultiLevelIndexLayouts[] = {
+  {"TwoLevels", 4_KB, 16, kNoCompression, 2},
+  {"ThreeLevels", 512, 4, kNoCompression, 3},
+  {"TwoLevelsSnappy", 4_KB, 16, kSnappyCompression, 2},
+  {"ThreeLevelsSnappy", 512, 4, kSnappyCompression, 3},
+};
+
+} // namespace
+
+class MultiLevelIndexTableTest
+    : public TableTest,
+      public ::testing::WithParamInterface<MultiLevelIndexLayout> {
+ protected:
+  // Opens a fresh DB and flushes kMultiLevelIndexRows rows into one SST, with blocks small enough
+  // that its index has the layout's number of levels.
+  void OpenDb(const std::string& name, rocksdb::DB** db) {
+    const auto& layout = GetParam();
+    auto options = SingleLevelDbOptions();
+    options.compression = layout.compression;
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 256;
+    table_options.index_block_size = layout.index_block_size;
+    table_options.min_keys_per_index_block = layout.min_keys_per_index_block;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    ASSERT_NO_FATALS(OpenFreshDb(options, name + "_" + layout.name, db));
+
+    const std::string value(24, 'v');
+    for (int row = 0; row < kMultiLevelIndexRows; ++row) {
+      for (const char* column : {"/a", "/b", "/c"}) {
+        ASSERT_OK((*db)->Put(rocksdb::WriteOptions(), RowPrefix(row) + column, value));
+      }
+    }
+    ASSERT_OK((*db)->Flush(FlushOptions()));
+
+    TablePropertiesCollection props;
+    ASSERT_OK((*db)->GetPropertiesOfAllTables(&props));
+    ASSERT_EQ(props.size(), 1U);
+    const auto& user_props = props.begin()->second->user_collected_properties;
+    const auto levels = user_props.find(BlockBasedTablePropertyNames::kNumIndexLevels);
+    ASSERT_NE(levels, user_props.end());
+    ASSERT_EQ(DecodeFixed32(levels->second.c_str()), layout.num_index_levels);
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(
+    MultiLevelIndexTableTest, MultiLevelIndexTableTest,
+    ::testing::ValuesIn(kMultiLevelIndexLayouts),
+    [](const ::testing::TestParamInfo<MultiLevelIndexLayout>& param_info) {
+      return std::string(param_info.param.name);
+    });
+
+// The lower bound is a row prefix rather than an existing key, as Tablet::ValidateAndEncodeSplitKey
+// produces by truncating a split key, and it runs through the second half of the file, including
+// the last top-level index entry. Every such search must still yield a key near its target
+// (#35171).
+TEST_P(MultiLevelIndexTableTest, FindTargetKeyFromKeyPrefixLowerBound) {
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenDb("find_target_key_prefix_last_top_level_entry", &db));
+
+  auto pinned_version = db->PinCurrentVersion();
+  const uint64_t total = ASSERT_RESULT(pinned_version->TotalDataSize());
+  for (int row = kMultiLevelIndexRows / 2; row < kMultiLevelIndexRows - 10; ++row) {
+    const auto lower = RowPrefix(row);
+    const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
+    const uint64_t target = lower_cross + (total - lower_cross) / 2;
+    auto key = pinned_version->FindTargetKey(lower, Slice(), target);
+    ASSERT_TRUE(key.ok()) << key.status() << ", lower bound: " << lower << ", target: " << target
+                          << ", total: " << total;
+    ASSERT_GT(*key, lower);
+  }
+
+  pinned_version.reset();
+  delete db;
+}
+
+// A window a few rows wide, bounded on both sides as a split child's search is. The index has too
+// few entries in the window to offer a middle, so the first candidate is often the first key above
+// the lower bound, which shares the lower bound's Cross; the search must keep going from there.
+TEST_P(MultiLevelIndexTableTest, FindTargetKeyInSmallWindow) {
+  // A window this narrow holds only a few keys, so the default deviation can be tighter than the
+  // gap between them. Stopping at either bound is a whole child's share off, so 0.6 still fails it.
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_find_target_key_max_deviation_ratio) = 0.6;
+
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenDb("find_target_key_small_window", &db));
+
+  constexpr int kWindowRows = 3;
+  auto pinned_version = db->PinCurrentVersion();
+  for (int row = 0; row + kWindowRows < kMultiLevelIndexRows; ++row) {
+    const auto lower = RowPrefix(row);
+    const auto upper = RowPrefix(row + kWindowRows);
+    const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
+    const uint64_t upper_cross = ASSERT_RESULT(pinned_version->Cross(upper));
+    const uint64_t target = lower_cross + (upper_cross - lower_cross) / 2;
+    auto key = pinned_version->FindTargetKey(lower, upper, target);
+    ASSERT_TRUE(key.ok()) << key.status() << ", window: [" << lower << ", " << upper
+                          << "), target: " << target;
+    ASSERT_GT(*key, lower);
+    ASSERT_LT(*key, upper);
+  }
+
+  pinned_version.reset();
+  delete db;
+}
+
+// Both bounds lie under the last top-level index entry, as they do once FindTargetKey has narrowed
+// its upper bound to a key in that entry. The index search must still pick a key well inside the
+// window, not fall back to the data block holding the lower bound: from there, FindTargetKey
+// can only advance its lower bound a few keys per step (#35171).
+TEST_P(MultiLevelIndexTableTest, GetMiddleKeyWithinBoundsInsideLastTopLevelIndexEntry) {
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenDb("middle_key_within_last_top_level_entry", &db));
+
+  auto* table_reader =
+      down_cast<BlockBasedTable*>(ASSERT_RESULT(db->TEST_GetLargestSstTableReader()));
+  auto index_reader = ASSERT_RESULT(table_reader->TEST_GetIndexReader());
+  const auto& top_level_block =
+      down_cast<MultiLevelIndexReader*>(index_reader.get())->TEST_GetTopLevelBlock();
+
+  // Every key above the second-to-last top-level separator is under the last top-level entry.
+  std::string last_entry_start;
+  {
+    // The iterator reads the index reader's block, so it must go before index_reader does.
+    const InternalKeyComparator icmp(BytewiseComparator());
+    std::unique_ptr<BlockIter> top_level_iter(top_level_block.NewIndexBlockIterator(&icmp));
+    top_level_iter->SeekToLast();
+    top_level_iter->Prev();
+    ASSERT_TRUE(top_level_iter->Valid());
+    last_entry_start = ExtractUserKey(top_level_iter->key()).ToBuffer();
+  }
+
+  int first_row = 0;
+  while (first_row < kMultiLevelIndexRows &&
+         Slice(RowPrefix(first_row)).compare(last_entry_start) <= 0) {
+    ++first_row;
+  }
+  const int rows_in_last_entry = kMultiLevelIndexRows - first_row;
+  ASSERT_GE(rows_in_last_entry, 30)
+      << "The last top-level index entry is too small for the windows below; change "
+      << "kMultiLevelIndexRows so that it covers more rows";
+
+  // Each window covers half the entry, so a data-block-granular middle has room to land clear of
+  // the lower bound.
+  const int window_rows = rows_in_last_entry / 2;
+  auto pinned_version = db->PinCurrentVersion();
+  for (int row = first_row; row + window_rows < kMultiLevelIndexRows; ++row) {
+    const auto lower = RowPrefix(row);
+    const auto upper = RowPrefix(row + window_rows) + "/b";
+    const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
+    const uint64_t upper_cross = ASSERT_RESULT(pinned_version->Cross(upper));
+    const uint64_t width = upper_cross - lower_cross;
+
+    // The same internal bounds PinnedVersion::FindTargetKey builds from user keys.
+    auto middle = table_reader->GetMiddleKeyWithinBounds(
+        InternalKey::MinPossibleForUserKey(lower).Encode(),
+        InternalKey::MaxPossibleForUserKey(upper).Encode());
+    ASSERT_TRUE(middle.ok()) << middle.status() << ", window: (" << lower << ", " << upper << "]";
+    const auto middle_user_key = ExtractUserKey(*middle).ToBuffer();
+    const uint64_t middle_cross = ASSERT_RESULT(pinned_version->Cross(middle_user_key));
+    // Falling back to the lower bound's data block lands near the lower bound. With two levels the
+    // midpoint is a data block, so it stays near the center. Above two levels, only require the
+    // key to be inside the window: a midpoint is then an entry covering a whole lower-level index
+    // block, so it can sit well past the center.
+    const uint64_t high_limit =
+        GetParam().num_index_levels == 2 ? lower_cross + width * 3 / 4 : upper_cross;
+    ASSERT_GE(middle_cross, lower_cross + width / 4)
+        << "window: (" << lower << ", " << upper << "], middle: " << middle_user_key
+        << ", Cross of lower: " << lower_cross << ", middle: " << middle_cross
+        << ", upper: " << upper_cross;
+    ASSERT_LT(middle_cross, high_limit)
+        << "window: (" << lower << ", " << upper << "], middle: " << middle_user_key
+        << ", Cross of lower: " << lower_cross << ", middle: " << middle_cross
+        << ", upper: " << upper_cross << ", limit: " << high_limit;
+  }
+
+  pinned_version.reset();
+  index_reader.reset();
   delete db;
 }
 

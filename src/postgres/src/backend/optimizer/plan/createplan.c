@@ -55,7 +55,7 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_catalog_version.h"
 #include "executor/ybExpr.h"
-#include "optimizer/yb_merge_scan.h"
+#include "executor/ybOptimizeModifyTable.h"
 #include "optimizer/ybplan.h"
 #include "parser/parse_coerce.h"
 #include "pg_yb_utils.h"
@@ -3721,8 +3721,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 
 	if (path->operation == CMD_UPDATE)
 	{
-		Bitmapset  *primary_key_attrs = bms_copy(YBGetTablePrimaryKeyBms(relation));
-
 		/*
 		 * Iterate through projection_path tlist, identify true user write columns from unspecified
 		 * columns. If true user write expression is not a supported single row write expression
@@ -3790,13 +3788,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 			 */
 			int			resno = tle->resno = list_nth_int(update_colnos,
 														  update_col_index++);
-
-			/* Updates involving primary key columns are not single-row. */
-			if (bms_is_member(resno - attr_offset, primary_key_attrs))
-			{
-				RelationClose(relation);
-				return false;
-			}
 
 			subpath_tlist = lappend(subpath_tlist, tle);
 			update_attrs = bms_add_member(update_attrs, resno - attr_offset);
@@ -3894,6 +3885,20 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	update_attrs = bms_add_members(update_attrs, affected_generated_attrs);
 	bms_free(generated_cols_source_attrs);
 	bms_free(affected_generated_attrs);
+
+	/*
+	 * Updates involving primary key columns are not single-row. This must run
+	 * after the generated columns are added: a SET on a source column of a
+	 * generated primary key column moves the DocKey too. Every secondary index
+	 * must then refresh its ybctid, so reject before has_applicable_indices to
+	 * keep the skip list empty.
+	 */
+	if (path->operation == CMD_UPDATE &&
+		YbIsPrimaryKeyUpdated(relation, update_attrs))
+	{
+		RelationClose(relation);
+		return false;
+	}
 
 	/*
 	 * In most cases, the primary key of a leaf partition is a superset of the
@@ -4816,13 +4821,14 @@ create_indexscan_plan(PlannerInfo *root,
 
 	YbMergeScanInfo *yb_merge_scan_info = NULL;
 
-	if (best_path->yb_index_path_info.merge_scan_stream_cols)
+	if (best_path->yb_index_path_info.merge_scan_info)
 	{
 		ListCell   *yb_lc;
 
 		yb_merge_scan_info = makeNode(YbMergeScanInfo);
 		/* setrefs.c repoints each entry's clause, so copy the entries. */
-		foreach(yb_lc, best_path->yb_index_path_info.merge_scan_stream_cols)
+		foreach(yb_lc,
+				best_path->yb_index_path_info.merge_scan_info->stream_cols)
 		{
 			YbMergeScanStreamColInfo *yb_info =
 				makeNode(YbMergeScanStreamColInfo);
@@ -4831,6 +4837,8 @@ create_indexscan_plan(PlannerInfo *root,
 			yb_merge_scan_info->stream_cols =
 				lappend(yb_merge_scan_info->stream_cols, yb_info);
 		}
+		yb_merge_scan_info->sort_cols =
+			best_path->yb_index_path_info.merge_scan_info->sort_cols;
 	}
 
 	/* Finally ready to build the plan node */
@@ -4885,34 +4893,6 @@ create_indexscan_plan(PlannerInfo *root,
 			index_scan_plan->yb_merge_scan_info = yb_merge_scan_info;
 
 		scan_plan = (Scan *) index_scan_plan;
-	}
-
-	if (yb_merge_scan_info)
-	{
-		Bitmapset  *yb_stream_col_idxs = NULL;
-		ListCell   *yb_lc;
-		YbSortInfo *yb_sort_info = yb_merge_scan_info->sort_cols =
-			makeNode(YbSortInfo);
-
-		foreach(yb_lc, yb_merge_scan_info->stream_cols)
-		{
-			YbMergeScanStreamColInfo *yb_stream_col_info =
-				lfirst_node(YbMergeScanStreamColInfo, yb_lc);
-
-			yb_stream_col_idxs = bms_add_member(yb_stream_col_idxs,
-												yb_stream_col_info->indexcol);
-		}
-
-		yb_sort_info->type = T_YbSortInfo;
-		yb_get_sort_info_from_pathkeys(indexinfo->indextlist,
-									   best_path->path.pathkeys,
-									   best_path->path.parent->relids,
-									   yb_stream_col_idxs,
-									   &yb_sort_info->numCols,
-									   &yb_sort_info->sortColIdx,
-									   &yb_sort_info->sortOperators,
-									   &yb_sort_info->collations,
-									   &yb_sort_info->nullsFirst);
 	}
 
 	copy_generic_path_info(&scan_plan->plan, &best_path->path);
@@ -7474,6 +7454,9 @@ fix_indexqual_references(PlannerInfo *root, IndexPath *index_path,
 	List	   *fixed_indexquals;
 	ListCell   *lc;
 
+	YbMergeScanInfo *yb_merge_scan_info =
+		index_path->yb_index_path_info.merge_scan_info;
+
 	stripped_indexquals = fixed_indexquals = NIL;
 
 	yb_get_batched_indexquals(root, index_path, &stripped_indexquals,
@@ -7509,10 +7492,10 @@ fix_indexqual_references(PlannerInfo *root, IndexPath *index_path,
 
 	/*
 	 * YB: Besides indexclauses, there could be derived clauses in
-	 * yb_index_path_info.merge_scan_stream_cols.  Add these to ..._indexquals
+	 * yb_index_path_info.merge_scan_info.  Add these to ..._indexquals
 	 * as well.
 	 */
-	foreach(lc, index_path->yb_index_path_info.merge_scan_stream_cols)
+	foreach(lc, yb_merge_scan_info ? yb_merge_scan_info->stream_cols : NIL)
 	{
 		YbMergeScanStreamColInfo *info =
 			lfirst_node(YbMergeScanStreamColInfo, lc);

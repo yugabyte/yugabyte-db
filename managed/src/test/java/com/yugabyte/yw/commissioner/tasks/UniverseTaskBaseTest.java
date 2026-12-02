@@ -15,11 +15,15 @@ import static org.hamcrest.Matchers.hasValue;
 import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -36,11 +40,13 @@ import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.InstanceExistCheck;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeUIApiHelper;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.nodeui.DumpEntitiesResponse;
 import com.yugabyte.yw.common.rollback.TaskRollbackModule;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.AllowedUniverseTasksResp;
@@ -81,6 +87,7 @@ import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
+import play.libs.Json;
 
 @RunWith(JUnitParamsRunner.class)
 public class UniverseTaskBaseTest extends FakeDBApplication {
@@ -690,6 +697,22 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
   }
 
   @Test
+  public void testReadReplicaDeleteAllowedAfterFailedReadReplicaCreate() {
+    // PLAT-23418: deleting the half-created read replica is the way out of a failed create.
+    UniverseTaskBase.AllowedTasks k8sAllowed =
+        allowedTasksForFailedTask(TaskType.ReadOnlyKubernetesClusterCreate);
+    assertTrue(k8sAllowed.isRestricted());
+    assertTrue(k8sAllowed.getTaskTypes().contains(TaskType.ReadOnlyKubernetesClusterDelete));
+    UniverseTaskBase.AllowedTasks vmAllowed =
+        allowedTasksForFailedTask(TaskType.ReadOnlyClusterCreate);
+    assertTrue(vmAllowed.isRestricted());
+    assertTrue(vmAllowed.getTaskTypes().contains(TaskType.ReadOnlyClusterDelete));
+    assertTrue(new AllowedUniverseTasksResp(vmAllowed).getTaskIds().contains("Delete_Cluster"));
+    // Only the matching delete: a failed VM create does not allow the K8s delete.
+    assertFalse(vmAllowed.getTaskTypes().contains(TaskType.ReadOnlyKubernetesClusterDelete));
+  }
+
+  @Test
   public void testAllowedTaskIdsAfterFailedRollbackMatchUiActions() {
     // The UI freezes an action when its "<task>_<target>" id is missing from taskIds.
     Set<String> taskIds =
@@ -701,6 +724,85 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
     assertFalse(taskIds.contains("Update_NodeAgent"));
     assertFalse(taskIds.contains("RegisterWithPACollector_Universe"));
     assertFalse(taskIds.contains("UnregisterFromPACollector_Universe"));
+  }
+
+  @Test
+  public void testDumpDbEntitiesWaitsForMasterLeader() {
+    Universe universe = universeWithLeaders(null, masterNode("10.0.0.2"));
+    NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
+    when(nodeUIApiHelper.getRequest("http://10.0.0.2:7000/dump-entities"))
+        .thenReturn(Json.parse("{\"tables\": []}"));
+
+    DumpEntitiesResponse response =
+        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper, 10);
+
+    assertNotNull(response);
+    verify(universe, times(2)).getMasterLeaderNode();
+  }
+
+  @Test
+  public void testDumpDbEntitiesFollowsMasterLeaderChange() {
+    // The first leader goes down after it was looked up, and another master takes over.
+    Universe universe = universeWithLeaders(masterNode("10.0.0.1"), masterNode("10.0.0.2"));
+    NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
+    when(nodeUIApiHelper.getRequest("http://10.0.0.1:7000/dump-entities"))
+        .thenThrow(new RuntimeException("Connection refused"));
+    when(nodeUIApiHelper.getRequest("http://10.0.0.2:7000/dump-entities"))
+        .thenReturn(Json.parse("{\"tables\": []}"));
+
+    DumpEntitiesResponse response =
+        UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper, 10);
+
+    assertNotNull(response);
+    verify(nodeUIApiHelper).getRequest("http://10.0.0.2:7000/dump-entities");
+  }
+
+  @Test
+  public void testDumpDbEntitiesFailsWhenNoMasterLeaderAtTimeout() {
+    Universe universe = universeWithLeaders((NodeDetails) null);
+
+    IllegalStateException e =
+        assertThrows(
+            IllegalStateException.class,
+            () -> UniverseTaskBase.dumpDbEntities(universe, null, mock(NodeUIApiHelper.class), 1));
+
+    assertEquals(
+        "Could not find the master leader node in universe " + universe.getUniverseUUID(),
+        e.getMessage());
+  }
+
+  @Test
+  public void testDumpDbEntitiesTimesOutWhenLeaderDoesNotAnswer() {
+    // A leader was found on the last attempt, so the timeout is not reported as a missing leader.
+    Universe universe = universeWithLeaders(null, masterNode("10.0.0.1"));
+    NodeUIApiHelper nodeUIApiHelper = mock(NodeUIApiHelper.class);
+    when(nodeUIApiHelper.getRequest("http://10.0.0.1:7000/dump-entities"))
+        .thenThrow(new RuntimeException("Connection refused"));
+
+    RuntimeException e =
+        assertThrows(
+            RuntimeException.class,
+            () -> UniverseTaskBase.dumpDbEntities(universe, null, nodeUIApiHelper, 2));
+
+    assertFalse(e instanceof IllegalStateException);
+    assertTrue(e.getMessage(), e.getMessage().startsWith("Timing out"));
+  }
+
+  // getMasterLeaderNode returns the leaders in turn, then keeps returning the last one.
+  private static Universe universeWithLeaders(NodeDetails first, NodeDetails... rest) {
+    Universe universe = mock(Universe.class);
+    when(universe.getUniverseUUID()).thenReturn(UUID.randomUUID());
+    when(universe.getMasterLeaderNode()).thenReturn(first, rest);
+    when(universe.getMasterLeaderNodeOrThrow()).thenCallRealMethod();
+    return universe;
+  }
+
+  private static NodeDetails masterNode(String privateIp) {
+    NodeDetails node = new NodeDetails();
+    node.cloudInfo = new CloudSpecificInfo();
+    node.cloudInfo.private_ip = privateIp;
+    node.masterHttpPort = 7000;
+    return node;
   }
 
   private class TestUniverseTaskBase extends UniverseTaskBase {
