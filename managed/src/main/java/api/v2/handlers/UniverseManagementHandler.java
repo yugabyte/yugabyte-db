@@ -656,14 +656,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         Util.isKubernetesBased(newReadReplica)
             && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources);
     if (Util.isKubernetesBased(newReadReplica)) {
-      // A read replica has no masters.
-      KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.MASTER);
       if (!k8sCustomResources) {
         // Pods are sized from the instance type; the primary's spec is not inherited.
         KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.TSERVER);
       }
     }
     newReadReplica = ClusterMapper.INSTANCE.overwriteClusterAddSpec(clusterAddSpec, newReadReplica);
+    if (Util.isKubernetesBased(newReadReplica)) {
+      // A read replica has no masters.
+      KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.MASTER);
+    }
     if (k8sCustomResources
         && (clusterAddSpec.getNodeSpec() == null
             || clusterAddSpec.getNodeSpec().getK8sTserverResourceSpec() == null)) {
