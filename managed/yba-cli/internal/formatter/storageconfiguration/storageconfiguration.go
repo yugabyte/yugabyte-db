@@ -6,6 +6,7 @@ package storageconfiguration
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/sirupsen/logrus"
 	ybaclient "github.com/yugabyte/platform-go-client"
@@ -153,20 +154,12 @@ func (c *Context) S3SecretAccessKey() string {
 
 // IAMInstanceProfile of the storage config
 func (c *Context) IAMInstanceProfile() string {
-	data := c.s.GetData()
-	if iamInstanceProfile, ok := data[util.IAMInstanceProfile]; ok {
-		return iamInstanceProfile.(string)
-	}
-	return "-"
+	return c.dataField(util.IAMInstanceProfile)
 }
 
 // UseGCPIAM of the storage config
 func (c *Context) UseGCPIAM() string {
-	data := c.s.GetData()
-	if useGCPIAM, ok := data[util.UseGCPIAM]; ok {
-		return useGCPIAM.(string)
-	}
-	return "-"
+	return c.dataField(util.UseGCPIAM)
 }
 
 // GcsCredentials of the storage config
@@ -183,6 +176,15 @@ func (c *Context) AzSASToken() string {
 	data := c.s.GetData()
 	if azureStorageSasToken, ok := data[util.AzureStorageSasTokenEnv]; ok {
 		return azureStorageSasToken.(string)
+	}
+	return "-"
+}
+
+// dataField renders non-string values too, since IAM flags can be stored as booleans.
+func (c *Context) dataField(key string) string {
+	data := c.s.GetData()
+	if value, ok := data[key]; ok && value != nil {
+		return fmt.Sprintf("%v", value)
 	}
 	return "-"
 }
