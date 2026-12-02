@@ -436,6 +436,13 @@ typedef struct WalReceiverFunctionsType
 
 extern PGDLLIMPORT WalReceiverFunctionsType *WalReceiverFunctions;
 
+/*
+ * YB: set around a logical walrcv_connect to make the connection poll its slot
+ * with pg_logical_slot_peek_binary_changes over a non-replication connection
+ * (yb_subscription_pull_mode) instead of streaming from a walsender.
+ */
+extern PGDLLIMPORT bool yb_walrcv_connect_pull;
+
 #define walrcv_connect(conninfo, replication, logical, must_use_password, appname, err) \
 	WalReceiverFunctions->walrcv_connect(conninfo, replication, logical, must_use_password, appname, err)
 #define walrcv_check_conninfo(conninfo, must_use_password) \

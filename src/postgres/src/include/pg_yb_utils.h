@@ -753,6 +753,16 @@ extern int	yb_subscription_apply_batch_max_commit_spread_ms;
 extern int	yb_subscription_apply_prefetch_max_rows;
 
 /*
+ * Pull mode: the apply worker polls its slot with
+ * pg_logical_slot_peek_binary_changes over an ordinary connection instead of
+ * holding a walsender, so an idle subscription costs the publisher nothing
+ * between polls.
+ */
+extern bool yb_subscription_pull_mode;
+extern int	yb_subscription_pull_interval_ms;
+extern int	yb_subscription_pull_max_changes;
+
+/*
  * How often a launcher re-probes the advisory lock of a subscription that
  * another node's apply worker owns, so it can take over if that owner dies.
  * Each probe is a no-wait lock acquire, a transactional write to the advisory

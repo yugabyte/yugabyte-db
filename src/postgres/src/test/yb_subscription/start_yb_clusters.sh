@@ -64,6 +64,22 @@ ysql_yb_enable_ddl_savepoint_support=true"
 # is what paces wait_for_catchup, which waits on a keepalive.
 common_conf="yb_enable_pg_subscription=on,max_logical_replication_workers=6,\
 yb_enable_replication_slot_exclusive_lock=on,wal_sender_timeout=6s,yb_enable_cbo=on"
+#
+# PULL=1 runs every apply worker in pull mode: it polls its slot with
+# pg_logical_slot_peek_binary_changes, which the publisher serves only with the
+# query API preview flag on.  Both clusters get both settings, since some tests
+# replicate in both directions.
+pull_flags=""
+# EXTRA_PG_CONF adds comma-separated settings to both clusters, e.g. larger
+# batch limits to run the suite under.
+if [ -n "${EXTRA_PG_CONF:-}" ]; then
+  common_conf="$common_conf,$EXTRA_PG_CONF"
+fi
+if [ "${PULL:-0}" = 1 ]; then
+  common_conf="$common_conf,yb_subscription_pull_mode=on"
+  pull_flags="allowed_preview_flags_csv={ysql_yb_enable_replication_slot_query_api},\
+ysql_yb_enable_replication_slot_query_api=true,"
+fi
 
 start_one()
 {
@@ -74,7 +90,7 @@ start_one()
 		${join:+--join="$join"} \
 		--master_flags "master_auto_run_initdb=true,TEST_dcheck_for_missing_schema_packing=false,\
 ysql_yb_enable_pg_subscription=true,$ddl_flags" \
-		--tserver_flags "ysql_yb_enable_replication_commands=true,\
+		--tserver_flags "${pull_flags}ysql_yb_enable_replication_commands=true,\
 ysql_yb_enable_pg_subscription=true,\
 ysql_yb_use_commit_time_ht_in_replication=true,\
 ysql_yb_default_replica_identity=$ri,\
@@ -168,4 +184,6 @@ if [ "$MODE" = yboutput ]; then
 	"$YSQLSH" "host=$SUB_ADDR port=5433 user=yugabyte dbname=postgres" -t -A \
 		-c "SELECT 'subscriber yb_subscription_use_yboutput=' || current_setting('yb_subscription_use_yboutput')"
 fi
+"$YSQLSH" "host=$SUB_ADDR port=5433 user=yugabyte dbname=postgres" -t -A \
+	-c "SELECT 'subscriber yb_subscription_pull_mode=' || current_setting('yb_subscription_pull_mode')"
 echo "Done."

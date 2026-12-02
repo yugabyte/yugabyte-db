@@ -132,7 +132,7 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 	List	   *options = NIL;
 	DecodingOutputState *p;
 
-	int			yb_num_consecutive_empty_records = 0;
+	uint64		yb_start_ht = IsYugaByteEnabled() ? YBCGetCurrentHybridTimeLsn() : 0;
 
 	CheckSlotPermissions();
 
@@ -326,20 +326,21 @@ pg_logical_slot_get_changes_guts(FunctionCallInfo fcinfo, bool confirm, bool bin
 
 			if (IsYugaByteEnabled())
 			{
+				/*
+				 * The virtual WAL returns empty responses while it still has
+				 * data to send: before its first poll round over all tablets,
+				 * and while its safe time catches up from the slot's restart
+				 * time, which an idle slot leaves behind.  Stop only once
+				 * every commit before this call has been read, so a call
+				 * returns everything committed before it started.
+				 */
 				if (yb_record == NULL)
 				{
-					yb_num_consecutive_empty_records++;
-
-					/*
-					 * The virtual WAL can return an empty response even when we
-					 * have data to send. To account for that, we retry the
-					 * GetConsistentChanges API 3 times.
-					 */
-					if (yb_num_consecutive_empty_records >= 3)
+					if (YBCPollRoundCompleteWithNoRecords() &&
+						YBCGetVirtualWalSafeTime() >= yb_start_ht)
 						break;
+					pg_usleep(1000L * yb_walsender_poll_sleep_duration_empty_ms);
 				}
-				else
-					yb_num_consecutive_empty_records = 0;
 			}
 
 			/* check limits */
