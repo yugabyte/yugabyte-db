@@ -3521,11 +3521,24 @@ TEST_P(PgCatalogVersionConnManagerTest,
 
   ASSERT_OK(conn.Execute("CREATE TABLE test_table(id int)"));
   // Increase the catalog version to invalidate relcache init file.
-  // Increment more 200 times so that a backend see heartbeat propagated a newer
-  // shared catalog version like 131, when the master catalog version is already 201.
   for (int i = 1; i <= 200; i++) {
     ASSERT_OK(IncrementAllDBCatalogVersions(conn, IsBreakingCatalogVersionChange::kFalse));
   }
+
+  // conn3's backend reads the catalog versions in tablet_server(1)'s shared memory, which only its
+  // next heartbeat brings up to date. Connecting before that, it would authenticate at conn2's
+  // version, whose response cache slot is still warm, and make one master read fewer.
+  const auto db_oid = ASSERT_RESULT(GetDatabaseOid(&conn, kYugabyteDatabase));
+  auto master_versions = ASSERT_RESULT(GetMasterCatalogVersionMap(&conn));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    for (Oid oid : {db_oid, static_cast<Oid>(kTemplate1Oid)}) {
+      if (VERIFY_RESULT(GetShmDBCatalogVersion(1 /* tablet_index */, oid)) !=
+          master_versions[oid].current_version) {
+        return false;
+      }
+    }
+    return true;
+  }, 30s * kTimeMultiplier, "Wait for tablet_server(1) to receive the bumped catalog versions"));
 
   // This triggers a new pg auth backend, it needs to rebuild relcache init file.
   pg_ts = cluster_->tablet_server(1);
@@ -3534,23 +3547,13 @@ TEST_P(PgCatalogVersionConnManagerTest,
   master_read_count_after = ASSERT_RESULT(GetMasterReadRPCCount());
   LOG(INFO) << ", master_read_count_before: " << master_read_count_before
             << ", master_read_count_after: " << master_read_count_after;
-  // #32063: the regular-backend auth prefetch is served from the response cache
-  // when its version-keyed slot is warm. conn3 connects right after 200 version
-  // bumps, so the slot's warmth is timing-dependent -> 4 (hit) or 5 (miss).
-  // #30148: in CM Auth Passthrough mode (default) the first auth prefetches at
-  // the global (template1) shared catalog version but rebuilds the relcache at
-  // the per-DB master version; the differing versions cost one extra master RPC
-  // -> 5 (hit) or 6 (miss).
+  // conn3 is the first connection at the bumped version, so its auth prefetch misses the response
+  // cache (#32063). #30148: in CM Auth Passthrough mode (default) the auth prefetch reads at the
+  // global (template1) catalog version but the relcache rebuild at the per-DB master version; the
+  // differing versions cost one extra master RPC.
   // Both modes include one read for the default global views (#30591), and catalog
   // prefetch batching (#34114) reduces the relcache-rebuild reads.
-  auto rebuild_delta = master_read_count_after - master_read_count_before;
-  if (enable_ysql_conn_mgr) {
-    ASSERT_GE(rebuild_delta, 5);
-    ASSERT_LE(rebuild_delta, 6);
-  } else {
-    ASSERT_GE(rebuild_delta, 4);
-    ASSERT_LE(rebuild_delta, 5);
-  }
+  ASSERT_EQ(master_read_count_after - master_read_count_before, enable_ysql_conn_mgr ? 5 : 4);
 }
 
 TEST_P(PgCatalogVersionConnManagerTest,
