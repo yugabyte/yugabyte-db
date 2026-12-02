@@ -107,7 +107,8 @@ CLIENT_REPO="$(cd "$CLIENT_REPO" && pwd)"
 # A fixed length: the default abbreviation depends on the clone, and the once-per-SHA check
 # below matches the branch name.
 SRC_SHA="$(git -C "$MANAGED_DIR" rev-parse --short=12 HEAD)"
-if [[ -n "$(git -C "$MANAGED_DIR" status --porcelain -- .)" ]]; then
+STATUS="$(git -C "$MANAGED_DIR" status --porcelain -- .)" || die "git status failed in managed/."
+if [[ -n "$STATUS" ]]; then
   $DRY_RUN || die "managed/ has uncommitted changes, so the client may not match $SRC_SHA."
   echo "WARNING: managed/ has uncommitted changes." >&2
 fi
@@ -328,14 +329,16 @@ BREAKS_TITLE+=" Go API changes that break callers (apidiff)"
   [[ ! -s "$API_BREAKS" ]] || body_list "$BREAKS_TITLE" "$API_BREAKS"
 } >"$BODY_FILE"
 
-git push -q -u origin "$BRANCH"
-KEEP_BRANCH=true
-# GitHub refuses a review request from the PR author. Logins are case-insensitive.
+# GitHub refuses a review request from the PR author. Logins are case-insensitive. Look up the
+# author before the push, so a gh failure does not leave a pushed branch without a PR.
 lower() { tr '[:upper:]' '[:lower:]' <<< "$1"; }
+AUTHOR="$(gh api user -q .login)" || die "gh api user failed. Run gh auth login."
 REVIEWER_ARGS=()
-if [[ "$(lower "$(gh api user -q .login)")" != "$(lower "$CLIENT_REVIEWER")" ]]; then
+if [[ "$(lower "$AUTHOR")" != "$(lower "$CLIENT_REVIEWER")" ]]; then
   REVIEWER_ARGS=(--reviewer "$CLIENT_REVIEWER")
 fi
+git push -q -u origin "$BRANCH"
+KEEP_BRANCH=true
 PR_URL="$(gh pr create --draft --repo yugabyte/platform-go-client --base master \
   --head "$BRANCH" --title "Client generated from yugabyte-db ${SRC_SHA} on ${DATE}" \
   --body-file "$BODY_FILE" ${REVIEWER_ARGS[@]+"${REVIEWER_ARGS[@]}"})" \
