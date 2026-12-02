@@ -11752,8 +11752,11 @@ yb_path_startup_rows(Path *path)
  *	  takes, for a path of path_rows rows whose startup cost pays for
  *	  startup_rows of them.
  *
- * The run cost is the cost of the rows after those only, so it is spread
- * over the later rows, and the first startup_rows rows take none of it.
+ * The storage work in the run cost is for the rows after those only, so the
+ * run cost is spread over the later rows, and the first startup_rows rows take
+ * none of it.  The run cost also holds what PostgreSQL does for every row
+ * (local filters, the target list, the tuple queue), and the first
+ * startup_rows rows are not charged for that either.
  */
 Cost
 yb_run_cost_for_rows(Cost run_cost, double path_rows, double startup_rows,

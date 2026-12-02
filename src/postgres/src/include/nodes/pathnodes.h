@@ -1444,9 +1444,9 @@ typedef struct YbIndexPathInfo
  *
  * 'yb_path_info' contains info propagated for YugabyteDB.
  *
- * YB: 'yb_startup_rows' is the number of the path's rows that its
- * startup_cost pays for, so that its run cost is the cost of the later rows
- * only: the rows of a scan's first response
+ * YB: 'yb_startup_rows' is the number of the path's rows whose storage work
+ * its startup_cost pays for, so that the storage work in its run cost is for
+ * the later rows only: the rows of a scan's first response
  * (yb_charge_startup_cost_by_first_batch), or the rows the leader of a Gather
  * or Gather Merge can read when the node returns its first row.  It is 0 for
  * a path whose run cost is spread over all of its rows.  Read it with
