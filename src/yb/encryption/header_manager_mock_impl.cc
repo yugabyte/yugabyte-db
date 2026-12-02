@@ -29,7 +29,7 @@ void HeaderManagerMockImpl::SetFileEncryption(bool file_encrypted) {
 }
 
 Result<string> HeaderManagerMockImpl::SerializeEncryptionParams(
-    const EncryptionParams& encryption_info) {
+    const EncryptionParams& encryption_info, UniverseKeyPin* pin) {
   string header;
   header.resize(kDefaultHeaderSize, 0);
   encryption_params_.reset(new EncryptionParams(encryption_info));

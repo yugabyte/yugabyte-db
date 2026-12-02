@@ -1821,11 +1821,11 @@ void AddUniverseKeyUsage(
       entry.set_bytes(entry.bytes() + key.bytes());
       entry.add_tserver_uuids(uuid);
     }
-    // A tserver that has not yet heard of a newer key writes new files under these, even if it had
-    // none when it was asked.
-    for (const auto& latest : report.latest_universe_key_ids()) {
-      auto& entry = usage[latest];
-      entry.set_universe_key_id(latest);
+    // Files the tserver's walk may have missed can be under these: a tserver that has not yet heard
+    // of a newer key writes new files under its latest one, and files being created hold pins.
+    for (const auto& key_id : report.universe_key_ids_for_new_files()) {
+      auto& entry = usage[key_id];
+      entry.set_universe_key_id(key_id);
       const auto& uuids_using_key = entry.tserver_uuids();
       if (std::find(uuids_using_key.begin(), uuids_using_key.end(), uuid) ==
           uuids_using_key.end()) {

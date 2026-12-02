@@ -26,6 +26,7 @@ class Slice;
 namespace encryption {
 
 struct EncryptionParams;
+class UniverseKeyPin;
 typedef std::unique_ptr<EncryptionParams> EncryptionParamsPtr;
 
 struct FileEncryptionStatus;
@@ -40,9 +41,10 @@ class HeaderManager {
   // creating a readable file. It also can extract the universe key id if user need it.
   virtual Result<EncryptionParamsPtr> DecodeEncryptionParamsFromEncryptionMetadata(
       const Slice& s, std::string* universe_key_id_output = nullptr) = 0;
-  // Given encryption params, create a file header. Used when creating a writable file.
+  // Given encryption params, create a file header. Used when creating a writable file. If pin is
+  // not null, it keeps the universe key the header uses reported as in use until it is destroyed.
   virtual Result<std::string> SerializeEncryptionParams(
-      const EncryptionParams& encryption_info) = 0;
+      const EncryptionParams& encryption_info, UniverseKeyPin* pin) = 0;
   // Start index of the encryption file metadata for the given file.
   virtual uint32_t GetEncryptionMetadataStartIndex() = 0;
   // Returns whether the file is encrypted and if so, what is the size of the header. Slice starts

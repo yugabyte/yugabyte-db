@@ -597,11 +597,11 @@ message GetUniverseKeyUsageResponsePB {
   // Operations that linked, renamed or copied existing files during the walk, such as remote
   // bootstraps, snapshots, splits and restores. The walk may have missed the files they moved.
   optional uint64 file_relocations = 4;
-  // The keys this tserver encrypted new files with when the walk started and when it ended, if
-  // encryption was enabled. A file created under the first during the walk may not have been seen.
-  // Either can be older than the master's latest key until the tserver's next heartbeat, and may
-  // have no files yet.
-  repeated bytes latest_universe_key_ids = 5;
+  // The keys new files could be encrypted with when the walk started and when it ended: the latest
+  // key if encryption was enabled, and the keys of files whose headers were being written. The
+  // walk may have missed files under them. The latest key can be older than the master's until the
+  // tserver's next heartbeat, and may have no files yet.
+  repeated bytes universe_key_ids_for_new_files = 5;
 }
 
 service TabletServerAdminService {

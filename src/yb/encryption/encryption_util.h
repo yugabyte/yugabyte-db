@@ -22,6 +22,7 @@
 
 #include "yb/encryption/cipher_stream.h"
 #include "yb/encryption/encryption.pb.h"
+#include "yb/encryption/encryption_fwd.h"
 #include "yb/encryption/header_manager.h"
 
 #include "yb/util/status_fwd.h"
@@ -116,6 +117,23 @@ struct UniverseKeyParams {
   EncryptionParamsPtr params;
 };
 
+// Keeps a universe key reported by UniverseKeyManager::GetUniverseKeysForNewFiles from when
+// GetLatestUniverseParams fills it in until it is destroyed.
+class UniverseKeyPin {
+ public:
+  UniverseKeyPin() = default;
+  ~UniverseKeyPin();
+
+  UniverseKeyPin(const UniverseKeyPin&) = delete;
+  void operator=(const UniverseKeyPin&) = delete;
+
+ private:
+  friend class UniverseKeyManager;
+
+  UniverseKeyManager* manager_ = nullptr;
+  UniverseKeyId key_id_;
+};
+
 // Thread local buffer for any encryption operations.
 class EncryptionBuffer {
  public:
@@ -174,8 +192,11 @@ Status CreateEncryptionInfoForWrite(HeaderManager* header_manager,
                                     uint32_t* header_size) {
   auto algorithm = VERIFY_RESULT(header_manager->GetEncryptionAlgorithm());
   auto encryption_params = VERIFY_RESULT(EncryptionParams::NewEncryptionParams(algorithm));
+  // The file already exists, so a key usage walk can read it before the header is written and
+  // see no key. The pin keeps the key reported as in use until the header is in the file.
+  UniverseKeyPin pin;
   std::string header = VERIFY_RESULT(
-      header_manager->SerializeEncryptionParams(*encryption_params.get()));
+      header_manager->SerializeEncryptionParams(*encryption_params.get(), &pin));
   RETURN_NOT_OK(underlying_w->Append(header));
   return CompleteCreateEncryptionInfoForWrite(
       header, std::move(encryption_params), stream, header_size);

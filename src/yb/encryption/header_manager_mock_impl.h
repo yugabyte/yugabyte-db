@@ -28,7 +28,7 @@ class HeaderManagerMockImpl : public HeaderManager {
   void SetFileEncryption(bool file_encrypted);
 
   Result<std::string> SerializeEncryptionParams(
-      const EncryptionParams& encryption_info) override;
+      const EncryptionParams& encryption_info, UniverseKeyPin* pin) override;
 
   Result<EncryptionParamsPtr> DecodeEncryptionParamsFromEncryptionMetadata(
       const Slice& s, std::string* universe_key_id_output) override;

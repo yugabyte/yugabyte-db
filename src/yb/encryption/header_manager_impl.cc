@@ -37,7 +37,8 @@ class HeaderManagerImpl : public HeaderManager {
   explicit HeaderManagerImpl(UniverseKeyManager* universe_key_manager)
       : universe_key_manager_(universe_key_manager) {}
 
-  Result<string> SerializeEncryptionParams(const EncryptionParams& encryption_info) override {
+  Result<string> SerializeEncryptionParams(
+      const EncryptionParams& encryption_info, UniverseKeyPin* pin) override {
     // 1. Generate the EncrytionParamsPB string to be encrypted.
     EncryptionParamsPB encryption_params_pb;
     encryption_info.ToEncryptionParamsPB(&encryption_params_pb);
@@ -45,7 +46,7 @@ class HeaderManagerImpl : public HeaderManager {
     encryption_params_pb.SerializeToString(&encryption_params_pb_str);
 
     // 2. Encrypt the encryption params with the latest universe key.
-    auto universe_params = VERIFY_RESULT(universe_key_manager_->GetLatestUniverseParams());
+    auto universe_params = VERIFY_RESULT(universe_key_manager_->GetLatestUniverseParams(pin));
     auto stream = VERIFY_RESULT(BlockAccessCipherStream::FromEncryptionParams(
         std::move(universe_params.params)));
     auto encrypted_data_key = static_cast<char*>(

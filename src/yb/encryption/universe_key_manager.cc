@@ -55,7 +55,13 @@ Result<EncryptionParamsPtr> UniverseKeyManager::GetUniverseParamsWithVersion(
   return EncryptionParams::FromEncryptionParamsPB(it->second);
 }
 
-Result<UniverseKeyParams> UniverseKeyManager::GetLatestUniverseParams() {
+UniverseKeyPin::~UniverseKeyPin() {
+  if (manager_) {
+    manager_->Unpin(key_id_);
+  }
+}
+
+Result<UniverseKeyParams> UniverseKeyManager::GetLatestUniverseParams(UniverseKeyPin* pin) {
   std::lock_guard l(mutex_);
   SCHECK(received_universe_key_registry_, IllegalState, "Universe key registry not received");
   auto universe_keys = universe_key_registry_.universe_keys();
@@ -67,7 +73,39 @@ Result<UniverseKeyParams> UniverseKeyManager::GetLatestUniverseParams() {
   UniverseKeyParams universe_key_params;
   universe_key_params.version_id = it->first;
   universe_key_params.params = VERIFY_RESULT(EncryptionParams::FromEncryptionParamsPB(it->second));
+  if (pin) {
+    DCHECK(!pin->manager_);
+    ++pinned_keys_[it->first];
+    pin->manager_ = this;
+    pin->key_id_ = it->first;
+  }
   return universe_key_params;
+}
+
+Result<std::vector<UniverseKeyId>> UniverseKeyManager::GetUniverseKeysForNewFiles() {
+  std::lock_guard l(mutex_);
+  SCHECK(received_universe_key_registry_, IllegalState, "Universe key registry not received");
+  std::vector<UniverseKeyId> result;
+  const auto& latest = universe_key_registry_.latest_version_id();
+  const bool report_latest = universe_key_registry_.encryption_enabled() && !latest.empty();
+  if (report_latest) {
+    result.push_back(latest);
+  }
+  for (const auto& [key_id, _] : pinned_keys_) {
+    if (!report_latest || key_id != latest) {
+      result.push_back(key_id);
+    }
+  }
+  return result;
+}
+
+void UniverseKeyManager::Unpin(const UniverseKeyId& key_id) {
+  std::lock_guard l(mutex_);
+  auto it = pinned_keys_.find(key_id);
+  CHECK(it != pinned_keys_.end()) << key_id;
+  if (--it->second == 0) {
+    pinned_keys_.erase(it);
+  }
 }
 
 Result<EncryptionAlgorithmPB> UniverseKeyManager::GetEncryptionAlgorithm() {

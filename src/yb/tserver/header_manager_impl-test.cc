@@ -48,7 +48,8 @@ TEST_F(TestHeaderManagerImpl, FileOps) {
   for (const auto& name : encryption::EncryptionAlgorithmNames()) {
     auto params = ASSERT_RESULT(EncryptionParams::NewEncryptionParams(
         ASSERT_RESULT(encryption::ParseEncryptionAlgorithm(name))));
-    string header = ASSERT_RESULT(header_manager->SerializeEncryptionParams(*params.get()));
+    string header = ASSERT_RESULT(
+        header_manager->SerializeEncryptionParams(*params.get(), /* pin= */ nullptr));
     auto start_idx = header_manager->GetEncryptionMetadataStartIndex();
     auto status = ASSERT_RESULT(header_manager->GetFileEncryptionStatusFromPrefix(
         Slice(header.c_str(), start_idx)));

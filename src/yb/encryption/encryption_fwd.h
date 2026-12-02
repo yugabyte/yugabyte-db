@@ -19,6 +19,7 @@ namespace encryption {
 struct EncryptionKeyReport;
 class HeaderManager;
 class UniverseKeyManager;
+class UniverseKeyPin;
 
 class UniverseKeysPB;
 

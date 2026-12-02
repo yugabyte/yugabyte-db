@@ -35,7 +35,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
-#include <optional>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -4478,20 +4478,18 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
   auto se = ScopeExit([this] { collecting_universe_key_usage_ = false; });
   // A file linked, renamed or copied in during the walk may not be seen by it.
   const auto relocations_before = GetFileRelocationCounts();
-  // With encryption disabled, new files are written in plaintext and need no key.
   auto* universe_key_manager = server_->GetUniverseKeyManager();
-  auto latest_key_id = [universe_key_manager]() -> std::optional<encryption::UniverseKeyId> {
+  std::set<encryption::UniverseKeyId> keys_for_new_files;
+  auto add_keys_for_new_files = [universe_key_manager, &keys_for_new_files] {
     if (!universe_key_manager) {
-      return std::nullopt;
+      return;
     }
-    auto enabled = universe_key_manager->IsEncryptionEnabled();
-    auto latest = universe_key_manager->GetLatestUniverseParams();
-    if (!enabled.ok() || !*enabled || !latest.ok()) {
-      return std::nullopt;
+    auto keys = universe_key_manager->GetUniverseKeysForNewFiles();
+    if (keys.ok()) {
+      keys_for_new_files.insert(keys->begin(), keys->end());
     }
-    return latest->version_id;
   };
-  const auto latest_key_id_before = latest_key_id();
+  add_keys_for_new_files();
   // Pruning needs only per-key file counts, which cover every key size, not example AES-128
   // paths.
   auto report = server_->CollectEncryptionKeyReport(/* max_aes128_paths= */ 0);
@@ -4514,12 +4512,9 @@ void TabletServiceAdminImpl::GetUniverseKeyUsage(
   }
   resp->set_unreadable_files(report->unreadable_files);
   resp->set_file_relocations(FileRelocationsSince(relocations_before));
-  const auto latest_key_id_after = latest_key_id();
-  if (latest_key_id_before) {
-    resp->add_latest_universe_key_ids(*latest_key_id_before);
-  }
-  if (latest_key_id_after && latest_key_id_after != latest_key_id_before) {
-    resp->add_latest_universe_key_ids(*latest_key_id_after);
+  add_keys_for_new_files();
+  for (const auto& key_id : keys_for_new_files) {
+    resp->add_universe_key_ids_for_new_files(key_id);
   }
   context.RespondSuccess();
 }
