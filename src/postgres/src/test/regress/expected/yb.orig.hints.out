@@ -2116,6 +2116,29 @@ WARNING:  Parallel hint not used as intended: Parallel(prt1 2 hard)
 WARNING:  unused hints, and/or hints causing errors, exist
 ERROR:  errors found in hints, will fail
 set pg_hint_plan.yb_bad_hint_mode to warn;
+-- Hard Parallel on a table under a join.  The hint removes the planner's
+-- charge for the catalog data that the workers load
+-- (yb_parallel_setup_cost_per_relation), as it does parallel_setup_cost.
+-- Should have a Gather over the scan of hard_parallel1.
+create table hard_parallel1 (k int, v int, primary key (k asc));
+create table hard_parallel2 (k int, v int, primary key (k asc));
+insert into hard_parallel1 select i, i from generate_series(1, 10) i;
+insert into hard_parallel2 select i, i from generate_series(1, 10) i;
+analyze hard_parallel1, hard_parallel2;
+/*+ Parallel(hard_parallel1 2 hard) Set(yb_enable_parallel_scan_range_sharded true) Set(yb_parallel_range_rows 1) */
+explain (costs off) select * from hard_parallel1 join hard_parallel2 using (k);
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (hard_parallel1.k = hard_parallel2.k)
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Index Scan using hard_parallel1_pkey on hard_parallel1
+   ->  Hash
+         ->  Index Scan using hard_parallel2_pkey on hard_parallel2
+(7 rows)
+
+drop table hard_parallel1, hard_parallel2;
 reset yb_enable_base_scans_cost_model;
 reset yb_enable_parallel_append;
 set pg_hint_plan.yb_enable_internal_hint_test to on;

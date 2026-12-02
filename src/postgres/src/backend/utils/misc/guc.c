@@ -6970,10 +6970,14 @@ static struct config_real ConfigureNamesReal[] =
 	},
 	{
 		{"yb_parallel_setup_cost_per_relation", PGC_USERSET, QUERY_TUNING_COST,
-			gettext_noop("Sets the planner's estimate of the cost a parallel "
-						 "worker pays to open each table and index in its "
-						 "plan, charged on top of parallel_setup_cost."),
-			NULL,
+			gettext_noop("Sets the planner's estimate of the cost of the "
+						 "catalog data that parallel workers load for each "
+						 "table and index scanned below a Gather."),
+			gettext_noop("The cost is charged on top of parallel_setup_cost. "
+						 "Where a new backend preloads its catalog caches, "
+						 "the planner charges for the preload instead and "
+						 "scales that charge by this value over its default. "
+						 "Setting this to 0 removes both charges."),
 			GUC_EXPLAIN
 		},
 		&yb_parallel_setup_cost_per_relation,

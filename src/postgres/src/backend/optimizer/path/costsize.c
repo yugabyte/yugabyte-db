@@ -11824,15 +11824,23 @@ yb_count_bitmap_indexes(Path *bitmapqual)
  *
  * The preload terms are scaled with yb_parallel_setup_cost_per_relation, so
  * that setting it to 0 removes the whole charge.  The workers load
- * concurrently, so the delay before the first tuple grows with the preload
- * and the relation count rather than with the worker count.
+ * concurrently, so the delay before the first tuple grows less than in
+ * proportion to the number of workers.  The part of the delay that grows
+ * with the number of workers is not charged.
+ *
+ * Without YB a worker reads the catalog from shared buffers, and there is no
+ * charge.
  */
 static Cost
 yb_parallel_catalog_setup_cost(Path *subpath)
 {
 	Cost		cost = 0;
-	bool		preload = IsYugaByteEnabled() && YbCatalogPreloadRequired();
+	bool		preload;
 
+	if (!IsYugaByteEnabled())
+		return 0;
+
+	preload = YbCatalogPreloadRequired();
 	if (preload)
 	{
 		double		relations = YbGetCatalogCachePreloadedRows(RELOID);

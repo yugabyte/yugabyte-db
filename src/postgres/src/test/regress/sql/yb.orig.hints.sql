@@ -473,6 +473,19 @@ reset yb_parallel_setup_cost_per_relation;
 set pg_hint_plan.yb_bad_hint_mode to error;
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
 set pg_hint_plan.yb_bad_hint_mode to warn;
+
+-- Hard Parallel on a table under a join.  The hint removes the planner's
+-- charge for the catalog data that the workers load
+-- (yb_parallel_setup_cost_per_relation), as it does parallel_setup_cost.
+-- Should have a Gather over the scan of hard_parallel1.
+create table hard_parallel1 (k int, v int, primary key (k asc));
+create table hard_parallel2 (k int, v int, primary key (k asc));
+insert into hard_parallel1 select i, i from generate_series(1, 10) i;
+insert into hard_parallel2 select i, i from generate_series(1, 10) i;
+analyze hard_parallel1, hard_parallel2;
+/*+ Parallel(hard_parallel1 2 hard) Set(yb_enable_parallel_scan_range_sharded true) Set(yb_parallel_range_rows 1) */
+explain (costs off) select * from hard_parallel1 join hard_parallel2 using (k);
+drop table hard_parallel1, hard_parallel2;
 reset yb_enable_base_scans_cost_model;
 reset yb_enable_parallel_append;
 set pg_hint_plan.yb_enable_internal_hint_test to on;

@@ -1229,14 +1229,6 @@ static_assert(SysCacheSize ==
 
 static CatCache *SysCache[SysCacheSize];
 
-/*
- * YB: the rows and the lists that this backend's last preload put in each
- * catalog cache.  A cache and the index cache preloaded with it have the
- * same counts.
- */
-static long yb_preloaded_rows[SysCacheSize];
-static long yb_preloaded_lists[SysCacheSize];
-
 static bool CacheInitialized = false;
 
 /* Sorted array of OIDs of tables that have caches on them */
@@ -1248,6 +1240,15 @@ static Oid	SysCacheSupportingRelOid[SysCacheSize * 2];
 static int	SysCacheSupportingRelOidSize;
 
 static int	oid_compare(const void *a, const void *b);
+
+/* YB declarations */
+
+/*
+ * The rows and the lists that this backend's last preload put in each catalog
+ * cache.  A cache and the index cache preloaded with it have the same counts.
+ */
+static long yb_preloaded_rows[SysCacheSize];
+static long yb_preloaded_lists[SysCacheSize];
 
 /*
  * Utility function for YugaByte mode. Is used to automatically add entries
@@ -2484,6 +2485,18 @@ YbCheckCatalogCacheIds()
 				  "The cache ID " #name " has changed from " #id ". You need to increment YbSharedInvalCatcacheMsgVersion");
 	YB_CATCACHE_LIST
 #undef YB_CATCACHE_ENTRY
+}
+
+/*
+ * Forget what the last preload put in the catalog caches.  A preload of all
+ * the caches calls this first, so that a cache which that preload leaves out
+ * has a count of 0.
+ */
+void
+YbResetCatalogCachePreloadedCounts(void)
+{
+	memset(yb_preloaded_rows, 0, sizeof(yb_preloaded_rows));
+	memset(yb_preloaded_lists, 0, sizeof(yb_preloaded_lists));
 }
 
 /*
