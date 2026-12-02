@@ -16,6 +16,7 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tserver/ysql_advisory_lock_table.h"
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -264,18 +265,35 @@ TEST_F(PgAdvisoryLockTest, SessionLockDeadlockWithRowLocks) {
   ASSERT_OK(conn1.Execute("INSERT INTO foo SELECT generate_series(0, 11), 0"));
 
   ASSERT_OK(conn1.Fetch("select pg_advisory_lock(10)"));
+  // The deadlock detector aborts the regular transaction with the latest start time in the cycle,
+  // so begin conn1's transaction before conn2's to make conn2 the victim.
+  ASSERT_OK(conn1.StartTransaction(IsolationLevel::READ_COMMITTED));
+  ASSERT_OK(conn1.Execute("UPDATE foo SET v=v+1 WHERE k=2"));
 
   auto conn2 = ASSERT_RESULT(Connect());
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::READ_COMMITTED));
   ASSERT_OK(conn2.Execute("UPDATE foo SET v=v+1 WHERE k=1"));
+  const auto conn2_txn_id =
+      ASSERT_RESULT(conn2.FetchRow<std::string>("SELECT yb_get_current_transaction()::text"));
+
+  // The coordinator learns a transaction's start time from its heartbeats and treats it as oldest
+  // until then. pg_locks lists a transaction only once its coordinator knows the start time.
+  // Wait before conn2 blocks, so a timeout cannot leave conn2's request waiting forever.
+  auto conn3 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn3.Execute("SET yb_locks_min_txn_age='0ms'"));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    // Keep polling past a transient pg_locks error.
+    auto count = conn3.FetchRow<int64_t>(Format(
+        "SELECT COUNT(*) FROM pg_locks WHERE ybdetails->>'transactionid' = '$0'", conn2_txn_id));
+    return count.ok() && *count > 0;
+  }, 10s * kTimeMultiplier, "conn2's transaction start time known to its coordinator"));
 
   auto status_future = std::async(std::launch::async, [&]() -> Status {
     RETURN_NOT_OK(conn2.Fetch("select pg_advisory_lock(10)"));
     return Status::OK();
   });
-  // Introduce a deadlock with session lock and row lock. Eventually conn1 will go through
-  // because of retries. conn2 cannot be retried since it is not the first statement.
-  ASSERT_OK(conn1.StartTransaction(IsolationLevel::READ_COMMITTED));
+  // Introduce a deadlock with session lock and row lock. conn1's UPDATE is not the first statement
+  // of its transaction, so it cannot be retried. Neither can conn2's advisory lock request.
   ASSERT_OK(conn1.Execute("UPDATE foo SET v=v+1 where k=1"));
   ASSERT_TRUE(status_future.wait_for(2s * kTimeMultiplier) == std::future_status::ready);
   ASSERT_NOK(status_future.get());
