@@ -26,18 +26,18 @@ var pageTaskCmd = &cobra.Command{
 		"with filters for status, type, target and time. Uses the v2 paged task API, " +
 		"available from YugabyteDB Anywhere " + util.YBAAllowPagedTaskListMinStableVersion +
 		" (stable) and " + util.YBAAllowPagedTaskListMinPreviewVersion + " (preview).",
-	Example: `yba task page --status running
+	Example: `yba task list page --status running
 
-yba task page --universe-name <universe-name> --created-after 2026-11-01 --force
+yba task list page --universe-name <universe-name> --created-after 2026-11-01 --force
 
-yba task page --status failure,aborted --completed-after 2026-11-22T00:00:00Z
+yba task list page --status failure,aborted --completed-after 2026-11-22T00:00:00Z
 
-yba task page --uuid <task-uuid>`,
+yba task list page --uuid <task-uuid>`,
 	Run: func(cmd *cobra.Command, args []string) {
 		viper.BindPFlag("force", cmd.Flags().Lookup("force"))
 		authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 		authAPI.CheckValidYBAVersionForCommand(
-			"task page",
+			"task list page",
 			util.YBAAllowPagedTaskListMinStableVersion,
 			util.YBAAllowPagedTaskListMinPreviewVersion,
 		)
@@ -62,9 +62,8 @@ yba task page --uuid <task-uuid>`,
 		if err != nil {
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
-		if pageSize < 1 {
-			logrus.Fatalf(formatter.Colorize(
-				"--page-size must be at least 1\n", formatter.RedColor))
+		if err := validatePageSize(pageSize); err != nil {
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 		direction := strings.ToUpper(getStringFlag(cmd, "direction"))
 		if direction != "ASC" && direction != "DESC" {
@@ -99,7 +98,7 @@ yba task page --uuid <task-uuid>`,
 			return
 		}
 		if force {
-			task.Write(taskCtx, tasks)
+			writeTasks(taskCtx, tasks)
 			return
 		}
 		if util.IsOutputType(formatter.TableFormatKey) {
@@ -241,7 +240,13 @@ func getTaskByUUID(
 		logNoTasks("No task with UUID " + taskUUID + " found")
 		return
 	}
-	task.Write(taskCtx, []ybaclient.CustomerTaskData{*found})
+	writeTasks(taskCtx, []ybaclient.CustomerTaskData{*found})
+}
+
+func writeTasks(taskCtx formatter.Context, tasks []ybaclient.CustomerTaskData) {
+	if err := task.Write(taskCtx, tasks); err != nil {
+		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+	}
 }
 
 func init() {
@@ -254,11 +259,14 @@ func init() {
 		"[Optional] Comma separated list of task statuses. Allowed values: "+
 			"created, initializing, running, success, failure, unknown, abort, aborted.")
 	pageTaskCmd.Flags().String("type", "",
-		"[Optional] Comma separated list of task types, for example Create,SoftwareUpgrade.")
+		"[Optional] Comma separated list of task types, for example Create,SoftwareUpgrade. "+
+			"Case-sensitive.")
 	pageTaskCmd.Flags().String("target", "",
-		"[Optional] Comma separated list of target types, for example Universe,Provider.")
+		"[Optional] Comma separated list of target types, for example Universe,Provider. "+
+			"Case-sensitive.")
 	pageTaskCmd.Flags().String("universe-name", "",
-		"[Optional] Name of the universe whose tasks are to be listed.")
+		"[Optional] Name of the universe whose tasks are to be listed. "+
+			"Not allowed with --target-uuid.")
 	pageTaskCmd.Flags().String("target-uuid", "",
 		"[Optional] Comma separated list of target UUIDs.")
 	pageTaskCmd.Flags().String("created-after", "",
@@ -266,15 +274,16 @@ func init() {
 			"Format: RFC3339 (2026-11-23T10:00:00Z) or YYYY-MM-DD (UTC).")
 	pageTaskCmd.Flags().String("created-before", "",
 		"[Optional] List tasks created at or before this time. "+
-			"Format: RFC3339 or YYYY-MM-DD (UTC).")
+			"Format: RFC3339 or YYYY-MM-DD (UTC, includes that day).")
 	pageTaskCmd.Flags().String("completed-after", "",
 		"[Optional] List tasks completed at or after this time. "+
 			"Excludes tasks that are not complete. Format: RFC3339 or YYYY-MM-DD (UTC).")
 	pageTaskCmd.Flags().String("completed-before", "",
 		"[Optional] List tasks completed at or before this time. "+
-			"Excludes tasks that are not complete. Format: RFC3339 or YYYY-MM-DD (UTC).")
+			"Excludes tasks that are not complete. "+
+			"Format: RFC3339 or YYYY-MM-DD (UTC, includes that day).")
 	pageTaskCmd.Flags().Int32("page-size", 10,
-		"[Optional] Number of tasks in one page.")
+		"[Optional] Number of tasks in one page, from 1 to 500.")
 	pageTaskCmd.Flags().String("direction", "desc",
 		"[Optional] Sort direction by creation time. Allowed values: asc, desc.")
 	pageTaskCmd.Flags().BoolP("force", "f", false,
@@ -286,4 +295,5 @@ func init() {
 	} {
 		pageTaskCmd.MarkFlagsMutuallyExclusive("uuid", f)
 	}
+	pageTaskCmd.MarkFlagsMutuallyExclusive("universe-name", "target-uuid")
 }

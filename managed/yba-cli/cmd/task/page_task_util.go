@@ -64,20 +64,35 @@ func normalizeTaskStatuses(value string) ([]string, error) {
 	return out, nil
 }
 
-// parseTaskTime parses an RFC3339 time or a YYYY-MM-DD date (UTC midnight)
+// parseTaskTime parses an RFC3339 time or a YYYY-MM-DD date in UTC. A date is the
+// start of that day, or its last second for a *-before flag. The server takes whole seconds.
 func parseTaskTime(flag, value string) (*time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil, nil
 	}
-	for _, layout := range []string{time.RFC3339, time.DateOnly} {
-		if t, err := time.Parse(layout, value); err == nil {
-			t = t.UTC()
-			return &t, nil
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		t = t.UTC().Truncate(time.Second)
+		return &t, nil
+	}
+	if t, err := time.Parse(time.DateOnly, value); err == nil {
+		if strings.HasSuffix(flag, "-before") {
+			t = t.Add(24*time.Hour - time.Second)
 		}
+		return &t, nil
 	}
 	return nil, fmt.Errorf("invalid --%s %q, use RFC3339 (2026-11-23T10:00:00Z) "+
 		"or YYYY-MM-DD", flag, value)
+}
+
+// maxTaskPageSize is the largest limit the v2 paged APIs accept
+const maxTaskPageSize = 500
+
+func validatePageSize(size int32) error {
+	if size < 1 || size > maxTaskPageSize {
+		return fmt.Errorf("--page-size must be from 1 to %d", maxTaskPageSize)
+	}
+	return nil
 }
 
 // toCustomerTaskData converts a v2 task to the v1 shape, so that the table
@@ -105,7 +120,9 @@ func toCustomerTaskData(t ybav2client.Task) ybaclient.CustomerTaskData {
 }
 
 // pageTasks fetches pages until the last page, or until emit or next returns
-// an error. It returns the number of tasks emitted.
+// an error. It returns the number of tasks emitted. The server can drop rows
+// from a page after it reads them, so the offset moves by the limit, and an
+// empty page does not end the list.
 func pageTasks(
 	spec ybav2client.TaskPagedQuerySpec,
 	fetch func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error),
@@ -124,21 +141,21 @@ func pageTasks(
 		for _, t := range r.GetEntities() {
 			page = append(page, toCustomerTaskData(t))
 		}
-		// An empty page with has_next set would loop forever.
-		if len(page) == 0 {
-			return count, nil
-		}
-		count += len(page)
-		if err := emit(page); err != nil {
-			return count, ignoreStopPaging(err)
+		if len(page) > 0 {
+			count += len(page)
+			if err := emit(page); err != nil {
+				return count, ignoreStopPaging(err)
+			}
 		}
 		if !r.GetHasNext() {
 			return count, nil
 		}
-		if err := next(); err != nil {
-			return count, ignoreStopPaging(err)
+		if len(page) > 0 {
+			if err := next(); err != nil {
+				return count, ignoreStopPaging(err)
+			}
 		}
-		offset += int32(len(page))
+		offset += spec.GetLimit()
 	}
 }
 

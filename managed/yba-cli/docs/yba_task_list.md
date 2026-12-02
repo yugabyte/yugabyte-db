@@ -44,4 +44,5 @@ yba task list
 ### SEE ALSO
 
 * [yba task](yba_task.md)	 - Manage YugabyteDB Anywhere tasks
+* [yba task list page](yba_task_list_page.md)	 - List YugabyteDB Anywhere tasks one page at a time, with filters
 

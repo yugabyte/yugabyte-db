@@ -1,25 +1,25 @@
-## yba task page
+## yba task list page
 
 List YugabyteDB Anywhere tasks one page at a time, with filters
 
 ### Synopsis
 
-List YugabyteDB Anywhere tasks one page at a time, newest first, with filters for status, type, target and time. Uses the v2 paged task API, available from YugabyteDB Anywhere 2026.2.0.0-b0 (stable) and 2.31.0.0-b0 (preview).
+List YugabyteDB Anywhere tasks one page at a time, newest first, with filters for status, type, target and time. Uses the v2 paged task API, available from YugabyteDB Anywhere 2026.2.0.0-b0 (stable) and 2.31.0.7521-b0 (preview).
 
 ```
-yba task page [flags]
+yba task list page [flags]
 ```
 
 ### Examples
 
 ```
-yba task page --status running
+yba task list page --status running
 
-yba task page --universe-name <universe-name> --created-after 2026-11-01 --force
+yba task list page --universe-name <universe-name> --created-after 2026-11-01 --force
 
-yba task page --status failure,aborted --completed-after 2026-11-22T00:00:00Z
+yba task list page --status failure,aborted --completed-after 2026-11-22T00:00:00Z
 
-yba task page --uuid <task-uuid>
+yba task list page --uuid <task-uuid>
 ```
 
 ### Options
@@ -27,15 +27,15 @@ yba task page --uuid <task-uuid>
 ```
   -u, --uuid string               [Optional] UUID of the task. Gets this one task; other filters are not allowed.
       --status string             [Optional] Comma separated list of task statuses. Allowed values: created, initializing, running, success, failure, unknown, abort, aborted.
-      --type string               [Optional] Comma separated list of task types, for example Create,SoftwareUpgrade.
-      --target string             [Optional] Comma separated list of target types, for example Universe,Provider.
-      --universe-name string      [Optional] Name of the universe whose tasks are to be listed.
+      --type string               [Optional] Comma separated list of task types, for example Create,SoftwareUpgrade. Case-sensitive.
+      --target string             [Optional] Comma separated list of target types, for example Universe,Provider. Case-sensitive.
+      --universe-name string      [Optional] Name of the universe whose tasks are to be listed. Not allowed with --target-uuid.
       --target-uuid string        [Optional] Comma separated list of target UUIDs.
       --created-after string      [Optional] List tasks created at or after this time. Format: RFC3339 (2026-11-23T10:00:00Z) or YYYY-MM-DD (UTC).
-      --created-before string     [Optional] List tasks created at or before this time. Format: RFC3339 or YYYY-MM-DD (UTC).
+      --created-before string     [Optional] List tasks created at or before this time. Format: RFC3339 or YYYY-MM-DD (UTC, includes that day).
       --completed-after string    [Optional] List tasks completed at or after this time. Excludes tasks that are not complete. Format: RFC3339 or YYYY-MM-DD (UTC).
-      --completed-before string   [Optional] List tasks completed at or before this time. Excludes tasks that are not complete. Format: RFC3339 or YYYY-MM-DD (UTC).
-      --page-size int32           [Optional] Number of tasks in one page. (default 10)
+      --completed-before string   [Optional] List tasks completed at or before this time. Excludes tasks that are not complete. Format: RFC3339 or YYYY-MM-DD (UTC, includes that day).
+      --page-size int32           [Optional] Number of tasks in one page, from 1 to 500. (default 10)
       --direction string          [Optional] Sort direction by creation time. Allowed values: asc, desc. (default "desc")
   -f, --force                     [Optional] List all pages without a prompt, for non-interactive usage.
   -h, --help                      help for page
@@ -60,5 +60,5 @@ yba task page --uuid <task-uuid>
 
 ### SEE ALSO
 
-* [yba task](yba_task.md)	 - Manage YugabyteDB Anywhere tasks
+* [yba task list](yba_task_list.md)	 - List YugabyteDB Anywhere tasks
 

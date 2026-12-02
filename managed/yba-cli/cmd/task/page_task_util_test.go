@@ -18,6 +18,7 @@ import (
 type fakeTaskServer struct {
 	total    int
 	statuses []string
+	dropped  map[int]bool
 	requests []ybav2client.TaskPagedQuerySpec
 }
 
@@ -28,6 +29,9 @@ func (f *fakeTaskServer) fetch(
 	offset, limit := int(spec.GetOffset()), int(spec.GetLimit())
 	r := &ybav2client.TaskPagedResp{}
 	for i := offset; i < offset+limit && i < f.total; i++ {
+		if f.dropped[i] {
+			continue
+		}
 		status := "Success"
 		if len(f.statuses) > 0 {
 			status = f.statuses[i%len(f.statuses)]
@@ -116,19 +120,43 @@ func TestPageTasksStopPagingIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestPageTasksEmptyPageWithHasNextEnds(t *testing.T) {
-	calls := 0
-	fetch := func(ybav2client.TaskPagedQuerySpec) (*ybav2client.TaskPagedResp, error) {
-		calls++
-		r := &ybav2client.TaskPagedResp{}
-		r.SetHasNext(true)
-		return r, nil
+// The server reads limit rows, then drops tasks it cannot show. The next page must
+// start after all rows read, or a task repeats; an empty page must not end the list.
+func TestPageTasksSkipsDroppedRows(t *testing.T) {
+	server := &fakeTaskServer{total: 9, dropped: map[int]bool{2: true, 3: true, 4: true, 5: true}}
+	var got []string
+	prompts := 0
+	count, err := pageTasks(newSpec(3), server.fetch,
+		func(page []ybaclient.CustomerTaskData) error {
+			for _, p := range page {
+				got = append(got, p.GetId())
+			}
+			return nil
+		},
+		func() error { prompts++; return nil })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	count, err := pageTasks(newSpec(10), fetch,
-		func([]ybaclient.CustomerTaskData) error { return nil },
-		func() error { return nil })
-	if err != nil || count != 0 || calls != 1 {
-		t.Fatalf("got count %d, err %v, calls %d; want 0, nil, 1", count, err, calls)
+	want := "[task-0 task-1 task-6 task-7 task-8]"
+	if fmt.Sprint(got) != want || count != 5 {
+		t.Fatalf("got %v (count %d), want %s", got, count, want)
+	}
+	// No prompt after the empty page 2.
+	if prompts != 1 {
+		t.Fatalf("got %d prompts, want 1", prompts)
+	}
+}
+
+func TestValidatePageSize(t *testing.T) {
+	for _, size := range []int32{1, 500} {
+		if err := validatePageSize(size); err != nil {
+			t.Errorf("%d: unexpected error: %v", size, err)
+		}
+	}
+	for _, size := range []int32{0, -1, 501} {
+		if err := validatePageSize(size); err == nil {
+			t.Errorf("%d: want an error", size)
+		}
 	}
 }
 
@@ -159,6 +187,8 @@ func TestParseTaskTime(t *testing.T) {
 		// Offsets are converted to UTC.
 		{"2026-11-23T10:00:00+05:30", "2026-11-23T04:30:00Z"},
 		{"2026-11-23", "2026-11-23T00:00:00Z"},
+		// The server takes whole seconds.
+		{"2026-11-23T10:00:00.5Z", "2026-11-23T10:00:00Z"},
 	}
 	for _, c := range cases {
 		got, err := parseTaskTime("created-after", c.in)
@@ -167,6 +197,13 @@ func TestParseTaskTime(t *testing.T) {
 		}
 		if got.Format(time.RFC3339) != c.want {
 			t.Errorf("%s: got %s, want %s", c.in, got.Format(time.RFC3339), c.want)
+		}
+	}
+	// A date in a *-before flag includes that whole day.
+	for _, f := range []string{"created-before", "completed-before"} {
+		got, err := parseTaskTime(f, "2026-11-23")
+		if err != nil || got.Format(time.RFC3339Nano) != "2026-11-23T23:59:59Z" {
+			t.Errorf("%s: got %v, %v; want 2026-11-23T23:59:59Z", f, got, err)
 		}
 	}
 	if got, err := parseTaskTime("created-after", ""); got != nil || err != nil {

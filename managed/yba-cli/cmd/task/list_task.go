@@ -107,4 +107,6 @@ func init() {
 	listTaskCmd.Flags().String("universe-name", "",
 		"[Optional] The name of the universe whose tasks are to be listed.")
 
+	listTaskCmd.AddCommand(pageTaskCmd)
+
 }
