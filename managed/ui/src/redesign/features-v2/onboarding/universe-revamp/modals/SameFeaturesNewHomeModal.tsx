@@ -1,4 +1,4 @@
-import { FC, useCallback } from 'react';
+import { FC, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { YBButton, YBModal, mui } from '@yugabyte-ui-library/core';
 
@@ -20,6 +20,8 @@ interface SameFeaturesNewHomeModalProps {
   open: boolean;
   onClose: () => void;
   showAuditLogSection: boolean;
+  showMetrics: boolean;
+  showQueries: boolean;
 }
 
 interface PathMapping {
@@ -49,28 +51,35 @@ const AUDIT_LOG_SECTION: MovedSection = {
   ]
 };
 
-const MONITORING_SECTIONS: MovedSection[] = [
-  {
-    titleKey: 'metrics',
-    rows: [{ thenKey: 'metrics', nowPrefixKey: 'monitoring', nowPathKey: 'nowMetrics' }]
-  },
-  {
-    titleKey: 'queries',
-    rows: [
-      { thenKey: 'slowQueries', nowPrefixKey: 'monitoring', nowPathKey: 'nowQueries' },
-      { thenKey: 'liveQueries', nowPrefixKey: 'monitoring', nowPathKey: 'nowQueries' }
-    ]
-  }
-];
+const METRICS_SECTION: MovedSection = {
+  titleKey: 'metrics',
+  rows: [{ thenKey: 'metrics', nowPrefixKey: 'monitoring', nowPathKey: 'nowMetrics' }]
+};
+
+const QUERIES_SECTION: MovedSection = {
+  titleKey: 'queries',
+  rows: [
+    { thenKey: 'slowQueries', nowPrefixKey: 'monitoring', nowPathKey: 'nowQueries' },
+    { thenKey: 'liveQueries', nowPrefixKey: 'monitoring', nowPathKey: 'nowQueries' }
+  ]
+};
 
 export const SameFeaturesNewHomeModal: FC<SameFeaturesNewHomeModalProps> = ({
   open,
   onClose,
-  showAuditLogSection
+  showAuditLogSection,
+  showMetrics,
+  showQueries
 }) => {
   const { t } = useTranslation('translation', {
     keyPrefix: 'onBoarding.sameFeaturesNewHomeModal'
   });
+  // Closing dismisses the audit-log step, which flips showAuditLogSection while the modal
+  // animates out; keep the variant it opened with.
+  const [withAuditLog, setWithAuditLog] = useState(showAuditLogSection);
+  if (open && withAuditLog !== showAuditLogSection) {
+    setWithAuditLog(showAuditLogSection);
+  }
 
   const handleClose = useCallback(() => {
     onClose();
@@ -78,9 +87,11 @@ export const SameFeaturesNewHomeModal: FC<SameFeaturesNewHomeModalProps> = ({
     window.setTimeout(() => requestOpenDetailSettingsPopover(), 0);
   }, [onClose]);
 
-  const sections = showAuditLogSection
-    ? [AUDIT_LOG_SECTION, ...MONITORING_SECTIONS]
-    : MONITORING_SECTIONS;
+  const sections = [
+    ...(withAuditLog ? [AUDIT_LOG_SECTION] : []),
+    ...(showMetrics ? [METRICS_SECTION] : []),
+    ...(showQueries ? [QUERIES_SECTION] : [])
+  ];
 
   return (
     <YBModal

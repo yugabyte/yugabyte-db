@@ -680,7 +680,6 @@ class UniverseDetail extends Component {
       runtimeConfigs?.data,
       currentUser?.data?.role
     );
-    
     // The audit-log section is for a user's first visit with the new UI on.
     const showAuditLogSection =
       isV2EditUniverseUIEnabled === true && !isTourStepDismissed(TourStep.BeforeProceed);
@@ -2444,9 +2443,12 @@ class UniverseDetail extends Component {
             isV2EditUniverseUIEnabled !== undefined &&
             this.state.showSameFeaturesModal &&
             (showAuditLogSection ||
-              (showMonitoringTab && !isTourStepDismissed(TourStep.MonitoringMoved)))
+              ((showClassicMetrics || showQueries) &&
+                !isTourStepDismissed(TourStep.MonitoringMoved)))
           }
           showAuditLogSection={showAuditLogSection}
+          showMetrics={showClassicMetrics}
+          showQueries={showQueries}
           onClose={() => {
             if (showAuditLogSection) {
               dismissTourStep(TourStep.BeforeProceed);
