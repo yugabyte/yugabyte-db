@@ -4,6 +4,7 @@ package com.yugabyte.yw.api.v2;
 
 import static com.yugabyte.yw.commissioner.tasks.NodeExporterSidecarTestUtil.SUPPORTED_VERSION;
 import static com.yugabyte.yw.common.AssertHelper.assertBadRequest;
+import static com.yugabyte.yw.common.AssertHelper.assertErrorResponse;
 import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -1134,21 +1135,35 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
         data.get(SupportBundleV2EstimateRegistry.YBA_NODE_KEY).get("ApplicationLogs").asLong());
   }
 
-  /** The estimate endpoint binds the group flags too; it fills the specs as create does. */
+  /**
+   * The estimate fills the specs as create does. No node is reachable here, so each flag shows in
+   * the status: a group type alone has nothing to collect without its flag, and its group with it.
+   */
   @Test
-  public void testEstimateSupportBundleSizeAcceptsTheGroupFlags() {
-    ObjectNode body = Json.newObject();
-    body.set("components", Json.newArray().add("ApplicationLogs"));
-    body.put("custom_bash_scripts_enabled", true);
-    body.put("custom_ysql_queries_enabled", true);
-    body.put("custom_ycql_queries_enabled", true);
-    body.put("ybadmin_commands_enabled", true);
+  public void testEstimateSupportBundleSizeAppliesEachGroupFlag() {
+    Map.of(
+            "BashComponent", "custom_bash_scripts_enabled",
+            "YSQLComponent", "custom_ysql_queries_enabled",
+            "YCQLComponent", "custom_ycql_queries_enabled",
+            "YbAdminComponent", "ybadmin_commands_enabled")
+        .forEach(
+            (type, flag) -> {
+              ObjectNode body = Json.newObject();
+              body.set("components", Json.newArray().add(type));
 
-    Result result = estimateSupportBundleSize(customer.getUuid(), universe.getUniverseUUID(), body);
-    assertEquals(OK, result.status());
+              Result without =
+                  assertPlatformException(
+                      () ->
+                          estimateSupportBundleSize(
+                              customer.getUuid(), universe.getUniverseUUID(), body));
+              assertEquals(type, BAD_REQUEST, without.status());
+              assertErrorResponse(without, "Nothing to collect");
 
-    JsonNode data = Json.parse(contentAsString(result)).get("data");
-    assertTrue(data.get(SupportBundleV2EstimateRegistry.YBA_NODE_KEY).has("ApplicationLogs"));
+              body.put(flag, true);
+              Result with =
+                  estimateSupportBundleSize(customer.getUuid(), universe.getUniverseUUID(), body);
+              assertEquals(type, OK, with.status());
+            });
   }
 
   @Test
