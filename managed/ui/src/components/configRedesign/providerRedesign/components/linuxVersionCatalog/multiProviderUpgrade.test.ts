@@ -9,9 +9,9 @@ import {
 } from './multiProviderUpgrade';
 
 const providers = [
-  { uuid: 'aws-1', code: 'aws' },
-  { uuid: 'gcp-1', code: 'gcp' },
-  { uuid: 'onp-1', code: 'onprem' }
+  { uuid: 'aws-1', code: 'aws', imageBundles: [{ uuid: 'b-aws-old' }] },
+  { uuid: 'gcp-1', code: 'gcp', imageBundles: [{ uuid: 'b-gcp-old' }] },
+  { uuid: 'onp-1', code: 'onprem', imageBundles: [{ uuid: 'b-onp-old' }] }
 ];
 
 const multi = [
@@ -56,11 +56,14 @@ describe('multi-provider linux upgrade helpers', () => {
         {
           uuid: 'c1',
           userIntent: {
-            providerSpecifications: [{ providerUUID: 'oci-1' }, { providerUUID: 'aws-1' }]
+            providerSpecifications: [
+              { providerUUID: 'oci-1', imageBundleUUID: 'b-oci-old' },
+              { providerUUID: 'aws-1', imageBundleUUID: 'b-aws-old' }
+            ]
           }
         }
       ],
-      [...providers, { uuid: 'oci-1', code: 'oci' }]
+      [...providers, { uuid: 'oci-1', code: 'oci', imageBundles: [{ uuid: 'b-oci-old' }] }]
     );
     expect(rows.map((r) => [r.provider.uuid, r.upgradable])).toEqual([
       ['oci-1', false],
@@ -82,7 +85,10 @@ describe('multi-provider linux upgrade helpers', () => {
       {
         uuid: 'c1',
         userIntent: {
-          providerSpecifications: [{ providerUUID: 'onp-1' }, { providerUUID: 'aws-1' }]
+          providerSpecifications: [
+            { providerUUID: 'onp-1', imageBundleUUID: 'b-onp-old' },
+            { providerUUID: 'aws-1', imageBundleUUID: 'b-aws-old' }
+          ]
         }
       }
     ];
@@ -93,6 +99,17 @@ describe('multi-provider linux upgrade helpers', () => {
         providers.filter((p) => p.code !== 'aws')
       )
     ).toBe(false);
+  });
+
+  it('is not upgradable when the current bundle cannot be resolved', () => {
+    const rows = getProviderUpgradeRows(multi, [
+      { uuid: 'aws-1', code: 'aws', imageBundles: [] },
+      providers[1]
+    ]);
+    expect(rows.map((r) => [r.provider.uuid, r.upgradable])).toEqual([
+      ['aws-1', false],
+      ['gcp-1', true]
+    ]);
   });
 
   it('lists only upgradable providers without a selection', () => {

@@ -17,6 +17,7 @@ interface ClusterLike {
 interface ProviderLike {
   uuid: string;
   code: string;
+  imageBundles?: { uuid: string }[];
 }
 
 export interface ProviderUpgradeRow<P extends ProviderLike = ProviderLike> {
@@ -76,7 +77,10 @@ export const getProviderUpgradeRows = <P extends ProviderLike>(
           provider,
           currentBundleUuid: spec.imageBundleUUID,
           clusterUuids: [cluster.uuid],
-          upgradable: CLOUD_CODES.includes(provider.code)
+          // Without a resolvable current bundle there is nothing to pick a compatible target against.
+          upgradable:
+            CLOUD_CODES.includes(provider.code) &&
+            !!provider.imageBundles?.some((bundle) => bundle.uuid === spec.imageBundleUUID)
         });
       }
     });
