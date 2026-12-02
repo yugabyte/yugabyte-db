@@ -7,8 +7,8 @@ and security fixes follow its
 
 ## Review guides
 
-Before you call a change done, check it against [REVIEW.md](REVIEW.md). For a change under
-`yba-cli/`, also check it against [yba-cli/REVIEW.md](yba-cli/REVIEW.md).
+Before you write a change, read [REVIEW.md](REVIEW.md) and the guides it links for the files
+you change. Write the change to those rules, and check it against them before you call it done.
 
 ## v2 REST API
 
