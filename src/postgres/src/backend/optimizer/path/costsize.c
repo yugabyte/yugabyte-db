@@ -524,11 +524,14 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 	/*
 	 * YB: as in cost_gather_merge, what a worker does before the leader can
 	 * read any of the worker's rows is charged as startup cost, but only with
-	 * parallel_leader_participation off.  A leader that scans returns its own
-	 * rows first, and the Gather's first row then costs what upstream charges
-	 * for it.
+	 * parallel_leader_participation off.  A Gather returns the first row that
+	 * any process has, and a leader that scans has rows of its own after its
+	 * first response, so the Gather's first row then costs what upstream
+	 * charges for it.  Unlike in cost_gather_merge, the rows that the startup
+	 * cost pays for are those of one process, because the Gather does not
+	 * wait for the other processes.
 	 */
-	if (IsYugaByteEnabled())
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
 	{
 		Path	   *subpath = path->subpath;
 		Cardinality startup_rows = yb_path_startup_rows(subpath);
@@ -635,7 +638,7 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	 * Sort's run cost is spread over all of its rows, so its startup cost
 	 * pays for none of them.
 	 */
-	if (IsYugaByteEnabled())
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
 	{
 		Path	   *subpath = path->subpath;
 		double		unread_rows;
@@ -11153,6 +11156,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	path->yb_plan_info.estimated_num_bmscan_nexts = 0;
 	path->yb_plan_info.estimated_num_bmscan_prevs = 0;
 	path->yb_plan_info.first_fetch_limit = 0;
+	path->yb_startup_rows = first_batch_frac * path->rows;
 	/*
 	 * Initialize to -1 to indicate the values are not set.
 	 *
@@ -11383,8 +11387,9 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  *   per group (duplicates are adjacent in sorted input).  Otherwise the
  *   Unique pulls a default-sized second page and the untrimmed costing is
  *   the closer estimate.  A group estimate within 1% of the path's rows
- *   is taken as one row per group: where every row is distinct, the
- *   estimate still falls a little short of the rows.
+ *   is taken as one row per group: for several DISTINCT columns the
+ *   estimate falls a little short of the rows even where every row is
+ *   distinct.
  * - serial only: a parallel range is fetched whole, with the row and size
  *   limits lifted, regardless of any LIMIT
  *   (yb_scan_apply_next_parallel_range).
@@ -11682,9 +11687,10 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
  * can discard or combine rows, and a LIMIT WITH TIES sets none.  The Gather
  * or Gather Merge must therefore be above the whole scan/join tree, either at
  * the topmost scan/join rel or at an upper rel, with no DISTINCT above it.
- * A Sort, grouping, aggregates, window functions or set-returning functions
- * above the path stop the bound as well, and yb_plan_limit_bound returns 0
- * for those.
+ * The Gather of a set operation does not count: the node that removes the
+ * duplicates or the Sort of the query's ORDER BY can be above it.  A Sort,
+ * grouping, aggregates, window functions or set-returning functions above the
+ * path stop the bound as well, and yb_plan_limit_bound returns 0 for those.
  */
 static double
 yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
@@ -11699,6 +11705,7 @@ yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
 	RelOptInfo *rel = gather_path->parent;
 
 	if (root->parse->distinctClause == NIL &&
+		root->parse->setOperations == NULL &&
 		root->parse->limitOption != LIMIT_OPTION_WITH_TIES &&
 		(IS_UPPER_REL(rel) || bms_equal(rel->relids, root->all_baserels)))
 	{

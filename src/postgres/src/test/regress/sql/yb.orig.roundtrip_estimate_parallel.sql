@@ -353,11 +353,14 @@ estimates as (
         (lim->>'Total Cost')::numeric - (lim->>'Startup Cost')::numeric
             limit_run_cost,
         est.scan_requests est_scan_requests,
-        ceil(1 + ((gm->>'Startup Cost')::numeric -
-                  (scan->>'Startup Cost')::numeric -
-                  current_setting('parallel_setup_cost')::numeric) /
-                 ((scan->>'Total Cost')::numeric -
-                  (scan->>'Startup Cost')::numeric) *
+        -- The startup cost of a Gather Merge has the cost of setting up its
+        -- merge as well, hence the cap.
+        ceil(1 + least(1.0,
+                       ((gm->>'Startup Cost')::numeric -
+                        (scan->>'Startup Cost')::numeric -
+                        current_setting('parallel_setup_cost')::numeric) /
+                       ((scan->>'Total Cost')::numeric -
+                        (scan->>'Startup Cost')::numeric)) *
                  (est.scan_requests - 1)) est_requests,
         -- EXPLAIN reports the requests of a parallel scan for each loop
         coalesce((scan->>'Storage Table Read Requests')::numeric, 0) +
@@ -376,7 +379,7 @@ select
     case when abs(est_requests - act_requests) <=
               greatest(1.0, 0.15 * act_requests) then 'passed'
          else 'failed' end "Requests",
-    limit_run_cost "Limit Run Cost"
+    limit_run_cost > 0 "Limit Charged Run Cost"
 from estimates;
 
 delete from queries;
@@ -422,7 +425,7 @@ update explain_query_options set with_analyze = true;
 -- charges no run cost; with WITH TIES, under a Unique or below a join each
 -- worker is priced to make all of its requests before the first row.
 select qid, shape, "Estimated Scan Requests",
-       "Estimated Requests Before First Row", "Limit Run Cost"
+       "Estimated Requests Before First Row", "Limit Charged Run Cost"
 from check_gather_limit_estimates
 order by qid;
 
@@ -445,6 +448,52 @@ where ((q.qid, r.qid) = (74020, 70020)
    or ((q.qid, r.qid) = (76040, 70040)
        and q."Estimated Requests Before First Row" >=
            r."Estimated Requests Before First Row");
+
+-- The plan's side with the leader scanning as well, which is the default.
+-- The leader then makes some of the requests, so the requests are not
+-- compared.  A Gather Merge still needs a row from every worker before its
+-- first row.  The Gather of 74020 has the leader's own rows after the leader's
+-- first response, so it is priced at one request, and the Limit charges run
+-- cost for the rows after that response.
+set parallel_leader_participation = on;
+
+select qid, shape, "Estimated Scan Requests",
+       "Estimated Requests Before First Row", "Limit Charged Run Cost"
+from check_gather_limit_estimates
+order by qid;
+
+set parallel_leader_participation = off;
+
+-- The Gather of a UNION is below the node that removes the duplicates, so its
+-- workers do not get the LIMIT's bound and read all of their rows before the
+-- first row.  The startup cost of the Gather is therefore the same with
+-- LIMIT 20 and with LIMIT 40: should return one row, with one startup cost.
+with recursive chain as (
+    select
+        l.k, 1 lvl,
+        js.explain_line::jsonb #> '{0,Plan}' node
+    from
+        (values (20), (40)) l(k),
+        lateral explain_query_json(
+            'select pk, a from ce.r where pk between 1 and 12345 and b % 100 = 0'
+            ' union'
+            ' select pk, a from ce.r where pk between 1 and 12345 and b % 100 = 1'
+            ' limit ' || l.k, false) js
+    union all
+    select k, lvl + 1, node #> '{Plans,0}' from chain where node ? 'Plans'
+),
+plans as (
+    select
+        k,
+        string_agg(node->>'Node Type', ' / ' order by lvl) shape,
+        max((node->>'Startup Cost')::numeric)
+            filter (where node->>'Node Type' = 'Gather') gather_startup_cost
+    from chain
+    group by k
+)
+select shape, count(distinct gather_startup_cost) "Gather Startup Costs"
+from plans
+group by shape;
 
 reset yb_test_force_parallel;
 reset max_parallel_workers_per_gather;

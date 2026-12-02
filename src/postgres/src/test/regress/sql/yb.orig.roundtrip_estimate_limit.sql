@@ -182,13 +182,13 @@ from
 -- Limit above it charges none of the scan's run cost when the first response
 -- holds the rows the Limit reads, and some of it when the scan has to make a
 -- further request (#36851).  "Limit Cost" compares the two: the Limit's run
--- cost, its total less its startup cost, is 0 exactly when no stream of the
--- scan made a request after its first.  A Limit that reads its whole input is
--- not compared.
+-- cost, its total less its startup cost, is 0 exactly when the scan made at
+-- most one table read request and at most one index read request.  A Limit
+-- that reads its whole input is not compared.
 -- With LIMIT 1 the rows the Limit skips for its OFFSET are all but one of the
 -- rows it reads, so its startup cost, which pays for the skipped rows, is
 -- compared in the same way: it is the startup cost of the Limit's input
--- exactly when no stream of the scan made a request after its first.
+-- exactly when the scan made at most one request of each kind.
 create view check_limit_run_cost as
 with limits as (
     select
@@ -214,7 +214,7 @@ select
     l.limit_rows "Limit Rows",
     s."Storage Table Read Requests",
     s."Storage Index Read Requests",
-    l.limit_run_cost "Limit Run Cost",
+    l.limit_run_cost > 0 "Limit Charged Run Cost",
     case
         when l.limit_rows >= l.input_rows then 'whole input'
         when (s."Storage Table Read Requests" <= 1
@@ -375,7 +375,7 @@ order by qid, nid;
 select qid, "Node Type", "Index Name", "First Fetch Limit",
        "Input Rows", "Limit Rows",
        "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
-       "Limit Run Cost", "Limit Cost"
+       "Limit Charged Run Cost", "Limit Cost"
 from check_limit_run_cost
 where "Limit Cost" = 'failed'
 order by qid;
@@ -411,13 +411,14 @@ order by qid, nid;
 
 -- should return only the rows explained below.
 -- LIMIT 128 with 128 rows to a response: for the same reason as 82002 above,
--- the cost model takes a response as 12345 / 97 = 127.3 rows and prices the
--- last row of the bound as reaching into a second request.
+-- the cost model takes a response as the scan's rows over its 97 estimated
+-- pages, about 127.3 rows, and prices the last row of the bound as reaching
+-- into a second request.
 -- 89002: as above.
 select qid, "Node Type", "Index Name", "First Fetch Limit",
        "Input Rows", "Limit Rows",
        "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
-       "Limit Run Cost", "Limit Cost"
+       "Limit Charged Run Cost", "Limit Cost"
 from check_limit_run_cost
 where "Limit Cost" = 'failed'
 order by qid;
@@ -539,7 +540,8 @@ drop view incsort_first_fetch;
 -- planner costs and reports the trim.  That decision is made on the estimated
 -- bitmap size, so between the two settings below lies a window where the
 -- planner reports a trim the executor does not take; both settings sit
--- outside it.
+-- outside it.  At both settings the scan's first response holds the LIMIT's
+-- rows, so the Limit is charged none of the scan's run cost (#36851).
 set enable_bitmapscan = on;
 set yb_enable_bitmapscan = on;
 set max_parallel_workers_per_gather = 0;
@@ -548,12 +550,16 @@ create temp view bitmap_first_fetch as
 select node->>'Node Type' "Node Type",
        coalesce((node->>'Exceeded work_mem')::bool, false) "Exceeded work_mem",
        coalesce((node->>'First Fetch Limit')::float8, 0) "First Fetch Limit",
-       (node->>'Storage Table Rows Scanned')::float8 "Storage Table Rows Scanned"
+       (node->>'Storage Table Rows Scanned')::float8 "Storage Table Rows Scanned",
+       (node->>'Storage Table Read Requests')::float8 "Storage Table Read Requests",
+       (lim->>'Total Cost')::numeric > (lim->>'Startup Cost')::numeric
+           "Limit Charged Run Cost"
 from explain_query_json(
          $$/*+ BitmapScan(r) */
            select pk, a, b from ce.r where a < 500 or b > 12000 limit 10$$,
          true) js,
-     lateral (select js.explain_line::jsonb #> '{0,Plan,Plans,0}') n(node);
+     lateral (select js.explain_line::jsonb #> '{0,Plan,Plans,0}',
+                     js.explain_line::jsonb #> '{0,Plan}') n(node, lim);
 
 set work_mem to '4MB';
 table bitmap_first_fetch;
