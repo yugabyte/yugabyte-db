@@ -2054,6 +2054,18 @@ TEST_P(PgIndexBackfillVerifier, GenerationMismatchFailsCleanly) {
       });
   ASSERT_NOK(base_mismatch);
   ASSERT_STR_CONTAINS(base_mismatch.status().ToString(), "different base");
+
+  // A window that begins one microsecond after the generation's backfill read time describes
+  // writes the generation did not own.
+  const auto read_time_mismatch = VerifyIndexTablet(
+      kIndexName, [](tserver::VerifyUniqueIndexTabletRequestPB* req) {
+        req->set_backfill_read_ht(
+            HybridTime(req->backfill_read_ht()).AddMicroseconds(1).ToUint64());
+      });
+  ASSERT_NOK(read_time_mismatch);
+  ASSERT_STR_CONTAINS(
+      read_time_mismatch.status().ToString(),
+      "does not begin at the active ordering generation's backfill read time");
 }
 
 class PgIndexBackfillBlockIndisready : public PgIndexBackfillTest {

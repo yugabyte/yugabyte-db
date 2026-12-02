@@ -3833,6 +3833,13 @@ Status Tablet::ValidateUniqueIndexVerificationRequest(
       window_lower.is_valid() && window_upper.is_valid(), InvalidArgument,
       "Verification window bounds must be valid hybrid times");
   SCHECK_LE(window_lower, window_upper, InvalidArgument, "Verification window is inverted");
+  // The generation's read time is what made this tablet skip the per-row checks and mark the
+  // batches, so it is the only lower bound under which the marked versions are the ones this
+  // scan must judge. A window beginning anywhere else describes another build's writes.
+  SCHECK_EQ(
+      window_lower, generation.backfill_read_ht, IllegalState,
+      "Verification window does not begin at the active ordering generation's backfill read "
+      "time");
 
   // The scan reads the whole regular DB of the tablet and the generation record is one per
   // tablet, so a colocated tablet (many tables, one key space) cannot be verified for a single
