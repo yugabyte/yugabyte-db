@@ -71,7 +71,6 @@
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/result.h"
-#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
@@ -689,6 +688,8 @@ Status YBPgsqlWriteOp::GetPartitionKey(std::string* partition_key) const {
   return Status::OK();
 }
 
+// The origin must outlive the flush of its parts, since they merge their responses into its
+// response.
 struct YBPgsqlWriteOp::SplitTarget {
   SplitTarget(const YBPgsqlWriteOp* origin_, LWPgsqlResponsePB* response_)
       : origin(origin_), response(response_) {}
@@ -731,9 +732,6 @@ Result<std::vector<YBOperationPtr>> YBPgsqlWriteOp::SplitByPartitions() {
   // Copy the request without the rows, so the row data is referenced instead of copied.
   ArenaVector<Slice> all_rows(rows.get_allocator());
   all_rows.swap(rows);
-  auto se = ScopeExit([&rows, &all_rows] {
-    rows.swap(all_rows);
-  });
 
   std::vector<YBOperationPtr> result;
   std::unordered_map<size_t, YBPgsqlWriteOp*> partition_ops;
@@ -750,6 +748,7 @@ Result<std::vector<YBOperationPtr>> YBPgsqlWriteOp::SplitByPartitions() {
     part_rows.push_back(ybctid);
     part_rows.push_back(value);
   }
+  rows.swap(all_rows);
   return result;
 }
 

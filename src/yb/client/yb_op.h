@@ -159,8 +159,9 @@ class YBOperation {
   // Invoked when the RPC carrying this operation has completed successfully.
   virtual void Executed() {}
 
-  // The operation this one was split from by SplitByPartitions, or this operation itself.
-  // Use only to identify the operation: the original operation could be already destroyed.
+  // The original operation that SplitByPartitions divided into parts, also for a part divided again
+  // on a retry, or this operation itself. Use only to identify the operation: the original
+  // operation could be already destroyed.
   virtual const YBOperation* SplitOrigin() const { return this; }
 
   // Whether this is an operation on one of the YSQL system catalog tables.
@@ -568,7 +569,7 @@ class YBPgsqlWriteOp : public YBPgsqlOpSidecarBase {
 
   LWPgsqlWriteRequestPB* request_;
   bool own_request_;
-  // Set on a split operation and its parts, shared by all of them.
+  // Shared by an operation divided into parts by SplitByPartitions and all of its parts.
   std::shared_ptr<SplitTarget> split_target_;
   // Whether this operation should be run as a single row txn.
   // Else could be distributed transaction (or non-transactional) depending on target table type.

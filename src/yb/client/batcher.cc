@@ -541,16 +541,19 @@ std::pair<std::map<PartitionKey, Status>, std::map<internal::RequestIdAllocation
         LOG_WITH_PREFIX(DFATAL) << msg;
         op.error = STATUS(InternalError, msg);
       } else {
-        // An op split by stale partitions could still span several tablets. Fail it as stale, so
-        // the session retries it. The retry splits it before the lookup refreshes the partitions,
-        // so it could take one more round.
+        // Ensure every packed row of the op belongs to this tablet. If the op was split earlier by
+        // stale cached partitions, then fail it and let the session retry it. The retry splits it
+        // before the lookup refreshes the partitions, so it could take one more round.
         auto fits = op.yb_op->FitsPartition(partition);
         if (!fits.ok()) {
           op.error = fits.status();
         } else if (!*fits) {
           op.error = STATUS_EC_FORMAT(
               TryAgain, ClientError(ClientErrorCode::kTablePartitionListIsStale),
-              "Operation does not fit tablet $0", op.tablet->tablet_id());
+              "Operation on table $0 does not fit tablet $1, partition $2",
+              op.yb_op->table()->name(), op.tablet->tablet_id(),
+              op.yb_op->table()->partition_schema().PartitionDebugString(
+                  partition, GetSchema(op.yb_op->table()->schema())));
         }
       }
     }

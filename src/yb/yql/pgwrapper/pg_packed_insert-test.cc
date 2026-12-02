@@ -84,6 +84,21 @@ TEST_P(PgPackedInsertTest, RangeTablets) {
   ASSERT_NO_FATALS(CheckRows(conn, kNumRows));
 }
 
+// A part of a split insert that fails in one tablet fails the whole statement.
+TEST_P(PgPackedInsertTest, DuplicateKeyInOneTablet) {
+  constexpr int kNumRows = 500;
+  constexpr int kExistingKey = 400;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t (key INT, value INT, PRIMARY KEY (key ASC)) SPLIT AT VALUES ((200))"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, $1)", kExistingKey, -kExistingKey));
+  auto status = conn.ExecuteFormat(
+      "INSERT INTO t SELECT i, -i FROM generate_series(1, $0) AS i", kNumRows);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "duplicate key value violates unique constraint");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t")), 1);
+}
+
 // The tablet is split after pggate sent the rows, but before the tserver routed them.
 TEST_P(PgPackedInsertTest, SplitDuringInsert) {
   constexpr int kNumRows = 500;
