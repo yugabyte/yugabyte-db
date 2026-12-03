@@ -836,7 +836,6 @@ public class BackupScheduleApiTest extends FakeDBApplication {
     BackupScheduleFrequency utcCron = cron("0 2 * * *");
     ((BackupScheduleCronFrequency) utcCron.getActualInstance()).useLocalTimezone(false);
     assertEditError(schedule, specOf(schedule).frequency(utcCron), 400);
-    // Omitted options and min_backups_to_retain count as their defaults, so these are unchanged.
     assertEquals(Integer.valueOf(3), spec.getMinBackupsToRetain());
 
     // Schedules of the older backup tasks.
@@ -846,6 +845,38 @@ public class BackupScheduleApiTest extends FakeDBApplication {
     assertEditError(older, specOf(older), 400);
     verify(mockCommissioner, never())
         .submit(eq(TaskType.EditBackupSchedule), any(ITaskParams.class));
+  }
+
+  @Test
+  public void editTakesOmittedDefaultsAndAnOlderRedisSchedule() throws ApiException {
+    when(mockCommissioner.submit(eq(TaskType.EditBackupSchedule), any(ITaskParams.class)))
+        .thenAnswer(invocation -> buildTaskInfo(null, TaskType.EditBackupSchedule));
+    // Omitted options and min_backups_to_retain count as their defaults, so they are unchanged.
+    Schedule schedule = editableSchedule("sparse", false);
+    BackupScheduleSpec sparse =
+        specOf(schedule)
+            .minBackupsToRetain(null)
+            .sse(null)
+            .tableByTableBackup(null)
+            .pointInTimeRestore(null)
+            .useTablespaces(null)
+            .useRoles(null)
+            .frequency(cron("0 2 * * *"));
+    backupScheduleApi.editBackupSchedule(
+        customer.getUuid(), schedule.getScheduleUUID(), sparse, null);
+    assertEquals("0 2 * * *", submittedEdit(1).scheduleParams.cronExpression);
+
+    // An older Redis CreateBackup schedule is edited with its own spec.
+    Schedule redis = editableSchedule("redis", false);
+    ObjectNode params = redis.getTaskParams().deepCopy();
+    params.put("backupType", TableType.REDIS_TABLE_TYPE.name());
+    redis.setTaskParams(params);
+    redis.save();
+    BackupScheduleSpec redisSpec = specOf(redis);
+    assertEquals(BackupScheduleTableType.BackupScheduleTableTypeREDIS, redisSpec.getBackupType());
+    backupScheduleApi.editBackupSchedule(
+        customer.getUuid(), redis.getScheduleUUID(), redisSpec.frequency(cron("0 3 * * *")), null);
+    assertEquals("0 3 * * *", submittedEdit(2).scheduleParams.cronExpression);
   }
 
   @Test
@@ -866,6 +897,15 @@ public class BackupScheduleApiTest extends FakeDBApplication {
     e = assertEditError(failed, failedSpec, 409);
     assertEquals(BackupScheduleHandler.NOT_EDITABLE, error(e).get("code").asText());
     assertEquals("ERROR", error(e).get("backup_schedule_state").asText());
+
+    // An older YBA left it in v1's internal Paused state: retrying doesn't help.
+    Schedule stuck = editableSchedule("stuck", false);
+    BackupScheduleSpec stuckSpec = specOf(stuck);
+    stuck.setStatus(Schedule.State.Paused);
+    stuck.save();
+    e = assertEditError(stuck, stuckSpec, 409);
+    assertEquals(BackupScheduleHandler.NOT_EDITABLE, error(e).get("code").asText());
+    assertEquals("PAUSED", error(e).get("backup_schedule_state").asText());
 
     // The Kubernetes operator manages it: edit its custom resource. Imported into the operator.
     Schedule operated = editableSchedule("operated", false);

@@ -108,7 +108,7 @@ public class BackupScheduleHandler {
 
   public YBATask createBackupSchedule(UUID cUUID, BackupScheduleSpec spec) {
     Customer customer = Customer.getOrNotFound(cUUID);
-    checkSpec(spec);
+    checkSpec(spec, false);
     Universe universe = Universe.getOrNotFound(spec.getUniverseUuid(), cUUID);
     CustomerConfig storageConfig = CustomerConfig.get(cUUID, spec.getStorageConfigUuid());
     if (storageConfig == null || storageConfig.getType() != ConfigType.STORAGE) {
@@ -162,24 +162,14 @@ public class BackupScheduleHandler {
           "Schedules of the older backup tasks (BackupUniverse, MultiTableBackup) can't be"
               + " edited");
     }
-    checkSpec(spec);
+    checkSpec(spec, true);
     BackupScheduleSpec current = BackupScheduleMapper.INSTANCE.toBackupScheduleSpec(schedule);
     checkUnchanged(current, spec, schedule);
     BackupRequestParams requested = BackupScheduleMapper.toBackupRequestParams(cUUID, spec);
     if (current.getRetention() != null && requested.timeBeforeDelete <= 0L) {
       throw badRequest("The retention can't be removed");
     }
-    if (schedule.getStatus() == Schedule.State.Error) {
-      ObjectNode error = Json.newObject();
-      error.put("code", NOT_EDITABLE);
-      error.put(
-          "message",
-          String.format(
-              "Backup schedule %s is in ERROR and can't be edited; delete it",
-              schedule.getScheduleName()));
-      error.put("backup_schedule_state", BackupScheduleState.BackupScheduleError.toString());
-      throw new PlatformServiceException(CONFLICT, error);
-    }
+    checkNotStuck(schedule, "edited");
     if (!EDITABLE_STATES.contains(schedule.getStatus()) || schedule.isRunningState()) {
       throw busy(schedule);
     }
@@ -305,6 +295,37 @@ public class BackupScheduleHandler {
     return keyspaces;
   }
 
+  /**
+   * 409 BACKUP_SCHEDULE_NOT_EDITABLE for a schedule no v2 change can move: one in ERROR, which can
+   * only be deleted, and one an older YBA left in v1's internal Paused state, which v1's state
+   * transitions don't let any change leave (nothing sets it today). Unlike BUSY, retrying doesn't
+   * help.
+   */
+  private static void checkNotStuck(Schedule schedule, String action) {
+    String message;
+    if (schedule.getStatus() == Schedule.State.Error) {
+      message =
+          String.format(
+              "Backup schedule %s is in ERROR and can't be %s; delete it",
+              schedule.getScheduleName(), action);
+    } else if (schedule.getStatus() == Schedule.State.Paused) {
+      message =
+          String.format(
+              "An older YBA left backup schedule %s in an internal paused state; it can't be"
+                  + " edited, resumed or deleted through the v2 API",
+              schedule.getScheduleName());
+    } else {
+      return;
+    }
+    ObjectNode error = Json.newObject();
+    error.put("code", NOT_EDITABLE);
+    error.put("message", message);
+    error.put(
+        "backup_schedule_state",
+        BackupScheduleMapper.toBackupScheduleState(schedule.getStatus()).toString());
+    throw new PlatformServiceException(CONFLICT, error);
+  }
+
   private static PlatformServiceException busy(Schedule schedule) {
     BackupScheduleState state = BackupScheduleMapper.toBackupScheduleState(schedule.getStatus());
     ObjectNode error = Json.newObject();
@@ -320,8 +341,11 @@ public class BackupScheduleHandler {
     return new PlatformServiceException(CONFLICT, error);
   }
 
-  /** The spec checks the v1 params can't express. */
-  private static void checkSpec(BackupScheduleSpec spec) {
+  /**
+   * The spec checks the v1 params can't express. An edit keeps the schedule's backup type, which
+   * checkUnchanged pins, so an older Redis schedule can be edited with its own spec.
+   */
+  private static void checkSpec(BackupScheduleSpec spec, boolean edit) {
     if (spec.getName() == null
         || spec.getUniverseUuid() == null
         || spec.getStorageConfigUuid() == null
@@ -330,7 +354,7 @@ public class BackupScheduleHandler {
       throw badRequest(
           "name, universe_uuid, storage_config_uuid, backup_type and frequency are required");
     }
-    if (spec.getBackupType() == BackupScheduleTableType.BackupScheduleTableTypeREDIS) {
+    if (!edit && spec.getBackupType() == BackupScheduleTableType.BackupScheduleTableTypeREDIS) {
       throw badRequest("backup_type must be YSQL or YCQL");
     }
     if (spec.getKeyspaces() != null) {
