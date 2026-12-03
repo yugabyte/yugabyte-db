@@ -52,25 +52,25 @@ passwordcheck has been replaced by passwordcheck_extra.
 However the name of the plugin continues to be passwordcheck because the team
 decided that it will be confusing to have two plugins for the same function.
 
-The steps followed to replace the plugin are:
+This directory is pg_plugins' passwordcheck_extra at the commit recorded for
+it in src/lint/upstream_repositories.csv, with these changes:
 
-* Start from the pg_plugins commit recorded for this directory in
-  src/lint/upstream_repositories.csv.
-* Overwrite passwordcheck.c with passwordcheck_extra.c (using cp)
-* Remove all occurrences of "_extra" as the name of the plugin is unchanged.
-  The module's GUCs are therefore passwordcheck.* (not passwordcheck_extra.*),
-  and the module reserves the "passwordcheck" GUC prefix, as upstream does.
+* passwordcheck.c is a symlink to passwordcheck_extra.c.
+* All occurrences of "_extra" are removed, as the name of the plugin is
+  unchanged. The module's GUCs are therefore passwordcheck.* (not
+  passwordcheck_extra.*), and the module reserves the "passwordcheck" GUC
+  prefix, as upstream PG's passwordcheck does.
+* Other YB changes to passwordcheck_extra.c are marked with "YB" comments.
+* Tests from upstream PG's passwordcheck (with some changes) and
+  passwordcheck_extra are also run.
 
-Tests from passwordcheck (with some changes) and passwordcheck_extra are also
-run.
+To update from pg_plugins, apply its changes since the recorded commit with
+the changes above, and update the commit in src/lint/upstream_repositories.csv.
 
-Updating:
-* pg_plugins is this module's upstream. To pick up its changes, sync the
-  files to a newer pg_plugins commit and update the commit in
-  src/lint/upstream_repositories.csv.
-* passwordcheck.c is a symlink to passwordcheck_extra.c, so a PG merge cannot
-  apply upstream PG's passwordcheck.c changes. Check them by hand, and port
-  a change as a YB change only when it applies to this module: interface or
-  build changes, or a message about a check this module also makes. Do not
-  add settings that duplicate this module's own, such as PG's
-  passwordcheck.min_password_length.
+Because passwordcheck.c is a symlink, a PG merge cannot apply upstream PG's
+passwordcheck.c changes to this module. Review them by hand. Apply a change to
+passwordcheck_extra.c only if it applies to this module, such as an interface
+or build change, or a message about a check this module also makes, and mark
+it with a "YB" comment, as for any YB change to upstream code. Do not add
+settings that duplicate this module's own, such as PG's
+passwordcheck.min_password_length.
