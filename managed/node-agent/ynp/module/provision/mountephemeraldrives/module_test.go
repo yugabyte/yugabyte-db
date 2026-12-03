@@ -682,7 +682,10 @@ func TestUnmountStaleCloudInitMount(t *testing.T) {
 
 	// The fakes keep the mount table in $MOUNT_TABLE as "<source> <target>" lines in mount
 	// order. umount fails as busy for the targets listed in $BUSY_TARGETS, and mount takes the
-	// source of a target from $FSTAB.
+	// source of a target from $FSTAB. While /mnt is mounted, the YBA directories under it are
+	// those of the data filesystem. Once it is unmounted they are root filesystem directories,
+	// which exist only if mkdir created them: it lists them in $ROOT_DIRS, and mount fails for a
+	// target that is not there.
 	fakes := map[string]string{
 		"lsblk": `#!/usr/bin/env bash
 [[ "$1 $2 $3" == "-nr -o KNAME" ]] || { echo >&2 "unexpected lsblk args: $*"; exit 64; }
@@ -708,7 +711,15 @@ mv "$MOUNT_TABLE.new" "$MOUNT_TABLE"
 `,
 		"mount": `#!/usr/bin/env bash
 [[ "$1" == "--" ]] || { echo >&2 "unexpected mount args: $*"; exit 64; }
+if ! grep -q ' /mnt$' "$MOUNT_TABLE" && ! grep -qxF "$2" "$ROOT_DIRS"; then
+  echo >&2 "mount: $2: mount point does not exist."
+  exit 32
+fi
 awk -v target="$2" '$2 == target' "$FSTAB" | grep . >> "$MOUNT_TABLE"
+`,
+		"mkdir": `#!/usr/bin/env bash
+[[ "$1 $2" == "-p --" ]] || { echo >&2 "unexpected mkdir args: $*"; exit 64; }
+grep -q ' /mnt$' "$MOUNT_TABLE" || echo "$3" >> "$ROOT_DIRS"
 `,
 	}
 	run := `
@@ -790,12 +801,16 @@ unmount_stale_cloud_init_mount /dev/xvdb /mnt/d0
 			fstabPath := filepath.Join(root, "fstab")
 			writeTestFile(t, fstabPath, strings.Join(tc.mountTable, "\n")+"\n")
 
+			rootDirsPath := filepath.Join(root, "root-dirs")
+			writeTestFile(t, rootDirsPath, "")
+
 			cmd := exec.Command("bash", "-c", run, "unmount-test", binDir, functionsPath)
 			cmd.Env = append(
 				os.Environ(),
 				"MOUNT_TABLE="+mountTablePath,
 				"BUSY_TARGETS="+busyPath,
 				"FSTAB="+fstabPath,
+				"ROOT_DIRS="+rootDirsPath,
 			)
 			output, err := cmd.CombinedOutput()
 			if tc.wantFail && err == nil {

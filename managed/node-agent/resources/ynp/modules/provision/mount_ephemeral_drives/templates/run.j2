@@ -248,11 +248,13 @@ is_managed_mount_path() {
   [[ " ${mounts[*]} " =~ [[:space:]]"$1"[[:space:]] ]]
 }
 
-# Mount YBA paths again from their fstab entries.
+# Mount YBA paths again from their fstab entries. With /mnt unmounted, a path under it is a
+# directory on the root filesystem, which may never have been created there.
 mount_paths_again() {
   local path=""
   for path in "$@"; do
     echo "Mounting $path again"
+    mkdir -p -- "$path"
     mount -- "$path"
   done
 }
