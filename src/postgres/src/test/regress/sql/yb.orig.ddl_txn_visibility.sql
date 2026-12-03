@@ -364,8 +364,11 @@ COMMIT;
 
 -- Case 2: cursor stability. The portal's in_txn_limit is fixed by its first read, so
 -- the rows written after the first FETCH are not visible to the remaining FETCHes,
--- while a new statement picks a fresh in_txn_limit and sees all of them.
+-- while a new statement picks a fresh in_txn_limit and sees all of them. A fetch row
+-- limit of 1 makes each FETCH read from DocDB rather than from rows prefetched by the
+-- first one.
 BEGIN;
+SET LOCAL yb_fetch_row_limit = 1;
 CREATE TABLE cursor_stability (id INT PRIMARY KEY);
 INSERT INTO cursor_stability SELECT generate_series(1, 3);
 DECLARE cur_stable CURSOR FOR SELECT id FROM cursor_stability ORDER BY id;

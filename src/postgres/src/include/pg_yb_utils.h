@@ -1930,6 +1930,7 @@ extern YbTraceparentResult YbGetTraceparentFromTraceContext(const char *trace_co
 extern bool YBHasSkippedIntentsWrite();
 
 extern CommandId YbSetWriteCommandId(CommandId command_id);
+extern void YbResetWriteCommandId(void);
 
 /*
  * Returns true if 'relid' is a foreign table whose foreign server has

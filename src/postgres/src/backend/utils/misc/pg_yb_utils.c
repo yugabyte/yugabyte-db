@@ -1018,11 +1018,23 @@ static CommandId yb_write_command_id = InvalidCommandId;
 /* yb_write_command_id when each open subtransaction started. */
 static List *yb_subxact_write_command_ids = NIL;
 
-static void
-YbWriteCommandIdXactCallback(XactEvent event, void *arg)
+/*
+ * Also called when YSQL restarts a transaction after a read restart or a
+ * conflict: the error skipped the callers that would restore the command id,
+ * and the restart runs no transaction callback, nor a subtransaction one when
+ * no subtransaction is open.
+ */
+void
+YbResetWriteCommandId(void)
 {
 	yb_write_command_id = InvalidCommandId;
 	yb_subxact_write_command_ids = NIL;
+}
+
+static void
+YbWriteCommandIdXactCallback(XactEvent event, void *arg)
+{
+	YbResetWriteCommandId();
 }
 
 static void
