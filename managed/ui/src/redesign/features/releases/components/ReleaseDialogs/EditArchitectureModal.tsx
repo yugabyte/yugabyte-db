@@ -435,10 +435,12 @@ export const EditArchitectureModal = ({
 
   // Change the content of existing artifacts
   const handleFormSubmit = handleSubmit((formValues) => {
-    const newArchitecturePayload: any = {};
-    Object.assign(newArchitecturePayload, data);
-    // `data` is the list row from page load; its state would undo a later disable/enable.
-    delete newArchitecturePayload.state;
+    // `data` is the list row from page load and the update applies every field it gets, so send
+    // only what this dialog edits. Artifacts are required: any left out are deleted.
+    const newArchitecturePayload: any = {
+      release_uuid: data?.release_uuid,
+      artifacts: data?.artifacts
+    };
     const artifactsLength = newArchitecturePayload.artifacts.length;
     setIsSubmitting(true);
 

@@ -67,11 +67,12 @@ export const EditReleaseTagModal = ({
   );
 
   const handleFormSubmit = handleSubmit((formValues) => {
-    const payload: any = {};
-    Object.assign(payload, data);
-    // `data` is the list row from page load; its state would undo a later disable/enable.
-    delete payload.state;
-    payload.release_tag = formValues.releaseTag;
+    // `data` is the list row from page load and the update applies every field it gets, so send
+    // only what this dialog edits. Artifacts are required: any left out are deleted.
+    const payload: any = {
+      artifacts: data?.artifacts,
+      release_tag: formValues.releaseTag
+    };
     setIsSubmitting(true);
     // updateReleaseMetadata.mutateAsync(payload);
     updateReleaseMetadata.mutate(payload, { onSettled: () => resetModal() });
