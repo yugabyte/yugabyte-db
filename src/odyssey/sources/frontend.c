@@ -2290,7 +2290,8 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
  *
  * The hangup is seen before the bytes queued ahead of the FIN are read, so
  * batches the client pipelined after this Sync are dropped, not run. Postgres
- * does the same with client_connection_check_interval set.
+ * does the same once client_connection_check_interval fires; with its default
+ * of 0 it runs them.
  *
  * Poll only once the whole batch is on the server: on exit we flush the rest
  * after we stop reading the server, which blocks forever if the server is
@@ -2311,6 +2312,9 @@ static bool yb_paused_client_gone(od_client_t *client, uint64_t *last_poll_ms)
 	od_io_poll(relay->src);
 	if (machine_connected(relay->src->io))
 		return false;
+	/* Name the cause in the cleanup log instead of a stale errno string. */
+	snprintf(relay->src->yb_error, sizeof(relay->src->yb_error),
+		 "client hung up while paused after Sync");
 	/* Level-triggered epoll would keep reporting the hangup during cleanup. */
 	od_io_read_stop(relay->src);
 	return true;
