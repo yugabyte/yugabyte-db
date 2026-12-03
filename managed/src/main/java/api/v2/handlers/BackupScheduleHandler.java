@@ -246,10 +246,11 @@ public class BackupScheduleHandler {
   public YBATask deleteBackupSchedule(UUID cUUID, UUID bsUUID) {
     Customer customer = Customer.getOrNotFound(cUUID);
     getSchedule(cUUID, bsUUID);
-    // Under the schedule's lock, which the scheduler and v1's schedule changes take too: two
-    // deletes can't both submit a task, and the schedule can't change between the checks and the
-    // submit. The lock spans the submit on purpose: released before it, a second delete could pass
-    // the in-flight lookup before the first one's task is recorded.
+    // Under the schedule's lock, as v2's edit, pause and resume: two v2 deletes can't both submit a
+    // task, and no other v2 change lands between the checks and the submit. This orders v2
+    // requests only: v1's delete and the operator don't take the lock across their check and
+    // submit. The lock spans the submit on purpose: released before it, a second delete could
+    // pass the in-flight lookup before the first one's task is recorded.
     Schedule.SCHEDULE_KEY_LOCK.acquireLock(bsUUID);
     try {
       Schedule schedule = getSchedule(cUUID, bsUUID);
@@ -261,15 +262,24 @@ public class BackupScheduleHandler {
       if (deleting.isPresent()) {
         return new YBATask().taskUuid(deleting.get().getUuid()).resourceUuid(bsUUID);
       }
+      if (schedule.getStatus() == Schedule.State.Paused) {
+        // v1's internal Paused has no transition to Deleting.
+        checkNotStuck(schedule, "deleted");
+      }
       if (!DELETABLE_STATES.contains(schedule.getStatus())
           || schedule.isRunningState()
           || inFlightTask(schedule, CustomerTask.TaskType.Update).isPresent()) {
         throw busy(schedule);
       }
-      // A backup is running while the schedule's last task hasn't completed, as the scheduler and
-      // backup_running tell it.
+      // A backup is running while the schedule's last task hasn't completed and its task is still
+      // incomplete. A completion that was never recorded (the task finished, or its TaskInfo is
+      // gone) doesn't block the delete. Only v2 checks this; v1 and the operator delete anyway.
       ScheduleTask lastTask = ScheduleTask.getLastTask(bsUUID);
-      if (lastTask != null && lastTask.getCompletedTime() == null) {
+      if (lastTask != null
+          && lastTask.getCompletedTime() == null
+          && TaskInfo.maybeGet(lastTask.getTaskUUID())
+              .map(t -> TaskInfo.INCOMPLETE_STATES.contains(t.getTaskState()))
+              .orElse(false)) {
         ObjectNode error = Json.newObject();
         error.put("code", BACKUP_RUNNING);
         error.put(

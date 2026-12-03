@@ -8178,21 +8178,12 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
     try {
-      // The schedule may have changed since the request checked it, e.g. the scheduler started a
-      // backup while this task was queued. Fail without touching it when it can't be deleted now.
+      // The schedule may have changed since the request checked it, e.g. an edit task ran while
+      // this task was queued. Fail without touching it when it can't be deleted now.
       State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
       if (!state.stateTransitionAllowed(State.Deleting)) {
         throw new PlatformServiceException(
             CONFLICT, String.format("Schedule is %s, so it can't be deleted now", state));
-      }
-      ScheduleTask lastTask = ScheduleTask.getLastTask(scheduleUUID);
-      if (lastTask != null && lastTask.getCompletedTime() == null) {
-        throw new PlatformServiceException(
-            CONFLICT,
-            String.format(
-                "A backup of the schedule is running (task %s); delete the schedule when it"
-                    + " finishes",
-                lastTask.getTaskUUID()));
       }
       // Lock universe if PIT based schedule
       if (scheduleParams.enablePointInTimeRestore) {

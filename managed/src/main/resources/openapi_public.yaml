@@ -647,8 +647,10 @@ paths:
         UUID). The backups the schedule took are kept; they expire by their own retention.
         An
 
-        ACTIVE, PAUSED or ERROR schedule can be deleted. The schedule is DELETING
-        while the task
+        ACTIVE, PAUSED or ERROR schedule can be deleted, except one an older YBA left
+        in an internal
+
+        paused state (shown as PAUSED). The schedule is DELETING while the task
 
         runs and gone (404) once it succeeds; for point_in_time_restore the task first
         lowers the
@@ -694,11 +696,13 @@ paths:
             or EDITING, DELETING with no delete task to return, an edit task of it
             is queued or running, or a task holds it (error.backup_schedule_state),
             BACKUP_SCHEDULE_BACKUP_RUNNING while a backup the schedule started runs
-            (error.task_uuid), BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes
-            operator manages it (error.backup_schedule_uuid; delete its custom resource),
-            and UNIVERSE_LOCKED when the schedule has point_in_time_restore and a
-            task holds its universe (error.universe_uuid). Also returned while a request
-            with the same Idempotency-Key is still in progress.
+            (error.task_uuid), BACKUP_SCHEDULE_NOT_EDITABLE when an older YBA left
+            it in an internal paused state (shown as PAUSED; retrying doesn't help),
+            BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages
+            it (error.backup_schedule_uuid; delete its custom resource), and UNIVERSE_LOCKED
+            when the schedule has point_in_time_restore and a task holds its universe
+            (error.universe_uuid). Also returned while a request with the same Idempotency-Key
+            is still in progress.
         '500':
           description: Server error
         '422':

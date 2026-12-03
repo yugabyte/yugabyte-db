@@ -1359,14 +1359,20 @@ public class BackupScheduleApiTest extends FakeDBApplication {
   @Test
   public void deleteConflicts() throws ApiException {
     mockDeleteSubmit();
-    for (Schedule.State state :
-        List.of(Schedule.State.Creating, Schedule.State.Editing, Schedule.State.Paused)) {
+    for (Schedule.State state : List.of(Schedule.State.Creating, Schedule.State.Editing)) {
       Schedule schedule = editableSchedule("in-" + state, false);
       schedule.setStatus(state);
       schedule.save();
       ApiException e = assertDeleteError(schedule, 409);
       assertEquals(BackupScheduleHandler.BUSY, error(e).get("code").asText());
     }
+    // An older YBA left it in v1's internal Paused: retrying doesn't help.
+    Schedule stuck = editableSchedule("stuck", false);
+    stuck.setStatus(Schedule.State.Paused);
+    stuck.save();
+    ApiException stuckError = assertDeleteError(stuck, 409);
+    assertEquals(BackupScheduleHandler.NOT_EDITABLE, error(stuckError).get("code").asText());
+    assertEquals("PAUSED", error(stuckError).get("backup_schedule_state").asText());
 
     // Another task holds it.
     Schedule held = editableSchedule("held", false);
@@ -1376,7 +1382,10 @@ public class BackupScheduleApiTest extends FakeDBApplication {
 
     // A backup it started is running.
     Schedule running = editableSchedule("running", false);
-    UUID backupTask = UUID.randomUUID();
+    UUID backupTask = buildTaskInfo(null, TaskType.CreateBackup);
+    TaskInfo backupInfo = TaskInfo.getOrBadRequest(backupTask);
+    backupInfo.setTaskState(TaskInfo.State.Running);
+    backupInfo.save();
     ScheduleTask.create(backupTask, running.getScheduleUUID());
     e = assertDeleteError(running, 409);
     assertEquals(BackupScheduleHandler.BACKUP_RUNNING, error(e).get("code").asText());
@@ -1399,6 +1408,26 @@ public class BackupScheduleApiTest extends FakeDBApplication {
     Schedule plain = editableSchedule("plain", false);
     backupScheduleApi.deleteBackupSchedule(customer.getUuid(), plain.getScheduleUUID(), null);
     assertEquals(plain.getScheduleUUID(), submittedDelete(1).getScheduleUUID());
+  }
+
+  @Test
+  public void deleteIgnoresABackupWhoseCompletionWasNeverRecorded() throws ApiException {
+    mockDeleteSubmit();
+    // The last task has no completed time, but its task finished.
+    Schedule finished = editableSchedule("finished", false);
+    UUID finishedTask = buildTaskInfo(null, TaskType.CreateBackup);
+    TaskInfo finishedInfo = TaskInfo.getOrBadRequest(finishedTask);
+    finishedInfo.setTaskState(TaskInfo.State.Success);
+    finishedInfo.save();
+    ScheduleTask.create(finishedTask, finished.getScheduleUUID());
+    backupScheduleApi.deleteBackupSchedule(customer.getUuid(), finished.getScheduleUUID(), null);
+    assertEquals(finished.getScheduleUUID(), submittedDelete(1).getScheduleUUID());
+
+    // Nor does one whose task is gone.
+    Schedule orphaned = editableSchedule("orphaned", false);
+    ScheduleTask.create(UUID.randomUUID(), orphaned.getScheduleUUID());
+    backupScheduleApi.deleteBackupSchedule(customer.getUuid(), orphaned.getScheduleUUID(), null);
+    assertEquals(orphaned.getScheduleUUID(), submittedDelete(2).getScheduleUUID());
   }
 
   @Test

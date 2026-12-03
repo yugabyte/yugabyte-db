@@ -16,7 +16,6 @@ import com.yugabyte.yw.forms.backuprestore.BackupScheduleTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.Schedule.State;
-import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
@@ -120,32 +119,5 @@ public class DeleteBackupScheduleTest extends CommissionerBaseTest {
     // Untouched and released, so that a later delete can run.
     assertEquals(State.Active, schedule.getStatus());
     assertFalse(schedule.isRunningState());
-  }
-
-  @Test
-  public void testDeleteFailsWithoutChangesWhileABackupOfTheScheduleRuns() {
-    Schedule schedule = createSchedule(false /* pointInTimeRestore */);
-    UUID scheduleUUID = schedule.getScheduleUUID();
-    // The scheduler started a backup after the request was checked: its task hasn't completed.
-    ScheduleTask.create(UUID.randomUUID(), scheduleUUID);
-
-    TaskInfo tInfo = submitTask(schedule, false /* failUniverseLock */);
-
-    assertEquals(TaskInfo.State.Failure, tInfo.getTaskState());
-    schedule = Schedule.getOrBadRequest(defaultCustomer.getUuid(), scheduleUUID);
-    assertEquals(State.Active, schedule.getStatus());
-    assertFalse(schedule.isRunningState());
-  }
-
-  @Test
-  public void testDeleteRemovesTheScheduleOnceItsBackupsFinished() {
-    Schedule schedule = createSchedule(false /* pointInTimeRestore */);
-    UUID scheduleUUID = schedule.getScheduleUUID();
-    ScheduleTask.create(UUID.randomUUID(), scheduleUUID).markCompleted();
-
-    TaskInfo tInfo = submitTask(schedule, false /* failUniverseLock */);
-
-    assertEquals(TaskInfo.State.Success, tInfo.getTaskState());
-    assertFalse(Schedule.maybeGet(defaultCustomer.getUuid(), scheduleUUID).isPresent());
   }
 }
