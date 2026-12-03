@@ -454,7 +454,7 @@ Status StringGauge::WriteForPrometheus(
 //
 // Counter
 //
-// This implementation is optimized by using a striped counter. See LongAdder for details.
+// This implementation is optimized by using a striped counter. See Striped64 for details.
 
 scoped_refptr<Counter> CounterPrototype::Instantiate(
     const scoped_refptr<MetricEntity>& entity) const {
