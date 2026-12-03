@@ -17,21 +17,24 @@ import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.yb.client.YBClientApi;
-import org.yb.util.ServerInfo;
 
 // Waits until the master leader has a registry entry for every tserver of the universe, matched by
-// the node's IPs, so that the next tasks, like creating a table, do not lack tserver resources.
+// the node's IPs against the entry's broadcast or private RPC host, so that the next tasks, like
+// creating a table, do not lack tserver resources.
 // An entry counts whether or not it is live, so a tserver that is down does not fail the wait.
 // Known limits:
 // - An earlier tserver's dead entry at the same IP satisfies the wait before the new tserver
 //   registers, for example after Remove node and Add node on the same node.
-// - A tserver registered under an address YBA does not have for the node never matches.
+// - A tserver whose broadcast and private RPC addresses are both addresses YBA does not have for
+//   the node never matches.
 // - After a master leader change on a DB without a persisted tserver registry, a tserver that is
 //   down has an entry only if a tablet's Raft config still lists it, so the wait can fail.
 @Slf4j
@@ -82,7 +85,8 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
         try {
           Set<String> registeredHosts =
               client.listTabletServers().getTabletServersList().stream()
-                  .map(ServerInfo::getHost)
+                  .flatMap(server -> Stream.of(server.getHost(), server.getPrivateRpcHost()))
+                  .filter(Objects::nonNull)
                   .collect(Collectors.toSet());
           missing.removeIf(name -> isRegistered(universe.getNode(name), registeredHosts));
           if (missing.isEmpty()) {

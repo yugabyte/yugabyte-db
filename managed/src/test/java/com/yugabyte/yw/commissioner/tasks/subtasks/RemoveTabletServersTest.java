@@ -165,6 +165,18 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   }
 
   @Test
+  public void testMatchesPrivateRpcHostWhenBroadcastDiffers() throws Exception {
+    ServerInfo overridden = server(UUID_A, "172.16.0.9");
+    overridden.setPrivateRpcHost("10.0.0.1");
+    mockServers(overridden);
+    when(mockClient.removeTabletServer(UUID_A)).thenReturn(ok());
+
+    run(universe, node);
+
+    verify(mockClient).removeTabletServer(UUID_A);
+  }
+
+  @Test
   public void testRemovesEveryEntryOnTheNodesIp() throws Exception {
     mockServers(server(UUID_A, "10.0.0.1"), server(UUID_B, "10.0.0.1"));
     when(mockClient.removeTabletServer(anyString())).thenReturn(ok());
