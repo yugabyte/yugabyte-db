@@ -131,6 +131,11 @@ DECLARE_bool(ysql_yb_enable_listen_notify);
 DECLARE_bool(ysql_yb_enable_replica_identity);
 DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_int32(backfill_index_rate_rows_per_sec);
+DECLARE_int32(TEST_slowdown_backfill_by_ms);
+DECLARE_int32(index_backfill_rpc_max_retries);
+DECLARE_bool(report_ysql_ddl_txn_status_to_master);
+DECLARE_uint64(online_schema_change_backfill_rows_per_chunk);
 
 DECLARE_double(TEST_respond_write_failed_probability);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
@@ -189,6 +194,126 @@ METRIC_DECLARE_gauge_uint64(wal_replayable_applied_transactions);
 
 namespace yb::pgwrapper {
 namespace {
+
+Result<int64_t> BeginOnlineSchemaChange(
+    PGConn* conn, const std::string& source_table, const std::string& target_table,
+    const std::string& transform_fn) {
+  return conn->FetchRow<int64_t>(Format(
+      "SELECT yb_begin_mirror_table('$0'::regclass, '$1'::regclass, '$2'::regproc)",
+      source_table, target_table, transform_fn));
+}
+
+// The id of the latest job over the pair, which the other lifecycle functions take. Read from
+// the view: the catalog is not readable by a table owner who is not a superuser.
+Result<int64_t> OnlineSchemaChangeJobId(
+    PGConn* conn, const std::string& source_table, const std::string& target_table) {
+  return conn->FetchRow<int64_t>(Format(
+      "SELECT job_id FROM pg_catalog.yb_online_schema_change "
+      "WHERE source_table = '$0'::regclass AND target_table = '$1'::regclass "
+      "ORDER BY job_id DESC LIMIT 1",
+      source_table, target_table));
+}
+
+// Waits for the copy with yb_wait_mirror_table.
+Status WaitForOnlineSchemaChange(
+    PGConn* conn, const std::string& source_table, const std::string& target_table) {
+  const auto job_id = VERIFY_RESULT(OnlineSchemaChangeJobId(conn, source_table, target_table));
+  RETURN_NOT_OK(conn->Execute("SET statement_timeout = '120s'"));
+  const auto status = conn->ExecuteFormat(
+      "DO $$$$ BEGIN PERFORM yb_wait_mirror_table($0); END $$$$", job_id);
+  RETURN_NOT_OK(conn->Execute("RESET statement_timeout"));
+  return status;
+}
+
+Status FinishOnlineSchemaChange(
+    PGConn* conn, const std::string& source_table, const std::string& target_table) {
+  const auto job_id = VERIFY_RESULT(OnlineSchemaChangeJobId(conn, source_table, target_table));
+  return conn->ExecuteFormat(
+      "DO $$$$ BEGIN PERFORM yb_finish_mirror_table($0); END $$$$", job_id);
+}
+
+Status AbortOnlineSchemaChange(
+    PGConn* conn, const std::string& source_table, const std::string& target_table) {
+  const auto job_id = VERIFY_RESULT(OnlineSchemaChangeJobId(conn, source_table, target_table));
+  return conn->ExecuteFormat(
+      "DO $$$$ BEGIN PERFORM yb_abort_mirror_table($0); END $$$$", job_id);
+}
+
+Result<std::string> LatestOnlineSchemaChangeJobStatus(PGConn* conn) {
+  return conn->FetchRow<std::string>(
+      "SELECT status FROM pg_catalog.yb_online_schema_change ORDER BY job_id DESC LIMIT 1");
+}
+
+// Recreates t1, t2 and the t1_to_t2 transform, which returns ROW(<transform_exprs>)::t2, and
+// returns the status of yb_begin_mirror_table over them. Dropping t1 with CASCADE also drops the
+// transform, which takes t1's row type.
+Status BeginOnlineSchemaChangeOverShapes(
+    PGConn* conn, const std::string& src_ddl, const std::string& dst_ddl,
+    const std::string& transform_exprs,
+    const std::vector<std::string>& extra_src_ddl = {},
+    const std::vector<std::string>& extra_dst_ddl = {}) {
+  RETURN_NOT_OK(conn->Execute("DROP TABLE IF EXISTS t2 CASCADE"));
+  RETURN_NOT_OK(conn->Execute("DROP TABLE IF EXISTS t1 CASCADE"));
+  RETURN_NOT_OK(conn->Execute(src_ddl));
+  for (const auto& stmt : extra_src_ddl) {
+    RETURN_NOT_OK(conn->Execute(stmt));
+  }
+  RETURN_NOT_OK(conn->Execute(dst_ddl));
+  for (const auto& stmt : extra_dst_ddl) {
+    RETURN_NOT_OK(conn->Execute(stmt));
+  }
+  RETURN_NOT_OK(conn->ExecuteFormat(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+      "SET search_path FROM CURRENT AS $$$$ BEGIN RETURN ROW($0)::t2; END $$$$",
+      transform_exprs));
+  return ResultToStatus(BeginOnlineSchemaChange(conn, "t1", "t2", "t1_to_t2"));
+}
+
+// Ids of the tables whose tablets retain delete markers. Read from the tablet metadata, which is
+// what compaction consults, so this also shows that the pin reached the tablets.
+std::set<TableId> TablesRetainingDeleteMarkers(MiniCluster* cluster) {
+  std::set<TableId> result;
+  for (const auto& peer : ListTabletPeers(cluster, ListPeersFilter::kAll)) {
+    auto metadata = peer->tablet_metadata();
+    if (!metadata) {
+      continue;
+    }
+    metadata->IterateColocatedTables([&result](const tablet::TableInfo& info) {
+      if (info.schema().table_properties().retain_delete_markers()) {
+        result.insert(info.table_id);
+      }
+    });
+  }
+  return result;
+}
+
+// For tests whose copy fails the same way on every attempt: the chunk is otherwise retried 10
+// times with backoff, about 7 s, before the job fails. Two retries still ride out a transient
+// error.
+auto FewerChunkRetries() {
+  const auto old_retries = FLAGS_index_backfill_rpc_max_retries;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_index_backfill_rpc_max_retries) = 2;
+  return ScopeExit([old_retries] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_index_backfill_rpc_max_retries) = old_retries;
+  });
+}
+
+// Slows the start of every copy chunk, so that a test can run DML while the copy is known to be
+// still running.
+auto SlowOnlineSchemaChangeCopy(int delay_ms = 10000) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_backfill_by_ms) = delay_ms * kTimeMultiplier;
+  return ScopeExit([] { ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_backfill_by_ms) = 0; });
+}
+
+// A test that aborts a slowed copy ends with its chunks still asleep.
+constexpr int kAbortedChunkDelayMs = 3000;
+
+// Lets the chunks of an aborted, slowed copy wake while postgres is still up. One that wakes after
+// teardown has stopped postgres retries its connection until the chunk's deadline, and holds up the
+// tablet server's shutdown.
+void WaitOutAbortedChunks() {
+  SleepFor(MonoDelta::FromMilliseconds(kAbortedChunkDelayMs * kTimeMultiplier + 1000));
+}
 
 Result<bool> IsCatalogVersionChangedDuringDdl(PGConn* conn, const std::string& ddl_query) {
   auto version_getter =
@@ -337,7 +462,7 @@ TEST_F(PgMiniOnlineSchemaChangeTest, ObjectLockFenceOnSource) {
     const auto start = CoarseMonoClock::Now();
     auto status = conn.Execute(ddl);
     ASSERT_NOK(status) << ddl;
-    ASSERT_STR_CONTAINS(status.ToString(), "is locked by online schema change job");
+    ASSERT_STR_CONTAINS(status.ToString(), "relation \"t\" is locked by an online schema change");
     ASSERT_LT(CoarseMonoClock::Now() - start, 5s) << ddl;
   }
 
@@ -366,13 +491,15 @@ TEST_F(PgMiniOnlineSchemaChangeTest, ObjectLockFenceOnTarget) {
   for (const auto* stmt : {
            "INSERT INTO t VALUES (2, 2)", "UPDATE t SET v = 2", "DELETE FROM t",
            "SELECT * FROM t FOR UPDATE", "ALTER TABLE t ADD COLUMN w INT"}) {
-    ASSERT_NOK_STR_CONTAINS(conn.Execute(stmt), "is locked by online schema change job");
+    ASSERT_NOK_STR_CONTAINS(
+        conn.Execute(stmt), "relation \"t\" is locked by an online schema change");
   }
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), 1);
   ASSERT_OK(conn.Execute("ANALYZE t"));
   ASSERT_NOK(conn.Execute("ANALYZE t (no_such_column)"));
   ASSERT_NOK_STR_CONTAINS(
-      conn.Execute("ALTER TABLE t ADD COLUMN w INT"), "is locked by online schema change job");
+      conn.Execute("ALTER TABLE t ADD COLUMN w INT"),
+      "relation \"t\" is locked by an online schema change");
 
   ReleaseFence(*cluster_, 43);
   ASSERT_OK(WaitFor(
@@ -718,6 +845,993 @@ TEST_F(PgMiniTest, Simple) {
 
   auto value = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT value FROM t WHERE key = 1"));
   ASSERT_EQ(value, "hello");
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeSimple) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')"));
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 'c')"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b2' WHERE id = 2"));
+  ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE id = 1"));
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto status = ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT status FROM pg_catalog.yb_online_schema_change ORDER BY job_id DESC LIMIT 1"));
+  ASSERT_EQ(status, "finished");
+
+  // After the swap, t1 is the former t2.
+  const auto new_count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(new_count, 2);  // rows 2 and 3 (row 1 was deleted)
+
+  const auto row = ASSERT_RESULT((conn.FetchRow<std::string, std::string>(
+      "SELECT v, v2 FROM t1 WHERE id = 2")));
+  ASSERT_EQ(row, (decltype(row){"b2", "b2_x"}));
+
+  const auto missing = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE id = 1"));
+  ASSERT_EQ(missing, 0);
+
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+// The copy names the source row "s" and the transform's result "t".  Source columns with those
+// names must not change what the copy passes to the transform, and an overload of the transform
+// that takes such a column's type must not be called instead of it.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeSourceColumnsNamedLikeAliases) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, s INT, t TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 10, 'a'), (2, 20, 'b')"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, s INT, t TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.s, src.t || '_x')::t2; END $$"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src INT) RETURNS t2 LANGUAGE sql IMMUTABLE "
+      "AS $$ SELECT ROW(-src, -src, 'wrong')::t2 $$"));
+
+  ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT yb_begin_mirror_table('t1'::regclass, 't2'::regclass, "
+      "'t1_to_t2(t1)'::regprocedure::regproc)"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t, std::string>(
+      "SELECT id, s, t FROM t2 ORDER BY id")));
+  ASSERT_EQ(rows, (decltype(rows){{1, 10, "a_x"}, {2, 20, "b_x"}}));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// An abort takes effect between chunks, because a running chunk RPC cannot be interrupted. With
+// small chunks and a throttled copy, the copy must stop short of the full row count.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortObservedMidCopy) {
+  constexpr int kNumRows = 10000;
+  constexpr int kRowsPerChunk = 1000;
+
+  const auto old_rows_per_chunk = FLAGS_online_schema_change_backfill_rows_per_chunk;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) = kRowsPerChunk;
+  // Throttle the copy so that it cannot finish before the abort lands.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 500;
+  auto se = ScopeExit([old_rows_per_chunk] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) =
+        old_rows_per_chunk;
+  });
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT, v TEXT, v2 TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  // Abort only once the copy has made progress.
+  ASSERT_OK(WaitFor([&conn]() -> Result<bool> {
+    return VERIFY_RESULT(conn.FetchRow<int64_t>(
+        "SELECT rows_done FROM pg_catalog.yb_online_schema_change "
+        "ORDER BY job_id DESC LIMIT 1")) > 0;
+  }, 60s, "Wait for the copy to report progress"));
+
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
+
+  // Once the master has released the target, no chunk is left to write to it.
+  ASSERT_OK(WaitFor(
+      [this] { return TablesRetainingDeleteMarkers(cluster_.get()).empty(); }, 30s,
+      "Wait for the aborted job to release its delete-marker retention"));
+  const auto copied = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2"));
+  ASSERT_GT(copied, 0);
+  ASSERT_LT(copied, kNumRows);
+
+  ASSERT_OK(conn.Execute("DROP TABLE t2 CASCADE"));
+}
+
+// After an abort from "ready", the trigger is gone, the source is untouched, and the pair can be
+// changed again.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortAfterReady) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
+
+  ASSERT_NOK_STR_CONTAINS(AbortOnlineSchemaChange(&conn, "t1", "t2"), "is aborted");
+
+  const auto t2_before = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 'c')"));
+  const auto t2_after = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2"));
+  ASSERT_EQ(t2_after, t2_before);
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 3);
+
+  ASSERT_OK(conn.Execute("TRUNCATE t2"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+}
+
+// A copy that completes after the abort must not bring the job back.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortDuringBackfill) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT) SPLIT INTO 3 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, 2000) AS i"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  // A copy that succeeds first keeps its retention until PinReleaseDue, so hold it.
+  auto slow_copy = SlowOnlineSchemaChangeCopy(kAbortedChunkDelayMs);
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "backfilling");
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
+
+  // Releasing the target's retention is the last of the master's teardown.
+  ASSERT_OK(WaitFor(
+      [this] { return TablesRetainingDeleteMarkers(cluster_.get()).empty(); }, 30s,
+      "Wait for the aborted job to release its delete-marker retention"));
+  ASSERT_NOK_STR_CONTAINS(WaitForOnlineSchemaChange(&conn, "t1", "t2"), "is aborted");
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
+  WaitOutAbortedChunks();
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortNoJob) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+
+  ASSERT_NOK_STR_CONTAINS(conn.Fetch("SELECT yb_abort_mirror_table(12345)"),
+                          "online schema change job 12345 does not exist");
+}
+
+namespace {
+
+// Creates t1 with two rows, t2, and the t1_to_t2 transform.
+Status CreateOnlineSchemaChangePair(PGConn* conn) {
+  RETURN_NOT_OK(conn->Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  RETURN_NOT_OK(conn->Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')"));
+  RETURN_NOT_OK(conn->Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  return conn->Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$");
+}
+
+}  // namespace
+
+// The master reports the copy aborted as soon as an abort runs, before its transaction commits, so
+// a wait in another session cannot tell that abort from one that rolled back. It says the copy was
+// aborted, not that it failed, and the hint to abort holds only while the job is still active.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeWaitDuringAConcurrentAbort) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  auto slow_copy = SlowOnlineSchemaChangeCopy(kAbortedChunkDelayMs);
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  auto abort_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(abort_conn.Execute("BEGIN"));
+  ASSERT_OK(abort_conn.FetchFormat("SELECT yb_abort_mirror_table($0)", job_id));
+  const auto waited = conn.FetchFormat("SELECT yb_wait_mirror_table($0)", job_id);
+  ASSERT_NOK_STR_CONTAINS(waited, Format("the copy of online schema change job $0 was aborted",
+                                         job_id));
+  ASSERT_STR_CONTAINS(waited.status().ToString(), "still shows the job as active");
+  ASSERT_OK(abort_conn.Execute("COMMIT"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
+  WaitOutAbortedChunks();
+}
+
+class PgMiniOnlineSchemaChangeLegacyDdlTest : public PgMiniTestSingleNode {
+ protected:
+  void SetUp() override {
+    ToggleDDLMode(/* use_legacy = */ true);
+    PgMiniTestSingleNode::SetUp();
+  }
+};
+
+// Without transactional DDL, every lifecycle step is refused.
+TEST_F(PgMiniOnlineSchemaChangeLegacyDdlTest, OnlineSchemaChangeRequiresTransactionalDdl) {
+  constexpr auto kError = "online schema change requires transactional DDL";
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+
+  ASSERT_NOK_STR_CONTAINS(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"), kError);
+  ASSERT_NOK_STR_CONTAINS(conn.Fetch("SELECT yb_finish_mirror_table(1)"), kError);
+  ASSERT_NOK_STR_CONTAINS(conn.Fetch("SELECT yb_abort_mirror_table(1)"), kError);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_yb_online_schema_change")), 0);
+}
+
+// yb_begin_mirror_table returns the job id, which the other lifecycle functions take.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeLifecycleByReturnedJobId) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT job_id FROM pg_catalog.pg_yb_online_schema_change ORDER BY job_id DESC LIMIT 1")),
+      job_id) << "yb_begin_mirror_table did not return the job id";
+  const auto how = ASSERT_RESULT((conn.FetchRow<std::string, std::string>(Format(
+      "SELECT command, cutover_mode FROM pg_catalog.yb_online_schema_change WHERE job_id = $0",
+      job_id))));
+  ASSERT_EQ(how, (decltype(how){"yb_begin_mirror_table", "rename"}));
+  const auto recorded = ASSERT_RESULT((conn.FetchRow<std::string, std::string>(Format(
+      "SELECT origin, query FROM pg_catalog.pg_yb_online_schema_change WHERE job_id = $0",
+      job_id))));
+  ASSERT_EQ(recorded, (decltype(recorded){
+      "manual",
+      "SELECT yb_begin_mirror_table('t1'::regclass, 't2'::regclass, 't1_to_t2'::regproc)"}));
+  ASSERT_OK(conn.FetchFormat("SELECT yb_wait_mirror_table($0)", job_id));
+  ASSERT_OK(conn.FetchFormat("SELECT yb_finish_mirror_table($0)", job_id));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(Format(
+      "SELECT status FROM pg_catalog.pg_yb_online_schema_change WHERE job_id = $0", job_id))),
+      "finished");
+  ASSERT_NOK_STR_CONTAINS(conn.FetchFormat("SELECT yb_abort_mirror_table($0)", job_id),
+                          "is finished");
+}
+
+// The job records only the begin statement of a multi-statement query string.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRecordsBeginStatement) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+
+  const std::string begin_stmt = "SELECT yb_begin_mirror_table('t1', 't2', 't1_to_t2')";
+  ASSERT_OK(conn.Execute(
+      "SET client_min_messages = notice; " + begin_stmt + "; RESET client_min_messages"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT query FROM pg_catalog.pg_yb_online_schema_change "
+      "WHERE source_table_oid = 't1'::regclass")),
+      begin_stmt);
+  const auto job_id = ASSERT_RESULT(OnlineSchemaChangeJobId(&conn, "t1", "t2"));
+  ASSERT_OK(conn.FetchFormat("SELECT yb_wait_mirror_table($0)", job_id));
+  ASSERT_OK(conn.FetchFormat("SELECT yb_finish_mirror_table($0)", job_id));
+}
+
+// A copy that has finished survives a master restart: the new leader still reports it as done,
+// and the cutover goes through.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCutoverAfterMasterRestart) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_OK(cluster_->mini_master(0)->Restart());
+  ASSERT_OK(cluster_->mini_master(0)->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(FinishOnlineSchemaChange(&conn2, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn2)), "finished");
+}
+
+namespace {
+
+Result<TableId> YsqlTableId(PGConn* conn, const std::string& table) {
+  const auto db_oid = VERIFY_RESULT(conn->FetchRow<PGOid>(
+      "SELECT oid FROM pg_database WHERE datname = current_database()"));
+  const auto relfilenode = VERIFY_RESULT(conn->FetchRow<PGOid>(
+      Format("SELECT relfilenode FROM pg_class WHERE oid = '$0'::regclass", table)));
+  return GetPgsqlTableId(db_oid, relfilenode);
+}
+
+// Waits until `stmt` succeeds: a fence is released asynchronously after the commit that ends it.
+Status WaitForStatementToSucceed(PGConn* conn, const std::string& stmt) {
+  return WaitFor(
+      [conn, &stmt]() -> Result<bool> { return conn->Execute(stmt).ok(); }, 30s,
+      Format("$0 succeeds", stmt));
+}
+
+}  // namespace
+
+// While a job runs, its fence fails DDL on both tables and user writes to the target at once;
+// writes to the source still replay through the capture trigger, and ANALYZE runs. Finish
+// releases the fence.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeFence) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  auto other = ASSERT_RESULT(Connect());
+  for (const auto* stmt : {
+           "ALTER TABLE t1 ADD COLUMN w INT", "ALTER TABLE t2 ADD COLUMN w INT",
+           "CREATE INDEX ON t1 (v)", "DROP INDEX t2_pkey", "TRUNCATE t2",
+           "INSERT INTO t2 VALUES (10, 'x', 'y')", "DELETE FROM t2",
+           "COMMENT ON TABLE t1 IS 'x'"}) {
+    const auto start = CoarseMonoClock::Now();
+    ASSERT_NOK_STR_CONTAINS(other.Execute(stmt), "locked by online schema change job");
+    ASSERT_LT(CoarseMonoClock::Now() - start, 5s) << stmt;
+  }
+  // The error names the relation and the job, and how to end it.
+  const auto job_id = ASSERT_RESULT(OnlineSchemaChangeJobId(&conn, "t1", "t2"));
+  auto status = other.Execute("ALTER TABLE t2 ADD COLUMN w INT");
+  ASSERT_STR_CONTAINS(
+      status.ToString(),
+      Format("relation \"t2\" is locked by online schema change job $0", job_id));
+  ASSERT_STR_CONTAINS(status.ToString(), Format("yb_abort_mirror_table($0)", job_id));
+  ASSERT_OK(other.Execute("INSERT INTO t1 VALUES (3, 'c')"));
+  ASSERT_OK(other.Execute("UPDATE t1 SET v = 'b2' WHERE id = 2"));
+  ASSERT_OK(other.Execute("ANALYZE t1"));
+  ASSERT_OK(other.Execute("ANALYZE t2"));
+  ASSERT_GE(ASSERT_RESULT(other.FetchRow<int64_t>("SELECT count(*) FROM t2")), 1);
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(other.FetchRow<std::string>("SELECT v2 FROM t1 WHERE id = 2")), "b2_x");
+  ASSERT_OK(WaitForStatementToSucceed(&other, "ALTER TABLE t1 ADD COLUMN w INT"));
+}
+
+// Abort releases the fence.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeFenceReleasedByAbort) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE t1 ADD COLUMN w INT"), "locked by online schema change job");
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "ALTER TABLE t1 ADD COLUMN w INT"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "INSERT INTO t2 VALUES (10, 'x', 'y')"));
+}
+
+// A begin that rolls back leaves no fence; a finish that rolls back keeps it.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeFenceFollowsTransactions) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "ALTER TABLE t2 ADD COLUMN w INT"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 DROP COLUMN w"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  SleepFor(2s);
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE t2 ADD COLUMN w INT"), "locked by online schema change job");
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(WaitForStatementToSucceed(&conn, "ALTER TABLE t1 ADD COLUMN w INT"));
+}
+
+// The master copies nothing until begin's transaction commits. Once COMMIT returns, the job has
+// left WAITING_FOR_BEGIN: the commit waits for the DDL verification that moves it on.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCopyWaitsForBeginCommit) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  const auto source_id = ASSERT_RESULT(YsqlTableId(&conn, "t1"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_EQ(ASSERT_RESULT(client_->GetTableBackfillStatus(source_id, job_id)).state(),
+            master::OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN);
+  SleepFor(2s);
+  ASSERT_EQ(ASSERT_RESULT(client_->GetTableBackfillStatus(source_id, job_id)).state(),
+            master::OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN);
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_NE(ASSERT_RESULT(client_->GetTableBackfillStatus(source_id, job_id)).state(),
+            master::OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN);
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 2);
+}
+
+// A begin that rolls back aborts its job: nothing is copied, and the next begin can start.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBeginRollbackAbortsTheJob) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  const auto source_id = ASSERT_RESULT(YsqlTableId(&conn, "t1"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(client_->GetTableBackfillStatus(source_id, job_id)).state() ==
+               master::OnlineSchemaChangeJobPB::ABORTED;
+      },
+      30s, "job aborted"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 0);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_trigger WHERE tgrelid = 't1'::regclass")), 0);
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 2);
+}
+
+// A rollback to a savepoint taken before begin aborts the job, although the transaction commits.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBeginRolledBackToSavepoint) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  const auto source_id = ASSERT_RESULT(YsqlTableId(&conn, "t1"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("SAVEPOINT s"));
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(client_->GetTableBackfillStatus(source_id, job_id)).state() ==
+               master::OnlineSchemaChangeJobPB::ABORTED;
+      },
+      30s, "job aborted"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 0);
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// Without Postgres' report of begin's outcome, the master's own verification decides it. The
+// transaction's status cannot tell a commit from an abort once it has applied, and begin changes
+// no schema, so the job's row in pg_yb_online_schema_change decides.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBeginDecidedWithoutPgReport) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  auto se = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = true;
+  });
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  const auto source_id = ASSERT_RESULT(YsqlTableId(&conn, "t1"));
+  auto wait_for_state = [&](int64_t job_id, master::OnlineSchemaChangeJobPB::State state) {
+    return WaitFor(
+        [&]() -> Result<bool> {
+          const auto job = VERIFY_RESULT(client_->GetTableBackfillStatus(source_id, job_id));
+          return job.state() == state;
+        },
+        60s, Format("job $0 reaches $1", job_id,
+                    master::OnlineSchemaChangeJobPB::State_Name(state)));
+  };
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  const auto aborted_job = ASSERT_RESULT(
+      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(wait_for_state(aborted_job, master::OnlineSchemaChangeJobPB::ABORTED));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 2);
+  ASSERT_EQ(ASSERT_RESULT(client_->GetTableBackfillStatus(source_id, job_id)).state(),
+            master::OnlineSchemaChangeJobPB::SUCCESS);
+}
+
+// The tie between the job and begin's transaction is durable: a master restart while begin is
+// still open neither loses the job nor starts its copy early.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBeginSurvivesMasterRestart) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  const auto source_id = ASSERT_RESULT(YsqlTableId(&conn, "t1"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  ASSERT_OK(cluster_->mini_master(0)->Restart());
+  ASSERT_OK(cluster_->mini_master(0)->WaitUntilCatalogManagerIsLeaderAndReadyForTests());
+  SleepFor(2s);
+  ASSERT_EQ(ASSERT_RESULT(client_->GetTableBackfillStatus(source_id, job_id)).state(),
+            master::OnlineSchemaChangeJobPB::WAITING_FOR_BEGIN);
+
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 2);
+}
+
+// A cutover whose commit fails leaves the job "ready", and can be retried.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCutoverRetriedAfterCommitFails) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_OK(conn.Execute("SET yb_test_fail_next_ddl = 1"));
+  ASSERT_NOK_STR_CONTAINS(
+      FinishOnlineSchemaChange(&conn, "t1", "t2"), "Failed DDL operation as requested");
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "ready");
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT v2 FROM t1 WHERE id = 1")), "a_x");
+}
+
+// Foreign keys are not supported yet: begin refuses a source or a target that has one, or a
+// source that one references. While the job runs, its fence refuses a new one on the source.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeysRejected) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE parent (id INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO parent VALUES (1)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, pid INT REFERENCES parent(id))"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 1)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, pid INT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.pid)::t2; END $$"));
+
+  ASSERT_NOK_STR_CONTAINS(
+      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
+      "source table \"t1\" of an online schema change must not have foreign keys");
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 DROP CONSTRAINT t1_pid_fkey"));
+
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 ADD FOREIGN KEY (pid) REFERENCES parent(id)"));
+  ASSERT_NOK_STR_CONTAINS(
+      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
+      "target table \"t2\" of an online schema change must not have foreign keys");
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 DROP CONSTRAINT t2_pid_fkey"));
+
+  ASSERT_OK(conn.Execute("CREATE TABLE child (id INT PRIMARY KEY, t1_id INT REFERENCES t1(id))"));
+  ASSERT_NOK_STR_CONTAINS(
+      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
+      "must not be referenced by foreign keys");
+  ASSERT_OK(conn.Execute("DROP TABLE child"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_catalog.pg_yb_online_schema_change")), 0);
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("ALTER TABLE t1 ADD FOREIGN KEY (pid) REFERENCES parent(id)"),
+      "locked by online schema change job");
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeGeneratedColumnsRejected) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  auto status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)",
+      "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, "
+      "v2 TEXT GENERATED ALWAYS AS (v || '_x') STORED)",
+      "src.id, src.v, src.v || '_x'");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must not have generated columns");
+  ASSERT_STR_CONTAINS(status.ToString(), "\"v2\"");
+
+  // The copy and the trigger never advance a sequence the target owns, so after cutover its next
+  // value would repeat a copied key.
+  for (const auto* identity : {"ALWAYS", "BY DEFAULT"}) {
+    status = BeginOnlineSchemaChangeOverShapes(
+        &conn,
+        "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)",
+        Format("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, n INT GENERATED $0 AS IDENTITY)",
+               identity),
+        "src.id, src.v, 1");
+    ASSERT_NOK(status);
+    ASSERT_STR_CONTAINS(status.ToString(), "must not have identity columns");
+    ASSERT_STR_CONTAINS(status.ToString(), "\"n\"");
+  }
+
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)",
+      "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, n SERIAL)",
+      "src.id, src.v, 1");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must not own a sequence");
+  ASSERT_STR_CONTAINS(status.ToString(), "\"t2_n_seq\"");
+
+  // A sequence the target does not own is accepted.
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE shared_seq"));
+  ASSERT_OK(BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)",
+      "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, n INT DEFAULT nextval('shared_seq'))",
+      "src.id, src.v, 1"));
+  // A copy still running at teardown holds up tserver shutdown for two minutes.
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// Only the tserver's copy connection may call the chunk function, which runs a caller-chosen
+// transform as the source table's owner.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeChunkFunctionIsTserverOnly) {
+  auto conn = ASSERT_RESULT(Connect());
+  constexpr auto kCall =
+      "SELECT * FROM pg_catalog.yb_backfill_online_schema_change_chunk(0, 0, 0, 0, NULL, '\\x00')";
+
+  auto status = conn.Execute(kCall);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "can only be called by the tserver");
+
+  ASSERT_OK(conn.Execute("CREATE ROLE admin"));
+  ASSERT_OK(conn.Execute("GRANT yb_db_admin TO admin"));
+  ASSERT_OK(conn.Execute("SET ROLE admin"));
+  status = conn.Execute(kCall);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "permission denied for function");
+}
+
+// The cutover rename would leave the archived table in the inheritance hierarchy.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeInheritanceRejected) {
+  auto conn = ASSERT_RESULT(Connect());
+  constexpr auto kSrcDdl = "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)";
+  constexpr auto kDstDdl = "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)";
+  constexpr auto kBody = "src.id, src.v, src.v || '_x'";
+
+  auto status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kSrcDdl, kDstDdl, kBody,
+      {"CREATE TABLE t1_child (c INT, PRIMARY KEY (id)) INHERITS (t1)"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "source table \"t1\" has inheritance children");
+
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kSrcDdl, kDstDdl, kBody, {}, {"CREATE TABLE t2_child () INHERITS (t2)"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "target table \"t2\" has inheritance children");
+
+  ASSERT_OK(conn.Execute("CREATE TABLE base (v TEXT)"));
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn, "CREATE TABLE t1 (id INT PRIMARY KEY) INHERITS (base)", kDstDdl, kBody);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "source table \"t1\" inherits from another table");
+
+  // Inherited columns come first, so t2 is (v, id, v2).
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kSrcDdl, "CREATE TABLE t2 (id INT PRIMARY KEY, v2 TEXT) INHERITS (base)",
+      "src.v, src.id, src.v || '_x'");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "target table \"t2\" inherits from another table");
+
+  ASSERT_OK(BeginOnlineSchemaChangeOverShapes(&conn, kSrcDdl, kDstDdl, kBody));
+  // A copy still running at teardown holds up tserver shutdown for two minutes.
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// The copy only writes, so a target row without a source counterpart would survive the cutover.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTargetMustBeEmpty) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT g, 'good' || g FROM generate_series(1, 10) g"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t2 VALUES (999, 'stale', 'stale')"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  auto status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "target table \"t2\" is not empty");
+
+  ASSERT_OK(conn.Execute("TRUNCATE t2"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 10);
+}
+
+// The capture triggers are internal, so pg_dump leaves them out and DROP TRIGGER is refused, and
+// a backend that cached the source's relcache entry before begin still captures. Abort finds them
+// by function, so it also drops a renamed one.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCaptureTriggersAreInternal) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+      "SET search_path FROM CURRENT AS $$ "
+      "BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+  auto other = ASSERT_RESULT(Connect());
+  ASSERT_OK(other.Execute("INSERT INTO t1 VALUES (1, 'a')"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_trigger WHERE tgrelid = 't1'::regclass AND tgisinternal")), 3);
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // Only the trigger can deliver a row written after the copy.
+  ASSERT_OK(other.Execute("INSERT INTO t1 VALUES (2, 'b')"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2 WHERE id = 2")), 1);
+
+  const auto trigger = ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT tgname::text FROM pg_trigger WHERE tgrelid = 't1'::regclass ORDER BY tgname "
+      "LIMIT 1"));
+  ASSERT_NOK_STR_CONTAINS(conn.ExecuteFormat("DROP TRIGGER $0 ON t1", trigger),
+                          "because table t1 requires it");
+  // The job's fence refuses the rename.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.ExecuteFormat("ALTER TRIGGER $0 ON t1 RENAME TO renamed", trigger),
+      "locked by online schema change job");
+
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_trigger WHERE tgrelid = 't1'::regclass")), 0);
+}
+
+// The catalog writes and trigger DDL that the lifecycle runs as superuser do not resolve names
+// through the caller's search_path.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeSearchPathIsPinned) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_user"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("GRANT CREATE ON SCHEMA public TO osc_user"));
+  ASSERT_OK(conn.Execute("CREATE SCHEMA evil AUTHORIZATION osc_user"));
+
+  auto admin_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(admin_conn.Execute("SET ROLE osc_user"));
+  ASSERT_OK(admin_conn.Execute("CREATE TABLE evil.calls (who TEXT)"));
+  ASSERT_OK(admin_conn.Execute(
+      "CREATE FUNCTION evil.int8eq(int8, int8) RETURNS bool LANGUAGE plpgsql AS $$ "
+      "BEGIN INSERT INTO evil.calls VALUES (current_user); "
+      "RETURN $1 OPERATOR(pg_catalog.=) $2; END $$"));
+  ASSERT_OK(admin_conn.Execute(
+      "CREATE OPERATOR evil.= (LEFTARG = int8, RIGHTARG = int8, FUNCTION = evil.int8eq)"));
+  ASSERT_OK(admin_conn.Execute("SET search_path = evil, pg_catalog, public"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&admin_conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&admin_conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&admin_conn, "t1", "t2"));
+
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM evil.calls")), 0);
+}
+
+namespace {
+
+Status RunOnlineSchemaChangeLifecycleAs(PGConn* conn, PGConn* role_conn) {
+  RETURN_NOT_OK(BeginOnlineSchemaChange(role_conn, "t1", "t2", "t1_to_t2"));
+  RETURN_NOT_OK(WaitForOnlineSchemaChange(role_conn, "t1", "t2"));
+  RETURN_NOT_OK(role_conn->Execute("INSERT INTO t1 VALUES (3, 'c')"));
+  RETURN_NOT_OK(FinishOnlineSchemaChange(role_conn, "t1", "t2"));
+
+  SCHECK_EQ(VERIFY_RESULT(LatestOnlineSchemaChangeJobStatus(conn)), "finished", IllegalState,
+            "job status");
+  SCHECK_EQ(VERIFY_RESULT(conn->FetchRow<int64_t>("SELECT count(*) FROM t1")), 3, IllegalState,
+            "row count");
+  SCHECK_EQ(VERIFY_RESULT(conn->FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')")), 0, IllegalState,
+      "rows not transformed");
+  return Status::OK();
+}
+
+}  // namespace
+
+// A role that owns both tables and the transform, and may rename tables in their schema, runs the
+// whole lifecycle with no other privilege.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTableOwnerLifecycle) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_user"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("GRANT CREATE ON SCHEMA public TO osc_user"));
+
+  auto user_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(user_conn.Execute("SET ROLE osc_user"));
+  ASSERT_OK(RunOnlineSchemaChangeLifecycleAs(&conn, &user_conn));
+}
+
+// A yb_db_admin member may ALTER any table, so it can change tables it does not own. The copy
+// runs as the transform's owner, the caller here, not as the tables' superuser owner.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeYbDbAdminLifecycle) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_admin"));
+  ASSERT_OK(conn.Execute("GRANT yb_db_admin TO osc_admin"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO osc_admin"));
+
+  auto admin_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(admin_conn.Execute("SET ROLE osc_admin"));
+  ASSERT_OK(RunOnlineSchemaChangeLifecycleAs(&conn, &admin_conn));
+}
+
+// session_replication_role = replica skips triggers that fire on origin, and a yb_db_admin member
+// may set it. The capture triggers fire always, so writes made under it still reach the target.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCapturesUnderReplicaRole) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_OK(conn.Execute("CREATE ROLE writer"));
+  ASSERT_OK(conn.Execute("GRANT yb_db_admin TO writer"));
+  ASSERT_OK(conn.Execute("GRANT ALL ON t1 TO writer"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_trigger WHERE tgrelid = 't1'::regclass AND "
+      "tgfoid = 'yb_online_schema_change_trigger'::regproc AND tgenabled <> 'A'")), 0);
+
+  auto writer_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(writer_conn.Execute("SET ROLE writer"));
+  ASSERT_OK(writer_conn.Execute("SET session_replication_role = replica"));
+  ASSERT_OK(writer_conn.Execute("INSERT INTO t1 VALUES (3, 'c')"));
+  ASSERT_OK(writer_conn.Execute("UPDATE t1 SET v = 'b2' WHERE id = 2"));
+  ASSERT_OK(writer_conn.Execute("DELETE FROM t1 WHERE id = 1"));
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string, std::string>(
+      "SELECT id, v, v2 FROM t1 ORDER BY id")));
+  ASSERT_EQ(rows, (decltype(rows){{2, "b2", "b2_x"}, {3, "c", "c_x"}}));
+}
+
+// The lifecycle functions require the privilege ALTER TABLE requires on both tables. Begin also
+// requires the privileges of the transform's owner, which the copy runs as, so that a yb_db_admin
+// member cannot run a transform as a superuser.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRequiresAlterPrivilege) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_user"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_admin"));
+  ASSERT_OK(conn.Execute("GRANT yb_db_admin TO osc_admin"));
+
+  auto user_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(user_conn.Execute("SET ROLE osc_user"));
+  constexpr auto kNotT1Owner = "must be owner of table t1";
+  ASSERT_NOK_STR_CONTAINS(BeginOnlineSchemaChange(&user_conn, "t1", "t2", "t1_to_t2"),
+                          kNotT1Owner);
+  ASSERT_NOK_STR_CONTAINS(BeginOnlineSchemaChange(&user_conn, "t2", "t1", "t1_to_t2"),
+                          kNotT1Owner);
+
+  // The cutover renames the tables, which ALTER TABLE allows only with CREATE on the schema.
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 OWNER TO osc_user"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO osc_user"));
+  ASSERT_NOK_STR_CONTAINS(BeginOnlineSchemaChange(&user_conn, "t1", "t2", "t1_to_t2"),
+                          "permission denied for schema public");
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 OWNER TO CURRENT_USER"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO CURRENT_USER"));
+
+  auto admin_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(admin_conn.Execute("SET ROLE osc_admin"));
+  ASSERT_NOK_STR_CONTAINS(BeginOnlineSchemaChange(&admin_conn, "t1", "t2", "t1_to_t2"),
+                          "must be owner of transform function t1_to_t2");
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_catalog.pg_yb_online_schema_change")), 0);
+
+  // Abort makes the same check on the job's tables.
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK_STR_CONTAINS(AbortOnlineSchemaChange(&user_conn, "t1", "t2"), kNotT1Owner);
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// The copy runs the transform as its owner. The transform cannot name the role, since
+// current_user is stable, so it calls pg_read_file, which only superusers may call: the copy fails
+// even though a superuser owns the tables and began the job.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBackfillRunsAsTransformOwner) {
+  auto retries = FewerChunkRetries();
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_owner"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT) SPLIT INTO 3 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, 100) AS i"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, version TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, pg_read_file('PG_VERSION'))::t2; "
+      "END $$"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO osc_owner"));
+  ASSERT_OK(conn.Execute("GRANT SELECT ON t1 TO osc_owner"));
+  ASSERT_OK(conn.Execute("GRANT INSERT ON t2 TO osc_owner"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK_STR_CONTAINS(WaitForOnlineSchemaChange(&conn, "t1", "t2"),
+                          "the copy of online schema change job");
+  ASSERT_STR_CONTAINS(
+      ASSERT_RESULT(conn.FetchRow<std::string>(
+          "SELECT error_message FROM pg_catalog.yb_online_schema_change")),
+      "permission denied for function pg_read_file");
+  // The failure can quote source data, so a role that may not ALTER the source does not see it.
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_reader"));
+  ASSERT_OK(conn.Execute("SET ROLE osc_reader"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT status || ':' || coalesce(error_message, '<hidden>') || ':' || command "
+      "FROM pg_catalog.yb_online_schema_change")), "failed:<hidden>:yb_begin_mirror_table");
+  // The catalog keeps the text of the statement that started the job, which can quote literals.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Fetch("SELECT query FROM pg_catalog.pg_yb_online_schema_change"),
+      "permission denied for table pg_yb_online_schema_change");
+  ASSERT_OK(conn.Execute("RESET ROLE"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 0);
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBeginRequiresTransformOwnerPrivileges) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_owner"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO osc_owner"));
+
+  ASSERT_NOK_STR_CONTAINS(
+      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
+      "owner of transform function t1_to_t2 cannot read table \"t1\"");
+  ASSERT_OK(conn.Execute("GRANT SELECT ON t1 TO osc_owner"));
+  ASSERT_NOK_STR_CONTAINS(
+      BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
+      "owner of transform function t1_to_t2 cannot insert into target table \"t2\"");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_catalog.pg_yb_online_schema_change")), 0);
+
+  ASSERT_OK(conn.Execute("GRANT INSERT ON t2 TO osc_owner"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// The copy runs as the transform's owner with row_security off, which fails every chunk of a table
+// whose row-level security applies to that owner. Begin refuses such a job up front.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBeginRefusesRowLevelSecurityOnTheCopy) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateOnlineSchemaChangePair(&conn));
+  ASSERT_OK(conn.Execute("CREATE ROLE osc_owner"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO osc_owner"));
+  ASSERT_OK(conn.Execute("GRANT SELECT ON t1 TO osc_owner"));
+  ASSERT_OK(conn.Execute("GRANT INSERT ON t2 TO osc_owner"));
+
+  for (const auto& table : {"t1", "t2"}) {
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ENABLE ROW LEVEL SECURITY", table));
+    ASSERT_NOK_STR_CONTAINS(
+        BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"),
+        Format("row-level security on table \"$0\" applies to the owner of transform function "
+               "t1_to_t2", table));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+        "SELECT count(*) FROM pg_catalog.pg_yb_online_schema_change")), 0);
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 DISABLE ROW LEVEL SECURITY", table));
+  }
+
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 ENABLE ROW LEVEL SECURITY"));
+  ASSERT_OK(conn.Execute("ALTER ROLE osc_owner BYPASSRLS"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
 }
 
 class PgMiniTestTracing : public PgMiniTest, public ::testing::WithParamInterface<bool> {
@@ -5613,12 +6727,12 @@ TEST_F(PgMiniTest, CatalogVersionsCacheRefreshesWhileBackgroundPoolIsBusy) {
 // ------------------------------------------------------------------------------------------------
 // Online schema change change-capture trigger tests
 // ------------------------------------------------------------------------------------------------
-// The triggers are attached directly, as YbOscCreateTrigger does, to an empty target. A source
-// row inserted before the triggers are attached stands for a row the backfill has not copied yet.
+// The triggers are attached directly, as YbOscCreateTrigger does, to an empty target. A source row
+// inserted before the triggers are attached stands for a row the backfill has not copied yet.
 
 namespace {
 
-Status AttachOnlineSchemaChangeTriggers(
+Status CreateOnlineSchemaChangeTriggers(
     PGConn* conn, const std::string& src, const std::string& target,
     const std::string& transform) {
   const auto target_oid = VERIFY_RESULT(conn->FetchRow<std::string>(
@@ -5678,7 +6792,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerInsertReplay) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b'), (3, NULL)"));
 
@@ -5696,7 +6810,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerDeletePresent) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 2);
@@ -5715,7 +6829,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerDeleteAbsentTarget) {
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a')"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), 0);
 
   ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE id = 1"));
@@ -5734,7 +6848,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerDeleteAbsentTargetWithVect
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, '[1,2,3]'::vector, src.v)::t2; END $$"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE id = 1"));
   ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b2' WHERE id = 2"));
@@ -5749,7 +6863,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerUpdatePresent) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a')"));
   ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'a2' WHERE id = 1"));
@@ -5769,7 +6883,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerUpdateAbsentTarget) {
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a')"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'a2' WHERE id = 1"));
 
   const auto row = ASSERT_RESULT((conn.FetchRow<std::string, std::string>(
@@ -5784,7 +6898,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerUpdateChangesPrimaryKey) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a')"));
   ASSERT_OK(conn.Execute("UPDATE t1 SET id = 2 WHERE id = 1"));
@@ -5801,7 +6915,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerEmptyStatement) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'v' FROM generate_series(1, 0) i"));
   ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'x' WHERE id = 999"));
@@ -5817,7 +6931,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerDroppedTargetColumn) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')"));
   ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE id = 2"));
@@ -5843,7 +6957,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerSecondaryIndexes) {
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.name, src.age, src.city, src.city || "
       "'_' || src.age::text)::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute(
       "INSERT INTO t1 VALUES (1,'alice',30,'nyc'), (2,'bob',25,'sfo'), "
@@ -5891,7 +7005,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerDataTypes) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.n, src.b, src.ts, src.raw)::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute(
       "INSERT INTO t1 VALUES "
@@ -5913,7 +7027,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerWorkloadEquivalence) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   for (int i = 0; i < kOps; ++i) {
     const auto key = RandomUniformInt(1, kKeys);
@@ -5950,7 +7064,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerMergeUnsupported) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1,'keep'), (2,'upd'), (3,'del')"));
   ASSERT_OK(conn.Execute("CREATE TABLE s (id INT PRIMARY KEY, v TEXT, act TEXT)"));
@@ -5984,7 +7098,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerRequiresSuperuser) {
       "CREATE FUNCTION mine_to_victim(src mine) RETURNS victim LANGUAGE plpgsql IMMUTABLE SET "
       "search_path FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v)::victim; END $$"));
   ASSERT_NOK_STR_CONTAINS(
-      AttachOnlineSchemaChangeTriggers(&conn, "mine", "victim", "mine_to_victim"),
+      CreateOnlineSchemaChangeTriggers(&conn, "mine", "victim", "mine_to_victim"),
       "permission denied for function pg_catalog.yb_online_schema_change_trigger");
   ASSERT_OK(conn.Execute("INSERT INTO mine VALUES (1, 'x')"));
   ASSERT_OK(conn.Execute("RESET ROLE"));
@@ -5999,7 +7113,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerRunsAsInvoker) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, current_user::text)::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(conn.Execute("CREATE ROLE app"));
   ASSERT_OK(conn.Execute("GRANT SELECT, INSERT, UPDATE ON t1 TO app"));
 
@@ -6022,7 +7136,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerRejectsSystemTarget) {
       "SET search_path FROM CURRENT AS $$ BEGIN RETURN ROW(src.objoid, src.classoid, "
       "src.objsubid, src.description)::pg_description; END $$"));
   ASSERT_OK(
-      AttachOnlineSchemaChangeTriggers(&conn, "t1", "pg_catalog.pg_description", "t1_to_desc"));
+      CreateOnlineSchemaChangeTriggers(&conn, "t1", "pg_catalog.pg_description", "t1_to_desc"));
 
   ASSERT_NOK_STR_CONTAINS(
       conn.Execute("INSERT INTO t1 VALUES (4000000000, 1259, 0, 'x')"),
@@ -6085,7 +7199,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerRejectsUnreplayableOrder) 
     if (!c.seed.empty()) {
       ASSERT_OK(conn.Execute(c.seed));
     }
-    ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+    ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
     const auto source_before = ASSERT_RESULT(conn.FetchAllAsString(
         "SELECT t1::text AS r FROM t1 ORDER BY r"));
 
@@ -6152,7 +7266,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerReplayableOrders) {
     for (const auto& stmt : c.setup) {
       ASSERT_OK(conn.Execute(stmt));
     }
-    ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+    ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
     if (!c.seed.empty()) {
       ASSERT_OK(conn.Execute(c.seed));
     }
@@ -6174,7 +7288,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerReplayOrderAcrossStatement
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
 
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   for (int i = 1; i <= kIters; ++i) {
@@ -6213,7 +7327,7 @@ TEST_F_EX(PgMiniTest, OnlineSchemaChangeTriggerRetriedStatement, PgMiniTestFailO
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (0, 'seed')"));
 
   std::atomic<int> committed{0};
@@ -6269,7 +7383,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushInsert) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   const auto osc_single = ASSERT_RESULT(ExplainFlushes(
       &conn, "INSERT INTO t1 VALUES (-1, 'x')"));
   const auto osc_bulk = ASSERT_RESULT(ExplainFlushes(&conn, Format(
@@ -6302,7 +7416,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushUpdate) {
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) i", kNumRows));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   const auto osc_bulk = ASSERT_RESULT(ExplainFlushes(
       &conn, "UPDATE t1 SET v = 'new_' || v"));
 
@@ -6329,7 +7443,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushDelete) {
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) i", kNumRows));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   const auto osc_bulk = ASSERT_RESULT(ExplainFlushes(&conn, "DELETE FROM t1"));
 
   LOG(INFO) << "[FLUSH] DELETE bulk(" << kNumRows << "): baseline=" << base_bulk
@@ -6348,7 +7462,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushSecondaryIndexes) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION s0_to_d0(src s0) RETURNS d0 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::d0; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "s0", "d0", "s0_to_d0"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "s0", "d0", "s0_to_d0"));
   const auto no_idx = ASSERT_RESULT(ExplainFlushes(&conn, Format(
       "INSERT INTO s0 SELECT i, 'v_' || i FROM generate_series(1, $0) i", kNumRows)));
 
@@ -6360,7 +7474,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushSecondaryIndexes) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION s3_to_d3(src s3) RETURNS d3 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::d3; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "s3", "d3", "s3_to_d3"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "s3", "d3", "s3_to_d3"));
   const auto three_idx = ASSERT_RESULT(ExplainFlushes(&conn, Format(
       "INSERT INTO s3 SELECT i, 'v_' || i FROM generate_series(1, $0) i", kNumRows)));
 
@@ -6387,7 +7501,7 @@ TEST_F(PgMiniTestSingleNode, OnlineSchemaChangeTriggerFlushPlpgsqlLoop) {
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
       "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
-  ASSERT_OK(AttachOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(CreateOnlineSchemaChangeTriggers(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(conn.Execute(
       "CREATE FUNCTION ins_t1(n INT) RETURNS void LANGUAGE plpgsql AS $$ BEGIN "
       "FOR i IN 1..n LOOP INSERT INTO t1 VALUES (i, 'v'); END LOOP; END $$"));

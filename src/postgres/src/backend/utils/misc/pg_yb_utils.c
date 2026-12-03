@@ -548,6 +548,34 @@ YbSetObjectLockFenceJob(int64 jobId)
 								 yb_object_lock_pass_any_fence);
 }
 
+void
+YbHandleObjectLockStatus(YbcStatus status, const LOCKTAG *locktag)
+{
+	if (!status || YBCStatusPgsqlError(status) != ERRCODE_OBJECT_IN_USE ||
+		locktag->locktag_type != LOCKTAG_RELATION)
+	{
+		HandleYBStatus(status);
+		return;
+	}
+
+	Oid			relid = locktag->locktag_field2;
+	char	   *relname = get_rel_name(relid);
+	int64		jobId = YbOscActiveJobFor(relid);
+
+	YBCFreeStatus(status);
+	if (jobId == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("relation \"%s\" is locked by an online schema change",
+						relname ? relname : "?")));
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_IN_USE),
+			 errmsg("relation \"%s\" is locked by online schema change job %lld",
+					relname ? relname : "?", (long long) jobId),
+			 errhint("Wait for the job to finish, or end it with yb_finish_mirror_table(%lld) or yb_abort_mirror_table(%lld).",
+					 (long long) jobId, (long long) jobId)));
+}
+
 /*
  * The object locks this backend requests from here on may pass any online
  * schema change fence: for statements that change no schema, such as ANALYZE.

@@ -206,6 +206,18 @@ extern void YbSetObjectLockFenceJob(int64 jobId);
 extern void YbSetObjectLockPassAnyFence(bool pass);
 
 /*
+ * HandleYBStatus for an object lock request on locktag, which reports a
+ * relation's online schema change fence by the relation's name and the job.
+ */
+extern void YbHandleObjectLockStatus(YbcStatus status, const struct LOCKTAG *locktag);
+
+/*
+ * The id of the active online schema change job on relid or on an ancestor
+ * partitioned table, or 0.  Defined in yb_online_schema_change.c.
+ */
+extern int64 YbOscActiveJobFor(Oid relid);
+
+/*
  * Parsed span context from the yb_dist_tracecontext GUC.
  * Allocated in TopMemoryContext to ensure it persists across query executions.
  */

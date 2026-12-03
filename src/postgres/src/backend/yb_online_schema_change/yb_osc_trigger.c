@@ -142,7 +142,15 @@ MakeTransitionTable(const char *name, bool isNew)
  * whose arguments name OIDs of the original database.  PostgreSQL appends
  * each one's OID to its name.  Each also depends internally on its own
  * table, as a foreign key's triggers depend on their constraint, so DROP
- * TRIGGER is refused while dropping the table still drops the trigger.
+ * TRIGGER is refused while dropping the table still drops the trigger.  An
+ * internal trigger needs no privilege on the table or on
+ * yb_online_schema_change_trigger; the lifecycle checks the caller.
+ *
+ * The triggers fire ALWAYS, also under session_replication_role = replica,
+ * which yb_db_admin may set: a write they skip would be missing from the
+ * target after the cutover.  As for any internal trigger, ALTER TABLE ...
+ * ENABLE or DISABLE TRIGGER can still change that, but only for a superuser
+ * or a yb_db_admin member.
  */
 void
 YbOscCreateTrigger(Relation srcRel, const char *triggerName,
@@ -177,13 +185,14 @@ YbOscCreateTrigger(Relation srcRel, const char *triggerName,
 			stmt->transitionRels = lappend(stmt->transitionRels,
 										   MakeTransitionTable("yb_osc_new_rows", true));
 
-		ObjectAddress trig = CreateTrigger(stmt, NULL /* queryString */ ,
-										   RelationGetRelid(srcRel),
-										   InvalidOid, InvalidOid, InvalidOid,
-										   F_YB_ONLINE_SCHEMA_CHANGE_TRIGGER,
-										   InvalidOid, NULL /* whenClause */ ,
-										   true /* isInternal */ ,
-										   false /* in_partition */ );
+		ObjectAddress trig = CreateTriggerFiringOn(stmt, NULL /* queryString */ ,
+												   RelationGetRelid(srcRel),
+												   InvalidOid, InvalidOid, InvalidOid,
+												   F_YB_ONLINE_SCHEMA_CHANGE_TRIGGER,
+												   InvalidOid, NULL /* whenClause */ ,
+												   true /* isInternal */ ,
+												   false /* in_partition */ ,
+												   TRIGGER_FIRES_ALWAYS);
 
 		recordDependencyOn(&trig, &owner, DEPENDENCY_INTERNAL);
 	}
@@ -572,6 +581,14 @@ yb_online_schema_change_trigger(PG_FUNCTION_ARGS)
 	Oid			targetOid = (Oid) strtoul(trigdata->tg_trigger->tgargs[0], NULL, 10);
 	Oid			transformOid = (Oid) strtoul(trigdata->tg_trigger->tgargs[1], NULL, 10);
 
+	/*
+	 * The replay writes the target as the job (named by the trigger), so its
+	 * locks pass the job's fence, which refuses every other writer.  An error
+	 * resets this when the (sub)transaction aborts.
+	 */
+	YbSetObjectLockFenceJob(strtoll(trigdata->tg_trigger->tgname +
+									strlen(YB_OSC_TRIGGER_NAME_PREFIX), NULL, 10));
+
 	Relation	targetRel = table_open(targetOid, RowExclusiveLock);
 
 	if (IsSystemRelation(targetRel))
@@ -643,6 +660,12 @@ yb_online_schema_change_trigger(PG_FUNCTION_ARGS)
 	if (order != NULL)
 		YbOscRecordReplay(order, trigdata->estate, hasNew);
 
-	table_close(targetRel, RowExclusiveLock);
+
+	/*
+	 * The lock is kept until the user's transaction ends, so that a cutover's
+	 * AccessExclusiveLock waits for every replayed write to commit.
+	 */
+	table_close(targetRel, NoLock);
+	YbSetObjectLockFenceJob(0);
 	return PointerGetDatum(NULL);
 }
