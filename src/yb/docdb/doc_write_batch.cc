@@ -73,6 +73,7 @@ DEFINE_RUNTIME_AUTO_bool(vector_index_delete_list_with_subtransaction, kLocalPer
 TAG_FLAG(vector_index_delete_list_with_subtransaction, hidden);
 
 DECLARE_bool(ysql_enable_cdr_metadata);
+DECLARE_bool(ysql_yb_enable_command_id_infra);
 
 namespace yb {
 namespace docdb {
@@ -909,6 +910,7 @@ Status DocWriteBatch::DeleteSubDoc(
 
 void DocWriteBatch::Clear() {
   put_batch_.clear();
+  command_id_starts_.clear();
   cache_.Clear();
   row_control_fields_ = {};
 }
@@ -939,6 +941,10 @@ void DocWriteBatch::MoveLocksToWriteBatchPB(LWKeyValueWriteBatchPB *kv_pb, bool 
 
 // TODO(lw_uc) allocate entries on the same arena, then just reference them.
 void DocWriteBatch::MoveToWriteBatchPB(LWKeyValueWriteBatchPB *kv_pb) const {
+  // Read by the leader only, the choice is replicated in the write batch: replicas encode the
+  // command id into the intent from the replicated pair, so a check at apply time would let them
+  // disagree while the flag is being promoted.
+  const auto record_command_ids = FLAGS_ysql_yb_enable_command_id_infra;
   auto next_command_id = command_id_starts_.begin();
   std::optional<uint32_t> command_id;
   for (size_t i = 0; i != put_batch_.size(); ++i) {
@@ -950,7 +956,7 @@ void DocWriteBatch::MoveToWriteBatchPB(LWKeyValueWriteBatchPB *kv_pb) const {
     auto* kv_pair = kv_pb->add_write_pairs();
     kv_pair->dup_key(entry.key);
     kv_pair->dup_value(entry.value);
-    if (command_id) {
+    if (command_id && record_command_ids) {
       kv_pair->set_command_id(*command_id);
     }
     // Set pk_is_known it if has valid value. For pgsql write operation, pk_is_known is set in
