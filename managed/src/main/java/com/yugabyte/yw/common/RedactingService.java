@@ -42,7 +42,6 @@ import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -51,13 +50,6 @@ import play.libs.Json;
 @Singleton
 @Slf4j
 public class RedactingService {
-
-  private final GFlagsValidation gFlagsValidation;
-
-  @Inject
-  public RedactingService(GFlagsValidation gFlagsValidation) {
-    this.gFlagsValidation = gFlagsValidation;
-  }
 
   public static final String SECRET_REPLACEMENT = "REDACTED";
   public static final List<String> SECRET_PATHS_FOR_APIS =
@@ -795,14 +787,14 @@ public class RedactingService {
         p++;
       }
       if (p >= n || input.charAt(p) == '"') {
-        // Quoted value — handled by redactStandardJsonQuotedStringValue; skip here.
+        // Quoted value - handled by redactStandardJsonQuotedStringValue; skip here.
         out.append(input, from, keyIdx + keyQuoted.length());
         from = keyIdx + keyQuoted.length();
         continue;
       }
       char vc = input.charAt(p);
       if (vc == ',' || vc == '}' || vc == ']') {
-        // Empty / structural delimiter — nothing to redact.
+        // Empty / structural delimiter - nothing to redact.
         out.append(input, from, keyIdx + keyQuoted.length());
         from = keyIdx + keyQuoted.length();
         continue;
@@ -919,7 +911,7 @@ public class RedactingService {
       }
       if (c == '"') {
         if (i + 1 < n && s.charAt(i + 1) == '"') {
-          i++; // "" is an embedded quote — skip both and continue
+          i++; // "" is an embedded quote - skip both and continue
           continue;
         }
         // Only treat " as a JSON string boundary when followed by a JSON structural delimiter.
@@ -958,7 +950,7 @@ public class RedactingService {
             return i;
           }
         }
-        // Stop at ", --" — CLI flag array boundary (e.g. --version command logging).
+        // Stop at ", --" - CLI flag array boundary (e.g. --version command logging).
         if (j + 1 < n && s.charAt(j) == '-' && s.charAt(j + 1) == '-') {
           return i;
         }
@@ -1015,7 +1007,7 @@ public class RedactingService {
         hasSep = true;
       }
       if (!hasSep || p >= n) {
-        // No value separator — not a flag=value occurrence; copy flag token and move on.
+        // No value separator - not a flag=value occurrence; copy flag token and move on.
         out.append(input, from, idx + token.length());
         from = idx + token.length();
         continue;
@@ -1083,7 +1075,7 @@ public class RedactingService {
         out.append(' ').append(replacement);
         from = valueEnd + 1;
       } else {
-        // No surrounding quotes — consume until comma or end
+        // No surrounding quotes - consume until comma or end
         int valueEnd = p;
         while (valueEnd < n && input.charAt(valueEnd) != ',' && input.charAt(valueEnd) != '\'') {
           valueEnd++;

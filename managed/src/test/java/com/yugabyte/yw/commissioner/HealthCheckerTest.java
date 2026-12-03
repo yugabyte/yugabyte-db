@@ -503,7 +503,7 @@ public class HealthCheckerTest extends FakeDBApplication {
 
     AssertHelper.assertMetricValue(
         metricService,
-        MetricKey.builder().name(PlatformMetrics.HEALTH_CHECK_INTERVAL.getMetricName()).build(),
+        MetricKey.builder().name(PlatformMetrics.HEALTH_CHECK_INTERVAL_SEC.getMetricName()).build(),
         300.0);
   }
 
@@ -579,7 +579,7 @@ public class HealthCheckerTest extends FakeDBApplication {
     return metricService.get(
         MetricKey.builder()
             .customerUuid(defaultCustomer.getUuid())
-            .name(PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME.getMetricName())
+            .name(PlatformMetrics.HEALTH_CHECK_LAST_COMPLETED_TIME_SEC.getMetricName())
             .sourceUuid(u.getUniverseUUID())
             .build());
   }
