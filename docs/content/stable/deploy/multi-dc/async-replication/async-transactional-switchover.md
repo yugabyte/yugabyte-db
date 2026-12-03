@@ -32,7 +32,7 @@ Assuming universe A is the Primary and universe B is the Standby, use the follow
 
 {{< warning title="Automatic mode requirements" >}}
 
-If you are performing a switchover in automatic mode, you must not run any DDLs while the switchover is being done.  Stop submitting any DDLs and wait for any previously submitted DLLs to be replicated before proceeding.  Checking xCluster safe time (see [Monitor xCluster](../../../../launch-and-manage/monitor-and-alert/xcluster-monitor/)) will tell you the latest time up to which DDLs have been replicated. See {{<issue 26028>}}.
+If you are performing a switchover in automatic mode, you must not run any DDLs while the switchover is being done.  Stop submitting any DDLs and wait for any previously submitted DDLs to be replicated before proceeding.  Checking xCluster safe time (see [Monitor xCluster](../../../../launch-and-manage/monitor-and-alert/xcluster-monitor/)) will tell you the latest time up to which DDLs have been replicated. See {{<issue 29411>}}.
 
 {{< /warning >}}
 
@@ -45,6 +45,8 @@ Skip the bootstrap (backup/restore) step, as the data is already present in both
 Ensure that the mode of replication used matches the original setup. Continuously monitor the health of the new replication to prevent any unexpected issues post-switchover.
 
 This step puts both universes in read-only mode, allowing universe B to catch up with universe A.
+
+If this step fails in automatic mode, universe A might no longer accept writes. To roll back the switchover, [drop the replication group](../async-transactional-setup-automatic/#drop-xcluster-replication-group) from B to A. Universe A then resumes as the Primary, and replication from A to B continues.
 
 ### Wait for replication to catch up
 
