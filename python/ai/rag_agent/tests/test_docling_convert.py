@@ -22,6 +22,11 @@ from pdf_processing.docling_convert import (  # noqa: E402
 )
 
 
+def even(pages, size):
+    """Ranges of ``size`` pages covering ``pages`` pages."""
+    return [(s, min(s + size - 1, pages)) for s in range(1, pages + 1, size)]
+
+
 class FakeConverter:
     """Returns one Markdown line per page, like a document of one-line pages."""
 
@@ -46,48 +51,48 @@ class TestRanges:
 
     def test_converts_every_page_once_in_order(self):
         conv = FakeConverter()
-        md = convert_pdf_in_ranges(conv, "x.pdf", 7, 3)
+        md = convert_pdf_in_ranges(conv, "x.pdf", even(7, 3))
         assert conv.calls == [(1, 3), (4, 6), (7, 7)]
         assert md == "\n\n".join(f"page {n}" for n in range(1, 8))
 
     def test_one_range_when_the_document_fits(self):
         conv = FakeConverter()
-        convert_pdf_in_ranges(conv, "x.pdf", 5, 25)
+        convert_pdf_in_ranges(conv, "x.pdf", even(5, 25))
         assert conv.calls == [(1, 5)]
 
     def test_exact_multiple_of_the_range_size(self):
         conv = FakeConverter()
-        convert_pdf_in_ranges(conv, "x.pdf", 6, 3)
+        convert_pdf_in_ranges(conv, "x.pdf", even(6, 3))
         assert conv.calls == [(1, 3), (4, 6)]
 
     def test_reports_progress_after_each_range(self):
         seen = []
-        convert_pdf_in_ranges(FakeConverter(), "x.pdf", 7, 3,
+        convert_pdf_in_ranges(FakeConverter(), "x.pdf", even(7, 3),
                               on_progress=lambda done, total: seen.append((done, total)))
         assert seen == [(3, 7), (6, 7), (7, 7)]
 
     def test_announces_each_range_before_converting_it(self):
         conv, seen = FakeConverter(), []
         convert_pdf_in_ranges(
-            conv, "x.pdf", 7, 3,
+            conv, "x.pdf", even(7, 3),
             on_range_start=lambda start, end: seen.append((start, end, len(conv.calls))))
         assert seen == [(1, 3, 0), (4, 6, 1), (7, 7, 2)]
 
     def test_a_range_with_no_text_adds_no_blank_lines(self):
         conv = FakeConverter(blank_ranges={(4, 6)})
-        md = convert_pdf_in_ranges(conv, "x.pdf", 7, 3)
+        md = convert_pdf_in_ranges(conv, "x.pdf", even(7, 3))
         assert md == "page 1\n\npage 2\n\npage 3\n\npage 7"
 
     def test_partial_success_keeps_the_pages_that_converted(self, caplog):
         conv = FakeConverter(statuses={(4, 6): ConversionStatus.PARTIAL_SUCCESS})
-        md = convert_pdf_in_ranges(conv, "x.pdf", 7, 3)
+        md = convert_pdf_in_ranges(conv, "x.pdf", even(7, 3))
         assert "page 5" in md
         assert "only in part: page 2: bad glyph" in caplog.text
 
     def test_failure_stops_with_the_range_named(self):
         conv = FakeConverter(statuses={(4, 6): ConversionStatus.FAILURE})
         with pytest.raises(PdfConversionError, match="pages 4-6"):
-            convert_pdf_in_ranges(conv, "x.pdf", 7, 3)
+            convert_pdf_in_ranges(conv, "x.pdf", even(7, 3))
         assert conv.calls == [(1, 3), (4, 6)]
 
 
@@ -116,7 +121,7 @@ class TestAgainstDocling:
     def test_ranges_match_what_the_old_loader_produced(self, converter, tmp_path):
         path = tmp_path / "sections.pdf"
         path.write_bytes(sectioned_pdf(7))
-        ranged = convert_pdf_in_ranges(converter, str(path), 7, 3)
+        ranged = convert_pdf_in_ranges(converter, str(path), even(7, 3))
         assert ranged == _old_loader_markdown(str(path))
         assert ranged.count("## Section") == 7
 
@@ -136,8 +141,8 @@ class TestAgainstDocling:
         path = tmp_path / "running.pdf"
         path.write_bytes(text_pdf(pages))
 
-        ranged = convert_pdf_in_ranges(converter, str(path), 4, 2)
-        assert ranged == convert_pdf_in_ranges(converter, str(path), 4, 100)
+        ranged = convert_pdf_in_ranges(converter, str(path), even(4, 2))
+        assert ranged == convert_pdf_in_ranges(converter, str(path), even(4, 100))
 
         chunks = parse_markdown(ranged).chunks
         under_two = [c for c in chunks if c.heading_path[-1:] == ["Section 2 heading"]]
@@ -159,12 +164,12 @@ class TestAgainstDocling:
             fh.write(text_pdf(pages))
 
         # A boundary between pages 2 and 3 splits the paragraph in two ...
-        split = convert_pdf_in_ranges(converter, path, 4, 2)
+        split = convert_pdf_in_ranges(converter, path, even(4, 2))
         assert "page two and\n\nfinishes" in split
 
         # ... so a document under the threshold is converted in one call, and
         # comes out as the old loader made it.
-        size = DoclingSettings.from_env().range_size_for(4)
-        whole = convert_pdf_in_ranges(converter, path, 4, size)
+        plan = DoclingSettings.from_env().plan_ranges([0] * 4)
+        whole = convert_pdf_in_ranges(converter, path, plan)
         assert "page two and finishes" in whole
         assert whole == _old_loader_markdown(path)

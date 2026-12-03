@@ -3,9 +3,10 @@
 Docling's memory grows with the document, and a document that needs more than
 the container has used to get the whole worker OOMKilled. The work queue then
 handed the same file to the next worker, until the task had expired three
-times (MEKO-1393). Here the worker samples its own RSS and the child's, kills
-the child once the two together pass DOCLING_MAX_RSS_BYTES, and fails the one
-document with a reason.
+times (MEKO-1393). Here the worker samples the memory in use, kills the child
+once it passes DOCLING_MAX_RSS_BYTES, and fails the one document with a reason.
+In a container that is the cgroup's anonymous and shared memory, which is what
+an OOM kill depends on; elsewhere, the same for the worker and the child.
 
 The watchdog has to act before the container limit, not rely on the kernel:
 on cgroup v2 Kubernetes sets memory.oom.group, so an OOM kill takes every
@@ -38,7 +39,12 @@ from typing import Callable, Dict, List, Optional
 
 import psutil
 
-from pdf_processing.docling_settings import DoclingSettings, child_environment
+from pdf_processing.docling_settings import (
+    DoclingSettings,
+    child_environment,
+    container_memory_in_use,
+    container_memory_limit_bytes,
+)
 from pdf_processing.errors import (
     PdfConversionError,
     PdfConversionMemoryError,
@@ -55,6 +61,7 @@ _WARMUP_TIMEOUT_SECONDS = 600
 _PREFLIGHT_TIMEOUT_SECONDS = 600
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_CHILD_COMMAND = (sys.executable, "-m", "pdf_processing.docling_child")
+_FROM_CGROUP = object()
 
 
 def _gib(n: int) -> str:
@@ -69,14 +76,22 @@ class _ChildDied(Exception):
 
 class DoclingSupervisor:
     def __init__(self, settings: DoclingSettings,
-                 child_command: Optional[List[str]] = None):
+                 child_command: Optional[List[str]] = None,
+                 container_memory=_FROM_CGROUP):
+        """``container_memory`` returns the container's memory in use, or None
+        to fall back to the worker's and the child's. By default the cgroup's,
+        when the container has a memory limit."""
         self.settings = settings
         self.child_command = list(child_command or DEFAULT_CHILD_COMMAND)
+        if container_memory is _FROM_CGROUP:
+            container_memory = (container_memory_in_use
+                                if container_memory_limit_bytes() else None)
+        self._container_memory: Optional[Callable[[], Optional[int]]] = container_memory
         self._proc: Optional[subprocess.Popen] = None
         self._reply_fd: Optional[int] = None
         self._buffer = b""
         self._lock = threading.Lock()
-        self._peak_rss = 0
+        self._peak_memory = 0
 
     # ---------------------------------------------------------------- public
 
@@ -94,14 +109,17 @@ class DoclingSupervisor:
             fd, out_path = tempfile.mkstemp(suffix=".md")
             os.close(fd)
             started = time.monotonic()
-            self._peak_rss = 0
+            self._peak_memory = 0
             progress = {"page_count": None, "pages_done": 0}
 
             def on_event(event: Dict) -> None:
                 if event["event"] == "preflight":
                     progress["page_count"] = event["page_count"]
-                    logger.info("PDF preflight passed: file=%s, pages=%d",
-                                label, event["page_count"])
+                    logger.info(
+                        "PDF preflight passed: file=%s, pages=%d, image_mb=%d, "
+                        "ranges=%s", label, event["page_count"],
+                        event.get("image_bytes", 0) // 1_000_000,
+                        event.get("ranges"))
                     log_over_limits(label, event.get("over_limits") or ())
                 elif event["event"] == "progress":
                     progress["pages_done"] = event["pages_done"]
@@ -124,9 +142,9 @@ class DoclingSupervisor:
                     pass
             logger.info(
                 "Docling child converted file=%s: pages=%s, seconds=%.1f, "
-                "peak_rss=%s",
+                "peak_memory=%s",
                 label, progress["page_count"], time.monotonic() - started,
-                _gib(self._peak_rss),
+                _gib(self._peak_memory),
             )
             self._maybe_recycle()
             return markdown
@@ -185,23 +203,31 @@ class DoclingSupervisor:
             self._reply_fd = None
         self._buffer = b""
 
-    def _rss(self) -> int:
-        """RSS of the child and anything it started."""
+    def _child_memory(self) -> int:
+        """Memory of the child and anything it started (process_memory)."""
         try:
             child = psutil.Process(self._proc.pid)
             procs = [child] + child.children(recursive=True)
-            return sum(p.memory_info().rss for p in procs)
         except psutil.Error:
             return 0
+        return sum(process_memory(p) for p in procs)
+
+    def memory_in_use(self) -> int:
+        """What the watchdog holds against DOCLING_MAX_RSS_BYTES."""
+        if self._container_memory is not None:
+            used = self._container_memory()
+            if used is not None:
+                return used
+        return self._child_memory() + process_memory(psutil.Process())
 
     def _maybe_recycle(self) -> None:
         limit = self.settings.recycle_rss_bytes
         if not limit or self._proc is None:
             return
-        rss = self._rss()
-        if rss > limit:
-            logger.info("Replacing Docling child pid=%d: RSS %s is over %s",
-                        self._proc.pid, _gib(rss), _gib(limit))
+        used = self._child_memory()
+        if used > limit:
+            logger.info("Replacing Docling child pid=%d: memory %s is over %s",
+                        self._proc.pid, _gib(used), _gib(limit))
             self._stop()
 
     def _send(self, message: Dict) -> None:
@@ -261,9 +287,9 @@ class DoclingSupervisor:
                         stage_deadline = time.monotonic() + stage_budget
                     if on_event is not None:
                         on_event(event)
-                rss = self._rss()
-                self._peak_rss = max(self._peak_rss, rss)
-                if max_rss and rss + _own_rss() > max_rss:
+                used = self.memory_in_use()
+                self._peak_memory = max(self._peak_memory, used)
+                if max_rss and used > max_rss:
                     self._stop(kill=True)
                     raise PdfConversionMemoryError(
                         f"Converting this PDF needed more than {_gib(max_rss)} "
@@ -302,11 +328,35 @@ def log_over_limits(label: str, over_limits) -> None:
                        label, message)
 
 
-def _own_rss() -> int:
+def process_memory(proc: psutil.Process) -> int:
+    """A process's anonymous plus shared memory; its RSS where Linux's
+    /proc/<pid>/status is not available.
+
+    RSS also counts mapped files, which the kernel can drop under pressure.
+    """
     try:
-        return psutil.Process().memory_info().rss
+        with open(f"/proc/{proc.pid}/status") as fh:
+            anon = parse_status_memory(fh.read())
+        if anon is not None:
+            return anon
+    except OSError:
+        pass
+    try:
+        return proc.memory_info().rss
     except psutil.Error:
         return 0
+
+
+def parse_status_memory(status: str) -> Optional[int]:
+    """RssAnon + RssShmem in bytes from /proc/<pid>/status, or None."""
+    fields = {}
+    for line in status.splitlines():
+        key, _, value = line.partition(":")
+        if key in ("RssAnon", "RssShmem"):
+            fields[key] = int(value.split()[0]) * 1024  # reported in kB
+    if "RssAnon" not in fields:
+        return None
+    return fields["RssAnon"] + fields.get("RssShmem", 0)
 
 
 def _where(progress: Optional[Dict]) -> str:

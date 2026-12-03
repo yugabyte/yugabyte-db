@@ -10,7 +10,7 @@ import logging
 import math
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -25,22 +25,34 @@ DEFAULT_MAX_IMAGE_MEGAPIXELS = 300
 # Docling's OCR renders bitmap areas at 3x the 72 dpi page scale.
 OCR_RENDER_SCALE = 3.0
 
-# A document of up to this many pages is converted in one call, as before
-# MEKO-1393; a longer one in ranges of DEFAULT_PAGE_RANGE_SIZE. Ranges bound
+# A document of up to this many pages, whose images fit
+# DEFAULT_RANGE_MAX_IMAGE_MB, is converted in one call, as before MEKO-1393;
+# any other in ranges of up to DEFAULT_PAGE_RANGE_SIZE pages. Ranges bound
 # memory but change the text: a paragraph that runs across a range boundary
 # comes out as two. So they are used only where one call risks running out of
 # memory.
 DEFAULT_SINGLE_PASS_MAX_PAGES = 100
 DEFAULT_PAGE_RANGE_SIZE = 25
+# Decoded size of the images one Docling call may take on, in MB, as
+# PreflightResult.page_image_bytes counts it. Docling keeps every page of a
+# call until the call ends, and a scanned page costs what its image decodes
+# to, not its size in the file. On the prod image (3 CPUs, 6 GiB, no GPU), 50
+# pages of 300 dpi colour scans (1.3 GB decoded) peaked at 4.9 GiB, 50 of 300
+# dpi greyscale (0.44 GB) at 3.2 GiB, and text alone at 2.3 GiB. The colour
+# scans peaked at 4.2 GiB in calls of 650 MB (24 pages) and 3.1 GiB in calls
+# of 400 MB (15 pages), with the same text. 400 MB, about 45 greyscale 300 dpi
+# pages, leaves the GPU path's own memory room under the 90% budget.
+DEFAULT_RANGE_MAX_IMAGE_MB = 400
 # 0 leaves Docling's own queue_max_size (100 pages between stages). A smaller
 # queue did not lower peak memory on a scanned PDF in testing, so it is not
 # changed unless set.
 DEFAULT_QUEUE_MAX_SIZE = 0
-# Time each range of pages may take, per page in it. Converting runs at about
-# 10 s a page on 3 CPUs with OCR on every page, so this is a stall, not a slow
-# document. A limit on the whole document instead would fail every document
-# over a few hundred pages, however steadily it was converting.
-DEFAULT_SECONDS_PER_PAGE = 60
+# Time each range of pages may take, per page in it. On 3 CPUs with OCR on
+# every page, conversion took about 10 s a page for text and 31 s for pages of
+# tables, so this is a stall, not a slow document. A limit on the whole
+# document instead would fail every document over a few hundred pages,
+# however steadily it was converting.
+DEFAULT_SECONDS_PER_PAGE = 120
 # 0: no limit on the whole document beyond the per-range one.
 DEFAULT_CONVERSION_TIMEOUT_SECONDS = 0
 
@@ -57,6 +69,8 @@ DEFAULT_RECYCLE_RSS_FRACTION = 0.6
 
 _CGROUP_V2_MEMORY = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEMORY = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+_CGROUP_V2_MEMORY_STAT = "/sys/fs/cgroup/memory.stat"
+_CGROUP_V1_MEMORY_STAT = "/sys/fs/cgroup/memory/memory.stat"
 _CGROUP_V2_CPU = "/sys/fs/cgroup/cpu.max"
 _CGROUP_V1_CPU_QUOTA = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
 _CGROUP_V1_CPU_PERIOD = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
@@ -80,6 +94,30 @@ def container_memory_limit_bytes() -> Optional[int]:
     raw = _read(_CGROUP_V1_MEMORY)
     if raw is not None and int(raw) < _UNLIMITED_V1:
         return int(raw)
+    return None
+
+
+def container_memory_in_use() -> Optional[int]:
+    """Anonymous plus shared memory in the container's cgroup, or None.
+
+    What the kernel can't reclaim when the container reaches its limit, so
+    what an OOM kill depends on. RSS overstates it: it also counts mapped
+    files, such as the 0.6 GiB of shared libraries Docling's child maps, which
+    the kernel drops before it kills anything.
+    """
+    for path, keys in ((_CGROUP_V2_MEMORY_STAT, ("anon", "shmem")),
+                       (_CGROUP_V1_MEMORY_STAT, ("total_rss", "total_shmem"))):
+        raw = _read(path)
+        if raw is None:
+            continue
+        stats = {}
+        for line in raw.splitlines():
+            key, _, value = line.partition(" ")
+            stats[key] = value
+        try:
+            return sum(int(stats[key]) for key in keys)
+        except (KeyError, ValueError):
+            return None
     return None
 
 
@@ -153,12 +191,14 @@ class DoclingSettings:
     isolate: bool
     # 0: none.
     conversion_timeout_seconds: int
-    # RSS of the worker and the child together, over which the child is
-    # killed. 0 disables the watchdog: no limit could be found and none set.
+    # Memory in use (DoclingSupervisor.memory_in_use) over which the child
+    # is killed. 0 disables the watchdog: no limit could be found and none set.
     max_rss_bytes: int
-    # RSS of the child alone, over which it is replaced between documents.
+    # The child's own memory, over which it is replaced between documents.
     recycle_rss_bytes: int
     seconds_per_page: int = DEFAULT_SECONDS_PER_PAGE
+    # 0: ranges by page count only.
+    range_max_image_bytes: int = DEFAULT_RANGE_MAX_IMAGE_MB * 1_000_000
 
     @classmethod
     def from_env(cls) -> "DoclingSettings":
@@ -186,13 +226,35 @@ class DoclingSettings:
             recycle_rss_bytes=recycle,
             seconds_per_page=_env_int(
                 "DOCLING_SECONDS_PER_PAGE", DEFAULT_SECONDS_PER_PAGE),
+            range_max_image_bytes=_env_int(
+                "DOCLING_RANGE_MAX_IMAGE_MB", DEFAULT_RANGE_MAX_IMAGE_MB,
+                minimum=0) * 1_000_000,
         )
 
-    def range_size_for(self, page_count: int) -> int:
-        """Pages per Docling call for a document of ``page_count`` pages."""
-        if page_count <= self.single_pass_max_pages:
-            return max(page_count, 1)
-        return self.page_range_size
+    def plan_ranges(self, page_image_bytes: Sequence[int]) -> List[Tuple[int, int]]:
+        """The page ranges, first and last page inclusive, to convert in.
+
+        ``page_image_bytes`` has one entry per page. The whole document is one
+        range when it has at most single_pass_max_pages pages and its images
+        fit range_max_image_bytes. Otherwise each range has at most
+        page_range_size pages and ends before the page that would take its
+        images over range_max_image_bytes; a page over that on its own gets a
+        range to itself.
+        """
+        pages = len(page_image_bytes)
+        budget = self.range_max_image_bytes
+        if pages <= self.single_pass_max_pages and (
+                not budget or sum(page_image_bytes) <= budget):
+            return [(1, max(pages, 1))]
+        ranges, start, used = [], 1, 0
+        for page, cost in enumerate(page_image_bytes, start=1):
+            if page > start and (page - start >= self.page_range_size
+                                 or (budget and used + cost > budget)):
+                ranges.append((start, page - 1))
+                start, used = page, 0
+            used += cost
+        ranges.append((start, pages))
+        return ranges
 
 
 def child_environment(base: dict) -> dict:

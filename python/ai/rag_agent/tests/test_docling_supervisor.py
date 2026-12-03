@@ -12,7 +12,7 @@ import psutil
 import pytest
 
 from pdf_processing.docling_settings import DoclingSettings
-from pdf_processing.docling_supervisor import DoclingSupervisor
+from pdf_processing.docling_supervisor import DoclingSupervisor, parse_status_memory
 from pdf_processing.errors import (
     PdfConversionError,
     PdfConversionMemoryError,
@@ -37,9 +37,12 @@ def settings(**overrides):
 def make_supervisor():
     created = []
 
-    def make(**overrides):
+    def make(container_memory=None, **overrides):
+        # None: the worker's and the child's own memory, whatever cgroup the
+        # tests run in.
         sup = DoclingSupervisor(settings(**overrides),
-                                child_command=[sys.executable, FAKE_CHILD])
+                                child_command=[sys.executable, FAKE_CHILD],
+                                container_memory=container_memory)
         created.append(sup)
         return sup
 
@@ -123,6 +126,27 @@ class TestContainment:
         assert sup.convert(command("ok next"), "c.pdf") == "next"
         assert child_pid(sup) != pid
 
+    def test_in_a_container_the_cgroups_count_is_what_is_held_to_the_budget(
+            self, make_supervisor, command):
+        # The child's own 300 MiB is over the budget, but the container
+        # reports little in use: no kill.
+        sup = make_supervisor(max_rss_bytes=50 * MiB,
+                              container_memory=lambda: 10 * MiB)
+        assert sup.convert(command("keep 300"), "a.pdf") == "kept"
+        # And the other way round.
+        sup = make_supervisor(max_rss_bytes=1024 * MiB,
+                              container_memory=lambda: 2048 * MiB)
+        with pytest.raises(PdfConversionMemoryError, match="needed more than 1.0 GiB"):
+            sup.convert(command("hold 1"), "b.pdf")
+
+    def test_falls_back_to_the_processes_when_the_cgroup_cannot_be_read(
+            self, make_supervisor, command):
+        own = psutil.Process().memory_info().rss
+        sup = make_supervisor(max_rss_bytes=own + 300 * MiB,
+                              container_memory=lambda: None)
+        with pytest.raises(PdfConversionMemoryError):
+            sup.convert(command("hold 600"), "big.pdf")
+
     def test_killed_by_the_system_reads_as_out_of_memory(self, make_supervisor, command):
         sup = make_supervisor()
         with pytest.raises(PdfConversionMemoryError, match="ran out of memory"):
@@ -205,3 +229,10 @@ def test_stop_ends_the_child(make_supervisor, command):
     proc = sup._proc
     sup.stop()
     assert proc.poll() is not None
+
+
+def test_process_memory_counts_anon_and_shmem_not_mapped_files():
+    status = ("Name:\tpython\nVmRSS:\t 4000000 kB\nRssAnon:\t 3400000 kB\n"
+              "RssFile:\t  590000 kB\nRssShmem:\t   10000 kB\n")
+    assert parse_status_memory(status) == 3410000 * 1024
+    assert parse_status_memory("Name:\tkthreadd\n") is None

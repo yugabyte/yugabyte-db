@@ -158,6 +158,6 @@ def _convert_in_process(local_path: str, label: str) -> str:
     checked = preflight_pdf(local_path, PdfLimits.from_env())
     log_over_limits(label, checked.over_limits)
     return convert_pdf_in_ranges(
-        get_converter(), local_path, checked.page_count,
-        settings.range_size_for(checked.page_count),
+        get_converter(), local_path,
+        settings.plan_ranges(checked.page_image_bytes),
     )

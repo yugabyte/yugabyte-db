@@ -10,7 +10,7 @@ import gc
 import logging
 import os
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence, Tuple
 
 from pdf_processing.docling_settings import DoclingSettings
 from pdf_processing.errors import PdfConversionError
@@ -83,25 +83,26 @@ def initialize(converter) -> None:
 def convert_pdf_in_ranges(
     converter,
     path: str,
-    page_count: int,
-    page_range_size: int,
+    ranges: Sequence[Tuple[int, int]],
     on_progress: Optional[ProgressCallback] = None,
     on_range_start: Optional[RangeCallback] = None,
 ) -> str:
-    """Convert ``path`` ``page_range_size`` pages at a time and join the Markdown.
+    """Convert ``path`` one range of pages at a time and join the Markdown.
 
-    Each range's result is dropped before the next one starts, so peak memory
-    follows the range size rather than the page count. The ranges are joined
+    ``ranges`` are (first, last) pages, inclusive, covering the document in
+    order (DoclingSettings.plan_ranges). Each range's result is dropped before
+    the next one starts, so peak memory follows the largest range rather than
+    the document. The ranges are joined
     before anything is chunked: the chunker is heading-aware, and text that
     continues past a range boundary belongs to the heading before it. A
     paragraph that crosses a boundary still comes out as two, which is why
-    DoclingSettings.range_size_for converts most documents in one range.
+    DoclingSettings.plan_ranges converts most documents in one range.
     """
     from docling.datamodel.base_models import ConversionStatus
 
     parts = []
-    for start in range(1, page_count + 1, page_range_size):
-        end = min(start + page_range_size - 1, page_count)
+    page_count = ranges[-1][1]
+    for start, end in ranges:
         if on_range_start is not None:
             on_range_start(start, end)
         result = converter.convert(path, page_range=(start, end))

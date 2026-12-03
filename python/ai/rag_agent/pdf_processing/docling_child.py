@@ -9,7 +9,8 @@ Requests and their replies:
     {"op": "warmup"}
         {"event": "ok"}
     {"op": "convert", "pdf_path": p, "out_path": o}
-        {"event": "preflight", "page_count": n, "over_limits": [m, ...]}
+        {"event": "preflight", "page_count": n, "over_limits": [m, ...],
+         "image_bytes": b, "ranges": r}
         {"event": "range", "start": a, "end": b}                  before each range
         {"event": "progress", "pages_done": k, "page_count": n}   after each range
         {"event": "done", "chars": c}
@@ -87,12 +88,13 @@ def _docling_handler():
     def handle(request: Dict, reply: Reply) -> None:
         pdf_path = request["pdf_path"]
         checked = preflight_pdf(pdf_path, PdfLimits.from_env())
-        page_count = checked.page_count
-        reply({"event": "preflight", "page_count": page_count,
-               "over_limits": list(checked.over_limits)})
+        ranges = settings.plan_ranges(checked.page_image_bytes)
+        reply({"event": "preflight", "page_count": checked.page_count,
+               "over_limits": list(checked.over_limits),
+               "image_bytes": sum(checked.page_image_bytes),
+               "ranges": len(ranges)})
         markdown = convert_pdf_in_ranges(
-            converter, pdf_path, page_count,
-            settings.range_size_for(page_count),
+            converter, pdf_path, ranges,
             on_progress=lambda done, total: reply(
                 {"event": "progress", "pages_done": done, "page_count": total}),
             on_range_start=lambda start, end: reply(
