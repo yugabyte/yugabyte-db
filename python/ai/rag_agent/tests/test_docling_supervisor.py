@@ -27,8 +27,7 @@ MiB = 1 << 20
 def settings(**overrides):
     base = dict(single_pass_max_pages=100, page_range_size=25,
                 queue_max_size=0, isolate=True,
-                conversion_timeout_seconds=30, max_rss_bytes=0,
-                recycle_rss_bytes=0)
+                conversion_timeout_seconds=30, max_rss_bytes=0)
     base.update(overrides)
     return DoclingSettings(**base)
 
@@ -206,20 +205,53 @@ class TestContainment:
         assert child_pid(sup) != pid
 
 
-class TestRecycle:
+class TestFreshChild:
+    """Before a document, a used child is replaced if the document's largest
+    range is not expected to fit beside the memory in use now."""
 
-    def test_replaced_after_a_document_that_leaves_it_large(
+    def used(self, make_supervisor, in_use=3 << 30, budget=5 << 30):
+        return make_supervisor(max_rss_bytes=budget,
+                               container_memory=lambda: in_use)
+
+    def test_replaced_before_a_document_that_would_not_fit(
             self, make_supervisor, command):
-        sup = make_supervisor(recycle_rss_bytes=200 * MiB)
-        assert sup.convert(command("keep 300"), "a.pdf") == "kept"
-        assert sup._proc is None  # stopped; the next convert starts a new one
-        assert sup.convert(command("ok next"), "b.pdf") == "next"
-
-    def test_kept_while_under_the_threshold(self, make_supervisor, command):
-        sup = make_supervisor(recycle_rss_bytes=2048 * MiB)
+        # 3 GiB in use, and 1 GB + 2 x 800 MB expected: over 5 GiB.
+        sup = self.used(make_supervisor)
         sup.convert(command("ok a"), "a.pdf")
         pid = child_pid(sup)
-        sup.convert(command("ok b"), "b.pdf")
+        assert sup.convert(command("heavy 800 b"), "b.pdf") == "b"
+        assert child_pid(sup) != pid
+
+    def test_kept_for_a_document_that_fits(self, make_supervisor, command):
+        # 3 GiB in use, and 1 GB + 2 x 100 MB expected: under 5 GiB.
+        sup = self.used(make_supervisor)
+        sup.convert(command("heavy 800 a"), "a.pdf")
+        pid = child_pid(sup)
+        assert sup.convert(command("heavy 100 b"), "b.pdf") == "b"
+        assert sup.convert(command("ok c"), "c.pdf") == "c"
+        assert child_pid(sup) == pid
+
+    def test_a_fresh_child_is_not_replaced(self, make_supervisor, command):
+        sup = self.used(make_supervisor)
+        sup.warmup()
+        pid = child_pid(sup)
+        assert sup.convert(command("heavy 800 a"), "a.pdf") == "a"
+        assert child_pid(sup) == pid
+
+    def test_replaced_once_even_if_the_fresh_child_would_not_fit(
+            self, make_supervisor, command):
+        # The fresh child is not replaced again; the watchdog decides.
+        sup = self.used(make_supervisor, in_use=4 << 30)
+        sup.convert(command("ok a"), "a.pdf")
+        pid = child_pid(sup)
+        assert sup.convert(command("heavy 2000 b"), "b.pdf") == "b"
+        assert child_pid(sup) != pid
+
+    def test_never_replaced_without_a_budget(self, make_supervisor, command):
+        sup = self.used(make_supervisor, budget=0)
+        sup.convert(command("ok a"), "a.pdf")
+        pid = child_pid(sup)
+        sup.convert(command("heavy 5000 b"), "b.pdf")
         assert child_pid(sup) == pid
 
 

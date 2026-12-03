@@ -5,6 +5,7 @@ supervisor tests exercise a real process: its memory, its exit and its pipe.
 The file at pdf_path holds one command:
 
     ok <text>          reply with <text> as the Markdown, after 3 one-page ranges
+    heavy <MB> <text>  the same, for a document whose largest range has <MB> of images
     slow <seconds>     the same, taking <seconds> over each range
     stall              start range 2 and never finish it
     hold <MiB>         allocate and keep <MiB>, then wait to be killed
@@ -37,7 +38,13 @@ def _allocate(mib: int) -> None:
 def handle(request, reply):
     with open(request["pdf_path"]) as fh:
         command, _, arg = fh.read().strip().partition(" ")
-    reply({"event": "preflight", "page_count": 3})
+    range_image_bytes = 0
+    if command == "heavy":
+        mb, _, arg = arg.partition(" ")
+        range_image_bytes = int(mb) * 1_000_000
+        command = "ok"
+    reply({"event": "preflight", "page_count": 3,
+           "range_image_bytes": range_image_bytes})
     if command == "slow":
         time.sleep(float(arg))  # opening the PDF counts against preflight, not a range
     reply({"event": "range", "start": 1, "end": 1})

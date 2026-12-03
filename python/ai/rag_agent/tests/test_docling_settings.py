@@ -71,28 +71,21 @@ class TestContainerLimits:
 class TestDoclingSettings:
 
     def test_budgets_default_to_shares_of_the_container_limit(self, cgroup, monkeypatch):
-        for var in ("DOCLING_MAX_RSS_BYTES", "DOCLING_RECYCLE_RSS_BYTES"):
-            monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv("DOCLING_MAX_RSS_BYTES", raising=False)
         cgroup["_CGROUP_V2_MEMORY"].write_text(str(8 << 30))
-        s = ds.DoclingSettings.from_env()
-        assert s.max_rss_bytes == int(0.9 * (8 << 30))
-        assert s.recycle_rss_bytes == int(0.6 * (8 << 30))
+        assert ds.DoclingSettings.from_env().max_rss_bytes == int(0.9 * (8 << 30))
 
     def test_no_container_limit_means_no_watchdog(self, cgroup, monkeypatch):
         monkeypatch.delenv("DOCLING_MAX_RSS_BYTES", raising=False)
-        monkeypatch.delenv("DOCLING_RECYCLE_RSS_BYTES", raising=False)
-        s = ds.DoclingSettings.from_env()
-        assert s.max_rss_bytes == 0 and s.recycle_rss_bytes == 0
+        assert ds.DoclingSettings.from_env().max_rss_bytes == 0
 
     def test_explicit_values_win(self, cgroup, monkeypatch):
         cgroup["_CGROUP_V2_MEMORY"].write_text(str(8 << 30))
         monkeypatch.setenv("DOCLING_MAX_RSS_BYTES", "1000")
-        monkeypatch.setenv("DOCLING_RECYCLE_RSS_BYTES", "500")
         monkeypatch.setenv("DOCLING_PAGE_RANGE_SIZE", "10")
         monkeypatch.setenv("DOCLING_ISOLATION", "false")
         s = ds.DoclingSettings.from_env()
-        assert (s.max_rss_bytes, s.recycle_rss_bytes, s.page_range_size,
-                s.isolate) == (1000, 500, 10, False)
+        assert (s.max_rss_bytes, s.page_range_size, s.isolate) == (1000, 10, False)
 
     def test_bad_values_fall_back_to_defaults(self, cgroup, monkeypatch):
         monkeypatch.setenv("DOCLING_PAGE_RANGE_SIZE", "lots")
@@ -138,7 +131,7 @@ class TestPlanRanges:
         return ds.DoclingSettings(
             single_pass_max_pages=single_pass_max_pages,
             page_range_size=page_range_size, queue_max_size=0, isolate=True,
-            conversion_timeout_seconds=0, max_rss_bytes=0, recycle_rss_bytes=0,
+            conversion_timeout_seconds=0, max_rss_bytes=0,
             range_max_image_bytes=range_max_image_mb * MB)
 
     def test_a_text_document_up_to_the_threshold_is_one_call(self):
@@ -192,6 +185,19 @@ class TestPlanRanges:
         assert s.plan_ranges([60 * MB] * 3) == [(1, 1), (2, 2), (3, 3)]
         monkeypatch.delenv("DOCLING_RANGE_MAX_IMAGE_MB")
         assert ds.DoclingSettings.from_env().range_max_image_bytes == 400 * MB
+
+
+class TestExpectedGrowth:
+
+    def test_largest_range_by_what_its_images_decode_to(self):
+        sizes = [10 * MB, 300 * MB, 50 * MB, 0, 200 * MB]
+        assert ds.DoclingSettings.largest_range_image_bytes(
+            [(1, 2), (3, 4), (5, 5)], sizes) == 310 * MB
+        assert ds.DoclingSettings.largest_range_image_bytes([(1, 1)], [0]) == 0
+
+    def test_a_base_for_the_pages_plus_twice_the_images(self):
+        assert ds.DoclingSettings.expected_growth_bytes(0) == 1000 * MB
+        assert ds.DoclingSettings.expected_growth_bytes(400 * MB) == 1800 * MB
 
 
 class TestChildEnvironment:

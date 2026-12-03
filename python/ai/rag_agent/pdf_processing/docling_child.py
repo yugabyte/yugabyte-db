@@ -10,7 +10,8 @@ Requests and their replies:
         {"event": "ok"}
     {"op": "convert", "pdf_path": p, "out_path": o}
         {"event": "preflight", "page_count": n, "over_limits": [m, ...],
-         "image_bytes": b, "ranges": r}
+         "image_bytes": b, "ranges": r, "range_image_bytes": l}
+            l: what the images of the largest range decode to
         {"event": "range", "start": a, "end": b}                  before each range
         {"event": "progress", "pages_done": k, "page_count": n}   after each range
         {"event": "done", "chars": c}
@@ -92,7 +93,9 @@ def _docling_handler():
         reply({"event": "preflight", "page_count": checked.page_count,
                "over_limits": list(checked.over_limits),
                "image_bytes": sum(checked.page_image_bytes),
-               "ranges": len(ranges)})
+               "ranges": len(ranges),
+               "range_image_bytes": settings.largest_range_image_bytes(
+                   ranges, checked.page_image_bytes)})
         markdown = convert_pdf_in_ranges(
             converter, pdf_path, ranges,
             on_progress=lambda done, total: reply(
