@@ -110,7 +110,7 @@ export const CreateUniverse: FC = () => {
     const primaryCluster = getPrimaryCluster(universeConfigureTemplate);
     const primaryUserIntent = {
       ...primaryCluster?.userIntent,
-      ...getUserIntent({ formData: primaryData }, ClusterType.PRIMARY, featureFlags)
+      ...getUserIntent({ formData: primaryData }, ClusterType.PRIMARY, featureFlags, true)
     };
 
     const isK8sUniverse = get(primaryData, PROVIDER_FIELD).code === CloudType.kubernetes;
@@ -160,7 +160,8 @@ export const CreateUniverse: FC = () => {
             formData: { ...asyncData, ...getPrimaryInheritedValues(primaryData) } //copy primary field values (inherited fields) to RR during fresh Universe+RR creation
           },
           ClusterType.ASYNC,
-          featureFlags
+          featureFlags,
+          true
         )
       };
       configurePayload.clusters?.push({

@@ -10,6 +10,7 @@ import { createErrorMessage, getAsyncCluster, getUserIntent } from '../../../uti
 import {
   Placement,
   Cluster,
+  ClusterModes,
   ClusterType,
   UniverseFormData,
   PlacementRegion,
@@ -200,7 +201,12 @@ export const useNodePlacements = (featureFlags: Record<string, any>) => {
   let payload: any = {};
   const userIntent = {
     ...cluster?.userIntent,
-    ...getUserIntent({ formData: getValues() }, clusterType, featureFlags)
+    ...getUserIntent(
+      { formData: getValues() },
+      clusterType,
+      featureFlags,
+      mode === ClusterModes.CREATE
+    )
   };
 
   if (universeConfigureTemplate) {

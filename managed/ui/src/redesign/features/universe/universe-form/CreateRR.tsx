@@ -64,7 +64,7 @@ export const CreateReadReplica: FC<CreateReadReplicaProps> = ({ uuid }) => {
 
     const userIntent = {
       ...ayncCluster?.userIntent,
-      ...getUserIntent({ formData }, ClusterType.ASYNC, featureFlags)
+      ...getUserIntent({ formData }, ClusterType.ASYNC, featureFlags, true)
     };
     const ASYNC_CLUSTER = {
       userIntent: userIntent,
