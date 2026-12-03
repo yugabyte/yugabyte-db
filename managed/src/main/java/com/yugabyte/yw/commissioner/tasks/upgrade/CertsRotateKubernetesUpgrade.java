@@ -25,6 +25,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
+import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Collections;
@@ -129,12 +130,23 @@ public class CertsRotateKubernetesUpgrade extends KubernetesUpgradeTaskBase {
         && taskParams().rootCA.equals(universe.getUniverseDetails().rootCA);
   }
 
+  // A retry after MultiCert must reuse the universe's bundle, not copy it: MultiCertReverse gives
+  // only that record the new CA's key, and Reset deletes only that record.
+  private UUID getOrCreateTemporaryRootCA(Universe universe) {
+    UUID currentRootCA = universe.getUniverseDetails().rootCA;
+    CertificateInfo current = currentRootCA == null ? null : CertificateInfo.get(currentRootCA);
+    if (current != null && CertificateInfo.isTemporary(current)) {
+      return currentRootCA;
+    }
+    return CertificateHelper.getTemporaryRootCAUUID(universe);
+  }
+
   private void createRootCertRotationTask(Universe universe) {
     // A retry after Reset is already on the requested CA, we can skip steps 1 to 3
     if (!isOnRequestedRootCA(universe)) {
       // Step 1: Create temporary multi-cert with old cert first, new cert later
       // This ensures node certs are still generated with old rootCA
-      UUID temporaryRootCAUUID = CertificateHelper.getTemporaryRootCAUUID(universe);
+      UUID temporaryRootCAUUID = getOrCreateTemporaryRootCA(universe);
       createUniverseUpdateRootCertTask(UpdateRootCertAction.MultiCert, temporaryRootCAUUID);
 
       // Step 1a: Update pods with temporary multi-cert

@@ -18,6 +18,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Date;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.ToIntFunction;
@@ -170,8 +171,9 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
     return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
   }
 
+  // All rows: the certificate list hides temporary bundles.
   private int certificateCount() {
-    return CertificateInfo.getAll(defaultCustomer.getUuid()).size();
+    return CertificateInfo.getAll().size();
   }
 
   // Abort right after Reset, before the final roll. The universe is already on the new CA, which
@@ -214,18 +216,34 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
     assertEquals(newRootCA, universe().getUniverseDetails().getClientRootCA());
   }
 
-  // Before Reset the universe is on the temporary bundle, so the retry runs every step again.
+  // Abort before MultiCertReverse, which gives the temporary bundle the new CA's key. The retry
+  // runs every step again, on that same bundle.
   @Test
-  public void testRetryBeforeResetRunsEveryStep() throws Exception {
+  public void testRetryBeforeResetReusesTheTemporaryBundle() throws Exception {
     enableTls(false /* clientToNode */);
+    int certificates = certificateCount();
     UUID taskUuid =
         rotateAndAbort(
             rotationParams(false /* clientToNode */),
             uuid -> positionsOf(uuid, TaskType.UniverseUpdateRootCert).get(1));
+    UUID bundle = universe().getUniverseDetails().rootCA;
 
     TaskInfo retry = retry(taskUuid);
 
-    assertEquals(3, positionsOf(retry.getUuid(), TaskType.UniverseUpdateRootCert).size());
+    List<Integer> rootCertUpdates = positionsOf(retry.getUuid(), TaskType.UniverseUpdateRootCert);
+    assertEquals(3, rootCertUpdates.size());
+    int reset = rootCertUpdates.get(2);
+    List<String> rollRootCAs =
+        retry.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor)
+            .filter(t -> t.getPosition() < reset)
+            .map(t -> t.getTaskParams().path("rootCA").asText(null))
+            .filter(Objects::nonNull)
+            .distinct()
+            .collect(Collectors.toList());
+    assertEquals(List.of(bundle.toString()), rollRootCAs);
+    // Reset deleted the bundle, and no copy of it is left.
+    assertEquals(certificates, certificateCount());
     assertEquals(newRootCA, universe().getUniverseDetails().rootCA);
   }
 }
