@@ -126,13 +126,13 @@ Focus on differences in the actual `+`/`-` lines within hunks.
 For each difference found, classify it as:
 
 1. **From an additional referenced change** — changes that match a change mentioned in the description (e.g., D51357 or #34567). These are expected.
-2. **Explained in the description** — an entry in the `## Merge conflicts` comment, or a sentence in the description that describes and justifies the difference (e.g., "removed function X because it doesn't exist on 2024.1", "adapted call to use older API"). These are expected and do not need to be flagged, unless the resolution looks logically wrong.
+2. **Explained in the description** — an entry in the documented conflict resolutions from Step 2, item 3, or a sentence in the description that describes and justifies the difference (e.g., "removed function X because it doesn't exist on 2024.1", "adapted call to use older API"). These are expected and do not need to be flagged, unless the resolution looks logically wrong.
 3. **Conflict resolution** — changes that look like manual conflict resolution during cherry-pick/backport but are not documented. Flag for review.
-4. **Unexplained difference** — changes that don't match any referenced change, aren't explained in the description or the `## Merge conflicts` comment, and don't look like conflict resolution. Flag as potentially problematic.
+4. **Unexplained difference** — changes that don't match any referenced change, aren't explained in the description or the documented conflict resolutions, and don't look like conflict resolution. Flag as potentially problematic.
 
 ### Step 5: Trace unexplained differences back to their origin on master
 
-Skip this step for differences that are already classified as "explained in the description" — those do not need origin tracing.
+Skip this step for differences that are already classified as "explained in the description" (category 2) — those do not need origin tracing.
 
 When the backport contains added code that is NOT in the original diff, NOT from any referenced additional change, and NOT explained in the description, it was most likely pulled in accidentally during the cherry-pick. This happens when the original commit on master has trailing context (functions defined nearby in the same file) that doesn't exist on the target release branch. Git's conflict resolution during cherry-pick can drag in these unrelated functions.
 

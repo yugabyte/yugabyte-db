@@ -117,9 +117,9 @@ Comment on the PR of every branch where you ran `git cherry-pick --continue` (vs
 
 Post the notes as a PR comment, not in the PR body: the body becomes the commit message on merge, and conflict notes are of no use to a reader of the release branch's history.
 
-A chained branch lists every cherry-pick step, starting with the one onto this branch and ending with the one from `master`; a step that applied cleanly gets `No conflicts.` Copy the earlier steps from the comments on the earlier branches' PRs.
+A chained branch lists every cherry-pick step, starting with the one onto this branch and ending with the one from `master`; a step that applied cleanly gets `No conflicts.` Take every step from the entries you recorded in Step 2, item 3, not from the earlier PRs: a first branch that applied cleanly gets no comment of its own.
 
-Write the comment to `/tmp/claude/pr-conflicts-<pr-number>.md`, starting with a `## Merge conflicts` heading. For example, a 2024.2 PR chained cleanly from the 2025.2 backport, which needed resolution:
+Write the comment to `/tmp/claude/pr-conflicts-<pr-number>.md`, starting with a `## Merge conflicts` heading and ending with the agent signature from `src/AGENTS.md`. For example, a 2024.2 PR chained cleanly from the 2025.2 backport, which needed resolution:
 
 ```
 ## Merge conflicts
@@ -130,6 +130,9 @@ No conflicts.
 ### master --> 2025.2
 - `src/yb/master/catalog_manager.cc:1843` — [missing-prerequisite] dropped the `epoch` argument, which 2025.2's `AddTask` signature lacks
 - `src/yb/master/catalog_manager.h:412` — [adjacent-lines] placed the new method after 2025.2's extra private method
+
+---
+_automated · Claude Code (<model>)_
 ```
 
 Then post it through the REST API:
@@ -138,7 +141,17 @@ Then post it through the REST API:
 gh api /repos/yugabyte/yugabyte-db/issues/<pr-number>/comments -F body=@/tmp/claude/pr-conflicts-<pr-number>.md
 ```
 
-If the resolution changes later, edit that comment (`gh api -X PATCH /repos/yugabyte/yugabyte-db/issues/comments/<comment-id> -F body=@<file>`) rather than posting a second one, so the PR has a single `## Merge conflicts` comment.
+If the resolution changes later, edit that comment rather than posting a second one, so the PR has a single `## Merge conflicts` comment:
+
+```
+id=$(gh api /repos/yugabyte/yugabyte-db/issues/<pr-number>/comments --paginate \
+  -q '.[] | select(.body | startswith("## Merge conflicts")) | .id')
+gh api -X PATCH /repos/yugabyte/yugabyte-db/issues/comments/$id -F body=@/tmp/claude/pr-conflicts-<pr-number>.md
+```
+
+A PR opened before this convention may have the notes in a `## Merge conflicts` section of its body instead: remove that section from the body and post the comment.
+
+The script copies the original's summary and test plan into the PR body verbatim. Most resolutions (a different argument list, a moved flag) leave them accurate. When a resolution makes them wrong for this branch, such as a behavior, flag or test that differs or is absent here, correct the body too: it becomes the commit message on the release branch. The script builds every PR body from the original commit, so repeat the correction on each branch chained from this one. Fetch it with `gh pr view <pr-number> -R yugabyte/yugabyte-db --json body -q .body`, edit it, and push it with `jq -Rs '{body: .}' < <file> | gh api -X PATCH /repos/yugabyte/yugabyte-db/pulls/<pr-number> --input -`. **Do not use `gh pr edit --body-file`**: it fails on this repo with `GraphQL: Projects (classic) is being deprecated`.
 
 ### Step 5: Report back to the user
 
