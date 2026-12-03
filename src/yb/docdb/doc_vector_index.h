@@ -295,6 +295,10 @@ class DocVectorIndex {
   // See VectorLSM::SetInsertsWaitForFreeTasks.
   virtual void SetInsertsWaitForFreeTasks(bool value) = 0;
 
+  // See VectorLSM::StartFlushDrain and VectorLSM::FlushDrained.
+  virtual void StartFlushDrain() = 0;
+  virtual bool FlushDrained() = 0;
+
   virtual bool TEST_HasBackgroundInserts() const = 0;
   virtual size_t TEST_NextManifestFileNo() const = 0;
 

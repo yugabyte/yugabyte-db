@@ -233,6 +233,13 @@ class VectorLSM {
   // advances are not waited, so continuous ingest cannot stall this.
   Status WaitForFlush();
 
+  // The non-blocking counterpart of Flush(false) followed by WaitForFlush, for an operation that
+  // flushes the index under the Raft lock and can be postponed instead: StartFlushDrain starts the
+  // flush, and FlushDrained returns whether the inserts allocated before it are done and every
+  // flushed chunk is saved. Does not block.
+  void StartFlushDrain();
+  bool FlushDrained();
+
   // Vector LSM starts with background compactions disabled, they must be enabled explicitly
   // to prevent running compactions too early when some infrastructure is still initializing.
   void EnableAutoCompactions();

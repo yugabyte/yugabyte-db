@@ -65,8 +65,9 @@ DEFINE_RUNTIME_uint64(vector_index_max_insert_tasks, 1000,
 
 DEFINE_RUNTIME_uint32(vector_index_insert_tasks_soft_limit_percentage, 50,
     "Percentage of vector_index_max_insert_tasks at which the tablet leader rejects new YSQL "
-    "writes that can insert into a vector index, with a retryable error, until the insert tasks "
-    "of writes to the index drop below it. It does not limit what followers queue, nor the "
+    "writes that can insert into a vector index, and the xCluster writes to its tablet, with a "
+    "retryable error, until the insert tasks of writes to the index drop below it. It does not "
+    "limit what followers queue, nor the "
     "applies of transactions admitted before the limit was reached. 0 disables the rejection.");
 DEFINE_validator(vector_index_insert_tasks_soft_limit_percentage, FLAG_RANGE_VALIDATOR(0, 100));
 
@@ -814,9 +815,7 @@ class VectorLSMInsertRegistry : public VectorLSMInsertRegistryBase<Vector, Dista
   // the epoch is advanced are not waited for, so a continuous ingest cannot stall WaitForFlush.
   void AdvanceEpochAndWait() EXCLUDES(mutex_) {
     UniqueLock lock(mutex_);
-    tasks_in_older_epochs_ += tasks_in_current_epoch_;
-    tasks_in_current_epoch_ = 0;
-    ++allocate_epoch_;
+    AdvanceEpochUnlocked();
     while (tasks_in_older_epochs_ != 0) {
       if (allocated_tasks_cond_.wait_for(GetLockForCondition(lock), 1s) ==
               std::cv_status::timeout) {
@@ -826,6 +825,17 @@ class VectorLSMInsertRegistry : public VectorLSMInsertRegistryBase<Vector, Dista
             << allocated_tasks_ << " allocated";
       }
     }
+  }
+
+  // Makes HasTasksInOlderEpochs cover the tasks allocated so far, without waiting for them.
+  void AdvanceEpoch() EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    AdvanceEpochUnlocked();
+  }
+
+  bool HasTasksInOlderEpochs() EXCLUDES(mutex_) {
+    SharedLock lock(mutex_);
+    return tasks_in_older_epochs_ != 0;
   }
 
   void DoTaskDoneUnlocked(InsertTask* task) override REQUIRES(mutex_) {
@@ -870,6 +880,12 @@ class VectorLSMInsertRegistry : public VectorLSMInsertRegistryBase<Vector, Dista
   uint64_t allocate_epoch_ GUARDED_BY(mutex_) = 0;
   size_t tasks_in_current_epoch_ GUARDED_BY(mutex_) = 0;
   size_t tasks_in_older_epochs_ GUARDED_BY(mutex_) = 0;
+  void AdvanceEpochUnlocked() REQUIRES(mutex_) {
+    tasks_in_older_epochs_ += tasks_in_current_epoch_;
+    tasks_in_current_epoch_ = 0;
+    ++allocate_epoch_;
+  }
+
   size_t waiting_inserts_tasks_ GUARDED_BY(mutex_) = 0;
   // Changed under mutex_. NumWriteTasks reads it without the lock.
   std::atomic<size_t> write_tasks_{0};
@@ -2966,6 +2982,24 @@ void VectorLSM<Vector, DistanceResult>::WaitForUpdatesQueueEmpty() {
           << std::max(updates_queue_.size(), pending_save_tasks_);
     }
   }
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::StartFlushDrain() {
+  // A failure is left to the flush of the operation itself, which reports it.
+  WARN_NOT_OK(Flush(/* wait= */ false), LogPrefix() + "Start flush drain");
+  if (insert_registry_) {
+    insert_registry_->AdvanceEpoch();
+  }
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+bool VectorLSM<Vector, DistanceResult>::FlushDrained() {
+  if (insert_registry_ && insert_registry_->HasTasksInOlderEpochs()) {
+    return false;
+  }
+  std::lock_guard lock(mutex_);
+  return FlushesRetiredUnlocked();
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>

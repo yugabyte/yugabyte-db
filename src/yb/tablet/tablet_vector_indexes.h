@@ -149,6 +149,12 @@ class TabletVectorIndexes :
   // wait. Indexes opened later, e.g. after a restore, never make inserts wait.
   void FinishBootstrap() EXCLUDES(vector_indexes_mutex_);
 
+  // For an operation that flushes the vector indexes under the Raft lock, e.g. a snapshot or a
+  // split, postponed on a follower until the flush has nothing left to wait for. On the first call,
+  // with *drain_started false, starts flushing the indexes. Returns whether the inserts queued
+  // before that are done and the flushed chunks saved. Does not block.
+  bool FlushDrained(bool* drain_started) EXCLUDES(vector_indexes_mutex_);
+
   // Earliest backfill time of the active vector indexes not done backfilling, or kMax: each
   // backfill reads at that time until done, so its history must not be garbage collected.
   HybridTime AllowedHistoryCutoff() const EXCLUDES(vector_indexes_mutex_);
