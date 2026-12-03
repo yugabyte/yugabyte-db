@@ -2775,10 +2775,6 @@ lreplace:
 		*yb_cols_marked_for_update = YbFetchColumnsMarkedForUpdate(context,
 																   resultRelInfo);
 
-		/*
-		 * YB_TODO_PG19MERGE: PG commit 7fee7871b4302e916577df130344060d0f9b8004
-		 * split ri_NumGeneratedNeeded into ...I/...U.
-		 */
 		if (resultRelInfo->ri_NumGeneratedNeededU > 0)
 		{
 			/*
@@ -5550,6 +5546,19 @@ ExecModifyTable(PlanState *pstate)
 					}
 					slot = ExecGetUpdateNewTuple(resultRelInfo, context.planSlot,
 												 oldSlot);
+				}
+				else
+				{
+					/*
+					 * No old row is read when yb_skip_fetch_target_tuple is
+					 * true, so yb_single_row_update_or_delete_path rejects
+					 * an UPDATE whose RETURNING reads OLD.
+					 */
+					if (resultRelInfo->ri_projectReturning &&
+						(resultRelInfo->ri_projectReturning->pi_state.flags &
+						 EEO_FLAG_HAS_OLD))
+						elog(ERROR, "single-row UPDATE cannot return OLD values");
+					oldSlot = NULL;
 				}
 
 				/* Now apply the update. */
