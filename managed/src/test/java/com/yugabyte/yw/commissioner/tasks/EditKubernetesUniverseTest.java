@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -103,6 +104,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -1977,9 +1979,11 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   /**
    * Expands the single-AZ universe from 3 to 5 tservers, aborts the edit just before
    * MarkRollbackUnsafe (after the new pods were recorded), and rolls it back. The master leader
-   * reports no tablets on the drained tservers, so they are safe to delete.
+   * reports no tablets on the drained tservers, so they are safe to delete. {@code beforeRollback}
+   * gets the universe with all five tservers, after the edit failed.
    */
-  private TaskInfo rollBackExpandWithRecordedNewPods() throws InterruptedException {
+  private TaskInfo rollBackExpandWithRecordedNewPods(Consumer<Universe> beforeRollback)
+      throws Exception {
     setupUniverseSingleAZ(/* Create Masters */ true);
     enableManualEditRollback();
     Universe universe = defaultUniverse;
@@ -2022,6 +2026,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     assertEquals(5, universe.getTServers().size());
     assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
+    beforeRollback.accept(universe);
 
     when(mockKubernetesManager.getPodInfos(any(), any(), any()))
         .thenReturn(rollbackPods(tserversBefore));
@@ -2041,8 +2046,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
   @Test
   public void testRollbackEditKubernetesUniverseDrainsAddedTserversBeforeRemovingThem()
-      throws InterruptedException {
-    TaskInfo rollbackInfo = rollBackExpandWithRecordedNewPods();
+      throws Exception {
+    TaskInfo rollbackInfo = rollBackExpandWithRecordedNewPods(universe -> {});
     int tserversBefore =
         defaultUniverse.getUniverseDetails().getPrimaryCluster().userIntent.numNodes;
     // The added tservers are blacklisted and drained before the scale-down, then unblacklisted.
@@ -2073,6 +2078,55 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     assertTrue("unblacklist after the wait", unblacklistIdx > waitIdx);
     JsonNode blacklisted = subTasks.get(blacklistIdx).getTaskParams().get("addNodes");
     assertEquals(5 - tserversBefore, blacklisted.size());
+  }
+
+  @Test
+  public void testRollbackEditKubernetesUniverseRemovesAddedTserversFromMaster() throws Exception {
+    factory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.ybEditRemoveDeadTservers.getKey(), "true");
+    Set<String> allTservers = new HashSet<>();
+    TaskInfo rollbackInfo =
+        rollBackExpandWithRecordedNewPods(
+            universe -> {
+              List<ServerInfo> registered = new ArrayList<>();
+              for (NodeDetails node : universe.getTServers()) {
+                allTservers.add(node.getNodeName());
+                registered.add(
+                    new ServerInfo(
+                        "ts-" + node.getNodeName(), node.cloudInfo.private_ip, 9100, false, ""));
+              }
+              ListTabletServersResponse listResponse = mock(ListTabletServersResponse.class);
+              when(listResponse.getTabletServersList()).thenReturn(registered);
+              try {
+                when(mockClient.listTabletServers()).thenReturn(listResponse);
+                when(mockClient.removeTabletServer(anyString()))
+                    .thenReturn(new RemoveTabletServerResponse(0, ""));
+              } catch (Exception e) {
+                throw new RuntimeException(e);
+              }
+            });
+    Set<String> survivors =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getTServers().stream()
+            .map(NodeDetails::getNodeName)
+            .collect(Collectors.toSet());
+    Set<String> added = new HashSet<>(allTservers);
+    added.removeAll(survivors);
+    assertEquals(2, added.size());
+
+    List<TaskType> types =
+        rollbackInfo.getSubTasks().stream()
+            .sorted(Comparator.comparing(TaskInfo::getPosition))
+            .map(TaskInfo::getTaskType)
+            .collect(Collectors.toList());
+    int removeIdx = types.indexOf(TaskType.RemoveTabletServers);
+    assertTrue(removeIdx > types.lastIndexOf(TaskType.WaitForDuration));
+    assertEquals(removeIdx + 1, types.lastIndexOf(TaskType.ModifyBlackList));
+    ArgumentCaptor<String> removed = ArgumentCaptor.forClass(String.class);
+    verify(mockClient, times(2)).removeTabletServer(removed.capture());
+    assertEquals(
+        added.stream().map(name -> "ts-" + name).collect(Collectors.toSet()),
+        new HashSet<>(removed.getAllValues()));
   }
 
   private static String describeFailure(TaskInfo taskInfo) {
