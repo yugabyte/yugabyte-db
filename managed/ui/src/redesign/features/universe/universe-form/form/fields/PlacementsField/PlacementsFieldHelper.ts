@@ -6,7 +6,12 @@ import { useWatch, useFormContext } from 'react-hook-form';
 import { toast } from 'react-toastify';
 import { api, QUERY_KEY } from '../../../utils/api';
 import { UniverseFormContext } from '../../../UniverseFormContainer';
-import { createErrorMessage, getAsyncCluster, getUserIntent } from '../../../utils/helpers';
+import {
+  createErrorMessage,
+  getAsyncCluster,
+  getUserIntent,
+  withPrimaryTlsSettings
+} from '../../../utils/helpers';
 import {
   Placement,
   Cluster,
@@ -151,7 +156,7 @@ export const useNodePlacements = (featureFlags: Record<string, any>) => {
   const [regionsChanged, setRegionsChanged] = useState(false);
   const { setValue, getValues } = useFormContext<UniverseFormData>();
   const [
-    { universeConfigureTemplate, clusterType, mode, newUniverse },
+    { universeConfigureTemplate, clusterType, mode },
     { setUniverseConfigureTemplate, setUniverseResourceTemplate, setConfigureError }
   ]: any = useContext(UniverseFormContext);
 
@@ -199,17 +204,25 @@ export const useNodePlacements = (featureFlags: Record<string, any>) => {
   });
 
   let payload: any = {};
-  const userIntent = {
+  const formUserIntent = {
     ...cluster?.userIntent,
     ...getUserIntent(
       { formData: getValues() },
       clusterType,
       featureFlags,
-      // Derive TLS like the create submit does: for a new universe's primary and its RR tab
-      // (CreateUniverse). Add Read Replica to an existing universe (!newUniverse) sends its values.
-      mode === ClusterModes.CREATE && (clusterType === ClusterType.PRIMARY || !!newUniverse)
+      // Only a new primary derives TLS from its form; edits send the loaded values.
+      mode === ClusterModes.CREATE && clusterType === ClusterType.PRIMARY
     )
   };
+  // An RR always takes the primary's TLS flags, as the create submit does: the configured primary
+  // on a fresh Create Universe + RR, the stored one when adding or editing an RR.
+  const userIntent =
+    clusterType === ClusterType.ASYNC
+      ? withPrimaryTlsSettings(
+          formUserIntent,
+          getPrimaryCluster(universeConfigureTemplate)?.userIntent
+        )
+      : formUserIntent;
 
   if (universeConfigureTemplate) {
     payload = { ...universeConfigureTemplate };

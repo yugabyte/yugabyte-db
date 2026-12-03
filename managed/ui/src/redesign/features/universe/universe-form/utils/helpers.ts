@@ -79,6 +79,20 @@ export const getPrimaryFormData = (universeData: UniverseDetails, providerConfig
 export const getAsyncFormData = (universeData: UniverseDetails, providerConfig?: YBProvider) =>
   getFormData(universeData, ClusterType.ASYNC, providerConfig);
 
+// A read replica's TLS must match the primary's (the backend rejects a mismatch), so the RR intent
+// takes both flags from the primary intent instead of deriving them from the RR form (PLAT-24292).
+export const withPrimaryTlsSettings = <T extends Partial<UserIntent>>(
+  asyncIntent: T,
+  primaryIntent?: Partial<UserIntent> | null
+): T =>
+  primaryIntent
+    ? {
+        ...asyncIntent,
+        enableNodeToNodeEncrypt: primaryIntent.enableNodeToNodeEncrypt,
+        enableClientToNodeEncrypt: primaryIntent.enableClientToNodeEncrypt
+      }
+    : asyncIntent;
+
 //returns fields needs to be copied from Primary to Async in Create+RR flow
 export const getPrimaryInheritedValues = (formData: UniverseFormData) =>
   _.pick(formData, INHERITED_FIELDS_FROM_PRIMARY);

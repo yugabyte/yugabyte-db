@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getFormData, getUserIntent } from './helpers';
+import { getFormData, getUserIntent, withPrimaryTlsSettings } from './helpers';
 import {
   CloudType,
   ClusterType,
@@ -156,5 +156,31 @@ describe('getUserIntent client-to-node encryption', () => {
       getUserIntent({ formData }, ClusterType.PRIMARY, FEATURE_FLAGS, true)
         .enableClientToNodeEncrypt
     ).toBe(true);
+  });
+});
+
+describe('withPrimaryTlsSettings', () => {
+  it('gives a read replica the primary TLS flags', () => {
+    const rrIntent = {
+      universeName: 'rr',
+      enableNodeToNodeEncrypt: true,
+      enableClientToNodeEncrypt: true
+    };
+
+    expect(
+      withPrimaryTlsSettings(rrIntent, {
+        enableNodeToNodeEncrypt: true,
+        enableClientToNodeEncrypt: false
+      })
+    ).toEqual({
+      universeName: 'rr',
+      enableNodeToNodeEncrypt: true,
+      enableClientToNodeEncrypt: false
+    });
+  });
+
+  it('keeps the read replica intent when there is no primary', () => {
+    const rrIntent = { enableNodeToNodeEncrypt: false, enableClientToNodeEncrypt: true };
+    expect(withPrimaryTlsSettings(rrIntent, undefined)).toBe(rrIntent);
   });
 });
