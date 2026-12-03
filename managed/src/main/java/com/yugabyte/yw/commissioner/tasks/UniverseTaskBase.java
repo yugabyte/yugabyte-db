@@ -8177,11 +8177,29 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Ok to fail, don't put this inside try block.
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
-
-    // Lock universe if PIT based schedule
-    if (scheduleParams.enablePointInTimeRestore) {
-      lockAndFreezeUniverseForUpdate(
-          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    try {
+      // The schedule may have changed since the request checked it, e.g. an edit task ran while
+      // this task was queued. Fail without touching it when it can't be deleted now.
+      State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
+      if (!state.stateTransitionAllowed(State.Deleting)) {
+        throw new PlatformServiceException(
+            CONFLICT, String.format("Schedule is %s, so it can't be deleted now", state));
+      }
+      // Lock universe if PIT based schedule
+      if (scheduleParams.enablePointInTimeRestore) {
+        lockAndFreezeUniverseForUpdate(
+            universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      }
+    } catch (Throwable t) {
+      // Nothing changed; just release the schedule, so that a later delete can run. The original
+      // error is the one reported.
+      try {
+        Schedule.modifyScheduleRunningAndSave(
+            customerUUID, schedule.getScheduleUUID(), false /* isRunning */);
+      } catch (Throwable releaseError) {
+        t.addSuppressed(releaseError);
+      }
+      throw t;
     }
     try {
       log.info(
