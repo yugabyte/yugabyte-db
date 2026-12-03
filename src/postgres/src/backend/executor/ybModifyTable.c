@@ -1759,6 +1759,15 @@ YBCDeleteSysCatalogTuple(Relation rel, HeapTuple tuple)
 	CacheInvalidateHeapTuple(rel, tuple, NULL);
 
 	YBCApplyWriteStmt(delete_stmt, rel);
+
+	/*
+	 * Before the caller deletes the row's index entries, rebuild the PG
+	 * caches the way a full cache refresh reached from
+	 * AcceptInvalidationMessages there would.  The refresh also drops the
+	 * pggate table cache, which this does not simulate.
+	 */
+	if (yb_test_invalidate_caches_after_catalog_delete)
+		InvalidateSystemCachesExtended(false, false);
 }
 
 void
