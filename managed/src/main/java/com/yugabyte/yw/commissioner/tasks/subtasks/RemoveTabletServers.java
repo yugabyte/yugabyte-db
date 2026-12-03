@@ -51,8 +51,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
   public static final String MIN_VERSION_REMOVE_TSERVER_PREVIEW = "2.25.1.0-b1";
 
   // Refusals that clear on their own without a heartbeat from the tserver. The master stops
-  // treating
-  // it as live after tserver_unresponsive_timeout_ms (60 s by default). Masters that hold
+  // treating it as live after tserver_unresponsive_timeout_ms (60 s by default). Masters that hold
   // xCluster-guarded leases release the lease after xcluster_guarded_lease_duration_ms (120 s by
   // default) plus twice the maximum clock skew.
   private static final List<String> RETRYABLE_REFUSALS =
