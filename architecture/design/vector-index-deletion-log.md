@@ -9,7 +9,7 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | A1 | The deletion blocks of the YbHnsw file | Done |
 | S | A chunk save writes its deletions, a compaction keeps the deletions of its inputs | Done |
 | B2 | A compaction drops the deleted vectors, and the deletions it no longer needs | Done |
-| D | The write time of a vector in its payload | Planned |
+| D | The write time of a vector in its payload | Done |
 | E | Restore marks for snapshots and restores to a time | Planned |
 | C | DocDB produces the deletions, after the fix of #36288 | Planned |
 | F | Search decides candidates by their write and deletion times | Planned |
@@ -107,7 +107,7 @@ A search at a time below the cutoff of a past compaction would miss the vectors 
 
 ## Search
 
-Part D for the write time and F for the search, planned.
+Part D for the write time, done; F for the search, planned.
 
 The payload of every vector of such an index stores, next to the ybctid, its write time W: the hybrid time at or after which its row is visible. It is the commit time or the batch hybrid time of the write, and the backfill time for a backfilled vector.
 
@@ -128,7 +128,7 @@ Part E, planned.
 The vector index storage of a transactional snapshot, and the storage a restore to a time uses, are from a later point than the regular DB, which is cut at the snapshot or restore time. `VectorLSMRestoreToTime` brings the storage to that time, at snapshot creation and at restore, without touching the chunk files, which can be hard links: it sets `restore_hybrid_time` of every chunk with a file, in a new manifest file, as the regular DB has a hybrid time filter for its files.
 
 - Lookups ignore the deletions of the chunk above that time: the rows of the vectors they deleted are back. A compaction drops them from its output.
-- The vectors of the chunk written after it are dead, since their rows are rolled back. Search skips them and compaction removes them. This assumes that the write time of a vector is not above the hybrid time of its row.
+- The vectors of the chunk written after it are dead, since their rows are rolled back. Search skips them and compaction removes them. This assumes that the write time of a vector is not above the hybrid time of its row, which backfilled vectors break, see Known gaps.
 
 `TabletSnapshots::AllowedHistoryCutoff` keeps the history cutoff at or below the times of the scheduled snapshots, as it does for the regular DB, so no compaction removed a vector deleted after such a time.
 

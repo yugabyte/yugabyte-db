@@ -206,22 +206,7 @@ Status PgTableDesc::EnsurePartitionListIsUpToDate(PgClient* client) {
 }
 
 Result<string> PgTableDesc::DecodeYbctid(const Slice& ybctid) const {
-  // TODO(neil) If a partition schema can have both hash and range partitioning, this function needs
-  // to be updated to return appropriate primary key.
-  RSTATUS_DCHECK(!IsHashPartitioned() || !IsRangePartitioned(), InvalidArgument,
-                 "Partitioning schema by both hash and range is not yet supported");
-
-  // Use range key if there's no hash columns.
-  // NOTE: Also see bug github #5832.
-  if (IsRangePartitioned()) {
-    // Decoding using range partitioning method.
-    return ybctid.ToBuffer();
-  }
-
-  // Decoding using hash partitioning method.
-  // Do not check with predicate IsHashPartitioning() for now to use existing behavior by default.
-  uint16 hash_code = VERIFY_RESULT(dockv::DocKey::DecodeHash(ybctid));
-  return dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
+  return dockv::PartitionSchema::PartitionKeyFromYbctid(schema(), ybctid);
 }
 
 Result<size_t> PgTableDesc::FindPartitionIndex(const Slice& ybctid) const {

@@ -37,11 +37,16 @@ message VectorLSMChunkPB {
   VectorLSMBoundaryPB smallest = 4;
   VectorLSMBoundaryPB largest = 5;
 
+  // The chunk was built from vectors normalized to unit length, and is opened with
+  // VectorLSMOptions::normalized_vector_index_traits, e.g. inner product in place of cosine.
+  // Versions that ignore the field still get the right distances from cosine.
+  bool vectors_normalized = 6;
+
   // The smallest hybrid time a vector of the chunk was written at, 0 when unknown.
-  fixed64 min_vector_hybrid_time = 6;
+  fixed64 min_vector_hybrid_time = 7;
 
   // No vector deleted at or below this time is left in the chunk.
-  fixed64 deletions_applied_hybrid_time = 7;
+  fixed64 deletions_applied_hybrid_time = 8;
 }
 
 message VectorLSMUpdatePB {
