@@ -387,6 +387,8 @@ const (
 	AbortTaskStatus = "Abort"
 	// AbortedTaskStatus task status
 	AbortedTaskStatus = "Aborted"
+	// PausedTaskStatus task status
+	PausedTaskStatus = "Paused"
 )
 
 // Allowed states for support bundle

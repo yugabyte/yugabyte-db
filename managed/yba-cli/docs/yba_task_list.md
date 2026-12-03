@@ -29,9 +29,9 @@ yba task list --uuid <task-uuid>
 ### Options
 
 ```
-  -u, --uuid string               [Optional] UUID of the task. Gets this one task; other filters are not allowed.
+  -u, --uuid string               [Optional] UUID of the task. Gets this one task. Only --universe-name can be used with it.
       --universe-name string      [Optional] The name of the universe whose tasks are to be listed.
-      --status string             [Optional] Comma separated list of task statuses. Allowed values: created, initializing, running, success, failure, unknown, abort, aborted. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
+      --status string             [Optional] Comma separated list of task statuses. Allowed values: created, initializing, running, success, failure, unknown, abort, aborted, paused. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
       --type string               [Optional] Comma separated list of task types, for example Create,SoftwareUpgrade. Case-sensitive. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
       --target string             [Optional] Comma separated list of target types, for example Universe,Provider. Case-sensitive. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).
       --target-uuid string        [Optional] Comma separated list of target UUIDs. Not allowed with --universe-name. Needs YugabyteDB Anywhere 2026.2.0.0-b0 (stable) or 2.31.0.7521-b0 (preview).

@@ -29,6 +29,7 @@ func allTaskStatuses() []string {
 		util.UnknownTaskStatus,
 		util.AbortTaskStatus,
 		util.AbortedTaskStatus,
+		util.PausedTaskStatus,
 	}
 }
 
@@ -67,7 +68,8 @@ func normalizeTaskStatuses(value string) ([]string, error) {
 
 // parseTaskTime parses an RFC3339 time or a YYYY-MM-DD date in UTC. The server takes whole
 // seconds and includes both bounds, so a *-before bound is rounded up: a date becomes the
-// start of the next day, and a fraction the next second.
+// start of the next day, and a fraction the next second. A task at exactly that second also
+// matches; 23:59:59 instead would miss the tasks in the last fraction of the day.
 func parseTaskTime(flag, value string) (*time.Time, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {

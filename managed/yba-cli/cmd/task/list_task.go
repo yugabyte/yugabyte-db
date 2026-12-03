@@ -7,6 +7,7 @@ package task
 import (
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strings"
 
@@ -293,6 +294,12 @@ func getTaskByUUID(
 ) {
 	status, response, err := authAPI.GetCustomerTaskStatus(taskUUID).Execute()
 	if err != nil {
+		// The server returns 400 for an unknown or malformed UUID. As in v1, that is no match.
+		if response != nil && (response.StatusCode == http.StatusBadRequest ||
+			response.StatusCode == http.StatusNotFound) {
+			logNoTasks("No task with UUID " + taskUUID + " found")
+			return
+		}
 		util.FatalHTTPError(response, err, "Task", "List - Get Task Status")
 	}
 	// As in the v1 list, --universe-name limits the result to the tasks of that universe.
@@ -344,7 +351,8 @@ func init() {
 	listTaskCmd.Flags().SortFlags = false
 
 	listTaskCmd.Flags().StringP("uuid", "u", "",
-		"[Optional] UUID of the task. Gets this one task; other filters are not allowed.")
+		"[Optional] UUID of the task. Gets this one task. "+
+			"Only --universe-name can be used with it.")
 	listTaskCmd.Flags().String("universe-name", "",
 		"[Optional] The name of the universe whose tasks are to be listed.")
 
@@ -352,7 +360,8 @@ func init() {
 		" (stable) or " + util.YBAAllowPagedTaskListMinPreviewVersion + " (preview)."
 	listTaskCmd.Flags().String("status", "",
 		"[Optional] Comma separated list of task statuses. Allowed values: "+
-			"created, initializing, running, success, failure, unknown, abort, aborted."+paged)
+			"created, initializing, running, success, failure, unknown, abort, aborted, paused."+
+			paged)
 	listTaskCmd.Flags().String("type", "",
 		"[Optional] Comma separated list of task types, for example Create,SoftwareUpgrade. "+
 			"Case-sensitive."+paged)

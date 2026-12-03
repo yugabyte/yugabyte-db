@@ -226,11 +226,11 @@ func TestValidatePageSize(t *testing.T) {
 }
 
 func TestNormalizeTaskStatuses(t *testing.T) {
-	got, err := normalizeTaskStatuses(" running, FAILURE ,aborted,")
+	got, err := normalizeTaskStatuses(" running, FAILURE ,aborted,paused")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	want := []string{"Running", "Failure", "Aborted"}
+	want := []string{"Running", "Failure", "Aborted", "Paused"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
