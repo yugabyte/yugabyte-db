@@ -281,12 +281,18 @@ TEST_F(PgAdvisoryLockTest, SessionLockDeadlockWithRowLocks) {
   // Wait before conn2 blocks, so a timeout cannot leave conn2's request waiting forever.
   auto conn3 = ASSERT_RESULT(Connect());
   ASSERT_OK(conn3.Execute("SET yb_locks_min_txn_age='0ms'"));
-  ASSERT_OK(WaitFor([&]() -> Result<bool> {
-    // Keep polling past a transient pg_locks error.
+  Status last_error;
+  const auto wait_status = WaitFor([&]() -> Result<bool> {
     auto count = conn3.FetchRow<int64_t>(Format(
         "SELECT COUNT(*) FROM pg_locks WHERE ybdetails->>'transactionid' = '$0'", conn2_txn_id));
-    return count.ok() && *count > 0;
-  }, 10s * kTimeMultiplier, "conn2's transaction start time known to its coordinator"));
+    if (!count.ok()) {
+      // Keep polling past a transient pg_locks error, but report it if the wait times out.
+      last_error = count.status();
+      return false;
+    }
+    return *count > 0;
+  }, 10s * kTimeMultiplier, "conn2's transaction start time known to its coordinator");
+  ASSERT_TRUE(wait_status.ok()) << wait_status << ", last pg_locks error: " << last_error;
 
   auto status_future = std::async(std::launch::async, [&]() -> Status {
     RETURN_NOT_OK(conn2.Fetch("select pg_advisory_lock(10)"));
