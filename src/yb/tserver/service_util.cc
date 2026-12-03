@@ -20,11 +20,16 @@
 #include "yb/consensus/consensus_error.h"
 #include "yb/consensus/raft_consensus.h"
 
+#include "yb/docdb/doc_vector_index.h"
+
 #include "yb/master/master_heartbeat.pb.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_metrics.h"
+#include "yb/tablet/tablet_vector_indexes.h"
+
+#include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/tablet_server_interface.h"
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_types.messages.h"
@@ -447,6 +452,58 @@ Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer) {
     return RejectWrite(tablet_peer, status, score + FLAGS_TEST_write_rejection_percentage * 0.01);
   }
 
+  return Status::OK();
+}
+
+namespace {
+
+// Whether pg_req can queue a vector for insertion into index. Every insert and upsert counts, even
+// one that leaves the indexed column NULL: telling them apart would need decoding the row.
+bool MayInsertVector(const LWPgsqlWriteRequestPB& pg_req, const docdb::DocVectorIndex& index) {
+  switch (pg_req.stmt_type()) {
+    case PgsqlWriteRequestPB::PGSQL_INSERT:
+    case PgsqlWriteRequestPB::PGSQL_UPSERT:
+      return true;
+    case PgsqlWriteRequestPB::PGSQL_UPDATE:
+      for (const auto& value : pg_req.column_new_values()) {
+        if (ColumnId(value.column_id()) == index.column_id()) {
+          return true;
+        }
+      }
+      return false;
+    case PgsqlWriteRequestPB::PGSQL_DELETE:
+    case PgsqlWriteRequestPB::PGSQL_TRUNCATE_COLOCATED:
+    case PgsqlWriteRequestPB::PGSQL_FETCH_SEQUENCE:
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
+Status CheckVectorIndexWriteThrottling(
+    const WriteRequestMsg& req, tablet::Tablet& tablet, tablet::TabletPeer* tablet_peer) {
+  if (req.pgsql_write_batch().empty()) {
+    return Status::OK();
+  }
+  auto indexes = tablet.vector_indexes().List();
+  if (!indexes) {
+    return Status::OK();
+  }
+  for (const auto& index : *indexes) {
+    if (!index->InsertTasksSoftLimitReached()) {
+      continue;
+    }
+    for (const auto& pg_req : req.pgsql_write_batch()) {
+      if (pg_req.table_id() == Slice(index->indexed_table_id()) &&
+          MayInsertVector(pg_req, *index)) {
+        return RejectWrite(
+            tablet_peer,
+            Format("Insert tasks of vector index $0 reached the soft limit", index->table_id()),
+            1.0 + req.rejection_score());
+      }
+    }
+  }
   return Status::OK();
 }
 

@@ -30,6 +30,7 @@
 #include "yb/storage/frontier.h"
 
 #include "yb/util/countdown_latch.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/path_util.h"
 #include "yb/util/priority_thread_pool.h"
@@ -57,9 +58,17 @@ DEFINE_RUNTIME_uint64(vector_index_task_size, 16,
     "size multiple tasks will be used to insert batch.");
 
 DEFINE_RUNTIME_uint64(vector_index_max_insert_tasks, 1000,
-    "Limit for number of insert subtask for vector index. "
-    "When this limit is reached, new inserts are blocked until necessary amount "
-    "of tasks is released.");
+    "Limit for number of insert subtask for vector index backfill and for the writes replayed by "
+    "tablet bootstrap. When this limit is reached, such inserts are blocked until necessary amount "
+    "of tasks is released. Inserts of writes applied through Raft do not wait and are not "
+    "limited by it, see vector_index_insert_tasks_soft_limit_percentage.");
+
+DEFINE_RUNTIME_uint32(vector_index_insert_tasks_soft_limit_percentage, 50,
+    "Percentage of vector_index_max_insert_tasks at which the tablet leader rejects new YSQL "
+    "writes that can insert into a vector index, with a retryable error, until the insert tasks "
+    "of writes to the index drop below it. It does not limit what followers queue, nor the "
+    "applies of transactions admitted before the limit was reached. 0 disables the rejection.");
+DEFINE_validator(vector_index_insert_tasks_soft_limit_percentage, FLAG_RANGE_VALIDATOR(0, 100));
 
 DEFINE_RUNTIME_uint64(vector_index_max_merge_tasks, 100,
     "Limit for number of merge subtasks for vector index compaction. "
@@ -493,8 +502,25 @@ class VectorLSMInsertTask :
 
   uint64_t epoch() const { return epoch_; }
 
-  void Add(VectorIndexEntry<Vector>&& entry) {
+  void set_waited_for_free_tasks(WaitForFreeTasks value) { waited_for_free_tasks_ = value; }
+
+  WaitForFreeTasks waited_for_free_tasks() const { return waited_for_free_tasks_; }
+
+  // Returns the memory the entry takes while queued.
+  int64_t Add(VectorIndexEntry<Vector>&& entry) {
     entries_.push_back(std::move(entry));
+    const auto& added = entries_.back();
+    // sizeof(added) covers the payload when it is small enough to be stored inline.
+    const int64_t bytes = sizeof(added) + added.vector.capacity() * sizeof(added.vector[0]) +
+                          (added.payload.big() ? added.payload.capacity() : 0);
+    queued_bytes_ += bytes;
+    return bytes;
+  }
+
+  // Takes over the memory of the added entries, already consumed from mem_tracker, and releases it
+  // when the task is done.
+  void TakeQueuedMemory(const MemTrackerPtr& mem_tracker) {
+    consumption_ = ScopedTrackedConsumption(mem_tracker, queued_bytes_, AlreadyConsumed::kTrue);
   }
 
   void Run() override {
@@ -505,11 +531,15 @@ class VectorLSMInsertTask :
 
   void Done(const Status&) override {
     std::shared_ptr<InsertRegistry> registry;
+    // Released after the lock: a release can trigger a tcmalloc GC, while searches spin on mutex_.
+    ScopedTrackedConsumption consumption;
     {
       std::lock_guard lock(mutex_);
       index_ = nullptr;
       registry = std::move(registry_);
       entries_.clear();
+      consumption = std::move(consumption_);
+      queued_bytes_ = 0;
     }
 
     // We are not really interested in the status as it could indicate shutting down
@@ -561,6 +591,9 @@ class VectorLSMInsertTask :
   InsertCallback insert_callback_;
   std::vector<VectorIndexEntry<Vector>> entries_;
   uint64_t epoch_ = 0;
+  WaitForFreeTasks waited_for_free_tasks_ = WaitForFreeTasks::kFalse;
+  int64_t queued_bytes_ = 0;
+  ScopedTrackedConsumption consumption_;
 };
 
 // Registry for all active Vector LSM insert subtasks.
@@ -735,30 +768,46 @@ class VectorLSMInsertRegistry : public VectorLSMInsertRegistryBase<Vector, Dista
   VectorLSMInsertRegistry(const std::string& log_prefix, rpc::ThreadPool& thread_pool)
       : Base(Format("$0[I] ", log_prefix), thread_pool) {}
 
-  template <typename... Args>
-  Result<InsertTaskList> AllocateTasks(size_t num_tasks, Args&&... args) EXCLUDES(mutex_) {
+  // An insert that waits for free tasks waits while the tasks of other such inserts would reach
+  // vector_index_max_insert_tasks. Inserts of applied writes run under the Raft lock of the
+  // tablet, so they do not wait, and are not counted against that limit. The tablet leader
+  // bounds them instead, see VectorLSM::InsertTasksSoftLimitReached.
+  Result<InsertTaskList> AllocateTasks(size_t num_tasks, WaitForFreeTasks wait_for_free_tasks)
+      EXCLUDES(mutex_) {
     UniqueLock lock(mutex_);
-    while (allocated_tasks_ &&
-            allocated_tasks_ + num_tasks >= FLAGS_vector_index_max_insert_tasks) {
+    while (wait_for_free_tasks && waiting_inserts_tasks_ &&
+           waiting_inserts_tasks_ + num_tasks >= FLAGS_vector_index_max_insert_tasks) {
       // TODO(vector_index) Pass timeout here.
       if (allocated_tasks_cond_.wait_for(GetLockForCondition(lock), 1s) ==
               std::cv_status::timeout) {
-        auto allocated_tasks = allocated_tasks_;
+        auto waiting_inserts_tasks = waiting_inserts_tasks_;
         lock.unlock();
         LOG_WITH_FUNC(WARNING)
-            << "Long wait to allocate " << num_tasks << " tasks, allocated: " << allocated_tasks
-            << ", allowed: " << FLAGS_vector_index_max_insert_tasks;
+            << "Long wait to allocate " << num_tasks << " tasks, allocated to waiting inserts: "
+            << waiting_inserts_tasks << ", allowed: " << FLAGS_vector_index_max_insert_tasks;
         lock.lock();
       }
     }
 
-    auto tasks = VERIFY_RESULT(DoAllocateTasks(num_tasks, std::forward<Args>(args)...));
+    auto tasks = VERIFY_RESULT(DoAllocateTasks(num_tasks));
     for (auto& task : tasks) {
       // Stamp at allocate time so AdvanceEpochAndWait sees these tasks even if BindTasks is later.
       task.set_epoch(allocate_epoch_);
+      task.set_waited_for_free_tasks(wait_for_free_tasks);
     }
     tasks_in_current_epoch_ += num_tasks;
+    if (wait_for_free_tasks) {
+      waiting_inserts_tasks_ += num_tasks;
+    } else {
+      write_tasks_.fetch_add(num_tasks, std::memory_order_relaxed);
+    }
     return tasks;
+  }
+
+  // Tasks allocated by inserts that do not wait for free tasks. Reads without the lock, so the
+  // result can be stale.
+  size_t NumWriteTasks() const {
+    return write_tasks_.load(std::memory_order_relaxed);
   }
 
   // Waits for tasks that were already allocated when this was called. Inserts that allocate after
@@ -787,6 +836,13 @@ class VectorLSMInsertRegistry : public VectorLSMInsertRegistryBase<Vector, Dista
       DCHECK_GT(tasks_in_current_epoch_, 0);
       --tasks_in_current_epoch_;
     }
+    if (task->waited_for_free_tasks()) {
+      DCHECK_GT(waiting_inserts_tasks_, 0);
+      --waiting_inserts_tasks_;
+    } else {
+      DCHECK_GT(write_tasks_.load(std::memory_order_relaxed), 0);
+      write_tasks_.fetch_sub(1, std::memory_order_relaxed);
+    }
     allocated_tasks_cond_.notify_all();
   }
 
@@ -814,6 +870,9 @@ class VectorLSMInsertRegistry : public VectorLSMInsertRegistryBase<Vector, Dista
   uint64_t allocate_epoch_ GUARDED_BY(mutex_) = 0;
   size_t tasks_in_current_epoch_ GUARDED_BY(mutex_) = 0;
   size_t tasks_in_older_epochs_ GUARDED_BY(mutex_) = 0;
+  size_t waiting_inserts_tasks_ GUARDED_BY(mutex_) = 0;
+  // Changed under mutex_. NumWriteTasks reads it without the lock.
+  std::atomic<size_t> write_tasks_{0};
 };
 
 // Registry for all active Vector LSM insert subtasks.
@@ -1734,7 +1793,11 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
   // save and hang CompleteShutdown, and its frontiers would claim vectors that were never inserted.
   typename InsertRegistry::InsertTaskList tasks;
   if (num_tasks) {
-    tasks = VERIFY_RESULT(insert_registry_->AllocateTasks(num_tasks));
+    tasks = VERIFY_RESULT(insert_registry_->AllocateTasks(
+        num_tasks,
+        WaitForFreeTasks(
+            context.wait_for_free_tasks ||
+            inserts_wait_for_free_tasks_.load(std::memory_order_acquire))));
     DCHECK_EQ(num_tasks, tasks.size());
   }
   auto release_tasks = CancelableScopeExit([this, &tasks] {
@@ -1810,12 +1873,21 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
   size_t entries_per_task = ceil_div(entries.size(), num_tasks);
   auto tasks_it = tasks.begin();
   size_t index_in_task = 0;
+  int64_t queued_bytes = 0;
   for (auto& entry : entries) {
-    if (index_in_task++ >= entries_per_task) {
+    if (index_in_task == entries_per_task) {
       ++tasks_it;
       index_in_task = 0;
     }
-    tasks_it->Add(std::move(entry));
+    ++index_in_task;
+    queued_bytes += tasks_it->Add(std::move(entry));
+  }
+  if (const auto& mem_tracker = options_.insert_queue_mem_tracker) {
+    // Consumed once for the batch, each task releases its part.
+    mem_tracker->Consume(queued_bytes);
+    for (auto& task : tasks) {
+      task.TakeQueuedMemory(mem_tracker);
+    }
   }
   insert_registry_->ExecuteTasks(tasks);
 
@@ -2777,6 +2849,23 @@ std::optional<uint64_t> VectorLSM<Vector, DistanceResult>::MinSerialNo() const {
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Env* VectorLSM<Vector, DistanceResult>::TEST_GetEnv() const {
   return env_;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+bool VectorLSM<Vector, DistanceResult>::InsertTasksSoftLimitReached() const {
+  const auto percentage = FLAGS_vector_index_insert_tasks_soft_limit_percentage;
+  if (percentage == 0 || !insert_registry_) {
+    return false;
+  }
+  // With vector_index_max_insert_tasks at 0, the limit is any write task.
+  const auto num_write_tasks = insert_registry_->NumWriteTasks();
+  return num_write_tasks > 0 &&
+         num_write_tasks * 100 >= FLAGS_vector_index_max_insert_tasks * percentage;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::SetInsertsWaitForFreeTasks(WaitForFreeTasks value) {
+  inserts_wait_for_free_tasks_.store(value.get(), std::memory_order_release);
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>

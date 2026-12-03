@@ -18,6 +18,7 @@
 
 #include "yb/util/scope_exit.h"
 #include "yb/util/slice.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/strongly_typed_uuid.h"
 
 namespace yb::vector_index {
@@ -28,6 +29,9 @@ class VectorPayloadMap;
 // See VectorLSMInsertContext::chunk_holds.
 using VectorLSMChunkHold = CancelableScopeExit<std::function<void()>>;
 using VectorLSMChunkHolds = std::vector<VectorLSMChunkHold>;
+
+// See VectorLSMInsertContext::wait_for_free_tasks.
+YB_STRONGLY_TYPED_BOOL(WaitForFreeTasks);
 
 // Vector Id is a unique identifier of a vector (unique inside a particular vector index table).
 // A value of a vector id never gets reused, even if the same vector is deleted and re-inserted
