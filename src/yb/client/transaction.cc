@@ -2490,7 +2490,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         manager_->client(),
         &request,
         [this, transaction = std::move(transaction), id, tablet_id, participant_tablet,
-         request_template](const Status& status, auto&&...) mutable {
+         request_template](const Status& status, const auto& req, const auto& resp) mutable {
+          UpdateClock(resp, manager_);
           UpdateTransactionPromotingDone(
               std::move(transaction), id, tablet_id, participant_tablet, status);
         });
