@@ -7,8 +7,6 @@
  * Scalable PostgreSQL connection pooler.
  */
 
-#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
-
 typedef struct od_client_ctl od_client_ctl_t;
 typedef struct od_client od_client_t;
 
@@ -17,7 +15,6 @@ typedef struct yb_conn_limit_value {
 	uint32_t oid;
 	int connlimit;
 	bool superuser;
-	char name[DB_NAME_MAX_LEN];
 } yb_conn_limit_value_t;
 
 #define YB_CONN_LIMIT_UNKNOWN -2

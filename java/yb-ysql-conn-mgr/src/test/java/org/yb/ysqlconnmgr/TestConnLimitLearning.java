@@ -17,6 +17,7 @@ import static org.yb.AssertionWrappers.*;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import org.junit.Test;
@@ -67,29 +68,44 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
     return rawConnBuilder().database(db).user(user).connect();
   }
 
-  private JsonObject getConnLimitRow(String kind, String name) throws Exception {
+  private long getOid(String kind, String name) throws Exception {
+    String sql = kind.equals("role")
+        ? "SELECT oid FROM pg_roles WHERE rolname = '" + name + "'"
+        : "SELECT oid FROM pg_database WHERE datname = '" + name + "'";
+    try (Connection conn = getConnectionBuilder()
+             .withTServer(TSERVER_IDX)
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+             .connect();
+         Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(sql)) {
+      assertTrue(rs.next());
+      return rs.getLong(1);
+    }
+  }
+
+  private JsonObject getConnLimitRow(String kind, long oid) throws Exception {
     JsonObject stats = getConnectionStats();
     if (stats == null)
       return null;
     JsonArray rows = stats.getAsJsonArray("connection_limits");
     for (int i = 0; i < rows.size(); ++i) {
       JsonObject row = rows.get(i).getAsJsonObject();
-      if (kind.equals(row.get("kind").getAsString()) &&
-          name.equals(row.get("name").getAsString()))
+      if (kind.equals(row.get("kind").getAsString()) && row.get("oid").getAsLong() == oid)
         return row;
     }
     return null;
   }
 
   private boolean hasConnLimit(String kind, String name, int connLimit) throws Exception {
-    JsonObject row = getConnLimitRow(kind, name);
+    JsonObject row = getConnLimitRow(kind, getOid(kind, name));
     return row != null && row.get("connection_limit").getAsInt() == connLimit;
   }
 
   private void waitForConnLimit(String kind, String name, int connLimit, boolean superuser)
       throws Exception {
+    long oid = getOid(kind, name);
     TestUtils.waitFor(() -> {
-      JsonObject row = getConnLimitRow(kind, name);
+      JsonObject row = getConnLimitRow(kind, oid);
       return row != null &&
           row.get("connection_limit").getAsInt() == connLimit &&
           row.get("superuser").getAsBoolean() == superuser;

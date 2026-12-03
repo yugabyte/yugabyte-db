@@ -188,8 +188,8 @@ extern void YbSendFatalForLogicalConnectionPacket();
 
 extern void YbSendConnMgrObjectDropped(char kind, Oid oid);
 
-extern void YbSendConnLimitToConnMgr(char kind, Oid oid, const char *name,
-									 int connlimit, bool is_superuser);
+extern void YbSendConnLimitToConnMgr(char kind, Oid oid, int connlimit,
+									 bool is_superuser);
 
 extern bool YbGetNumYsqlConnMgrConnections(const Oid db_oid,
 										   const Oid user_oid,

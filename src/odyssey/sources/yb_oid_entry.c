@@ -302,7 +302,6 @@ static int yb_read_conn_limit_pkt(machine_msg_t *msg, char *kind,
 	uint32_t size;
 	uint32_t connlimit;
 	char superuser;
-	char *name;
 
 	if (kiwi_read32(&size, &pos, &pos_size) == -1 ||
 	    kiwi_read8(kind, &pos, &pos_size) == -1 ||
@@ -310,14 +309,9 @@ static int yb_read_conn_limit_pkt(machine_msg_t *msg, char *kind,
 	    kiwi_read32(&connlimit, &pos, &pos_size) == -1 ||
 	    kiwi_read8(&superuser, &pos, &pos_size) == -1)
 		return -1;
-	name = pos;
-	if (kiwi_readsz(&pos, &pos_size) == -1 ||
-	    strlen(name) >= DB_NAME_MAX_LEN)
-		return -1;
 
 	value->connlimit = (int)connlimit;
 	value->superuser = superuser != 0;
-	strcpy(value->name, name);
 	return 0;
 }
 
@@ -347,17 +341,6 @@ static void yb_update_conn_limit(od_router_t *router, char kind,
 	if (entry != NULL) {
 		entry->connlimit = value->connlimit;
 		entry->superuser = value->superuser;
-		if (strcmp(entry->name, value->name) != 0) {
-			od_list_foreach(&router->yb_conn_limit_entries, i)
-			{
-				yb_conn_limit_entry_t *other = od_container_of(
-					i, yb_conn_limit_entry_t, link);
-				if (other->kind == kind &&
-				    strcmp(other->name, value->name) == 0)
-					other->name[0] = '\0';
-			}
-			strcpy(entry->name, value->name);
-		}
 	}
 	pthread_mutex_unlock(&router->yb_conn_limit_lock);
 }
@@ -395,7 +378,6 @@ void yb_conn_limit_entries_stat(od_router_t *router, od_instance_t *instance)
 		rows[n].oid = entry->oid;
 		rows[n].connlimit = entry->connlimit;
 		rows[n].superuser = entry->superuser;
-		strcpy(rows[n].name, entry->name);
 		n++;
 	}
 	pthread_mutex_unlock(&router->yb_conn_limit_lock);

@@ -44,16 +44,13 @@ extern void yb_apply_dropped_object(od_server_t *server);
 
 /*
  * A role's or database's connection limit, keyed by (kind, oid). Only routes
- * hold references; the entry is freed with the last route holding it. A
- * learned name is unique per kind; name is empty until a packet for the entry
- * arrives.
+ * hold references; the entry is freed with the last route holding it.
  */
 typedef struct yb_conn_limit_entry {
 	char kind;
 	uint32_t oid;
 	int connlimit;
 	bool superuser;
-	char name[DB_NAME_MAX_LEN];
 	int refs;
 	od_list_t link;
 } yb_conn_limit_entry_t;

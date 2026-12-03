@@ -56,7 +56,6 @@ struct YsqlConnMgrConnLimitStats {
   uint32_t oid;
   int connlimit;
   bool superuser;
-  char name[DB_NAME_MAX_LEN];
 };
 
 // Only routes hold entries, each those of its role and its database, so twice the number of

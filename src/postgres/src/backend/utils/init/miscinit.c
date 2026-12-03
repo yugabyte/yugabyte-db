@@ -869,7 +869,7 @@ InitializeSessionUserId(const char *rolename, Oid roleid)
 							rname)));
 
 		/* YB: Sent before the check, so a refused start carries it too. */
-		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_CONN_LIMIT, roleid, rname,
+		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_CONN_LIMIT, roleid,
 								 rform->rolconnlimit, is_superuser);
 
 		/*

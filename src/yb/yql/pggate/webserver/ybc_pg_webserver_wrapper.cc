@@ -599,8 +599,6 @@ static void PgLogicalRpczHandler(const Webserver::WebRequest &req, Webserver::We
     writer.String(conn_limit.is_role ? "role" : "database");
     writer.String("oid");
     writer.Int64(conn_limit.oid);
-    writer.String("name");
-    writer.String(conn_limit.name);
     writer.String("connection_limit");
     writer.Int64(conn_limit.connlimit);
     writer.String("superuser");

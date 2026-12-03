@@ -103,7 +103,7 @@ typedef enum YbParseType
 /*
  * YB: Values of the type byte of the 'O' packet. The OID types are followed
  * by the OID (int32). The limit types are followed by the OID (int32), the
- * limit (int32), rolsuper (int8, 0 for a database) and the name (string).
+ * limit (int32) and rolsuper (int8, 0 for a database).
  */
 typedef enum YbOidPktType
 {

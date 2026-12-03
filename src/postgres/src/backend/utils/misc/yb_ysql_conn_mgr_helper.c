@@ -771,7 +771,7 @@ SetLogicalClientUserDetailsIfValid(const char *rolename, bool *is_superuser,
 
 	/* An auth backend has already sent it from InitializeSessionUserId. */
 	if (!yb_is_auth_backend)
-		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_CONN_LIMIT, *roleid, rname,
+		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_CONN_LIMIT, *roleid,
 								 rform->rolconnlimit, rform->rolsuper);
 
 	/*
@@ -998,8 +998,7 @@ yb_is_conn_mgr_requested_at_startup(void)
  * also tells Connection Manager the limit that refused it.
  */
 void
-YbSendConnLimitToConnMgr(char kind, Oid oid, const char *name, int connlimit,
-						 bool is_superuser)
+YbSendConnLimitToConnMgr(char kind, Oid oid, int connlimit, bool is_superuser)
 {
 	StringInfoData buf;
 
@@ -1011,7 +1010,6 @@ YbSendConnLimitToConnMgr(char kind, Oid oid, const char *name, int connlimit,
 	pq_sendint32(&buf, oid);
 	pq_sendint32(&buf, connlimit);
 	pq_sendint8(&buf, is_superuser);
-	pq_sendstring(&buf, name);
 	pq_endmessage(&buf);
 	pq_flush();
 }
