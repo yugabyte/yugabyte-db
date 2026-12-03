@@ -11,9 +11,12 @@
 package com.yugabyte.yw.cloud.gcp;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.AbstractInitializer;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
@@ -30,6 +33,8 @@ import play.libs.Json;
 
 @Singleton
 public class GCPInitializer extends AbstractInitializer {
+
+  @Inject RuntimeConfGetter runtimeConfGetter;
 
   /**
    * This will construct and store a PriceComponent object for the InstanceType in each Region.
@@ -88,6 +93,8 @@ public class GCPInitializer extends AbstractInitializer {
     JsonNode instanceTypes =
         getCloudQueryHelper()
             .getInstanceTypes(regionList, Json.stringify(Json.toJson(provider.getCloudParams())));
+    boolean storeDiskLimits =
+        runtimeConfGetter.getConfForScope(provider, ProviderConfKeys.storeInstanceTypeDiskLimits);
 
     // Iterate through each instance type and store their details in the db.
     Iterator<String> itr = instanceTypes.fieldNames();
@@ -103,7 +110,9 @@ public class GCPInitializer extends AbstractInitializer {
         instanceTypeDetails.tenancy = PublicCloudConstants.Tenancy.Dedicated;
       }
       int numCores = instanceTypeToDetailsMap.get("numCores").asInt();
-      GCPDiskLimits.setLimits(instanceTypeDetails, instanceTypeCode, numCores);
+      if (storeDiskLimits) {
+        GCPDiskLimits.setLimits(instanceTypeDetails, instanceTypeCode, numCores);
+      }
 
       // Store instanceType and corresponding priceComponents in the db.
       InstanceType.upsert(

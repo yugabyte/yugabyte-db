@@ -301,6 +301,9 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
 
   @Test
   public void testCreateUniverseBackfillsInstanceTypeDiskLimits() {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
     InstanceType.upsert(
         defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("region-1"), any()))
@@ -321,6 +324,9 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
 
   @Test
   public void testCreateUniverseSucceedsWhenDiskLimitsFetchFails() {
+    factory
+        .forProvider(defaultProvider)
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
     InstanceType.upsert(
         defaultProvider.getUuid(), "c5.large", 2, 4.0, new InstanceType.InstanceTypeDetails());
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))

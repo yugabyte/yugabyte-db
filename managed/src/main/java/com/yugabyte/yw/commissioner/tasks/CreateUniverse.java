@@ -23,6 +23,7 @@ import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
@@ -132,7 +133,12 @@ public class CreateUniverse extends UniverseDefinitionTaskBase {
         providerUuids.addAll(cluster.userIntent.getAllProviderUUIDs());
       }
       for (UUID providerUuid : providerUuids) {
-        Provider.maybeGet(providerUuid).ifPresent(instanceTypeDiskLimitsUpdater::backfillMissing);
+        Provider.maybeGet(providerUuid)
+            .filter(
+                provider ->
+                    confGetter.getConfForScope(
+                        provider, ProviderConfKeys.storeInstanceTypeDiskLimits))
+            .ifPresent(instanceTypeDiskLimitsUpdater::backfillMissing);
       }
     } catch (Exception e) {
       log.warn("Failed to backfill disk limits of instance types", e);

@@ -20,6 +20,7 @@ import com.yugabyte.yw.cloud.azu.AZUCloudImpl;
 import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
@@ -43,6 +44,10 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   public void setUp() {
     customer = ModelFactory.testCustomer();
     updater = app.injector().instanceOf(InstanceTypeDiskLimitsUpdater.class);
+    // The flag is off by default.
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
   }
 
   private Provider awsProviderWithRegions(String... regionCodes) {

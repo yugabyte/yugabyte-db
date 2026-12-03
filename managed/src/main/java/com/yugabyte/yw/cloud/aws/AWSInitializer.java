@@ -160,11 +160,14 @@ public class AWSInitializer extends AbstractInitializer {
     LOG.info("Successfully finished parsing pricing info.");
 
     try {
-      instanceTypeDiskLimitsUpdater.updateAws(
-          provider,
-          context.getAvailableInstances().stream()
-              .map(productAttrs -> productAttrs.get("instanceType"))
-              .collect(Collectors.toSet()));
+      if (runtimeConfGetter.getConfForScope(
+          provider, ProviderConfKeys.storeInstanceTypeDiskLimits)) {
+        instanceTypeDiskLimitsUpdater.updateAws(
+            provider,
+            context.getAvailableInstances().stream()
+                .map(productAttrs -> productAttrs.get("instanceType"))
+                .collect(Collectors.toSet()));
+      }
     } catch (Exception e) {
       LOG.warn(
           "Failed to update disk limits of instance types for provider {}", provider.getUuid(), e);

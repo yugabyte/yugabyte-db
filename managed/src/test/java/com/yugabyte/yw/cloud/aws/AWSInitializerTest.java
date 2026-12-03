@@ -13,6 +13,7 @@ import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
@@ -59,6 +60,10 @@ public class AWSInitializerTest extends FakeDBApplication {
     providerDetails.setCloudInfo(cloudInfo);
     defaultProvider.setDetails(providerDetails);
     defaultProvider.save();
+    // The flag is off by default.
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
   }
 
   @Test

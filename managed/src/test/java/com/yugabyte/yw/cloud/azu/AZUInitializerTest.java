@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
@@ -32,6 +33,10 @@ public class AZUInitializerTest extends FakeDBApplication {
     provider = ModelFactory.azuProvider(customer);
     Region region = Region.create(provider, "westus2", "West US 2", "default-image");
     AvailabilityZone.createOrThrow(region, "westus2-1", "westus2-1", "subnet-1");
+    // The flag is off by default.
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
   }
 
   @Test

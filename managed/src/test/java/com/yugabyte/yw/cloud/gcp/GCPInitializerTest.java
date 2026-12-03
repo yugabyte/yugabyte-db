@@ -11,6 +11,7 @@ import com.yugabyte.yw.cloud.PublicCloudConstants.StorageType;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Tenancy;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
@@ -33,6 +34,10 @@ public class GCPInitializerTest extends FakeDBApplication {
     provider = ModelFactory.gcpProvider(customer);
     Region region = Region.create(provider, "us-west1", "US West 1", "default-image");
     AvailabilityZone.createOrThrow(region, "us-west1-a", "us-west1-a", "subnet-1");
+    // The flag is off by default.
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(ProviderConfKeys.storeInstanceTypeDiskLimits.getKey(), "true");
   }
 
   private static String instanceTypeJson(int numCores, boolean isShared) {

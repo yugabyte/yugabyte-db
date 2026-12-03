@@ -12,8 +12,11 @@ package com.yugabyte.yw.cloud.azu;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.AbstractInitializer;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
@@ -32,6 +35,8 @@ import play.libs.Json;
 
 @Singleton
 public class AZUInitializer extends AbstractInitializer {
+
+  @Inject RuntimeConfGetter runtimeConfGetter;
 
   private void storeInstancePriceComponents(
       InitializationContext context, String instanceTypeCode, JsonNode instanceTypeToDetailsMap) {
@@ -96,6 +101,8 @@ public class AZUInitializer extends AbstractInitializer {
     JsonNode instanceTypes =
         getCloudQueryHelper()
             .getInstanceTypes(regionList, Json.stringify(Json.toJson(provider.getCloudParams())));
+    boolean storeDiskLimits =
+        runtimeConfGetter.getConfForScope(provider, ProviderConfKeys.storeInstanceTypeDiskLimits);
 
     Iterator<String> itr = instanceTypes.fieldNames();
 
@@ -105,7 +112,9 @@ public class AZUInitializer extends AbstractInitializer {
       JsonNode instanceTypeToDetailsMap = instanceTypes.get(instanceTypeCode);
 
       InstanceTypeDetails instanceTypeDetails = InstanceTypeDetails.createAZUDefault();
-      setDiskLimits(instanceTypeCode, instanceTypeToDetailsMap, instanceTypeDetails);
+      if (storeDiskLimits) {
+        setDiskLimits(instanceTypeCode, instanceTypeToDetailsMap, instanceTypeDetails);
+      }
 
       InstanceType.upsert(
           provider.getUuid(),
