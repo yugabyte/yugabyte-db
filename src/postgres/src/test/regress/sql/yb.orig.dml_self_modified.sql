@@ -274,6 +274,53 @@ DECLARE sm_lock_cur2 CURSOR FOR SELECT k FROM sm_lock WHERE k <= 5 ORDER BY k FO
 FETCH ALL FROM sm_lock_cur2;
 COMMIT;
 
+-- A key that the command deleted and then inserted again still reports the
+-- deletion to the deleted version's row image.  A primary key shift makes
+-- row 2 move into the key of row 1, after which a third match brings back
+-- the image of row 1: its BEFORE trigger does not fire.
+CREATE TABLE sm_shift (k int PRIMARY KEY, v int);
+CREATE TABLE sm_shift_src (ord int, k int);
+INSERT INTO sm_shift VALUES (1, 1), (2, 2);
+INSERT INTO sm_shift_src VALUES (1, 1), (2, 2), (3, 1);
+CREATE TRIGGER sm_shift_before BEFORE UPDATE ON sm_shift
+  FOR EACH ROW EXECUTE FUNCTION sm_log();
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET yb_bnl_batch_size = 1;
+EXPLAIN (COSTS OFF) UPDATE sm_shift t SET k = t.k - 1
+  FROM (SELECT k FROM sm_shift_src ORDER BY ord OFFSET 0) s WHERE t.k = s.k;
+UPDATE sm_shift t SET k = t.k - 1
+  FROM (SELECT k FROM sm_shift_src ORDER BY ord OFFSET 0) s WHERE t.k = s.k;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET yb_bnl_batch_size;
+SELECT * FROM sm_shift ORDER BY k;
+
+-- A BEFORE trigger that deletes the row and inserts its key again makes the
+-- outer command fail.
+CREATE FUNCTION sm_reinsert() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM sm_shift WHERE k = OLD.k;
+  INSERT INTO sm_shift VALUES (OLD.k, OLD.v + 100);
+  RETURN NEW;
+END $$;
+DROP TRIGGER sm_shift_before ON sm_shift;
+CREATE TRIGGER sm_shift_before BEFORE UPDATE ON sm_shift
+  FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION sm_reinsert();
+UPDATE sm_shift SET v = 5 WHERE k = 1;
+SELECT * FROM sm_shift ORDER BY k;
+DROP TRIGGER sm_shift_before ON sm_shift;
+
+-- A row lock skips a row that a later command moved away, even after another
+-- row moved into its key.
+BEGIN;
+DECLARE sm_lock_cur3 CURSOR FOR SELECT k FROM sm_lock WHERE k BETWEEN 6 AND 8 ORDER BY k FOR UPDATE;
+FETCH sm_lock_cur3;
+UPDATE sm_lock SET k = 107 WHERE k = 7;
+UPDATE sm_lock SET k = 7 WHERE k = 8;
+FETCH ALL FROM sm_lock_cur3;
+ROLLBACK;
+
 -- An UPDATE ... FROM whose target is the inner side of a join with repeated
 -- matches updates each row once.
 CREATE TABLE sm_small (k int PRIMARY KEY, v int);
@@ -291,7 +338,8 @@ RESET enable_mergejoin;
 RESET enable_nestloop;
 
 DROP TABLE sm_target, sm_src, sm_inh, sm_trig, sm_parent, sm_child, sm_cte,
-  sm_bt, sm_ioc, sm_single, sm_part, sm_lock, sm_small, sm_many CASCADE;
+  sm_bt, sm_ioc, sm_single, sm_part, sm_lock, sm_small, sm_many, sm_shift,
+  sm_shift_src CASCADE;
 DROP FUNCTION sm_log(), sm_log_transition(), sm_skip_large(), sm_bt_touch(),
   sm_bump(int), sm_bt_touch_and_fail(), sm_single_bump(int), sm_ioc_pre(),
-  sm_lock_loop();
+  sm_lock_loop(), sm_reinsert();
