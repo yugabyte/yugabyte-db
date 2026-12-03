@@ -43,6 +43,7 @@
 #include "yb/util/hdr_histogram.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics.h"
+#include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -60,6 +61,7 @@ DECLARE_bool(use_create_table_leader_hint);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_enable_write_pipelining);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
+DECLARE_uint64(TEST_pg_auth_key);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
 DECLARE_double(transaction_max_missed_heartbeat_periods);
 DECLARE_int32(ht_lease_duration_ms);
@@ -84,8 +86,14 @@ class YSqlAsyncWriteTest : public pgwrapper::PgMiniTestBase {
  public:
   void SetUp() override {
     SetTestFlags();
+    // All tservers share the one PG, so the LISTEN/NOTIFY bootstrap completes whichever master
+    // leads. Each tserver overwrites the "postgres" auth key as it starts, so force one key.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pg_auth_key) =
+        RandomUniformInt<uint64_t>(1, std::numeric_limits<uint64_t>::max());
 
     TEST_SETUP_SUPER(pgwrapper::PgMiniTestBase);
+    // Tests count async-write log lines process-wide, and the bootstrap's DDL adds its own.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
 
     // Tablets created while tservers are still registering start under-replicated; let the LB
     // repair them before disabling it.
@@ -947,6 +955,42 @@ TEST_F(YSqlAsyncWriteTest, SelectForUpdateAsyncWrite) {
   rows =
       ASSERT_RESULT(conn_->FetchAllAsString(Format("SELECT * FROM $0 ORDER BY key", kTableName)));
   ASSERT_EQ(rows, "1, a; 2, x; 3, c");
+}
+
+// A pipelined write's row locks are released once the leader applies its intents, so the same
+// transaction can keep writing those rows without waiting for quorum commit.
+TEST_F(YSqlAsyncWriteTest, RowLocksReleasedBeforeQuorumCommit) {
+  ASSERT_OK(conn_->ExecuteFormat(
+      "CREATE TABLE $0 (key INT PRIMARY KEY, value TEXT) SPLIT INTO 1 TABLETS", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (1, 'a'), (2, 'b'), (3, 'c')", kTableName));
+  auto other_conn = ASSERT_RESULT(Connect());
+
+  // Nothing replicates while the followers are delayed, so a statement that waits for an earlier
+  // statement's locks to be released at quorum commit hits the statement timeout.
+  const auto follower_delay = MonoDelta(30s);
+  const auto statement_timeout = MonoDelta(5s);
+  for (auto* conn : {conn_.get(), &other_conn}) {
+    ASSERT_OK(conn->ExecuteFormat(
+        "SET statement_timeout = $0", statement_timeout.ToMilliseconds()));
+  }
+  auto follower_peers = ASSERT_RESULT(DelayFollowers(kTableName, follower_delay));
+
+  ASSERT_OK(conn_->Execute("BEGIN"));
+  ASSERT_OK(conn_->FetchFormat("SELECT * FROM $0 WHERE key = 2 FOR UPDATE", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("UPDATE $0 SET value = 'x' WHERE key = 2", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("UPDATE $0 SET value = 'y' WHERE key = 2", kTableName));
+
+  // Another transaction still conflicts with the row, through the intents.
+  auto status = ResultToStatus(
+      other_conn.FetchFormat("SELECT * FROM $0 WHERE key = 2 FOR UPDATE NOWAIT", kTableName));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "could not obtain lock");
+
+  ResumeFollowersAndWait(follower_peers, follower_delay);
+  ASSERT_OK(conn_->CommitTransaction());
+  ASSERT_EQ(
+      ASSERT_RESULT(conn_->FetchAllAsString(Format("SELECT * FROM $0 ORDER BY key", kTableName))),
+      "1, a; 2, y; 3, c");
 }
 
 // The ack (async_write_op_id) of the read path's internal lock write (SELECT ... FOR UPDATE,
