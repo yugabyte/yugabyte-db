@@ -75,10 +75,18 @@ typedef struct YbRowKey
 	Datum		ybctid;
 } YbRowKey;
 
-/* A modification of a row by command cmax in subtransaction subid. */
+/*
+ * A modification of a row by command cmax in subtransaction subid.
+ *
+ * deleted_cmax is the command that last deleted the row at this key, or
+ * InvalidCommandId.  A later insert at the key replaces the record, but a
+ * heap would keep the deleted version, whose cmax a row image of the command's
+ * snapshot still reports.
+ */
 typedef struct YbModificationRecord
 {
 	CommandId	cmax;
+	CommandId	deleted_cmax;
 	SubTransactionId subid;
 	YbRowModificationKind kind;
 } YbModificationRecord;
@@ -573,14 +581,21 @@ YbRecordRowModification(ModifyTableState *mtstate, Relation rel,
 		entry->key.ybctid = datumCopy(key.ybctid, false, -1);
 		entry->older = NIL;
 	}
-	else if (record.subid > entry->latest.subid)
+
+	if (kind == YB_ROW_DELETED)
+		record.deleted_cmax = record.cmax;
+	else
+		record.deleted_cmax = (found ? entry->latest.deleted_cmax :
+							   InvalidCommandId);
+
+	if (found && record.subid > entry->latest.subid)
 	{
 		YbModificationRecord *older = palloc(sizeof(YbModificationRecord));
 
 		*older = entry->latest;
 		entry->older = lappend(entry->older, older);
 	}
-	else
+	else if (found)
 	{
 		/*
 		 * The subtransactions numbered above the current one that modified
@@ -600,6 +615,31 @@ YbRecordRowModification(ModifyTableState *mtstate, Relation rel,
 }
 
 /*
+ * Whether the executing command or a later one modified the version of the
+ * row that the command's snapshot shows, and if so, sets *cmax to the command
+ * that did.  If such a command deleted the row, the snapshot's version is the
+ * one it deleted, even if the key was inserted again after.
+ */
+static bool
+YbSnapshotRowModified(YbRowModification *entry, EState *estate,
+					  CommandId *cmax)
+{
+	if (entry->latest.deleted_cmax != InvalidCommandId &&
+		entry->latest.deleted_cmax >= estate->es_output_cid)
+	{
+		*cmax = entry->latest.deleted_cmax;
+		return true;
+	}
+
+	if (entry->latest.cmax < estate->es_output_cid ||
+		entry->latest.kind == YB_ROW_INSERTED)
+		return false;
+
+	*cmax = entry->latest.cmax;
+	return true;
+}
+
+/*
  * What heap_update or heap_delete would report for the row of the plan slot:
  * TM_SelfModified if the executing command or a later one modified it, and
  * TM_Invisible if one of them inserted it, which only a node that does not
@@ -610,20 +650,23 @@ YbGetRowModificationResult(EState *estate, Relation rel,
 						   TupleTableSlot *planSlot, TM_FailureData *tmfd)
 {
 	YbRowModification *entry;
+	CommandId	cmax;
 
 	if (!yb_row_modifications)
 		return TM_Ok;
 
 	entry = YbFindRowModification(rel, YBCGetYBTupleIdFromSlot(planSlot));
-	if (!entry || entry->latest.cmax < estate->es_output_cid)
+	if (!entry)
 		return TM_Ok;
 
-	if (entry->latest.kind == YB_ROW_INSERTED)
-		return TM_Invisible;
+	if (!YbSnapshotRowModified(entry, estate, &cmax))
+		return (entry->latest.kind == YB_ROW_INSERTED &&
+				entry->latest.cmax >= estate->es_output_cid ?
+				TM_Invisible : TM_Ok);
 
 	ItemPointerSetInvalid(&tmfd->ctid);
 	tmfd->xmax = GetTopTransactionIdIfAny();
-	tmfd->cmax = entry->latest.cmax;
+	tmfd->cmax = cmax;
 	tmfd->traversed = false;
 	return TM_SelfModified;
 }
@@ -640,12 +683,12 @@ YbCheckTupleForTrigger(EState *estate, Relation rel, HeapTuple trigtuple,
 {
 	YbRowModification *entry = YbFindRowModification(rel,
 													 HEAPTUPLE_YBCTID(trigtuple));
+	CommandId	cmax;
 
-	if (!entry || entry->latest.cmax < estate->es_output_cid ||
-		entry->latest.kind == YB_ROW_INSERTED)
+	if (!entry || !YbSnapshotRowModified(entry, estate, &cmax))
 		return true;
 
-	if (entry->latest.cmax != estate->es_output_cid)
+	if (cmax != estate->es_output_cid)
 		ereport(ERROR,
 				(errcode(ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION),
 				 errmsg("tuple to be updated was already modified by an operation triggered by the current command"),
@@ -657,7 +700,7 @@ YbCheckTupleForTrigger(EState *estate, Relation rel, HeapTuple trigtuple,
 	{
 		ItemPointerSetInvalid(&tmfd->ctid);
 		tmfd->xmax = GetTopTransactionIdIfAny();
-		tmfd->cmax = entry->latest.cmax;
+		tmfd->cmax = cmax;
 		tmfd->traversed = false;
 	}
 	return false;
@@ -734,7 +777,7 @@ bool
 YbIsLockedRowModified(EState *estate, Relation rel, Datum ybctid)
 {
 	YbRowModification *entry = YbFindRowModification(rel, ybctid);
+	CommandId	cmax;
 
-	return (entry && entry->latest.kind != YB_ROW_INSERTED &&
-			entry->latest.cmax >= estate->es_output_cid);
+	return entry && YbSnapshotRowModified(entry, estate, &cmax);
 }
