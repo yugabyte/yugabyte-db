@@ -102,7 +102,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
       when(mockClient.changeMasterClusterConfig(any())).thenReturn(ccr);
       when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean())).thenReturn(true);
-      mockLiveTabletServersFromUniverses(mockClient);
+      mockTabletServersFromUniverses(mockClient);
       ListMasterRaftPeersResponse listMastersResponse = mock(ListMasterRaftPeersResponse.class);
       when(listMastersResponse.getPeersList()).thenReturn(Collections.emptyList());
       when(mockClient.listMasterRaftPeers()).thenReturn(listMastersResponse);

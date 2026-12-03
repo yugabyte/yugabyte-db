@@ -184,7 +184,7 @@ public class CreateUniverseTest extends UniverseModifyBaseTest {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
       when(mockClient.getMasterClusterConfig()).thenReturn(mockConfigResponse);
       when(mockClient.changeMasterClusterConfig(any())).thenReturn(mockMasterChangeConfigResponse);
-      mockLiveTabletServersFromUniverses(mockClient);
+      mockTabletServersFromUniverses(mockClient);
       IsServerReadyResponse mockServerReadyResponse = mock(IsServerReadyResponse.class);
       when(mockServerReadyResponse.getNumNotRunningTablets()).thenReturn(0);
       when(mockClient.isServerReady(any(HostAndPort.class), anyBoolean()))

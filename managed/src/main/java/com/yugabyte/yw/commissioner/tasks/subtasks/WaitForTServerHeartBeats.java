@@ -23,9 +23,17 @@ import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.yb.client.YBClientApi;
+import org.yb.util.ServerInfo;
 
-// Waits until the master leader reports every tserver of the universe as live, so that the next
-// tasks, like creating a table, do not lack tserver resources.
+// Waits until the master leader has a registry entry for every tserver of the universe, matched by
+// the node's IPs, so that the next tasks, like creating a table, do not lack tserver resources.
+// An entry counts whether or not it is live, so a tserver that is down does not fail the wait.
+// Known limits:
+// - An earlier tserver's dead entry at the same IP satisfies the wait before the new tserver
+//   registers, for example after Remove node and Add node on the same node.
+// - A tserver registered under an address YBA does not have for the node never matches.
+// - After a master leader change on a DB without a persisted tserver registry, a tserver that is
+//   down has an entry only if a tablet's Raft config still lists it, so the wait can fail.
 @Slf4j
 public class WaitForTServerHeartBeats extends AbstractTaskBase {
 
@@ -72,16 +80,16 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
       while (true) {
         try {
-          Set<String> liveHosts =
-              client.listLiveTabletServers().getTabletServers().stream()
-                  .map(server -> server.getPrivateAddress().getHost())
+          Set<String> registeredHosts =
+              client.listTabletServers().getTabletServersList().stream()
+                  .map(ServerInfo::getHost)
                   .collect(Collectors.toSet());
-          missing.removeIf(name -> isLive(universe.getNode(name), liveHosts));
+          missing.removeIf(name -> isRegistered(universe.getNode(name), registeredHosts));
           if (missing.isEmpty()) {
             return;
           }
           log.info(
-              "Waiting for the tservers on {} to heartbeat to master leader; retrying after {}ms."
+              "Waiting for the tservers on {} to register with master leader; retrying after {}ms."
                   + " Tried {} times.",
               missing,
               WAIT_EACH_ATTEMPT_MS,
@@ -109,8 +117,8 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
     }
   }
 
-  // Matches from the node's side: a live host maps to every node with that IP, not only the first.
-  private static boolean isLive(NodeDetails node, Set<String> liveHosts) {
-    return node != null && Util.getNodeIps(node).stream().anyMatch(liveHosts::contains);
+  // Matches from the node's side: a host maps to every node with that IP, not only the first.
+  private static boolean isRegistered(NodeDetails node, Set<String> registeredHosts) {
+    return node != null && Util.getNodeIps(node).stream().anyMatch(registeredHosts::contains);
   }
 }

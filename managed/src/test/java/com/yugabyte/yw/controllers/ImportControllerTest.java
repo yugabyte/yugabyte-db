@@ -85,7 +85,6 @@ public class ImportControllerTest extends CommissionerBaseTest {
     try {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
       when(mockClient.listTabletServers()).thenReturn(mockResponse);
-      mockLiveTabletServersFromUniverses(mockClient);
       doNothing().when(mockClient).waitForMasterLeader(anyLong());
     } catch (Exception e) {
       fail();

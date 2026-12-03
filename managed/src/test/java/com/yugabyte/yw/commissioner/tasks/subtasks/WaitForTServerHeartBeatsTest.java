@@ -8,7 +8,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
@@ -26,9 +25,9 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
-import org.yb.client.ListLiveTabletServersResponse;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.YBClientApi;
-import org.yb.util.TabletServerInfo;
+import org.yb.util.ServerInfo;
 
 @RunWith(MockitoJUnitRunner.Silent.class)
 public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
@@ -66,15 +65,13 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     return node;
   }
 
-  private static ListLiveTabletServersResponse live(String... ips) {
-    List<TabletServerInfo> servers = new ArrayList<>();
+  private static ListTabletServersResponse registered(String... ips) {
+    List<ServerInfo> servers = new ArrayList<>();
     for (String ip : ips) {
-      TabletServerInfo info = new TabletServerInfo();
-      info.setPrivateRpcAddress(HostAndPort.fromParts(ip, 9100));
-      servers.add(info);
+      servers.add(new ServerInfo("ts-" + ip, ip, 9100, false, ""));
     }
-    ListLiveTabletServersResponse response = mock(ListLiveTabletServersResponse.class);
-    when(response.getTabletServers()).thenReturn(servers);
+    ListTabletServersResponse response = mock(ListTabletServersResponse.class);
+    when(response.getTabletServersList()).thenReturn(servers);
     return response;
   }
 
@@ -87,36 +84,50 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
   }
 
   @Test
-  public void testPassesWhenEveryTserverIsLive() throws Exception {
-    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
-    when(mockClient.listLiveTabletServers()).thenReturn(bothLive);
+  public void testPassesWhenEveryTserverIsRegistered() throws Exception {
+    ListTabletServersResponse both = registered("10.0.0.1", "10.0.0.2");
+    when(mockClient.listTabletServers()).thenReturn(both);
 
     run();
 
-    verify(mockClient, times(1)).listLiveTabletServers();
+    verify(mockClient, times(1)).listTabletServers();
   }
 
   @Test
-  public void testWaitsUntilEveryTserverIsLive() throws Exception {
-    ListLiveTabletServersResponse n1Live = live("10.0.0.1");
-    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
-    when(mockClient.listLiveTabletServers()).thenReturn(n1Live).thenReturn(bothLive);
+  public void testWaitsUntilEveryTserverIsRegistered() throws Exception {
+    ListTabletServersResponse n1Only = registered("10.0.0.1");
+    ListTabletServersResponse both = registered("10.0.0.1", "10.0.0.2");
+    when(mockClient.listTabletServers()).thenReturn(n1Only).thenReturn(both);
 
     run();
 
-    verify(mockClient, times(2)).listLiveTabletServers();
+    verify(mockClient, times(2)).listTabletServers();
     verify(mockRunnable, times(1)).waitFor(any());
   }
 
   @Test
-  public void testUnknownLiveEntryDoesNotCount() throws Exception {
-    ListLiveTabletServersResponse unknownLive = live("10.0.0.1", "10.0.0.9");
-    ListLiveTabletServersResponse bothLive = live("10.0.0.1", "10.0.0.2");
-    when(mockClient.listLiveTabletServers()).thenReturn(unknownLive).thenReturn(bothLive);
+  public void testEntryOfAnotherAddressDoesNotCount() throws Exception {
+    ListTabletServersResponse leftover = registered("10.0.0.1", "10.0.0.9");
+    ListTabletServersResponse both = registered("10.0.0.1", "10.0.0.2");
+    when(mockClient.listTabletServers()).thenReturn(leftover).thenReturn(both);
 
     run();
 
-    verify(mockClient, times(2)).listLiveTabletServers();
+    verify(mockClient, times(2)).listTabletServers();
+  }
+
+  @Test
+  public void testDeadEntryCounts() throws Exception {
+    List<ServerInfo> servers = new ArrayList<>();
+    servers.add(new ServerInfo("ts-1", "10.0.0.1", 9100, false, "ALIVE"));
+    servers.add(new ServerInfo("ts-2", "10.0.0.2", 9100, false, "DEAD"));
+    ListTabletServersResponse oneDead = mock(ListTabletServersResponse.class);
+    when(oneDead.getTabletServersList()).thenReturn(servers);
+    when(mockClient.listTabletServers()).thenReturn(oneDead);
+
+    run();
+
+    verify(mockClient, times(1)).listTabletServers();
   }
 
   @Test
@@ -126,11 +137,11 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
         universe.getUniverseUUID(),
         u -> u.getNode("n3").cloudInfo.secondary_private_ip = "10.1.0.5");
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
-    ListLiveTabletServersResponse allLive = live("10.0.0.1", "10.0.0.2", "10.1.0.5");
-    when(mockClient.listLiveTabletServers()).thenReturn(allLive);
+    ListTabletServersResponse all = registered("10.0.0.1", "10.0.0.2", "10.1.0.5");
+    when(mockClient.listTabletServers()).thenReturn(all);
 
     run();
 
-    verify(mockClient, times(1)).listLiveTabletServers();
+    verify(mockClient, times(1)).listTabletServers();
   }
 }

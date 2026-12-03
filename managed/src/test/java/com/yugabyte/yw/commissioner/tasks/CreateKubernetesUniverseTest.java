@@ -363,7 +363,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
     ChangeMasterClusterConfigResponse ccr = new ChangeMasterClusterConfigResponse(1111, "", null);
     try {
       when(mockClient.changeMasterClusterConfig(any())).thenReturn(ccr);
-      mockLiveTabletServersFromUniverses(mockClient);
+      mockTabletServersFromUniverses(mockClient);
       when(mockClient.createRedisTable(any(), anyBoolean())).thenReturn(mockTable);
       IsServerReadyResponse mockServerReadyResponse = mock(IsServerReadyResponse.class);
       when(mockServerReadyResponse.getNumNotRunningTablets()).thenReturn(0);

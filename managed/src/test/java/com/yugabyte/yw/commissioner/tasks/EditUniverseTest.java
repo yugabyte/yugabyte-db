@@ -295,7 +295,6 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     ChangeMasterClusterConfigResponse mockMasterChangeConfigResponse =
         new ChangeMasterClusterConfigResponse(1111, "", null);
     ChangeConfigResponse mockChangeConfigResponse = mock(ChangeConfigResponse.class);
-    ListTabletServersResponse mockListTabletServersResponse = mock(ListTabletServersResponse.class);
 
     try {
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
@@ -306,7 +305,7 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
           .thenReturn(mockChangeConfigResponse);
       when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean()))
           .thenReturn(Boolean.TRUE);
-      when(mockClient.listTabletServers()).thenReturn(mockListTabletServersResponse);
+      mockTabletServersFromUniverses(mockClient);
       ListMasterRaftPeersResponse listMastersResponse = mock(ListMasterRaftPeersResponse.class);
       lenient().when(listMastersResponse.getPeersList()).thenReturn(Collections.emptyList());
       lenient().when(mockClient.listMasterRaftPeers()).thenReturn(listMastersResponse);
@@ -316,24 +315,14 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
       mockDbNodePortConnectivityResponse(mockNodeUniverseManager);
       when(mockClient.getLoadMoveCompletion())
           .thenReturn(new GetLoadMovePercentResponse(0, "", 100.0, 0, 0, null));
-      // Reports Live tservers of a universe with an edit in progress; the mock client is shared
-      // by every universe, so other universes stay out. The edit's heartbeat wait needs all of
-      // them. The rollback's membership check compares against the IPs from before the edit,
-      // which this test rewrites for existing nodes too, so during a rollback only the nodes the
-      // edit added are reported.
-      mockLiveTabletServersFromUniverses(
-          mockClient,
-          (universe, node) -> {
-            StateTransitionDetails transition = universe.getStateTransitionDetails();
-            if (transition == null || node.state != NodeDetails.NodeState.Live) {
-              return false;
-            }
-            if (universe.getUniverseDetails().updatingTask != TaskType.RollbackEditUniverse) {
-              return true;
-            }
-            return transition.getBeforeUniverseDetails().nodeDetailsSet.stream()
-                .noneMatch(n -> Objects.equals(n.getNodeName(), node.getNodeName()));
-          });
+      ListLiveTabletServersResponse mockListLiveTabletServersResponse =
+          mock(ListLiveTabletServersResponse.class);
+      lenient()
+          .when(mockListLiveTabletServersResponse.getTabletServers())
+          .thenReturn(new ArrayList<>());
+      lenient()
+          .when(mockClient.listLiveTabletServers())
+          .thenReturn(mockListLiveTabletServersResponse);
     } catch (Exception e) {
       fail(e.getMessage());
     }

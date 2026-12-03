@@ -57,8 +57,7 @@ public class ReplaceNodeInUniverseTest extends UniverseModifyBaseTest {
         .when(mockNodeManager)
         .nodeCommand(eq(NodeCommandType.List), any());
     try {
-      mockLiveTabletServersFromUniverses(
-          mockClient, (universe, node) -> node.state == NodeDetails.NodeState.Live);
+      mockTabletServersFromUniverses(mockClient);
       setCheckNodesAreSafeToTakeDown(mockClient);
     } catch (Exception e) {
       fail(e.getMessage());

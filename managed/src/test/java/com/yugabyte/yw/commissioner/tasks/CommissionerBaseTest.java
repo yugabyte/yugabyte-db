@@ -160,13 +160,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
-import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import kamon.instrumentation.play.GuiceModule;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
 import org.jboss.logging.MDC;
 import org.junit.Before;
 import org.mockito.ArgumentCaptor;
@@ -181,11 +179,13 @@ import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.AreNodesSafeToTakeDownResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.ListLiveTabletServersResponse;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass.PromoteAutoFlagsResponsePB;
 import org.yb.master.MasterTypes.MasterErrorPB;
+import org.yb.util.ServerInfo;
 import org.yb.util.TabletServerInfo;
 import play.Application;
 import play.Environment;
@@ -1222,37 +1222,31 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
   }
 
   /**
-   * Reports every tserver node with an IP, in every universe, as live, read when the call is made.
-   * For tasks whose heartbeat wait checks nodes that get their IPs during the task.
+   * Reports every tserver node with an IP, in every universe, as registered with the master leader,
+   * read when the call is made. For tasks whose heartbeat wait checks nodes that get their IPs
+   * during the task.
    */
-  protected void mockLiveTabletServersFromUniverses(YBClientApi mockClient) throws Exception {
-    mockLiveTabletServersFromUniverses(mockClient, (universe, node) -> true);
-  }
-
-  /** As above, for the tserver nodes that match {@code isLive}. */
-  protected void mockLiveTabletServersFromUniverses(
-      YBClientApi mockClient, BiPredicate<Universe, NodeDetails> isLive) throws Exception {
-    ListLiveTabletServersResponse response = mock(ListLiveTabletServersResponse.class);
+  protected void mockTabletServersFromUniverses(YBClientApi mockClient) throws Exception {
+    ListTabletServersResponse response = mock(ListTabletServersResponse.class);
     lenient()
-        .when(response.getTabletServers())
+        .when(response.getTabletServersList())
         .thenAnswer(
             invocation -> {
-              List<TabletServerInfo> servers = new ArrayList<>();
+              List<ServerInfo> servers = new ArrayList<>();
               for (Universe universe : Universe.getAllWithoutResources()) {
                 for (NodeDetails node : universe.getTServers()) {
-                  if (!isLive.test(universe, node)
-                      || StringUtils.isBlank(node.cloudInfo.private_ip)) {
-                    continue;
-                  }
-                  TabletServerInfo info = new TabletServerInfo();
-                  info.setPrivateRpcAddress(
-                      HostAndPort.fromParts(node.cloudInfo.private_ip, node.tserverRpcPort));
-                  servers.add(info);
+                  servers.add(
+                      new ServerInfo(
+                          node.getNodeName(),
+                          node.cloudInfo.private_ip,
+                          node.tserverRpcPort,
+                          false,
+                          ""));
                 }
               }
               return servers;
             });
-    lenient().when(mockClient.listLiveTabletServers()).thenReturn(response);
+    lenient().when(mockClient.listTabletServers()).thenReturn(response);
   }
 
   protected void setMockLiveTabletServers(YBClientApi mockClient, Universe universe) {
@@ -1282,9 +1276,7 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
       }
       ListLiveTabletServersResponse listLiveTabletServersResponse =
           mock(ListLiveTabletServersResponse.class);
-      lenient()
-          .when(listLiveTabletServersResponse.getTabletServers())
-          .thenReturn(tabletServerInfoList);
+      when(listLiveTabletServersResponse.getTabletServers()).thenReturn(tabletServerInfoList);
       when(mockClient.listLiveTabletServers()).thenReturn(listLiveTabletServersResponse);
     } catch (Exception e) {
       fail(e.getMessage());
