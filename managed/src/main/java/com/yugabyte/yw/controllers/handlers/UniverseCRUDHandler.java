@@ -3214,7 +3214,7 @@ public class UniverseCRUDHandler {
                 BAD_REQUEST,
                 String.format(
                     "Cannot change multi-tenancy config for existing node %s"
-                        + " through EditUniverse",
+                        + " through EditUniverse: from %s to %s",
                     nodeDetails.nodeName,
                     curIntent.getMultiTenancy(),
                     newIntent.getMultiTenancy()));
