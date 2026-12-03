@@ -1,22 +1,29 @@
 package com.yugabyte.yw.common.operator.utils;
 
+import static play.mvc.Http.Status.BAD_REQUEST;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.operator.helpers.KubernetesOverridesDeserializer;
 import com.yugabyte.yw.forms.EncryptionAtRestConfig;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.K8SNodeResourceSpec;
 import com.yugabyte.yw.forms.YbcThrottleParametersResponse.ThrottleParamValue;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.KmsConfig;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import io.yugabyte.operator.v1alpha1.YBUniverseSpec;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.EncryptionAtRest;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.GFlags;
@@ -28,6 +35,9 @@ import io.yugabyte.operator.v1alpha1.ybuniversespec.YbcThrottleParameters;
 import io.yugabyte.operator.v1alpha1.ybuniversespec.gflags.PerAZ;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
@@ -70,23 +80,64 @@ public class UniverseImporter {
     }
 
     if (specificGFlags.getPerAZ() != null) {
-      Map<String, PerAZ> allPerAZ = new HashMap<>();
-      for (Map.Entry<UUID, SpecificGFlags.PerProcessFlags> e :
-          specificGFlags.getPerAZ().entrySet()) {
-        if (e.getValue() == null) {
-          continue;
-        }
-        // The operator reads gFlags.perAZ keys only as AZ codes (see getGFlagsFromSpec). An entry
-        // it can't resolve makes its first sync drop that AZ's gflags, so fail the import instead.
-        String azCode = AvailabilityZone.getOrBadRequest(e.getKey()).getCode();
-        PerAZ perAZ = new PerAZ();
-        perAZ.setTserverGFlags(e.getValue().value.get(ServerType.TSERVER));
-        perAZ.setMasterGFlags(e.getValue().value.get(ServerType.MASTER));
-        allPerAZ.put(azCode, perAZ);
-      }
-      gflags.setPerAZ(allPerAZ);
+      gflags.setPerAZ(getPerAZGFlagsByAzCode(universe));
     }
     spec.setGFlags(gflags);
+  }
+
+  /**
+   * Returns the primary cluster's per-AZ gflags keyed by AZ code, the key the operator resolves in
+   * OperatorUtils.getGFlagsFromSpec. Entries for AZs that no node is in are skipped: they apply to
+   * no node, and their AZ may since have been deleted.
+   *
+   * <p>Throws if the operator can't resolve an entry's AZ code back to that AZ: it would ignore the
+   * entry, and its first sync would remove those gflags with a rolling restart. The import precheck
+   * calls this so that the import fails before it creates anything.
+   */
+  public static Map<String, PerAZ> getPerAZGFlagsByAzCode(Universe universe) {
+    Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
+    SpecificGFlags specificGFlags = primaryCluster.userIntent.specificGFlags;
+    Map<String, PerAZ> perAZByCode = new HashMap<>();
+    if (specificGFlags == null || specificGFlags.getPerAZ() == null) {
+      return perAZByCode;
+    }
+    Set<UUID> nodeAzUuids =
+        universe.getNodes().stream()
+            .map(NodeDetails::getAzUuid)
+            .filter(Objects::nonNull)
+            .collect(Collectors.toSet());
+    Provider provider = Util.getSingleProvider(primaryCluster);
+    for (Map.Entry<UUID, SpecificGFlags.PerProcessFlags> e : specificGFlags.getPerAZ().entrySet()) {
+      UUID azUuid = e.getKey();
+      if (e.getValue() == null) {
+        continue;
+      }
+      if (!nodeAzUuids.contains(azUuid)) {
+        log.warn(
+            "Skipping per-AZ gflags of universe {} for AZ {}: no node is in that AZ",
+            universe.getName(),
+            azUuid);
+        continue;
+      }
+      Optional<AvailabilityZone> az = AvailabilityZone.maybeGet(azUuid);
+      boolean resolvable =
+          az.flatMap(a -> AvailabilityZone.maybeGetByCode(provider, a.getCode()))
+              .map(a -> a.getUuid().equals(azUuid))
+              .orElse(false);
+      if (!resolvable) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Cannot migrate universe: it has per-AZ gflags for availability zone %s, which"
+                    + " the operator can't find by its code in provider %s.",
+                az.map(AvailabilityZone::getCode).orElse(azUuid.toString()), provider.getName()));
+      }
+      PerAZ perAZ = new PerAZ();
+      perAZ.setTserverGFlags(e.getValue().value.get(ServerType.TSERVER));
+      perAZ.setMasterGFlags(e.getValue().value.get(ServerType.MASTER));
+      perAZByCode.put(az.get().getCode(), perAZ);
+    }
+    return perAZByCode;
   }
 
   public void setTserverVolumeSpecFromUniverse(YBUniverseSpec spec, Universe universe) {

@@ -362,7 +362,15 @@ public class UniverseImporterTest extends FakeDBApplication {
     assertTrue(testSpec.getEncryptionAtRest().getEnabled());
   }
 
-  private void setPerAZGFlags(UUID azUuid) {
+  private AvailabilityZone createK8sAz() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    return AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+  }
+
+  // Moves the universe onto nodeAz's provider with its nodes in nodeAz, and sets per-AZ gflags for
+  // flagsAzUuid.
+  private void setPerAZGFlags(AvailabilityZone nodeAz, UUID flagsAzUuid) {
     SpecificGFlags gflags =
         SpecificGFlags.construct(
             new HashMap<>(), new HashMap<>(Map.of("ysql_enable_packed_row", "true")));
@@ -370,11 +378,15 @@ public class UniverseImporterTest extends FakeDBApplication {
     azFlags.value.put(
         ServerType.TSERVER, new HashMap<>(Map.of("log_min_seconds_to_retain", "1000")));
     azFlags.value.put(ServerType.MASTER, new HashMap<>(Map.of("v", "2")));
-    gflags.getPerAZ().put(azUuid, azFlags);
+    gflags.getPerAZ().put(flagsAzUuid, azFlags);
+    ModelFactory.addNodesToUniverse(testUniverse.getUniverseUUID(), 2);
     Universe.saveDetails(
         testUniverse.getUniverseUUID(),
         u -> {
           UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.provider =
+              nodeAz.getProvider().getUuid().toString();
+          details.nodeDetailsSet.forEach(n -> n.azUuid = nodeAz.getUuid());
           details.getPrimaryCluster().userIntent.specificGFlags = gflags;
           u.setUniverseDetails(details);
         });
@@ -383,10 +395,8 @@ public class UniverseImporterTest extends FakeDBApplication {
 
   @Test
   public void testSetGflagsSpecFromUniverse_PerAZKeyedByAzCode() {
-    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
-    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
-    AvailabilityZone az = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
-    setPerAZGFlags(az.getUuid());
+    AvailabilityZone az = createK8sAz();
+    setPerAZGFlags(az, az.getUuid());
 
     universeImporter.setGflagsSpecFromUniverse(testSpec, testUniverse);
 
@@ -399,8 +409,22 @@ public class UniverseImporterTest extends FakeDBApplication {
   }
 
   @Test
-  public void testSetGflagsSpecFromUniverse_PerAZUnknownAzFails() {
-    setPerAZGFlags(UUID.randomUUID());
+  public void testSetGflagsSpecFromUniverse_PerAZForAzWithoutNodesSkipped() {
+    // An entry for an AZ that has since been deleted applies to no node.
+    setPerAZGFlags(createK8sAz(), UUID.randomUUID());
+
+    universeImporter.setGflagsSpecFromUniverse(testSpec, testUniverse);
+
+    assertTrue(testSpec.getGFlags().getPerAZ().isEmpty());
+  }
+
+  @Test
+  public void testSetGflagsSpecFromUniverse_PerAZForInactiveAzFails() {
+    AvailabilityZone az = createK8sAz();
+    setPerAZGFlags(az, az.getUuid());
+    // The operator resolves AZ codes among active AZs only.
+    az.setActive(false);
+    az.update();
 
     assertThrows(
         PlatformServiceException.class,

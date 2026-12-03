@@ -2803,13 +2803,15 @@ public class OperatorUtilsTest extends FakeDBApplication {
 
   /*--- per-AZ gflags: import round trip ---*/
 
-  // Puts the primary cluster's nodes in az1 and az2, with a per-AZ tserver gflag on az1 only.
+  // Puts the primary cluster's nodes in az1 and az2, with a per-AZ tserver gflag on az1 and on an
+  // AZ that has since been deleted.
   private Universe universeWithPerAZGFlags(AvailabilityZone az1, AvailabilityZone az2) {
     ModelFactory.addNodesToUniverse(testUniverse.getUniverseUUID(), 2);
     return Universe.saveDetails(
         testUniverse.getUniverseUUID(),
         u -> {
           UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.provider = az1.getProvider().getUuid().toString();
           int i = 0;
           for (NodeDetails node : details.nodeDetailsSet) {
             if (!node.isInPlacement(details.getPrimaryCluster().uuid)) {
@@ -2826,6 +2828,9 @@ public class OperatorUtilsTest extends FakeDBApplication {
           az1Flags.value.put(
               ServerType.TSERVER, new HashMap<>(Map.of("log_min_seconds_to_retain", "1000")));
           gflags.getPerAZ().put(az1.getUuid(), az1Flags);
+          SpecificGFlags.PerProcessFlags deletedAzFlags = new SpecificGFlags.PerProcessFlags();
+          deletedAzFlags.value.put(ServerType.TSERVER, new HashMap<>(Map.of("v", "2")));
+          gflags.getPerAZ().put(UUID.randomUUID(), deletedAzFlags);
           details.getPrimaryCluster().userIntent.specificGFlags = gflags;
           u.setUniverseDetails(details);
         },
