@@ -123,13 +123,8 @@ class LocalCatalogCopy {
   // Masters a copy session was started on, in order.
   std::vector<std::string> TEST_session_sources() const;
 
-  // The local catalog copy fields of the last Begin response, and the flushed frontiers read from
-  // the downloaded intents and regular manifests.
   struct TEST_DownloadInfo {
     BeginRemoteBootstrapSessionResponsePB begin_response;
-    std::optional<OpId> manifest_intents_op_id;
-    std::optional<OpId> manifest_regular_op_id;
-    HybridTime manifest_max_hybrid_time;
   };
   std::vector<TEST_DownloadInfo> TEST_downloads() const;
 
@@ -213,7 +208,6 @@ class LocalCatalogCopy {
   std::string timeout_retry_uuid_;
   // Set by the current attempt: its Begin timed out, or its download differs from the answer.
   bool begin_timed_out_ = false;
-  bool frontier_mismatch_ = false;
   Source current_source_;
   LocalCatalogBootstrapDonePB done_;
   CoarseTimePoint download_time_;

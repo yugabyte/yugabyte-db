@@ -102,9 +102,6 @@ DEFINE_RUNTIME_uint64(local_catalog_noncopy_checkpoint_wait_ms, 2000,
 DEFINE_test_flag(bool, local_catalog_pause_after_preflush, false,
     "A local catalog copy session pauses after its pre-flush, before its checkpoint.");
 
-DEFINE_test_flag(bool, local_catalog_settle_op_below_frontier, false,
-    "A local catalog copy session answers a settle op id one index below the intents frontier.");
-
 DEFINE_test_flag(bool, local_catalog_drop_checkpoint_regular_frontier, false,
     "A local catalog copy session treats its regular checkpoint as having no flushed frontier.");
 
@@ -279,9 +276,6 @@ Status RemoteBootstrapSession::CompleteLocalCatalogCheckpoint() {
       tablet->transaction_participant()->GetTransactionsWithoutApplyOpId();
   // Read after the open set: every transaction not in it had its APPLY, if any, applied by now.
   checkpoint.settle_op_id = consensus->GetLastAppliedOpId();
-  if (PREDICT_FALSE(FLAGS_TEST_local_catalog_settle_op_below_frontier)) {
-    checkpoint.settle_op_id = OpId(intents_op_id->term, intents_op_id->index - 1);
-  }
   LOG_WITH_PREFIX(INFO)
       << "Local catalog copy checkpoint: intents " << checkpoint.intents_op_id << ", regular "
       << checkpoint.regular_op_id << ", settle " << checkpoint.settle_op_id << ", "

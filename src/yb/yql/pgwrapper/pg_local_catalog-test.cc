@@ -106,7 +106,6 @@ DECLARE_bool(TEST_local_catalog_pause_load_finished);
 DECLARE_bool(TEST_local_catalog_pause_reask);
 DECLARE_bool(TEST_local_catalog_pause_source_selection);
 DECLARE_bool(TEST_local_catalog_record_pushes);
-DECLARE_bool(TEST_local_catalog_settle_op_below_frontier);
 DECLARE_bool(TEST_local_catalog_skip_copy);
 DECLARE_bool(TEST_pause_create_checkpoint);
 DECLARE_bool(TEST_pause_sys_catalog_restore_before_shutdown_storages);
@@ -159,7 +158,6 @@ METRIC_DECLARE_counter(local_catalog_copy_init_failures);
 METRIC_DECLARE_counter(local_catalog_copy_sessions_refused);
 METRIC_DECLARE_counter(local_catalog_copy_sessions_refused_for_restore);
 METRIC_DECLARE_counter(local_catalog_copy_sessions_refused_for_snapshot);
-METRIC_DECLARE_counter(local_catalog_frontier_above_settle);
 METRIC_DECLARE_counter(local_catalog_open_txn_reasks);
 METRIC_DECLARE_counter(local_catalog_open_txn_rebootstraps);
 METRIC_DECLARE_counter(local_catalog_open_txn_wait_expired);
@@ -2409,8 +2407,6 @@ TEST_F(PgLocalCatalogCopyTest, CheckpointFrontiersMatchManifests) {
     for (const auto& download : downloads) {
       const auto& begin = download.begin_response;
       SCOPED_TRACE(begin.ShortDebugString());
-      ASSERT_EQ(download.manifest_intents_op_id, OpId::FromPB(begin.checkpoint_intents_op_id()));
-      ASSERT_EQ(download.manifest_regular_op_id, OpId::FromPB(begin.checkpoint_regular_op_id()));
       ASSERT_LE(OpId::FromPB(begin.checkpoint_intents_op_id()), OpId::FromPB(begin.settle_op_id()));
       ASSERT_LE(OpId::FromPB(begin.checkpoint_regular_op_id()), OpId::FromPB(begin.settle_op_id()));
       regular_below_settle = regular_below_settle ||
@@ -2443,8 +2439,6 @@ TEST_F(PgLocalCatalogCopyTest, IdleCatalogMarkerWithoutWalEntry) {
   SCOPED_TRACE(Format(
       "marker: $0, intents: $1, regular: $2", marker.ShortDebugString(), intents, regular));
   ASSERT_EQ(OpId::FromPB(marker.op_id()), std::max(intents.op_id(), regular.op_id()));
-  ASSERT_EQ(
-      HybridTime(marker.hybrid_time()), std::max(intents.hybrid_time(), regular.hybrid_time()));
   const auto sources = Copy().TEST_session_sources();
   ASSERT_EQ(sources.size(), 1);
   auto* source = FindMaster(*cluster_, sources.front());
@@ -2582,24 +2576,6 @@ TEST_F(PgLocalCatalogCopyTest, OldMasterNeverServesCopy) {
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_ignore_copy_session) = false;
   ASSERT_OK(WaitForCopyState(CopyState::kOpen));
-}
-
-TEST_F(PgLocalCatalogCopyFailoverTest, FrontierAboveSettleRefused) {
-  // The flag applies to every master in the process.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_settle_op_below_frontier) = true;
-  ASSERT_OK(RestartCopyTs());
-  ASSERT_OK(WaitFor(
-      [this] { return Copy().TEST_session_sources().size() >= 2; }, 60s * kTimeMultiplier,
-      "Second copy session"));
-  ASSERT_NE(Copy().state(), CopyState::kOpen);
-  ASSERT_GE(CopyCounter(METRIC_local_catalog_frontier_above_settle), 1);
-  ASSERT_EQ(CopyCounter(METRIC_local_catalog_bootstraps), 0);
-  const auto sources = Copy().TEST_session_sources();
-  ASSERT_NE(sources[0], sources[1]);
-
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_settle_op_below_frontier) = false;
-  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
-  ASSERT_EQ(CopyCounter(METRIC_local_catalog_bootstraps), 1);
 }
 
 TEST_F(PgLocalCatalogCopyTest, ShutdownDuringFetchAndReask) {

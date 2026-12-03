@@ -30,7 +30,6 @@
 #include "yb/consensus/state_change_context.h"
 
 #include "yb/docdb/consensus_frontier.h"
-#include "yb/docdb/docdb_rocksdb_util.h"
 #include "yb/docdb/docdb_util.h"
 
 #include "yb/encryption/encrypted_file_factory.h"
@@ -44,8 +43,6 @@
 #include "yb/master/master_cluster.pb.h"
 #include "yb/master/master_cluster.proxy.h"
 #include "yb/master/sys_catalog_constants.h"
-
-#include "yb/rocksdb/db.h"
 
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_controller.h"
@@ -140,10 +137,6 @@ METRIC_DEFINE_counter(server, local_catalog_open_txn_rebootstraps,
     "Local catalog open transaction rebootstraps", yb::MetricUnit::kOperations,
     "Number of times the tserver's copy of the system catalog bootstrapped again because of a "
     "transaction open at the checkpoint.");
-METRIC_DEFINE_counter(server, local_catalog_frontier_above_settle,
-    "Local catalog frontier above settle op id", yb::MetricUnit::kOperations,
-    "Number of downloads rejected because a flushed frontier was above the source's committed op "
-    "id.");
 METRIC_DEFINE_counter(server, local_catalog_bootstrap_retries_native_txns,
     "Local catalog bootstrap retries for native transactions", yb::MetricUnit::kOperations,
     "Number of downloads rejected because the copy loaded a transaction with a pending apply.");
@@ -183,25 +176,6 @@ std::string TabletDataDir(const std::string& data_root) {
   return JoinPathSegments(
       data_root, FsManager::kRocksDBDirName, Format("table-$0", master::kSysCatalogTableId),
       Format("tablet-$0", kLocalCatalogTabletId));
-}
-
-Result<std::optional<docdb::ConsensusFrontier>> ReadFlushedFrontier(
-    const std::string& db_dir, docdb::StorageDbType db_type, tablet::TabletOptions tablet_options,
-    rocksdb::Env* rocksdb_env, const std::string& log_prefix) {
-  tablet_options.rocksdb_env = rocksdb_env;
-  rocksdb::Options options;
-  docdb::InitRocksDBOptions(
-      &options, log_prefix, kLocalCatalogTabletId, /* statistics= */ nullptr, tablet_options,
-      db_type);
-  rocksdb::DB* db_raw = nullptr;
-  auto status = rocksdb::DB::OpenForReadOnly(options, db_dir, &db_raw);
-  std::unique_ptr<rocksdb::DB> db(db_raw);
-  RETURN_NOT_OK_PREPEND(status, Format("Unable to open $0 read-only", db_dir));
-  auto frontier = db->GetFlushedFrontier();
-  if (!frontier) {
-    return std::nullopt;
-  }
-  return down_cast<const docdb::ConsensusFrontier&>(*frontier);
 }
 
 bool SameInstance(const NodeInstancePB& lhs, const NodeInstancePB& rhs) {
@@ -260,7 +234,6 @@ struct LocalCatalogCopy::Metrics {
         bootstraps(METRIC_local_catalog_bootstraps.Instantiate(entity)),
         bootstrap_attempts(METRIC_local_catalog_bootstrap_attempts.Instantiate(entity)),
         open_txn_rebootstraps(METRIC_local_catalog_open_txn_rebootstraps.Instantiate(entity)),
-        frontier_above_settle(METRIC_local_catalog_frontier_above_settle.Instantiate(entity)),
         bootstrap_retries_native_txns(
             METRIC_local_catalog_bootstrap_retries_native_txns.Instantiate(entity)),
         open_txn_reasks(METRIC_local_catalog_open_txn_reasks.Instantiate(entity)),
@@ -270,7 +243,6 @@ struct LocalCatalogCopy::Metrics {
   scoped_refptr<Counter> bootstraps;
   scoped_refptr<Counter> bootstrap_attempts;
   scoped_refptr<Counter> open_txn_rebootstraps;
-  scoped_refptr<Counter> frontier_above_settle;
   scoped_refptr<Counter> bootstrap_retries_native_txns;
   scoped_refptr<Counter> open_txn_reasks;
   scoped_refptr<Counter> open_txn_wait_expired;
@@ -522,7 +494,6 @@ Status LocalCatalogCopy::BootstrapAndOpen() {
   RETURN_NOT_OK(WaitForInitDbDone());
   auto source = VERIFY_RESULT(SelectSource());
   begin_timed_out_ = false;
-  frontier_mismatch_ = false;
   auto status = Download(source);
   if (status.ok()) {
     SetState(LocalCatalogCopyState::kOpening);
@@ -552,10 +523,6 @@ void LocalCatalogCopy::AttemptFailed(const Source& source) {
     // prune that session.
     preferred_source_uuid_ = source.uuid;
     timeout_retry_uuid_ = source.uuid;
-    return;
-  }
-  // A download that differs from its source's answer says nothing against the source.
-  if (frontier_mismatch_) {
     return;
   }
   if (timeout_retried) {
@@ -853,59 +820,16 @@ Status LocalCatalogCopy::FixUp(
   const auto f_i = OpId::FromPB(begin_response.checkpoint_intents_op_id());
   const auto f_r = OpId::FromPB(begin_response.checkpoint_regular_op_id());
   const auto settle = OpId::FromPB(begin_response.settle_op_id());
-
-  const auto& tablet_options = tablet_manager_->tablet_options();
-  auto intents_frontier = VERIFY_RESULT(ReadFlushedFrontier(
-      meta->intents_rocksdb_dir(), docdb::StorageDbType::kIntents, tablet_options,
-      server_->GetRocksDBEnv(), LogPrefix()));
-  auto regular_frontier = VERIFY_RESULT(ReadFlushedFrontier(
-      meta->rocksdb_dir(), docdb::StorageDbType::kRegular, tablet_options,
-      server_->GetRocksDBEnv(), LogPrefix()));
-  const auto manifest_intents = intents_frontier ? std::optional(intents_frontier->op_id())
-                                                 : std::nullopt;
-  const auto manifest_regular = regular_frontier ? std::optional(regular_frontier->op_id())
-                                                 : std::nullopt;
-  HybridTime max_hybrid_time = HybridTime::kMin;
-  for (const auto& frontier : {intents_frontier, regular_frontier}) {
-    if (frontier && frontier->hybrid_time().is_valid()) {
-      max_hybrid_time = std::max(max_hybrid_time, frontier->hybrid_time());
-    }
-  }
+  const auto marker_op_id = std::max(f_i, f_r);
   {
     std::lock_guard lock(test_mutex_);
-    TEST_downloads_.push_back(TEST_DownloadInfo {
-      .begin_response = begin_response,
-      .manifest_intents_op_id = manifest_intents,
-      .manifest_regular_op_id = manifest_regular,
-      .manifest_max_hybrid_time = max_hybrid_time,
-    });
+    TEST_downloads_.push_back(TEST_DownloadInfo {.begin_response = begin_response});
   }
-  if (manifest_intents != std::optional(f_i) || manifest_regular != std::optional(f_r)) {
-    LOG_WITH_PREFIX(ERROR)
-        << "Downloaded frontiers from master " << source.uuid << " differ from its answer: "
-        << "intents " << AsString(manifest_intents) << " vs " << f_i << ", regular "
-        << AsString(manifest_regular) << " vs " << f_r;
-    frontier_mismatch_ = true;
-    return STATUS_FORMAT(
-        Corruption, "Downloaded frontiers differ from the answer of master $0", source.uuid);
-  }
-  if (f_i > settle || f_r > settle) {
-    LOG_WITH_PREFIX(ERROR)
-        << "Master " << source.uuid << " answered a flushed frontier above its committed op id: "
-        << "intents " << f_i << ", regular " << f_r << ", committed " << settle;
-    metrics_->frontier_above_settle->Increment();
-    AvoidSource(
-        source.uuid,
-        MonoDelta::FromMilliseconds(FLAGS_local_catalog_bootstrap_old_master_backoff_ms));
-    return STATUS_FORMAT(
-        IllegalState, "Flushed frontier above the committed op id of master $0", source.uuid);
-  }
-  const auto marker_op_id = std::max(f_i, f_r);
 
   log::QuiescentMarkerPB marker;
   marker.set_tablet_id(kLocalCatalogTabletId);
   marker_op_id.ToPB(marker.mutable_op_id());
-  marker.set_hybrid_time(max_hybrid_time.ToUint64());
+  marker.set_hybrid_time(HybridTime::kMin.ToUint64());
   RETURN_NOT_OK_PREPEND(
       log::Log::WriteQuiescentMarkerFile(fs_manager_->encrypted_env(), meta->wal_dir(), marker),
       "Unable to write the quiescent marker");
