@@ -6,9 +6,6 @@
  *
  * Author: Laurenz Albe <laurenz.albe@wien.gv.at>
  *
- * YB: copy of pg_plugins passwordcheck_extra as of commit
- * a673dc5f0a710bafbfdee2d06ba8578ca781d33b; see README.
- *
  * IDENTIFICATION
  *	  contrib/passwordcheck/passwordcheck.c
  *
