@@ -7,14 +7,14 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | M0 | `VectorLSMDeletionMap`, the in-memory map | Done |
 | M | The deletions in the indexes of the in-memory chunks, `VectorLSM::DeletionsLookup` | Done |
 | A1 | The deletion blocks of the YbHnsw file | Done |
-| S | A chunk save writes its deletions, a compaction keeps the deletions of its inputs | Planned |
+| S | A chunk save writes its deletions, a compaction keeps the deletions of its inputs | Done |
 | B2 | A compaction drops the deleted vectors, and the deletions it no longer needs | Planned |
 | D | The write time of a vector in its payload | Planned |
 | E | Restore marks for snapshots and restores to a time | Planned |
 | C | DocDB produces the deletions, after the fix of #36288 | Planned |
 | F | Search decides candidates by their write and deletion times | Planned |
 
-Until S, a chunk save drops its deletions. Until B2, a compaction keeps every vector. Nothing produces deletions until C, so neither has a runtime effect.
+Until B2, a compaction keeps every vector. Nothing produces deletions until C, so neither has a runtime effect.
 
 ## Motivation
 
@@ -56,7 +56,7 @@ The `deletions` MemTracker under the tracker of the index tracks the maps.
 
 ### On disk
 
-Part A1 for the format, done; S for the save, planned.
+Parts A1 for the format and S for the save, done.
 
 A chunk save writes the deletions of the chunk into its YbHnsw file, after the blocks of the graph. A chunk which received only deletions gets a YbHnsw file without vectors. Footer flag `0x08` marks a file with deletions. Vector ids are random UUIDs (`VectorId::GenerateRandom`), so their first bits address the blocks, and no index of the blocks is kept:
 
@@ -64,6 +64,8 @@ A chunk save writes the deletions of the chunk into its YbHnsw file, after the b
 - Filter blocks: the fixed-size bloom filters of the regular DB (`rocksdb::NewFixedSizeFilterPolicy`: 64 KB, 1% false positives, about 55K deletions each), addressed the same way by the first `deletion_filter_bits` bits, since nearly every lookup misses.
 - A lookup reads the filter block of the vector id, and only when the filter may match, its data block.
 - The blocks are read through the YbHnsw block cache, which bounds and tracks their memory. Vector ids that are not random only make blocks larger, or leave some empty.
+
+A search creates a lookup per chunk (`VectorDeletionsReaderIf::CreateDeletionsLookup`), which takes a block on its first use and releases the blocks when the search ends, so they stay evictable between searches.
 
 ### Manifest
 
@@ -73,9 +75,9 @@ Part B2, planned.
 
 ## Compaction
 
-Part S keeps every deletion of the input chunks in the output; part B2 adds the rest, planned.
+Part S, done, keeps every deletion of the input chunks in the first output chunk, which gets a file without vectors when it has none; part B2 adds the rest, planned.
 
-The deletions a compaction keeps come out of its inputs sorted by vector id, unlike the inserted ones. The output index takes them in that form, without the hash map of the inserted deletions.
+A compaction collects the deletions of its inputs into one list sorted by vector id. Its first output index takes them in that form (`SetSortedDeletions`), without the hash map of the inserted deletions, before the merge, so its `deletions` MemTracker tracks them meanwhile.
 
 ### The cutoff
 
