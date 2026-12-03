@@ -2285,10 +2285,11 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
 /*
  * YB: A client paused after a Sync is read at most until its readahead is
  * full, so its EOF can sit unread behind the bytes it pipelined. Poll it for
- * a hangup instead, about once a second, as Postgres does with
- * client_connection_check_interval. A half-closed client counts as gone.
+ * a disconnect instead, about once a second, as Postgres does with
+ * client_connection_check_interval. A half-closed client counts as
+ * disconnected.
  *
- * The hangup is seen before the bytes queued ahead of the FIN are read, so
+ * The disconnect is seen before the bytes queued ahead of the FIN are read, so
  * batches the client pipelined after this Sync are dropped, not run. Postgres
  * does the same once client_connection_check_interval fires; with its default
  * of 0 it runs them.
@@ -2299,7 +2300,8 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
  */
 #define YB_PAUSED_CLIENT_POLL_MS 1000
 
-static bool yb_paused_client_gone(od_client_t *client, uint64_t *last_poll_ms)
+static bool yb_paused_client_disconnected(od_client_t *client,
+					  uint64_t *last_poll_ms)
 {
 	od_relay_t *relay = &client->relay;
 
@@ -2314,8 +2316,8 @@ static bool yb_paused_client_gone(od_client_t *client, uint64_t *last_poll_ms)
 		return false;
 	/* Name the cause in the cleanup log instead of a stale errno string. */
 	snprintf(relay->src->yb_error, sizeof(relay->src->yb_error),
-		 "client hung up while paused after Sync");
-	/* Level-triggered epoll would keep reporting the hangup during cleanup. */
+		 "seen by poll while paused after Sync");
+	/* Level-triggered epoll would keep reporting it during the cleanup. */
 	od_io_read_stop(relay->src);
 	return true;
 }
@@ -2367,7 +2369,8 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 			}
 
 			/* YB */
-			if (yb_paused_client_gone(client, &yb_last_poll_ms)) {
+			if (yb_paused_client_disconnected(client,
+							  &yb_last_poll_ms)) {
 				od_debug(&instance->logger, "wait sync", client, server,
 					 "client disconnected while paused after Sync");
 				status = OD_ECLIENT_READ;
@@ -2388,7 +2391,7 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 #endif
 #endif
 			/* one minute */
-			/* YB: Or the hangup poll interval while paused */
+			/* YB: Or the disconnect poll interval while paused */
 			if (machine_cond_wait(client->cond,
 					      yb_is_relay_paused(&client->relay) ?
 						      YB_PAUSED_CLIENT_POLL_MS :
