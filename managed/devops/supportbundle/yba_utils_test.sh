@@ -17,7 +17,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test_helpers.sh"
 
 YBA_UTILS="$DEVOPS_BIN/yba_utils.sh"
 
-APP_LOGS_REGEX='application-log-\d{4}-\d{2}-\d{2}(\.gz)?'
+APP_LOGS_REGEX='application-log-\d{4}-\d{2}-\d{2}(\.\d+)?(\.gz)?'
 APP_LOGS_SDF="'application-log-'yyyy-MM-dd"
 
 # ===============================================================================================
@@ -70,7 +70,7 @@ check "YBA entrypoint removes a partial tar" \
   "$([ -e "$partial_tar" ] && echo present || echo absent)" absent
 
 # ===============================================================================================
-# Log selection is timezone independent
+# Live log selection is timezone independent
 # ===============================================================================================
 # --start_date and --end_date are UTC instants: YBA formats them with UNIVERSE_LOGS_INSTANT_FORMAT,
 # which is withZone(ZoneOffset.UTC). Deciding whether the live application.log is in range by
@@ -134,6 +134,61 @@ else
       "east: $(tr '\n' ' ' <<< "$east_files")"
   fi
 fi
+
+# ===============================================================================================
+# Rolled archives are selected as v1 selects them
+# ===============================================================================================
+# Indexed (.0.gz) and legacy names in the window, plus the newest archive before it, compared in
+# the host's local dates as in ApplicationLogsComponent.
+
+ROLLED_LOG_DIR="$TMP_ROOT/rolled-logs"
+mkdir -p "$ROLLED_LOG_DIR"
+for f in application.log application-log-2026-01-10.0.gz application-log-2026-01-13.0.gz \
+    application-log-2026-01-13.1.gz application-log-2026-01-14.gz \
+    application-log-2026-01-15.0.gz application-log-2026-01-20.0.gz; do
+  printf 'line\n' > "$ROLLED_LOG_DIR/$f"
+done
+
+rolled_selection() {
+  local tz=$1 start=$2 out="$TMP_ROOT/out/rolled-${1//\//-}.tar.gz"
+  TZ="$tz" bash "$YBA_UTILS" create_application_logs_bundle \
+    --log_dir "$ROLLED_LOG_DIR" \
+    --start_date "$start" \
+    --end_date "2026-01-16T12:00:00Z" \
+    --local_tar_path "$out" \
+    --application_logs_regex "$APP_LOGS_REGEX" \
+    --application_logs_sdf "$APP_LOGS_SDF" > /dev/null 2>&1
+  tar -tzf "$out" | grep -v '/$' | sed 's|.*/||' | LC_ALL=C sort | tr '\n' ' '
+}
+
+check "rolled archives: the window's archives and the newest before it" \
+  "$(rolled_selection UTC 2026-01-14T06:00:00Z)" \
+  "application-log-2026-01-13.1.gz application-log-2026-01-14.gz application-log-2026-01-15.0.gz "
+# 20:00Z is already 15 Jan at UTC+5, so 14 Jan becomes the margin.
+check "rolled archives: the window is read in the host's local dates" \
+  "$(rolled_selection Etc/GMT-5 2026-01-14T20:00:00Z)" \
+  "application-log-2026-01-14.gz application-log-2026-01-15.0.gz "
+
+# v1 keeps the live log when the window ends at or after the host's local midnight.
+utc_midnight=$(date -u -d "$(date -u +%F)" +%s)
+live_end="$(date -u -d "@$((utc_midnight - 3600))" +%Y-%m-%dT%H:%M:%SZ)"
+live_start="$(date -u -d "@$((utc_midnight - 3 * 86400))" +%Y-%m-%dT%H:%M:%SZ)"
+for tz in UTC Etc/GMT+12 Etc/GMT-14; do
+  local_midnight=$(TZ="$tz" date -d "$(TZ="$tz" date +%F)" +%s)
+  want=absent
+  [ $((utc_midnight - 3600)) -ge "$local_midnight" ] && want=present
+  out="$TMP_ROOT/out/live-${tz//\//-}.tar.gz"
+  TZ="$tz" bash "$YBA_UTILS" create_application_logs_bundle \
+    --log_dir "$ROLLED_LOG_DIR" \
+    --start_date "$live_start" \
+    --end_date "$live_end" \
+    --local_tar_path "$out" \
+    --application_logs_regex "$APP_LOGS_REGEX" \
+    --application_logs_sdf "$APP_LOGS_SDF" > /dev/null 2>&1
+  got=absent
+  tar -tzf "$out" 2>/dev/null | grep -q '/application.log$' && got=present
+  check "live log on $tz: kept as v1 keeps it ($live_end)" "$got" "$want"
+done
 
 # --- dispatch guard -----------------------------------------------------------------------------
 # The script runs its first argument, so anything but a function defined in it must be refused.
