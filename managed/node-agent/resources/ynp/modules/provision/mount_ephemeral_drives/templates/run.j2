@@ -32,6 +32,7 @@ readonly FSTAB_PATH="/etc/fstab"
 # Where cloud-init mounts the AMI's ephemeral0 device. On Xen EC2 instances that device is the
 # first EBS data volume, so this is the one foreign mount point YBA removes for its own device.
 readonly CLOUD_INIT_EPHEMERAL_MOUNT="/mnt"
+readonly CLOUD_INIT_CONFIG_DIR="/etc/cloud"
 # Do not allow the provisioning environment to replace the trusted Azure
 # identification utility. The helper's override is only for isolated tests.
 unset AZURE_NVME_ID_COMMAND
@@ -422,6 +423,12 @@ mount_drives() {
     replace_fstab_mount_entry \
       "$FSTAB_PATH" "$mount_path" "$device_uuid" "$file_system" "$fs_opts" \
       "$device_path" "$CLOUD_INIT_EPHEMERAL_MOUNT"
+    if [[ "$replace_fstab_mount_entry_removed_cloud_init_entry" == true ]]; then
+      # Not worth failing provisioning for: fstab is already correct, and the next run tries again
+      # if cloud-init brings the entry back.
+      disable_cloud_init_ephemeral_mount "$CLOUD_INIT_CONFIG_DIR" || \
+        echo >&2 "Could not stop cloud-init from mounting ephemeral0; its fstab entry may return."
+    fi
     echo "checking actual path"
     already_mounted=false
     # Sometimes link does not exist at the time of checking

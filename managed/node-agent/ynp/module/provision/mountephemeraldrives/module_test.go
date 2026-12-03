@@ -516,6 +516,198 @@ replace_fstab_mount_entry "$3" /mnt/d0 current-uuid xfs defaults,noatime,nofail 
 	}
 }
 
+// Only an entry cloud-init wrote (comment=cloudconfig) is a reason to change cloud-init's
+// configuration. The same line without that option is removed too, but someone else wrote it.
+func TestReplaceFstabMountEntryReportsCloudInitEntry(t *testing.T) {
+	requireGNUUserland(t)
+	helperPath := filepath.Join(
+		mountEphemeralDrivesModulePath(t),
+		"templates",
+		"azure_disk_utils.sh.j2",
+	)
+	script := `
+set -euo pipefail
+source "$1"
+DEV_ROOT=$2
+replace_fstab_mount_entry "$3" /mnt/d0 current-uuid xfs defaults,noatime,nofail "$4" /mnt
+echo "removed_cloud_init_entry=$replace_fstab_mount_entry_removed_cloud_init_entry"
+`
+	for _, tc := range []struct {
+		name     string
+		entry    string
+		expected string
+	}{
+		{
+			name:     "cloud-init entry",
+			entry:    " /mnt auto defaults,nofail,_netdev,comment=cloudconfig 0 2\n",
+			expected: "removed_cloud_init_entry=true",
+		},
+		{
+			name:     "cloud-init entry separated by tabs",
+			entry:    "\t/mnt\tauto\tdefaults,nofail,comment=cloudconfig\t0\t2\n",
+			expected: "removed_cloud_init_entry=true",
+		},
+		{
+			name:     "entry without the cloud-init comment",
+			entry:    " /mnt auto defaults,nofail 0 2\n",
+			expected: "removed_cloud_init_entry=false",
+		},
+		{
+			name:     "no entry for the device",
+			entry:    "",
+			expected: "removed_cloud_init_entry=false",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			devRoot := filepath.Join(tempDir, "dev")
+			dataDisk := filepath.Join(devRoot, "xvdb")
+			writeTestFile(t, dataDisk, "")
+			fstabPath := filepath.Join(tempDir, "fstab")
+			fstab := "UUID=root / xfs defaults 0 1\n"
+			if tc.entry != "" {
+				fstab += dataDisk + tc.entry
+			}
+			writeTestFile(t, fstabPath, fstab)
+			output, err := exec.Command(
+				"bash",
+				"-c",
+				script,
+				"fstab-cloud-init-test",
+				helperPath,
+				devRoot,
+				fstabPath,
+				dataDisk,
+			).CombinedOutput()
+			if err != nil {
+				t.Fatalf("replace fstab entry: %v\n%s", err, output)
+			}
+			if !strings.Contains(string(output), tc.expected) {
+				t.Fatalf("output does not contain %q:\n%s", tc.expected, output)
+			}
+			content, err := os.ReadFile(fstabPath)
+			if err != nil {
+				t.Fatalf("read updated fstab: %v", err)
+			}
+			if strings.Contains(string(content), dataDisk) {
+				t.Fatalf("updated fstab retained the entry for the device:\n%s", content)
+			}
+		})
+	}
+}
+
+// The drop-in stops cloud-init from writing its ephemeral0 fstab entry again. It must not
+// replace a mounts configuration that is already there.
+func TestDisableCloudInitEphemeralMount(t *testing.T) {
+	requireGNUUserland(t)
+	helperPath := filepath.Join(
+		mountEphemeralDrivesModulePath(t),
+		"templates",
+		"azure_disk_utils.sh.j2",
+	)
+	script := `
+set -euo pipefail
+source "$1"
+disable_cloud_init_ephemeral_mount "$2"
+`
+	const dropinName = "99-yb-no-ephemeral-mount.cfg"
+	// Module lists in cloud.cfg name the mounts module; that is not a mounts configuration.
+	const cloudCfg = "cloud_init_modules:\n  - mounts\n  - ssh\n"
+	for _, tc := range []struct {
+		name       string
+		files      map[string]string
+		wantDropin string
+		wantOutput string
+	}{
+		{
+			name: "writes the drop-in",
+			files: map[string]string{
+				"cloud.cfg":                  cloudCfg,
+				"cloud.cfg.d/05_logging.cfg": "x: 1\n",
+			},
+			wantDropin: "mounts:\n  - [ ephemeral0, null ]\n",
+			wantOutput: "so that cloud-init does not mount ephemeral0 again",
+		},
+		{
+			name:       "cloud-init is not installed",
+			files:      map[string]string{},
+			wantDropin: "",
+		},
+		{
+			name: "mounts configured in cloud.cfg",
+			files: map[string]string{
+				"cloud.cfg":                  cloudCfg + "mounts:\n  - [ ephemeral0, /scratch ]\n",
+				"cloud.cfg.d/05_logging.cfg": "x: 1\n",
+			},
+			wantDropin: "",
+			wantOutput: "cloud.cfg configures mounts",
+		},
+		{
+			name: "mounts configured in a drop-in",
+			files: map[string]string{
+				"cloud.cfg":               cloudCfg,
+				"cloud.cfg.d/50-user.cfg": "mounts:\n  - [ xvdf, /data ]\n",
+			},
+			wantDropin: "",
+			wantOutput: "50-user.cfg configures mounts",
+		},
+		{
+			name: "drop-in already written",
+			files: map[string]string{
+				"cloud.cfg":                 cloudCfg,
+				"cloud.cfg.d/" + dropinName: "mounts:\n  - [ ephemeral0, null ]\n# kept\n",
+			},
+			wantDropin: "# kept\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloudDir := filepath.Join(t.TempDir(), "cloud")
+			for name, content := range tc.files {
+				writeTestFile(t, filepath.Join(cloudDir, name), content)
+			}
+			output, err := exec.Command(
+				"bash",
+				"-c",
+				script,
+				"cloud-init-dropin-test",
+				helperPath,
+				cloudDir,
+			).CombinedOutput()
+			if err != nil {
+				t.Fatalf("disable ephemeral mount: %v\n%s", err, output)
+			}
+			if !strings.Contains(string(output), tc.wantOutput) {
+				t.Fatalf("output does not contain %q:\n%s", tc.wantOutput, output)
+			}
+			dropinPath := filepath.Join(cloudDir, "cloud.cfg.d", dropinName)
+			content, err := os.ReadFile(dropinPath)
+			if tc.wantDropin == "" {
+				if err == nil {
+					t.Fatalf("drop-in was written:\n%s", content)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("read drop-in: %v\n%s", err, output)
+			}
+			if !strings.HasSuffix(string(content), tc.wantDropin) {
+				t.Fatalf("drop-in does not end with %q:\n%s", tc.wantDropin, content)
+			}
+			info, err := os.Stat(dropinPath)
+			if err != nil {
+				t.Fatalf("stat drop-in: %v", err)
+			}
+			if info.Mode().Perm()&0o044 != 0o044 {
+				t.Fatalf("drop-in is not world-readable: %v", info.Mode())
+			}
+			leftovers, err := filepath.Glob(dropinPath + ".*")
+			if err != nil || len(leftovers) != 0 {
+				t.Fatalf("temporary files left behind: %v (%v)", leftovers, err)
+			}
+		})
+	}
+}
+
 // The detection loop uses the marker + UUID pair to recognise a YBA device that a failed run
 // left mounted only at /mnt. Only a marker line directly followed by that UUID's entry counts.
 func TestFstabYbaMountPathForUUID(t *testing.T) {

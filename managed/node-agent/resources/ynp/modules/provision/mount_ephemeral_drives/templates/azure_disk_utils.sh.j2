@@ -330,6 +330,44 @@ fstab_yba_mount_path_for_uuid() {
   [[ -n "$fstab_yba_mount_path_for_uuid_rv" ]]
 }
 
+# Stop cloud-init from mounting ephemeral0. Its mounts module writes the
+# "/dev/xvdb /mnt" fstab line again each time it runs, which is once per
+# instance ID or fresh root volume, so removing the line from fstab alone does
+# not last. Call this only once that line has been seen for a YBA device.
+#
+# A "mounts" list in a later config file replaces the one in an earlier file,
+# so nothing is written when another cloud-init config file sets "mounts":
+# that configuration is the user's, and this file would drop it.
+disable_cloud_init_ephemeral_mount() {
+  local cloud_config_dir=$1
+  local dropin_dir="$cloud_config_dir/cloud.cfg.d"
+  local dropin="$dropin_dir/99-yb-no-ephemeral-mount.cfg"
+  local config_file="" temp_dropin=""
+
+  if [[ ! -d "$dropin_dir" || -f "$dropin" ]]; then
+    return 0
+  fi
+  for config_file in "$cloud_config_dir/cloud.cfg" "$dropin_dir"/*.cfg; do
+    if [[ -f "$config_file" ]] && grep -qE '^mounts:' "$config_file"; then
+      echo "Not disabling cloud-init's ephemeral0 mount: $config_file configures mounts."
+      return 0
+    fi
+  done
+
+  temp_dropin=$(mktemp "${dropin}.XXXXXX") || return 1
+  if ! printf '%s\n' \
+      "# Written by YugabyteDB Anywhere. On this instance ephemeral0 resolves to a" \
+      "# YugabyteDB data volume, which is mounted under its own mount path." \
+      "mounts:" \
+      "  - [ ephemeral0, null ]" > "$temp_dropin" || \
+     ! chmod 0644 "$temp_dropin" || \
+     ! mv -f -- "$temp_dropin" "$dropin"; then
+    rm -f -- "$temp_dropin"
+    return 1
+  fi
+  echo "Wrote $dropin so that cloud-init does not mount ephemeral0 again."
+}
+
 # Atomically replace the fstab entry for a YBA-managed mount path. This keeps
 # the persisted UUID in sync after a disk replacement or filesystem creation
 # instead of allowing a direct mount to mask a stale reboot configuration.
@@ -340,6 +378,9 @@ fstab_yba_mount_path_for_uuid() {
 # instances launched from an AMI with an ephemeral0 mapping: its "/dev/xvdb
 # /mnt" line resolves to the EBS data volume YBA attached. Entries for the
 # device at any other path belong to whoever added them and are kept.
+#
+# Sets replace_fstab_mount_entry_removed_cloud_init_entry to true when a
+# removed entry was written by cloud-init (comment=cloudconfig).
 replace_fstab_mount_entry() {
   local fstab_path=$1
   local mount_path=$2
@@ -352,8 +393,9 @@ replace_fstab_mount_entry() {
   local temp_fstab=""
   local existing_fstab_entries=0
   local canonical_device=""
-  local line="" source="" target=""
+  local line="" source="" target="" options=""
 
+  replace_fstab_mount_entry_removed_cloud_init_entry=false
   if [[ ! -f "$fstab_path" || -z "$device_uuid" ]]; then
     echo >&2 "Cannot update $fstab_path for $mount_path without a filesystem UUID."
     return 1
@@ -380,13 +422,16 @@ replace_fstab_mount_entry() {
       printf '%s\n' "$line"
       continue
     fi
-    read -r source target _ <<< "$line"
+    read -r source target _ options _ <<< "$line"
     if [[ -n "$target" && "$target" == "$mount_path" ]]; then
       continue
     fi
     if [[ -n "$stale_mount_path" && "$target" == "$stale_mount_path" ]] && \
        fstab_source_is_device "$source" "$canonical_device" "$device_uuid"; then
       echo >&2 "Removing fstab entry '$source $target': it names the device mounted at $mount_path."
+      if [[ ",$options," == *,comment=cloudconfig,* ]]; then
+        replace_fstab_mount_entry_removed_cloud_init_entry=true
+      fi
       continue
     fi
     printf '%s\n' "$line"
