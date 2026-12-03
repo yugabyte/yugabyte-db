@@ -16,7 +16,7 @@ A GUC's check and assign hooks run for far more than `SET`: `RESET`, `RESET ALL`
 
 Check hook:
 
-- **Judge only the new value.** Not other GUCs, not session state, not the order GUCs are set or restored in. `COMMIT`, `ROLLBACK` and `RESET ALL` restore many GUCs in one pass, in an order the hook doesn't control, so a check against another GUC's current value rejects valid final pairs. Example: `check_transaction_priority_lower_bound` / `_upper_bound` comparing against the other bound.
+- **Judge only the new value.** Not other GUCs, not session state, not the order GUCs are set or restored in. `COMMIT`, `ROLLBACK` and `RESET ALL` restore many GUCs in one pass, in an order the hook doesn't control, so a check against another GUC's current value rejects valid final pairs. Example: `check_transaction_priority_lower_bound` / `_upper_bound` comparing against the other bound. The exception is a hook that refuses a change only inside a live transaction, based on that transaction's own state, as upstream `check_XactIsoLevel` and `check_transaction_read_only` do. Those never refuse a restore.
 - **No side effects.** An assign may never follow: `ALTER ROLE ... SET` and function `SET` clauses only validate the value. Example: `pg_hint_plan.enable_hint_table`'s check hook enabling query IDs for the rest of the session.
 
 Assign hook:
