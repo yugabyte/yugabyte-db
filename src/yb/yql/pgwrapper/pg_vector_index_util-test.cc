@@ -1539,9 +1539,10 @@ TEST_F(PgVectorIndexUtilTest, RestoreToTimeCompactsFilteredFiles) {
   constexpr size_t kNumRows = 100;
   constexpr size_t kNumRolledBackRows = 5000;
   auto conn = ASSERT_RESULT(MakeIndex());
+  // Each snapshot flushes, so the interval leaves the inserts below time to share a file.
   auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
       nullptr, YQL_DATABASE_PGSQL, DbName(),
-      client::WaitSnapshot::kTrue, 1s * kTimeMultiplier, 60s * kTimeMultiplier));
+      client::WaitSnapshot::kTrue, 10s * kTimeMultiplier, 60s * kTimeMultiplier));
   // After the schedule's first snapshot, which flushes, so that the restored rows share a file with
   // the rolled back ones.
   ASSERT_OK(InsertRows(conn, 1, kNumRows));
