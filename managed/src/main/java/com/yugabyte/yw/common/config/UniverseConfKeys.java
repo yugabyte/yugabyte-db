@@ -1825,6 +1825,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " operations",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> k8sWaitForPodTimeout =
+      new ConfKeyInfo<>(
+          "yb.kubernetes.wait_for_pod_timeout",
+          ScopeType.UNIVERSE,
+          "Kubernetes pod ready timeout",
+          "How long a Kubernetes upgrade or edit waits for a restarted pod to become ready"
+              + " before failing the task",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> revertToPreRolesBehaviour =
       new ConfKeyInfo<>(
           "ybc.revert_to_pre_roles_behaviour",
