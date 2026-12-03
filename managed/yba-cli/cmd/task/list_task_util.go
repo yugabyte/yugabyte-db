@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -126,6 +127,14 @@ func toCustomerTaskData(t ybav2client.Task) ybaclient.CustomerTaskData {
 		TypeName:         info.TypeName,
 		UserEmail:        info.UserEmail,
 	}
+}
+
+// sortTasksNewestFirst sorts tasks by creation time, newest first. Tasks with the same or no
+// creation time keep their order.
+func sortTasksNewestFirst(tasks []ybaclient.CustomerTaskData) {
+	slices.SortStableFunc(tasks, func(a, b ybaclient.CustomerTaskData) int {
+		return b.GetCreateTime().Compare(a.GetCreateTime())
+	})
 }
 
 // pageTasks fetches pages until the last page, or until emit returns an error.

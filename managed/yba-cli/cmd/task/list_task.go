@@ -32,7 +32,7 @@ var listTaskCmd = &cobra.Command{
 	Use:     "list",
 	Aliases: []string{"ls"},
 	Short:   "List YugabyteDB Anywhere tasks",
-	Long: "List YugabyteDB Anywhere tasks, newest first. From YugabyteDB Anywhere " +
+	Long: "List YugabyteDB Anywhere tasks, newest first by default. From YugabyteDB Anywhere " +
 		util.YBAAllowPagedTaskListMinStableVersion + " (stable) and " +
 		util.YBAAllowPagedTaskListMinPreviewVersion + " (preview), the tasks are read in " +
 		"pages, and filters for status, type, target and time are available.",
@@ -176,6 +176,8 @@ func listTasksV1(
 		}
 		r = matched
 	}
+	// The v1 list is grouped by target. Sort it as the paged list is sorted by default.
+	sortTasksNewestFirst(r)
 
 	if len(r) < 1 {
 		if universeName != "" {

@@ -4,7 +4,7 @@ List YugabyteDB Anywhere tasks
 
 ### Synopsis
 
-List YugabyteDB Anywhere tasks, newest first. From YugabyteDB Anywhere 2026.2.0.0-b0 (stable) and 2.31.0.7521-b0 (preview), the tasks are read in pages, and filters for status, type, target and time are available.
+List YugabyteDB Anywhere tasks, newest first by default. From YugabyteDB Anywhere 2026.2.0.0-b0 (stable) and 2.31.0.7521-b0 (preview), the tasks are read in pages, and filters for status, type, target and time are available.
 
 ```
 yba task list [flags]

@@ -319,3 +319,23 @@ func TestToCustomerTaskDataKeepsListFields(t *testing.T) {
 		t.Fatal("completion time must stay unset for a running task")
 	}
 }
+
+func TestSortTasksNewestFirst(t *testing.T) {
+	at := func(id string, h int) ybaclient.CustomerTaskData {
+		c := time.Date(2026, 12, 1, h, 0, 0, 0, time.UTC)
+		return ybaclient.CustomerTaskData{Id: &id, CreateTime: &c}
+	}
+	noTime := "none"
+	// Grouped by target, as the v1 list returns it.
+	tasks := []ybaclient.CustomerTaskData{
+		at("a1", 1), at("a3", 3), {Id: &noTime}, at("b2", 2), at("b4", 4),
+	}
+	sortTasksNewestFirst(tasks)
+	got := make([]string, 0, len(tasks))
+	for _, tk := range tasks {
+		got = append(got, tk.GetId())
+	}
+	if want := "[b4 a3 b2 a1 none]"; fmt.Sprint(got) != want {
+		t.Fatalf("got %v, want %s", got, want)
+	}
+}
