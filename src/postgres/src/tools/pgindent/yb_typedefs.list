@@ -153,6 +153,7 @@ YbNotifsPollerPendingEntry
 YbNotifsPollerShmemData
 YbObjectLockMode
 YbOidAssignmentMapEntry
+YbOidPktType
 YbOpaque
 YbOpaqueData
 YbOptSplit
