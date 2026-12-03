@@ -40,43 +40,35 @@ DROP INDEX idx;
 
 -- Merge sort columns of an index that holds a column in two collations
 --
--- coll_sort_tbl_idx holds a in collation "C" and again in "en_US", which order
--- 'Y' and 'x' differently.  Each stream returns its rows in index order, which
--- sorts a in "C" and then in "en_US", so the merge must compare each ORDER BY
--- item on a on the index column in that item's collation.
+-- "C" and "en_US" order 'Y' and 'x' differently.  The merge must compare an
+-- "en_US" ORDER BY item on the "en_US" index column of txt, not on a "C" one.
 SET enable_sort = off;
 SET yb_enable_expression_pushdown = off;
-CREATE TABLE coll_sort_tbl (bkt int, b text COLLATE "C", a text COLLATE "C",
-    ord int);
-CREATE INDEX NONCONCURRENTLY coll_sort_tbl_idx
-    ON coll_sort_tbl (bkt ASC, b ASC, a ASC, a COLLATE "en_US" ASC, ord ASC);
+CREATE TABLE coll_sort_tbl (bkt int, ord1 text COLLATE "C",
+    txt text COLLATE "C", ord2 int);
 INSERT INTO coll_sort_tbl VALUES
     (1, 'x', 'x', 10), (1, 'x', 'x', 30),  -- stream bkt = 1
     (2, 'x', 'x', 20),                     -- stream bkt = 2
-    (1, 'x', 'Y', 99);                     -- decoy, fails a = b
+    (1, 'x', 'Y', 99);                     -- decoy, fails txt = ord1
 ANALYZE coll_sort_tbl;
 
-\set Q1 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_idx) Set(yb_max_merge_scan_streams 0)*/'
-\set Q2 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_idx) Set(yb_max_merge_scan_streams 64)*/'
-
--- a = b puts a and b in one class in "C", so the index column of a in "C" makes
--- no pathkey of its own, and the merge must compare the "en_US" item on the
--- "en_US" index column.  The filter runs after the merge, since expression
--- pushdown is off.  The decoy fails a = b and comes first in stream bkt = 1 in
--- "C" order.
-\set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) AND a = b ORDER BY b, a COLLATE "en_US", ord;'
+-- txt = ord1 leaves the "C" index column of txt without a pathkey of its own.
+-- The filter runs after the merge, since expression pushdown is off, and the
+-- decoy comes first in stream bkt = 1.
+CREATE INDEX NONCONCURRENTLY coll_sort_tbl_twice_idx ON coll_sort_tbl
+    (bkt ASC, ord1 ASC, txt ASC, txt COLLATE "en_US" ASC, ord2 ASC);
+\set Q1 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_twice_idx) Set(yb_max_merge_scan_streams 0)*/'
+\set Q2 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_twice_idx) Set(yb_max_merge_scan_streams 64)*/'
+\set query ':P :Q SELECT ord1, txt, ord2, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) AND txt = ord1 ORDER BY ord1, txt COLLATE "en_US", ord2;'
 \i :run_query
 
--- coll_sort_tbl_bidx holds b in collation "C" and a in "en_US".  The equality
--- between a and b in "en_US" puts them in one class in "en_US", so b is a
--- member of the class of the "en_US" ORDER BY item on a.  The merge must
--- compare that item on the "en_US" index column of a, not on the "C" index
--- column of b.
-CREATE INDEX NONCONCURRENTLY coll_sort_tbl_bidx
-    ON coll_sort_tbl (bkt ASC, b ASC, a COLLATE "en_US" ASC, ord ASC);
-\set Q1 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_bidx) Set(yb_max_merge_scan_streams 0)*/'
-\set Q2 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_bidx) Set(yb_max_merge_scan_streams 64)*/'
-\set query ':P :Q SELECT b, a, ord, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) AND a = b COLLATE "en_US" ORDER BY b, a COLLATE "en_US", ord;'
+-- txt = ord1 COLLATE "en_US" ties txt to ord1 in "en_US", so the "C" index
+-- column of ord1 holds a member of the class of the "en_US" ORDER BY item.
+CREATE INDEX NONCONCURRENTLY coll_sort_tbl_tied_idx ON coll_sort_tbl
+    (bkt ASC, ord1 ASC, txt COLLATE "en_US" ASC, ord2 ASC);
+\set Q1 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_tied_idx) Set(yb_max_merge_scan_streams 0)*/'
+\set Q2 '/*+IndexOnlyScan(coll_sort_tbl coll_sort_tbl_tied_idx) Set(yb_max_merge_scan_streams 64)*/'
+\set query ':P :Q SELECT ord1, txt, ord2, bkt FROM coll_sort_tbl WHERE bkt IN (1, 2) AND txt = ord1 COLLATE "en_US" ORDER BY ord1, txt COLLATE "en_US", ord2;'
 \i :run_query
 
 -- Cleanup
