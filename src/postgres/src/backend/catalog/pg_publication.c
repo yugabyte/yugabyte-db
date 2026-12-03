@@ -42,8 +42,8 @@
 #include "utils/syscache.h"
 
 /* YB includes */
-#include "pg_yb_utils.h"
 #include "catalog/index.h"
+#include "pg_yb_utils.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
 
 /* Records association between publication and published table */

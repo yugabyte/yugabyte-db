@@ -14,10 +14,10 @@
 #ifndef _PG_NUMERIC_H_
 #define _PG_NUMERIC_H_
 
+#include "c.h"					/* YB include */
+
 #include "common/pg_prng.h"
 #include "fmgr.h"
-
-#include "c.h"					/* YB include */
 
 /* forward declaration to avoid node.h include */
 typedef struct Node Node;
