@@ -30,8 +30,10 @@ _kept = []
 
 def _allocate(mib: int) -> None:
     block = bytearray(mib << 20)
-    for i in range(0, len(block), 4096):  # touch every page so it is resident
-        block[i] = 1
+    # Random rather than touched once a page: macOS compresses a page of zeros,
+    # and its RSS then never reaches the budget.
+    for i in range(0, len(block), 1 << 20):
+        block[i:i + (1 << 20)] = os.urandom(1 << 20)
     _kept.append(block)
 
 
