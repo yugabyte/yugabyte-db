@@ -15,6 +15,8 @@
 #include "yb/client/snapshot_test_util.h"
 #include "yb/client/table.h"
 
+#include "yb/consensus/consensus.h"
+
 #include "yb/docdb/doc_vector_index.h"
 #include "yb/docdb/docdb_util.h"
 
@@ -41,6 +43,8 @@
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 #include "yb/yql/pgwrapper/pg_vector_index_test_base.h"
 
+DECLARE_bool(TEST_skip_deleting_split_tablets);
+DECLARE_bool(enable_load_balancing);
 DECLARE_bool(TEST_stuck_add_tablet_to_table_task_enabled);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_int32(tasks_tracker_keep_time_multiplier);
@@ -406,6 +410,11 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
   // the vector index backfill starts writing reverse mapping records.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
 
+  // Keep the split parent, and keep its leader from being moved, so the backfill state of the
+  // leader the master gates the split on can be checked once the split is seen.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_deleting_split_tablets) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+
   // Backfill the index in many small chunks and slow each chunk down, so the reverse mapping
   // records accumulate and the backfill stays in progress long enough for the master to trigger
   // the split.
@@ -436,6 +445,14 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
   auto peers = ASSERT_RESULT(
       ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
   ASSERT_EQ(peers.size(), 1);
+  // The term in which the parent's current leader leads, or -1 once it no longer leads.
+  auto leader_term = [leader = peers.front()]() -> Result<int64_t> {
+    auto state = VERIFY_RESULT(leader->GetConsensus())->ConsensusState(
+        consensus::CONSENSUS_CONFIG_COMMITTED);
+    return state.leader_uuid() == leader->permanent_uuid() ? state.current_term() : -1;
+  };
+  const auto initial_leader_term = ASSERT_RESULT(leader_term());
+  ASSERT_GE(initial_leader_term, 0);
   const auto base_size =
       ASSERT_RESULT(peers.front()->shared_tablet())->GetCurrentVersionSstFilesSize();
   LOG(INFO) << "Base table SST size: " << base_size;
@@ -455,11 +472,20 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
     }
   });
   // Watch for the tablet split. When it happens, the vector index backfill must already be done:
-  // the split has to wait until the backfill completes.
-  threads.AddThreadFunctor([&backfill_done, &num_tablets, &stop = threads.stop_flag()] {
+  // the split has to wait until the backfill completes. The master gates the split on the tablet
+  // leader's backfill state, which completes before CREATE INDEX returns, so check that leader.
+  // Followers may legitimately still be backfilling.
+  threads.AddThreadFunctor([leader = peers.front(), &leader_term, initial_leader_term,
+                            &num_tablets, &stop = threads.stop_flag()] {
     while (!stop.load(std::memory_order_acquire)) {
       if (ASSERT_RESULT(num_tablets()) > 1) {
-        ASSERT_TRUE(backfill_done.load(std::memory_order_acquire))
+        // Leading in the same term since before the backfill, this is the replica the master
+        // consulted. Its backfill done state is sticky.
+        ASSERT_EQ(ASSERT_RESULT(leader_term()), initial_leader_term) << "Parent leader changed";
+        auto tablet = ASSERT_RESULT(leader->shared_tablet());
+        auto list = tablet->vector_indexes().List();
+        ASSERT_TRUE(list && !list->empty()) << "Parent leader has no vector index";
+        ASSERT_FALSE(tablet->vector_indexes().HasActiveBackfill())
             << "Tablet split started before the vector index backfill finished";
         break;
       }
