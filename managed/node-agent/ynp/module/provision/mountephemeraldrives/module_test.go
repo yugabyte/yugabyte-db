@@ -927,8 +927,11 @@ func TestResolveOCIDrivesRefusesRequestedDisk(t *testing.T) {
 		wantError string
 	}{
 		{
-			name:      "lsblk fails on the requested disk",
-			disks:     []ociDisk{ociBootDisk("sda"), {name: "sdb", tree: "sdb \n", lsblkFails: true}},
+			name: "lsblk fails on the requested disk",
+			disks: []ociDisk{
+				ociBootDisk("sda"),
+				{name: "sdb", tree: "sdb \n", lsblkFails: true},
+			},
 			requested: "sdb",
 			wantError: "Cannot tell whether requested disk sdb is the boot volume",
 		},

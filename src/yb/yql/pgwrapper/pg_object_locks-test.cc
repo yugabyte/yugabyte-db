@@ -2681,6 +2681,13 @@ TEST_F(PgObjectLocksTestConcurrentDdlDisabled, DdlInOtherDatabaseDoesNotWait) {
 // A DDL on any node must not miss a write from a transaction on another.
 class PgObjectLocksTestGlobalLocksRollingRestart : public PgObjectLocksTestMixModeDuringPromotion {
  protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTestMixModeDuringPromotion::UpdateMiniClusterOptions(opts);
+    // After a restart, elections and leader rebalancing move status tablet leaders, which drops the
+    // deadlock detector's wait-for edges until the next full report (60s by default).
+    opts->extra_tserver_flags.emplace_back("--send_wait_for_report_interval_ms=1000");
+  }
+
   void PromoteAll() {
     for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
       ASSERT_OK(cluster_->SetFlag(

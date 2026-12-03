@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -72,6 +73,21 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     toggleDDLMode(flagMap, /* useLegacy */ false);
     flagMap.put("ysql_yb_enable_ddl_savepoint_support", "true");
     return flagMap;
+  }
+
+  // A fresh cluster's LISTEN/NOTIFY bootstrap DDL in yb_system must commit before a slot's
+  // consistent snapshot; otherwise its empty catalog transaction takes an xid in the stream and
+  // shifts every expected xid.
+  @Before
+  public void waitForListenNotifyBootstrapBeforeTest() throws Exception {
+    waitForListenNotifyBootstrap();
+  }
+
+  @Override
+  public void restartClusterWithFlags(Map<String, String> additionalMasterFlags,
+      Map<String, String> additionalTserverFlags) throws Exception {
+    super.restartClusterWithFlags(additionalMasterFlags, additionalTserverFlags);
+    waitForListenNotifyBootstrap();
   }
 
   private void createSlot(PGReplicationConnection replConnection, String slotName,
