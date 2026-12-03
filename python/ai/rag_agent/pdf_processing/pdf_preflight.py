@@ -28,6 +28,10 @@ class PreflightResult:
     page_count: int
     # The limits the file is over, when they are not enforced.
     over_limits: Tuple[str, ...] = ()
+    # Per page, what its images decode to, at no less than a byte per pixel:
+    # pdfium expands 1-bit scans to 8-bit to draw them. What a scanned page
+    # costs Docling, which a text page's empty entry does not.
+    page_image_bytes: Tuple[int, ...] = ()
 
 
 def preflight_pdf(path: str, limits: PdfLimits) -> PreflightResult:
@@ -49,6 +53,7 @@ def preflight_pdf(path: str, limits: PdfLimits) -> PreflightResult:
         if page_count == 0:
             raise PdfRejectedError("The PDF has no pages.")
         over: List[str] = []
+        image_bytes: List[int] = []
         if page_count > limits.max_pages:
             over.append(
                 f"The PDF has {page_count} pages; at most {limits.max_pages} "
@@ -57,22 +62,24 @@ def preflight_pdf(path: str, limits: PdfLimits) -> PreflightResult:
         for index in range(page_count):
             page = doc[index]
             try:
-                problem = _check_page(page, index + 1, limits)
+                problem, cost = _check_page(page, index + 1, limits)
             finally:
                 page.close()
+            image_bytes.append(cost)
             if problem:
                 over.append(problem)
                 if limits.enforce:
                     break
         if over and limits.enforce:
             raise PdfRejectedError(over[0])
-        return PreflightResult(page_count=page_count, over_limits=tuple(over))
+        return PreflightResult(page_count=page_count, over_limits=tuple(over),
+                               page_image_bytes=tuple(image_bytes))
     finally:
         doc.close()
 
 
-def _check_page(page, page_no: int, limits: PdfLimits) -> str:
-    """The limit this page is over, or an empty string."""
+def _check_page(page, page_no: int, limits: PdfLimits) -> Tuple[str, int]:
+    """The limit this page is over, or an empty string, and its image bytes."""
     width, height = page.get_size()
     megapixels = width * height * OCR_RENDER_SCALE ** 2 / _MEGA
     if megapixels > limits.max_page_megapixels:
@@ -80,15 +87,17 @@ def _check_page(page, page_no: int, limits: PdfLimits) -> str:
             f"Page {page_no} is {width / 72:.0f} x {height / 72:.0f} inches, "
             f"too large to process (at most {limits.max_page_megapixels} "
             f"megapixels when rendered for text recognition)."
-        )
+        ), 0
+    problem, cost = "", 0
     # Metadata only: the image is not decoded.
     for obj in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_IMAGE,)):
         meta = obj.get_metadata()
+        cost += meta.width * meta.height * max(1, meta.bits_per_pixel // 8)
         image_mp = meta.width * meta.height / _MEGA
-        if image_mp > limits.max_image_megapixels:
-            return (
+        if image_mp > limits.max_image_megapixels and not problem:
+            problem = (
                 f"Page {page_no} contains a {meta.width} x {meta.height} pixel "
                 f"image, too large to process (at most "
                 f"{limits.max_image_megapixels} megapixels)."
             )
-    return ""
+    return problem, cost

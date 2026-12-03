@@ -22,15 +22,16 @@ def write(tmp_path, name, data):
     return str(path)
 
 
-def pdf_with_image(tmp_path, width, height):
+def pdf_with_image(tmp_path, width, height, mode="RGB", pages=1):
     doc = pdfium.PdfDocument.new()
-    page = doc.new_page(612, 792)
-    image = pdfium.PdfImage.new(doc)
-    image.set_bitmap(pdfium.PdfBitmap.from_pil(Image.new("RGB", (width, height))))
-    image.set_matrix(pdfium.PdfMatrix().scale(612, 792))
-    page.insert_obj(image)
-    page.gen_content()
-    path = str(tmp_path / f"image_{width}x{height}.pdf")
+    for _ in range(pages):
+        page = doc.new_page(612, 792)
+        image = pdfium.PdfImage.new(doc)
+        image.set_bitmap(pdfium.PdfBitmap.from_pil(Image.new(mode, (width, height))))
+        image.set_matrix(pdfium.PdfMatrix().scale(612, 792))
+        page.insert_obj(image)
+        page.gen_content()
+    path = str(tmp_path / f"image_{mode}_{width}x{height}x{pages}.pdf")
     doc.save(path)
     return path
 
@@ -99,6 +100,25 @@ def test_a_huge_embedded_image_is_rejected(tmp_path):
 def test_an_image_under_the_limit_passes(tmp_path):
     path = pdf_with_image(tmp_path, 2000, 2000)  # 4 MP
     assert preflight_pdf(path, LIMITS).page_count == 1
+
+
+class TestImageBytes:
+    """What each page's images decode to, which sizes the page ranges."""
+
+    def test_a_text_page_costs_nothing(self, tmp_path):
+        path = write(tmp_path, "text.pdf", sectioned_pdf(3))
+        assert preflight_pdf(path, LIMITS).page_image_bytes == (0, 0, 0)
+
+    @pytest.mark.parametrize("mode, per_pixel", [("RGB", 3), ("L", 1)])
+    def test_an_image_costs_its_decoded_size(self, tmp_path, mode, per_pixel):
+        path = pdf_with_image(tmp_path, 1000, 800, mode=mode, pages=2)
+        assert preflight_pdf(path, LIMITS).page_image_bytes == (
+            1000 * 800 * per_pixel,) * 2
+
+    def test_one_entry_per_page_when_a_limit_is_not_enforced(self, tmp_path):
+        path = pdf_with_image(tmp_path, 3000, 2000, pages=2)  # over 5 MP
+        result = preflight_pdf(path, OBSERVE)
+        assert result.page_image_bytes == (3000 * 2000 * 3,) * 2
 
 
 class TestNotEnforced:

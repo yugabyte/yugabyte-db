@@ -10,7 +10,8 @@ def cgroup(tmp_path, monkeypatch):
     """Point the cgroup paths at files the test writes."""
     paths = {}
     for name in ("_CGROUP_V2_MEMORY", "_CGROUP_V1_MEMORY", "_CGROUP_V2_CPU",
-                 "_CGROUP_V1_CPU_QUOTA", "_CGROUP_V1_CPU_PERIOD"):
+                 "_CGROUP_V1_CPU_QUOTA", "_CGROUP_V1_CPU_PERIOD",
+                 "_CGROUP_V2_MEMORY_STAT", "_CGROUP_V1_MEMORY_STAT"):
         path = tmp_path / name
         monkeypatch.setattr(ds, name, str(path))
         paths[name] = path
@@ -36,6 +37,20 @@ class TestContainerLimits:
     def test_no_cgroup(self, cgroup):
         assert ds.container_memory_limit_bytes() is None
         assert ds.container_cpu_limit() is None
+
+    def test_memory_in_use_is_anon_and_shmem_not_page_cache_or_mapped_files(
+            self, cgroup):
+        cgroup["_CGROUP_V2_MEMORY_STAT"].write_text(
+            "anon 4000\nfile 9000\nfile_mapped 600\nshmem 25\nkernel 70\n")
+        assert ds.container_memory_in_use() == 4025
+
+    def test_memory_in_use_on_cgroup_v1(self, cgroup):
+        cgroup["_CGROUP_V1_MEMORY_STAT"].write_text(
+            "cache 9000\nrss 1\ntotal_cache 9000\ntotal_rss 4000\ntotal_shmem 25\n")
+        assert ds.container_memory_in_use() == 4025
+
+    def test_memory_in_use_unknown_without_a_cgroup(self, cgroup):
+        assert ds.container_memory_in_use() is None
 
     def test_v2_cpu_rounds_up(self, cgroup):
         cgroup["_CGROUP_V2_CPU"].write_text("300000 100000\n")
@@ -94,7 +109,7 @@ class TestDoclingSettings:
         monkeypatch.delenv("DOCLING_SECONDS_PER_PAGE", raising=False)
         monkeypatch.delenv("DOCLING_CONVERSION_TIMEOUT_SECONDS", raising=False)
         s = ds.DoclingSettings.from_env()
-        assert (s.seconds_per_page, s.conversion_timeout_seconds) == (60, 0)
+        assert (s.seconds_per_page, s.conversion_timeout_seconds) == (120, 0)
         monkeypatch.setenv("DOCLING_SECONDS_PER_PAGE", "20")
         monkeypatch.setenv("DOCLING_CONVERSION_TIMEOUT_SECONDS", "7200")
         s = ds.DoclingSettings.from_env()
@@ -113,30 +128,70 @@ class TestDoclingSettings:
         assert ds.PdfLimits.from_env().enforce is True
 
 
-class TestRangeSize:
+MB = 1_000_000
 
-    def settings(self, single_pass_max_pages=100, page_range_size=25):
+
+class TestPlanRanges:
+
+    def settings(self, single_pass_max_pages=100, page_range_size=25,
+                 range_max_image_mb=400):
         return ds.DoclingSettings(
             single_pass_max_pages=single_pass_max_pages,
             page_range_size=page_range_size, queue_max_size=0, isolate=True,
-            conversion_timeout_seconds=60, max_rss_bytes=0, recycle_rss_bytes=0)
+            conversion_timeout_seconds=0, max_rss_bytes=0, recycle_rss_bytes=0,
+            range_max_image_bytes=range_max_image_mb * MB)
 
-    def test_up_to_the_threshold_is_one_call(self):
+    def test_a_text_document_up_to_the_threshold_is_one_call(self):
         s = self.settings()
-        assert s.range_size_for(1) == 1
-        assert s.range_size_for(100) == 100
+        assert s.plan_ranges([0]) == [(1, 1)]
+        assert s.plan_ranges([0] * 100) == [(1, 100)]
 
-    def test_over_the_threshold_uses_ranges(self):
-        assert self.settings().range_size_for(101) == 25
+    def test_over_the_page_threshold_uses_ranges(self):
+        assert self.settings().plan_ranges([0] * 60 + [0] * 41) == [
+            (1, 25), (26, 50), (51, 75), (76, 100), (101, 101)]
 
     def test_zero_threshold_always_uses_ranges(self):
-        assert self.settings(single_pass_max_pages=0).range_size_for(3) == 25
+        assert self.settings(single_pass_max_pages=0).plan_ranges([0] * 3) == [(1, 3)]
+        assert self.settings(single_pass_max_pages=0, page_range_size=2).plan_ranges(
+            [0] * 3) == [(1, 2), (3, 3)]
 
-    def test_threshold_from_the_environment(self, cgroup, monkeypatch):
+    def test_light_scans_up_to_the_threshold_stay_one_call(self):
+        # 45 greyscale 300 dpi A4 pages: 8.7 MB each.
+        assert self.settings().plan_ranges([8_700_000] * 45) == [(1, 45)]
+
+    def test_heavy_scans_split_by_what_their_images_decode_to(self):
+        # 50 colour 300 dpi pages, 26 MB each: one call needed 4.9 GiB.
+        plan = self.settings().plan_ranges([26 * MB] * 50)
+        assert plan == [(1, 15), (16, 30), (31, 45), (46, 50)]
+        # 600 dpi greyscale, 35 MB a page: 11 pages to a range.
+        plan = self.settings().plan_ranges([35 * MB] * 50)
+        assert plan == [(1, 11), (12, 22), (23, 33), (34, 44), (45, 50)]
+
+    def test_ranges_cover_every_page_once_in_order(self):
+        costs = [0, 400 * MB, 0, 300 * MB, 900 * MB, 0, 0, 10 * MB] * 20
+        plan = self.settings(page_range_size=5).plan_ranges(costs)
+        pages = [p for start, end in plan for p in range(start, end + 1)]
+        assert pages == list(range(1, len(costs) + 1))
+        for start, end in plan:
+            assert end - start + 1 <= 5
+            assert end == start or sum(costs[start - 1:end]) <= 400 * MB
+
+    def test_a_page_over_the_budget_alone_gets_its_own_range(self):
+        assert self.settings().plan_ranges([MB, 2000 * MB, MB]) == [
+            (1, 1), (2, 2), (3, 3)]
+
+    def test_zero_budget_plans_by_page_count_only(self):
+        s = self.settings(range_max_image_mb=0)
+        assert s.plan_ranges([10_000 * MB] * 30) == [(1, 30)]
+
+    def test_budget_and_threshold_from_the_environment(self, cgroup, monkeypatch):
         monkeypatch.setenv("DOCLING_SINGLE_PASS_MAX_PAGES", "40")
-        assert ds.DoclingSettings.from_env().single_pass_max_pages == 40
-        monkeypatch.delenv("DOCLING_SINGLE_PASS_MAX_PAGES")
-        assert ds.DoclingSettings.from_env().single_pass_max_pages == 100
+        monkeypatch.setenv("DOCLING_RANGE_MAX_IMAGE_MB", "100")
+        s = ds.DoclingSettings.from_env()
+        assert s.plan_ranges([0] * 40) == [(1, 40)]
+        assert s.plan_ranges([60 * MB] * 3) == [(1, 1), (2, 2), (3, 3)]
+        monkeypatch.delenv("DOCLING_RANGE_MAX_IMAGE_MB")
+        assert ds.DoclingSettings.from_env().range_max_image_bytes == 400 * MB
 
 
 class TestChildEnvironment:
