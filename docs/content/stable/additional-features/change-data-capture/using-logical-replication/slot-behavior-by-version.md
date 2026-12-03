@@ -44,14 +44,14 @@ The following table summarizes how DDL on a table with active logical replicatio
 
 When a publication changes, a replication stream applies the change to the set of tables it polls in one of two modes:
 
-- [Implicit publication](../advanced-topic/#implicit-publication). The change takes effect at the commit point of the `ALTER PUBLICATION` or `CREATE TABLE`.
-- [Periodic publication](../advanced-topic/#periodic-publication). The change takes effect at the next scheduled refresh of the publication's table list.
+- [Implicit publication refresh](../advanced-topic/#implicit-publication). The change takes effect at the commit point of the `ALTER PUBLICATION` or `CREATE TABLE`.
+- [Periodic publication refresh](../advanced-topic/#periodic-publication). The change takes effect at the next scheduled refresh of the publication's table list.
 
-Implicit is the default. To change modes, set the [ysql_yb_enable_implicit_dynamic_tables_logical_replication](../../../../reference/configuration/yb-tserver/#ysql-yb-enable-implicit-dynamic-tables-logical-replication) flag (default `true`). A slot keeps the mode it was created with.
+Implicit is the default. A slot keeps the mode it was created with.
 
-Prior to v2026.1, the default was Periodic.
+Prior to v2026.1, the default was Periodic Publication Refresh.
 
 | Version | Default | Description |
 | :--- | :--- | :--- |
-| v2024.2 to v2025.2 | Periodic | v2024.2 only supports Periodic mode. In v2025.1 and v2025.2 `ysql_yb_enable_implicit_dynamic_tables_logical_replication` is a preview flag; to switch to Implicit mode, add the flag to the [allowed_preview_flags_csv](../../../../reference/configuration/yb-tserver/#allowed-preview-flags-csv) list and set the flag to `true` on every YB-Master and YB-TServer before creating the slot. |
-| v2026.1 and later | Implicit<br>(after the upgrade is finalized) | To switch to Periodic mode, set `ysql_yb_enable_implicit_dynamic_tables_logical_replication` to `false` on every YB-Master and YB-TServer and restart them. Slots created in Implicit mode stop streaming and must be dropped and recreated. |
+| v2024.2 to v2025.2 | Periodic | Only periodic publication refresh is supported. |
+| v2026.1 and later | Implicit<br>(after the upgrade is finalized) | Slots created before the upgrade was finalized keep periodic publication refresh until they are dropped and recreated. |
