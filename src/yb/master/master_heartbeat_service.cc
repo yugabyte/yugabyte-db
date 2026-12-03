@@ -868,14 +868,16 @@ Result<std::optional<OpId>> GetPendingConfigOpId(const ReportedTabletPB& report)
 bool ShouldDeleteNonMember(
     const ReportedTabletPB& report,
     const ConsensusStatePB& prev_cstate,
-    int64_t last_known_committed_config_opid_index,
-    int64_t report_opid_index,
     const TSDescriptorPtr& ts_desc) {
   if (!FLAGS_master_tombstone_evicted_tablet_replicas ||
     report.tablet_data_state() == TABLET_DATA_TOMBSTONED ||
     report.tablet_data_state() == TABLET_DATA_DELETED) {
     return false;
   }
+
+  const int64_t last_known_committed_config_opid_index =
+      prev_cstate.config().committed_op_index();
+  const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
 
   if (!FLAGS_use_tablet_report_pending_config_op_id) {
     // For backward compatibility.
@@ -1000,13 +1002,11 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     // Tombstone a replica that is no longer part of the Raft config and should be deleted as
     // decided by ShouldDeleteNonMember.
     const ConsensusStatePB& prev_cstate = tablet_lock->pb.committed_consensus_state();
-    const int64_t last_known_committed_config_opid_index =
-        prev_cstate.config().committed_op_index();
-    const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
-    if (ShouldDeleteNonMember(
-            report, prev_cstate, last_known_committed_config_opid_index, report_opid_index,
-            ts_desc) &&
+    if (ShouldDeleteNonMember(report, prev_cstate, ts_desc) &&
         !IsRaftConfigMember(ts_desc->permanent_uuid(), prev_cstate.config())) {
+      const int64_t last_known_committed_config_opid_index =
+          prev_cstate.config().committed_op_index();
+      const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
       const string delete_msg = (report_opid_index == consensus::kInvalidOpIdIndex) ?
           "Replica has no consensus available" :
           Format("Replica with old config index $0", report_opid_index);
