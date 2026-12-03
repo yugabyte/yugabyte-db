@@ -273,9 +273,15 @@ YbNeedsLegacyPerDbLogicalClientVersionRows()
 void
 YbCreateMasterDBLogicalClientVersionTableEntry(Oid db_oid)
 {
-	Relation	rel = RelationIdGetRelation(YBLogicalClientVersionRelationId);
+	YbcPgStatement insert_stmt = NULL;
 
-	YbcPgStatement insert_stmt = YbNewInsert(rel, YB_SINGLE_SHARD_TRANSACTION);
+	HandleYBStatus(YBCPgNewInsert(Template1DbOid,
+								  YBLogicalClientVersionRelationId,
+								  false /* is_region_local */ ,
+								  &insert_stmt,
+								  YB_SINGLE_SHARD_TRANSACTION));
+
+	Relation	rel = RelationIdGetRelation(YBLogicalClientVersionRelationId);
 
 	Datum		ybctid = YbGetMasterLogicalClientVersionTableEntryYbctid(rel, db_oid);
 
@@ -310,9 +316,15 @@ YbCreateMasterDBLogicalClientVersionTableEntry(Oid db_oid)
 void
 YbDeleteMasterDBLogicalClientVersionTableEntry(Oid db_oid)
 {
-	Relation	rel = RelationIdGetRelation(YBLogicalClientVersionRelationId);
+	YbcPgStatement delete_stmt = NULL;
 
-	YbcPgStatement delete_stmt = YbNewDelete(rel, YB_SINGLE_SHARD_TRANSACTION);
+	HandleYBStatus(YBCPgNewDelete(Template1DbOid,
+								  YBLogicalClientVersionRelationId,
+								  false /* is_region_local */ ,
+								  &delete_stmt,
+								  YB_SINGLE_SHARD_TRANSACTION));
+
+	Relation	rel = RelationIdGetRelation(YBLogicalClientVersionRelationId);
 
 	Datum		ybctid = YbGetMasterLogicalClientVersionTableEntryYbctid(rel, db_oid);
 
