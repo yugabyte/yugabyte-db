@@ -739,10 +739,10 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaAfterRbsFromFollowerWithUncom
 // 1. Leader A (term 1) appends ADD_SERVER for the new replica, and only B gets it, so it stays
 //    pending.
 // 2. The new replica completes RBS while ADD_SERVER is pending.
-// 3. A is shut down, and B becomes the leader in term 2. The other followers reject updates, so B
-//    can't commit its NO_OP.
+// 3. A is shut down, and B becomes the leader in term 2. The other followers don't process updates,
+//    so B can't commit its NO_OP.
 // 4. Master learns that B is the leader in term 2.
-// 5. The other followers accept updates again, and B commits its NO_OP and ADD_SERVER with it.
+// 5. The other followers process updates again, and B commits its NO_OP and ADD_SERVER with it.
 // Expected result: the new replica becomes a voter and is not deleted.
 TEST_F(TabletReplacementITest, DontDeleteNewReplicaWhenNewLeaderCommitsPendingAddServer) {
   // RBS waits for the promotion until it happens, so the replica is reported with every heartbeat.
@@ -792,7 +792,7 @@ TEST_F(TabletReplacementITest, DontDeleteNewReplicaWhenNewLeaderCommitsPendingAd
   ASSERT_OK(itest::WaitUntilTabletRunning(added_ts_details, tablet_id, kTimeout));
   LOG(INFO) << "RBS has been completed on added node";
 
-  // B wins with the paused followers' votes, but can't commit its NO_OP while they reject updates.
+  // B wins with the paused followers' votes, but can't commit its NO_OP while updates are paused.
   ts_a->Shutdown();
   ASSERT_OK(itest::StartElection(ts_b_details, tablet_id, kTimeout));
   ASSERT_OK(itest::WaitUntilLeader(
