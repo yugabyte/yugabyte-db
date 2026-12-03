@@ -217,6 +217,7 @@
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/source_location.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/status.h"
@@ -246,6 +247,9 @@ TAG_FLAG(tablet_creation_timeout_ms, advanced);
 
 DEFINE_test_flag(bool, disable_tablet_deletion, false,
     "Whether catalog manager should disable tablet deletion.");
+
+DEFINE_test_flag(int32, delay_delete_txn_table_with_missing_tablespace_ms, 0,
+    "Delay deleting a transaction status table whose tablespace was dropped.");
 
 DEFINE_test_flag(bool, get_ysql_catalog_version_from_sys_catalog, false,
     "Whether catalog manager should get the ysql catalog version "
@@ -7864,14 +7868,27 @@ Status CatalogManager::GetIndexBackfillProgress(const GetIndexBackfillProgressRe
 
 Status CatalogManager::ScheduleDeleteTable(
     const scoped_refptr<TableInfo>& table, const LeaderEpoch& epoch) {
-  return background_tasks_thread_pool_->SubmitFunc([this, table, epoch]() {
+  auto delete_table = [this, table, epoch]() {
     DeleteTableRequestPB del_tbl_req;
     DeleteTableResponsePB del_tbl_resp;
     del_tbl_req.mutable_table()->set_table_name(table->name());
     del_tbl_req.mutable_table()->set_table_id(table->id());
 
     WARN_NOT_OK(DeleteTable(&del_tbl_req, &del_tbl_resp, nullptr, epoch), "Failed to delete table");
-  });
+  };
+  const auto delay_ms = FLAGS_TEST_delay_delete_txn_table_with_missing_tablespace_ms;
+  if (delay_ms <= 0) {
+    return background_tasks_thread_pool_->SubmitFunc(std::move(delete_table));
+  }
+  // Wait on a reactor timer, not on a pool worker: the pool also runs YSQL DDL verification.
+  return ResultToStatus(master_->messenger()->ScheduleOnReactor(
+      [this, delete_table](const Status& status) {
+        if (status.ok()) {
+          WARN_NOT_OK(background_tasks_thread_pool_->SubmitFunc(delete_table),
+                      "Failed to schedule delete table");
+        }
+      },
+      MonoDelta::FromMilliseconds(delay_ms), SOURCE_LOCATION()));
 }
 
 Status CatalogManager::DeleteTable(
