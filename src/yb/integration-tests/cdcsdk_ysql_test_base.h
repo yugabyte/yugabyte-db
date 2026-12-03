@@ -670,8 +670,8 @@ class CDCSDKYsqlTest : public CDCSDKTestBase {
   Result<HybridTime> GetTimeTableLastAddedToPublication(
       const client::YBTableName& table, const std::string& publication_name);
 
-  // The time of the pending release of 'table' in the stream, or kInvalid if it has none.
-  Result<HybridTime> GetPendingTableReleaseTime(
+  // The time of the pending cleanup of 'table' in the stream, or kInvalid if it has none.
+  Result<HybridTime> GetPendingCleanupTimeOfPublicationDroppedTable(
       const xrepl::StreamId& stream_id, const client::YBTableName& table);
 
   void VerifyTablesAndStateInStreamMetadata(

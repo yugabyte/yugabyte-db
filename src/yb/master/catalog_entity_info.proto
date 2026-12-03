@@ -852,9 +852,9 @@ message SysCDCStreamEntryPB {
   // can't be used with transactional DDL.
   optional bool cdcsdk_unusable_with_transactional_ddl = 26 [default = false];
 
-  // For publications bound streams: tables dropped from the bound publication but not yet released
-  // from this stream. Table id -> a time at or after the drop's commit.
-  map<string, fixed64> cdcsdk_pending_table_releases = 27;
+  // For publications bound streams: tables dropped from the bound publication but not yet cleaned
+  // up from this stream. Table id -> a time at or after the drop-from-publication's commit.
+  map<string, fixed64> cdcsdk_pending_cleanup_of_publication_dropped_tables = 27;
 }
 
 message XClusterStreamBootstrapInfoPB {

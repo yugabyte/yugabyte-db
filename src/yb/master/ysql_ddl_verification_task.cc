@@ -955,7 +955,7 @@ PublicationVerificationTask::PublicationVerificationTask(
     : MultiStepCatalogEntityTask(
           catalog_manager.GetValidateEpochFunc(), *catalog_manager.AsyncTaskPool(), messenger,
           *ddl_state, epoch),
-      // The status replies move the clock past the DDL's commit, which the pending releases of
+      // The status replies move the clock past the DDL's commit, which the pending cleanups of
       // the dropped tables rely on.
       PollTransactionStatusBase(
           transaction, std::move(client_future), ddl_state->id(), MasterClock(catalog_manager)),

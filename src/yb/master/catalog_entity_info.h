@@ -1255,6 +1255,11 @@ class CdcsdkPublicationDdlStateInfo
 
   const TransactionId& transaction_id() const { return transaction_id_; }
 
+  // Checks if this is an in-memory record that the cleanup of tables dropped from the publication
+  // adds while it changes the publication's slots (see
+  // CatalogManager::CleanUpPublicationDroppedTables).
+  bool is_publication_dropped_tables_cleanup_record() const { return transaction_id_.IsNil(); }
+
   // Set when PG aborts the DDL while its AlterPublicationModifyTables RPC is still running, e.g.
   // after PG timed out waiting for the RPC. Before writing AWAITING_COMMIT, the RPC checks this
   // flag and fails if it is set.
