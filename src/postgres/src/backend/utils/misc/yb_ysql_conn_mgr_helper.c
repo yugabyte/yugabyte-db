@@ -959,7 +959,7 @@ YbAuthPassthroughSetupLogicalClient(void)
 		{
 			MyProcPort->yb_has_auth_passthrough_finished = true;
 			YbSendFatalForLogicalConnectionPacket();
-			ereport(WARNING,
+			ereport(YbAuthFailedErrorLevel(true /* auth_passthrough */ ),
 					(errcode(edata->sqlerrcode),
 					 errmsg_internal("%s", edata->message),
 					 edata->detail ? errdetail_internal("%s", edata->detail) : 0,
