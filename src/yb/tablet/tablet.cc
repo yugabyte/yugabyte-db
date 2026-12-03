@@ -1348,16 +1348,28 @@ Status Tablet::OpenKeyValueTablet() {
     db->SetAllowCompactionFailures(allow_compaction_failures);
   }
 
-  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction.
   auto regular_flushed_frontier = regular_db_->GetFlushedFrontier();
   const docdb::ConsensusFrontier* consensus_frontier = nullptr;
+  docdb::HistoryCutoff history_cutoff;
   if (regular_flushed_frontier) {
     consensus_frontier = down_cast<const docdb::ConsensusFrontier*>(regular_flushed_frontier.get());
-    retention_policy_->SeedHistoryCutoffFromFlushedFrontier(
-        consensus_frontier->history_cutoff());
+    history_cutoff = consensus_frontier->history_cutoff();
   }
 
   RETURN_NOT_OK(vector_indexes_->Open(consensus_frontier));
+
+  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction,
+  // of the regular DB or of a vector index.
+  if (auto vector_indexes = vector_indexes_->List()) {
+    for (const auto& vector_index : *vector_indexes) {
+      if (auto frontier = vector_index->GetFlushedFrontier()) {
+        history_cutoff.MakeAtLeast(frontier->history_cutoff());
+      }
+    }
+  }
+  if (history_cutoff.primary_cutoff_ht || history_cutoff.cotables_cutoff_ht) {
+    retention_policy_->SeedHistoryCutoffFromFlushedFrontier(history_cutoff);
+  }
 
   LOG_WITH_PREFIX(INFO)
       << "Successfully opened a RocksDB database at " << metadata()->rocksdb_dir();

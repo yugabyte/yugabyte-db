@@ -36,6 +36,12 @@ message VectorLSMChunkPB {
 
   VectorLSMBoundaryPB smallest = 4;
   VectorLSMBoundaryPB largest = 5;
+
+  // The smallest hybrid time a vector of the chunk was written at, 0 when unknown.
+  fixed64 min_vector_hybrid_time = 6;
+
+  // No vector deleted at or below this time is left in the chunk.
+  fixed64 deletions_applied_hybrid_time = 7;
 }
 
 message VectorLSMUpdatePB {

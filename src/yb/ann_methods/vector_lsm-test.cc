@@ -11,6 +11,7 @@
 // under the License.
 //
 
+#include <atomic>
 #include <map>
 #include <set>
 
@@ -57,6 +58,7 @@ DECLARE_int32(vector_index_files_number_compaction_trigger);
 DECLARE_int32(vector_index_compaction_size_amp_max_percent);
 DECLARE_int32(vector_index_compaction_size_ratio_percent);
 DECLARE_int32(vector_index_compaction_size_ratio_min_merge_width);
+DECLARE_uint32(vector_index_compaction_size_ratio_max_merge_width);
 DECLARE_uint64(TEST_vector_index_delay_saving_first_chunk_ms);
 DECLARE_uint64(vector_index_compaction_always_include_size_threshold);
 DECLARE_uint64(vector_index_compaction_chunk_max_memstore_size_mb);
@@ -137,19 +139,20 @@ class TestFrontier : public storage::UserFrontier {
   }
 
   std::string ToString() const override {
-    return YB_CLASS_TO_STRING(vertex_id);
+    return YB_CLASS_TO_STRING(vertex_id, history_cutoff);
   }
 
   void ToPB(google::protobuf::Any* any) const override {
     vector_index::VectorLSMTestFrontierPB pb;
     pb.set_vertex_id(vertex_id_.data(), vertex_id_.size());
+    pb.set_history_cutoff(history_cutoff_.ToPB());
     any->PackFrom(pb);
   }
 
   bool Equals(const UserFrontier& pre_rhs) const override {
     const auto& lhs = *this;
     const auto& rhs = down_cast<const TestFrontier&>(pre_rhs);
-    return YB_CLASS_EQUALS(vertex_id);
+    return YB_CLASS_EQUALS(vertex_id, history_cutoff);
   }
 
   void Update(const UserFrontier& pre_rhs, storage::UpdateUserValueType update_type) override {
@@ -157,9 +160,11 @@ class TestFrontier : public storage::UserFrontier {
     switch (update_type) {
       case storage::UpdateUserValueType::kLargest:
         vertex_id_ = std::max(vertex_id_, rhs.vertex_id_);
+        history_cutoff_.MakeAtLeast(rhs.history_cutoff_);
         return;
       case storage::UpdateUserValueType::kSmallest:
         vertex_id_ = std::min(vertex_id_, rhs.vertex_id_);
+        history_cutoff_.MakeAtMost(rhs.history_cutoff_);
         return;
     }
     FATAL_INVALID_ENUM_VALUE(storage::UpdateUserValueType, update_type);
@@ -186,6 +191,7 @@ class TestFrontier : public storage::UserFrontier {
     }
 
     vertex_id_ = VERIFY_RESULT(vector_index::FullyDecodeVectorId(pb.vertex_id()));
+    history_cutoff_ = HybridTime::FromPB(pb.history_cutoff());
     return Status::OK();
   }
 
@@ -201,8 +207,17 @@ class TestFrontier : public storage::UserFrontier {
     vertex_id_ = vertex_id;
   }
 
+  HybridTime history_cutoff() const {
+    return history_cutoff_;
+  }
+
+  void SetHistoryCutoff(HybridTime history_cutoff) {
+    history_cutoff_ = history_cutoff;
+  }
+
  private:
   VectorId vertex_id_;
+  HybridTime history_cutoff_;
 };
 
 class TestFrontiers : public storage::UserFrontiersBase<TestFrontier> {
@@ -358,6 +373,8 @@ class VectorLSMTestBase : public hnsw::VectorIndexTestBase {
   MergeFilterPtr merge_filter_;
   // Passed to the indexes opened by OpenVectorLSM.
   vector_index::VectorTenantExtractor tenant_extractor_;
+  // See VectorLSMOptions::deletions_cutoff, of the storages opened by OpenVectorLSM.
+  std::atomic<HybridTime> deletions_cutoff_{HybridTime::kMin};
 
   MetricEntityPtr vector_index_metric_entity_ =
       METRIC_ENTITY_table.Instantiate(metric_registry_.get(), "test_table");
@@ -547,6 +564,12 @@ Status VectorLSMTestBase::OpenVectorLSM(
     .frontiers_factory = [] { return std::make_unique<TestFrontiers>(); },
     .wait_frontier_durable = {},
     .vector_merge_filter_factory = [this] { return GetMergeFilter(); },
+    .deletions_cutoff = [this]() -> Result<HybridTime> { return deletions_cutoff_.load(); },
+    .compaction_frontier = [](HybridTime history_cutoff) -> storage::UserFrontierPtr {
+      auto result = std::make_unique<TestFrontier>();
+      result->SetHistoryCutoff(history_cutoff);
+      return result;
+    },
     .file_extension = "",
     .metric_entity = vector_index_metric_entity_,
     .block_cache_capacity = block_cache_->capacity(),
@@ -1173,6 +1196,281 @@ TEST_F(VectorLSMHnswlibTest, CompactionOfDeletionsOnly) {
   ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
 }
 
+HybridTime FlushedHistoryCutoff(FloatVectorLSM& lsm) {
+  auto frontier = lsm.GetFlushedFrontier();
+  return frontier ? down_cast<const TestFrontier&>(*frontier).history_cutoff()
+                  : HybridTime::kInvalid;
+}
+
+std::vector<VectorId> VectorIds(std::span<const FloatVectorLSM::InsertEntry> entries) {
+  std::vector<VectorId> result;
+  result.reserve(entries.size());
+  for (const auto& entry : entries) {
+    result.push_back(entry.vector_id);
+  }
+  return result;
+}
+
+// Returns the ids of the vectors in the chunks in the manifest.
+Result<std::set<VectorId>> StoredVectorIds(const FloatVectorLSM& lsm) {
+  std::set<VectorId> result;
+  for (const auto& index : VERIFY_RESULT(lsm.ManifestIndexes())) {
+    auto it = index->CreateIterator();
+    for (; it->Valid(); it->Next()) {
+      result.insert(it->Entry().vector_id);
+    }
+    RETURN_NOT_OK(it->status());
+  }
+  return result;
+}
+
+// A compaction removes the vectors deleted at or below the cutoff and drops their deletions. It
+// keeps the vectors deleted above it, with their deletions, and records the cutoff in the frontier,
+// also across a reopen.
+TEST_F(VectorLSMHnswlibTest, CompactionAppliesDeletions) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 16;
+  const HybridTime kCutoff(30);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  auto entries = RandomEntries(kDimensions, kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  const auto ids = VectorIds(entries);
+  // The vectors of the first quarter are deleted below the cutoff, of the second quarter at it,
+  // and of the third quarter above it.
+  vector_index::VectorLSMDeletionList deletions;
+  for (size_t i = 0; i != kNumVectors * 3 / 4; ++i) {
+    const auto quarter = i / (kNumVectors / 4);
+    deletions.push_back(Deletion(ids[i], HybridTime(20 + quarter * 10)));
+  }
+  const auto removed = std::span(deletions).first(kNumVectors / 2);
+  const auto kept = std::span(deletions).subspan(kNumVectors / 2);
+
+  std::string storage_dir;
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+    storage_dir = lsm.StorageDir();
+    ASSERT_OK(lsm.Insert(entries, {
+      .frontiers = &frontiers,
+      .min_vector_hybrid_time = HybridTime(10),
+    }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = deletions }));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_EQ(lsm.NumImmutableChunks(), 2);
+    ASSERT_EQ(FlushedHistoryCutoff(lsm), HybridTime::kInvalid);
+
+    deletions_cutoff_ = kCutoff;
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(FlushedHistoryCutoff(lsm), kCutoff);
+  }
+
+  // Back to no cutoff, which keeps the cutoff recorded by the past compaction.
+  deletions_cutoff_ = HybridTime::kMin;
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(
+      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+      /* mem_tracker = */ {}, storage_dir));
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_EQ(FlushedHistoryCutoff(lsm), kCutoff);
+
+  std::set<VectorId> expected(ids.begin() + kNumVectors / 2, ids.end());
+  ASSERT_EQ(ASSERT_RESULT(StoredVectorIds(lsm)), expected);
+  ASSERT_NO_FATALS(
+      CheckDeletions(lsm, vector_index::VectorLSMDeletionList(kept.begin(), kept.end())));
+  auto lookup = lsm.DeletionsLookup();
+  for (const auto& deletion : removed) {
+    ASSERT_EQ(ASSERT_RESULT(lookup.Find(deletion.vector_id)), HybridTime::kInvalid)
+        << deletion.ToString();
+  }
+}
+
+// A compaction keeps a deletion at or below the cutoff while a chunk it does not compact could
+// hold the vector: a chunk with a vector written at or below the deletion time.
+TEST_F(VectorLSMHnswlibTest, CompactionKeepsDeletionsForOtherChunks) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 8;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  auto entries = RandomEntries(kDimensions, 2 * kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  const auto ids = VectorIds(entries);
+  const auto first_entries = std::span(entries).first(kNumVectors);
+  const vector_index::VectorLSMDeletionList deletions = {
+    Deletion(ids[0], HybridTime(12)),
+    Deletion(ids[1], HybridTime(20)),
+  };
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  ASSERT_OK(lsm.Insert(
+      FloatVectorLSM::InsertEntries(first_entries.begin(), first_entries.end()), {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(10),
+  }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = deletions }));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  // The mutable chunk could hold the vectors deleted at or after 15.
+  ASSERT_OK(lsm.Insert(
+      FloatVectorLSM::InsertEntries(entries.begin() + kNumVectors, entries.end()), {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(15),
+  }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+
+  deletions_cutoff_ = HybridTime(30);
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+  ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), 2 * kNumVectors - 2);
+  auto lookup = lsm.DeletionsLookup();
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(ids[0])), HybridTime::kInvalid);
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(ids[1])), HybridTime(20));
+}
+
+// The deletions not saved yet keep the cutoff below them.
+TEST_F(VectorLSMHnswlibTest, CompactionCutoffBelowUnsavedDeletions) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 8;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  auto entries = RandomEntries(kDimensions, kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  const auto ids = VectorIds(entries);
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  ASSERT_OK(lsm.Insert(entries, {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(10),
+  }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  const vector_index::VectorLSMDeletionList saved_deletions = {
+    Deletion(ids[0], HybridTime(15)),
+    Deletion(ids[1], HybridTime(25)),
+  };
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = saved_deletions }));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  const vector_index::VectorLSMDeletionList unsaved_deletions = {
+    Deletion(ids[2], HybridTime(20)),
+  };
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = unsaved_deletions }));
+
+  deletions_cutoff_ = HybridTime(30);
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_EQ(FlushedHistoryCutoff(lsm), HybridTime(19));
+  std::set<VectorId> expected(ids.begin() + 1, ids.end());
+  ASSERT_EQ(ASSERT_RESULT(StoredVectorIds(lsm)), expected);
+  ASSERT_NO_FATALS(CheckDeletions(lsm, {saved_deletions[1], unsaved_deletions[0]}));
+}
+
+// A chunk written by a release before the hybrid times of chunks has neither of them in the
+// manifest, and is read as one that could hold a vector of any time. So a compaction of the other
+// chunks keeps the deletions of the vectors it could hold, and a compaction of it records that its
+// output could too.
+TEST_F(VectorLSMHnswlibTest, CompactionWithChunkWithoutHybridTimes) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 8;
+  const HybridTime kCutoff(30);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  // A background compaction merges the two latest chunks only.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_compaction_size_amp_max_percent) = -1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_files_number_compaction_trigger) = 3;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_compaction_size_ratio_min_merge_width) = 2;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_compaction_size_ratio_max_merge_width) = 2;
+
+  auto entries = RandomEntries(kDimensions, 3 * kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  const auto ids = VectorIds(entries);
+  auto entries_of_chunk = [&entries](size_t chunk) {
+    auto begin = entries.begin() + chunk * kNumVectors;
+    return FloatVectorLSM::InsertEntries(begin, begin + kNumVectors);
+  };
+  auto manifest_chunks = [](const FloatVectorLSM& lsm) {
+    return LoadAliveManifestChunks(lsm.TEST_GetEnv(), lsm.StorageDir());
+  };
+
+  std::string storage_dir;
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+    storage_dir = lsm.StorageDir();
+    // Without the hybrid time of its vectors, as an older release.
+    ASSERT_OK(lsm.Insert(entries_of_chunk(0), { .frontiers = &frontiers }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+  }
+  // Proto3 does not write the zero fields, so the chunk is in the manifest as an older release
+  // writes it.
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(
+      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+      /* mem_tracker = */ {}, storage_dir));
+  auto chunks = ASSERT_RESULT(manifest_chunks(lsm));
+  ASSERT_EQ(chunks.size(), 1);
+  ASSERT_EQ(chunks[0].min_vector_hybrid_time(), 0);
+  ASSERT_EQ(chunks[0].deletions_applied_hybrid_time(), 0);
+
+  const vector_index::VectorLSMDeletionList deletions = {
+    Deletion(ids[0], HybridTime(12)),
+    Deletion(ids[kNumVectors], HybridTime(12)),
+  };
+  ASSERT_OK(lsm.Insert(entries_of_chunk(1), {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(10),
+  }));
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = deletions }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+
+  deletions_cutoff_ = kCutoff;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = true;
+  ASSERT_OK(lsm.Insert(entries_of_chunk(2), {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(10),
+  }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  ASSERT_OK(LoggedWaitFor(
+      [&lsm] { return lsm.NumImmutableChunks() == 2; }, 30s * kTimeMultiplier,
+      "Background compaction"));
+  ASSERT_OK(WaitForCompactionsDone(lsm));
+
+  // The vector of the compacted chunk is removed, but the old chunk could still hold it, so its
+  // deletion stays, as the one of the vector the old chunk holds.
+  std::set<VectorId> expected(ids.begin(), ids.end());
+  expected.erase(ids[kNumVectors]);
+  ASSERT_EQ(ASSERT_RESULT(StoredVectorIds(lsm)), expected);
+  ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+  chunks = ASSERT_RESULT(manifest_chunks(lsm));
+  ASSERT_EQ(chunks.size(), 2);
+  ASSERT_EQ(chunks[0].min_vector_hybrid_time(), 0);
+  ASSERT_EQ(chunks[1].min_vector_hybrid_time(), HybridTime(10).ToUint64());
+  ASSERT_EQ(chunks[1].deletions_applied_hybrid_time(), kCutoff.ToUint64());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  expected.erase(ids[0]);
+  ASSERT_EQ(ASSERT_RESULT(StoredVectorIds(lsm)), expected);
+  auto lookup = lsm.DeletionsLookup();
+  for (const auto& deletion : deletions) {
+    ASSERT_EQ(ASSERT_RESULT(lookup.Find(deletion.vector_id)), HybridTime::kInvalid)
+        << deletion.ToString();
+  }
+  chunks = ASSERT_RESULT(manifest_chunks(lsm));
+  ASSERT_EQ(chunks.size(), 1);
+  ASSERT_EQ(chunks[0].min_vector_hybrid_time(), 0);
+  ASSERT_EQ(chunks[0].deletions_applied_hybrid_time(), kCutoff.ToUint64());
+}
+
 // Deletions count toward the capacity of the mutable chunk, so a chunk which receives only
 // deletions rolls too, and the vectors that follow go to the next chunk.
 TEST_F(VectorLSMHnswlibTest, DeletionsRollChunk) {
@@ -1411,6 +1709,52 @@ TEST_F(VectorLSMHnswlibTest, ModifyChunkFrontiers) {
   ASSERT_EQ(flushed_vertex_id(lsm), kTarget);
   ASSERT_EQ(lsm.NumImmutableChunks(), num_chunks);
   VerifyVectorLSM(lsm, kDimensions);
+}
+
+// The chunk VectorLSMMetadataModifyChunkFrontiers adds has no file, so it holds no vectors, though
+// its manifest entry has no hybrid times. A compaction of it keeps the times of the other inputs.
+TEST_F(VectorLSMHnswlibTest, CompactionWithChunkWithoutFile) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 8;
+  const HybridTime kMinVector(10);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  auto entries = RandomEntries(kDimensions, kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  std::string storage_dir;
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+    storage_dir = lsm.StorageDir();
+    ASSERT_OK(lsm.Insert(entries, {
+      .frontiers = &frontiers,
+      .min_vector_hybrid_time = kMinVector,
+    }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+  }
+
+  auto* env = Env::Default();
+  ASSERT_TRUE(ASSERT_RESULT(vector_index::VectorLSMMetadataModifyChunkFrontiers(
+      env, storage_dir, [] { return std::make_unique<TestFrontiers>(); },
+      [](storage::UserFrontiers&) {}, TestFrontiers())));
+  auto chunks = ASSERT_RESULT(LoadAliveManifestChunks(env, storage_dir));
+  ASSERT_EQ(chunks.size(), 2);
+  ASSERT_EQ(chunks[1].serial_no(), 0);
+  ASSERT_EQ(chunks[1].min_vector_hybrid_time(), 0);
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(
+      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+      /* mem_tracker = */ {}, storage_dir));
+  deletions_cutoff_ = HybridTime(30);
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  chunks = ASSERT_RESULT(LoadAliveManifestChunks(env, storage_dir));
+  ASSERT_FALSE(chunks.empty());
+  for (const auto& chunk : chunks) {
+    ASSERT_EQ(chunk.min_vector_hybrid_time(), kMinVector.ToUint64()) << chunk.ShortDebugString();
+  }
 }
 
 // VectorLSMMetadataModifyChunkFrontiers does the same as ModifyChunkFrontiers for an index that is

@@ -495,6 +495,11 @@ class DocVectorIndexImpl : public DocVectorIndex {
         context_->WaitWalDurable(down_cast<const ConsensusFrontier&>(frontier).op_id());
       },
       .vector_merge_filter_factory = std::move(merge_filter_factory),
+      .compaction_frontier = [](HybridTime history_cutoff) -> storage::UserFrontierPtr {
+        return std::make_unique<ConsensusFrontier>(
+            OpId(), HybridTime::kInvalid,
+            HistoryCutoff { .cotables_cutoff_ht = {}, .primary_cutoff_ht = history_cutoff });
+      },
       .file_extension = GetVectorIndexChunkFileExtension(options_),
       .metric_entity = metric_entity_,
       .block_cache_capacity = block_cache_ ? block_cache_->capacity() : 0,
