@@ -45,6 +45,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 
+#include "yb/vector_index/distance.h"
 #include "yb/vector_index/vectorann_util.h"
 #include "yb/vector_index/vector_lsm.h"
 #include "yb/vector_index/vector_lsm_metadata.h"
@@ -104,6 +105,14 @@ DEFINE_test_flag(bool, vector_index_skip_reverse_mapping_write, false,
 DEFINE_test_flag(bool, vector_index_duplicate_inserted_vectors, false,
     "Insert every vector into vector indexes twice, into different chunks.");
 
+// An AutoFlag because chunks store normalized vectors in place of the row vectors, which the vector
+// index check of an older binary reports as mismatches. Hidden because turning it off brings back
+// the NaN distances of #37160 for the vectors inserted after that.
+DEFINE_RUNTIME_AUTO_bool(vector_index_normalize_cosine_vectors, kLocalPersisted, false, true,
+    "Normalize the vectors of cosine vector indexes and build their new chunks with inner "
+    "product. Applies to the indexes opened after it is set.");
+TAG_FLAG(vector_index_normalize_cosine_vectors, hidden);
+
 DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_skip_filter_check);
 
@@ -139,13 +148,14 @@ vector_index::DistanceKind ConvertDistanceKind(PgVectorDistanceType dist_type) {
   FATAL_INVALID_ENUM_VALUE(PgVectorDistanceType, dist_type);
 }
 
-vector_index::HNSWOptions ConvertToHnswOptions(const PgVectorIdxOptionsPB& options) {
+vector_index::HNSWOptions ConvertToHnswOptions(
+    const PgVectorIdxOptionsPB& options, vector_index::DistanceKind distance_kind) {
   return {
     .dimensions = options.dimensions(),
     .num_neighbors_per_vertex = options.hnsw().m(),
     .num_neighbors_per_vertex_base = options.hnsw().m0(),
     .ef_construction = options.hnsw().ef_construction(),
-    .distance_kind = ConvertDistanceKind(options.dist_type()),
+    .distance_kind = distance_kind,
   };
 }
 
@@ -153,8 +163,8 @@ template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> HnswTraits(
     const hnsw::BlockCachePtr& block_cache, const PgVectorIdxOptionsPB& options,
-    const MemTrackerPtr& mem_tracker) {
-  auto hnsw_options = ConvertToHnswOptions(options);
+    vector_index::DistanceKind distance_kind, const MemTrackerPtr& mem_tracker) {
+  auto hnsw_options = ConvertToHnswOptions(options, distance_kind);
   auto backend = options.hnsw().backend();
   switch (backend) {
     case HnswBackend::YB_HNSW_USEARCH:
@@ -185,11 +195,11 @@ template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 auto GetVectorLSMTraits(
     const hnsw::BlockCachePtr& block_cache, const PgVectorIdxOptionsPB& options,
-    const MemTrackerPtr& mem_tracker)
+    vector_index::DistanceKind distance_kind, const MemTrackerPtr& mem_tracker)
     -> Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> {
   switch (options.idx_type()) {
     case PgVectorIndexType::HNSW:
-      return HnswTraits<Vector, DistanceResult>(block_cache, options, mem_tracker);
+      return HnswTraits<Vector, DistanceResult>(block_cache, options, distance_kind, mem_tracker);
     case PgVectorIndexType::DEPRECATED_DUMMY: [[fallthrough]];
     case PgVectorIndexType::IVFFLAT: [[fallthrough]];
     case PgVectorIndexType::UNKNOWN_IDX:
@@ -205,7 +215,7 @@ Result<Vector> VectorFromYSQL(Slice slice) {
   Slice original_slice = slice;
   size_t size = VERIFY_RESULT((CheckedRead<uint16_t, LittleEndian>(slice)));
   slice.RemovePrefix(2);
-  RSTATUS_DCHECK_EQ(
+  SCHECK_EQ(
       slice.size(), size * sizeof(typename Vector::value_type), Corruption,
       Format("Wrong vector value size, vector: $0", original_slice.ToDebugHexString()));
   Vector result;
@@ -472,11 +482,19 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
     name_ = RemoveLogPrefixColon(log_prefix);
     auto thread_pools = thread_pool_provider();
+    const auto distance_kind = ConvertDistanceKind(options_.dist_type());
+    // Normalize cosine vectors, since cosine float kernels return NaN when the squared length
+    // leaves the float range, see #37160.
+    typename LSM::VectorIndexTraits normalized_traits;
+    if (distance_kind == vector_index::DistanceKind::kCosine) {
+      normalized_traits = VERIFY_RESULT((GetVectorLSMTraits<Vector, DistanceResult>(
+          block_cache_, options_, vector_index::DistanceKind::kInnerProduct, mem_tracker_)));
+    }
     typename LSM::Options lsm_options = {
       .log_prefix = log_prefix,
       .storage_dir = storage_dir,
       .vector_index_traits = VERIFY_RESULT((GetVectorLSMTraits<Vector, DistanceResult>(
-          block_cache_, options_, mem_tracker_))),
+          block_cache_, options_, distance_kind, mem_tracker_))),
       .thread_pool = thread_pools.thread_pool,
       .insert_thread_pool = thread_pools.insert_thread_pool,
       .compaction_token = thread_pools.compaction_token,
@@ -488,6 +506,8 @@ class DocVectorIndexImpl : public DocVectorIndex {
       // Fixed by master at index creation: the chunk payload mode and the reverse mapping
       // writes must stay consistent for the whole lifetime of the index.
       .store_vector_payload = vector_index::StoreVectorPayload(StoresPayload()),
+      .normalized_vector_index_traits = std::move(normalized_traits),
+      .normalize_vectors = FLAGS_vector_index_normalize_cosine_vectors,
     };
     RETURN_NOT_OK(lsm_.Open(std::move(lsm_options)));
 
@@ -641,6 +661,22 @@ class DocVectorIndexImpl : public DocVectorIndex {
     auto lhs_vec = VERIFY_RESULT(VectorFromYSQL<Vector>(lhs));
     auto rhs_vec = VERIFY_RESULT(VectorFromYSQL<Vector>(rhs));
     return EncodeDistance(lsm_.Distance(lhs_vec, rhs_vec));
+  }
+
+  Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const override {
+    if (row_vector == index_vector) {
+      return true;
+    }
+    // Any chunk of a cosine index can hold normalized vectors, also one without
+    // VectorLSMChunkPB::vectors_normalized that an older binary compacted after a rollback.
+    if (options_.dist_type() != PgVectorDistanceType::DIST_COSINE) {
+      return false;
+    }
+    auto vector = VERIFY_RESULT(VectorFromYSQL<Vector>(row_vector));
+    vector_index::NormalizeVector(vector);
+    ValueBuffer buffer;
+    VectorToYSQL(vector, &buffer);
+    return buffer.AsSlice() == index_vector;
   }
 
   void EnableAutoCompactions() override {
