@@ -608,7 +608,8 @@ cluster_rel(RepackCommand cmd, Relation OldHeap, Oid indexOid,
 				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 		/*- translator: first %s is name of a SQL command, eg. REPACK */
 				errmsg("cannot execute %s on a shared catalog",
-					   RepackCommandAsString(cmd)));
+					   cmd == REPACK_COMMAND_REPACK ? "REPACK ... USING INDEX" : "CLUSTER"),
+				errdetail("Marking an index as clustered on a shared catalog would only take effect in the current database."));
 
 	/*
 	 * The CONCURRENTLY case should have been rejected earlier because it does
@@ -3907,9 +3908,13 @@ start_repack_decoding_worker(Oid relid)
 	shared->backend_pid = MyProcPid;
 	shared->backend_proc_number = MyProcNumber;
 
-	/* Transmit our timeouts to the worker too */
+	/*
+	 * Transmit any relevant settings to the worker too.  These would override
+	 * any role- or database-level configuration with that from this session.
+	 */
 	shared->lock_timeout = LockTimeout;
 	shared->transaction_timeout = TransactionTimeout;
+	shared->temp_file_limit = temp_file_limit;
 
 	mq = shm_mq_create((char *) BUFFERALIGN(shared->error_queue),
 					   REPACK_ERROR_QUEUE_SIZE);

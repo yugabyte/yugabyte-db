@@ -52,6 +52,9 @@ static void InitPgFdwOptions(void);
 static bool is_valid_option(const char *keyword, Oid context);
 static bool is_libpq_option(const char *keyword);
 
+/* YB declarations */
+static void yb_pgfdw_init(void);
+
 #include "miscadmin.h"
 
 /*
@@ -254,6 +257,7 @@ InitPgFdwOptions(void)
 	int			num_libpq_opts;
 	PQconninfoOption *libpq_options;
 	PQconninfoOption *lopt;
+	PgFdwOption *options;
 	PgFdwOption *popt;
 
 	/* non-libpq FDW-specific FDW options */
@@ -346,12 +350,12 @@ InitPgFdwOptions(void)
 	 * Construct an array which consists of all valid options for
 	 * postgres_fdw, by appending FDW-specific options to libpq options.
 	 */
-	postgres_fdw_options = (PgFdwOption *)
+	options = (PgFdwOption *)
 		MemoryContextAlloc(TopMemoryContext,
 						   sizeof(PgFdwOption) * num_libpq_opts +
 						   sizeof(non_libpq_options));
 
-	popt = postgres_fdw_options;
+	popt = options;
 	for (lopt = libpq_options; lopt->keyword; lopt++)
 	{
 		/* Hide debug options, as well as settings we override internally. */
@@ -388,6 +392,8 @@ InitPgFdwOptions(void)
 
 	/* Append FDW-specific options and dummy terminator. */
 	memcpy(popt, non_libpq_options, sizeof(non_libpq_options));
+
+	postgres_fdw_options = options;
 }
 
 /*
@@ -610,5 +616,33 @@ _PG_init(void)
 							   NULL,
 							   NULL);
 
+	/*
+	 * YB: Must run before MarkGUCPrefixReserved, which would otherwise discard
+	 * a value of a YB GUC SET in the session before this library was loaded.
+	 */
+	yb_pgfdw_init();
+
 	MarkGUCPrefixReserved("postgres_fdw");
+}
+
+bool		yb_enable_global_views_stable_func_pushdown = true;
+
+/*
+ * YB additions to the module load callback.
+ */
+static void
+yb_pgfdw_init(void)
+{
+	DefineCustomBoolVariable("postgres_fdw.yb_enable_global_views_stable_func_pushdown",
+							 "Push allowlisted stable functions (e.g. now()) and SQL value functions "
+							 "(e.g. CURRENT_TIMESTAMP, CURRENT_USER) down to remote tservers in "
+							 "global-view queries.",
+							 NULL,
+							 &yb_enable_global_views_stable_func_pushdown,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 }

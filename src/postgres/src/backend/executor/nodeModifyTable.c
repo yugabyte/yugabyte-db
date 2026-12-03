@@ -2775,10 +2775,6 @@ lreplace:
 		*yb_cols_marked_for_update = YbFetchColumnsMarkedForUpdate(context,
 																   resultRelInfo);
 
-		/*
-		 * YB_TODO_PG19MERGE: PG commit 7fee7871b4302e916577df130344060d0f9b8004
-		 * split ri_NumGeneratedNeeded into ...I/...U.
-		 */
 		if (resultRelInfo->ri_NumGeneratedNeededU > 0)
 		{
 			/*
@@ -4759,7 +4755,11 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 	 * Note that the planner does not build a withCheckOptionList or
 	 * returningList for the root relation, but as in ExecInitPartitionInfo,
 	 * we can use the first resultRelInfo entry as a reference to calculate
-	 * the attno's for the root table.
+	 * the attno's for the root table.  Since the resultRelInfo entry is an
+	 * inheritance child, not a partition, it may have columns that are not
+	 * present in the root relation.  We can safely ignore such columns when
+	 * building the attribute map, since they cannot be referenced by a query
+	 * that targets the root relation.
 	 */
 	if (rootRelInfo != mtstate->resultRelInfo &&
 		rootRelInfo->ri_RelationDesc->rd_rel->relkind != RELKIND_PARTITIONED_TABLE &&
@@ -4793,7 +4793,8 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 				part_attmap =
 					build_attrmap_by_name(RelationGetDescr(rootRelation),
 										  RelationGetDescr(firstResultRel),
-										  false,
+										  true, /* ignore extra child
+												 * columns */
 										  false /* yb_ignore_type_mismatch */ );
 
 				wcoList = (List *)
@@ -4838,7 +4839,8 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 					part_attmap =
 						build_attrmap_by_name(RelationGetDescr(rootRelation),
 											  RelationGetDescr(firstResultRel),
-											  false,
+											  true, /* ignore extra child
+													 * columns */
 											  false /* yb_ignore_type_mismatch */ );
 
 				returningList = (List *)
@@ -5550,6 +5552,19 @@ ExecModifyTable(PlanState *pstate)
 					}
 					slot = ExecGetUpdateNewTuple(resultRelInfo, context.planSlot,
 												 oldSlot);
+				}
+				else
+				{
+					/*
+					 * No old row is read when yb_skip_fetch_target_tuple is
+					 * true, so yb_single_row_update_or_delete_path rejects
+					 * an UPDATE whose RETURNING reads OLD.
+					 */
+					if (resultRelInfo->ri_projectReturning &&
+						(resultRelInfo->ri_projectReturning->pi_state.flags &
+						 EEO_FLAG_HAS_OLD))
+						elog(ERROR, "single-row UPDATE cannot return OLD values");
+					oldSlot = NULL;
 				}
 
 				/* Now apply the update. */

@@ -391,7 +391,11 @@ eqsel_internal(PG_FUNCTION_ARGS, bool negate)
 
 		if (yb_is_batched)
 		{
+			YbBatchedExpr *yb_bexpr = (YbBatchedExpr *) other;
+
 			selec *= yb_batch_expr_size(root, varRelid, other);
+			if (yb_bexpr->rows_scale > 0)
+				selec *= yb_bexpr->rows_scale;
 			CLAMP_PROBABILITY(selec);
 		}
 	}
@@ -7748,12 +7752,22 @@ get_quals_from_indexclauses(List *indexclauses)
 	return result;
 }
 
-int
+/*
+ * yb_batch_expr_size
+ *	  The number of outer values a batched clause probes its scan with per
+ *	  rescan: the batch size capped by the outer rows, or the share of it the
+ *	  expression carries when the clause shares its batch with others
+ *	  (yb_batched_clauses).
+ */
+double
 yb_batch_expr_size(PlannerInfo *root, Index path_relid, Node *batched_expr)
 {
-	Assert(IsA(batched_expr, YbBatchedExpr));
-	Node	   *batched_operand = (Node *) castNode(YbBatchedExpr,
-													batched_expr)->orig_expr;
+	YbBatchedExpr *bexpr = castNode(YbBatchedExpr, batched_expr);
+
+	if (bexpr->share > 0)
+		return bexpr->share;
+
+	Node	   *batched_operand = (Node *) bexpr->orig_expr;
 	Relids		other_varnos = pull_varnos(root, batched_operand);
 	Relids		batched_relids = root->yb_cur_batched_relids;
 
@@ -8866,8 +8880,8 @@ gincost_pattern(IndexOptInfo *index, int indexcol,
 		 * TODO(#7850): for ybgin, non-default search mode queries aren't
 		 * supported yet.
 		 *
-		 * Piggyback on attHasFullScan, which the caller translates to
-		 * disable_cost.
+		 * Piggyback on attHasFullScan, so that the caller treats the scan as a
+		 * full scan, which ybgin does not support either.
 		 */
 		counts->attHasFullScan[indexcol] = true;
 		return true;
@@ -9110,6 +9124,9 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	ListCell   *lc;
 	int			i;
 
+	/* YB variables */
+	bool		yb_unsupported = false;
+
 	if (IsYugaByteEnabled() && index->relam == YBGIN_AM_OID &&
 		list_length(path->indexclauses) > 1)
 	{
@@ -9117,12 +9134,10 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		 * TODO(#7850): for ybgin, queries using multiple scan keys aren't
 		 * supported yet.
 		 */
-		*indexStartupCost = *indexTotalCost =
-			yb_test_ybgin_disable_cost_factor * disable_cost;
-		*indexSelectivity = 0;
-		*indexCorrelation = 0.0;
-		*indexPages = 0;
-		return;
+		if (!yb_unsupported)
+			path->path.disabled_nodes +=
+				yb_test_ybgin_unsupported_disabled_nodes;
+		yb_unsupported = true;
 	}
 
 	/*
@@ -9302,13 +9317,11 @@ gincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		{
 			/*
 			 * TODO(#7850): for ybgin, full scan is not supported.
-			 *
-			 * indexSelectivity and indexCorrelation are already set above.
 			 */
-			*indexStartupCost = *indexTotalCost =
-				yb_test_ybgin_disable_cost_factor * disable_cost;
-			*indexPages = 0;
-			return;
+			if (!yb_unsupported)
+				path->path.disabled_nodes +=
+					yb_test_ybgin_unsupported_disabled_nodes;
+			yb_unsupported = true;
 		}
 
 		/*

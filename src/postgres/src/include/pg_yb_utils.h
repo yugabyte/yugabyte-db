@@ -871,10 +871,13 @@ extern bool yb_test_invalidate_relcache_in_planner;
 extern bool yb_test_fail_next_inc_catalog_version;
 
 /*
- * This number times disable_cost is added to the cost for some unsupported
- * ybgin index scans.
+ * Number of disabled nodes that a ybgin index scan adds to its path when cost
+ * estimation finds that ybgin cannot execute the scan (#7850).  The default of
+ * 2 ranks such a path below any path with only one disabled node, such as a
+ * seq scan with enable_seqscan off, whatever the costs.  Tests set 0 to force
+ * such scans.
  */
-extern double yb_test_ybgin_disable_cost_factor;
+extern int	yb_test_ybgin_unsupported_disabled_nodes;
 
 /*
  * Block the given index creation phase.
@@ -1163,6 +1166,7 @@ extern CommandTag YBGetTopLevelStmtDdlCommandTag();
 extern CommandTag YBGetGlobalDdlCommandTag();
 extern CommandTag YBGetBreakingDdlCommandTag();
 extern bool YBGetDdlUseRegularTransactionBlock();
+extern bool YBIsDdlTxnBlockCommitInProgress();
 extern bool YbUsingObjectLocksLocally(void);
 
 /*
@@ -1212,6 +1216,8 @@ void		YBIncrementDdlNestingLevel(YbDdlMode mode);
 void		YBDecrementDdlNestingLevel();
 
 extern void YBAddDdlTxnState(YbDdlMode mode);
+extern void YBAddDdlTxnStateExtended(YbDdlMode mode, bool block_ddl_concurrency_in_db);
+extern void YbLockDatabaseToBlockDdlConcurrency(YbDdlMode mode);
 extern void YBMergeDdlTxnState();
 extern void YBCommitTransactionContainingDDL();
 
@@ -1385,9 +1391,10 @@ bool		IsYbFdwUser(Oid member);
 extern const uint32 yb_funcs_safe_for_pushdown[];
 
 /*
- * These functions are unsafe to run in a multi-threaded environment. There is
- * no specific attribute that identifies them as such, so we have to manually
- * identify them.
+ * These functions are unsafe to evaluate in DocDB: they are not thread-safe,
+ * need a resource owner, or depend on session state DocDB doesn't have. There
+ * is no specific attribute that identifies them as such, so we have to
+ * manually identify them.
  */
 extern const uint32 yb_funcs_unsafe_for_pushdown[];
 
@@ -1982,5 +1989,14 @@ extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
 
 extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
 extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
+
+/*
+ * The yb_xcluster_ddl_replication extension and its tables. The extension
+ * creates its tables in a schema of the same name. The master's copies are in
+ * src/yb/cdc/xcluster_types.h.
+ */
+#define YB_XCLUSTER_DDL_REPLICATION_NAME		"yb_xcluster_ddl_replication"
+#define YB_XCLUSTER_DDL_QUEUE_TABLE_NAME		"ddl_queue"
+#define YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME	"replicated_ddls"
 
 #endif							/* PG_YB_UTILS_H */
