@@ -29,9 +29,9 @@ on:
       - 'licenses/**'
       - NOTICE.txt
       - '**/*.md'
+      - '**/*typedefs.list'
       - '!docs/**'
       - '**/README*'
-      - '**/*typedefs.list'
       - 'sample/**'
       - 'src/lint/**'
 
