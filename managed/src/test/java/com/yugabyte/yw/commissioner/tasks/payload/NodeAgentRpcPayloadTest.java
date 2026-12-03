@@ -181,24 +181,21 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
     assertEquals("", input.getOtelColPackagePath());
     assertEquals("", input.getOtelColConfigFile());
     assertTrue(input.getOtelColSecretEnvMap().isEmpty());
-    assertFalse(input.getSkipRootCollectorStop());
+    assertTrue(input.getStopRootCollector());
     verify(mockNodeAgentClient, never()).uploadFile(any(), any(), any(), any(), anyInt(), any());
   }
 
+  // An older node agent fails the call before it changes the collector; the retry upgrades it.
   @Test
-  public void testDisableAllExportOnOlderNodeAgentUsesFullInstall() {
+  public void testDisableAllExportOnOlderNodeAgentSkipsPackage() {
     nodeAgent.setVersion("2.20.0.0-b1");
     InstallOtelCollectorInput input =
         payload.setupInstallOtelCollectorBits(
             universe, node, params(true, new TelemetryConfig()), nodeAgent);
 
-    assertFalse(input.getDisableCollector());
-    assertFalse(input.getRefreshScriptOnly());
-    assertFalse(input.getOtelColPackagePath().isEmpty());
-    // The full install stops the collector and does not start it again without a config file.
-    assertEquals("", input.getOtelColConfigFile());
-    verify(mockNodeAgentClient, times(1))
-        .uploadFile(eq(nodeAgent), any(), anyString(), any(), anyInt(), any());
+    assertTrue(input.getDisableCollector());
+    assertEquals("", input.getOtelColPackagePath());
+    verify(mockNodeAgentClient, never()).uploadFile(any(), any(), any(), any(), anyInt(), any());
   }
 
   @Test
@@ -234,7 +231,7 @@ public class NodeAgentRpcPayloadTest extends FakeDBApplication {
             ansibleParams)) {
       InstallOtelCollectorInput input =
           payload.setupInstallOtelCollectorBits(universe, node, taskParams, nodeAgent);
-      assertTrue(input.getSkipRootCollectorStop());
+      assertFalse(input.getStopRootCollector());
     }
   }
 

@@ -29,6 +29,7 @@ func newDisableCollectorHandler(t *testing.T, ybHome string) *InstallOtelCollect
 			YbHomeDir:         ybHome,
 			YcqlAuditLogLevel: "NONE",
 			DisableCollector:  true,
+			StopRootCollector: true,
 		},
 		currentUser.Username,
 	)
@@ -145,9 +146,9 @@ func TestHandleDisableWithRootStopFailure(t *testing.T) {
 func TestHandleDisableWithRootStopTurnedOff(t *testing.T) {
 	ybHome := t.TempDir()
 	handler := newDisableCollectorHandler(t, ybHome)
-	handler.param.SkipRootCollectorStop = true
+	handler.param.StopRootCollector = false
 	handler.stopRootUnit = func(context.Context) rootOtelCollectorStop {
-		t.Fatalf("the root stop ran with skipRootCollectorStop set")
+		t.Fatalf("the root stop ran with stopRootCollector false")
 		return rootOtelCollectorStopFailed
 	}
 	handler.refreshPurge = func(context.Context, string) error { return nil }
@@ -161,75 +162,84 @@ func TestHandleDisableWithRootStopTurnedOff(t *testing.T) {
 	}
 }
 
-// The install stops the root collector last, after the user stop and the configure pass, so a
-// failed step leaves it exporting. Only a failed user stop names it, unless the root stop is
-// turned off. A failed root stop warns.
-func TestStopOtelCollectorsForInstall(t *testing.T) {
+// Only a failed user stop names the root collector in the error, unless the root stop is turned
+// off. Then the root unit is not read.
+func TestStopUserOtelCollectorForInstall(t *testing.T) {
 	userErr := errors.New("user stop failed")
-	configErr := errors.New("configure failed")
 	tests := []struct {
 		name      string
 		rootInUse bool
 		rootErr   error
 		userErr   error
-		configErr error
-		rootStop  rootOtelCollectorStop
 		skipRoot  bool
-		wantCalls string
-		wantErr   error
 		wantRoot  bool
-		want      string
 	}{
-		{name: "user stop fails", userErr: userErr, wantCalls: "user", wantErr: userErr},
-		{name: "user stop fails, root in use", rootInUse: true, userErr: userErr, wantCalls: "user",
-			wantErr: userErr, wantRoot: true},
+		{name: "user stop works", rootInUse: true},
+		{name: "user stop fails", userErr: userErr},
+		{name: "user stop fails, root in use", rootInUse: true, userErr: userErr, wantRoot: true},
 		{name: "user stop fails, root state unknown", rootErr: errors.New("is-active failed"),
-			userErr: userErr, wantCalls: "user", wantErr: userErr, wantRoot: true},
+			userErr: userErr, wantRoot: true},
 		{name: "user stop fails, root stop turned off", rootInUse: true, skipRoot: true,
-			userErr: userErr, wantCalls: "user", wantErr: userErr},
-		{name: "configure fails", configErr: configErr, wantCalls: "user,configure",
-			wantErr: configErr},
-		{name: "root stopped", rootStop: rootOtelCollectorNotRunning,
-			wantCalls: "user,configure,root"},
-		{name: "root stop fails", rootStop: rootOtelCollectorStopFailed,
-			wantCalls: "user,configure,root", want: "Check its sudoers rules"},
-		{name: "root state unknown", rootStop: rootOtelCollectorStateUnknown,
-			wantCalls: "user,configure,root", want: "could not be read"},
-		{name: "root stop turned off", rootStop: rootOtelCollectorStopFailed, skipRoot: true,
-			wantCalls: "user,configure"},
+			userErr: userErr},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			handler := newDisableCollectorHandler(t, t.TempDir())
-			handler.param.SkipRootCollectorStop = tc.skipRoot
-			handler.rootInUse = func(context.Context) (bool, error) {
+			handler.param.StopRootCollector = !tc.skipRoot
+			handler.rootActiveOrEnabled = func(context.Context) (bool, error) {
 				if tc.skipRoot {
 					t.Fatalf("the root unit was read with the root stop turned off")
 				}
 				return tc.rootInUse, tc.rootErr
 			}
-			var calls []string
-			handler.disableUserUnit = func(context.Context) error {
-				calls = append(calls, "user")
-				return tc.userErr
-			}
+			handler.disableUserUnit = func(context.Context) error { return tc.userErr }
 			handler.stopRootUnit = func(context.Context) rootOtelCollectorStop {
-				calls = append(calls, "root")
-				return tc.rootStop
+				t.Fatalf("the user stop stopped the root unit")
+				return rootOtelCollectorStopFailed
 			}
-			err := handler.stopOtelCollectorsForInstall(context.Background(), func() error {
-				calls = append(calls, "configure")
-				return tc.configErr
-			})
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			err := handler.stopUserOtelCollectorForInstall(context.Background())
+			if !errors.Is(err, tc.userErr) || (tc.userErr == nil) != (err == nil) {
+				t.Fatalf("got err %v, want %v", err, tc.userErr)
 			}
 			if err != nil && strings.Contains(err.Error(), "keep running") != tc.wantRoot {
 				t.Fatalf("root collector named in the error=%v, want %v: %v",
 					!tc.wantRoot, tc.wantRoot, err)
 			}
-			if got := strings.Join(calls, ","); got != tc.wantCalls {
-				t.Fatalf("calls %q, want %q", got, tc.wantCalls)
+			if out := handler.logOut.String(); out != "" {
+				t.Fatalf("want no task output, got %q", out)
+			}
+		})
+	}
+}
+
+// A failed root stop writes one export warning. A root stop turned off does not run.
+func TestStopRootOtelCollector(t *testing.T) {
+	tests := []struct {
+		name     string
+		rootStop rootOtelCollectorStop
+		skipRoot bool
+		wantStop bool
+		want     string
+	}{
+		{name: "root stopped", rootStop: rootOtelCollectorNotRunning, wantStop: true},
+		{name: "root stop fails", rootStop: rootOtelCollectorStopFailed, wantStop: true,
+			want: "Check its sudoers rules"},
+		{name: "root state unknown", rootStop: rootOtelCollectorStateUnknown, wantStop: true,
+			want: "could not be read"},
+		{name: "root stop turned off", rootStop: rootOtelCollectorStopFailed, skipRoot: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := newDisableCollectorHandler(t, t.TempDir())
+			handler.param.StopRootCollector = !tc.skipRoot
+			stopped := false
+			handler.stopRootUnit = func(context.Context) rootOtelCollectorStop {
+				stopped = true
+				return tc.rootStop
+			}
+			handler.stopRootOtelCollector(context.Background())
+			if stopped != tc.wantStop {
+				t.Fatalf("root stop ran=%v, want %v", stopped, tc.wantStop)
 			}
 			out := handler.logOut.String()
 			if tc.want == "" {
@@ -271,7 +281,8 @@ func TestHasYbaRootOtelCollectorUnit(t *testing.T) {
 		"/usr/bin/otelcol-contrib":                      false,
 	} {
 		execStart = "ExecStart={ path=" + command + " ; argv[]=" + command + " --config c }"
-		if inUse, err := handler.rootOtelCollectorNeedsStop(ctx); err != nil || inUse != want {
+		if inUse, err := handler.rootOtelCollectorActiveOrEnabled(ctx); err != nil ||
+			inUse != want {
 			t.Fatalf("%s: want in use %v, got %v, err=%v", command, want, inUse, err)
 		}
 	}

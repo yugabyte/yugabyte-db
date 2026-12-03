@@ -20,6 +20,8 @@ import (
 
 const OtelCollectorService = "otel-collector.service"
 
+// No .service suffix: the YNP sudoers rules allow "systemctl stop otel-collector", and sudo
+// matches the command text.
 const otelCollectorRootUnitName = "otel-collector"
 
 // A crash-looping collector can live well under 1 s in each RestartSec cycle, so poll often.
@@ -47,12 +49,12 @@ type InstallOtelCollector struct {
 	// Where a root-level unit lives, on nodes provisioned with root systemd.
 	rootUnitPath string
 	// These are tryStopRootOtelCollector, refreshLogPurgeScript, the user unit disable,
-	// rootOtelCollectorNeedsStop and rootOtelCollectorState; tests replace them.
-	stopRootUnit    func(context.Context) rootOtelCollectorStop
-	refreshPurge    func(context.Context, string) error
-	disableUserUnit func(context.Context) error
-	rootInUse       func(context.Context) (bool, error)
-	rootUnitState   func(context.Context, string) (string, error)
+	// rootOtelCollectorActiveOrEnabled and rootOtelCollectorState; tests replace them.
+	stopRootUnit        func(context.Context) rootOtelCollectorStop
+	refreshPurge        func(context.Context, string) error
+	disableUserUnit     func(context.Context) error
+	rootActiveOrEnabled func(context.Context) (bool, error)
+	rootUnitState       func(context.Context, string) (string, error)
 }
 
 func NewInstallOtelCollectorHandler(
@@ -67,7 +69,7 @@ func NewInstallOtelCollectorHandler(
 	}
 	h.stopRootUnit = h.tryStopRootOtelCollector
 	h.refreshPurge = h.refreshLogPurgeScript
-	h.rootInUse = h.rootOtelCollectorNeedsStop
+	h.rootActiveOrEnabled = h.rootOtelCollectorActiveOrEnabled
 	h.rootUnitState = h.rootOtelCollectorState
 	h.disableUserUnit = func(ctx context.Context) error {
 		// Keep the unit file so that a later enable can start the service again.
@@ -184,26 +186,26 @@ func (h *InstallOtelCollector) Handle(ctx context.Context) (*pb.DescribeTaskResp
 		return nil, err
 	}
 
-	// 4) Stop and disable the systemd service, configure it, then stop the root collector, if any.
-	err = h.stopOtelCollectorsForInstall(ctx, func() error {
-		// 5) Configure the otel-collector service.
-		if err := h.configureOtelCollector(ctx, h.param.GetYbHomeDir()); err != nil {
-			util.FileLogger().Error(ctx, err.Error())
-			return err
-		}
-		// 5b) Refresh the log-purge script on disk so that any updates to
-		// zip_purge_yb_logs.sh.j2 shipped with newer node-agent builds (e.g. new
-		// log_cleanup_env variables consumed by the script) are picked up on every
-		// audit-config change without requiring a separate ConfigureServer run.
-		if err := h.refreshPurge(ctx, h.param.GetYbHomeDir()); err != nil {
-			util.FileLogger().Error(ctx, err.Error())
-			return err
-		}
-		return nil
-	})
-	if err != nil {
+	// 4) Stop and disable the user unit.
+	if err = h.stopUserOtelCollectorForInstall(ctx); err != nil {
 		return nil, err
 	}
+	// 5) Configure the otel-collector service.
+	if err = h.configureOtelCollector(ctx, h.param.GetYbHomeDir()); err != nil {
+		util.FileLogger().Error(ctx, err.Error())
+		return nil, err
+	}
+	// 5b) Refresh the log-purge script on disk so that any updates to
+	// zip_purge_yb_logs.sh.j2 shipped with newer node-agent builds (e.g. new
+	// log_cleanup_env variables consumed by the script) are picked up on every
+	// audit-config change without requiring a separate ConfigureServer run.
+	if err = h.refreshPurge(ctx, h.param.GetYbHomeDir()); err != nil {
+		util.FileLogger().Error(ctx, err.Error())
+		return nil, err
+	}
+	// 5c) Stop the root collector, if any, as late as possible: it keeps exporting if a step
+	// above fails, and it holds the port and queue the user collector needs in 6).
+	h.stopRootOtelCollector(ctx)
 
 	// 6) Start and enable the service only if config file exists
 	if h.param.GetOtelColConfigFile() != "" {
@@ -417,19 +419,22 @@ func (h *InstallOtelCollector) configureOtelCollector(ctx context.Context, ybHom
 	return nil
 }
 
-// userOtelCollectorNeedsStop reports whether the disable path must stop the user unit. With no
-// user manager it stops and disables the unit itself and returns false. Earlier installs wrote
-// the unit also on root-systemd nodes, where systemctl --user can fail.
-func (h *InstallOtelCollector) userOtelCollectorNeedsStop(ctx context.Context) (bool, error) {
+// disableUserOtelCollector stops and disables the user unit, if there is one. Earlier installs
+// wrote the unit also on root-systemd nodes, where systemctl --user can fail.
+func (h *InstallOtelCollector) disableUserOtelCollector(ctx context.Context) error {
 	hasUserUnit, _, err := module.IsUserSystemd(h.username, OtelCollectorService)
 	if err != nil || !hasUserUnit {
-		return false, err
+		return err
 	}
 	managerRuns, err := module.IsUserSystemdEnabled(ctx, h.username, h.logOut)
-	if err != nil || managerRuns {
-		return managerRuns, err
+	if err != nil {
+		return err
 	}
-	return false, h.disableUserOtelCollectorWithoutManager(ctx)
+	if !managerRuns {
+		return h.disableUserOtelCollectorWithoutManager(ctx)
+	}
+	util.FileLogger().Infof(ctx, "Disable mode: stopping otel-collector")
+	return h.disableUserUnit(ctx)
 }
 
 // disableUserOtelCollectorWithoutManager runs when the manager probe reports none. The probe
@@ -611,19 +616,15 @@ func execStartRuns(execStart, binary string) bool {
 	return filepath.Clean(strings.TrimSpace(path)) == filepath.Clean(binary)
 }
 
-// stopOtelCollectorsForInstall stops the user unit, runs configure, then stops the root unit,
-// which holds the metrics port and the queue that the user collector needs. The root stop goes
-// last, so that the root collector keeps exporting if a step before the user start fails.
-func (h *InstallOtelCollector) stopOtelCollectorsForInstall(
-	ctx context.Context,
-	configure func() error,
-) error {
+// stopUserOtelCollectorForInstall stops and disables the user unit. If that fails while the root
+// collector is in use, the error says that the root collector can keep exporting.
+func (h *InstallOtelCollector) stopUserOtelCollectorForInstall(ctx context.Context) error {
 	if err := h.disableUserUnit(ctx); err != nil {
 		util.FileLogger().Error(ctx, err.Error())
-		if h.rootStopTurnedOff(ctx) {
+		if h.skipRootStop(ctx) {
 			return err
 		}
-		inUse, checkErr := h.rootInUse(ctx)
+		inUse, checkErr := h.rootActiveOrEnabled(ctx)
 		switch {
 		case checkErr != nil:
 			return fmt.Errorf("%w; the state of the root-level %s could not be read, and if it"+
@@ -634,19 +635,15 @@ func (h *InstallOtelCollector) stopOtelCollectorsForInstall(
 		}
 		return err
 	}
-	if err := configure(); err != nil {
-		return err
-	}
-	h.stopRootOtelCollector(ctx)
 	return nil
 }
 
 // stopRootOtelCollector stops a root-level collector unit. Earlier installs wrote the user unit
 // also on root-systemd nodes, so a node can have both, and node agent only runs the user unit.
 // A failure only warns. On the install path, a root collector that still runs can then make the
-// user collector start fail. YBA can turn the stop off with skipRootCollectorStop.
+// user collector start fail. YBA turns the stop off with stopRootCollector false.
 func (h *InstallOtelCollector) stopRootOtelCollector(ctx context.Context) {
-	if h.rootStopTurnedOff(ctx) {
+	if h.skipRootStop(ctx) {
 		return
 	}
 	msg := ""
@@ -665,13 +662,14 @@ func (h *InstallOtelCollector) stopRootOtelCollector(ctx context.Context) {
 	}
 }
 
-// rootStopTurnedOff reports whether YBA turned the root stop off, with one log line if it did.
-func (h *InstallOtelCollector) rootStopTurnedOff(ctx context.Context) bool {
-	if h.param.GetSkipRootCollectorStop() {
+// skipRootStop reports whether YBA turned the root stop off, with one log line if it did.
+func (h *InstallOtelCollector) skipRootStop(ctx context.Context) bool {
+	skip := !h.param.GetStopRootCollector()
+	if skip {
 		util.FileLogger().Infof(ctx, "The root-level %s stop is turned off",
 			otelCollectorRootUnitName)
 	}
-	return h.param.GetSkipRootCollectorStop()
+	return skip
 }
 
 // tryStopRootOtelCollector stops and disables the root unit when it is active or enabled. That
@@ -679,7 +677,7 @@ func (h *InstallOtelCollector) rootStopTurnedOff(ctx context.Context) bool {
 func (h *InstallOtelCollector) tryStopRootOtelCollector(
 	ctx context.Context,
 ) rootOtelCollectorStop {
-	inUse, err := h.rootInUse(ctx)
+	inUse, err := h.rootActiveOrEnabled(ctx)
 	if err != nil {
 		util.FileLogger().Warnf(ctx, "Failed to check the root-level otel-collector - %s", err)
 		return rootOtelCollectorStateUnknown
@@ -746,9 +744,11 @@ func rootOtelCollectorStopOutcome(active, enabled string, checkErr error) rootOt
 	return rootOtelCollectorNotRunning
 }
 
-// rootOtelCollectorNeedsStop reports whether the YBA root unit is active or enabled. The check
-// needs no sudo, so a root unit that is stopped and disabled needs no sudoers rules.
-func (h *InstallOtelCollector) rootOtelCollectorNeedsStop(ctx context.Context) (bool, error) {
+// rootOtelCollectorActiveOrEnabled reports whether the YBA root unit is active or enabled. The
+// check needs no sudo, so a root unit that is stopped and disabled needs no sudoers rules.
+func (h *InstallOtelCollector) rootOtelCollectorActiveOrEnabled(
+	ctx context.Context,
+) (bool, error) {
 	hasRoot, err := h.hasYbaRootOtelCollectorUnit(ctx)
 	if err != nil || !hasRoot {
 		return false, err
@@ -774,7 +774,7 @@ func (h *InstallOtelCollector) rootOtelCollectorState(
 	ctx context.Context,
 	check string,
 ) (string, error) {
-	cmd := fmt.Sprintf("systemctl %s %s || true", check, otelCollectorRootUnitName)
+	cmd := fmt.Sprintf("systemctl --no-pager %s %s || true", check, otelCollectorRootUnitName)
 	// No task output: stopRootOtelCollector writes the one warning.
 	cmdInfo, err := module.RunShellCmd(ctx, h.username, "CheckRootOtelCollector", cmd, nil)
 	if err != nil {
@@ -836,15 +836,8 @@ func (h *InstallOtelCollector) disableOtelCollector(ctx context.Context, ybHome 
 	// The root stop goes first, so that it runs even if the user stop then fails. The install
 	// path stops it last instead, to keep one collector exporting until the user start.
 	h.stopRootOtelCollector(ctx)
-	stopUserUnit, err := h.userOtelCollectorNeedsStop(ctx)
-	if err != nil {
+	if err := h.disableUserOtelCollector(ctx); err != nil {
 		return err
-	}
-	if stopUserUnit {
-		util.FileLogger().Infof(ctx, "Disable mode: stopping otel-collector")
-		if err := h.disableUserUnit(ctx); err != nil {
-			return err
-		}
 	}
 	// configureOtelCollector writes into this directory, and this path skips the package setup.
 	steps := []struct {

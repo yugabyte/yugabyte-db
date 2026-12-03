@@ -1672,9 +1672,8 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           ScopeType.UNIVERSE,
           "Fast disable of OpenTelemetry Collector",
           "On a universe with the OpenTelemetry Collector installed: if true, turning off all"
-              + " telemetry export stops the collector without reinstalling its package, on nodes"
-              + " whose node agent is on the YBA version. Other nodes get the full collector"
-              + " install. If false, YBA runs the full collector install on every node to stop it.",
+              + " telemetry export stops the collector without reinstalling its package. If false,"
+              + " YBA runs the full collector install on every node to stop it.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> otelCollectorStopRootUnit =

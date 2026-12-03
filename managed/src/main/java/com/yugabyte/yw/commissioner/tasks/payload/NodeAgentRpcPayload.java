@@ -547,23 +547,13 @@ public class NodeAgentRpcPayload {
       gflags = params.gflags;
       refreshScriptOnly = !params.otelCollectorEnabled;
       // Telemetry config is universe-wide, so with no enabled export, every collector this task
-      // reaches stops.
-      // Skipping the package keeps a broken package from blocking the disable. An older
-      // node-agent ignores disableCollector and runs the full install, which needs the package,
-      // so it keeps the full install path. The upgrade before each call is skipped when the node
-      // agent is not ready in time, so it can still be on an older version here.
-      if (!refreshScriptOnly
-          && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
-          && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable)) {
-        disableCollector = nodeAgent.isOnYbaVersion();
-        if (!disableCollector) {
-          log.info(
-              "Node agent {} is on version {}, not {}. Disabling otel-collector by full install.",
-              nodeAgent.getIp(),
-              nodeAgent.getVersion(),
-              Util.getYbaVersion());
-        }
-      }
+      // reaches stops. Skipping the package keeps a broken package from blocking the disable. An
+      // older node agent ignores disableCollector and fails the full install for lack of the
+      // package, without changing the collector; the retry upgrades it first.
+      disableCollector =
+          !refreshScriptOnly
+              && !OtelCollectorUtil.isAnyExportEnabledInUniverse(telemetryConfig)
+              && confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorFastDisable);
     } else if (taskParams instanceof AnsibleConfigureServers.Params) {
       AnsibleConfigureServers.Params params = (AnsibleConfigureServers.Params) taskParams;
       telemetryConfig = params.telemetryConfig;
@@ -595,8 +585,8 @@ public class NodeAgentRpcPayload {
     installOtelCollectorInputBuilder.setRefreshScriptOnly(refreshScriptOnly);
     installOtelCollectorInputBuilder.setDisableCollector(disableCollector);
     // The kill switch for the root-unit stop. It applies to every call, not only to the disable.
-    installOtelCollectorInputBuilder.setSkipRootCollectorStop(
-        !confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorStopRootUnit));
+    installOtelCollectorInputBuilder.setStopRootCollector(
+        confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorStopRootUnit));
 
     // The purge script groups multi-line YSQL audit records using this pattern,
     // derived from the same log_line_prefix the collector uses. Set in both
