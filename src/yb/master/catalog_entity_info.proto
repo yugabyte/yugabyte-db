@@ -63,7 +63,7 @@ message OnlineSchemaChangeJobPB {
     CANCELLED = 3;
     // A resume recomputes the read time from scratch.
     COMPUTING_READ_TIME = 4;
-    // Set by yb_abort_mirror_table.
+    // Set by AbortTableBackfill, or by the DDL verifier when begin's transaction aborts.
     ABORTED = 5;
     // Recorded by a begin that has not committed yet. The DDL verifier moves the job to
     // COMPUTING_READ_TIME when begin_transaction_id commits, and to ABORTED when it aborts.
@@ -87,7 +87,7 @@ message OnlineSchemaChangeJobPB {
   // A job that has it stops copying and ends CANCELLED, on this leader or at the next resume.
   // Nothing sets it: the SQL interface stops a job with AbortTableBackfill.
   optional bool cancel_requested = 10;
-  // Written with the terminal state: a SUCCESS job drops the per-tablet resume keys they are
+  // Written with the terminal state: a finished job drops the per-tablet resume keys they are
   // otherwise derived from.
   optional int32 num_tablets_done = 15;
   optional int32 num_tablets_total = 16;

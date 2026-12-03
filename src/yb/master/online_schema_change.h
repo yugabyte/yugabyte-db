@@ -112,18 +112,22 @@ class OnlineSchemaChangeJob : public server::MonitoredTask {
 // tablets' resume keys, compares them with the RPCs this leader has in flight, and sends what is
 // missing or writes the next state:
 //
+//   WAITING_FOR_BEGIN    nothing: the DDL verifier of begin's transaction moves the job to
+//                        COMPUTING_READ_TIME or ABORTED.
 //   COMPUTING_READ_TIME  once in-flight splits of the source have settled, one GetSafeTime per
 //                        source tablet; when the last answers, the max is written as the read time
 //                        together with IN_PROGRESS.
 //   IN_PROGRESS          one chunk RPC in flight per source tablet that has not drained, from its
 //                        resume key. A chunk response only persists the tablet's new resume key and
-//                        row count. Once every tablet has drained: releases the pin, then SUCCESS.
+//                        row count. Once every tablet has drained: sends the read time as the birth
+//                        time of the target's indexes, then SUCCESS.
 //   cancel_requested     CANCELLED, in place of any other next state.
-//   terminal             releases the pin if it is still held and the resume keys, then forgets the
-//                        job.
+//   terminal             releases the pin and the resume keys, then forgets the job. A SUCCESS job
+//                        keeps them until PinReleaseDue. ABORTED is written by AbortTableBackfill
+//                        or by the DDL verifier, never by a pass.
 //
 // A job is visited on every bg tasks tick, and also right after anything that may move it (an RPC
-// response, Start, a cancel or an abort), so a step does not wait for the tick. Durable writes are
+// response, Start or an abort), so a step does not wait for the tick. Durable writes are
 // compare-and-set on the entry, so two passes that race, or a pass that races a user abort, cannot
 // overwrite each other's outcome.
 //
@@ -159,7 +163,7 @@ class OnlineSchemaChangeController {
       std::optional<SubTransactionId> begin_sub_txn = std::nullopt,
       const google::protobuf::RepeatedPtrField<docdb::ObjectLockPB>& fence_locks = {});
 
-  // Visits the job on `source_table` now, e.g. after a cancel or an abort has been written.
+  // Visits the job on `source_table` now, e.g. after an abort has been written.
   void Reconcile(const TableInfoPtr& source_table, const LeaderEpoch& epoch);
 
  private:
@@ -192,8 +196,8 @@ class OnlineSchemaChangeController {
       const JobPtr& job, const OnlineSchemaChangeJobPB& entry, const LeaderEpoch& epoch);
   Result<bool> Copy(
       const JobPtr& job, const OnlineSchemaChangeJobPB& entry, const LeaderEpoch& epoch);
-  // Releases what a terminal job still holds.
-  Status Release(Job& job, const OnlineSchemaChangeJobPB& entry, const LeaderEpoch& epoch);
+  // Releases what a terminal job still holds. Returns false while a SUCCESS job must keep its pin.
+  Result<bool> Release(Job& job, const OnlineSchemaChangeJobPB& entry, const LeaderEpoch& epoch);
 
   Status ResolveTables(Job& job, const OnlineSchemaChangeJobPB& entry, bool skip_missing);
   Status PinTarget(const Job& job, const LeaderEpoch& epoch);
@@ -220,6 +224,10 @@ class OnlineSchemaChangeController {
   Status ClearTabletProgress(const Job& job, const LeaderEpoch& epoch);
   // Stops resending the chunk RPCs this leader has in flight for the job.
   void AbortChunks(Job& job);
+
+  // Whether a finished job may release its pin. A SUCCESS job keeps it until no chunk sent before
+  // the terminal write can still be writing.
+  static bool PinReleaseDue(const OnlineSchemaChangeJobPB& entry, HybridTime now);
 
   Master* const master_;
   CatalogManager* const catalog_manager_;

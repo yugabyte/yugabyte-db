@@ -40,6 +40,8 @@
 DECLARE_int32(index_backfill_rpc_max_delay_ms);
 DECLARE_int32(index_backfill_rpc_max_retries);
 DECLARE_int32(index_backfill_tablet_split_completion_timeout_sec);
+DECLARE_int32(leader_lease_duration_ms);
+DECLARE_uint64(max_clock_skew_usec);
 DECLARE_int32(ysql_index_backfill_rpc_timeout_ms);
 
 DEFINE_RUNTIME_uint32(online_schema_change_backfill_resume_interval_ms, 60 * 1000,
@@ -56,6 +58,14 @@ DEFINE_RUNTIME_uint32(online_schema_change_backfill_max_resumes, 20,
     "job that reaches this budget is failing repeatedly rather than making progress, so it is "
     "failed the way any copy failure fails it: the delete-marker retention pin comes off, and "
     "postgres sees the job as failed. 0 disables the budget.");
+
+DEFINE_RUNTIME_uint32(online_schema_change_backfill_pin_release_margin_ms, 10 * 1000,
+    "After an online schema change copy succeeds, how much longer than "
+    "ysql_index_backfill_rpc_timeout_ms, the leader lease and the max clock skew its "
+    "delete-marker retention pin stays. A chunk RPC that an earlier leader sent can still be "
+    "writing on a tserver after the copy is recorded as done; the tserver checks the RPC deadline "
+    "between pages, so this margin covers the last page. Releasing the pin before such a write "
+    "lands lets compaction drop a tombstone that hides the row the write brings back.");
 
 DEFINE_test_flag(uint32, online_schema_change_backfill_replay_chunks_per_tablet, 0,
     "Throw away the first N chunk responses of each source tablet: neither the resume key nor the "
@@ -310,6 +320,20 @@ OnlineSchemaChangeController::OnlineSchemaChangeController(
     : master_(master), catalog_manager_(catalog_manager) {}
 
 OnlineSchemaChangeController::~OnlineSchemaChangeController() = default;
+
+bool OnlineSchemaChangeController::PinReleaseDue(
+    const OnlineSchemaChangeJobPB& entry, HybridTime now) {
+  if (entry.state() != OnlineSchemaChangeJobPB::SUCCESS || !entry.has_finished_at()) {
+    return true;
+  }
+  // The terminal write and the release may be on different masters, whose clocks differ by up to
+  // the max skew.
+  const auto delay = MonoDelta::FromMilliseconds(
+      static_cast<int64_t>(FLAGS_ysql_index_backfill_rpc_timeout_ms) +
+      FLAGS_leader_lease_duration_ms + FLAGS_online_schema_change_backfill_pin_release_margin_ms) +
+      MonoDelta::FromMicroseconds(static_cast<int64_t>(FLAGS_max_clock_skew_usec));
+  return now >= HybridTime(entry.finished_at()).AddDelta(delay);
+}
 
 void OnlineSchemaChangeController::RunOnce(const LeaderEpoch& epoch) {
   const auto now = CoarseMonoClock::Now();
@@ -603,8 +627,9 @@ Result<bool> OnlineSchemaChangeController::ReconcileOnce(
     if (!job.resolved) {
       RETURN_NOT_OK(ResolveTables(job, *entry, /* skip_missing = */ true));
     }
-    RETURN_NOT_OK(Release(job, *entry, epoch));
-    Forget(job_ptr, MonitoredStateFor(entry->state()));
+    if (VERIFY_RESULT(Release(job, *entry, epoch))) {
+      Forget(job_ptr, MonitoredStateFor(entry->state()));
+    }
     return false;
   }
 
@@ -883,15 +908,14 @@ Result<bool> OnlineSchemaChangeController::Copy(
   }
   if (pending.empty()) {
     LOG(INFO) << job.prefix << "All " << total << " source tablets have been copied";
-    // As the index backfill does when it finishes: the pin comes off before the outcome is
-    // recorded, with the read time as the birth time of the target's indexes, so that no reader
-    // that has seen SUCCESS, and so no cutover, finds the target still pinned. A leader that fails
-    // over in between re-pins on takeover and comes back here. A chunk RPC still running on a
-    // tserver, e.g. one a deposed leader sent, can still write after the release; the index
-    // backfill has the same exposure.
+    // The pin stays until PinReleaseDue, but the target's indexes get the read time as their birth
+    // time now, before the outcome is recorded: a pinned index without one has its reads retried,
+    // which would stall a cutover until the release. The tablets learn the birth time from an async
+    // op, so an index read right after SUCCESS can still be retried briefly, and until the release
+    // on a tablet that a leader failover kept the op from reaching.
     const HybridTime birth_time(entry.backfilling_timestamp());
     for (const auto& table : job.target_leaves) {
-      RETURN_NOT_OK(catalog_manager_->UnpinOnlineSchemaChangeTargetDeleteMarkers(
+      RETURN_NOT_OK(catalog_manager_->SetOnlineSchemaChangeTargetIndexBirthTime(
           table, job.pg_job_id, epoch, birth_time));
     }
     return WriteTerminal(job, OnlineSchemaChangeJobPB::SUCCESS, Status::OK(), epoch);
@@ -1077,8 +1101,11 @@ Result<bool> OnlineSchemaChangeController::WriteTerminal(
   return true;
 }
 
-Status OnlineSchemaChangeController::Release(
+Result<bool> OnlineSchemaChangeController::Release(
     Job& job, const OnlineSchemaChangeJobPB& entry, const LeaderEpoch& epoch) {
+  if (!PinReleaseDue(entry, master_->clock()->Now())) {
+    return false;
+  }
   // Every release is tried; the first failure is returned.
   Status status;
   const auto keep_first = [&status](const Status& s) {
@@ -1092,7 +1119,7 @@ Status OnlineSchemaChangeController::Release(
   }
   keep_first(ClearTabletProgress(job, epoch));
   RETURN_NOT_OK_PREPEND(status, "Failed to release what the finished job holds");
-  return Status::OK();
+  return true;
 }
 
 Status OnlineSchemaChangeController::ClearTabletProgress(const Job& job, const LeaderEpoch& epoch) {
@@ -1143,6 +1170,7 @@ void OnlineSchemaChangeController::Discover(const LeaderEpoch& epoch) {
   // Jobs still entitled to a pin. pg job ids are unique only within a database.
   std::set<std::pair<NamespaceId, int64_t>> live_pins;
   std::vector<TableInfoPtr> to_drive;
+  const auto now = master_->clock()->Now();
   {
     CatalogManager::SharedLock lock(catalog_manager_->mutex_);
     auto tables_it = catalog_manager_->tables_->GetPrimaryTables();
@@ -1162,7 +1190,8 @@ void OnlineSchemaChangeController::Discover(const LeaderEpoch& epoch) {
       }
       const auto& job = l->pb.online_schema_change_job();
       const bool resumable = IsOnlineSchemaChangeJobResumable(job.state());
-      if (resumable) {
+      const bool pin_due_later = !PinReleaseDue(job, now);
+      if (resumable || pin_due_later) {
         // Before validation, so a malformed entry still keeps its job's pin.
         live_pins.emplace(table->namespace_id(), job.pg_job_id());
       }
@@ -1175,7 +1204,7 @@ void OnlineSchemaChangeController::Discover(const LeaderEpoch& epoch) {
             << ": " << valid;
         continue;
       }
-      if (resumable) {
+      if (resumable || pin_due_later) {
         to_drive.push_back(table);
         continue;
       }
@@ -1262,7 +1291,7 @@ void TableBackfillChunk::CheckLeaderAndSend(int attempt) {
   }
   // A master that is no longer the leader must not keep resending: once its lease has expired, the
   // new leader may finish the job and release the pin, and a write that lands after that can bring
-  // back a deleted row.
+  // back a deleted row (see online_schema_change_backfill_pin_release_margin_ms).
   if (auto valid = master_->catalog_manager_impl()->IsEpochValid(epoch()); !valid.ok()) {
     TransitionToFailedState(server::MonitoredTaskState::kRunning, valid);
     // As Run() does after a send that failed, unless an abort moved the task first.

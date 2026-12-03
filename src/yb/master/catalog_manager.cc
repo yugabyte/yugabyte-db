@@ -7532,11 +7532,18 @@ Status CatalogManager::StartTableBackfill(
         STATUS(InvalidArgument, "Online schema change backfill only supported for YSQL tables"));
   }
 
+  // The copy opens the target by OID in the source's database, so a target anywhere else would
+  // resolve to some other table.
   scoped_refptr<TableInfo> target_table = VERIFY_RESULT(FindTable(req->target_table()));
-  if (target_table == nullptr) {
+  if (target_table->namespace_id() != source_table->namespace_id() ||
+      target_table->GetTableType() != PGSQL_TABLE_TYPE || target_table == source_table) {
     return SetupError(
-        resp->mutable_error(), MasterErrorPB::OBJECT_NOT_FOUND,
-        STATUS(NotFound, "Target table not found", req->target_table().ShortDebugString()));
+        resp->mutable_error(), MasterErrorPB::INVALID_REQUEST,
+        STATUS_FORMAT(
+            InvalidArgument,
+            "Online schema change target $0 must be a YSQL table other than the source, in the "
+            "source's database",
+            target_table->ToString()));
   }
 
   auto ns_info = FindNamespaceById(source_table->namespace_id());
@@ -7613,6 +7620,14 @@ Status CatalogManager::AbortTableBackfill(
   // state: the controller only moves an unfinished entry. A job that is already terminal, or gone,
   // is left alone. With a transaction, the job's fence is released when it commits: the source is
   // enrolled in its DDL verification in the same write.
+  //
+  // The progress is recorded with ABORTED, as WriteTerminal does for the other outcomes, because
+  // the release that follows clears the tablets' counts. It is read before the source's write
+  // lock, because it takes the tablets' locks.
+  std::optional<OnlineSchemaChangeProgress> progress;
+  if (!req->cutover()) {
+    progress = VERIFY_RESULT(ReadOnlineSchemaChangeProgress({source_table}, pg_job_id));
+  }
   bool schedule_verification = false;
   {
     auto l = source_table->LockForWrite();
@@ -7624,6 +7639,9 @@ Status CatalogManager::AbortTableBackfill(
       if (!req->cutover() && IsOnlineSchemaChangeJobResumable(job.state())) {
         job.set_state(OnlineSchemaChangeJobPB::ABORTED);
         job.set_finished_at(master_->clock()->Now().ToUint64());
+        job.set_num_rows_processed(progress->rows_done);
+        job.set_num_tablets_done(progress->tablets_done);
+        job.set_num_tablets_total(progress->tablets_total);
         dirty = true;
       }
       if (txn) {
@@ -7780,9 +7798,7 @@ Status CatalogManager::PinOnlineSchemaChangeTargetDeleteMarkers(
 }
 
 Status CatalogManager::UnpinOnlineSchemaChangeTargetDeleteMarkers(
-    const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch,
-    HybridTime birth_time) {
-  const uint64_t birth = birth_time.is_valid() ? birth_time.ToUint64() : 0;
+    const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch) {
   for (const auto& table : GetOnlineSchemaChangePinnedTables(target)) {
     {
       auto l = table->LockForWrite();
@@ -7793,9 +7809,6 @@ Status CatalogManager::UnpinOnlineSchemaChangeTargetDeleteMarkers(
       }
       pb.clear_table_backfill_pin_job_id();
       pb.mutable_schema()->mutable_table_properties()->set_retain_delete_markers(false);
-      if (birth != 0 && pb.has_index_info()) {
-        pb.mutable_index_info()->set_birth_time(birth);
-      }
       // No version bump: the BACKFILL_DONE op below carries the clear to the tablets.
       RETURN_NOT_OK_PREPEND(
           sys_catalog_->Upsert(epoch, table),
@@ -7804,8 +7817,9 @@ Status CatalogManager::UnpinOnlineSchemaChangeTargetDeleteMarkers(
     }
 
     for (const auto& tablet : VERIFY_RESULT(table->GetTablets())) {
+      // A zero birth time leaves the one SetOnlineSchemaChangeTargetIndexBirthTime sent in place.
       auto call = std::make_shared<AsyncBackfillDone>(
-          master_, AsyncTaskPool(), tablet, table->id(), epoch, birth);
+          master_, AsyncTaskPool(), tablet, table->id(), epoch, /* birth_time = */ 0);
       // The task removes itself from the tablet's table. A vector index has no tablets of its own,
       // so registering the task on the index would leave it there for good.
       tablet->table()->AddTask(call);
@@ -7814,6 +7828,41 @@ Status CatalogManager::UnpinOnlineSchemaChangeTargetDeleteMarkers(
     }
     LOG(INFO) << "Released delete-marker retention pin of online schema change job " << pg_job_id
               << " on " << table->ToString();
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::SetOnlineSchemaChangeTargetIndexBirthTime(
+    const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch,
+    HybridTime birth_time) {
+  SCHECK(birth_time.is_valid(), InvalidArgument, "Invalid birth time");
+  const uint64_t birth = birth_time.ToUint64();
+  for (const auto& table : GetOnlineSchemaChangePinnedTables(target)) {
+    {
+      auto l = table->LockForWrite();
+      auto& pb = l.mutable_data()->pb;
+      if (!pb.has_index_info() || !pb.has_table_backfill_pin_job_id() ||
+          pb.table_backfill_pin_job_id() != pg_job_id) {
+        continue;
+      }
+      if (pb.index_info().birth_time() != birth) {
+        pb.mutable_index_info()->set_birth_time(birth);
+        RETURN_NOT_OK_PREPEND(
+            sys_catalog_->Upsert(epoch, table),
+            "Failed to persist the birth time of an online schema change target index.");
+        l.Commit();
+      }
+    }
+
+    // The op that finalizes a nonconcurrently built index sets the birth time and leaves
+    // retain_delete_markers alone, unlike BACKFILL_DONE.
+    for (const auto& tablet : VERIFY_RESULT(table->GetTablets())) {
+      auto call = std::make_shared<AsyncMarkNonConcurrentIndexDone>(
+          master_, AsyncTaskPool(), tablet, table->id(), epoch, birth);
+      tablet->table()->AddTask(call);
+      RETURN_NOT_OK_PREPEND(
+          ScheduleTask(call), "Failed to send the birth time to an online schema change target.");
+    }
   }
   return Status::OK();
 }

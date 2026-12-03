@@ -38,7 +38,9 @@
 
 DECLARE_bool(TEST_online_schema_change_backfill_pause_controller);
 DECLARE_int32(TEST_sys_catalog_write_rejection_percentage);
+DECLARE_int32(ysql_index_backfill_rpc_timeout_ms);
 DECLARE_uint32(online_schema_change_backfill_max_resumes);
+DECLARE_uint32(online_schema_change_backfill_pin_release_margin_ms);
 DECLARE_uint32(TEST_online_schema_change_backfill_replay_chunks_per_tablet);
 
 namespace yb {
@@ -429,18 +431,29 @@ TEST_F(OnlineSchemaChangeTest, TheJobSucceedsOnceEveryTabletHasDrained) {
   ASSERT_TRUE(job.has_finished_at());
 }
 
-// As the index backfill does when it finishes, the pin comes off before SUCCESS is recorded, so a
-// cutover never finds the target pinned. A pinned index with no birth time has its reads retried
-// until the pin is released.
-TEST_F(OnlineSchemaChangeTest, TheSuccessIsRecordedAfterThePinIsReleased) {
+// A chunk sent before the job succeeded can still be writing on a tserver, e.g. one a deposed
+// leader sent. Releasing the pin before it lands lets compaction drop a tombstone that hides the
+// row the chunk brings back.
+TEST_F(OnlineSchemaChangeTest, TheSuccessKeepsItsPinUntilNoChunkCanStillLand) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_index_backfill_rpc_timeout_ms) = 1000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_pin_release_margin_ms) = 0;
   ASSERT_NO_FATALS(StartCopying());
   const auto tablets = ASSERT_RESULT(SourceTablets());
   for (const auto& tablet : tablets) {
     ASSERT_NO_FATALS(AnswerChunk(tablet, "", 1));
   }
   ASSERT_EQ(ReadDurableJob().state(), State::SUCCESS);
-  ASSERT_FALSE(TargetIsPinned()) << "SUCCESS was recorded while the target was still pinned";
+  ASSERT_TRUE(TargetIsPinned()) << "the pin went with the outcome write";
   Visit();
+  ASSERT_TRUE(TargetIsPinned());
+  ASSERT_TRUE(Job()) << "the job was forgotten while it still held its pin";
+
+  ASSERT_OK(WaitFor(
+      [this]() {
+        Visit();
+        return !TargetIsPinned();
+      },
+      30s * kTimeMultiplier, "Wait for the pin to be released"));
   ASSERT_FALSE(TabletResumeKey(tablets[0])) << "the resume keys outlived the release";
   ASSERT_FALSE(Job());
 }
@@ -627,6 +640,31 @@ TEST_F(OnlineSchemaChangeTest, StartFindsRewrittenTablesAndCopiesThemByOid) {
   }
 }
 
+// The copy opens the target by OID in the source's database, so the target must live there.
+TEST_F(OnlineSchemaChangeTest, StartRejectsATargetOutsideTheSourcesDatabase) {
+  constexpr uint32_t kOtherDatabaseOid = kDatabaseOid + 1;
+  CreateNamespaceResponsePB ns_resp;
+  ASSERT_OK(CreatePgsqlNamespace(
+      "other_db", GetPgsqlNamespaceId(kOtherDatabaseOid), &ns_resp));
+  const auto other_db_table_id = GetPgsqlTableId(kOtherDatabaseOid, kTargetTableOid);
+  ASSERT_OK(CreatePgsqlTable(
+      GetPgsqlNamespaceId(kOtherDatabaseOid), "dst", other_db_table_id, TableSchema()));
+
+  for (const auto& target_id : {other_db_table_id, source_table_->id()}) {
+    StartTableBackfillRequestPB req;
+    req.mutable_source_table()->set_table_id(source_table_->id());
+    req.mutable_target_table()->set_table_id(target_id);
+    req.set_transform_fn_oid(kTransformFnOid);
+    req.set_backfill_timestamp(kReadTime);
+    req.set_pg_job_id(kPgJobId);
+    StartTableBackfillResponsePB resp;
+    ASSERT_NOK(catalog_manager().StartTableBackfill(&req, &resp, nullptr, epoch_));
+    ASSERT_EQ(resp.error().code(), MasterErrorPB::INVALID_REQUEST) << resp.ShortDebugString();
+  }
+  auto l = source_table_->LockForRead();
+  ASSERT_FALSE(l->pb.has_online_schema_change_job()) << "a rejected start recorded a job";
+}
+
 TEST_F(OnlineSchemaChangeTest, AMissingTargetFailsTheJob) {
   auto job = NewJob();
   job.set_target_table_id(TableIdOf(kTargetTableOid + 50));
@@ -635,14 +673,26 @@ TEST_F(OnlineSchemaChangeTest, AMissingTargetFailsTheJob) {
 }
 
 // The abort's own visit stops the copy and releases the pin, without waiting for the bg tasks.
+// The progress so far is kept with the outcome, since the release clears the tablets' counts.
 TEST_F(OnlineSchemaChangeTest, AbortStopsAJobThisMasterIsNotDrivingYet) {
+  const auto tablets = ASSERT_RESULT(SourceTablets());
+  ASSERT_GE(tablets.size(), 2);
   SetDurableJob([](OnlineSchemaChangeJobPB* job) { job->set_state(State::IN_PROGRESS); });
   SetPin(TargetTable());
+  SetTabletProgress(tablets[0], "", 10);
+  SetTabletProgress(tablets[1], "resume-here", 5);
 
   ASSERT_OK(Abort());
   ASSERT_EQ(ReadDurableJob().state(), State::ABORTED);
   ASSERT_FALSE(TargetIsPinned());
   ASSERT_TRUE(TakeChunksSent().empty());
+  ASSERT_FALSE(TabletResumeKey(tablets[0])) << "the release left the resume keys";
+
+  const auto status = ASSERT_RESULT(GetStatus());
+  ASSERT_EQ(status.state(), State::ABORTED);
+  ASSERT_EQ(status.rows_done(), 15);
+  ASSERT_EQ(status.tablets_done(), 1);
+  ASSERT_EQ(status.tablets_total(), static_cast<int32_t>(tablets.size()));
 }
 
 TEST_F(OnlineSchemaChangeTest, AbortLeavesAFinishedJobAlone) {
@@ -742,10 +792,16 @@ TEST_F(OnlineSchemaChangeTest, TheReapLeavesALiveJobsPinAlone) {
   Discover();
   ASSERT_TRUE(TargetIsPinned()) << "the reap took a running job's pin";
 
+  // A SUCCESS job's pin stays until no chunk sent before it can still land.
   SetDurableJob([this](OnlineSchemaChangeJobPB* job) {
     job->set_state(State::SUCCESS);
     job->set_finished_at(mini_master_->master()->clock()->Now().ToUint64());
   });
+  controller().Reset();
+  Discover();
+  ASSERT_TRUE(TargetIsPinned()) << "the reap took the pin of a job that has just succeeded";
+
+  SetDurableJob([](OnlineSchemaChangeJobPB* job) { job->set_finished_at(kReadTime); });
   controller().Reset();
   Discover();
   ASSERT_FALSE(TargetIsPinned()) << "a finished job's pin was left behind";

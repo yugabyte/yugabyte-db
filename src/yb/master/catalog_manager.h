@@ -506,13 +506,18 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // clears tables whose table_backfill_pin_job_id matches, so it never takes a pin owned by an
   // index backfill or by another online schema change job. The clear reaches the tablets through
   // the BACKFILL_DONE op, as for the index backfill, because an alter does not see a
-  // retain_delete_markers change. A valid `birth_time` is recorded as the birth time of each
-  // pinned index, as the index backfill records its read time: reads of the index at or after it
-  // are then served while the clear is reaching its tablets, instead of being retried as reads of
-  // an index whose backfill has not finished. Idempotent.
+  // retain_delete_markers change. Idempotent.
   Status UnpinOnlineSchemaChangeTargetDeleteMarkers(
+      const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch);
+
+  // Records `birth_time`, the copy's read time, as the birth time of each index of `target` that
+  // `pg_job_id` has pinned, as the index backfill records its read time, and sends it to their
+  // tablets without touching retain_delete_markers. A pinned index without a birth time has its
+  // reads retried as reads of an index whose backfill has not finished; with one, reads at or
+  // after it are served while the pin is still held, and reads below it fail with SnapshotTooOld.
+  Status SetOnlineSchemaChangeTargetIndexBirthTime(
       const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch,
-      HybridTime birth_time = HybridTime::kInvalid);
+      HybridTime birth_time);
 
   void AcquireObjectLocksGlobal(
       const AcquireObjectLocksGlobalRequestPB* req, AcquireObjectLocksGlobalResponsePB* resp,
