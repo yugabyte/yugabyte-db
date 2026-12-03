@@ -354,6 +354,7 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
       // disabled, so we enable it again in case of errors.
       if (!isLoadBalancerOn) {
         setTaskQueueAndRun(
+            error,
             () ->
                 createLoadBalancerStateChangeTask(true)
                     .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse));
@@ -379,7 +380,7 @@ public abstract class UpgradeTaskBase extends UniverseDefinitionTaskBase {
         boolean isPauseRequested = getRunnableTask().isPaused();
         if (hasRollingUpgrade && !isPauseRequested) {
           setTaskQueueAndRun(
-              () -> clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse));
+              error, () -> clearLeaderBlacklistIfAvailable(SubTaskGroupType.ConfigureUniverse));
         }
         if (error == null && isPauseRequested) {
           // A canary pause is intentional; mark update as succeeded so the universe is not

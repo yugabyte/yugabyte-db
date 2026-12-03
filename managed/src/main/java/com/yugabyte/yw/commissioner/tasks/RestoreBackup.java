@@ -108,7 +108,7 @@ public class RestoreBackup extends UniverseTaskBase {
     } catch (Throwable t) {
       log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
       handleFailedBackupAndRestore(
-          null, Arrays.asList(restore), isAbort, taskParams().alterLoadBalancer);
+          t, null, Arrays.asList(restore), isAbort, taskParams().alterLoadBalancer);
       kubernetesStatus.updateRestoreJobStatus("Failed Restore task", getUserTaskUUID(), universe);
       throw t;
     } finally {
