@@ -986,7 +986,7 @@ yb_is_conn_mgr_requested_at_startup(void)
 		value = lfirst(gucopts);
 		gucopts = lnext(MyProcPort->guc_options, gucopts);
 
-		if (strcmp(name, YB_YCM_IS_CLIENT_YSQLCONNMGR) == 0)
+		if (strcasecmp(name, YB_YCM_IS_CLIENT_YSQLCONNMGR) == 0)
 			return parse_bool(value, &result) && result;
 	}
 
