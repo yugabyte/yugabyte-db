@@ -104,14 +104,16 @@ SELECT currval('rc_cursor_calls');
 --
 -- PL/pgSQL keeps state for simple expressions for the duration of the transaction:
 -- a resource owner that the restart frees, and plan references marked with the transaction's lxid.
--- The failed attempt discards cached plans, so the retry has to re-plan its expressions
--- and take new references.
+-- The failed attempt changes search_path, which invalidates its expressions' cached plans,
+-- so the retry has to re-plan them and take new references. DISCARD PLANS would also
+-- invalidate them, but with transactional DDL it counts as a catalog change, so the
+-- restart would be refused.
 --
 CREATE SEQUENCE plpgsql_calls;
 CREATE FUNCTION plpgsql_fail_once() RETURNS int LANGUAGE plpgsql AS $$
 BEGIN
   IF nextval('plpgsql_calls') = 1 THEN
-    EXECUTE 'DISCARD PLANS';
+    PERFORM set_config('search_path', 'public, pg_catalog', true);
     RAISE EXCEPTION 'injected kAborted' USING ERRCODE = 'YB001';
   END IF;
   RETURN 1;
