@@ -101,6 +101,7 @@
 #include "executor/execdesc.h"
 #include "executor/spi.h"
 #include "executor/ybExpr.h"
+#include "executor/ybRowModification.h"
 #include "fmgr.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
@@ -1352,6 +1353,7 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 
 		RegisterXactCallback(YbWriteCommandIdXactCallback, NULL);
 		RegisterSubXactCallback(YbWriteCommandIdSubXactCallback, NULL);
+		YbInitRowModifications();
 
 		/*
 		 * Initialize OpenTelemetry batch span processor for distributed

@@ -122,8 +122,6 @@ static int	yb_lock_rows_open = 0;
 /* yb_modify_table_depth when each open subtransaction started. */
 static List *yb_subxact_depths = NIL;
 
-static bool yb_callbacks_registered = false;
-
 static uint32
 YbRowKeyHash(const void *key, Size keysize)
 {
@@ -169,6 +167,12 @@ YbRowModificationXactCallback(XactEvent event, void *arg)
  * the failed attempt never ended, and the retry runs with the same command
  * id: without this, it would find the rows that the failed attempt recorded
  * and skip them as modified by its own command.
+ *
+ * A FOR UPDATE cursor of an earlier statement that is still open is counted
+ * out too, so the map is no longer kept for it.  A restart is taken only
+ * before any data was sent, and the cursor's locks belong to the discarded
+ * attempt anyway; keeping the count would make every retried transaction
+ * with such a cursor record every modification.
  */
 void
 YbResetRowModifications(void)
@@ -252,12 +256,17 @@ YbRowModificationSubXactCallback(SubXactEvent event,
 					/*
 					 * The nodes that the error interrupted, and the cursors
 					 * that the subtransaction opened, never end: count them
-					 * out.
+					 * out.  The minimum also keeps out the cursors opened
+					 * before the subtransaction and closed in it, at the cost
+					 * of counting in an open cursor of the subtransaction
+					 * when one of those was closed too.
 					 */
 					if (event == SUBXACT_EVENT_ABORT_SUB)
 					{
-						yb_modify_table_depth = saved->depth;
-						yb_lock_rows_open = saved->lock_rows;
+						yb_modify_table_depth = Min(yb_modify_table_depth,
+													saved->depth);
+						yb_lock_rows_open = Min(yb_lock_rows_open,
+												saved->lock_rows);
 					}
 					yb_subxact_depths = list_delete_last(yb_subxact_depths);
 					pfree(saved);
@@ -407,7 +416,9 @@ YbSharesTargetWithOtherNode(PlannedStmt *pstmt, ModifyTable *node)
 
 	foreach(lc, pstmt->resultRelations)
 	{
-		if (list_member_int(node->resultRelations, lfirst_int(lc)))
+		/* set_plan_refs adds each node's rootRelation as well */
+		if (list_member_int(node->resultRelations, lfirst_int(lc)) ||
+			lfirst_int(lc) == node->rootRelation)
 			continue;
 		if (list_member_oid(own, YbTargetTreeRoot(pstmt, lfirst_int(lc))))
 		{
@@ -420,15 +431,15 @@ YbSharesTargetWithOtherNode(PlannedStmt *pstmt, ModifyTable *node)
 	return result;
 }
 
-static void
-YbRegisterRowModificationCallbacks(void)
+/*
+ * Called once at backend start, so that every subtransaction that a node runs
+ * in has its starting depth saved.
+ */
+void
+YbInitRowModifications(void)
 {
-	if (!yb_callbacks_registered)
-	{
-		RegisterXactCallback(YbRowModificationXactCallback, NULL);
-		RegisterSubXactCallback(YbRowModificationSubXactCallback, NULL);
-		yb_callbacks_registered = true;
-	}
+	RegisterXactCallback(YbRowModificationXactCallback, NULL);
+	RegisterSubXactCallback(YbRowModificationSubXactCallback, NULL);
 }
 
 /*
@@ -457,14 +468,22 @@ YbBeginRowModifications(ModifyTableState *mtstate)
 {
 	EState	   *estate = mtstate->ps.state;
 	ModifyTable *node = (ModifyTable *) mtstate->ps.plan;
-
-	YbRegisterRowModificationCallbacks();
+	bool		nested;
 
 	/* No node in progress or locking scan could modify or lock a row again. */
 	if (yb_modify_table_depth == 0 && yb_lock_rows_open == 0)
 		YbForgetRowModifications();
 
-	if (yb_modify_table_depth > 0 || yb_lock_rows_open > 0 ||
+	/*
+	 * InitPlan initializes the ModifyTable nodes of the statement's writable
+	 * CTEs before its main node, and each one that is not the main node is in
+	 * es_auxmodifytables by the time the next one is initialized.  So the
+	 * nodes in progress beyond those are of an enclosing statement, which
+	 * runs this node in a trigger or a function.
+	 */
+	nested = yb_modify_table_depth > list_length(estate->es_auxmodifytables);
+
+	if (nested || yb_lock_rows_open > 0 ||
 		node->onConflictAction == ONCONFLICT_UPDATE ||
 		YbStatementLocksRows(estate->es_plannedstmt))
 		mtstate->yb_track_row_modifications = true;
@@ -615,6 +634,26 @@ YbRecordRowModification(ModifyTableState *mtstate, Relation rel,
 }
 
 /*
+ * Whether the executing command or a later one made the modification, the
+ * condition under which heap_update, heap_delete and heap_lock_tuple report
+ * TM_SelfModified rather than see a change of an earlier command.
+ */
+static inline bool
+YbByCommandOrLater(CommandId cid, EState *estate)
+{
+	return cid != InvalidCommandId && cid >= estate->es_output_cid;
+}
+
+static void
+YbSetSelfModifiedFailureData(TM_FailureData *tmfd, CommandId cmax)
+{
+	ItemPointerSetInvalid(&tmfd->ctid);
+	tmfd->xmax = GetTopTransactionIdIfAny();
+	tmfd->cmax = cmax;
+	tmfd->traversed = false;
+}
+
+/*
  * Whether the executing command or a later one modified the version of the
  * row that the command's snapshot shows, and if so, sets *cmax to the command
  * that did.  If such a command deleted the row, the snapshot's version is the
@@ -624,14 +663,13 @@ static bool
 YbSnapshotRowModified(YbRowModification *entry, EState *estate,
 					  CommandId *cmax)
 {
-	if (entry->latest.deleted_cmax != InvalidCommandId &&
-		entry->latest.deleted_cmax >= estate->es_output_cid)
+	if (YbByCommandOrLater(entry->latest.deleted_cmax, estate))
 	{
 		*cmax = entry->latest.deleted_cmax;
 		return true;
 	}
 
-	if (entry->latest.cmax < estate->es_output_cid ||
+	if (!YbByCommandOrLater(entry->latest.cmax, estate) ||
 		entry->latest.kind == YB_ROW_INSERTED)
 		return false;
 
@@ -661,13 +699,10 @@ YbGetRowModificationResult(EState *estate, Relation rel,
 
 	if (!YbSnapshotRowModified(entry, estate, &cmax))
 		return (entry->latest.kind == YB_ROW_INSERTED &&
-				entry->latest.cmax >= estate->es_output_cid ?
+				YbByCommandOrLater(entry->latest.cmax, estate) ?
 				TM_Invisible : TM_Ok);
 
-	ItemPointerSetInvalid(&tmfd->ctid);
-	tmfd->xmax = GetTopTransactionIdIfAny();
-	tmfd->cmax = cmax;
-	tmfd->traversed = false;
+	YbSetSelfModifiedFailureData(tmfd, cmax);
 	return TM_SelfModified;
 }
 
@@ -697,12 +732,7 @@ YbCheckTupleForTrigger(EState *estate, Relation rel, HeapTuple trigtuple,
 	if (tmresult)
 		*tmresult = TM_SelfModified;
 	if (tmfd)
-	{
-		ItemPointerSetInvalid(&tmfd->ctid);
-		tmfd->xmax = GetTopTransactionIdIfAny();
-		tmfd->cmax = cmax;
-		tmfd->traversed = false;
-	}
+		YbSetSelfModifiedFailureData(tmfd, cmax);
 	return false;
 }
 
@@ -725,7 +755,7 @@ YbIsRowDeletedByCommand(EState *estate, Relation rel, TupleTableSlot *slot)
 		heap_freetuple(tuple);
 
 	return (entry && entry->latest.kind == YB_ROW_DELETED &&
-			entry->latest.cmax >= estate->es_output_cid);
+			YbByCommandOrLater(entry->latest.cmax, estate));
 }
 
 /*
@@ -741,7 +771,7 @@ YbCheckOnConflictRowNotModified(EState *estate, Relation rel, Datum ybctid)
 	YbRowModification *entry = YbFindRowModification(rel, ybctid);
 
 	if (entry && entry->latest.kind != YB_ROW_DELETED &&
-		entry->latest.cmax >= estate->es_output_cid)
+		YbByCommandOrLater(entry->latest.cmax, estate))
 		ereport(ERROR,
 				(errcode(ERRCODE_CARDINALITY_VIOLATION),
 		/* translator: %s is a SQL command name */
@@ -757,7 +787,6 @@ YbCheckOnConflictRowNotModified(EState *estate, Relation rel, Datum ybctid)
 void
 YbBeginLockRows(void)
 {
-	YbRegisterRowModificationCallbacks();
 	++yb_lock_rows_open;
 }
 

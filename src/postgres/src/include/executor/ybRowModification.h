@@ -37,6 +37,7 @@ typedef enum YbRowModificationKind
 	YB_ROW_DELETED,				/* deleted the row, or moved it to a new key */
 } YbRowModificationKind;
 
+extern void YbInitRowModifications(void);
 extern void YbBeginRowModifications(ModifyTableState *mtstate);
 extern void YbEndRowModifications(ModifyTableState *mtstate);
 extern void YbSetRowModificationKey(ModifyTableState *mtstate, Relation rel,
