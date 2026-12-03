@@ -40,6 +40,7 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "access/yb_scan_core.h"
 #include "access/yb_special_scans.h"
 #include "executor/ybModifyTable.h"
 #include "utils/datum.h"
@@ -816,6 +817,14 @@ systable_beginscan_ordered(Relation heapRelation,
 									 snapshot, nkeys, 0);
 	index_rescan(sysscan->iscan, key, nkeys, NULL, 0);
 	sysscan->scan = NULL;
+
+	/*
+	 * YB: like systable_beginscan, see the transaction's writes of earlier
+	 * commands only.  The index AM cannot set this itself: ON CONFLICT reads
+	 * pass an MVCC snapshot too, yet must see the command's own rows.
+	 */
+	if (IsYBRelation(heapRelation))
+		YbSetScanReadCommandId((YbOpaque) sysscan->iscan->opaque, snapshot);
 
 	/*
 	 * If CheckXidAlive is set then set a flag to indicate that system table

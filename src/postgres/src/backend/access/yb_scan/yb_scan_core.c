@@ -3729,6 +3729,10 @@ YbSetScanReadCommandId(YbOpaque ybScan, Snapshot snapshot)
 {
 	CommandId	command_id;
 
+	/* YbBeginScan creates no statement for a scan that returns no rows. */
+	if (ybScan->quit_scan)
+		return;
+
 	/*
 	 * A walsender reads the catalog as of a decoded record's commit time, for
 	 * other transactions' changes: its own command ids do not order them.
