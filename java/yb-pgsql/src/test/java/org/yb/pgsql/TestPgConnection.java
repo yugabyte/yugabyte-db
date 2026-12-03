@@ -30,6 +30,7 @@ import org.junit.Assume;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.yb.client.TestUtils;
 import org.yb.util.ProcessUtil;
 import org.yb.YBTestRunner;
 
@@ -83,17 +84,31 @@ public class TestPgConnection extends BasePgSQLTest {
     }
   }
 
+  /**
+   * Waits until the base class's connection is the only client backend left. Backends of closed
+   * connections (e.g. the master's LISTEN/NOTIFY bootstrap) hold slots until they finish exiting.
+   */
+  private void waitForOtherClientBackendsToExit() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      TestUtils.waitFor(() -> {
+        ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM pg_stat_activity" +
+            " WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()");
+        rs.next();
+        return rs.getLong(1) == 0;
+      }, 60000);
+    }
+  }
+
+  // Callers must first call waitForOtherClientBackendsToExit(); this only counts. It uses the
+  // long-lived connection so that no new connection's backend is left exiting afterwards.
   private int getRemainingAvailableConnections() throws Exception {
-    try (Connection conn = createConnection()) {
-      Statement stmt = conn.createStatement();
-      ResultSet result = stmt.executeQuery("SELECT COUNT(*) FROM pg_stat_activity");
+    try (Statement stmt = connection.createStatement();
+         ResultSet result = stmt.executeQuery("SELECT COUNT(*) FROM pg_stat_activity")) {
       result.next();
       int count = result.getInt("count");
-      conn.close();
-      // +3: one for the connection we have just closed, one for the checkpointer process,
-      // one for ASH collector process (which appears in pg_stat_activity but does not
-      // count towards ysql_max_connections).
-      return MAX_CONNECTIONS - count + 3;
+      // +2: the checkpointer and ASH collector processes appear in pg_stat_activity but do not
+      // count towards ysql_max_connections.
+      return MAX_CONNECTIONS - count + 2;
     }
   }
 
@@ -132,6 +147,7 @@ public class TestPgConnection extends BasePgSQLTest {
   public void testConnectionKills() throws Exception {
     // Fills ysql_max_connections exactly, so the bootstrap's transient backend must be gone.
     waitForListenNotifyBootstrap();
+    waitForOtherClientBackendsToExit();
     final int NUM_CONNECTIONS = getRemainingAvailableConnections();
 
     final Connection[] connections = createConnections(NUM_CONNECTIONS);
@@ -172,6 +188,7 @@ public class TestPgConnection extends BasePgSQLTest {
   public void testConnectionKillsAndRestarts() throws Exception {
     // Fills ysql_max_connections exactly, so the bootstrap's transient backend must be gone.
     waitForListenNotifyBootstrap();
+    waitForOtherClientBackendsToExit();
     final int NUM_CONNECTIONS = getRemainingAvailableConnections();
 
     // Create N connections, kill them all. Repeat this process a few times
