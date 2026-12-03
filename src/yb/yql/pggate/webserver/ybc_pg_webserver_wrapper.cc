@@ -184,7 +184,7 @@ void initSqlServerDefaultLabels(const char *metric_node_name) {
 
 static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
                                 uint64_t *last_updated_timestamp,
-                                std::vector<YsqlConnMgrConnLimitStats> *conn_limits = nullptr) {
+                                std::vector<YsqlConnMgrConnLimitStats> *conn_limits) {
   char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
   if(stats_shm_key == NULL)
     return;
@@ -242,7 +242,7 @@ void emitYsqlConnectionManagerMetrics(PrometheusWriter *pwriter) {
   std::vector<ConnectionStats> stats_list;
   uint64_t num_pools = 0, last_updated_timestamp = 0;
 
-  GetYsqlConnMgrStats(&stats_list, &last_updated_timestamp);
+  GetYsqlConnMgrStats(&stats_list, &last_updated_timestamp, nullptr);
   num_pools = stats_list.size();
 
   ysql_conn_mgr_prometheus_attr.erase(DATABASE);

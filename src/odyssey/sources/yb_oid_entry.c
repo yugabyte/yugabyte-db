@@ -237,17 +237,27 @@ int yb_is_route_invalid(void *route)
 }
 
 static yb_conn_limit_entry_t *
-yb_conn_limit_entry_ref_locked(od_router_t *router, char kind, uint32_t oid)
+yb_conn_limit_entry_find_locked(od_router_t *router, char kind, uint32_t oid)
 {
-	yb_conn_limit_entry_t *entry;
 	od_list_t *i;
 	od_list_foreach(&router->yb_conn_limit_entries, i)
 	{
-		entry = od_container_of(i, yb_conn_limit_entry_t, link);
-		if (entry->kind == kind && entry->oid == oid) {
-			entry->refs++;
+		yb_conn_limit_entry_t *entry =
+			od_container_of(i, yb_conn_limit_entry_t, link);
+		if (entry->kind == kind && entry->oid == oid)
 			return entry;
-		}
+	}
+	return NULL;
+}
+
+static yb_conn_limit_entry_t *
+yb_conn_limit_entry_ref_locked(od_router_t *router, char kind, uint32_t oid)
+{
+	yb_conn_limit_entry_t *entry =
+		yb_conn_limit_entry_find_locked(router, kind, oid);
+	if (entry != NULL) {
+		entry->refs++;
+		return entry;
 	}
 
 	entry = calloc(1, sizeof(*entry));
@@ -316,8 +326,9 @@ static int yb_read_conn_limit_pkt(machine_msg_t *msg, char *kind,
 }
 
 /*
- * Updates the entry only if a route holds it. Packets are applied in the
- * order they arrive, so the last one received wins.
+ * Updates the entry only if a route holds it. Limits learned at login are
+ * applied when the client is routed, so they can replace a newer value from a
+ * backend start until the next login or backend start.
  */
 static void yb_update_conn_limit(od_router_t *router, char kind,
 				 const yb_conn_limit_value_t *value)
@@ -326,18 +337,8 @@ static void yb_update_conn_limit(od_router_t *router, char kind,
 		return;
 
 	pthread_mutex_lock(&router->yb_conn_limit_lock);
-	yb_conn_limit_entry_t *entry = NULL;
-	od_list_t *i;
-	od_list_foreach(&router->yb_conn_limit_entries, i)
-	{
-		yb_conn_limit_entry_t *candidate =
-			od_container_of(i, yb_conn_limit_entry_t, link);
-		if (candidate->kind == kind && candidate->oid == value->oid) {
-			entry = candidate;
-			break;
-		}
-	}
-
+	yb_conn_limit_entry_t *entry =
+		yb_conn_limit_entry_find_locked(router, kind, value->oid);
 	if (entry != NULL) {
 		entry->connlimit = value->connlimit;
 		entry->superuser = value->superuser;
@@ -440,7 +441,7 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 		char kind;
 		if (yb_read_conn_limit_pkt(msg, &kind, &value) == -1)
 			return -1;
-		/* The server's route holds the entries of the OIDs it reports. */
+		/* The OIDs may belong to a route other than this server's. */
 		yb_update_conn_limit(server->global->router, kind, &value);
 		return 0;
 	}
