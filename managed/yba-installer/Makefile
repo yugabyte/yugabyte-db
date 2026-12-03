@@ -47,7 +47,7 @@ PREREQS_DIR := ${TOP_BUILDDIR}/prereqs
 PROMETHEUS_VERSION ?= 3.16.0
 
 # Node Exporter Version
-NODE_EXPORTER_VERSION ?= 1.12.1-fips
+NODE_EXPORTER_VERSION ?= 1.13.1-fips
 
 # https://github.com/yugabyte/yba-pg-build/
 POSTGRES_VERSION ?= 18.7
