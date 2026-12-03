@@ -2288,6 +2288,10 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
  * a hangup instead, about once a second, as Postgres does with
  * client_connection_check_interval. A half-closed client counts as gone.
  *
+ * The hangup is seen before the bytes queued ahead of the FIN are read, so
+ * batches the client pipelined after this Sync are dropped, not run. Postgres
+ * does the same with client_connection_check_interval set.
+ *
  * Poll only once the whole batch is on the server: on exit we flush the rest
  * after we stop reading the server, which blocks forever if the server is
  * blocked writing results.
@@ -2345,6 +2349,7 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 
 	od_server_t *server = NULL;
 	od_instance_t *instance = client->global->instance;
+	/* YB */
 	uint64_t yb_last_poll_ms = 0;
 
 	for (;;) {
@@ -2357,6 +2362,7 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 				break;
 			}
 
+			/* YB */
 			if (yb_paused_client_gone(client, &yb_last_poll_ms)) {
 				od_debug(&instance->logger, "wait sync", client, server,
 					 "client disconnected while paused after Sync");
@@ -2377,7 +2383,8 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 			}
 #endif
 #endif
-			/* one minute, or the hangup poll interval while paused */
+			/* one minute */
+			/* YB: Or the hangup poll interval while paused */
 			if (machine_cond_wait(client->cond,
 					      yb_is_relay_paused(&client->relay) ?
 						      YB_PAUSED_CLIENT_POLL_MS :

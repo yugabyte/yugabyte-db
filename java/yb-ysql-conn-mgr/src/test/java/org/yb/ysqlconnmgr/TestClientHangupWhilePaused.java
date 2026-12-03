@@ -75,7 +75,8 @@ public class TestClientHangupWhilePaused extends BaseYsqlConnMgr {
   // socket right away, without waiting for the reply. Conn mgr has read the batch before it sees
   // the FIN, so it must send the batch to the backend before acting on the hangup, as Postgres
   // would run it. The INSERT must commit, and the backend must go back to the pool for the next
-  // client.
+  // client. Only this first batch is guaranteed: a batch pipelined after its Sync is dropped once
+  // conn mgr sees the FIN, as with Postgres's client_connection_check_interval.
   //
   // The client must already have a server when it sends the batch, so it keeps a transaction
   // open from an earlier BEGIN. A client without a server loses a batch sent right before it
