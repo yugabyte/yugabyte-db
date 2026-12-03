@@ -868,6 +868,10 @@ InitializeSessionUserId(const char *rolename, Oid roleid)
 					 errmsg("role \"%s\" is not permitted to log in",
 							rname)));
 
+		/* YB: Sent before the check, so a refused start carries it too. */
+		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_LIMIT, roleid, rname,
+								 rform->rolconnlimit, is_superuser);
+
 		/*
 		 * Check connection limit for this role.  We enforce the limit only
 		 * for regular backends, since other process types have their own
@@ -880,10 +884,6 @@ InitializeSessionUserId(const char *rolename, Oid roleid)
 		 * exactly seems more trouble than it is worth, however; instead we
 		 * just document that the connection limit is approximate.
 		 */
-		/* YB: Sent before the check, so a refused start carries it too. */
-		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_LIMIT, roleid, rname,
-								 rform->rolconnlimit, is_superuser);
-
 		if (rform->rolconnlimit >= 0 &&
 			AmRegularBackendProcess() &&
 			!is_superuser &&

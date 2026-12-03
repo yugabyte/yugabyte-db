@@ -39,7 +39,7 @@ void od_router_init(od_router_t *router, od_global_t *global)
 	router->router_err_logger = od_err_logger_create_default();
 	router->yb_max_logical_client_version = 0;
 	router->yb_backends_in_use = 0;
-	pthread_mutex_init(&router->yb_slot_lock, NULL);
+	pthread_mutex_init(&router->yb_limit_lock, NULL);
 	od_list_init(&router->yb_limit_entries);
 }
 

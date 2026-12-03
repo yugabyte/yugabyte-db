@@ -63,6 +63,10 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
         .connect();
   }
 
+  private WireConn loginViaConnMgr(String db, String user) throws Exception {
+    return rawConnBuilder().database(db).user(user).connect();
+  }
+
   private JsonObject getLimitRow(String kind, String name) throws Exception {
     JsonObject stats = getConnectionStats();
     if (stats == null)
@@ -98,24 +102,27 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
     execDirect(TSERVER_IDX, "CREATE DATABASE " + db + " CONNECTION LIMIT " + dbLimit);
   }
 
-  // A login alone, with no backend started for the client's route, carries the limits.
+  // A login alone carries the limits. pgjdbc runs a query on connect, which would start a backend
+  // that reports them too, so log in over a raw connection that sends no query.
   @Test
   public void testLimitLearnedAtLogin() throws Exception {
     createRoleAndDb("login_role", 7, "login_db", 9);
     execDirect(TSERVER_IDX, "CREATE ROLE login_su SUPERUSER LOGIN CONNECTION LIMIT 2");
 
-    try (Connection conn = connectViaConnMgr("login_db", "login_role")) {
+    try (WireConn conn = loginViaConnMgr("login_db", "login_role")) {
       waitForLimit("role", "login_role", 7, false);
       waitForLimit("database", "login_db", 9, false);
+      assertEquals(0, getTotalPhysicalConnections("login_db", "login_role", 0));
     }
-    try (Connection conn = connectViaConnMgr("login_db", "login_su")) {
+    try (WireConn conn = loginViaConnMgr("login_db", "login_su")) {
       waitForLimit("role", "login_su", 2, true);
+      assertEquals(0, getTotalPhysicalConnections("login_db", "login_su", 0));
     }
   }
 
-  // The limits are lowered behind Connection Manager's back after the logins. The first login
-  // already starts a backend for the route, so a second client holds it in a transaction to make
-  // the next query start a new one, which is the only way the new values can arrive.
+  // The limits are lowered behind Connection Manager's back after the logins. The first query
+  // starts a backend for the route, so a second client holds it in a transaction to make the next
+  // query start a new one, which is the only way the new values can arrive.
   @Test
   public void testLimitLearnedAtSpawn() throws Exception {
     createRoleAndDb("spawn_role", 7, "spawn_db", 9);

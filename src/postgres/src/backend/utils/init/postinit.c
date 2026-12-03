@@ -528,6 +528,10 @@ YbCheckMyDatabase(const char *name, bool am_superuser,
 			return;
 		}
 
+		/* Sent before the check, so a refused start carries it too. */
+		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_LIMIT, db_oid, name,
+								 dbform->datconnlimit, false);
+
 		/*
 		 * Check connection limit for this database.  We enforce the limit
 		 * only for regular backends, since other process types have their own
@@ -540,9 +544,6 @@ YbCheckMyDatabase(const char *name, bool am_superuser,
 		 * exactly seems more trouble than it is worth, however; instead we
 		 * just document that the connection limit is approximate.
 		 */
-		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_LIMIT, db_oid, name,
-								 dbform->datconnlimit, false);
-
 		if (dbform->datconnlimit >= 0 && AmRegularBackendProcess() &&
 			!am_superuser && CountDBConnections(db_oid) > dbform->datconnlimit)
 		{
@@ -697,6 +698,10 @@ CheckMyDatabase(const char *name, bool am_superuser, bool override_allow_connect
 					 errmsg("permission denied for database \"%s\"", name),
 					 errdetail("User does not have CONNECT privilege.")));
 
+		/* YB: Sent before the check, so a refused start carries it too. */
+		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_LIMIT, MyDatabaseId, name,
+								 dbform->datconnlimit, false);
+
 		/*
 		 * Check connection limit for this database.  We enforce the limit
 		 * only for regular backends, since other process types have their own
@@ -709,10 +714,6 @@ CheckMyDatabase(const char *name, bool am_superuser, bool override_allow_connect
 		 * exactly seems more trouble than it is worth, however; instead we
 		 * just document that the connection limit is approximate.
 		 */
-		/* YB: Sent before the check, so a refused start carries it too. */
-		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_LIMIT, MyDatabaseId, name,
-								 dbform->datconnlimit, false);
-
 		if (dbform->datconnlimit >= 0 &&
 			AmRegularBackendProcess() &&
 			!am_superuser &&

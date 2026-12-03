@@ -273,31 +273,10 @@ static void yb_limit_entry_unref_locked(yb_limit_entry_t *entry)
 yb_limit_entry_t *yb_limit_entry_ref(od_router_t *router, char kind,
 				     uint32_t oid)
 {
-	pthread_mutex_lock(&router->yb_slot_lock);
+	pthread_mutex_lock(&router->yb_limit_lock);
 	yb_limit_entry_t *entry = yb_limit_entry_ref_locked(router, kind, oid);
-	pthread_mutex_unlock(&router->yb_slot_lock);
+	pthread_mutex_unlock(&router->yb_limit_lock);
 	return entry;
-}
-
-yb_limit_entry_t *yb_limit_entry_ref_by_name(od_router_t *router, char kind,
-					     const char *name)
-{
-	yb_limit_entry_t *found = NULL;
-	od_list_t *i;
-
-	pthread_mutex_lock(&router->yb_slot_lock);
-	od_list_foreach(&router->yb_limit_entries, i)
-	{
-		yb_limit_entry_t *entry =
-			od_container_of(i, yb_limit_entry_t, link);
-		if (entry->kind == kind && strcmp(entry->name, name) == 0) {
-			entry->refs++;
-			found = entry;
-			break;
-		}
-	}
-	pthread_mutex_unlock(&router->yb_slot_lock);
-	return found;
 }
 
 void yb_limit_entries_unref(od_router_t *router, yb_limit_entry_t **role,
@@ -305,10 +284,10 @@ void yb_limit_entries_unref(od_router_t *router, yb_limit_entry_t **role,
 {
 	if (*role == NULL && *db == NULL)
 		return;
-	pthread_mutex_lock(&router->yb_slot_lock);
+	pthread_mutex_lock(&router->yb_limit_lock);
 	yb_limit_entry_unref_locked(*role);
 	yb_limit_entry_unref_locked(*db);
-	pthread_mutex_unlock(&router->yb_slot_lock);
+	pthread_mutex_unlock(&router->yb_limit_lock);
 	*role = NULL;
 	*db = NULL;
 }
@@ -342,12 +321,12 @@ static int yb_handle_limit_pkt(od_router_t *router, machine_msg_t *msg,
 
 	yb_limit_entry_t **slot = kind == YB_OID_PKT_ROLE_LIMIT ? role : db;
 
-	pthread_mutex_lock(&router->yb_slot_lock);
+	pthread_mutex_lock(&router->yb_limit_lock);
 	if (*slot == NULL || (*slot)->oid != oid) {
 		yb_limit_entry_t *entry =
 			yb_limit_entry_ref_locked(router, kind, oid);
 		if (entry == NULL) {
-			pthread_mutex_unlock(&router->yb_slot_lock);
+			pthread_mutex_unlock(&router->yb_limit_lock);
 			return 0;
 		}
 		yb_limit_entry_unref_locked(*slot);
@@ -369,7 +348,7 @@ static int yb_handle_limit_pkt(od_router_t *router, machine_msg_t *msg,
 		}
 		strcpy(entry->name, name);
 	}
-	pthread_mutex_unlock(&router->yb_slot_lock);
+	pthread_mutex_unlock(&router->yb_limit_lock);
 	return 0;
 }
 
@@ -380,17 +359,20 @@ void yb_limit_entries_stat(od_router_t *router, od_instance_t *instance)
 	struct YsqlConnMgrLimitStats *rows =
 		YSQL_CONN_MGR_LIMIT_STATS(instance->yb_stats, max_pools);
 	int n = 0;
+	int dropped = 0;
 	od_list_t *i;
 
-	pthread_mutex_lock(&router->yb_slot_lock);
+	pthread_mutex_lock(&router->yb_limit_lock);
 	od_list_foreach(&router->yb_limit_entries, i)
 	{
 		yb_limit_entry_t *entry =
 			od_container_of(i, yb_limit_entry_t, link);
-		if (n == max_rows)
-			break;
 		if (entry->connlimit == YB_LIMIT_UNKNOWN)
 			continue;
+		if (n == max_rows) {
+			dropped++;
+			continue;
+		}
 		rows[n].is_role = entry->kind == YB_OID_PKT_ROLE_LIMIT;
 		rows[n].oid = entry->oid;
 		rows[n].connlimit = entry->connlimit;
@@ -398,10 +380,19 @@ void yb_limit_entries_stat(od_router_t *router, od_instance_t *instance)
 		strcpy(rows[n].name, entry->name);
 		n++;
 	}
-	pthread_mutex_unlock(&router->yb_slot_lock);
+	pthread_mutex_unlock(&router->yb_limit_lock);
 
 	if (n < max_rows)
 		rows[n].oid = 0;
+
+	/* Only the cron coroutine calls this, so the flag needs no lock. */
+	static bool truncated = false;
+	if (dropped > 0 && !truncated)
+		od_log(&instance->logger, "stats", NULL, NULL,
+		       "%d connection limits not shown in stats: more than %d"
+		       " are known",
+		       dropped, max_rows);
+	truncated = dropped > 0;
 }
 
 int read_oid_pkt(machine_msg_t *msg, od_instance_t *instance, char *oid_type,

@@ -45,7 +45,8 @@ extern void yb_apply_dropped_object(od_server_t *server);
 /*
  * A role's or database's connection limit, keyed by (kind, oid). Freed when
  * the last reference goes: a route with that OID, or a server or client that
- * received the limit. name is unique per kind: it is the name to entry map.
+ * received the limit. A learned name is unique per kind; name is empty
+ * until a packet for the entry arrives.
  */
 typedef struct yb_limit_entry {
 	char kind;
@@ -63,10 +64,6 @@ struct od_router;
 
 extern yb_limit_entry_t *yb_limit_entry_ref(struct od_router *router,
 					    char kind, uint32_t oid);
-
-extern yb_limit_entry_t *yb_limit_entry_ref_by_name(struct od_router *router,
-						    char kind,
-						    const char *name);
 
 extern void yb_limit_entries_unref(struct od_router *router,
 				   yb_limit_entry_t **role,
