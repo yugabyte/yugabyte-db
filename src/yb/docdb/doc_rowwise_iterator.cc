@@ -863,6 +863,7 @@ Result<bool> DocRowwiseIterator::FetchNextImpl(TableRow table_row) {
       doc_reader_ = std::make_unique<DocDBTableReader>(
           db_iter_.get(), deadline_info_, &projection_, table_type_,
           schema_packing_storage(), schema(), use_fast_backward_scan_);
+      doc_reader_->SetCollectRowControlFields(collect_row_control_fields_);
       RETURN_NOT_OK(doc_reader_->UpdateTableTombstoneTime(
           VERIFY_RESULT(GetTableTombstoneTime(row_key))));
       if (!ignore_ttl_) {
@@ -954,6 +955,18 @@ std::string DocRowwiseIterator::ToString() const {
 
 Result<ReadRestartData> DocRowwiseIterator::GetReadRestartData() {
   return db_iter_->GetReadRestartData();
+}
+
+const dockv::ValueControlFields& DocRowwiseIterator::row_control_fields() const {
+  static const dockv::ValueControlFields kEmpty;
+  return doc_reader_ ? doc_reader_->row_control_fields() : kEmpty;
+}
+
+Result<HybridTime> DocRowwiseIterator::row_control_fields_write_ht() const {
+  if (!doc_reader_) {
+    return HybridTime::kMin;
+  }
+  return VERIFY_RESULT(doc_reader_->row_control_fields_write_time().Decode()).hybrid_time();
 }
 
 HybridTime DocRowwiseIterator::TEST_MaxSeenHt() {

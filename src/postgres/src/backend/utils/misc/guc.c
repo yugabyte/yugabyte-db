@@ -327,6 +327,7 @@ static void yb_assign_conn_mgr_replication_origin_permanent_sticky(bool newval, 
 static void yb_assign_conn_mgr_prepare_permanent_sticky(bool newval, void *extra);
 static void yb_assign_conn_mgr_listen_permanent_sticky(bool newval, void *extra);
 static void yb_assign_conn_mgr_cursor_permanent_sticky(bool newval, void *extra);
+static void yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval, void *extra);
 static bool yb_disable_auto_analyze_check_hook(bool *newval, void **extra, GucSource source);
 static const char *show_tcmalloc_sample_period(void);
 static const char *yb_show_maxconnections(void);
@@ -4364,7 +4365,7 @@ static struct config_bool ConfigureNamesBool[] =
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_enable_listen_notify,
-		false,
+		true,
 		NULL, NULL, NULL
 	},
 
@@ -4483,6 +4484,20 @@ static struct config_bool ConfigureNamesBool[] =
 		&yb_conn_mgr_cursor_permanent_sticky,
 		false,
 		NULL, yb_assign_conn_mgr_cursor_permanent_sticky, NULL
+	},
+
+	{
+		{"yb_conn_mgr_advisory_lock_permanent_sticky", PGC_SIGHUP, CUSTOM_OPTIONS,
+			gettext_noop("Keeps a Connection Manager connection that acquires a "
+						 "session-level advisory lock sticky until disconnect "
+						 "instead of unsticking it once all such locks are released."),
+			gettext_noop("Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions "
+						 "gflag."),
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_conn_mgr_advisory_lock_permanent_sticky,
+		false,
+		NULL, yb_assign_conn_mgr_advisory_lock_permanent_sticky, NULL
 	},
 
 	{
@@ -4892,6 +4907,16 @@ static struct config_int ConfigureNamesInt[] =
 			NULL
 		},
 		&ysql_conn_mgr_sticky_object_count,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"ysql_conn_mgr_sticky_lock_count", PGC_INTERNAL, CUSTOM_OPTIONS,
+			gettext_noop("Shows the count of session-level advisory locks held by this session that require a sticky connection."),
+			NULL
+		},
+		&yb_ysql_conn_mgr_sticky_lock_count,
 		0, 0, INT_MAX,
 		NULL, NULL, NULL
 	},
@@ -18681,6 +18706,18 @@ yb_assign_conn_mgr_cursor_permanent_sticky(bool newval, void *extra)
 		yb_ysql_conn_mgr_sticky_cursor = true;
 }
 
+/*
+ * If advisory locks are held when this GUC is set to true, make the connection
+ * permanently sticky here. This ensures that the connection stays sticky even
+ * after the GUC is set to false
+ */
+static void
+yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval, void *extra)
+{
+	if (newval && yb_ysql_conn_mgr_sticky_lock_count > 0)
+		yb_ysql_conn_mgr_sticky_locks = true;
+}
+
 static bool
 check_yb_disable_pg_snapshot_mgmt_in_repeatable_read(bool *newval, void **extra, GucSource source)
 {
@@ -19009,6 +19046,18 @@ YbIsValidConfigFileName(const char *name)
 {
 	return find_option(name, false, true, LOG) != NULL ||
 		valid_custom_variable_name(name);
+}
+
+/*
+ * Given the name of a parameter, return the source of this session's value
+ * of it, e.g. PGC_S_FILE when the value came from the config file.
+ */
+GucSource
+YbGetConfigOptionSource(const char *name)
+{
+	struct config_generic *record = find_option(name, false, false, ERROR);
+
+	return record->source;
 }
 
 #include "guc-file.c"

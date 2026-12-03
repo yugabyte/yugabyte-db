@@ -53,7 +53,8 @@ class SysRowEntry;
   ((TSERVER_REGISTRATION, SysTabletServerEntryPB)) \
   ((OBJECT_LOCK_ENTRY, SysObjectLockEntryPB)) \
   ((HISTORY_RETENTION_PIN, SysHistoryRetentionPinEntryPB)) \
-  ((PERSISTENCE_BLOCK_MAP, SysPersistenceBlockMapEntryPB))
+  ((PERSISTENCE_BLOCK_MAP, SysPersistenceBlockMapEntryPB)) \
+  ((CDCSDK_PUBLICATION_DDL_STATE, SysCdcsdkPublicationDdlStateEntryPB))
 
 // We should have an entry for each SysRowEntryType in the map except for UNKNOWN.
 static_assert(

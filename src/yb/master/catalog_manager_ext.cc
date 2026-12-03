@@ -1111,6 +1111,7 @@ Status CatalogManager::ImportSnapshotPreprocess(
       case SysRowEntryType::OBJECT_LOCK_ENTRY: FALLTHROUGH_INTENDED;
       case SysRowEntryType::HISTORY_RETENTION_PIN: FALLTHROUGH_INTENDED;
       case SysRowEntryType::PERSISTENCE_BLOCK_MAP: FALLTHROUGH_INTENDED;
+      case SysRowEntryType::CDCSDK_PUBLICATION_DDL_STATE: FALLTHROUGH_INTENDED;
       case SysRowEntryType::UNKNOWN:
         FATAL_INVALID_ENUM_VALUE(SysRowEntryType, entry.type());
     }
@@ -1729,11 +1730,25 @@ Status CatalogManager::GetFullUniverseKeyRegistry(const GetFullUniverseKeyRegist
 
 Status CatalogManager::ChangeEncryptionInfo(const ChangeEncryptionInfoRequestPB* req,
                                             ChangeEncryptionInfoResponsePB* resp) {
+  return UpdateEncryptionInfo([this, req](EncryptionInfoPB* encryption_info) {
+    return encryption_manager_->ChangeEncryptionInfo(req, encryption_info);
+  });
+}
+
+Status CatalogManager::SetEncryptionAlgorithm(const SetEncryptionAlgorithmRequestPB* req,
+                                              SetEncryptionAlgorithmResponsePB* resp) {
+  return UpdateEncryptionInfo([this, req](EncryptionInfoPB* encryption_info) {
+    return encryption_manager_->SetEncryptionAlgorithm(req, encryption_info);
+  });
+}
+
+Status CatalogManager::UpdateEncryptionInfo(
+    const std::function<Status(EncryptionInfoPB*)>& update) {
   auto cluster_config = ClusterConfig();
   auto l = cluster_config->LockForWrite();
   auto encryption_info = l.mutable_data()->pb.mutable_encryption_info();
 
-  RETURN_NOT_OK(encryption_manager_->ChangeEncryptionInfo(req, encryption_info));
+  RETURN_NOT_OK(update(encryption_info));
 
   l.mutable_data()->pb.set_version(l.mutable_data()->pb.version() + 1);
   RETURN_NOT_OK(CheckStatus(
@@ -3743,28 +3758,31 @@ bool ShouldResendRegistry(
 
 Status CatalogManager::FillHeartbeatResponse(const TSHeartbeatRequestPB& req,
                                              TSHeartbeatResponsePB* resp) {
-  SysClusterConfigEntryPB cluster_config = VERIFY_RESULT(GetClusterConfig());
-  RETURN_NOT_OK(FillHeartbeatResponseEncryption(cluster_config, req, resp));
-  FillHeartbeatResponseClusterConfig(cluster_config, req, resp);
-  RETURN_NOT_OK(master_->snapshot_coordinator().FillHeartbeatResponse(resp));
-  return FillHeartbeatResponseCDC(cluster_config, req, resp);
-}
-
-Status CatalogManager::FillHeartbeatResponseEncryption(
-    const SysClusterConfigEntryPB& cluster_config,
-    const TSHeartbeatRequestPB& req,
-    TSHeartbeatResponsePB* resp) {
-  const auto& ts_uuid = req.common().ts_instance().permanent_uuid();
-  if (!cluster_config.has_encryption_info() ||
-      !ShouldResendRegistry(ts_uuid, req.has_registration(), &should_send_universe_key_registry_,
-                            &should_send_universe_key_registry_mutex_)) {
-    return Status::OK();
+  // TSHeartbeat holds ScopedLeaderSharedLock, so catalog load cannot replace cluster_config_
+  // while this runs. See the comment on cluster_config_.
+  auto cluster_config = ClusterConfig();
+  SCHECK_NOTNULL(cluster_config);
+  std::optional<EncryptionInfoPB> encryption_info;
+  {
+    auto l = cluster_config->LockForRead();
+    const auto& config = l->pb;
+    if (config.has_encryption_info() &&
+        ShouldResendRegistry(
+            req.common().ts_instance().permanent_uuid(), req.has_registration(),
+            &should_send_universe_key_registry_, &should_send_universe_key_registry_mutex_)) {
+      encryption_info = config.encryption_info();
+    }
+    FillHeartbeatResponseClusterConfig(config, req, resp);
+    FillHeartbeatResponseCDCClusterConfig(config, req, resp);
   }
 
-  const auto& encryption_info = cluster_config.encryption_info();
-  RETURN_NOT_OK(encryption_manager_->FillHeartbeatResponseEncryption(encryption_info, resp));
-
-  return Status::OK();
+  // Key lookup can perform file I/O, and the other managers acquire their own locks. Do not
+  // delay cluster-config commits while waiting for them.
+  if (encryption_info) {
+    RETURN_NOT_OK(encryption_manager_->FillHeartbeatResponseEncryption(*encryption_info, resp));
+  }
+  RETURN_NOT_OK(master_->snapshot_coordinator().FillHeartbeatResponse(resp));
+  return FillHeartbeatResponseCDC(req, resp);
 }
 
 void CatalogManager::FillHeartbeatResponseClusterConfig(

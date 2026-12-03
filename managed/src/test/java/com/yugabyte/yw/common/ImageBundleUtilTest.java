@@ -198,4 +198,31 @@ public class ImageBundleUtilTest extends FakeDBApplication {
     assertEquals(true, stored.getIsImageMarketplaceBased());
     verify(mockOCICloudImpl, never()).getImageOrBadRequest(any(), anyString(), anyString());
   }
+
+  @Test
+  public void testFillMissingFlags() {
+    when(mockOCICloudImpl.getImageOrBadRequest(any(), eq(REGION), eq("ocid1.image.missing")))
+        .thenThrow(new PlatformServiceException(NOT_FOUND, "Image not found"));
+    ImageBundle unknown =
+        ImageBundle.create(ociProvider, "unknown", details(MARKETPLACE_IMAGE, null), true);
+    ImageBundle known =
+        ImageBundle.create(ociProvider, "known", details(PLATFORM_IMAGE, true), false);
+    ImageBundle missing =
+        ImageBundle.create(ociProvider, "missing", details("ocid1.image.missing", null), false);
+
+    imageBundleUtil.fillMissingImageMarketplaceBasedFlags(ociProvider);
+
+    assertEquals(true, flag(ImageBundle.get(unknown.getUuid()).getDetails()));
+    assertEquals(true, flag(ImageBundle.get(known.getUuid()).getDetails()));
+    assertNull(flag(ImageBundle.get(missing.getUuid()).getDetails()));
+    verifyLookups(PLATFORM_IMAGE, 0);
+  }
+
+  @Test
+  public void testFillMissingFlagsSkipsOtherClouds() {
+    Provider awsProvider = ModelFactory.awsProvider(customer);
+    ImageBundle.create(awsProvider, "aws", details("ami-123", null), true);
+    imageBundleUtil.fillMissingImageMarketplaceBasedFlags(awsProvider);
+    verify(mockOCICloudImpl, never()).getImageOrBadRequest(any(), anyString(), anyString());
+  }
 }

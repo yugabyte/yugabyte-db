@@ -920,6 +920,10 @@ class Tablet : public AbstractTablet,
     return key_bounds_;
   }
 
+  const docdb::EncodedPartitionBounds& encoded_partition_bounds() const {
+    return encoded_partition_bounds_;
+  }
+
   docdb::DocDB doc_db(TabletMetrics* metrics = nullptr) const {
     return {
         .regular = regular_db_.get(),
@@ -1187,6 +1191,13 @@ class Tablet : public AbstractTablet,
   // Indicates whether this tablet can currently be compacted by any (non-admin) triggered
   // full compaction.
   bool IsEligibleForFullCompaction();
+
+  // Returns ServiceUnavailable until DoEnableCompactions enables compactions, e.g. during startup.
+  Status CheckCompactionsEnabled() const;
+
+  // Waits until DoEnableCompactions enables compactions, which a tablet completing startup does
+  // soon. Fails if the tablet shuts down, or if its peer fails and so never completes startup.
+  Status WaitCompactionsEnabled(CoarseTimePoint deadline) const;
 
   // Verifies the data on this tablet for consistency. Returns status OK if checks pass.
   Status VerifyDataIntegrity();
@@ -1679,6 +1690,10 @@ class Tablet : public AbstractTablet,
     kShutdown
   };
   State state_ = kInitialized;
+
+  // Set by DoEnableCompactions. RocksDB instances are opened with compactions disabled, e.g. at
+  // startup and when a restore reopens them.
+  std::atomic<bool> compactions_enabled_{false};
 
   // Fault hooks. In production code, these will always be nullptr.
   std::shared_ptr<CompactionFaultHooks> compaction_hooks_;
