@@ -20,6 +20,8 @@
 
 #include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_if.h"
+#include "yb/master/master_ddl.pb.h"
+#include "yb/master/master_ddl.proxy.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog_constants.h"
 #include "yb/server/monitored_task.h"
@@ -45,6 +47,7 @@ DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retrying_ts_rpc_max_delay_ms);
 DECLARE_int32(unresponsive_ts_rpc_retry_limit);
 DECLARE_int32(ysql_ddl_post_processing_failed_verification_retry_secs);
+DECLARE_int32(TEST_alter_schema_delay_ms);
 
 namespace yb::pgwrapper {
 
@@ -471,6 +474,109 @@ TEST_F(PgDdlTransactionMiniClusterTest, TestRollbackAlterResentAfterRetriesExhau
         return true;
       },
       MonoDelta::FromSeconds(30), "Tablets to apply the rolled-back schema"));
+}
+
+// An AlterTable from a DDL transaction that the master is already rolling back, such as one from a
+// DDL that kept running after the deadlock detector aborted its transaction, must not mark the
+// table again. The verifier would forget the transaction once its rollback finished, and leave the
+// table marked, refusing all later DDL on it (#39702).
+TEST_F(PgDdlTransactionMiniClusterTest, LateAlterTableFromAbortedDdlTxn) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  const auto table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabase, "t"));
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+  auto table = catalog_manager.GetTableInfo(table_id);
+  auto wait_for_no_mark = [&table](const std::string& description) {
+    return LoggedWaitFor(
+        [&table]() { return !table->LockForRead()->has_ysql_ddl_txn_verifier_state(); },
+        MonoDelta::FromSeconds(60) * kTimeMultiplier, description);
+  };
+  ASSERT_OK(wait_for_no_mark("Wait for the CREATE TABLE verification to finish"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN a INT"));
+  const auto txn_pb = table->LockForRead()->pb.transaction();
+  const auto txn = ASSERT_RESULT(TransactionMetadata::FromPB(txn_pb));
+
+  // Keep the tablets from applying the rollback of t after it clears the mark on t, so that the
+  // verifier still tracks the transaction and knows that it aborted.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = 5000 * kTimeMultiplier;
+  // ROLLBACK can wait for the verifier to finish, so run it in the background.
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn]() { ASSERT_OK(conn.Execute("ROLLBACK")); });
+  ASSERT_OK(wait_for_no_mark("Wait for the rollback to clear the mark on t"));
+  ASSERT_TRUE(catalog_manager.TEST_GetYsqlDdlVerificationState(txn.transaction_id).has_value());
+
+  // The late request from the aborted transaction is refused.
+  master::AlterTableRequestPB req;
+  master::AlterTableResponsePB resp;
+  req.mutable_table()->set_table_id(table_id);
+  *req.mutable_transaction() = txn_pb;
+  req.set_ysql_yb_ddl_rollback_enabled(true);
+  req.set_increment_schema_version(true);
+  rpc::RpcController controller;
+  controller.set_timeout(MonoDelta::FromSeconds(30) * kTimeMultiplier);
+  auto proxy = ASSERT_RESULT(cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>());
+  ASSERT_OK(proxy.AlterTable(req, &resp, &controller));
+  ASSERT_TRUE(resp.has_error()) << resp.ShortDebugString();
+  ASSERT_STR_CONTAINS(resp.error().status().message(), "is already");
+  ASSERT_FALSE(table->LockForRead()->has_ysql_ddl_txn_verifier_state());
+
+  // Once the rollback finishes, the verifier forgets the transaction and t takes new DDL.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = 0;
+  thread_holder.JoinAll();
+  ASSERT_OK(LoggedWaitFor(
+      [&]() {
+        return !catalog_manager.TEST_GetYsqlDdlVerificationState(txn.transaction_id).has_value();
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier,
+      "Wait for the verifier to forget the transaction"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN b INT"));
+  ASSERT_OK(wait_for_no_mark("Wait for the ALTER TABLE verification to finish"));
+}
+
+// A table left marked by a DDL transaction that the verifier does not track is verified again by
+// the next DDL on it, instead of refusing DDL until the master leader changes (#39702).
+TEST_F(PgDdlTransactionMiniClusterTest, DdlOnTableMarkedByUntrackedTxn) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  const auto table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabase, "t"));
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+  auto table = catalog_manager.GetTableInfo(table_id);
+  auto wait_for_no_mark = [&table](const std::string& description) {
+    return LoggedWaitFor(
+        [&table]() { return !table->LockForRead()->has_ysql_ddl_txn_verifier_state(); },
+        MonoDelta::FromSeconds(60) * kTimeMultiplier, description);
+  };
+  ASSERT_OK(wait_for_no_mark("Wait for the CREATE TABLE verification to finish"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN a INT"));
+  const auto txn =
+      ASSERT_RESULT(TransactionMetadata::FromPB(table->LockForRead()->pb.transaction()));
+  // Make the verifier forget the transaction while t is still marked by it.
+  catalog_manager.RemoveDdlTransactionState(table_id, {txn.transaction_id});
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_TRUE(table->LockForRead()->has_ysql_ddl_txn_verifier_state());
+
+  // The first DDL on t may be refused, but has the transaction verified, which clears the mark.
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(LoggedWaitFor(
+      [&conn2]() -> Result<bool> {
+        auto s = conn2.Execute("ALTER TABLE t ADD COLUMN b INT");
+        if (!s.ok()) {
+          LOG(INFO) << "ALTER TABLE failed: " << s;
+        }
+        return s.ok();
+      },
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, "Wait for DDL on t to succeed"));
+  ASSERT_OK(wait_for_no_mark("Wait for the ALTER TABLE verification to finish"));
+  // The rollback removed column a from the DocDB schema.
+  ASSERT_OK(conn2.Execute("ALTER TABLE t ADD COLUMN a INT"));
 }
 
 TEST_F(PgDdlTransactionTest, TestRenameIndexAndTruncateInTxn) {

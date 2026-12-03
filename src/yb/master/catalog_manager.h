@@ -578,6 +578,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const TableInfoPtr& table, const TransactionMetadata& txn)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
+  // Fails if the DDL verifier already knows whether txn committed or aborted.
+  Status CheckDdlTxnOutcomeUnknown(const TransactionMetadata& txn)
+      EXCLUDES(ddl_txn_verifier_mutex_);
+
   // Schedules a task to find the status of 'txn' and update the schema of 'table' based on whether
   // 'txn' was committed or aborted. This function should only ever be invoked after using
   // the above CreateOrUpdateDdlTxnVerificationState to verify that no task for the same transaction
@@ -678,6 +682,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       EXCLUDES(ddl_txn_verifier_mutex_);
 
   Status TriggerDdlVerificationIfNeeded(const TransactionMetadata& txn, const LeaderEpoch& epoch);
+  // Like the above for the transaction txn that table is marked by. If the verifier has no state
+  // for txn, schedules the verification of txn for table instead, so that the mark gets cleared.
+  // The caller must hold a lock on table.
+  Status TriggerDdlVerificationIfNeeded(
+      const TableInfoPtr& table, const TransactionMetadata& txn, const LeaderEpoch& epoch)
+      EXCLUDES(ddl_txn_verifier_mutex_);
   void ScheduleTriggerDdlVerificationIfNeeded(
     const TransactionMetadata& txn, const LeaderEpoch& epoch, int32_t delay_ms);
 

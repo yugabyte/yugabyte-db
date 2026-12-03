@@ -7954,7 +7954,7 @@ Status CatalogManager::DeleteTable(
       if (l->pb_transaction_id() != req->transaction().transaction_id()) {
         auto txn_meta = VERIFY_RESULT(TransactionMetadata::FromPB(l->pb.transaction()));
         auto req_txn_meta = VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()));
-        RETURN_NOT_OK(TriggerDdlVerificationIfNeeded(txn_meta, epoch));
+        RETURN_NOT_OK(TriggerDdlVerificationIfNeeded(table, txn_meta, epoch));
         return STATUS_EC_FORMAT(TryAgain,
             MasterError(MasterErrorPB::TABLE_SCHEMA_CHANGE_IN_PROGRESS),
             "DDL transaction $0 cannot continue as table $1 is undergoing DDL transaction "
@@ -7965,6 +7965,10 @@ Status CatalogManager::DeleteTable(
       // to this table.
       ysql_txn_verifier_state_present = true;
     }
+
+    // Refuse a late request from a DDL transaction whose outcome is already known.
+    RETURN_NOT_OK(CheckDdlTxnOutcomeUnknown(
+        VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()))));
 
     // Setup a background task. It monitors the YSQL transaction. If it commits, the task drops
     // the table. Otherwise it removes the deletion marker in the ysql_ddl_txn_verifier_state.
@@ -9076,13 +9080,20 @@ Status CatalogManager::AlterTableWithBatchTracker(
     if (l->pb_transaction_id() != req->transaction().transaction_id()) {
       auto txn_meta = VERIFY_RESULT(TransactionMetadata::FromPB(l->pb.transaction()));
       auto req_txn_meta = VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()));
-      RETURN_NOT_OK(TriggerDdlVerificationIfNeeded(txn_meta, epoch));
+      RETURN_NOT_OK(TriggerDdlVerificationIfNeeded(table, txn_meta, epoch));
       return STATUS_EC_FORMAT(TryAgain,
             MasterError(MasterErrorPB::TABLE_SCHEMA_CHANGE_IN_PROGRESS),
             "DDL transaction $0 cannot continue as table $1 is undergoing DDL transaction "
             "verification for $2", req_txn_meta.transaction_id, table->name(),
             txn_meta.transaction_id);
     }
+  }
+
+  // Refuse a late request from a DDL transaction whose outcome is already known.
+  if (req->ysql_yb_ddl_rollback_enabled() && req->has_transaction() &&
+      table->GetTableType() == PGSQL_TABLE_TYPE) {
+    RETURN_NOT_OK(CheckDdlTxnOutcomeUnknown(
+        VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()))));
   }
 
   DCHECK_EQ(namespace_id, l->namespace_id());

@@ -1013,6 +1013,37 @@ void CatalogManager::RemoveDdlRollbackToSubTxnState(const TableId& table_id, Tra
   RemoveDdlRollbackToSubTxnStateUnlocked(table_id, txn_id);
 }
 
+Status CatalogManager::CheckDdlTxnOutcomeUnknown(const TransactionMetadata& txn) {
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  const auto* verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
+  if (verifier_state && (verifier_state->txn_state == TxnState::kCommitted ||
+                         verifier_state->txn_state == TxnState::kAborted)) {
+    return STATUS_FORMAT(
+        IllegalState, "DDL transaction $0 is already $1, its DDL verification is in progress",
+        txn.transaction_id, verifier_state->txn_state);
+  }
+  return Status::OK();
+}
+
+Status CatalogManager::TriggerDdlVerificationIfNeeded(
+    const TableInfoPtr& table, const TransactionMetadata& txn, const LeaderEpoch& epoch) {
+  bool has_verifier_state;
+  {
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    has_verifier_state = ysql_ddl_txn_verfication_state_map_.contains(txn.transaction_id);
+  }
+
+  if (has_verifier_state) {
+    return TriggerDdlVerificationIfNeeded(txn, epoch);
+  }
+
+  // There is no verifier state for the transaction yet the table has the DDL verifier state.
+  // Schedule transaction verification so that the table marker can be cleared.
+  LOG(WARNING) << "Table " << table->ToString() << " is marked by DDL transaction " << txn
+               << " which has no DDL verification state, scheduling its verification";
+  return ScheduleYsqlTxnVerification(table, txn, epoch);
+}
+
 Status CatalogManager::TriggerDdlVerificationIfNeeded(
     const TransactionMetadata& txn, const LeaderEpoch& epoch) {
   if (FLAGS_TEST_disable_ysql_ddl_txn_verification) {
