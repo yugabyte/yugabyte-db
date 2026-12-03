@@ -13,6 +13,9 @@
 
 #pragma once
 
+#include <functional>
+#include <optional>
+
 #include "yb/common/doc_hybrid_time.h"
 #include "yb/common/read_hybrid_time.h"
 #include "yb/common/transaction.h"
@@ -51,6 +54,10 @@ struct DecodeStrongWriteIntentResult {
   // Whether this intent from the same transaction as specified in context.
   bool same_transaction = false;
 
+  // Set for an intent of the same transaction that the command ids of the intent and the read
+  // decide to be visible; the in_txn_limit of the read time does not apply to it.
+  bool visible_by_command_id = false;
+
   std::string ToString() const;
 
   // Returns the upper limit for the "value time" of an intent in order for the intent to be visible
@@ -83,18 +90,25 @@ inline std::ostream& operator<<(std::ostream& out, const DecodeStrongWriteIntent
 // write intent, intent is not for row locking, and transaction is already committed at specified
 // time or is current transaction.
 // Returns HybridTime::kMin as value_time otherwise.
-// For current transaction returns intent record hybrid time as value_time.
+// For the current transaction, when both the intent and the read carry a YSQL command id, returns
+// kMin if the intent's command id is not below the read's, and otherwise the intent record hybrid
+// time with visible_by_command_id set, so that the caller skips the in_txn_limit check. Without
+// both command ids, returns the intent record hybrid time.
 // Consumes intent from value_slice leaving only value itself.
 Result<DecodeStrongWriteIntentResult> DecodeStrongWriteIntent(
     const TransactionOperationContext& txn_op_context,
     rocksdb::Iterator* intent_iter,
     TransactionStatusCache* transaction_status_cache);
 
+// Called before the intents of each pair are enumerated.
+using EnumerateIntentsPairCallback = std::function<void(const LWKeyValuePairPB&)>;
+
 Status EnumerateIntents(
     const ArenaList<LWKeyValuePairPB>& kv_pairs,
     const dockv::EnumerateIntentsCallback& functor,
     dockv::PartialRangeKeyIntents partial_range_key_intents,
-    dockv::SkipPrefixLocks skip_prefix_locks = dockv::SkipPrefixLocks::kFalse);
+    dockv::SkipPrefixLocks skip_prefix_locks = dockv::SkipPrefixLocks::kFalse,
+    const EnumerateIntentsPairCallback& pair_callback = {});
 
 // Class that is used while combining external intents into single key value pair.
 class ExternalIntentsProvider {
@@ -113,21 +127,34 @@ class ExternalIntentsProvider {
   virtual ~ExternalIntentsProvider() = default;
 };
 
+// A marker byte followed by a big endian uint32_t, or nothing if value is empty.
+inline auto EncodeMarkedUInt32(char marker, std::optional<uint32_t> value) {
+  // The encoding takes 1 + sizeof(uint32_t) bytes, while a ByteBuffer holds at least
+  // sizeof(void*) bytes inline.
+  constexpr size_t kBufferSize = 8;
+  static_assert(1 + sizeof(uint32_t) <= kBufferSize);
+  ByteBuffer<kBufferSize> result;
+  if (value) {
+    auto big_endian_value = BigEndian::FromHost32(*value);
+    result.AppendWithPrefix(marker, Slice::FromPod(&big_endian_value));
+  }
+  return result;
+}
+
 // The subtransaction id as intent values store it: the kSubTransactionId marker followed by the big
 // endian id, empty for kMinSubTransactionId.
 inline auto EncodeSubTransactionId(SubTransactionId id) {
+  static_assert(sizeof(SubTransactionId) == sizeof(uint32_t));
   DCHECK_GE(id, kMinSubTransactionId);
-  // The encoding takes 1 + sizeof(SubTransactionId) bytes, while a ByteBuffer holds at least
-  // sizeof(void*) bytes inline.
-  constexpr size_t kBufferSize = 8;
-  static_assert(1 + sizeof(SubTransactionId) <= kBufferSize);
-  ByteBuffer<kBufferSize> result;
-  if (id > kMinSubTransactionId) {
-    auto big_endian_id = BigEndian::FromHost32(id);
-    result.AppendWithPrefix(
-        dockv::KeyEntryTypeAsChar::kSubTransactionId, Slice::FromPod(&big_endian_id));
-  }
-  return result;
+  return EncodeMarkedUInt32(
+      dockv::KeyEntryTypeAsChar::kSubTransactionId,
+      id > kMinSubTransactionId ? std::optional<uint32_t>(id) : std::nullopt);
+}
+
+// The command id as intent values store it: the kCommandId marker followed by the big endian id,
+// empty when the writer did not record one.
+inline auto EncodeCommandId(std::optional<uint32_t> id) {
+  return EncodeMarkedUInt32(dockv::ValueEntryTypeAsChar::kCommandId, id);
 }
 
 // Combine external intents into single key value pair.
