@@ -71,10 +71,10 @@ the budget left unset is a share of the container's memory limit.
 
 | Variable | Default | |
 |---|---|---|
-| `DOCLING_MAX_RSS_BYTES` | 90% of the memory limit | Memory in use, over which the child is killed: the cgroup's `anon` + `shmem`, or outside a container the worker's and child's. Not RSS, which also counts mapped libraries the kernel reclaims. 0 turns the check off |
+| `DOCLING_MAX_MEMORY_BYTES` | 90% of the memory limit | Memory in use, over which the child is killed: the cgroup's `anon` + `shmem`, or outside a container the worker's and child's. Not RSS, which also counts mapped libraries the kernel reclaims. 0 turns the check off |
 | `DOCLING_SECONDS_PER_PAGE` | 120 | Time each range of pages may take, per page in it; over it the child is killed. Opening the PDF gets 600 s |
 | `DOCLING_CONVERSION_TIMEOUT_SECONDS` | 0 (none) | Whole document. A 1,000-page scan takes about 3 hours on 3 CPUs |
-| `DOCLING_PAGE_RANGES` | false | Convert large or scanned PDFs in ranges of pages, which bounds memory. Off, every PDF is one Docling call, and one that needs more than `DOCLING_MAX_RSS_BYTES` fails. The three settings below apply only when it is on |
+| `DOCLING_PAGE_RANGES` | false | Convert large or scanned PDFs in ranges of pages, which bounds memory. Off, every PDF is one Docling call, and one that needs more than `DOCLING_MAX_MEMORY_BYTES` fails. The three settings below apply only when it is on |
 | `DOCLING_SINGLE_PASS_MAX_PAGES` | 100 | Up to this many pages, and images within `DOCLING_RANGE_MAX_IMAGE_MB`, one Docling call. Other PDFs go in ranges, which bounds memory but splits a paragraph that crosses a range boundary |
 | `DOCLING_PAGE_RANGE_SIZE` | 25 | Most pages in a range |
 | `DOCLING_RANGE_MAX_IMAGE_MB` | 400 | Most a range's images may decode to; a scanned page costs its image's decoded size (a 300 dpi A4 colour scan is ~26 MB). 0 sizes ranges by page count only |

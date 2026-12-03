@@ -65,7 +65,7 @@ DEFAULT_CONVERSION_TIMEOUT_SECONDS = 0
 # A document between this budget and the limit converted before MEKO-1393 and
 # is now stopped, so the budget sits as close to the limit as the sampling
 # interval allows.
-DEFAULT_MAX_RSS_FRACTION = 0.9
+DEFAULT_MAX_MEMORY_FRACTION = 0.9
 # What converting one range is expected to add to the memory in use: a base
 # for the pages themselves, plus a multiple of what the range's images decode
 # to. Before a document, a child that has converted before is replaced when
@@ -203,7 +203,7 @@ class DoclingSettings:
     conversion_timeout_seconds: int
     # Memory in use (DoclingSupervisor.memory_in_use) over which the child
     # is killed. 0 disables the watchdog: no limit could be found and none set.
-    max_rss_bytes: int
+    max_memory_bytes: int
     seconds_per_page: int = DEFAULT_SECONDS_PER_PAGE
     page_ranges: bool = DEFAULT_PAGE_RANGES
     # 0: ranges by page count only.
@@ -212,8 +212,8 @@ class DoclingSettings:
     @classmethod
     def from_env(cls) -> "DoclingSettings":
         limit = container_memory_limit_bytes()
-        default_max = int(limit * DEFAULT_MAX_RSS_FRACTION) if limit else 0
-        max_rss = _env_int("DOCLING_MAX_RSS_BYTES", default_max, minimum=0)
+        default_max = int(limit * DEFAULT_MAX_MEMORY_FRACTION) if limit else 0
+        max_memory = _env_int("DOCLING_MAX_MEMORY_BYTES", default_max, minimum=0)
         return cls(
             single_pass_max_pages=_env_int(
                 "DOCLING_SINGLE_PASS_MAX_PAGES", DEFAULT_SINGLE_PASS_MAX_PAGES,
@@ -226,7 +226,7 @@ class DoclingSettings:
             conversion_timeout_seconds=_env_int(
                 "DOCLING_CONVERSION_TIMEOUT_SECONDS",
                 DEFAULT_CONVERSION_TIMEOUT_SECONDS, minimum=0),
-            max_rss_bytes=max_rss,
+            max_memory_bytes=max_memory,
             seconds_per_page=_env_int(
                 "DOCLING_SECONDS_PER_PAGE", DEFAULT_SECONDS_PER_PAGE),
             page_ranges=_env_bool("DOCLING_PAGE_RANGES", DEFAULT_PAGE_RANGES),
