@@ -362,16 +362,7 @@ public class BackupScheduleApiTest extends FakeDBApplication {
   @Test
   public void createNameConflict() {
     Schedule existing =
-        Schedule.create(
-            customer.getUuid(),
-            universe.getUniverseUUID(),
-            new BackupRequestParams(),
-            TaskType.CreateBackup,
-            DAY,
-            null,
-            true,
-            TimeUnit.DAYS,
-            "x");
+        createBackupSchedule(customer, "x", universe.getUniverseUUID(), UUID.randomUUID());
 
     ApiException e =
         assertThrows(
@@ -383,6 +374,45 @@ public class BackupScheduleApiTest extends FakeDBApplication {
     assertEquals(
         existing.getScheduleUUID().toString(), error(e).get("backup_schedule_uuid").asText());
     assertEquals("ACTIVE", error(e).get("backup_schedule_state").asText());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any(ITaskParams.class));
+  }
+
+  @Test
+  public void createNameConflictWithScheduleGetDoesNotShow() {
+    // Not a backup schedule, and a backup schedule without a backup type: get answers 404.
+    Schedule.create(
+        customer.getUuid(),
+        universe.getUniverseUUID(),
+        new BackupRequestParams(),
+        TaskType.ExternalScript,
+        DAY,
+        null,
+        true,
+        TimeUnit.DAYS,
+        "script");
+    Schedule.create(
+        customer.getUuid(),
+        universe.getUniverseUUID(),
+        new BackupRequestParams(),
+        TaskType.CreateBackup,
+        DAY,
+        null,
+        true,
+        TimeUnit.DAYS,
+        "untyped");
+
+    for (String name : List.of("script", "untyped")) {
+      ApiException e =
+          assertThrows(
+              ApiException.class,
+              () ->
+                  backupScheduleApi.createBackupSchedule(
+                      customer.getUuid(), createSpec(name), null));
+      assertEquals(409, e.getCode());
+      assertEquals(BackupScheduleHandler.NAME_CONFLICT, error(e).get("code").asText());
+      assertFalse(error(e).has("backup_schedule_uuid"));
+      assertFalse(error(e).has("backup_schedule_state"));
+    }
     verify(mockCommissioner, never()).submit(any(TaskType.class), any(ITaskParams.class));
   }
 

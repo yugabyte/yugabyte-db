@@ -260,7 +260,7 @@
       '404':
         description: 'The customer has no universe with universe_uuid, or no storage configuration with storage_config_uuid'
       '409':
-        description: 'error.code is BACKUP_SCHEDULE_NAME_CONFLICT when the universe already has a schedule with this name, with error.backup_schedule_uuid and error.backup_schedule_state naming it, and STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted'
+        description: 'error.code is BACKUP_SCHEDULE_NAME_CONFLICT when the universe already has a schedule with this name, with error.backup_schedule_uuid and error.backup_schedule_state naming it when it is a backup schedule (names are unique across all schedule types of the universe), and STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted'
       '500':
         description: Server error
     security:

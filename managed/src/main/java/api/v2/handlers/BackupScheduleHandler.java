@@ -181,9 +181,22 @@ public class BackupScheduleHandler {
     }
   }
 
+  /**
+   * Schedule names are unique per universe across all schedule types. The UUID and state are given
+   * only for a schedule this API shows; any other (not a backup, or a backup without a known
+   * backup type) would answer 404 to get.
+   */
   private static PlatformServiceException nameConflict(Schedule existing) {
     ObjectNode error = Json.newObject();
     error.put("code", NAME_CONFLICT);
+    if (!isBackupSchedule(existing)) {
+      error.put(
+          "message",
+          String.format(
+              "A schedule that is not a backup schedule on this universe is named %s",
+              existing.getScheduleName()));
+      return new PlatformServiceException(CONFLICT, error);
+    }
     error.put(
         "message",
         String.format("The universe already has a schedule named %s", existing.getScheduleName()));
@@ -192,6 +205,13 @@ public class BackupScheduleHandler {
         "backup_schedule_state",
         BackupScheduleMapper.toBackupScheduleState(existing.getStatus()).toString());
     return new PlatformServiceException(CONFLICT, error);
+  }
+
+  /** The Java side of {@link #backupSchedules}: whether get and list show this schedule. */
+  private static boolean isBackupSchedule(Schedule schedule) {
+    return BackupUtil.BACKUP_TASK_TYPES.contains(schedule.getTaskType())
+        && schedule.getTaskParams() != null
+        && V2_BACKUP_TYPES.contains(schedule.getTaskParams().path("backupType").asText());
   }
 
   private static PlatformServiceException badRequest(String message) {
