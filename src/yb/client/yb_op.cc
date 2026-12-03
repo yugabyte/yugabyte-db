@@ -32,12 +32,16 @@
 
 #include "yb/client/yb_op.h"
 
+#include <mutex>
+#include <unordered_map>
+
 #include "yb/client/client.h"
 #include "yb/client/client-internal.h"
 #include "yb/client/meta_cache.h"
 #include "yb/client/schema.h"
 #include "yb/client/table.h"
 
+#include "yb/common/pgsql_utils.h"
 #include "yb/common/ql_protocol.pb.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/ql_value.h"
@@ -622,6 +626,22 @@ YBPgsqlWriteOp::YBPgsqlWriteOp(
       own_request_(!request) {
 }
 
+YBPgsqlWriteOp::YBPgsqlWriteOp(
+    const YBPgsqlWriteOp& origin, LWPgsqlWriteRequestPB* request, PrivateTag)
+    : YBPgsqlOpSidecarBase(origin.table_, origin.arena_, origin.sidecars()),
+      request_(request),
+      own_request_(false),
+      split_target_(origin.split_target_),
+      is_single_row_txn_(origin.is_single_row_txn_),
+      write_time_(origin.write_time_),
+      cdr_metadata_(origin.cdr_metadata_),
+      origination_info_(origin.origination_info_) {
+  set_retryable_request(origin.retryable_request());
+  if (auto version = origin.partition_list_version()) {
+    SetPartitionListVersion(*version);
+  }
+}
+
 YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewInsert(
     const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars) {
   return NewYBPgsqlWriteOp(
@@ -653,6 +673,11 @@ std::string YBPgsqlWriteOp::ToString() const {
 }
 
 Status YBPgsqlWriteOp::GetPartitionKey(std::string* partition_key) const {
+  if (!request_->packed_rows().empty()) {
+    *partition_key = VERIFY_RESULT(dockv::PartitionSchema::PartitionKeyFromYbctid(
+        table_->InternalSchema(), request_->packed_rows().front()));
+    return Status::OK();
+  }
   if (!own_request_) {
     client::GetPartitionKey(*request_, partition_key);
     return Status::OK();
@@ -661,6 +686,122 @@ Status YBPgsqlWriteOp::GetPartitionKey(std::string* partition_key) const {
       table_->InternalSchema(), table_->partition_schema(), request_));
   *partition_key = std::move(*request_->mutable_partition_key());
   return Status::OK();
+}
+
+// The origin must outlive the flush of its parts, since they merge their responses into its
+// response.
+struct YBPgsqlWriteOp::SplitTarget {
+  SplitTarget(const YBPgsqlWriteOp* origin_, LWPgsqlResponsePB* response_)
+      : origin(origin_), response(response_) {}
+
+  const YBPgsqlWriteOp* const origin;
+  std::mutex mutex;
+  // The response of the original operation, which accumulates responses of its parts.
+  LWPgsqlResponsePB* const response PT_GUARDED_BY(mutex);
+};
+
+Result<std::vector<YBOperationPtr>> YBPgsqlWriteOp::SplitByPartitions() {
+  if (NumPackedRows(*request_) <= 1) {
+    return std::vector<YBOperationPtr>();
+  }
+  const auto partitions_ptr = table_->GetPartitionsShared();
+  const auto& partitions = *partitions_ptr;
+  if (partitions.size() <= 1) {
+    return std::vector<YBOperationPtr>();
+  }
+
+  auto& rows = *request_->mutable_packed_rows();
+  std::vector<size_t> row_partitions;
+  row_partitions.reserve(NumPackedRows(*request_));
+  bool multiple_partitions = false;
+  const auto& schema = table_->InternalSchema();
+  for (const auto& [ybctid, value] : PackedRows(rows)) {
+    row_partitions.push_back(FindPartitionStartIndex(
+        partitions, VERIFY_RESULT(dockv::PartitionSchema::PartitionKeyFromYbctid(schema, ybctid))));
+    multiple_partitions = multiple_partitions || row_partitions.back() != row_partitions.front();
+  }
+  if (!multiple_partitions) {
+    return std::vector<YBOperationPtr>();
+  }
+
+  if (!split_target_) {
+    ResetResponse();
+    split_target_ = std::make_shared<SplitTarget>(this, &response());
+  }
+
+  // Copy the request without the rows, so the row data is referenced instead of copied.
+  ArenaVector<Slice> all_rows(rows.get_allocator());
+  all_rows.swap(rows);
+
+  std::vector<YBOperationPtr> result;
+  std::unordered_map<size_t, YBPgsqlWriteOp*> partition_ops;
+  auto row_partition = row_partitions.begin();
+  for (const auto& [ybctid, value] : PackedRows(all_rows)) {
+    auto& op = partition_ops[*row_partition++];
+    if (!op) {
+      auto part = std::make_shared<YBPgsqlWriteOp>(
+          *this, arena_->NewArenaObject<LWPgsqlWriteRequestPB>(*request_), PrivateTag());
+      op = part.get();
+      result.push_back(std::move(part));
+    }
+    auto& part_rows = *op->request_->mutable_packed_rows();
+    part_rows.push_back(ybctid);
+    part_rows.push_back(value);
+  }
+  rows.swap(all_rows);
+  return result;
+}
+
+Result<bool> YBPgsqlWriteOp::FitsPartition(const dockv::Partition& partition) const {
+  const auto& schema = table_->InternalSchema();
+  for (const auto& [ybctid, value] : PackedRows(request_->packed_rows())) {
+    if (!partition.ContainsKey(
+            VERIFY_RESULT(dockv::PartitionSchema::PartitionKeyFromYbctid(schema, ybctid)))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t YBPgsqlWriteOp::NumRows() const {
+  const auto num_packed_rows = NumPackedRows(*request_);
+  return num_packed_rows ? num_packed_rows : 1;
+}
+
+const YBOperation* YBPgsqlWriteOp::SplitOrigin() const {
+  return split_target_ ? split_target_->origin : this;
+}
+
+void YBPgsqlWriteOp::Executed() {
+  if (!split_target_ || split_target_->origin == this) {
+    return;
+  }
+  const auto& part_response = response();
+  std::lock_guard lock(split_target_->mutex);
+  auto& origin_response = *split_target_->response;
+  if (origin_response.status() != PgsqlResponsePB::PGSQL_STATUS_OK) {
+    return;
+  }
+  if (part_response.status() != PgsqlResponsePB::PGSQL_STATUS_OK) {
+    origin_response.CopyFrom(part_response);
+    return;
+  }
+  origin_response.set_rows_affected_count(
+      origin_response.rows_affected_count() + part_response.rows_affected_count());
+  if (part_response.has_metrics()) {
+    // pggate adds up the values of metric entries.
+    const auto& part_metrics = part_response.metrics();
+    auto& metrics = *origin_response.mutable_metrics();
+    for (const auto& metric : part_metrics.gauge_metrics()) {
+      metrics.add_gauge_metrics()->CopyFrom(metric);
+    }
+    for (const auto& metric : part_metrics.counter_metrics()) {
+      metrics.add_counter_metrics()->CopyFrom(metric);
+    }
+    for (const auto& metric : part_metrics.event_metrics()) {
+      metrics.add_event_metrics()->CopyFrom(metric);
+    }
+  }
 }
 
 //--------------------------------------------------------------------------------------------------

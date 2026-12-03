@@ -184,6 +184,10 @@ DEFINE_test_flag(bool, pause_perform_with_paging_state, false,
     "Pause Perform requests that contain a read operation with a "
     "paging state, until the flag is reset.");
 
+DEFINE_test_flag(bool, pause_perform_with_packed_rows, false,
+    "Pause Perform requests that contain a write operation with packed rows, until the flag is "
+    "reset.");
+
 DEFINE_test_flag(bool, pause_session_lock_after_release, false,
     "Pause after releasing session object lock.");
 
@@ -294,7 +298,9 @@ Status TryAppendTxnConflictOpIndex(
         const auto ops_end = ops.end();
         const auto op_it = std::find_if(
             ops.begin(), ops_end,
-            [failed_op = &error->failed_op()](const auto& op) {return op.op.get() == failed_op; });
+            [failed_op = error->failed_op().SplitOrigin()](const auto& op) {
+              return op.op.get() == failed_op;
+            });
 
         if (PREDICT_FALSE(op_it == ops_end)) {
           LOG(DFATAL) << "Unknown operation failed with conflict";
@@ -337,6 +343,19 @@ void MaybePauseReadWithPagingStateForTesting(const PgPerformRequestMsg& req) {
     }
     if (read->has_paging_state()) {
       TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_paging_state);
+      return;
+    }
+  }
+}
+
+void MaybePauseWriteWithPackedRowsForTesting(const PgPerformRequestMsg& req) {
+  if (PREDICT_TRUE(!ANNOTATE_UNPROTECTED_READ(FLAGS_TEST_pause_perform_with_packed_rows))) {
+    return;
+  }
+
+  for (const auto& op : req.ops()) {
+    if (op.has_write() && !op.write().packed_rows().empty()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_packed_rows);
       return;
     }
   }
@@ -983,19 +1002,21 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
       }
       // In case of write operations, increase mutation counters for non-index relations.
       if (!op.op->read_only() && !op.op->table()->IsIndex() && pg_node_level_mutation_counter) {
-        const auto& table_id = down_cast<const client::YBPgsqlWriteOp&>(*op.op).table()->id();
+        const auto& write_op = down_cast<const client::YBPgsqlWriteOp&>(*op.op);
+        const auto& table_id = write_op.table()->id();
+        const auto num_rows = write_op.NumRows();
 
         VLOG_WITH_PREFIX(4)
             << "Increasing "
             << (transaction ? "transaction's mutation counters" : "pg_node_level_mutation_counter")
-            << " by 1 for table_id: " << table_id;
+            << " by " << num_rows << " for table_id: " << table_id;
 
         // If there is no distributed transaction, it means we can directly update the TServer
         // level aggregate. Otherwise increase the transaction level aggregate.
         if (!transaction) {
-          pg_node_level_mutation_counter->Increase(table_id, 1);
+          pg_node_level_mutation_counter->Increase(table_id, num_rows);
         } else {
-          transaction->IncreaseMutationCounts(subtxn_id, table_id, 1);
+          transaction->IncreaseMutationCounts(subtxn_id, table_id, num_rows);
         }
       }
       if (op.op->response().is_backfill_batch_done() &&
@@ -3947,6 +3968,7 @@ class PgClientSession::Impl {
     RETURN_NOT_OK(ValidateRequestForXCluster(options, data));
 
     MaybePauseReadWithPagingStateForTesting(data->req);
+    MaybePauseWriteWithPackedRowsForTesting(data->req);
 
     const auto database_oid = EnsureSessionDatabase(options);
     // Only the session's own exchange thread may be moved into the database's cgroup, never an RPC
