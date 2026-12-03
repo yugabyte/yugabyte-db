@@ -4,7 +4,7 @@ Docling's memory grows with the document, and a document that needs more than
 the container has used to get the whole worker OOMKilled. The work queue then
 handed the same file to the next worker, until the task had expired three
 times (MEKO-1393). Here the worker samples the memory in use, kills the child
-once it passes DOCLING_MAX_RSS_BYTES, and fails the one document with a reason.
+once it passes DOCLING_MAX_MEMORY_BYTES, and fails the one document with a reason.
 In a container that is the cgroup's anonymous and shared memory, which is what
 an OOM kill depends on; elsewhere, the same for the worker and the child.
 
@@ -104,15 +104,15 @@ class DoclingSupervisor:
         # Documents the current child has been sent. A fresh child gains
         # nothing from being replaced.
         self._documents = 0
+        # Whether the current child has loaded its models.
+        self._warm = False
 
     # ---------------------------------------------------------------- public
 
     def warmup(self) -> None:
         """Start the child and load the models, so the first PDF doesn't wait."""
         with self._lock:
-            self._ensure_started()
-            self._request({"op": "warmup"}, timeout=_WARMUP_TIMEOUT_SECONDS,
-                          label="model warmup")
+            self._ensure_warm()
 
     def convert(self, pdf_path: str, label: str) -> str:
         """Convert a local PDF to Markdown in the child. ``label`` names it in messages."""
@@ -130,7 +130,7 @@ class DoclingSupervisor:
     # -------------------------------------------------------------- internals
 
     def _convert(self, pdf_path: str, label: str, may_replace: bool) -> str:
-        self._ensure_started()
+        self._ensure_warm()
         fd, out_path = tempfile.mkstemp(suffix=".md")
         os.close(fd)
         started = time.monotonic()
@@ -180,7 +180,7 @@ class DoclingSupervisor:
     def _check_room(self, preflight: Dict, label: str) -> None:
         """Raise _NeedsFreshChild if the document's largest range is not
         expected to fit beside the memory in use now."""
-        budget = self.settings.max_rss_bytes
+        budget = self.settings.max_memory_bytes
         if not budget:
             return
         used = self.memory_in_use()
@@ -192,6 +192,27 @@ class DoclingSupervisor:
                 "%s expected for its largest range of pages is over %s",
                 self._proc.pid, label, _gib(used), _gib(needed), _gib(budget))
             raise _NeedsFreshChild()
+
+    def _ensure_warm(self) -> None:
+        """Start the child if needed, and have it load its models.
+
+        Docling otherwise loads them in the first convert(), inside the first
+        range's time limit, which is sized for converting pages: a short
+        document on a new child would fail over a slow model load.
+        """
+        self._ensure_started()
+        if self._warm:
+            return
+        try:
+            self._request({"op": "warmup"}, timeout=_WARMUP_TIMEOUT_SECONDS,
+                          label="model warmup")
+        except PdfConversionTimeoutError:
+            # Not the document's fault, so not a ValueError: the task is retried.
+            raise PdfConversionError(
+                f"Loading the PDF models took longer than "
+                f"{_WARMUP_TIMEOUT_SECONDS} seconds, and was stopped."
+            ) from None
+        self._warm = True
 
     def _ensure_started(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -217,6 +238,7 @@ class DoclingSupervisor:
         self._reply_fd = read_fd
         self._buffer = b""
         self._documents = 0
+        self._warm = False
         logger.info("Started Docling child process pid=%d", self._proc.pid)
 
     def _stop(self, kill: bool = False) -> None:
@@ -252,7 +274,7 @@ class DoclingSupervisor:
         return sum(process_memory(p) for p in procs)
 
     def memory_in_use(self) -> int:
-        """What the watchdog holds against DOCLING_MAX_RSS_BYTES."""
+        """What the watchdog holds against DOCLING_MAX_MEMORY_BYTES."""
         if self._container_memory is not None:
             used = self._container_memory()
             if used is not None:
@@ -296,7 +318,7 @@ class DoclingSupervisor:
         stage = None  # None before the first range: opening and checking the PDF
         stage_budget = _PREFLIGHT_TIMEOUT_SECONDS
         stage_deadline = started + stage_budget if seconds_per_page else None
-        max_rss = self.settings.max_rss_bytes
+        budget = self.settings.max_memory_bytes
         try:
             self._send(message)
             while True:
@@ -318,10 +340,10 @@ class DoclingSupervisor:
                         on_event(event)
                 used = self.memory_in_use()
                 self._peak_memory = max(self._peak_memory, used)
-                if max_rss and used > max_rss:
+                if budget and used > budget:
                     self._stop(kill=True)
                     raise PdfConversionMemoryError(
-                        f"Converting this PDF needed more than {_gib(max_rss)} "
+                        f"Converting this PDF needed more than {_gib(budget)} "
                         f"of memory{_where(progress)}, and was stopped. Split "
                         f"it into smaller files or remove scanned pages."
                     )
@@ -423,10 +445,10 @@ def get_supervisor() -> DoclingSupervisor:
             if _supervisor is None:
                 settings = DoclingSettings.from_env()
                 logger.info(
-                    "Docling runs in a child process: max_rss=%s, "
+                    "Docling runs in a child process: max_memory=%s, "
                     "seconds_per_page=%d, timeout=%s, single_pass_max_pages=%d, "
                     "page_range=%d, queue_max_size=%s",
-                    _gib(settings.max_rss_bytes) if settings.max_rss_bytes else "unlimited",
+                    _gib(settings.max_memory_bytes) if settings.max_memory_bytes else "unlimited",
                     settings.seconds_per_page,
                     f"{settings.conversion_timeout_seconds}s"
                     if settings.conversion_timeout_seconds else "none",
