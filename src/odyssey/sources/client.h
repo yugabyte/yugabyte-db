@@ -7,8 +7,20 @@
  * Scalable PostgreSQL connection pooler.
  */
 
+#include "yb/yql/ysql_conn_mgr_wrapper/ysql_conn_mgr_stats.h"
+
 typedef struct od_client_ctl od_client_ctl_t;
 typedef struct od_client od_client_t;
+
+/* YB: A connection limit learned at login, kept until the client is routed. */
+typedef struct yb_limit_value {
+	uint32_t oid;
+	int connlimit;
+	bool superuser;
+	char name[DB_NAME_MAX_LEN];
+} yb_limit_value_t;
+
+#define YB_LIMIT_UNKNOWN -2
 
 typedef enum {
 	OD_CLIENT_UNDEF,
@@ -136,9 +148,9 @@ struct od_client {
 	unsigned char *yb_client_cert_der;
 	int yb_client_cert_der_len;
 
-	/* YB: Limit entries learned while authenticating this client. */
-	struct yb_limit_entry *yb_role_limit;
-	struct yb_limit_entry *yb_db_limit;
+	/* YB: Limits learned while authenticating this client. */
+	yb_limit_value_t yb_role_limit;
+	yb_limit_value_t yb_db_limit;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -205,8 +217,8 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
-	client->yb_role_limit = NULL;
-	client->yb_db_limit = NULL;
+	client->yb_role_limit.connlimit = YB_LIMIT_UNKNOWN;
+	client->yb_db_limit.connlimit = YB_LIMIT_UNKNOWN;
 }
 
 static inline od_client_t *od_client_allocate(void)

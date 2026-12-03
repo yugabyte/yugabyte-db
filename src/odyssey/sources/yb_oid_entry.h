@@ -43,10 +43,10 @@ extern int yb_handle_object_dropped_pkt(od_server_t *server, char *data,
 extern void yb_apply_dropped_object(od_server_t *server);
 
 /*
- * A role's or database's connection limit, keyed by (kind, oid). Freed when
- * the last reference goes: a route with that OID, or a server or client that
- * received the limit. A learned name is unique per kind; name is empty
- * until a packet for the entry arrives.
+ * A role's or database's connection limit, keyed by (kind, oid). Only routes
+ * hold references; the entry is freed with the last route holding it. A
+ * learned name is unique per kind; name is empty until a packet for the entry
+ * arrives.
  */
 typedef struct yb_limit_entry {
 	char kind;
@@ -58,8 +58,6 @@ typedef struct yb_limit_entry {
 	od_list_t link;
 } yb_limit_entry_t;
 
-#define YB_LIMIT_UNKNOWN -2
-
 struct od_router;
 
 extern yb_limit_entry_t *yb_limit_entry_ref(struct od_router *router,
@@ -68,6 +66,10 @@ extern yb_limit_entry_t *yb_limit_entry_ref(struct od_router *router,
 extern void yb_limit_entries_unref(struct od_router *router,
 				   yb_limit_entry_t **role,
 				   yb_limit_entry_t **db);
+
+extern void yb_limit_entries_learn(struct od_router *router,
+				   const yb_limit_value_t *role,
+				   const yb_limit_value_t *db);
 
 extern void yb_limit_entries_stat(struct od_router *router,
 				  od_instance_t *instance);

@@ -59,9 +59,8 @@ struct YsqlConnMgrLimitStats {
   char name[DB_NAME_MAX_LEN];
 };
 
-// A route holds the entries of its role and its database, so routes hold at most twice the
-// number of pools. Clients and servers can briefly hold entries no route holds (logins refused
-// or not yet routed); limits past the cap are left out of the stats and logged.
+// Only routes hold entries, each those of its role and its database, so twice the number of
+// pools. Rows past the cap are left out of the stats and logged.
 #define YSQL_CONN_MGR_MAX_LIMIT_STATS(max_pools) (2 * (max_pools))
 
 #define YSQL_CONN_MGR_LIMIT_STATS(pool_stats, max_pools) \

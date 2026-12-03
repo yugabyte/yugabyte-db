@@ -485,13 +485,6 @@ static inline int yb_kill_idle_client_cb(od_client_t *client, void **argv)
 	return 0;
 }
 
-static int yb_unref_server_limit_entries_cb(od_server_t *server, void **argv)
-{
-	yb_limit_entries_unref(argv[0], &server->yb_role_limit,
-			       &server->yb_db_limit);
-	return 0;
-}
-
 static inline int od_router_gc_cb(od_route_t *route, void **argv)
 {
 	od_route_pool_t *pool = argv[0];
@@ -544,11 +537,6 @@ clean:
 
 	yb_limit_entries_unref(argv[2], &route->yb_role_limit,
 			       &route->yb_db_limit);
-
-	/* YB: od_route_free frees idle servers without od_backend_close. */
-	void *unref_argv[] = { argv[2] };
-	od_server_pool_foreach(&route->server_pool, OD_SERVER_IDLE,
-			       yb_unref_server_limit_entries_cb, unref_argv);
 
 	/* free route object */
 	od_route_free(route);
@@ -812,6 +800,10 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 						  startup->user.value);
 		}
 	}
+
+	/* YB: The route now holds the entries the client's limits belong to. */
+	yb_limit_entries_learn(router, &client->yb_role_limit,
+			       &client->yb_db_limit);
 
 	od_rules_ref(rule);
 
@@ -1615,8 +1607,6 @@ void od_router_close(od_router_t *router, od_client_t *client)
 	od_route_unlock(route);
 
 	assert(server->io.io == NULL);
-	yb_limit_entries_unref(router, &server->yb_role_limit,
-			       &server->yb_db_limit);
 	od_server_free(server);
 
 	/* notify waiters */

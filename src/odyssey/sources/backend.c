@@ -33,10 +33,6 @@ void od_backend_close(od_server_t *server)
 	server->idle_time = 0;
 	kiwi_key_init(&server->key);
 	kiwi_key_init(&server->key_client);
-	if (server->global != NULL)
-		yb_limit_entries_unref(server->global->router,
-				       &server->yb_role_limit,
-				       &server->yb_db_limit);
 	od_server_free(server);
 }
 
