@@ -736,6 +736,8 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 		 * pathkey from.
 		 * TODO(#39189): take no column for the pathkey that
 		 * yb_make_hash_code_pathkey makes.
+		 * TODO(#40087): also skip the columns that the pathkeys walk skipped
+		 * as repeats of a SAOP stream key column.
 		 */
 		foreach(j, index->indextlist)
 		{
