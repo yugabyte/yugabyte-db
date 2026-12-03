@@ -126,7 +126,7 @@ To disable collection, click **Actions > More > Disable Perf Advisor Collector**
 
 When you create a support bundle, select the **Perf Advisor metrics** component to include this data in the archive. Note that if the PA collector is not enabled for the universe, the **Perf Advisor metrics** option is not displayed. For more information about the component, see [Perf Advisor metrics](#perf-advisor-metrics).
 
-For performance recommendations based on live cluster metrics, see [Performance Advisor](../../alerts-monitoring/performance-advisor/). To see whether the universe was overloaded, and why, use [Cluster Load](../../alerts-monitoring/cluster-load/) on the **Performance** tab (requires **Advanced**).
+For performance recommendations based on live cluster metrics, see [Performance Advisor](../../alerts-monitoring/performance-advisor/). To see whether the universe was overloaded, and why, use [Cluster Load](../../alerts-monitoring/cluster-load/) on the **Performance** tab (requires **Advanced**). To find large or busy databases, tables, and tablets, use [Databases](../../alerts-monitoring/databases/) (v2026.2 and later; size, load, and top queries require **Advanced**).
 
 ### Create support bundles
 

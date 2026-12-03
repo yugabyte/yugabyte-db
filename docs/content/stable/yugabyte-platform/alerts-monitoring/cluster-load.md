@@ -28,7 +28,7 @@ To enable Advanced Observability for the universe:
 
 1. Choose **Advanced** and click **Apply changes**.
 
-Advanced Observability also provides additional metrics. See [Advanced metrics](../../alerts-monitoring/anywhere-metrics/#advanced-metrics).
+Advanced Observability also provides additional metrics, and the size, load, and top queries on [Databases](../databases/). See [Advanced metrics](../../alerts-monitoring/anywhere-metrics/#advanced-metrics).
 
 ## View cluster load
 
