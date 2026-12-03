@@ -48,14 +48,16 @@ the same SQL statement before the first read op, and they would be visible to th
 statement (#10142).
 
 So with ysql_yb_enable_command_id_infra, YSQL also identifies statements the way PostgreSQL does,
-by command id. Each write records the current PG command id in its intents, and each read of an
-executor or a catalog scan sends its snapshot's command id (PgsqlReadRequestPB::read_command_id).
-An intent of the reading transaction that records a command id is then visible exactly when that
-id is lower than the read's, regardless of the in_txn_limit, which only applies to intents written
-without a command id and to reads that send none. Reads that need to see the writes of their own
-statement, such as unique and foreign key checks, send no command id. Requirement (1) then needs
-only that the writes of earlier statements have completed before a read of the same table runs,
-which the flush on a table conflict in PgSession::RunHelper ensures.
+by command id. Each write records a PG command id in its intents: a ModifyTable node's writes record
+its es_output_cid, and other writes the current command id. Each executor read sends its snapshot's
+command id (PgsqlReadRequestPB::read_command_id). An intent of the reading transaction that records
+a command id is then visible exactly when that id is lower than the read's, regardless of the
+in_txn_limit, which only applies to intents written without a command id and to reads that send
+none. Unique index checks and the reads of the YB foreign key reference cache send no command id,
+so they see the writes of their own statement. RI trigger queries run through SPI, which increments
+the command counter before each query, so their command id is past the statement's writes.
+Requirement (1) then needs only that the writes of earlier statements have completed before a read
+of the same table runs, which the flush on a table conflict in PgSession::RunHelper ensures.
 
 2)
 

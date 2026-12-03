@@ -3,9 +3,9 @@
 -- visible to any FETCH.
 --
 -- NOTE: a low ysql_prefetch_limit is needed to ensure the test is reliable i.e., it should fail if
--- the second FETCH doesn't use the same in_txn_limit as the first one. If the ysql_prefetch_limit
--- is higher than the table size, the first FETCH would end up marking the cursor scan as completed
--- and hence return no rows in the second FETCH even if a new in_txn_limit was to be used.
+-- a later FETCH sees writes made after DECLARE. If the ysql_prefetch_limit is higher than the table
+-- size, the first FETCH would read every row, and the later FETCHes would return the prefetched
+-- rows without reading again.
 
 CREATE TABLE t1(k INT, PRIMARY KEY(k ASC)) SPLIT AT VALUES((2));
 INSERT INTO t1 SELECT i FROM generate_series(1, 2) AS i;

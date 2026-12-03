@@ -253,6 +253,7 @@ static Bitmapset *YbFetchColumnsMarkedForUpdate(ModifyTableContext *context,
 												ResultRelInfo *resultRelInfo);
 static bool ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable,
 										 Relation targetRel);
+static TupleTableSlot *YbExecModifyTable(PlanState *pstate);
 
 /*
  * Verify that the tuples to be produced by INSERT match the
@@ -4721,19 +4722,6 @@ ExecModifyTable(PlanState *pstate)
 }
 
 /*
- * YB: The node's writes record its es_output_cid, see YbSetWriteCommandId.
- */
-static TupleTableSlot *
-YbExecModifyTable(PlanState *pstate)
-{
-	CommandId	prev = YbSetWriteCommandId(pstate->state->es_output_cid);
-	TupleTableSlot *slot = ExecModifyTable(pstate);
-
-	YbSetWriteCommandId(prev);
-	return slot;
-}
-
-/*
  * ExecLookupResultRelByOid
  * 		If the table with given OID is among the result relations to be
  * 		updated by the given ModifyTable node, return its ResultRelInfo.
@@ -4814,8 +4802,10 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	mtstate = makeNode(ModifyTableState);
 	mtstate->ps.plan = (Plan *) node;
 	mtstate->ps.state = estate;
-	mtstate->ps.ExecProcNode = (IsYugaByteEnabled() ? YbExecModifyTable :
-								ExecModifyTable);
+	mtstate->ps.ExecProcNode = ExecModifyTable;
+	/* YB: writes record the node's es_output_cid, see YbExecModifyTable. */
+	if (IsYugaByteEnabled())
+		mtstate->ps.ExecProcNode = YbExecModifyTable;
 
 	mtstate->operation = operation;
 	mtstate->canSetTag = node->canSetTag;
@@ -6057,4 +6047,17 @@ ybCanSkipFetchingTargetTuple(ModifyTable *modifyTable, Relation targetRel)
 		return false;
 
 	return true;
+}
+
+/*
+ * The node's writes record its es_output_cid, see YbSetWriteCommandId.
+ */
+static TupleTableSlot *
+YbExecModifyTable(PlanState *pstate)
+{
+	CommandId	prev = YbSetWriteCommandId(pstate->state->es_output_cid);
+	TupleTableSlot *slot = ExecModifyTable(pstate);
+
+	YbSetWriteCommandId(prev);
+	return slot;
 }
