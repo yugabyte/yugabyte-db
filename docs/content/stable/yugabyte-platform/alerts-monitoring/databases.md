@@ -35,23 +35,17 @@ To disable Performance Monitoring, click **Actions > More > Disable Performance 
 
 A universe registered in Online mode sends its data to an external collector. YugabyteDB Anywhere hides the **Performance** tab for that universe.
 
-## Open Databases
+## Databases
 
 Open the universe, select **Performance**, and then select **Databases**.
-
-The numbers cover the whole universe. Filter by cluster, region, zone, or node on **Metrics**.
 
 You can filter the view by API (to view YSQL databases or YCQL keyspaces) and time.
 
 A table dropped or a tablet deleted after the start time stays in the list, including after a tablet split. Set the start time after that change to see only objects that still exist.
 
-You can also filter the current list by database, table, or relation name, or by tablet ID. Press **Enter** to apply. System databases and keyspaces are left out of the list.
+You can also filter the current list by database, table, or relation name, or by tablet ID. Press **Enter** to apply. System databases and keyspaces are not included.
 
 Lists sort by name by default. Choose a numeric column to sort largest first.
-
-## Databases
-
-Above the list, **Total Databases** (or **Total Keyspaces**) counts the rows. With Advanced observability, **Total Size** is the size of those databases on disk.
 
 | Column | Description |
 | :--- | :--- |
@@ -96,7 +90,7 @@ Above the list, **Total Tablets** counts the tablets. With Advanced observabilit
 
 Requires Advanced Observability.
 
-In the **Databases/Keyspaces** list, expand (click **+**) a database, table, or tablet row to open its top queries: the statements that touched that object during the window. The panel title is the object name followed by **Top Queries**.
+To display queries, expand (click **+**) a database, table, or tablet row (depending on the view you are in) to open its top queries: the statements that touched that object during the window. The panel title is the object name followed by **Top Queries**.
 
 The columns match **Queries** on [Cluster Load](../cluster-load/#queries): load (**Total Load**, **Avg Active Context**), wait events grouped by type or by event, latency (average, P90, and P99), **Calls/Sec**, and rows per call. Select a query to open its details.
 
