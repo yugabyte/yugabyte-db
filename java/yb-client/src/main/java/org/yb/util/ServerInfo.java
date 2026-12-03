@@ -26,6 +26,9 @@ public class ServerInfo {
   private boolean isLeader;
   private String state;
   private CommonTypes.PeerRole peerRole;
+  // The host of the server's first private RPC address. Set by ListTabletServersRequest, where
+  // host is the broadcast address when the server has one; null elsewhere.
+  private String privateRpcHost;
 
   public ServerInfo(String uuid, String host, int port, boolean isLeader, String state) {
     this(uuid, host, port, isLeader, state, null);
@@ -63,6 +66,14 @@ public class ServerInfo {
 
   public CommonTypes.PeerRole getPeerRole() {
     return peerRole;
+  }
+
+  public String getPrivateRpcHost() {
+    return privateRpcHost;
+  }
+
+  public void setPrivateRpcHost(String privateRpcHost) {
+    this.privateRpcHost = privateRpcHost;
   }
 
   // Converts a UUID to string in host byte-order, which is how UUIDs are shown in web server and
