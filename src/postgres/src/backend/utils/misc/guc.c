@@ -10496,20 +10496,6 @@ YbResetYsqlConnMgrGucDefaults(void)
 /*
  * YB: Remove the custom placeholder variables that are back in their initial,
  * never-set state, i.e. the ones a freshly started backend would not have.
- *
- * Called after connection manager's reset between logical clients ('g'). Once
- * a SET, RESET or set_config() of a custom name (or a 'G' for a logical
- * client's startup option) creates a placeholder, it lives as long as the
- * backend. The reset only clears its value, so the next logical client would
- * see an existing, empty parameter where a fresh backend raises "unrecognized
- * configuration parameter". Placeholders with a reset value of their own
- * (postgresql.conf, ALTER ROLE/DATABASE ... SET) are kept: a fresh backend has
- * them too.
- *
- * The reset's transaction must be committed first, so that no stacked values
- * remain. Its ParameterStatus reports must be sent first too: connection
- * manager drops reset variables from its record of the backend's settings
- * based on them, and a removed variable is never reported.
  */
 void
 YbRemoveUnsetGucPlaceholders(void)
