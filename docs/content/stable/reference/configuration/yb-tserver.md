@@ -1958,12 +1958,12 @@ Failed followers will be evicted from the Raft group and the data will be re-rep
 
 {{% tags/wrap %}}
 
-Default: `false`
+Default: `true`
 {{% /tags/wrap %}}
 
-When set, [follower reads](../../../explore/going-beyond-sql/follower-reads-ysql/) are not routed to YB-TServers on the leader blacklist (see [change_leader_blacklist](../../../admin/yb-admin/#change-leader-blacklist)), as long as the tablet has a replica elsewhere. Use this when you leader blacklist a node before taking it down for maintenance, so that follower reads stop going to the node as soon as it is blacklisted rather than only after it is down. Retries are not affected and go to the leader.
+By default, [follower reads](../../../explore/going-beyond-sql/follower-reads-ysql/) are not routed to YB-TServers on the leader blacklist (see [change_leader_blacklist](../../../admin/yb-admin/#change-leader-blacklist)), as long as the tablet has a replica elsewhere. This ensures that follower reads stop going to a node as soon as it is leader blacklisted for maintenance rather than only after it is down. Retries are not affected and go to the leader.
 
-Set this flag on all YB-TServers; each YB-TServer routes the follower reads of the clients connected to it.
+To retain the previous routing behavior, set this flag to `false` on all YB-TServers. Each YB-TServer routes the follower reads of the clients connected to it.
 
 ##### --leader_failure_max_missed_heartbeat_periods
 

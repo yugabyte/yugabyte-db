@@ -35,7 +35,7 @@ The leader lease mechanism guarantees to serve strongly consistent reads where a
 
 For an illustration of the performance improvements using leader leases, see [Low Latency Reads in Geo-Distributed SQL with Raft Leader Leases](https://www.yugabyte.com/blog/low-latency-reads-in-geo-distributed-sql-with-raft-leader-leases/).
 
-If you leader blacklist nodes before taking them down for maintenance, set the YB-TServer flag [--follower_reads_avoid_leader_blacklisted_tservers](../../../reference/configuration/yb-tserver/#follower-reads-avoid-leader-blacklisted-tservers) so that follower reads stop being routed to a node as soon as it is leader blacklisted, instead of failing over only after the node is down.
+By default, follower reads stop being routed to a node as soon as it is leader blacklisted for maintenance, instead of failing over only after the node is down. You can restore the previous routing behavior using the YB-TServer flag [--follower_reads_avoid_leader_blacklisted_tservers](../../../reference/configuration/yb-tserver/#follower-reads-avoid-leader-blacklisted-tservers).
 
 ## Example
 

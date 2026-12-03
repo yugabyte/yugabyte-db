@@ -2487,13 +2487,11 @@ TEST_F(ClientTest, TestReadFromFollower) {
   }
 }
 
-// CONSISTENT_PREFIX reads skip tservers on the leader blacklist when
-// --follower_reads_avoid_leader_blacklisted_tservers is set, unless every replica of the tablet is
-// blacklisted. The blacklist is pushed into the client directly here; the heartbeat path that feeds
-// a tserver's embedded client is covered by PgMiniTest.FollowerReadsAvoidLeaderBlacklistedTServers.
+// CONSISTENT_PREFIX reads skip tservers on the leader blacklist by default, unless every replica of
+// the tablet is blacklisted. The blacklist is pushed into the client directly here; the heartbeat
+// path that feeds a tserver's embedded client is covered by
+// PgMiniTest.FollowerReadsAvoidLeaderBlacklistedTServers.
 TEST_F(ClientTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = true;
-
   // One tablet, so each tserver hosts exactly one replica of it.
   const YBTableName kTable(YQL_DATABASE_CQL, kKeyspaceName, "FollowerReadsBlacklist");
   TableHandle table;

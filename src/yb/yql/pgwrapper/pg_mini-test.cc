@@ -613,8 +613,6 @@ TEST_F(PgMiniTest, MultiColFollowerReads) {
 // Postgres is attached to tserver kPgTsIndex, whose replica is the closest one and so serves every
 // follower read until that tserver is blacklisted.
 TEST_F(PgMiniTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_follower_reads_avoid_leader_blacklisted_tservers) = true;
-
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
   constexpr int kNumRows = 100;

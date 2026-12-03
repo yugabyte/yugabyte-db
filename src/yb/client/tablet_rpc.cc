@@ -71,7 +71,7 @@ DEFINE_RUNTIME_bool(abort_txn_on_unknown_pipelined_write_outcome, true,
 DEFINE_RUNTIME_bool(enable_metacache_partial_refresh, true,
     "If set, we will attempt to refresh the tablet metadata cache with a TabletConsensusInfoPB in "
     "the tablet invoker.");
-DEFINE_RUNTIME_bool(follower_reads_avoid_leader_blacklisted_tservers, false,
+DEFINE_RUNTIME_bool(follower_reads_avoid_leader_blacklisted_tservers, true,
     "When set, follower (CONSISTENT_PREFIX) reads are not routed to tservers on the leader "
     "blacklist as long as the tablet has a replica elsewhere, so that a tserver being drained for "
     "maintenance stops receiving reads once it is blacklisted rather than once it is down. "
