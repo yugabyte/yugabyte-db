@@ -62,12 +62,10 @@ public class TestTabletClientCDCErrorDispatch {
   // Permanent errors that the tserver sends with a NOT_FOUND status must reach the caller with
   // their CDC code instead of being retried as a moved tablet until the operation timeout.
   @Test(timeout = 30000)
-  public void testNotFoundWithSpecificCodeIsReturned() {
+  public void testPermanentNotFoundIsReturned() {
     CDCErrorPB.Code[] permanentCodes = {
         CDCErrorPB.Code.CHECKPOINT_TOO_OLD,  // WAL already GC'd
         CDCErrorPB.Code.TABLE_NOT_FOUND,     // table not in stream, or dropped
-        CDCErrorPB.Code.INVALID_REQUEST,     // stream deleted (tablet-in-stream check)
-        CDCErrorPB.Code.INTERNAL_ERROR,      // stream deleted (stream metadata reload)
     };
     for (CDCErrorPB.Code cdcCode : permanentCodes) {
       reset(asyncClient);
@@ -81,24 +79,22 @@ public class TestTabletClientCDCErrorDispatch {
     }
   }
 
+  // Every other NOT_FOUND keeps the moved-tablet retry. INTERNAL_ERROR, for example, also covers
+  // transient tablet-location misses such as a follower that no longer hosts the tablet.
   @Test(timeout = 30000)
-  public void testTabletNotFoundIsRetried() {
-    assertNull(tabletClient.dispatchCDCErrorOrReturnException(
-        rpc, notFound(CDCErrorPB.Code.TABLET_NOT_FOUND)));
-    verify(asyncClient).handleTabletNotFound(any(), any(), any());
-  }
-
-  // A NOT_FOUND without a specific CDC code stays retryable: the WAL segment footer race during
-  // rollover arrives this way and succeeds on retry.
-  @Test(timeout = 30000)
-  public void testNotFoundWithoutSpecificCodeIsRetried() {
-    assertNull(tabletClient.dispatchCDCErrorOrReturnException(
-        rpc, notFound(CDCErrorPB.Code.UNKNOWN_ERROR)));
-    verify(asyncClient).handleTabletNotFound(any(), any(), any());
-
-    // SetCDCCheckpoint leaves the code unset, which reads as the proto default UNKNOWN_ERROR.
-    reset(asyncClient);
-    assertNull(tabletClient.dispatchCDCErrorOrReturnException(rpc, notFound(null)));
-    verify(asyncClient).handleTabletNotFound(any(), any(), any());
+  public void testOtherNotFoundIsRetried() {
+    CDCErrorPB.Code[] retriedCodes = {
+        CDCErrorPB.Code.TABLET_NOT_FOUND,
+        CDCErrorPB.Code.UNKNOWN_ERROR,
+        CDCErrorPB.Code.INTERNAL_ERROR,
+        CDCErrorPB.Code.INVALID_REQUEST,
+        null,  // Code unset; reads as the proto default UNKNOWN_ERROR.
+    };
+    for (CDCErrorPB.Code cdcCode : retriedCodes) {
+      reset(asyncClient);
+      assertNull("Expected a retry for " + cdcCode,
+          tabletClient.dispatchCDCErrorOrReturnException(rpc, notFound(cdcCode)));
+      verify(asyncClient).handleTabletNotFound(any(), any(), any());
+    }
   }
 }

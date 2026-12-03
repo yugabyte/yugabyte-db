@@ -541,6 +541,17 @@ public class TabletClient extends ReplayingDecoder<Void> {
   Exception dispatchCDCErrorOrReturnException(YRpc rpc, CdcService.CDCErrorPB error) {
     WireProtocol.AppStatusPB.ErrorCode code = error.getStatus().getCode();
     CDCErrorException ex = new CDCErrorException(uuid, error);
+    // CHECKPOINT_TOO_OLD (WAL GC'd) and TABLE_NOT_FOUND (table not in the stream's table list)
+    // come with a NOT_FOUND status, which the branch below retries as a moved tablet until the
+    // deadline. TABLE_NOT_FOUND is permanent only for a table the stream already listed: the
+    // master adds a newly created table to its streams in a background task, so a caller must
+    // wait until getDBStreamInfo lists a new table before asking for its tablets. Other codes
+    // sent with NOT_FOUND, such as INTERNAL_ERROR, can be transient tablet-location misses, so
+    // they keep that retry.
+    if (error.getCode() == CdcService.CDCErrorPB.Code.CHECKPOINT_TOO_OLD ||
+        error.getCode() == CdcService.CDCErrorPB.Code.TABLE_NOT_FOUND) {
+      return ex;
+    }
     if (error.getCode() == CdcService.CDCErrorPB.Code.TABLET_NOT_RUNNING ||
       error.getCode() == CdcService.CDCErrorPB.Code.LEADER_NOT_READY ||
       error.getCode() == CdcService.CDCErrorPB.Code.NOT_LEADER ||
@@ -557,14 +568,8 @@ public class TabletClient extends ReplayingDecoder<Void> {
       // of LEADER_HAS_NO_LEASE, might no longer be the leader due to failing to replicate a leader
       // lease, so we retry looking up the leader anyway.
     }
-    // The tserver also sends NOT_FOUND with a specific CDC code for permanent errors, such as
-    // CHECKPOINT_TOO_OLD (WAL GC'd), TABLE_NOT_FOUND, or a deleted stream (INVALID_REQUEST or
-    // INTERNAL_ERROR). Retrying those cannot succeed, so only a NOT_FOUND without a specific code
-    // is treated as a moved tablet; this keeps transient errors such as the WAL segment footer
-    // race ("Footer for segment ... not found") retryable.
     else if (error.getCode() == CdcService.CDCErrorPB.Code.TABLET_NOT_FOUND ||
-      (code == WireProtocol.AppStatusPB.ErrorCode.NOT_FOUND &&
-       error.getCode() == CdcService.CDCErrorPB.Code.UNKNOWN_ERROR)) {
+      code == WireProtocol.AppStatusPB.ErrorCode.NOT_FOUND) {
       ybClient.handleTabletNotFound(rpc, ex, this);
     }
     else if (code == WireProtocol.AppStatusPB.ErrorCode.LEADER_HAS_NO_LEASE ||
