@@ -683,8 +683,8 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 	 * Find the merge sort columns and the gap columns.  (Parts copied from
 	 * prepare_sort_from_pathkeys.)
 	 *
-	 * No check here keeps two pathkeys from resolving to the same index column
-	 * (see #38181), so count one merge sort column for each pathkey, as
+	 * No check here keeps two pathkeys from resolving to the same index
+	 * column, so count one merge sort column for each pathkey, as
 	 * prepare_sort_from_pathkeys does.  The gap columns are distinct, since
 	 * each pathkey looks for them only after the previous merge sort column,
 	 * and they are key columns, since each comes before a merge sort column,
@@ -711,19 +711,26 @@ yb_finalize_merge_scan_info(IndexOptInfo *index, Relids relids,
 		int			gap_indexcol;
 
 		/*
-		 * Take the first tlist item found in the EC, skipping the SAOP columns
-		 * in stream_cols.  A SAOP column can belong to a sort EquivalenceClass
-		 * when a clause equates it to a sort column.
-		 * TODO(#38181): the match ignores collation, so it can take an earlier
-		 * index column that holds the same column in another collation.
+		 * Take the first tlist item found in the EC, skipping:
+		 * - the SAOP columns in stream_cols, since such a column can belong to
+		 *   a sort EquivalenceClass when a clause equates it to a sort column
+		 * - the columns whose opfamily or collation is not the pathkey's
+		 * TODO(#36000): take the key column build_index_pathkeys made the
+		 * pathkey from.
+		 * TODO(#40087): also skip the columns that the pathkeys walk skipped
+		 * as repeats of a SAOP stream key column.
 		 */
 		foreach(j, index->indextlist)
 		{
+			int			indexcol = foreach_current_index(j);
+
 			/* Only key columns can be merge sort columns. */
-			if (foreach_current_index(j) >= index->nkeycolumns)
+			if (indexcol >= index->nkeycolumns)
 				break;
 
-			if (bms_is_member(foreach_current_index(j), saop_idxs))
+			if (bms_is_member(indexcol, saop_idxs) ||
+				index->sortopfamily[indexcol] != pathkey->pk_opfamily ||
+				index->indexcollations[indexcol] != ec->ec_collation)
 				continue;
 			tle = (TargetEntry *) lfirst(j);
 			em = find_ec_member_matching_expr(ec, tle->expr, relids);
