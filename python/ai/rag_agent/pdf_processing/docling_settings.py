@@ -25,12 +25,14 @@ DEFAULT_MAX_IMAGE_MEGAPIXELS = 300
 # Docling's OCR renders bitmap areas at 3x the 72 dpi page scale.
 OCR_RENDER_SCALE = 3.0
 
-# A document of up to this many pages, whose images fit
-# DEFAULT_RANGE_MAX_IMAGE_MB, is converted in one call, as before MEKO-1393;
-# any other in ranges of up to DEFAULT_PAGE_RANGE_SIZE pages. Ranges bound
-# memory but change the text: a paragraph that runs across a range boundary
-# comes out as two. So they are used only where one call risks running out of
-# memory.
+# Off, every document is converted in one Docling call, as before MEKO-1393,
+# and one that needs more memory than the budget fails. On, a document of up
+# to DEFAULT_SINGLE_PASS_MAX_PAGES pages, whose images fit
+# DEFAULT_RANGE_MAX_IMAGE_MB, is still one call; any other goes in ranges of
+# up to DEFAULT_PAGE_RANGE_SIZE pages. Ranges bound memory but change the
+# text: a paragraph that runs across a range boundary comes out as two. They
+# are off until retrieval on documents converted in ranges has been checked.
+DEFAULT_PAGE_RANGES = False
 DEFAULT_SINGLE_PASS_MAX_PAGES = 100
 DEFAULT_PAGE_RANGE_SIZE = 25
 # Decoded size of the images one Docling call may take on, in MB, as
@@ -203,6 +205,7 @@ class DoclingSettings:
     # is killed. 0 disables the watchdog: no limit could be found and none set.
     max_rss_bytes: int
     seconds_per_page: int = DEFAULT_SECONDS_PER_PAGE
+    page_ranges: bool = DEFAULT_PAGE_RANGES
     # 0: ranges by page count only.
     range_max_image_bytes: int = DEFAULT_RANGE_MAX_IMAGE_MB * 1_000_000
 
@@ -226,6 +229,7 @@ class DoclingSettings:
             max_rss_bytes=max_rss,
             seconds_per_page=_env_int(
                 "DOCLING_SECONDS_PER_PAGE", DEFAULT_SECONDS_PER_PAGE),
+            page_ranges=_env_bool("DOCLING_PAGE_RANGES", DEFAULT_PAGE_RANGES),
             range_max_image_bytes=_env_int(
                 "DOCLING_RANGE_MAX_IMAGE_MB", DEFAULT_RANGE_MAX_IMAGE_MB,
                 minimum=0) * 1_000_000,
@@ -235,16 +239,17 @@ class DoclingSettings:
         """The page ranges, first and last page inclusive, to convert in.
 
         ``page_image_bytes`` has one entry per page. The whole document is one
-        range when it has at most single_pass_max_pages pages and its images
-        fit range_max_image_bytes. Otherwise each range has at most
+        range when page_ranges is off, or when it has at most
+        single_pass_max_pages pages and its images fit range_max_image_bytes.
+        Otherwise each range has at most
         page_range_size pages and ends before the page that would take its
         images over range_max_image_bytes; a page over that on its own gets a
         range to itself.
         """
         pages = len(page_image_bytes)
         budget = self.range_max_image_bytes
-        if pages <= self.single_pass_max_pages and (
-                not budget or sum(page_image_bytes) <= budget):
+        if not self.page_ranges or (pages <= self.single_pass_max_pages and (
+                not budget or sum(page_image_bytes) <= budget)):
             return [(1, max(pages, 1))]
         ranges, start, used = [], 1, 0
         for page, cost in enumerate(page_image_bytes, start=1):
