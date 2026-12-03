@@ -41,6 +41,7 @@
 //
 package org.yb.client;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.stumbleupon.async.Deferred;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -536,8 +537,8 @@ public class TabletClient extends ReplayingDecoder<Void> {
     return null;
   }
 
-  private Exception dispatchCDCErrorOrReturnException(YRpc rpc,
-                                                     CdcService.CDCErrorPB error) {
+  @VisibleForTesting
+  Exception dispatchCDCErrorOrReturnException(YRpc rpc, CdcService.CDCErrorPB error) {
     WireProtocol.AppStatusPB.ErrorCode code = error.getStatus().getCode();
     CDCErrorException ex = new CDCErrorException(uuid, error);
     if (error.getCode() == CdcService.CDCErrorPB.Code.TABLET_NOT_RUNNING ||
@@ -556,8 +557,14 @@ public class TabletClient extends ReplayingDecoder<Void> {
       // of LEADER_HAS_NO_LEASE, might no longer be the leader due to failing to replicate a leader
       // lease, so we retry looking up the leader anyway.
     }
+    // The tserver also sends NOT_FOUND with a specific CDC code for permanent errors, such as
+    // CHECKPOINT_TOO_OLD (WAL GC'd), TABLE_NOT_FOUND, or a deleted stream (INVALID_REQUEST or
+    // INTERNAL_ERROR). Retrying those cannot succeed, so only a NOT_FOUND without a specific code
+    // is treated as a moved tablet; this keeps transient errors such as the WAL segment footer
+    // race ("Footer for segment ... not found") retryable.
     else if (error.getCode() == CdcService.CDCErrorPB.Code.TABLET_NOT_FOUND ||
-      code == WireProtocol.AppStatusPB.ErrorCode.NOT_FOUND) {
+      (code == WireProtocol.AppStatusPB.ErrorCode.NOT_FOUND &&
+       error.getCode() == CdcService.CDCErrorPB.Code.UNKNOWN_ERROR)) {
       ybClient.handleTabletNotFound(rpc, ex, this);
     }
     else if (code == WireProtocol.AppStatusPB.ErrorCode.LEADER_HAS_NO_LEASE ||
