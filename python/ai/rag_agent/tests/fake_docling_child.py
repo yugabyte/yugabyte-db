@@ -15,6 +15,10 @@ The file at pdf_path holds one command:
     sigkill            kill itself with SIGKILL, as the OOM killer would
     reject <message>   fail preflight
     raise <message>    raise an ordinary error
+
+Warming up appends the child's pid to $FAKE_WARMUP_LOG, if set, after
+sleeping $FAKE_WARMUP_SECONDS. As with Docling, a child not warmed up does it
+in its first range.
 """
 
 import os
@@ -26,6 +30,7 @@ from pdf_processing.docling_child import serve
 from pdf_processing.errors import PdfRejectedError
 
 _kept = []
+_warm = False
 
 
 def _allocate(mib: int) -> None:
@@ -50,6 +55,8 @@ def handle(request, reply):
     if command == "slow":
         time.sleep(float(arg))  # opening the PDF counts against preflight, not a range
     reply({"event": "range", "start": 1, "end": 1})
+    if not _warm:
+        warmup()
     if command == "slow":
         time.sleep(float(arg))
     reply({"event": "progress", "pages_done": 1, "page_count": 3})
@@ -84,5 +91,15 @@ def handle(request, reply):
         raise RuntimeError(arg)
 
 
+def warmup():
+    global _warm
+    _warm = True
+    time.sleep(float(os.environ.get("FAKE_WARMUP_SECONDS", "0")))
+    log = os.environ.get("FAKE_WARMUP_LOG")
+    if log:
+        with open(log, "a") as fh:
+            fh.write(f"{os.getpid()}\n")
+
+
 if __name__ == "__main__":
-    serve(handle, lambda: None, int(sys.argv[sys.argv.index("--reply-fd") + 1]))
+    serve(handle, warmup, int(sys.argv[sys.argv.index("--reply-fd") + 1]))

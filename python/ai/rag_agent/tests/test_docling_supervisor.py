@@ -27,7 +27,7 @@ MiB = 1 << 20
 def settings(**overrides):
     base = dict(single_pass_max_pages=100, page_range_size=25,
                 queue_max_size=0, isolate=True,
-                conversion_timeout_seconds=30, max_rss_bytes=0)
+                conversion_timeout_seconds=30, max_memory_bytes=0)
     base.update(overrides)
     return DoclingSettings(**base)
 
@@ -111,7 +111,7 @@ class TestContainment:
         # Held to the child's memory alone: pytest's own RSS, which would
         # otherwise count too, shrinks by more than 600 MiB when macOS
         # compresses it once the suite has loaded Docling.
-        sup = make_supervisor(max_rss_bytes=300 * MiB)
+        sup = make_supervisor(max_memory_bytes=300 * MiB)
         sup._container_memory = sup._child_memory
         sup.convert(command("ok warm"), "a.pdf")
         pid = child_pid(sup)
@@ -131,11 +131,11 @@ class TestContainment:
             self, make_supervisor, command):
         # The child's own 300 MiB is over the budget, but the container
         # reports little in use: no kill.
-        sup = make_supervisor(max_rss_bytes=50 * MiB,
+        sup = make_supervisor(max_memory_bytes=50 * MiB,
                               container_memory=lambda: 10 * MiB)
         assert sup.convert(command("keep 300"), "a.pdf") == "kept"
         # And the other way round.
-        sup = make_supervisor(max_rss_bytes=1024 * MiB,
+        sup = make_supervisor(max_memory_bytes=1024 * MiB,
                               container_memory=lambda: 2048 * MiB)
         with pytest.raises(PdfConversionMemoryError, match="needed more than 1.0 GiB"):
             sup.convert(command("hold 1"), "b.pdf")
@@ -143,7 +143,7 @@ class TestContainment:
     def test_falls_back_to_the_processes_when_the_cgroup_cannot_be_read(
             self, make_supervisor, command):
         own = psutil.Process().memory_info().rss
-        sup = make_supervisor(max_rss_bytes=own + 300 * MiB,
+        sup = make_supervisor(max_memory_bytes=own + 300 * MiB,
                               container_memory=lambda: None)
         with pytest.raises(PdfConversionMemoryError):
             sup.convert(command("hold 600"), "big.pdf")
@@ -207,12 +207,48 @@ class TestContainment:
         assert child_pid(sup) != pid
 
 
+class TestWarmup:
+
+    def test_a_new_child_loads_its_models_before_its_first_document(
+            self, make_supervisor, command, tmp_path, monkeypatch):
+        log = tmp_path / "warmups"
+        monkeypatch.setenv("FAKE_WARMUP_LOG", str(log))
+        sup = make_supervisor()
+        sup.convert(command("ok a"), "a.pdf")
+        first = child_pid(sup)
+        sup.convert(command("ok b"), "b.pdf")
+        assert log.read_text().split() == [str(first)]
+
+        os.kill(first, signal.SIGKILL)
+        sup._proc.wait()
+        sup.convert(command("ok c"), "c.pdf")
+        assert log.read_text().split() == [str(first), str(child_pid(sup))]
+
+    def test_a_slow_load_gets_the_warmup_limit_not_the_ranges(
+            self, make_supervisor, command, monkeypatch):
+        monkeypatch.setenv("FAKE_WARMUP_SECONDS", "2")
+        sup = make_supervisor(seconds_per_page=1)
+        assert sup.convert(command("ok a"), "a.pdf") == "a"
+
+    def test_a_load_over_the_limit_is_not_the_documents_fault(
+            self, make_supervisor, command, monkeypatch):
+        import pdf_processing.docling_supervisor as supervisor
+        monkeypatch.setattr(supervisor, "_WARMUP_TIMEOUT_SECONDS", 1)
+        monkeypatch.setenv("FAKE_WARMUP_SECONDS", "3")
+        sup = make_supervisor()
+        with pytest.raises(PdfConversionError,
+                           match="Loading the PDF models took longer") as raised:
+            sup.convert(command("ok a"), "a.pdf")
+        # A ValueError would fail the document for good.
+        assert not isinstance(raised.value, ValueError)
+
+
 class TestFreshChild:
     """Before a document, a used child is replaced if the document's largest
     range is not expected to fit beside the memory in use now."""
 
     def used(self, make_supervisor, in_use=3 << 30, budget=5 << 30):
-        return make_supervisor(max_rss_bytes=budget,
+        return make_supervisor(max_memory_bytes=budget,
                                container_memory=lambda: in_use)
 
     def test_replaced_before_a_document_that_would_not_fit(
