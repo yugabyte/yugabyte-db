@@ -1,0 +1,98 @@
+import { ClusterSpec, Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import { getClouds, getNodeTypes, getPodCounts, hasOnPrem, isDedicated, isKubernetes, resilience } from './utils';
+
+const az = (n: number) => ({ uuid: 'az', name: 'az', replication_factor: 1, num_nodes_in_az: n });
+const cluster = {
+  uuid: 'c1',
+  cluster_type: 'PRIMARY',
+  num_nodes: 6,
+  replication_factor: 3,
+  node_spec: { tserver: { instance_type: 'm6g.xlarge' } },
+  provider_spec: { provider: 'p-aws' },
+  placement_spec: {
+    cloud_list: [
+      { code: 'aws', uuid: 'p-aws', region_list: [{ uuid: 'r1', code: 'r1', az_list: [az(2), az(2)] }] },
+      {
+        code: 'gcp',
+        uuid: 'p-gcp',
+        region_list: [
+          { uuid: 'r2', code: 'r2', az_list: [az(1)] },
+          { uuid: 'r3', code: 'r3', az_list: [az(1)] }
+        ]
+      }
+    ]
+  }
+} as ClusterSpec;
+const universe = (nodes: any[] = [], c = cluster) =>
+  ({ spec: { clusters: [c] }, info: { node_details_set: nodes } } as unknown as Universe);
+const node = (dedicated_to: string, cloud: string, instance_type: string) => ({
+  placement_uuid: 'c1',
+  dedicated_to,
+  cloud_info: { cloud, instance_type }
+});
+
+describe('overview utils', () => {
+  it('summarises each cloud', () => {
+    expect(getClouds(cluster)).toEqual([
+      { code: 'aws', providerUUID: 'p-aws', regions: 1, azs: 2, nodes: 4 },
+      { code: 'gcp', providerUUID: 'p-gcp', regions: 2, azs: 2, nodes: 2 }
+    ]);
+  });
+
+  it('prefers per-node instance types over the cluster default', () => {
+    expect(getNodeTypes(universe([node('EITHER', 'gcp', 'n2-standard-4')]), cluster)).toEqual([
+      { code: 'gcp', providerUUID: 'p-gcp', instanceType: 'n2-standard-4' }
+    ]);
+    expect(getNodeTypes(universe(), cluster)).toHaveLength(6);
+  });
+
+  it('reports the largest failure domain that survives', () => {
+    expect(resilience(cluster)).toBe('Resilient to 1 Region Outage'); // 3 regions >= RF 3
+    const oneRegion = {
+      ...cluster,
+      placement_spec: { cloud_list: [{ code: 'aws', uuid: 'p', region_list: [{ uuid: 'r', code: 'r', az_list: [az(1), az(1), az(1)] }] }] }
+    } as ClusterSpec;
+    expect(resilience(oneRegion)).toBe('Resilient to 1 Availability Zone Outage');
+    expect(resilience({ ...cluster, replication_factor: 1 } as ClusterSpec)).toBe('Not resilient to outages');
+  });
+});
+
+describe('dedicated universes', () => {
+  const dedicated = { ...cluster, dedicated_nodes: true } as ClusterSpec;
+  const u = universe([node('MASTER', 'aws', 'm6g.large'), node('TSERVER', 'aws', 'm6g.xlarge')], dedicated);
+
+  it('splits master and tserver nodes', () => {
+    expect(getNodeTypes(u, dedicated).map((n) => n.instanceType)).toEqual(['m6g.xlarge']);
+    expect(getNodeTypes(u, dedicated, 'MASTER').map((n) => n.instanceType)).toEqual(['m6g.large']);
+  });
+
+  it('has no master nodes to report without node data', () => {
+    expect(getNodeTypes(universe([], dedicated), dedicated, 'MASTER')).toEqual([]);
+  });
+});
+
+describe('kubernetes universes', () => {
+  const k8s = {
+    ...cluster,
+    num_nodes: 6,
+    node_spec: { k8s_tserver_resource_spec: { cpu_core_count: 4, memory_gib: 16 }, k8s_master_resource_spec: { cpu_core_count: 2, memory_gib: 4 } },
+    placement_spec: { cloud_list: [{ code: 'kubernetes', uuid: 'p-k8s', region_list: [{ uuid: 'r', code: 'r', az_list: [az(6)] }] }] }
+  } as ClusterSpec;
+  const pods = [
+    ...Array.from({ length: 3 }, () => ({ placement_uuid: 'c1', dedicated_to: 'MASTER' })),
+    ...Array.from({ length: 6 }, () => ({ placement_uuid: 'c1', is_tserver: true }))
+  ];
+
+  it('treats kubernetes as dedicated and counts master and tserver pods', () => {
+    expect(isKubernetes(k8s)).toBe(true);
+    expect(isDedicated(k8s)).toBe(true);
+    expect(getPodCounts(universe(pods as any, k8s), k8s)).toEqual({ MASTER: 3, TSERVER: 6 });
+    expect(getPodCounts(universe([], k8s), k8s)).toEqual({ MASTER: 0, TSERVER: 6 });
+  });
+
+  it('flags on-prem placements', () => {
+    const onprem = { ...cluster, placement_spec: { cloud_list: [{ code: 'onprem', uuid: 'p', region_list: [] }] } } as ClusterSpec;
+    expect(hasOnPrem(universe([], onprem))).toBe(true);
+    expect(hasOnPrem(universe())).toBe(false);
+  });
+});

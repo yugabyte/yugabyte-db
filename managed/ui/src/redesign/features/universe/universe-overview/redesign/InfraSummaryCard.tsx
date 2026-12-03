@@ -1,0 +1,140 @@
+// Copyright YugabyteDB, Inc.
+
+import { FC } from 'react';
+import moment from 'moment';
+import { makeStyles, Tooltip } from '@material-ui/core';
+import { Universe } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+import { CloudIcon, cloudLabel } from './CloudIcon';
+import { DrillLink, OverviewCard } from './OverviewCard';
+import { Metadata, TagList } from './Metadata';
+import { useInstanceSpecs } from './hooks';
+import {
+  getClouds,
+  getNodeTypes,
+  getPodCounts,
+  getPodSpec,
+  getPrimaryCluster,
+  getReadReplicaCluster,
+  hasOnPrem,
+  isDedicated,
+  isKubernetes,
+  resilience
+} from './utils';
+
+const useStyles = makeStyles({
+  inner: { display: 'flex', flexDirection: 'column', gap: 16, padding: '24px 16px 16px 24px' },
+  summary: { display: 'grid', justifyContent: 'space-between', columnGap: 16, rowGap: 24, paddingRight: 8 },
+  badges: { display: 'flex', gap: 4 },
+  badge: { border: '1px solid #E9EEF2', borderRadius: 100, padding: 6, display: 'flex', background: '#fff', '& svg': { width: 16, height: 16 } },
+  info: { color: '#6D7C88', fontSize: 11.5, marginLeft: 4 }
+});
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+// Seven or more groups no longer fit one row in the designs, which wrap after five.
+const MAX_COLUMNS = 5;
+const WRAP_AT = 7;
+
+export const InfraSummaryCard: FC<{ universe: Universe }> = ({ universe }) => {
+  const classes = useStyles();
+  const { spec, info } = universe;
+  const universeUUID = info?.universe_uuid;
+  const resources = info?.resources;
+  const primary = getPrimaryCluster(universe)!;
+  const readReplica = getReadReplicaCluster(universe);
+  const clusters = [primary, readReplica].filter(Boolean) as (typeof primary)[];
+  const dedicated = isDedicated(primary);
+  const k8s = isKubernetes(primary);
+
+  const tserverTypes = clusters.map((c) => getNodeTypes(universe, c));
+  const masterTypes = dedicated && !k8s ? getNodeTypes(universe, primary, 'MASTER') : [];
+  const { specOf, loaded } = useInstanceSpecs([...tserverTypes.flat(), ...masterTypes]);
+
+  const nodeTags = (n: number, types: typeof masterTypes) => {
+    const tags = [plural(n, 'node')];
+    if (loaded) {
+      tags.push(`${types.reduce((s, t) => s + (specOf(t)?.numCores ?? 0), 0)} vCPU`);
+      tags.push(`${types.reduce((s, t) => s + (specOf(t)?.memSizeGB ?? 0), 0)} GB RAM`);
+    }
+    return tags;
+  };
+  // Pods are sized by a per-pod spec rather than an instance type, and the designs omit RAM for them.
+  const podTags = (cluster: typeof primary, role: 'TSERVER' | 'MASTER') => {
+    const n = getPodCounts(universe, cluster)[role];
+    const cpu = getPodSpec(cluster, role)?.cpu_core_count;
+    return [plural(n, 'pod'), ...(cpu != null ? [`${n * cpu} vCPU`] : [])];
+  };
+  const tserverTags = (cluster: typeof primary, i: number) =>
+    k8s ? podTags(cluster, 'TSERVER') : nodeTags(cluster.num_nodes, tserverTypes[i]);
+
+  const codes = Array.from(new Set(clusters.flatMap((c) => getClouds(c).map((cloud) => cloud.code))));
+  const labels = codes.map(cloudLabel).sort();
+  const perDay = (resources?.price_per_hour ?? 0) * 24;
+  const showCost = !k8s && !!resources?.pricing_known;
+
+  const groups = [
+    <Metadata key="providers" label="Infrastructure Providers">
+      <span className={classes.badges}>
+        {codes.map((c) => (
+          <span key={c} className={classes.badge}>
+            <CloudIcon code={c} />
+          </span>
+        ))}
+      </span>
+      {labels.join(', ') || '-'}
+    </Metadata>,
+    <Metadata key="resilience" label="Resilience">
+      {resilience(primary)}
+    </Metadata>,
+    <TagList key="primary" label={dedicated ? 'TServers' : 'Primary Cluster'} tags={tserverTags(primary, 0)} />,
+    dedicated && (
+      <TagList
+        key="masters"
+        label="Master Servers"
+        tags={k8s ? podTags(primary, 'MASTER') : nodeTags(masterTypes.length, masterTypes)}
+      />
+    ),
+    readReplica && <TagList key="rr" label="Read Replica" tags={tserverTags(readReplica, 1)} />,
+    <Metadata key="encryption" label="Encryption">
+      {[
+        spec?.encryption_in_transit_spec?.enable_node_to_node_encrypt ||
+        spec?.encryption_in_transit_spec?.enable_client_to_node_encrypt
+          ? 'In transit'
+          : null,
+        info?.encryption_at_rest_info?.encryption_at_rest_status ? 'At rest' : null
+      ]
+        .filter(Boolean)
+        .join(' / ') || 'None'}
+    </Metadata>,
+    showCost && (
+      <Metadata
+        key="cost"
+        label={
+          <>
+            Estimated Cost
+            {hasOnPrem(universe) && (
+              <Tooltip title="Exclude on-prem nodes.">
+                <i className={`fa fa-info-circle ${classes.info}`} />
+              </Tooltip>
+            )}
+          </>
+        }
+      >
+        ${perDay.toFixed(2)}/day · ${(perDay * moment().daysInMonth()).toFixed(2)}/mo
+      </Metadata>
+    )
+  ].filter(Boolean);
+
+  return (
+    <OverviewCard bodyless>
+      <div className={classes.inner}>
+        <div
+          className={classes.summary}
+          style={{ gridTemplateColumns: `repeat(${groups.length >= WRAP_AT ? MAX_COLUMNS : groups.length}, max-content)` }}
+        >
+          {groups}
+        </div>
+        <DrillLink to={`/universes/${universeUUID}/settings`}>View Settings</DrillLink>
+      </div>
+    </OverviewCard>
+  );
+};

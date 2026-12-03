@@ -59,6 +59,8 @@ export const RuntimeConfigKey = {
   GEO_PARTITIONING_UI_FEATURE_FLAG: 'yb.universe.geo_partitioning_enabled',
   ENABLE_PA_COLLECTOR: 'yb.ui.feature_flags.enable_pa_collector',
   ENABLE_PA_ONLINE_MODE: 'yb.ui.feature_flags.enable_pa_online_mode',
+  // UNIVERSE_OVERVIEW_REDESIGN: 'yb.ui.feature_flags.universe_overview_redesign',
+  UNIVERSE_OVERVIEW_REDESIGN: 'yb.ui.feature_flags.enable_new_universe_experience',
   AWS_COOLDOWN_HOURS: 'yb.aws.disk_resize_cooldown_hours',
   BLOCK_K8_OPERATOR: 'yb.kubernetes.operator.block_api_operator_owned_resources',
   BATCH_ROLLING_UPGRADE_FEATURE_FLAG: 'yb.task.upgrade.batch_roll_enabled',

@@ -1,0 +1,14 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="DB nodes health check" clip-path="url(#clip0_0_96)">
+<path id="Vector" d="M20 40C31.0457 40 40 31.0457 40 20C40 8.9543 31.0457 0 20 0C8.9543 0 0 8.9543 0 20C0 31.0457 8.9543 40 20 40Z" fill="#EEF1F4"/>
+<g id="Group">
+<path id="Vector_2" d="M20 28.8542C20 28.8542 12.1875 24.0625 12.1875 18.2292C12.2225 17.3379 12.5227 16.4774 13.0498 15.7578C13.5769 15.0383 14.3068 14.4925 15.146 14.1904C15.9853 13.8883 16.8956 13.8436 17.7603 14.0621C18.6251 14.2805 19.405 14.7522 20 15.4167C20.595 14.7522 21.3749 14.2805 22.2397 14.0621C23.1044 13.8436 24.0147 13.8883 24.854 14.1904C25.6932 14.4925 26.4231 15.0383 26.9502 15.7578C27.4773 16.4774 27.7775 17.3379 27.8125 18.2292C27.8125 24.0625 20 28.8542 20 28.8542Z" stroke-width="1.5625" stroke-linecap="round" stroke-linejoin="round" stroke="#6D7C88"/>
+<path id="Vector_3" d="M14.7917 21.0417H25.2083" stroke-width="1.5625" stroke-linecap="round" stroke-linejoin="round" stroke="#6D7C88"/>
+</g>
+</g>
+<defs>
+<clipPath id="clip0_0_96">
+<rect width="40" height="40" fill="white"/>
+</clipPath>
+</defs>
+</svg>
