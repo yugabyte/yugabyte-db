@@ -209,6 +209,74 @@ YbValidateConfigFile(const char *config_file)
 }
 
 /*
+ * The values that ysql_pg.conf gives the password policy settings, saved each
+ * time this process loads the file.  A session whose login role has its own
+ * setting (ALTER ROLE ... SET) keeps no copy of the file's value, and
+ * yb_role_setting() needs it for another role that has no setting of its own.
+ */
+static struct
+{
+	const char *name;
+	int			value;
+}			yb_config_file_values[] = {
+	{"yb_password_validity", 0},
+	{"yb_password_reuse_history", 0},
+	{"yb_password_reuse_interval", 0},
+};
+
+/*
+ * Save the values that the loaded config file gives the settings in
+ * yb_config_file_values: the file's entry for each, or the default if the file
+ * does not set it.  An invalid entry keeps the old value, as it does for the
+ * setting itself.
+ */
+static void
+YbSaveConfigFileValues(ConfigVariable *head)
+{
+	int			i;
+
+	for (i = 0; i < lengthof(yb_config_file_values); i++)
+	{
+		const char *name = yb_config_file_values[i].name;
+		int		   *value = &yb_config_file_values[i].value;
+		struct config_generic *record = find_option(name, false, false, ERROR);
+		ConfigVariable *entry = NULL;
+		ConfigVariable *item;
+
+		/* Duplicate entries are ignored except for the last one. */
+		for (item = head; item; item = item->next)
+		{
+			if (!item->ignore && guc_name_compare(item->name, name) == 0)
+				entry = item;
+		}
+
+		if (entry == NULL)
+			*value = ((struct config_int *) record)->boot_val;
+		else if (entry->applied)
+			(void) parse_int(entry->value, value, record->flags, NULL);
+	}
+}
+
+/*
+ * Given the name of a password policy setting, return its value in
+ * ysql_pg.conf as of the last time this process loaded the file, or its
+ * default if the file does not set it.
+ */
+int
+YbGetConfigFileIntValue(const char *name)
+{
+	int			i;
+
+	for (i = 0; i < lengthof(yb_config_file_values); i++)
+	{
+		if (guc_name_compare(yb_config_file_values[i].name, name) == 0)
+			return yb_config_file_values[i].value;
+	}
+	elog(ERROR, "no saved configuration file value for parameter \"%s\"", name);
+	return 0;					/* keep compiler quiet */
+}
+
+/*
  * This function handles both actual config file (re)loads and execution of
  * show_all_file_settings() (i.e., the pg_file_settings view).  In the latter
  * case we don't apply any of the settings, but we make all the usual validity
@@ -563,6 +631,10 @@ ProcessConfigFileInternal(const char *yb_config_file, GucContext context,
 	/* Remember when we last successfully loaded the config file. */
 	if (applySettings)
 		PgReloadTime = GetCurrentTimestamp();
+
+	/* YB: save the values that yb_role_setting() needs from the file */
+	if (applySettings)
+		YbSaveConfigFileValues(head);
 
 bail_out:
 	if (error && applySettings)

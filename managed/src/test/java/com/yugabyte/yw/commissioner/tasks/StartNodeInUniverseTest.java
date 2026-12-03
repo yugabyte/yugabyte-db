@@ -43,6 +43,7 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Arrays;
 import java.util.Collections;
@@ -586,6 +587,103 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
         isMasterStart ? WITH_MASTER_UNDER_REPLICATED.size() : START_NODE_TASK_SEQUENCE.size(),
         subTasksByPosition.size());
     assertStartNodeSequence(subTasksByPosition, isMasterStart);
+  }
+
+  @Test
+  @Parameters({"true", "false"})
+  public void testStartNodeWithUnderReplicatedMaster_WithPartitions(boolean inDefaultPartition) {
+    Universe universe = setUpPartitionedUniverse(inDefaultPartition);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    verify(mockNodeManager, times(inDefaultPartition ? 2 : 1)).nodeCommand(any(), any());
+    Map<Integer, List<TaskInfo>> subTasksByPosition =
+        taskInfo.getSubTasks().stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
+    assertEquals(
+        inDefaultPartition ? WITH_MASTER_UNDER_REPLICATED.size() : START_NODE_TASK_SEQUENCE.size(),
+        subTasksByPosition.size());
+    assertStartNodeSequence(subTasksByPosition, inDefaultPartition);
+  }
+
+  // The KMS check follows the partition rule for where a master can start.
+  @Test
+  @Parameters({"true", "false"})
+  public void testStartNodeKmsCheckWithPartitions(boolean inDefaultPartition) {
+    Universe universe = setUpPartitionedUniverse(inDefaultPartition);
+    setUpUniverseKeyInKms(universe.getUniverseUUID(), false /* kmsWorks */);
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    if (inDefaultPartition) {
+      assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+      assertKmsCheckFailed(taskInfo);
+    } else {
+      assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+      assertTrue(
+          taskInfo.getSubTasks().stream()
+              .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    }
+  }
+
+  // host-n1 is in the default partition's zone or in another partition's zone. Masters are
+  // under replicated, with one master on host-n2.
+  private Universe setUpPartitionedUniverse(boolean inDefaultPartition) {
+    AvailabilityZone defaultAz = AvailabilityZone.getByCode(defaultProvider, "az-1");
+    Region otherRegion = Region.create(defaultProvider, "region-2", "Region 2", "yb-image-1");
+    AvailabilityZone otherAz =
+        AvailabilityZone.createOrThrow(otherRegion, "az-2", "AZ 2", "subnet-2");
+    AvailabilityZone nodeAz = inDefaultPartition ? defaultAz : otherAz;
+
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+              NodeDetails node = u.getNode("host-n1");
+              node.azUuid = nodeAz.getUuid();
+              node.cloudInfo.az = nodeAz.getCode();
+              node.cloudInfo.region = nodeAz.getRegion().getCode();
+              Cluster cluster = u.getUniverseDetails().getPrimaryCluster();
+              cluster.setPartitions(
+                  ImmutableList.of(
+                      createPartition("Default", true, region, defaultAz),
+                      createPartition("Other", false, otherRegion, otherAz)));
+            });
+    // Set one master atleast for master addresses to be populated.
+    universe = setMasters(universe, "host-n2");
+    setExpectedMasters(universe, "host-n1", "host-n2");
+    return universe;
+  }
+
+  private UniverseDefinitionTaskParams.PartitionInfo createPartition(
+      String name, boolean isDefault, Region partitionRegion, AvailabilityZone az) {
+    PlacementInfo.PlacementAZ placementAZ = new PlacementInfo.PlacementAZ();
+    placementAZ.uuid = az.getUuid();
+    placementAZ.name = az.getName();
+    placementAZ.replicationFactor = 1;
+    placementAZ.numNodesInAZ = 1;
+    PlacementInfo.PlacementRegion placementRegion = new PlacementInfo.PlacementRegion();
+    placementRegion.uuid = partitionRegion.getUuid();
+    placementRegion.code = partitionRegion.getCode();
+    placementRegion.name = partitionRegion.getName();
+    placementRegion.azList.add(placementAZ);
+    PlacementInfo.PlacementCloud placementCloud = new PlacementInfo.PlacementCloud();
+    placementCloud.uuid = defaultProvider.getUuid();
+    placementCloud.code = defaultProvider.getCode();
+    placementCloud.regionList.add(placementRegion);
+    PlacementInfo placementInfo = new PlacementInfo();
+    placementInfo.cloudList.add(placementCloud);
+
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName(name);
+    partition.setDefaultPartition(isDefault);
+    partition.setReplicationFactor(1);
+    partition.setPlacement(placementInfo);
+    return partition;
   }
 
   private void setExpectedMasters(Universe universe, String... names) {
