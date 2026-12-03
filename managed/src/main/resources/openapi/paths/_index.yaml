@@ -3359,7 +3359,7 @@
   post:
     operationId: editGFlags
     summary: Edit GFlags
-    description: 'Queues a task to edit GFlags of a universe. The input set of GFlags will replace any existing GFlags in the universe. Refer [YB-Master configuration flags](https://docs.yugabyte.com/preview/reference/configuration/yb-master/#configuration-flags) and [YB-TServer configuration flags](https://docs.yugabyte.com/preview/reference/configuration/yb-tserver/#configuration-flags).'
+    description: 'Queues a task to edit GFlags on a universe. Only clusters listed in universe_gflags are updated. For each listed cluster you can change master, tserver, and gflag_groups independently. If a field is missing from the request, its stored value is unchanged. If a map or list is sent, it replaces the stored value. An empty map or list clears that field. Master and tserver can also be set per availability zone in az_gflags. If az_gflags is omitted, all per-zone overrides stay as they are. If az_gflags is present, only the zones listed there are updated, and within each zone only master or tserver fields sent in the request are changed. Refer [YB-Master configuration flags](https://docs.yugabyte.com/preview/reference/configuration/yb-master/#configuration-flags) and [YB-TServer configuration flags](https://docs.yugabyte.com/preview/reference/configuration/yb-tserver/#configuration-flags).'
     tags:
       - Universe
     requestBody:
