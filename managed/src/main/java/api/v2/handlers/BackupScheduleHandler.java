@@ -36,9 +36,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.helpers.CommonUtils;
-import com.yugabyte.yw.models.helpers.TaskType;
 import io.ebean.DB;
-import io.ebean.DuplicateKeyException;
 import io.ebean.ExpressionList;
 import io.ebean.PagedList;
 import io.ebean.SqlRow;
@@ -56,12 +54,14 @@ import play.libs.Json;
 /**
  * v2 backup schedules: the v1 schedules whose task is a backup.
  *
- * <p>Create runs on the request only the checks that need no storage or universe RPC, saves the
- * schedule in state Creating and returns the v1 CreateBackupSchedule task, which checks the storage
- * and makes the schedule Active. When the create fails, the task removes the schedule so the name
- * is free for a retry. Status codes, unlike v1: 400 for an invalid spec, 404 for a missing universe
- * or storage config, and 409 with a code for a name conflict (also when the DB unique constraint
- * catches a concurrent create) or a storage config that isn't Active.
+ * <p>Create runs on the request only the checks that need no storage or universe RPC, picks the
+ * schedule's UUID and returns the v1 CreateBackupSchedule task. As in v1, the task creates the
+ * schedule only once it holds the universe lock, checks the storage and makes the schedule Active.
+ * When the create fails, no schedule is left, so the name is free for a retry, except when a
+ * point-in-time-restore create fails after its history retention subtasks may have run: then the
+ * schedule is kept in Error, so that deleting it restores the retention. Status codes, unlike v1:
+ * 400 for an invalid spec, 404 for a missing universe or storage config, and 409 with a code for a
+ * name conflict or a storage config that isn't Active.
  */
 @Singleton
 public class BackupScheduleHandler {
@@ -116,28 +116,8 @@ public class BackupScheduleHandler {
               throw nameConflict(existing);
             });
 
-    Schedule schedule;
-    try {
-      schedule =
-          Schedule.create(
-              cUUID,
-              universe.getUniverseUUID(),
-              params,
-              TaskType.CreateBackup,
-              params.schedulingFrequency,
-              params.cronExpression,
-              params.useLocalTimezone,
-              params.frequencyTimeUnit,
-              params.scheduleName,
-              Schedule.State.Creating);
-    } catch (DuplicateKeyException e) {
-      // A concurrent request created a schedule with the same name after the check above.
-      throw Schedule.maybeGetScheduleByUniverseWithName(
-              params.scheduleName, universe.getUniverseUUID(), cUUID)
-          .map(BackupScheduleHandler::nameConflict)
-          .orElseThrow(() -> e);
-    }
-
+    // The task creates the schedule with this UUID once it holds the universe lock.
+    UUID scheduleUUID = UUID.randomUUID();
     BackupScheduleTaskParams taskParams =
         Json.mapper().convertValue(universe.getUniverseDetails(), BackupScheduleTaskParams.class);
     taskParams.setUniverseUUID(universe.getUniverseUUID());
@@ -145,17 +125,11 @@ public class BackupScheduleHandler {
     taskParams.creatingUser = CommonUtils.getUserFromContext();
     taskParams.setCustomerUUID(cUUID);
     taskParams.setScheduleParams(params);
-    taskParams.createdScheduleUUID = schedule.getScheduleUUID();
+    taskParams.newScheduleUUID = scheduleUUID;
     taskParams.validateStorageConfigInTask = true;
-    UUID taskUUID;
-    try {
-      taskUUID = scheduleTaskHelper.createCreateScheduledBackupTask(taskParams, customer, universe);
-    } catch (RuntimeException e) {
-      // No task will set it up.
-      BackupScheduleTaskParams.removeCreatingSchedule(cUUID, schedule.getScheduleUUID());
-      throw e;
-    }
-    return new YBATask().taskUuid(taskUUID).resourceUuid(schedule.getScheduleUUID());
+    UUID taskUUID =
+        scheduleTaskHelper.createCreateScheduledBackupTask(taskParams, customer, universe);
+    return new YBATask().taskUuid(taskUUID).resourceUuid(scheduleUUID);
   }
 
   /** The spec checks the v1 params can't express. */

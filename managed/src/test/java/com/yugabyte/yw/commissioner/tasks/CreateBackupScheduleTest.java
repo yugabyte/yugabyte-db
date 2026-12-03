@@ -72,16 +72,16 @@ public class CreateBackupScheduleTest extends CommissionerBaseTest {
     return submitTask(scheduleParams, null);
   }
 
-  /** {@code createdScheduleUUID}: the schedule a v2 create saved, or null for v1. */
-  private TaskInfo submitTask(BackupRequestParams scheduleParams, UUID createdScheduleUUID) {
+  /** {@code newScheduleUUID}: the UUID a v2 create picked for the schedule, or null for v1. */
+  private TaskInfo submitTask(BackupRequestParams scheduleParams, UUID newScheduleUUID) {
     try {
       BackupScheduleTaskParams params =
           UniverseControllerRequestBinder.deepCopy(
               defaultUniverse.getUniverseDetails(), BackupScheduleTaskParams.class);
       params.scheduleParams = scheduleParams;
       params.customerUUID = defaultCustomer.getUuid();
-      if (createdScheduleUUID != null) {
-        params.createdScheduleUUID = createdScheduleUUID;
+      if (newScheduleUUID != null) {
+        params.newScheduleUUID = newScheduleUUID;
         params.validateStorageConfigInTask = true;
       }
       UUID taskUUID = commissioner.submit(TaskType.CreateBackupSchedule, params);
@@ -191,28 +191,15 @@ public class CreateBackupScheduleTest extends CommissionerBaseTest {
   }
 
   @Test
-  public void testV2CreateWhoseStorageCheckFailsRemovesTheSchedule() {
+  public void testV2CreateWhoseStorageCheckFailsLeavesNoSchedule() {
     BackupRequestParams params =
         createScheduleBackupParams(DAY, TimeUnit.DAYS, 0L, null, null, false, "v2-schedule");
-    params.customerUUID = defaultCustomer.getUuid();
-    // As the v2 create saves it.
-    Schedule schedule =
-        Schedule.create(
-            defaultCustomer.getUuid(),
-            defaultUniverse.getUniverseUUID(),
-            params,
-            TaskType.CreateBackup,
-            params.schedulingFrequency,
-            null,
-            true /* useLocalTimezone */,
-            params.frequencyTimeUnit,
-            params.scheduleName,
-            Schedule.State.Creating);
+    UUID scheduleUUID = UUID.randomUUID();
     doThrow(new PlatformServiceException(BAD_REQUEST, "The bucket can't be reached"))
         .when(mockBackupHelper)
         .validateStorageConfig(any());
 
-    TaskInfo taskInfo = submitTask(params, schedule.getScheduleUUID());
+    TaskInfo taskInfo = submitTask(params, scheduleUUID);
 
     assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
     // The caller learns why from the task: its failed precheck subtask.
@@ -226,8 +213,12 @@ public class CreateBackupScheduleTest extends CommissionerBaseTest {
             .orElseThrow();
     assertEquals(TaskInfo.State.Failure, precheck.getTaskState());
     assertTrue(precheck.getErrorMessage(), precheck.getErrorMessage().contains("can't be reached"));
-    // And the name is free for a retry.
-    assertFalse(Schedule.maybeGet(schedule.getScheduleUUID()).isPresent());
+    // No schedule is left, so the name is free for a retry.
+    assertFalse(Schedule.maybeGet(scheduleUUID).isPresent());
+    assertFalse(
+        Schedule.maybeGetScheduleByUniverseWithName(
+                "v2-schedule", defaultUniverse.getUniverseUUID(), defaultCustomer.getUuid())
+            .isPresent());
     // The universe isn't left locked.
     assertFalse(
         Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
@@ -235,36 +226,20 @@ public class CreateBackupScheduleTest extends CommissionerBaseTest {
             .updateInProgress);
   }
 
-  /** A point-in-time-restore schedule as the v2 create saves it. */
-  private Schedule savePitSchedule(BackupRequestParams params) {
-    params.customerUUID = defaultCustomer.getUuid();
-    return Schedule.create(
-        defaultCustomer.getUuid(),
-        defaultUniverse.getUniverseUUID(),
-        params,
-        TaskType.CreateBackup,
-        params.schedulingFrequency,
-        null,
-        true /* useLocalTimezone */,
-        params.frequencyTimeUnit,
-        params.scheduleName,
-        Schedule.State.Creating);
-  }
-
   @Test
-  public void testV2PitCreateWhoseStorageCheckFailsRemovesTheSchedule() {
+  public void testV2PitCreateWhoseStorageCheckFailsLeavesNoSchedule() {
     BackupRequestParams params =
         createScheduleBackupParams(DAY, TimeUnit.DAYS, 0L, null, null, true, "v2-pit");
-    Schedule schedule = savePitSchedule(params);
+    UUID scheduleUUID = UUID.randomUUID();
     doThrow(new PlatformServiceException(BAD_REQUEST, "The bucket can't be reached"))
         .when(mockBackupHelper)
         .validateStorageConfig(any());
 
-    TaskInfo taskInfo = submitTask(params, schedule.getScheduleUUID());
+    TaskInfo taskInfo = submitTask(params, scheduleUUID);
 
     assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
-    // The history retention wasn't touched, so the schedule is removed.
-    assertFalse(Schedule.maybeGet(schedule.getScheduleUUID()).isPresent());
+    // The history retention wasn't touched, so no schedule is left.
+    assertFalse(Schedule.maybeGet(scheduleUUID).isPresent());
   }
 
   @Test
@@ -273,12 +248,12 @@ public class CreateBackupScheduleTest extends CommissionerBaseTest {
     RuntimeConfigEntry.upsertGlobal("yb.task.verify_cluster_state", "false");
     BackupRequestParams params =
         createScheduleBackupParams(DAY, TimeUnit.DAYS, 0L, null, null, true, "v2-pit");
-    Schedule schedule = savePitSchedule(params);
+    UUID scheduleUUID = UUID.randomUUID();
     // The tserver conf file update of the history retention fails.
     when(mockNodeManager.nodeCommand(any(), any()))
         .thenThrow(new RuntimeException("Can't update the conf file"));
 
-    TaskInfo taskInfo = submitTask(params, schedule.getScheduleUUID());
+    TaskInfo taskInfo = submitTask(params, scheduleUUID);
 
     assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
     assertTrue(
@@ -287,8 +262,7 @@ public class CreateBackupScheduleTest extends CommissionerBaseTest {
     // Kept, so that deleting it restores the retention.
     assertEquals(
         Schedule.State.Error,
-        Schedule.getOrBadRequest(defaultCustomer.getUuid(), schedule.getScheduleUUID())
-            .getStatus());
+        Schedule.getOrBadRequest(defaultCustomer.getUuid(), scheduleUUID).getStatus());
     assertFalse(
         Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
             .getUniverseDetails()
@@ -300,29 +274,53 @@ public class CreateBackupScheduleTest extends CommissionerBaseTest {
   }
 
   @Test
-  public void testV2CreateWhoseSubmitCheckFailsRemovesTheSchedule() {
+  public void testV2CreateWhoseSubmitCheckFailsLeavesNoSchedule() {
     // No frequency time unit: the check when the task is submitted fails.
     BackupRequestParams params =
         createScheduleBackupParams(DAY, null, 0L, null, null, false, "v2-schedule");
-    params.customerUUID = defaultCustomer.getUuid();
-    Schedule schedule =
-        Schedule.create(
-            defaultCustomer.getUuid(),
-            defaultUniverse.getUniverseUUID(),
-            params,
-            TaskType.CreateBackup,
-            params.schedulingFrequency,
-            null,
-            true /* useLocalTimezone */,
-            TimeUnit.DAYS,
-            params.scheduleName,
-            Schedule.State.Creating);
+    UUID scheduleUUID = UUID.randomUUID();
 
     PlatformServiceException ex =
-        assertThrows(
-            PlatformServiceException.class, () -> submitTask(params, schedule.getScheduleUUID()));
+        assertThrows(PlatformServiceException.class, () -> submitTask(params, scheduleUUID));
 
     assertEquals("Frequency time unit cannot be null", ex.getMessage());
-    assertFalse(Schedule.maybeGet(schedule.getScheduleUUID()).isPresent());
+    assertFalse(Schedule.maybeGet(scheduleUUID).isPresent());
+  }
+
+  @Test
+  public void testV2CreateMakesTheScheduleWithItsUuid() {
+    BackupRequestParams params =
+        createScheduleBackupParams(DAY, TimeUnit.DAYS, 0L, null, null, false, "v2-schedule");
+    UUID scheduleUUID = UUID.randomUUID();
+
+    TaskInfo taskInfo = submitTask(params, scheduleUUID);
+
+    assertEquals(taskInfo.getErrorMessage(), TaskInfo.State.Success, taskInfo.getTaskState());
+    Schedule schedule = Schedule.getOrBadRequest(defaultCustomer.getUuid(), scheduleUUID);
+    assertEquals(Schedule.State.Active, schedule.getStatus());
+    assertEquals("v2-schedule", schedule.getScheduleName());
+  }
+
+  @Test
+  public void testV2CreateWhoseNameWasTakenAfterTheRequestFails() {
+    BackupRequestParams params =
+        createScheduleBackupParams(DAY, TimeUnit.DAYS, 0L, null, null, false, "v2-schedule");
+    Schedule.create(
+        defaultCustomer.getUuid(),
+        defaultUniverse.getUniverseUUID(),
+        params,
+        TaskType.CreateBackup,
+        params.schedulingFrequency,
+        null,
+        true /* useLocalTimezone */,
+        params.frequencyTimeUnit,
+        params.scheduleName);
+    UUID scheduleUUID = UUID.randomUUID();
+
+    PlatformServiceException ex =
+        assertThrows(PlatformServiceException.class, () -> submitTask(params, scheduleUUID));
+
+    assertTrue(ex.getMessage(), ex.getMessage().contains("created after this request"));
+    assertFalse(Schedule.maybeGet(scheduleUUID).isPresent());
   }
 }

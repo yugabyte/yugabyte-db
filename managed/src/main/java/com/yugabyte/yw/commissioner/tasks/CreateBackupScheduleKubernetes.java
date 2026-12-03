@@ -72,6 +72,6 @@ public class CreateBackupScheduleKubernetes extends BackupScheduleBaseKubernetes
         taskParams().scheduleParams,
         taskParams().customerUUID,
         ybcManager.getStableYbcVersion(),
-        taskParams().createdScheduleUUID);
+        taskParams());
   }
 }

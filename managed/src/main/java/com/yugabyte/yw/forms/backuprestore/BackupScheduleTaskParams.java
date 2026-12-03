@@ -16,7 +16,10 @@ import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.TaskType;
+import io.ebean.DuplicateKeyException;
 import io.ebean.Model;
+import java.util.Optional;
 import java.util.UUID;
 import javax.annotation.Nullable;
 import lombok.Getter;
@@ -35,10 +38,11 @@ public class BackupScheduleTaskParams extends UpgradeTaskParams {
   public BackupRequestParams scheduleParams;
 
   /**
-   * Create only: the schedule the request already saved in state Creating (the v2 create), which
-   * the task sets up instead of creating one. Null for v1, where the task creates the schedule.
+   * Create only (the v2 create): the UUID the request picked for the schedule, which the task
+   * creates with it once it holds the universe lock. Null for v1, where the task picks one. Never
+   * taken from a v1 request body; see {@link #clearV2CreateParams}.
    */
-  public UUID createdScheduleUUID;
+  public UUID newScheduleUUID;
 
   /**
    * Create only: check the storage config from YBA in a precheck subtask rather than when the task
@@ -87,57 +91,82 @@ public class BackupScheduleTaskParams extends UpgradeTaskParams {
 
   /**
    * The create task's checks when it is submitted, shared by CreateBackupSchedule and its
-   * Kubernetes variant. {@code universe} is needed only on the first try. When the request already
-   * saved the schedule, a failed check removes it (see {@link #removeCreatingSchedule}): a check
-   * that fails when a queued task starts would otherwise leave it in Creating.
+   * Kubernetes variant. {@code universe} is needed only on the first try.
    */
   public void validateCreate(
       boolean isFirstTry,
       @Nullable Universe universe,
       BackupHelper backupHelper,
       CustomerConfigService customerConfigService) {
+    if (newScheduleUUID == null) {
+      scheduleParams.validateExistingSchedule(customerUUID, isFirstTry);
+    } else {
+      checkNameFree();
+    }
+    if (isFirstTry) {
+      scheduleParams.validateScheduleParams(backupHelper, universe);
+      boolean useStorageConfig =
+          !validateStorageConfigInTask
+              && !backupHelper.isSkipConfigBasedPreflightValidation(universe);
+      scheduleParams.validateStorageConfigOnCreate(
+          customerConfigService, backupHelper, useStorageConfig /* useConfig */, customerUUID);
+    }
+  }
+
+  /** v2 create: no schedule other than {@link #newScheduleUUID} may have the name. */
+  private void checkNameFree() {
+    Schedule.maybeGetScheduleByUniverseWithName(
+            scheduleParams.scheduleName, scheduleParams.getUniverseUUID(), customerUUID)
+        .filter(existing -> !existing.getScheduleUUID().equals(newScheduleUUID))
+        .ifPresent(
+            existing -> {
+              throw new PlatformServiceException(
+                  BAD_REQUEST,
+                  String.format(
+                      "A backup schedule named %s was created after this request; choose another"
+                          + " name",
+                      existing.getScheduleName()));
+            });
+  }
+
+  /**
+   * v2 create, run by the task once it holds the universe lock: creates the schedule in Creating
+   * with {@link #newScheduleUUID}, or returns it when a retry of the task already created it. Not
+   * named get...: the task params are serialized as a bean, which would call it.
+   */
+  public Schedule findOrCreateNewSchedule() {
+    Optional<Schedule> existing = Schedule.maybeGet(customerUUID, newScheduleUUID);
+    if (existing.isPresent()) {
+      return existing.get();
+    }
+    checkNameFree();
+    // Saved as the schedule's task params, which each scheduled backup runs with.
+    scheduleParams.customerUUID = customerUUID;
     try {
-      if (createdScheduleUUID == null) {
-        scheduleParams.validateExistingSchedule(customerUUID, isFirstTry);
-      } else {
-        if (!Schedule.maybeGet(customerUUID, createdScheduleUUID).isPresent()) {
-          // A failed try removed it.
-          throw new PlatformServiceException(
-              BAD_REQUEST,
-              "The backup schedule was removed when its create failed; create it again");
-        }
-        // The request's own schedule has the name; another one with it is a conflict.
-        Schedule.maybeGetScheduleByUniverseWithName(
-                scheduleParams.scheduleName, scheduleParams.getUniverseUUID(), customerUUID)
-            .filter(existing -> !existing.getScheduleUUID().equals(createdScheduleUUID))
-            .ifPresent(
-                existing -> {
-                  throw new PlatformServiceException(
-                      BAD_REQUEST,
-                      String.format(
-                          "Schedule with same name %s already exists", existing.getScheduleName()));
-                });
-      }
-      if (isFirstTry) {
-        scheduleParams.validateScheduleParams(backupHelper, universe);
-        boolean useStorageConfig =
-            !validateStorageConfigInTask
-                && !backupHelper.isSkipConfigBasedPreflightValidation(universe);
-        scheduleParams.validateStorageConfigOnCreate(
-            customerConfigService, backupHelper, useStorageConfig /* useConfig */, customerUUID);
-      }
-    } catch (RuntimeException e) {
-      if (createdScheduleUUID != null) {
-        removeCreatingSchedule(customerUUID, createdScheduleUUID);
-      }
+      return Schedule.create(
+          newScheduleUUID,
+          customerUUID,
+          scheduleParams.getUniverseUUID(),
+          scheduleParams,
+          TaskType.CreateBackup,
+          scheduleParams.schedulingFrequency,
+          scheduleParams.cronExpression,
+          scheduleParams.useLocalTimezone,
+          scheduleParams.frequencyTimeUnit,
+          scheduleParams.scheduleName,
+          Schedule.State.Creating);
+    } catch (DuplicateKeyException e) {
+      // Another create took the name between the check above and the insert.
+      checkNameFree();
       throw e;
     }
   }
 
   /**
-   * Removes a schedule the v2 create saved, when its create fails before the schedule is Active, so
-   * that its name is free for a retry. The failed task says why. Only a schedule still in Creating
-   * is removed. Never throws: the caller rethrows the create's own error.
+   * Removes a schedule the v2 create task created, when the create fails before the schedule is
+   * Active, so that its name is free for a retry. The failed task says why. Only a schedule still
+   * in Creating is removed. If it can't be removed, it is marked Error, so that it doesn't show as
+   * CREATING for good. Never throws: the caller rethrows the create's own error.
    */
   public static void removeCreatingSchedule(UUID customerUUID, UUID scheduleUUID) {
     try {
@@ -151,7 +180,21 @@ public class BackupScheduleTaskParams extends UpgradeTaskParams {
               });
     } catch (RuntimeException e) {
       log.error("Could not remove backup schedule {} whose create failed", scheduleUUID, e);
+      try {
+        Schedule.updateStatusAndSave(customerUUID, scheduleUUID, Schedule.State.Error);
+      } catch (RuntimeException e2) {
+        log.error("Could not mark backup schedule {} Error either", scheduleUUID, e2);
+      }
     }
+  }
+
+  /**
+   * Clears the params only the v2 create sets, for task params bound from a v1 request body, which
+   * could otherwise set them.
+   */
+  public void clearV2CreateParams() {
+    newScheduleUUID = null;
+    validateStorageConfigInTask = false;
   }
 
   public static class Converter extends BaseConverter<BackupScheduleTaskParams> {}

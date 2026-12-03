@@ -332,22 +332,25 @@ paths:
         configuration exist, that the configuration is ACTIVE and that the name is
         free among the
 
-        universe''s schedules. It saves the schedule in state CREATING, so get and
-        list show it at
+        universe''s schedules. As in v1, the task creates the schedule, in state CREATING,
+        once it
 
-        once. The task checks that the configuration''s storage can be used, from
-        YBA unless
+        holds the universe lock; until then, get answers 404 for resource_uuid, so
+        follow the task.
 
-        yb.backup.skip_config_based_preflight_validation is set for the universe,
-        and from the
+        The task checks the name again, then that the configuration''s storage can
+        be used, from YBA
 
-        universe for YB-Controller backups. It upgrades YB-Controller on the universe
+        unless yb.backup.skip_config_based_preflight_validation is set for the universe,
+        and from
+
+        the universe for YB-Controller backups. It upgrades YB-Controller on the universe
         when it is
 
         older than YBA''s, and for point_in_time_restore sets the history retention
         the backups need.
 
-        It then makes the schedule ACTIVE. If the task fails, the schedule is removed,
+        It then makes the schedule ACTIVE. If the task fails, no schedule is left,
         so the name is
 
         free for a retry; the failed task''s error says why. If YBA restarts while

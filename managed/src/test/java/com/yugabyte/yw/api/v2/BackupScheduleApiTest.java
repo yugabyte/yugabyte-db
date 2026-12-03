@@ -297,7 +297,7 @@ public class BackupScheduleApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void createSavesTheScheduleAndSubmitsTheTask() throws ApiException {
+  public void createSubmitsTheTaskWithTheScheduleUuid() throws ApiException {
     UUID tableUUID = UUID.randomUUID();
     BackupScheduleSpec spec =
         createSpec("daily")
@@ -311,20 +311,22 @@ public class BackupScheduleApiTest extends FakeDBApplication {
 
     YBATask task = backupScheduleApi.createBackupSchedule(customer.getUuid(), spec, null);
 
-    // The schedule shows at once, in CREATING, with the spec it was created with.
-    BackupSchedule got =
-        backupScheduleApi.getBackupSchedule(customer.getUuid(), task.getResourceUuid());
-    assertEquals(BackupScheduleState.BackupScheduleCreating, got.getInfo().getState());
-    // Unset options come back with v1's defaults.
-    assertEquals(
-        spec.sse(false).tableByTableBackup(false).pointInTimeRestore(false).useRoles(false),
-        got.getSpec());
+    // The task creates the schedule once it holds the universe lock; until then there is none.
+    ApiException notYet =
+        assertThrows(
+            ApiException.class,
+            () -> backupScheduleApi.getBackupSchedule(customer.getUuid(), task.getResourceUuid()));
+    assertEquals(404, notYet.getCode());
     // The incremental interval is checked against the full backups' one, in milliseconds.
     verify(mockBackupHelper)
         .validateIncrementalScheduleFrequency(eq(2 * HOUR), eq(DAY), any(Universe.class));
 
     BackupScheduleTaskParams params = submittedCreate(1);
-    assertEquals(task.getResourceUuid(), params.createdScheduleUUID);
+    assertEquals(task.getResourceUuid(), params.newScheduleUUID);
+    assertEquals("daily", params.scheduleParams.scheduleName);
+    assertEquals(TableType.YQL_TABLE_TYPE, params.scheduleParams.backupType);
+    assertEquals(5, params.scheduleParams.minNumBackupsToRetain);
+    assertTrue(params.scheduleParams.useTablespaces);
     assertTrue(params.validateStorageConfigInTask);
     assertEquals(customer.getUuid(), params.getCustomerUUID());
     assertEquals(universe.getUniverseUUID(), params.getUniverseUUID());
@@ -349,18 +351,27 @@ public class BackupScheduleApiTest extends FakeDBApplication {
                         .cronExpression("0 2 * * *")
                         .useLocalTimezone(false)));
 
-    YBATask task = backupScheduleApi.createBackupSchedule(customer.getUuid(), spec, null);
+    backupScheduleApi.createBackupSchedule(customer.getUuid(), spec, null);
 
-    Schedule schedule = Schedule.getOrBadRequest(customer.getUuid(), task.getResourceUuid());
-    assertEquals("0 2 * * *", schedule.getCronExpression());
-    assertFalse(schedule.isUseLocalTimezone());
-    assertEquals(0, submittedCreate(1).scheduleParams.schedulingFrequency);
+    BackupScheduleTaskParams params = submittedCreate(1);
+    assertEquals("0 2 * * *", params.scheduleParams.cronExpression);
+    assertFalse(params.scheduleParams.useLocalTimezone);
+    assertEquals(0, params.scheduleParams.schedulingFrequency);
   }
 
   @Test
-  public void createNameConflict() throws ApiException {
-    YBATask first =
-        backupScheduleApi.createBackupSchedule(customer.getUuid(), createSpec("x"), null);
+  public void createNameConflict() {
+    Schedule existing =
+        Schedule.create(
+            customer.getUuid(),
+            universe.getUniverseUUID(),
+            new BackupRequestParams(),
+            TaskType.CreateBackup,
+            DAY,
+            null,
+            true,
+            TimeUnit.DAYS,
+            "x");
 
     ApiException e =
         assertThrows(
@@ -369,9 +380,10 @@ public class BackupScheduleApiTest extends FakeDBApplication {
                 backupScheduleApi.createBackupSchedule(customer.getUuid(), createSpec("x"), null));
     assertEquals(409, e.getCode());
     assertEquals(BackupScheduleHandler.NAME_CONFLICT, error(e).get("code").asText());
-    assertEquals(first.getResourceUuid().toString(), error(e).get("backup_schedule_uuid").asText());
-    assertEquals("CREATING", error(e).get("backup_schedule_state").asText());
-    submittedCreate(1);
+    assertEquals(
+        existing.getScheduleUUID().toString(), error(e).get("backup_schedule_uuid").asText());
+    assertEquals("ACTIVE", error(e).get("backup_schedule_state").asText());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any(ITaskParams.class));
   }
 
   @Test
@@ -456,7 +468,7 @@ public class BackupScheduleApiTest extends FakeDBApplication {
   }
 
   @Test
-  public void createRemovesTheScheduleWhenTheSubmitFails() {
+  public void createLeavesNoScheduleWhenTheSubmitFails() {
     when(mockCommissioner.submit(eq(TaskType.CreateBackupSchedule), any(ITaskParams.class)))
         .thenThrow(new PlatformServiceException(400, "Universe is paused"));
 

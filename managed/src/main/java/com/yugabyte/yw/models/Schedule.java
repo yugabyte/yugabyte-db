@@ -600,8 +600,35 @@ public class Schedule extends Model {
       TimeUnit frequencyTimeUnit,
       String scheduleName,
       State status) {
+    return create(
+        UUID.randomUUID(),
+        customerUUID,
+        ownerUUID,
+        params,
+        taskType,
+        frequency,
+        cronExpression,
+        useLocalTimezone,
+        frequencyTimeUnit,
+        scheduleName,
+        status);
+  }
+
+  /** Creates a schedule with the given UUID, which a v2 create picks before its task runs. */
+  public static Schedule create(
+      UUID scheduleUUID,
+      UUID customerUUID,
+      UUID ownerUUID,
+      ITaskParams params,
+      TaskType taskType,
+      long frequency,
+      String cronExpression,
+      boolean useLocalTimezone,
+      TimeUnit frequencyTimeUnit,
+      String scheduleName,
+      State status) {
     Schedule schedule = new Schedule();
-    schedule.setScheduleUUID(UUID.randomUUID());
+    schedule.setScheduleUUID(scheduleUUID);
     schedule.customerUUID = customerUUID;
     schedule.failureCount = 0;
     schedule.taskType = taskType;

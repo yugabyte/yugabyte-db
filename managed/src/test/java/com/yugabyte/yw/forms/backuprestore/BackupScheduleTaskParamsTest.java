@@ -4,6 +4,7 @@ package com.yugabyte.yw.forms.backuprestore;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -56,11 +57,11 @@ public class BackupScheduleTaskParamsTest extends FakeDBApplication {
         state);
   }
 
-  private BackupScheduleTaskParams taskParams(String name, UUID createdScheduleUUID) {
+  private BackupScheduleTaskParams taskParams(String name, UUID newScheduleUUID) {
     BackupScheduleTaskParams params = new BackupScheduleTaskParams();
     params.setCustomerUUID(customer.getUuid());
     params.setScheduleParams(scheduleParams(name));
-    params.createdScheduleUUID = createdScheduleUUID;
+    params.newScheduleUUID = newScheduleUUID;
     return params;
   }
 
@@ -70,42 +71,45 @@ public class BackupScheduleTaskParamsTest extends FakeDBApplication {
   }
 
   @Test
-  public void theRequestsOwnScheduleIsNoConflict() {
-    Schedule created = schedule("daily", Schedule.State.Creating);
-    validateRetry(taskParams("daily", created.getScheduleUUID()));
-    assertEquals(
-        Schedule.State.Creating, Schedule.getOrBadRequest(created.getScheduleUUID()).getStatus());
-  }
-
-  @Test
-  public void anotherScheduleWithTheNameFailsAndRemovesTheRequestsSchedule() {
+  public void aNameTakenAfterTheRequestFailsTheV2Create() {
     schedule("daily", Schedule.State.Active);
-    Schedule created =
-        Schedule.create(
-            customer.getUuid(),
-            UUID.randomUUID(),
-            scheduleParams("daily"),
-            TaskType.CreateBackup,
-            86_400_000L,
-            null,
-            true,
-            TimeUnit.DAYS,
-            "daily",
-            Schedule.State.Creating);
-
-    assertThrows(
-        PlatformServiceException.class,
-        () -> validateRetry(taskParams("daily", created.getScheduleUUID())));
-    assertFalse(Schedule.maybeGet(created.getScheduleUUID()).isPresent());
-  }
-
-  @Test
-  public void aRetryAfterTheScheduleWasRemovedSaysSo() {
     PlatformServiceException e =
         assertThrows(
             PlatformServiceException.class,
             () -> validateRetry(taskParams("daily", UUID.randomUUID())));
-    assertTrue(e.getMessage(), e.getMessage().contains("create it again"));
+    assertTrue(e.getMessage(), e.getMessage().contains("created after this request"));
+  }
+
+  @Test
+  public void theV2CreateMakesTheScheduleWithItsUuidOnce() {
+    UUID uuid = UUID.randomUUID();
+    BackupScheduleTaskParams params = taskParams("daily", uuid);
+    validateRetry(params);
+    Schedule created = params.findOrCreateNewSchedule();
+    assertEquals(uuid, created.getScheduleUUID());
+    assertEquals(Schedule.State.Creating, created.getStatus());
+    // A retry of the task finds it; its own schedule is no name conflict.
+    validateRetry(params);
+    assertEquals(uuid, params.findOrCreateNewSchedule().getScheduleUUID());
+  }
+
+  @Test
+  public void removeCreatingScheduleRemovesOnlyACreatingOne() {
+    Schedule creating = schedule("creating", Schedule.State.Creating);
+    Schedule active = schedule("active", Schedule.State.Active);
+    BackupScheduleTaskParams.removeCreatingSchedule(customer.getUuid(), creating.getScheduleUUID());
+    BackupScheduleTaskParams.removeCreatingSchedule(customer.getUuid(), active.getScheduleUUID());
+    assertFalse(Schedule.maybeGet(creating.getScheduleUUID()).isPresent());
+    assertTrue(Schedule.maybeGet(active.getScheduleUUID()).isPresent());
+  }
+
+  @Test
+  public void clearV2CreateParamsClearsThem() {
+    BackupScheduleTaskParams params = taskParams("daily", UUID.randomUUID());
+    params.validateStorageConfigInTask = true;
+    params.clearV2CreateParams();
+    assertNull(params.newScheduleUUID);
+    assertFalse(params.validateStorageConfigInTask);
   }
 
   @Test

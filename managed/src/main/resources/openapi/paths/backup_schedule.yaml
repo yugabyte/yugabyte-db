@@ -16,12 +16,13 @@
       Creates a backup schedule and returns the task that sets it up (resource_uuid is the new
       schedule's UUID). The request checks the spec, that the universe and the storage
       configuration exist, that the configuration is ACTIVE and that the name is free among the
-      universe's schedules. It saves the schedule in state CREATING, so get and list show it at
-      once. The task checks that the configuration's storage can be used, from YBA unless
-      yb.backup.skip_config_based_preflight_validation is set for the universe, and from the
-      universe for YB-Controller backups. It upgrades YB-Controller on the universe when it is
+      universe's schedules. As in v1, the task creates the schedule, in state CREATING, once it
+      holds the universe lock; until then, get answers 404 for resource_uuid, so follow the task.
+      The task checks the name again, then that the configuration's storage can be used, from YBA
+      unless yb.backup.skip_config_based_preflight_validation is set for the universe, and from
+      the universe for YB-Controller backups. It upgrades YB-Controller on the universe when it is
       older than YBA's, and for point_in_time_restore sets the history retention the backups need.
-      It then makes the schedule ACTIVE. If the task fails, the schedule is removed, so the name is
+      It then makes the schedule ACTIVE. If the task fails, no schedule is left, so the name is
       free for a retry; the failed task's error says why. If YBA restarts while the create task
       runs, the schedule is left in ERROR; delete it before creating one with the same name. A
       point-in-time-restore schedule whose task fails after changing the universe's history

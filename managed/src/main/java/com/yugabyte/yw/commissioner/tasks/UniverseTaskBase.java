@@ -7904,21 +7904,21 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   // Start Schedule backup methods
 
   /**
-   * @param createdScheduleUUID the schedule the request already saved in state Creating, or null to
-   *     create it (or reuse the one with its name, on a retry)
+   * @param createTaskParams the create task's params; for the v2 create, their {@code
+   *     newScheduleUUID} is the UUID to create the schedule with
    */
   protected void addAllCreateBackupScheduleTasks(
       Runnable backupScheduleSubTasks,
       BackupRequestParams scheduleParams,
       UUID customerUUID,
       String stableYbcVersion,
-      @Nullable UUID createdScheduleUUID) {
+      BackupScheduleTaskParams createTaskParams) {
     addAllCreateBackupScheduleTasks(
         backupScheduleSubTasks,
         scheduleParams,
         customerUUID,
         stableYbcVersion,
-        createdScheduleUUID,
+        createTaskParams,
         null /* kubernetesStatus */);
   }
 
@@ -7927,22 +7927,26 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       BackupRequestParams scheduleParams,
       UUID customerUUID,
       String stableYbcVersion,
-      @Nullable UUID createdScheduleUUID,
+      BackupScheduleTaskParams createTaskParams,
       @Nullable KubernetesOperatorStatusUpdater kubernetesStatus) {
     Universe universe = getUniverse();
+    // The v2 create: the request picked the schedule's UUID; the row is created below, under the
+    // universe lock, as v1 creates it.
+    boolean v2Create = createTaskParams.newScheduleUUID != null;
     Schedule schedule = null;
     boolean locked = false;
     // Whether the subtasks that change the universe's history retention may have run.
     boolean retentionMayHaveChanged = false;
     try {
-      // Lock universe. This runs the prechecks, so a failure there reaches the catch below too.
+      // Lock universe. This runs the prechecks; a failure there leaves no schedule for the v2
+      // create.
       lockAndFreezeUniverseForUpdate(
           universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
       locked = true;
       // Create schedule
       schedule =
-          createdScheduleUUID != null
-              ? Schedule.getOrBadRequest(customerUUID, createdScheduleUUID)
+          v2Create
+              ? createTaskParams.findOrCreateNewSchedule()
               : Schedule.getOrCreateSchedule(customerUUID, scheduleParams);
       UUID scheduleUUID = schedule.getScheduleUUID();
       log.info(
@@ -8006,11 +8010,14 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
     } catch (Throwable t) {
       log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
-      if (createdScheduleUUID != null && !retentionMayHaveChanged) {
-        // The v2 create: remove the schedule the request saved, so that the name is free for a
-        // retry. The task fails with this error. Once the history retention may have changed,
-        // the schedule is kept in Error as in v1, so that deleting it restores the retention.
-        BackupScheduleTaskParams.removeCreatingSchedule(customerUUID, createdScheduleUUID);
+      if (v2Create && !retentionMayHaveChanged) {
+        // The v2 create: remove the schedule this task created, if it got that far, so that the
+        // name is free for a retry. The task fails with this error. Once the history retention
+        // may have changed, the schedule is kept in Error as in v1, so that deleting it restores
+        // the retention.
+        if (schedule != null) {
+          BackupScheduleTaskParams.removeCreatingSchedule(customerUUID, schedule.getScheduleUUID());
+        }
       } else if (schedule != null) {
         // Update schedule state to Error
         schedule =

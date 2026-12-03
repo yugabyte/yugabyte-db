@@ -68,6 +68,6 @@ public class CreateBackupSchedule extends BackupScheduleBase {
         taskParams().scheduleParams,
         taskParams().customerUUID,
         ybcManager.getStableYbcVersion(),
-        taskParams().createdScheduleUUID);
+        taskParams());
   }
 }
