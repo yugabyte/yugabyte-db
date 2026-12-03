@@ -18,7 +18,7 @@ import org.yb.util.RequiresLinux;
 
 @RequiresLinux
 @RunWith(value = YBTestRunner.class)
-public class TestConnLimitLearningAuthBackend extends TestConnLimitLearning {
+public class TestConnLimitStatsAuthBackend extends TestConnLimitStats {
   @Override
   protected boolean useAuthBackend() {
     return true;

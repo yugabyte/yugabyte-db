@@ -30,7 +30,7 @@ import org.yb.util.RequiresLinux;
 
 @RequiresLinux
 @RunWith(value = YBTestRunner.class)
-public class TestConnLimitLearning extends BaseYsqlConnMgr {
+public class TestConnLimitStats extends BaseYsqlConnMgr {
   private static final long STATS_WAIT_MS = 30000;
 
   protected boolean useAuthBackend() {
