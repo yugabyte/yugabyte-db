@@ -46,8 +46,6 @@ Ensure that the mode of replication used matches the original setup. Continuousl
 
 This step puts both universes in read-only mode, allowing universe B to catch up with universe A.
 
-If this step fails in automatic mode, universe A might no longer accept writes. To roll back the switchover, [drop the replication group](../async-transactional-setup-automatic/#drop-xcluster-replication-group) from B to A. Universe A then resumes as the Primary, and replication from A to B continues.
-
 ### Wait for replication to catch up
 
 Wait for any pending updates to propagate to B:
