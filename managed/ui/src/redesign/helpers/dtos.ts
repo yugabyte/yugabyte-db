@@ -32,8 +32,8 @@ export interface HostInfo {
 
 export interface SuggestedKubernetesConfig {
   config: {
-    KUBECONFIG_PULL_SECRET_NAME: string;
-    KUBECONFIG_PULL_SECRET_CONTENT: any;
+    KUBECONFIG_PULL_SECRET_NAME?: string;
+    KUBECONFIG_PULL_SECRET_CONTENT?: string;
     KUBECONFIG_IMAGE_REGISTRY: string;
     KUBECONFIG_PROVIDER: string;
   };

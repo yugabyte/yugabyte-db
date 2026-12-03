@@ -164,6 +164,31 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
     }
   }
 
+  // One control backend parses every login's startup "options" with getopt. A login whose options
+  // end in a flag-only switch (-e) must not leave getopt state for the next login to resume from.
+  @Test
+  public void testStartupOptionsAcrossLogins() throws Exception {
+    final String searchPath = "getopt_test";
+    for (int i = 0; i < 20; i++) {
+      assertEquals("\"$user\", public", showSearchPathWithOptions("-e"));
+      assertEquals(searchPath, showSearchPathWithOptions("-c search_path=" + searchPath));
+    }
+  }
+
+  private String showSearchPathWithOptions(String options) throws Exception {
+    try (Connection connection = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .withUser(TEST_USERNAME)
+             .withPassword(TEST_PASSWORD)
+             .withOptions(options)
+             .connect();
+         Statement statement = connection.createStatement();
+         ResultSet rs = statement.executeQuery("SHOW search_path")) {
+      assertTrue(rs.next());
+      return rs.getString(1);
+    }
+  }
+
   // Reproduce the control-backend buffer leak on a mid-relay client disconnect.
   //
   // On a successful auth the control backend reports its GUC state as a burst of
