@@ -40,6 +40,8 @@
 #include "yb/rocksdb/rate_limiter.h"
 #include "yb/rpc/rpc.h"
 
+#include "yb/cdc/cdc_service.pb.h"
+
 #include "yb/tserver/cdc_table_poller.h"
 #include "yb/tserver/tserver_xcluster_context_if.h"
 #include "yb/tserver/xcluster_consumer_auto_flags_info.h"
@@ -417,7 +419,84 @@ void XClusterConsumer::HandleCdcTableRegistry(const cdc::CdcTablePollerRegistryP
   YB_PROFILE(run_thread_cond_.notify_all());
 }
 
+void XClusterConsumer::HandleCdcTableCatalogSafeTimes(
+    const cdc::CdcTableCatalogSafeTimesPB& safe_times) {
+  SharedLock read_lock_master(master_data_mutex_);
+  // For another registry than the one the pollers take their replica identities from.
+  if (safe_times.registry_version() != cdc_table_registry_.version()) {
+    return;
+  }
+  std::lock_guard l(cdc_table_polling_mutex_);
+  for (const auto& entry : safe_times.safe_times()) {
+    auto stream_id = xrepl::StreamId::FromString(entry.stream_id());
+    if (!stream_id.ok()) {
+      LOG_WITH_PREFIX(DFATAL) << "Invalid stream id in CDC table catalog safe times: "
+                              << entry.stream_id();
+      continue;
+    }
+    auto& safe_time = cdc_table_catalog_safe_times_[*stream_id];
+    const HybridTime new_safe_time(entry.safe_time());
+    if (!safe_time.is_valid() || safe_time < new_safe_time) {
+      safe_time = new_safe_time;
+    }
+  }
+}
+
+void XClusterConsumer::FillCdcTableGetChangesOptions(
+    const xrepl::StreamId& stream_id, const TabletId& tablet_id,
+    cdc::GetChangesCdcTableOptionsPB* options) const {
+  std::lock_guard l(cdc_table_polling_mutex_);
+  // Until the master has said how far the catalog changes are applied, nothing is asked for.
+  const auto safe_time_it = cdc_table_catalog_safe_times_.find(stream_id);
+  options->set_max_commit_time(
+      safe_time_it != cdc_table_catalog_safe_times_.end() ? safe_time_it->second.ToUint64() : 0);
+
+  const auto stream_it = cdc_table_tablet_tables_.find(stream_id);
+  if (stream_it == cdc_table_tablet_tables_.end()) {
+    return;
+  }
+  const auto tablet_it = stream_it->second.find(tablet_id);
+  if (tablet_it == stream_it->second.end()) {
+    return;
+  }
+  for (const auto* polled_table : tablet_it->second) {
+    auto* table = options->add_tables();
+    table->set_table_id(polled_table->table_id());
+    for (const auto& entry : polled_table->replica_identities()) {
+      auto* replica_identity = table->add_replica_identities();
+      replica_identity->set_from_time(entry.from_time());
+      replica_identity->set_replica_identity(
+          static_cast<PgReplicaIdentity>(entry.replica_identity()));
+    }
+  }
+}
+
 void XClusterConsumer::AddCdcTableTablets() {
+  {
+    auto registry = std::make_shared<const cdc::CdcTablePollerRegistryPB>(cdc_table_registry_);
+    decltype(cdc_table_tablet_tables_) tablet_tables;
+    for (const auto& stream : registry->streams()) {
+      auto stream_id = xrepl::StreamId::FromString(stream.stream_id());
+      if (!stream_id.ok()) {
+        continue;
+      }
+      auto& tables_of_tablets = tablet_tables[*stream_id];
+      for (const auto& polled_table : stream.polled_tables()) {
+        for (const auto& tablet_id : polled_table.tablet_ids()) {
+          tables_of_tablets[tablet_id].push_back(&polled_table);
+        }
+      }
+    }
+    std::lock_guard l(cdc_table_polling_mutex_);
+    cdc_table_tablet_tables_ = std::move(tablet_tables);
+    cdc_table_polling_registry_ = std::move(registry);
+    for (auto it = cdc_table_catalog_safe_times_.begin();
+         it != cdc_table_catalog_safe_times_.end();) {
+      it = cdc_table_tablet_tables_.contains(it->first) ? std::next(it)
+                                                        : cdc_table_catalog_safe_times_.erase(it);
+    }
+  }
+
   cdc_table_streams_.clear();
   for (const auto& stream : cdc_table_registry_.streams()) {
     auto stream_id = xrepl::StreamId::FromString(stream.stream_id());

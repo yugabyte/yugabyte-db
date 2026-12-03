@@ -128,6 +128,41 @@ message CdcTableSplitReportPB {
   CdcTablePollerPositionPB position = 3;
 }
 
+// A replica identity that a polled table has from a commit time on.
+message CdcTableReplicaIdentityPB {
+  // Hybrid time. Changes that commit at or after it are polled with this replica identity, up to
+  // the from_time of the next entry.
+  fixed64 from_time = 1;
+  // A PgReplicaIdentity.
+  uint32 replica_identity = 2;
+}
+
+// A polled table, for what its pollers put in their GetChanges requests.
+message CdcTablePolledTableInfoPB {
+  string table_id = 1;
+  // In the order of from_time. Covers every commit time that a poller of the table can ask for.
+  repeated CdcTableReplicaIdentityPB replica_identities = 2;
+  // Those of CdcTableStreamEntryPB::tablet_ids that hold the table.
+  repeated string tablet_ids = 3;
+}
+
+// How far the catalog changes of a database have been applied to the registry. Sent with every
+// heartbeat response to a tserver that has, or is being sent, the registry they were applied to.
+message CdcTableCatalogSafeTimePB {
+  string stream_id = 1;
+  // Hybrid time. Every change to the catalog that committed at or before it is in the registry:
+  // the tables that are polled, and their replica identities. A poller of a table does not ask
+  // for the changes that commit after it, since the replica identity that they have to be read
+  // with may not be known yet.
+  fixed64 safe_time = 2;
+}
+
+message CdcTableCatalogSafeTimesPB {
+  // The version of the registry that the times hold for.
+  uint64 registry_version = 1;
+  repeated CdcTableCatalogSafeTimePB safe_times = 2;
+}
+
 // One CDCSDK stream whose changes the CDC table pollers write into the CDC table of its database.
 message CdcTableStreamEntryPB {
   string stream_id = 1;
@@ -148,6 +183,8 @@ message CdcTableStreamEntryPB {
   // For those of tablet_ids that replaced a split tablet, or whose table was added to a
   // publication after the stream was created.
   repeated CdcTableTabletStartPB tablet_starts = 7;
+  // One for each of published_table_ids.
+  repeated CdcTablePolledTableInfoPB polled_tables = 8;
 }
 
 // Sent by the master to the tservers in the heartbeat response.

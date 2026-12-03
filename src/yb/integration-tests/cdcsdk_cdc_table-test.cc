@@ -17,6 +17,8 @@
 #include "yb/common/entity_ids.h"
 #include "yb/common/pg_types.h"
 
+#include "yb/gutil/walltime.h"
+
 #include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
 
@@ -214,7 +216,9 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
   }
 
   // A hybrid time that no change committed so far is later than.
-  HybridTime Now() { return test_cluster()->mini_tablet_server(0)->server()->Clock()->Now(); }
+  // The servers share the wall clock of the test process. A clock of one of them cannot be used:
+  // tests stop any of them while other threads take the time.
+  HybridTime Now() { return HybridTime::FromMicros(GetCurrentTimeMicros()); }
 
   Result<int64_t> CountChangesUpTo(pgwrapper::PGConn& conn, HybridTime commit_time) {
     return CountChanges(conn, Format("commit_time <= $0", commit_time.ToUint64()));
@@ -587,34 +591,27 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
 
   // For a table that entered the scope of a slot while StartOrderedInserts was inserting into it.
   // 'time' is the time that the slot starts from: every row that commits after it has to be in
-  // the CDC table.
-  // - The rows whose inserts are in the CDC table are all the rows from some id on. A row that is
-  //   missing after one that is there is a change that was lost.
-  // - No row before that id was inserted after 'time': such a row committed after it.
+  // the CDC table, which is every row from the first one whose insert began after it. Of the rows
+  // before that one, some can be there and others not: each tablet of the table is polled from
+  // when it was set up for the stream. That is before the slot starts, but later for a tablet that
+  // had no leader at the time than for the others.
   void VerifyOrderedInsertsFrom(
       pgwrapper::PGConn& conn, const std::string& table_name, const std::string& table_filter,
       OrderedInserts* inserts, HybridTime time) {
-    const auto first_id = ASSERT_RESULT(conn.FetchRow<std::optional<int32_t>>(Format(
-        "SELECT min(($0)::int) FROM $1 WHERE $2 AND op = 'I'", Int32Value("after", kIdAttnum),
-        master::kPgYbCdcChangesTableName, table_filter)));
-    ASSERT_TRUE(first_id.has_value()) << "No change of " << table_name << " in the CDC table";
-    ASSERT_NO_FATALS(VerifyInsertsFrom(conn, table_name, table_filter, *first_id));
-    ASSERT_EQ(
-        ASSERT_RESULT(CountChanges(conn, table_filter)),
-        ASSERT_RESULT(conn.FetchRow<int64_t>(
-            Format("SELECT count(*) FROM $0 WHERE id >= $1", table_name, *first_id))));
-
-    const auto last_missing_id = ASSERT_RESULT(conn.FetchRow<std::optional<int32_t>>(
-        Format("SELECT max(id) FROM $0 WHERE id < $1", table_name, *first_id)));
-    std::lock_guard l(inserts->mutex);
-    LOG(INFO) << "The first row of " << table_name << " in the CDC table is " << *first_id
-              << ", inserted from " << inserts->started_at.at(*first_id)
-              << " on. The slot starts from " << time;
-    if (last_missing_id) {
-      ASSERT_LE(inserts->started_at.at(*last_missing_id), time)
-          << "Row " << *last_missing_id << " of " << table_name << " committed after " << time
-          << " and is not in the CDC table";
+    std::optional<int> first_id;
+    {
+      std::lock_guard l(inserts->mutex);
+      const auto it = std::ranges::find_if(
+          inserts->started_at, [time](const auto& insert) { return insert.second > time; });
+      if (it != inserts->started_at.end()) {
+        first_id = it->first;
+      }
     }
+    ASSERT_TRUE(first_id.has_value())
+        << "No insert into " << table_name << " began after " << time;
+    LOG(INFO) << "The rows of " << table_name << " from " << *first_id
+              << " on were inserted after " << time << ", which the slot starts from";
+    ASSERT_NO_FATALS(VerifyInsertsFrom(conn, table_name, table_filter, *first_id));
   }
 
   // Whether the table is one of those that the master has polled for the stream.
@@ -860,6 +857,87 @@ class CDCSDKCdcTableTest : public CDCSDKYsqlTest {
   }
 
   void TestBeforeImagesOfSplitTablet(bool restart_master);
+
+  // Creates table (id int primary key, v text, w text) with one tablet. It has the replica
+  // identity that a table is created with, CHANGE.
+  Status CreateThreeColumnTable(pgwrapper::PGConn& conn, const std::string& name) {
+    return conn.ExecuteFormat(
+        "CREATE TABLE $0 (id INT PRIMARY KEY, v TEXT, w TEXT) SPLIT INTO 1 TABLETS", name);
+  }
+
+  // The changes of a table made by CreateThreeColumnTable, in commit order. Each is its kind and
+  // the values of v and w before and after it, with '-' for a column that the image is without:
+  // "U a/x b/x" is an update of v that has the whole row before and after, and "U -/- b/-" one
+  // that has the new value of v and nothing else.
+  Result<std::string> ImagesInOrder(pgwrapper::PGConn& conn, const std::string& table_filter) {
+    constexpr int kWAttnum = 3;
+    return conn.FetchAllAsString(Format(
+        "SELECT op::text || ' ' || COALESCE($1, '-') || '/' || COALESCE($2, '-') || ' ' || "
+        "COALESCE($3, '-') || '/' || COALESCE($4, '-') FROM $0 WHERE $5 "
+        "ORDER BY commit_time, record_time, write_id",
+        master::kPgYbCdcChangesTableName, StringValue("before", kValueAttnum),
+        StringValue("before", kWAttnum), StringValue("after", kValueAttnum),
+        StringValue("after", kWAttnum), table_filter));
+  }
+
+  // For the tests that wait for a table to stop keeping its history: its row in cdc_state, which
+  // is what tells that its changes are polled, is written with every GetChanges.
+  void SetHistoryReleaseTestFlags() {
+    SetHistoryRetentionTestFlags();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  }
+
+  // Whether each replica of the tablet has been told to keep the history of its table for before
+  // images.
+  Result<std::vector<bool>> HistoryKept(const TabletId& tablet_id) {
+    std::vector<bool> result;
+    for (const auto& peer : VERIFY_RESULT(ListTabletPeers(test_cluster(), tablet_id))) {
+      result.push_back(peer->tablet_metadata()->IsCdcHistoryRetentionRequired());
+    }
+    SCHECK_EQ(
+        result.size(), test_cluster()->num_tablet_servers(), IllegalState,
+        Format("Tablet $0 does not have a replica on every tserver", tablet_id));
+    return result;
+  }
+
+  // Waits until every replica of the tablet keeps the history of its table and has a history
+  // barrier, or until none does and none has one.
+  Status WaitForHistoryKept(const TabletId& tablet_id, bool kept) {
+    return LoggedWaitFor(
+        [&]() -> Result<bool> {
+          const auto kept_by_replicas = VERIFY_RESULT(HistoryKept(tablet_id));
+          const auto barriers = VERIFY_RESULT(HistoryBarriers(tablet_id));
+          return std::ranges::all_of(kept_by_replicas, [kept](bool value) {
+                   return value == kept;
+                 }) &&
+                 std::ranges::all_of(
+                     barriers, [kept](const auto& barrier) { return barrier.is_valid() == kept; });
+        },
+        kTimeout,
+        Format("Wait for the replicas of tablet $0 to $1 their history", tablet_id,
+               kept ? "keep" : "stop keeping"));
+  }
+
+  // Every replica of the tablet keeps its history, with a barrier, and still does after several
+  // passes of what moves the barriers and of what gives up the history of a table.
+  void VerifyHistoryStaysKept(const TabletId& tablet_id) {
+    ASSERT_OK(WaitForHistoryKept(tablet_id, true));
+    SleepFor(5s * kTimeMultiplier);
+    for (const auto kept : ASSERT_RESULT(HistoryKept(tablet_id))) {
+      ASSERT_TRUE(kept);
+    }
+    for (const auto& barrier : ASSERT_RESULT(HistoryBarriers(tablet_id))) {
+      ASSERT_TRUE(barrier.is_valid());
+    }
+  }
+
+  // A table made by CreateThreeColumnTable, in the publication of a slot.
+  Result<TestTable> SetUpThreeColumnTable(pgwrapper::PGConn& conn) {
+    RETURN_NOT_OK(CreateThreeColumnTable(conn, "t1"));
+    RETURN_NOT_OK(conn.Execute("CREATE PUBLICATION pub FOR TABLE t1"));
+    stream_id_ = VERIFY_RESULT(CreateSlot());
+    return GetTestTable("t1");
+  }
 
   // The tservers that a test can stop. The one that runs postgres is not among them: the
   // connections of the test go through it.
@@ -3121,11 +3199,12 @@ TEST_P(CDCSDKCdcTableDdlModeTest, DroppedTableSeenLate) {
   ASSERT_OK(conn.Execute("DROP TABLE t2"));
   const auto after_drop = Now();
   ASSERT_OK(InsertRows(conn, "t1", 1, 10));
-  ASSERT_OK(WaitForChanges(conn, 10, t1.filter));
 
   ASSERT_NO_FATALS(VerifyTabletsStayRetained(t2.tablet_ids));
   ASSERT_FALSE(ASSERT_RESULT(IsTablePolled(t2.table_id)));
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 0);
+  // The rows of t1 committed after the last catalog change that was read, so they wait as well.
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 0);
   ASSERT_LT(ASSERT_RESULT(CdcSafeTime(0, database_oid)), after_drop);
 
   ResumePollers();
@@ -3134,6 +3213,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, DroppedTableSeenLate) {
   ASSERT_OK(WaitForTabletsDeleted(t2.tablet_ids));
   thread_holder.Stop();
 
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
   ASSERT_EQ(ASSERT_RESULT(CountInserts(conn, t2.filter, 11, 20)), 10);
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t2.filter)), 10);
   VerifySampledSafeTimes(conn, changes_up_to);
@@ -3162,11 +3242,12 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableCreatedAndDroppedSeenLate) {
   ASSERT_OK(conn.Execute("DROP TABLE t3"));
   const auto after_drop = Now();
   ASSERT_OK(InsertRows(conn, "t1", 1, 10));
-  ASSERT_OK(WaitForChanges(conn, 10, t1.filter));
 
   ASSERT_NO_FATALS(VerifyTabletsStayRetained(t3.tablet_ids));
   ASSERT_FALSE(ASSERT_RESULT(IsTablePolled(t3.table_id)));
   ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t3.filter)), 0);
+  // The rows of t1 committed after the last catalog change that was read, so they wait as well.
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 0);
   ASSERT_LT(ASSERT_RESULT(CdcSafeTime(0, database_oid)), after_drop);
 
   ResumePollers();
@@ -3175,6 +3256,7 @@ TEST_P(CDCSDKCdcTableDdlModeTest, TableCreatedAndDroppedSeenLate) {
   ASSERT_OK(WaitForTabletsDeleted(t3.tablet_ids));
   thread_holder.Stop();
 
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 10);
   ASSERT_EQ(ASSERT_RESULT(ReplayChanges(conn, t3.filter)), rows);
   VerifySampledSafeTimes(conn, changes_up_to);
 }
@@ -3775,6 +3857,9 @@ TEST_F(CDCSDKCdcTableTest, MasterAndTserverRestartsUnderLoad) {
 // poller does. The poller on the tablet's next leader starts from the tablet's row in cdc_state,
 // is the one to report the split, and the children read what neither poller had.
 TEST_F(CDCSDKCdcTableTest, TabletSplitThenTserverRestart) {
+  // Where the stopped tserver is the one that polls the sys catalog tablet, what commits after it
+  // stops is not polled until the master gives up on it and names another one.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) = 5000 * kTimeMultiplier;
   SetTabletSplitTestFlags();
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
@@ -4588,6 +4673,9 @@ TEST_F(CDCSDKCdcTableTest, SlotsAcrossMasterRestarts) {
 // Tservers are stopped and started again while slots are created and dropped and rows are
 // inserted.
 TEST_F(CDCSDKCdcTableTest, SlotsWithTserverRestarts) {
+  // To create a slot the master has the postgres of a tserver create the CDC table, and it can
+  // pick a stopped tserver until it gives up on that tserver.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_unresponsive_timeout_ms) = 5000 * kTimeMultiplier;
   ASSERT_OK(SetUpCluster());
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   ASSERT_OK(CreateTestTable(conn, "t1"));
@@ -4724,6 +4812,253 @@ TEST_F(CDCSDKCdcTableTest, VirtualWalIsBlocked) {
   ASSERT_TRUE(resp.has_error());
   ASSERT_STR_CONTAINS(
       StatusFromPB(resp.error().status()).ToString(), "TEST_cdcsdk_enable_cdc_table");
+}
+
+// A change is written with the replica identity that its table has as of the time it commits,
+// whatever the table had when it entered the stream, and however soon after an ALTER TABLE the
+// change is made: its poller does not read it before the ALTER TABLE has been applied.
+TEST_F(CDCSDKCdcTableTest, ReplicaIdentityChanges) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto t1 = ASSERT_RESULT(SetUpThreeColumnTable(conn));
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'c' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY DEFAULT"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'd' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY CHANGE"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'e' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE id = 1"));
+
+  ASSERT_OK(WaitForChanges(conn, 6, t1.filter));
+  ASSERT_EQ(
+      ASSERT_RESULT(ImagesInOrder(conn, t1.filter)),
+      "I -/- a/x; U -/- b/-; U b/x c/x; U -/- d/x; U -/- e/-; D e/x -/-");
+}
+
+// The changes that a transaction makes after it has altered the replica identity are written
+// with the new one, and with the old one if the transaction rolls back.
+TEST_F(CDCSDKCdcTableTransactionalDdlTest, ReplicaIdentityChangeInTransaction) {
+  SetHistoryReleaseTestFlags();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_aborted_intent_cleanup_ms) = 1000;
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto t1 = ASSERT_RESULT(SetUpThreeColumnTable(conn));
+  const auto& tablet_id = t1.tablet_ids[0];
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY CHANGE"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'c' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'd' WHERE id = 1"));
+  ASSERT_OK(WaitForChanges(conn, 3, t1.filter));
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(tablet_id));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY CHANGE"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'e' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  ASSERT_OK(WaitForChanges(conn, 4, t1.filter));
+  ASSERT_EQ(
+      ASSERT_RESULT(ImagesInOrder(conn, t1.filter)),
+      "I -/- a/x; U a/x b/x; U b/x d/x; U -/- e/-");
+  ASSERT_OK(WaitForHistoryKept(tablet_id, false));
+}
+
+// An ALTER TABLE to a replica identity that takes before images has the tablets keep their
+// history before it commits. If it rolls back, they stop once the master is done with it.
+TEST_F(CDCSDKCdcTableTransactionalDdlTest, ReplicaIdentityChangeThatRollsBack) {
+  SetHistoryReleaseTestFlags();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_aborted_intent_cleanup_ms) = 1000;
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto t1 = ASSERT_RESULT(SetUpThreeColumnTable(conn));
+  const auto& tablet_id = t1.tablet_ids[0];
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(WaitForHistoryKept(tablet_id, false));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  // For as long as the transaction is open.
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(tablet_id));
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+  ASSERT_OK(WaitForHistoryKept(tablet_id, false));
+
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(WaitForChanges(conn, 2, t1.filter));
+  ASSERT_EQ(ASSERT_RESULT(ImagesInOrder(conn, t1.filter)), "I -/- a/x; U -/- b/-");
+}
+
+// The tablets of a table keep their history from before a replica identity that takes before
+// images commits, until the changes from before one that takes none are polled. Neither what
+// moves the history barrier of a tablet nor a compaction takes it away in between, also when the
+// replica identity goes from FULL to CHANGE and back to FULL while the poller is behind.
+TEST_F(CDCSDKCdcTableTest, HistoryKeptForReplicaIdentity) {
+  SetHistoryReleaseTestFlags();
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto t1 = ASSERT_RESULT(SetUpThreeColumnTable(conn));
+  const auto& tablet_id = t1.tablet_ids[0];
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(WaitForChanges(conn, 1, t1.filter));
+  ASSERT_OK(WaitForHistoryKept(tablet_id, false));
+
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(tablet_id));
+
+  PausePollerOf(tablet_id);
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY CHANGE"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'c' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'd' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY CHANGE"));
+  // The replica identity takes no before images now, but the changes from when it did are yet to
+  // be polled.
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(tablet_id));
+  ASSERT_OK(test_cluster()->CompactTablets());
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 1);
+
+  ResumePollers();
+  ASSERT_OK(WaitForChanges(conn, 4, t1.filter));
+  ASSERT_EQ(
+      ASSERT_RESULT(ImagesInOrder(conn, t1.filter)),
+      "I -/- a/x; U a/x b/x; U -/- c/-; U c/x d/x");
+  ASSERT_OK(WaitForHistoryKept(tablet_id, false));
+
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'e' WHERE id = 1"));
+  ASSERT_OK(WaitForChanges(conn, 5, t1.filter));
+  ASSERT_EQ(
+      ASSERT_RESULT(ImagesInOrder(conn, t1.filter)),
+      "I -/- a/x; U a/x b/x; U -/- c/-; U c/x d/x; U -/- e/-");
+}
+
+// A table whose replica identity is altered while it is not polled has its history kept by the
+// time it is: one that is altered before it is added to a publication, and one that is altered by
+// the transaction that adds it.
+TEST_F(CDCSDKCdcTableTransactionalDdlTest, ReplicaIdentityOfTableAddedToPublication) {
+  SetHistoryReleaseTestFlags();
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto t1 = ASSERT_RESULT(SetUpThreeColumnTable(conn));
+  ASSERT_OK(CreateThreeColumnTable(conn, "t2"));
+  ASSERT_OK(CreateThreeColumnTable(conn, "t3"));
+  const auto t2 = ASSERT_RESULT(GetTestTable("t2"));
+  const auto t3 = ASSERT_RESULT(GetTestTable("t3"));
+
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 REPLICA IDENTITY FULL"));
+  for (const auto kept : ASSERT_RESULT(HistoryKept(t2.tablet_ids[0]))) {
+    ASSERT_FALSE(kept);
+  }
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t2"));
+  ASSERT_OK(conn.Execute("INSERT INTO t2 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(conn.Execute("UPDATE t2 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(WaitForChanges(conn, 2, t2.filter));
+  ASSERT_EQ(ASSERT_RESULT(ImagesInOrder(conn, t2.filter)), "I -/- a/x; U a/x b/x");
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(t2.tablet_ids[0]));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER PUBLICATION pub ADD TABLE t3"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t3 REPLICA IDENTITY FULL"));
+  ASSERT_OK(conn.Execute("INSERT INTO t3 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(conn.Execute("UPDATE t3 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(WaitForChanges(conn, 2, t3.filter));
+  ASSERT_EQ(ASSERT_RESULT(ImagesInOrder(conn, t3.filter)), "I -/- a/x; U a/x b/x");
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(t3.tablet_ids[0]));
+}
+
+// With NOTHING, an update is written with the columns that it left as they were, which are read
+// from the row before it. So the history is kept for it too.
+TEST_F(CDCSDKCdcTableTest, ReplicaIdentityNothing) {
+  SetHistoryReleaseTestFlags();
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(CreateThreeColumnTable(conn, "t1"));
+  // In no publication, or the table could not be updated.
+  stream_id_ = ASSERT_RESULT(CreateSlot(/* publication_name= */ ""));
+  const auto t1 = ASSERT_RESULT(GetTestTable("t1"));
+  const auto& tablet_id = t1.tablet_ids[0];
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(WaitForChanges(conn, 1, t1.filter));
+  ASSERT_OK(WaitForHistoryKept(tablet_id, false));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY NOTHING"));
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(tablet_id));
+
+  PausePollerOf(tablet_id);
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'c' WHERE id = 1"));
+  ASSERT_OK(test_cluster()->CompactTablets());
+  ResumePollers();
+  ASSERT_OK(WaitForChanges(conn, 3, t1.filter));
+  ASSERT_EQ(ASSERT_RESULT(ImagesInOrder(conn, t1.filter)), "I -/- a/x; U -/- b/x; U -/- c/x");
+}
+
+// The replica identities of the polled tables, and which tables keep their history, are with a
+// master that takes over.
+TEST_F(CDCSDKCdcTableTest, ReplicaIdentityChangesAcrossMasterRestart) {
+  SetHistoryReleaseTestFlags();
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto t1 = ASSERT_RESULT(SetUpThreeColumnTable(conn));
+  const auto& tablet_id = t1.tablet_ids[0];
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  ASSERT_OK(StopAndStartMaster(2s * kTimeMultiplier));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b' WHERE id = 1"));
+  ASSERT_OK(WaitForChanges(conn, 2, t1.filter));
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(tablet_id));
+
+  PausePollerOf(tablet_id);
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'c' WHERE id = 1"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY CHANGE"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'd' WHERE id = 1"));
+  ASSERT_OK(StopAndStartMaster(2s * kTimeMultiplier));
+  // The update from before the ALTER TABLE is yet to be polled.
+  ASSERT_NO_FATALS(VerifyHistoryStaysKept(tablet_id));
+  ASSERT_OK(test_cluster()->CompactTablets());
+
+  ResumePollers();
+  ASSERT_OK(WaitForChanges(conn, 4, t1.filter));
+  ASSERT_EQ(
+      ASSERT_RESULT(ImagesInOrder(conn, t1.filter)),
+      "I -/- a/x; U a/x b/x; U b/x c/x; U -/- d/-");
+  ASSERT_OK(WaitForHistoryKept(tablet_id, false));
+}
+
+// A poller of a table does not read the changes that commit after the time that the changes to
+// the catalog have been applied up to: until then, it is not known which replica identity they
+// have to be read with.
+TEST_F(CDCSDKCdcTableTest, ChangesAreNotPolledPastCatalogChanges) {
+  ASSERT_OK(SetUpCluster());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  const auto t1 = ASSERT_RESULT(SetUpThreeColumnTable(conn));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a', 'x')"));
+  ASSERT_OK(WaitForChanges(conn, 1, t1.filter));
+
+  PausePollerOf(master::kSysCatalogTabletId);
+  // What the tservers have been told by now is from before this.
+  SleepFor(3s * kTimeMultiplier);
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 REPLICA IDENTITY FULL"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'b' WHERE id = 1"));
+  SleepFor(5s * kTimeMultiplier);
+  ASSERT_EQ(ASSERT_RESULT(CountChanges(conn, t1.filter)), 1);
+
+  ResumePollers();
+  ASSERT_OK(WaitForChanges(conn, 2, t1.filter));
+  ASSERT_EQ(ASSERT_RESULT(ImagesInOrder(conn, t1.filter)), "I -/- a/x; U a/x b/x");
 }
 
 }  // namespace yb::cdc

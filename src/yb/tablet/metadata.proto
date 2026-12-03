@@ -112,6 +112,16 @@ message TableInfoPB {
   // before the table was added, without their reverse mapping entries, and has not written them
   // yet. Vector indexes of the table are not backfilled until it has.
   optional bool vector_reverse_mapping_repair_pending = 20;
+
+  // Whether the history of the table has to be kept for CDC, on top of what the cdc_state rows of
+  // its streams ask for: the before images of a stream without a replica identity map are read
+  // for as long as this is set, see RaftGroupMetadata::SetCdcHistoryRetention. Not part of the
+  // schema: a DDL that rolls back restores the schema, and must not restore this.
+  optional bool cdc_history_retention_required = 21;
+  // Hybrid time that the master gave the decision that set the field above. A decision with an
+  // earlier time is ignored, so that decisions that reach the tablet out of order, or are applied
+  // again, leave what the latest one asked for.
+  optional fixed64 cdc_history_retention_decision_time = 22;
 }
 
 // KV-store meta data. Single KV-store is backed by one or two RocksDB instances, depending on

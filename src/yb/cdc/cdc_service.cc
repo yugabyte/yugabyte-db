@@ -1933,7 +1933,8 @@ void CDCServiceImpl::GetChanges(
         req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
         req->max_index_in_sort_window(), &last_readable_index,
         tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+        req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     // This specific error from the docdb_pgapi layer is used to identify enum cache entry is
     // out of date, hence we need to repopulate.
     if (status.IsCacheMissError()) {
@@ -1970,7 +1971,8 @@ void CDCServiceImpl::GetChanges(
           req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
           req->max_index_in_sort_window(), &last_readable_index,
           tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+          req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     }
     // This specific error indicates that a tablet split occured on the tablet.
     if (status.IsTabletSplit()) {
@@ -2885,6 +2887,15 @@ void CDCServiceImpl::RemoveTabletEntriesToBeDeletedByAllStreams(
 Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     const TabletId& tablet_id, const StreamMetadata& stream_metadata,
     const tablet::TabletPeerPtr& tablet_peer) {
+  // No replica identity map. The master tells the tablet when the history of one of its tables
+  // has to be kept, and when it no longer has to be: before a replica identity that takes before
+  // images can commit, and after the changes from before one that takes none have been read. A
+  // map that this tserver has cached would be neither.
+  if (stream_metadata.IsCdcTableInternalStream()) {
+    return !tablet_peer->tablet_metadata()->IsSysCatalog() &&
+           tablet_peer->tablet_metadata()->IsCdcHistoryRetentionRequired();
+  }
+
   bool is_before_image_active = false;
   // record_type is set only for gRPC streams without a replica_identity_map (legacy/backfilled/
   // yb-admin). Logical and PG-syntax gRPC streams use replica_identity_map instead.

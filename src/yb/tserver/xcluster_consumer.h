@@ -58,6 +58,7 @@ class Rpcs;
 
 namespace cdc {
 class CDCStateTable;
+class GetChangesCdcTableOptionsPB;
 }  // namespace cdc
 
 namespace client {
@@ -105,6 +106,17 @@ class XClusterConsumer : public XClusterConsumerIf {
   uint64_t cdc_table_registry_version() const override {
     return cdc_table_registry_version_.load(std::memory_order_acquire);
   }
+
+  void HandleCdcTableCatalogSafeTimes(const cdc::CdcTableCatalogSafeTimesPB& safe_times) override
+      EXCLUDES(master_data_mutex_, cdc_table_polling_mutex_);
+
+  // What a CDC table poller of a tablet other than the sys catalog tablet puts in its request:
+  // the replica identities of the polled tables that the tablet holds, and the commit time that
+  // they are known up to. Both from the same registry, so that no change is asked for with a
+  // replica identity from before a change to it.
+  void FillCdcTableGetChangesOptions(
+      const xrepl::StreamId& stream_id, const TabletId& tablet_id,
+      cdc::GetChangesCdcTableOptionsPB* options) const EXCLUDES(cdc_table_polling_mutex_);
 
   void FillCdcTableSplitReports(
       google::protobuf::RepeatedPtrField<cdc::CdcTableSplitReportPB>* reports) override
@@ -313,6 +325,25 @@ class XClusterConsumer : public XClusterConsumerIf {
   std::unordered_map<xrepl::StreamId, cdc::CdcTableStreamEntryPB> cdc_table_streams_
       GUARDED_BY(master_data_mutex_);
   std::atomic<uint64_t> cdc_table_registry_version_{0};
+
+  // Taken by the pollers with their own mutex held, so nothing else is taken with it held.
+  mutable std::mutex cdc_table_polling_mutex_ ACQUIRED_AFTER(master_data_mutex_);
+  // From cdc_table_registry_, by stream and tablet: the polled tables that the tablet holds, with
+  // their replica identities.
+  std::unordered_map<
+      xrepl::StreamId,
+      std::unordered_map<TabletId, std::vector<const cdc::CdcTablePolledTableInfoPB*>>>
+      cdc_table_tablet_tables_ GUARDED_BY(cdc_table_polling_mutex_);
+  // What cdc_table_tablet_tables_ points into: the registry it was built from.
+  std::shared_ptr<const cdc::CdcTablePollerRegistryPB> cdc_table_polling_registry_
+      GUARDED_BY(cdc_table_polling_mutex_);
+  // By stream, the time that the master has applied the catalog changes of the database up to.
+  // Only moves forward. A registry of a later version has every change that an earlier one had,
+  // also from another master leader: the changes are persisted before a time that covers them is
+  // handed out.
+  std::unordered_map<xrepl::StreamId, HybridTime> cdc_table_catalog_safe_times_
+      GUARDED_BY(cdc_table_polling_mutex_);
+
   // The CDC table pollers read their initial checkpoints from it.
   std::unique_ptr<cdc::CDCStateTable> cdc_state_table_;
 

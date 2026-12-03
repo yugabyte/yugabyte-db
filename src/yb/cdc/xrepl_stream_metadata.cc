@@ -252,6 +252,13 @@ bool StreamMetadata::IsLogicalReplicationStream() const {
          *replication_slot_plugin_name_ != kYbGrpcStreamIndicator;
 }
 
+bool StreamMetadata::IsCdcTableInternalStream() const {
+  std::lock_guard l(mutex_);
+  DCHECK(loaded_);
+  return replication_slot_plugin_name_ &&
+         *replication_slot_plugin_name_ == kCdcTableInternalStreamPluginName;
+}
+
 Result<std::optional<uint32_t>> StreamMetadata::GetDbOidToGetSequencesForUnlocked() const {
   if (source_type_ != XCLUSTER) {
     return std::nullopt;

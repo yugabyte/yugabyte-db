@@ -17,7 +17,10 @@
 
 #include "yb/common/wire_protocol.h"
 
+#include "yb/master/sys_catalog_constants.h"
+
 #include "yb/tserver/cdc_table_output_client.h"
+#include "yb/tserver/xcluster_consumer.h"
 
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
@@ -163,6 +166,15 @@ Status CdcTablePoller::PrepareGetChangesRequest(cdc::GetChangesRequestPB* req) {
   // which a later poller of the tablet must not fall behind, and the write is also what tells the
   // master that the child has been polled, so that it can delete the parent.
   req->set_force_update_cdc_state_checkpoint(!applied_a_response_);
+
+  // Set for every tablet: it is what tells the CDC service that the replica identities come with
+  // the request. The catalog tables have none to send, and nothing bounds their poller: it is the
+  // one whose progress the bound of the others follows.
+  auto* options = req->mutable_cdc_table_options();
+  if (producer_tablet_info_.tablet_id != master::kSysCatalogTabletId) {
+    xcluster_consumer_->FillCdcTableGetChangesOptions(
+        producer_tablet_info_.stream_id, producer_tablet_info_.tablet_id, options);
+  }
   return Status::OK();
 }
 

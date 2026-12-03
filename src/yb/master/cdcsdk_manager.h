@@ -25,6 +25,7 @@
 #include "yb/cdc/cdc_consumer.pb.h"
 #include "yb/cdc/xrepl_types.h"
 
+#include "yb/common/common_types.pb.h"
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/pg_types.h"
@@ -72,6 +73,20 @@ using CDCStreamInfoPtr = scoped_refptr<CDCStreamInfo>;
 //   hold it back until their pollers have a safe time of their own. For a slot, they are added
 //   before the slot gets the time it starts from. For a change to the catalog, see
 //   ProcessSysCatalogChanges.
+//
+// Replica identity is that of the table, as in PG, and not fixed for the internal stream when a
+// table enters it: a change is polled with the replica identity that the relation has in pg_class
+// as of the commit time of the change. Three things make that hold:
+// - The polled tables carry their replica identities by commit time, see
+//   CdcTablePolledTablePB::replica_identities. An ALTER TABLE is applied to them like a change to
+//   the tables in scope, and the pollers get them with the registry.
+// - A poller does not ask for the changes that commit after the time that the catalog changes
+//   have been applied up to, which the tservers get with every heartbeat response
+//   (CdcTableCatalogSafeTimePB). So a change is never polled with a replica identity from before
+//   an ALTER TABLE that committed before it.
+// - The tablets of a table keep their history while a replica identity that takes before images
+//   can apply to a change that is yet to be polled. They are told so before such a replica
+//   identity can commit, and told otherwise once it no longer holds. See SetHistoryRetention.
 class CdcsdkManager : public CdcsdkManagerIf {
  public:
   using CdcTableLock = std::unique_lock<std::mutex>;
@@ -143,6 +158,26 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // changes are written to CDC tables.
   CdcTableLock LockInternalStreams() EXCLUDES(cdc_table_mutex_);
 
+  // Adds tables to an internal stream, with their rows in cdc_state and their retention barriers.
+  // Their history is kept from here on if the replica identity in their DocDB schema takes before
+  // images. That is the one of an ALTER TABLE that is yet to commit, if there is one, which
+  // pg_class does not show. 'lock' is the one of LockInternalStreams.
+  Status AddTablesToInternalStream(
+      const CdcTableLock& lock, const CDCStreamInfoPtr& stream,
+      const std::vector<TableId>& table_ids, rpc::RpcContext* rpc, const LeaderEpoch& epoch,
+      UseAlterTableThrottler use_throttler);
+
+  // Called while an ALTER TABLE ... REPLICA IDENTITY is run, once the DocDB schema of the table
+  // has the new replica identity and before the statement can commit. If the new one takes before
+  // images and the table is in the internal stream of its database, or is about to be taken into
+  // it, its tablets are told to keep their history from here on.
+  //
+  // Nothing is done for one that takes none: the changes from before the statement commits are
+  // still polled with the old one. The history is given up by ReconcileHistoryRetention.
+  Status ReplicaIdentityAltered(
+      const TableInfoPtr& table, PgReplicaIdentity replica_identity, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch) EXCLUDES(cdc_table_mutex_);
+
   // Called when the master is done with a DDL that adds tables to a publication of the database,
   // whether the DDL committed or not.
   void PublicationDdlFinished(const NamespaceId& namespace_id)
@@ -194,6 +229,14 @@ class CdcsdkManager : public CdcsdkManagerIf {
     // The tables of the stream that were found to be in no scope, with the time they were found
     // so at. See ReleaseUnneededTables.
     std::map<TableId, HybridTime> release_candidates;
+    // The tables whose history was found to be kept for nothing. See ReconcileHistoryRetention.
+    struct HistoryReleaseCandidate {
+      // An upper bound of the commit time of every DDL on the table that was done with by then.
+      HybridTime time;
+      // The time of the decision that the history is kept by. A later one starts this over.
+      uint64_t decision_time;
+    };
+    std::map<TableId, HistoryReleaseCandidate> history_release_candidates;
   };
 
   // Recomputes the registry of tablets that the CDC table pollers on the tservers poll. A
@@ -299,6 +342,72 @@ class CdcsdkManager : public CdcsdkManagerIf {
       const CDCStreamInfoPtr& stream, const CdcTablePolledTablesPB& polled_tables,
       const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
 
+  Status DoAddTablesToInternalStream(
+      const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler) REQUIRES(cdc_table_mutex_);
+
+  // Gives each polled table the replica identity that its relation has in pg_class as of the
+  // given time: the first one of a table that has none yet, and another one from that time on
+  // for a table whose last one differs. Returns whether polled_tables changed.
+  //
+  // With only_tables_without_any, the tables that have one are left as they are. That is for a
+  // time that is not the commit time of a change to the catalog, such as now: a table that was
+  // polled before has its replica identities as of the time that the catalog changes have been
+  // applied up to, and a change since is yet to be applied, as of its own commit time.
+  Result<bool> UpdateReplicaIdentitiesAsOf(
+      const CDCStreamInfo& stream, HybridTime time, CdcTablePolledTablesPB* polled_tables,
+      bool only_tables_without_any = false);
+
+  // Persists, with the stream, a decision on the history of tables that is about to be sent to
+  // their tablets, and returns its time. Persisted first, and the time with it: a tablet goes by
+  // the decision with the latest time, so a new master leader must not hand out an earlier one,
+  // and has to know of every table that may have been told to keep its history.
+  // - requiring_table_ids are told to keep it.
+  // - releasing_table_ids are told not to.
+  // Either way FinishHistoryDecision is called once all the tablets have been told. A master
+  // leader that finds a decision that was not finished sends it again, see
+  // ReconcileHistoryRetention.
+  Result<HybridTime> PersistHistoryDecision(
+      const CDCStreamInfoPtr& stream, const std::vector<TableId>& requiring_table_ids,
+      const std::vector<TableId>& releasing_table_ids, const LeaderEpoch& epoch)
+      REQUIRES(cdc_table_mutex_);
+
+  // The tablets of required_table_ids have been told to keep their history. Those of
+  // removed_table_ids have been told not to, or have nothing to be told any more.
+  Status FinishHistoryDecision(
+      const CDCStreamInfoPtr& stream, const std::vector<TableId>& required_table_ids,
+      const std::vector<TableId>& removed_table_ids, const LeaderEpoch& epoch)
+      REQUIRES(cdc_table_mutex_);
+
+  // Tells the tablets of tables that have their rows in cdc_state whether to keep their history,
+  // and waits for all of them. A tablet then keeps its history from the time it is told, which
+  // is why this is done before the replica identity that needs it can commit.
+  Status SetHistoryRetention(
+      const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, bool required,
+      rpc::RpcContext* rpc, const LeaderEpoch& epoch) REQUIRES(cdc_table_mutex_);
+
+  // The lowest of the safe times in the rows in cdc_state of the polled tablets of the table: a
+  // poller that starts on one of them asks for the changes that commit after the time in its
+  // row. nullopt if that is not known for all of them.
+  Result<std::optional<HybridTime>> MinPolledSafeTime(
+      const xrepl::StreamId& stream_id, const TableId& table_id,
+      const CdcTablePolledTablets& polled);
+
+  // Brings what the tablets keep their history for in line with the replica identities of the
+  // polled tables:
+  // - Drops a replica identity of a table once no poller can ask for a change it applies to.
+  // - Has the history of a table given up once none of its replica identities takes before
+  //   images, no DDL on the table is in flight, and every DDL that was has been applied to the
+  //   polled tables. That covers an ALTER TABLE to a replica identity that takes none, once the
+  //   changes from before it are polled, and one to a replica identity that takes them which
+  //   rolled back.
+  // - Has the history of a table kept if one of its replica identities takes before images and
+  //   nothing has asked for it, which is too late for the changes since.
+  Status ReconcileHistoryRetention(
+      const CDCStreamInfoPtr& stream, const CdcTablePolledTablets& polled,
+      CdcTablePolledTablesPB* polled_tables, const LeaderEpoch& epoch)
+      REQUIRES(cdc_table_mutex_);
+
   Master& master_;
   CatalogManager& catalog_manager_;
   SysCatalogTable& sys_catalog_;
@@ -340,6 +449,10 @@ class CdcsdkManager : public CdcsdkManagerIf {
   // From the heartbeats since the last pass of the CDC bg task. The tservers repeat their reports,
   // so nothing is lost by dropping the ones that a pass could not use.
   CdcTableSplitReports cdc_table_split_reports_ GUARDED_BY(cdc_table_registry_mutex_);
+  // By internal stream, the time that the catalog changes of its database have been applied to
+  // cdc_table_registry_ up to, in the current leader term. Set after the registry has them.
+  std::unordered_map<xrepl::StreamId, HybridTime> cdc_table_catalog_safe_times_
+      GUARDED_BY(cdc_table_registry_mutex_);
 };
 
 }  // namespace yb::master

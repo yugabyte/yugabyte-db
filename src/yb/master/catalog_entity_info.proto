@@ -859,6 +859,41 @@ message SysCDCStreamEntryPB {
   // Internal stream only. Set while the database has replication slots, which is while the
   // changes of the stream are written to the CDC table of the database.
   optional CdcTablePolledTablesPB cdc_table_polled_tables = 27;
+
+  // Internal stream only. It has no replica_identity_map: the replica identity of a table is the
+  // one its relation has in pg_class as of the commit time of a change, see
+  // CdcTablePolledTablePB::replica_identities. These are the tables whose tablets were told to
+  // keep their history for the before images that this takes.
+  repeated CdcTableHistoryRetentionPB cdc_table_history_retention = 30;
+  // The time of the last decision that was sent to tablets, see CdcTableHistoryRetentionPB.
+  // Persisted before a decision is sent, so that the times never go back across master leaders.
+  optional fixed64 cdc_table_last_history_decision_time = 31;
+}
+
+// A replica identity that a polled table has from a commit time on.
+message CdcTableReplicaIdentityEntryPB {
+  // Hybrid time. The changes that commit at or after it have this replica identity, up to the
+  // from_time of the next entry. 0 in the first entry of a table.
+  optional fixed64 from_time = 1;
+  optional PgReplicaIdentity replica_identity = 2;
+}
+
+// A table of an internal stream whose tablets keep their history for before images.
+message CdcTableHistoryRetentionPB {
+  enum State {
+    // The tablets were told to keep the history.
+    REQUIRED = 0;
+    // The tablets are being told to stop. The entry is removed once they all have been.
+    RELEASING = 1;
+    // The tablets are being told to keep the history. A master leader that finds this tells
+    // them again, with the same decision time.
+    REQUIRING = 2;
+  }
+  optional bytes table_id = 1;
+  optional State state = 2 [default = REQUIRED];
+  // The time of the decision, which a tablet uses to tell the latest one: see
+  // TableInfoPB::cdc_history_retention_decision_time.
+  optional fixed64 decision_time = 3;
 }
 
 // A table that the CDC table pollers poll, because it is in the scope of some replication slot.
@@ -871,6 +906,12 @@ message CdcTablePolledTablePB {
   // Hybrid time from which the table is in no scope. Set until the changes up to it are in the
   // CDC table, which is when the table leaves.
   optional fixed64 stop_time = 3;
+  // The replica identity that the relation of the table has in pg_class, as of each commit time
+  // that its pollers can still ask for changes from. In the order of from_time. A change to it is
+  // applied like a change to the tables in scope, see CdcTablePolledTablesPB::catalog_time, and
+  // an entry is removed once the rows in cdc_state of all tablets of the table are past the next
+  // one.
+  repeated CdcTableReplicaIdentityEntryPB replica_identities = 4;
 }
 
 // The tables that are polled for an internal stream. Persisted, since it cannot be derived from

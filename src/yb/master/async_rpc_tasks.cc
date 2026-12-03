@@ -680,6 +680,9 @@ bool AsyncAlterTable::SendRequest(int attempt) {
     if (cdc_sdk_stream_id_) {
       req.set_retention_requester_id(cdc_sdk_stream_id_.ToString());
       req.set_cdc_sdk_require_history_cutoff(cdc_sdk_require_history_cutoff_);
+      if (cdc_sdk_history_retention_decision_time_) {
+        req.set_cdc_sdk_history_retention_decision_time(*cdc_sdk_history_retention_decision_time_);
+      }
     }
 
     req.mutable_schema()->CopyFrom(l->pb.schema());

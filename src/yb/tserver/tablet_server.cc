@@ -2788,6 +2788,9 @@ Status TabletServer::XClusterHandleMasterHeartbeatResponse(
     }
     xcluster_consumer->HandleCdcTableRegistry(resp.cdc_table_registry());
   }
+  if (resp.has_cdc_table_catalog_safe_times() && xcluster_consumer) {
+    xcluster_consumer->HandleCdcTableCatalogSafeTimes(resp.cdc_table_catalog_safe_times());
+  }
 
   // Check whether the cluster is a producer of a CDC stream.
   if (resp.has_xcluster_enabled_on_producer() && resp.xcluster_enabled_on_producer()) {

@@ -60,6 +60,37 @@ namespace yb::master {
 
 using TableStreamIdsMap = std::unordered_map<TableId, std::list<CDCStreamInfoPtr>>;
 
+namespace {
+
+PgReplicaIdentity ReplicaIdentityFromPgClass(char relreplident) {
+  switch (relreplident) {
+    case 'f':
+      return PgReplicaIdentity::FULL;
+    case 'n':
+      return PgReplicaIdentity::NOTHING;
+    case 'c':
+      return PgReplicaIdentity::CHANGE;
+    default:
+      // 'd', and 'i' (USING INDEX), which YSQL does not let a table be set to.
+      return PgReplicaIdentity::DEFAULT;
+  }
+}
+
+// Whether the CDC service reads the row from before a change to return the change. It does for
+// every replica identity but CHANGE: with NOTHING, as with DEFAULT, an update is returned with
+// the columns that it left as they were, which are read from the old row.
+bool TakesBeforeImages(PgReplicaIdentity replica_identity) {
+  return replica_identity != PgReplicaIdentity::CHANGE;
+}
+
+bool AnyTakesBeforeImages(const CdcTablePolledTablePB& polled_table) {
+  return std::ranges::any_of(polled_table.replica_identities(), [](const auto& entry) {
+    return TakesBeforeImages(entry.replica_identity());
+  });
+}
+
+}  // namespace
+
 CdcsdkManager::CdcsdkManager(
     Master& master, CatalogManager& catalog_manager, SysCatalogTable& sys_catalog)
     : master_(master), catalog_manager_(catalog_manager), sys_catalog_(sys_catalog) {}
@@ -81,6 +112,16 @@ void CdcsdkManager::FillHeartbeatResponse(
   // those of the previous one.
   if (req.cdc_table_registry_version() != cdc_table_registry_.version()) {
     *resp->mutable_cdc_table_registry() = cdc_table_registry_;
+  }
+  // The tserver has the registry that these times hold for, or gets it with this response.
+  if (!cdc_table_catalog_safe_times_.empty()) {
+    auto* safe_times = resp->mutable_cdc_table_catalog_safe_times();
+    safe_times->set_registry_version(cdc_table_registry_.version());
+    for (const auto& [stream_id, safe_time] : cdc_table_catalog_safe_times_) {
+      auto* entry = safe_times->add_safe_times();
+      entry->set_stream_id(stream_id.ToString());
+      entry->set_safe_time(safe_time.ToUint64());
+    }
   }
 
   for (const auto& report : req.cdc_table_split_reports()) {
@@ -406,11 +447,18 @@ Status CdcsdkManager::EnsureTablesInInternalStream(
         if (std::ranges::find(pb.table_id(), table_id) == pb.table_id().end()) {
           pb.add_table_id(table_id);
         }
-        const auto table = catalog_manager_.GetTableInfo(table_id);
-        if (table && !pb.replica_identity_map().contains(table_id)) {
-          const auto schema = VERIFY_RESULT(table->GetSchema());
-          pb.mutable_replica_identity_map()->insert(
-              {table_id, schema.table_properties().replica_identity()});
+        // Its tablets may keep their history: they were created with it kept if the table was
+        // created with a replica identity that takes before images, and an ALTER TABLE since can
+        // have asked for it. An entry without a decision time stands for that:
+        // ReconcileHistoryRetention has the history given up if nothing needs it, and asks for it
+        // if something does.
+        if (std::ranges::none_of(pb.cdc_table_history_retention(), [&table_id](const auto& entry) {
+              return entry.table_id() == table_id;
+            })) {
+          auto* entry = pb.add_cdc_table_history_retention();
+          entry->set_table_id(table_id);
+          entry->set_state(CdcTableHistoryRetentionPB::REQUIRED);
+          entry->set_decision_time(0);
         }
       }
       RETURN_NOT_OK(sys_catalog_.Upsert(epoch, stream));
@@ -434,8 +482,49 @@ Status CdcsdkManager::EnsureTablesInInternalStream(
               << stream_id;
   }
   // Not throttled: this can be part of the creation of a slot, which has a deadline.
-  return catalog_manager_.SetupTablesAdditionInPublication(
+  return DoAddTablesToInternalStream(
       stream, tables_to_set_up, rpc, epoch, UseAlterTableThrottler::kFalse);
+}
+
+Status CdcsdkManager::AddTablesToInternalStream(
+    const CdcTableLock& lock, const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids,
+    rpc::RpcContext* rpc, const LeaderEpoch& epoch,
+    UseAlterTableThrottler use_throttler) NO_THREAD_SAFETY_ANALYSIS {
+  SCHECK(lock.owns_lock(), IllegalState, "The internal streams are not locked");
+  return DoAddTablesToInternalStream(stream, table_ids, rpc, epoch, use_throttler);
+}
+
+Status CdcsdkManager::DoAddTablesToInternalStream(
+    const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
+    const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler) {
+  if (table_ids.empty()) {
+    return Status::OK();
+  }
+  // By the DocDB schema, which an ALTER TABLE changes when it is run: pg_class does not show the
+  // replica identity of one that is yet to commit, and ReplicaIdentityAltered did nothing for it
+  // if the table was not in the stream then. A table that the DocDB schema has a weaker replica
+  // identity for than pg_class is dealt with by ReconcileHistoryRetention.
+  std::vector<TableId> requiring_history;
+  std::vector<TableId> others;
+  for (const auto& table_id : table_ids) {
+    const auto table = catalog_manager_.GetTableInfo(table_id);
+    bool takes_before_images = false;
+    if (table) {
+      const auto schema = VERIFY_RESULT(table->GetSchema());
+      const auto& table_properties = schema.table_properties();
+      takes_before_images = table_properties.HasReplicaIdentity() &&
+                            TakesBeforeImages(table_properties.replica_identity());
+    }
+    (takes_before_images ? requiring_history : others).push_back(table_id);
+  }
+  // The others are told that theirs is not kept: a tablet can remember that it was, from when
+  // the table was in the stream before.
+  CdcTableHistoryDecision decision;
+  decision.time = VERIFY_RESULT(PersistHistoryDecision(stream, requiring_history, others, epoch));
+  decision.tables_requiring_history.insert(requiring_history.begin(), requiring_history.end());
+  RETURN_NOT_OK(catalog_manager_.SetupTablesAdditionInPublication(
+      stream, table_ids, rpc, epoch, use_throttler, &decision));
+  return FinishHistoryDecision(stream, requiring_history, others, epoch);
 }
 
 Result<bool> CdcsdkManager::UpdatePolledTablesAsOf(
@@ -506,6 +595,64 @@ Result<bool> CdcsdkManager::UpdatePolledTablesAsOf(
     table->set_table_id(table_id);
     table->set_start_time(start_time);
     changed = true;
+  }
+  // The same change to pg_class that brings a table into a scope, or none at all, can be one to
+  // a replica identity.
+  changed |= VERIFY_RESULT(UpdateReplicaIdentitiesAsOf(*stream, time, polled_tables));
+  return changed;
+}
+
+Result<bool> CdcsdkManager::UpdateReplicaIdentitiesAsOf(
+    const CDCStreamInfo& stream, HybridTime time, CdcTablePolledTablesPB* polled_tables,
+    bool only_tables_without_any) {
+  const bool any_to_update = std::ranges::any_of(
+      polled_tables->tables(), [only_tables_without_any](const auto& table) {
+        return !only_tables_without_any || table.replica_identities().empty();
+      });
+  if (!any_to_update) {
+    return false;
+  }
+  const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(stream.namespace_id()));
+  // The time can be ahead of what can be read now, see ReadTablesInScope.
+  const auto read_time = ReadHybridTime::SingleTime(std::min(time, master_.clock()->Now()));
+  const auto by_relation =
+      VERIFY_RESULT(sys_catalog_.ReadPgClassReplicaIdentities(database_oid, read_time));
+
+  bool changed = false;
+  for (auto& polled_table : *polled_tables->mutable_tables()) {
+    const auto& table_id = polled_table.table_id();
+    std::optional<PgReplicaIdentity> replica_identity;
+    if (const auto relation_oid = RelationOid(table_id)) {
+      if (const auto it = by_relation.find(*relation_oid); it != by_relation.end()) {
+        replica_identity = ReplicaIdentityFromPgClass(it->second);
+      }
+    }
+    if (polled_table.replica_identities().empty()) {
+      if (!replica_identity) {
+        // Its relation is not in pg_class as of this time: the table is being created, and has
+        // no changes from before the time that brings its row.
+        replica_identity = PgReplicaIdentity::CHANGE;
+      }
+      LOG(INFO) << "Table " << table_id << " of internal stream " << stream.id()
+                << " is polled with replica identity " << PgReplicaIdentity_Name(*replica_identity)
+                << ", going by pg_class as of " << read_time.read;
+      auto* entry = polled_table.add_replica_identities();
+      entry->set_from_time(0);
+      entry->set_replica_identity(*replica_identity);
+      changed = true;
+    } else if (!only_tables_without_any && replica_identity &&
+               polled_table.replica_identities().rbegin()->replica_identity() !=
+                   *replica_identity &&
+               polled_table.replica_identities().rbegin()->from_time() < time.ToUint64()) {
+      // A table that was dropped keeps what it had.
+      LOG(INFO) << "Table " << table_id << " of internal stream " << stream.id()
+                << " is polled with replica identity " << PgReplicaIdentity_Name(*replica_identity)
+                << " for the changes that commit from " << time << " on";
+      auto* entry = polled_table.add_replica_identities();
+      entry->set_from_time(time.ToUint64());
+      entry->set_replica_identity(*replica_identity);
+      changed = true;
+    }
   }
   return changed;
 }
@@ -598,7 +745,7 @@ Status CdcsdkManager::DeactivateInternalStream(
   {
     auto l = stream->LockForRead();
     if (!l->pb.has_cdc_table_polled_tables() && !l->pb.cdcsdk_ysql_include_new_tables() &&
-        l->table_id().empty()) {
+        l->table_id().empty() && l->pb.cdc_table_history_retention().empty()) {
       return Status::OK();
     }
   }
@@ -606,11 +753,15 @@ Status CdcsdkManager::DeactivateInternalStream(
   {
     auto l = stream->LockForWrite();
     was_polled = l->pb.has_cdc_table_polled_tables();
-    if (was_polled || l->pb.cdcsdk_ysql_include_new_tables()) {
+    if (was_polled || l->pb.cdcsdk_ysql_include_new_tables() ||
+        !l->pb.cdc_table_history_retention().empty()) {
       // First, so that the registry is without the stream before its tables lose their rows in
       // cdc_state.
       l.mutable_data()->pb.clear_cdc_table_polled_tables();
       l.mutable_data()->pb.set_cdcsdk_ysql_include_new_tables(false);
+      // Without their rows, nothing keeps the history of the tablets. What they remember of it
+      // is overridden when their table is added to the stream again.
+      l.mutable_data()->pb.clear_cdc_table_history_retention();
       RETURN_NOT_OK(sys_catalog_.Upsert(epoch, stream));
       l.Commit();
     }
@@ -724,10 +875,316 @@ Status CdcsdkManager::ReleaseUnneededTables(
             << "slot, and leave internal stream " << stream->id();
   RETURN_NOT_OK(
       catalog_manager_.RollbackTablesAdditionInPublication(stream, tables_to_release, epoch));
+  RETURN_NOT_OK(FinishHistoryDecision(stream, {}, tables_to_release, epoch));
   for (const auto& table_id : tables_to_release) {
     state.release_candidates.erase(table_id);
   }
   return Status::OK();
+}
+
+Status CdcsdkManager::ReplicaIdentityAltered(
+    const TableInfoPtr& table, PgReplicaIdentity replica_identity, rpc::RpcContext* rpc,
+    const LeaderEpoch& epoch) {
+  if (!FLAGS_TEST_cdcsdk_enable_cdc_table || !TakesBeforeImages(replica_identity) ||
+      table->is_system()) {
+    return Status::OK();
+  }
+  std::lock_guard l(cdc_table_mutex_);
+  CDCStreamInfoPtr stream;
+  {
+    CatalogManager::SharedLock lock(catalog_manager_.mutex_);
+    stream = catalog_manager_.FindCdcTableInternalStreamUnlocked(table->namespace_id());
+  }
+  if (!stream) {
+    return Status::OK();
+  }
+  {
+    auto stream_lock = stream->LockForRead();
+    // Not polled: the database has no slot. Its tables are set up when one is created.
+    if (!stream_lock->pb.has_cdc_table_polled_tables()) {
+      return Status::OK();
+    }
+    // Every table of the stream, polled or not: one that a DDL is adding to a publication is
+    // polled from where its rows in cdc_state are once that DDL commits, and one that is yet to
+    // be adopted (see EnsureTablesInInternalStream) has its rows since its tablets were created.
+    // Any other table gets its history kept by what adds it to the stream, going by the DocDB
+    // schema that has the new replica identity by now.
+    const bool in_stream =
+        std::ranges::find(stream_lock->table_id(), table->id()) != stream_lock->table_id().end();
+    if (!in_stream &&
+        !(stream_lock->pb.cdcsdk_ysql_include_new_tables() &&
+          catalog_manager_.IsTableEligibleForCDCSDKStream(
+              table, table->LockForRead(), /* check_schema= */ true,
+              stream_lock->pb.allow_tables_without_primary_key(),
+              /* allow_cdc_used_syscatalog_tables= */ false))) {
+      return Status::OK();
+    }
+  }
+  LOG(INFO) << "Replica identity of table " << table->id() << " of internal stream "
+            << stream->id() << " is being altered to " << PgReplicaIdentity_Name(replica_identity)
+            << ". Its tablets keep their history from here on";
+  return SetHistoryRetention(stream, {table->id()}, /* required= */ true, rpc, epoch);
+}
+
+Result<HybridTime> CdcsdkManager::PersistHistoryDecision(
+    const CDCStreamInfoPtr& stream, const std::vector<TableId>& requiring_table_ids,
+    const std::vector<TableId>& releasing_table_ids, const LeaderEpoch& epoch) {
+  auto l = stream->LockForWrite();
+  auto& pb = l.mutable_data()->pb;
+  const auto time = std::max(
+      master_.clock()->Now(), HybridTime(pb.cdc_table_last_history_decision_time() + 1));
+  pb.set_cdc_table_last_history_decision_time(time.ToUint64());
+
+  auto* entries = pb.mutable_cdc_table_history_retention();
+  const auto set_entry = [entries, time](
+                             const TableId& table_id, CdcTableHistoryRetentionPB::State state) {
+    auto it = std::ranges::find_if(*entries, [&table_id](const auto& entry) {
+      return entry.table_id() == table_id;
+    });
+    auto* entry = it != entries->end() ? &*it : entries->Add();
+    entry->set_table_id(table_id);
+    entry->set_state(state);
+    entry->set_decision_time(time.ToUint64());
+  };
+  for (const auto& table_id : requiring_table_ids) {
+    set_entry(table_id, CdcTableHistoryRetentionPB::REQUIRING);
+  }
+  for (const auto& table_id : releasing_table_ids) {
+    set_entry(table_id, CdcTableHistoryRetentionPB::RELEASING);
+  }
+  RETURN_NOT_OK_PREPEND(
+      sys_catalog_.Upsert(epoch, stream),
+      Format("Failed to persist a history decision of stream $0", stream->id()));
+  l.Commit();
+  return time;
+}
+
+Status CdcsdkManager::FinishHistoryDecision(
+    const CDCStreamInfoPtr& stream, const std::vector<TableId>& required_table_ids,
+    const std::vector<TableId>& removed_table_ids, const LeaderEpoch& epoch) {
+  auto l = stream->LockForWrite();
+  auto* entries = l.mutable_data()->pb.mutable_cdc_table_history_retention();
+  bool changed = false;
+  for (auto it = entries->begin(); it != entries->end();) {
+    if (std::ranges::find(removed_table_ids, it->table_id()) != removed_table_ids.end()) {
+      it = entries->erase(it);
+      changed = true;
+      continue;
+    }
+    if (it->state() == CdcTableHistoryRetentionPB::REQUIRING &&
+        std::ranges::find(required_table_ids, it->table_id()) != required_table_ids.end()) {
+      it->set_state(CdcTableHistoryRetentionPB::REQUIRED);
+      changed = true;
+    }
+    ++it;
+  }
+  if (!changed) {
+    return Status::OK();
+  }
+  RETURN_NOT_OK(sys_catalog_.Upsert(epoch, stream));
+  l.Commit();
+  return Status::OK();
+}
+
+Status CdcsdkManager::SetHistoryRetention(
+    const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, bool required,
+    rpc::RpcContext* rpc, const LeaderEpoch& epoch) {
+  if (table_ids.empty()) {
+    return Status::OK();
+  }
+  const std::vector<TableId> none;
+  CdcTableHistoryDecision decision;
+  decision.time = VERIFY_RESULT(PersistHistoryDecision(
+      stream, required ? table_ids : none, required ? none : table_ids, epoch));
+  if (required) {
+    decision.tables_requiring_history.insert(table_ids.begin(), table_ids.end());
+  }
+  LOG(INFO) << "Tablets of tables " << AsString(table_ids) << " of internal stream " << stream->id()
+            << (required ? " keep their history for before images"
+                         : " no longer keep their history for before images")
+            << ", as of the decision of " << decision.time;
+  // The request that sets the retention barriers of a table whose tablets have their rows in
+  // cdc_state: it leaves the barriers of WAL and intents where they are, and holds the history
+  // from the time it is applied if that is asked for.
+  RETURN_NOT_OK(catalog_manager_.SetAllCDCSDKRetentionBarriers(
+      rpc, epoch, table_ids, stream->StreamId(), /* has_consistent_snapshot_option= */ true,
+      required, UseAlterTableThrottler::kFalse,
+      std::unordered_set<TableId>(table_ids.begin(), table_ids.end()), &decision));
+  return FinishHistoryDecision(
+      stream, required ? table_ids : none, required ? none : table_ids, epoch);
+}
+
+Result<std::optional<HybridTime>> CdcsdkManager::MinPolledSafeTime(
+    const xrepl::StreamId& stream_id, const TableId& table_id,
+    const CdcTablePolledTablets& polled) {
+  std::optional<HybridTime> result;
+  for (const auto& [tablet_id, tablet] : polled.tablets) {
+    if (!tablet.table_ids.contains(table_id)) {
+      continue;
+    }
+    const auto entry = VERIFY_RESULT(catalog_manager_.cdc_state_table_->TryFetchEntry(
+        {tablet_id, stream_id}, cdc::CDCStateTableEntrySelector().IncludeCDCSDKSafeTime()));
+    if (!entry || !entry->cdc_sdk_safe_time) {
+      return std::nullopt;
+    }
+    const HybridTime safe_time(*entry->cdc_sdk_safe_time);
+    result = result ? std::min(*result, safe_time) : safe_time;
+  }
+  return result;
+}
+
+Status CdcsdkManager::ReconcileHistoryRetention(
+    const CDCStreamInfoPtr& stream, const CdcTablePolledTablets& polled,
+    CdcTablePolledTablesPB* polled_tables, const LeaderEpoch& epoch) {
+  const auto& stream_id = stream->StreamId();
+  auto& state = internal_stream_states_[stream_id];
+
+  std::map<TableId, CdcTableHistoryRetentionPB> history;
+  std::set<TableId> stream_table_ids;
+  bool takes_new_tables;
+  {
+    auto l = stream->LockForRead();
+    for (const auto& entry : l->pb.cdc_table_history_retention()) {
+      history.emplace(entry.table_id(), entry);
+    }
+    stream_table_ids.insert(l->table_id().begin(), l->table_id().end());
+    takes_new_tables = l->pb.cdcsdk_ysql_include_new_tables();
+  }
+
+  // A table that was dropped cannot be altered, which is how its tablets are told. They keep
+  // what they were told last, until they are deleted.
+  const auto can_be_told = [this](const TableId& table_id) {
+    const auto table = catalog_manager_.GetTableInfo(table_id);
+    if (!table) {
+      return false;
+    }
+    auto l = table->LockForRead();
+    return !l->started_deleting() && l->visible_to_client();
+  };
+
+  // The entries that are left of a table that is gone, or that did not make it into the stream,
+  // and of a decision that is not known to have reached all tablets: this master failed to send
+  // it, or another one was sending it when it lost its leadership. It is sent again as it was,
+  // with its own time, so a tablet that has a later one keeps to that.
+  std::vector<TableId> removed;
+  std::map<std::pair<uint64_t, bool>, std::vector<TableId>> unfinished;
+  for (const auto& [table_id, entry] : history) {
+    if (!can_be_told(table_id) || (!stream_table_ids.contains(table_id) && !takes_new_tables)) {
+      removed.push_back(table_id);
+    } else if (entry.state() != CdcTableHistoryRetentionPB::REQUIRED) {
+      unfinished[{entry.decision_time(), entry.state() == CdcTableHistoryRetentionPB::REQUIRING}]
+          .push_back(table_id);
+    }
+  }
+  RETURN_NOT_OK(FinishHistoryDecision(stream, {}, removed, epoch));
+  for (const auto& table_id : removed) {
+    history.erase(table_id);
+  }
+  for (const auto& [time_and_required, table_ids] : unfinished) {
+    const auto [time, required] = time_and_required;
+    LOG(INFO) << "Sending again to the tablets of tables " << AsString(table_ids)
+              << " of internal stream " << stream_id << " the decision of " << HybridTime(time)
+              << (required ? " to keep" : " not to keep") << " their history";
+    CdcTableHistoryDecision decision;
+    decision.time = HybridTime(time);
+    if (required) {
+      decision.tables_requiring_history.insert(table_ids.begin(), table_ids.end());
+    }
+    RETURN_NOT_OK(catalog_manager_.SetAllCDCSDKRetentionBarriers(
+        /* rpc= */ nullptr, epoch, table_ids, stream_id,
+        /* has_consistent_snapshot_option= */ true, required, UseAlterTableThrottler::kFalse,
+        std::unordered_set<TableId>(table_ids.begin(), table_ids.end()), &decision));
+    const std::vector<TableId> none;
+    RETURN_NOT_OK(FinishHistoryDecision(
+        stream, required ? table_ids : none, required ? none : table_ids, epoch));
+    if (!required) {
+      for (const auto& table_id : table_ids) {
+        history.erase(table_id);
+      }
+    }
+  }
+
+  bool trimmed = false;
+  std::vector<TableId> to_require;
+  std::vector<TableId> to_release;
+  std::set<TableId> candidates;
+  for (auto& polled_table : *polled_tables->mutable_tables()) {
+    const auto& table_id = polled_table.table_id();
+    auto* replica_identities = polled_table.mutable_replica_identities();
+    if (replica_identities->size() > 1) {
+      // A poller that starts on a tablet asks for the changes that commit after the safe time in
+      // the tablet's row. Once all of them are at the time that the second replica identity holds
+      // from, the first one applies to nothing that can be asked for. The CDC safe time of the
+      // database would not do: it is ahead of the rows, like the safe times of the pollers.
+      const auto min_safe_time = VERIFY_RESULT(MinPolledSafeTime(stream_id, table_id, polled));
+      while (min_safe_time && replica_identities->size() > 1 &&
+             replica_identities->Get(1).from_time() <= min_safe_time->ToUint64()) {
+        LOG(INFO) << "Table " << table_id << " of internal stream " << stream_id
+                  << " is polled past " << HybridTime(replica_identities->Get(1).from_time())
+                  << " in all its tablets, and is done with replica identity "
+                  << PgReplicaIdentity_Name(replica_identities->Get(0).replica_identity());
+        replica_identities->erase(replica_identities->begin());
+        trimmed = true;
+      }
+    }
+
+    if (!can_be_told(table_id)) {
+      continue;
+    }
+    const auto history_it = history.find(table_id);
+    if (AnyTakesBeforeImages(polled_table)) {
+      // Also for an entry without a decision time, which is not known to be what the tablets
+      // have: see EnsureTablesInInternalStream.
+      if (history_it == history.end() || history_it->second.decision_time() == 0) {
+        to_require.push_back(table_id);
+      }
+      continue;
+    }
+    if (history_it == history.end()) {
+      continue;
+    }
+    // Nothing that is yet to be polled takes before images, as far as the catalog changes have
+    // been applied. The history is given up once that is known to be all of them:
+    // - No DDL on the table is in flight. One that alters the replica identity has asked for the
+    //   history to be kept, and is not in the catalog until it commits.
+    // - Every DDL that was done with when that was found has been applied. One that altered the
+    //   replica identity and committed is then among the replica identities above.
+    // - Nothing has asked for the history since, which is what a change of the decision time
+    //   tells: a DDL can come and go between two passes.
+    if (catalog_manager_.GetTableInfo(table_id)->LockForRead()->has_ysql_ddl_txn_verifier_state()) {
+      continue;
+    }
+    const auto decision_time = history_it->second.decision_time();
+    const auto now = master_.clock()->MaxGlobalNow();
+    auto [it, inserted] = state.history_release_candidates.try_emplace(
+        table_id, InternalStreamState::HistoryReleaseCandidate{now, decision_time});
+    if (!inserted && it->second.decision_time != decision_time) {
+      it->second = {now, decision_time};
+    } else if (!inserted && state.catalog_watermark >= it->second.time) {
+      to_release.push_back(table_id);
+      continue;
+    }
+    candidates.insert(table_id);
+  }
+  std::erase_if(state.history_release_candidates, [&candidates](const auto& candidate) {
+    return !candidates.contains(candidate.first);
+  });
+
+  if (trimmed) {
+    RETURN_NOT_OK(PersistPolledTables(stream, *polled_tables, epoch));
+  }
+  if (!to_require.empty()) {
+    // A table that the stream took when its tablets were created, which kept their history from
+    // then on if the table was created with such a replica identity. Or one whose DocDB schema
+    // does not have the replica identity of its relation, as after a rewrite (#22409): the before
+    // images of its changes up to now are only there if the history has not been compacted.
+    LOG(INFO) << "Tables " << AsString(to_require) << " of internal stream " << stream_id
+              << " have a replica identity that takes before images, and their tablets are not "
+              << "known to keep their history";
+    RETURN_NOT_OK(
+        SetHistoryRetention(stream, to_require, /* required= */ true, /* rpc= */ nullptr, epoch));
+  }
+  return SetHistoryRetention(stream, to_release, /* required= */ false, /* rpc= */ nullptr, epoch);
 }
 
 Result<CdcsdkManager::CdcTableLock> CdcsdkManager::PrepareReplicationSlot(
@@ -796,6 +1253,9 @@ Status CdcsdkManager::PrepareReplicationSlotUnlocked(
       changed = true;
     }
   }
+  // The tables that are polled from here on get the replica identity they have now.
+  changed |= VERIFY_RESULT(UpdateReplicaIdentitiesAsOf(
+      *stream, master_.clock()->Now(), &polled_tables, /* only_tables_without_any= */ true));
   if (changed) {
     LOG(INFO) << "Tables polled for internal stream " << stream->id()
               << " with the replication slot that is being created: "
@@ -881,6 +1341,13 @@ Status CdcsdkManager::ProcessSysCatalogChanges(
       cdc_table_polled_tablets_leader_term_ == epoch.leader_term) {
     auto& watermark = internal_stream_states_[stream_id].catalog_watermark;
     watermark = std::max(watermark, HybridTime(resp.safe_hybrid_time()));
+    // The registry has every change to the catalog up to this time: those of this response were
+    // applied above, and the ones before it were persisted before any time that covers them was
+    // handed out, which is what the registry of this leader term was computed from.
+    std::lock_guard registry_lock(cdc_table_registry_mutex_);
+    if (cdc_table_registry_leader_term_ == epoch.leader_term) {
+      cdc_table_catalog_safe_times_[stream_id] = watermark;
+    }
   }
   return Status::OK();
 }
@@ -1069,6 +1536,10 @@ Status CdcsdkManager::RefreshInternalStream(
     }
   }
   changed |= RemoveStoppedTables(*stream, &polled_tables);
+  // None is without one unless it was persisted before the tables had them.
+  changed |= VERIFY_RESULT(UpdateReplicaIdentitiesAsOf(
+      *stream, HybridTime(polled_tables.catalog_time()), &polled_tables,
+      /* only_tables_without_any= */ true));
   if (changed) {
     RETURN_NOT_OK(PersistPolledTables(stream, polled_tables, epoch));
   }
@@ -1083,15 +1554,38 @@ Status CdcsdkManager::RefreshInternalStream(
               << stream_entry.ShortDebugString();
     it = cdc_table_stream_entries_.emplace(stream_id, std::move(stream_entry)).first;
   }
-  auto* entry = registry->add_streams();
-  *entry = it->second;
-  for (const auto& polled_table : polled_tables.tables()) {
-    entry->add_published_table_ids(polled_table.table_id());
-  }
   auto& polled = cdc_table_polled_tablets_[stream_id];
   RETURN_NOT_OK(UpdateCdcTablePolledTablets(stream_id, polled_tables, split_reports, &polled));
+  if (!slot_is_being_created) {
+    // Not failing the pass: what could not be done is done by a later one, and until then the
+    // tablets keep more history than they have to, not less.
+    WARN_NOT_OK(
+        ReconcileHistoryRetention(stream, polled, &polled_tables, epoch),
+        Format("Failed to reconcile the history retention of internal stream $0", stream_id));
+  }
+
+  auto* entry = registry->add_streams();
+  *entry = it->second;
+  std::map<TableId, cdc::CdcTablePolledTableInfoPB*> polled_table_infos;
+  for (const auto& polled_table : polled_tables.tables()) {
+    entry->add_published_table_ids(polled_table.table_id());
+    auto* info = entry->add_polled_tables();
+    info->set_table_id(polled_table.table_id());
+    for (const auto& replica_identity : polled_table.replica_identities()) {
+      auto* info_entry = info->add_replica_identities();
+      info_entry->set_from_time(replica_identity.from_time());
+      info_entry->set_replica_identity(replica_identity.replica_identity());
+    }
+    polled_table_infos.emplace(polled_table.table_id(), info);
+  }
   for (const auto& [tablet_id, tablet] : polled.tablets) {
     entry->add_tablet_ids(tablet_id);
+    for (const auto& table_id : tablet.table_ids) {
+      if (const auto info_it = polled_table_infos.find(table_id);
+          info_it != polled_table_infos.end()) {
+        info_it->second->add_tablet_ids(tablet_id);
+      }
+    }
     const auto split_ancestors = SplitAncestors(tablet_id);
     if (!tablet.start_position && split_ancestors.empty()) {
       continue;
@@ -1174,6 +1668,17 @@ Status CdcsdkManager::DoRefreshCdcTableRegistry(
     std::lock_guard l(cdc_table_registry_mutex_);
     const bool first_in_leader_term = cdc_table_registry_leader_term_ != epoch.leader_term;
     cdc_table_registry_leader_term_ = epoch.leader_term;
+    // A time from an earlier leader term of this master does not hold for what was applied by
+    // another master since, and one of a stream that is no longer polled is of no use.
+    std::set<std::string> polled_stream_ids;
+    for (const auto& stream : registry.streams()) {
+      polled_stream_ids.insert(stream.stream_id());
+    }
+    std::erase_if(
+        cdc_table_catalog_safe_times_,
+        [first_in_leader_term, &polled_stream_ids](const auto& entry) {
+          return first_in_leader_term || !polled_stream_ids.contains(entry.first.ToString());
+        });
 
     registry.set_version(cdc_table_registry_.version());
     const bool changed = registry.SerializeAsString() != cdc_table_registry_.SerializeAsString();

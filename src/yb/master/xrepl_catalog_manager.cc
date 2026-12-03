@@ -2005,7 +2005,8 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
     std::vector<scoped_refptr<TableInfo>>* current_batch, rpc::RpcContext* rpc,
     const LeaderEpoch& epoch, const xrepl::StreamId& stream_id, bool has_consistent_snapshot_option,
     bool require_history_cutoff, CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update) {
+    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+    const CdcTableHistoryDecision* history_decision) {
   if (current_batch->empty()) {
     return Status::OK();
   }
@@ -2038,7 +2039,15 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
     alter_table_req.set_wal_retention_secs(FLAGS_cdc_wal_retention_time_secs);
     if (has_consistent_snapshot_option) {
       alter_table_req.set_cdc_sdk_stream_id(stream_id.ToString());
-      alter_table_req.set_cdc_sdk_require_history_cutoff(require_history_cutoff);
+      if (history_decision) {
+        // Per table: the tablet remembers what is asked for here, and goes by it from then on.
+        alter_table_req.set_cdc_sdk_require_history_cutoff(
+            history_decision->tables_requiring_history.contains(table->id()));
+        alter_table_req.set_cdc_sdk_history_retention_decision_time(
+            history_decision->time.ToUint64());
+      } else {
+        alter_table_req.set_cdc_sdk_require_history_cutoff(require_history_cutoff);
+      }
     }
     AlterTableResponsePB alter_table_resp;
     Status s = this->AlterTableWithBatchTracker(
@@ -2074,7 +2083,8 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
     const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
     const bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update) {
+    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+    const CdcTableHistoryDecision* history_decision) {
   VLOG_WITH_FUNC(4) << "Setting All retention barriers for stream: " << stream_id;
 
   // Dispatch the per-table AlterTable() calls in batches. After each batch we wait for all of
@@ -2111,7 +2121,8 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     if (static_cast<int32_t>(current_batch.size()) >= batch_size) {
       RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
           &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option,
-          require_history_cutoff, deadline, use_throttler, tables_to_skip_cdc_state_update));
+          require_history_cutoff, deadline, use_throttler, tables_to_skip_cdc_state_update,
+          history_decision));
     }
   }
   RETURN_NOT_OK(TEST_CDCSDKFailCreateStreamRequestIfNeeded(
@@ -2119,7 +2130,7 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
   // Final partial batch (also handles the single_batch_mode case where nothing flushed yet).
   RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
       &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option, require_history_cutoff,
-      deadline, use_throttler, tables_to_skip_cdc_state_update));
+      deadline, use_throttler, tables_to_skip_cdc_state_update, history_decision));
 
   return Status::OK();
 }
@@ -2508,8 +2519,13 @@ Status CatalogManager::AlterPublicationAddTables(
                       << publication_name << " to stream " << stream->StreamId();
     VLOG_WITH_FUNC(2) << "Tables being added: " << AsString(table_ids);
     // Not throttled: this runs inside the DDL and has to finish within its deadline.
-    RETURN_NOT_OK(SetupTablesAdditionInPublication(
-        stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
+    if (stream->LockForRead()->pb.cdc_table_internal_stream()) {
+      RETURN_NOT_OK(cdcsdk_manager_->AddTablesToInternalStream(
+          cdc_table_lock, stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
+    } else {
+      RETURN_NOT_OK(SetupTablesAdditionInPublication(
+          stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
+    }
   }
 
   TEST_SYNC_POINT("AlterPublicationAddTables::BeforeAwaitingCommit");
@@ -2524,8 +2540,12 @@ Status CatalogManager::AlterPublicationAddTables(
 
 Status CatalogManager::SetupTablesAdditionInPublication(
     const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
-    const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler) {
+    const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler,
+    const CdcTableHistoryDecision* history_decision) {
   const auto& stream_id = stream->StreamId();
+  SCHECK_EQ(
+      stream->LockForRead()->pb.cdc_table_internal_stream(), history_decision != nullptr,
+      IllegalState, Format("History decision for stream $0", stream_id));
 
   bool require_replica_identity_map;
   {
@@ -2570,7 +2590,9 @@ Status CatalogManager::SetupTablesAdditionInPublication(
     SCHECK_FORMAT(
         !table->is_system(), NotSupported, "Sys catalog table $0 is not supported", table_id);
     bool table_require_history_cutoff = false;
-    if (require_replica_identity_map) {
+    if (history_decision) {
+      table_require_history_cutoff = history_decision->tables_requiring_history.contains(table_id);
+    } else if (require_replica_identity_map) {
       auto schema = VERIFY_RESULT(table->GetSchema());
       auto replica_identity = schema.table_properties().replica_identity();
       table_require_history_cutoff = replica_identity != PgReplicaIdentity::CHANGE &&
@@ -2580,7 +2602,9 @@ Status CatalogManager::SetupTablesAdditionInPublication(
     require_history_cutoff |= table_require_history_cutoff;
     if (!VERIFY_RESULT(SharesColocatedTabletWithAnyOf(*table, stream_table_ids))) {
       tables_skipping_none.push_back(table_id);
-    } else if (table_require_history_cutoff) {
+    } else if (table_require_history_cutoff || history_decision) {
+      // With a decision, also a table that does not need its history: its tablet may remember
+      // an earlier decision that it did.
       tables_skipping_cdc_state.insert(table_id);
     }
   }
@@ -2595,7 +2619,7 @@ Status CatalogManager::SetupTablesAdditionInPublication(
       barrier_table_ids.end(), tables_skipping_cdc_state.begin(), tables_skipping_cdc_state.end());
   RETURN_NOT_OK(SetAllCDCSDKRetentionBarriers(
       rpc, epoch, barrier_table_ids, stream_id, /*has_consistent_snapshot_option=*/true,
-      require_history_cutoff, use_throttler, tables_skipping_cdc_state));
+      require_history_cutoff, use_throttler, tables_skipping_cdc_state, history_decision));
 
   // Every tablet must now have a cdc_state row with a valid checkpoint: the AlterTable callback
   // wrote it, or the stream already had it. Fetch only those rows rather than scanning cdc_state.
@@ -3519,6 +3543,11 @@ bool CatalogManager::IsCdcLogicalReplicationStream(const CDCStreamInfo& stream) 
 }
 
 bool CatalogManager::StreamRequiresReplicaIdentityMap(const CDCStreamInfo& stream) const {
+  // Its pollers are told the replica identity of a table as of the commit time of each change,
+  // see CdcTablePolledTablePB::replica_identities.
+  if (stream.LockForRead()->pb.cdc_table_internal_stream()) {
+    return false;
+  }
   if (IsCdcLogicalReplicationStream(stream)) {
     return true;
   }
@@ -4133,8 +4162,6 @@ Status CatalogManager::AddCatalogTablesToCdcTableInternalStream(
       if (std::ranges::find(pb.table_id(), table_id) == pb.table_id().end()) {
         pb.add_table_id(table_id);
       }
-      // As for the catalog tables of a replication slot.
-      pb.mutable_replica_identity_map()->insert({table_id, PgReplicaIdentity::CHANGE});
     }
     RETURN_NOT_OK(sys_catalog_->Upsert(epoch, stream));
     l.Commit();
@@ -4187,7 +4214,6 @@ Status CatalogManager::RemoveCatalogTablesFromCdcTableInternalStream(
       if (it != pb.mutable_table_id()->end()) {
         pb.mutable_table_id()->erase(it);
       }
-      pb.mutable_replica_identity_map()->erase(table_id);
     }
     RETURN_NOT_OK(sys_catalog_->Upsert(epoch, stream));
     l.Commit();

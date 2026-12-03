@@ -3416,7 +3416,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
       const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
       bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {});
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {},
+      const CdcTableHistoryDecision* history_decision = nullptr);
 
   // Sets up 'table_ids' for a publication bound stream: writes their placeholder cdc_state rows,
   // sets their retention barriers, checks that the barriers were applied, and adds the tables to
@@ -3424,9 +3425,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // across a master failover until the DDL's outcome is known. A colocated table on a tablet the
   // stream already reads keeps that tablet's cdc_state row, and gets only the barriers it may lack.
   // Sys catalog tables are not supported.
+  //
+  // history_decision is for a stream without a replica identity map, which is what the internal
+  // stream of a database with a CDC table is: it says which of the tables have their history
+  // kept. CdcsdkManager::AddTablesToInternalStream is what calls this for such a stream.
   Status SetupTablesAdditionInPublication(
       const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
-      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler);
+      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler,
+      const CdcTableHistoryDecision* history_decision = nullptr);
 
   // Undoes the work done by SetupTablesAdditionInPublication.
   Status RollbackTablesAdditionInPublication(
@@ -3521,7 +3527,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const xrepl::StreamId& stream_id,
       bool has_consistent_snapshot_option, bool require_history_cutoff,
       CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update);
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+      const CdcTableHistoryDecision* history_decision);
 
   Status SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
       const TableInfoPtr& table, const xrepl::StreamId& stream_id);

@@ -298,6 +298,10 @@ class SysCatalogTable {
       const PgOid database_oid, const std::string& column_name,
       const ReadHybridTime& read_time = ReadHybridTime());
 
+  // relreplident of every relation in pg_class, by the oid of the relation.
+  Result<std::unordered_map<PgOid, char>> ReadPgClassReplicaIdentities(
+      const PgOid database_oid, const ReadHybridTime& read_time = ReadHybridTime());
+
   // Read 'column_name' (e.g. relnamespace) OID from the pg_class catalog table.
   Result<PgOid> ReadPgClassColumnWithOidValue(const PgOid database_oid,
                                               const PgOid table_oid,

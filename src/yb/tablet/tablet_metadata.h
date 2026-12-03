@@ -136,6 +136,10 @@ struct TableInfo {
   // See TableInfoPB::vector_reverse_mapping_repair_pending.
   bool vector_reverse_mapping_repair_pending = false;
 
+  // See TableInfoPB::cdc_history_retention_required.
+  bool cdc_history_retention_required = false;
+  HybridTime cdc_history_retention_decision_time;
+
   // Public ctor with private argument to allow std::make_shared, but prevent public usage.
   TableInfo(const std::string& log_prefix,
             TableType table_type,
@@ -877,6 +881,20 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // See TableInfoPB::vector_reverse_mapping_repair_pending. Does not flush the superblock.
   Status SetVectorReverseMappingRepairPending(const TableId& table_id, bool pending)
       EXCLUDES(data_mutex_);
+
+  // Applies a decision of the master on whether the history of a table (the primary table if
+  // table_id is empty) is kept for CDC, unless a later decision has been applied. Flushes.
+  //
+  // The master decides this for the tables of a stream without a replica identity map: it sets it
+  // before a replica identity that takes before images can commit, and clears it once the changes
+  // that committed with such a replica identity have been read. The tablet only has to remember
+  // it: nothing here derives it from the schema, which changes when a DDL is run rather than
+  // when it commits, and before the changes from before it have been read.
+  Status SetCdcHistoryRetention(const TableId& table_id, bool required, HybridTime decision_time)
+      EXCLUDES(data_mutex_);
+
+  // Whether SetCdcHistoryRetention asked for the history of any table of the tablet.
+  bool IsCdcHistoryRetentionRequired() const EXCLUDES(data_mutex_);
 
   // Called to update related metadata when index table backfilling is complete.
   // Returns kStatusNotFound if table is not found in kv_store, in other case returns kStatusOk.

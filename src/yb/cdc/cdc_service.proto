@@ -420,6 +420,33 @@ message GetChangesRequestPB {
   // is >= this value, so that all peers reconstruct an identical sort window regardless of their
   // segment boundaries.
   optional int64 max_index_in_sort_window = 18 [default = 0];
+
+  // Set by a CDC table poller.
+  optional GetChangesCdcTableOptionsPB cdc_table_options = 19;
+}
+
+message GetChangesReplicaIdentityPB {
+  // Hybrid time. A change that commits at or after it is returned with this replica identity, up
+  // to the from_time of the next entry.
+  optional fixed64 from_time = 1;
+  optional PgReplicaIdentity replica_identity = 2;
+}
+
+message GetChangesTableReplicaIdentitiesPB {
+  optional bytes table_id = 1;
+  // In the order of from_time.
+  repeated GetChangesReplicaIdentityPB replica_identities = 2;
+}
+
+// The stream of the request has no replica identity map. The replica identity of a table is the
+// one in the request as of the commit time of a change, and CHANGE for a table that the request
+// does not have: a catalog table, or a table of a colocated tablet that is not polled.
+message GetChangesCdcTableOptionsPB {
+  // Hybrid time. Changes that commit after it are not returned, and the safe time of the response
+  // does not get past it: the replica identities are only known up to it. Not set for the sys
+  // catalog tablet.
+  optional fixed64 max_commit_time = 1;
+  repeated GetChangesTableReplicaIdentitiesPB tables = 2;
 }
 
 message KeyValuePairPB {
