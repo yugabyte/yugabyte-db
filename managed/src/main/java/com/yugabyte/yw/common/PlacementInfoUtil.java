@@ -393,7 +393,7 @@ public class PlacementInfoUtil {
     LOG.info("Start update universe definition V2. ");
     Cluster cluster = taskParams.getClusterByUuid(placementUuid);
     // Removing nodes if it is full move (instance type change, etc)
-    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(cluster);
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(taskParams);
     taskParams.getNodesInCluster(cluster.uuid).stream()
         .forEach(
             node -> {
@@ -549,14 +549,9 @@ public class PlacementInfoUtil {
     taskParams.getNodesInCluster(cluster.uuid).stream()
         .forEach(
             node -> {
+              Provider provider = providerGetter.apply(node);
               boolean shouldReplaceNode =
-                  shouldReplaceNode(
-                      node,
-                      cluster,
-                      providerGetter.apply(node),
-                      taskParams,
-                      universe,
-                      clusterOpType);
+                  shouldReplaceNode(node, cluster, provider, taskParams, universe, clusterOpType);
               if (node.state == NodeState.ToBeRemoved) {
                 if (!shouldReplaceNode) {
                   NodeDetails addedNode =
@@ -792,6 +787,9 @@ public class PlacementInfoUtil {
       UniverseDefinitionTaskParams taskParams,
       Universe universe,
       ClusterOperationType clusterOpType) {
+    if (provider == null) {
+      return true;
+    }
     if (!Objects.equals(
             node.cloudInfo.instance_type, cluster.userIntent.getInstanceTypeForNode(node))
         && !(provider.getCloudCode() == CloudType.kubernetes)) {
@@ -904,20 +902,32 @@ public class PlacementInfoUtil {
     AvailableNodeTracker availableNodeTracker =
         new AvailableNodeTracker(cluster.uuid, clusters, nodes);
     List<String> errors = new ArrayList<>();
-    if (availableNodeTracker.isOnprem()) {
+    if (cluster.userIntent.getAllCloudTypes().contains(CloudType.onprem)) {
       PlacementInfo placementInfo = cluster.getOverallPlacement();
       Map<UUID, Integer> nodeCountByAz = PlacementInfoUtil.getAzUuidToNumNodes(placementInfo);
-      for (Cluster clust : clusters) {
-        PlacementInfo clusterPlacement = clust.getOverallPlacement();
-        if (!cluster.uuid.equals(clust.uuid)
-            && clusterPlacement != null
-            && clust.userIntent != null
-            && Objects.equals(clust.userIntent.instanceType, cluster.userIntent.instanceType)) {
-          clusterPlacement.azStream().forEach(az -> nodeCountByAz.merge(az.uuid, 1, Integer::sum));
+      for (Cluster otherCluster : clusters) {
+        PlacementInfo otherClusterPlacement = otherCluster.getOverallPlacement();
+        if (!cluster.uuid.equals(otherCluster.uuid)
+            && otherClusterPlacement != null
+            && otherCluster.userIntent != null) {
+          otherClusterPlacement
+              .azStream()
+              .filter(az -> nodeCountByAz.containsKey(az.uuid))
+              .forEach(
+                  az -> {
+                    if (Objects.equals(
+                        otherCluster.userIntent.getInstanceType(az.uuid),
+                        cluster.userIntent.getInstanceType(az.uuid))) {
+                      nodeCountByAz.merge(az.uuid, az.numNodesInAZ, Integer::sum);
+                    }
+                  });
         }
       }
-      placementInfo
+      // Non-onprem zones are unlimited so skip them.
+      cluster
+          .getOverallPlacement()
           .azStream()
+          .filter(az -> availableNodeTracker.isOnpremZone(az.uuid))
           .forEach(
               az -> {
                 int available = availableNodeTracker.getFreeInDB(az.uuid);
@@ -1935,7 +1945,7 @@ public class PlacementInfoUtil {
       boolean mastersPreferable) {
     List<NodeDetails> items =
         nodes.stream()
-            .filter(node -> nodeFilter.test(node) && node.azUuid.equals(targetAZUuid))
+            .filter(node -> Objects.equals(node.azUuid, targetAZUuid) && nodeFilter.test(node))
             .collect(Collectors.toList());
     items.sort(
         Comparator.comparing((NodeDetails node) -> node.isMaster == mastersPreferable)
@@ -3394,8 +3404,8 @@ public class PlacementInfoUtil {
 
   /**
    * Combine placement trees using only the fields already stored on those trees. Clouds, regions,
-   * and AZs are matched by UUID. Placements should be disjoint in terms of AZs. The
-   * IllegalStateException is thrown when the repeated AZ is encountered.
+   * and AZs are matched by UUID. The default region is ignored. Placements should be disjoint in
+   * terms of AZs. The IllegalStateException is thrown when the repeated AZ is encountered.
    */
   public static PlacementInfo mergePlacements(Collection<PlacementInfo> allPlacements) {
     PlacementInfo result = new PlacementInfo();
@@ -3435,15 +3445,11 @@ public class PlacementInfoUtil {
                   PlacementCloud created = new PlacementCloud();
                   created.uuid = srcCloud.uuid;
                   created.code = srcCloud.code;
-                  created.defaultRegion = srcCloud.defaultRegion;
                   result.cloudList.add(created);
                   return created;
                 });
     if (cloud.code == null) {
       cloud.code = srcCloud.code;
-    }
-    if (cloud.defaultRegion == null) {
-      cloud.defaultRegion = srcCloud.defaultRegion;
     }
     return cloud;
   }
@@ -3563,6 +3569,12 @@ public class PlacementInfoUtil {
       throw new PlatformServiceException(BAD_REQUEST, "Invalid default region UUID");
     }
     return region.getCode();
+  }
+
+  public static void clearDefaultRegion(PlacementInfo placementInfo) {
+    if (placementInfo != null && placementInfo.cloudList != null) {
+      placementInfo.cloudList.forEach(cloud -> cloud.defaultRegion = null);
+    }
   }
 
   public static String getAZNameFromUUID(Provider provider, UUID azUUID) {
