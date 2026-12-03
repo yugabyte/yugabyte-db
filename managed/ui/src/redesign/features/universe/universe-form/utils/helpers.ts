@@ -238,7 +238,8 @@ export const getFormData = (
 
   const { userIntent } = cluster;
 
-  const isK8s = providerConfig?.code === ProviderCode.KUBERNETES;
+  // From the universe itself, so the K8s fields don't depend on the provider fetch succeeding.
+  const isK8s = userIntent.providerType === CloudType.kubernetes;
   const isNodeToNodeEnabled = !!userIntent?.enableNodeToNodeEncrypt;
   const isClientToNodeEnabled = !!userIntent?.enableClientToNodeEncrypt;
   // K8s has no "same CA" toggle; derive it from both encryptions sharing one CA. VMs keep the
@@ -396,9 +397,9 @@ export const getUserIntent = (
     deviceInfo: instanceConfig.deviceInfo,
     assignPublicIP: instanceConfig.assignPublicIP,
     enableNodeToNodeEncrypt: instanceConfig.enableNodeToNodeEncrypt,
-    // On create, VMs hide the client-to-node toggle when the CAs are the same; the node-to-node
-    // toggle then controls both. The K8s encryption field sets both values itself. Edit never
-    // derives TLS: it sends the loaded value (PLAT-24292).
+    // On a new universe, VMs hide the client-to-node toggle when the CAs are the same; the
+    // node-to-node toggle then controls both. The K8s encryption field sets both values itself.
+    // Edit and Add Read Replica never derive TLS: they send the loaded value (PLAT-24292).
     enableClientToNodeEncrypt:
       isCreateMode &&
       cloudConfig.provider?.code !== CloudType.kubernetes &&

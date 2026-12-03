@@ -205,7 +205,8 @@ export const useNodePlacements = (featureFlags: Record<string, any>) => {
       { formData: getValues() },
       clusterType,
       featureFlags,
-      mode === ClusterModes.CREATE
+      // Only a new primary has user-chosen TLS; Add Read Replica reuses the universe's values.
+      mode === ClusterModes.CREATE && clusterType === ClusterType.PRIMARY
     )
   };
 
