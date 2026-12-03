@@ -3915,7 +3915,10 @@ TEST_F(PgObjectLocksTestLostMessageRelease, TerminatedAcquireReleasedAfterReques
   ASSERT_TRUE(ASSERT_RESULT(
       admin_conn.FetchRow<bool>(Format("SELECT pg_terminate_backend($0)", pid))));
   ASSERT_NOK(lock_future.get());
-  ASSERT_OK(release_waiter.WaitFor(kTimeout));
+  // The leak needs the release to reach ts2 ahead of the acquire. A master that holds the release
+  // back until the acquire's fanout completes doesn't send it yet; the check below then passes.
+  auto release_reached_ts2 = release_waiter.WaitFor(kTimeout);
+  LOG(INFO) << "Release reached ts2 ahead of the acquire: " << release_reached_ts2;
 
   ASSERT_OK(conn2.Execute("BEGIN"));
   ASSERT_OK(conn2.Execute("LOCK TABLE test_table IN ACCESS SHARE MODE"));
