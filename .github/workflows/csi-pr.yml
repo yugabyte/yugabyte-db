@@ -8,32 +8,39 @@ on:
     paths-ignore:
       - '.agents/**'
       - '.arc*'
+      - '.clang-format'
+      - '.clang-tidy'
       - '.claude/**'
       - '.cursor/**'
-      - '.git/**'
+      - '.editorconfig'
+      - '.fossa-*.yml'
+      - '.git-blame-ignore-revs'
       - '.github/**'
       - '.gitignore'
+      - '.lint'
       - 'architecture/**'
-      - 'arcanist/**'
+      - build-support/lint.py
       - CONTRIBUTORS.md
       - 'cloud/**'
-      - code_style
+      - code_style.xml
       - 'community/**'
-      - java/yb-client
       - 'docs/**'
+      - Doxyfile
       - LICENSE.md
-      - 'license/**'
+      - 'licenses/**'
       - 'managed/**'
-      # Files under managed/ that tests use, from FILES_USED_BY_TESTS in
+      - NOTICE.txt
+      - '**/*.md'
+      - '**/README*'
+      - '**/*typedefs.list'
+      - 'sample/**'
+      - 'src/lint/**'
+      # Keep these last: GitHub applies these patterns in order, and the last match wins, so these
+      # bring back the files under managed/ that tests use, from FILES_USED_BY_TESTS in
       # python/yugabyte/source_files.py.
       - '!managed/devops/bin/yb_backup.py'
       - '!managed/download_ybc.sh'
       - '!managed/src/main/resources/ybc_version.conf'
-      - NOTICE.txt
-      - '**/*.md'
-      - '**/README*'
-      - 'sample/**'
-      - 'src/lint/**'
 
 
 jobs:
