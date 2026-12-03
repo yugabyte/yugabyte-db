@@ -20,9 +20,7 @@ on:
       - '.gitignore'
       - '.lint'
       - 'architecture/**'
-      - 'arcanist_util/**'
       - build-support/lint.py
-      - build-support/lint.sh
       - CONTRIBUTORS.md
       - 'cloud/**'
       - code_style.xml
