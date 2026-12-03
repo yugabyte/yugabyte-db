@@ -1784,7 +1784,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // Returns true if the CDC bg thread would add 'table' to 'stream_info'. For a stream bound to a
   // publication with a table list, a caller that tests many tables against it passes
-  // 'stream_pg_table_oids' (GetPgTableOidsOfCDCSDKStreamTables of its tables) so it is built once;
+  // 'stream_pg_table_oids' so it is built once;
   // otherwise it is null.
   bool WillCDCSDKStreamAcceptTable(
       const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
