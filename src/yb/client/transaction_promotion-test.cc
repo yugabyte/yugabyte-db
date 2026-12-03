@@ -31,19 +31,26 @@
 #include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/mini_tablet_server.h"
+#include "yb/tserver/tablet_server.h"
+#include "yb/tserver/tablet_server_options.h"
 
+#include "yb/gutil/casts.h"
 #include "yb/gutil/dynamic_annotations.h"
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/tsan_util.h"
 
 using namespace std::literals;
 
+DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_consider_all_local_transaction_tables_local);
 DECLARE_bool(TEST_disable_flush_on_shutdown);
 DECLARE_bool(TEST_pause_sending_txn_status_requests);
 DECLARE_bool(auto_promote_nonlocal_transactions_to_global);
+DECLARE_int32(replication_factor);
+DECLARE_int64(transaction_abort_check_interval_ms);
 DECLARE_string(placement_cloud);
 DECLARE_string(placement_region);
 DECLARE_string(placement_zone);
@@ -55,11 +62,20 @@ class TransactionPromotionTest : public TransactionTestBase<MiniCluster> {
  protected:
   static constexpr auto kLocalTxnTable = "transactions_local";
 
+  virtual size_t NumTabletServers() const { return 1; }
+
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_consider_all_local_transaction_tables_local) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_promote_nonlocal_transactions_to_global) = true;
 
+    // MiniCluster puts every tserver in its own region, which would make a multi-replica tablet
+    // non-local and promote the transaction on its first write. So start with one tserver, add
+    // the rest with its placement, and only then create the table.
+    // The broadcast address check blocks private addresses between servers that the default
+    // placement puts in different clouds, which the shared placement here does not match.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_check_broadcast_address) = NumTabletServers() == 1;
     this->mini_cluster_opt_.num_tablet_servers = 1;
+    create_table_ = NumTabletServers() == 1;
     SetNumTablets(1);
 
     TransactionTestBase<MiniCluster>::SetUp();
@@ -69,22 +85,36 @@ class TransactionPromotionTest : public TransactionTestBase<MiniCluster> {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_placement_region) = opts->placement_region();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_placement_zone) = opts->placement_zone();
 
+    if (NumTabletServers() > 1) {
+      for (size_t i = 1; i != NumTabletServers(); ++i) {
+        auto ts_opts = ASSERT_RESULT(tserver::TabletServerOptions::CreateTabletServerOptions());
+        ts_opts.SetPlacement(
+            opts->placement_cloud(), opts->placement_region(), opts->placement_zone());
+        ASSERT_OK(cluster_->AddTabletServer(ts_opts));
+      }
+      ASSERT_OK(cluster_->WaitForTabletServerCount(NumTabletServers()));
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) =
+          narrow_cast<int32_t>(NumTabletServers());
+      CreateTable();
+    }
+
     CreateLocalStatusTable();
   }
 
   void CreateLocalStatusTable() {
     auto version = transaction_manager_->GetLoadedStatusTabletsVersion();
+    const auto num_replicas = narrow_cast<int32_t>(NumTabletServers());
 
     ReplicationInfoPB replication_info;
     auto* replicas = replication_info.mutable_live_replicas();
-    replicas->set_num_replicas(1);
+    replicas->set_num_replicas(num_replicas);
     auto* block = replicas->add_placement_blocks();
     auto* opts = cluster_->mini_tablet_server(0)->options();
     auto* cloud_info = block->mutable_cloud_info();
     cloud_info->set_placement_cloud(opts->placement_cloud());
     cloud_info->set_placement_region(opts->placement_region());
     cloud_info->set_placement_zone(opts->placement_zone());
-    block->set_min_num_replicas(1);
+    block->set_min_num_replicas(num_replicas);
     ASSERT_OK(client_->CreateTransactionsStatusTable(kLocalTxnTable, &replication_info));
 
     // The client-side transaction manager refreshes its status-tablet cache only on demand, so
@@ -256,6 +286,168 @@ TEST_F(TransactionPromotionTest, PromotedTransactionIntentsReadableForCDC) {
       << "CDC intents fetch returned nothing for a promoted transaction's provisional write";
 
   ASSERT_OK(t.transaction->CommitFuture().get());
+}
+
+class TransactionPromotionRF3Test : public TransactionPromotionTest {
+ protected:
+  size_t NumTabletServers() const override { return 3; }
+
+  const std::string& TabletServerUuid(size_t idx) {
+    return cluster_->mini_tablet_server(idx)->server()->permanent_uuid();
+  }
+
+  Result<size_t> TabletServerIndex(const std::string& uuid) {
+    for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+      if (TabletServerUuid(i) == uuid) {
+        return i;
+      }
+    }
+    return STATUS_FORMAT(NotFound, "Unknown tablet server $0", uuid);
+  }
+
+  Result<size_t> LeaderIndex(const TabletId& tablet_id) {
+    auto leader = VERIFY_RESULT(GetLeaderPeerForTablet(cluster_.get(), tablet_id));
+    return TabletServerIndex(leader->permanent_uuid());
+  }
+
+  Status MoveLeader(const TabletId& tablet_id, size_t target_idx) {
+    auto leader = VERIFY_RESULT(GetLeaderPeerForTablet(cluster_.get(), tablet_id));
+    const auto& target_uuid = TabletServerUuid(target_idx);
+    if (leader->permanent_uuid() == target_uuid) {
+      return Status::OK();
+    }
+    RETURN_NOT_OK(StepDown(leader, target_uuid, ForceStepDown::kTrue));
+    return WaitFor(
+        [this, &tablet_id, target_idx] {
+          // There is no leader while the election runs.
+          auto leader_idx = LeaderIndex(tablet_id);
+          return leader_idx.ok() && *leader_idx == target_idx;
+        },
+        15s * kTimeMultiplier, Format("Leader of $0 moved to ts-$1", tablet_id, target_idx));
+  }
+
+  std::vector<tablet::TabletPeerPtr> TabletPeers(const TabletId& tablet_id) {
+    std::vector<tablet::TabletPeerPtr> result;
+    for (auto& peer : ListTabletPeers(cluster_.get(), ListPeersFilter::kAll)) {
+      if (peer->tablet_id() == tablet_id) {
+        result.push_back(std::move(peer));
+      }
+    }
+    return result;
+  }
+};
+
+// A follower participant switches to the new status tablet only when it applies the PROMOTING op,
+// but the client aborts the transaction on the old status tablet as soon as the participant leader
+// acknowledges PROMOTING, which takes only a majority. A follower that has not applied PROMOTING
+// yet gets ABORTED from the old status tablet in its abort check and removes the transaction with
+// its intents, then skips the APPLY of the committed transaction.
+// https://github.com/yugabyte/yugabyte-db/issues/35417
+TEST_F(TransactionPromotionRF3Test, LaggingFollowerAppliesPromotedTransaction) {
+  DisableTransactionTimeout();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_abort_check_interval_ms) = 100;
+  SetIsolationLevel(IsolationLevel::SNAPSHOT_ISOLATION);
+
+  constexpr size_t kStatusLeaderIdx = 0;
+  constexpr size_t kParticipantLeaderIdx = 1;
+  constexpr size_t kFollowerIdx = 2;
+
+  const auto tablet_id = ASSERT_RESULT(LeaderPeer())->tablet_id();
+  ASSERT_OK(MoveLeader(tablet_id, kParticipantLeaderIdx));
+
+  auto txn = std::make_shared<YBTransaction>(
+      &transaction_manager_.value(), TransactionFullLocality::RegionLocal());
+  ASSERT_OK(txn->Init(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(WriteRow(CreateSession(txn), /*key=*/1, /*value=*/1));
+  const auto old_status_tablet = ASSERT_RESULT(txn->metadata()).status_tablet;
+  LOG(INFO) << "Status tablet before promotion: " << old_status_tablet;
+  ASSERT_OK(MoveLeader(old_status_tablet, kStatusLeaderIdx));
+
+  auto peers = TabletPeers(tablet_id);
+  ASSERT_EQ(peers.size(), NumTabletServers());
+  tablet::TabletPeerPtr leader;
+  tablet::TabletPeerPtr follower;
+  for (const auto& peer : peers) {
+    if (peer->permanent_uuid() == TabletServerUuid(kParticipantLeaderIdx)) {
+      leader = peer;
+    } else if (peer->permanent_uuid() == TabletServerUuid(kFollowerIdx)) {
+      follower = peer;
+    }
+  }
+  ASSERT_NE(leader, nullptr);
+  ASSERT_NE(follower, nullptr);
+
+  auto follower_tablet = ASSERT_RESULT(follower->shared_tablet());
+  auto* follower_participant = follower_tablet->transaction_participant();
+
+  ASSERT_OK(WaitFor(
+      [&] -> Result<bool> {
+        return VERIFY_RESULT(follower_participant->FindStatusTablet(txn->id())) ==
+               old_status_tablet;
+      },
+      15s * kTimeMultiplier, "Follower registered the transaction"));
+
+  // Break connectivity between participant leader and follower. The status tablet leader is still
+  // connected to everyone, so we have the majority needed to replicate the transaction status
+  // location update, and every tserver is able to receive the old status transaction abort.
+  ASSERT_OK(BreakConnectivity(cluster_.get(), kParticipantLeaderIdx, kFollowerIdx));
+  ASSERT_OK(txn->EnsureGlobal());
+  ASSERT_OK(WaitFor(
+      [&txn] { return txn->OldTransactionAborted(); }, 15s * kTimeMultiplier,
+      "Old status tablet aborted"));
+  const auto new_status_tablet = ASSERT_RESULT(txn->metadata()).status_tablet;
+  LOG(INFO) << "Status tablet after promotion: " << new_status_tablet;
+  ASSERT_NE(old_status_tablet, new_status_tablet);
+
+  ASSERT_OK(WaitFor(
+      [&] -> Result<bool> {
+        return !VERIFY_RESULT(follower_participant->FindStatusTablet(txn->id())).has_value();
+      },
+      5s * kTimeMultiplier, "Follower took the old status tablet's abort"));
+
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"TransactionParticipant::Impl::ProcessRemoveQueueUnlocked:cleared",
+        "Wait for remove queue clear"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(SetupConnectivity(
+      cluster_.get(), kParticipantLeaderIdx, kFollowerIdx, Connectivity::kOn));
+  ASSERT_OK(WaitFor(
+      [&] {
+        return follower->GetLatestLogEntryOpId().index >= leader->GetLatestLogEntryOpId().index;
+      },
+      30s * kTimeMultiplier, "Follower caught up"));
+  // Let the follower apply PROMOTING and run its remove queue before APPLY arrives.
+  TEST_SYNC_POINT("Wait for remove queue clear");
+  ASSERT_EQ(ASSERT_RESULT(follower_participant->FindStatusTablet(txn->id())), new_status_tablet);
+  LOG(INFO) << "Running transactions on the follower before commit: "
+            << follower_participant->GetNumRunningTransactions();
+
+  ASSERT_OK(txn->CommitFuture().get());
+  VERIFY_ROW(CreateSession(), 1, 1);
+
+  ASSERT_OK(WaitFor(
+      [&]-> Result<bool> {
+        const auto leader_index = leader->GetLatestLogEntryOpId().index;
+        for (const auto& peer : peers) {
+          if (peer->GetLatestLogEntryOpId().index < leader_index) {
+            return false;
+          }
+          auto tablet = VERIFY_RESULT(peer->shared_tablet());
+          if (tablet->transaction_participant()->GetNumRunningTransactions() != 0 ||
+              VERIFY_RESULT(tablet->CountIntents()) != 0) {
+            return false;
+          }
+        }
+        return true;
+      },
+      30s * kTimeMultiplier, "Transaction applied on all peers"));
+
+  const auto leader_dump = ASSERT_RESULT(leader->shared_tablet())->TEST_DocDBDumpStr();
+  LOG(INFO) << "Leader DocDB:\n" << leader_dump;
+  for (const auto& peer : peers) {
+    const auto peer_dump = ASSERT_RESULT(peer->shared_tablet())->TEST_DocDBDumpStr();
+    EXPECT_EQ(leader_dump, peer_dump) << "Peer " << peer->permanent_uuid() << " diverged";
+  }
 }
 
 }  // namespace client
