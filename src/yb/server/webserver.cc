@@ -713,6 +713,9 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
   if (use_style) {
     BootstrapPageFooter(output);
   }
+  // Move the buffer out rather than copy it: pages like /statements and /metrics can be large.
+  string str = std::move(*output).str();
+
   // Check if gzip compression is accepted by the caller. If so, compress the
   // content and replace the prerendered output.
   const char* accept_encoding_str = sq_get_header(connection, "Accept-Encoding");
@@ -722,8 +725,7 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
     StripWhiteSpace(&encoding);
     if (encoding == "gzip") {
       // Don't bother compressing empty content.
-      const string& uncompressed = resp_ptr->output.str();
-      if (uncompressed.size() < FLAGS_webserver_compression_threshold_kb * 1024) {
+      if (str.size() < FLAGS_webserver_compression_threshold_kb * 1024) {
         break;
       }
 
@@ -731,9 +733,9 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
       int level = FLAGS_webserver_zlib_compression_level > 0 &&
         FLAGS_webserver_zlib_compression_level <= 9 ?
         FLAGS_webserver_zlib_compression_level : 1;
-      Status s = zlib::CompressLevel(uncompressed, level, &oss);
+      Status s = zlib::CompressLevel(str, level, &oss);
       if (s.ok()) {
-        resp_ptr->output.str(oss.str());
+        str = std::move(oss).str();
         is_compressed = true;
       } else {
         LOG(WARNING) << "Could not compress output: " << s.ToString();
@@ -743,7 +745,6 @@ sq_callback_result_t Webserver::Impl::RunPathHandler(const PathHandler& handler,
   }
 
   // Generating headers and response.
-  string str = output->str();
   auto content_type = use_style ? "text/html" : "text/plain";
   auto content_encoding = is_compressed ? "Content-Encoding: gzip\r\n" : "";
   auto hsts = IsSecure() && FLAGS_webserver_strict_transport_security

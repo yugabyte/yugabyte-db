@@ -17,6 +17,7 @@ import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.UUID;
@@ -116,5 +117,30 @@ public class ReplaceNodeInUniverseTest extends UniverseModifyBaseTest {
         nodeDetails.placementUuid.toString(),
         taskInfo.getTaskParams().get("placementUuid").asText());
     assertEquals(nodeDetails.azUuid.toString(), taskInfo.getTaskParams().get("azUuid").asText());
+  }
+
+  @Test
+  public void testFederatedReplaceNodeSkipsTheReplacedNode() throws InterruptedException {
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    Universe universe = enableFederatedIam(defaultUniverse);
+    NodeTaskParams taskParams =
+        UniverseControllerRequestBinder.deepCopy(
+            universe.getUniverseDetails(), NodeTaskParams.class);
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    NodeDetails replaced =
+        universe.getNodes().stream().filter(n -> n.isMaster).findFirst().orElseThrow();
+    taskParams.nodeName = replaced.getNodeName();
+    taskParams.creatingUser = defaultUser;
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.ReplaceNodeInUniverse, taskParams));
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertEquals(
+        sortedNodeNames(universe.getNodesInCluster(replaced.placementUuid)),
+        federatedNodeNames(taskInfo));
   }
 }
