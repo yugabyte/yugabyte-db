@@ -52,8 +52,9 @@ langfuse>=3.0.0
 mistune==3.4.0
 python-frontmatter
 
-# Installs docling, which pdf_processing/ calls directly; nothing imports
-# langchain_docling itself any more.
+# Pins the docling that pdf_processing/ calls directly. langchain_docling
+# itself is imported only by tests/test_docling_convert.py, which checks the
+# output against its loader, as converted before MEKO-1393.
 langchain-docling==1.0.0
 # pdf_processing/: pypdfium2 for the preflight checks, psutil for the Docling
 # child's memory watchdog. Both already come in through docling.

@@ -71,21 +71,21 @@ class TestContainerLimits:
 class TestDoclingSettings:
 
     def test_budgets_default_to_shares_of_the_container_limit(self, cgroup, monkeypatch):
-        monkeypatch.delenv("DOCLING_MAX_RSS_BYTES", raising=False)
+        monkeypatch.delenv("DOCLING_MAX_MEMORY_BYTES", raising=False)
         cgroup["_CGROUP_V2_MEMORY"].write_text(str(8 << 30))
-        assert ds.DoclingSettings.from_env().max_rss_bytes == int(0.9 * (8 << 30))
+        assert ds.DoclingSettings.from_env().max_memory_bytes == int(0.9 * (8 << 30))
 
     def test_no_container_limit_means_no_watchdog(self, cgroup, monkeypatch):
-        monkeypatch.delenv("DOCLING_MAX_RSS_BYTES", raising=False)
-        assert ds.DoclingSettings.from_env().max_rss_bytes == 0
+        monkeypatch.delenv("DOCLING_MAX_MEMORY_BYTES", raising=False)
+        assert ds.DoclingSettings.from_env().max_memory_bytes == 0
 
     def test_explicit_values_win(self, cgroup, monkeypatch):
         cgroup["_CGROUP_V2_MEMORY"].write_text(str(8 << 30))
-        monkeypatch.setenv("DOCLING_MAX_RSS_BYTES", "1000")
+        monkeypatch.setenv("DOCLING_MAX_MEMORY_BYTES", "1000")
         monkeypatch.setenv("DOCLING_PAGE_RANGE_SIZE", "10")
         monkeypatch.setenv("DOCLING_ISOLATION", "false")
         s = ds.DoclingSettings.from_env()
-        assert (s.max_rss_bytes, s.page_range_size, s.isolate) == (1000, 10, False)
+        assert (s.max_memory_bytes, s.page_range_size, s.isolate) == (1000, 10, False)
 
     def test_bad_values_fall_back_to_defaults(self, cgroup, monkeypatch):
         monkeypatch.setenv("DOCLING_PAGE_RANGE_SIZE", "lots")
@@ -131,7 +131,7 @@ class TestPlanRanges:
         return ds.DoclingSettings(
             single_pass_max_pages=single_pass_max_pages,
             page_range_size=page_range_size, queue_max_size=0, isolate=True,
-            conversion_timeout_seconds=0, max_rss_bytes=0, page_ranges=True,
+            conversion_timeout_seconds=0, max_memory_bytes=0, page_ranges=True,
             range_max_image_bytes=range_max_image_mb * MB)
 
     def test_off_every_document_is_one_call(self, cgroup, monkeypatch):
