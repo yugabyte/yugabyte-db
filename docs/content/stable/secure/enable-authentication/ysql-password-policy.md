@@ -14,8 +14,8 @@ type: docs
 
 For roles that log in with a password, such as administrators and developers, you can require passwords to be changed regularly and prevent old passwords from being used again. YugabyteDB provides two controls:
 
-- [**Password expiry.**](#password-expiry) A password expires a set time after it was last changed. After that, the role can't log in with it.
-- [**Password reuse prevention.**](#password-reuse-prevention) A role can't set its password to one it has used recently, measured by number of changes, by time, or both.
+- [Password expiry.](#password-expiry) A password expires a set time after it was last changed. After that, the role can't log in with it.
+- [Password reuse prevention.](#password-reuse-prevention) A role can't set its password to one it has used recently, measured by number of changes, by time, or both.
 
 These controls complement other password protections:
 
@@ -43,9 +43,9 @@ The policy parameters apply to roles, not to databases or sessions:
 - To set a value for one role, use `ALTER ROLE <role> SET`. A per-role value overrides the cluster-wide default.
 - `SET` in a session, `ALTER DATABASE ... SET`, and `ALTER ROLE ... IN DATABASE ... SET` are rejected.
 
-A superuser can set the policy parameters. A member of `yb_db_admin` can also set `yb_password_validity`, `yb_password_reuse_history`, and `yb_password_reuse_interval` for a non-superuser role with `ALTER ROLE <role> SET`.
+Only a superuser can set the policy parameters.
 
-`yb_allow_prehashed_passwords` applies to the whole cluster. Set it using `ysql_pg_conf_csv` or `ALTER ROLE ALL SET`. A superuser can also change it for their own session with `SET`.
+`yb_allow_prehashed_passwords` applies to the whole cluster. Set it using `ysql_pg_conf_csv` or `ALTER ROLE ALL SET`. A superuser can also change it for their own session with `SET`. While a reuse policy is in force, setting it to `on` is rejected until both reuse parameters are `0`.
 
 ## Password expiry
 
@@ -83,8 +83,7 @@ Keep the following in mind:
 
 After the expiry time, the role can't log in with its password. The client receives the standard password authentication failure, the same one it receives for a wrong password, so that a client that isn't logged in can't learn anything about the account. The reason, that the password has expired, is written to the server log.
 
-Expiry uses the standard PostgreSQL `VALID UNTIL` behavior: once the time passes, password logins fail immediately. There is no grace period during which the role can still log in and change its password, and the role receives no warning as the time approaches. Plan for this in the following ways:
-
+Expiry uses the standard PostgreSQL `VALID UNTIL` behavior: after the time passes, password logins fail immediately. There is no grace period during which the role can still log in and change its password, and the role receives no warning as the time approaches. Plan for this in the following ways:
 
 - Notify users before their passwords expire. For example, the following query lists roles whose passwords expire in the next 14 days:
 
@@ -104,11 +103,13 @@ To let a role with an expired password log in again, a superuser can extend the 
 ALTER ROLE app_admin VALID UNTIL '2027-06-30';
 ```
 
-Alternatively, set a new password for the role. Setting a password calculates a new expiry time from the role’s yb_password_validity, so check the new expiry time afterward, for example with \du app_admin. To set both at once, include a VALID UNTIL clause:
+Alternatively, set a new password and a new expiry time in the same statement:
 
 ```sql
 ALTER ROLE app_admin PASSWORD 'new-password' VALID UNTIL '2027-06-30';
 ```
+
+Include `VALID UNTIL` whenever you set another role's password.
 
 If the role is also assigned a [login profile](../ysql-login-profiles/), repeated login attempts while its password was expired may have locked it. Setting a new password or expiry time doesn't unlock the role. To unlock it, see [Lock and unlock roles](../ysql-login-profiles/#lock-and-unlock-roles):
 
@@ -131,6 +132,10 @@ The history is stored in the `pg_yb_password_history` system catalog as hashed p
 
 Reuse prevention needs the password in plaintext to compare it with the stored history, so you must first turn off [pre-hashed passwords](#pre-hashed-passwords).
 
+{{< note title="Upgraded universes" >}}
+After upgrading a universe to v2026.2 or later, reuse prevention isn't enforced until the [YSQL system catalog upgrade](../../../manage/upgrade-deployment/#2-upgrade-the-ysql-system-catalog) has completed. Until then, password changes succeed with the warning `password reuse policy is not enforced`.
+{{< /note >}}
+
 1. Turn off pre-hashed passwords for the cluster:
 
     ```sql
@@ -150,12 +155,16 @@ Reuse prevention needs the password in plaintext to compare it with the stored h
 If you try to set a reuse policy while pre-hashed passwords are allowed, the statement fails:
 
 ```output
-ERROR:  invalid value for parameter "yb_password_reuse_history": 3
+ERROR:  invalid value for parameter "yb_password_reuse_history": 5
 DETAIL:  A password reuse policy cannot be enforced while pre-hashed passwords are accepted.
 HINT:  Set yb_allow_prehashed_passwords to off first.
 ```
 
-You can also set the parameters together using `ysql_pg_conf_csv`.
+To set the parameters together using `ysql_pg_conf_csv`, turn off pre-hashed passwords in the same flag value:
+
+```sh
+--ysql_pg_conf_csv=yb_allow_prehashed_passwords=off,yb_password_reuse_history=5
+```
 
 ### When a password is reused
 
@@ -179,9 +188,7 @@ The `DETAIL` line describes whichever rules are in force.
 - The check depends on the role that logged in. A role can't get around its own policy using `SET ROLE` or a `SECURITY DEFINER` function.
 - History starts when the policy is turned on. Passwords set before then are not recorded and cannot be included in reuse checks.
 - Renaming or dropping a role deletes its password history.
-- With `yb_password_reuse_interval` set, every password set within the interval is kept, however many there are. Each password change by the role is checked against every kept password, so a long interval combined with frequent changes makes password changes marginally slower.
-
-
+- With `yb_password_reuse_interval` set, every password set within the interval is kept, however many there are. Each password change by the role is checked against every kept password, so a long interval combined with frequent changes makes password changes slower.
 
 ### Pre-hashed passwords
 
@@ -201,7 +208,12 @@ A role with a reuse policy can't set its own password to a hashed value, even if
 
 Pre-hashed passwords are always accepted during a YSQL major version upgrade.
 
-A `ysql_dumpall` script created with `--globals-only` or `--roles-only` contains hashed passwords, which are rejected while pre-hashed passwords are turned off. Either enable pre-hashed passwords before restore, or create the dump with `--include-yb-metadata` to restore hashed passwords.
+A `ysql_dumpall` script created with `--globals-only` or `--roles-only` contains hashed passwords, which are rejected while pre-hashed passwords are turned off. To restore the passwords, do one of the following:
+
+- Create the dump with `--include-yb-metadata`. The restore then accepts the hashed passwords.
+- For a dump created without `--include-yb-metadata`, turn off the cluster-wide reuse policy by setting `yb_password_reuse_history` and `yb_password_reuse_interval` to `0`, set `yb_allow_prehashed_passwords` to `on`, and run the restore. Then set `yb_allow_prehashed_passwords` back to `off` and set the reuse policy again, including any per-role settings in the dump, which are rejected during the restore. If the policy is set using `ysql_pg_conf_csv`, each of these changes requires updating the flag and restarting.
+
+Password history isn't included in the dump, so restored roles start with an empty history.
 
 ## Learn more
 
