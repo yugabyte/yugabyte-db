@@ -30,10 +30,12 @@ on:
       - NOTICE.txt
       - '**/*.md'
       - '**/*typedefs.list'
-      - '!docs/**'
       - '**/README*'
       - 'sample/**'
       - 'src/lint/**'
+      # Keep this last: GitHub applies these patterns in order and the last match wins, so this
+      # takes out docs/ files that the patterns above match.  bld-docs.yml covers docs/.
+      - '!docs/**'
 
 jobs:
   bld-none:
