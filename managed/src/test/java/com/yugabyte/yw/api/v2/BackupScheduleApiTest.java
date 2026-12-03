@@ -10,7 +10,9 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -68,6 +70,7 @@ import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.yb.CommonTypes.TableType;
 import play.libs.Json;
 
@@ -1083,7 +1086,63 @@ public class BackupScheduleApiTest extends FakeDBApplication {
     internal.save();
     assertEquals(BackupScheduleState.BackupSchedulePaused, pause(internal).getInfo().getState());
     e = assertToggleError(internal, false, 409);
-    assertEquals(BackupScheduleHandler.BUSY, error(e).get("code").asText());
+    assertEquals(BackupScheduleHandler.NOT_EDITABLE, error(e).get("code").asText());
+    assertEquals("PAUSED", error(e).get("backup_schedule_state").asText());
+    assertEquals(Schedule.State.Paused, reload(internal).getStatus());
+  }
+
+  @Test
+  public void resumeWithoutRunBackupNowClearsABacklog() throws ApiException {
+    // The scheduler skipped a due full and incremental backup before the pause.
+    Schedule schedule = editableSchedule("backlog", false);
+    schedule.updateBacklogStatus(true);
+    schedule.updateIncrementBacklogStatus(true);
+    pause(schedule);
+    assertTrue(reload(schedule).isBacklogStatus());
+
+    resume(schedule, false);
+
+    assertFalse(reload(schedule).isBacklogStatus());
+    assertFalse(reload(schedule).isIncrementBacklogStatus());
+  }
+
+  @Test
+  public void pauseAndResumeOfAScheduleDeletedMeanwhile() {
+    BackupScheduleHandler handler = app.injector().instanceOf(BackupScheduleHandler.class);
+    for (boolean pause : List.of(true, false)) {
+      Schedule schedule = editableSchedule("deleted-" + pause, false);
+      if (!pause) {
+        schedule.setStatus(Schedule.State.Stopped);
+        schedule.save();
+      }
+      UUID bsUUID = schedule.getScheduleUUID();
+      // Deleted after the handler's 404 check, before the locked update loads it.
+      try (MockedStatic<Schedule> mocked = mockStatic(Schedule.class, CALLS_REAL_METHODS)) {
+        mocked
+            .when(() -> Schedule.getOrBadRequest(customer.getUuid(), bsUUID))
+            .thenAnswer(
+                invocation -> {
+                  // Committed by another thread, as a concurrent delete is: this thread's
+                  // transaction rolls back with the 400.
+                  Thread deleter =
+                      new Thread(() -> Schedule.maybeGet(bsUUID).ifPresent(Schedule::delete));
+                  deleter.start();
+                  deleter.join();
+                  return invocation.callRealMethod();
+                });
+        PlatformServiceException e =
+            assertThrows(
+                PlatformServiceException.class,
+                () -> {
+                  if (pause) {
+                    handler.pauseBackupSchedule(customer.getUuid(), bsUUID);
+                  } else {
+                    handler.resumeBackupSchedule(customer.getUuid(), bsUUID, null);
+                  }
+                });
+        assertEquals(404, e.getHttpStatus());
+      }
+    }
   }
 
   @Test

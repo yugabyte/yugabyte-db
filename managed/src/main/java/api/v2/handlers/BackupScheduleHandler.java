@@ -475,41 +475,46 @@ public class BackupScheduleHandler {
                             confGetter.getConfForScope(
                                 u, UniverseConfKeys.runImmediateBackupOnResume))
                     .orElse(false));
-    Schedule.saveDetails(
-        cUUID,
-        bsUUID,
-        s -> {
-          checkNotOperatorControlled(s);
-          if (s.getStatus() == Schedule.State.Error) {
-            ObjectNode error = Json.newObject();
-            error.put("code", NOT_EDITABLE);
-            error.put(
-                "message",
-                String.format(
-                    "Backup schedule %s is in ERROR and can't be paused or resumed; delete it",
-                    s.getScheduleName()));
-            error.put("backup_schedule_state", BackupScheduleState.BackupScheduleError.toString());
-            throw new PlatformServiceException(CONFLICT, error);
-          }
-          if (target == Schedule.State.Stopped) {
-            if (s.getStatus() == Schedule.State.Stopped || s.getStatus() == Schedule.State.Paused) {
+    try {
+      Schedule.saveDetails(
+          cUUID,
+          bsUUID,
+          s -> {
+            checkNotOperatorControlled(s);
+            if (target == Schedule.State.Stopped
+                && (s.getStatus() == Schedule.State.Stopped
+                    || s.getStatus() == Schedule.State.Paused)) {
               return; // Already PAUSED.
             }
-            // As v1: not while another task holds the schedule.
-            if (s.getStatus() != Schedule.State.Active || s.isRunningState()) {
-              throw busy(s);
+            // ERROR, and v1's internal Paused, which can't move to Active.
+            checkNotStuck(s, "paused or resumed");
+            if (target == Schedule.State.Stopped) {
+              // As v1: not while another task holds the schedule.
+              if (s.getStatus() != Schedule.State.Active || s.isRunningState()) {
+                throw busy(s);
+              }
+            } else {
+              if (s.getStatus() == Schedule.State.Active) {
+                return; // Already ACTIVE.
+              }
+              if (s.getStatus() != Schedule.State.Stopped) {
+                throw busy(s);
+              }
             }
-          } else {
-            if (s.getStatus() == Schedule.State.Active) {
-              return; // Already ACTIVE.
+            s.toggle(target, immediateBackup);
+            if (target == Schedule.State.Active && !immediateBackup) {
+              // A backup skipped before the pause would otherwise still run at once.
+              s.updateBacklogStatus(false);
+              s.updateIncrementBacklogStatus(false);
             }
-            // v1's internal Paused can't move to Active either.
-            if (s.getStatus() != Schedule.State.Stopped) {
-              throw busy(s);
-            }
-          }
-          s.toggle(target, immediateBackup);
-        });
+          });
+    } catch (PlatformServiceException e) {
+      if (e.getHttpStatus() == BAD_REQUEST) {
+        // saveDetails answers 400 for a schedule deleted since the check above.
+        getSchedule(cUUID, bsUUID);
+      }
+      throw e;
+    }
     return getBackupSchedule(cUUID, bsUUID);
   }
 

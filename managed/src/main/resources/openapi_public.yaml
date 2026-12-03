@@ -737,8 +737,11 @@ paths:
         due while the schedule was paused runs at the next scheduler run; otherwise
         the schedule waits
 
-        for its next due time. Resuming an ACTIVE schedule changes nothing, and run_backup_now
-        is then
+        for its next due time. run_backup_now applies only to schedules of the CreateBackup
+        task;
+
+        older BackupUniverse and MultiTableBackup schedules just resume. Resuming
+        an ACTIVE schedule changes nothing, and run_backup_now is then
 
         ignored. Returns the schedule. A schedule the YBA Kubernetes operator manages
         is resumed
@@ -762,9 +765,10 @@ paths:
         '409':
           description: error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING,
             EDITING or DELETING (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE
-            when it is in ERROR, and BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the
-            YBA Kubernetes operator manages it (error.backup_schedule_uuid; change
-            its custom resource).
+            when it is in ERROR or an older YBA left it in an internal paused state
+            (shown as PAUSED; retrying doesn't help), and BACKUP_SCHEDULE_OPERATOR_CONTROLLED
+            when the YBA Kubernetes operator manages it (error.backup_schedule_uuid;
+            change its custom resource).
         '500':
           description: Server error
       security:
@@ -6827,7 +6831,7 @@ components:
         version 2026.2.0.0 that could change.</b></p>BackupScheduleResumeSpec
 
 
-        Options for resuming a backup schedule.
+        Options for resuming a backup schedule. Part of BackupScheduleResumeReq.
 
         '
       type: object
@@ -6835,8 +6839,9 @@ components:
         run_backup_now:
           description: 'Run a full or incremental backup that came due while the schedule
             was paused at the next scheduler run, instead of waiting for the next
-            due time. Omitted: the yb.backup.run_immediate_backup_on_resume runtime
-            config of the universe decides.'
+            due time. Applies only to schedules of the CreateBackup task; older BackupUniverse
+            and MultiTableBackup schedules just resume. Omitted: the yb.backup.run_immediate_backup_on_resume
+            runtime config of the universe decides.'
           type: boolean
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview

@@ -304,7 +304,8 @@
     description: |
       Resumes a PAUSED backup schedule. With run_backup_now, a full or incremental backup that came
       due while the schedule was paused runs at the next scheduler run; otherwise the schedule waits
-      for its next due time. Resuming an ACTIVE schedule changes nothing, and run_backup_now is then
+      for its next due time. run_backup_now applies only to schedules of the CreateBackup task;
+      older BackupUniverse and MultiTableBackup schedules just resume. Resuming an ACTIVE schedule changes nothing, and run_backup_now is then
       ignored. Returns the schedule. A schedule the YBA Kubernetes operator manages is resumed
       through its custom resource, not here.
     tags:
@@ -319,7 +320,7 @@
       '404':
         description: The customer has no backup schedule with this UUID
       '409':
-        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR, and BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; change its custom resource).'
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR or an older YBA left it in an internal paused state (shown as PAUSED; retrying doesn''t help), and BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; change its custom resource).'
       '500':
         description: Server error
     security:
