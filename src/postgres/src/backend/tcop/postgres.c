@@ -4762,13 +4762,13 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 					{
 						SetConfigOption(name, value, ctx, gucsource);
 					}
-					PG_FINALLY();
+					PG_FINALLY();	/* YB */
 					{
 						free(name);
 						if (value)
 							free(value);
 					}
-					PG_END_TRY();
+					PG_END_TRY();	/* YB */
 					break;
 				}
 
