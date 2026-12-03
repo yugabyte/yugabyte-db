@@ -37,7 +37,6 @@
 #include "utils/rel.h"
 
 /* YB includes */
-#include "pg_yb_utils.h"
 #include "access/transam.h"
 #include "commands/yb_tablegroup.h"
 #include "miscadmin.h"

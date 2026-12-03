@@ -44,10 +44,8 @@
 #include "utils/array.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
-#include "utils/syscache.h"
-
-/* YB includes */
 #include "utils/rel.h"
+#include "utils/syscache.h"
 /* GUC options */
 bool		yb_enable_derived_saops;
 int			yb_max_merge_scan_streams;

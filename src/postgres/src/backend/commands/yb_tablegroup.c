@@ -42,6 +42,7 @@
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_tablespace.h"
@@ -72,9 +73,6 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 #include "yb/yql/pggate/ybc_pggate.h"
-
-/* YB include */
-#include "catalog/pg_database.h"
 
 Oid			binary_upgrade_next_tablegroup_oid = InvalidOid;
 bool		binary_upgrade_next_tablegroup_default = false;
