@@ -132,6 +132,12 @@ DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 24 * 60 * 60,
     "A tablet enters the quiescent mode after nothing was appended to its log for this many "
     "seconds. 0 disables entering the mode.");
 
+DEFINE_RUNTIME_bool(postpone_checkpoint_until_vector_indexes_flushed, true,
+    "Whether a follower postpones applying an operation that creates a checkpoint (a snapshot, a "
+    "split or a clone) until the vector indexes of the tablet can be flushed without waiting for "
+    "queued inserts. Otherwise the apply waits for them while holding the Raft lock of the "
+    "tablet.");
+
 DECLARE_bool(snapshot_wait_for_pending_applies);
 DECLARE_int32(ysql_transaction_abort_timeout_ms);
 
@@ -1860,38 +1866,68 @@ bool TabletPeer::ShouldApplyWrite() {
   return tablet_->ShouldApplyWrite();
 }
 
+namespace {
+
+// What a follower waits for before applying an operation that creates a checkpoint.
+class PostponedCheckpoint : public consensus::PostponedApply {
+ public:
+  consensus::PostponedApplyPtr pending_applies;
+  bool pending_applies_done = false;
+  bool vector_index_drain_started = false;
+};
+
+} // namespace
+
 consensus::PostponedApplyPtr TabletPeer::PostponeApply(
     const consensus::LWReplicateMsg& replicate_msg, consensus::PostponedApplyPtr postponed) {
-  if (!FLAGS_snapshot_wait_for_pending_applies) {
-    return nullptr;
-  }
-  // Operations that create a checkpoint with TabletSnapshots::Create, which would otherwise wait
-  // for these applies under ReplicaState's lock.
+  // Operations that create a checkpoint. Applying one waits under ReplicaState's lock for the
+  // pending applies of committed transactions (TabletSnapshots::Create), and for the queued inserts
+  // of the vector indexes (Tablet::Flush).
   HybridTime snapshot_hybrid_time;
   switch (replicate_msg.op_type()) {
     case consensus::SNAPSHOT_OP: {
       const auto& request = replicate_msg.snapshot_request();
       // The master creates a checkpoint only for a snapshot of a schedule.
-      if (request.operation() == tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET ||
-          (request.operation() == tserver::TabletSnapshotOpRequestPB::CREATE_ON_MASTER &&
-           !request.schedule_id().empty())) {
-        snapshot_hybrid_time = HybridTime::FromPB(request.snapshot_hybrid_time());
+      if (request.operation() != tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET &&
+          (request.operation() != tserver::TabletSnapshotOpRequestPB::CREATE_ON_MASTER ||
+           request.schedule_id().empty())) {
+        return nullptr;
       }
+      snapshot_hybrid_time = HybridTime::FromPB(request.snapshot_hybrid_time());
       break;
     }
     case consensus::CLONE_OP:
-      if (replicate_msg.clone_tablet().clone_from_active_rocksdb()) {
-        snapshot_hybrid_time = HybridTime::FromPB(replicate_msg.hybrid_time());
+      if (!replicate_msg.clone_tablet().clone_from_active_rocksdb()) {
+        return nullptr;
       }
+      snapshot_hybrid_time = HybridTime::FromPB(replicate_msg.hybrid_time());
+      break;
+    case consensus::SPLIT_OP:
       break;
     default:
-      break;
+      return nullptr;
   }
+  if (!postponed) {
+    postponed = std::make_unique<PostponedCheckpoint>();
+  }
+  auto& state = *down_cast<PostponedCheckpoint*>(postponed.get());
+
   auto* participant = tablet_->transaction_participant();
-  if (!snapshot_hybrid_time || !participant) {
-    return nullptr;
+  if (!state.pending_applies_done && FLAGS_snapshot_wait_for_pending_applies &&
+      snapshot_hybrid_time && participant) {
+    state.pending_applies = participant->PostponeForPendingApplies(
+        snapshot_hybrid_time, std::move(state.pending_applies));
+    if (state.pending_applies) {
+      return postponed;
+    }
+    state.pending_applies_done = true;
   }
-  return participant->PostponeForPendingApplies(snapshot_hybrid_time, std::move(postponed));
+
+  if (FLAGS_postpone_checkpoint_until_vector_indexes_flushed &&
+      !tablet_->vector_indexes().FlushDrained(&state.vector_index_drain_started)) {
+    return postponed;
+  }
+  return nullptr;
 }
 
 bool TabletPeer::AreWritesStopped() {

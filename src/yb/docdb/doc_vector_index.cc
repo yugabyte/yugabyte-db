@@ -791,6 +791,14 @@ class DocVectorIndexImpl : public DocVectorIndex {
     lsm_.SetInsertsWaitForFreeTasks(value);
   }
 
+  void StartFlushDrain() override {
+    lsm_.StartFlushDrain();
+  }
+
+  bool FlushDrained() override {
+    return lsm_.FlushDrained();
+  }
+
   bool TEST_HasBackgroundInserts() const override {
     return lsm_.TEST_HasBackgroundInserts();
   }
