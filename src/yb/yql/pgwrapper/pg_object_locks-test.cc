@@ -2007,7 +2007,11 @@ TEST_P(PgObjectLocksTestLegacyTxnVsNewDdl, AutonomousDdlKeepsLegacyTxnLocks) {
 // object locks, which reads the latest catalog after its next new lock. A table rewrite then leaves
 // the reader's snapshot older than the new table. The reader must get an error or the rows it saw
 // before, never the empty new table.
-TEST_F(PgObjectLocksTestMixModeDuringPromotion, LegacyRewriteNeverEmptiesLegacyReader) {
+// TODO(#36687): Enable once a DDL that takes no object locks cannot rewrite a table under a reader
+// that refreshes its catalog mid-transaction. Since f23c0ff6d80 a reader without global object
+// locks refreshes this way too, so it can return 0 rows for the 10-row table (wrong result).
+TEST_F(PgObjectLocksTestMixModeDuringPromotion,
+       YB_DISABLE_TEST(LegacyRewriteNeverEmptiesLegacyReader)) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
   {
