@@ -3734,8 +3734,11 @@ YbSetScanReadCommandId(YbOpaque ybScan, Snapshot snapshot)
 		return;
 
 	/*
-	 * A walsender reads the catalog as of a decoded record's commit time, for
-	 * other transactions' changes: its own command ids do not order them.
+	 * Logical decoding in a walsender reads the catalog as the decoded
+	 * transaction, whose writes the walsender's own command ids do not
+	 * order.  The check is on the backend type, so SQL that a walsender runs
+	 * over a replication connection also sends no command id, and sees its
+	 * transaction's catalog writes by the in_txn_limit.
 	 */
 	if (MyBackendType == B_WAL_SENDER ||
 		MyBackendType == YB_YSQL_CONN_MGR_WAL_SENDER)
