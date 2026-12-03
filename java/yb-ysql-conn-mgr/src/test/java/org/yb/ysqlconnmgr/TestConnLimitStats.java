@@ -212,4 +212,39 @@ public class TestConnLimitStats extends BaseYsqlConnMgr {
     assertRefusedSpawnReportsConnLimit("refused_db", "refused_role",
         "ALTER DATABASE refused_db CONNECTION LIMIT 0", "database", "refused_db");
   }
+
+  private void assertRefusedLoginReportsConnLimit(String db, String role, String alterSql,
+      String kind, String name, int oldConnLimit, String sqlState) throws Exception {
+    try (Connection holder = connectViaConnMgr(db, role);
+         Statement holderStmt = holder.createStatement()) {
+      waitForConnLimit(kind, name, oldConnLimit, false);
+      holder.setAutoCommit(false);
+      holderStmt.execute("SELECT 1");
+      execDirect(TSERVER_IDX, alterSql);
+      try (Connection conn = connectViaConnMgr(db, role)) {
+        fail("Expected the login to be refused");
+      } catch (SQLException e) {
+        assertEquals(sqlState, e.getSQLState());
+      }
+      waitForConnLimit(kind, name, 0, false);
+    }
+  }
+
+  // A login refused by a limit lowered behind Connection Manager's back is never routed, but the
+  // limit that refused it still updates the entry the holder's route keeps. The held transaction
+  // keeps the login from authenticating on the holder's backend. Auth passthrough checks the role
+  // limit on the control backend, which reports the refusal as a rejected authentication.
+  @Test
+  public void testConnLimitLearnedFromRefusedLogin() throws Exception {
+    createRoleAndDb("refused_login_role", 7, "refused_login_db", 9);
+
+    assertRefusedLoginReportsConnLimit("refused_login_db", "refused_login_role",
+        "ALTER ROLE refused_login_role CONNECTION LIMIT 0", "role", "refused_login_role", 7,
+        useAuthBackend() ? "53300" : "28000");
+
+    execDirect(TSERVER_IDX, "ALTER ROLE refused_login_role CONNECTION LIMIT -1");
+    assertRefusedLoginReportsConnLimit("refused_login_db", "refused_login_role",
+        "ALTER DATABASE refused_login_db CONNECTION LIMIT 0", "database", "refused_login_db", 9,
+        "53300");
+  }
 }

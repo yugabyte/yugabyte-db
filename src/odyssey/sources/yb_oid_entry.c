@@ -304,22 +304,18 @@ void yb_conn_limit_entries_unref(od_router_t *router,
 	*db = NULL;
 }
 
-static int yb_read_conn_limit_pkt(machine_msg_t *msg, char *kind,
+/* Reads the fields after the OID, from where read_oid_pkt stopped. */
+static int yb_read_conn_limit_pkt(char *pos, uint32_t pos_size, uint32_t oid,
 				  yb_conn_limit_value_t *value)
 {
-	char *pos = (char *)machine_msg_data(msg) + 1;
-	uint32_t pos_size = machine_msg_size(msg) - 1;
-	uint32_t size;
 	uint32_t connlimit;
 	char superuser;
 
-	if (kiwi_read32(&size, &pos, &pos_size) == -1 ||
-	    kiwi_read8(kind, &pos, &pos_size) == -1 ||
-	    kiwi_read32(&value->oid, &pos, &pos_size) == -1 ||
-	    kiwi_read32(&connlimit, &pos, &pos_size) == -1 ||
+	if (kiwi_read32(&connlimit, &pos, &pos_size) == -1 ||
 	    kiwi_read8(&superuser, &pos, &pos_size) == -1)
 		return -1;
 
+	value->oid = oid;
 	value->connlimit = (int)connlimit;
 	value->superuser = superuser != 0;
 	return 0;
@@ -327,8 +323,8 @@ static int yb_read_conn_limit_pkt(machine_msg_t *msg, char *kind,
 
 /*
  * Updates the entry only if a route holds it. Limits learned at login are
- * applied when the client is routed, so they can replace a newer value from a
- * backend start until the next login or backend start.
+ * applied when the client is routed or refused, so they can replace a newer
+ * value from a backend start until the next login or backend start.
  */
 static void yb_update_conn_limit(od_router_t *router, char kind,
 				 const yb_conn_limit_value_t *value)
@@ -397,7 +393,7 @@ void yb_conn_limit_entries_stat(od_router_t *router, od_instance_t *instance)
 }
 
 int read_oid_pkt(machine_msg_t *msg, od_instance_t *instance, char *oid_type,
-		 uint32_t *oid_val)
+		 uint32_t *oid_val, char **rest, uint32_t *rest_size)
 {
 	char *pos = (char *)machine_msg_data(msg) + 1;
 	uint32_t pos_size = machine_msg_size(msg) - 1;
@@ -419,6 +415,8 @@ int read_oid_pkt(machine_msg_t *msg, od_instance_t *instance, char *oid_type,
 	if (rc == -1)
 		return -1;
 
+	*rest = pos;
+	*rest_size = pos_size;
 	return 0;
 }
 
@@ -430,19 +428,22 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 	int route_oid;
 	int db_oid = -1;
 	int user_oid = -1;
+	char *rest;
+	uint32_t rest_size;
 
-	int rc = read_oid_pkt(msg, instance, &oid_type, &oid_val);
+	int rc = read_oid_pkt(msg, instance, &oid_type, &oid_val, &rest,
+			      &rest_size);
 	if (rc == -1)
 		return -1;
 
 	if (oid_type == YB_OID_PKT_ROLE_CONN_LIMIT ||
 	    oid_type == YB_OID_PKT_DB_CONN_LIMIT) {
 		yb_conn_limit_value_t value;
-		char kind;
-		if (yb_read_conn_limit_pkt(msg, &kind, &value) == -1)
+		if (yb_read_conn_limit_pkt(rest, rest_size, oid_val, &value) ==
+		    -1)
 			return -1;
 		/* The OIDs may belong to a route other than this server's. */
-		yb_update_conn_limit(server->global->router, kind, &value);
+		yb_update_conn_limit(server->global->router, oid_type, &value);
 		return 0;
 	}
 
@@ -478,17 +479,20 @@ int yb_handle_oid_pkt_client(od_instance_t *instance, od_client_t *client,
 {
 	char oid_type;
 	uint32_t oid_val;
+	char *rest;
+	uint32_t rest_size;
 
-	if (read_oid_pkt(msg, instance, &oid_type, &oid_val) == -1)
+	if (read_oid_pkt(msg, instance, &oid_type, &oid_val, &rest,
+			 &rest_size) == -1)
 		return -1;
 
 	if (oid_type == YB_OID_PKT_ROLE_CONN_LIMIT ||
 	    oid_type == YB_OID_PKT_DB_CONN_LIMIT) {
-		char kind;
 		yb_conn_limit_value_t value;
-		if (yb_read_conn_limit_pkt(msg, &kind, &value) == -1)
+		if (yb_read_conn_limit_pkt(rest, rest_size, oid_val, &value) ==
+		    -1)
 			return -1;
-		if (kind == YB_OID_PKT_ROLE_CONN_LIMIT)
+		if (oid_type == YB_OID_PKT_ROLE_CONN_LIMIT)
 			client->yb_role_conn_limit = value;
 		else
 			client->yb_db_conn_limit = value;

@@ -665,21 +665,21 @@ int od_auth_frontend(od_client_t *client)
 
 #ifdef YB_SUPPORT_FOUND
 	if (instance->config.yb_use_auth_backend)
-	{
 		rc = yb_auth_via_auth_backend(client);
-
-		/* AuthOk packet or Auth Failed FATAL response is already sent. */
-		if (rc == -1)
-			return -1;
-	}
 	else
-	{
 		rc = yb_execute_on_control_connection(
 			client, yb_auth_frontend_passthrough);
 
-		/* AuthOk packet or Auth Failed FATAL response is already sent. */
-		if (rc == -1)
-			return -1;
+	/* AuthOk packet or Auth Failed FATAL response is already sent. */
+	if (rc == -1) {
+		/*
+		 * A refused client is never routed, but the limit that refused
+		 * it still updates the entries other routes hold.
+		 */
+		yb_update_conn_limits(client->global->router,
+				      &client->yb_role_conn_limit,
+				      &client->yb_db_conn_limit);
+		return -1;
 	}
 
 #else
