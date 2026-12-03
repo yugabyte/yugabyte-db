@@ -6619,42 +6619,24 @@ void CDCSDKConsumptionConsistentChangesTest::TestCreatedTableDroppedBeforeCDCBgT
       "Timed out waiting for old and new tables to be added to stream metadata",
       std::nullopt /* expected_unqualified_table_ids */, true /* include_catalog_tables */));
 
-  auto start_time = CoarseMonoClock::Now();
-  auto init_status = InitVirtualWAL(
+  ASSERT_OK(InitVirtualWAL(
       stream_id, {old_table_id}, kVWALSessionId1, nullptr /* slot_hash_range */,
-      true /* include_oid_to_relfilenode */);
-  auto elapsed = MonoDelta(CoarseMonoClock::Now() - start_time);
-
-  ASSERT_LT(elapsed.ToSeconds(), 10)
-      << "InitVirtualWAL took too long: " << elapsed.ToSeconds()
-      << " seconds. Old table likely DELETED instead of HIDDEN.";
-
-  ASSERT_OK(init_status);
-
-  ASSERT_OK(UpdatePublicationTableList(
-      stream_id, {new_table_id}, kVWALSessionId1));
+      true /* include_oid_to_relfilenode */));
 
   ASSERT_OK(WriteRows(1 /* start */, 2 /* end */, &test_cluster_));
 
-  bool found_insert = false;
+  // Polls the old table until the TRUNCATE's publication refresh arrives, then switches to the new
+  // table and acks until the restart time passes the old table's hide time.
+  ASSERT_OK(PollTillRestartTimeExceedsTableHideTime(
+      stream_id, table_before_truncate, table_after_truncate));
+
+  // Nothing holds the old table back any more, so the deletion task drops it.
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
-        auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
-        for (const auto& record : resp.cdc_sdk_proto_records()) {
-          if (record.row_message().op() == RowMessage_Op_INSERT) {
-            found_insert = true;
-          }
-          if (record.row_message().op() == RowMessage_Op_COMMIT) {
-            auto lsn = record.row_message().pg_lsn();
-            RETURN_NOT_OK(UpdateAndPersistLSN(stream_id, lsn, lsn));
-          }
-        }
-        return found_insert;
+        google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+        return test_client()->GetTabletsFromTableId(old_table_id, 0, &tablets).IsNotFound();
       },
-      MonoDelta::FromSeconds(30),
-      "Timed out waiting to stream inserted data"));
-
-  ASSERT_TRUE(found_insert);
+      MonoDelta::FromSeconds(60), "Timed out waiting for the old table to be deleted"));
 }
 
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestCreatedTableDroppedBeforeCDCBgTaskProcessing) {
