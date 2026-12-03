@@ -108,9 +108,11 @@ class TestContainment:
 
     def test_over_the_memory_budget_kills_the_child_and_fails_the_document(
             self, make_supervisor, command):
-        # The budget covers the worker too, which here is pytest.
-        own = psutil.Process().memory_info().rss
-        sup = make_supervisor(max_rss_bytes=own + 300 * MiB)
+        # Held to the child's memory alone: pytest's own RSS, which would
+        # otherwise count too, shrinks by more than 600 MiB when macOS
+        # compresses it once the suite has loaded Docling.
+        sup = make_supervisor(max_rss_bytes=300 * MiB)
+        sup._container_memory = sup._child_memory
         sup.convert(command("ok warm"), "a.pdf")
         pid = child_pid(sup)
 
