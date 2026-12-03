@@ -161,6 +161,21 @@ public class CustomerRegistrationApiTest extends FakeDBApplication {
   }
 
   @Test
+  public void invalidCustomerCodeIsBadRequest() {
+    // The code ends up in node names and certificate labels (yb-<code>-<universe>).
+    for (String code : List.of("a#b", "a;b", "a_b", "a b", "-ab", "ab-", "a~1")) {
+      ObjectNode spec = registrationSpec("admin@example.com");
+      spec.put("code", code);
+
+      Result result = assertPlatformException(() -> register(app, spec, null));
+
+      // The generated controller enforces the spec's pattern before the handler runs.
+      assertBadRequest(result, "CustomerRegistrationSpec.code must match");
+    }
+    assertEquals(0, Customer.find.query().findCount());
+  }
+
+  @Test
   public void passwordPolicyViolationIsBadRequestAndRollsBack() {
     ObjectNode spec = registrationSpec("admin@example.com");
     spec.put("password", "short");
