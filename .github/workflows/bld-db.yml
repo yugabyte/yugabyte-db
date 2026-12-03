@@ -7,25 +7,31 @@ on:
     # If you add ignored paths here, make sure they are covered by one of the other bld-* workflows.
     paths-ignore:
       - '.arc*'
+      - '.clang-format'
+      - '.clang-tidy'
       - '.claude/**'
       - '.cursor/**'
-      - '.git/**'
+      - '.editorconfig'
+      - '.fossa-*.yml'
+      - '.git-blame-ignore-revs'
       - '.github/**'
       - '.gitignore'
+      - '.lint'
       - 'architecture/**'
-      - 'arcanist/**'
+      - build-support/lint.py
       - CONTRIBUTORS.md
       - 'cloud/**'
-      - code_style
+      - code_style.xml
       - 'community/**'
-      - java/yb-client
       - 'docs/**'
+      - Doxyfile
       - LICENSE.md
-      - 'license/**'
+      - 'licenses/**'
       - 'managed/**'
       - '!managed/src/main/resources/ybc_version.conf'
       - NOTICE.txt
       - '**/README*'
+      - '**/*typedefs.list'
       - 'sample/**'
       - 'src/lint/**'
 
