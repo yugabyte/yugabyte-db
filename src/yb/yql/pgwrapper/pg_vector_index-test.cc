@@ -2127,11 +2127,12 @@ class PgVectorIndexInsertTasksTest : public PgVectorIndexTestBase {
   }
 
   // Occupies the only worker of the vector insert pool of ts until the returned latch counts down.
-  std::shared_ptr<CountDownLatch> BlockInsertPool(tserver::MiniTabletServer& ts) {
+  Result<std::shared_ptr<CountDownLatch>> BlockInsertPool(tserver::MiniTabletServer& ts) {
     auto latch = std::make_shared<CountDownLatch>(1);
     auto* pool = ts.server()->tablet_manager()->TEST_VectorIndexThreadPool(
         tablet::VectorIndexThreadPoolType::kInsert);
-    CHECK(pool->EnqueueFunctor([latch] { latch->Wait(); }));
+    SCHECK(pool->EnqueueFunctor([latch] { latch->Wait(); }), IllegalState,
+           "Insert pool rejected the blocking task");
     return latch;
   }
 
@@ -2191,7 +2192,7 @@ class PgVectorIndexInsertTasksTest : public PgVectorIndexTestBase {
 TEST_F(PgVectorIndexInsertTasksTest, FollowerWrites) {
   auto conn = ASSERT_RESULT(MakeIndexAndWaitBackfill());
   auto* follower = ASSERT_RESULT(TServerWithReplica(/* leader= */ false));
-  auto unblock = BlockInsertPool(*follower);
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*follower));
   auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
 
   ASSERT_OK(InsertRows(
@@ -2205,7 +2206,7 @@ TEST_F(PgVectorIndexInsertTasksTest, FollowerWrites) {
 TEST_F(PgVectorIndexInsertTasksTest, FollowerTransactionApplies) {
   ASSERT_RESULT(MakeIndexAndWaitBackfill());
   auto* follower = ASSERT_RESULT(TServerWithReplica(/* leader= */ false));
-  auto unblock = BlockInsertPool(*follower);
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*follower));
   auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
 
   ASSERT_OK(InsertInConcurrentTransactions(kNumRows));
@@ -2220,7 +2221,7 @@ TEST_F(PgVectorIndexInsertTasksTest, LeaderWrites) {
   auto* leader = ASSERT_RESULT(TServerWithReplica(/* leader= */ true));
   // Destroyed after unblock_scope, so a failed check does not join the blocked insert.
   TestThreadHolder threads;
-  auto unblock = BlockInsertPool(*leader);
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*leader));
   auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
 
   // The leader rejects the writes past the soft limit, and they are retried until the insert
@@ -2242,7 +2243,7 @@ TEST_F(PgVectorIndexInsertTasksTest, LeaderWrites) {
 TEST_F(PgVectorIndexInsertTasksTest, LeaderTransactionApplies) {
   ASSERT_RESULT(MakeIndexAndWaitBackfill());
   auto* leader = ASSERT_RESULT(TServerWithReplica(/* leader= */ true));
-  auto unblock = BlockInsertPool(*leader);
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*leader));
   auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
 
   ASSERT_OK(InsertInConcurrentTransactions(kNumRows));
@@ -2256,7 +2257,7 @@ TEST_F(PgVectorIndexInsertTasksTest, LeaderTransactionApplies) {
 TEST_F(PgVectorIndexInsertTasksTest, LeaderLargeBatch) {
   auto conn = ASSERT_RESULT(MakeIndexAndWaitBackfill());
   auto* leader = ASSERT_RESULT(TServerWithReplica(/* leader= */ true));
-  auto unblock = BlockInsertPool(*leader);
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*leader));
   auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
 
   ASSERT_OK(InsertRows(conn, 1, 1, /* keep_vectors= */ false, NonTransactionalWrites::kTrue));
@@ -2304,7 +2305,7 @@ TEST_F(PgVectorIndexInsertTasksColocatedTest, WriteToTableWithoutVectorIndex) {
   auto* leader = ASSERT_RESULT(TServerWithReplica(/* leader= */ true));
   // Destroyed after unblock_scope, so a failed check does not join the blocked insert.
   TestThreadHolder threads;
-  auto unblock = BlockInsertPool(*leader);
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*leader));
   auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
 
   threads.AddThreadFunctor([this] {

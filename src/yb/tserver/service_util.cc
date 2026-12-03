@@ -457,7 +457,8 @@ Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer) {
 
 namespace {
 
-// Whether pg_req can queue a vector for insertion into index.
+// Whether pg_req can queue a vector for insertion into index. Every insert and upsert counts, even
+// one that leaves the indexed column NULL: telling them apart would need decoding the row.
 bool MayInsertVector(const LWPgsqlWriteRequestPB& pg_req, const docdb::DocVectorIndex& index) {
   switch (pg_req.stmt_type()) {
     case PgsqlWriteRequestPB::PGSQL_INSERT:

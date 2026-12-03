@@ -58,16 +58,16 @@ DEFINE_RUNTIME_uint64(vector_index_task_size, 16,
     "size multiple tasks will be used to insert batch.");
 
 DEFINE_RUNTIME_uint64(vector_index_max_insert_tasks, 1000,
-    "Limit for number of insert subtask for vector index backfill. "
-    "When this limit is reached, new backfill inserts are blocked until necessary amount "
-    "of tasks is released. Inserts of applied writes do not wait, see "
-    "vector_index_insert_tasks_soft_limit_percentage.");
+    "Limit for number of insert subtask for vector index backfill and for the writes replayed by "
+    "tablet bootstrap. When this limit is reached, such inserts are blocked until necessary amount "
+    "of tasks is released. Inserts of writes applied through Raft do not wait and are not "
+    "limited by it, see vector_index_insert_tasks_soft_limit_percentage.");
 
 DEFINE_RUNTIME_uint32(vector_index_insert_tasks_soft_limit_percentage, 50,
-    "Percentage of vector_index_max_insert_tasks at which the tablet leader rejects new writes to "
-    "a table with a vector index, with a retryable error, until the insert tasks of writes to the "
-    "index drop below it. Inserts of applied writes run under the Raft lock of the tablet, so "
-    "they never wait for insert tasks, and this is what bounds them. 0 disables the rejection.");
+    "Percentage of vector_index_max_insert_tasks at which the tablet leader rejects new YSQL "
+    "writes that can insert into a vector index, with a retryable error, until the insert tasks "
+    "of writes to the index drop below it. It does not limit what followers queue, nor the "
+    "applies of transactions admitted before the limit was reached. 0 disables the rejection.");
 DEFINE_validator(vector_index_insert_tasks_soft_limit_percentage, FLAG_RANGE_VALIDATOR(0, 100));
 
 DEFINE_RUNTIME_uint64(vector_index_max_merge_tasks, 100,
