@@ -480,8 +480,8 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                            Output: h3r2n.r1, h3r2n.h3
                            Distinct Keys: h3r2n.h1, h3r2n.h2, h3r2n.h3, h3r2n.r1
                            Storage Filter: (h3r2n.r1 = 9)
-                           Storage Table Read Requests: 8
-                           Storage Table Read Ops: 36
+                           Storage Table Read Requests: 7
+                           Storage Table Read Ops: 33
                            Storage Table Rows Scanned: 4020
 (27 rows)
 
@@ -760,8 +760,8 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                                  Output: h3r2n.r1, h3r2n.h1
                                  Distinct Keys: h3r2n.h1, h3r2n.h2, h3r2n.h3, h3r2n.r1
                                  Storage Filter: ((h3r2n.h1 = 6) AND (h3r2n.r1 = 6))
-                                 Storage Table Read Requests: 3
-                                 Storage Table Read Ops: 12
+                                 Storage Table Read Requests: 2
+                                 Storage Table Read Ops: 11
                                  Storage Table Rows Scanned: 4020
                ->  Materialize (actual rows=1 loops=334)
                      Output: parent_1.p1
