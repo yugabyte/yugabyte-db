@@ -1454,7 +1454,7 @@ YbHasOpenPortal(const char *exclude_portal)
 			continue;
 
 		/*
-		 * Portals in the terminal state cannot be run again, so exclude them.
+		 * Portals in a terminal state cannot be run again, so exclude them.
 		 * Clients can only close them, and closing a portal that no longer
 		 * exists is a no-op.
 		 *

@@ -27,8 +27,9 @@ import org.yb.YBTestRunner;
 
 /**
  * Tests to validate how a query-layer transaction restart treats protocol portals that pgjdbc
- * leaves open in a pipeline. The other restart cases are in the yb.orig.transaction_restart_cleanup
- * regress test; psql cannot create these named portals.
+ * leaves open in a pipeline. The other restart cases are in the regress tests in
+ * TestPgRegressTransactionRestart. psql cannot create the named portals required by the tests in
+ * this file.
  *
  * The statement under test calls a function that raises a retryable error on its first call only,
  * counted with a sequence, so it needs at most one transaction restart.
@@ -50,8 +51,8 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
       stmt.execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)");
       stmt.execute("INSERT INTO t VALUES (1, 1)");
       stmt.execute("CREATE SEQUENCE first_call");
-      // STABLE: a volatile function would advance the command id, and a pipelined statement after
-      // that is not retried at all.
+      // The function is marked stable because a volatile one would advance the command id, and a
+      // pipelined statement after that is not retried at all.
       stmt.execute("CREATE FUNCTION fail_first_call() RETURNS int LANGUAGE plpgsql STABLE AS $$ "
           + "BEGIN "
           + "IF nextval('first_call') = 1 THEN "
@@ -70,8 +71,8 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
 
   /**
    * Test to validate that a SELECT's portal still counts as open after it has been read to the end.
-   * It stays ready to run, and running it again returns no rows rather than failing, so a later
-   * statement in the same pipeline that needs a transaction restart is refused.
+   * Running such a portal again returns no rows rather than failing, so a later statement in the
+   * same pipeline that needs a transaction restart is refused.
    */
   @Test
   @BypassConnMgr(reason = UNIQUE_PHYSICAL_CONNS_NEEDED)
@@ -79,9 +80,10 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
     createTableAndFailingFunction();
     try (Connection conn = connectRepeatableRead();
          Statement stmt = conn.createStatement()) {
-      // With a fetch size and autocommit off, pgjdbc runs the SELECT on a named portal and sends
-      // BEGIN, both statements and a single Sync together. The SELECT returns fewer rows than the
-      // fetch size, so its portal is read to the end when the UPDATE fails.
+      // With a fetch size and autocommit off, JDBC runs the SELECT on a named portal.
+      // It sends BEGIN, both the SELECT and UPDATE statements, and a single Sync together.
+      // The SELECT returns fewer rows than the fetch size, so its portal is read to the end when
+      // the UPDATE fails.
       stmt.setFetchSize(10);
       try {
         stmt.execute("SELECT k FROM t; UPDATE t SET v = v + fail_first_call() WHERE k = 1");
@@ -100,10 +102,10 @@ public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
   }
 
   /**
-   * Test to validate that a finished portal does not block a transaction restart (GH #36685).
-   * pgjdbc sends BEGIN on the unnamed portal together with the first query, which runs on a named
+   * Test to validate that a finished portal does not block a transaction restart.
+   * JDBC sends BEGIN on the unnamed portal together with the first query, which runs on a named
    * portal. When that query needs a transaction restart, the finished BEGIN portal is dropped, and
-   * COMMIT, which replaces the unnamed portal, must not touch its freed resource owner.
+   * COMMIT, which replaces the unnamed portal, succeeds.
    */
   @Test
   @BypassConnMgr(reason = UNIQUE_PHYSICAL_CONNS_NEEDED)

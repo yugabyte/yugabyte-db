@@ -1,10 +1,10 @@
---
--- Portals across a query-layer retry. Each function below raises a retryable
--- error on its first call only, counted with a sequence, so the statement that
--- calls it is retried exactly once.
---
 CREATE TABLE t (k INT PRIMARY KEY, v INT);
 INSERT INTO t SELECT g, 0 FROM generate_series(1, 3) g;
+
+--
+-- Each function below raises a retryable error on its first call only, counted
+-- with a sequence, so the statement that calls it is retried exactly once.
+--
 
 --
 -- A transaction restart drops the portals the failed attempt opened. Here the
@@ -54,9 +54,9 @@ FETCH h;
 CLOSE h;
 
 --
--- In READ COMMITTED, a conflict retries only the failed statement, by rolling
--- back to its savepoint. That keeps the cursor declared by an earlier
--- statement, so the retry is not refused.
+-- In READ COMMITTED, a conflict causes only the failed statement to be
+-- retried, by rolling back to its savepoint. That keeps the cursor declared by
+-- an earlier statement, so the retry is not refused.
 --
 CREATE SEQUENCE rc_cursor_calls;
 CREATE FUNCTION rc_conflict_once() RETURNS int LANGUAGE plpgsql AS $$
@@ -75,9 +75,9 @@ COMMIT;
 SELECT currval('rc_cursor_calls');
 
 --
--- PL/pgSQL keeps simple-expression state for the transaction: a resource owner
--- that the restart frees, and plan references marked with the lxid. The failed
--- attempt discards cached plans, so the retry has to re-plan its expressions
+-- PL/pgSQL keeps state for simple expressions for the duration of the transaction:
+-- a resource owner that the restart frees, and plan references marked with the transaction's lxid.
+-- The failed attempt discards cached plans, so the retry has to re-plan its expressions
 -- and take new references.
 --
 CREATE SEQUENCE plpgsql_calls;
@@ -98,8 +98,9 @@ SELECT currval('plpgsql_calls');
 --
 -- A cursor declared earlier in the same pipeline is still open when a later
 -- statement needs a transaction restart. The restart would drop it, so the
--- retry is refused. The function is STABLE: a volatile one would advance the
--- command id, and a later statement in the pipeline is then not retried at all.
+-- retry is refused. The function is marked stable because a volatile one would
+-- advance the command counter, and a later statement in the pipeline is then
+-- not retried at all.
 --
 CREATE SEQUENCE pipeline_calls;
 CREATE FUNCTION pipeline_fail_once() RETURNS int LANGUAGE plpgsql STABLE AS $$

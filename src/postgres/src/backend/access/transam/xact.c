@@ -2547,8 +2547,7 @@ YBCRestartWriteTransaction()
 	/*
 	 * Portals created by the failed attempt (EXECUTE, PL/pgSQL loops, cursors)
 	 * are left behind by the error, and their owners are about to be freed with
-	 * the owner tree. Abort them in the same way as aborting a transaction
-	 * would.
+	 * the owner tree. Abort them the same way a transaction abort does.
 	 * The portal being retried was detached by yb_clear_portal_before_restart
 	 * and is retained.
 	 */
@@ -2583,7 +2582,7 @@ YBCRestartWriteTransaction()
 
 	/*
 	 * Drop the portals aborted above, as CleanupTransaction does after an
-	 * aborted transaction. The portal's resources were already released
+	 * aborted transaction. The portals' resources were already released
 	 * with the owner tree. The portal being retried was detached by
 	 * yb_clear_portal_before_restart and is kept.
 	 */

@@ -5533,7 +5533,7 @@ typedef enum YbRetryKind
 /*
  * Records whether a portal from an earlier statement in this transaction is
  * still open. This is relevant in determining whether the transaction can be
- * retried. This is recorded before the first attempt becuase portals the failed
+ * retried. This is recorded before the first attempt because portals the failed
  * attempt itself created (PL/pgSQL loops and cursors) must be dropped by the
  * restart and not block it.
  */
@@ -5715,10 +5715,10 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	}
 
 	/*
-	 * A transaction restart drops every portal of the transaction since their
+	 * A transaction restart drops all of the transaction's portals, since their
 	 * resource owners are freed. Portals opened by an earlier statement could
 	 * still be executed later in the transaction, so refuse to restart the
-	 * transaction, rather than lose it.
+	 * transaction rather than lose them.
 	 *
 	 * TODO(#36726): in READ COMMITTED, the refusal passes the original error,
 	 * typically a serialization failure (40001), on to the application.
