@@ -11,6 +11,8 @@
 // under the License.
 //
 
+#include "yb/client/snapshot_test_util.h"
+
 #include "yb/consensus/consensus.h"
 
 #include "yb/docdb/doc_read_context.h"
@@ -61,6 +63,7 @@ METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_load_balancing);
+DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(pg_client_use_shared_memory);
 DECLARE_bool(vector_index_enable_compactions);
 DECLARE_bool(vector_index_enable_pk_routing);
@@ -2284,6 +2287,80 @@ TEST_F(PgVectorIndexInsertTasksTest, ZeroMaxInsertTasks) {
   ASSERT_OK(InsertRows(
       conn, 1, kNumRows, /* keep_vectors= */ false, NonTransactionalWrites::kTrue));
   ASSERT_OK(CheckAllRowsIndexed(kNumRows));
+}
+
+// A snapshot flushes the vector indexes. A follower postpones it until the flush has no queued
+// inserts left to wait for, rather than waiting for them under the Raft lock.
+TEST_F(PgVectorIndexInsertTasksTest, FollowerSnapshot) {
+  auto conn = ASSERT_RESULT(MakeIndexAndWaitBackfill());
+  auto* follower = ASSERT_RESULT(TServerWithReplica(/* leader= */ false));
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*follower));
+  auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
+  ASSERT_OK(InsertRows(
+      conn, 1, kNumRows, /* keep_vectors= */ false, NonTransactionalWrites::kTrue));
+
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
+  ASSERT_RESULT(snapshot_util.CreateSnapshot(table_id));
+  ASSERT_OK(CheckHeartbeats(*follower));
+
+  unblock->CountDown();
+  ASSERT_OK(CheckAllRowsIndexed(kNumRows));
+}
+
+// A restore replaces the storages, and shuts the vector indexes down first, which waits for their
+// queued inserts.
+TEST_F(PgVectorIndexInsertTasksTest, FollowerRestore) {
+  auto conn = ASSERT_RESULT(MakeIndexAndWaitBackfill());
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
+  auto snapshot_id = ASSERT_RESULT(snapshot_util.CreateSnapshot(table_id));
+
+  auto* follower = ASSERT_RESULT(TServerWithReplica(/* leader= */ false));
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*follower));
+  auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
+  ASSERT_OK(InsertRows(
+      conn, 1, kNumRows, /* keep_vectors= */ false, NonTransactionalWrites::kTrue));
+
+  ASSERT_OK(snapshot_util.RestoreSnapshot(snapshot_id));
+  ASSERT_OK(CheckHeartbeats(*follower));
+
+  unblock->CountDown();
+  ASSERT_OK(WaitAllReplicasAppliedLeaderCommitted(cluster_.get(), 30s * kTimeMultiplier));
+  ASSERT_EQ(ASSERT_RESULT(FetchIdsThroughIndex(conn, kNumRows)), std::vector<int64_t>());
+}
+
+// The same for a split.
+TEST_F(PgVectorIndexInsertTasksTest, FollowerSplit) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablet_split_of_tables_with_vector_index) = true;
+  auto conn = ASSERT_RESULT(MakeIndexAndWaitBackfill());
+  auto* follower = ASSERT_RESULT(TServerWithReplica(/* leader= */ false));
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*follower));
+  auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
+  ASSERT_OK(InsertRows(
+      conn, 1, kNumRows, /* keep_vectors= */ false, NonTransactionalWrites::kTrue));
+
+  // The split key comes from the regular DB. Flushing the vector indexes of the follower here
+  // would wait for its blocked inserts.
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync, tablet::FlushFlags::kRegular));
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
+  auto tablet_ids = ListActiveTabletIdsForTable(cluster_.get(), table_id);
+  ASSERT_EQ(tablet_ids.size(), 1);
+  ASSERT_OK(InvokeSplitTabletRpc(cluster_.get(), *tablet_ids.begin()));
+  ASSERT_OK(CheckHeartbeats(*follower));
+
+  unblock->CountDown();
+  // The leader applied the split already, so wait for every replica of both children instead of
+  // for the partition list to change.
+  ASSERT_OK(WaitFor([this, &table_id] {
+    return ListTableActiveTabletPeers(cluster_.get(), table_id).size() == 2 * NumTabletServers();
+  }, 60s * kTimeMultiplier, "Split applied on every replica"));
+  ASSERT_EQ(ASSERT_RESULT(FetchIdsThroughIndex(conn, 2 * kNumRows)), Ids(1, kNumRows));
 }
 
 class PgVectorIndexInsertTasksColocatedTest : public PgVectorIndexInsertTasksTest {

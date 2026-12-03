@@ -481,9 +481,17 @@ bool MayInsertVector(const LWPgsqlWriteRequestPB& pg_req, const docdb::DocVector
 
 } // namespace
 
+bool EmptyWriteBatch(const docdb::KeyValueWriteBatchMsg& write_batch) {
+  return write_batch.write_pairs().empty() && write_batch.apply_external_transactions().empty();
+}
+
 Status CheckVectorIndexWriteThrottling(
     const WriteRequestMsg& req, tablet::Tablet& tablet, tablet::TabletPeer* tablet_peer) {
-  if (req.pgsql_write_batch().empty()) {
+  // Writes of an xCluster target arrive as encoded rows, not matched to a table here, so any of
+  // them can insert into any index of the tablet. The poller retries a rejected batch.
+  const bool external_writes =
+      req.has_external_hybrid_time() && !EmptyWriteBatch(req.write_batch());
+  if (req.pgsql_write_batch().empty() && !external_writes) {
     return Status::OK();
   }
   auto indexes = tablet.vector_indexes().List();
@@ -493,6 +501,12 @@ Status CheckVectorIndexWriteThrottling(
   for (const auto& index : *indexes) {
     if (!index->InsertTasksSoftLimitReached()) {
       continue;
+    }
+    if (external_writes) {
+      return RejectWrite(
+          tablet_peer,
+          Format("Insert tasks of vector index $0 reached the soft limit", index->table_id()),
+          1.0 + req.rejection_score());
     }
     for (const auto& pg_req : req.pgsql_write_batch()) {
       if (pg_req.table_id() == Slice(index->indexed_table_id()) &&
