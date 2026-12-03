@@ -4552,23 +4552,6 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 #endif
 
 	/*
-	 * YB: An auth passthrough control backend runs this once per logical
-	 * client, and each client's argv is freed with its auth transaction.
-	 * glibc's getopt keeps a pointer into the last argv element it scanned and
-	 * drops it only when optind is 0; the "optind = 1" reset at the end keeps
-	 * it, and an ERROR skips that reset.  Start from a clean state so the
-	 * previous client's freed argv is never read.
-	 */
-#ifdef __GLIBC__
-	optind = 0;
-#else
-	optind = 1;
-#endif
-#ifdef HAVE_INT_OPTRESET
-	optreset = 1;
-#endif
-
-	/*
 	 * Parse command-line options.  CAUTION: keep this in sync with
 	 * postmaster/postmaster.c (the option sets should not conflict) and with
 	 * the common help() function in main/main.c.
@@ -4717,6 +4700,11 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 					ParseLongOption(optarg, &name, &value);
 					if (!value)
 					{
+						/*
+						 * YB: An auth passthrough control backend survives
+						 * this ERROR, so do not leak name.
+						 */
+						free(name);
 						if (flag == '-')
 							ereport(ERROR,
 									(errcode(ERRCODE_SYNTAX_ERROR),
@@ -4766,10 +4754,21 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 						break;
 					}
 
-					SetConfigOption(name, value, ctx, gucsource);
-					free(name);
-					if (value)
-						free(value);
+					/*
+					 * YB: An auth passthrough control backend survives an
+					 * ERROR here too, so free name and value on an ERROR.
+					 */
+					PG_TRY();
+					{
+						SetConfigOption(name, value, ctx, gucsource);
+					}
+					PG_FINALLY();
+					{
+						free(name);
+						if (value)
+							free(value);
+					}
+					PG_END_TRY();
 					break;
 				}
 
