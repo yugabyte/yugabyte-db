@@ -82,6 +82,7 @@ extern MonoDelta TEST_sleep_on_merged_chunk_populated;
 namespace yb::ann_methods {
 
 YB_STRONGLY_TYPED_BOOL(NormalizeVectors);
+YB_STRONGLY_TYPED_BOOL(InSavingChunk);
 
 namespace {
 
@@ -414,6 +415,9 @@ class VectorLSMTest : public VectorLSMTestBase,
 class VectorLSMHnswlibTest : public VectorLSMTestBase {
  public:
   VectorLSMHnswlibTest() : VectorLSMTestBase(vector_index::StoreVectorPayload::kFalse) {}
+
+ protected:
+  void TestCompactionCutoffBelowUnsavedDeletions(InSavingChunk in_saving_chunk);
 };
 
 constexpr static size_t GetNumEntriesByDimensions(size_t dimensions) {
@@ -1383,8 +1387,10 @@ TEST_F(VectorLSMHnswlibTest, CompactionKeepsDeletionsForOtherChunks) {
   ASSERT_EQ(ASSERT_RESULT(lookup.Find(ids[1])), HybridTime(20));
 }
 
-// The deletions not saved yet keep the cutoff below them.
-TEST_F(VectorLSMHnswlibTest, CompactionCutoffBelowUnsavedDeletions) {
+// The deletions not saved yet keep the cutoff below them: in the mutable chunk, or with
+// in_saving_chunk in a chunk that left it and is being saved.
+void VectorLSMHnswlibTest::TestCompactionCutoffBelowUnsavedDeletions(
+    InSavingChunk in_saving_chunk) {
   constexpr size_t kDimensions = 4;
   constexpr size_t kNumVectors = 8;
 
@@ -1413,12 +1419,48 @@ TEST_F(VectorLSMHnswlibTest, CompactionCutoffBelowUnsavedDeletions) {
   };
   ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = unsaved_deletions }));
 
+  std::atomic<bool> save_reached{false};
+  CountDownLatch save_blocked(1);
+  CountDownLatch release_save(1);
+  auto* sync_point = SyncPoint::GetInstance();
+  auto cleanup = ScopeExit([sync_point, &release_save] {
+    release_save.CountDown();
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  if (in_saving_chunk) {
+    sync_point->SetCallBack(
+        "VectorLSM::DoSaveChunk:BeforeManifestCheck",
+        [&save_reached, &save_blocked, &release_save](void*) {
+          if (!save_reached.exchange(true)) {
+            save_blocked.CountDown();
+            release_save.Wait();
+          }
+        });
+    sync_point->EnableProcessing();
+    ASSERT_OK(lsm.Flush(/* wait = */ false));
+    ASSERT_TRUE(save_blocked.WaitFor(30s * kTimeMultiplier));
+    ASSERT_EQ(lsm.NumImmutableChunks(), 3);
+  }
+
   deletions_cutoff_ = HybridTime(30);
   ASSERT_OK(lsm.Compact(/* wait = */ true));
   ASSERT_EQ(FlushedHistoryCutoff(lsm), HybridTime(19));
+  if (in_saving_chunk) {
+    release_save.CountDown();
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+  }
   std::set<VectorId> expected(ids.begin() + 1, ids.end());
   ASSERT_EQ(ASSERT_RESULT(StoredVectorIds(lsm)), expected);
   ASSERT_NO_FATALS(CheckDeletions(lsm, {saved_deletions[1], unsaved_deletions[0]}));
+}
+
+TEST_F(VectorLSMHnswlibTest, CompactionCutoffBelowUnsavedDeletions) {
+  TestCompactionCutoffBelowUnsavedDeletions(InSavingChunk::kFalse);
+}
+
+TEST_F(VectorLSMHnswlibTest, CompactionCutoffBelowDeletionsOfSavingChunk) {
+  TestCompactionCutoffBelowUnsavedDeletions(InSavingChunk::kTrue);
 }
 
 // A chunk written by a release before the hybrid times of chunks has neither of them in the
@@ -1803,8 +1845,86 @@ TEST_F(VectorLSMHnswlibTest, CompactionWithChunkWithoutFile) {
   chunks = ASSERT_RESULT(LoadAliveManifestChunks(env, storage_dir));
   ASSERT_FALSE(chunks.empty());
   for (const auto& chunk : chunks) {
-    ASSERT_EQ(chunk.min_vector_hybrid_time(), kMinVector.ToUint64()) << chunk.ShortDebugString();
+    // The frontier-only output chunk holds no vectors.
+    const auto expected = chunk.serial_no() ? kMinVector : HybridTime::kInvalid;
+    ASSERT_EQ(chunk.min_vector_hybrid_time(), expected.ToUint64()) << chunk.ShortDebugString();
   }
+}
+
+// A compaction output without vectors, holding only the deletions it keeps, could not hold the
+// vectors of other deletions, so a later compaction of the other chunks drops them.
+TEST_F(VectorLSMHnswlibTest, CompactionOutputWithoutVectors) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 8;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  // A background compaction merges the two latest chunks only.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_compaction_size_amp_max_percent) = -1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_files_number_compaction_trigger) = 3;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_compaction_size_ratio_min_merge_width) = 2;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_compaction_size_ratio_max_merge_width) = 2;
+
+  auto entries = RandomEntries(kDimensions, 3 * kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  const auto ids = VectorIds(entries);
+  auto entries_of_chunk = [&entries](size_t chunk) {
+    auto begin = entries.begin() + chunk * kNumVectors;
+    return FloatVectorLSM::InsertEntries(begin, begin + kNumVectors);
+  };
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  ASSERT_OK(lsm.Insert(entries_of_chunk(0), {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(10),
+  }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  vector_index::VectorLSMDeletionList first_chunk_deletions;
+  for (size_t i = 0; i != kNumVectors; ++i) {
+    first_chunk_deletions.push_back(Deletion(ids[i], HybridTime(12)));
+  }
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = first_chunk_deletions }));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  // The mutable chunk could hold the vectors deleted at 12, so the compaction keeps the deletions.
+  ASSERT_OK(lsm.Insert(entries_of_chunk(1), {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(5),
+  }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+
+  deletions_cutoff_ = HybridTime(30);
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  auto chunks = ASSERT_RESULT(LoadAliveManifestChunks(lsm.TEST_GetEnv(), lsm.StorageDir()));
+  ASSERT_EQ(chunks.size(), 1);
+  ASSERT_NE(chunks[0].serial_no(), 0);
+  ASSERT_EQ(chunks[0].min_vector_hybrid_time(), HybridTime::kInvalid.ToUint64());
+  ASSERT_NO_FATALS(CheckDeletions(lsm, first_chunk_deletions));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+
+  // Only the chunk without vectors is left out of the compaction of the two latest chunks.
+  const vector_index::VectorLSMDeletionList deletions = {
+    Deletion(ids[kNumVectors], HybridTime(40)),
+  };
+  deletions_cutoff_ = HybridTime(50);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = true;
+  ASSERT_OK(lsm.Insert(entries_of_chunk(2), {
+    .frontiers = &frontiers,
+    .min_vector_hybrid_time = HybridTime(45),
+  }));
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = deletions }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  ASSERT_OK(LoggedWaitFor(
+      [&lsm] { return lsm.NumImmutableChunks() == 2; }, 30s * kTimeMultiplier,
+      "Background compaction"));
+  ASSERT_OK(WaitForCompactionsDone(lsm));
+
+  std::set<VectorId> expected(ids.begin() + kNumVectors + 1, ids.end());
+  ASSERT_EQ(ASSERT_RESULT(StoredVectorIds(lsm)), expected);
+  ASSERT_NO_FATALS(CheckDeletions(lsm, first_chunk_deletions));
+  auto lookup = lsm.DeletionsLookup();
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(deletions[0].vector_id)), HybridTime::kInvalid);
 }
 
 // VectorLSMMetadataModifyChunkFrontiers does the same as ModifyChunkFrontiers for an index that is

@@ -285,8 +285,8 @@ HybridTime MinDeletionHybridTime(std::span<const VectorLSMDeletion> deletions) {
 
 // See VectorLSMChunkPB.
 struct VectorLSMChunkHybridTimes {
-  // kMax without vectors.
-  HybridTime min_vector = HybridTime::kMax;
+  // Invalid without vectors, so above any time a deletion is at.
+  HybridTime min_vector;
   HybridTime deletions_applied = HybridTime::kMin;
 
   // 0, when unknown, is kMin: the chunk could have any vector, and has every deletion.
@@ -897,9 +897,9 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
   size_t vector_bytes = 1;
   size_t num_deletions = 0;
 
-  // See VectorLSMChunkPB::min_vector_hybrid_time, kMax without vectors. The earliest deletion time,
-  // kMax without deletions. Must be accessed under VectorLSM::mutex_.
-  HybridTime min_vector_hybrid_time = HybridTime::kMax;
+  // See VectorLSMChunkHybridTimes::min_vector. The earliest deletion time, kMax without deletions.
+  // Must be accessed under VectorLSM::mutex_.
+  HybridTime min_vector_hybrid_time;
   HybridTime min_deletion_hybrid_time = HybridTime::kMax;
 
   void InitVectorBytes() {
@@ -1671,7 +1671,7 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
     // A chunk without a file holds no vectors, also when its entry has no hybrid times, e.g. one
     // added by an older release or by VectorLSMMetadataModifyChunkFrontiers.
     if (!file) {
-      hybrid_times.min_vector = HybridTime::kMax;
+      hybrid_times.min_vector = HybridTime::kInvalid;
     }
     immutable_chunks_.push_back(std::make_shared<ImmutableChunk>(
         chunk_pb.order_no(), VectorsNormalized(chunk_pb.vectors_normalized()), std::move(file),
@@ -3508,11 +3508,15 @@ class VectorLSM<Vector, DistanceResult>::Merger {
               *deletions.output_frontier, storage::UpdateUserValueType::kLargest);
         }
 
+        auto output_times = deletions.output_times;
+        if (!merged_index || !merged_index->Size()) {
+          output_times.min_vector = HybridTime::kInvalid;
+        }
         // Create new immutable chunk and add it to the list of new chunks.
         merged_chunks.push_back(std::make_shared<ImmutableChunk>(
             input_it.GetOrderNo(), lsm_.NormalizesVectors(), std::move(merged_index_file),
             std::move(merged_index), std::move(merged_frontiers), ImmutableChunkState::kOnDisk,
-            deletions.output_times));
+            output_times));
       }
     }
 
@@ -3664,11 +3668,11 @@ struct VectorLSM<Vector, DistanceResult>::CompactionChunkState {
   std::vector<VectorDeletionsReaderPtr> saved_deletions;
   std::vector<VectorDeletionsReaderPtr> input_deletions;
 
-  // min_vector and deletions_applied of the other chunks with vectors.
-  std::vector<std::pair<HybridTime, HybridTime>> other_chunks;
+  // The hybrid times of the other chunks with vectors.
+  std::vector<VectorLSMChunkHybridTimes> other_chunks;
 
   // The lowest min_vector and deletions_applied of the inputs with vectors.
-  HybridTime inputs_min_vector = HybridTime::kMax;
+  HybridTime inputs_min_vector;
   HybridTime inputs_deletions_applied = HybridTime::kMax;
 };
 
@@ -3700,12 +3704,12 @@ auto VectorLSM<Vector, DistanceResult>::GetCompactionChunkState(
       result.saved_deletions.push_back(chunk->index);
     }
     if (!inputs.contains(chunk.get())) {
-      if (times.min_vector != HybridTime::kMax) {
-        result.other_chunks.emplace_back(times.min_vector, times.deletions_applied);
+      if (times.min_vector) {
+        result.other_chunks.push_back(times);
       }
       continue;
     }
-    if (times.min_vector != HybridTime::kMax) {
+    if (times.min_vector) {
       result.inputs_min_vector.MakeAtMost(times.min_vector);
       result.inputs_deletions_applied.MakeAtMost(times.deletions_applied);
     }
@@ -3715,8 +3719,11 @@ auto VectorLSM<Vector, DistanceResult>::GetCompactionChunkState(
   }
   if (mutable_chunk_) {
     keep_below(mutable_chunk_->min_deletion_hybrid_time);
-    if (mutable_chunk_->min_vector_hybrid_time != HybridTime::kMax) {
-      result.other_chunks.emplace_back(mutable_chunk_->min_vector_hybrid_time, HybridTime::kMin);
+    if (mutable_chunk_->min_vector_hybrid_time) {
+      result.other_chunks.push_back({
+        .min_vector = mutable_chunk_->min_vector_hybrid_time,
+        .deletions_applied = HybridTime::kMin,
+      });
     }
   }
   return result;
@@ -3729,13 +3736,12 @@ auto VectorLSM<Vector, DistanceResult>::CollectCompactionDeletions(
   // Before reading the chunks: every deletion at or below the cutoff is registered already.
   if (options_.deletions_cutoff) {
     auto cutoff = options_.deletions_cutoff();
-    if (cutoff.ok() && *cutoff >= HybridTime::kInvalid) {
-      cutoff = STATUS_FORMAT(IllegalState, "Deletions cutoff is not a regular time: $0", *cutoff);
-    }
-    if (cutoff.ok()) {
-      result.cutoff = *cutoff;
-    } else {
+    if (!cutoff.ok()) {
       LOG_WITH_PREFIX(WARNING) << "Compaction keeps the deleted vectors: " << cutoff.status();
+    } else if (*cutoff >= HybridTime::kInvalid) {
+      LOG_WITH_PREFIX(DFATAL) << "Deletions cutoff is not a regular time: " << *cutoff;
+    } else {
+      result.cutoff = *cutoff;
     }
   }
 
@@ -3766,7 +3772,7 @@ auto VectorLSM<Vector, DistanceResult>::CollectCompactionDeletions(
       const auto hybrid_time = deletion.hybrid_time;
       if (hybrid_time > result.cutoff ||
           std::ranges::any_of(other_chunks, [hybrid_time](const auto& chunk) {
-            return chunk.first <= hybrid_time && chunk.second < hybrid_time;
+            return chunk.min_vector <= hybrid_time && chunk.deletions_applied < hybrid_time;
           })) {
         result.kept.push_back(deletion);
       }

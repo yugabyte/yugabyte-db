@@ -1367,9 +1367,7 @@ Status Tablet::OpenKeyValueTablet() {
       }
     }
   }
-  if (history_cutoff.primary_cutoff_ht || history_cutoff.cotables_cutoff_ht) {
-    retention_policy_->SeedHistoryCutoffFromFlushedFrontier(history_cutoff);
-  }
+  retention_policy_->SeedHistoryCutoffFromFlushedFrontier(history_cutoff);
 
   LOG_WITH_PREFIX(INFO)
       << "Successfully opened a RocksDB database at " << metadata()->rocksdb_dir();

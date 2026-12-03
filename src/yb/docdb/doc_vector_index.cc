@@ -247,6 +247,19 @@ void VectorToYSQL(const Vector& vector, ValueBuffer* out) {
   }
 }
 
+// See VectorLSMInsertContext::min_vector_hybrid_time.
+HybridTime MinWriteTime(const DocVectorIndexInsertEntries& entries) {
+  HybridTime result;
+  for (const auto& entry : entries) {
+    const auto write_time = entry.write_time.hybrid_time();
+    if (!write_time) {
+      return HybridTime::kInvalid;
+    }
+    result.MakeAtMost(write_time);
+  }
+  return result;
+}
+
 template<vector_index::IndexableVectorType Vector>
 Result<vector_index::VectorLSMInsertEntry<Vector>> ConvertEntry(
     const DocVectorIndexInsertEntry& entry, bool store_payload, size_t tenant_components) {
@@ -558,6 +571,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .chunk_size = insert_options.chunk_size,
       .reservation_mode = insert_options.reservation_mode,
       .chunk_holds = insert_options.chunk_holds,
+      .min_vector_hybrid_time = MinWriteTime(entries),
     };
     RETURN_NOT_OK(lsm_.Insert(lsm_entries, context));
     if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !lsm_entries.empty()) {

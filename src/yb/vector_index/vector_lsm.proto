@@ -42,7 +42,8 @@ message VectorLSMChunkPB {
   // Versions that ignore the field still get the right distances from cosine.
   bool vectors_normalized = 6;
 
-  // The smallest hybrid time a vector of the chunk was written at, 0 when unknown.
+  // The smallest hybrid time a vector of the chunk was written at, 0 when unknown, the invalid
+  // hybrid time without vectors.
   fixed64 min_vector_hybrid_time = 7;
 
   // No vector deleted at or below this time is left in the chunk.

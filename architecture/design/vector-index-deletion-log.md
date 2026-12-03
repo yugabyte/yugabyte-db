@@ -71,7 +71,7 @@ A search creates a lookup per chunk (`VectorDeletionsReaderIf::CreateDeletionsLo
 
 Part B2, done.
 
-`VectorLSMChunkPB` records two hybrid times used by compaction: `min_vector_hybrid_time`, the smallest time a vector of the chunk was written at; and `deletions_applied_hybrid_time`, the time at or below which no deleted vector is left in the chunk: the higher of the cutoff of the compaction that wrote it and the lowest such time of its inputs with vectors. 0 means unknown, which counts as a chunk that could hold any vector.
+`VectorLSMChunkPB` records two hybrid times used by compaction: `min_vector_hybrid_time`, the smallest time a vector of the chunk was written at, from the write times DocDB inserts the vectors with (`VectorLSMInsertContext::min_vector_hybrid_time`); and `deletions_applied_hybrid_time`, the time at or below which no deleted vector is left in the chunk: the higher of the cutoff of the compaction that wrote it and the lowest such time of its inputs with vectors. 0 means unknown, which counts as a chunk that could hold any vector; a chunk without vectors, also a compaction output that keeps only deletions, has the invalid hybrid time, above any deletion.
 
 ## Compaction
 
