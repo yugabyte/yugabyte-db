@@ -24,12 +24,14 @@ on:
       - 'cloud/**'
       - code_style.xml
       - 'community/**'
+      - Doxyfile
       - LICENSE.md
       - 'licenses/**'
       - NOTICE.txt
       - '**/*.md'
       - '!docs/**'
       - '**/README*'
+      - '**/*typedefs.list'
       - 'sample/**'
       - 'src/lint/**'
 

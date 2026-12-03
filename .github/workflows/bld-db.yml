@@ -26,6 +26,7 @@ on:
       - code_style.xml
       - 'community/**'
       - 'docs/**'
+      - Doxyfile
       - LICENSE.md
       - 'licenses/**'
       - 'managed/**'
@@ -37,6 +38,7 @@ on:
       - NOTICE.txt
       - '**/*.md'
       - '**/README*'
+      - '**/*typedefs.list'
       - 'sample/**'
       - 'src/lint/**'
 
