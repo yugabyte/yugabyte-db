@@ -529,7 +529,7 @@ YbCheckMyDatabase(const char *name, bool am_superuser,
 		}
 
 		/* Sent before the check, so a refused start carries it too. */
-		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_LIMIT, db_oid, name,
+		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_CONN_LIMIT, db_oid, name,
 								 dbform->datconnlimit, false);
 
 		/*
@@ -699,7 +699,7 @@ CheckMyDatabase(const char *name, bool am_superuser, bool override_allow_connect
 					 errdetail("User does not have CONNECT privilege.")));
 
 		/* YB: Sent before the check, so a refused start carries it too. */
-		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_LIMIT, MyDatabaseId, name,
+		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_CONN_LIMIT, MyDatabaseId, name,
 								 dbform->datconnlimit, false);
 
 		/*

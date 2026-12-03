@@ -3512,8 +3512,8 @@ int yb_auth_via_auth_backend(od_client_t *client)
 
 	control_conn_client->yb_is_authenticating = false;
 
-	client->yb_role_limit = control_conn_client->yb_role_limit;
-	client->yb_db_limit = control_conn_client->yb_db_limit;
+	client->yb_role_conn_limit = control_conn_client->yb_role_conn_limit;
+	client->yb_db_conn_limit = control_conn_client->yb_db_conn_limit;
 
 	if (rc == NOT_OK_RESPONSE) {
 		od_debug(&instance->logger, "auth backend",

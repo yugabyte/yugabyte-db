@@ -109,8 +109,8 @@ typedef enum YbOidPktType
 {
 	YB_OID_PKT_DB_OID = 'd',
 	YB_OID_PKT_ROLE_OID = 'u',
-	YB_OID_PKT_DB_LIMIT = 'D',
-	YB_OID_PKT_ROLE_LIMIT = 'U',
+	YB_OID_PKT_DB_CONN_LIMIT = 'D',
+	YB_OID_PKT_ROLE_CONN_LIMIT = 'U',
 } YbOidPktType;
 
 #endif							/* PG_YB_CONN_MGR_PROTOCOL_H */

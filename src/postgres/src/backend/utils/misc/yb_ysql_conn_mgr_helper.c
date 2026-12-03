@@ -771,7 +771,7 @@ SetLogicalClientUserDetailsIfValid(const char *rolename, bool *is_superuser,
 
 	/* An auth backend has already sent it from InitializeSessionUserId. */
 	if (!yb_is_auth_backend)
-		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_LIMIT, *roleid, rname,
+		YbSendConnLimitToConnMgr(YB_OID_PKT_ROLE_CONN_LIMIT, *roleid, rname,
 								 rform->rolconnlimit, rform->rolsuper);
 
 	/*

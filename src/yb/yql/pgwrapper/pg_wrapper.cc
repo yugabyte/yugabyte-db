@@ -1917,8 +1917,8 @@ key_t PgSupervisor::GetYsqlConnManagerStatsShmkey() {
   key_t shmem_key = 13000 + 997;
   size_t size_of_shmem =
       FLAGS_ysql_conn_mgr_max_pools * sizeof(struct ConnectionStats) +
-      YSQL_CONN_MGR_MAX_LIMIT_STATS(FLAGS_ysql_conn_mgr_max_pools) *
-          sizeof(struct YsqlConnMgrLimitStats);
+      YSQL_CONN_MGR_MAX_CONN_LIMIT_STATS(FLAGS_ysql_conn_mgr_max_pools) *
+          sizeof(struct YsqlConnMgrConnLimitStats);
   key_t shmid = -1;
 
   while (true) {

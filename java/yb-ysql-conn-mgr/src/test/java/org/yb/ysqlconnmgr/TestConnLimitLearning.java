@@ -67,7 +67,7 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
     return rawConnBuilder().database(db).user(user).connect();
   }
 
-  private JsonObject getLimitRow(String kind, String name) throws Exception {
+  private JsonObject getConnLimitRow(String kind, String name) throws Exception {
     JsonObject stats = getConnectionStats();
     if (stats == null)
       return null;
@@ -81,41 +81,41 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
     return null;
   }
 
-  private boolean hasLimit(String kind, String name, int limit) throws Exception {
-    JsonObject row = getLimitRow(kind, name);
-    return row != null && row.get("connection_limit").getAsInt() == limit;
+  private boolean hasConnLimit(String kind, String name, int connLimit) throws Exception {
+    JsonObject row = getConnLimitRow(kind, name);
+    return row != null && row.get("connection_limit").getAsInt() == connLimit;
   }
 
-  private void waitForLimit(String kind, String name, int limit, boolean superuser)
+  private void waitForConnLimit(String kind, String name, int connLimit, boolean superuser)
       throws Exception {
     TestUtils.waitFor(() -> {
-      JsonObject row = getLimitRow(kind, name);
+      JsonObject row = getConnLimitRow(kind, name);
       return row != null &&
-          row.get("connection_limit").getAsInt() == limit &&
+          row.get("connection_limit").getAsInt() == connLimit &&
           row.get("superuser").getAsBoolean() == superuser;
     }, STATS_WAIT_MS);
   }
 
-  private void createRoleAndDb(String role, int roleLimit, String db, int dbLimit)
+  private void createRoleAndDb(String role, int roleConnLimit, String db, int dbConnLimit)
       throws Exception {
-    execDirect(TSERVER_IDX, "CREATE ROLE " + role + " LOGIN CONNECTION LIMIT " + roleLimit);
-    execDirect(TSERVER_IDX, "CREATE DATABASE " + db + " CONNECTION LIMIT " + dbLimit);
+    execDirect(TSERVER_IDX, "CREATE ROLE " + role + " LOGIN CONNECTION LIMIT " + roleConnLimit);
+    execDirect(TSERVER_IDX, "CREATE DATABASE " + db + " CONNECTION LIMIT " + dbConnLimit);
   }
 
   // A login alone carries the limits. pgjdbc runs a query on connect, which would start a backend
   // that reports them too, so log in over a raw connection that sends no query.
   @Test
-  public void testLimitLearnedAtLogin() throws Exception {
+  public void testConnLimitLearnedAtLogin() throws Exception {
     createRoleAndDb("login_role", 7, "login_db", 9);
     execDirect(TSERVER_IDX, "CREATE ROLE login_su SUPERUSER LOGIN CONNECTION LIMIT 2");
 
     try (WireConn conn = loginViaConnMgr("login_db", "login_role")) {
-      waitForLimit("role", "login_role", 7, false);
-      waitForLimit("database", "login_db", 9, false);
+      waitForConnLimit("role", "login_role", 7, false);
+      waitForConnLimit("database", "login_db", 9, false);
       assertEquals(0, getTotalPhysicalConnections("login_db", "login_role", 0));
     }
     try (WireConn conn = loginViaConnMgr("login_db", "login_su")) {
-      waitForLimit("role", "login_su", 2, true);
+      waitForConnLimit("role", "login_su", 2, true);
       assertEquals(0, getTotalPhysicalConnections("login_db", "login_su", 0));
     }
   }
@@ -124,32 +124,32 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
   // starts a backend for the route, so a second client holds it in a transaction to make the next
   // query start a new one, which is the only way the new values can arrive.
   @Test
-  public void testLimitLearnedAtSpawn() throws Exception {
+  public void testConnLimitLearnedAtSpawn() throws Exception {
     createRoleAndDb("spawn_role", 7, "spawn_db", 9);
 
     try (Connection holder = connectViaConnMgr("spawn_db", "spawn_role");
          Connection conn = connectViaConnMgr("spawn_db", "spawn_role");
          Statement holderStmt = holder.createStatement();
          Statement stmt = conn.createStatement()) {
-      waitForLimit("role", "spawn_role", 7, false);
+      waitForConnLimit("role", "spawn_role", 7, false);
       holder.setAutoCommit(false);
       holderStmt.execute("SELECT 1");
       execDirect(TSERVER_IDX, "ALTER ROLE spawn_role CONNECTION LIMIT 5");
       execDirect(TSERVER_IDX, "ALTER DATABASE spawn_db CONNECTION LIMIT 6");
       stmt.execute("SELECT 1");
-      waitForLimit("role", "spawn_role", 5, false);
-      waitForLimit("database", "spawn_db", 6, false);
+      waitForConnLimit("role", "spawn_role", 5, false);
+      waitForConnLimit("database", "spawn_db", 6, false);
     }
   }
 
   // The ALTERs run on another node, so this node learns them only from the next login.
   @Test
-  public void testLimitLearnedAfterAlterAndNewLogin() throws Exception {
+  public void testConnLimitLearnedAfterAlterAndNewLogin() throws Exception {
     createRoleAndDb("alter_role", 7, "alter_db", 9);
 
     try (Connection conn = connectViaConnMgr("alter_db", "alter_role")) {
-      waitForLimit("role", "alter_role", 7, false);
-      waitForLimit("database", "alter_db", 9, false);
+      waitForConnLimit("role", "alter_role", 7, false);
+      waitForConnLimit("database", "alter_db", 9, false);
     }
 
     execDirect(1, "ALTER ROLE alter_role CONNECTION LIMIT 3");
@@ -158,12 +158,12 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
     TestUtils.waitFor(() -> {
       try (Connection conn = connectViaConnMgr("alter_db", "alter_role")) {
         Thread.sleep(2000);
-        return hasLimit("role", "alter_role", 3) && hasLimit("database", "alter_db", 4);
+        return hasConnLimit("role", "alter_role", 3) && hasConnLimit("database", "alter_db", 4);
       }
     }, STATS_WAIT_MS * 2);
   }
 
-  private void assertRefusedSpawnReportsLimit(String db, String role, String alterSql,
+  private void assertRefusedSpawnReportsConnLimit(String db, String role, String alterSql,
       String kind, String name) throws Exception {
     try (Connection holder = connectViaConnMgr(db, role);
          Connection conn = connectViaConnMgr(db, role);
@@ -178,21 +178,22 @@ public class TestConnLimitLearning extends BaseYsqlConnMgr {
       } catch (SQLException e) {
         assertEquals("53300", e.getSQLState());
       }
-      waitForLimit(kind, name, 0, false);
+      waitForConnLimit(kind, name, 0, false);
     }
   }
 
   // A backend start refused by a limit lowered behind Connection Manager's back still carries the
-  // limit that refused it. As in testLimitLearnedAtSpawn, a held transaction forces a new start.
+  // limit that refused it. As in testConnLimitLearnedAtSpawn, a held transaction forces a new
+  // start.
   @Test
-  public void testLimitLearnedFromRefusedSpawn() throws Exception {
+  public void testConnLimitLearnedFromRefusedSpawn() throws Exception {
     createRoleAndDb("refused_role", 7, "refused_db", 9);
 
-    assertRefusedSpawnReportsLimit("refused_db", "refused_role",
+    assertRefusedSpawnReportsConnLimit("refused_db", "refused_role",
         "ALTER ROLE refused_role CONNECTION LIMIT 0", "role", "refused_role");
 
     execDirect(TSERVER_IDX, "ALTER ROLE refused_role CONNECTION LIMIT -1");
-    assertRefusedSpawnReportsLimit("refused_db", "refused_role",
+    assertRefusedSpawnReportsConnLimit("refused_db", "refused_role",
         "ALTER DATABASE refused_db CONNECTION LIMIT 0", "database", "refused_db");
   }
 }

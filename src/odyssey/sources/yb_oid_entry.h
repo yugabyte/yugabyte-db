@@ -48,7 +48,7 @@ extern void yb_apply_dropped_object(od_server_t *server);
  * learned name is unique per kind; name is empty until a packet for the entry
  * arrives.
  */
-typedef struct yb_limit_entry {
+typedef struct yb_conn_limit_entry {
 	char kind;
 	uint32_t oid;
 	int connlimit;
@@ -56,22 +56,22 @@ typedef struct yb_limit_entry {
 	char name[DB_NAME_MAX_LEN];
 	int refs;
 	od_list_t link;
-} yb_limit_entry_t;
+} yb_conn_limit_entry_t;
 
 struct od_router;
 
-extern yb_limit_entry_t *yb_limit_entry_ref(struct od_router *router,
-					    char kind, uint32_t oid);
+extern yb_conn_limit_entry_t *yb_conn_limit_entry_ref(struct od_router *router,
+						      char kind, uint32_t oid);
 
-extern void yb_limit_entries_unref(struct od_router *router,
-				   yb_limit_entry_t **role,
-				   yb_limit_entry_t **db);
+extern void yb_conn_limit_entries_unref(struct od_router *router,
+					yb_conn_limit_entry_t **role,
+					yb_conn_limit_entry_t **db);
 
-extern void yb_limit_entries_learn(struct od_router *router,
-				   const yb_limit_value_t *role,
-				   const yb_limit_value_t *db);
+extern void yb_update_conn_limits(struct od_router *router,
+				  const yb_conn_limit_value_t *role,
+				  const yb_conn_limit_value_t *db);
 
-extern void yb_limit_entries_stat(struct od_router *router,
-				  od_instance_t *instance);
+extern void yb_conn_limit_entries_stat(struct od_router *router,
+				       od_instance_t *instance);
 
 #endif

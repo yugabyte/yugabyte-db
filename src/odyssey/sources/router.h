@@ -38,9 +38,12 @@ struct od_router {
 	/* YB: Atomic counter of claimed backend slots across all routes */
 	od_atomic_u32_t yb_backends_in_use;
 
-	/* YB: Guards yb_limit_entries; taken after the router and route locks. */
-	pthread_mutex_t yb_limit_lock;
-	od_list_t yb_limit_entries;
+	/*
+	 * YB: Guards yb_conn_limit_entries; taken after the router and route
+	 * locks.
+	 */
+	pthread_mutex_t yb_conn_limit_lock;
+	od_list_t yb_conn_limit_entries;
 };
 
 #define CONTROL_CONN_USER "control_connection_user"
