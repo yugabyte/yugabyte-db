@@ -3084,6 +3084,8 @@
         description: Invalid input
       '403':
         description: Resource is controlled by the Kubernetes operator
+      '409':
+        description: Request conflicts with the current state of the universe
       '500':
         description: Server error
     security:
