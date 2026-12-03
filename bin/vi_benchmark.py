@@ -226,7 +226,7 @@ def cached_ground_truth(dataset: Dataset, dataset_dir: str, subset: Optional[int
     if os.path.isdir(dataset_dir):
         for name in os.listdir(dataset_dir):
             match = GROUND_TRUTH_CACHE_RE.fullmatch(name)
-            if (match and (match[1] and int(match[1])) == subset and
+            if (match and (int(match[1]) if match[1] else None) == subset and
                     int(match[2]) >= num_queries and int(match[3]) >= max_k):
                 cached.append((int(match[3]), int(match[2]), name))
     if cached:
@@ -314,6 +314,7 @@ def download_http(url: str, partial: str, end: Optional[int] = None) -> None:
 def download_ftp(url: str, partial: str) -> None:
     start = os.path.getsize(partial) if os.path.exists(partial) else 0
     parsed = urllib.parse.urlparse(url)
+    restart = False
     try:
         with ftplib.FTP(parsed.hostname, timeout=TIMEOUT_SEC) as ftp:
             ftp.login()
@@ -324,16 +325,26 @@ def download_ftp(url: str, partial: str) -> None:
             if start > size:
                 # The file changed, or is another one.
                 start = 0
-            if start == size:
+            if start and start == size:
                 return
             progress = Progress(start, size)
             with open(partial, 'ab' if start else 'wb') as output:
                 def write(chunk: bytes) -> None:
                     output.write(chunk)
                     progress.add(len(chunk))
-                ftp.retrbinary(f'RETR {parsed.path}', write, CHUNK_SIZE, start or None)
+                try:
+                    ftp.retrbinary(f'RETR {parsed.path}', write, CHUNK_SIZE, start or None)
+                except ftplib.error_perm:
+                    # A server that does not resume refuses REST before sending any data.
+                    if not start or output.tell() != start:
+                        raise
+                    restart = True
     except (OSError, ftplib.Error, EOFError) as e:
         sys.exit(f'Failed to download {url}: {e}; rerun to resume')
+    if restart:
+        os.remove(partial)
+        download_ftp(url, partial)
+        return
     if os.path.getsize(partial) != size:
         sys.exit(f'Failed to download {url}: got {os.path.getsize(partial)} of {size} bytes; '
                  'rerun to resume')
