@@ -47,6 +47,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.EnumUtils;
 import play.mvc.Http;
 import play.mvc.Result;
 
@@ -272,17 +273,14 @@ public class ReleasesController extends AuthenticatedController {
         formFactory.getFormDataOrBadRequest(request.body().asJson(), UpdateRelease.class);
     Release.ReleaseState newState = null;
     if (reqRelease.state != null) {
-      newState =
-          Arrays.stream(Release.ReleaseState.values())
-              .filter(s -> s.name().equalsIgnoreCase(reqRelease.state))
-              .findFirst()
-              .orElseThrow(
-                  () ->
-                      new PlatformServiceException(
-                          BAD_REQUEST,
-                          String.format(
-                              "invalid state '%s', must be one of %s",
-                              reqRelease.state, Arrays.toString(Release.ReleaseState.values()))));
+      newState = EnumUtils.getEnumIgnoreCase(Release.ReleaseState.class, reqRelease.state);
+      if (newState == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "invalid state '%s', must be one of %s",
+                reqRelease.state, Arrays.toString(Release.ReleaseState.values())));
+      }
     }
 
     // Update the release in a transaction
