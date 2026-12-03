@@ -2499,7 +2499,8 @@ TEST_F(ClientTest, FollowerReadsAvoidLeaderBlacklistedTServers) {
   ASSERT_NO_FATALS(InsertTestRows(table, FLAGS_test_scan_num_rows));
   // A follower that has not heard from the leader rejects the read as stale and the client retries
   // at the leader, which would make the per-tserver counts below ambiguous.
-  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(cluster_.get(), 10s * kTimeMultiplier));
+  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
+      cluster_.get(), 10s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
 
   const auto num_tservers = cluster_->num_tablet_servers();
   std::vector<std::string> ts_uuids;
