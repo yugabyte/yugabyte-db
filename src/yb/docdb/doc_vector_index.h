@@ -179,7 +179,7 @@ struct InsertOptions {
   // at local ones, so they give no VectorLSMInsertContext::min_vector_hybrid_time.
   bool source_write_times = false;
   // See vector_index::VectorLSMInsertContext::wait_for_free_tasks.
-  bool wait_for_free_tasks = false;
+  vector_index::WaitForFreeTasks wait_for_free_tasks = vector_index::WaitForFreeTasks::kFalse;
 };
 
 // Vectors collected for one DocVectorIndex::Insert, created by DocVectorIndex::CreateInsertBatch.
@@ -323,7 +323,7 @@ class DocVectorIndex {
   virtual bool InsertTasksSoftLimitReached() const = 0;
 
   // See VectorLSM::SetInsertsWaitForFreeTasks.
-  virtual void SetInsertsWaitForFreeTasks(bool value) = 0;
+  virtual void SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks value) = 0;
 
   virtual bool TEST_HasBackgroundInserts() const = 0;
   virtual size_t TEST_NextManifestFileNo() const = 0;
@@ -403,6 +403,6 @@ Result<DocVectorIndexPtr> CreateDocVectorIndex(
     const hnsw::BlockCachePtr& block_cache,
     const MemTrackerPtr& mem_tracker,
     const MetricEntityPtr& metric_entity,
-    const MemTrackerPtr& insert_queue_mem_tracker = nullptr);
+    const MemTrackerPtr& insert_queue_mem_tracker);
 
 }  // namespace yb::docdb
