@@ -8,6 +8,8 @@ on:
     paths-ignore:
       - '.agents/**'
       - '.arc*'
+      - '.clang-format'
+      - '.clang-tidy'
       - '.claude/**'
       - '.cursor/**'
       - '.editorconfig'
