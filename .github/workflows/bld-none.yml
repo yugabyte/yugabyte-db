@@ -14,7 +14,6 @@ on:
       - '.editorconfig'
       - '.fossa-*.yml'
       - '.git-blame-ignore-revs'
-      - '.git/**'
       - '.github/**'
       - '.gitignore'
       - '.lint'
@@ -29,8 +28,8 @@ on:
       - 'licenses/**'
       - NOTICE.txt
       - '**/*.md'
-      - '**/*typedefs.list'
       - '**/README*'
+      - '**/*typedefs.list'
       - 'sample/**'
       - 'src/lint/**'
       # Keep this last: GitHub applies these patterns in order and the last match wins, so this
