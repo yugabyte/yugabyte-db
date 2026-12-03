@@ -22,16 +22,16 @@ def write(tmp_path, name, data):
     return str(path)
 
 
-def pdf_with_image(tmp_path, width, height, mode="RGB", pages=1):
+def pdf_with_image(tmp_path, width, height, mode="RGB", pages=1, page_size=(612, 792)):
     doc = pdfium.PdfDocument.new()
     for _ in range(pages):
-        page = doc.new_page(612, 792)
+        page = doc.new_page(*page_size)
         image = pdfium.PdfImage.new(doc)
         image.set_bitmap(pdfium.PdfBitmap.from_pil(Image.new(mode, (width, height))))
-        image.set_matrix(pdfium.PdfMatrix().scale(612, 792))
+        image.set_matrix(pdfium.PdfMatrix().scale(*page_size))
         page.insert_obj(image)
         page.gen_content()
-    path = str(tmp_path / f"image_{mode}_{width}x{height}x{pages}.pdf")
+    path = str(tmp_path / f"image_{mode}_{width}x{height}x{pages}_{page_size[0]}.pdf")
     doc.save(path)
     return path
 
@@ -119,6 +119,13 @@ class TestImageBytes:
         path = pdf_with_image(tmp_path, 3000, 2000, pages=2)  # over 5 MP
         result = preflight_pdf(path, OBSERVE)
         assert result.page_image_bytes == (3000 * 2000 * 3,) * 2
+
+    def test_a_page_over_the_size_limit_still_counts_its_images(self, tmp_path):
+        # 100 x 100 inches: over the page limit, and converted anyway.
+        path = pdf_with_image(tmp_path, 1000, 800, page_size=(7200, 7200))
+        result = preflight_pdf(path, OBSERVE)
+        assert "100 x 100 inches" in result.over_limits[0]
+        assert result.page_image_bytes == (1000 * 800 * 3,)
 
 
 class TestNotEnforced:

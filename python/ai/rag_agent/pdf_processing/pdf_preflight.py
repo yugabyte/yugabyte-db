@@ -82,13 +82,15 @@ def _check_page(page, page_no: int, limits: PdfLimits) -> Tuple[str, int]:
     """The limit this page is over, or an empty string, and its image bytes."""
     width, height = page.get_size()
     megapixels = width * height * OCR_RENDER_SCALE ** 2 / _MEGA
+    problem, cost = "", 0
     if megapixels > limits.max_page_megapixels:
-        return (
+        problem = (
             f"Page {page_no} is {width / 72:.0f} x {height / 72:.0f} inches, "
             f"too large to process (at most {limits.max_page_megapixels} "
             f"megapixels when rendered for text recognition)."
-        ), 0
-    problem, cost = "", 0
+        )
+    # Counted even on a page over a limit: unless the limits are enforced, it
+    # still converts, and its images are what it costs.
     # Metadata only: the image is not decoded.
     for obj in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_IMAGE,)):
         meta = obj.get_metadata()
