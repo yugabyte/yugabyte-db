@@ -545,10 +545,18 @@ ProcessUtility(PlannedStmt *pstmt,
 			   DestReceiver *dest,
 			   QueryCompletion *qc)
 {
+	CommandId	yb_prev_write_command_id;
+
 	Assert(IsA(pstmt, PlannedStmt));
 	Assert(pstmt->commandType == CMD_UTILITY);
 	Assert(queryString != NULL);	/* required as of 8.4 */
 	Assert(qc == NULL || qc->commandTag == CMDTAG_UNKNOWN);
+
+	/*
+	 * YB: A utility command that a ModifyTable node runs, in a trigger or a
+	 * function, writes as its own command, not as the node.
+	 */
+	yb_prev_write_command_id = YbSetWriteCommandId(InvalidCommandId);
 
 	/*
 	 * We provide a function hook variable that lets loadable plugins get
@@ -563,6 +571,8 @@ ProcessUtility(PlannedStmt *pstmt,
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree,
 								context, params, queryEnv,
 								dest, qc);
+
+	YbSetWriteCommandId(yb_prev_write_command_id);
 }
 
 /*

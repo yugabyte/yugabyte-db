@@ -191,9 +191,13 @@ CreateExecutorState(void)
 	 * other operations ensure that they don't read any value written past this
 	 * time.
 	 *
-	 * TODO(#16239): Each SQL statement can have multiple "EState"s. But we need
-	 * to ensure that only one in_txn_limit_ht is used for reads in one SQL
-	 * statement. Fix logic for such cases.
+	 * TODO(#16239): Each SQL statement can have multiple "EState"s, which can
+	 * pick different in_txn_limits.  A read that sends its snapshot's command
+	 * id (see standard_ExecutorStart) decides the visibility of its
+	 * transaction's writes by it, but the in_txn_limit still decides it for
+	 * writes recorded without a command id: writes that skip intents, such as
+	 * fast-path writes, and all writes while ysql_yb_enable_command_id_infra
+	 * is off.
 	 */
 	estate->yb_exec_params.stmt_in_txn_limit_ht_for_reads =
 		&estate->yb_es_in_txn_limit_ht_for_reads;
