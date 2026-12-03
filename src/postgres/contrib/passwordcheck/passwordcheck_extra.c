@@ -2,7 +2,7 @@
  *
  * passwordcheck.c
  *
- * Copyright (c) 2009-2022, PostgreSQL Global Development Group
+ * Copyright (c) 2009-2026, PostgreSQL Global Development Group
  *
  * Author: Laurenz Albe <laurenz.albe@wien.gv.at>
  *
@@ -94,7 +94,7 @@ check_password(const char *username,
 			 *
 			 * We only check for username = password.
 			 */
-			if (!pg_md5_encrypt(username, (const uint8 *) username, namelen, encrypted, &errstr))
+			if (!pg_md5_encrypt(username, (uint8 *) username, namelen, encrypted, &errstr))
 				elog(ERROR, "password encryption failed: %s", errstr);
 			if (strcmp(password, encrypted) == 0)
 				ereport(ERROR,
@@ -194,7 +194,8 @@ check_password(const char *username,
 				}
 
 				/*
-				 * Complain with everything lacking if anything has been found.
+				 * Complain with everything lacking if anything has been
+				 * found.
 				 */
 				if (buf.len != 0)
 					ereport(ERROR,

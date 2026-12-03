@@ -54,7 +54,8 @@ decided that it will be confusing to have two plugins for the same function.
 
 The steps followed to replace the plugin are:
 
-* Choose commit referred below as subsequent commits add support for PG15.
+* Start from the pg_plugins commit recorded for this directory in
+  src/lint/upstream_repositories.csv.
 * Overwrite passwordcheck.c with passwordcheck_extra.c (using cp)
 * Remove all occurrences of "_extra" as the name of the plugin is unchanged.
   The module's GUCs are therefore passwordcheck.* (not passwordcheck_extra.*),
@@ -62,3 +63,14 @@ The steps followed to replace the plugin are:
 
 Tests from passwordcheck (with some changes) and passwordcheck_extra are also
 run.
+
+Updating:
+* pg_plugins is this module's upstream. To pick up its changes, sync the
+  files to a newer pg_plugins commit and update the commit in
+  src/lint/upstream_repositories.csv.
+* passwordcheck.c is a symlink to passwordcheck_extra.c, so a PG merge cannot
+  apply upstream PG's passwordcheck.c changes. Check them by hand, and port
+  a change as a YB change only when it applies to this module: interface or
+  build changes, or a message about a check this module also makes. Do not
+  add settings that duplicate this module's own, such as PG's
+  passwordcheck.min_password_length.
