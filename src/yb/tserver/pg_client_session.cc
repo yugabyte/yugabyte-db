@@ -678,7 +678,9 @@ class VectorIndexQuery {
       // may find rows the earlier one missed, so a skipped row may be returned again. Keep only
       // the rows farther than all fetched before. Rows the re-run newly finds within that distance
       // are lost, as approximate search allows, and so are ties past
-      // vector_index_max_extra_tied_results.
+      // vector_index_max_extra_tied_results. A compaction that moves a cosine vector between
+      // chunks with and without VectorLSMChunkPB::vectors_normalized can change its distance in
+      // the last bits, so a row at the page boundary may be returned twice.
       const auto skip_distances_up_to = partition_state.max_fetched_distance;
       const auto dropped_before = partition_state.number_of_vectors_dropped;
       size_t sidecar_offset = 8;

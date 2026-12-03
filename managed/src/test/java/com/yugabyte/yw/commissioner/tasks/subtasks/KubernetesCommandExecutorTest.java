@@ -9,6 +9,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -67,6 +68,7 @@ import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodList;
 import io.fabric8.kubernetes.api.model.Service;
@@ -525,6 +527,35 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
     assertEquals(getExpectedOverrides(true), overrides);
   }
 
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> imageOverrides(Map<String, Object> overrides) {
+    return (Map<String, Object>) overrides.get("Image");
+  }
+
+  // A provider needs no pull secret: universes on one without it neither get a secret applied to
+  // their namespace nor reference one from their pods.
+  @Test
+  public void testNoPullSecretIsNotAppliedOrPassedToHelm() throws IOException {
+    createExecutor(KubernetesCommandExecutor.CommandType.APPLY_SECRET, /* set namespace */ true)
+        .run();
+    verify(kubernetesManager, never()).applySecret(any(), any(), any());
+    assertFalse(imageOverrides(runHelmInstallAndReadOverrides(null)).containsKey("pullSecretName"));
+  }
+
+  @Test
+  public void testPullSecretIsAppliedAndPassedToHelm() throws IOException {
+    KubernetesInfo k8sInfo = CloudInfoInterface.get(defaultProvider);
+    k8sInfo.setKubernetesImagePullSecretName("pull-sec");
+    k8sInfo.setKubernetesPullSecret("/keys/pull-sec");
+    defaultProvider.save();
+
+    createExecutor(KubernetesCommandExecutor.CommandType.APPLY_SECRET, /* set namespace */ true)
+        .run();
+    verify(kubernetesManager, times(1)).applySecret(any(), eq(namespace), eq("/keys/pull-sec"));
+    assertEquals(
+        "pull-sec", imageOverrides(runHelmInstallAndReadOverrides(null)).get("pullSecretName"));
+  }
+
   // The key defaults to on.
   @Test
   public void testNodeExporterRenderedAtSupportedVersion() throws IOException {
@@ -616,6 +647,48 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
     try (InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()))) {
       return new Yaml().loadAs(is, Map.class);
     }
+  }
+
+  @Test
+  public void testHelmInstallReadReplicaWithCustomResourcesHasNoMasterResources()
+      throws IOException {
+    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.usek8sCustomResources.getKey(), "true");
+    UniverseDefinitionTaskParams.UserIntent rrIntent =
+        getTestUserIntent(defaultRegion, defaultProvider, instanceType, numNodes);
+    rrIntent.replicationFactor = 1;
+    rrIntent.ybSoftwareVersion = ybSoftwareVersion;
+    rrIntent.masterK8SNodeResourceSpec = null;
+    rrIntent.tserverK8SNodeResourceSpec = new K8SNodeResourceSpec();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            ApiUtils.mockUniverseUpdaterWithReadReplica(
+                rrIntent, defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo));
+
+    KubernetesCommandExecutor kubernetesCommandExecutor =
+        createExecutor(
+            KubernetesCommandExecutor.CommandType.HELM_INSTALL, /* set namespace */ true);
+    kubernetesCommandExecutor.taskParams().isReadOnlyCluster = true;
+    kubernetesCommandExecutor.run();
+
+    ArgumentCaptor<String> expectedOverrideFile = ArgumentCaptor.forClass(String.class);
+    verify(kubernetesManager, times(1))
+        .helmInstall(any(), any(), any(), any(), any(), any(), expectedOverrideFile.capture());
+    Map<String, Object> overrides;
+    try (InputStream is = new FileInputStream(new File(expectedOverrideFile.getValue()))) {
+      overrides = new Yaml().loadAs(is, Map.class);
+    }
+    Map<String, Object> resourceOverrides = (Map<String, Object>) overrides.get("resource");
+    assertFalse(resourceOverrides.containsKey("master"));
+    assertTrue(resourceOverrides.containsKey("tserver"));
+    assertNull(
+        kubernetesCommandExecutor
+            .taskParams()
+            .universeDetails
+            .getReadOnlyClusters()
+            .get(0)
+            .userIntent
+            .getMasterK8SNodeResourceSpec(defaultProvider.getUuid()));
   }
 
   @Test
