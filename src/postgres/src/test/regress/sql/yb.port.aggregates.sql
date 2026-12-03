@@ -151,8 +151,16 @@ SELECT float8_regr_combine('{3,60,200,750,20000,2000,1,NaN}'::float8[],
                            '{0,0,0,0,0,0,0,0}'::float8[]);
 SELECT float8_regr_combine('{0,0,0,0,0,0,0,0}'::float8[],
                            '{2,180,200,740,57800,-3400,NaN,1}'::float8[]);
-SELECT float8_regr_combine('{3,60,200,750,20000,2000,7,8}'::float8[],
-                           '{2,180,200,740,57800,-3400,7,9}'::float8[]);
+SELECT float8_regr_combine('{3,60,200,750,20000,2000,NaN,NaN}'::float8[],
+                           '{2,180,200,740,57800,-3400,NaN,NaN}'::float8[]);
+-- overflow of Sx, and of the Sxx correction term, must be reported
+SELECT float8_regr_combine('{1,1e308,0,1,0,0,1e308,1}'::float8[],
+                           '{1,1e308,0,1,0,0,1e308,1}'::float8[]);
+SELECT float8_regr_combine('{1,1e308,0,1,0,0,1e308,1}'::float8[],
+                           '{1,-1e308,0,1,0,0,-1e308,1}'::float8[]);
+-- but an infinite input is not an overflow
+SELECT float8_regr_combine('{1,Infinity,NaN,1,0,NaN,Infinity,1}'::float8[],
+                           '{1,1,0,1,0,0,1,1}'::float8[]);
 DROP TABLE regr_test;
 
 -- test count, distinct
