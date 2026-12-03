@@ -901,8 +901,13 @@ class PgClientServiceImpl::Impl : public SessionProvider, public SessionRegistry
     }
 
     context->ListenConnectionShutdown([this, session_id, pid = req.pid()] {
-      constexpr auto kCheckTimeout = 1000ms * kTimeMultiplier;
-      ScheduleCheckSessionShutdown(pid, session_id, CoarseMonoClock::Now() + kCheckTimeout);
+      // A terminated backend may take arbitrarily long to exit after its connection closes (e.g.
+      // while finishing an in-flight RPC), and its session keeps holding locks until expired. Keep
+      // checking until regular session expiration would take over anyway.
+      ScheduleCheckSessionShutdown(
+          pid, session_id,
+          CoarseMonoClock::Now() +
+              std::chrono::milliseconds(FLAGS_pg_client_session_expiration_ms));
     });
 
     return session_registry_.Insert(std::move(session_info));
