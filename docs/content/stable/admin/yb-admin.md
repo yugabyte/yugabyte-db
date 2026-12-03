@@ -201,9 +201,46 @@ Passing these through is the only way to hash a range-partitioned table tablet b
 ```
 
 ```output
-Tablet UUID                       Range                                                     Leader
-cea3aaac2f10460a880b0b4a2a4b652a  partition_key_start: "" partition_key_end: "\177\377"     127.0.0.1:9100
-e509cf8eedba410ba3b60c7e9138d479  partition_key_start: "\177\377" partition_key_end: ""
+Tablet-UUID                       Range                                                     Leader-IP         Leader-UUID
+cea3aaac2f10460a880b0b4a2a4b652a  hash_split: [0x0000, 0x7FFE]                              127.0.0.1:9100    5e5a1b6f2b8d4c2e9f0a7d3c1b2e4f60
+e509cf8eedba410ba3b60c7e9138d479  hash_split: [0x7FFF, 0xFFFF]                              127.0.0.2:9100    9c4d2e7a1f3b4a6c8e0d5b7a2c9f1e83
+```
+
+The same table, with `JSON`:
+
+```sh
+./bin/yb-admin \
+    --master_addresses ip1:7100,ip2:7100,ip3:7100 \
+    list_tablets ysql.db_name table_name 0 JSON
+```
+
+```output.json
+{
+    "tablets": [
+        {
+            "id": "cea3aaac2f10460a880b0b4a2a4b652a",
+            "partition_debug_string": "hash_split: [0x0000, 0x7FFE]",
+            "partition_key_start_hex": "",
+            "partition_key_end_hex": "7fff",
+            "leader": {
+                "uuid": "5e5a1b6f2b8d4c2e9f0a7d3c1b2e4f60",
+                "endpoint": "127.0.0.1:9100",
+                "role": "LEADER"
+            }
+        },
+        {
+            "id": "e509cf8eedba410ba3b60c7e9138d479",
+            "partition_debug_string": "hash_split: [0x7FFF, 0xFFFF]",
+            "partition_key_start_hex": "7fff",
+            "partition_key_end_hex": "",
+            "leader": {
+                "uuid": "9c4d2e7a1f3b4a6c8e0d5b7a2c9f1e83",
+                "endpoint": "127.0.0.2:9100",
+                "role": "LEADER"
+            }
+        }
+    ]
+}
 ```
 
 #### list_all_tablet_servers
@@ -822,7 +859,7 @@ yb-admin \
 * *table-id*: UUID of the table to hash. Obtain this from [list_tables](#list-tables).
 * *read-ht*: Hybrid timestamp at which to read, as a 64-bit integer. Defaults to the current time; pass `0` to keep the default when supplying later positional arguments. Use the same value on both clusters when comparing hashes.
 * *start-key-hex*: Inclusive lower bound of the key range to hash, hex-encoded. Use a tablet's `partition_key_start_hex` from the JSON output of [list_tablets](#list-tablets), or a `Next key` returned by an earlier capped scan. Pass an empty string (`""`) for no lower bound.
-* *end-key-hex*: Exclusive upper bound of the key range, hex-encoded. Use a tablet's `partition_key_end_hex` from the JSON output of `list_tablets`; it is already exclusive, so pass it through unchanged. Pass an empty string (`""`) for no upper bound. If you use an inclusive `hash_split` end from the text output, add 1; use an empty bound for the last tablet's `0xffff` end.
+* *end-key-hex*: Exclusive upper bound of the key range, hex-encoded. Use a tablet's `partition_key_end_hex` from the JSON output of `list_tablets`; it is already exclusive, so pass it through unchanged. Pass an empty string (`""`) for no upper bound. If you use an inclusive `hash_split` end from the text output, add 1; use an empty bound for the last tablet's `0xFFFF` end.
 * *max-rows*: Maximum number of rows to hash. Default is `0`; `0` means unlimited.
 
 **Notes**
@@ -871,7 +908,7 @@ Hash scheme version: 1
 
 **Example: Hash a partition-key range**
 
-Use this to bisect after a whole-table mismatch, or to split a full scan into non-overlapping ranges run in parallel. *start-key-hex* and *end-key-hex* are a tablet's partition key boundaries, hex-encoded, from [list_tablets](#list-tablets). Prefer its JSON output: `partition_key_start_hex` and `partition_key_end_hex` need no conversion. In the text output, a hash-partitioned tablet's range prints as `hash_split: [0x..., 0x...]`; remove `0x` and add 1 to the inclusive end. For the last tablet, whose text end is `0xffff`, pass an empty *end-key-hex* rather than overflowing it. The range is logical: each cluster resolves it against its own tablet boundaries.
+Use this to bisect after a whole-table mismatch, or to split a full scan into non-overlapping ranges run in parallel. *start-key-hex* and *end-key-hex* are a tablet's partition key boundaries, hex-encoded, from [list_tablets](#list-tablets). Prefer its JSON output: `partition_key_start_hex` and `partition_key_end_hex` need no conversion. In the text output, a hash-partitioned tablet's range prints as `hash_split: [0x..., 0x...]`; remove `0x` and add 1 to the inclusive end. For the last tablet, whose text end is `0xFFFF`, pass an empty *end-key-hex* rather than overflowing it. The range is logical: each cluster resolves it against its own tablet boundaries.
 
 ```sh
 ./bin/yb-admin \
@@ -2989,7 +3026,7 @@ Regular indexes are verified. Vector indexes are skipped and reported on stderr 
 
 Sequence data is also skipped and reported on stderr. During colocation expansion, `yb_xcluster_ddl_replication.replicated_ddls` is excluded because xCluster does not replicate its rows.
 
-A table found on only one universe, or one that matches more than one table on the target by schema and name, is reported in `unpaired` and makes the group result `kSchemaMismatch`.
+A table found on only one universe, or one that matches more than one table on the target by schema and name, is reported in `unpaired` and makes the group result at least `kSchemaMismatch`. If no table in the group can be paired, the command fails with an error and prints no summary.
 
 **Example**
 
