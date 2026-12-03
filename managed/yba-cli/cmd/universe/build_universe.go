@@ -23,10 +23,13 @@ import (
 var checkInterfaceType []interface{}
 var checkStringType string
 
-// defaultReleaseVersion returns the newest release the server accepts for a new universe. The
-// server rejects only DISABLED and DELETED releases; INCOMPLETE (helm-only) releases are valid for
-// Kubernetes universes.
-func defaultReleaseVersion(releases []ybaclient.ResponseRelease) (string, error) {
+// defaultReleaseVersion returns the newest release usable for a new universe on providerType. The
+// server rejects DISABLED and DELETED releases. A release stays INCOMPLETE until it has a Linux
+// artifact, so it can only run a Kubernetes universe.
+func defaultReleaseVersion(
+	releases []ybaclient.ResponseRelease,
+	providerType string,
+) (string, error) {
 	if len(releases) == 0 {
 		return "", fmt.Errorf("no YugabyteDB version found")
 	}
@@ -35,11 +38,19 @@ func defaultReleaseVersion(releases []ybaclient.ResponseRelease) (string, error)
 		if state == "DISABLED" || state == "DELETED" {
 			continue
 		}
+		if state == "INCOMPLETE" && providerType != util.K8sProviderType {
+			continue
+		}
 		return r.GetVersion(), nil
 	}
+	if providerType == util.K8sProviderType {
+		return "", fmt.Errorf(
+			"no usable YugabyteDB version found: all are disabled or deleted; " +
+				"enable one or pass --yb-db-version")
+	}
 	return "", fmt.Errorf(
-		"no usable YugabyteDB version found: all are disabled or deleted; " +
-			"enable one or pass --yb-db-version")
+		"no usable YugabyteDB version found: all are disabled, deleted or have no Linux " +
+			"artifact; enable or complete one, or pass --yb-db-version")
 }
 
 func buildCommunicationPorts() *ybaclient.CommunicationPorts {
@@ -420,7 +431,7 @@ func buildClusters(
 			util.FatalHTTPError(response, err, "Universe", "Create - Fetch Releases")
 		}
 
-		ybSoftwareVersion, err = defaultReleaseVersion(r)
+		ybSoftwareVersion, err = defaultReleaseVersion(r, providerType)
 		if err != nil {
 			return nil, err
 		}
