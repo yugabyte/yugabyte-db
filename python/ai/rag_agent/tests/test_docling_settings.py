@@ -131,8 +131,15 @@ class TestPlanRanges:
         return ds.DoclingSettings(
             single_pass_max_pages=single_pass_max_pages,
             page_range_size=page_range_size, queue_max_size=0, isolate=True,
-            conversion_timeout_seconds=0, max_rss_bytes=0,
+            conversion_timeout_seconds=0, max_rss_bytes=0, page_ranges=True,
             range_max_image_bytes=range_max_image_mb * MB)
+
+    def test_off_every_document_is_one_call(self, cgroup, monkeypatch):
+        monkeypatch.delenv("DOCLING_PAGE_RANGES", raising=False)
+        s = ds.DoclingSettings.from_env()
+        assert not s.page_ranges
+        assert s.plan_ranges([0] * 1000) == [(1, 1000)]
+        assert s.plan_ranges([26 * MB] * 50) == [(1, 50)]
 
     def test_a_text_document_up_to_the_threshold_is_one_call(self):
         s = self.settings()
@@ -178,6 +185,7 @@ class TestPlanRanges:
         assert s.plan_ranges([10_000 * MB] * 30) == [(1, 30)]
 
     def test_budget_and_threshold_from_the_environment(self, cgroup, monkeypatch):
+        monkeypatch.setenv("DOCLING_PAGE_RANGES", "true")
         monkeypatch.setenv("DOCLING_SINGLE_PASS_MAX_PAGES", "40")
         monkeypatch.setenv("DOCLING_RANGE_MAX_IMAGE_MB", "100")
         s = ds.DoclingSettings.from_env()
