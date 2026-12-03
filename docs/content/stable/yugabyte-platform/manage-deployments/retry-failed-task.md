@@ -109,9 +109,11 @@ The following tasks support rollback.
 | [Edit universe](../../scale-deployments/edit-universe/) (Kubernetes) | Disks of existing pods are resized, masters are moved, pods in a zone are replaced by a [full move](../../scale-deployments/kubernetes-full-move/), or the placement is updated. |
 | Add node (VM) | The node joins the master quorum or its tablet server starts. |
 | [Create read replica](../../create-deployments/read-replicas/) (VM and Kubernetes) | The task succeeds. Rollback deletes the read replica. |
-| [Resize node](../../scale-deployments/edit-universe/#vertical-scaling) (VM) | The volume size is changed. Changes to instance type, flags, IOPS, and throughput can still be rolled back. A rollback that reverts IOPS or throughput is refused until the cloud provider's disk-modification cooldown has passed. |
+| [Resize node](../../scale-deployments/edit-universe/#vertical-scaling) (VM) | The volume size is changed. |
 | [Software upgrade](../upgrade-software-install/#roll-back-an-upgrade) (VM and Kubernetes) | The upgrade is finalized. |
 | [DR switchover](../../back-up-restore-universes/disaster-recovery/) | The original xCluster configuration is deleted. |
+
+A resize node rollback restores the previous instance type, flags, IOPS, and throughput. It does not reduce the volume size. **Rollback** stays available for an IOPS or throughput change. If the cloud provider's disk-modification cooldown is still active, that rollback fails. Retry it after the cooldown.
 
 To roll back a failed task, do one of the following:
 
