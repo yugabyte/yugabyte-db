@@ -320,7 +320,11 @@ export const UpgradeMultiProviderLinuxVersionModal: FC<Props> = ({
   const waitSeconds = Number(formValues.sleepAfterInSeconds) || 0;
 
   const clusters = universeData.universeDetails.clusters;
-  const rows: ProviderUpgradeRow[] = getProviderUpgradeRows<any>(clusters, allProviders);
+  const rows: ProviderUpgradeRow[] = getProviderUpgradeRows<any>(
+    clusters,
+    allProviders,
+    universeData.universeDetails.nodeDetailsSet
+  );
   const upgradableRows = rows.filter((row) => row.upgradable);
   const unselected = getUnselectedRows(rows, selections);
   const selectedCount = upgradableRows.length - unselected.length;

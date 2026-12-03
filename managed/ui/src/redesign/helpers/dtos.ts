@@ -250,6 +250,7 @@ export interface NodeDetails {
   nodeName: string | null;
   nodeUuid: string | null;
   placementUuid: string;
+  azUuid?: string;
   state: NodeState;
   cloudInfo?: CloudInfo;
 }

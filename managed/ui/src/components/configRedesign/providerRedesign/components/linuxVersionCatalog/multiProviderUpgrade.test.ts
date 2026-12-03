@@ -112,6 +112,16 @@ describe('multi-provider linux upgrade helpers', () => {
     ]);
   });
 
+  it('leaves out a provider that has no nodes in the universe', () => {
+    const withZones = [
+      { ...providers[0], regions: [{ zones: [{ uuid: 'az-aws' }] }] },
+      { ...providers[1], regions: [{ zones: [{ uuid: 'az-gcp' }] }] },
+      providers[2]
+    ];
+    const rows = getProviderUpgradeRows(multi, withZones, [{ azUuid: 'az-aws' }]);
+    expect(rows.map((r) => r.provider.uuid)).toEqual(['aws-1']);
+  });
+
   it('lists only upgradable providers without a selection', () => {
     const rows = getProviderUpgradeRows(multi, providers);
     expect(getUnselectedRows(rows, { 'aws-1': 'b1' }).map((r) => r.provider.uuid)).toEqual([

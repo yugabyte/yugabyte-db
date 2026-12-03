@@ -552,7 +552,11 @@ class UniverseDetail extends Component {
     // A multi-provider universe has no single provider: offer the action when any of its providers
     // is one the modal can upgrade.
     const isLinuxUpgradeSupportedByProvider = isMultiProviderUniverse(universeClusters)
-      ? hasUpgradableProvider(universeClusters, providers.data)
+      ? hasUpgradableProvider(
+          universeClusters,
+          providers.data,
+          universe?.currentUniverse?.data?.universeDetails?.nodeDetailsSet
+        )
       : isImgBundleSupportedByProvider(provider);
     const isProviderNodeAgentEnabled = provider?.details?.enableNodeAgent;
     // Shown even when the provider has federation off: the modal then explains that the provider

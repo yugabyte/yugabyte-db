@@ -18,6 +18,11 @@ interface ProviderLike {
   uuid: string;
   code: string;
   imageBundles?: { uuid: string }[];
+  regions?: { zones?: { uuid: string }[] }[];
+}
+
+interface NodeLike {
+  azUuid?: string;
 }
 
 export interface ProviderUpgradeRow<P extends ProviderLike = ProviderLike> {
@@ -49,10 +54,19 @@ export const isMultiProviderUniverse = (clusters: ClusterLike[] | undefined): bo
 // modal implements (getOciImageBundleUpgradeMode), which this modal does not port yet.
 const CLOUD_CODES: string[] = [ProviderCode.AWS, ProviderCode.GCP, ProviderCode.AZU];
 
-/** One row per provider used by the universe, in first-seen order across clusters. */
+const providerHasNode = (provider: ProviderLike, nodes: NodeLike[]) =>
+  provider.regions?.some((region) =>
+    region.zones?.some((zone) => nodes.some((node) => node.azUuid === zone.uuid))
+  );
+
+/**
+ * One row per provider used by the universe, in first-seen order across clusters. A provider that
+ * is configured on the universe but has no nodes is left out when `nodes` is given.
+ */
 export const getProviderUpgradeRows = <P extends ProviderLike>(
   clusters: ClusterLike[],
-  providers: P[]
+  providers: P[],
+  nodes?: NodeLike[]
 ): ProviderUpgradeRow<P>[] => {
   const rows = new Map<string, ProviderUpgradeRow<P>>();
   clusters.forEach((cluster) => {
@@ -66,7 +80,7 @@ export const getProviderUpgradeRows = <P extends ProviderLike>(
         ];
     specs.forEach((spec) => {
       const provider = providers.find((p) => p.uuid === spec.providerUUID);
-      if (!provider) {
+      if (!provider || (nodes && !providerHasNode(provider, nodes))) {
         return;
       }
       const row = rows.get(provider.uuid);
@@ -91,8 +105,9 @@ export const getProviderUpgradeRows = <P extends ProviderLike>(
 /** Whether the modal has at least one provider it can upgrade. */
 export const hasUpgradableProvider = <P extends ProviderLike>(
   clusters: ClusterLike[],
-  providers: P[]
-): boolean => getProviderUpgradeRows(clusters, providers).some((row) => row.upgradable);
+  providers: P[],
+  nodes?: NodeLike[]
+): boolean => getProviderUpgradeRows(clusters, providers, nodes).some((row) => row.upgradable);
 
 /** Providers the user left without a target version. */
 export const getUnselectedRows = <P extends ProviderLike>(
