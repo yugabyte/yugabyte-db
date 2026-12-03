@@ -25,6 +25,7 @@
 #include "yb/common/constants.h"
 #include "yb/common/pgsql_error.h"
 #include "yb/common/pgsql_protocol.pb.h"
+#include "yb/common/pgsql_utils.h"
 #include "yb/qlexpr/ql_expr.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
@@ -45,9 +46,6 @@
 #include "yb/yql/pggate/pg_op.h"
 #include "yb/yql/pggate/pg_tabledesc.h"
 #include "yb/yql/pggate/pggate_flags.h"
-
-DECLARE_uint64(rpc_max_message_size);
-DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
 
 namespace yb::pggate {
 namespace {
@@ -282,6 +280,7 @@ class PgOperationBuffer::Impl {
     ops_.Clear();
     txn_ops_.Clear();
     keys_.clear();
+    extra_packed_rows_ = 0;
     // Clearing of in_flight_ops_ might get blocked on future::get()
     // (see PerformFuture::~PerformFuture() for details). And due to the #12884 issue
     // in_flight_ops_'s destructor might get called. In this case it is safer to keep
@@ -411,8 +410,7 @@ class PgOperationBuffer::Impl {
     const auto& table_relfilenode_id = table.relfilenode_id();
 
     const size_t payload = write_request.SerializedSize();
-    const size_t max_size = FLAGS_rpc_max_message_size *
-                            FLAGS_max_buffer_size_to_rpc_limit_ratio;
+    const size_t max_size = MaxBufferSize();
 
     if (PendingOpsCount() % buffering_settings_.multiple == 0 &&
         total_bytes_in_buffer_ + payload >= max_size) {
@@ -451,6 +449,20 @@ class PgOperationBuffer::Impl {
           SCHECK(InsertKey(RowIdentifier(table_relfilenode_id, *it), write_request),
                  IllegalState, "Unable to insert key: $0", packed_rows);
         }
+      } else if (!in_flight_ops_.empty()) {
+        // Prevent conflicts on in-flight operations which use any of the rows.
+        size_t num_to_complete = 0;
+        for (const auto& [ybctid, value] : PackedRows(packed_rows)) {
+          RowIdentifier row_id(table_relfilenode_id, ybctid);
+          for (auto i = in_flight_ops_.begin() + num_to_complete; i != in_flight_ops_.end(); ++i) {
+            if (i->keys.contains(row_id)) {
+              num_to_complete = i - in_flight_ops_.begin() + 1;
+            }
+          }
+        }
+        if (num_to_complete) {
+          RETURN_NOT_OK(EnsureCompleted(num_to_complete));
+        }
       }
     } else {
       RowIdentifier row_id(table_relfilenode_id, table.schema(), write_request);
@@ -469,10 +481,14 @@ class PgOperationBuffer::Impl {
         }
       }
     }
+    // A packed op carries many rows, count them toward the batch size.
+    if (const auto num_packed_rows = NumPackedRows(write_request); num_packed_rows > 1) {
+      extra_packed_rows_ += num_packed_rows - 1;
+    }
     target.Add(std::move(op), table);
     total_bytes_in_buffer_ += write_request.SerializedSize();
 
-    if (PendingOpsCount() >= buffering_settings_.max_batch_size) {
+    if (PendingOpsCount() + extra_packed_rows_ >= buffering_settings_.max_batch_size) {
       return SendBuffer(PgFlushDebugContext::BufferFull(total_bytes_in_buffer_));
     }
 
@@ -547,15 +563,16 @@ class PgOperationBuffer::Impl {
     BufferableOperations ops = std::exchange(*ops_source, {});
     RowKeys keys = std::exchange(keys_, {});
     total_bytes_in_buffer_ = 0;
+    // Rows of packed ops count as ops, so in-flight limits hold for them too.
+    const auto ops_count = ops.Size() + std::exchange(extra_packed_rows_, 0);
 
     return SendOperations(
-        interceptor, std::move(ops), std::move(keys), is_transactional, dbg_ctx);
+        interceptor, std::move(ops), ops_count, std::move(keys), is_transactional, dbg_ctx);
   }
 
   Status SendOperations(
-      const SendInterceptor* interceptor, BufferableOperations ops, RowKeys&& keys,
-      bool transactional, const PgFlushDebugContext& dbg_ctx) {
-    const auto ops_count = ops.Size();
+      const SendInterceptor* interceptor, BufferableOperations ops, size_t ops_count,
+      RowKeys&& keys, bool transactional, const PgFlushDebugContext& dbg_ctx) {
     if (!ops.Empty() && !(interceptor && (*interceptor)(&ops, transactional))) {
       EnsureCapacity(&in_flight_ops_, buffering_settings_);
       // In case max_in_flight_operations < max_batch_size, the number of in-flight operations will
@@ -565,8 +582,10 @@ class PgOperationBuffer::Impl {
           buffering_settings_.max_in_flight_operations,
           buffering_settings_.max_batch_size);
       int64_t space_required = (InFlightOpsCount() + ops_count) - actual_max_in_flight_operations;
+      // push_back on a full circular buffer would drop the oldest in-flight operation unwaited.
       while (!in_flight_ops_.empty() &&
-             (space_required > 0 || in_flight_ops_.front().future.Ready())) {
+             (space_required > 0 || in_flight_ops_.front().future.Ready() ||
+              in_flight_ops_.full())) {
         space_required -= in_flight_ops_.front().op_count;
         RETURN_NOT_OK(EnsureCompleted(1));
       }
@@ -584,6 +603,7 @@ class PgOperationBuffer::Impl {
   BufferableOperations txn_ops_;
   RowKeys keys_;
   uint32_t total_bytes_in_buffer_ = 0;
+  size_t extra_packed_rows_ = 0;
   InFlightOps in_flight_ops_;
 };
 

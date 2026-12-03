@@ -52,3 +52,10 @@ DECLARE_bool(ysql_use_relcache_file);
 DECLARE_bool(ysql_use_optimized_relcache_update);
 DECLARE_bool(ysql_cdcsdk_enable_old_namespace_streams);
 DECLARE_bool(ysql_optimize_index_row_rewrites);
+
+namespace yb::pggate {
+
+// The max size of the data sent or received in one RPC.
+uint64_t MaxBufferSize();
+
+}  // namespace yb::pggate

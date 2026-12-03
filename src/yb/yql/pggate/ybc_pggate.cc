@@ -96,9 +96,6 @@ DECLARE_int32(num_connections_to_server);
 
 DECLARE_int32(delay_alter_sequence_sec);
 
-DECLARE_uint64(rpc_max_message_size);
-DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
-
 DEPRECATE_FLAG(bool, ysql_disable_per_tuple_memory_context_in_update_relattrs, "06_2023");
 
 DEFINE_RUNTIME_PG_FLAG(bool, yb_user_ddls_preempt_auto_analyze, true,
@@ -2043,8 +2040,7 @@ YbcTxnPriorityRequirement YBCGetTransactionPriorityType() {
 }
 
 uint64_t YBCGetMaxRpcResponseSize() {
-  return static_cast<uint64_t>(
-      FLAGS_rpc_max_message_size * FLAGS_max_buffer_size_to_rpc_limit_ratio);
+  return MaxBufferSize();
 }
 
 YbcStatus YBCPgEnsureReadPoint() {

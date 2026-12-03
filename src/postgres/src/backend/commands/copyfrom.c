@@ -565,6 +565,10 @@ CopyFrom(CopyFromState cstate)
 	bool		yb_is_copy_replace = false;
 	/* on_conflict_action for the relation or partition being inserted into */
 	OnConflictAction yb_on_conflict_action = ONCONFLICT_NONE;
+	/* whether rows are inserted as packed blocks */
+	bool		yb_use_insert_block;
+	/* the packed block of the current batch */
+	YbcPgStatement yb_insert_block = NULL;
 
 	Assert(cstate->rel);
 	Assert(list_length(cstate->range_table) == 1);
@@ -995,6 +999,13 @@ CopyFrom(CopyFromState cstate)
 	 */
 	ExecBSInsertTriggers(estate, resultRelInfo);
 
+	/*
+	 * YB: Insert rows as packed blocks when possible.  Partition routing
+	 * changes the target relation per row, so it is left out.
+	 */
+	yb_use_insert_block = (proute == NULL && insertMethod == CIM_SINGLE &&
+						   !has_instead_insert_row_trig);
+
 	econtext = GetPerTupleExprContext(estate);
 
 	/* Set up callback to identify error line number */
@@ -1029,6 +1040,15 @@ CopyFrom(CopyFromState cstate)
 		goto yb_no_more_tuples;
 
 yb_process_more_batches:
+	/*
+	 * YB: A DDL between batches could rewrite the relation, so each batch
+	 * gets a block for the current relfilenode.
+	 */
+	if (yb_use_insert_block)
+		yb_insert_block = YbNewInsertBlockFor(resultRelInfo,
+											  useNonTxnInsert ? YB_NON_TRANSACTIONAL : YB_TRANSACTIONAL,
+											  yb_on_conflict_action);
+
 	/*
 	 * When batch size is not provided from the query option,
 	 * default behavior is to read each line from the file
@@ -1315,7 +1335,13 @@ yb_process_more_batches:
 						/* Update the tuple with table oid */
 						myslot->tts_tableOid =
 							RelationGetRelid(resultRelInfo->ri_RelationDesc);
-						if (useNonTxnInsert)
+						if (yb_insert_block)
+						{
+							YBCHeapInsert(resultRelInfo, myslot,
+										  yb_insert_block, estate,
+										  ONCONFLICT_NONE);
+						}
+						else if (useNonTxnInsert)
 						{
 							YBCExecuteNonTxnInsert(resultRelInfo->ri_RelationDesc,
 												   myslot,
@@ -1388,6 +1414,15 @@ yb_process_more_batches:
 			 */
 			++processed;
 		}
+	}
+
+	/* YB: Send the rows of the insert block before the batch completes. */
+	if (yb_insert_block)
+	{
+		YBCExecWriteStmt(yb_insert_block, resultRelInfo->ri_RelationDesc,
+						 NULL /* rows_affected_count */ );
+		YBCPgDeleteStatement(yb_insert_block);
+		yb_insert_block = NULL;
 	}
 
 	if (cstate->opts.batch_size > 0)

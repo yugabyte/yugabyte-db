@@ -1379,8 +1379,40 @@ Result<PerformFuture> PgSession::DoRunAsync(
   return result;
 }
 
+void PgSession::RegisterPendingRowsWrite(
+    const PgObjectId& relfilenode_id, PgPendingRowsWrite* write) {
+  pending_rows_writes_.emplace_back(relfilenode_id, write);
+}
+
+void PgSession::UnregisterPendingRowsWrite(PgPendingRowsWrite* write) {
+  std::erase_if(pending_rows_writes_, [write](const auto& entry) {
+    return entry.second == write;
+  });
+}
+
+Status PgSession::SendPendingRows(const PgTableDesc& table) {
+  for (const auto& [relfilenode_id, write] : pending_rows_writes_) {
+    if (relfilenode_id == table.relfilenode_id()) {
+      RETURN_NOT_OK(write->SendPendingRows());
+    }
+  }
+  return Status::OK();
+}
+
+Status PgSession::SendAllPendingRows() {
+  for (const auto& [relfilenode_id, write] : pending_rows_writes_) {
+    RETURN_NOT_OK(write->SendPendingRows());
+  }
+  return Status::OK();
+}
+
 Result<PerformFuture> PgSession::RunAsync(
     std::span<const PgsqlOpPtr> ops, const PgTableDesc& table, const RunOptions& options) {
+  // A write inside the flush of explicit row locks would flush them again, see PgYbctidReader.
+  if (!pending_rows_writes_.empty() &&
+      options.marker != PgSessionRunOperationMarker::ExplicitRowLock) {
+    RETURN_NOT_OK(SendPendingRows(table));
+  }
   const auto generator = [i = ops.begin(), end = ops.end(), t = &table]() mutable {
       using TO = TableOperation<PgsqlOpPtr>;
       return i != end ? TO{.operation = &*i++, .table = t} : TO();

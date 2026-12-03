@@ -21,6 +21,8 @@
 
 #include "yb/yql/pggate/pggate_flags.h"
 
+DECLARE_uint64(rpc_max_message_size);
+
 using namespace yb::size_literals;
 
 DEPRECATE_FLAG(int32, pgsql_rpc_keepalive_time_ms, "02_2024");
@@ -206,3 +208,12 @@ DEFINE_RUNTIME_double(max_buffer_size_to_rpc_limit_ratio, 0.9, "the max buffer s
 DEFINE_RUNTIME_bool(ysql_optimize_index_row_rewrites, true, "When enabled, operations that rewrite "
     "index rows will be optimized to reduce the number of network round trips.");
 TAG_FLAG(ysql_optimize_index_row_rewrites, advanced);
+
+namespace yb::pggate {
+
+uint64_t MaxBufferSize() {
+  return static_cast<uint64_t>(
+      FLAGS_rpc_max_message_size * FLAGS_max_buffer_size_to_rpc_limit_ratio);
+}
+
+}  // namespace yb::pggate

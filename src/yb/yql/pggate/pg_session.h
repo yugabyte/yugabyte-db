@@ -69,6 +69,15 @@ struct PgSessionRunOptions {
   }
 };
 
+// A write that keeps bound rows in pggate, before they go to the operation buffer.
+class PgPendingRowsWrite {
+ public:
+  virtual Status SendPendingRows() = 0;
+
+ protected:
+  ~PgPendingRowsWrite() = default;
+};
+
 // This class is not thread-safe as it is mostly used by a single-threaded PostgreSQL backend
 // process.
 class PgSession final : public std::enable_shared_from_this<PgSession> {
@@ -219,6 +228,17 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
 
   PgDocMetrics& metrics() { return metrics_; }
 
+  [[nodiscard]] const BufferingSettings& buffering_settings() const { return buffering_settings_; }
+
+  // A read or write of the table sends the pending rows of the write first, so the read sees them
+  // and the write keeps its order after them.
+  void RegisterPendingRowsWrite(const PgObjectId& relfilenode_id, PgPendingRowsWrite* write);
+  void UnregisterPendingRowsWrite(PgPendingRowsWrite* write);
+  // Sends the pending rows of the writes to the table, before accessing it.
+  Status SendPendingRows(const PgTableDesc& table);
+  // Sends the pending rows of all writes.
+  Status SendAllPendingRows();
+
   [[nodiscard]] PgWaitEventWatcher StartWaitEvent(ash::WaitStateCode wait_event, uint32_t aux);
 
   Status AcquireAdvisoryLock(
@@ -330,6 +350,7 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   bool buffering_enabled_ = false;
   BufferingSettings& buffering_settings_;
   PgOperationBuffer buffer_;
+  std::vector<std::pair<PgObjectId, PgPendingRowsWrite*>> pending_rows_writes_;
 
   bool has_catalog_write_ops_in_ddl_mode_ = false;
 

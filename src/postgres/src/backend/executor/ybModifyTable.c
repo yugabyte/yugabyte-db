@@ -288,7 +288,7 @@ YBCBindTupleId(YbcPgStatement pg_stmt, Datum tuple_id)
  * Will handle the case if the write changes the system catalogs meaning
  * we need to increment the catalog versions accordingly.
  */
-static void
+void
 YBCExecWriteStmt(YbcPgStatement ybc_stmt,
 				 Relation rel,
 				 int *rows_affected_count)
@@ -1967,4 +1967,46 @@ YbIsPartialIndexPredicateSatisfied(IndexInfo *indexInfo, EState *estate)
 
 	/* Skip this index-update if the predicate isn't satisfied */
 	return ExecQual(predicate, GetPerTupleExprContext(estate));
+}
+
+/*
+ * Returns a statement that inserts rows into the relation of resultRelInfo as
+ * a block of packed rows, or NULL when rows have to be inserted one by one.
+ * Rows bound to a block are sent in chunks, without waiting for the result of
+ * each row, so cases that need it are left out: RETURNING, ON CONFLICT and
+ * BEFORE ROW triggers.  Rows of a partitioned table go to other relations, so
+ * it is left out too.  A non-transactional batch must hold whole rows with
+ * their index entries, while index entries do not wait in the block, so a
+ * non-transactional insert into a table with secondary indexes is left out.
+ * The caller excludes upsert mode.
+ */
+YbcPgStatement
+YbNewInsertBlockFor(ResultRelInfo *resultRelInfo,
+					YbcPgTransactionSetting transaction_setting,
+					OnConflictAction onConflictAction)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	TriggerDesc *trigdesc = resultRelInfo->ri_TrigDesc;
+	YbcPgStatement block;
+
+	if (!IsYBRelation(rel) ||
+		rel->rd_rel->relkind != RELKIND_RELATION ||
+		IsCatalogRelation(rel) ||
+		resultRelInfo->ri_projectReturning ||
+		resultRelInfo->ri_ybUseIocPushdown ||
+		onConflictAction != ONCONFLICT_NONE ||
+		(trigdesc && trigdesc->trig_insert_before_row) ||
+		yb_backfill_timestamp != 0)
+		return NULL;
+
+	transaction_setting = YBCFixTransactionSetting(rel, transaction_setting);
+	if (transaction_setting == YB_NON_TRANSACTIONAL &&
+		YBCRelInfoHasSecondaryIndices(resultRelInfo))
+		return NULL;
+
+	block = YbNewInsertBlock(rel, transaction_setting);
+	/* pggate sends full chunks on its own, they need the catalog version. */
+	if (block)
+		YbSetCatalogCacheVersion(block, YbGetCatalogCacheVersion());
+	return block;
 }

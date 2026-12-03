@@ -16,13 +16,16 @@
 
 #include <memory>
 #include <optional>
+#include <unordered_set>
 
 #include "yb/yql/pggate/pg_dml.h"
 
 namespace yb::pggate {
 
-class PgDmlWrite : public PgDml {
+class PgDmlWrite : public PgDml, private PgPendingRowsWrite {
  public:
+  ~PgDmlWrite() override;
+
   // Setup internal structures for binding values during prepare.
   void PrepareColumns();
 
@@ -85,6 +88,14 @@ class PgDmlWrite : public PgDml {
   bool packed_;
 
  private:
+  Status SendPendingRows() override;
+
+  // Whether a packed insert has enough rows bound to send them before binding more.
+  [[nodiscard]] bool IsPackedBlockFull() const;
+  PgsqlWriteOpPtr NewWriteOp();
+  void SetWriteOp(PgsqlWriteOpPtr write_op);
+  Status DoExec(ForceNonBufferable force_non_bufferable);
+
   [[nodiscard]] ArenaList<LWPgsqlColRefPB>& ColRefPBs() override;
 
   Status DeleteEmptyKeyBinds();
@@ -94,7 +105,14 @@ class PgDmlWrite : public PgDml {
   Status BindPackedRow(uint64_t ybctid, YbcBindColumn* columns, int count);
 
   template <class Packer>
-  Status AddPackedRow(YbcBindColumn* columns, int count);
+  Status AddPackedRow(Slice ybctid_slice, YbcBindColumn* columns, int count);
+
+  YbcPgTableLocalityInfo locality_info_;
+  HybridTime write_time_;
+  size_t packed_rows_bytes_ = 0;
+  // ybctids of the rows bound to the current packed op.
+  std::unordered_set<Slice, Slice::Hash> packed_ybctids_;
+  bool sending_packed_rows_ = false;
 };
 
 }  // namespace yb::pggate

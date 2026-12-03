@@ -110,6 +110,13 @@ class RequestCollector {
   }
 
   Status Flush(PgSession& session, std::optional<PgSessionRunOperationMarker> marker) {
+    // A write inside the flush of explicit row locks would flush them again. They lock the rows
+    // that a read found, and that read already sent the pending rows.
+    if (marker != PgSessionRunOperationMarker::ExplicitRowLock) {
+      for (const auto& info : ops_) {
+        RETURN_NOT_OK(session.SendPendingRows(*info.table));
+      }
+    }
     auto i = ops_.begin();
     PgDocResponse response(
         VERIFY_RESULT(session.RunAsync(make_lw_function(

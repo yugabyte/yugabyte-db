@@ -43,8 +43,6 @@
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
-DECLARE_uint64(rpc_max_message_size);
-DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
 DEFINE_test_flag(uint64, doc_op_next_result_prefetching_delay_ms, 0,
                  "Delay before prefetching next portion of data.");
 
@@ -394,8 +392,7 @@ Status PgDocOp::SendRequestImpl(ForceNonBufferable force_non_bufferable) {
   // Send at most "parallelism_level_" number of requests at one time.
   const auto send_count = std::min(parallelism_level_, active_op_count);
 
-  uint64_t max_size = FLAGS_rpc_max_message_size * FLAGS_max_buffer_size_to_rpc_limit_ratio
-                      / send_count;
+  uint64_t max_size = MaxBufferSize() / send_count;
 
   for (auto& read_req : ActiveOps() |
                         std::views::filter(&IsReadOp) |

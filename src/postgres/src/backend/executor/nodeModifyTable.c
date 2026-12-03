@@ -4320,16 +4320,12 @@ ExecModifyTable(PlanState *pstate)
 
 	Relation	relation = resultRelInfo->ri_RelationDesc;
 
-	/*
-	 * YB: IOC pushdown must execute synchronously to determine whether DocDB
-	 * inserted or skipped the row, so it cannot use the buffered insert block.
-	 */
-	YbcPgStatement blockInsertStmt = (IsYBRelation(relation) &&
-									  operation == CMD_INSERT &&
-									  !resultRelInfo->ri_ybUseIocPushdown)
-		? YbNewInsertBlock(relation,
-						   estate->yb_es_is_single_row_modify_txn
-							   ? YB_SINGLE_SHARD_TRANSACTION : YB_TRANSACTIONAL)
+	YbcPgStatement blockInsertStmt = (operation == CMD_INSERT &&
+									  !node->yb_use_upsert_mode)
+		? YbNewInsertBlockFor(resultRelInfo,
+							  estate->yb_es_is_single_row_modify_txn
+								  ? YB_SINGLE_SHARD_TRANSACTION : YB_TRANSACTIONAL,
+							  ((ModifyTable *) node->ps.plan)->onConflictAction)
 		: NULL;
 	bool		hasInserts = false;
 
