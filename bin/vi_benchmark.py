@@ -22,9 +22,11 @@ of them overridden, or --num_vectors_to_insert given, hnsw_tool computes the gro
 script keeps it in the dataset's cache directory for later runs. --subset runs on the first base
 vectors of a dataset, and the script keeps the ground truth of each subset size the same way. For a
 subset of an .fbin base file that is not in the cache, only those vectors are downloaded. sift1b
-comes with the ground truth of some subset sizes, which hnsw_tool then does not compute. The output
-of hnsw_tool is also written to a log file in --run_log_dir, whose header gives the commands, the
-checkout revision and the modification time of hnsw_tool.
+comes with the ground truth of some subset sizes, which hnsw_tool then does not compute. Its gzipped
+base file is downloaded whole, also for --subset, and decompressed into the cache, which takes
+230 GB until the 98 GB archive is deleted. The output of hnsw_tool is also written to a log file in
+--run_log_dir, whose header gives the commands, the checkout revision and the modification time of
+hnsw_tool.
 
 Examples:
   bin/vi_benchmark.py --list_datasets
@@ -181,16 +183,20 @@ def fbin_size(num_vectors: int, dimensions: int) -> int:
     return bin_size(num_vectors, dimensions, BIN_ITEM_SIZES['.fbin'])
 
 
+def vectors_file_size(name: str, num_vectors: int, dimensions: int) -> int:
+    if name.endswith('.fvecs'):
+        # Each vector is its number of dimensions as int32, then that many float32 coordinates.
+        return num_vectors * (4 + 4 * dimensions)
+    if name.endswith('.bvecs'):
+        # Each vector is its number of dimensions as int32, then that many uint8 coordinates.
+        return num_vectors * (4 + dimensions)
+    if name.endswith('.fbin'):
+        return fbin_size(num_vectors, dimensions)
+    raise ValueError(f'Unknown format of {name}')
+
+
 def base_file_size(dataset: Dataset) -> int:
-    if dataset.base_file.endswith('.fvecs'):
-        # .fvecs prefixes each vector with its dimensions as int32.
-        return dataset.num_vectors * 4 * (1 + dataset.dimensions)
-    if dataset.base_file.endswith('.bvecs'):
-        # Each uint8 vector is prefixed with its dimensions as int32.
-        return dataset.num_vectors * (4 + dataset.dimensions)
-    if dataset.base_file.endswith('.fbin'):
-        return fbin_size(dataset.num_vectors, dataset.dimensions)
-    raise ValueError(f'Unknown format of {dataset.base_file}')
+    return vectors_file_size(dataset.base_file, dataset.num_vectors, dataset.dimensions)
 
 
 def format_size(size: int) -> str:
@@ -472,10 +478,10 @@ def extract(archive: str, dataset_dir: str, names: List[str]) -> None:
         os.replace(part, os.path.join(dataset_dir, name))
 
 
-def gunzip(archive: str, path: str) -> None:
+def gunzip(archive: str, path: str, size: int) -> None:
     print(f'Decompressing {archive}', flush=True)
     partial = path + '.part'
-    progress = Progress(0, None)
+    progress = Progress(0, size)
     try:
         with gzip.open(archive) as stream, open(partial, 'wb') as output:
             while chunk := stream.read(CHUNK_SIZE):
@@ -485,6 +491,12 @@ def gunzip(archive: str, path: str) -> None:
         os.remove(partial)
         os.remove(archive)
         sys.exit(f'Failed to read {archive}, deleted it, rerun to download it again: {e}')
+    except OSError as e:
+        # Most likely a full disk: the archive and the decompressed file are both there.
+        if os.path.exists(partial):
+            os.remove(partial)
+        sys.exit(f'Failed to decompress {archive} to {path}, which takes {format_size(size)}: '
+                 f'{e}; kept the archive, rerun to decompress it')
     os.rename(partial, path)
 
 
@@ -519,7 +531,8 @@ def prepare(dataset: Dataset, dataset_dir: str, needed: List[str]) -> None:
             archive = path + '.gz'
             if not os.path.exists(archive):
                 download(dataset.files_url + name + '.gz', archive)
-            gunzip(archive, path)
+            num_vectors = dataset.num_vectors if name == dataset.base_file else dataset.num_queries
+            gunzip(archive, path, vectors_file_size(name, num_vectors, dataset.dimensions))
             os.remove(archive)
         else:
             download(dataset.files_url + name, path)
