@@ -2,6 +2,8 @@
 
 package com.yugabyte.yw.common;
 
+import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -34,6 +36,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -42,7 +45,6 @@ import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -51,13 +53,6 @@ import play.libs.Json;
 @Singleton
 @Slf4j
 public class RedactingService {
-
-  private final GFlagsValidation gFlagsValidation;
-
-  @Inject
-  public RedactingService(GFlagsValidation gFlagsValidation) {
-    this.gFlagsValidation = gFlagsValidation;
-  }
 
   public static final String SECRET_REPLACEMENT = "REDACTED";
   public static final List<String> SECRET_PATHS_FOR_APIS =
@@ -314,10 +309,19 @@ public class RedactingService {
     if (target == RedactionTarget.APIS) {
       if (enableGFlagsSensitiveDataApiRedaction) {
         try {
-          afterJsonPath = redactAuditAdditionalDetails(afterJsonPath, null, gFlagsValidation);
+          afterJsonPath =
+              redactAuditAdditionalDetailsOrThrow(afterJsonPath, null, gFlagsValidation);
           afterJsonPath = redactLdapBindPasswdInYsqlHbaConf(afterJsonPath);
         } catch (Exception e) {
-          log.warn("Gflags sensitive data API redaction failed; skipping it.", e);
+          log.error("Gflags sensitive data API redaction failed; redacting the whole values.", e);
+          try {
+            redactSensitiveGFlagValuesWhole(
+                afterJsonPath, wholeValueFallbackGFlags(null, gFlagsValidation));
+          } catch (RuntimeException e2) {
+            log.error("Redacting the whole values failed too; failing the request.", e2);
+            throw new PlatformServiceException(
+                INTERNAL_SERVER_ERROR, "Could not redact sensitive data in the response.");
+          }
         }
         // Outside the try, which skips the rest of the redaction on any exception.
         redactKubernetesOverrides(afterJsonPath);
@@ -357,7 +361,7 @@ public class RedactingService {
       return input;
     }
     try {
-      redactAuditAdditionalDetails(input, null, gFlagsValidation);
+      redactAuditAdditionalDetailsOrThrow(input, null, gFlagsValidation);
       return redactTree(input, sensitiveNames(ybSoftwareVersion, gFlagsValidation));
     } catch (Exception e) {
       log.warn("Failed to apply sensitive gflag redaction; returning a string-redacted copy: ", e);
@@ -800,14 +804,14 @@ public class RedactingService {
         p++;
       }
       if (p >= n || input.charAt(p) == '"') {
-        // Quoted value — handled by redactStandardJsonQuotedStringValue; skip here.
+        // Quoted value - handled by redactStandardJsonQuotedStringValue; skip here.
         out.append(input, from, keyIdx + keyQuoted.length());
         from = keyIdx + keyQuoted.length();
         continue;
       }
       char vc = input.charAt(p);
       if (vc == ',' || vc == '}' || vc == ']') {
-        // Empty / structural delimiter — nothing to redact.
+        // Empty / structural delimiter - nothing to redact.
         out.append(input, from, keyIdx + keyQuoted.length());
         from = keyIdx + keyQuoted.length();
         continue;
@@ -924,7 +928,7 @@ public class RedactingService {
       }
       if (c == '"') {
         if (i + 1 < n && s.charAt(i + 1) == '"') {
-          i++; // "" is an embedded quote — skip both and continue
+          i++; // "" is an embedded quote - skip both and continue
           continue;
         }
         // Only treat " as a JSON string boundary when followed by a JSON structural delimiter.
@@ -963,7 +967,7 @@ public class RedactingService {
             return i;
           }
         }
-        // Stop at ", --" — CLI flag array boundary (e.g. --version command logging).
+        // Stop at ", --" - CLI flag array boundary (e.g. --version command logging).
         if (j + 1 < n && s.charAt(j) == '-' && s.charAt(j + 1) == '-') {
           return i;
         }
@@ -1020,7 +1024,7 @@ public class RedactingService {
         hasSep = true;
       }
       if (!hasSep || p >= n) {
-        // No value separator — not a flag=value occurrence; copy flag token and move on.
+        // No value separator - not a flag=value occurrence; copy flag token and move on.
         out.append(input, from, idx + token.length());
         from = idx + token.length();
         continue;
@@ -1088,7 +1092,7 @@ public class RedactingService {
         out.append(' ').append(replacement);
         from = valueEnd + 1;
       } else {
-        // No surrounding quotes — consume until comma or end
+        // No surrounding quotes - consume until comma or end
         int valueEnd = p;
         while (valueEnd < n && input.charAt(valueEnd) != ',' && input.charAt(valueEnd) != '\'') {
           valueEnd++;
@@ -1318,24 +1322,168 @@ public class RedactingService {
     return -1;
   }
 
-  /** Redacts sensitive gflags in the additionalDetails section of audit entries. */
+  /**
+   * Redacts sensitive gflags in the additionalDetails section of audit entries. If that fails, the
+   * values of the sensitive gflags it would have redacted are redacted whole instead, and if that
+   * fails too, the whole input is replaced. It never throws.
+   */
   public static JsonNode redactAuditAdditionalDetails(
       JsonNode jsonData, Universe universe, GFlagsValidation gFlagsValidation) {
     try {
-      if (jsonData == null) {
-        return jsonData;
-      }
-      if (jsonData.isArray()) {
-        for (JsonNode auditEntry : jsonData) {
-          redactSingleAuditEntry(auditEntry, universe, gFlagsValidation);
-        }
-      } else if (jsonData.isObject()) {
-        redactSingleAuditEntry(jsonData, universe, gFlagsValidation);
-      }
+      return redactAuditAdditionalDetailsOrThrow(jsonData, universe, gFlagsValidation);
     } catch (Exception e) {
-      log.warn("Error while redacting audit additionalDetails: ", e);
+      log.error("Error while redacting audit additionalDetails; redacting the whole values.", e);
+      try {
+        redactSensitiveGFlagValuesWhole(
+            jsonData, wholeValueFallbackGFlags(getYbSoftwareVersion(universe), gFlagsValidation));
+        redactKubernetesOverrides(jsonData);
+        return jsonData;
+      } catch (RuntimeException e2) {
+        log.error("Redacting the whole values failed too; replacing the audit details.", e2);
+        return redactionParseErrorFallback(SECRET_REPLACEMENT);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  static JsonNode redactAuditAdditionalDetailsOrThrow(
+      JsonNode jsonData, Universe universe, GFlagsValidation gFlagsValidation) {
+    if (jsonData == null) {
+      return jsonData;
+    }
+    if (jsonData.isArray()) {
+      for (JsonNode auditEntry : jsonData) {
+        redactSingleAuditEntry(auditEntry, universe, gFlagsValidation);
+      }
+    } else if (jsonData.isObject()) {
+      redactSingleAuditEntry(jsonData, universe, gFlagsValidation);
     }
     return jsonData;
+  }
+
+  private static final Set<String> LDAP_SECRET_GFLAGS =
+      Set.of(YCQL_LDAP_BIND_PASSWD, GFlagsUtil.YSQL_HBA_CONF_CSV);
+
+  /** The gflags the precise redaction covers, so the fallback redacts no fewer. */
+  private static Set<String> wholeValueFallbackGFlags(
+      String ybSoftwareVersion, GFlagsValidation gFlagsValidation) {
+    Set<String> names = new HashSet<>(LDAP_SECRET_GFLAGS);
+    try {
+      names.addAll(getSensitiveGflagsForRedaction(ybSoftwareVersion, gFlagsValidation));
+    } catch (RuntimeException e) {
+      log.warn("Could not load the release's sensitive gflags; using the LDAP ones.", e);
+    }
+    return names;
+  }
+
+  /**
+   * The fallback when the precise redaction of sensitive gflags throws. It replaces with REDACTED,
+   * whether the gflag names are spelled with dashes or underscores: the value of a field named
+   * after one of the gflags (a state transition delta entry becomes REDACTED whole), the old, new
+   * and default values of an audit gflag change, any other text that may hold an ldapbindpasswd,
+   * and text that assigns one of the names. Writes restore a whole REDACTED value of a sensitive
+   * gflag from the stored one (GFlagsUtil.mergeSensitiveGFlags). It skips Kubernetes overrides:
+   * callers run redactKubernetesOverrides after it, whose output
+   * KubernetesOverridesRedactor.restore accepts.
+   */
+  @VisibleForTesting
+  static void redactSensitiveGFlagValuesWhole(JsonNode node, Set<String> gflagNames) {
+    if (node == null) {
+      return;
+    }
+    if (node.isArray()) {
+      ArrayNode array = (ArrayNode) node;
+      for (int i = 0; i < array.size(); i++) {
+        JsonNode element = array.get(i);
+        if (assignsSecret(element, gflagNames)) {
+          array.set(i, TextNode.valueOf(SECRET_REPLACEMENT));
+        } else {
+          redactSensitiveGFlagValuesWhole(element, gflagNames);
+        }
+      }
+      return;
+    }
+    if (!node.isObject()) {
+      return;
+    }
+    ObjectNode object = (ObjectNode) node;
+    // An audit gflag change: {"name": ..., "old": ..., "new": ..., "default": ...}.
+    boolean secretChange =
+        object.path("name").isTextual()
+            && gflagNames.contains(GFlagsUtil.canonicalGFlagName(object.get("name").asText()));
+    List<String> fieldNames = new ArrayList<>();
+    object.fieldNames().forEachRemaining(fieldNames::add);
+    for (String fieldName : fieldNames) {
+      JsonNode value = object.get(fieldName);
+      if (value == null || value.isNull() || isKubernetesOverrides(fieldName, value)) {
+        continue;
+      }
+      if (gflagNames.contains(GFlagsUtil.canonicalGFlagName(fieldName))
+          || (secretChange && GFLAG_CHANGE_FIELDS.contains(fieldName))
+          || assignsSecret(value, gflagNames)) {
+        object.put(fieldName, SECRET_REPLACEMENT);
+      } else {
+        redactSensitiveGFlagValuesWhole(value, gflagNames);
+      }
+    }
+  }
+
+  /** Overrides YAML text, or a map of it per AZ; userIntentOverrides.azOverrides holds objects. */
+  private static boolean isKubernetesOverrides(String fieldName, JsonNode value) {
+    if (K8S_OVERRIDES_FIELDS.contains(fieldName)) {
+      return value.isTextual();
+    }
+    if (K8S_AZ_OVERRIDES_FIELDS.contains(fieldName) && value.isObject()) {
+      for (JsonNode azValue : value) {
+        if (!azValue.isTextual() && !azValue.isNull()) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Text that may hold an ldapbindpasswd, or assigns one of the gflag names: an error message or a
+   * _redactedPayload can carry the value next to the name. A bare mention of a gflag name, such as
+   * the name of an audit gflag change or an undefok list, is kept: the merge restores only the
+   * sensitive gflags, so a whole REDACTED value of any other gflag would be applied as sent.
+   */
+  private static boolean assignsSecret(JsonNode value, Set<String> gflagNames) {
+    if (value == null || !value.isTextual()) {
+      return false;
+    }
+    if (HbaConfRedactor.mentionsLdapBindPasswd(value.asText())) {
+      return true;
+    }
+    String text = GFlagsUtil.canonicalGFlagName(value.asText().toLowerCase(Locale.ROOT));
+    for (String name : gflagNames) {
+      if (assigns(text, name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The name used with a value: followed by = or : (a flag, YAML), by a quote, escaped or not
+   * (JSON, a Python dict), or as a command-line flag followed by more text. text is canonical, so
+   * -- is spelled __.
+   */
+  private static boolean assigns(String text, String name) {
+    for (int i = text.indexOf(name); i >= 0; i = text.indexOf(name, i + 1)) {
+      int j = i + name.length();
+      while (j < text.length()
+          && (Character.isWhitespace(text.charAt(j)) || text.charAt(j) == '\\')) {
+        j++;
+      }
+      if (j < text.length()
+          && ("=:\"'".indexOf(text.charAt(j)) >= 0 || text.startsWith("__", i - 2))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void redactSingleAuditEntry(
@@ -1419,13 +1567,8 @@ public class RedactingService {
     if (input == null) {
       return input;
     }
-    try {
-      redactLdapBindPasswdRecursive(input);
-      return input;
-    } catch (Exception e) {
-      log.warn("Error redacting ldapbindpasswd in ysql_hba_conf_csv: ", e);
-      return input;
-    }
+    redactLdapBindPasswdRecursive(input);
+    return input;
   }
 
   private static void redactLdapBindPasswdRecursive(JsonNode node) {
@@ -1483,35 +1626,33 @@ public class RedactingService {
   /** Redacts sensitive gflags in the gflags section for both master and tserver process types. */
   public static void redactGflagsSection(
       JsonNode gflags, Universe universe, GFlagsValidation gFlagsValidation) {
-    try {
-      if (gflags == null) {
-        return;
-      }
-      String ybSoftwareVersion = getYbSoftwareVersion(universe);
-      Set<String> sensitiveGflags =
-          getSensitiveGflagsForRedaction(ybSoftwareVersion, gFlagsValidation);
+    if (gflags == null) {
+      return;
+    }
+    String ybSoftwareVersion = getYbSoftwareVersion(universe);
+    Set<String> sensitiveGflags =
+        getSensitiveGflagsForRedaction(ybSoftwareVersion, gFlagsValidation);
 
-      for (String gflagType : new String[] {"tserver", "master"}) {
-        if (gflags.has(gflagType) && gflags.get(gflagType).isArray()) {
-          for (JsonNode flag : gflags.get(gflagType)) {
-            if (flag != null && flag.has("name")) {
-              String flagName = GFlagsUtil.canonicalGFlagName(flag.get("name").asText());
-              // Since we had excluded ysql_hba_conf_csv from sensitive gflags, manually added in
-              // condition.
-              if (sensitiveGflags.contains(flagName)
-                  || flagName.equals(GFlagsUtil.YSQL_HBA_CONF_CSV)) {
-                ObjectNode flagNode = (ObjectNode) flag;
-                for (String field : GFLAG_CHANGE_FIELDS) {
-                  if (flag.has(field)) {
-                    JsonNode fieldValue = flag.get(field);
-                    if (!fieldValue.isNull()
-                        && !(fieldValue.isTextual() && fieldValue.asText().isEmpty())) {
-                      if (flagName.equals(GFlagsUtil.YSQL_HBA_CONF_CSV)) {
-                        // ysql_hba_conf_csv is redacted field-by-field (ldapbindpasswd only).
-                        flagNode.put(field, HbaConfRedactor.redact(fieldValue.asText()));
-                      } else {
-                        flagNode.put(field, SECRET_REPLACEMENT);
-                      }
+    for (String gflagType : new String[] {"tserver", "master"}) {
+      if (gflags.has(gflagType) && gflags.get(gflagType).isArray()) {
+        for (JsonNode flag : gflags.get(gflagType)) {
+          if (flag != null && flag.has("name")) {
+            String flagName = GFlagsUtil.canonicalGFlagName(flag.get("name").asText());
+            // Since we had excluded ysql_hba_conf_csv from sensitive gflags, manually added in
+            // condition.
+            if (sensitiveGflags.contains(flagName)
+                || flagName.equals(GFlagsUtil.YSQL_HBA_CONF_CSV)) {
+              ObjectNode flagNode = (ObjectNode) flag;
+              for (String field : GFLAG_CHANGE_FIELDS) {
+                if (flag.has(field)) {
+                  JsonNode fieldValue = flag.get(field);
+                  if (!fieldValue.isNull()
+                      && !(fieldValue.isTextual() && fieldValue.asText().isEmpty())) {
+                    if (flagName.equals(GFlagsUtil.YSQL_HBA_CONF_CSV)) {
+                      // ysql_hba_conf_csv is redacted field-by-field (ldapbindpasswd only).
+                      flagNode.put(field, HbaConfRedactor.redact(fieldValue.asText()));
+                    } else {
+                      flagNode.put(field, SECRET_REPLACEMENT);
                     }
                   }
                 }
@@ -1520,8 +1661,6 @@ public class RedactingService {
           }
         }
       }
-    } catch (Exception e) {
-      log.warn("Error while redacting gflags section: ", e);
     }
   }
 
