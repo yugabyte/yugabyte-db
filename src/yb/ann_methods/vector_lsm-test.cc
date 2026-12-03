@@ -12,6 +12,7 @@
 //
 
 #include <map>
+#include <optional>
 #include <set>
 
 #include <google/protobuf/any.pb.h>
@@ -33,6 +34,7 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/tcmalloc_util.h"
 #include "yb/util/test_thread_holder.h"
@@ -77,6 +79,8 @@ extern MonoDelta TEST_sleep_on_merged_chunk_populated;
 
 namespace yb::ann_methods {
 
+YB_STRONGLY_TYPED_BOOL(NormalizeVectors);
+
 namespace {
 
 using ParamType = vector_index::StoreVectorPayload;
@@ -99,6 +103,19 @@ Result<std::vector<vector_index::VectorLSMChunkPB>> LoadAliveManifestChunks(
     return lhs.order_no() < rhs.order_no();
   });
   return std::move(chunks);
+}
+
+Result<size_t> NumChunks(const std::string& storage_dir) {
+  return VERIFY_RESULT(LoadAliveManifestChunks(Env::Default(), storage_dir)).size();
+}
+
+// The number of chunks with VectorLSMChunkPB::vectors_normalized.
+Result<size_t> NumNormalizedChunks(const std::string& storage_dir) {
+  size_t result = 0;
+  for (const auto& chunk : VERIFY_RESULT(LoadAliveManifestChunks(Env::Default(), storage_dir))) {
+    result += chunk.vectors_normalized();
+  }
+  return result;
 }
 
 } // namespace
@@ -255,6 +272,9 @@ class VectorLSMTestBase : public hnsw::VectorIndexTestBase {
       size_t block_size = std::numeric_limits<size_t>::max(),
       size_t min_entry_idx = 0);
 
+  // Inserts inserted_entries_[begin, end) in blocks of block_size.
+  Status InsertEntryRange(FloatVectorLSM& lsm, size_t begin, size_t end, size_t block_size);
+
   Status InsertRandom(
       FloatVectorLSM& lsm, size_t dimensions, size_t num_entries,
       size_t block_size = std::numeric_limits<size_t>::max());
@@ -269,10 +289,11 @@ class VectorLSMTestBase : public hnsw::VectorIndexTestBase {
   Status WaitForCompactionsDone(
       const FloatVectorLSM& lsm, MonoDelta timeout = MonoDelta::FromSeconds(60));
 
-  void VerifyVectorLSM(FloatVectorLSM& lsm, size_t dimensions);
+  void VerifyVectorLSM(FloatVectorLSM& lsm, size_t dimensions, float distance_tolerance = 0);
 
   void CheckQueryVector(
-      FloatVectorLSM& lsm, const FloatVectorLSM::Vector& query_vector, size_t max_num_results);
+      FloatVectorLSM& lsm, const FloatVectorLSM::Vector& query_vector, size_t max_num_results,
+      float distance_tolerance = 0);
 
   Result<std::vector<std::string>> GetFiles(FloatVectorLSM& lsm);
 
@@ -356,6 +377,11 @@ class VectorLSMTestBase : public hnsw::VectorIndexTestBase {
   InsertEntries inserted_entries_;
   simple_spinlock merge_filter_mutex_;
   MergeFilterPtr merge_filter_;
+  // Passed to the indexes opened by OpenVectorLSM.
+  vector_index::VectorTenantExtractor tenant_extractor_;
+  // Passed by OpenVectorLSM as VectorLSMOptions::normalize_vectors, with the inner product traits
+  // as DocDB does for cosine. Without a value, the LSM gets no such traits, like an older binary.
+  std::optional<NormalizeVectors> normalize_vectors_;
 
   MetricEntityPtr vector_index_metric_entity_ =
       METRIC_ENTITY_table.Instantiate(metric_registry_.get(), "test_table");
@@ -420,6 +446,22 @@ FloatVectorLSM::InsertEntries RandomEntries(
   return result;
 }
 
+vector_index::VectorLSMDeletion Deletion(const VectorId& vector_id, HybridTime hybrid_time) {
+  return vector_index::VectorLSMDeletion {
+    .vector_id = vector_id,
+    .hybrid_time = hybrid_time,
+  };
+}
+
+vector_index::VectorLSMDeletionList RandomDeletions(size_t num_deletions) {
+  vector_index::VectorLSMDeletionList result;
+  result.reserve(num_deletions);
+  for (size_t i = 0; i != num_deletions; ++i) {
+    result.push_back(Deletion(VectorId::GenerateRandom(), HybridTime(10 + i)));
+  }
+  return result;
+}
+
 auto GenerateVectorIds(size_t num) {
   std::vector<VectorId> result;
   result.reserve(num);
@@ -455,6 +497,20 @@ Status VectorLSMTestBase::InsertCube(
   }
   LOG(INFO) << "Inserted " << inserted_entries_.size() << " entries "
             << "via " << num_inserts << " batches";
+  return Status::OK();
+}
+
+Status VectorLSMTestBase::InsertEntryRange(
+    FloatVectorLSM& lsm, size_t begin, size_t end, size_t block_size) {
+  for (auto i = begin; i < end; i += block_size) {
+    FloatVectorLSM::InsertEntries block_entries(
+        inserted_entries_.begin() + i, inserted_entries_.begin() + std::min(i + block_size, end));
+    TestFrontiers frontiers(block_entries);
+    for (size_t j = 0; j != block_entries.size(); ++j) {
+      key_value_storage_.StoreVector(block_entries[j].vector_id, i + j + 1);
+    }
+    RETURN_NOT_OK(lsm.Insert(block_entries, { .frontiers = &frontiers }));
+  }
   return Status::OK();
 }
 
@@ -518,11 +574,19 @@ Status VectorLSMTestBase::OpenVectorLSM(
     .dimensions = dimensions,
     .distance_kind = distance_kind,
   };
+  FloatVectorLSM::VectorIndexTraits normalized_traits;
+  if (normalize_vectors_) {
+    SCHECK_EQ(distance_kind, vector_index::DistanceKind::kCosine, InvalidArgument, "Not cosine");
+    auto normalized_options = hnsw_options;
+    normalized_options.distance_kind = vector_index::DistanceKind::kInnerProduct;
+    normalized_traits = VERIFY_RESULT((CreateHnswlibIndexTraits<std::vector<float>, float>(
+        block_cache_, normalized_options, mem_tracker, tenant_extractor_)));
+  }
   FloatVectorLSM::Options options = {
     .log_prefix = "Test: ",
     .storage_dir = dir,
     .vector_index_traits = VERIFY_RESULT((CreateHnswlibIndexTraits<std::vector<float>, float>(
-        block_cache_, hnsw_options, mem_tracker, /* tenant_extractor= */ nullptr))),
+        block_cache_, hnsw_options, mem_tracker, tenant_extractor_))),
     .thread_pool = &thread_pool_,
     .insert_thread_pool = &thread_pool_,
     .compaction_token = std::make_shared<PriorityThreadPoolToken>(priority_thread_pool_),
@@ -533,6 +597,8 @@ Status VectorLSMTestBase::OpenVectorLSM(
     .metric_entity = vector_index_metric_entity_,
     .block_cache_capacity = block_cache_->capacity(),
     .store_vector_payload = store_vector_payload(),
+    .normalized_vector_index_traits = std::move(normalized_traits),
+    .normalize_vectors = normalize_vectors_.value_or(NormalizeVectors::kFalse).get(),
   };
   auto status = lsm.Open(std::move(options));
   if (status.ok()) {
@@ -622,7 +688,8 @@ Status VectorLSMTestBase::InitVectorLSM(
   return InsertCube(lsm, dimensions, vectors_per_chunk);
 }
 
-void VectorLSMTestBase::VerifyVectorLSM(FloatVectorLSM& lsm, size_t dimensions) {
+void VectorLSMTestBase::VerifyVectorLSM(
+    FloatVectorLSM& lsm, size_t dimensions, float distance_tolerance) {
   // Use power-of-2 query vectors to guarantee unique distances for all distance kinds
   // (L2, inner product, cosine). Uniform queries like (0,...,0) are degenerate for cosine,
   // and linear queries like (1,2,3,...) produce ties for cosine (e.g., subsets {0,5} and {1,4}
@@ -633,12 +700,13 @@ void VectorLSMTestBase::VerifyVectorLSM(FloatVectorLSM& lsm, size_t dimensions) 
     query1[d] = static_cast<float>(1 << d);
     query2[d] = static_cast<float>(1 << (dimensions - 1 - d));
   }
-  CheckQueryVector(lsm, query1, dimensions + 1);
-  CheckQueryVector(lsm, query2, dimensions + 1);
+  CheckQueryVector(lsm, query1, dimensions + 1, distance_tolerance);
+  CheckQueryVector(lsm, query2, dimensions + 1, distance_tolerance);
 }
 
 void VectorLSMTestBase::CheckQueryVector(
-    FloatVectorLSM& lsm, const FloatVectorLSM::Vector& query_vector, size_t max_num_results) {
+    FloatVectorLSM& lsm, const FloatVectorLSM::Vector& query_vector, size_t max_num_results,
+    float distance_tolerance) {
   bool stop = false;
 
   FloatVectorLSM::SearchResults expected_results;
@@ -669,7 +737,7 @@ void VectorLSMTestBase::CheckQueryVector(
     std::sort(search_result.begin(), search_result.end(), less_condition);
 
     for (size_t i = 0; i != expected_results.size(); ++i) {
-      ASSERT_EQ(search_result[i].distance, expected_results[i].distance);
+      ASSERT_NEAR(search_result[i].distance, expected_results[i].distance, distance_tolerance);
       ASSERT_EQ(search_result[i].vector_id, expected_results[i].vector_id);
       ASSERT_EQ(
           search_result[i].payload.ToStringBuffer(),
@@ -1018,6 +1086,282 @@ TEST_F(VectorLSMHnswlibTest, AdvanceFlushedFrontierKeepsOneFrontierOnlyChunk) {
   ASSERT_EQ(flushed_vertex_id(lsm), expected);
 }
 
+// A lookup finds the deletions of the mutable chunk, and of the chunks not saved yet.
+TEST_F(VectorLSMHnswlibTest, DeletionsLookup) {
+  constexpr size_t kDimensions = 4;
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  auto entries = RandomEntries(kDimensions, 2, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  const vector_index::VectorLSMDeletionList first_deletions = {
+    Deletion(entries[0].vector_id, HybridTime(20)),
+  };
+  // The hold keeps the flushed chunk from being saved.
+  vector_index::VectorLSMChunkHolds holds;
+  ASSERT_OK(lsm.Insert({entries[0]}, {
+    .frontiers = &frontiers,
+    .chunk_holds = &holds,
+    .deletions = first_deletions,
+  }));
+  ASSERT_OK(lsm.Flush(/* wait = */ false));
+  const vector_index::VectorLSMDeletionList second_deletions = {
+    Deletion(entries[1].vector_id, HybridTime(30)),
+  };
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = second_deletions }));
+  ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+
+  auto lookup = lsm.DeletionsLookup();
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[0].vector_id)), HybridTime(20));
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[1].vector_id)), HybridTime(30));
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(VectorId::GenerateRandom())), HybridTime::kInvalid);
+
+  holds.clear();
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  lookup = lsm.DeletionsLookup();
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[0].vector_id)), HybridTime(20));
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(entries[1].vector_id)), HybridTime(30));
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(VectorId::GenerateRandom())), HybridTime::kInvalid);
+}
+
+void CheckDeletions(
+    const FloatVectorLSM& lsm, const vector_index::VectorLSMDeletionList& deletions) {
+  auto lookup = lsm.DeletionsLookup();
+  for (const auto& deletion : deletions) {
+    ASSERT_EQ(ASSERT_RESULT(lookup.Find(deletion.vector_id)), deletion.hybrid_time)
+        << deletion.ToString();
+  }
+  ASSERT_EQ(ASSERT_RESULT(lookup.Find(VectorId::GenerateRandom())), HybridTime::kInvalid);
+}
+
+// Saved chunks keep their deletions, also a chunk with only deletions, and so does the output of
+// a compaction and a reopened storage.
+TEST_F(VectorLSMHnswlibTest, DeletionsSavedAndCompacted) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 8;
+  constexpr size_t kNumDeletions = 100;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  auto mem_tracker = MemTracker::CreateTracker("vector_lsm_deletions_saved_and_compacted");
+  auto deletions_mem_tracker = MemTracker::FindOrCreateTracker("deletions", mem_tracker);
+  auto entries = RandomEntries(kDimensions, 2 * kNumVectors, store_vector_payload());
+  TestFrontiers frontiers(entries);
+  auto deletions = RandomDeletions(2 * kNumDeletions);
+  deletions[0].vector_id = entries[0].vector_id;
+  const auto first_entries = std::span(entries).first(kNumVectors);
+  const auto first_deletions = std::span(deletions).first(kNumDeletions);
+
+  std::string storage_dir;
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(OpenVectorLSM(
+        lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+        mem_tracker));
+    storage_dir = lsm.StorageDir();
+    ASSERT_OK(lsm.Insert(
+        FloatVectorLSM::InsertEntries(first_entries.begin(), first_entries.end()),
+        { .frontiers = &frontiers, .deletions = first_deletions }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_OK(lsm.Insert({}, {
+      .frontiers = &frontiers,
+      .deletions = std::span(deletions).subspan(kNumDeletions),
+    }));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_OK(lsm.Insert(
+        FloatVectorLSM::InsertEntries(entries.begin() + kNumVectors, entries.end()),
+        { .frontiers = &frontiers }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_EQ(lsm.NumImmutableChunks(), 3);
+    ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+    ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), entries.size());
+    ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+    ASSERT_OK(LoggedWaitFor(
+        [&deletions_mem_tracker] { return deletions_mem_tracker->consumption() == 0; },
+        5s, "Compacted deletions released"));
+  }
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(
+      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+      /* mem_tracker = */ {}, storage_dir));
+  ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+  ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), entries.size());
+  ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+}
+
+// A compaction of chunks with only deletions writes them into a chunk without vectors.
+TEST_F(VectorLSMHnswlibTest, CompactionOfDeletionsOnly) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumChunks = 3;
+  constexpr size_t kNumDeletions = 50;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  TestFrontiers frontiers(RandomEntries(kDimensions, 1, store_vector_payload()));
+  const auto deletions = RandomDeletions(kNumChunks * kNumDeletions);
+  for (size_t i = 0; i != kNumChunks; ++i) {
+    ASSERT_OK(lsm.Insert({}, {
+      .frontiers = &frontiers,
+      .deletions = std::span(deletions).subspan(i * kNumDeletions, kNumDeletions),
+    }));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+  }
+  ASSERT_EQ(lsm.NumImmutableChunks(), kNumChunks);
+
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+  ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), 0);
+  ASSERT_NO_FATALS(CheckDeletions(lsm, deletions));
+}
+
+// Deletions count toward the capacity of the mutable chunk, so a chunk which receives only
+// deletions rolls too, and the vectors that follow go to the next chunk.
+TEST_F(VectorLSMHnswlibTest, DeletionsRollChunk) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumDeletions = 4096;
+  constexpr size_t kBatchSize = 16;
+  constexpr size_t kNumVectors = 16;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  TestFrontiers frontiers(RandomEntries(kDimensions, 1, store_vector_payload()));
+  const auto deletions = RandomDeletions(kNumDeletions);
+  for (size_t i = 0; i < deletions.size(); i += kBatchSize) {
+    ASSERT_OK(lsm.Insert({}, {
+      .frontiers = &frontiers,
+      .deletions = std::span(deletions).subspan(i, kBatchSize),
+    }));
+  }
+  ASSERT_GT(lsm.NumImmutableChunks(), 1);
+  ASSERT_OK(lsm.WaitForFlush());
+  ASSERT_OK(lsm.Insert(RandomEntries(kDimensions, kNumVectors, store_vector_payload()), {
+    .frontiers = &frontiers,
+  }));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  ASSERT_EQ(ASSERT_RESULT(lsm.TotalEntries()), kNumVectors);
+}
+
+// The deletions of the mutable chunk also limit the vectors it takes.
+TEST_F(VectorLSMHnswlibTest, DeletionsLimitVectors) {
+  constexpr size_t kDimensions = 4;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  TestFrontiers frontiers(RandomEntries(kDimensions, 1, store_vector_payload()));
+  auto insert_deletion = [&lsm, &frontiers] {
+    return lsm.Insert({}, { .frontiers = &frontiers, .deletions = RandomDeletions(1) });
+  };
+  size_t chunk_deletions = 0;
+  while (lsm.NumImmutableChunks() == 0) {
+    ASSERT_OK(insert_deletion());
+    ++chunk_deletions;
+  }
+  // The deletion that rolled the chunk is in the next one, fill half of that.
+  --chunk_deletions;
+  for (size_t i = 1; i < chunk_deletions / 2; ++i) {
+    ASSERT_OK(insert_deletion());
+  }
+  ASSERT_EQ(lsm.NumImmutableChunks(), 1);
+
+  ASSERT_OK(lsm.Insert(RandomEntries(kDimensions, kDefaultChunkSize, store_vector_payload()), {
+    .frontiers = &frontiers,
+  }));
+  ASSERT_EQ(lsm.NumImmutableChunks(), 2);
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+}
+
+// The deletions are tracked until their chunk is saved.
+TEST_F(VectorLSMHnswlibTest, DeletionsMemTracking) {
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumDeletions = 100;
+
+  auto mem_tracker = MemTracker::CreateTracker("vector_lsm_deletions_mem_tracking");
+  auto deletions_mem_tracker = MemTracker::FindOrCreateTracker("deletions", mem_tracker);
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(
+      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared, mem_tracker));
+  TestFrontiers frontiers(RandomEntries(kDimensions, 1, store_vector_payload()));
+  ASSERT_OK(lsm.Insert({}, {
+    .frontiers = &frontiers,
+    .deletions = RandomDeletions(kNumDeletions),
+  }));
+  ASSERT_GE(
+      deletions_mem_tracker->consumption(),
+      kNumDeletions * sizeof(vector_index::VectorLSMDeletion));
+  // A chunk with only deletions is flushed too.
+  ASSERT_EQ(lsm.GetFlushAbility(), storage::FlushAbility::kHasNewData);
+  ASSERT_FALSE(ASSERT_RESULT(lsm.AdvanceFlushedFrontier(frontiers)));
+
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  ASSERT_OK(LoggedWaitFor(
+      [&deletions_mem_tracker] { return deletions_mem_tracker->consumption() == 0; },
+      5s, "Saved deletions released"));
+}
+
+// A chunk is saved only after the deletions of the inserts registered on it are in its index.
+TEST_F(VectorLSMHnswlibTest, DeletionsBeforeSave) {
+  constexpr size_t kDimensions = 4;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+  TestFrontiers frontiers(RandomEntries(kDimensions, 1, store_vector_payload()));
+  const auto deletions = RandomDeletions(1);
+
+  CountDownLatch insert_paused(1);
+  CountDownLatch resume_insert(1);
+  std::atomic<bool> save_started{false};
+  // The deletion lookup when the save started.
+  Result<HybridTime> found_at_save = HybridTime::kInvalid;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("VectorLSM::Insert:BeforeInsertDeletions", [&](void*) {
+    insert_paused.CountDown();
+    resume_insert.Wait();
+  });
+  sync->SetCallBack("VectorLSM::DoSaveChunk:Status", [&](void*) {
+    found_at_save = lsm.DeletionsLookup().Find(deletions[0].vector_id);
+    save_started = true;
+  });
+  sync->EnableProcessing();
+  auto cleanup = ScopeExit([sync] {
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+
+  TestThreadHolder threads;
+  threads.AddThreadFunctor([&lsm, &frontiers, &deletions] {
+    ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = deletions }));
+  });
+  // Lets the insert finish before the join when an assertion below fails.
+  auto resume_on_failure = ScopeExit([&resume_insert] { resume_insert.CountDown(); });
+  ASSERT_TRUE(insert_paused.WaitFor(10s * kTimeMultiplier));
+  ASSERT_OK(lsm.Flush(/* wait = */ false));
+  // Gives a save that does not wait for the insert the time to start.
+  SleepFor(200ms * kTimeMultiplier);
+  ASSERT_FALSE(save_started);
+
+  resume_insert.CountDown();
+  threads.JoinAll();
+  ASSERT_OK(lsm.WaitForFlush());
+  ASSERT_TRUE(save_started);
+  ASSERT_EQ(ASSERT_RESULT(std::move(found_at_save)), deletions[0].hybrid_time);
+}
+
 // Reporting a failed chunk save must not clear it: the chunk stays in the updates queue, so the
 // flush wait and shutdown return only while the index stays failed.
 TEST_F(VectorLSMHnswlibTest, SaveFailureSurvivesFrontierUpdates) {
@@ -1283,6 +1627,100 @@ TEST_P(VectorLSMTest, MultipleChunksSimpleCompactionInnerProduct) {
 
 TEST_P(VectorLSMTest, MultipleChunksSimpleCompactionCosine) {
   TestMultipleChunksSimpleCompaction(vector_index::DistanceKind::kCosine);
+}
+
+// Chunks written before cosine vectors were normalized keep cosine distance, while the new ones
+// use inner product. Search and compaction should handle both, see #37160, also when the flag is
+// turned off again. Older binaries, which open every chunk with cosine, should handle them too.
+TEST_P(VectorLSMTest, NormalizeCosineVectors) {
+  constexpr size_t kDimensions = 8;
+  constexpr size_t kBlockSize = kDefaultChunkSize / 4;
+  constexpr size_t kNumParts = 4;
+  // Cosine and inner product kernels, and the inner product kernels of hnswlib and yb_hnsw, differ
+  // in rounding.
+  constexpr float kDistanceTolerance = 1e-6;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  inserted_entries_ = CubeInsertEntries(kDimensions, store_vector_payload());
+  std::string storage_dir;
+  size_t num_inserted_parts = 0;
+  auto open = [&](FloatVectorLSM& lsm, std::optional<NormalizeVectors> normalize) {
+    normalize_vectors_ = normalize;
+    return OpenVectorLSM(
+        lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kCosine, {}, storage_dir);
+  };
+  // Opens the LSM, inserts the next part of the vectors, flushes them and returns the number of
+  // marked chunks, see VectorLSMChunkPB::vectors_normalized.
+  auto insert_part = [&](
+      FloatVectorLSM& lsm, std::optional<NormalizeVectors> normalize) -> Result<size_t> {
+    RETURN_NOT_OK(open(lsm, normalize));
+    storage_dir = lsm.StorageDir();
+    const auto part_size = inserted_entries_.size() / kNumParts;
+    const auto begin = num_inserted_parts * part_size;
+    const auto end = ++num_inserted_parts == kNumParts ? inserted_entries_.size()
+                                                       : begin + part_size;
+    RETURN_NOT_OK(InsertEntryRange(lsm, begin, end, kBlockSize));
+    RETURN_NOT_OK(lsm.Flush(/* wait = */ true));
+    return NumNormalizedChunks(storage_dir);
+  };
+
+  // Older binary.
+  {
+    FloatVectorLSM lsm;
+    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, std::nullopt)), 0);
+  }
+  // The flag is off.
+  {
+    FloatVectorLSM lsm;
+    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, NormalizeVectors::kFalse)), 0);
+  }
+  // Normalizing marks every new chunk.
+  size_t marked_chunks;
+  {
+    FloatVectorLSM lsm;
+    const auto old_chunks = ASSERT_RESULT(NumChunks(storage_dir));
+    marked_chunks = ASSERT_RESULT(insert_part(lsm, NormalizeVectors::kTrue));
+    ASSERT_EQ(marked_chunks, ASSERT_RESULT(NumChunks(storage_dir)) - old_chunks);
+    ASSERT_GT(marked_chunks, 0);
+  }
+  // The flag is off again: new chunks are not marked, marked chunks keep inner product.
+  {
+    FloatVectorLSM lsm;
+    ASSERT_EQ(ASSERT_RESULT(insert_part(lsm, NormalizeVectors::kFalse)), marked_chunks);
+    ASSERT_EQ(num_inserted_parts, kNumParts);
+    VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
+
+    // The compacted chunk mixes normalized and other vectors.
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(1, lsm.NumImmutableChunks());
+    ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 0);
+    VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
+  }
+  // The flag is on again: compaction normalizes the mixed chunk.
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(open(lsm, NormalizeVectors::kTrue));
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 1);
+  }
+  // Rollback: an older binary opens the marked chunk with cosine.
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(open(lsm, std::nullopt));
+    VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
+    ASSERT_OK(lsm.Compact(/* wait = */ true));
+    ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 0);
+    VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
+  }
+  // Upgrade again.
+  FloatVectorLSM lsm;
+  ASSERT_OK(open(lsm, NormalizeVectors::kTrue));
+  VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_EQ(1, lsm.NumImmutableChunks());
+  ASSERT_EQ(ASSERT_RESULT(NumNormalizedChunks(storage_dir)), 1);
+  VerifyVectorLSM(lsm, kDimensions, kDistanceTolerance);
 }
 
 // The purpose of this test is to make sure compaction works fine if all chunks got
@@ -2559,6 +2997,162 @@ void VectorLSMTestBase::TestDamagedChunk(bool use_merge_tasks) {
   ASSERT_EQ(lsm.NumImmutableChunks(), kNumChunks + 1);
 }
 
+// A search with a tenant returns only the vectors of the tenant, whether they are in the insert
+// registry, the mutable chunk, a saved chunk or a merged chunk.
+TEST_P(VectorLSMTest, Tenants) {
+  if (!store_vector_payload()) {
+    GTEST_SKIP() << "Only indexes with payloads have tenants";
+  }
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumTenants = 4;
+  constexpr size_t kVectorsPerTenant = 16;
+  // Exact search scans all vectors, ignoring tenants.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_task_size) = 1;
+  // Only the manual compaction below merges the chunks.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+  // The payload is the tenant.
+  tenant_extractor_ = [](Slice payload) -> Result<Slice> { return payload; };
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, /* vectors_per_chunk= */ 1024));
+
+  auto tenant_name = [](size_t tenant) { return Format("tenant_$0", tenant); };
+  // Every tenant gets the same vectors.
+  auto insert = [&lsm, &tenant_name] {
+    FloatVectorLSM::InsertEntries entries;
+    for (size_t tenant = 0; tenant != kNumTenants; ++tenant) {
+      for (size_t i = 0; i != kVectorsPerTenant; ++i) {
+        entries.push_back(FloatVectorLSM::InsertEntry {
+          .vector_id = VectorId::GenerateRandom(),
+          .vector = {static_cast<float>(i), 0, 0, 0},
+          .payload = ValueBuffer(tenant_name(tenant)),
+        });
+      }
+    }
+    TestFrontiers frontiers(entries);
+    return lsm.Insert(entries, { .frontiers = &frontiers });
+  };
+  auto check = [&lsm, &tenant_name](size_t vectors_per_tenant) {
+    for (size_t tenant = 0; tenant != kNumTenants; ++tenant) {
+      auto tenant_str = tenant_name(tenant);
+      SCOPED_TRACE(tenant_str);
+      auto results = ASSERT_RESULT(lsm.Search(
+          {0, 0, 0, 0},
+          vector_index::SearchOptions {
+            .max_num_results = kNumTenants * vectors_per_tenant,
+            .ef = kNumTenants * vectors_per_tenant,
+            .tenant = tenant_str,
+          }));
+      ASSERT_EQ(results.size(), vectors_per_tenant);
+      for (const auto& result : results) {
+        ASSERT_EQ(result.payload.AsSlice(), tenant_str);
+      }
+    }
+  };
+
+  // Keeps the inserted vectors in the insert registry.
+  CountDownLatch release_inserts(1);
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack(
+      "VectorLSMInsertTask::Run:Begin", [&release_inserts](void*) { release_inserts.Wait(); });
+  sync->EnableProcessing();
+  auto cleanup = ScopeExit([sync, &release_inserts] {
+    release_inserts.CountDown();
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+  // A search without a tenant fails even before the index has chunks.
+  ASSERT_NOK(lsm.Search(
+      {0, 0, 0, 0}, vector_index::SearchOptions {.max_num_results = 1, .ef = 1}));
+  ASSERT_OK(insert());
+  ASSERT_NO_FATALS(check(kVectorsPerTenant));
+
+  release_inserts.CountDown();
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_NO_FATALS(check(kVectorsPerTenant));
+
+  ASSERT_OK(lsm.Flush(/* wait= */ true));
+  ASSERT_OK(insert());
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  ASSERT_OK(lsm.Flush(/* wait= */ true));
+  ASSERT_EQ(lsm.NumSavedImmutableChunks(), 2);
+  ASSERT_NO_FATALS(check(2 * kVectorsPerTenant));
+
+  ASSERT_OK(lsm.Compact(/* wait= */ true));
+  ASSERT_EQ(lsm.NumSavedImmutableChunks(), 1);
+  ASSERT_NO_FATALS(check(2 * kVectorsPerTenant));
+}
+
+// Searches of a tenant, while inserts move vectors from the insert registry to the mutable chunk,
+// return only the vectors of the tenant.
+TEST_P(VectorLSMTest, TenantSearchesDuringInserts) {
+  if (!store_vector_payload()) {
+    GTEST_SKIP() << "Only indexes with payloads have tenants";
+  }
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumTenants = 4;
+  constexpr size_t kNumBatches = 20;
+  constexpr size_t kVectorsPerBatch = 4;
+  constexpr size_t kVectorsPerTenant = kNumBatches * kVectorsPerBatch;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_task_size) = 2;
+  // The payload is the tenant.
+  tenant_extractor_ = [](Slice payload) -> Result<Slice> { return payload; };
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, kDimensions, /* vectors_per_chunk= */ 1024));
+
+  auto tenant_name = [](size_t tenant) { return Format("tenant_$0", tenant); };
+  auto search = [&lsm](const std::string& tenant) {
+    return lsm.Search(
+        {0, 0, 0, 0},
+        vector_index::SearchOptions {
+          .max_num_results = 2 * kVectorsPerTenant,
+          .ef = 2 * kVectorsPerTenant,
+          .tenant = tenant,
+        });
+  };
+
+  TestThreadHolder threads;
+  for (size_t tenant = 0; tenant != kNumTenants; ++tenant) {
+    threads.AddThreadFunctor(
+        [&search, tenant_str = tenant_name(tenant), &stop = threads.stop_flag()] {
+      while (!stop.load(std::memory_order_acquire)) {
+        for (const auto& result : ASSERT_RESULT(search(tenant_str))) {
+          ASSERT_EQ(result.payload.AsSlice(), tenant_str);
+        }
+      }
+    });
+  }
+  for (size_t batch = 0; batch != kNumBatches; ++batch) {
+    FloatVectorLSM::InsertEntries entries;
+    for (size_t tenant = 0; tenant != kNumTenants; ++tenant) {
+      for (size_t i = 0; i != kVectorsPerBatch; ++i) {
+        entries.push_back(FloatVectorLSM::InsertEntry {
+          .vector_id = VectorId::GenerateRandom(),
+          .vector = {static_cast<float>(batch), static_cast<float>(i), 0, 0},
+          .payload = ValueBuffer(tenant_name(tenant)),
+        });
+      }
+    }
+    TestFrontiers frontiers(entries);
+    ASSERT_OK(lsm.Insert(entries, { .frontiers = &frontiers }));
+  }
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+  threads.Stop();
+
+  for (size_t tenant = 0; tenant != kNumTenants; ++tenant) {
+    const auto tenant_str = tenant_name(tenant);
+    auto results = ASSERT_RESULT(search(tenant_str));
+    ASSERT_EQ(results.size(), kVectorsPerTenant);
+    for (const auto& result : results) {
+      ASSERT_EQ(result.payload.AsSlice(), tenant_str);
+    }
+  }
+}
+
 TEST_P(VectorLSMTest, DamagedChunk) {
   TestDamagedChunk(/* use_merge_tasks= */ true);
 }
@@ -2783,6 +3377,186 @@ TEST_F(VectorLSMHnswlibTest, MergeChunkResults) {
     sum.resize(std::min(i, sum.size()));
     ASSERT_EQ(a, sum);
   }
+}
+
+class VectorLSMDestroyTest : public VectorLSMHnswlibTest {
+ protected:
+  void SetUp() override {
+    VectorLSMHnswlibTest::SetUp();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+    sync_point_ = SyncPoint::GetInstance();
+  }
+
+  void TearDown() override {
+    sync_point_->DisableProcessing();
+    sync_point_->ClearAllCallBacks();
+    VectorLSMHnswlibTest::TearDown();
+  }
+
+  // Runs `functor` on another thread, counting `done` down when it returns.
+  void RunInThread(std::function<void()> functor, CountDownLatch& done) {
+    threads_.AddThreadFunctor([functor = std::move(functor), &done] {
+      functor();
+      done.CountDown();
+    });
+  }
+
+  // Unparks the sync point callback and joins the threads before the test locals they use go away.
+  auto MakeCleanup(CountDownLatch& release) {
+    return ScopeExit([this, &release] {
+      release.CountDown();
+      threads_.JoinAll();
+    });
+  }
+
+  void CheckStorageDeleted(FloatVectorLSM& lsm) {
+    ASSERT_FALSE(lsm.TEST_GetEnv()->DirExists(lsm.StorageDir()));
+  }
+
+  SyncPoint* sync_point_ = nullptr;
+  TestThreadHolder threads_;
+};
+
+// A flush waiting for the inserts of its chunk returns once the destroy starts, without waiting for
+// them.
+TEST_F(VectorLSMDestroyTest, ReleasesFlushWaiter) {
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, 4, 1000));
+
+  CountDownLatch insert_parked(1);
+  CountDownLatch release_insert(1);
+  CountDownLatch flush_queued(1);
+  CountDownLatch flushed(1);
+  Status flush_status;
+  sync_point_->SetCallBack("VectorLSMInsertTask::DoInsert:Entry", [&](void*) {
+    insert_parked.CountDown();
+    release_insert.Wait();
+  });
+  sync_point_->SetCallBack("VectorLSM::Flush:AfterDoFlush", [&](void*) {
+    flush_queued.CountDown();
+  });
+  sync_point_->EnableProcessing();
+  auto cleanup = MakeCleanup(release_insert);
+
+  ASSERT_OK(InsertRandom(lsm, 4, 8));
+  ASSERT_TRUE(insert_parked.WaitFor(5s));
+  RunInThread([&lsm, &flush_status] { flush_status = lsm.Flush(/* wait = */ true); }, flushed);
+  ASSERT_TRUE(flush_queued.WaitFor(5s));
+  ASSERT_FALSE(flushed.WaitFor(20ms));
+
+  lsm.StartDestroy();
+  ASSERT_TRUE(flushed.WaitFor(5s));
+  ASSERT_TRUE(flush_status.IsShutdownInProgress()) << flush_status;
+
+  release_insert.CountDown();
+  ASSERT_OK(lsm.Destroy());
+  CheckStorageDeleted(lsm);
+}
+
+// A flush that passed the running check before the destroy started queues its chunk after the
+// flush waiters were released. The chunk is not saved.
+TEST_F(VectorLSMDestroyTest, SkipsChunkFlushedAfterStart) {
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, 4, 1000));
+  ASSERT_OK(InsertRandom(lsm, 4, 8));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+
+  CountDownLatch flush_parked(1);
+  CountDownLatch release_flush(1);
+  CountDownLatch flushed(1);
+  Status flush_status;
+  std::atomic<size_t> num_saves{0};
+  sync_point_->SetCallBack("VectorLSM::Flush:Status", [&](void*) {
+    flush_parked.CountDown();
+    release_flush.Wait();
+  });
+  sync_point_->SetCallBack("VectorLSM::DoSaveChunk:Status", [&num_saves](void*) {
+    ++num_saves;
+  });
+  sync_point_->EnableProcessing();
+  auto cleanup = MakeCleanup(release_flush);
+
+  RunInThread([&lsm, &flush_status] { flush_status = lsm.Flush(/* wait = */ true); }, flushed);
+  ASSERT_TRUE(flush_parked.WaitFor(5s));
+
+  lsm.StartDestroy();
+  release_flush.CountDown();
+  ASSERT_TRUE(flushed.WaitFor(5s));
+  ASSERT_TRUE(flush_status.IsShutdownInProgress()) << flush_status;
+
+  ASSERT_OK(lsm.Destroy());
+  ASSERT_EQ(num_saves, 0);
+  CheckStorageDeleted(lsm);
+}
+
+// A chunk save already in progress runs to the end: Destroy waits for it.
+TEST_F(VectorLSMDestroyTest, WaitsForSaveInProgress) {
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, 4, 1000));
+  ASSERT_OK(InsertRandom(lsm, 4, 8));
+  ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+
+  CountDownLatch save_parked(1);
+  CountDownLatch release_save(1);
+  CountDownLatch destroyed(1);
+  Status destroy_status;
+  sync_point_->SetCallBack("VectorLSM::DoSaveChunk:Status", [&](void*) {
+    save_parked.CountDown();
+    release_save.Wait();
+  });
+  sync_point_->EnableProcessing();
+  auto cleanup = MakeCleanup(release_save);
+
+  ASSERT_OK(lsm.Flush(/* wait = */ false));
+  ASSERT_TRUE(save_parked.WaitFor(5s));
+  RunInThread([&lsm, &destroy_status] { destroy_status = lsm.Destroy(); }, destroyed);
+  ASSERT_FALSE(destroyed.WaitFor(200ms));
+
+  release_save.CountDown();
+  ASSERT_TRUE(destroyed.WaitFor(5s));
+  ASSERT_OK(destroy_status);
+  CheckStorageDeleted(lsm);
+}
+
+// The merge tasks of a running compaction skip their vectors once the destroy starts, and Destroy
+// waits for the compaction.
+TEST_F(VectorLSMDestroyTest, CancelsMerge) {
+  constexpr size_t kNumChunks = 2;
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(lsm, 4, kDefaultChunkSize));
+  for (size_t i = 0; i != kNumChunks; ++i) {
+    ASSERT_OK(InsertRandomAndFlush(lsm, 4, kDefaultChunkSize));
+  }
+
+  CountDownLatch merge_parked(1);
+  CountDownLatch release_merge(1);
+  CountDownLatch destroyed(1);
+  Status destroy_status;
+  std::atomic<size_t> num_merged{0};
+  sync_point_->SetCallBack("VectorLSM::DoMergeWithThreadPool:AfterAllocate", [&](void*) {
+    merge_parked.CountDown();
+    release_merge.Wait();
+  });
+  sync_point_->SetCallBack("VectorLSMInsertTask::DoInsert:Entry", [&num_merged](void*) {
+    ++num_merged;
+  });
+  sync_point_->EnableProcessing();
+  auto cleanup = MakeCleanup(release_merge);
+
+  ASSERT_OK(lsm.Compact(/* wait= */ false));
+  ASSERT_TRUE(merge_parked.WaitFor(5s));
+  lsm.StartDestroy();
+  RunInThread([&lsm, &destroy_status] { destroy_status = lsm.Destroy(); }, destroyed);
+  ASSERT_FALSE(destroyed.WaitFor(200ms));
+
+  release_merge.CountDown();
+  ASSERT_TRUE(destroyed.WaitFor(5s));
+  ASSERT_OK(destroy_status);
+  ASSERT_EQ(num_merged, 0);
+  ASSERT_EQ(lsm.NumImmutableChunks(), kNumChunks);
+  CheckStorageDeleted(lsm);
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -68,6 +68,11 @@ struct DocVectorIndexInsertEntry {
   // the chunk when the index stores payloads, so search can resolve rows without reading the
   // reverse mapping, see DocVectorIndex::StoresPayload.
   KeyBuffer ybctid;
+
+  // Hybrid time at or after which the row is visible, and the write id that orders the writes of a
+  // batch at it. Goes into the payload with the ybctid, so a search can tell whether the vector is
+  // visible at its read time.
+  DocHybridTime write_time;
 };
 
 struct DocVectorIndexSearchResultEntry {
@@ -84,7 +89,7 @@ using DocVectorIndexSearchResultEntries = std::vector<DocVectorIndexSearchResult
 struct DocVectorIndexEntry {
   vector_index::VectorId vector_id;
 
-  // The vector in the YSQL encoding, the same as EncodedDocVectorValue::data of the row.
+  // The vector in the YSQL encoding, as stored by the index, see DocVectorIndex::VectorMatches.
   Slice vector;
 
   // Empty when the index stores no payloads, see DocVectorIndex::StoresPayload.
@@ -214,12 +219,18 @@ class DocVectorIndex {
   // Capacity of a new mutable chunk when the insert does not specify one.
   virtual size_t DefaultChunkCapacity() const = 0;
 
+  // options.tenant is the tenant of the query, see PgVectorReadOptionsPB::tenant. An index with
+  // tenants searches only the tenant of the query, and fails when the query has none.
   // Also returns the vectors tied in distance with the last of options.max_num_results vectors, up
   // to vector_index_max_extra_tied_results of them.
   virtual Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
       DocVectorIndexReverseMappingReader& reverse_mapping_reader) = 0;
   virtual Result<EncodedDistance> Distance(Slice lhs, Slice rhs) = 0;
+
+  // Whether index_vector, from DocVectorIndexEntry::vector, is what the index stores for
+  // row_vector, EncodedDocVectorValue::data of the row.
+  virtual Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const = 0;
   virtual void EnableAutoCompactions() = 0;
   virtual Status Compact() = 0;
   virtual Status WaitForCompaction() = 0;
@@ -264,6 +275,8 @@ class DocVectorIndex {
   virtual Status GetFlushStatus() const = 0;
   virtual Status CreateCheckpoint(const std::string& out) = 0;
   virtual const std::string& ToString() const = 0;
+  // See VectorLSM::StartDestroy.
+  virtual void StartDestroy() = 0;
   virtual Status Destroy() = 0;
   virtual Result<size_t> TotalEntries() const = 0;
 

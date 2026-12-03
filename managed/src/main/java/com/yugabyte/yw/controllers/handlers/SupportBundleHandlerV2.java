@@ -36,6 +36,13 @@ import org.apache.commons.collections4.CollectionUtils;
 @Slf4j
 public class SupportBundleHandlerV2 {
 
+  static final String NOTHING_TO_COLLECT =
+      "Nothing to collect: 'components' names nothing this universe can collect. Without"
+          + " *_component_specs lists, BashComponent, YSQLComponent, YCQLComponent and"
+          + " YbAdminComponent are collected only when custom_bash_scripts_enabled,"
+          + " custom_ysql_queries_enabled, custom_ycql_queries_enabled or"
+          + " ybadmin_commands_enabled respectively is true.";
+
   private final SupportBundleUtil supportBundleUtil;
   private final RuntimeConfGetter confGetter;
   private final Config staticConf;
@@ -137,6 +144,11 @@ public class SupportBundleHandlerV2 {
           "Component 'K8sInfo' is only applicable for kubernetes universes, not cloud type = "
               + cloudType.toString()
               + ". Continuing without it.");
+    }
+
+    // Before the Kubernetes pruning, whose error would blame pod support for an empty request.
+    if (bundleData.components.isEmpty()) {
+      throw new PlatformServiceException(BAD_REQUEST, NOTHING_TO_COLLECT);
     }
 
     if (bundleData.components.contains(ComponentType.SystemLogs)
@@ -416,10 +428,7 @@ public class SupportBundleHandlerV2 {
   private void pruneK8sUnsupportedPromExports(
       SupportBundleFormDataV2 bundleData, Universe universe) {
     if (bundleData.prometheusMetricsTypes == null
-        || KubernetesUtil.isNodeExporterSidecarEnabled(
-            universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion,
-            universe,
-            confGetter)
+        || KubernetesUtil.isNodeExporterSidecarEnabled(universe, confGetter)
         || !bundleData.prometheusMetricsTypes.remove(PrometheusMetricsType.NODE_EXPORT)) {
       return;
     }

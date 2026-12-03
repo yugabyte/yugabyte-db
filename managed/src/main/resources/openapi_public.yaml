@@ -24,6 +24,8 @@ servers:
 tags:
 - name: Authentication
   description: Authentication operations on YBA
+- name: Backup Schedule
+  description: Scheduled universe backups
 - name: Backup and Restore
   description: Operations related to universe backup and restore
 - name: Certificate
@@ -294,6 +296,115 @@ paths:
           description: Server error
       security:
       - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/backup-schedules/page:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: pageListBackupSchedules
+      summary: List backup schedules (paged)
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Returns the customer''s backup
+        schedules, in every state, of all its universes. Rows are
+
+        ordered by name (case-insensitive), then UUID.
+
+        '
+      tags:
+      - Backup Schedule
+      requestBody:
+        $ref: '#/components/requestBodies/BackupSchedulePagedReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/BackupSchedulePagedResp'
+        '400':
+          description: Invalid input, such as a limit outside 1-500
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no read permission on
+            the customer
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/backup-schedules/{bsUUID}:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bsUUID
+      in: path
+      description: Backup schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    get:
+      operationId: getBackupSchedule
+      summary: Get a backup schedule
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Returns a backup schedule: what
+        it backs up, where, how often and for how long, with its
+
+        state and when its next backups are due.
+
+        '
+      tags:
+      - Backup Schedule
+      responses:
+        '200':
+          $ref: '#/components/responses/BackupScheduleResp'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no read permission on
+            the customer
+        '404':
+          description: The customer has no backup schedule with this UUID
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
       x-yba-api-audit:
         noAudit: true
       x-yba-api-authz:
@@ -1929,17 +2040,50 @@ paths:
       operationId: createStorageConfig
       summary: Create a storage configuration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
-        version 2026.2.0.0 that could change.</b></p>Creates a backup storage configuration.
-        Unless yb.storage_config.skip_validation is set,
+        version 2026.2.0.0 that could change.</b></p>Creates a backup storage configuration
+        and returns the task that checks it. The request runs
 
-        YBA first checks the locations and that it can reach the storage with the
-        given
+        only the checks that need no storage: the spec, including the secrets its
+        credentials need,
 
-        credentials, as validateStorageConfig does, and creates nothing if it can''t.
-        Retry with the same
+        and that the name is free. The configuration is saved in state VALIDATING,
+        and the task
 
-        Idempotency-Key to get the configuration created by a request whose response
-        was lost.
+        (resource_uuid is the configuration''s UUID) checks, unless yb.storage_config.skip_validation
+
+        is set, the locations and that YBA can write, read, list and delete a test
+        object at each
+
+        location with the given credentials, within yb.storage_config.validation_timeout.
+        When the
+
+        check passes, the task succeeds and the configuration becomes ACTIVE. When
+        it fails, YBA
+
+        deletes the configuration and the task fails with an error message that starts
+        with the error
+
+        code: STORAGE_CONFIG_INVALID for a malformed location or host found without
+        reaching the
+
+        storage, STORAGE_VALIDATION_FAILED when YBA reached the storage, or tried
+        to, and it refused
+
+        the configuration, e.g. with access denied or no such bucket, and STORAGE_PROVIDER_UNAVAILABLE
+
+        when the provider throttled or failed the check (HTTP 429 or 5xx), a request
+        to it timed out
+
+        or the check didn''t finish in time, which is worth retrying. STORAGE_VALIDATION_BUSY
+        means YBA
+
+        was already running as many storage checks as it allows; retry later. The
+        message goes on with
+
+        the provider''s HTTP status and error code when it answered, and the other
+        failures. Retry with
+
+        the same Idempotency-Key to get the task of a request whose response was lost.
 
         '
       tags:
@@ -1948,12 +2092,12 @@ paths:
         $ref: '#/components/requestBodies/StorageConfigCreateReq'
       responses:
         '200':
-          $ref: '#/components/responses/StorageConfigResp'
+          $ref: '#/components/responses/YBATaskResp'
         '400':
-          description: Invalid input, such as a missing secret, a blank name or a
-            region listed twice. A malformed location or host found by the storage
-            check has error.code STORAGE_CONFIG_INVALID, with error.errors listing
-            the failures by field.
+          description: Invalid input, such as a missing secret, a blank name, a region
+            listed twice or a location longer than allowed. error.code is STORAGE_CONFIG_INVALID,
+            with error.errors listing the failures by field, for a field constraint
+            of the stored configuration.
         '401':
           description: The request has no valid API or session token, cUUID is not
             the caller's customer, or the caller's role has no create permission on
@@ -1963,29 +2107,18 @@ paths:
             name. error.code is STORAGE_CONFIG_NAME_CONFLICT and error.storage_config_uuid
             names the existing configuration. Also returned while a request with the
             same Idempotency-Key is still in progress.
-        '422':
-          description: 'The storage check failed: YBA reached the storage, or tried
-            to, and it refused the configuration, e.g. with access denied or no such
-            bucket. error.code is STORAGE_VALIDATION_FAILED, with error.errors listing
-            the failures by field and, when the provider answered, error.provider_status
-            (its HTTP status) and error.provider_error_code. error.code is STORAGE_VALIDATION_TIMEOUT
-            if the check took longer than yb.storage_config.validation_timeout. An
-            error with no error.code means the Idempotency-Key was already used for
-            a different request.'
         '500':
           description: Server error
-        '503':
-          description: 'Retry later: error.code is STORAGE_PROVIDER_UNAVAILABLE if
-            the provider throttled or failed the check (HTTP 429 or 5xx, with error.provider_status)
-            or a request to it timed out, or STORAGE_VALIDATION_BUSY if every storage
-            check thread (yb.storage_config_validation.max_threads) is busy.'
+        '422':
+          description: The Idempotency-Key was already used for a different request
       security:
       - apiKeyAuth: []
       - authTokenAuth: []
       x-yba-api-audit:
         auditTargetType: CustomerConfig
-        auditTargetId: obj.getInfo().getUuid().toString()
+        auditTargetId: obj.getResourceUuid().toString()
         auditActionType: Create
+        taskUuid: obj.getTaskUuid()
       x-yba-api-authz:
       - requiredPermission:
           resourceType: other
@@ -1998,6 +2131,57 @@ paths:
       x-yba-api-visibility: preview
       parameters:
       - *id001
+  /customers/{cUUID}/storage-configs/page:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: pageListStorageConfigs
+      summary: List storage configurations (paged)
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Returns the customer''s storage
+        configurations, without their secrets, with what uses each
+
+        one (info.usage). Rows are ordered by name (case-insensitive), then UUID.
+
+        '
+      tags:
+      - Storage Config
+      requestBody:
+        $ref: '#/components/requestBodies/StorageConfigPagedReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/StorageConfigPagedResp'
+        '400':
+          description: Invalid input, such as a limit outside 1-500
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no read permission on
+            the customer
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
   /customers/{cUUID}/storage-configs/validate:
     parameters:
     - name: cUUID
@@ -2014,17 +2198,27 @@ paths:
       summary: Validate a storage configuration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Checks a storage configuration
-        without creating it: the same checks as
+        without creating it, and returns the task that checks the
 
-        createStorageConfig, including that the name is free and, unless
+        storage. The request runs the same checks as createStorageConfig, including
+        that the name is
 
-        yb.storage_config.skip_validation is set, that YBA can write, read, list and
-        delete a test
+        free. The task then checks, unless yb.storage_config.skip_validation is set,
+        the locations and
 
-        object at each location with the given credentials. Returns 200 with no body
-        if the
+        that YBA can write, read, list and delete a test object at each location with
+        the given
 
-        configuration can be created.
+        credentials. The task succeeds if and only if the storage check of a create
+        would pass; when
+
+        it fails, its error message starts with the same error codes as the createStorageConfig
+        task.
+
+        The task has no resource, and YBA keeps the configuration only in memory while
+        the task runs:
+
+        a task interrupted by a YBA restart fails.
 
         '
       tags:
@@ -2033,12 +2227,12 @@ paths:
         $ref: '#/components/requestBodies/StorageConfigValidateReq'
       responses:
         '200':
-          description: The storage configuration can be created
+          $ref: '#/components/responses/YBATaskResp'
         '400':
-          description: Invalid input, such as a missing secret, a blank name or a
-            region listed twice. A malformed location or host found by the storage
-            check has error.code STORAGE_CONFIG_INVALID, with error.errors listing
-            the failures by field.
+          description: Invalid input, such as a missing secret, a blank name, a region
+            listed twice or a location longer than allowed. error.code is STORAGE_CONFIG_INVALID,
+            with error.errors listing the failures by field, for a field constraint
+            of the stored configuration.
         '401':
           description: The request has no valid API or session token, cUUID is not
             the caller's customer, or the caller's role has no create permission on
@@ -2046,21 +2240,12 @@ paths:
         '409':
           description: The customer already has a storage configuration with this
             name. error.code is STORAGE_CONFIG_NAME_CONFLICT and error.storage_config_uuid
-            names the existing configuration.
-        '422':
-          description: 'The storage check failed: YBA reached the storage, or tried
-            to, and it refused the configuration, e.g. with access denied or no such
-            bucket. error.code is STORAGE_VALIDATION_FAILED, with error.errors listing
-            the failures by field and, when the provider answered, error.provider_status
-            (its HTTP status) and error.provider_error_code. error.code is STORAGE_VALIDATION_TIMEOUT
-            if the check took longer than yb.storage_config.validation_timeout.'
+            names the existing configuration. Also returned while a request with the
+            same Idempotency-Key is still in progress.
         '500':
           description: Server error
-        '503':
-          description: 'Retry later: error.code is STORAGE_PROVIDER_UNAVAILABLE if
-            the provider throttled or failed the check (HTTP 429 or 5xx, with error.provider_status)
-            or a request to it timed out, or STORAGE_VALIDATION_BUSY if every storage
-            check thread (yb.storage_config_validation.max_threads) is busy.'
+        '422':
+          description: The Idempotency-Key was already used for a different request
       security:
       - apiKeyAuth: []
       - authTokenAuth: []
@@ -2073,8 +2258,11 @@ paths:
         resourceLocation:
           path: customers
           sourceType: endpoint
+      x-yba-api-idempotent: true
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+      parameters:
+      - *id001
   /customers/{cUUID}/storage-configs/{scUUID}:
     parameters:
     - name: cUUID
@@ -2100,7 +2288,17 @@ paths:
       summary: Get a storage configuration
       description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
         version 2026.2.0.0 that could change.</b></p>Returns a storage configuration,
-        without its secrets.'
+        without its secrets, with what uses it (info.usage). Early
+
+        access: when the runtime flag yb.api.conditional_get.enabled is set, the response
+        carries an
+
+        ETag, to send in If-None-Match (304 Not Modified while the configuration and
+        what uses it are
+
+        unchanged) or in the If-Match of editStorageConfig.
+
+        '
       tags:
       - Storage Config
       responses:
@@ -2127,6 +2325,240 @@ paths:
           path: customers
           sourceType: endpoint
         checkOnlyPermission: true
+      x-yba-api-conditional-get:
+        provider: api.v2.handlers.StorageConfigRevisionProvider
+        resourcePathSegment: storage-configs
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    put:
+      operationId: editStorageConfig
+      summary: Edit a storage configuration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Edits a storage configuration
+        and returns the task that applies the edit (resource_uuid is
+
+        the configuration''s UUID). The spec replaces the stored one, except that
+        a secret left out
+
+        keeps the stored value, as long as the credential type stays the same; an
+        Azure region''s SAS
+
+        token is kept by region. The storage type and backup location can''t change.
+        The request runs
+
+        only the checks that need no storage, as createStorageConfig does. The configuration
+        stays
+
+        ACTIVE, and in use with its stored settings, while the task checks the edited
+        one: unless
+
+        only the name changed, or yb.storage_config.skip_validation is set, the task
+        checks the
+
+        locations and that YBA can write, read, list and delete a test object at each
+        location with
+
+        the edited credentials, within yb.storage_config.validation_timeout. When
+        the check passes,
+
+        the task applies the edit; when it fails, nothing changes and the task fails
+        with the same
+
+        error codes as the createStorageConfig task. It also fails with STORAGE_CONFIG_CHANGED
+        when
+
+        the configuration was changed or deleted after the request, and with
+
+        STORAGE_CONFIG_NAME_CONFLICT when another configuration took the new name
+        meanwhile. The
+
+        edited configuration waits for the task in memory, as its secrets aren''t
+        stored in the task:
+
+        a task interrupted by a YBA restart fails, and the configuration keeps its
+        stored settings.
+
+        Early access: when yb.api.conditional_get.enabled is set, If-Match takes the
+        ETag of
+
+        getStorageConfig, and a configuration changed since then, or whose usage changed,
+        is answered
+
+        412.
+
+        '
+      tags:
+      - Storage Config
+      parameters:
+      - name: If-Match
+        in: header
+        description: 'ETag of getStorageConfig: edit only if the configuration is
+          unchanged since. Honoured only when the runtime flag yb.api.conditional_get.enabled
+          is set.'
+        schema:
+          type: string
+        required: false
+      - *id001
+      requestBody:
+        $ref: '#/components/requestBodies/StorageConfigEditReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/YBATaskResp'
+        '400':
+          description: Invalid input, such as a missing secret that the stored configuration
+            can't provide, a changed storage type or backup location, a blank name
+            or a region listed twice. error.code is STORAGE_CONFIG_INVALID, with error.errors
+            listing the failures by field, for a field constraint of the stored configuration.
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no update permission on
+            the customer
+        '404':
+          description: The customer has no storage configuration with this UUID
+        '409':
+          description: error.code is STORAGE_CONFIG_NAME_CONFLICT when another configuration
+            has the new name (error.storage_config_uuid names it), STORAGE_CONFIG_NOT_ACTIVE
+            when the configuration is still VALIDATING or QUEUED_FOR_DELETION (error.storage_config_state),
+            and STORAGE_CONFIG_EDIT_IN_PROGRESS while the task of an earlier edit
+            runs (error.task_uuid). Also returned while a request with the same Idempotency-Key
+            is still in progress.
+        '412':
+          description: The configuration changed since the ETag in If-Match. error.code
+            is STORAGE_CONFIG_REVISION_MISMATCH.
+        '500':
+          description: Server error
+        '422':
+          description: The Idempotency-Key was already used for a different request
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        auditTargetType: CustomerConfig
+        auditTargetId: obj.getResourceUuid().toString()
+        auditActionType: Update
+        taskUuid: obj.getTaskUuid()
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-idempotent: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    delete:
+      operationId: deleteStorageConfig
+      summary: Delete a storage configuration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Deletes a storage configuration
+        and returns the task that does it (resource_uuid is the
+
+        configuration''s UUID). The request is refused (409 STORAGE_CONFIG_IN_USE)
+        while a backup
+
+        stored with the configuration runs or is being stopped, while a backup schedule,
+        a DR configuration or YBA''s
+
+        continuous backup uses it, and, unless delete_backups is set, while completed
+        backups, or
+
+        backups whose delete failed, are stored with it; the task
+
+        checks again before it deletes anything, and fails with the same error code
+        if the
+
+        configuration came into use meanwhile. Without delete_backups, the task removes
+        the
+
+        configuration, so when it succeeds the configuration is gone (404), unless
+        backups stored
+
+        with it are still being deleted: then it stays QUEUED_FOR_DELETION until they''re
+        done. Its
+
+        failed and stopped backups stay in YBA''s list without a configuration, as
+        with the v1
+
+        delete. With delete_backups, the task queues the
+
+        configuration''s backups for deletion and the configuration as QUEUED_FOR_DELETION;
+        YBA''s
+
+        backup garbage collector then deletes the backups, from YBA and from the storage,
+        and removes
+
+        the configuration once none of them is still being deleted, so the task''s
+        success means
+
+        queued, not removed. Deleting a configuration that a delete already queued,
+        or that a delete
+
+        task is already deleting, returns that delete''s task, whatever delete_backups
+        is. A backup
+
+        that a request accepted just before the delete task ran, and whose task hasn''t
+        started
+
+        writing yet, isn''t seen by the checks; that backup then fails, as with the
+        v1 delete.
+
+        '
+      tags:
+      - Storage Config
+      parameters:
+      - name: delete_backups
+        in: query
+        description: Also delete the backups stored with the configuration, from YBA
+          and from the storage. Without it, a configuration with completed backups,
+          or backups whose delete failed, can't be deleted.
+        schema:
+          type: boolean
+          default: false
+        required: false
+      - *id001
+      responses:
+        '200':
+          $ref: '#/components/responses/YBATaskResp'
+        '401':
+          description: The request has no valid API or session token, cUUID is not
+            the caller's customer, or the caller's role has no delete permission on
+            the customer
+        '404':
+          description: The customer has no storage configuration with this UUID
+        '409':
+          description: 'error.code is STORAGE_CONFIG_IN_USE when the configuration
+            is in use: error.usage lists the universes, schedules and DR configurations
+            using it (as info.usage does), and error.running_backups, error.completed_backups
+            and error.failed_to_delete_backups count its running (or stopping) and
+            completed backups and those whose delete failed (the last two block only
+            without delete_backups), and error.continuous_backup is true when YBA''s
+            continuous backup uses it. STORAGE_CONFIG_NOT_ACTIVE when the configuration
+            is still VALIDATING, or QUEUED_FOR_DELETION with no delete task to return
+            (the record of the delete that queued it has been cleaned up), with error.storage_config_state;
+            and STORAGE_CONFIG_EDIT_IN_PROGRESS while the task of an edit runs (error.task_uuid).
+            Also returned while a request with the same Idempotency-Key is still in
+            progress.'
+        '500':
+          description: Server error
+        '422':
+          description: The Idempotency-Key was already used for a different request
+      security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+      x-yba-api-audit:
+        auditTargetType: CustomerConfig
+        auditTargetId: obj.getResourceUuid().toString()
+        auditActionType: Delete
+        taskUuid: obj.getTaskUuid()
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+      x-yba-api-idempotent: true
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   /customers/{cUUID}/support-bundle/components:
@@ -3024,6 +3456,8 @@ paths:
           description: Invalid input
         '403':
           description: Resource is controlled by the Kubernetes operator
+        '409':
+          description: Request conflicts with the current state of the universe
         '500':
           description: Server error
       security:
@@ -3345,6 +3779,49 @@ paths:
           sourceType: endpoint
         checkOnlyPermission: false
       x-yba-api-since: 2025.2.0.0
+      x-yba-api-visibility: preview
+  /customers/{cUUID}/fetch-universe-resources-per-provider:
+    parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    post:
+      operationId: getUniverseResourcesPerProvider
+      summary: Get per-provider resource utilisation of a YugabyteDB Universe
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Fetches an estimate of pricing
+        and cpu/memory/storage resource utilisation for each provider in the Universe.
+        This is meant to be used before creating the Universe.'
+      tags:
+      - Universe
+      requestBody:
+        $ref: '#/components/requestBodies/UniverseCreateReq'
+      responses:
+        '200':
+          $ref: '#/components/responses/UniverseResourcesPerProviderResp'
+        '400':
+          description: Invalid input
+        '500':
+          description: Server error
+      security:
+      - apiKeyAuth: []
+      x-yba-api-audit:
+        noAudit: true
+      x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: READ
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: false
+      x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
   /customers/{cUUID}/universes/{uniUUID}/gflags:
     parameters:
@@ -5496,6 +5973,464 @@ components:
           items:
             $ref: '#/components/schemas/Backup'
           description: Backups in the incremental chain for this page.
+    BackupScheduleState:
+      title: BackupScheduleState
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleState
+
+
+        State of a backup schedule. CREATING, EDITING and DELETING while a task creates,
+        edits or
+
+        deletes it. ACTIVE schedules take backups; PAUSED ones don''t until resumed.
+        ERROR means a task
+
+        that created, edited or deleted the schedule failed. Part of BackupScheduleInfo.
+
+        '
+      type: string
+      readOnly: true
+      enum:
+      - CREATING
+      - ACTIVE
+      - PAUSED
+      - EDITING
+      - DELETING
+      - ERROR
+      x-enum-varnames:
+      - BackupScheduleCreating
+      - BackupScheduleActive
+      - BackupSchedulePaused
+      - BackupScheduleEditing
+      - BackupScheduleDeleting
+      - BackupScheduleError
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleApiFilter:
+      title: BackupScheduleApiFilter
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleApiFilter
+
+
+        Filters of the paged list of backup schedules. A schedule is listed when it
+        matches every filter
+
+        given. Part of BackupSchedulePagedQuerySpec.
+
+        '
+      type: object
+      properties:
+        name:
+          description: Only schedules with this name
+          type: string
+          minLength: 1
+        universe_uuids:
+          description: Only schedules of these universes
+          type: array
+          items:
+            type: string
+            format: uuid
+        storage_config_uuids:
+          description: Only schedules that store their backups with these storage
+            configurations
+          type: array
+          items:
+            type: string
+            format: uuid
+        states:
+          description: Only schedules in these states
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupScheduleState'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupSchedulePagedQuerySpec:
+      title: BackupSchedulePagedQuerySpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupSchedulePagedQuerySpec
+
+
+        Paged list of the customer''s backup schedules. Rows are ordered by name (case-insensitive),
+        then
+
+        UUID. The order is ascending by default. Part of BackupSchedulePagedReq.
+
+        '
+      type: object
+      allOf:
+      - $ref: '#/components/schemas/PaginationSpec'
+      properties:
+        filter:
+          $ref: '#/components/schemas/BackupScheduleApiFilter'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleTableType:
+      title: BackupScheduleTableType
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleTableType
+
+
+        API whose tables a backup schedule backs up: YSQL or YCQL. REDIS appears only
+        on schedules an
+
+        older YBA created for YEDIS tables; a new schedule can''t use it. Part of
+        BackupScheduleSpec.
+
+        '
+      type: string
+      enum:
+      - YSQL
+      - YCQL
+      - REDIS
+      x-enum-varnames:
+      - BackupScheduleTableTypeYSQL
+      - BackupScheduleTableTypeYCQL
+      - BackupScheduleTableTypeREDIS
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleKeyspace:
+      title: BackupScheduleKeyspace
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleKeyspace
+
+
+        A keyspace (YCQL) or database (YSQL) a backup schedule backs up. Part of BackupScheduleSpec.
+
+        '
+      type: object
+      properties:
+        keyspace:
+          description: Name of the keyspace or database. Absent only in some older
+            YCQL schedules that list tables without their keyspace; table_uuids then
+            holds those tables.
+          type: string
+          minLength: 1
+        table_uuids:
+          description: 'UUIDs of the tables to back up (YCQL). Empty or omitted: every
+            table of the keyspace.'
+          type: array
+          items:
+            type: string
+            format: uuid
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleFrequencyType:
+      title: BackupScheduleFrequencyType
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleFrequencyType
+
+
+        How a backup schedule''s full backups are timed: at a fixed interval, or on
+        a cron expression.
+
+        Part of BackupScheduleIntervalFrequency and BackupScheduleCronFrequency.
+
+        '
+      type: string
+      enum:
+      - INTERVAL
+      - CRON
+      x-enum-varnames:
+      - BackupScheduleFrequencyInterval
+      - BackupScheduleFrequencyCron
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    TimeUnitType:
+      title: TimeUnitType
+      description: 'TimeUnitType
+
+
+        Time units that correspond to TimeUnit.java enum. Used for variable frequencies.
+
+        '
+      type: string
+      enum:
+      - NANOSECONDS
+      - MICROSECONDS
+      - MILLISECONDS
+      - SECONDS
+      - MINUTES
+      - HOURS
+      - DAYS
+      - MONTHS
+      - YEARS
+    BackupScheduleDuration:
+      title: BackupScheduleDuration
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleDuration
+
+
+        A length of time, as an amount of a time unit. A month is 30 days and a year
+        365 days. Part of
+
+        BackupScheduleSpec and BackupScheduleIntervalFrequency.
+
+        '
+      type: object
+      required:
+      - amount
+      - unit
+      properties:
+        amount:
+          description: Number of units
+          type: integer
+          format: int64
+          minimum: 1
+        unit:
+          $ref: '#/components/schemas/TimeUnitType'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleIntervalFrequency:
+      title: BackupScheduleIntervalFrequency
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleIntervalFrequency
+
+
+        Full backups at a fixed interval. Part of BackupScheduleFrequency.
+
+        '
+      type: object
+      required:
+      - frequency_type
+      - interval
+      properties:
+        frequency_type:
+          $ref: '#/components/schemas/BackupScheduleFrequencyType'
+        interval:
+          $ref: '#/components/schemas/BackupScheduleDuration'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleCronFrequency:
+      title: BackupScheduleCronFrequency
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleCronFrequency
+
+
+        Full backups at the times a cron expression gives. Part of BackupScheduleFrequency.
+
+        '
+      type: object
+      required:
+      - frequency_type
+      - cron_expression
+      properties:
+        frequency_type:
+          $ref: '#/components/schemas/BackupScheduleFrequencyType'
+        cron_expression:
+          description: 'UNIX cron expression with five fields: minute, hour, day of
+            month, month and day of week'
+          type: string
+          example: 0 2 * * *
+          minLength: 1
+        use_local_timezone:
+          description: Whether the expression is in YBA's local timezone (true) or
+            UTC (false)
+          type: boolean
+          default: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleFrequency:
+      title: BackupScheduleFrequency
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleFrequency
+
+
+        When a backup schedule takes its full backups. frequency_type selects the
+        variant. Part of
+
+        BackupScheduleSpec.
+
+        '
+      oneOf:
+      - $ref: '#/components/schemas/BackupScheduleIntervalFrequency'
+      - $ref: '#/components/schemas/BackupScheduleCronFrequency'
+      discriminator:
+        propertyName: frequency_type
+        mapping:
+          INTERVAL: '#/components/schemas/BackupScheduleIntervalFrequency'
+          CRON: '#/components/schemas/BackupScheduleCronFrequency'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleSpec:
+      title: BackupScheduleSpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleSpec
+
+
+        The client-settable part of a backup schedule: what it backs up, where, how
+        often and for how
+
+        long the backups are kept. incremental_interval is the interval between incremental
+        backups,
+
+        taken between the full backups; without it the schedule takes only full backups.
+        retention is how
+
+        long YBA keeps each backup before it deletes it; without it backups are kept
+        until deleted. Part
+
+        of BackupSchedule.
+
+        '
+      type: object
+      required:
+      - name
+      - universe_uuid
+      - storage_config_uuid
+      - backup_type
+      - frequency
+      properties:
+        name:
+          description: Name of the schedule, unique among the universe's schedules
+          type: string
+          maxLength: 255
+          minLength: 1
+        universe_uuid:
+          description: UUID of the universe the schedule backs up
+          type: string
+          format: uuid
+        storage_config_uuid:
+          description: UUID of the storage configuration the backups are stored with
+          type: string
+          format: uuid
+        backup_type:
+          $ref: '#/components/schemas/BackupScheduleTableType'
+        keyspaces:
+          description: 'Keyspaces (YCQL) or databases (YSQL) to back up, optionally
+            limited to some tables. Empty or omitted: every keyspace or database of
+            backup_type.'
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupScheduleKeyspace'
+        frequency:
+          $ref: '#/components/schemas/BackupScheduleFrequency'
+        incremental_interval:
+          $ref: '#/components/schemas/BackupScheduleDuration'
+        retention:
+          $ref: '#/components/schemas/BackupScheduleDuration'
+        min_backups_to_retain:
+          description: Number of the schedule's most recent backups that are kept
+            even after their retention expires
+          type: integer
+          format: int32
+          minimum: 0
+        kms_config_uuid:
+          description: UUID of the KMS configuration that encrypts the backups, for
+            a universe with encryption at rest
+          type: string
+          format: uuid
+        sse:
+          description: Whether S3 server-side encryption is requested for the backup
+            files
+          type: boolean
+        table_by_table_backup:
+          description: Whether tables are backed up one at a time instead of together
+            (YCQL)
+          type: boolean
+        point_in_time_restore:
+          description: Whether the backups can be restored to a point in time within
+            the interval between backups
+          type: boolean
+        use_tablespaces:
+          description: Whether the backups include tablespace information (YSQL)
+          type: boolean
+        use_roles:
+          description: Whether the backups include the global YSQL roles (YSQL)
+          type: boolean
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleInfo:
+      title: BackupScheduleInfo
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupScheduleInfo
+
+
+        What YBA keeps about a backup schedule. Part of BackupSchedule.
+
+        '
+      type: object
+      readOnly: true
+      required:
+      - uuid
+      - state
+      properties:
+        uuid:
+          description: UUID of the schedule
+          type: string
+          format: uuid
+          readOnly: true
+        state:
+          $ref: '#/components/schemas/BackupScheduleState'
+        backup_running:
+          description: Whether the backup the schedule last started is still running
+          type: boolean
+          readOnly: true
+        next_backup_time:
+          description: When the next full backup is due. Absent unless the schedule
+            is ACTIVE.
+          type: string
+          format: date-time
+          readOnly: true
+        next_incremental_backup_time:
+          description: When the next incremental backup is due. Absent unless the
+            schedule is ACTIVE and takes incremental backups.
+          type: string
+          format: date-time
+          readOnly: true
+        last_backup_time:
+          description: When the schedule last started a backup, full or incremental
+          type: string
+          format: date-time
+          readOnly: true
+        is_kubernetes_operator_controlled:
+          description: Whether the YBA Kubernetes operator manages the schedule; edit
+            it through its custom resource
+          type: boolean
+          readOnly: true
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupSchedule:
+      title: BackupSchedule
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>BackupSchedule
+
+
+        A schedule that backs up a universe at a fixed interval or on a cron expression,
+        optionally with
+
+        incremental backups in between. Part of BackupScheduleResp and BackupSchedulePagedResp.
+
+        '
+      type: object
+      required:
+      - spec
+      - info
+      properties:
+        spec:
+          $ref: '#/components/schemas/BackupScheduleSpec'
+        info:
+          $ref: '#/components/schemas/BackupScheduleInfo'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupSchedulePagedResp:
+      title: BackupSchedulePagedResp
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Paged list response for backup
+        schedules.'
+      type: object
+      x-data-container: PaginationResp
+      x-data-item: BackupSchedule
+      x-data-entities-description: Backup schedules for this page.
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      allOf:
+      - $ref: '#/components/schemas/PaginationResp'
+      properties:
+        entities:
+          type: array
+          items:
+            $ref: '#/components/schemas/BackupSchedule'
+          description: Backup schedules for this page.
     GflagMetadata:
       title: GflagMetadata
       description: Metadata for Gflags of YB Controller.
@@ -5630,25 +6565,6 @@ components:
           format: date-time
           example: '2022-12-12T13:07:18Z'
           readOnly: true
-    TimeUnitType:
-      title: TimeUnitType
-      description: 'TimeUnitType
-
-
-        Time units that correspond to TimeUnit.java enum. Used for variable frequencies.
-
-        '
-      type: string
-      enum:
-      - NANOSECONDS
-      - MICROSECONDS
-      - MILLISECONDS
-      - SECONDS
-      - MINUTES
-      - HOURS
-      - DAYS
-      - MONTHS
-      - YEARS
     ContinuousBackupSpec:
       title: ContinuousBackupSpec
       description: 'ContinuousBackupSpec
@@ -8009,12 +8925,14 @@ components:
         credential_type:
           $ref: '#/components/schemas/S3CredentialType'
         access_key_id:
-          description: Access key ID. Required on create; never returned.
+          description: Access key ID. Required on create; on edit, omit it to keep
+            the stored one. Never returned.
           type: string
           minLength: 1
           writeOnly: true
         secret_access_key:
-          description: Secret access key. Required on create; never returned.
+          description: Secret access key. Required on create; on edit, omit it to
+            keep the stored one. Never returned.
           type: string
           minLength: 1
           writeOnly: true
@@ -8278,7 +9196,7 @@ components:
           $ref: '#/components/schemas/GcsCredentialType'
         credentials_json:
           description: The service account key file, as JSON. Required on create;
-            never returned.
+            on edit, omit it to keep the stored one. Never returned.
           type: string
           minLength: 2
           writeOnly: true
@@ -8459,7 +9377,7 @@ components:
           $ref: '#/components/schemas/AzureCredentialType'
         sas_token:
           description: SAS token of the backup_location container. Required on create;
-            never returned.
+            on edit, omit it to keep the stored one. Never returned.
           type: string
           minLength: 4
           writeOnly: true
@@ -8534,7 +9452,8 @@ components:
           minLength: 1
         sas_token:
           description: SAS token of this region's container, with SAS_TOKEN credentials.
-            Required on create with those credentials; never returned.
+            Required on create with those credentials; on edit, omit it to keep the
+            stored one for the same region. Never returned.
           type: string
           minLength: 4
           writeOnly: true
@@ -8714,13 +9633,13 @@ components:
           $ref: '#/components/schemas/OciCredentialType'
         access_key_id:
           description: Access key of the customer secret key. Required on create;
-            never returned.
+            on edit, omit it to keep the stored one. Never returned.
           type: string
           minLength: 1
           writeOnly: true
         secret_access_key:
-          description: Secret of the customer secret key. Required on create; never
-            returned.
+          description: Secret of the customer secret key. Required on create; on edit,
+            omit it to keep the stored one. Never returned.
           type: string
           minLength: 1
           writeOnly: true
@@ -8891,13 +9810,25 @@ components:
         version 2026.2.0.0 that could change.</b></p>StorageConfigState
 
 
-        State of a storage configuration. QUEUED_FOR_DELETION means a delete was accepted
-        and YBA
+        State of a storage configuration. A configuration created by createStorageConfig
+        is VALIDATING
 
-        removes the configuration once no backup stored with it is still being deleted.
-        Part of
+        while the task that create returns checks the storage, and can''t be used
+        for backups yet. When
 
-        StorageConfigInfo.
+        the check passes, the task succeeds and the configuration becomes ACTIVE.
+        When it fails, the task
+
+        fails with the error code in its error message and YBA deletes the configuration.
+        A configuration
+
+        still VALIDATING when YBA restarts is deleted, since its check can''t finish.
+        QUEUED_FOR_DELETION
+
+        means a delete was accepted and YBA removes the configuration once no backup
+        stored with it is
+
+        still being deleted. Part of StorageConfigInfo.
 
         '
       type: string
@@ -8905,9 +9836,115 @@ components:
       enum:
       - ACTIVE
       - QUEUED_FOR_DELETION
+      - VALIDATING
       x-enum-varnames:
       - StorageConfigActive
       - StorageConfigQueuedForDeletion
+      - StorageConfigValidating
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    StorageConfigApiFilter:
+      title: StorageConfigApiFilter
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>StorageConfigApiFilter
+
+
+        Filters of the paged list of storage configurations. A storage configuration
+        is listed when
+
+        it matches every filter given. Part of StorageConfigPagedQuerySpec.
+
+        '
+      type: object
+      properties:
+        storage_types:
+          description: Only configurations of these storage types
+          type: array
+          items:
+            $ref: '#/components/schemas/StorageType'
+        name:
+          description: Only the configuration with this name
+          type: string
+          minLength: 1
+        states:
+          description: Only configurations in these states
+          type: array
+          items:
+            $ref: '#/components/schemas/StorageConfigState'
+        in_use:
+          description: Only configurations in use (true) or not in use (false), as
+            StorageConfigUsage.in_use reports it
+          type: boolean
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    StorageConfigPagedQuerySpec:
+      title: StorageConfigPagedQuerySpec
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>StorageConfigPagedQuerySpec
+
+
+        Paged list of the customer''s storage configurations. Rows are ordered by
+        name
+
+        (case-insensitive), then UUID. The order is ascending by default. Part of
+        StorageConfigPagedReq.
+
+        '
+      type: object
+      allOf:
+      - $ref: '#/components/schemas/PaginationSpec'
+      properties:
+        filter:
+          $ref: '#/components/schemas/StorageConfigApiFilter'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    StorageConfigUsage:
+      title: StorageConfigUsage
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>StorageConfigUsage
+
+
+        What uses a storage configuration: backups stored with it, and the backup
+        schedules and DR
+
+        configs that write to it. Part of StorageConfigInfo.
+
+        '
+      type: object
+      readOnly: true
+      required:
+      - in_use
+      properties:
+        in_use:
+          description: Whether in-progress or completed backups are stored with the
+            configuration, or a backup schedule (other than one being deleted or failed)
+            or a DR config uses it
+          type: boolean
+          readOnly: true
+        universe_uuids:
+          description: Existing universes whose in-progress or completed backups or
+            backup schedules use the configuration, and the universes of DR configs
+            that use it
+          type: array
+          items:
+            type: string
+            format: uuid
+          readOnly: true
+        schedule_uuids:
+          description: Backup schedules that use the configuration, other than those
+            being deleted or failed
+          type: array
+          items:
+            type: string
+            format: uuid
+          readOnly: true
+        dr_config_uuids:
+          description: DR configs that use the configuration
+          type: array
+          items:
+            type: string
+            format: uuid
+          readOnly: true
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
     StorageConfigInfo:
@@ -8937,6 +9974,8 @@ components:
             its resource instead.
           type: boolean
           readOnly: true
+        usage:
+          $ref: '#/components/schemas/StorageConfigUsage'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
     StorageConfig:
@@ -8962,6 +10001,25 @@ components:
           $ref: '#/components/schemas/StorageConfigInfo'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+    StorageConfigPagedResp:
+      title: StorageConfigPagedResp
+      description: '<b style="color:#FFA500">WARNING: This is a preview API in YBA
+        version 2026.2.0.0 that could change.</b></p>Paged list response for storage
+        configurations.'
+      type: object
+      x-data-container: PaginationResp
+      x-data-item: StorageConfig
+      x-data-entities-description: Storage configurations for this page.
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+      allOf:
+      - $ref: '#/components/schemas/PaginationResp'
+      properties:
+        entities:
+          type: array
+          items:
+            $ref: '#/components/schemas/StorageConfig'
+          description: Storage configurations for this page.
     SupportBundleComponentType:
       title: SupportBundleComponentType
       description: Support bundle component type (same values as V1 BundleDetails.ComponentType).
@@ -9442,9 +10500,19 @@ components:
 
         them from the support bundle manifest shipped with YBA, keeping the
 
-        entries named in `components`. Populating any one list turns the
+        entries named in `components`. The fill adds the BashComponent,
 
-        fill off for all of them, and
+        YSQLComponent, YCQLComponent and YbAdminComponent members the manifest
+
+        enables only when `custom_bash_scripts_enabled`,
+
+        `custom_ysql_queries_enabled`, `custom_ycql_queries_enabled` and
+
+        `ybadmin_commands_enabled` respectively are true; naming those types
+
+        in `components` doesn''t add them. Populating any one list turns the
+
+        fill off for all of them and the four flags are ignored, and
 
         each spec is then checked against the same manifest: a component it
 
@@ -9596,6 +10664,30 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/YbaComponentSpec'
+        custom_bash_scripts_enabled:
+          description: Collect the BashComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
+        custom_ysql_queries_enabled:
+          description: Collect the YSQLComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
+        custom_ycql_queries_enabled:
+          description: Collect the YCQLComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
+        ybadmin_commands_enabled:
+          description: Collect the YbAdminComponent members the manifest enables when
+            the server builds the specs from its manifest. Ignored when any `*_component_specs`
+            list is set. Defaults to false.
+          type: boolean
+          default: false
         filter_pg_audit_logs:
           description: Specifies if Postgres audit logs should be filtered out when
             collecting universe logs.
@@ -10468,8 +11560,8 @@ components:
           default: -1
         log_line_prefix:
           description: YbaApi Internal. Log line prefix format for PostgreSQL logs.
-            User-configured log_line_prefix in gflags takes precedence over this value
-            when specified.
+            When query logging is enabled, this value takes precedence over a log_line_prefix
+            set in gflags.
           type: string
           example: '%m [%p] '
     QueryLogConfig:
@@ -10949,99 +12041,87 @@ components:
     CommunicationPortsSpec:
       title: CommunicationPortsSpec
       description: Communication Ports used by nodes of this Universe. Part of UniverseNetworkingSpec.
+        Omitted ports use the platform defaults on create and are left unchanged on
+        edit.
       type: object
       readOnly: false
       properties:
         master_http_port:
-          description: Master table HTTP port
+          description: Master table HTTP port. Defaults to 7000 on create.
           type: integer
           format: int32
           example: 7000
-          default: 7000
         master_rpc_port:
-          description: Master table RCP port
+          description: Master table RCP port. Defaults to 7100 on create.
           type: integer
           format: int32
           example: 7100
-          default: 7100
         node_exporter_port:
-          description: Node exporter port
+          description: Node exporter port. Defaults to 9300 on create.
           type: integer
           format: int32
           example: 9300
-          default: 9300
         otel_collector_metrics_port:
-          description: Otel Collector metrics port
+          description: Otel Collector metrics port. Defaults to 8889 on create.
           type: integer
           format: int32
           example: 8889
-          default: 8889
         redis_server_http_port:
-          description: Redis HTTP port
+          description: Redis HTTP port. Defaults to 11000 on create.
           type: integer
           format: int32
           example: 11000
-          default: 11000
         redis_server_rpc_port:
-          description: Redis RPC port
+          description: Redis RPC port. Defaults to 6379 on create.
           type: integer
           format: int32
           example: 6379
-          default: 6379
         tserver_http_port:
-          description: Tablet server HTTP port
+          description: Tablet server HTTP port. Defaults to 9000 on create.
           type: integer
           format: int32
           example: 9000
-          default: 9000
         tserver_rpc_port:
-          description: Tablet server RPC port
+          description: Tablet server RPC port. Defaults to 9100 on create.
           type: integer
           format: int32
           example: 9100
-          default: 9100
         yb_controller_http_port:
-          description: Yb controller HTTP port
+          description: Yb controller HTTP port. Defaults to 14000 on create.
           type: integer
           format: int32
           example: 14000
-          default: 14000
         yb_controller_rpc_port:
-          description: Yb controller RPC port
+          description: Yb controller RPC port. Defaults to 18018 on create.
           type: integer
           format: int32
           example: 18018
-          default: 18018
         yql_server_http_port:
-          description: YQL HTTP port
+          description: YQL HTTP port. Defaults to 12000 on create.
           type: integer
           format: int32
           example: 12000
-          default: 12000
         yql_server_rpc_port:
-          description: YQL RPC port
+          description: YQL RPC port. Defaults to 9042 on create.
           type: integer
           format: int32
           example: 9042
-          default: 9042
         ysql_server_http_port:
-          description: YSQL HTTP port
+          description: YSQL HTTP port. Defaults to 13000 on create.
           type: integer
           format: int32
           example: 13000
-          default: 13000
         ysql_server_rpc_port:
-          description: YSQL RPC port
+          description: YSQL RPC port. Defaults to 5433 on create.
           type: integer
           format: int32
           example: 5433
-          default: 5433
         internal_ysql_server_rpc_port:
-          description: Internal YSQL RPC port used when connection pooling is enabled
+          description: Internal YSQL RPC port used when connection pooling is enabled.
+            Defaults to 6433 on create.
           type: integer
           format: int32
           example: 6433
-          default: 6433
     UniverseNetworkingSpec:
       title: UniverseNetworkingSpec
       description: Networking specification that is used for nodes in this Universe.
@@ -11051,18 +12131,18 @@ components:
         communication_ports:
           $ref: '#/components/schemas/CommunicationPortsSpec'
         assign_public_ip:
-          description: Whether to assign a public IP for nodes in this Universe.
+          description: Whether to assign a public IP for nodes in this Universe. Defaults
+            to true on create. On edit, omit to leave unchanged.
           type: boolean
           example: true
-          default: true
         assign_static_public_ip:
           description: Whether to assign a static public IP for nodes in this Universe.
+            Defaults to false on create. On edit, omit to leave unchanged.
           type: boolean
           example: false
-          default: false
         enable_ipv6:
           description: Whether to enable IPv6 on nodes in this cluster. Defaults to
-            false.
+            false on create. On edit, omit to leave unchanged.
           type: boolean
           example: false
     UniverseSettings:
@@ -11073,9 +12153,9 @@ components:
       properties:
         expert_mode:
           description: Whether expert mode was used when configuring this Universe.
+            Defaults to false on create. On edit, omit to leave unchanged.
           type: boolean
           example: false
-          default: false
     ClusterProviderSpec:
       title: ClusterProviderSpec
       description: Cloud Provider settings for the cluster. Part of ClusterSpec.
@@ -11388,9 +12468,12 @@ components:
         in every region of the cluster, serving all zones of the region. At create,
         this object must enable at least one load balancer. ClusterInfo.load_balancers
         lists them with their scheme and address. An edit of the universe can turn
-        them on or off; in an edit, an object that enables none turns them off. Part
-        of ClusterNetworkingSpec and ClusterNetworkingEditSpec.'
+        them on or off: enable_private false turns them off. enable_private is required
+        whenever this object is given, so that an edit that only changes dns_names
+        cannot turn them off. Part of ClusterNetworkingSpec and ClusterNetworkingEditSpec.'
       type: object
+      required:
+      - enable_private
       properties:
         enable_private:
           description: Whether YBA creates a private load balancer in each region.
@@ -11398,7 +12481,6 @@ components:
             reach it.
           type: boolean
           example: true
-          default: false
         enable_public:
           description: Whether YBA creates a public load balancer in each region,
             which clients on the internet can reach. Not supported yet. YBA rejects
@@ -11406,6 +12488,19 @@ components:
           type: boolean
           example: false
           default: false
+        dns_names:
+          description: DNS names that clients use to reach the load balancers, for
+            example db.example.com or *.db.example.com. YBA adds them, and the load
+            balancer address, to the server certs that its self-signed CA signs for
+            the nodes behind the load balancers. IP addresses are rejected. In an
+            edit, leaving this out keeps the current names, and an empty list clears
+            them.
+          type: array
+          items:
+            type: string
+          example:
+          - '*.db.example.com'
+          - db.example.com
     ClusterNetworkingSpec:
       title: ClusterNetworkingSpec
       description: The network settings configured at top-level are uniform settings
@@ -12789,6 +13884,26 @@ components:
             type: string
         gflags:
           $ref: '#/components/schemas/ClusterGFlags'
+    UniverseResourcesPerProvider:
+      title: UniverseResourcesPerProvider
+      description: 'UniverseResourcesPerProvider
+
+
+        Estimated pricing and cpu/memory/storage resource utilisation for each provider
+        in a universe.
+
+        Part of UniverseResourcesPerProviderResp.
+
+        '
+      type: object
+      required:
+      - resources_per_provider
+      properties:
+        resources_per_provider:
+          description: Resource details keyed by provider UUID.
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/UniverseResourceDetails'
     SleepAfterRestartSchema:
       title: Sleep time after restart
       description: Time to wait after restarting a tserver or master process
@@ -13941,6 +15056,22 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/IncrementalBackupPagedResp'
+    BackupSchedulePagedResp:
+      description: A page of backup schedules
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BackupSchedulePagedResp'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    BackupScheduleResp:
+      description: The backup schedule
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BackupSchedule'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     YbcGflagsResp:
       description: OK
       content:
@@ -14099,6 +15230,14 @@ components:
             $ref: '#/components/schemas/Session'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+    StorageConfigPagedResp:
+      description: A page of storage configurations
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/StorageConfigPagedResp'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     StorageConfigResp:
       description: The storage configuration
       content:
@@ -14151,6 +15290,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/UniverseResourceDetails'
+    UniverseResourcesPerProviderResp:
+      description: success
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/UniverseResourcesPerProvider'
     UniverseSoftwareUpgradeFinalizeResp:
       description: Software Upgrade Finalize information
       content:
@@ -14215,6 +15360,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/IncrementalBackupPagedQuerySpec'
+    BackupSchedulePagedReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/BackupSchedulePagedQuerySpec'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     CertificateCreateReq:
       required: true
       content:
@@ -14363,7 +15516,23 @@ components:
             $ref: '#/components/schemas/StorageConfigSpec'
       x-yba-api-since: 2026.2.0.0
       x-yba-api-visibility: preview
+    StorageConfigPagedReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/StorageConfigPagedQuerySpec'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
     StorageConfigValidateReq:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/StorageConfigSpec'
+      x-yba-api-since: 2026.2.0.0
+      x-yba-api-visibility: preview
+    StorageConfigEditReq:
       required: true
       content:
         application/json:

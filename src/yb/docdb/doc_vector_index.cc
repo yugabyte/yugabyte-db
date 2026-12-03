@@ -45,6 +45,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 
+#include "yb/vector_index/distance.h"
 #include "yb/vector_index/vectorann_util.h"
 #include "yb/vector_index/vector_lsm.h"
 #include "yb/vector_index/vector_lsm_metadata.h"
@@ -104,6 +105,14 @@ DEFINE_test_flag(bool, vector_index_skip_reverse_mapping_write, false,
 DEFINE_test_flag(bool, vector_index_duplicate_inserted_vectors, false,
     "Insert every vector into vector indexes twice, into different chunks.");
 
+// An AutoFlag because chunks store normalized vectors in place of the row vectors, which the vector
+// index check of an older binary reports as mismatches. Hidden because turning it off brings back
+// the NaN distances of #37160 for the vectors inserted after that.
+DEFINE_RUNTIME_AUTO_bool(vector_index_normalize_cosine_vectors, kLocalPersisted, false, true,
+    "Normalize the vectors of cosine vector indexes and build their new chunks with inner "
+    "product. Applies to the indexes opened after it is set.");
+TAG_FLAG(vector_index_normalize_cosine_vectors, hidden);
+
 DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_skip_filter_check);
 
@@ -139,13 +148,14 @@ vector_index::DistanceKind ConvertDistanceKind(PgVectorDistanceType dist_type) {
   FATAL_INVALID_ENUM_VALUE(PgVectorDistanceType, dist_type);
 }
 
-vector_index::HNSWOptions ConvertToHnswOptions(const PgVectorIdxOptionsPB& options) {
+vector_index::HNSWOptions ConvertToHnswOptions(
+    const PgVectorIdxOptionsPB& options, vector_index::DistanceKind distance_kind) {
   return {
     .dimensions = options.dimensions(),
     .num_neighbors_per_vertex = options.hnsw().m(),
     .num_neighbors_per_vertex_base = options.hnsw().m0(),
     .ef_construction = options.hnsw().ef_construction(),
-    .distance_kind = ConvertDistanceKind(options.dist_type()),
+    .distance_kind = distance_kind,
   };
 }
 
@@ -153,8 +163,8 @@ template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> HnswTraits(
     const hnsw::BlockCachePtr& block_cache, const PgVectorIdxOptionsPB& options,
-    const MemTrackerPtr& mem_tracker) {
-  auto hnsw_options = ConvertToHnswOptions(options);
+    vector_index::DistanceKind distance_kind, const MemTrackerPtr& mem_tracker) {
+  auto hnsw_options = ConvertToHnswOptions(options, distance_kind);
   auto backend = options.hnsw().backend();
   switch (backend) {
     case HnswBackend::YB_HNSW_USEARCH:
@@ -185,11 +195,11 @@ template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 auto GetVectorLSMTraits(
     const hnsw::BlockCachePtr& block_cache, const PgVectorIdxOptionsPB& options,
-    const MemTrackerPtr& mem_tracker)
+    vector_index::DistanceKind distance_kind, const MemTrackerPtr& mem_tracker)
     -> Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> {
   switch (options.idx_type()) {
     case PgVectorIndexType::HNSW:
-      return HnswTraits<Vector, DistanceResult>(block_cache, options, mem_tracker);
+      return HnswTraits<Vector, DistanceResult>(block_cache, options, distance_kind, mem_tracker);
     case PgVectorIndexType::DEPRECATED_DUMMY: [[fallthrough]];
     case PgVectorIndexType::IVFFLAT: [[fallthrough]];
     case PgVectorIndexType::UNKNOWN_IDX:
@@ -205,7 +215,7 @@ Result<Vector> VectorFromYSQL(Slice slice) {
   Slice original_slice = slice;
   size_t size = VERIFY_RESULT((CheckedRead<uint16_t, LittleEndian>(slice)));
   slice.RemovePrefix(2);
-  RSTATUS_DCHECK_EQ(
+  SCHECK_EQ(
       slice.size(), size * sizeof(typename Vector::value_type), Corruption,
       Format("Wrong vector value size, vector: $0", original_slice.ToDebugHexString()));
   Vector result;
@@ -259,9 +269,11 @@ Result<vector_index::VectorLSMInsertEntry<Vector>> ConvertEntry(
     if (FLAGS_TEST_vector_index_corrupt_inserted_payloads) {
       // Sorts after every key of the row.
       dockv::KeyBytes ybctid(entry.ybctid.AsSlice(), dockv::KeyEntryTypeAsChar::kMaxByte);
-      payload = dockv::DocVectorIndexPayload(ybctid.AsSlice(), tenant_prefix_size);
+      payload = dockv::DocVectorIndexPayload(
+          ybctid.AsSlice(), tenant_prefix_size, entry.write_time);
     } else {
-      payload = dockv::DocVectorIndexPayload(entry.ybctid.AsSlice(), tenant_prefix_size);
+      payload = dockv::DocVectorIndexPayload(
+          entry.ybctid.AsSlice(), tenant_prefix_size, entry.write_time);
     }
   }
   return vector_index::VectorLSMInsertEntry<Vector> {
@@ -329,6 +341,8 @@ Result<bool> IsPayloadWithinKeyBounds(const KeyBounds& key_bounds, Slice payload
 
 class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
  public:
+  // reverse_mapping_reader is null when the index has no reverse mapping, see
+  // DocVectorIndex::HasReverseMapping.
   VectorMergeFilter(
       const std::string& log_prefix, const KeyBounds& key_bounds,
       DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader)
@@ -345,22 +359,31 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
       return rocksdb::FilterDecision::kKeep;
     }
 
-    // Let's not filter the vector in case of error.
-    auto decision = rocksdb::FilterDecision::kKeep;
+    auto decision = DoFilter(vector_id, payload);
+    VLOG_WITH_PREFIX(4) << "Filtering " << vector_id << " => " << decision;
+    return decision;
+  }
 
+ private:
+  // Keeps the vector in case of error.
+  rocksdb::FilterDecision DoFilter(vector_index::VectorId vector_id, Slice payload) {
     if (!payload.empty()) {
-      // The index stores payloads, so it has no reverse mapping entries at all and compaction
-      // cannot tell whether the row the payload points to still exists.
       // Vectors of the sibling tablet left by a split are dropped by the key bounds.
       auto within_bounds = IsPayloadWithinKeyBounds(key_bounds_, payload);
       if (!within_bounds.ok()) {
         LOG_WITH_PREFIX(DFATAL)
             << "Failed to decode payload of " << vector_id << ": " << within_bounds.status();
-      } else if (!*within_bounds) {
-        decision = rocksdb::FilterDecision::kDiscard;
+        return rocksdb::FilterDecision::kKeep;
       }
-      VLOG_WITH_PREFIX(4) << "Filtering " << vector_id << " => " << decision;
-      return decision;
+      if (!*within_bounds) {
+        return rocksdb::FilterDecision::kDiscard;
+      }
+    }
+
+    // Without the reverse mapping compaction cannot tell whether the row of the vector still
+    // exists.
+    if (!reverse_mapping_reader_) {
+      return rocksdb::FilterDecision::kKeep;
     }
 
     // Use Fetch (raw value), not FetchYbctid: we only care whether a reverse-mapping entry
@@ -370,17 +393,13 @@ class VectorMergeFilter : public vector_index::VectorLSMMergeFilter {
     auto ybctid = reverse_mapping_reader_->Fetch(vector_id);
     if (!ybctid.ok()) {
       LOG_WITH_PREFIX(DFATAL) << "Failed to fetch ybctid, status: " << ybctid.status();
-    } else if ((*ybctid).empty()) {
-      // Simple filtering by VectorId <=> ybctid presence in the regular db. No need to check if
-      // a vector is tombstoned as regular compactions take care of obsolete entries cleanup.
-      decision = rocksdb::FilterDecision::kDiscard;
+      return rocksdb::FilterDecision::kKeep;
     }
-
-    VLOG_WITH_PREFIX(4) << "Filtering " << vector_id << " => " << decision;
-    return decision;
+    // Simple filtering by VectorId <=> ybctid presence in the regular db. No need to check if
+    // a vector is tombstoned as regular compactions take care of obsolete entries cleanup.
+    return ybctid->empty() ? rocksdb::FilterDecision::kDiscard : rocksdb::FilterDecision::kKeep;
   }
 
- private:
   const std::string& log_prefix_;
   const KeyBounds& key_bounds_;
   DocVectorIndexReverseMappingReaderPtr reverse_mapping_reader_;
@@ -464,19 +483,30 @@ class DocVectorIndexImpl : public DocVectorIndex {
               uint64_t split_generation,
               const DocVectorIndexThreadPoolProvider& thread_pool_provider) {
     auto merge_filter_factory = [this]() -> typename LSM::Options::MergeFilterFactory::result_type {
-      auto reader =
-          VERIFY_RESULT(context_->CreateReverseMappingReader(ReadHybridTime::Max(), nullptr));
+      DocVectorIndexReverseMappingReaderPtr reader;
+      if (HasReverseMapping()) {
+        reader =
+            VERIFY_RESULT(context_->CreateReverseMappingReader(ReadHybridTime::Max(), nullptr));
+      }
       return std::make_unique<VectorMergeFilter>(
           lsm_.LogPrefix(), context_->key_bounds(), std::move(reader));
     };
 
     name_ = RemoveLogPrefixColon(log_prefix);
     auto thread_pools = thread_pool_provider();
+    const auto distance_kind = ConvertDistanceKind(options_.dist_type());
+    // Normalize cosine vectors, since cosine float kernels return NaN when the squared length
+    // leaves the float range, see #37160.
+    typename LSM::VectorIndexTraits normalized_traits;
+    if (distance_kind == vector_index::DistanceKind::kCosine) {
+      normalized_traits = VERIFY_RESULT((GetVectorLSMTraits<Vector, DistanceResult>(
+          block_cache_, options_, vector_index::DistanceKind::kInnerProduct, mem_tracker_)));
+    }
     typename LSM::Options lsm_options = {
       .log_prefix = log_prefix,
       .storage_dir = storage_dir,
       .vector_index_traits = VERIFY_RESULT((GetVectorLSMTraits<Vector, DistanceResult>(
-          block_cache_, options_, mem_tracker_))),
+          block_cache_, options_, distance_kind, mem_tracker_))),
       .thread_pool = thread_pools.thread_pool,
       .insert_thread_pool = thread_pools.insert_thread_pool,
       .compaction_token = thread_pools.compaction_token,
@@ -491,10 +521,16 @@ class DocVectorIndexImpl : public DocVectorIndex {
       // Fixed by master at index creation: the chunk payload mode and the reverse mapping
       // writes must stay consistent for the whole lifetime of the index.
       .store_vector_payload = vector_index::StoreVectorPayload(StoresPayload()),
+      .normalized_vector_index_traits = std::move(normalized_traits),
+      .normalize_vectors = FLAGS_vector_index_normalize_cosine_vectors,
     };
     RETURN_NOT_OK(lsm_.Open(std::move(lsm_options)));
 
     return InitFrontiers(split_generation);
+  }
+
+  void StartDestroy() override {
+    lsm_.StartDestroy();
   }
 
   Status Destroy() override {
@@ -548,7 +584,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
     const auto limit = options.max_num_results;
     const size_t max_search_limit = limit == 0 ? 0 : limit + std::min<size_t>(
         FLAGS_vector_index_max_extra_tied_results, std::numeric_limits<size_t>::max() - limit);
-    auto search_options = options;
+    auto search_options = VERIFY_RESULT(LsmSearchOptions(options));
     search_options.max_num_results = limit < max_search_limit ? limit + 1 : limit;
     typename LSM::SearchResults entries;
     for (;;) {
@@ -640,6 +676,22 @@ class DocVectorIndexImpl : public DocVectorIndex {
     auto lhs_vec = VERIFY_RESULT(VectorFromYSQL<Vector>(lhs));
     auto rhs_vec = VERIFY_RESULT(VectorFromYSQL<Vector>(rhs));
     return EncodeDistance(lsm_.Distance(lhs_vec, rhs_vec));
+  }
+
+  Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const override {
+    if (row_vector == index_vector) {
+      return true;
+    }
+    // Any chunk of a cosine index can hold normalized vectors, also one without
+    // VectorLSMChunkPB::vectors_normalized that an older binary compacted after a rollback.
+    if (options_.dist_type() != PgVectorDistanceType::DIST_COSINE) {
+      return false;
+    }
+    auto vector = VERIFY_RESULT(VectorFromYSQL<Vector>(row_vector));
+    vector_index::NormalizeVector(vector);
+    ValueBuffer buffer;
+    VectorToYSQL(vector, &buffer);
+    return buffer.AsSlice() == index_vector;
   }
 
   void EnableAutoCompactions() override {
@@ -735,6 +787,27 @@ class DocVectorIndexImpl : public DocVectorIndex {
 
   const std::string& LogPrefix() const {
     return lsm_.LogPrefix();
+  }
+
+  // Checks that the query has a tenant of the index, see PgVectorReadOptionsPB::tenant.
+  Result<vector_index::SearchOptions> LsmSearchOptions(vector_index::SearchOptions options) const {
+    const auto num_components = options_.tenant_hash_group_and_range_components();
+    if (!num_components) {
+      options.tenant = Slice();
+      return options;
+    }
+    SCHECK(
+        !options.tenant.empty(), InvalidArgument,
+        Format("Search of a vector index with tenants got no tenant. Postgres passes it from "
+               "pushed down conditions that compare each of the first $0 primary key components, "
+               "all hash columns counting as one, with a single value", num_components));
+    auto tenant_size = VERIFY_RESULT(dockv::DocKey::EncodedHashGroupAndRangeComponentsSize(
+        options.tenant, num_components));
+    SCHECK(
+        tenant_size == options.tenant.size(), InvalidArgument,
+        Format("Tenant $0 does not have $1 hash group and range components",
+               options.tenant.ToDebugHexString(), num_components));
+    return options;
   }
 
   Result<typename LSM::SearchResults> SearchWithinKeyBounds(
@@ -989,8 +1062,8 @@ Result<DocVectorIndexPtr> CreateDocVectorIndex(
 DocVectorIndexMetrics::DocVectorIndexMetrics(const MetricEntityPtr& metric_entity)
     : convert_us(METRIC_vector_index_convert_us.Instantiate(metric_entity)),
       filter_checked(METRIC_vector_index_filter_checked.Instantiate(metric_entity)),
-      filter_accepted(METRIC_vector_index_filter_checked.Instantiate(metric_entity)),
-      filter_removed(METRIC_vector_index_filter_checked.Instantiate(metric_entity)),
+      filter_accepted(METRIC_vector_index_filter_accepted.Instantiate(metric_entity)),
+      filter_removed(METRIC_vector_index_filter_removed.Instantiate(metric_entity)),
       read_data_us(METRIC_vector_index_read_data_us.Instantiate(metric_entity)),
       read_intents_us(METRIC_vector_index_read_intents_us.Instantiate(metric_entity)),
       merge_us(METRIC_vector_index_merge_us.Instantiate(metric_entity)),
