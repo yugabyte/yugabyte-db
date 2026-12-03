@@ -132,11 +132,11 @@ DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 24 * 60 * 60,
     "A tablet enters the quiescent mode after nothing was appended to its log for this many "
     "seconds. 0 disables entering the mode.");
 
-DEFINE_RUNTIME_bool(postpone_checkpoint_until_vector_indexes_flushed, true,
-    "Whether a follower postpones applying an operation that creates a checkpoint (a snapshot, a "
-    "split or a clone) until the vector indexes of the tablet can be flushed without waiting for "
-    "queued inserts. Otherwise the apply waits for them while holding the Raft lock of the "
-    "tablet.");
+DEFINE_RUNTIME_bool(postpone_storage_ops_until_vector_indexes_drained, true,
+    "Whether a follower postpones applying an operation that flushes or replaces the storages of "
+    "the tablet (a snapshot, split, clone, truncate or restore) until the vector indexes of the "
+    "tablet have no queued inserts or unsaved chunks. Otherwise the apply waits for them while "
+    "holding the Raft lock of the tablet.");
 
 DECLARE_bool(snapshot_wait_for_pending_applies);
 DECLARE_int32(ysql_transaction_abort_timeout_ms);
@@ -1868,8 +1868,8 @@ bool TabletPeer::ShouldApplyWrite() {
 
 namespace {
 
-// What a follower waits for before applying an operation that creates a checkpoint.
-class PostponedCheckpoint : public consensus::PostponedApply {
+// What a follower waits for before applying an operation that flushes or replaces the storages.
+class PostponedStorageOp : public consensus::PostponedApply {
  public:
   consensus::PostponedApplyPtr pending_applies;
   bool pending_applies_done = false;
@@ -1880,13 +1880,17 @@ class PostponedCheckpoint : public consensus::PostponedApply {
 
 consensus::PostponedApplyPtr TabletPeer::PostponeApply(
     const consensus::LWReplicateMsg& replicate_msg, consensus::PostponedApplyPtr postponed) {
-  // Operations that create a checkpoint. Applying one waits under ReplicaState's lock for the
-  // pending applies of committed transactions (TabletSnapshots::Create), and for the queued inserts
-  // of the vector indexes (Tablet::Flush).
+  // Operations that flush or replace the storages. Applying one waits under ReplicaState's lock for
+  // the queued inserts of the vector indexes: a checkpoint flushes them (Tablet::Flush), a truncate
+  // or a restore shuts them down (VectorLSM::CompleteShutdown). A checkpoint of a snapshot or a
+  // clone also waits for the pending applies of committed transactions (TabletSnapshots::Create).
   HybridTime snapshot_hybrid_time;
   switch (replicate_msg.op_type()) {
     case consensus::SNAPSHOT_OP: {
       const auto& request = replicate_msg.snapshot_request();
+      if (request.operation() == tserver::TabletSnapshotOpRequestPB::RESTORE_ON_TABLET) {
+        break;
+      }
       // The master creates a checkpoint only for a snapshot of a schedule.
       if (request.operation() != tserver::TabletSnapshotOpRequestPB::CREATE_ON_TABLET &&
           (request.operation() != tserver::TabletSnapshotOpRequestPB::CREATE_ON_MASTER ||
@@ -1903,14 +1907,15 @@ consensus::PostponedApplyPtr TabletPeer::PostponeApply(
       snapshot_hybrid_time = HybridTime::FromPB(replicate_msg.hybrid_time());
       break;
     case consensus::SPLIT_OP:
+    case consensus::TRUNCATE_OP:
       break;
     default:
       return nullptr;
   }
   if (!postponed) {
-    postponed = std::make_unique<PostponedCheckpoint>();
+    postponed = std::make_unique<PostponedStorageOp>();
   }
-  auto& state = *down_cast<PostponedCheckpoint*>(postponed.get());
+  auto& state = *down_cast<PostponedStorageOp*>(postponed.get());
 
   auto* participant = tablet_->transaction_participant();
   if (!state.pending_applies_done && FLAGS_snapshot_wait_for_pending_applies &&
@@ -1923,7 +1928,7 @@ consensus::PostponedApplyPtr TabletPeer::PostponeApply(
     state.pending_applies_done = true;
   }
 
-  if (FLAGS_postpone_checkpoint_until_vector_indexes_flushed &&
+  if (FLAGS_postpone_storage_ops_until_vector_indexes_drained &&
       !tablet_->vector_indexes().FlushDrained(&state.vector_index_drain_started)) {
     return postponed;
   }

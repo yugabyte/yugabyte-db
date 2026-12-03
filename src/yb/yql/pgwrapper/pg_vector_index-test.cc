@@ -2310,6 +2310,30 @@ TEST_F(PgVectorIndexInsertTasksTest, FollowerSnapshot) {
   ASSERT_OK(CheckAllRowsIndexed(kNumRows));
 }
 
+// A restore replaces the storages, and shuts the vector indexes down first, which waits for their
+// queued inserts.
+TEST_F(PgVectorIndexInsertTasksTest, FollowerRestore) {
+  auto conn = ASSERT_RESULT(MakeIndexAndWaitBackfill());
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("test"));
+  auto snapshot_id = ASSERT_RESULT(snapshot_util.CreateSnapshot(table_id));
+
+  auto* follower = ASSERT_RESULT(TServerWithReplica(/* leader= */ false));
+  auto unblock = ASSERT_RESULT(BlockInsertPool(*follower));
+  auto unblock_scope = ScopeExit([unblock] { unblock->CountDown(); });
+  ASSERT_OK(InsertRows(
+      conn, 1, kNumRows, /* keep_vectors= */ false, NonTransactionalWrites::kTrue));
+
+  ASSERT_OK(snapshot_util.RestoreSnapshot(snapshot_id));
+  ASSERT_OK(CheckHeartbeats(*follower));
+
+  unblock->CountDown();
+  ASSERT_OK(WaitAllReplicasAppliedLeaderCommitted(cluster_.get(), 30s * kTimeMultiplier));
+  ASSERT_EQ(ASSERT_RESULT(FetchIdsThroughIndex(conn, kNumRows)), std::vector<int64_t>());
+}
+
 // The same for a split.
 TEST_F(PgVectorIndexInsertTasksTest, FollowerSplit) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_automatic_tablet_splitting) = false;

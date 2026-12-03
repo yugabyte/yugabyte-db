@@ -481,14 +481,16 @@ bool MayInsertVector(const LWPgsqlWriteRequestPB& pg_req, const docdb::DocVector
 
 } // namespace
 
+bool EmptyWriteBatch(const docdb::KeyValueWriteBatchMsg& write_batch) {
+  return write_batch.write_pairs().empty() && write_batch.apply_external_transactions().empty();
+}
+
 Status CheckVectorIndexWriteThrottling(
     const WriteRequestMsg& req, tablet::Tablet& tablet, tablet::TabletPeer* tablet_peer) {
   // Writes of an xCluster target arrive as encoded rows, not matched to a table here, so any of
   // them can insert into any index of the tablet. The poller retries a rejected batch.
   const bool external_writes =
-      req.has_external_hybrid_time() &&
-      (!req.write_batch().write_pairs().empty() ||
-       !req.write_batch().apply_external_transactions().empty());
+      req.has_external_hybrid_time() && !EmptyWriteBatch(req.write_batch());
   if (req.pgsql_write_batch().empty() && !external_writes) {
     return Status::OK();
   }

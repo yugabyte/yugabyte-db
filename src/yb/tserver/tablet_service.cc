@@ -2854,10 +2854,6 @@ void TabletServiceAdminImpl::GetPgSocketDir(
   context.RespondSuccess();
 }
 
-bool EmptyWriteBatch(const docdb::KeyValueWriteBatchMsg& write_batch) {
-  return write_batch.write_pairs().empty() && write_batch.apply_external_transactions().empty();
-}
-
 Status TabletServiceImpl::PerformWrite(
     const WriteRequestMsg* req, WriteResponseMsg* resp, rpc::RpcContext* context) {
   if (req->include_trace()) {

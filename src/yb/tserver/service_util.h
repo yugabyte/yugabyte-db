@@ -24,6 +24,8 @@
 #include "yb/consensus/consensus_error.h"
 #include "yb/consensus/raft_consensus.h"
 
+#include "yb/docdb/docdb_fwd.h"
+
 #include "yb/master/master_heartbeat.fwd.h"
 #include "yb/rpc/rpc_context.h"
 #include "yb/server/clock.h"
@@ -339,6 +341,9 @@ Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer);
 // xCluster writes to its tablet.
 Status CheckVectorIndexWriteThrottling(
     const WriteRequestMsg& req, tablet::Tablet& tablet, tablet::TabletPeer* tablet_peer);
+
+// Whether the batch has neither write pairs nor external transactions to apply.
+bool EmptyWriteBatch(const docdb::KeyValueWriteBatchMsg& write_batch);
 
 class CatalogVersionChecker {
  public:
