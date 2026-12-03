@@ -151,7 +151,7 @@ export const useNodePlacements = (featureFlags: Record<string, any>) => {
   const [regionsChanged, setRegionsChanged] = useState(false);
   const { setValue, getValues } = useFormContext<UniverseFormData>();
   const [
-    { universeConfigureTemplate, clusterType, mode },
+    { universeConfigureTemplate, clusterType, mode, newUniverse },
     { setUniverseConfigureTemplate, setUniverseResourceTemplate, setConfigureError }
   ]: any = useContext(UniverseFormContext);
 
@@ -205,8 +205,9 @@ export const useNodePlacements = (featureFlags: Record<string, any>) => {
       { formData: getValues() },
       clusterType,
       featureFlags,
-      // Only a new primary has user-chosen TLS; Add Read Replica reuses the universe's values.
-      mode === ClusterModes.CREATE && clusterType === ClusterType.PRIMARY
+      // Derive TLS like the create submit does: for a new universe's primary and its RR tab
+      // (CreateUniverse). Add Read Replica to an existing universe (!newUniverse) sends its values.
+      mode === ClusterModes.CREATE && (clusterType === ClusterType.PRIMARY || !!newUniverse)
     )
   };
 
