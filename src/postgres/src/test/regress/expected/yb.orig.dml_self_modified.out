@@ -563,6 +563,78 @@ FETCH ALL FROM sm_lock_cur3;
 (0 rows)
 
 ROLLBACK;
+-- SERIALIZABLE takes row locks in the scan rather than in LockRows, but skips
+-- the same rows.
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+WITH u AS (UPDATE sm_lock SET v = 2 WHERE k = 1 RETURNING k)
+SELECT t.k, t.v, (SELECT count(*) FROM u) AS updated FROM sm_lock t
+  WHERE t.k = 1 FOR UPDATE OF t;
+ k | v | updated 
+---+---+---------
+(0 rows)
+
+DECLARE sm_lock_cur4 CURSOR FOR SELECT k FROM sm_lock WHERE k BETWEEN 4 AND 6 ORDER BY k FOR UPDATE;
+FETCH sm_lock_cur4;
+ k 
+---
+ 4
+(1 row)
+
+UPDATE sm_lock SET v = 5 WHERE k = 5;
+FETCH ALL FROM sm_lock_cur4;
+ k 
+---
+ 6
+(1 row)
+
+ROLLBACK;
+-- Nodes that cannot modify a row again record nothing: the main node of a
+-- statement whose writable CTE targets another table, partitioned or not, and
+-- a node that runs after a FOR UPDATE cursor was closed in a rolled back
+-- subtransaction.
+CREATE TABLE sm_archive (k int PRIMARY KEY, v int);
+BEGIN;
+WITH d AS (DELETE FROM sm_lock WHERE k > 25 RETURNING *)
+INSERT INTO sm_archive SELECT * FROM d;
+SELECT count(*) FROM pg_backend_memory_contexts
+  WHERE name = 'YbRowModifications';
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
+BEGIN;
+WITH a AS (INSERT INTO sm_archive VALUES (1, 1) RETURNING k)
+UPDATE sm_part SET v = v + 1;
+SELECT count(*) FROM pg_backend_memory_contexts
+  WHERE name = 'YbRowModifications';
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
+BEGIN;
+DECLARE sm_lock_cur5 CURSOR FOR SELECT k FROM sm_lock WHERE k = 2 FOR UPDATE;
+FETCH sm_lock_cur5;
+ k 
+---
+ 2
+(1 row)
+
+SAVEPOINT s;
+CLOSE sm_lock_cur5;
+ROLLBACK TO s;
+UPDATE sm_lock SET v = v + 1 WHERE k = 1;
+SELECT count(*) FROM pg_backend_memory_contexts
+  WHERE name = 'YbRowModifications';
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
 -- An UPDATE ... FROM whose target is the inner side of a join with repeated
 -- matches updates each row once.
 CREATE TABLE sm_small (k int PRIMARY KEY, v int);
@@ -596,7 +668,7 @@ RESET enable_mergejoin;
 RESET enable_nestloop;
 DROP TABLE sm_target, sm_src, sm_inh, sm_trig, sm_parent, sm_child, sm_cte,
   sm_bt, sm_ioc, sm_single, sm_part, sm_lock, sm_small, sm_many, sm_shift,
-  sm_shift_src CASCADE;
+  sm_shift_src, sm_archive CASCADE;
 NOTICE:  drop cascades to table sm_inh_child
 DROP FUNCTION sm_log(), sm_log_transition(), sm_skip_large(), sm_bt_touch(),
   sm_bump(int), sm_bt_touch_and_fail(), sm_single_bump(int), sm_ioc_pre(),
