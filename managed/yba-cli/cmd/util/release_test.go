@@ -46,6 +46,8 @@ func TestUpdateReleaseRequestReleaseDate(t *testing.T) {
 		want      string
 	}{
 		{0, `{"artifacts":[],"release_notes":"","release_tag":"","state":""}`},
+		{999, `{"artifacts":[],"release_notes":"","release_tag":"","state":""}`},
+		{-999, `{"artifacts":[],"release_notes":"","release_tag":"","state":""}`},
 		{1700000000123, `{"artifacts":[],"release_date":1700000000,` +
 			`"release_notes":"","release_tag":"","state":""}`},
 	} {

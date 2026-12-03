@@ -29,12 +29,13 @@ type UpdateReleaseArtifact struct {
 }
 
 // ReleaseDateSecs converts a release date in milliseconds to the seconds an update sends. The
-// client reads an unset date as 0, which returns nil so the update leaves the date unset.
+// client reads an unset date as 0, and a date under one second from the epoch truncates to 0;
+// both return nil so the update leaves the date unset.
 func ReleaseDateSecs(dateMsecs int64) *int64 {
-	if dateMsecs == 0 {
+	secs := dateMsecs / 1000
+	if secs == 0 {
 		return nil
 	}
-	secs := dateMsecs / 1000
 	return &secs
 }
 

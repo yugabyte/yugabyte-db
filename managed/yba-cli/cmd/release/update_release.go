@@ -101,6 +101,16 @@ var updateReleaseCmd = &cobra.Command{
 			if err != nil {
 				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 			}
+			if util.ReleaseDateSecs(dateMsecs) == nil {
+				logrus.Fatalf(
+					formatter.Colorize(
+						fmt.Sprintf(
+							"--date-msecs %d is less than one second from the epoch\n",
+							dateMsecs,
+						),
+						formatter.RedColor,
+					))
+			}
 			logrus.Debug("Updating date-msecs")
 			requestedRelease.SetReleaseDateMsecs(dateMsecs)
 		}
