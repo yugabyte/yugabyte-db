@@ -390,7 +390,7 @@ Creating the vector indexes before loading the data avoids an index backfill.
 
 ### Upgrade from v2025.1, v2025.2, or v2026.1.0
 
-Rebuild each vector table using one of the following options. If you are upgrading from v2025.1 or v2025.2.0.x to v2025.2.8.0 or later, or to v2026.1.3.0 or later, you must use Option 1. Indexes created with a native backend have the same requirement. See [Check the vector index backend flag](#check-the-vector-index-backend-flag).
+Rebuild each vector table using one of the following options. If the vector tables were created on v2025.1 or v2025.2.0.x, or have indexes created with a native backend, you must use Option 1 when upgrading to v2025.2.8.0 or later, or to v2026.1.3.0 or later. See [Check the vector index backend flag](#check-the-vector-index-backend-flag).
 
 #### Option 1: Rebuild across the upgrade
 
