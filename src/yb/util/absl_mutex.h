@@ -17,17 +17,15 @@
 
 #include "yb/gutil/thread_annotations.h"
 
-namespace yb::master {
+namespace yb {
 
-// Reader/writer lock for CatalogManager: absl::Mutex behind the std lock method names that
-// std::lock_guard, std::unique_lock and NonRecursiveSharedLock call.
+// absl::Mutex behind the std lock method names (lock, lock_shared, ...) that std::lock_guard,
+// std::unique_lock and NonRecursiveSharedLock call. The absl version in thirdparty only has Lock,
+// ReaderLock and so on.
 //
-// It replaces rw_spinlock, whose waiters poll every microsecond (nanosleep) and never block. When
-// thousands of RPC threads queue behind a long shared holder, the polling uses most of the CPU,
-// which slows the holder and lengthens the stall. absl::Mutex waiters sleep on a futex, new
-// readers queue once a writer waits, and a release wakes one designated waker rather than every
-// waiter.
-class CAPABILITY("mutex") CatalogManagerMutex {
+// absl::Mutex is a blocking reader/writer lock: waiters sleep on a futex, new readers queue once a
+// writer waits, and a release wakes one designated waker rather than every waiter.
+class CAPABILITY("mutex") AbslMutex {
  public:
   // NO_THREAD_SAFETY_ANALYSIS: each method acquires or releases mutex_, not *this, which the
   // analysis cannot connect.
@@ -44,4 +42,4 @@ class CAPABILITY("mutex") CatalogManagerMutex {
   absl::Mutex mutex_;
 };
 
-} // namespace yb::master
+} // namespace yb

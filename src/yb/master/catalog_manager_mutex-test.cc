@@ -20,7 +20,7 @@
 
 #include <gtest/gtest.h>
 
-#include "yb/master/catalog_manager_mutex.h"
+#include "yb/util/absl_mutex.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/flags.h"
 #include "yb/util/monotime.h"
@@ -54,7 +54,7 @@ MonoTime Earliest(const std::vector<MonoTime>& times) {
 // Returns once a thread is queued on mutex. The caller must hold it shared, with no other thread
 // waiting, so the queued thread can only be the writer it just started. absl::Mutex::ReaderTryLock
 // fails as soon as any thread is queued, which also makes new readers queue behind the writer.
-Status WaitUntilWriterQueued(CatalogManagerMutex& mutex) {
+Status WaitUntilWriterQueued(AbslMutex& mutex) {
   return WaitFor([&mutex] {
     if (mutex.try_lock_shared()) {
       mutex.unlock_shared();
@@ -77,13 +77,13 @@ uint64_t Spin(uint64_t iterations) {
 
 } // namespace
 
-class CatalogManagerMutexTest : public YBTest {};
+class AbslMutexTest : public YBTest {};
 
 // The CE-1824 convoy: a long shared holder (the backup repack), a queued writer (the bg task) and
 // thousands of RPC threads queued behind the writer. Measures how long the holder's fixed amount of
 // work takes and how much CPU the process burns while the waiters wait.
-TEST_F(CatalogManagerMutexTest, Convoy) {
-  CatalogManagerMutex mutex;
+TEST_F(AbslMutexTest, Convoy) {
+  AbslMutex mutex;
   const auto kWork = FullOrReduced<uint64_t>(2'000'000'000ULL, 200'000'000ULL);
   const int num_waiters = FullOrReduced(
       FLAGS_TEST_catalog_mutex_test_waiters, std::min(FLAGS_TEST_catalog_mutex_test_waiters, 200));
@@ -101,7 +101,7 @@ TEST_F(CatalogManagerMutexTest, Convoy) {
 
   TestThreadHolder threads;
   threads.AddThread([&] {
-    SharedLock<CatalogManagerMutex> lock(mutex);
+    SharedLock<AbslMutex> lock(mutex);
     holder_has_lock = true;
     // Settling time for the waiters to queue before the timed work. Only the measurement depends on
     // it.
@@ -124,7 +124,7 @@ TEST_F(CatalogManagerMutexTest, Convoy) {
 
   for (int i = 0; i < num_waiters; ++i) {
     threads.AddThread([&, i] {
-      SharedLock<CatalogManagerMutex> lock(mutex);
+      SharedLock<AbslMutex> lock(mutex);
       waiter_in[i] = MonoTime::Now();
     });
   }
@@ -147,8 +147,8 @@ TEST_F(CatalogManagerMutexTest, Convoy) {
 
 // Steady state: many threads take the lock shared for a moment while one writer takes it
 // exclusively every millisecond, like CatalogManagerBgTasks and DDLs against RPC traffic.
-TEST_F(CatalogManagerMutexTest, Throughput) {
-  CatalogManagerMutex mutex;
+TEST_F(AbslMutexTest, Throughput) {
+  AbslMutex mutex;
   const int kReaders = std::max(4u, std::thread::hardware_concurrency());
   const auto kDuration = MonoDelta::FromSeconds(FullOrReduced(5, 1));
 
@@ -166,7 +166,7 @@ TEST_F(CatalogManagerMutexTest, Throughput) {
     threads.AddThread([&] {
       uint64_t ops = 0;
       while (!stop.load(std::memory_order_relaxed)) {
-        SharedLock<CatalogManagerMutex> lock(mutex);
+        SharedLock<AbslMutex> lock(mutex);
         // Checked on entry and on exit, since the writer holds the lock 10x longer than a reader.
         if (writer_inside.load(std::memory_order_relaxed)) {
           ++overlaps;
@@ -215,10 +215,10 @@ TEST_F(CatalogManagerMutexTest, Throughput) {
 // Cost of releasing the lock to many waiters: N threads wait for a shared lock behind an exclusive
 // holder, then the holder unlocks. Measures how long unlock() itself takes, how long until the
 // first and the last waiter get the lock, and the process CPU used during the handoff.
-TEST_F(CatalogManagerMutexTest, ReleaseToWaiters) {
+TEST_F(AbslMutexTest, ReleaseToWaiters) {
   for (int waiters : FullOrReduced<std::vector<int>>({1, 10, 100, 1000, 4000}, {1, 10, 100})) {
     for (int rep = 0; rep < 3; ++rep) {
-      CatalogManagerMutex mutex;
+      AbslMutex mutex;
       mutex.lock();
       std::atomic<int> started{0};
       std::vector<MonoTime> acquired(waiters);
@@ -226,7 +226,7 @@ TEST_F(CatalogManagerMutexTest, ReleaseToWaiters) {
       for (int i = 0; i < waiters; ++i) {
         threads.AddThread([&, i] {
           ++started;
-          SharedLock<CatalogManagerMutex> lock(mutex);
+          SharedLock<AbslMutex> lock(mutex);
           acquired[i] = MonoTime::Now();
         });
       }
@@ -260,10 +260,10 @@ TEST_F(CatalogManagerMutexTest, ReleaseToWaiters) {
 
 // Last reader handing the lock to a queued writer while many readers queue behind that writer
 // (the repack finishing while the bg task and RPCs wait).
-TEST_F(CatalogManagerMutexTest, ReaderHandoffToWriter) {
+TEST_F(AbslMutexTest, ReaderHandoffToWriter) {
   for (int waiters : FullOrReduced<std::vector<int>>({0, 100, 1000, 4000}, {0, 100})) {
     for (int rep = 0; rep < 3; ++rep) {
-      CatalogManagerMutex mutex;
+      AbslMutex mutex;
       mutex.lock_shared();
       MonoTime writer_in;
       std::vector<MonoTime> reader_in(waiters);
@@ -280,7 +280,7 @@ TEST_F(CatalogManagerMutexTest, ReaderHandoffToWriter) {
       }
       for (int i = 0; i < waiters; ++i) {
         threads.AddThread([&, i] {
-          SharedLock<CatalogManagerMutex> lock(mutex);
+          SharedLock<AbslMutex> lock(mutex);
           reader_in[i] = MonoTime::Now();
         });
       }
