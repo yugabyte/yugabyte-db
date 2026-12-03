@@ -586,4 +586,34 @@ table bitmap_first_fetch;
 reset work_mem;
 drop view bitmap_first_fetch;
 
+-- A nested loop returns the join rows of an outer row before it reads the
+-- next outer row.  The Limit above it is therefore charged none of the outer
+-- scan's run cost when the outer scan's first response holds the rows the
+-- Limit needs, and some of it when the outer scan makes a further request
+-- (#36851).  "Limit Charged Outer Scan Run Cost" tells whether the Limit's
+-- run cost is above its share (Limit rows over join rows) of the join's run
+-- cost less the outer scan's run cost, by more than the rounding of the
+-- printed costs.
+set yb_prefer_bnl = off;
+select k "LIMIT",
+       jn->>'Node Type' "Limit Input",
+       (jn #>> '{Plans,0,Storage Table Read Requests}')::float8
+           "Outer Scan Read Requests",
+       (lim->>'Total Cost')::numeric - (lim->>'Startup Cost')::numeric >
+       (((jn->>'Total Cost')::numeric - (jn->>'Startup Cost')::numeric) -
+        ((jn #>> '{Plans,0,Total Cost}')::numeric -
+         (jn #>> '{Plans,0,Startup Cost}')::numeric)) *
+       (lim->>'Plan Rows')::numeric / (jn->>'Plan Rows')::numeric + 0.02
+           "Limit Charged Outer Scan Run Cost"
+from (values (100), (1500)) limits(k),
+     lateral explain_query_json(
+         format($$/*+ NestLoop(r1 r2) IndexScan(r1) IndexScan(r2) */
+                  select r1.pk, r2.v from ce.r r1 left join ce.r r2
+                      on r2.pk = r1.pk
+                  where r1.pk between 1 and 12345 limit %s$$, k),
+         true) js,
+     lateral (select js.explain_line::jsonb #> '{0,Plan,Plans,0}',
+                     js.explain_line::jsonb #> '{0,Plan}') n(jn, lim)
+order by k;
+
 drop table baseline_scan_nodes;

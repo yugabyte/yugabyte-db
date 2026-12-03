@@ -11760,6 +11760,11 @@ yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
  *	  The number of the path's rows that the path's startup_cost pays for
  *	  (yb_startup_rows), looking through the path types that pass the number
  *	  of their subpath on without storing it.
+ *
+ * A nested loop returns the join rows of an outer row before it reads the
+ * next outer row, so it passes on the number of its outer side.  A batched
+ * nested loop does not: it reads a batch of outer rows before it returns a
+ * row.
  */
 Cardinality
 yb_path_startup_rows(Path *path)
@@ -11768,6 +11773,17 @@ yb_path_startup_rows(Path *path)
 	{
 		case T_ProjectionPath:
 			return yb_path_startup_rows(((ProjectionPath *) path)->subpath);
+		case T_NestPath:
+			{
+				/* The join rows of the outer side's rows. */
+				Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
+
+				if (yb_is_nestloop_batched((NestPath *) path) ||
+					outer_path->rows <= 0)
+					return 0.0;
+				return yb_path_startup_rows(outer_path) *
+					path->rows / outer_path->rows;
+			}
 		case T_UpperUniquePath:
 			{
 				/* The subpath's rows less their share of the duplicates. */
@@ -11788,7 +11804,8 @@ yb_path_startup_rows(Path *path)
  *	  The part of the path's run cost that is spread evenly over all of the
  *	  path's rows (yb_even_run_cost), looking through the same path types as
  *	  yb_path_startup_rows.  Those add their own work for each row to the
- *	  run cost of their subpath.
+ *	  run cost of their subpath.  For a nested loop, that work includes the
+ *	  scans of the inner side, and the subpath is the outer side.
  */
 Cost
 yb_path_even_run_cost(Path *path)
@@ -11799,6 +11816,11 @@ yb_path_even_run_cost(Path *path)
 	{
 		case T_ProjectionPath:
 			subpath = ((ProjectionPath *) path)->subpath;
+			break;
+		case T_NestPath:
+			if (yb_is_nestloop_batched((NestPath *) path))
+				return 0.0;
+			subpath = ((NestPath *) path)->jpath.outerjoinpath;
 			break;
 		case T_UpperUniquePath:
 			subpath = ((UpperUniquePath *) path)->subpath;
