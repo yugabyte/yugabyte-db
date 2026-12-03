@@ -2283,30 +2283,32 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
 }
 
 /*
- * YB: A client paused after a Sync is not relayed until ReadyForQuery, and is
- * read at most until its readahead is full, so its EOF can wait behind unread
- * bytes. Instead, poll its socket for a disconnect about this often while it
- * is paused, as Postgres does with client_connection_check_interval.
+ * YB: A client paused after a Sync is read at most until its readahead is
+ * full, so its EOF can sit unread behind the bytes it pipelined. Poll it for
+ * a hangup instead, about once a second, as Postgres does with
+ * client_connection_check_interval. A half-closed client counts as gone.
+ *
+ * Poll only once the whole batch is on the server: on exit we flush the rest
+ * after we stop reading the server, which blocks forever if the server is
+ * blocked writing results.
  */
 #define YB_PAUSED_CLIENT_POLL_MS 1000
 
-/*
- * YB: Polls the client socket and reports whether the client disconnected. A
- * half-closed client is treated as gone.
- */
-static bool yb_client_disconnected(od_client_t *client)
+static bool yb_paused_client_gone(od_client_t *client, uint64_t *last_poll_ms)
 {
-	od_io_t *io = client->relay.src;
-	if (od_io_poll(io) != 0) {
-		od_instance_t *instance = client->global->instance;
-		od_error(&instance->logger, "wait sync", client, client->server,
-			 "client fd poll failed, errno=%d (%s)",
-			 machine_errno(), strerror(machine_errno()));
-	}
-	if (machine_connected(io->io))
+	od_relay_t *relay = &client->relay;
+
+	if (!yb_is_relay_paused(relay) || machine_iov_pending(relay->iov))
 		return false;
-	/* Level-triggered epoll would keep reporting it during the cleanup. */
-	od_io_read_stop(io);
+	if (machine_time_ms() - *last_poll_ms < YB_PAUSED_CLIENT_POLL_MS)
+		return false;
+	*last_poll_ms = machine_time_ms();
+
+	od_io_poll(relay->src);
+	if (machine_connected(relay->src->io))
+		return false;
+	/* Level-triggered epoll would keep reporting the hangup during cleanup. */
+	od_io_read_stop(relay->src);
 	return true;
 }
 
@@ -2355,6 +2357,13 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 				break;
 			}
 
+			if (yb_paused_client_gone(client, &yb_last_poll_ms)) {
+				od_debug(&instance->logger, "wait sync", client, server,
+					 "client disconnected while paused after Sync");
+				status = OD_ECLIENT_READ;
+				break;
+			}
+
 // Disabled the unnecessary logs
 #ifndef YB_SUPPORT_FOUND
 #if OD_DEVEL_LVL != OD_RELEASE_MODE
@@ -2368,34 +2377,11 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 			}
 #endif
 #endif
-			/* one minute, or the disconnect poll interval while paused */
-			bool yb_paused = yb_is_relay_paused(&client->relay);
-			int rc = machine_cond_wait(
-				client->cond,
-				yb_paused ? YB_PAUSED_CLIENT_POLL_MS : 60000);
-			/*
-			 * YB: Poll only once the client's batch is fully written to
-			 * the server. The cleanup flushes what is left while it no
-			 * longer reads the server, which blocks for good if the
-			 * server is blocked writing results. Server data also wakes
-			 * this loop, so poll on a wakeup only once an interval has
-			 * passed since the last poll.
-			 */
-			if (yb_paused &&
-			    !machine_iov_pending(client->relay.iov) &&
-			    (rc != 0 || machine_time_ms() - yb_last_poll_ms >=
-						YB_PAUSED_CLIENT_POLL_MS)) {
-				yb_last_poll_ms = machine_time_ms();
-				if (yb_client_disconnected(client)) {
-					od_debug(
-						&instance->logger, "wait sync",
-						client, server,
-						"client disconnected while paused after Sync");
-					status = OD_ECLIENT_READ;
-					break;
-				}
-			}
-			if (rc == 0) {
+			/* one minute, or the hangup poll interval while paused */
+			if (machine_cond_wait(client->cond,
+					      yb_is_relay_paused(&client->relay) ?
+						      YB_PAUSED_CLIENT_POLL_MS :
+						      60000) == 0) {
 				client->time_last_active = machine_time_us();
 #ifndef YB_SUPPORT_FOUND
 				od_dbg_printf_on_dvl_lvl(
