@@ -318,8 +318,7 @@ void Batcher::FlushAsync(
   CHECK_EQ(state_, BatcherState::kGatheringOps);
   state_ = BatcherState::kResolvingTablets;
 
-  const auto operations_count = ops_.size();
-  outstanding_lookups_ = operations_count;
+  const auto added_operations_count = ops_.size();
 
   flush_callback_ = std::move(callback);
   auto session = weak_session_.lock();
@@ -331,12 +330,25 @@ void Batcher::FlushAsync(
     session->FlushStarted(shared_from_this());
   }
 
+  if (auto status = SplitOpsByPartitions(); !status.ok()) {
+    combined_error_ = status;
+    FlushFinished();
+    return;
+  }
+
+  const auto operations_count = ops_.size();
+  outstanding_lookups_ = operations_count;
+
   auto transaction = this->transaction();
-  // If YBSession retries previously failed ops within the same transaction, these ops are already
-  // expected by transaction.
-  if (transaction && !is_within_transaction_retry) {
-    transaction->batcher_if().ExpectOperations(operations_count);
-    SetSubTransactionMetadataPB(transaction->GetSubTransactionMetadataPB());
+  if (transaction) {
+    if (!is_within_transaction_retry) {
+      transaction->batcher_if().ExpectOperations(operations_count);
+      SetSubTransactionMetadataPB(transaction->GetSubTransactionMetadataPB());
+    } else if (operations_count > added_operations_count) {
+      // Retried ops are already expected by the transaction, except the extra parts they were
+      // split into.
+      transaction->batcher_if().ExpectOperations(operations_count - added_operations_count);
+    }
   }
 
   ops_queue_.reserve(ops_.size());
@@ -374,6 +386,29 @@ void Batcher::FlushAsync(
       LookupTabletFor(&op);
     }
   }
+}
+
+Status Batcher::SplitOpsByPartitions() {
+  // Ops are copied, not moved, so ops_ stays intact when splitting fails.
+  std::vector<YBOperationPtr> split_ops;
+  for (auto it = ops_.begin(); it != ops_.end(); ++it) {
+    auto parts = VERIFY_RESULT((**it).SplitByPartitions());
+    if (parts.empty()) {
+      if (!split_ops.empty()) {
+        split_ops.push_back(*it);
+      }
+      continue;
+    }
+    if (split_ops.empty()) {
+      split_ops.reserve(ops_.size() + parts.size() - 1);
+      split_ops.insert(split_ops.end(), ops_.begin(), it);
+    }
+    std::move(parts.begin(), parts.end(), std::back_inserter(split_ops));
+  }
+  if (!split_ops.empty()) {
+    ops_ = std::move(split_ops);
+  }
+  return Status::OK();
 }
 
 bool Batcher::Has(const YBOperationPtr& yb_op) const {
@@ -505,6 +540,21 @@ std::pair<std::map<PartitionKey, Status>, std::map<internal::RequestIdAllocation
             op.tablet->tablet_id());
         LOG_WITH_PREFIX(DFATAL) << msg;
         op.error = STATUS(InternalError, msg);
+      } else {
+        // Ensure every packed row of the op belongs to this tablet. If the op was split earlier by
+        // stale cached partitions, then fail it and let the session retry it. The retry splits it
+        // before the lookup refreshes the partitions, so it could take one more round.
+        auto fits = op.yb_op->FitsPartition(partition);
+        if (!fits.ok()) {
+          op.error = fits.status();
+        } else if (!*fits) {
+          op.error = STATUS_EC_FORMAT(
+              TryAgain, ClientError(ClientErrorCode::kTablePartitionListIsStale),
+              "Operation on table $0 does not fit tablet $1, partition $2",
+              op.yb_op->table()->name(), op.tablet->tablet_id(),
+              op.yb_op->table()->partition_schema().PartitionDebugString(
+                  partition, GetSchema(op.yb_op->table()->schema())));
+        }
       }
     }
 
@@ -643,16 +693,24 @@ void Batcher::ExecuteOperations(Initial initial) {
         ash::WaitStateInfo::CurrentWaitState(), _1))) {
       return;
     }
-  } else if (force_consistent_read_ &&
-             ops_info_.groups.size() > 1 &&
-             read_point_ &&
-             !read_point_->GetReadTime()) {
-    // Read time is not set but consistent read from multiple tablets without
-    // transaction is required. Use current time as a read time.
-    // Note: read_point_ is null in case of initdb. Nothing to do in this case.
-    read_point_->SetCurrentReadTime();
-    VLOG_WITH_PREFIX_AND_FUNC(3) << "Set current read time as a read time: "
-                                 << read_point_->GetReadTime();
+  } else if (read_point_ && !read_point_->GetReadTime()) {
+    if (used_read_time_) {
+      SetReadPointTabletReadTime(*read_point_, *used_read_time_);
+      VLOG_WITH_PREFIX_AND_FUNC(3)
+          << "Set used read time as a read time: " << read_point_->GetReadTime();
+    } else if (force_consistent_read_) {
+      if (ops_info_.groups.size() > 1) {
+        // Read time is not set but consistent read from multiple tablets without
+        // transaction is required. Use current time as a read time.
+        // Note: read_point_ is null in case of initdb. Nothing to do in this case.
+        read_point_->SetCurrentReadTime();
+        VLOG_WITH_PREFIX_AND_FUNC(3)
+            << "Set current read time as a read time: " << read_point_->GetReadTime();
+      } else {
+        // Capture used read time in case of single tablet for further requests (if any).
+        is_interested_in_single_rpc_used_read_time_ = true;
+      }
+    }
   }
 
   if (state_ != BatcherState::kTransactionPrepare) {
@@ -833,11 +891,26 @@ void Batcher::Flushed(
           ops, ops_info_.metadata.subtransaction_pb, flush_extra_result.used_read_time, status);
     }
   }
-  if (status.ok() && read_point_) {
-    read_point_->UpdateClock(flush_extra_result.propagated_hybrid_time);
+  if (status.ok()) {
+    for (auto& op : ops) {
+      if (op.error.ok()) {
+        op.yb_op->Executed();
+      }
+    }
+    if (read_point_) {
+      read_point_->UpdateClock(flush_extra_result.propagated_hybrid_time);
+    }
   }
 
   if (--outstanding_rpcs_ == 0) {
+    if (is_interested_in_single_rpc_used_read_time_ && flush_extra_result.used_read_time) {
+      LOG_IF(DFATAL, used_read_time_ || ops_info_.groups.size() != 1)
+          << "Unexpected state to receive used read time: used_read_time_ = "
+          << AsString(used_read_time_)
+          << ", groups size = " << ops_info_.groups.size();
+      used_read_time_.emplace(
+          ops_queue_.front().tablet->tablet_id(), flush_extra_result.used_read_time);
+    }
     // A failed operation aborts the transaction, so its siblings could fail with a kAborted error,
     // which outranks the original failure. Restore the original failure for such operations.
     const auto flush_abort_cause =
@@ -983,6 +1056,7 @@ void Batcher::InitFromFailedBatcher(const BatcherPtr& failed_batcher,
     Add(op);
   }
   SetSubTransactionMetadataPB(failed_batcher->GetSubTransactionMetadataPB());
+  used_read_time_ = std::move(failed_batcher->used_read_time_);
 }
 
 void Batcher::RecordAsyncWriteCompletion(

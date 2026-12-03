@@ -1375,7 +1375,7 @@ Stop retaining logs if the space available for the logs falls below this limit, 
 Default: `28800000` (8 hours)
 {{% /tags/wrap %}}
 
-The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records.
+The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records. The value must be no larger than `cdc_wal_retention_time_secs * 1000`. Equal values are valid, and the defaults are equal. If the value is larger, the process doesn't start and logs `Must be no larger than cdc_wal_retention_time_secs * 1000`.
 
 ##### --cdc_wal_retention_time_secs
 
@@ -1384,7 +1384,7 @@ The time period, in milliseconds, after which the intents will be cleaned up if 
 Default: `28800` (8 hours)
 {{% /tags/wrap %}}
 
-WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK.
+WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK. `cdc_wal_retention_time_secs * 1000` must be at least `cdc_intent_retention_ms`. Equal values are valid, and the defaults are equal. If WAL retention is shorter, the process doesn't start and logs `Must be at least cdc_intent_retention_ms (in seconds)`.
 
 ##### --cdcsdk_table_processing_limit_per_run
 
@@ -1430,7 +1430,7 @@ Available in v2026.1 and later.
 
 When set to `true`, modifications to a publication are reflected implicitly in logical replication streams, providing PostgreSQL-like semantics for dynamic tables.
 
-When set to `false`, CDC uses a periodic publication refresh mechanism. (This is the bahavior in versions earlier than v2026.1.)
+When set to `false`, CDC uses a periodic publication refresh mechanism. (This is the behavior in versions earlier than v2026.1.)
 
 For more information, refer to [Adding tables to publication](../../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#adding-tables-to-publication).
 
@@ -1646,7 +1646,7 @@ For tables with a `default_time_to_live` table property, sets a size threshold a
 
 Ideally, `rocksdb_max_file_size_for_compaction` should strike a balance between expiring data at a reasonable frequency and not creating too many SST files (which can impact read performance). For instance, if 90 days worth of data is stored, consider setting this flag to roughly the size of one day's worth of data.
 
-If `rocksdb_max_file_size_for_compaction` was set to a certain value on a cluster and then it needs to be increased, then it is highly likely that all the existing files on the tablets will become eligible for background compactions and a lot of compaction activity will occur in the system. This can lead to system instability if the concurrent user activity in the system is high. If TTL flags need to be tuned in order to accomodate increased usage on the table, it is better to consider splitting the tablet or increasing the `sst_files_soft_limit` and `sst_files_hard_limit` instead.
+If `rocksdb_max_file_size_for_compaction` was set to a certain value on a cluster and then it needs to be increased, then it is highly likely that all the existing files on the tablets will become eligible for background compactions and a lot of compaction activity will occur in the system. This can lead to system instability if the concurrent user activity in the system is high. If TTL flags need to be tuned in order to accommodate increased usage on the table, it is better to consider splitting the tablet or increasing the `sst_files_soft_limit` and `sst_files_hard_limit` instead.
 
 ##### --sst_files_soft_limit
 

@@ -173,9 +173,9 @@ static int od_frontend_startup(od_client_t *client)
 
 	for (uint32_t startup_attempt = 0;
 	     startup_attempt < MAX_STARTUP_ATTEMPTS; startup_attempt++) {
-		msg = od_read_startup(
-			&client->io,
-			client->config_listen->client_login_timeout);
+		/* YB */
+		msg = od_read_startup(&client->io,
+				      yb_od_client_login_time_left_ms(client));
 		if (msg == NULL)
 			goto error;
 
@@ -222,8 +222,9 @@ static int od_frontend_startup(od_client_t *client)
 	/* read startup-cancel message followed after ssl
 	 * negotiation */
 	assert(client->startup.is_ssl_request);
+	/* YB */
 	msg = od_read_startup(&client->io,
-			      client->config_listen->client_login_timeout);
+			      yb_od_client_login_time_left_ms(client));
 	if (msg == NULL)
 		return -1;
 	rc = kiwi_be_read_startup(machine_msg_data(msg), machine_msg_size(msg),
@@ -310,10 +311,17 @@ od_frontend_attach(od_client_t *client, char *context,
 			return OD_OK;
 		}
 
+		/* YB: Stop client read while backend connects to avoid busy looping epoll */
+		bool yb_restart_read = client->io.io &&
+				       od_io_read_active(&client->io);
+		if (yb_restart_read)
+			od_io_read_stop(&client->io);
+
 		int rc;
 		od_atomic_u32_inc(&router->servers_routing);
 		rc = od_backend_connect(server, context, route_params, client);
 		od_atomic_u32_dec(&router->servers_routing);
+
 		if (rc == -1) {
 			/* In case of 'too many connections' error, retry attach attempt by
 			 * waiting for a idle server connection for pool_timeout ms
@@ -329,8 +337,15 @@ od_frontend_attach(od_client_t *client, char *context,
 						instance->config
 							.server_login_retry);
 				}
+				/* YB: Start client read only after the sleep */
+				if (yb_restart_read)
+					od_io_read_start(&client->io);
 				continue;
 			}
+
+			/* YB */
+			if (yb_restart_read)
+				od_io_read_start(&client->io);
 
 			/* YB: check auth failure status codes to update OID status */
 			if (yb_frontend_error_is_db_does_not_exist(client))
@@ -340,6 +355,10 @@ od_frontend_attach(od_client_t *client, char *context,
 
 			return OD_ESERVER_CONNECT;
 		}
+
+		/* YB */
+		if (yb_restart_read)
+			od_io_read_start(&client->io);
 
 		/* YB: In case we create a new server but the logical client version of
 		 * transactional backend is greater than the client's version then disconnect
@@ -1468,7 +1487,22 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			rc = kiwi_be_read_describe(data, size, &operator_name,
 						   &operator_name_len, &type);
 			if (rc == -1) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ECLIENT_READ;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
+			}
+			if (type != KIWI_FE_DESCRIBE_PORTAL &&
+			    type != KIWI_FE_DESCRIBE_PREPARED_STATEMENT) {
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid DESCRIBE message subtype %d",
+					(int)(unsigned char)type);
+				break;
 			}
 			if (type == KIWI_FE_DESCRIBE_PORTAL) {
 				break; // skip this, we obly need to rewrite statement
@@ -1673,7 +1707,14 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			int rc;
 			rc = kiwi_be_read_parse_dest(data, size, &desc);
 			if (rc) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ECLIENT_READ;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
 			}
 
 			/* YB: unnamed prepared statement, separately track */
@@ -1894,7 +1935,14 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				data, size, &operator_name, &operator_name_len);
 
 			if (rc == -1) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ECLIENT_READ;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
 			}
 
 			/* YB: unnamed prepared statement, check if re-parse needed */
@@ -2102,7 +2150,14 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			if (od_frontend_parse_close(data, size, &name,
 						    &name_len,
 						    &type) != OK_RESPONSE) {
+#ifndef YB_SUPPORT_FOUND
 				return OD_ESERVER_WRITE;
+#else // YB_SUPPORT_FOUND
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "08P01",
+					"invalid string in message");
+				break;
+#endif // YB_SUPPORT_FOUND
 			}
 
 			if (type == KIWI_FE_CLOSE_PREPARED_STATEMENT &&

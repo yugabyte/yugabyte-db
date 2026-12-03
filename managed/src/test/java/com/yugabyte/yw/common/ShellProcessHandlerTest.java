@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import junit.framework.TestCase;
 import org.apache.commons.io.FileUtils;
@@ -247,5 +248,25 @@ public class ShellProcessHandlerTest extends TestCase {
     assertEquals("YBOpsRuntimeError: Runtime error: Instance: i does not exist", out);
     out = ShellProcessHandler.getPythonErrMsg(2, "{}");
     assertNull(out);
+  }
+
+  @Test
+  public void testRedactEnvVars() {
+    Map<String, String> envVars = new HashMap<>();
+    envVars.put(NodeAgentClient.NODE_AGENT_AUTH_TOKEN_ENV, "jwt");
+    envVars.put("AWS_SECRET_ACCESS_KEY", "aws-secret");
+    envVars.put("AZURE_CLIENT_SECRET", "azure-secret");
+    envVars.put("OCI_PRIVATE_KEY_CONTENT", "oci-key");
+    envVars.put("AZURE_RG", "my-rg");
+    Map<String, String> redacted = ShellProcessHandler.redactEnvVars(envVars);
+    assertEquals(
+        RedactingService.SECRET_REPLACEMENT,
+        redacted.get(NodeAgentClient.NODE_AGENT_AUTH_TOKEN_ENV));
+    assertEquals(RedactingService.SECRET_REPLACEMENT, redacted.get("AWS_SECRET_ACCESS_KEY"));
+    assertEquals(RedactingService.SECRET_REPLACEMENT, redacted.get("AZURE_CLIENT_SECRET"));
+    assertEquals(RedactingService.SECRET_REPLACEMENT, redacted.get("OCI_PRIVATE_KEY_CONTENT"));
+    assertEquals("my-rg", redacted.get("AZURE_RG"));
+    // The original map passed to the process is not modified.
+    assertEquals("jwt", envVars.get(NodeAgentClient.NODE_AGENT_AUTH_TOKEN_ENV));
   }
 }
