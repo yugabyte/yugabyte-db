@@ -111,19 +111,15 @@ If a *later* branch in the same run also hits conflicts, repeat this step for th
 
 Extract every `https://github.com/...` URL printed by `gh pr create` from the (possibly multi-run) script output. Each successfully backported branch produces one PR.
 
-### Step 4: Annotate the PR body with its merge conflicts
+### Step 4: Comment the merge conflicts on the PR
 
-Annotate the PR of every branch where you ran `git cherry-pick --continue` (vs. it auto-applying cleanly), **regardless of whether the resolution was trivial or non-trivial**, and of every branch chained from another branch's backport. Reviewers shouldn't have to diff the backport against the original commit to discover there was a manual step. "Trivial" describes how easy the resolution was, not whether it warrants disclosure.
+Comment on the PR of every branch where you ran `git cherry-pick --continue` (vs. it auto-applying cleanly), **regardless of whether the resolution was trivial or non-trivial**, and of every branch chained from another branch's backport. Reviewers shouldn't have to diff the backport against the original commit to discover there was a manual step. "Trivial" describes how easy the resolution was, not whether it warrants disclosure.
 
-A chained branch lists every cherry-pick step, starting with the one onto this branch and ending with the one from `master`; a step that applied cleanly gets `No conflicts.` The script rebuilds each PR body from the original commit, so copy the earlier steps in yourself.
+Post the notes as a PR comment, not in the PR body: the body becomes the commit message on merge, and conflict notes are of no use to a reader of the release branch's history.
 
-For each such PR:
+A chained branch lists every cherry-pick step, starting with the one onto this branch and ending with the one from `master`; a step that applied cleanly gets `No conflicts.` Copy the earlier steps from the comments on the earlier branches' PRs.
 
-```
-gh pr view <pr-number> -R yugabyte/yugabyte-db --json body -q .body > /tmp/claude/pr-body-<pr-number>.md
-```
-
-Append a `## Merge conflicts` section listing those steps. For example, a 2024.2 PR chained cleanly from the 2025.2 backport, which needed resolution:
+Write the comment to `/tmp/claude/pr-conflicts-<pr-number>.md`, starting with a `## Merge conflicts` heading. For example, a 2024.2 PR chained cleanly from the 2025.2 backport, which needed resolution:
 
 ```
 ## Merge conflicts
@@ -136,12 +132,13 @@ No conflicts.
 - `src/yb/master/catalog_manager.h:412` — [adjacent-lines] placed the new method after 2025.2's extra private method
 ```
 
-Then push the new body via the REST API. **Do not use `gh pr edit --body-file`** — it errors with `GraphQL: Projects (classic) is being deprecated... (repository.pullRequest.projectCards)` on this repo:
+Then post it through the REST API:
 
 ```
-jq -Rs '{body: .}' < /tmp/claude/pr-body-<pr-number>.md |
-  gh api -X PATCH /repos/yugabyte/yugabyte-db/pulls/<pr-number> --input -
+gh api /repos/yugabyte/yugabyte-db/issues/<pr-number>/comments -F body=@/tmp/claude/pr-conflicts-<pr-number>.md
 ```
+
+If the resolution changes later, edit that comment (`gh api -X PATCH /repos/yugabyte/yugabyte-db/issues/comments/<comment-id> -F body=@<file>`) rather than posting a second one, so the PR has a single `## Merge conflicts` comment.
 
 ### Step 5: Report back to the user
 
