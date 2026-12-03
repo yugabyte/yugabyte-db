@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -633,6 +634,189 @@ fi
 			}
 			if got := strings.TrimSpace(string(output)); got != tc.expected {
 				t.Fatalf("got %q, want %q", got, tc.expected)
+			}
+		})
+	}
+}
+
+// shellFunction returns the definition of a top-level function in a rendered script.
+func shellFunction(t *testing.T, script string, name string) string {
+	t.Helper()
+	start := strings.Index(script, "\n"+name+"() {\n")
+	if start < 0 {
+		t.Fatalf("rendered script does not define %s", name)
+	}
+	end := strings.Index(script[start:], "\n}\n")
+	if end < 0 {
+		t.Fatalf("rendered script does not close %s", name)
+	}
+	return script[start : start+end+len("\n}\n")]
+}
+
+// Reprovisioning stops only the DB processes, so another process can hold a mount open. A busy
+// mount must not fail the run: the YBA paths end up mounted and the duplicate /mnt mount stays
+// until the next reboot. A mount under /mnt that is not YBA's still fails it.
+func TestUnmountStaleCloudInitMount(t *testing.T) {
+	requireGNUUserland(t)
+	modulePath := mountEphemeralDrivesModulePath(t)
+	module := NewMountEphemeralDrive(filepath.Dir(modulePath))
+	rendered, err := module.RenderTemplates(context.Background(), map[string]any{
+		"cloud_type":     "aws",
+		"device_paths":   "xvdb,xvdc",
+		"mount_paths":    "/mnt/d0,/mnt/d1",
+		"imdsv2required": "False",
+	})
+	if err != nil {
+		t.Fatalf("render mount script: %v", err)
+	}
+	script := rendered.RenderedContent("run")
+	functions := ""
+	for _, name := range []string{
+		"list_device_mount_points",
+		"is_managed_mount_path",
+		"mount_paths_again",
+		"unmount_stale_cloud_init_mount",
+	} {
+		functions += shellFunction(t, script, name)
+	}
+
+	// The fakes keep the mount table in $MOUNT_TABLE as "<source> <target>" lines in mount
+	// order. umount fails as busy for the targets listed in $BUSY_TARGETS, and mount takes the
+	// source of a target from $FSTAB.
+	fakes := map[string]string{
+		"lsblk": `#!/usr/bin/env bash
+[[ "$1 $2 $3" == "-nr -o KNAME" ]] || { echo >&2 "unexpected lsblk args: $*"; exit 64; }
+basename "$4"
+`,
+		"findmnt": `#!/usr/bin/env bash
+case "$1 $2 $3 $4" in
+  "-rn -o TARGET -S")
+    awk -v source="$5" '$1 == source { print $2 }' "$MOUNT_TABLE" ;;
+  "-rn -o TARGET -R")
+    awk -v top="$5" '$2 == top || index($2, top "/") == 1 { print $2 }' "$MOUNT_TABLE" ;;
+  *) echo >&2 "unexpected findmnt args: $*"; exit 64 ;;
+esac
+`,
+		"umount": `#!/usr/bin/env bash
+[[ "$1" == "--" ]] || { echo >&2 "unexpected umount args: $*"; exit 64; }
+if grep -qxF "$2" "$BUSY_TARGETS"; then
+  echo >&2 "umount: $2: target is busy."
+  exit 32
+fi
+awk -v target="$2" '$2 != target' "$MOUNT_TABLE" > "$MOUNT_TABLE.new"
+mv "$MOUNT_TABLE.new" "$MOUNT_TABLE"
+`,
+		"mount": `#!/usr/bin/env bash
+[[ "$1" == "--" ]] || { echo >&2 "unexpected mount args: $*"; exit 64; }
+awk -v target="$2" '$2 == target' "$FSTAB" | grep . >> "$MOUNT_TABLE"
+`,
+	}
+	run := `
+set -euo pipefail
+export PATH="$1:$PATH"
+DEV_ROOT=/dev
+CLOUD_INIT_EPHEMERAL_MOUNT=/mnt
+mounts=(/mnt/d0 /mnt/d1)
+source "$2"
+unmount_stale_cloud_init_mount /dev/xvdb /mnt/d0
+`
+	const (
+		staleMount = "/dev/xvdb /mnt"
+		d0Mount    = "/dev/xvdb /mnt/d0"
+		d1Mount    = "/dev/xvdc /mnt/d1"
+		userMount  = "/dev/xvdf /mnt/user"
+	)
+	for _, tc := range []struct {
+		name       string
+		mountTable []string
+		busy       []string
+		wantTable  []string
+		wantFail   bool
+		wantOutput string
+	}{
+		{
+			name:       "nothing busy",
+			mountTable: []string{staleMount, d0Mount, d1Mount},
+			// /mnt/d0 is the current mount path, which mount_drives mounts afterwards.
+			wantTable: []string{d1Mount},
+		},
+		{
+			name:       "current mount path is busy",
+			mountTable: []string{staleMount, d0Mount, d1Mount},
+			busy:       []string{"/mnt/d0"},
+			wantTable:  []string{staleMount, d0Mount, d1Mount},
+			wantOutput: "Leaving /dev/xvdb mounted at /mnt: /mnt/d0 is busy.",
+		},
+		{
+			name:       "another mount path is busy",
+			mountTable: []string{staleMount, d0Mount, d1Mount},
+			busy:       []string{"/mnt/d1"},
+			wantTable:  []string{staleMount, d0Mount, d1Mount},
+			wantOutput: "Leaving /dev/xvdb mounted at /mnt: /mnt/d1 is busy.",
+		},
+		{
+			name:       "cloud-init mount point is busy",
+			mountTable: []string{staleMount, d0Mount, d1Mount},
+			busy:       []string{"/mnt"},
+			wantTable:  []string{staleMount, d0Mount, d1Mount},
+			wantOutput: "Leaving /dev/xvdb mounted at /mnt: it is busy.",
+		},
+		{
+			name:       "non-YBA mount under the cloud-init mount point",
+			mountTable: []string{staleMount, d0Mount, userMount},
+			wantTable:  []string{staleMount, d0Mount, userMount},
+			wantFail:   true,
+			wantOutput: "Refusing to unmount /mnt: it has a non-YBA child mount at /mnt/user.",
+		},
+		{
+			name:       "no cloud-init mount",
+			mountTable: []string{d0Mount, d1Mount},
+			busy:       []string{"/mnt/d0", "/mnt/d1"},
+			wantTable:  []string{d0Mount, d1Mount},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			binDir := filepath.Join(root, "bin")
+			for name, content := range fakes {
+				writeTestExecutable(t, filepath.Join(binDir, name), content)
+			}
+			functionsPath := filepath.Join(root, "functions.sh")
+			writeTestFile(t, functionsPath, functions)
+			mountTablePath := filepath.Join(root, "mount-table")
+			writeTestFile(t, mountTablePath, strings.Join(tc.mountTable, "\n")+"\n")
+			busyPath := filepath.Join(root, "busy")
+			writeTestFile(t, busyPath, strings.Join(tc.busy, "\n")+"\n")
+			fstabPath := filepath.Join(root, "fstab")
+			writeTestFile(t, fstabPath, strings.Join(tc.mountTable, "\n")+"\n")
+
+			cmd := exec.Command("bash", "-c", run, "unmount-test", binDir, functionsPath)
+			cmd.Env = append(
+				os.Environ(),
+				"MOUNT_TABLE="+mountTablePath,
+				"BUSY_TARGETS="+busyPath,
+				"FSTAB="+fstabPath,
+			)
+			output, err := cmd.CombinedOutput()
+			if tc.wantFail && err == nil {
+				t.Fatalf("expected a failure:\n%s", output)
+			}
+			if !tc.wantFail && err != nil {
+				t.Fatalf("unexpected failure: %v\n%s", err, output)
+			}
+			if !strings.Contains(string(output), tc.wantOutput) {
+				t.Fatalf("output does not contain %q:\n%s", tc.wantOutput, output)
+			}
+			tableBytes, err := os.ReadFile(mountTablePath)
+			if err != nil {
+				t.Fatalf("read mount table: %v", err)
+			}
+			got := strings.Fields(strings.ReplaceAll(string(tableBytes), " ", "@"))
+			want := strings.Fields(strings.ReplaceAll(strings.Join(tc.wantTable, "\n"), " ", "@"))
+			sort.Strings(got)
+			sort.Strings(want)
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("mount table is %v, want %v\n%s", got, want, output)
 			}
 		})
 	}

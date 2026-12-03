@@ -265,8 +265,12 @@ mount_paths_again() {
 # path inside the foreign mount, so the foreign mount cannot go until its children do. YBA
 # children are unmounted first and mounted again right after, except the current mount path,
 # which mount_drives mounts from a freshly written fstab entry. A non-YBA child is not ours to
-# touch. On any failure the children are mounted again before exiting, so a rerun starts from
-# the state this run found.
+# touch.
+#
+# A busy mount does not fail the run. Provisioning stops only the DB processes, so something
+# else, such as the OTel collector's queue under the first mount path, can hold a mount open
+# on every retry. The children are mounted again and the duplicate mount is left in place: it
+# is the same filesystem, and with its fstab entry removed it is gone after the next reboot.
 unmount_stale_cloud_init_mount() {
   local device_path=$1
   local current_mount_path=$2
@@ -296,14 +300,16 @@ unmount_stale_cloud_init_mount() {
       echo "Unmounting $child so that $target can be unmounted"
       if ! umount -- "$child"; then
         mount_paths_again "${unmounted[@]}"
-        exit 1
+        echo >&2 "Leaving $device_path mounted at $target: $child is busy. Without its fstab entry the duplicate mount is gone after the next reboot."
+        continue 2
       fi
       unmounted+=("$child")
     done
     echo "Unmounting $device_path from $target, cloud-init's ephemeral mount point"
     if ! umount -- "$target"; then
       mount_paths_again "${unmounted[@]}"
-      exit 1
+      echo >&2 "Leaving $device_path mounted at $target: it is busy. Without its fstab entry the duplicate mount is gone after the next reboot."
+      continue
     fi
     for child in "${unmounted[@]}"; do
       if [[ "$child" != "$current_mount_path" ]]; then
