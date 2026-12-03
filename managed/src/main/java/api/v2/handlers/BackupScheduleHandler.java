@@ -183,8 +183,8 @@ public class BackupScheduleHandler {
 
   /**
    * Schedule names are unique per universe across all schedule types. The UUID and state are given
-   * only for a schedule this API shows; any other (not a backup, or a backup without a known
-   * backup type) would answer 404 to get.
+   * only for a schedule this API shows; any other (not a backup, or a backup without a known backup
+   * type) would answer 404 to get.
    */
   private static PlatformServiceException nameConflict(Schedule existing) {
     ObjectNode error = Json.newObject();
