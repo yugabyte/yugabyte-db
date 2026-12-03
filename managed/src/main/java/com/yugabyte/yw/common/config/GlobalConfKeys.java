@@ -1762,6 +1762,16 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
               + " DEADLINE_EXCEEDED",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> ybcClientCleanupDeadlineMs =
+      new ConfKeyInfo<>(
+          "ybc.client_settings.cleanup_deadline_ms",
+          ScopeType.GLOBAL,
+          "Wait( in milliseconds ) for YB-Controller to abort or delete a task",
+          "Wait( in milliseconds ) for YB-Controller to answer each RPC that aborts or deletes a"
+              + " task after its backup or restore subtask failed or was aborted. Unlike"
+              + " deadline_ms, these RPCs are not retried",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> ybcClientKeepAlivePingsMs =
       new ConfKeyInfo<>(
           "ybc.client_settings.keep_alive_ping_ms",

@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.backuprestore.ybc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -43,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -51,6 +53,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.client.YbcClient;
+import org.yb.ybc.BackupServiceTaskAbortResponse;
 import org.yb.ybc.BackupServiceTaskCreateRequest;
 import org.yb.ybc.BackupServiceTaskCreateResponse;
 import org.yb.ybc.BackupServiceTaskResultResponse;
@@ -65,6 +68,7 @@ import org.yb.ybc.RpcControllerStatus;
 public class YbcManagerTest extends FakeDBApplication {
 
   private static final String DSM_TASK_ID = "backup-uuid_YQL_TABLE_TYPE_foo_success_marker";
+  private static final String YBC_TASK_ID = "backup-uuid_YQL_TABLE_TYPE_foo";
   private static final String SUCCESS_MARKER_JSON = "{\"snapshot_url\":\"s3://foo/bar\"}";
 
   private CustomerConfigService mockCustomerConfigService;
@@ -445,5 +449,69 @@ public class YbcManagerTest extends FakeDBApplication {
         assertThrows(CancellationException.class, () -> downloadSuccessMarker(mockYbcClient));
     assertTrue(ce.getMessage().contains(DSM_TASK_ID));
     verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(DSM_TASK_ID), eq(mockYbcClient));
+  }
+
+  private YbcClient mockCleanupClient() {
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    when(mockYbcClientService.getNewCleanupClient(eq("127.0.0.1"), anyInt(), any()))
+        .thenReturn(mockYbcClient);
+    doNothing().when(spyYbcManager).deleteYbcBackupTask(anyString(), any(YbcClient.class));
+    return mockYbcClient;
+  }
+
+  private void stopYbcTask(boolean abort) {
+    spyYbcManager.stopYbcTask(testUniverse.getUniverseUUID(), "127.0.0.1", YBC_TASK_ID, abort);
+  }
+
+  @Test
+  public void testStopYbcTaskRunsWithInterruptCleared() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    AtomicBoolean interruptedDuringAbort = new AtomicBoolean(true);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenAnswer(
+            invocation -> {
+              interruptedDuringAbort.set(Thread.currentThread().isInterrupted());
+              return BackupServiceTaskAbortResponse.newBuilder()
+                  .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                  .build();
+            });
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.ABORT, ""));
+
+    // The parent task interrupts a subtask still running 30s after an abort.
+    Thread.currentThread().interrupt();
+    boolean interruptedAfter;
+    try {
+      stopYbcTask(true);
+    } finally {
+      interruptedAfter = Thread.interrupted();
+    }
+
+    assertFalse(interruptedDuringAbort.get());
+    assertTrue(interruptedAfter);
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+    verify(mockYbcClientService, times(1)).closeClient(mockYbcClient);
+  }
+
+  @Test
+  public void testStopYbcTaskDeletesWhenAbortGetsNoResponse() {
+    YbcClient mockYbcClient = mockCleanupClient();
+    // YbcClient returns null when the RPC fails, e.g. on DEADLINE_EXCEEDED.
+    when(mockYbcClient.backupServiceTaskAbort(any())).thenReturn(null);
+
+    stopYbcTask(true);
+
+    verify(mockYbcClient, never()).backupServiceTaskResult(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskWithoutAbortOnlyDeletes() {
+    YbcClient mockYbcClient = mockCleanupClient();
+
+    stopYbcTask(false);
+
+    verify(mockYbcClient, never()).backupServiceTaskAbort(any());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
   }
 }

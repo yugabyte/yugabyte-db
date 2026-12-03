@@ -2,8 +2,6 @@
 
 package com.yugabyte.yw.common.backuprestore.ybc;
 
-import static play.mvc.Http.Status.BAD_REQUEST;
-
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
@@ -17,7 +15,6 @@ import com.yugabyte.yw.common.FileHelperService;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.NFSUtil;
 import com.yugabyte.yw.common.NodeManager;
-import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.RetryTaskUntilCondition;
 import com.yugabyte.yw.common.StorageUtilFactory;
@@ -46,7 +43,6 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
-import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.configs.CustomerConfig;
@@ -65,7 +61,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
@@ -599,80 +594,72 @@ public class YbcManager {
     return true;
   }
 
-  public void abortBackupTask(
-      UUID customerUUID, UUID backupUUID, String taskID, YbcClient ybcClient) {
-    Backup backup = Backup.getOrBadRequest(customerUUID, backupUUID);
+  /**
+   * Stops a YB-Controller task after its backup or restore subtask failed or was aborted: aborts it
+   * if abort is set, then deletes it. Best effort: logs failures and never throws.
+   *
+   * <p>The parent task interrupts a subtask still running 30s after an abort, and gRPC cancels a
+   * call made on an interrupted thread before it reaches YB-Controller. So the RPCs run with the
+   * interrupt flag cleared, which is restored afterwards. They use a cleanup client because with
+   * the flag cleared nothing else bounds them.
+   */
+  public void stopYbcTask(UUID universeUUID, String nodeIp, String taskID, boolean abort) {
+    if (StringUtils.isBlank(taskID)) {
+      return;
+    }
+    if (StringUtils.isBlank(nodeIp)) {
+      LOG.error("Cannot stop task {} on YB-Controller: its node is not known.", taskID);
+      return;
+    }
+    LOG.info("{} task {} on YB-Controller {}.", abort ? "Aborting" : "Deleting", taskID, nodeIp);
+    boolean interrupted = Thread.interrupted();
+    YbcClient ybcClient = null;
     try {
-      BackupServiceTaskAbortRequest abortTaskRequest =
-          BackupServiceTaskAbortRequest.newBuilder().setTaskId(taskID).build();
-      BackupServiceTaskAbortResponse abortTaskResponse =
-          ybcClient.backupServiceTaskAbort(abortTaskRequest);
-      if (!abortTaskResponse.getStatus().getCode().equals(ControllerStatus.OK)) {
-        LOG.error(
-            "Aborting backup {} task errored out with {}.",
-            backup.getBackupUUID(),
-            abortTaskResponse.getStatus().getErrorMessage());
-        return;
+      Universe universe = Universe.getOrBadRequest(universeUUID);
+      ybcClient =
+          ybcClientService.getNewCleanupClient(
+              nodeIp,
+              universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort,
+              universe);
+      if (abort) {
+        abortYbcTask(taskID, ybcClient);
       }
-      BackupServiceTaskResultRequest taskResultRequest =
-          BackupServiceTaskResultRequest.newBuilder().setTaskId(taskID).build();
-      BackupServiceTaskResultResponse taskResultResponse =
-          ybcClient.backupServiceTaskResult(taskResultRequest);
-      if (!taskResultResponse.getTaskStatus().equals(ControllerStatus.ABORT)) {
-        LOG.error(
-            "Aborting backup {} task errored out and is in {} state.",
-            backup.getBackupUUID(),
-            taskResultResponse.getTaskStatus());
-        return;
-      } else {
-        LOG.info(
-            "Backup {} task is successfully aborted on Yb-controller.", backup.getBackupUUID());
-        deleteYbcBackupTask(taskID, ybcClient);
-      }
+      deleteYbcBackupTask(taskID, ybcClient);
     } catch (Exception e) {
-      LOG.error(
-          "Backup {} task abort failed with error: {}.", backup.getBackupUUID(), e.getMessage());
+      LOG.error("Stopping task {} on YB-Controller {} failed.", taskID, nodeIp, e);
+    } finally {
+      ybcClientService.closeClient(ybcClient);
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 
-  public void abortRestoreTask(
-      UUID customerUUID, UUID restoreUUID, String taskID, YbcClient ybcClient) {
-    Optional<Restore> optionalRestore = Restore.fetchRestore(restoreUUID);
-    if (!optionalRestore.isPresent()) {
-      throw new PlatformServiceException(
-          BAD_REQUEST, String.format("Invalid restore UUID: %s", restoreUUID));
+  private void abortYbcTask(String taskID, YbcClient ybcClient) {
+    BackupServiceTaskAbortResponse abortTaskResponse =
+        ybcClient.backupServiceTaskAbort(
+            BackupServiceTaskAbortRequest.newBuilder().setTaskId(taskID).build());
+    if (abortTaskResponse == null) {
+      LOG.error("Aborting task {} got no response from YB-Controller.", taskID);
+      return;
     }
-    Restore restore = optionalRestore.get();
-    try {
-      BackupServiceTaskAbortRequest abortTaskRequest =
-          BackupServiceTaskAbortRequest.newBuilder().setTaskId(taskID).build();
-      BackupServiceTaskAbortResponse abortTaskResponse =
-          ybcClient.backupServiceTaskAbort(abortTaskRequest);
-      if (!abortTaskResponse.getStatus().getCode().equals(ControllerStatus.OK)) {
-        LOG.error(
-            "Aborting restore {} task errored out with {}.",
-            restore.getRestoreUUID(),
-            abortTaskResponse.getStatus().getErrorMessage());
-        return;
-      }
-      BackupServiceTaskResultRequest taskResultRequest =
-          BackupServiceTaskResultRequest.newBuilder().setTaskId(taskID).build();
-      BackupServiceTaskResultResponse taskResultResponse =
-          ybcClient.backupServiceTaskResult(taskResultRequest);
-      if (!taskResultResponse.getTaskStatus().equals(ControllerStatus.ABORT)) {
-        LOG.error(
-            "Aborting restore {} task errored out and is in {} state.",
-            restore.getRestoreUUID(),
-            taskResultResponse.getTaskStatus());
-        return;
-      } else {
-        LOG.info(
-            "Restore {} task is successfully aborted on Yb-controller.", restore.getRestoreUUID());
-        deleteYbcBackupTask(taskID, ybcClient);
-      }
-    } catch (Exception e) {
+    if (!abortTaskResponse.getStatus().getCode().equals(ControllerStatus.OK)) {
       LOG.error(
-          "Restore {} task abort failed with error: {}.", restore.getRestoreUUID(), e.getMessage());
+          "Aborting task {} errored out with {}.",
+          taskID,
+          abortTaskResponse.getStatus().getErrorMessage());
+      return;
+    }
+    BackupServiceTaskResultResponse taskResultResponse =
+        ybcClient.backupServiceTaskResult(
+            BackupServiceTaskResultRequest.newBuilder().setTaskId(taskID).build());
+    ControllerStatus taskStatus =
+        taskResultResponse == null ? null : taskResultResponse.getTaskStatus();
+    if (ControllerStatus.ABORT.equals(taskStatus)) {
+      LOG.info("Task {} is aborted on YB-Controller.", taskID);
+    } else {
+      LOG.warn(
+          "Task {} is in {} state after YB-Controller accepted its abort.", taskID, taskStatus);
     }
   }
 
@@ -682,6 +669,10 @@ public class YbcManager {
           BackupServiceTaskResultRequest.newBuilder().setTaskId(taskID).build();
       BackupServiceTaskResultResponse taskResultResponse =
           ybcClient.backupServiceTaskResult(taskResultRequest);
+      if (taskResultResponse == null) {
+        LOG.error("Deleting task {} failed: no response from YB-Controller.", taskID);
+        return;
+      }
       if (taskResultResponse.getTaskStatus().equals(ControllerStatus.NOT_FOUND)) {
         return;
       }
@@ -691,11 +682,16 @@ public class YbcManager {
       int numRetries = 0;
       while (numRetries < MAX_SHORT_RETRIES) {
         taskDeleteResponse = ybcClient.backupServiceTaskDelete(taskDeleteRequest);
-        if (!taskDeleteResponse.getStatus().getCode().equals(ControllerStatus.IN_PROGRESS)) {
+        if (taskDeleteResponse == null
+            || !taskDeleteResponse.getStatus().getCode().equals(ControllerStatus.IN_PROGRESS)) {
           break;
         }
         Thread.sleep(WAIT_EACH_ATTEMPT_MS);
         numRetries++;
+      }
+      if (taskDeleteResponse == null) {
+        LOG.error("Deleting task {} failed: no response from YB-Controller.", taskID);
+        return;
       }
       if (!taskDeleteResponse.getStatus().getCode().equals(ControllerStatus.OK)) {
         LOG.error(
