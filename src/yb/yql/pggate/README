@@ -49,8 +49,9 @@ statement (#10142).
 
 So with ysql_yb_enable_command_id_infra, YSQL also identifies statements the way PostgreSQL does,
 by command id. Each write records a PG command id in its intents: a ModifyTable node's writes record
-its es_output_cid, and other writes the current command id. Each executor read sends its snapshot's
-command id (PgsqlReadRequestPB::read_command_id). An intent of the reading transaction that records
+its es_output_cid, and other writes the current command id. Each executor read and each catalog scan
+sends its snapshot's command id (PgsqlReadRequestPB::read_command_id), and a catalog scan without a
+snapshot the current command id. An intent of the reading transaction that records
 a command id is then visible exactly when that id is lower than the read's, regardless of the
 in_txn_limit, which only applies to intents written without a command id and to reads that send
 none. Unique index checks and the reads of the YB foreign key reference cache send no command id,

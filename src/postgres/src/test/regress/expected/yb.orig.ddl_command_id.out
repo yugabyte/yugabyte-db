@@ -4,7 +4,8 @@
 -- middle of the DDL.  yb_test_invalidate_caches_after_catalog_delete rebuilds
 -- them after each catalog row delete, before the row's index entries are
 -- deleted, as a full cache refresh reached from AcceptInvalidationMessages
--- would.
+-- would.  It simulates only the PG cache rebuild, not the pggate table cache
+-- drop.
 --
 CREATE TABLE cid_ddl (k int PRIMARY KEY, c int DEFAULT 0, d int DEFAULT 1,
   e int DEFAULT 2);

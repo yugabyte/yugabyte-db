@@ -2858,8 +2858,8 @@ static struct config_bool ConfigureNamesBool[] =
 		{"yb_test_invalidate_caches_after_catalog_delete", PGC_SUSET, DEVELOPER_OPTIONS,
 			gettext_noop("Invalidates all system caches after each catalog row "
 						 "delete, before its index entries are deleted."),
-			gettext_noop("Used for testing a full catalog cache refresh in the "
-						 "middle of a DDL."),
+			gettext_noop("Used for testing the PG cache rebuild of a full "
+						 "catalog cache refresh in the middle of a DDL."),
 			GUC_NOT_IN_SAMPLE
 		},
 		&yb_test_invalidate_caches_after_catalog_delete,
