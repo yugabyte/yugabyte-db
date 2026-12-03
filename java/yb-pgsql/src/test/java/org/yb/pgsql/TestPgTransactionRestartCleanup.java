@@ -27,14 +27,14 @@ import org.yb.YBTestRunner;
 
 /**
  * Tests to validate how a query-layer transaction restart treats protocol portals that pgjdbc
- * leaves open in a pipeline. The other restart cases are in the yb.orig.txn_restart_cleanup
+ * leaves open in a pipeline. The other restart cases are in the yb.orig.transaction_restart_cleanup
  * regress test; psql cannot create these named portals.
  *
  * The statement under test calls a function that raises a retryable error on its first call only,
  * counted with a sequence, so it needs at most one transaction restart.
  */
 @RunWith(value = YBTestRunner.class)
-public class TestPgTxnRestartCleanup extends BasePgSQLTest {
+public class TestPgTransactionRestartCleanup extends BasePgSQLTest {
   private static final String PORTAL_REFUSAL =
       "a portal or cursor opened by an earlier statement would not survive the transaction restart";
 

@@ -21,11 +21,10 @@ import org.yb.YBTestRunner;
  * Runs the query-layer retry regress tests.
  */
 @RunWith(value=YBTestRunner.class)
-public class TestPgRegressTxnRestart extends BasePgRegressTest {
+public class TestPgRegressTransactionRestart extends BasePgRegressTest {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flags = super.getTServerFlags();
-    // The default differs between release and debug builds; the tests need READ COMMITTED.
     flags.put("yb_enable_read_committed_isolation", "true");
     return flags;
   }
@@ -37,6 +36,6 @@ public class TestPgRegressTxnRestart extends BasePgRegressTest {
 
   @Test
   public void schedule() throws Exception {
-    runPgRegressTest("yb_txn_restart_schedule");
+    runPgRegressTest("yb_transaction_restart_schedule");
   }
 }

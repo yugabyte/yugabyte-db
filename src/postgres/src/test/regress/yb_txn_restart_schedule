@@ -1,7 +1,0 @@
-# src/test/regress/yb_txn_restart_schedule
-#
-####################################################################################################
-# Query-layer retries: state a transaction restart or a statement retry must clean up or keep.
-# Runs with READ COMMITTED enabled, so that isolation level gets statement retries.
-####################################################################################################
-test: yb.orig.txn_restart_cleanup
