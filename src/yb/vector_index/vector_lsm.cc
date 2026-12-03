@@ -502,9 +502,9 @@ class VectorLSMInsertTask :
 
   uint64_t epoch() const { return epoch_; }
 
-  void set_waited_for_free_tasks(bool value) { waited_for_free_tasks_ = value; }
+  void set_waited_for_free_tasks(WaitForFreeTasks value) { waited_for_free_tasks_ = value; }
 
-  bool waited_for_free_tasks() const { return waited_for_free_tasks_; }
+  WaitForFreeTasks waited_for_free_tasks() const { return waited_for_free_tasks_; }
 
   // Returns the memory the entry takes while queued.
   int64_t Add(VectorIndexEntry<Vector>&& entry) {
@@ -591,7 +591,7 @@ class VectorLSMInsertTask :
   InsertCallback insert_callback_;
   std::vector<VectorIndexEntry<Vector>> entries_;
   uint64_t epoch_ = 0;
-  bool waited_for_free_tasks_ = false;
+  WaitForFreeTasks waited_for_free_tasks_ = WaitForFreeTasks::kFalse;
   int64_t queued_bytes_ = 0;
   ScopedTrackedConsumption consumption_;
 };
@@ -772,7 +772,7 @@ class VectorLSMInsertRegistry : public VectorLSMInsertRegistryBase<Vector, Dista
   // vector_index_max_insert_tasks. Inserts of applied writes run under the Raft lock of the
   // tablet, so they do not wait, and are not counted against that limit. The tablet leader
   // bounds them instead, see VectorLSM::InsertTasksSoftLimitReached.
-  Result<InsertTaskList> AllocateTasks(size_t num_tasks, bool wait_for_free_tasks)
+  Result<InsertTaskList> AllocateTasks(size_t num_tasks, WaitForFreeTasks wait_for_free_tasks)
       EXCLUDES(mutex_) {
     UniqueLock lock(mutex_);
     while (wait_for_free_tasks && waiting_inserts_tasks_ &&
@@ -1795,8 +1795,9 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
   if (num_tasks) {
     tasks = VERIFY_RESULT(insert_registry_->AllocateTasks(
         num_tasks,
-        context.wait_for_free_tasks ||
-            inserts_wait_for_free_tasks_.load(std::memory_order_acquire)));
+        WaitForFreeTasks(
+            context.wait_for_free_tasks ||
+            inserts_wait_for_free_tasks_.load(std::memory_order_acquire))));
     DCHECK_EQ(num_tasks, tasks.size());
   }
   auto release_tasks = CancelableScopeExit([this, &tasks] {
@@ -2863,8 +2864,8 @@ bool VectorLSM<Vector, DistanceResult>::InsertTasksSoftLimitReached() const {
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-void VectorLSM<Vector, DistanceResult>::SetInsertsWaitForFreeTasks(bool value) {
-  inserts_wait_for_free_tasks_.store(value, std::memory_order_release);
+void VectorLSM<Vector, DistanceResult>::SetInsertsWaitForFreeTasks(WaitForFreeTasks value) {
+  inserts_wait_for_free_tasks_.store(value.get(), std::memory_order_release);
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>

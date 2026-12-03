@@ -71,7 +71,8 @@ class DocVectorIndexTest : public YBTest {
         /* split_generation= */ 0, qlexpr::IndexInfo(index_info_pb, HybridTime::kInvalid),
         std::make_unique<StubVectorIndexContext>(), /* block_cache= */ nullptr,
         /* mem_tracker= */ nullptr,
-        METRIC_ENTITY_table.Instantiate(&metric_registry_, "test"));
+        METRIC_ENTITY_table.Instantiate(&metric_registry_, "test"),
+        /* insert_queue_mem_tracker= */ nullptr);
   }
 
   MetricRegistry metric_registry_;

@@ -787,7 +787,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return lsm_.InsertTasksSoftLimitReached();
   }
 
-  void SetInsertsWaitForFreeTasks(bool value) override {
+  void SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks value) override {
     lsm_.SetInsertsWaitForFreeTasks(value);
   }
 

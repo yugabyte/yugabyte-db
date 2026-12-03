@@ -84,7 +84,7 @@ struct VectorLSMInsertContext {
   std::span<const VectorLSMDeletion> deletions = {};
   // Whether to wait while vector_index_max_insert_tasks are taken by other inserts that wait. An
   // applied write must not wait: it runs under the Raft lock of the tablet.
-  bool wait_for_free_tasks = false;
+  WaitForFreeTasks wait_for_free_tasks = WaitForFreeTasks::kFalse;
 };
 
 template<IndexableVectorType Vector,
@@ -252,7 +252,7 @@ class VectorLSM {
   // Makes every insert wait for free insert tasks, as if
   // VectorLSMInsertContext::wait_for_free_tasks were set. For tablet bootstrap, whose replayed
   // writes do not run under the Raft lock.
-  void SetInsertsWaitForFreeTasks(bool value);
+  void SetInsertsWaitForFreeTasks(WaitForFreeTasks value);
 
   size_t NumImmutableChunks() const EXCLUDES(mutex_);
   size_t NumSavedImmutableChunks() const EXCLUDES(mutex_);

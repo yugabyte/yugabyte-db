@@ -565,7 +565,7 @@ Status TabletVectorIndexes::DoCreateIndex(
       block_cache_, MemTracker::FindOrCreateTracker(-1, index_table.table_id, mem_tracker_),
       vector_index_metric_entity, insert_queue_mem_tracker_));
   vector_index->SetDeactivatedHybridTime(index_table.vector_index_deactivated_ht);
-  vector_index->SetInsertsWaitForFreeTasks(!bootstrap_done_);
+  vector_index->SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks(!bootstrap_done_));
 
   // Backfilling before the indexed table's reverse mapping repair would put vectors without a
   // reverse mapping entry into the index, which compaction then drops; the repair launches it. Read
@@ -738,7 +738,7 @@ class VectorIndexBackfillHelper : public VectorIndexBackfillContext {
       .frontiers = &frontiers,
       .chunk_size = chunk_size_,
       .reservation_mode = rocksdb::Cache::ReservationMode::kAlways,
-      .wait_for_free_tasks = true,
+      .wait_for_free_tasks = vector_index::WaitForFreeTasks::kTrue,
     };
     auto num_entries = entries().size();
     TEST_SYNC_POINT_CALLBACK("VectorIndexBackfillHelper::Flush:NumEntries", &num_entries);
@@ -1351,7 +1351,7 @@ void TabletVectorIndexes::FinishBootstrap() {
   std::lock_guard lock(vector_indexes_mutex_);
   bootstrap_done_ = true;
   for (const auto& [_, index] : vector_indexes_map_) {
-    index->SetInsertsWaitForFreeTasks(false);
+    index->SetInsertsWaitForFreeTasks(vector_index::WaitForFreeTasks::kFalse);
   }
 }
 
