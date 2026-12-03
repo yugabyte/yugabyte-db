@@ -489,6 +489,7 @@ static inline int od_router_gc_cb(od_route_t *route, void **argv)
 {
 	od_route_pool_t *pool = argv[0];
 	od_instance_t *instance = argv[1];
+	od_router_t *router = argv[2];
 	int index = route->id.yb_stats_index;
 	od_route_lock(route);
 
@@ -535,7 +536,7 @@ clean:
 	od_rules_unref(route->rule);
 	od_route_unlock(route);
 
-	yb_conn_limit_entries_unref(argv[2], &route->yb_role_conn_limit,
+	yb_conn_limit_entries_unref(router, &route->yb_role_conn_limit,
 				    &route->yb_db_conn_limit);
 
 	/* free route object */

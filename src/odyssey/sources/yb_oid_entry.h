@@ -50,6 +50,10 @@ typedef struct yb_conn_limit_entry {
 	char kind;
 	uint32_t oid;
 	int connlimit;
+	/*
+	 * Only stored for roles, needed since limits aren't applied to
+	 * superusers.
+	 */
 	bool superuser;
 	int refs;
 	od_list_t link;
