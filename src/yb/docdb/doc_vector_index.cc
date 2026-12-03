@@ -269,9 +269,11 @@ Result<vector_index::VectorLSMInsertEntry<Vector>> ConvertEntry(
     if (FLAGS_TEST_vector_index_corrupt_inserted_payloads) {
       // Sorts after every key of the row.
       dockv::KeyBytes ybctid(entry.ybctid.AsSlice(), dockv::KeyEntryTypeAsChar::kMaxByte);
-      payload = dockv::DocVectorIndexPayload(ybctid.AsSlice(), tenant_prefix_size);
+      payload = dockv::DocVectorIndexPayload(
+          ybctid.AsSlice(), tenant_prefix_size, entry.write_time);
     } else {
-      payload = dockv::DocVectorIndexPayload(entry.ybctid.AsSlice(), tenant_prefix_size);
+      payload = dockv::DocVectorIndexPayload(
+          entry.ybctid.AsSlice(), tenant_prefix_size, entry.write_time);
     }
   }
   return vector_index::VectorLSMInsertEntry<Vector> {

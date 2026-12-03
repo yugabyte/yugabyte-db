@@ -68,6 +68,11 @@ struct DocVectorIndexInsertEntry {
   // the chunk when the index stores payloads, so search can resolve rows without reading the
   // reverse mapping, see DocVectorIndex::StoresPayload.
   KeyBuffer ybctid;
+
+  // Hybrid time at or after which the row is visible, and the write id that orders the writes of a
+  // batch at it. Goes into the payload with the ybctid, so a search can tell whether the vector is
+  // visible at its read time.
+  DocHybridTime write_time;
 };
 
 struct DocVectorIndexSearchResultEntry {
