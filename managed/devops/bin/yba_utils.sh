@@ -103,7 +103,7 @@ create_application_logs_bundle() {
 
   if [ -z "$application_logs_regex" ]
   then
-    application_logs_regex='application-log-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.gz)?'
+    application_logs_regex='application-log-[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?(\.gz)?'
   fi
   if [ -z "$application_logs_sdf" ]
   then

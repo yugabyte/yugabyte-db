@@ -147,13 +147,14 @@ for f in application.log application-log-2026-01-10.0.gz application-log-2026-01
 done
 
 rolled_selection() {
-  local tz=$1 start=$2 out="$TMP_ROOT/out/rolled-${1//\//-}.tar.gz"
+  local tz=$1 start=$2 regex=${3-$APP_LOGS_REGEX} out="$TMP_ROOT/out/rolled-${1//\//-}.tar.gz"
+  rm -f "$out"
   TZ="$tz" bash "$YBA_UTILS" create_application_logs_bundle \
     --log_dir "$ROLLED_LOG_DIR" \
     --start_date "$start" \
     --end_date "2026-01-16T12:00:00Z" \
     --local_tar_path "$out" \
-    --application_logs_regex "$APP_LOGS_REGEX" \
+    --application_logs_regex "$regex" \
     --application_logs_sdf "$APP_LOGS_SDF" > /dev/null 2>&1
   tar -tzf "$out" | grep -v '/$' | sed 's|.*/||' | LC_ALL=C sort | tr '\n' ' '
 }
@@ -165,6 +166,10 @@ check "rolled archives: the window's archives and the newest before it" \
 check "rolled archives: the window is read in the host's local dates" \
   "$(rolled_selection Etc/GMT-5 2026-01-14T20:00:00Z)" \
   "application-log-2026-01-14.gz application-log-2026-01-15.0.gz "
+# With no regex the script's own default applies; it must match reference.conf's.
+check "rolled archives: the script's default regex takes indexed names" \
+  "$(rolled_selection UTC 2026-01-14T06:00:00Z "")" \
+  "application-log-2026-01-13.1.gz application-log-2026-01-14.gz application-log-2026-01-15.0.gz "
 
 # v1 keeps the live log when the window ends at or after the host's local midnight.
 utc_midnight=$(date -u -d "$(date -u +%F)" +%s)

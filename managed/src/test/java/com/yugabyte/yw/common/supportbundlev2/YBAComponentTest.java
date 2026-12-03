@@ -209,7 +209,7 @@ public class YBAComponentTest extends FakeDBApplication {
 
   @Test
   public void testApplicationLogsFlagsCarryYbasValuesOnce() throws Exception {
-    // The CLI sends the three flags with empty values; a direct API caller may omit them.
+    // One spec carries the three flags for YBA to overwrite; the other leaves them out.
     List<List<String>> specParams =
         List.of(
             List.of(
