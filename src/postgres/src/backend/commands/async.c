@@ -859,7 +859,7 @@ static void ClearPendingActionsAndNotifies(void);
 static void ybInsertPendingNotifiesToTable(void);
 
 /* YB: helper functions for LISTEN/UNLISTEN */
-static void ybRemoveStaleListenerEntries(void);
+static void ybPurgeStaleChannelEntries(void);
 static void ybCreateNotifsReplicationSlot(void);
 static void ybStartNotifsPollerBgWorker(void);
 static void ybCleanupListenState(void);
@@ -1722,7 +1722,7 @@ BecomeRegisteredListener(void)
 		elog(DEBUG1, "BecomeRegisteredListener(%d)", MyProcPid);
 
 	if (IsYugaByteEnabled())
-		ybRemoveStaleListenerEntries();
+		ybPurgeStaleChannelEntries();
 
 	/*
 	 * Before registering, make sure we will unlisten before dying. (Note:
@@ -2349,7 +2349,7 @@ YbCleanupListenStateForProc(PGPROC *proc)
 	/*
 	 * NOTE: The postmaster cannot attach to DSA, so the proc's
 	 * globalChannelTable entries stay. Flag the slot for
-	 * ybRemoveStaleListenerEntries().
+	 * ybPurgeStaleChannelEntries().
 	 */
 	QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(procNumber) = true;
 
@@ -4751,8 +4751,9 @@ ybOnListenCommit(const char *channel)
 /*
  * Remove the globalChannelTable entries a killed listener left for
  * MyProcNumber. The postmaster cannot attach to DSA, so it only flags the
- * slot; the slot's next listener purges here, else it inherits the
- * committed entries and skips ybOnListenCommit() for those channels.
+ * slot; the slot's next listener purges here. That frees the entries and
+ * stops SignalBackends() from waking this backend for the dead listener's
+ * channels.
  *
  * If the slot's later backends never LISTEN, the entries stay until restart.
  * That is harmless: SignalBackends() skips them, and a slot holds at most
@@ -4761,17 +4762,16 @@ ybOnListenCommit(const char *channel)
  * Derived from CleanupListenersOnExit(), but covers every database.
  */
 static void
-ybRemoveStaleListenerEntries(void)
+ybPurgeStaleChannelEntries(void)
 {
 	dshash_seq_status status;
 	GlobalChannelEntry *entry;
-	bool		needsPurge;
 
-	/* A backend may read and update its own slot under a shared lock. */
-	LWLockAcquire(NotifyQueueLock, LW_SHARED);
-	needsPurge = QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber);
-	LWLockRelease(NotifyQueueLock);
-	if (!needsPurge)
+	/*
+	 * No lock for the read: only the postmaster, before it frees the PGPROC,
+	 * and this backend write the flag.
+	 */
+	if (!QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber))
 		return;
 
 	dshash_seq_init(&status, globalChannelTable, true);
