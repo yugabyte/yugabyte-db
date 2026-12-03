@@ -11,3 +11,4 @@ test: yb.orig.triggers
 test: yb.orig.transition_tables
 test: yb.port.event_trigger
 test: yb.orig.event_trigger
+test: yb.orig.event_trigger_login
