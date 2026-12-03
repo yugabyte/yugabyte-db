@@ -10509,16 +10509,22 @@ YbRemoveUnsetGucPlaceholders(void)
 		struct config_generic *gconf = guc_variables[i];
 		struct config_string *conf;
 
+		/*
+		 * A fresh backend has a placeholder only when postgresql.conf or
+		 * ALTER ROLE/DATABASE ... SET gives it a value.
+		 */
 		if (!(gconf->flags & GUC_CUSTOM_PLACEHOLDER) ||
-			gconf->source != PGC_S_DEFAULT ||
-			gconf->reset_source != PGC_S_DEFAULT ||
-			gconf->stack != NULL ||
-			gconf->ysql_conn_mgr_saved_default != NULL ||
-			(gconf->status & GUC_NEEDS_REPORT))
+			gconf->reset_source != PGC_S_DEFAULT)
 		{
 			guc_variables[num_kept++] = gconf;
 			continue;
 		}
+
+		/* The reset has committed, and its reports have been sent */
+		Assert(gconf->source == PGC_S_DEFAULT);
+		Assert(gconf->stack == NULL);
+		Assert(gconf->ysql_conn_mgr_saved_default == NULL);
+		Assert(!(gconf->status & GUC_NEEDS_REPORT));
 
 		conf = (struct config_string *) gconf;
 		set_string_field(conf, conf->variable, NULL);
