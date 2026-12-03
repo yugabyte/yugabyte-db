@@ -1116,7 +1116,7 @@ TEST_P(VectorLSMTest, NormalizeCosineVectors) {
   auto open = [&](FloatVectorLSM& lsm, std::optional<NormalizeVectors> normalize) {
     normalize_vectors_ = normalize;
     return OpenVectorLSM(
-        lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kCosine, {}, storage_dir);
+        lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kCosine, storage_dir);
   };
   // Opens the LSM, inserts the next part of the vectors, flushes them and returns the number of
   // marked chunks, see VectorLSMChunkPB::vectors_normalized.
