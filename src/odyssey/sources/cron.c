@@ -274,6 +274,7 @@ static inline void od_cron_stat(od_cron_t *cron)
 #endif
 		       stat_cb, argv);
 
+	/* YB */
 	if (instance->yb_stats != NULL)
 		yb_conn_limit_entries_stat(router, instance);
 

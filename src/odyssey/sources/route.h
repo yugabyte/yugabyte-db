@@ -76,6 +76,7 @@ static inline void od_route_init(od_route_t *route, bool extra_route_logging)
 	od_list_init(&route->link);
 	route->wait_bus = NULL;
 	pthread_mutex_init(&route->lock, NULL);
+	/* YB */
 	route->yb_role_conn_limit = NULL;
 	route->yb_db_conn_limit = NULL;
 }

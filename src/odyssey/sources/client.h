@@ -214,6 +214,7 @@ static inline void od_client_init(od_client_t *client)
 	client->yb_client_cert_der_len = 0;
 	client->yb_ycm_client_addr[0] = '\0';
 	client->yb_ycm_client_port[0] = '\0';
+	/* YB */
 	client->yb_role_conn_limit.connlimit = YB_CONN_LIMIT_UNKNOWN;
 	client->yb_db_conn_limit.connlimit = YB_CONN_LIMIT_UNKNOWN;
 }
