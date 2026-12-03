@@ -71,16 +71,26 @@ JsonDocument::~JsonDocument() = default;
 JsonDocument::JsonDocument(JsonDocument&&) noexcept = default;
 JsonDocument& JsonDocument::operator=(JsonDocument&&) noexcept = default;
 
-Result<JsonValue> JsonDocument::Parse(std::string_view json) {
-  impl_->doc.Parse(json.data(), json.size());
+Result<JsonValue> JsonDocument::Parse(const char* json) {
+  impl_->doc.Parse(json);
   impl_->parsed = !impl_->doc.HasParseError();
   SCHECK_FORMAT(impl_->parsed, InvalidArgument,
                 "JSON parse error: $0", rapidjson::GetParseError_En(impl_->doc.GetParseError()));
   return Root();
 }
 
-JsonValue JsonDocument::Root() const {
-  return impl_->parsed ? JsonValue(AsValueImpl(&impl_->doc), {}) : JsonValue();
+Result<JsonValue> JsonDocument::Parse(std::string_view json) {
+  // Expect null-terminated buffer.  This works for string literals and std::string::c_str().
+  DCHECK_EQ(json.data()[json.size()], '\0');
+  return Parse(json.data());
+}
+
+// Root accessor
+JsonValue JsonDocument::Root() {
+  if (!impl_->parsed) {
+    return JsonValue();
+  }
+  return JsonValue(AsValueImpl(static_cast<const rapidjson::Value*>(&impl_->doc)), "");
 }
 
 namespace {

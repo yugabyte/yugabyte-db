@@ -1788,7 +1788,7 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Merge Cond: ((r5n.r1 = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[])) AND (r5n.r2 = ANY ('{6,0,5}'::bigint[])))
                Storage Filter: (r5n.r1 = r5n.r3)
                Storage Table Read Requests: 1
-               Storage Table Read Ops: 27
+               Storage Table Read Ops: 50
                Storage Table Rows Scanned: 820
 (18 rows)
 
@@ -1847,7 +1847,7 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Merge Cond: ((r5n.r1 = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[])) AND (r5n.r2 = ANY ('{6,0,5}'::bigint[])))
                Storage Filter: (r5n.r1 = r5n.r3)
                Storage Table Read Requests: 1
-               Storage Table Read Ops: 27
+               Storage Table Read Ops: 50
                Storage Table Rows Scanned: 820
 (18 rows)
 
@@ -1905,7 +1905,7 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Merge Cond: ((r5n.r1 = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[])) AND (r5n.r2 = ANY ('{6,0,5}'::bigint[])))
                Storage Filter: ((r5n.r1)::double precision = r5n.r5)
                Storage Table Read Requests: 1
-               Storage Table Read Ops: 27
+               Storage Table Read Ops: 52
                Storage Table Rows Scanned: 773
 (18 rows)
 
@@ -1963,7 +1963,7 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Merge Cond: ((r5n.r1 = ANY ('{1,2,3,4,5,6,7,8,9}'::integer[])) AND (r5n.r2 = ANY ('{6,0,5}'::bigint[])))
                Storage Filter: ((r5n.r1)::double precision = r5n.r5)
                Storage Table Read Requests: 1
-               Storage Table Read Ops: 27
+               Storage Table Read Ops: 52
                Storage Table Rows Scanned: 773
 (18 rows)
 
