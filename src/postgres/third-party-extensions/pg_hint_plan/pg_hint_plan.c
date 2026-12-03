@@ -428,8 +428,6 @@ struct HintState
 	bool			ybAnyHintFailed;	/* was any problem found with hinting? */
 	/* all valid hint aliases */
 	List   		   *ybAllAliasNamesInScope;
-	/* yb_parallel_setup_cost_per_relation */
-	double			ybInitParaSetupCostPerRelation;
 };
 
 /*
@@ -1358,7 +1356,6 @@ HintStateCreate(void)
 	hstate->parallel_hints = NULL;
 	hstate->ybAnyHintFailed = false;
 	hstate->ybAllAliasNamesInScope = NIL;
-	hstate->ybInitParaSetupCostPerRelation = 0;
 
 	return hstate;
 }
@@ -3576,9 +3573,6 @@ setup_parallel_plan_enforcement(ParallelHint *hint, HintState *state)
 								state->context);
 		set_config_int32_option("min_parallel_index_scan_size", 0,
 								state->context);
-		/* YB: the charge for the workers' catalog data is a setup cost too. */
-		set_config_double_option("yb_parallel_setup_cost_per_relation", 0.0,
-								 state->context);
 	}
 	else
 	{
@@ -3592,10 +3586,6 @@ setup_parallel_plan_enforcement(ParallelHint *hint, HintState *state)
 		set_config_int32_option("min_parallel_index_scan_size",
 								state->init_min_para_indexscan_size,
 								state->context);
-		/* YB */
-		set_config_double_option("yb_parallel_setup_cost_per_relation",
-								 state->ybInitParaSetupCostPerRelation,
-								 state->context);
 	}
 }
 
@@ -4112,8 +4102,6 @@ pg_hint_plan_planner(Query *parse, const char *query_string, int cursorOptions, 
 			min_parallel_index_scan_size;
 		current_hint_state->init_paratup_cost = parallel_tuple_cost;
 		current_hint_state->init_parasetup_cost = parallel_setup_cost;
-		current_hint_state->ybInitParaSetupCostPerRelation =
-			yb_parallel_setup_cost_per_relation;
 
 		/*
 		 * max_parallel_workers_per_gather should be non-zero here if Workers
