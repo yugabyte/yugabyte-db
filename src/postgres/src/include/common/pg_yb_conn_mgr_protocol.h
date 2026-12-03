@@ -101,11 +101,16 @@ typedef enum YbParseType
 #define YB_SERVER_CERT_HASH_MAX_LEN 64
 
 /*
- * YB: Types of the 'O' packet that carry a connection limit. After the type
- * byte: the OID (int32), the limit (int32), rolsuper (int8, 0 for a
- * database) and the name (string).
+ * YB: Values of the type byte of the 'O' packet. The OID types are followed
+ * by the OID (int32). The limit types are followed by the OID (int32), the
+ * limit (int32), rolsuper (int8, 0 for a database) and the name (string).
  */
-#define YB_OID_PKT_ROLE_LIMIT 'U'
-#define YB_OID_PKT_DB_LIMIT 'D'
+typedef enum YbOidPktType
+{
+	YB_OID_PKT_DB_OID = 'd',
+	YB_OID_PKT_ROLE_OID = 'u',
+	YB_OID_PKT_DB_LIMIT = 'D',
+	YB_OID_PKT_ROLE_LIMIT = 'U',
+} YbOidPktType;
 
 #endif							/* PG_YB_CONN_MGR_PROTOCOL_H */

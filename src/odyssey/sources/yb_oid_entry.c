@@ -448,10 +448,10 @@ int yb_handle_oid_pkt_server(od_instance_t *instance, od_server_t *server,
 					   &server->yb_role_limit,
 					   &server->yb_db_limit);
 
-	if (oid_type == 'd') {
+	if (oid_type == YB_OID_PKT_DB_OID) {
 		route_oid = ((od_route_t *)server->route)->id.yb_db_oid;
 		db_oid = route_oid;
-	} else if (oid_type == 'u') {
+	} else if (oid_type == YB_OID_PKT_ROLE_OID) {
 		route_oid = ((od_route_t *)server->route)->id.yb_user_oid;
 		user_oid = route_oid;
 	}
@@ -493,9 +493,9 @@ int yb_handle_oid_pkt_client(od_instance_t *instance, od_client_t *client,
 	if (oid_val == YB_INVALID_OID_IN_PKT)
 		return 0;
 
-	if (oid_type == 'd') {
+	if (oid_type == YB_OID_PKT_DB_OID) {
 		client->yb_db_oid = oid_val;
-	} else if (oid_type == 'u') {
+	} else if (oid_type == YB_OID_PKT_ROLE_OID) {
 		client->yb_user_oid = oid_val;
 	}
 

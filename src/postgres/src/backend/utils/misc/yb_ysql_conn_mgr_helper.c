@@ -842,8 +842,8 @@ YbSendDbRoleOidsAndSetupSharedMemory(Oid database_oid, Oid user,
 									 bool is_superuser)
 {
 	/* Send back database and role oids */
-	send_oid_info('d', database_oid);
-	send_oid_info('u', user);
+	send_oid_info(YB_OID_PKT_DB_OID, database_oid);
+	send_oid_info(YB_OID_PKT_ROLE_OID, user);
 	if (database_oid == InvalidOid)
 	{
 		YbSendFatalForLogicalConnectionPacket();
@@ -1082,8 +1082,10 @@ yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extras)
 	if (yb_is_client_ysqlconnmgr && !yb_is_parallel_worker &&
 		!yb_is_auth_backend)
 	{
-		send_oid_info('d', get_database_oid(MyProcPort->database_name, false));
-		send_oid_info('u', get_role_oid(MyProcPort->user_name, false));
+		send_oid_info(YB_OID_PKT_DB_OID,
+					  get_database_oid(MyProcPort->database_name, false));
+		send_oid_info(YB_OID_PKT_ROLE_OID,
+					  get_role_oid(MyProcPort->user_name, false));
 		YbSendLogicalClientCacheVersionToFrontend();
 	}
 }
