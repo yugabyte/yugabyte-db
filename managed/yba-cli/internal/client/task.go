@@ -69,6 +69,13 @@ func (a *AuthAPIClient) failureSubTaskListYBAVersionCheck() (
 	return allowed, version, err
 }
 
+// pausedTaskError ends a wait on a paused task. The server does not count Paused as
+// completed, but the task does not change until it is resumed.
+func pausedTaskError(taskUUID string) error {
+	return fmt.Errorf("task %s is paused, the operation continues only when the task "+
+		"is resumed", taskUUID)
+}
+
 // WaitForTask waits for state changes for a YugabyteDB Anywhere task
 func (a *AuthAPIClient) WaitForTask(taskUUID, message string) error {
 	if strings.ToLower(os.Getenv("YBA_CI")) == "true" {
@@ -123,6 +130,9 @@ func (a *AuthAPIClient) WaitForTaskCI(taskUUID, message string) error {
 				logrus.Debugln(fmt.Sprintf("Subtasks: %s\n", subtasksStatus))
 			}
 
+			if currentStatus == util.PausedTaskStatus {
+				return pausedTaskError(taskUUID)
+			}
 			if slices.Contains(util.CompletedTaskStates(), currentStatus) {
 				if !slices.Contains(util.ErrorTaskStates(), currentStatus) {
 					return nil
@@ -230,6 +240,9 @@ func (a *AuthAPIClient) WaitForTaskProgressBar(taskUUID, message string) error {
 				output,
 				taskProgressString)
 
+			if currentStatus == util.PausedTaskStatus {
+				return pausedTaskError(taskUUID)
+			}
 			if slices.Contains(util.CompletedTaskStates(), currentStatus) {
 				if !slices.Contains(util.ErrorTaskStates(), currentStatus) {
 					return nil
