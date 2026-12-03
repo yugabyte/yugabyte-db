@@ -70,13 +70,10 @@ check "YBA entrypoint removes a partial tar" \
   "$([ -e "$partial_tar" ] && echo present || echo absent)" absent
 
 # ===============================================================================================
-# Live log selection is timezone independent
+# A window that ends now keeps the live log in every timezone
 # ===============================================================================================
-# --start_date and --end_date are UTC instants: YBA formats them with UNIVERSE_LOGS_INSTANT_FORMAT,
-# which is withZone(ZoneOffset.UTC). Deciding whether the live application.log is in range by
-# reading the local clock compared two different clocks, and east of UTC local midnight arrives
-# first -- so between local midnight and UTC midnight the live log, the one an operator most wants,
-# was left out with no warning.
+# As in v1, bounds are read in host-local time and the live log is kept when the window ends on or
+# after local midnight; comparing local midnight with UTC bounds once dropped it east of UTC.
 
 WINDOW_LOG_DIR="$TMP_ROOT/window-logs"
 mkdir -p "$WINDOW_LOG_DIR"
@@ -123,13 +120,13 @@ else
   if grep -q "application.log" <<< "$east_files"; then
     pass "the live log is collected east of UTC, past local midnight"
   else
-    fail "the live log was dropped on $EAST_TZ; the range check is reading the local clock"
+    fail "the live log was dropped on $EAST_TZ for a window ending now"
   fi
 
   if [ "$utc_files" = "$east_files" ]; then
-    pass "the selection does not depend on the host timezone"
+    pass "a window ending now selects the same files in both timezones"
   else
-    fail "selection differs by timezone" \
+    fail "a window ending now selects different files by timezone" \
       "UTC : $(tr '\n' ' ' <<< "$utc_files")" \
       "east: $(tr '\n' ' ' <<< "$east_files")"
   fi
