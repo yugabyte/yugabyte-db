@@ -57,15 +57,23 @@ DEFAULT_SECONDS_PER_PAGE = 120
 DEFAULT_CONVERSION_TIMEOUT_SECONDS = 0
 
 # Share of the container memory limit the worker and the Docling child may
-# use together before the child is killed, and the share the child alone may
-# keep between documents before it is replaced. The margin is for growth between two
+# use together before the child is killed. The margin is for growth between two
 # samples: Kubernetes sets memory.oom.group on cgroup v2, so reaching the limit
 # kills every process in the container, not just the child.
 # A document between this budget and the limit converted before MEKO-1393 and
 # is now stopped, so the budget sits as close to the limit as the sampling
 # interval allows.
 DEFAULT_MAX_RSS_FRACTION = 0.9
-DEFAULT_RECYCLE_RSS_FRACTION = 0.6
+# What converting one range is expected to add to the memory in use: a base
+# for the pages themselves, plus a multiple of what the range's images decode
+# to. Before a document, a child that has converted before is replaced when
+# the memory in use now plus this for the document's largest range would pass
+# the budget. On the prod image (3 CPUs, no GPU) the container held 1.4-1.7
+# GiB after a document and 2.15 GiB between the ranges of one, and a range
+# added 0.85 GiB for 25 text pages, 1.0 GiB for 400 MB of images, 2.0 GiB for
+# 650 MB and 2.65 GiB for 1.3 GB; the estimate is over each of those.
+RANGE_BASE_GROWTH_BYTES = 1_000_000_000
+RANGE_IMAGE_GROWTH_FACTOR = 2
 
 _CGROUP_V2_MEMORY = "/sys/fs/cgroup/memory.max"
 _CGROUP_V1_MEMORY = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
@@ -194,8 +202,6 @@ class DoclingSettings:
     # Memory in use (DoclingSupervisor.memory_in_use) over which the child
     # is killed. 0 disables the watchdog: no limit could be found and none set.
     max_rss_bytes: int
-    # The child's own memory, over which it is replaced between documents.
-    recycle_rss_bytes: int
     seconds_per_page: int = DEFAULT_SECONDS_PER_PAGE
     # 0: ranges by page count only.
     range_max_image_bytes: int = DEFAULT_RANGE_MAX_IMAGE_MB * 1_000_000
@@ -205,11 +211,6 @@ class DoclingSettings:
         limit = container_memory_limit_bytes()
         default_max = int(limit * DEFAULT_MAX_RSS_FRACTION) if limit else 0
         max_rss = _env_int("DOCLING_MAX_RSS_BYTES", default_max, minimum=0)
-        recycle = _env_int(
-            "DOCLING_RECYCLE_RSS_BYTES",
-            int(limit * DEFAULT_RECYCLE_RSS_FRACTION) if limit else 0,
-            minimum=0,
-        )
         return cls(
             single_pass_max_pages=_env_int(
                 "DOCLING_SINGLE_PASS_MAX_PAGES", DEFAULT_SINGLE_PASS_MAX_PAGES,
@@ -223,7 +224,6 @@ class DoclingSettings:
                 "DOCLING_CONVERSION_TIMEOUT_SECONDS",
                 DEFAULT_CONVERSION_TIMEOUT_SECONDS, minimum=0),
             max_rss_bytes=max_rss,
-            recycle_rss_bytes=recycle,
             seconds_per_page=_env_int(
                 "DOCLING_SECONDS_PER_PAGE", DEFAULT_SECONDS_PER_PAGE),
             range_max_image_bytes=_env_int(
@@ -255,6 +255,18 @@ class DoclingSettings:
             used += cost
         ranges.append((start, pages))
         return ranges
+
+    @staticmethod
+    def largest_range_image_bytes(ranges: Sequence[Tuple[int, int]],
+                                  page_image_bytes: Sequence[int]) -> int:
+        return max((sum(page_image_bytes[start - 1:end]) for start, end in ranges),
+                   default=0)
+
+    @staticmethod
+    def expected_growth_bytes(range_image_bytes: int) -> int:
+        """What converting a range whose images decode to ``range_image_bytes``
+        is expected to add to the memory in use."""
+        return RANGE_BASE_GROWTH_BYTES + RANGE_IMAGE_GROWTH_FACTOR * range_image_bytes
 
 
 def child_environment(base: dict) -> dict:

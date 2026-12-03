@@ -64,13 +64,14 @@ Docling runs in a child process (`pdf_processing/docling_supervisor.py`). The wo
 when the memory in use passes a budget, and fails that one document with the
 reason in `pipeline_details.last_error_message`, instead of the container being OOMKilled. The
 budget has to be under the container limit: on cgroup v2 Kubernetes sets `memory.oom.group`, so
-an OOM kill takes the worker as well. Every setting below has a default; budgets left unset
-are shares of the container's memory limit.
+an OOM kill takes the worker as well. The child keeps the models loaded between documents, and
+is replaced before a document only when the memory in use, plus what the document's largest
+range of pages is expected to add, would pass the budget. Every setting below has a default;
+the budget left unset is a share of the container's memory limit.
 
 | Variable | Default | |
 |---|---|---|
 | `DOCLING_MAX_RSS_BYTES` | 90% of the memory limit | Memory in use, over which the child is killed: the cgroup's `anon` + `shmem`, or outside a container the worker's and child's. Not RSS, which also counts mapped libraries the kernel reclaims. 0 turns the check off |
-| `DOCLING_RECYCLE_RSS_BYTES` | 60% of the memory limit | The child's own anonymous memory; over it after a document, the child is replaced |
 | `DOCLING_SECONDS_PER_PAGE` | 120 | Time each range of pages may take, per page in it; over it the child is killed. Opening the PDF gets 600 s |
 | `DOCLING_CONVERSION_TIMEOUT_SECONDS` | 0 (none) | Whole document. A 1,000-page scan takes about 3 hours on 3 CPUs |
 | `DOCLING_SINGLE_PASS_MAX_PAGES` | 100 | Up to this many pages, and images within `DOCLING_RANGE_MAX_IMAGE_MB`, one Docling call. Other PDFs go in ranges, which bounds memory but splits a paragraph that crosses a range boundary |

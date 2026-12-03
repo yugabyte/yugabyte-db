@@ -14,9 +14,14 @@ process in the container, the worker included. Where that isn't set, the child
 asks to be the OOM killer's first choice (docling_child.main).
 
 The child keeps the models loaded between documents and is replaced when it
-dies, or between documents once its RSS stays above DOCLING_RECYCLE_RSS_BYTES:
+dies, or before a document that would not fit beside what it holds now:
 memory freed by Python and the model runtimes is not always returned to the
-OS, so a long-lived converter otherwise ratchets up.
+OS, so a document that converts on a fresh child could otherwise fail on one
+a heavy document left large. The check waits for the document's preflight,
+which says how much its largest range of pages will need
+(DoclingSettings.expected_growth_bytes), so a light document still reuses a
+warm child after a heavy one. A replaced document starts again, preflight
+included, on the fresh child.
 
 The child is started with subprocess rather than multiprocessing so the worker
 never imports torch or initializes CUDA, and so the child does not re-import
@@ -74,6 +79,10 @@ class _ChildDied(Exception):
         self.returncode = returncode
 
 
+class _NeedsFreshChild(Exception):
+    pass
+
+
 class DoclingSupervisor:
     def __init__(self, settings: DoclingSettings,
                  child_command: Optional[List[str]] = None,
@@ -92,6 +101,9 @@ class DoclingSupervisor:
         self._buffer = b""
         self._lock = threading.Lock()
         self._peak_memory = 0
+        # Documents the current child has been sent. A fresh child gains
+        # nothing from being replaced.
+        self._documents = 0
 
     # ---------------------------------------------------------------- public
 
@@ -105,55 +117,81 @@ class DoclingSupervisor:
     def convert(self, pdf_path: str, label: str) -> str:
         """Convert a local PDF to Markdown in the child. ``label`` names it in messages."""
         with self._lock:
-            self._ensure_started()
-            fd, out_path = tempfile.mkstemp(suffix=".md")
-            os.close(fd)
-            started = time.monotonic()
-            self._peak_memory = 0
-            progress = {"page_count": None, "pages_done": 0}
-
-            def on_event(event: Dict) -> None:
-                if event["event"] == "preflight":
-                    progress["page_count"] = event["page_count"]
-                    logger.info(
-                        "PDF preflight passed: file=%s, pages=%d, image_mb=%d, "
-                        "ranges=%s", label, event["page_count"],
-                        event.get("image_bytes", 0) // 1_000_000,
-                        event.get("ranges"))
-                    log_over_limits(label, event.get("over_limits") or ())
-                elif event["event"] == "progress":
-                    progress["pages_done"] = event["pages_done"]
-                    logger.info("Converted pages 1-%d of %d: file=%s",
-                                event["pages_done"], event["page_count"], label)
-
             try:
-                self._request(
-                    {"op": "convert", "pdf_path": pdf_path, "out_path": out_path},
-                    timeout=self.settings.conversion_timeout_seconds,
-                    label=label, on_event=on_event, progress=progress,
-                    seconds_per_page=self.settings.seconds_per_page,
-                )
-                with open(out_path, encoding="utf-8") as fh:
-                    markdown = fh.read()
-            finally:
-                try:
-                    os.remove(out_path)
-                except OSError:
-                    pass
-            logger.info(
-                "Docling child converted file=%s: pages=%s, seconds=%.1f, "
-                "peak_memory=%s",
-                label, progress["page_count"], time.monotonic() - started,
-                _gib(self._peak_memory),
-            )
-            self._maybe_recycle()
-            return markdown
+                return self._convert(pdf_path, label, may_replace=True)
+            except _NeedsFreshChild:
+                self._stop(kill=True)
+                return self._convert(pdf_path, label, may_replace=False)
 
     def stop(self) -> None:
         with self._lock:
             self._stop()
 
     # -------------------------------------------------------------- internals
+
+    def _convert(self, pdf_path: str, label: str, may_replace: bool) -> str:
+        self._ensure_started()
+        fd, out_path = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        started = time.monotonic()
+        self._peak_memory = 0
+        progress = {"page_count": None, "pages_done": 0}
+        replace_if_full = may_replace and self._documents > 0
+        self._documents += 1
+
+        def on_event(event: Dict) -> None:
+            if event["event"] == "preflight":
+                if replace_if_full:
+                    self._check_room(event, label)
+                progress["page_count"] = event["page_count"]
+                logger.info(
+                    "PDF preflight passed: file=%s, pages=%d, image_mb=%d, "
+                    "ranges=%s", label, event["page_count"],
+                    event.get("image_bytes", 0) // 1_000_000,
+                    event.get("ranges"))
+                log_over_limits(label, event.get("over_limits") or ())
+            elif event["event"] == "progress":
+                progress["pages_done"] = event["pages_done"]
+                logger.info("Converted pages 1-%d of %d: file=%s",
+                            event["pages_done"], event["page_count"], label)
+
+        try:
+            self._request(
+                {"op": "convert", "pdf_path": pdf_path, "out_path": out_path},
+                timeout=self.settings.conversion_timeout_seconds,
+                label=label, on_event=on_event, progress=progress,
+                seconds_per_page=self.settings.seconds_per_page,
+            )
+            with open(out_path, encoding="utf-8") as fh:
+                markdown = fh.read()
+        finally:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        logger.info(
+            "Docling child converted file=%s: pages=%s, seconds=%.1f, "
+            "peak_memory=%s",
+            label, progress["page_count"], time.monotonic() - started,
+            _gib(self._peak_memory),
+        )
+        return markdown
+
+    def _check_room(self, preflight: Dict, label: str) -> None:
+        """Raise _NeedsFreshChild if the document's largest range is not
+        expected to fit beside the memory in use now."""
+        budget = self.settings.max_rss_bytes
+        if not budget:
+            return
+        used = self.memory_in_use()
+        needed = self.settings.expected_growth_bytes(
+            preflight.get("range_image_bytes", 0))
+        if used + needed > budget:
+            logger.info(
+                "Replacing Docling child pid=%d before file=%s: %s in use and "
+                "%s expected for its largest range of pages is over %s",
+                self._proc.pid, label, _gib(used), _gib(needed), _gib(budget))
+            raise _NeedsFreshChild()
 
     def _ensure_started(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -178,6 +216,7 @@ class DoclingSupervisor:
             os.close(write_fd)
         self._reply_fd = read_fd
         self._buffer = b""
+        self._documents = 0
         logger.info("Started Docling child process pid=%d", self._proc.pid)
 
     def _stop(self, kill: bool = False) -> None:
@@ -219,16 +258,6 @@ class DoclingSupervisor:
             if used is not None:
                 return used
         return self._child_memory() + process_memory(psutil.Process())
-
-    def _maybe_recycle(self) -> None:
-        limit = self.settings.recycle_rss_bytes
-        if not limit or self._proc is None:
-            return
-        used = self._child_memory()
-        if used > limit:
-            logger.info("Replacing Docling child pid=%d: memory %s is over %s",
-                        self._proc.pid, _gib(used), _gib(limit))
-            self._stop()
 
     def _send(self, message: Dict) -> None:
         try:
@@ -394,11 +423,10 @@ def get_supervisor() -> DoclingSupervisor:
             if _supervisor is None:
                 settings = DoclingSettings.from_env()
                 logger.info(
-                    "Docling runs in a child process: max_rss=%s, recycle_rss=%s, "
+                    "Docling runs in a child process: max_rss=%s, "
                     "seconds_per_page=%d, timeout=%s, single_pass_max_pages=%d, "
                     "page_range=%d, queue_max_size=%s",
                     _gib(settings.max_rss_bytes) if settings.max_rss_bytes else "unlimited",
-                    _gib(settings.recycle_rss_bytes) if settings.recycle_rss_bytes else "never",
                     settings.seconds_per_page,
                     f"{settings.conversion_timeout_seconds}s"
                     if settings.conversion_timeout_seconds else "none",
