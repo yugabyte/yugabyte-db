@@ -2961,6 +2961,29 @@ void od_frontend(void *arg)
 		return;
 	}
 
+	/*
+	 * YB: YugabyteDB does not support physical replication, so reject a
+	 * replication=true client here, before authentication. Routing does not
+	 * tell physical replication pools apart from regular ones (see
+	 * od_route_id_compare), and authentication already routes a control
+	 * connection with the client's replication parameter. Letting the client
+	 * in would make the regular pool of its user and database start physical
+	 * walsender backends, which fail every regular client of that pool.
+	 */
+	bool yb_physical_rep = false;
+	if (client->startup.replication.value_len != 0 &&
+	    strcmp(client->startup.replication.value, "database") != 0 &&
+	    parse_bool(client->startup.replication.value, &yb_physical_rep) &&
+	    yb_physical_rep) {
+		od_error(&instance->logger, "startup", client, NULL,
+			 "rejecting physical replication connection");
+		od_frontend_error(client, KIWI_FEATURE_NOT_SUPPORTED,
+				  "physical replication is not supported");
+		od_frontend_close(client);
+		od_atomic_u32_dec(&router->clients_routing);
+		return;
+	}
+
 	/* Use client id as backend key for the client.
 	 *
 	 * This key will be used to identify a server by
