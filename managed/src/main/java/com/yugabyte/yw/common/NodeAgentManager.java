@@ -8,8 +8,6 @@ import com.typesafe.config.Config;
 import com.yugabyte.yw.common.ConfigHelper.ConfigType;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
-import com.yugabyte.yw.controllers.JWTVerifier;
-import com.yugabyte.yw.controllers.JWTVerifier.ClientType;
 import com.yugabyte.yw.forms.CertificateParams.CustomCertInfo;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.FileData;
@@ -20,8 +18,6 @@ import com.yugabyte.yw.models.NodeAgent.DeployType;
 import com.yugabyte.yw.models.NodeAgent.OSType;
 import com.yugabyte.yw.models.NodeAgent.State;
 import io.ebean.annotation.Transactional;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.SignatureAlgorithm;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -40,7 +36,6 @@ import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
-import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -79,7 +74,6 @@ public class NodeAgentManager {
   public static final String NODE_AGENT_RELEASES_PATH_PROPERTY = "yb.node_agent.releases.path";
   public static final String NODE_AGENT_SERVER_INSTALL_PROPERTY = "yb.node_agent.server.install";
   public static final String NODE_AGENT_INSTALLER_FILE = "node-agent-installer.sh";
-  public static final int NODE_AGENT_JWT_EXPIRY_SECS = 1800;
 
   private static final String NODE_AGENT_FILE_FILTER_FORMAT = "node_agent-%s*-%s-%s.tar.gz";
   private static final String NODE_AGENT_FILE_REGEX_FORMAT = "^node_agent-(.+)-%s-%s.tar.gz$";
@@ -384,25 +378,6 @@ public class NodeAgentManager {
       throw new RuntimeException(String.format("Node agent %s does not exist", nodeAgentUuid));
     }
     return nodeAgentOp.get().getSignerPublicKey();
-  }
-
-  /**
-   * Returns the JWT to authenticate a client request to the given node agent.
-   *
-   * @param nodeAgentUuid node agent UUID.
-   * @return the JWT for sending request to the node agent.
-   */
-  @VisibleForTesting
-  public String getClientToken(UUID nodeAgentUuid, UUID userUuid) {
-    PrivateKey privateKey = getNodeAgentPrivateKey(nodeAgentUuid);
-    return Jwts.builder()
-        .setIssuer("https://www.yugabyte.com")
-        .setSubject(ClientType.NODE_AGENT.name())
-        .setExpiration(Date.from(Instant.now().plusSeconds(NODE_AGENT_JWT_EXPIRY_SECS)))
-        .claim(JWTVerifier.CLIENT_ID_CLAIM.toString(), nodeAgentUuid.toString())
-        .claim(JWTVerifier.USER_ID_CLAIM.toString(), userUuid.toString())
-        .signWith(privateKey, SignatureAlgorithm.RS256)
-        .compact();
   }
 
   /**
