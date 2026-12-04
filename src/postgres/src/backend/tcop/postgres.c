@@ -8888,6 +8888,22 @@ YbIncrementCatCacheDeltaRefreshes()
 	YbNumCatalogCacheDeltaRefreshes++;
 }
 
+void
+YbIncrementCatCacheRefreshes()
+{
+	YbNumCatalogCacheRefreshes++;
+}
+
+/*
+ * Full and incremental refreshes together.  A name lookup is repeated when
+ * either kind changed this backend's caches while it took the lock.
+ */
+long
+YbGetCatCacheAllRefreshes()
+{
+	return YbNumCatalogCacheRefreshes + YbNumCatalogCacheDeltaRefreshes;
+}
+
 long
 YbGetHintCacheRefreshes()
 {

@@ -295,7 +295,7 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 		 * have been processed that might require a do-over.
 		 */
 		inval_count = SharedInvalidMessageCounter;
-		yb_inval_count = YbGetCatCacheDeltaRefreshes();
+		yb_inval_count = YbGetCatCacheAllRefreshes();
 
 		/*
 		 * Some non-default relpersistence value may have been specified.  The
@@ -420,7 +420,7 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 		 * If no invalidation message were processed, we're done!
 		 */
 		if (inval_count == SharedInvalidMessageCounter &&
-			yb_inval_count == YbGetCatCacheDeltaRefreshes())
+			yb_inval_count == YbGetCatCacheAllRefreshes())
 			break;
 
 		/*
@@ -581,7 +581,7 @@ RangeVarGetAndCheckCreationNamespace(RangeVar *relation,
 		AclResult	aclresult;
 
 		inval_count = SharedInvalidMessageCounter;
-		yb_inval_count = YbGetCatCacheDeltaRefreshes();
+		yb_inval_count = YbGetCatCacheAllRefreshes();
 
 		/* Look up creation namespace and check for existing relation. */
 		nspid = RangeVarGetCreationNamespace(relation);
@@ -635,7 +635,7 @@ RangeVarGetAndCheckCreationNamespace(RangeVar *relation,
 
 		/* If no invalidation message were processed, we're done! */
 		if (inval_count == SharedInvalidMessageCounter &&
-			yb_inval_count == YbGetCatCacheDeltaRefreshes())
+			yb_inval_count == YbGetCatCacheAllRefreshes())
 			break;
 
 		/* Something may have changed, so recheck our work. */

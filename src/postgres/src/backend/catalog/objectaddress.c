@@ -1002,7 +1002,7 @@ get_object_address(ObjectType objtype, Node *object,
 		 * been processed that might require a do-over.
 		 */
 		inval_count = SharedInvalidMessageCounter;
-		yb_inval_count = YbGetCatCacheDeltaRefreshes();
+		yb_inval_count = YbGetCatCacheAllRefreshes();
 
 		/* Look up object address. */
 		switch (objtype)
@@ -1268,7 +1268,7 @@ get_object_address(ObjectType objtype, Node *object,
 		 * and see whether we get the same answer.
 		 */
 		if ((inval_count == SharedInvalidMessageCounter &&
-			 yb_inval_count == YbGetCatCacheDeltaRefreshes()) || relation != NULL)
+			 yb_inval_count == YbGetCatCacheAllRefreshes()) || relation != NULL)
 			break;
 		old_address = address;
 	}
