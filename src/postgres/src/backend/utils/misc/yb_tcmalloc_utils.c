@@ -33,18 +33,32 @@
 #include "catalog/pg_authid.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "pg_yb_utils.h"
 #include "storage/ipc.h"
 #include "storage/procarray.h"
 #include "utils/acl.h"
+#include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/memutils.h"
 #include "utils/tuplestore.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_tcmalloc_utils.h"
 
 int			yb_log_heap_snapshot_on_exit_threshold = -1;
+int			yb_log_heap_snapshot_on_growth_threshold = 102400;
+bool		YbLogHeapSnapshotOnGrowthPending = false;
+
+/*
+ * The heap size, in bytes, at which this backend next logs a heap snapshot,
+ * and the yb_log_heap_snapshot_on_growth_threshold value it was derived from.
+ * A change to the GUC restarts the doubling from the new value.
+ */
+static int64 yb_heap_growth_next_log_bytes = -1;
+static int	yb_heap_growth_armed_threshold_kb = -1;
+static int64 yb_heap_growth_crossed_bytes = 0;
 int			yb_startup_free_memory_release_threshold = 0;
 int			yb_tcmalloc_skip_subrelease_short_interval = 0;
 int			yb_tcmalloc_skip_subrelease_long_interval = 0;
@@ -384,4 +398,81 @@ YbReleaseTCMallocMemoryAfterStatement(void)
 		YBCTCMallocReleaseMemoryToSystemWithLookbacks(PG_INT64_MAX,
 													  yb_tcmalloc_skip_subrelease_short_interval,
 													  yb_tcmalloc_skip_subrelease_long_interval);
+}
+
+/*
+ * Called with the backend's heap size each time the memory tracker refreshes
+ * it.  When the heap first reaches yb_log_heap_snapshot_on_growth_threshold,
+ * and again each time it doubles past that, schedule a heap snapshot log.
+ *
+ * The snapshot is logged while memory is growing, not when the backend dies:
+ * a kernel OOM kill, a cgroup OOM kill and earlyoom's SIGKILL all leave the
+ * backend no chance to run code, so an on-exit dump never fires for the
+ * backends we most need to explain.  Doubling bounds the cost at about
+ * log2(peak / threshold) snapshots per backend.
+ *
+ * This runs inside memory allocation, where logging is unsafe, so the work is
+ * deferred to CHECK_FOR_INTERRUPTS.
+ */
+void
+YbMaybeScheduleHeapSnapshotOnGrowth(int64 heap_bytes)
+{
+	if (yb_log_heap_snapshot_on_growth_threshold < 0 ||
+		YbLogHeapSnapshotOnGrowthPending)
+		return;
+
+	/*
+	 * The postmaster never processes interrupts, and if it advanced the
+	 * threshold, every child would inherit the advanced value through fork().
+	 */
+	if (!IsUnderPostmaster)
+		return;
+
+	if (yb_heap_growth_armed_threshold_kb !=
+		yb_log_heap_snapshot_on_growth_threshold)
+	{
+		yb_heap_growth_armed_threshold_kb =
+			yb_log_heap_snapshot_on_growth_threshold;
+		yb_heap_growth_next_log_bytes =
+			(int64) Max(yb_heap_growth_armed_threshold_kb, 1) * 1024;
+	}
+
+	if (heap_bytes < yb_heap_growth_next_log_bytes)
+		return;
+
+	/*
+	 * Log once per jump, even if the heap crossed several doublings since the
+	 * last refresh.
+	 */
+	yb_heap_growth_crossed_bytes = yb_heap_growth_next_log_bytes;
+	while (yb_heap_growth_next_log_bytes <= heap_bytes)
+		yb_heap_growth_next_log_bytes *= 2;
+
+	YbLogHeapSnapshotOnGrowthPending = true;
+	InterruptPending = true;
+}
+
+/*
+ * Log the peak heap snapshot scheduled by YbMaybeScheduleHeapSnapshotOnGrowth.
+ * The heap is at a new high when the snapshot is scheduled, so the peak
+ * profile shows that high even if memory was freed before this ran.
+ *
+ * Log the query id, not the query text: the text can carry user data into the
+ * server log.  Join the id against pg_stat_statements to get the query.
+ */
+void
+YbProcessLogHeapSnapshotOnGrowthInterrupt(void)
+{
+	YbLogHeapSnapshotOnGrowthPending = false;
+
+	ereport(LOG,
+			(errmsg("logging peak heap snapshot of PID %d: heap reached "
+					INT64_FORMAT " KB, crossing the " INT64_FORMAT " KB threshold; "
+					"next threshold " INT64_FORMAT " KB, query id " INT64_FORMAT,
+					MyProcPid,
+					PgMemTracker.backend_cur_allocated_mem_bytes / 1024,
+					yb_heap_growth_crossed_bytes / 1024,
+					yb_heap_growth_next_log_bytes / 1024,
+					(int64) pgstat_get_my_query_id())));
+	YBCDumpTcMallocHeapProfile(true, 100);
 }
