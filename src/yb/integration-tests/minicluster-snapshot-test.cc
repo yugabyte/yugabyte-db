@@ -30,6 +30,8 @@
 // under the License.
 //
 
+#include <sys/stat.h>
+
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -52,6 +54,8 @@
 #include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/consensus_frontier.h"
+
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/postgres-minicluster.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
@@ -69,9 +73,14 @@
 #include "yb/master/tablet_creation_limits.h"
 #include "yb/master/ts_manager.h"
 
+#include "yb/rocksdb/db.h"
+
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc_context.h"
+
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_peer.h"
 
 #include "yb/tools/admin-test-base.h"
 
@@ -105,6 +114,7 @@ DECLARE_int32(metrics_snapshotter_interval_ms);
 DECLARE_int32(num_cpus);
 DECLARE_int32(num_reactor_threads);
 DECLARE_int32(priority_thread_pool_size);
+DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(pgsql_proxy_webserver_port);
 DECLARE_uint64(snapshot_coordinator_poll_interval_ms);
 DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
@@ -121,6 +131,7 @@ DECLARE_bool(TEST_fail_clone_tablets);
 DECLARE_bool(TEST_pause_before_enabling_db_connections);
 DECLARE_string(TEST_mini_cluster_pg_host_port);
 DECLARE_bool(TEST_skip_deleting_split_tablets);
+DECLARE_uint64(TEST_sleep_before_hybrid_time_filter_compaction_ms);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(ysql_enable_write_pipelining);
 DECLARE_bool(ysql_enable_concurrent_ddl);
@@ -971,6 +982,181 @@ TEST_F(PgCloneTest, CloneWithPgStatistics) {
   LOG(INFO) << "Target stats: " << target_stats;
 
   ASSERT_EQ(source_stats, target_stats);
+}
+
+// A PITR keeps the SST files written after the restore time behind a hybrid time filter, in the
+// restored tablets and, for the database's catalog, in the master's sys catalog. Until a
+// compaction drops the filtered out entries, a lookup of a key with a filtered out version steps
+// over them to the end of the file, so e.g. an UPDATE of every row slows down with the square of
+// the rows. The restore triggers that compaction for both.
+TEST_F(PgCloneTest, PitrCompactsFilteredFiles) {
+  // The sys catalog flushes at each snapshot, so a background compaction would soon drop its
+  // filtered files without the trigger. The restore reopens the storages with these options.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  constexpr int64_t kNumRows = 1000;
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", kSourceTableName, kNumRows));
+  auto restore_time = ASSERT_RESULT(GetCurrentTime());
+  // Newer versions of every row, and new catalog entries of the database.
+  ASSERT_OK(source_conn_->ExecuteFormat("UPDATE $0 SET value = value + 1", kSourceTableName));
+  ASSERT_OK(source_conn_->ExecuteFormat("ALTER TABLE $0 ADD COLUMN extra INT", kSourceTableName));
+  ASSERT_OK(mini_cluster()->FlushTablets());
+
+  auto restoration_id = ASSERT_RESULT(RestoreSnapshotSchedule(
+      master_backup_proxy_.get(), schedule_id_,
+      ASSERT_RESULT(HybridTime::ParseHybridTime(restore_time.ToString())), kTimeout));
+  ASSERT_OK(WaitForRestoration(master_backup_proxy_.get(), restoration_id, kTimeout));
+  auto conn = ASSERT_RESULT(ConnectToDB(kSourceNamespaceName));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT COUNT(*) FROM $0 WHERE value = key", kSourceTableName))), kNumRows);
+
+  auto table = ASSERT_RESULT(GetTable(kSourceTableName, kSourceNamespaceName));
+  std::vector<tablet::TabletPtr> tablets;
+  for (const auto& peer : ListTableActiveTabletLeadersPeers(mini_cluster(), table->id())) {
+    tablets.push_back(ASSERT_RESULT(peer->shared_tablet()));
+  }
+  ASSERT_FALSE(tablets.empty());
+  tablets.push_back(ASSERT_RESULT(
+      mini_cluster()->mini_master()->sys_catalog().tablet_peer()->shared_tablet()));
+  for (const auto& tablet : tablets) {
+    ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
+      for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+        if (file.largest.user_frontier &&
+            down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
+          return false;
+        }
+      }
+      return true;
+    }, 30s * kTimeMultiplier, Format("Compaction of the filtered files of $0",
+                                     tablet->tablet_id())));
+  }
+}
+
+// A restart while the compaction of the filtered files runs completes, and the tablets and the
+// sys catalog compact them when they open again.
+TEST_F(PgCloneTest, PitrCompactsFilteredFilesAfterRestart) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  constexpr int64_t kNumRows = 1000;
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", kSourceTableName, kNumRows));
+  auto restore_time = ASSERT_RESULT(GetCurrentTime());
+  // Newer versions of every row, and new catalog entries of the database.
+  ASSERT_OK(source_conn_->ExecuteFormat("UPDATE $0 SET value = value + 1", kSourceTableName));
+  ASSERT_OK(source_conn_->ExecuteFormat("ALTER TABLE $0 ADD COLUMN extra INT", kSourceTableName));
+  ASSERT_OK(mini_cluster()->FlushTablets());
+
+  // The restore starts the compactions, which sleep until the shutdown waits for them.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms) =
+      15000 * kTimeMultiplier;
+  auto restoration_id = ASSERT_RESULT(RestoreSnapshotSchedule(
+      master_backup_proxy_.get(), schedule_id_,
+      ASSERT_RESULT(HybridTime::ParseHybridTime(restore_time.ToString())), kTimeout));
+  ASSERT_OK(WaitForRestoration(master_backup_proxy_.get(), restoration_id, kTimeout));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms) = 0;
+  source_conn_.reset();
+  // The cluster restart stops the tablet servers first, and each waits for its compactions, so the
+  // master's would finish before the master stops.
+  ASSERT_OK(mini_cluster()->mini_master()->Restart());
+  ASSERT_OK(mini_cluster()->RestartSync());
+
+  auto table = ASSERT_RESULT(GetTable(kSourceTableName, kSourceNamespaceName));
+  ASSERT_OK(WaitFor([this, &table]() -> Result<bool> {
+    auto peers = ListTableActiveTabletLeadersPeers(mini_cluster(), table->id());
+    if (peers.empty()) {
+      return false;
+    }
+    std::vector<tablet::TabletPtr> tablets;
+    for (const auto& peer : peers) {
+      tablets.push_back(VERIFY_RESULT(peer->shared_tablet()));
+    }
+    tablets.push_back(VERIFY_RESULT(
+        mini_cluster()->mini_master()->sys_catalog().tablet_peer()->shared_tablet()));
+    for (const auto& tablet : tablets) {
+      for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+        if (file.largest.user_frontier &&
+            down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, 60s * kTimeMultiplier, "Compaction of the filtered files after the restart"));
+  auto conn = ASSERT_RESULT(ConnectToDB(kSourceNamespaceName));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT COUNT(*) FROM $0 WHERE value = key", kSourceTableName))), kNumRows);
+}
+
+// A clone starts with its SST files hard linked to the source's snapshot. The compaction of the
+// files a clone as of a time leaves behind a hybrid time filter takes only the run of files from
+// the oldest filtered one, so the older files stay shared, and a table without writes after the
+// clone time keeps all of its files shared.
+TEST_F(PgCloneTest, CloneAsOfTimeKeepsOlderFilesShared) {
+  // A background compaction would merge the older files with the newer ones.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  constexpr int64_t kNumRows = 1000;
+  const std::string kUntouchedTableName = "t2";
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "CREATE TABLE $0 (key INT PRIMARY KEY, value INT)", kUntouchedTableName));
+  for (const auto& table : {kSourceTableName, kUntouchedTableName}) {
+    ASSERT_OK(source_conn_->ExecuteFormat(
+        "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", table, kNumRows));
+  }
+  ASSERT_OK(mini_cluster()->FlushTablets());
+  auto clone_time = ASSERT_RESULT(GetCurrentTime());
+  ASSERT_OK(source_conn_->ExecuteFormat(
+      "UPDATE $0 SET value = value + 1 WHERE key <= $1", kSourceTableName, kNumRows / 2));
+  ASSERT_OK(mini_cluster()->FlushTablets());
+
+  auto admin_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(admin_conn.ExecuteFormat(
+      "CREATE DATABASE $0 TEMPLATE $1 AS OF $2", kTargetNamespaceName1, kSourceNamespaceName,
+      clone_time.ToInt64()));
+  auto clone_conn = ASSERT_RESULT(ConnectToDB(kTargetNamespaceName1));
+  ASSERT_EQ(ASSERT_RESULT(clone_conn.FetchRow<int64_t>(Format(
+      "SELECT COUNT(*) FROM $0 WHERE value = key", kSourceTableName))), kNumRows);
+
+  // Returns the bytes of the table's SST files in the clone, and the bytes that no longer have a
+  // hard link to the source.
+  auto clone_bytes = [this](const std::string& table_name) -> Result<std::pair<size_t, size_t>> {
+    auto table = VERIFY_RESULT(GetTable(table_name, kTargetNamespaceName1));
+    auto peers = ListTableActiveTabletLeadersPeers(mini_cluster(), table->id());
+    SCHECK(!peers.empty(), IllegalState, "No clone tablets");
+    size_t total = 0;
+    size_t unshared = 0;
+    for (const auto& peer : peers) {
+      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      RETURN_NOT_OK(WaitFor([&tablet]() -> Result<bool> {
+        for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+          if (file.largest.user_frontier &&
+              down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
+            return false;
+          }
+        }
+        return true;
+      }, 30s * kTimeMultiplier, "Compaction of the filtered files"));
+      for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
+        struct stat file_stat;
+        SCHECK_EQ(stat(file.BaseFilePath().c_str(), &file_stat), 0, IOError, file.BaseFilePath());
+        total += file.total_size;
+        if (file_stat.st_nlink == 1) {
+          unshared += file.total_size;
+        }
+      }
+    }
+    return std::make_pair(total, unshared);
+  };
+
+  auto [untouched_total, untouched_unshared] = ASSERT_RESULT(clone_bytes(kUntouchedTableName));
+  LOG(INFO) << "Untouched table: " << untouched_total << " bytes, unshared "
+            << untouched_unshared;
+  ASSERT_GT(untouched_total, 0);
+  ASSERT_EQ(untouched_unshared, 0);
+  auto [updated_total, updated_unshared] = ASSERT_RESULT(clone_bytes(kSourceTableName));
+  LOG(INFO) << "Updated table: " << updated_total << " bytes, unshared " << updated_unshared;
+  // The compaction drops the rows updated after the clone time, so only a small file can remain.
+  // A compaction of every file would rewrite the rows written before it too.
+  ASSERT_GT(updated_total, 0);
+  ASSERT_LT(updated_unshared, updated_total / 4);
 }
 
 class TabletDataSizeMetricsTest : public PostgresMiniClusterTest {

@@ -211,6 +211,8 @@ class DocKeyColumnPathBuilderHolder {
 };
 
 YB_STRONGLY_TYPED_BOOL(KeyOnlyRequested);
+// Whether a tuple fetch is bounded to the tuple, see FilteringIterator::FetchTuple.
+YB_STRONGLY_TYPED_BOOL(BoundToTuple);
 
 YB_DEFINE_ENUM(IntentFeature, (kRegularRead)(kKeyOnlyRead)(kRowLock));
 
@@ -616,8 +618,22 @@ class FilteringIterator {
     }
   }
 
-  Result<FetchResult> FetchTuple(Slice tuple_id, dockv::PgTableRow* row) {
-    iterator_holder_->SeekTuple(tuple_id);
+  // A vector search checks every candidate, and a fetch of a tuple the read does not see would
+  // step over the entries past it that the read does not see either, e.g. written after the read
+  // time. The bound stops it at the tuple. Other fetches look up tuples that an index or a batch
+  // of keys yields for the same read, so they keep the unbounded seek.
+  Result<FetchResult> FetchTuple(
+      Slice tuple_id, dockv::PgTableRow* row, BoundToTuple bound_to_tuple) {
+    if (bound_to_tuple) {
+      iterator_holder_->SeekSingleTuple(tuple_id);
+    } else {
+      iterator_holder_->SeekTuple(tuple_id);
+    }
+    auto clear_tuple_bound = ScopeExit([this, bound_to_tuple] {
+      if (bound_to_tuple) {
+        iterator_holder_->ClearTupleBound();
+      }
+    });
     if (!VERIFY_RESULT(iterator_holder_->PgFetchNext(row)) ||
         iterator_holder_->GetTupleId() != tuple_id) {
       return FetchResult::NotFound;
@@ -742,7 +758,8 @@ Result<TableRowFetch> FetchTableRow(
   }
 
   const auto fetch_result = VERIFY_RESULT(
-      index ? table_iter->FetchTuple(tuple_id, row) : table_iter->FetchNext(row));
+      index ? table_iter->FetchTuple(tuple_id, row, BoundToTuple::kFalse)
+            : table_iter->FetchNext(row));
   switch(fetch_result) {
     case FetchResult::NotFound: {
       if (index && index->delayed_failure.ok()) {
@@ -1014,7 +1031,8 @@ class VectorIndexKeyProvider {
     for (const auto& key : intent_keys_) {
       // A miss leaves the iterator done.
       iterator.Refresh();
-      if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row)) != FetchResult::Found) {
+      if (VERIFY_RESULT(iterator.FetchTuple(key, &table_row, BoundToTuple::kTrue)) !=
+              FetchResult::Found) {
         continue;
       }
       auto vector_value = table_row.GetValueByIndex(indexed_column_index);
@@ -1165,7 +1183,7 @@ class PgsqlVectorFilter {
     if (need_refresh_) {
       iter_.Refresh();
     }
-    auto fetch_result = iter_.FetchTuple(ybctid, &*row_);
+    auto fetch_result = iter_.FetchTuple(ybctid, &*row_, BoundToTuple::kTrue);
     if (!fetch_result.ok()) {
       status_ = std::move(fetch_result.status());
       return false;
@@ -3239,7 +3257,7 @@ Result<std::tuple<size_t, bool>> PgsqlReadOperation::ExecuteBatchKeys(KeyProvide
     }
 
     // If changing this code, see also PgsqlReadOperation::ExecuteScalar.
-    const auto fetch_result = VERIFY_RESULT(iter->FetchTuple(key, &row));
+    const auto fetch_result = VERIFY_RESULT(iter->FetchTuple(key, &row, BoundToTuple::kFalse));
     switch (fetch_result) {
       case FetchResult::NotFound:
         ++not_found_rows;
