@@ -749,6 +749,13 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
       // Once the restore has completed, the backup is not needed anymore and may already be
       // deleted, so on a retry neither the backup nor the restore subtasks must run again.
       boolean restoreCompleted = restore != null && restore.getState() == Restore.State.Completed;
+      // PITR configs are required for txn and db scoped xCluster, unless snapshot schedules are
+      // disabled.
+      boolean pitrConfigsRequired =
+          xClusterConfig.getType() != ConfigType.Basic
+              && !(xClusterConfig.isAutomaticDdlMode()
+                  && confGetter.getConfForScope(
+                      targetUniverse, UniverseConfKeys.skipXClusterSnapshotSchedules));
 
       if (!restoreCompleted
           && (backup == null || backup.getState() != Backup.BackupState.Completed)) {
@@ -909,11 +916,7 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
         }
 
         // Recreate the PITR config for txn xCluster (skip when snapshot schedules are disabled).
-        boolean skipSnapshotSchedules =
-            xClusterConfig.isAutomaticDdlMode()
-                && confGetter.getConfForScope(
-                    targetUniverse, UniverseConfKeys.skipXClusterSnapshotSchedules);
-        if (xClusterConfig.getType() != ConfigType.Basic && !skipSnapshotSchedules) {
+        if (pitrConfigsRequired) {
           if (pitrConfigOnTargetOptional.isPresent()) {
             PitrConfig pitrConfig = pitrConfigOnTargetOptional.get();
             // Create the PITR config on the target if the predicate is true which means the
@@ -944,6 +947,16 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
           createPitrConfigIfRequired(
               xClusterConfig, sourceUniverse, tableType, namespaceName, pitrParams);
         }
+      } else if (pitrConfigsRequired) {
+        // The restore is marked as completed before the PITR configs are (re)created, so a
+        // previous attempt may have stopped in between and left one or both universes without a
+        // PITR config. The restore must not run again, but the PITR configs must still exist
+        // before replication is set up. This is a no-op for the PITR configs that the previous
+        // attempt has already created.
+        createPitrConfigIfRequired(
+            xClusterConfig, targetUniverse, tableType, namespaceName, pitrParams);
+        createPitrConfigIfRequired(
+            xClusterConfig, sourceUniverse, tableType, namespaceName, pitrParams);
       }
 
       if (backup != null) {

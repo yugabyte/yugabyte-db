@@ -48,6 +48,7 @@ import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.CustomerTask.TargetType;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
+import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
@@ -451,11 +452,14 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         .setNamespace(namespaceInfo);
   }
 
-  private void runAndAssertDbScopedTask(
-      XClusterConfig xClusterConfig,
-      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfo,
-      MasterTypes.NamespaceIdentifierPB namespaceInfo)
-      throws Exception {
+  /**
+   * Sets up the mocks needed to run a db scoped create task with bootstrapping.
+   *
+   * @return The mocked response of the create snapshot schedule rpc, so the caller can make the
+   *     PITR config creation fail
+   */
+  private CreateSnapshotScheduleResponse initDbScopedTaskMocks(
+      MasterTypes.NamespaceIdentifierPB namespaceInfo) throws Exception {
     XClusterCreateOutboundReplicationGroupResponse outReplGroupResp =
         mock(XClusterCreateOutboundReplicationGroupResponse.class);
     lenient().when(outReplGroupResp.hasError()).thenReturn(false);
@@ -533,6 +537,15 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         .thenReturn(successShellResponse);
     when(mockClient.isCreateXClusterReplicationDone(anyString(), anySet()))
         .thenReturn(isDoneResponse);
+    return createPITRResponse;
+  }
+
+  private void runAndAssertDbScopedTask(
+      XClusterConfig xClusterConfig,
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfo,
+      MasterTypes.NamespaceIdentifierPB namespaceInfo)
+      throws Exception {
+    initDbScopedTaskMocks(namespaceInfo);
 
     TaskInfo taskInfo = submitTask(xClusterConfig, sourceTableInfo);
     assertNotNull(taskInfo);
@@ -611,6 +624,69 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         .thenReturn(sourceTableListResponse);
 
     runAndAssertDbScopedTask(xClusterConfig, sourceTableInfo, namespaceInfo);
+  }
+
+  private long countSubTasks(TaskInfo taskInfo, TaskType taskType) {
+    return taskInfo.getSubTasks().stream().filter(ti -> ti.getTaskType() == taskType).count();
+  }
+
+  // The restore is marked as completed before the PITR configs are created. A retry after a
+  // failure in between must not restore again, but it must still create the PITR configs.
+  @Test
+  public void testCreateDbScopedRetryAfterPitrCreationFailure() throws Exception {
+    XClusterConfig xClusterConfig = setupDbScopedDrConfig();
+
+    MasterTypes.NamespaceIdentifierPB namespaceInfo = getNamespaceInfo();
+    List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfo =
+        List.of(getTableInfoBuilder(namespaceInfo).build());
+
+    ListTablesResponse sourceTableListResponse = mock(ListTablesResponse.class);
+    when(sourceTableListResponse.getTableInfoList()).thenReturn(sourceTableInfo);
+    ListTablesResponse targetTableListResponse = mock(ListTablesResponse.class);
+    when(targetTableListResponse.getTableInfoList()).thenReturn(List.of());
+    ListNamespacesResponse lnr = mock(ListNamespacesResponse.class);
+    when(lnr.getNamespacesList()).thenReturn(List.of(namespaceInfo));
+    when(mockClient.getNamespacesList()).thenReturn(lnr);
+    when(mockClient.getTablesList(eq(null), anyBoolean(), eq(null)))
+        .thenReturn(sourceTableListResponse)
+        .thenReturn(targetTableListResponse)
+        .thenReturn(sourceTableListResponse);
+
+    CreateSnapshotScheduleResponse createPitrResponse = initDbScopedTaskMocks(namespaceInfo);
+
+    // First attempt: the restore succeeds, then creating the PITR config fails.
+    when(createPitrResponse.hasError()).thenReturn(true);
+    TaskInfo taskInfo = submitTask(xClusterConfig, sourceTableInfo);
+    assertNotNull(taskInfo);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertEquals(1, countSubTasks(taskInfo, TaskType.RestoreBackupYb));
+    xClusterConfig.refresh();
+    assertEquals(XClusterConfigStatusType.Failed, xClusterConfig.getStatus());
+    assertEquals(
+        Restore.State.Completed,
+        xClusterConfig
+            .getNamespaceById(namespaceInfo.getId().toStringUtf8())
+            .getRestore()
+            .getState());
+    assertTrue(xClusterConfig.getPitrConfigs().isEmpty());
+
+    // Retry: the restore is skipped, and the PITR configs are created on both universes.
+    when(createPitrResponse.hasError()).thenReturn(false);
+    taskInfo = submitTask(xClusterConfig, sourceTableInfo);
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertEquals(0, countSubTasks(taskInfo, TaskType.BackupTableYb));
+    assertEquals(0, countSubTasks(taskInfo, TaskType.RestoreBackupYb));
+    assertEquals(2, countSubTasks(taskInfo, TaskType.CreatePitrConfig));
+    xClusterConfig.refresh();
+    assertEquals(XClusterConfigStatusType.Running, xClusterConfig.getStatus());
+    assertEquals(
+        Set.of(sourceUniverse.getUniverseUUID(), targetUniverseUUID),
+        xClusterConfig.getPitrConfigs().stream()
+            .map(pitrConfig -> pitrConfig.getUniverse().getUniverseUUID())
+            .collect(Collectors.toSet()));
+
+    xClusterConfig.delete();
   }
 
   @Test
