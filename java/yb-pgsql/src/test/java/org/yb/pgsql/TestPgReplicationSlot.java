@@ -3494,6 +3494,63 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   @Test
+  public void testStreamingWithSerializableDatabaseDefault() throws Exception {
+    assertStreamingWithSerializableDefault("DATABASE " + DEFAULT_PG_DATABASE);
+  }
+
+  @Test
+  public void testStreamingWithSerializableRoleDefault() throws Exception {
+    assertStreamingWithSerializableDefault("ROLE " + TEST_PG_USER);
+  }
+
+  // The walsender reads at a passed read time, which a SERIALIZABLE transaction cannot use, so
+  // streaming must work while the database or role defaults to SERIALIZABLE.
+  private void assertStreamingWithSerializableDefault(String alterTarget) throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
+      stmt.execute("ALTER " + alterTarget + " SET default_transaction_isolation = 'serializable'");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_serializable_default", "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES(1, 'abcd')");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_serializable_default")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .start();
+    assertEquals(
+        Arrays.asList(
+            "BEGIN",
+            "table public.t1: INSERT: a[integer]:1 b[text]:'abcd'",
+            "COMMIT"),
+        receiveStringMessages(stream, 3));
+    stream.close();
+
+    // SQL on the same connection after streaming works and runs under SERIALIZABLE again.
+    try (Statement stmt = conn.createStatement()) {
+      assertOneRow(stmt, "SELECT * FROM t1", 1, "abcd");
+      assertOneRow(stmt, "SHOW transaction_isolation", "serializable");
+
+      // SHOW reads PG's setting, which streaming never changes. A read at yb_read_time checks the
+      // isolation level pggate gets: pggate rejects it under SERIALIZABLE only.
+      long readTime = getSingleRow(stmt,
+          "SELECT ((EXTRACT (EPOCH FROM CURRENT_TIMESTAMP))*1000000)::bigint").getLong(0);
+      stmt.execute("SET yb_read_time TO " + readTime);
+      runInvalidQuery(stmt, "SELECT * FROM t1",
+          "Transactions with serializable isolation can not be performed while yb_read_time "
+              + "is set to nonzero");
+    }
+    conn.close();
+  }
+
+  @Test
   public void testDynamicTableAdditionForTablesCreatedAfterStreamCreation() throws Exception {
     final boolean txnDdl = isTransactionalDdlEnabled();
     String slotName = "test_dynamic_table_addition_slot_after_stream_creation";

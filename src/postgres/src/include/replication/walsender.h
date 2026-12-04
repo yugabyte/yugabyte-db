@@ -89,4 +89,7 @@ WalSndWakeupProcessRequests(bool physical, bool logical)
 	}
 }
 
+/* YB declarations */
+extern bool YbIsWalSenderStreaming(void);
+
 #endif							/* _WALSENDER_H */
