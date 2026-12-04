@@ -44,6 +44,8 @@ public class ResumeKubernetesUniverse extends KubernetesUpgradeTaskBase {
   @Override
   protected void createPrecheckTasks(Universe universe) {
     addBasicPrecheckTasks();
+    // This task pushes no key. After it unlocks the universe, the background key job pushes the
+    // key to the masters, and that also needs KMS when the key is not in the YBA cache.
     if (checksUniverseKeyOnThisTry(universe)) {
       createCheckUniverseKeyInKmsTask(universe);
     }

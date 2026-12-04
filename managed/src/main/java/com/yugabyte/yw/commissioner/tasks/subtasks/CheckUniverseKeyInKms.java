@@ -60,7 +60,9 @@ public class CheckUniverseKeyInKms extends AbstractTaskBase {
     if (kmsConfig == null) {
       throw new RuntimeException(
           String.format(
-              "YBA cannot get the universe key: KMS config %s is missing.", key.getConfigUuid()));
+              "YBA cannot get the universe key: KMS config %s is missing. To skip this check,"
+                  + " set the universe runtime flag %s to false.",
+              key.getConfigUuid(), UniverseConfKeys.kmsUniverseKeyPrecheckEnabled.getKey()));
     }
     byte[] keyRef = Base64.getDecoder().decode(key.getUuid().keyRef);
     String cause = "KMS returned no key, see the YBA log";

@@ -2312,9 +2312,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     UniverseDefinitionTaskParams.UserIntent newIntent = resourceEditWithKmsDown(FULL_MOVE_VERSION);
     newIntent.tserverK8SNodeResourceSpec.cpuCoreCount += 1;
     TaskInfo taskInfo = submitEdit(newIntent, currentPlacement(), null);
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertSkippedKmsCheck(taskInfo);
   }
 
   // On this version a master move rolls every pod, and only the plan knows if masters move.
@@ -2342,9 +2340,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
     taskParams.skipMatchWithUserIntent = true;
     TaskInfo taskInfo = submitTask(taskParams, newIntent, currentPlacement());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertSkippedKmsCheck(taskInfo);
   }
 
   // A disk resize pushes no universe key, so it has no KMS check, even on a version where an
@@ -2364,9 +2360,20 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
         defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
     TaskInfo taskInfo =
         waitForTask(commissioner.submit(TaskType.UpdateKubernetesDiskSize, taskParams));
+    assertSkippedKmsCheck(taskInfo);
+  }
+
+  /** Asserts that the task ran no KMS check and froze the universe, which the prechecks precede. */
+  private void assertSkippedKmsCheck(TaskInfo taskInfo) {
     assertTrue(
         taskInfo.getSubTasks().stream()
             .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(
+                t ->
+                    t.getTaskType() == TaskType.FreezeUniverse
+                        && t.getTaskState() == TaskInfo.State.Success));
   }
 
   /** Universe with custom pod resources and the KMS down; returns its intent to edit. */

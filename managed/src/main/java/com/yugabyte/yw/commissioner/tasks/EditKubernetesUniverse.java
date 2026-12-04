@@ -168,7 +168,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     }
   }
 
-  // The operator reruns a failed edit as a new task with skipMatchWithUserIntent.
+  // The operator reruns a failed edit as a new task with skipMatchWithUserIntent. Any run with it
+  // skips the KMS check when the key is cached.
   @Override
   protected boolean finishesStartedTask() {
     return super.finishesStartedTask() || taskParams().skipMatchWithUserIntent;
@@ -609,30 +610,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           !Objects.equals(
               curTserverK8SNodeResourceSpec.memoryGib, newTserverK8SNodeResourceSpec.memoryGib);
 
-      boolean masterMemChanged = false;
-      boolean masterCpuChanged = false;
-
-      // KubernetesCommandExecutor treats null as new K8SNodeResourceSpec()
-      // so comparing effective values
-      UserIntent.K8SNodeResourceSpec curMasterK8SNodeResourceSpec =
-          Optional.ofNullable(curIntent.getMasterK8SNodeResourceSpec(providerUUID))
-              .orElse(new UserIntent.K8SNodeResourceSpec());
-      UserIntent.K8SNodeResourceSpec newMasterK8SNodeResourceSpec =
-          Optional.ofNullable(newIntent.getMasterK8SNodeResourceSpec(providerUUID))
-              .orElse(new UserIntent.K8SNodeResourceSpec());
-      // Skip readonly cluster since it cannot have masters anyway.
-      if (!isReadOnlyCluster) {
-        masterCpuChanged =
-            !Objects.equals(
-                curMasterK8SNodeResourceSpec.cpuCoreCount,
-                newMasterK8SNodeResourceSpec.cpuCoreCount);
-
-        masterMemChanged =
-            !Objects.equals(
-                curMasterK8SNodeResourceSpec.memoryGib, newMasterK8SNodeResourceSpec.memoryGib);
-      }
-      instanceTypeChanged =
-          tserverCpuChanged || masterCpuChanged || tserverMemChanged || masterMemChanged;
+      // restartAllPods is the master resource change; a read replica has no masters.
+      instanceTypeChanged = tserverCpuChanged || tserverMemChanged || restartAllPods;
     }
 
     PlacementInfo activeZones = new PlacementInfo();
