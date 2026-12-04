@@ -23,6 +23,7 @@
 
 #include "yb/common/entity_ids.h"
 #include "yb/common/hybrid_time.h"
+#include "yb/common/transaction.h"
 #include "yb/gutil/ref_counted.h"
 #include "yb/master/async_rpc_tasks_base.h"
 #include "yb/master/catalog_entity_info.h"
@@ -38,8 +39,26 @@ namespace master {
 class CatalogManager;
 class OnlineSchemaChangeTest;
 
-// True for COMPUTING_READ_TIME and IN_PROGRESS, the states in which the job copies.
+// True for WAITING_FOR_BEGIN, COMPUTING_READ_TIME and IN_PROGRESS: the job is not finished.
 bool IsOnlineSchemaChangeJobResumable(OnlineSchemaChangeJobPB::State state);
+
+// Enrolls `pb`, a source table's entry, in the DDL verification of `txn`, the way an ALTER TABLE in
+// that transaction would, but changing no schema: commit and abort only resolve the online schema
+// change step the transaction ran. Returns true if the verifier must be scheduled.
+Result<bool> EnrollInOnlineSchemaChangeVerification(
+    SysTablesEntryPB& pb, const TransactionMetadata& txn, std::optional<SubTransactionId> sub_txn);
+
+// True if `txn` is the finish or abort whose commit releases the fence of the job in `pb`.
+bool IsFenceReleaseTransaction(const SysTablesEntryPB& pb, const TransactionId& txn);
+
+// True if `pb`, a source table's entry, holds a job waiting for begin's transaction `txn`.
+bool IsWaitingForBegin(const SysTablesEntryPB& pb, const TransactionId& txn);
+
+// Called by the DDL verifier once `txn` has ended, on the entry it is about to write. Moves a job
+// waiting for that begin to COMPUTING_READ_TIME if it committed, or to ABORTED. Returns true if it
+// changed `pb`.
+bool ResolveOnlineSchemaChangeBegin(
+    SysTablesEntryPB& pb, const TransactionId& txn, bool committed, HybridTime now);
 
 // Every field of OnlineSchemaChangeJobPB is optional, so a half-written entry would read as a
 // resumable IN_PROGRESS job with OID 0.
@@ -93,18 +112,24 @@ class OnlineSchemaChangeJob : public server::MonitoredTask {
 // tablets' resume keys, compares them with the RPCs this leader has in flight, and sends what is
 // missing or writes the next state:
 //
+//   WAITING_FOR_BEGIN    nothing: the DDL verifier of begin's transaction moves the job to
+//                        COMPUTING_READ_TIME or ABORTED.
 //   COMPUTING_READ_TIME  once in-flight splits of the source have settled, one GetSafeTime per
 //                        source tablet; when the last answers, the max is written as the read time
 //                        together with IN_PROGRESS.
 //   IN_PROGRESS          one chunk RPC in flight per source tablet that has not drained, from its
 //                        resume key. A chunk response only persists the tablet's new resume key and
-//                        row count. Once every tablet has drained: SUCCESS.
+//                        row count. Once every tablet has drained: sends the read time as the birth
+//                        time of the target's indexes, then SUCCESS.
 //   cancel_requested     CANCELLED, in place of any other next state.
-//   terminal             releases the pin and the resume keys, then forgets the job.
+//   terminal             releases the pin and the resume keys, then forgets the job. A SUCCESS job
+//                        keeps them until PinReleaseDue. ABORTED is written by AbortTableBackfill
+//                        or by the DDL verifier, never by a pass.
 //
 // A job is visited on every bg tasks tick, and also right after anything that may move it (an RPC
-// response, Start or a cancel), so a step does not wait for the tick. Durable writes are
-// compare-and-set on the entry, so two passes that race cannot overwrite each other's outcome.
+// response, Start or an abort), so a step does not wait for the tick. Durable writes are
+// compare-and-set on the entry, so two passes that race, or a pass that races a user abort, cannot
+// overwrite each other's outcome.
 //
 // The in-memory state is only what this leader has sent, and is dropped with the leader term.
 // Responses to a dropped term are ignored, and the next leader starts over from the durable entry:
@@ -127,11 +152,18 @@ class OnlineSchemaChangeController {
   // Writes the durable entry of a new job, or finds the one an earlier attempt of the same request
   // wrote, sets the delete-marker retention pin, and starts driving the job.
   // Fails if another unfinished job reads `source_table`, or if this one has already finished.
+  // With `begin_txn`, the job waits in WAITING_FOR_BEGIN until that transaction commits, and is
+  // aborted if it aborts.
+  // With `begin_txn`, also takes the job's fence on `fence_locks`, taking over from begin's locks.
+  // The fence is released when finish or abort commits (AbortTableBackfill), or when begin
+  // aborts.
   Status Start(
       const TableInfoPtr& source_table, const OnlineSchemaChangeJobPB& job,
-      const LeaderEpoch& epoch);
+      const LeaderEpoch& epoch, const std::optional<TransactionMetadata>& begin_txn = std::nullopt,
+      std::optional<SubTransactionId> begin_sub_txn = std::nullopt,
+      const google::protobuf::RepeatedPtrField<docdb::ObjectLockPB>& fence_locks = {});
 
-  // Visits the job on `source_table` now, e.g. after a cancel has been written.
+  // Visits the job on `source_table` now, e.g. after an abort has been written.
   void Reconcile(const TableInfoPtr& source_table, const LeaderEpoch& epoch);
 
  private:
@@ -242,6 +274,7 @@ class TableBackfillChunk : public RetryingTSRpcTaskWithTable {
   TabletId tablet_id() const override { return tablet_->id(); }
   void HandleResponse(int attempt) override;
   bool SendRequest(int attempt) override;
+  void CheckLeaderAndSend(int attempt);
   void UnregisterAsyncTaskCallback() override;
 
   // Whether the master's own metadata agrees with a TABLET_NOT_FOUND from the tablet server, i.e.

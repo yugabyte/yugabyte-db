@@ -349,6 +349,7 @@ YbcPgMetricsCaptureType
 YbcPgOid
 YbcPgOnConflictAction
 YbcPgOnConflictOutcome
+YbcPgOnlineSchemaChangeTableLists
 YbcPgPrepareParameters
 YbcPgReplicaIdentityDescriptor
 YbcPgReplicationSlotSnapshotAction
@@ -365,6 +366,8 @@ YbcPgStatement
 YbcPgSysColumns
 YbcPgSysTablePrefetchKind
 YbcPgSysTablePrefetcherCacheMode
+YbcPgTableBackfillState
+YbcPgTableBackfillStatus
 YbcPgTableDesc
 YbcPgTableLocalityInfo
 YbcPgTabletsDescriptor

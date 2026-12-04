@@ -470,9 +470,22 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
                             rpc::RpcContext* rpc,
                             const LeaderEpoch& epoch);
 
-  // The target of an online schema change backfill always lives in the source table's namespace.
-  Result<scoped_refptr<TableInfo>> GetOnlineSchemaChangeTargetTable(
-      const NamespaceId& source_namespace_id, uint32_t target_table_oid);
+  Status AbortTableBackfill(const AbortTableBackfillRequestPB* req,
+                            AbortTableBackfillResponsePB* resp,
+                            rpc::RpcContext* rpc,
+                            const LeaderEpoch& epoch);
+
+  // Postgres reads this to learn whether an active job's copy has ended, and for its progress.
+  Status GetTableBackfillStatus(const GetTableBackfillStatusRequestPB* req,
+                                GetTableBackfillStatusResponsePB* resp,
+                                rpc::RpcContext* rpc,
+                                const LeaderEpoch& epoch);
+
+  // The state of job `pg_job_id` on `source_table`, from its durable entry and, while it copies,
+  // from the resume keys and row counts on the source tablets. NotFound if there is no entry.
+  Status FillTableBackfillStatus(
+      const scoped_refptr<TableInfo>& source_table, int64_t pg_job_id,
+      TableBackfillStatusPB* status);
 
   // Sets retain_delete_markers and table_backfill_pin_job_id on an online schema change backfill's
   // target and on each of its indexes, for the life of the backfill.
@@ -496,6 +509,15 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // retain_delete_markers change. Idempotent.
   Status UnpinOnlineSchemaChangeTargetDeleteMarkers(
       const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch);
+
+  // Records `birth_time`, the copy's read time, as the birth time of each index of `target` that
+  // `pg_job_id` has pinned, as the index backfill records its read time, and sends it to their
+  // tablets without touching retain_delete_markers. A pinned index without a birth time has its
+  // reads retried as reads of an index whose backfill has not finished; with one, reads at or
+  // after it are served while the pin is still held, and reads below it fail with SnapshotTooOld.
+  Status SetOnlineSchemaChangeTargetIndexBirthTime(
+      const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch,
+      HybridTime birth_time);
 
   void AcquireObjectLocksGlobal(
       const AcquireObjectLocksGlobalRequestPB* req, AcquireObjectLocksGlobalResponsePB* resp,
@@ -566,6 +588,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
                           IsAlterTableDoneResponsePB* resp);
 
   Result<NamespaceId> GetTableNamespaceId(TableId table_id) EXCLUDES(mutex_);
+
+  // Releases the fence of an online schema change job, off the calling thread.
+  void ReleaseOnlineSchemaChangeFenceAsync(int64_t pg_job_id);
 
   Status ScheduleYsqlTxnVerification(const TableInfoPtr& table,
                                      const TransactionMetadata& txn, const LeaderEpoch& epoch)

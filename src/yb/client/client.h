@@ -209,6 +209,14 @@ struct TabletReplicaFullCompactionStatus {
   HybridTime last_full_compaction_time;
 };
 
+// The relations an online schema change backfill job spans.
+struct OnlineSchemaChangeTableIdLists {
+  // See StartTableBackfillRequestPB.
+  uint32_t database_oid = 0;
+  std::vector<uint32_t> source_fence_oids;
+  std::vector<uint32_t> target_fence_oids;
+};
+
 struct TableCompactionStatus {
   tablet::FullCompactionState full_compaction_state;
 
@@ -370,8 +378,21 @@ class YBClient {
       IsBackfillIndexInProgressCallback&& callback);
 
   Status StartTableBackfill(
-      const TableId& source_table_id, uint32_t target_table_oid,
+      const TableId& source_table_id, const TableId& target_table_id,
       uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id,
+      const OnlineSchemaChangeTableIdLists& lists,
+      const std::optional<TransactionMetadata>& txn = std::nullopt,
+      std::optional<SubTransactionId> sub_transaction_id = std::nullopt,
+      CoarseTimePoint deadline = CoarseTimePoint());
+
+  Status AbortTableBackfill(
+      const TableId& source_table_id, int64_t pg_job_id,
+      const std::optional<TransactionMetadata>& txn = std::nullopt,
+      std::optional<SubTransactionId> sub_transaction_id = std::nullopt, bool cutover = false,
+      CoarseTimePoint deadline = CoarseTimePoint());
+
+  Result<master::TableBackfillStatusPB> GetTableBackfillStatus(
+      const TableId& source_table_id, int64_t pg_job_id,
       CoarseTimePoint deadline = CoarseTimePoint());
 
   Status GetIndexBackfillProgress(

@@ -54,6 +54,8 @@ class TserverXClusterContextIf;
     (AlterPublicationAddTables) \
     (AlterTable) \
     (StartTableBackfill) \
+    (AbortTableBackfill) \
+    (GetTableBackfillStatus) \
     (CancelTransaction) \
     (CheckIfPitrActive) \
     (CreateDatabase) \
