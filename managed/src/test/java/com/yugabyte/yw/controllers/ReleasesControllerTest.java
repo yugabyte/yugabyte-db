@@ -374,13 +374,11 @@ public class ReleasesControllerTest extends FakeDBApplication {
             "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
     assertTrue(r1.getUniverses().isEmpty());
     String url = releaseUrl(r1);
-    for (String state : new String[] {"INCOMPLETE", "foo"}) {
-      ObjectNode jsonBody = Json.newObject();
-      jsonBody.put("state", state);
-      Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
-      assertBadRequest(result, "Invalid release state: " + state);
-      assertEquals(Release.ReleaseState.ACTIVE, Release.get(r1.getReleaseUUID()).getState());
-    }
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "INCOMPLETE");
+    Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+    assertBadRequest(result, "Invalid release state: INCOMPLETE");
+    assertEquals(Release.ReleaseState.ACTIVE, Release.get(r1.getReleaseUUID()).getState());
   }
 
   @Test
@@ -413,6 +411,36 @@ public class ReleasesControllerTest extends FakeDBApplication {
     assertBadRequest(result, null);
     Release found = Release.get(r1.getReleaseUUID());
     assertEquals(Release.ReleaseState.INCOMPLETE, found.getState());
+  }
+
+  @Test
+  public void testInvalidStateUpdate() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    String url =
+        String.format(
+            "/api/customers/%s/ybdb_release/%s",
+            defaultCustomer.getUuid(), r1.getReleaseUUID().toString());
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "FOO");
+    Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+    assertBadRequest(result, "invalid state 'FOO'");
+    assertEquals(r1.getState(), Release.get(r1.getReleaseUUID()).getState());
+  }
+
+  @Test
+  public void testLowerCaseStateUpdate() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    r1.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
+    String url =
+        String.format(
+            "/api/customers/%s/ybdb_release/%s",
+            defaultCustomer.getUuid(), r1.getReleaseUUID().toString());
+    ObjectNode jsonBody = Json.newObject();
+    jsonBody.put("state", "disabled");
+    assertOk(doPutRequest(url, jsonBody));
+    assertEquals(Release.ReleaseState.DISABLED, Release.get(r1.getReleaseUUID()).getState());
   }
 
   @Test
