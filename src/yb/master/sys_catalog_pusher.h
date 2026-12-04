@@ -116,7 +116,7 @@ class SysCatalogPusher {
     bool done = false;
     int stalls = 0;
 
-    bool CaughtUp(int64_t end_index, HybridTime safe_time) const {
+    bool IsCaughtUp(int64_t end_index, HybridTime safe_time) const {
       return state.position && state.position->index >= end_index && state.safe_time.is_valid() &&
              state.safe_time >= safe_time;
     }
@@ -158,8 +158,8 @@ class SysCatalogPusher {
   // Records the leader term, kUnknownTerm when this master is not the leader. On a change, forgets
   // what the copies last answered.
   void NoteLeaderTerm(int64_t term) REQUIRES(cycle_mutex_);
-  // Whether the leader term differs from the one last recorded, recording the current one if so.
-  bool LeaderTermChanged() REQUIRES(cycle_mutex_);
+  // Records the current term if it changed; returns true if it did.
+  bool RefreshLeaderTerm() REQUIRES(cycle_mutex_);
   // Whether this master is still the leader but cannot act as one for now.
   bool LeaderLeaseLapsed() REQUIRES(cycle_mutex_);
   struct TargetSummary {
@@ -203,6 +203,9 @@ class SysCatalogPusher {
   // a copy.
   int64_t last_end_index_ GUARDED_BY(cycle_mutex_) = -1;
   bool last_cycle_caught_up_all_ GUARDED_BY(cycle_mutex_) = false;
+  // A leader term, not a LeaderEpoch: the pusher writes nothing to the sys catalog and keeps no
+  // in-memory catalog objects, and a restore is an entry in the WAL that BuildBatch handles by
+  // position.
   int64_t leader_term_ GUARDED_BY(cycle_mutex_) = OpId::kUnknownTerm;
 
   std::atomic<int64_t> TEST_resolve_intents_timeouts_{0};

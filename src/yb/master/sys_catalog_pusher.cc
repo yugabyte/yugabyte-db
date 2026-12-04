@@ -561,7 +561,7 @@ struct SysCatalogPusher::Certificate {
 
 Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::DoRunCycle(
     bool skip_if_wal_unchanged) {
-  const auto cycle_start = CoarseMonoClock::Now();
+  const auto cycle_start = MonoTime::Now();
   auto leader = VERIFY_RESULT(PrepareCycle());
   if (!leader) {
     return std::nullopt;
@@ -576,7 +576,7 @@ Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::DoRun
     return result;
   }
   // A cycle cut short by a leader change returns as it would on a master that is not the leader.
-  if (LeaderTermChanged()) {
+  if (RefreshLeaderTerm()) {
     return std::nullopt;
   }
   if (LeaderLeaseLapsed()) {
@@ -602,7 +602,7 @@ void SysCatalogPusher::NoteLeaderTerm(int64_t term) {
   }
 }
 
-bool SysCatalogPusher::LeaderTermChanged() {
+bool SysCatalogPusher::RefreshLeaderTerm() {
   auto tablet_peer = catalog_manager_.tablet_peer();
   if (!tablet_peer) {
     return false;
@@ -653,7 +653,7 @@ Result<std::optional<SysCatalogPusher::CycleLeader>> SysCatalogPusher::PrepareCy
   if (!participant) {
     return STATUS(IllegalState, "System catalog tablet has no transaction participant");
   }
-  // Until the participant has loaded every transaction, resolving intents can miss one.
+  // ResolveIntents starts with WaitAllLoaded; this converts that wait into a quicker TryAgain.
   if (!participant->AllTransactionsLoaded()) {
     return STATUS(TryAgain, "System catalog transactions are not loaded yet");
   }
@@ -726,7 +726,7 @@ Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
       }));
   // Every catalog transaction that committed at or before safe_time has its apply record in the
   // WAL once this returns.
-  const auto resolve_start = CoarseMonoClock::Now();
+  const auto resolve_start = MonoTime::Now();
   RETURN_NOT_OK(RetryInSlices(
       deadline, "System catalog intents did not resolve",
       [this, &leader, safe_time](CoarseTimePoint slice_deadline) -> Result<bool> {
@@ -740,12 +740,11 @@ Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
         return true;
       }));
   IncrementStats(
-      metrics_->resolve_intents_wait, ToMicroseconds(CoarseMonoClock::Now() - resolve_start));
+      metrics_->resolve_intents_wait, (MonoTime::Now() - resolve_start).ToMicroseconds());
 
-  // Every entry at or before safe_time, including the apply records waited for above, is at or
-  // before end_index. The committed index can still be behind end_index; BuildBatch waits for it.
-  const auto end_index = VERIFY_RESULT(leader.consensus->ReadReplicatedMessagesForXCluster(
-      OpId::Max(), deadline, /* fetch_single_entry = */ true)).majority_replicated_index;
+  // Every entry at or before safe_time is committed: SafeTime advances past an op only once it is
+  // committed and applied, and ResolveIntents above waits for APPLYING records to be replicated.
+  const auto end_index = leader.consensus->GetLastCommittedOpId().index;
   if (FLAGS_TEST_local_catalog_push_delay_before_term_check_ms > 0) {
     SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_local_catalog_push_delay_before_term_check_ms));
   }
@@ -772,7 +771,7 @@ Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::Certi
   const auto end_index = certificate->end_index;
   IncrementCounter(metrics_->cycles);
   auto record_duration = ScopeExit([this, cycle_start] {
-    IncrementStats(metrics_->cycle_duration, ToMicroseconds(CoarseMonoClock::Now() - cycle_start));
+    IncrementStats(metrics_->cycle_duration, (MonoTime::Now() - cycle_start).ToMicroseconds());
   });
   if (FLAGS_TEST_local_catalog_push_delay_before_send_ms > 0) {
     SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_local_catalog_push_delay_before_send_ms));
@@ -812,7 +811,7 @@ SysCatalogPusher::TargetSummary SysCatalogPusher::SummarizeTargets(
     int64_t end_index, HybridTime safe_time) {
   TargetSummary summary;
   for (const auto& [uuid, target] : targets_) {
-    if (target.CaughtUp(end_index, safe_time)) {
+    if (target.IsCaughtUp(end_index, safe_time)) {
       summary.caught_up_ts_uuids.push_back(uuid);
     } else if (target.no_copy) {
       ++summary.without_copy;
@@ -872,7 +871,7 @@ Status SysCatalogPusher::SendToTargets(CycleState* cycle) {
 
   auto needs_push = [cycle](const Target& target) {
     return !target.done && !target.no_service &&
-           !target.CaughtUp(cycle->end.index, cycle->safe_time);
+           !target.IsCaughtUp(cycle->end.index, cycle->safe_time);
   };
 
   for (auto& [_, target] : targets_) {

@@ -26,22 +26,30 @@ service LocalCatalogService {
 
 message PushCatalogChangesRequestPB {
   // The records cover the system catalog WAL after from_op_id up to and including to_op_id.
-  // from_op_id and to_op_id may be equal with a term of -1 when the master does not know the
-  // copy's position: a copy at or past to_op_id.index answers OK, any other copy answers GAP, both
-  // with the copy's position. Such a batch carries no safe_time.
+  // A position query has from_op_id == to_op_id with term -1. The master sends one when it does
+  // not know the copy's position, as after a leader change or a new lease. The copy applies
+  // nothing and answers with its position; the master ignores the code. It carries no safe_time
+  // because the master has not yet checked that the copy's position is on its log; it does that
+  // before the next batch, which starts at the reported position.
   optional OpIdPB from_op_id = 1;
   optional OpIdPB to_op_id = 2;
   repeated cdc.CDCRecordPB records = 3;
 
   // Set only on a batch whose to_op_id is at or past a certified position: once the copy has
-  // applied up to to_op_id, it holds every catalog transaction committed at or before
-  // safe_time. A copy never lowers its safe time, since a batch from an earlier cycle can arrive
-  // after a later one.
+  // applied up to to_op_id, it holds every catalog transaction committed at or before safe_time.
+  // This is the highest safe time certified by the master's system catalog tablet, not the DocDB
+  // safe time of the copy's own tablet. A copy never lowers its safe time, since a batch from an
+  // earlier cycle can arrive after a later one.
   optional fixed64 safe_time = 4;
 
   // The master no longer holds the WAL after from_op_id, or its entry at from_op_id differs from
   // the copy's, so the copy must be rebuilt. Such a request carries no records.
   optional bool reseed_required = 5;
+
+  // The master leader's Raft term when this batch was built. The copy refuses a reseed from a
+  // term older than the newest it has seen, so that a delayed reseed from a former leader cannot
+  // discard work already received from a newer one.
+  optional int64 leader_term = 6;
 }
 
 message PushCatalogChangesResponsePB {
@@ -55,7 +63,9 @@ message PushCatalogChangesResponsePB {
   }
   optional Code code = 1;
 
-  // The copy's position and safe time after handling the request.
+  // The copy's position and safe time after handling the request. safe_time is the highest safe
+  // time certified by the master's system catalog tablet that the copy has fully applied, not the
+  // DocDB safe time of the copy's own tablet.
   optional OpIdPB applied_op_id = 2;
   optional fixed64 safe_time = 3;
 }
