@@ -75,6 +75,7 @@
 
 DECLARE_bool(enable_ysql_conn_mgr);
 DECLARE_int32(ysql_conn_mgr_max_pools);
+DECLARE_bool(never_fsync);
 DECLARE_bool(openssl_require_fips);
 DECLARE_bool(enable_qos);
 
@@ -1077,6 +1078,12 @@ Result<vector<string>> WritePgConfigFiles(const PgProcessConf& conf) {
   return args;
 }
 
+// never_fsync defaults to true on macOS, so only an explicit setting (every test makes one) turns
+// off fsync in initdb and postgres.
+bool NeverFsyncSetExplicitly() {
+  return FLAGS_never_fsync && !google::GetCommandLineFlagInfoOrDie("never_fsync").is_default;
+}
+
 }  // namespace
 
 // Basic gflag validators -- only CSV/newline validation.
@@ -1180,6 +1187,12 @@ Status PgWrapper::Start() {
   // Also tighten permissions on the socket.
   argv.push_back("-c");
   argv.push_back("unix_socket_permissions=0700");
+
+  // The command line outranks postgresql.conf, so ysql_pg_conf_csv can't turn fsync back on.
+  if (NeverFsyncSetExplicitly()) {
+    argv.push_back("-c");
+    argv.push_back("fsync=off");
+  }
 
   if (log_to_file) {
     argv.push_back("-c");
@@ -1313,6 +1326,11 @@ Status PgWrapper::InitDb(InitdbParams initdb_params) {
           ? std::get<LocalInitdbParams>(initdb_params).versioned_data_dir
           : conf_.data_dir;
   vector<string> initdb_args { initdb_program_path, "-D", data_dir, "-U", "postgres" };
+  if (NeverFsyncSetExplicitly()) {
+    // -N skips initdb's final fsync of the data directory. Its bootstrap and single-user backends
+    // already run with fsync off (-F).
+    initdb_args.push_back("-N");
+  }
   LOG(INFO) << "Launching initdb: " << AsString(initdb_args);
 
   Subprocess initdb_subprocess(initdb_program_path, initdb_args);
