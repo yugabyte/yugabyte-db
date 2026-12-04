@@ -2984,7 +2984,7 @@ void CDCSDKYsqlTest::CompareExpirationTime(
           } else {
             // The old and the new leader each compute the expiry from their own clock read, so
             // the values differ slightly.
-            if (current_expiry_time + 1s >= prev_leader_expiry_time) {
+            if (current_expiry_time + FLAGS_max_clock_skew_usec * 1us >= prev_leader_expiry_time) {
               LOG(INFO) << "The expiration time for the current LEADER is: "
                         << current_expiry_time.time_since_epoch().count()
                         << ", and the previous LEADER expiration time should be: "
