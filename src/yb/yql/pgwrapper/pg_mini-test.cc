@@ -1433,6 +1433,167 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeForeignKeysRejected) {
   ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
 }
 
+// The target's primary key adds a derived column to the source's. Distinct ids already keep the
+// rows apart, so the pair is accepted.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessTargetPkSuperset) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, 50) AS i"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT, part INT, v TEXT, PRIMARY KEY (id, part))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.id % 4, src.v)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (51, 'v_51')"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'updated' WHERE id = 2"));
+  ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE id = 3"));
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 50);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1 WHERE id = 3")), 0);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT v FROM t1 WHERE id = 2")),
+            "updated");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE part IS DISTINCT FROM id % 4")), 0);
+}
+
+// The source's key is (a, b) and the target's is (a), which OnlineSchemaChangeKeyWitnessRejected
+// refuses, but a unique index on the source's a is a witness.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessSecondaryUniqueIndex) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b))"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t1_a_uniq ON t1 (a)"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, i * 10, 'v_' || i FROM generate_series(1, 30) AS i"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.a, src.v)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (31, 310, 'v_31')"));
+  ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE a = 4"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 30);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1 WHERE a = 4")), 0);
+}
+
+// A secondary-index witness, unlike a YB primary key, could be dropped while the job runs, but the
+// job's fence keeps it.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessKeptByFence) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b))"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t1_a_uniq ON t1 (a)"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, i * 10, 'v_' || i FROM generate_series(1, 10) AS i"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.a, src.v)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // The job's fence keeps the witness from being dropped while the job runs.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute("DROP INDEX t1_a_uniq"), "locked by online schema change job");
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "ready");
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 10);
+}
+
+// Without the fence (object locking off), the witness can be dropped while the job runs, and
+// another unique index may then qualify. The swap checks the transform against the witness it finds
+// then: here b, which the transform does not pass through, so source rows with equal a and
+// distinct b could have reached one target row.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessRecheckedAtCutover) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t1_a_uniq ON t1 (a)"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t1_b_uniq ON t1 (b)"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, i, i * 10, 'v_' || i FROM generate_series(1, 10) AS i"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT, b INT, v TEXT, PRIMARY KEY (a, b))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.a, 0, src.v)::t2; END $$"));
+
+  const auto job_id = ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ReleaseFence(*cluster_, job_id);
+  ASSERT_OK(conn.Execute("DROP INDEX t1_a_uniq"));
+  ASSERT_NOK_STR_CONTAINS(
+      FinishOnlineSchemaChange(&conn, "t1", "t2"),
+      "must pass key column \"b\" through unchanged");
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "ready");
+}
+
+// The witness need not list its columns in the order of the target's primary key.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessColumnOrder) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b))"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, i * 10, 'v_' || i FROM generate_series(1, 20) AS i"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (b, a))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.a, src.b, src.v)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'updated' WHERE a = 1"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 20);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT v FROM t1 WHERE a = 1")),
+            "updated");
+}
+
+// A dropped target column leaves the primary key at an attnum that differs from its position among
+// the live columns.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessDroppedTargetColumn) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, 20) AS i"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (junk INT, id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t2 DROP COLUMN junk"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (21, 'v_21')"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 21);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM v || '_x'")), 0);
+}
+
 TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeGeneratedColumnsRejected) {
   auto conn = ASSERT_RESULT(Connect());
 
@@ -1555,6 +1716,462 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTargetMustBeEmpty) {
   ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
   ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), 10);
+}
+
+// Pairs without a key witness are refused.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessRejected) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  // The target's key is a prefix of the source's, so (1, 10) and (1, 20) would share target key 1.
+  auto status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b))",
+      "CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)",
+      "src.a, src.v");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "no unique index on source table \"t1\"");
+  ASSERT_STR_CONTAINS(status.ToString(), "is not part of the target's primary key");
+  ASSERT_STR_CONTAINS(status.ToString(), "CREATE UNIQUE INDEX ON public.t1 (a)");
+
+  // A partial unique index says nothing about the rows it excludes.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, del BOOL NOT NULL DEFAULT false, "
+      "v TEXT, PRIMARY KEY (a, b))",
+      "CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)",
+      "src.a, src.v",
+      {"CREATE UNIQUE INDEX t1_a_live ON t1 (a) WHERE NOT del"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "\"t1_a_live\" is partial");
+
+  // An expression index has no column to pair with a target key column.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b))",
+      "CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)",
+      "src.a, src.v",
+      {"CREATE UNIQUE INDEX t1_abs_a ON t1 (abs(a))"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "\"t1_abs_a\" is on an expression");
+
+  // A unique index allows any number of NULLs. Such rows fail on the target's NOT NULL key, but
+  // only once the copy or the trigger reaches them.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (id INT PRIMARY KEY, a INT, v TEXT)",
+      "CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)",
+      "src.a, src.v",
+      {"CREATE UNIQUE INDEX t1_a_uniq ON t1 (a)"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "column \"a\" of unique index \"t1_a_uniq\" is nullable");
+
+  // A narrower typmod can map distinct source values to one target value.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a VARCHAR(64) PRIMARY KEY, v TEXT)",
+      "CREATE TABLE t2 (a VARCHAR(8) PRIMARY KEY, v TEXT)",
+      "src.a::varchar(8), src.v");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "does not have the same type, length or collation");
+
+  // So can a narrower type.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a BIGINT PRIMARY KEY, v TEXT)",
+      "CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)",
+      "src.a::int, src.v");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "does not have the same type, length or collation");
+
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a INT NOT NULL, v TEXT)",
+      "CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)",
+      "src.a, src.v");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "table \"t1\" must have a primary key");
+
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a INT PRIMARY KEY, v TEXT)",
+      "CREATE TABLE t2 (a INT NOT NULL, v TEXT)",
+      "src.a, src.v");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "table \"t2\" must have a primary key");
+
+  // No target key column exists on the source, so there is no index to suggest.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn,
+      "CREATE TABLE t1 (a INT PRIMARY KEY, v TEXT)",
+      "CREATE TABLE t2 (k INT PRIMARY KEY, v TEXT)",
+      "src.a, src.v");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "names no column of the source");
+}
+
+// An invalid unique index is not a witness. No supported path leaves one behind, so the test sets
+// indisvalid directly.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeKeyWitnessInvalidIndex) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, a INT NOT NULL, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t1_a_uniq ON t1 (a)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.a, src.v)::t2; END $$"));
+
+  ASSERT_OK(conn.Execute("SET yb_non_ddl_txn_for_sys_tables_allowed = true"));
+  ASSERT_OK(conn.Execute(
+      "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 't1_a_uniq'::regclass"));
+  ASSERT_OK(conn.Execute("SET yb_non_ddl_txn_for_sys_tables_allowed = false"));
+  ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>(
+      "SELECT indisvalid FROM pg_index WHERE indexrelid = 't1_a_uniq'::regclass")));
+
+  const auto status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "\"t1_a_uniq\" is not valid");
+}
+
+namespace {
+
+// The source's key is (b, a), so the copy runs in b order, and the target's is (a). Nothing on the
+// source shows that a is unique, so only a target index that includes b can be the key witness.
+constexpr auto kTargetWitnessSrcDdl =
+    "CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (b ASC, a ASC))";
+constexpr auto kTargetWitnessDstDdl = "CREATE TABLE t2 (a INT PRIMARY KEY, b INT, v TEXT)";
+constexpr auto kTargetWitnessIndexDdl = "CREATE UNIQUE INDEX t2_a_b ON t2 (a) INCLUDE (b)";
+
+}  // namespace
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTargetKeyWitness) {
+  auto conn = ASSERT_RESULT(Connect());
+  const std::vector<std::string> seed = {
+      "INSERT INTO t1 SELECT i, i * 10, 'v_' || i FROM generate_series(1, 30) AS i"};
+
+  auto status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kTargetWitnessSrcDdl, kTargetWitnessDstDdl, "src.a, src.b, src.v", seed);
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "Or add one on the target with: "
+                      "CREATE UNIQUE INDEX ON public.t2 (a) INCLUDE (b)");
+
+  ASSERT_OK(BeginOnlineSchemaChangeOverShapes(
+      &conn, kTargetWitnessSrcDdl, kTargetWitnessDstDdl, "src.a, src.b, src.v", seed,
+      {kTargetWitnessIndexDdl}));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (31, 310, 'v_31')"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET v = 'updated' WHERE a = 2"));
+  // A new source key on the same target key: the trigger's tombstone comes first, so this is not
+  // a collision with the copy's older entry for a = 3.
+  ASSERT_OK(conn.Execute("UPDATE t1 SET b = 41 WHERE a = 3"));
+  ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE a = 4"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  constexpr auto kRows = "SELECT a, b, v FROM t1 ORDER BY a";
+  const auto expected = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t, std::string>(kRows)));
+  ASSERT_EQ(expected.size(), 30);
+  ASSERT_EQ(expected[1], std::make_tuple(2, 20, std::string("updated")));
+  ASSERT_EQ(expected[2], std::make_tuple(3, 41, std::string("v_3")));
+  ASSERT_EQ(std::get<0>(expected[3]), 5);
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT((conn.FetchRows<int32_t, int32_t, std::string>(kRows))), expected);
+}
+
+// Two source rows that reach one target key must fail the job, or the statement that creates the
+// second one, instead of collapsing into one target row.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTargetKeyWitnessCollision) {
+  // Enough rows for several 20-row chunks between b = 1 and b = 500, and few enough that the copy
+  // throttled to 50 rows/s below takes about a second.
+  constexpr int kSeedRows = 51;
+  auto retries = FewerChunkRetries();
+  const auto old_rows_per_chunk = FLAGS_online_schema_change_backfill_rows_per_chunk;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) = 20;
+  auto se = ScopeExit([old_rows_per_chunk] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) =
+        old_rows_per_chunk;
+  });
+  auto conn = ASSERT_RESULT(Connect());
+  const auto begin = [&conn](const std::string& seed, const std::string& transform_exprs) {
+    return BeginOnlineSchemaChangeOverShapes(
+        &conn, kTargetWitnessSrcDdl, kTargetWitnessDstDdl, transform_exprs,
+        {Format("INSERT INTO t1 SELECT i, i, 'v_' || i FROM generate_series(10, $0) AS i",
+                10 + kSeedRows - 1),
+         seed},
+        {kTargetWitnessIndexDdl});
+  };
+  const auto expect_copy_fails = [&conn]() -> Status {
+    auto status = WaitForOnlineSchemaChange(&conn, "t1", "t2");
+    SCHECK(!status.ok(), IllegalState, "the copy kept one of two colliding rows");
+    SCHECK_STR_CONTAINS(status.ToString(), "failed");
+    SCHECK(!FinishOnlineSchemaChange(&conn, "t1", "t2").ok(), IllegalState,
+           "finish accepted a failed job");
+    return AbortOnlineSchemaChange(&conn, "t1", "t2");
+  };
+
+  // Both rows are copied, in one chunk and then many chunks apart.
+  for (const auto* seed : {"INSERT INTO t1 VALUES (1, 1, 'x'), (1, 2, 'y')",
+                           "INSERT INTO t1 VALUES (1, 1, 'x'), (1, 500, 'y')"}) {
+    SCOPED_TRACE(seed);
+    ASSERT_OK(begin(seed, "src.a, src.b, src.v"));
+    ASSERT_OK(expect_copy_fails());
+  }
+
+  // The trigger writes the second row before the throttled copy reaches the first.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 50;
+  ASSERT_OK(begin("INSERT INTO t1 VALUES (1, 500, 'x')", "src.a, src.b, src.v"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 600, 'y')"));
+  ASSERT_OK(expect_copy_fails());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 0;
+
+  // After the copy, the trigger's insert fails on the target's primary key.
+  ASSERT_OK(begin("INSERT INTO t1 VALUES (1, 1, 'x')", "src.a, src.b, src.v"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("INSERT INTO t1 VALUES (1, 2, 'y')"), "duplicate key");
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), kSeedRows + 1);
+
+  // The witness only separates the rows while the transform copies b unchanged.
+  ASSERT_NOK_STR_CONTAINS(
+      begin("INSERT INTO t1 VALUES (1, 1, 'x'), (1, 2, 'y')", "src.a, 0, src.v"),
+      "must pass key column \"b\" through unchanged");
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTargetKeyWitnessRejected) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  // A key without b says nothing about the rows that differ only in b.
+  auto status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kTargetWitnessSrcDdl, kTargetWitnessDstDdl, "src.a, src.b, src.v", {},
+      {"CREATE UNIQUE INDEX t2_a ON t2 (a)"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "unique index \"t2_a\" does not include source primary key column \"b\"");
+
+  // Rows that share a target key can differ in b, and so in this index's key.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kTargetWitnessSrcDdl, kTargetWitnessDstDdl, "src.a, src.b, src.v", {},
+      {"CREATE UNIQUE INDEX t2_a_b ON t2 (a, b)"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "column \"b\" of unique index \"t2_a_b\" is not part of the target's "
+                      "primary key");
+
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kTargetWitnessSrcDdl, kTargetWitnessDstDdl, "src.a, src.b, src.v", {},
+      {"CREATE UNIQUE INDEX t2_a_b ON t2 (a) INCLUDE (b) WHERE v IS NOT NULL"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "unique index \"t2_a_b\" is partial");
+
+  // The target cannot hold the source's b unchanged, so no target index can be a witness.
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kTargetWitnessSrcDdl, "CREATE TABLE t2 (a INT PRIMARY KEY, b BIGINT, v TEXT)",
+      "src.a, src.b, src.v", {}, {"CREATE UNIQUE INDEX t2_a_b ON t2 (a) INCLUDE (b)"});
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "source primary key column \"b\" does not have the same type, length or "
+                      "collation on the target");
+
+  status = BeginOnlineSchemaChangeOverShapes(
+      &conn, kTargetWitnessSrcDdl, "CREATE TABLE t2 (a INT PRIMARY KEY, v TEXT)",
+      "src.a, src.v");
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(),
+                      "source primary key column \"b\" is not a column of the target");
+  ASSERT_STR_NOT_CONTAINS(status.ToString(), "Or add one on the target");
+}
+
+// The transform must be an IMMUTABLE PL/pgSQL function that sets its own search_path.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTransformMustBeDeterministic) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT)"));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION sqlfn(src t1) RETURNS t2 LANGUAGE SQL IMMUTABLE AS $$ "
+      "SELECT src.id, src.v $$"));
+  auto status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "sqlfn"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must be a PL/pgSQL function");
+
+  // STABLE is not enough: the copy and the trigger call the transform in different statements.
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION stbl(src t1) RETURNS t2 LANGUAGE plpgsql STABLE "
+      "SET search_path FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v)::t2; END $$"));
+  status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "stbl"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must be IMMUTABLE");
+
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION nopath(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE AS $$ "
+      "BEGIN RETURN ROW(src.id, src.v)::t2; END $$"));
+  status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "nopath"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must set search_path");
+
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION good(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+      "SET search_path = public AS $$ BEGIN RETURN ROW(src.id, src.v)::t2; END $$"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "good"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// The transform is opaque, so a volatile one is refused even when only a column the online schema
+// change never recomputes, such as one filled by gen_random_uuid(), uses the volatile function.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeVolatileTransform) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, u UUID)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql VOLATILE "
+      "SET search_path FROM CURRENT AS $$ "
+      "BEGIN RETURN ROW(src.id, src.v, gen_random_uuid())::t2; END $$"));
+  const auto status = ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK(status);
+  ASSERT_STR_CONTAINS(status.ToString(), "must be IMMUTABLE");
+}
+
+// Begin checks the transform's body once, so the body must have a shape it can check: a single
+// RETURN of ROW(...)::<target>.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTransformBodyShape) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t3 (id INT PRIMARY KEY, v TEXT)"));
+
+  const std::vector<std::pair<std::string, std::string>> kRefused = {
+      {"DECLARE x TEXT := 'a'; BEGIN RETURN ROW(src.id, x)::t2; END",
+       "must be a single RETURN statement"},
+      {"BEGIN RETURN ROW(src.id, src.v)::t2; EXCEPTION WHEN others THEN RETURN NULL; END",
+       "must be a single RETURN statement"},
+      {"BEGIN IF src.id > 0 THEN RETURN ROW(src.id, 'p')::t2; END IF; "
+       "RETURN ROW(src.id, src.v)::t2; END",
+       "must be a single RETURN statement"},
+      {"BEGIN RETURN ROW(src.id, src.v); END", "must return ROW(...)::t2"},
+      {"BEGIN RETURN ROW(src.id, x.v)::t2 FROM t3 x WHERE x.id = src.id; END",
+       "with no FROM, WHERE or other SELECT clause"},
+      {"BEGIN RETURN ROW(src.id, FOUND::text)::t2; END",
+       "refers to a variable other than its argument"},
+  };
+  for (const auto& [body, error] : kRefused) {
+    ASSERT_OK(conn.Execute("DROP FUNCTION IF EXISTS xf"));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE FUNCTION xf(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+        "SET search_path FROM CURRENT AS $$$$ $0 $$$$", body));
+    ASSERT_NOK_STR_CONTAINS(ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "xf")),
+                            error);
+  }
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_yb_online_schema_change")), 0);
+}
+
+// Each column's expression is checked when the job begins, and the error names the column.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTransformColumnRules) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 SELECT i, 'v' || i FROM generate_series(1, 10) AS i"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, w TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX ON t2 (w)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t3 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE SEQUENCE s"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION myupper(t TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE AS "
+      "$$ SELECT upper(t) $$"));
+
+  const std::vector<std::pair<std::string, std::string>> kRefused = {
+      // The witness proves the source keys distinct, not the transform's output.
+      {"ROW(src.id + 1, src.v, src.v)", "must pass key column \"id\" through unchanged"},
+      {"ROW(0, src.v, src.v)", "must pass key column \"id\" through unchanged"},
+      {"ROW(src.id, (SELECT x.v FROM t3 x WHERE x.id = src.id), src.v)",
+       "computes column \"v\" with a subquery"},
+      {"ROW(src.id, myupper(src.v), src.v)", "computes column \"v\" with a user-defined function"},
+      {"ROW(src.id, nextval('s')::text, src.v)", "computes column \"v\" with a sequence function"},
+      {"ROW(src.id, src.v || now(), src.v)", "computes column \"v\" with a stable expression"},
+      {"ROW(src.id, src.v, gen_random_uuid()::text)",
+       "computes indexed column \"w\" with a volatile expression"},
+  };
+  for (const auto& [row, error] : kRefused) {
+    ASSERT_OK(conn.Execute("DROP FUNCTION IF EXISTS xf"));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE FUNCTION xf(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+        "SET search_path FROM CURRENT AS $$$$ BEGIN RETURN $0::t2; END $$$$", row));
+    ASSERT_NOK_STR_CONTAINS(ResultToStatus(BeginOnlineSchemaChange(&conn, "t1", "t2", "xf")),
+                            error);
+  }
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_yb_online_schema_change")), 0);
+  ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>("SELECT is_called FROM s")));
+
+  // Built-in functions, CASE and a volatile expression for a column no index covers are fine.
+  ASSERT_OK(conn.Execute("DROP INDEX t2_w_idx"));
+  ASSERT_OK(conn.Execute("DROP FUNCTION xf"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION xf(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+      "SET search_path FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, "
+      "CASE WHEN src.id % 2 = 0 THEN upper(src.v) ELSE src.v END, "
+      "gen_random_uuid()::text)::t2; END $$"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "xf"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (12, 'v12')"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v = CASE WHEN id % 2 = 0 THEN upper('v' || id) "
+      "ELSE 'v' || id END AND w IS NOT NULL")), 11);
+}
+
+// The job relies on the transform it checked at begin, so the transform cannot be replaced,
+// altered, renamed, moved or dropped until the job ends.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeTransformFrozenDuringJob) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE SCHEMA other"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+      "SET search_path FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // The new body would land row 2 on target key 3.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.Execute(
+          "CREATE OR REPLACE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE "
+          "SET search_path FROM CURRENT AS $$ BEGIN RETURN ROW(src.id + 1, src.v)::t2; END $$"),
+      "cannot replace function t1_to_t2(t1) while it is the transform of online schema change "
+      "job");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("ALTER FUNCTION t1_to_t2 VOLATILE"),
+                          "cannot alter function t1_to_t2(t1)");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("ALTER FUNCTION t1_to_t2 SET search_path = other"),
+                          "cannot alter function t1_to_t2(t1)");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("ALTER FUNCTION t1_to_t2 RENAME TO xf"),
+                          "cannot rename function t1_to_t2(t1)");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("ALTER ROUTINE t1_to_t2 RENAME TO xf"),
+                          "cannot rename function t1_to_t2(t1)");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("ALTER FUNCTION t1_to_t2 SET SCHEMA other"),
+                          "cannot set the schema of function t1_to_t2(t1)");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("DROP FUNCTION t1_to_t2"),
+                          "cannot drop function t1_to_t2(t1)");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("DROP FUNCTION t1_to_t2 CASCADE"),
+                          "cannot drop function t1_to_t2(t1)");
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (2, 'b')"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2 WHERE id = 2")), 1);
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 VOLATILE"));
+  ASSERT_OK(conn.Execute("ALTER FUNCTION t1_to_t2 RENAME TO xf"));
+  ASSERT_OK(conn.Execute("DROP FUNCTION xf"));
 }
 
 // The capture triggers are internal, so pg_dump leaves them out and DROP TRIGGER is refused, and
@@ -1748,7 +2365,8 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRequiresAlterPrivilege) {
 
 // The copy runs the transform as its owner. The transform cannot name the role, since
 // current_user is stable, so it calls pg_read_file, which only superusers may call: the copy fails
-// even though a superuser owns the tables and began the job.
+// even though a superuser owns the tables and began the job. The owner cannot change while the
+// job runs.
 TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBackfillRunsAsTransformOwner) {
   auto retries = FewerChunkRetries();
   auto conn = ASSERT_RESULT(Connect());
@@ -1766,6 +2384,10 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBackfillRunsAsTransformOw
   ASSERT_OK(conn.Execute("GRANT INSERT ON t2 TO osc_owner"));
 
   ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("ALTER FUNCTION t1_to_t2 OWNER TO CURRENT_USER"),
+                          "cannot change the owner of function");
+  ASSERT_NOK_STR_CONTAINS(conn.Execute("ALTER ROUTINE t1_to_t2 OWNER TO CURRENT_USER"),
+                          "cannot change the owner of function");
   ASSERT_NOK_STR_CONTAINS(WaitForOnlineSchemaChange(&conn, "t1", "t2"),
                           "the copy of online schema change job");
   ASSERT_STR_CONTAINS(

@@ -22,6 +22,7 @@
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/transam.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_constraint.h"
@@ -31,12 +32,17 @@
 #include "commands/proclang.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/clauses.h"
+#include "optimizer/optimizer.h"
 #include "pg_yb_utils.h"
 #include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/regproc.h"
 #include "utils/relcache.h"
 #include "utils/rls.h"
 #include "utils/snapmgr.h"
@@ -106,9 +112,46 @@ ValidateKeyWitness(Relation srcRel, Relation dstRel)
 	(void) YbOscGetKeyWitnessAttnums(srcRel, dstRel);
 }
 
+/* Whether the function's SET clauses include search_path. */
+static bool
+FunctionSetsSearchPath(HeapTuple proctup)
+{
+	bool		isnull;
+	Datum		proconfig = SysCacheGetAttr(PROCOID, proctup,
+											Anum_pg_proc_proconfig, &isnull);
+
+	if (isnull)
+		return false;
+
+	Datum	   *items;
+	int			nitems;
+
+	deconstruct_array(DatumGetArrayTypeP(proconfig), TEXTOID, -1, false,
+					  TYPALIGN_INT, &items, NULL, &nitems);
+	for (int i = 0; i < nitems; i++)
+	{
+		if (strncmp(TextDatumGetCString(items[i]), "search_path=",
+					strlen("search_path=")) == 0)
+			return true;
+	}
+	return false;
+}
+
 /*
- * Check that the transform is a PL/pgSQL function from the source row type
- * to the target row type.
+ * Check that the transform is an IMMUTABLE PL/pgSQL function from the source
+ * row type to the target row type that sets its own search_path.
+ *
+ * IMMUTABLE, because the trigger derives the key of a target row, and of each
+ * of its index entries, from transform(OLD) to tombstone them.  If that value
+ * differs from the one written earlier, the tombstone misses: the row
+ * survives a DELETE, or an index entry is orphaned.  STABLE is not enough,
+ * because the copy and the trigger call the transform in different
+ * statements, possibly hours apart.  The function is opaque, so this applies
+ * to every column, including ones the online schema change never recomputes.
+ *
+ * search_path, because the copy runs with search_path pinned to pg_catalog,
+ * pg_temp and the trigger with the session's, and PL/pgSQL resolves the names
+ * in the function body when it runs.
  */
 static YbOscTransform *
 ValidateTransformFn(Oid transformFnOid, Relation srcRel, Relation dstRel)
@@ -150,9 +193,321 @@ ValidateTransformFn(Oid transformFnOid, Relation srcRel, Relation dstRel)
 				 errmsg("transform function return type must be \"%s\"",
 						RelationGetRelationName(dstRel))));
 
+	if (procform->provolatile != PROVOLATILE_IMMUTABLE)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("transform function \"%s\" must be IMMUTABLE",
+						NameStr(procform->proname)),
+				 errdetail("The change-capture trigger recomputes the target's primary key "
+						   "and index entries from the old row to tombstone them, so the "
+						   "transform must return the same row whenever it is called on the "
+						   "same source row.")));
+
+	if (!FunctionSetsSearchPath(proctup))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("transform function \"%s\" must set search_path",
+						NameStr(procform->proname)),
+				 errdetail("The copy and the change-capture trigger run the transform with "
+						   "different search_path settings, so a name in its body could "
+						   "resolve to different objects."),
+				 errhint("Add SET search_path FROM CURRENT, or SET search_path = <schemas>, "
+						 "to the function.")));
+
 	ReleaseSysCache(proctup);
 
 	return YbOscCompileTransform(transformFnOid, srcRel, dstRel);
+}
+
+/*
+ * The columns some index of dstRel covers.  *allIndexed is set if an index
+ * covers the whole row.
+ */
+static Bitmapset *
+IndexedTargetColumns(Relation dstRel, bool *allIndexed)
+{
+	Bitmapset  *indexed = RelationGetIndexAttrBitmap(dstRel, INDEX_ATTR_BITMAP_ALL);
+	int			offset = YBGetFirstLowInvalidAttributeNumber(dstRel);
+	Bitmapset  *result = NULL;
+	int			bit = -1;
+
+	*allIndexed = false;
+	while ((bit = bms_next_member(indexed, bit)) >= 0)
+	{
+		AttrNumber	attnum = bit + offset;
+
+		if (attnum == InvalidAttrNumber)
+			*allIndexed = true;
+		else if (attnum > 0)
+			result = bms_add_member(result, attnum);
+	}
+	bms_free(indexed);
+	return result;
+}
+
+/* Built-in functions are the ones initdb creates from pg_proc.dat. */
+static bool
+NotBuiltinChecker(Oid funcId, void *context)
+{
+	if (funcId < FirstGenbkiObjectId)
+		return false;
+	*(Oid *) context = funcId;
+	return true;
+}
+
+/* Sets *(Oid *) context to the first function that is not built in. */
+static bool
+ContainNotBuiltinFunctionsWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (check_functions_in_node(node, NotBuiltinChecker, context))
+		return true;
+	return expression_tree_walker(node, ContainNotBuiltinFunctionsWalker,
+								  context);
+}
+
+static bool
+StableFunctionChecker(Oid funcId, void *context)
+{
+	return func_volatile(funcId) == PROVOLATILE_STABLE;
+}
+
+static bool
+ContainStableFunctionsWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (check_functions_in_node(node, StableFunctionChecker, context))
+		return true;
+	/* All variants of SQLValueFunction are stable. */
+	if (IsA(node, SQLValueFunction))
+		return true;
+	return expression_tree_walker(node, ContainStableFunctionsWalker, context);
+}
+
+static bool
+SequenceFunctionChecker(Oid funcId, void *context)
+{
+	return (funcId == F_NEXTVAL ||
+			funcId == F_CURRVAL ||
+			funcId == F_LASTVAL ||
+			funcId == F_SETVAL_REGCLASS_INT8 ||
+			funcId == F_SETVAL_REGCLASS_INT8_BOOL);
+}
+
+static bool
+ContainSequenceFunctionsWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, NextValueExpr) ||
+		check_functions_in_node(node, SequenceFunctionChecker, context))
+		return true;
+	return expression_tree_walker(node, ContainSequenceFunctionsWalker, context);
+}
+
+/* yb_plpgsql_single_return_expr, in the plpgsql module */
+typedef Node *(*YbOscSingleReturnExprFn) (Oid fnOid, const char **why);
+
+typedef struct YbOscTransformCheck
+{
+	const char *fnName;
+} YbOscTransformCheck;
+
+static void
+pg_attribute_noreturn()
+TransformShapeNotSupported(const YbOscTransformCheck *chk, const char *why)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("transform function %s is not supported",
+					chk->fnName),
+			 errdetail("%s", why),
+			 errhint("Write the body as BEGIN RETURN ROW(<one expression per target "
+					 "column>)::<target>; END.")));
+}
+
+/* Report a column the transform computes in a way it must not. */
+static void
+pg_attribute_noreturn()
+TransformColumnNotSupported(const char *msg, const char *detail,
+							const char *hint)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("%s", msg),
+			 errdetail("%s", detail),
+			 hint ? errhint("%s", hint) : 0));
+}
+
+/*
+ * Check the expression the transform computes target column attname with.
+ *
+ * The change-capture trigger tombstones a row's key and index entries as
+ * computed from transform(OLD), so it must compute what the copy or an
+ * earlier replay wrote.  Hence no subquery, whose result depends on when it
+ * runs, no stable expression, which the copy and each DML session would
+ * evaluate at their own time and under their own settings, and no function
+ * that is not built in, since a user-defined function labeled IMMUTABLE may
+ * not be.  A volatile expression, such as gen_random_uuid(), is allowed for a
+ * column no index covers: such a column is only ever written as a value and
+ * the newest write of the row wins, so a fresh value on each replay is not
+ * observable.  Sequence functions are refused even there, since each replay
+ * and each re-copied chunk would consume a value.
+ */
+static void
+CheckTransformColumn(const YbOscTransformCheck *chk, Node *expr,
+					 const char *attname, bool indexed)
+{
+	Oid			notBuiltin = InvalidOid;
+
+	if (contain_subplans(expr))
+		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a subquery",
+											 chk->fnName, attname),
+									"Its result depends on when it runs, so the change-capture "
+									"trigger could compute a different row than the copy wrote.",
+									NULL);
+
+	if (ContainNotBuiltinFunctionsWalker(expr, &notBuiltin))
+		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a user-defined function",
+											 chk->fnName, attname),
+									psprintf("Function %s is not built in.  Only built-in "
+											 "functions are allowed, since a user-defined "
+											 "function declared IMMUTABLE might not be.",
+											 format_procedure(notBuiltin)),
+									NULL);
+
+	if (ContainSequenceFunctionsWalker(expr, NULL))
+		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a sequence function",
+											 chk->fnName, attname),
+									"The copy and the change-capture triggers can evaluate the "
+									"expression more than once for a row, and each evaluation "
+									"consumes a sequence value.",
+									NULL);
+
+	if (ContainStableFunctionsWalker(expr, NULL))
+		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a stable expression",
+											 chk->fnName, attname),
+									"The copy and the change-capture triggers would evaluate it at "
+									"different times and under different settings.",
+									NULL);
+
+	if (indexed && contain_volatile_functions(expr))
+		TransformColumnNotSupported(psprintf("transform function %s computes indexed column \"%s\" with a volatile expression",
+											 chk->fnName, attname),
+									"The change-capture triggers find a row's index entries by "
+									"recomputing its values, so an indexed column must get the same "
+									"value each time.",
+									"Create the index after the online schema change.");
+}
+
+/*
+ * Check the transform's body when the job begins, and again at the swap, for
+ * the key witness, which may then be a different index (see
+ * FinishOnlineSchemaChange); the transform itself cannot change while the job
+ * runs (YbOscCheckTransformChange).
+ *
+ * The body must be exactly BEGIN RETURN ROW(<one expression per target
+ * column>)::<target>; END.  A DECLARE section's initializers, loops, exception
+ * handlers and lookups into other tables are refused, and so the copy and the
+ * change-capture trigger need no per-row check of what the transform returns.
+ * Each key-witness column (YbOscGetKeyWitnessAttnums) must be its source
+ * column, unchanged: that is what makes the witness prove that distinct source
+ * rows reach distinct target rows.  CheckTransformColumn checks the other
+ * columns.
+ *
+ * PL/pgSQL resolves names in the body when the function first runs, so they
+ * are resolved here under the function's own SET clauses, as a call would.
+ * ValidateTransformFn has checked that these set search_path.
+ */
+void
+YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel)
+{
+	YbOscSingleReturnExprFn singleReturnExpr = (YbOscSingleReturnExprFn)
+		load_external_function("$libdir/plpgsql",
+							   "yb_plpgsql_single_return_expr",
+							   true /* signalNotFound */ , NULL);
+	YbOscTransformCheck chk = {
+		.fnName = format_procedure(transformFnOid),
+	};
+	TupleDesc	srcDesc = RelationGetDescr(srcRel);
+	TupleDesc	dstDesc = RelationGetDescr(dstRel);
+	HeapTuple	proctup;
+	Datum		proconfig;
+	bool		isnull;
+	int			gucNestLevel;
+	const char *why = NULL;
+	Node	   *expr;
+	RowExpr    *row;
+	List	   *witness;
+	Bitmapset  *indexed;
+	bool		allIndexed;
+	ListCell   *lc;
+	int			i;
+
+	proctup = SearchSysCache1(PROCOID, ObjectIdGetDatum(transformFnOid));
+	if (!HeapTupleIsValid(proctup))
+		elog(ERROR, "cache lookup failed for function %u", transformFnOid);
+	proconfig = SysCacheGetAttr(PROCOID, proctup, Anum_pg_proc_proconfig,
+								&isnull);
+
+	gucNestLevel = NewGUCNestLevel();
+	if (!isnull)
+		ProcessGUCArray(DatumGetArrayTypeP(proconfig),
+						superuser() ? PGC_SUSET : PGC_USERSET,
+						PGC_S_SESSION, GUC_ACTION_SAVE);
+	expr = singleReturnExpr(transformFnOid, &why);
+	AtEOXact_GUC(true, gucNestLevel);
+	ReleaseSysCache(proctup);
+
+	if (expr == NULL)
+		TransformShapeNotSupported(&chk, why);
+
+	if (!IsA(expr, RowExpr) ||
+		((RowExpr *) expr)->row_typeid != dstRel->rd_rel->reltype ||
+		list_length(((RowExpr *) expr)->args) != dstDesc->natts)
+		TransformShapeNotSupported(&chk,
+								   psprintf("Its RETURN statement must return ROW(...)::%s.",
+											format_type_be(dstRel->rd_rel->reltype)));
+	row = (RowExpr *) expr;
+
+	witness = YbOscGetKeyWitnessAttnums(srcRel, dstRel);
+	indexed = IndexedTargetColumns(dstRel, &allIndexed);
+
+	i = 0;
+	foreach(lc, row->args)
+	{
+		Form_pg_attribute att = TupleDescAttr(dstDesc, i++);
+		Node	   *colExpr = (Node *) lfirst(lc);
+		const char *attname = NameStr(att->attname);
+		AttrNumber	srcAttnum = InvalidAttrNumber;
+		ListCell   *wlc;
+
+		if (att->attisdropped)
+			continue;
+
+		foreach(wlc, witness)
+		{
+			if (strcmp(NameStr(TupleDescAttr(srcDesc, lfirst_int(wlc) - 1)->attname),
+					   attname) == 0)
+				srcAttnum = lfirst_int(wlc);
+		}
+
+		if (srcAttnum != InvalidAttrNumber &&
+			!(IsA(colExpr, Var) && ((Var *) colExpr)->varattno == srcAttnum))
+			TransformColumnNotSupported(psprintf("transform function %s must pass key column \"%s\" through unchanged",
+												 chk.fnName, attname),
+										"The online schema change relies on a unique index over that "
+										"column to prove that distinct source rows reach distinct "
+										"target rows, which only holds while the column is copied "
+										"unchanged.",
+										psprintf("Return the argument's field \"%s\" as is.",
+												 attname));
+
+		CheckTransformColumn(&chk, colExpr, attname,
+							 allIndexed || bms_is_member(att->attnum, indexed));
+	}
 }
 
 /*
@@ -394,6 +749,7 @@ YbOscValidate(Relation srcRel, Relation dstRel, Oid transformFnOid)
 	ValidateKeyWitness(srcRel, dstRel);
 
 	(void) ValidateTransformFn(transformFnOid, srcRel, dstRel);
+	YbOscCheckTransformBody(transformFnOid, srcRel, dstRel);
 	EnsureDstNoForeignKeys(dstRel);
 	EnsureDstNoGeneratedColumns(dstRel);
 	EnsureDstNoOwnedSequences(dstRel);
