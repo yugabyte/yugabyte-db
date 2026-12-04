@@ -187,4 +187,36 @@ public class PauseXClusterUniversesTest extends CommissionerBaseTest {
       }
     }
   }
+
+  // A removed and released node stays in the universe as Decommissioned with no instance. Pause
+  // doesn't stop it, so it must not fail the check.
+  @Test
+  public void testPauseSucceedsWithReleasedNodeWithoutInstance() throws Exception {
+    String releasedNodeName = targetUniverse.getNodes().iterator().next().nodeName;
+    targetUniverse =
+        Universe.saveDetails(
+            targetUniverse.getUniverseUUID(),
+            u -> {
+              NodeDetails node = u.getNode(releasedNodeName);
+              node.state = NodeDetails.NodeState.Decommissioned;
+              node.isMaster = false;
+              node.isTserver = false;
+            });
+    mockNodeCommands(
+        params ->
+            params.getUniverseUUID().equals(targetUniverse.getUniverseUUID())
+                && params.nodeName.equals(releasedNodeName));
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(
+            "test-config", sourceUniverse.getUniverseUUID(), targetUniverse.getUniverseUUID());
+    UUID taskUUID =
+        commissioner.submit(
+            TaskType.PauseXClusterUniverses, new XClusterConfigTaskParams(xClusterConfig));
+    TaskInfo taskInfo = waitForTask(taskUUID);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertTrue(
+        Universe.getOrBadRequest(targetUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .universePaused);
+  }
 }

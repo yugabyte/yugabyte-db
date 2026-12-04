@@ -8300,10 +8300,11 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Throws if any node of the universe has no cloud instance. Pausing stops processes on every
-   * node, which fails for a node whose instance is gone, and by then the universe is frozen, which
-   * blocks the Replace Node or Remove Node that would fix it. Only existence is checked: a stopped
-   * VM must still pause.
+   * Throws if a master or tserver node of the universe has no cloud instance. Pausing stops
+   * processes on those nodes, which fails for a node whose instance is gone, and by then the
+   * universe is frozen, which blocks the Replace Node or Remove Node that would fix it. Other
+   * nodes, such as a removed and released one, are not stopped and may have no instance. Only
+   * existence is checked: a stopped VM must still pause.
    */
   protected void checkNodeInstancesExistForPause(Universe universe) {
     if (universe.getUniverseDetails().isImportedUniverse()) {
@@ -8312,8 +8313,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     Set<String> existingNodeNames =
         getActiveUniverseNodes(universe).stream().map(n -> n.nodeName).collect(Collectors.toSet());
     List<String> missingNodeNames =
-        universe.getNodes().stream()
+        Stream.concat(universe.getMasters().stream(), universe.getTServers().stream())
             .map(n -> n.nodeName)
+            .distinct()
             .filter(name -> !existingNodeNames.contains(name))
             .sorted()
             .collect(Collectors.toList());
