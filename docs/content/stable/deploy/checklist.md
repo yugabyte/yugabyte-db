@@ -194,13 +194,33 @@ It is recommended to plan for about 20% headroom on each node to allow space for
 
 ### Ephemeral disks
 
-{{<tags/feature/ea idea="2298">}} Ephemeral or local disks are physically attached storage that exists only for the life of the virtual machine (VM). They deliver extremely fast I/O but data is not persistent. If a VM stops, hard reboots, or terminates, its local disk data is lost. Only the boot disk (with the OS) is persistent, but the database data directory on the ephemeral disk will be wiped.  On the major public clouds, such disks are variously called "Instance Stores" (on AWS), "Local SSDs" (on GCP), and "Temporary Disks" (on Azure).
+{{<tags/feature/ea idea="2298">}} Ephemeral or local disks are physically attached storage that exists only for the life of the virtual machine (VM). They deliver extremely fast I/O but data is not persistent. If a VM stops, hard reboots, or terminates, its local disk data is lost. Only the boot disk (with the OS) is persistent, but the database data directory on the ephemeral disk will be wiped.  On the major public clouds, such disks are variously called "Instance Stores" (on AWS), "Local SSDs" (on GCP), "Temporary Disks" (on Azure), and local NVMe on OCI Dense I/O and HPC instance types.
 
-Ephemeral disk support is limited to [manual YugabyteDB deployments](../manual-deployment/) and [YugabyteDB Anywhere with an on-premises provider](../../yugabyte-platform/configure-yugabyte-platform/on-premises/). It is not supported for public cloud providers (AWS, GCP, or Azure) in YugabyteDB Anywhere. Refer to [Additional tips](#additional-tips).
+Ephemeral disk support in YugabyteDB Anywhere is available for an [on-premises provider](../../yugabyte-platform/configure-yugabyte-platform/on-premises/) and, starting in v2026.2.0.0, for OCI Dense I/O and HPC instance types. It is not supported for AWS, GCP, or Azure providers. [Manual deployments](../manual-deployment/) can use ephemeral disks on any cloud. Refer to [Additional tips](#additional-tips).
 
 Ephemeral storage is an excellent choice for YugabyteDB if your primary goal is to optimize for low-latency read-heavy workloads. Our internal benchmarks show that using local SSDs instead of remote, network-attached cloud disks can reduce latency for read-heavy operations by up to 30%. This performance gain can be significant for applications where every millisecond of latency is critical.
 
 However, if performance is not your primary concern, network-attached storage offers more reliability and is easier to manage.
+
+#### OCI local NVMe
+
+Starting in YugabyteDB Anywhere v2026.2.0.0, a universe on a Dense I/O or HPC instance type stores database data on the local NVMe disks that come with that instance type. You don't choose a block volume type (Balanced, Higher Performance, or Lower Cost), and you can't change the disk count or size. The estimated cost includes that local NVMe capacity.
+
+<!-- QUESTION: The source note names DenseIO and calls out pricing. The product also treats HPC shapes as local NVMe, including Flex and both VM and bare metal. Confirm the set, and whether the cost sentence is worth keeping or the cost widget is enough. -->
+
+OCI local NVMe doesn't survive an instance stop or terminate.
+
+<!-- QUESTION: Confirm OCI local NVMe is wiped on stop and terminate, including a YugabyteDB Anywhere pause (which is blocked) and a stop done from the OCI Console. -->
+
+On these universes, YugabyteDB Anywhere doesn't support the following:
+
+- Pausing the universe
+- Increasing the disk size
+- Changing the instance type
+- Upgrading the Linux version in place
+
+<!-- QUESTION: In-place Linux upgrade is rejected for ephemeral storage. Is a node-replacement Linux upgrade (Edit Universe) also blocked? ResizeNode rejects an instance-type change; is a full move the supported way to change shape? -->
+<!-- QUESTION: This section opens with an Early Access tag (IDEA-2298). OCI Dense I/O in v2026.2 is GA. Should the OCI subsection sit outside that tag? -->
 
 #### Key considerations and risks
 

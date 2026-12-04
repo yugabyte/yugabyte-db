@@ -60,7 +60,7 @@ Refer to [Hardware requirements](../../../deploy/checklist/#hardware-requirement
 - [Disks](../../../deploy/checklist/#disks)
 - [Ephemeral disks](../../../deploy/checklist/#ephemeral-disks)
 
-   **Note**: Ephemeral disks are currently supported only for on-premises provider and _not_ a public cloud provider (AWS, GCP, Azure, or OCI).
+   **Note**: Ephemeral disks are supported for an on-premises provider and, starting in YugabyteDB Anywhere v2026.2.0.0, for OCI Dense I/O and HPC instance types. They are not supported for AWS, GCP, or Azure providers. Refer to [Ephemeral disks](../../../deploy/checklist/#ephemeral-disks).
 
 When creating your VMs, create at least two virtual disks: one as the boot disk, and another for data and logs.
 
