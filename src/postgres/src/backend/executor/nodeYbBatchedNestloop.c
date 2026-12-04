@@ -33,12 +33,18 @@
 
 #include <math.h>
 
+#include "access/nbtree.h"
 #include "access/relation.h"
 #include "executor/execdebug.h"
 #include "executor/executor.h"
 #include "executor/nodeYbBatchedNestloop.h"
 #include "miscadmin.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
+#include "utils/datum.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/sortsupport.h"
 #include "utils/tuplesort.h"
 
 
@@ -49,16 +55,20 @@ static bool CreateBatch(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 static int	GetMaxBatchSize(YbBatchedNestLoop *plan);
 static int	GetCurrentBatchSize(YbBatchedNestLoopState *bnlstate);
 
-/* Local join methods that use the tuplestore batching strategy */
-static bool FlushTupleTS(YbBatchedNestLoopState *bnlstate, ExprContext *econtext);
-static bool GetNewOuterTupleTS(YbBatchedNestLoopState *bnlstate, ExprContext *econtext);
-static void ResetBatchTS(YbBatchedNestLoopState *bnlstate, ExprContext *econtext);
-static void RegisterOuterMatchTS(YbBatchedNestLoopState *bnlstate,
-								 ExprContext *econtext);
-static void AddTupleToOuterBatchTS(YbBatchedNestLoopState *bnlstate,
-								   TupleTableSlot *slot);
-static void FreeBatchTS(YbBatchedNestLoopState *bnlstate);
-static void EndTS(YbBatchedNestLoopState *bnlstate);
+/* Local join methods that use the sorted array batching strategy */
+static void InitSortedArray(YbBatchedNestLoopState *bnlstate);
+static bool FlushTupleSortedArray(YbBatchedNestLoopState *bnlstate,
+								  ExprContext *econtext);
+static bool GetNewOuterTupleSortedArray(YbBatchedNestLoopState *bnlstate,
+										ExprContext *econtext);
+static void ResetBatchSortedArray(YbBatchedNestLoopState *bnlstate,
+								  ExprContext *econtext);
+static void RegisterOuterMatchSortedArray(YbBatchedNestLoopState *bnlstate,
+										  ExprContext *econtext);
+static void AddTupleToOuterBatchSortedArray(YbBatchedNestLoopState *bnlstate,
+											TupleTableSlot *slot);
+static void FreeBatchSortedArray(YbBatchedNestLoopState *bnlstate);
+static void EndSortedArray(YbBatchedNestLoopState *bnlstate);
 
 /* Local join methods that use the hash table batching strategy */
 static bool FlushTupleHash(YbBatchedNestLoopState *bnlstate, ExprContext *econtext);
@@ -462,7 +472,8 @@ ProcessSorting(YbBatchedNestLoopState *bnlstate)
 /*
  * Whether the hash batching strategy is used: hashing is enabled and at
  * least one join clause is hashable, as signified by num_hashClauseInfos.
- * EXPLAIN reports the tuplestore strategy through this same test.
+ * Otherwise the sorted array strategy is used; EXPLAIN reports which
+ * through this same test.
  */
 bool
 YbBnlUseHash(const YbBatchedNestLoop *plan)
@@ -778,126 +789,418 @@ EndHash(YbBatchedNestLoopState *bnlstate)
 	return;
 }
 
-void
-InitTS(YbBatchedNestLoopState *bnlstate)
+/*
+ * Sorted array batch strategy.
+ *
+ * Used when the hash strategy is not: hashing is disabled, or no join clause
+ * is hashable.  The batch's outer tuples are copied into a per-batch memory
+ * context and their entries are kept in an array.  Once the batch is full the
+ * array is sorted by the outer side of a mergejoinable join clause, with NULL
+ * keys last, so that the outer tuples matching an inner tuple form a run of
+ * the array that two binary searches find.  Every BNL has such a clause: the
+ * planner requires the join filter to contain a mergejoinable batched
+ * equality.  Should none qualify here, every inner tuple is matched against
+ * the whole batch, and the join filter decides, as the tuplestore strategy
+ * this replaces used to.
+ *
+ * The inner-scan parameters of the batch point into the copies, which stay
+ * valid until the next batch, so they need no copies of their own (#39021).
+ */
+
+/* The mergejoinable join clause that orders the batch */
+typedef struct YbBnlSortClause
 {
-	bnlstate->bnl_tupleStoreState =
-		tuplestore_begin_heap(true, false, work_mem);
+	Expr	   *outerArg;		/* argument computed from the outer tuple */
+	Expr	   *innerArg;		/* argument computed from the inner tuple */
+	bool		outerIsLeft;	/* outerArg is the operator's left input */
+	Oid			opfamily;		/* btree family of the equality operator */
+	Oid			lefttype;		/* operator's declared input types */
+	Oid			righttype;
+	Oid			collation;		/* operator's input collation */
+} YbBnlSortClause;
+
+typedef struct YbBnlBatchEntry
+{
+	Datum		key;			/* outer key, copied into the batch context */
+	MinimalTuple tuple;			/* outer tuple, copied into the batch context */
+	bool		isnull;			/* outer key is NULL */
+	bool		matched;		/* joined with an inner tuple */
+} YbBnlBatchEntry;
+
+typedef struct YbBnlSortedArrayState
+{
+	MemoryContext batchcxt;		/* tuple and key copies; reset per batch */
+	YbBnlBatchEntry *entries;	/* one per outer tuple of the batch */
+	int			nentries;
+	int			nnonnull;		/* entries with a non-NULL key */
+	bool		sorted;			/* entries sorted since the last insert */
+
+	bool		haskey;			/* found a clause to order the batch by */
+	bool		outerIsLeft;
+	ExprState  *outerKey;
+	ExprState  *innerKey;
+	int16		outerKeyLen;
+	bool		outerKeyByVal;
+	SortSupportData sortSsup;	/* orders outer keys, NULLs last */
+	SortSupportData crossSsup;	/* compares outer and inner keys */
+
+	/* Iteration over the current inner tuple's run, or the flush */
+	bool		runStarted;
+	int			cur;			/* next entry to consider */
+	int			end;			/* one past the last entry of the run */
+	int			last;			/* entry last returned */
+} YbBnlSortedArrayState;
+
+static bool
+yb_bnl_contains_varno_walker(Node *node, int *varno)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+		return ((Var *) node)->varno == *varno;
+	return expression_tree_walker(node, yb_bnl_contains_varno_walker,
+								  (void *) varno);
 }
 
-
-void
-AddTupleToOuterBatchTS(YbBatchedNestLoopState *bnlstate,
-					   TupleTableSlot *slot)
+static bool
+yb_bnl_contains_varno(Node *node, int varno)
 {
-	tuplestore_puttupleslot(bnlstate->bnl_tupleStoreState,
-							slot);
-	bnlstate->bnl_batchMatchedInfo =
-		lappend_int(bnlstate->bnl_batchMatchedInfo, 0);
-	tuplestore_gettupleslot(bnlstate->bnl_tupleStoreState, true, false, slot);
+	return yb_bnl_contains_varno_walker(node, &varno);
 }
 
-bool
-FlushTupleTS(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
+/*
+ * Find a join clause whose operator is a strict, mergejoinable equality with
+ * one argument computed from the outer tuple only and the other from the
+ * inner tuple only.  Equal keys under that operator compare equal in its
+ * btree family, so outer tuples with other keys cannot satisfy the clause.
+ */
+static bool
+YbBnlFindSortClause(List *joinqual, YbBnlSortClause *sc)
 {
-	Assert(bnlstate->bnl_tupleStoreState != NULL);
-	while (bnlstate->bnl_batchTupNo < tuplestore_tuple_count(bnlstate->bnl_tupleStoreState))
+	ListCell   *lc;
+
+	foreach(lc, joinqual)
 	{
-		ListCell   *lc = list_nth_cell(bnlstate->bnl_batchMatchedInfo,
-									   bnlstate->bnl_batchTupNo);
+		OpExpr	   *op = (OpExpr *) lfirst(lc);
+		Node	   *left;
+		Node	   *right;
+		bool		outerIsLeft;
+		ListCell   *flc;
 
-		if (lfirst_int(lc) == 0)
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2)
+			continue;
+
+		left = linitial(op->args);
+		right = lsecond(op->args);
+		if (!yb_bnl_contains_varno(left, INNER_VAR) &&
+			yb_bnl_contains_varno(right, INNER_VAR) &&
+			!yb_bnl_contains_varno(right, OUTER_VAR))
+			outerIsLeft = true;
+		else if (!yb_bnl_contains_varno(right, INNER_VAR) &&
+				 yb_bnl_contains_varno(left, INNER_VAR) &&
+				 !yb_bnl_contains_varno(left, OUTER_VAR))
+			outerIsLeft = false;
+		else
+			continue;
+
+		if (!op_strict(op->opno) || contain_volatile_functions((Node *) op))
+			continue;
+
+		foreach(flc, get_mergejoin_opfamilies(op->opno))
 		{
-			GetNewOuterTupleTS(bnlstate, econtext);
+			Oid			opfamily = lfirst_oid(flc);
+			int			strategy;
+			Oid			lefttype;
+			Oid			righttype;
+			Oid			outertype;
+
+			get_op_opfamily_properties(op->opno, opfamily, false,
+									   &strategy, &lefttype, &righttype);
+			outertype = outerIsLeft ? lefttype : righttype;
+			if (!OidIsValid(get_opfamily_member(opfamily, outertype, outertype,
+												BTLessStrategyNumber)) ||
+				!OidIsValid(get_opfamily_proc(opfamily, lefttype, righttype,
+											  BTORDER_PROC)))
+				continue;
+
+			sc->outerArg = (Expr *) (outerIsLeft ? left : right);
+			sc->innerArg = (Expr *) (outerIsLeft ? right : left);
+			sc->outerIsLeft = outerIsLeft;
+			sc->opfamily = opfamily;
+			sc->lefttype = lefttype;
+			sc->righttype = righttype;
+			sc->collation = op->inputcollid;
 			return true;
 		}
-		tuplestore_skiptuples(bnlstate->bnl_tupleStoreState, 1, true);
-		bnlstate->bnl_batchTupNo++;
 	}
 	return false;
 }
 
-void
-RegisterOuterMatchTS(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
+/*
+ * Whether the sorted array strategy has a clause to order the batch by.
+ * EXPLAIN reports the strategy through this test.
+ */
+bool
+YbBnlSortedArrayHasKey(const YbBatchedNestLoop *plan)
 {
-	Assert(bnlstate->bnl_tupleStoreState != NULL);
-	(void) econtext;
-	ListCell   *lc = list_nth_cell(bnlstate->bnl_batchMatchedInfo,
-								   bnlstate->bnl_batchTupNo - 1);
+	YbBnlSortClause sc;
 
-	lfirst_int(lc) = 1;
-	return;
+	return YbBnlFindSortClause(plan->nl.join.joinqual, &sc);
 }
 
-bool
-GetNewOuterTupleTS(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
+static void
+InitSortedArray(YbBatchedNestLoopState *bnlstate)
 {
-	Tuplestorestate *outertuples = bnlstate->bnl_tupleStoreState;
+	YbBatchedNestLoop *plan = (YbBatchedNestLoop *) bnlstate->js.ps.plan;
+	YbBnlSortedArrayState *sa = palloc0(sizeof(YbBnlSortedArrayState));
+	YbBnlSortClause sc;
 
-	while (!tuplestore_ateof(outertuples)
-		   && tuplestore_tuple_count(outertuples) > 0
-		   && tuplestore_gettupleslot(outertuples,
-									  true,
-									  false,
-									  econtext->ecxt_outertuple))
+	sa->batchcxt = AllocSetContextCreate(CurrentMemoryContext,
+										 "YbBatchedNestLoop batch",
+										 ALLOCSET_DEFAULT_SIZES);
+	sa->entries = palloc(GetMaxBatchSize(plan) * sizeof(YbBnlBatchEntry));
+
+	if (YbBnlFindSortClause(plan->nl.join.joinqual, &sc))
 	{
-		int			current_tup_no = bnlstate->bnl_batchTupNo;
+		Oid			outertype = sc.outerIsLeft ? sc.lefttype : sc.righttype;
 
-		bnlstate->bnl_batchTupNo++;
+		sa->haskey = true;
+		sa->outerIsLeft = sc.outerIsLeft;
+		sa->outerKey = ExecInitExpr(sc.outerArg, (PlanState *) bnlstate);
+		sa->innerKey = ExecInitExpr(sc.innerArg, (PlanState *) bnlstate);
+		get_typlenbyval(exprType((Node *) sc.outerArg),
+						&sa->outerKeyLen, &sa->outerKeyByVal);
+
+		sa->sortSsup.ssup_cxt = CurrentMemoryContext;
+		sa->sortSsup.ssup_collation = sc.collation;
+		sa->sortSsup.ssup_nulls_first = false;
+		PrepareSortSupportFromOrderingOp(get_opfamily_member(sc.opfamily,
+															 outertype,
+															 outertype,
+															 BTLessStrategyNumber),
+										 &sa->sortSsup);
+
+		sa->crossSsup.ssup_cxt = CurrentMemoryContext;
+		sa->crossSsup.ssup_collation = sc.collation;
+		PrepareSortSupportComparisonShim(get_opfamily_proc(sc.opfamily,
+														   sc.lefttype,
+														   sc.righttype,
+														   BTORDER_PROC),
+										 &sa->crossSsup);
+	}
+
+	bnlstate->bnl_sarray = sa;
+}
+
+static int
+yb_bnl_entry_cmp(const void *a, const void *b, void *arg)
+{
+	const YbBnlBatchEntry *ea = (const YbBnlBatchEntry *) a;
+	const YbBnlBatchEntry *eb = (const YbBnlBatchEntry *) b;
+
+	return ApplySortComparator(ea->key, ea->isnull, eb->key, eb->isnull,
+							   (SortSupport) arg);
+}
+
+/* Compare a non-NULL outer key with a non-NULL inner key */
+static int
+yb_bnl_cross_cmp(YbBnlSortedArrayState *sa, Datum outer, Datum inner)
+{
+	int			result;
+
+	if (sa->outerIsLeft)
+		return ApplySortComparator(outer, false, inner, false, &sa->crossSsup);
+
+	result = ApplySortComparator(inner, false, outer, false, &sa->crossSsup);
+	INVERT_COMPARE_RESULT(result);
+	return result;
+}
+
+/*
+ * First entry in [lo, nnonnull) whose key is greater than the inner key, or
+ * greater than or equal to it if !past_equal.
+ */
+static int
+yb_bnl_bound(YbBnlSortedArrayState *sa, Datum inner, int lo, bool past_equal)
+{
+	int			hi = sa->nnonnull;
+
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+		int			cmp = yb_bnl_cross_cmp(sa, sa->entries[mid].key, inner);
+
+		if (cmp < 0 || (past_equal && cmp == 0))
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+static void
+AddTupleToOuterBatchSortedArray(YbBatchedNestLoopState *bnlstate,
+								TupleTableSlot *slot)
+{
+	YbBnlSortedArrayState *sa = bnlstate->bnl_sarray;
+	ExprContext *econtext = bnlstate->js.ps.ps_ExprContext;
+	YbBnlBatchEntry *entry = &sa->entries[sa->nentries++];
+	MemoryContext oldcxt = MemoryContextSwitchTo(sa->batchcxt);
+
+	entry->tuple = ExecCopySlotMinimalTuple(slot);
+	MemoryContextSwitchTo(oldcxt);
+	ExecStoreMinimalTuple(entry->tuple, slot, false);
+	entry->matched = false;
+	entry->key = (Datum) 0;
+	entry->isnull = true;
+	sa->sorted = false;
+
+	if (sa->haskey)
+	{
+		Datum		key;
+
+		Assert(econtext->ecxt_outertuple == slot);
+		key = ExecEvalExprSwitchContext(sa->outerKey, econtext,
+										&entry->isnull);
+		if (!entry->isnull)
+		{
+			oldcxt = MemoryContextSwitchTo(sa->batchcxt);
+			entry->key = datumCopy(key, sa->outerKeyByVal, sa->outerKeyLen);
+			MemoryContextSwitchTo(oldcxt);
+			sa->nnonnull++;
+		}
+	}
+}
+
+/*
+ * Called once the batch is complete and before each inner tuple, and before
+ * the flush: sorts a newly built batch and restarts the iteration.
+ */
+static void
+ResetBatchSortedArray(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
+{
+	YbBnlSortedArrayState *sa = bnlstate->bnl_sarray;
+
+	if (!sa->sorted)
+	{
+		if (sa->haskey && sa->nentries > 1)
+			qsort_arg(sa->entries, sa->nentries, sizeof(YbBnlBatchEntry),
+					  yb_bnl_entry_cmp, &sa->sortSsup);
+		sa->sorted = true;
+	}
+	sa->runStarted = false;
+	sa->cur = 0;
+	sa->end = 0;
+}
+
+static bool
+GetNewOuterTupleSortedArray(YbBatchedNestLoopState *bnlstate,
+							ExprContext *econtext)
+{
+	YbBnlSortedArrayState *sa = bnlstate->bnl_sarray;
+
+	Assert(sa->sorted);
+	if (!sa->runStarted)
+	{
+		sa->runStarted = true;
+		if (!sa->haskey)
+		{
+			sa->cur = 0;
+			sa->end = sa->nentries;
+		}
+		else
+		{
+			bool		isnull;
+			Datum		inner = ExecEvalExprSwitchContext(sa->innerKey,
+														  econtext, &isnull);
+
+			/* The operator is strict: a NULL inner key matches nothing. */
+			if (isnull)
+				sa->cur = sa->end = 0;
+			else
+			{
+				sa->cur = yb_bnl_bound(sa, inner, 0, false);
+				sa->end = yb_bnl_bound(sa, inner, sa->cur, true);
+			}
+			if (sa->cur == sa->end)
+			{
+				/* The inner tuple matches no outer tuple of the batch. */
+				InstrCountFiltered1(bnlstate, 1);
+			}
+		}
+	}
+
+	while (sa->cur < sa->end)
+	{
+		int			i = sa->cur++;
 
 		/*
 		 * This has already been matched so no need to look at this again in a
 		 * semijoin.
 		 */
-		if (bnlstate->js.single_match)
-		{
-			ListCell   *lc = list_nth_cell(bnlstate->bnl_batchMatchedInfo,
-										   current_tup_no);
+		if (bnlstate->js.single_match && sa->entries[i].matched)
+			continue;
 
-			if (lfirst_int(lc) > 0)
-			{
-				continue;
-			}
-		}
+		ExecStoreMinimalTuple(sa->entries[i].tuple, econtext->ecxt_outertuple,
+							  false);
+		sa->last = i;
 		return true;
 	}
 	return false;
 }
 
-void
-ResetBatchTS(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
+static void
+RegisterOuterMatchSortedArray(YbBatchedNestLoopState *bnlstate,
+							  ExprContext *econtext)
 {
-	Tuplestorestate *outertuples = bnlstate->bnl_tupleStoreState;
+	YbBnlSortedArrayState *sa = bnlstate->bnl_sarray;
 
-	Assert(outertuples != NULL);
-	tuplestore_rescan(outertuples);
-	bnlstate->bnl_batchTupNo = 0;
+	(void) econtext;
+	Assert(sa->last >= 0 && sa->last < sa->nentries);
+	sa->entries[sa->last].matched = true;
 }
 
-void
-FreeBatchTS(YbBatchedNestLoopState *bnlstate)
+/* Returns the next outer tuple of the batch that no inner tuple matched. */
+static bool
+FlushTupleSortedArray(YbBatchedNestLoopState *bnlstate, ExprContext *econtext)
 {
-	Tuplestorestate *outertuples = bnlstate->bnl_tupleStoreState;
+	YbBnlSortedArrayState *sa = bnlstate->bnl_sarray;
 
-	if (!outertuples)
+	while (sa->cur < sa->nentries)
 	{
-		return;
-	}
+		int			i = sa->cur++;
 
-	tuplestore_clear(bnlstate->bnl_tupleStoreState);
-	list_free(bnlstate->bnl_batchMatchedInfo);
-	bnlstate->bnl_batchMatchedInfo = NIL;
+		if (!sa->entries[i].matched)
+		{
+			ExecStoreMinimalTuple(sa->entries[i].tuple,
+								  econtext->ecxt_outertuple, false);
+			sa->last = i;
+			return true;
+		}
+	}
+	return false;
 }
 
-/*
- * Clean up and end tuplestore state.
- */
-void
-EndTS(YbBatchedNestLoopState *bnlstate)
+static void
+FreeBatchSortedArray(YbBatchedNestLoopState *bnlstate)
 {
-	tuplestore_end(bnlstate->bnl_tupleStoreState);
-	list_free(bnlstate->bnl_batchMatchedInfo);
-	bnlstate->bnl_batchMatchedInfo = NIL;
+	YbBnlSortedArrayState *sa = bnlstate->bnl_sarray;
+
+	MemoryContextReset(sa->batchcxt);
+	sa->nentries = 0;
+	sa->nnonnull = 0;
+	sa->sorted = false;
+	sa->runStarted = false;
+	sa->cur = 0;
+	sa->end = 0;
+	sa->last = -1;
+}
+
+static void
+EndSortedArray(YbBatchedNestLoopState *bnlstate)
+{
+	MemoryContextDelete(bnlstate->bnl_sarray->batchcxt);
+	bnlstate->bnl_sarray->batchcxt = NULL;
 }
 
 bool
@@ -1034,7 +1337,6 @@ ExecInitYbBatchedNestLoop(YbBatchedNestLoop *plan, EState *estate, int eflags)
 	bnlstate->js.ps.plan = (Plan *) plan;
 	bnlstate->js.ps.state = estate;
 	bnlstate->js.ps.ExecProcNode = ExecYbBatchedNestLoop;
-	bnlstate->bnl_tupleStoreState = NULL;
 
 	/*
 	 * Miscellaneous initialization
@@ -1124,8 +1426,6 @@ ExecInitYbBatchedNestLoop(YbBatchedNestLoop *plan, EState *estate, int eflags)
 			   "node initialized");
 
 	bnlstate->bnl_currentstatus = BNL_INIT;
-	bnlstate->bnl_batchMatchedInfo = NIL;
-	bnlstate->bnl_batchTupNo = 0;
 	bnlstate->bnl_outerdone = false;
 
 	/* Initialize sorting structures. */
@@ -1146,15 +1446,14 @@ ExecInitYbBatchedNestLoop(YbBatchedNestLoop *plan, EState *estate, int eflags)
 	}
 	else
 	{
-		InitTS(bnlstate);
-		REGISTER_LOCAL_JOIN_FN(FlushTuple, TS);
-		REGISTER_LOCAL_JOIN_FN(FlushTuple, TS);
-		REGISTER_LOCAL_JOIN_FN(GetNewOuterTuple, TS);
-		REGISTER_LOCAL_JOIN_FN(ResetBatch, TS);
-		REGISTER_LOCAL_JOIN_FN(RegisterOuterMatch, TS);
-		REGISTER_LOCAL_JOIN_FN(AddTupleToOuterBatch, TS);
-		REGISTER_LOCAL_JOIN_FN(FreeBatch, TS);
-		REGISTER_LOCAL_JOIN_FN(End, TS);
+		InitSortedArray(bnlstate);
+		REGISTER_LOCAL_JOIN_FN(FlushTuple, SortedArray);
+		REGISTER_LOCAL_JOIN_FN(GetNewOuterTuple, SortedArray);
+		REGISTER_LOCAL_JOIN_FN(ResetBatch, SortedArray);
+		REGISTER_LOCAL_JOIN_FN(RegisterOuterMatch, SortedArray);
+		REGISTER_LOCAL_JOIN_FN(AddTupleToOuterBatch, SortedArray);
+		REGISTER_LOCAL_JOIN_FN(FreeBatch, SortedArray);
+		REGISTER_LOCAL_JOIN_FN(End, SortedArray);
 	}
 
 	return bnlstate;

@@ -2365,10 +2365,11 @@ typedef struct YbBatchedNestLoopState
 	Tuplesortstate *bnl_tuple_sort;
 	int64		bound;
 
-	/* State for tuplestore batch strategy */
-	Tuplestorestate *bnl_tupleStoreState;
-	List	   *bnl_batchMatchedInfo;
-	int			bnl_batchTupNo;
+	/*
+	 * State for the sorted array batch strategy, used when hashing is not.
+	 * Private to nodeYbBatchedNestloop.c.
+	 */
+	struct YbBnlSortedArrayState *bnl_sarray;
 
 	/* State for hashing batch strategy */
 
