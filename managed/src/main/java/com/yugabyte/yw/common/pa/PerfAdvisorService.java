@@ -222,6 +222,8 @@ public class PerfAdvisorService {
 
     Stream<PaUniverseInfo> infoStream =
         allMetadata.stream()
+            // OFF universes are registered automatically; this lists the opted-in ones.
+            .filter(meta -> PaRegistrationMode.of(meta).collects())
             .map(
                 meta -> {
                   PaUniverseInfo info = new PaUniverseInfo();
@@ -308,6 +310,7 @@ public class PerfAdvisorService {
       case BASIC -> PaMemoryMode.COLLECTOR_ONLY;
       case ADVANCED -> PaMemoryMode.ADVANCED;
       case ONLINE -> PaMemoryMode.ONLINE;
+      case OFF -> PaMemoryMode.NONE;
     };
   }
 
@@ -571,7 +574,7 @@ public class PerfAdvisorService {
 
     boolean dbQueryApiEnabled =
         runtimeConfig.getBoolean(UniverseConfKeys.enableDbQueryApi.getKey());
-    if (!dbQueryApiEnabled) {
+    if (mode.collects() && !dbQueryApiEnabled) {
       log.info(
           "Enabling {} for universe {}",
           UniverseConfKeys.enableDbQueryApi.getKey(),
@@ -584,6 +587,7 @@ public class PerfAdvisorService {
             .setId(universe.getUniverseUUID())
             .setCustomerId(paCollector.getCustomerUUID())
             .setMetricsExportToPrometheusEnabled(mode.isMetricsExportToPrometheusEnabled())
+            .setAdvancedMetricsCollectionEnabled(mode.isAdvancedMetricsCollectionEnabled())
             .setCollectionMode(mode.getCollectionMode())
             .setExportConfigIds(mode.requiresExportConfig() ? exportConfigIds : null)
             .setActiveTableMetricsEnabled(
