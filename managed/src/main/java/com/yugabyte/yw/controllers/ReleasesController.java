@@ -128,7 +128,10 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Create);
+            request,
+            Audit.TargetType.Release,
+            release.getReleaseUUID().toString(),
+            Audit.ActionType.Create);
     return new YBPCreateSuccess(release.getReleaseUUID()).asResult();
   }
 
@@ -309,13 +312,8 @@ public class ReleasesController extends AuthenticatedController {
         release.saveReleaseNotes(reqRelease.release_notes);
       }
       if (newState != null && !release.getState().equals(newState)) {
-        if (!isActiveDisabledToggle(release.getState(), newState)
-            && !release.getUniverses().isEmpty()) {
-          throw new PlatformServiceException(
-              BAD_REQUEST, "cannot change state of in-use release " + releaseUUID);
-        }
-        log.info("updating release state to {}", reqRelease.state);
-        release.saveState(newState);
+        log.info("updating release state to {}", newState);
+        release.updateState(newState);
       }
 
       // Now, check if any artifacts have changed, and update them as needed
@@ -399,16 +397,8 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Update);
+            request, Audit.TargetType.Release, releaseUUID.toString(), Audit.ActionType.Update);
     return YBPSuccess.empty();
-  }
-
-  // Universes on a disabled release keep running and can still be upgraded off it, so disabling
-  // only blocks new selections of the version and is safe while the release is in use.
-  private static boolean isActiveDisabledToggle(
-      Release.ReleaseState from, Release.ReleaseState to) {
-    return (from == Release.ReleaseState.ACTIVE && to == Release.ReleaseState.DISABLED)
-        || (from == Release.ReleaseState.DISABLED && to == Release.ReleaseState.ACTIVE);
   }
 
   private ResponseRelease releaseToResponseRelease(

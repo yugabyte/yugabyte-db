@@ -2381,27 +2381,36 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 
 			continue;
 		/* client_max */
-		case OD_LCLIENT_MAX:
-			if (!od_config_reader_number(reader,
-						     &config->client_max)) {
+		case OD_LCLIENT_MAX: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
 				goto error;
 			}
+			config->client_max = val;
 			config->client_max_set = 1;
 			continue;
+		}
 		/* client_max_routing */
-		case OD_LCLIENT_MAX_ROUTING:
-			if (!od_config_reader_number(
-				    reader, &config->client_max_routing)) {
+		case OD_LCLIENT_MAX_ROUTING: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
 				goto error;
 			}
+			config->client_max_routing = val;
 			continue;
+		}
 		/* server_login_retry */
-		case OD_LSERVER_LOGIN_RETRY:
-			if (!od_config_reader_number(
-				    reader, &config->server_login_retry)) {
+		case OD_LSERVER_LOGIN_RETRY: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
 				goto error;
 			}
+			config->server_login_retry = val;
 			continue;
+		}
 		/* readahead */
 		case OD_LREADAHEAD:
 			if (!od_config_reader_number(reader,
