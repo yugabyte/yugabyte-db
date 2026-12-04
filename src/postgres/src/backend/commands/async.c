@@ -437,7 +437,7 @@ typedef struct GlobalChannelEntry
 static dshash_table *globalChannelTable = NULL;
 static dsa_area *globalChannelDSA = NULL;
 
-bool		yb_enable_listen_notify = false;
+bool		yb_enable_listen_notify = true;
 bool		yb_test_fatal_after_notifs_queue_write = false;
 bool		yb_test_notifs_poller_error_holding_queue_lock = false;
 bool		yb_test_notifs_poller_error_before_init = false;

@@ -716,6 +716,18 @@ yb_assign_conn_mgr_cursor_permanent_sticky(bool newval, void *extra)
 		yb_ysql_conn_mgr_sticky_cursor = true;
 }
 
+/*
+ * If advisory locks are held when this GUC is set to true, make the connection
+ * permanently sticky here. This ensures that the connection stays sticky even
+ * after the GUC is set to false
+ */
+void
+yb_assign_conn_mgr_advisory_lock_permanent_sticky(bool newval, void *extra)
+{
+	if (newval && yb_ysql_conn_mgr_sticky_lock_count > 0)
+		yb_ysql_conn_mgr_sticky_locks = true;
+}
+
 bool
 check_yb_disable_pg_snapshot_mgmt_in_repeatable_read(bool *newval, void **extra, GucSource source)
 {

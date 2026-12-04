@@ -2022,6 +2022,7 @@ YBCRename(Oid relationId, ObjectType renameType, const char *relname,
 
 	}
 
+	YbTrackAlteredTableId(relationId);
 	YBCExecAlterTable(handle, relationId);
 }
 
@@ -2051,6 +2052,7 @@ YBCAlterTableNamespace(Form_pg_class classForm, Oid relationId)
 					 errmsg("schema altering for this object is not yet supported")));
 	}
 
+	YbTrackAlteredTableId(relationId);
 	YBCExecAlterTable(handle, relationId);
 }
 
@@ -2422,8 +2424,8 @@ YBCCreateReplicationSlot(const char *slot_name,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("replication slot cannot be bound to a publication"),
 				 errdetail("Binding a replication slot to a publication requires "
-						   "the yb-master flag "
-						   "cdcsdk_enable_publication_scoped_replication_slots "
+						   "the flag "
+						   "TEST_cdcsdk_enable_publication_scoped_replication_slots "
 						   "to be enabled.")));
 	}
 
@@ -2551,6 +2553,26 @@ YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 }
 
 void
+YBCAlterPublicationAddTables(const char *publication_name,
+							 Oid *relations,
+							 size_t numrelations)
+{
+	Assert(MyDatabaseId);
+
+	Oid		   *relfilenodes;
+
+	relfilenodes = palloc(sizeof(Oid) * numrelations);
+	YBCGetRelfileNodes(relations, numrelations, relfilenodes);
+
+	HandleYBStatus(YBCPgAlterPublicationAddTables(MyDatabaseId,
+												  publication_name,
+												  relfilenodes,
+												  numrelations));
+
+	pfree(relfilenodes);
+}
+
+void
 YBCDestroyVirtualWalForCDC()
 {
 	/*
@@ -2629,6 +2651,7 @@ YBCDropColumn(Relation rel, AttrNumber attnum)
 										  YbGetRelfileNodeId(rel),
 										  &handle));
 		HandleYBStatus(YBCPgAlterTableDropColumn(handle, attr->attname.data));
+		YbTrackAlteredTableId(RelationGetRelid(rel));
 		HandleYBStatus(YBCPgExecAlterTable(handle));
 	}
 }

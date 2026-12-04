@@ -23,6 +23,7 @@
 #include "yb/common/pgsql_error.h"
 
 #include "yb/master/master.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog.h"
@@ -229,6 +230,17 @@ class PgCatalogPerfTestBase : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_relcache_init_optimization) = false;
     PgMiniTestBase::SetUp();
+    // The tests assert exact master read RPC deltas, so keep the bootstrap's reads and the ASH
+    // collector's startup reads out of every window. The collector sets its application_name only
+    // after its connection setup has finished.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
+    // Query from yb_system so that the first connection to the test database stays cold.
+    auto conn = ASSERT_RESULT(ConnectToDB(master::kYbSystemDbName));
+    ASSERT_OK(WaitFor([&conn]() -> Result<bool> {
+      return conn.FetchRow<bool>(
+          "SELECT NOT current_setting('yb_enable_ash')::bool OR EXISTS("
+          "SELECT 1 FROM pg_stat_activity WHERE application_name = 'yb_ash collector')");
+    }, 30s * kTimeMultiplier, "ASH collector startup"));
     metrics_.emplace(*cluster_->mini_master()->master()->metric_entity(),
                      *cluster_->mini_tablet_server(0)->server()->metric_entity());
   }
@@ -281,27 +293,6 @@ class PgCatalogPerfTestBase : public PgMiniTestBase {
     return res;
   }
 
-  Result<PGConn> Connect() const override {
-    ++num_connections_created_;
-    return PgMiniTestBase::Connect();
-  }
-
-  Result<PGConn> ConnectToDB(const std::string& dbname, size_t timeout = 0) const override {
-    ++num_connections_created_;
-    return PgMiniTestBase::ConnectToDB(dbname, timeout);
-  }
-
-  // ASH collector fires a master RPC, which is only counted by the metrics_ object
-  // when a DB connection is made.
-  uint32_t ASHCollectorRPCCount() const {
-    // TODO (myang): yb_enable_ash is currently disabled on pg19 to prevent a crash loop
-    // inside YBCStoreTServerAshSamples after the upstream PG15 process-type refactor.
-    // As a result, the ASH collector background RPC does not fire.
-    // Once the ASH crash bug is fixed, revert this to
-    // return static_cast<uint32_t>(num_connections_created_ == 1);
-    return 0;
-  }
-
   std::string GetQpmInsertQuery(const std::string& tableName, int val) {
     return yb::Format("INSERT INTO $0 VALUES($1)", tableName, val);
   }
@@ -314,7 +305,6 @@ class PgCatalogPerfTestBase : public PgMiniTestBase {
 
  private:
   virtual Configuration GetConfig() const = 0;
-  mutable size_t num_connections_created_ = 0;
 };
 
 class PgCatalogPerfBasicTest : public PgCatalogPerfTestBase {
@@ -604,15 +594,15 @@ class PgCatalogTempNamespaceReuseTest : public PgCatalogWithUnlimitedCachePerfTe
   }
 };
 
-constexpr uint64_t kFirstConnectionRPCCountDefault = 4;
-constexpr uint64_t kFirstConnectionRPCCountWithAdditionalTables = 5;
+constexpr uint64_t kFirstConnectionRPCCountDefault = 3;
+constexpr uint64_t kFirstConnectionRPCCountWithAdditionalTables = 4;
 // Fixtures that preload an additional-table list scan a bigger group, which
 // spills one more page and so costs one extra paging-continuation read.
 constexpr uint64_t kFirstConnectionRPCCountAdditionalCatPreload =
     kFirstConnectionRPCCountWithAdditionalTables + 1;
-constexpr uint64_t kFirstConnectionRPCCountWithSmallPreload = 4;
+constexpr uint64_t kFirstConnectionRPCCountWithSmallPreload = 3;
 constexpr uint64_t kSubsequentConnectionRPCCount = 2;
-constexpr uint64_t kFirstConnectionRPCCountNoRelcacheFile = 5;
+constexpr uint64_t kFirstConnectionRPCCountNoRelcacheFile = 4;
 static_assert(kFirstConnectionRPCCountDefault <= kFirstConnectionRPCCountWithAdditionalTables);
 
 // Helper class to fetch number of client connection via pgsql proxy webserver.
@@ -710,7 +700,7 @@ Status SetSharedPrefetchLoad(MiniCluster& cluster, master::YsqlCatalogPrefetchLo
 //       Number of RPCs in all the tests are not the constants and they can be changed in future.
 TEST_F(PgCatalogPerfTest, StartupRPCCount) {
   const auto first_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountDefault + ASHCollectorRPCCount());
+  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountDefault);
   const auto subsequent_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
   ASSERT_EQ(subsequent_connect_rpc_count, kSubsequentConnectionRPCCount);
 }
@@ -1131,28 +1121,28 @@ TEST_F_EX(PgCatalogPerfTest,
           PgPreloadAdditionalCatListTest) {
   // No failures even there are invalid PG catalog on the flag list.
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountAdditionalCatPreload + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountAdditionalCatPreload);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupAdditionalCatTablesPreload,
           PgPreloadAdditionalCatTablesTest) {
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithAdditionalTables + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithAdditionalTables);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupAdditionalCatBothPreload,
           PgPreloadAdditionalCatBothTest) {
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountAdditionalCatPreload + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountAdditionalCatPreload);
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupSmallPreload,
           PgSmallPreloadTest) {
   const auto rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithSmallPreload + ASHCollectorRPCCount());
+  ASSERT_EQ(rpc_count, kFirstConnectionRPCCountWithSmallPreload);
 }
 
 // Test checks that response cache is DB specific.
@@ -1165,29 +1155,26 @@ TEST_F_EX(PgCatalogPerfTest,
 // expect for a second connection.
 TEST_F_EX(PgCatalogPerfTest, ResponseCacheIsDBSpecific, PgCatalogWithUnlimitedCachePerfTest) {
   constexpr auto* kDBName = "db1";
-  auto rpc_count_checker =
-      [this](uint64_t first_rpc_count, const std::string& db_name = {}) -> Status {
-    for (auto expected_rpc_count : {first_rpc_count, kSubsequentConnectionRPCCount}) {
+  auto rpc_count_checker = [this](const std::string& db_name = {}) -> Status {
+    for (auto expected_rpc_count : {kFirstConnectionRPCCountWithAdditionalTables,
+                                    kSubsequentConnectionRPCCount}) {
       const auto rpc_count = VERIFY_RESULT(RPCCountOnStartUp(db_name));
-      SCHECK_EQ(rpc_count, expected_rpc_count + ASHCollectorRPCCount(), IllegalState,
+      SCHECK_EQ(rpc_count, expected_rpc_count, IllegalState,
           "Unexpected rpc count");
     }
     return Status::OK();
   };
-  // The cluster's first-ever connection also builds the relcache init file, one
-  // read more than a connection to a database created later, which finds it.
-  ASSERT_OK(rpc_count_checker(kFirstConnectionRPCCountWithAdditionalTables));
+  ASSERT_OK(rpc_count_checker());
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kDBName));
-  ASSERT_OK(rpc_count_checker(kFirstConnectionRPCCountWithAdditionalTables - 1, kDBName));
+  ASSERT_OK(rpc_count_checker(kDBName));
 }
 
 TEST_F_EX(PgCatalogPerfTest,
           RPCCountOnStartupPredictableMemoryUsage,
           PgPredictableMemoryUsageTest) {
   const auto first_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountNoRelcacheFile +
-      ASHCollectorRPCCount());
+  ASSERT_EQ(first_connect_rpc_count, kFirstConnectionRPCCountNoRelcacheFile);
   const auto subsequent_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
   ASSERT_EQ(subsequent_connect_rpc_count, kSubsequentConnectionRPCCount);
 }
@@ -1204,7 +1191,7 @@ TEST_F_EX(
     ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kDBName));
     // CREATE DATABASE increments the catalog version for all databases.
     const auto create_db_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-    ASSERT_EQ(create_db_rpc_count, kFirstConnectionRPCCountWithAdditionalTables - 1);
+    ASSERT_EQ(create_db_rpc_count, kFirstConnectionRPCCountWithAdditionalTables);
     auto conn_with_temp_table = ASSERT_RESULT(ConnectToDB(kDBName));
     ASSERT_OK(conn_with_temp_table.Execute("CREATE TEMP TABLE t(k INT PRIMARY KEY)"));
   }
@@ -1212,7 +1199,7 @@ TEST_F_EX(
   const auto default_db_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
   ASSERT_EQ(default_db_connect_rpc_count, kSubsequentConnectionRPCCount);
 
-  for (auto expected_rpc_count : {kFirstConnectionRPCCountWithAdditionalTables - 1,
+  for (auto expected_rpc_count : {kFirstConnectionRPCCountWithAdditionalTables,
                                   kSubsequentConnectionRPCCount}) {
     const auto connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp(kDBName));
     ASSERT_EQ(connect_rpc_count, expected_rpc_count);
@@ -1229,7 +1216,7 @@ TEST_F_EX(PgCatalogPerfTest,
   ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kDBName));
   // CREATE DATABASE increments the catalog version for all databases.
   const auto create_db_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
-  ASSERT_EQ(create_db_rpc_count, kFirstConnectionRPCCountWithAdditionalTables - 1);
+  ASSERT_EQ(create_db_rpc_count, kFirstConnectionRPCCountWithAdditionalTables);
 
   auto aux_conn = ASSERT_RESULT(ConnectToDB(kDBName));
   ASSERT_OK(aux_conn.Execute("CREATE TEMP TABLE t(k INT PRIMARY KEY)"));
@@ -1242,7 +1229,7 @@ TEST_F_EX(PgCatalogPerfTest,
   const auto default_db_connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp());
   ASSERT_EQ(default_db_connect_rpc_count, kSubsequentConnectionRPCCount);
 
-  for (auto expected_rpc_count : {kFirstConnectionRPCCountWithAdditionalTables - 1,
+  for (auto expected_rpc_count : {kFirstConnectionRPCCountWithAdditionalTables,
                                   kSubsequentConnectionRPCCount}) {
     const auto connect_rpc_count = ASSERT_RESULT(RPCCountOnStartUp(kDBName));
     ASSERT_EQ(connect_rpc_count, expected_rpc_count);
@@ -1412,6 +1399,8 @@ class PgCatalogPrefetchAdmissionTest : public PgMiniTestBase {
     // Auto-analyze bumps the catalog version, which produces prefetches this test does not drive.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
     PgMiniTestBase::SetUp();
+    // The tests count master prefetch admissions, and the bootstrap's backend prefetches too.
+    ASSERT_OK(WaitForListenNotifyBootstrap());
   }
 
   size_t NumTabletServers() override {

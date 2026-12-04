@@ -19,6 +19,8 @@ SELECT * FROM pg_create_logical_replication_slot('testslot_ordering_txn', 'pgout
 SELECT * FROM pg_create_logical_replication_slot('testslot_ordering_row', 'pgoutput', false, false, false, 'SEQUENCE', 'ROW');
 -- HYBRID_TIME lsn_type with ROW ordering_mode
 SELECT * FROM pg_create_logical_replication_slot('testslot_ht_row', 'pgoutput', false, false, false, 'HYBRID_TIME', 'ROW');
+-- lsn_type and ordering_mode are case insensitive
+SELECT * FROM pg_create_logical_replication_slot('testslot_ht_row_lower', 'pgoutput', false, false, false, 'hybrid_time', 'row');
 
 -- Cannot do SELECT * since yb_stream_id, yb_restart_commit_ht changes across runs.
 SELECT slot_name, plugin, slot_type, database, temporary, active,
@@ -63,6 +65,7 @@ SELECT * FROM pg_drop_replication_slot('testslot_sequence');
 SELECT * FROM pg_drop_replication_slot('testslot_ordering_txn');
 SELECT * FROM pg_drop_replication_slot('testslot_ordering_row');
 SELECT * FROM pg_drop_replication_slot('testslot_ht_row');
+SELECT * FROM pg_drop_replication_slot('testslot_ht_row_lower');
 SELECT slot_name, plugin, slot_type, database, temporary, active,
     active_pid, xmin, catalog_xmin, restart_lsn, confirmed_flush_lsn
 FROM pg_replication_slots;

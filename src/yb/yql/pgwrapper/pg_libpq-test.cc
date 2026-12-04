@@ -2580,6 +2580,9 @@ TEST_F_EX(PgLibPqTest, NumberOfInitialRpcs, PgLibPqTestRF1) {
     return result;
   };
 
+  // Keep the bootstrap's master RPCs out of the measured window.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+
   const auto rpcs_before = ASSERT_RESULT(get_master_inbound_rpcs_succeed());
   ASSERT_RESULT(Connect());
   const auto rpcs_during = ASSERT_RESULT(get_master_inbound_rpcs_succeed()) - rpcs_before;
@@ -3928,6 +3931,14 @@ class PgOidCollisionTestBase : public PgLibPqTest {
     }
     ASSERT_OK(cluster_->Restart());
   }
+
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgLibPqTest::UpdateMiniClusterOptions(options);
+    // The tests assert exact OIDs from the global allocator. The bootstrap's CREATE TABLE draws
+    // from that allocator at runtime, and a wait cannot give those OIDs back.
+    options->extra_master_flags.emplace_back("--ysql_yb_enable_listen_notify=false");
+  }
+
   bool ysql_enable_create_database_oid_collision_retry = true;
 };
 
@@ -6493,17 +6504,6 @@ TEST_F(PgLibPqTest, InconsistentIndexRead) {
   thread_holder.WaitAndStop(std::chrono::seconds(30));
 }
 
-class PgLibPqTestTableLocksDisabled : public PgLibPqTest {
- protected:
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    // TODO(#28742): Fix interaction with ysql_yb_ddl_transaction_block_enabled here.
-    // Enabling table locks+concurrent DDLs causes the ConcurrentAnalyzeWithDDL fail.
-    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
-    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
-    PgLibPqTest::UpdateMiniClusterOptions(options);
-  }
-};
-
 // Widens the read-restart uncertainty window and warms PG catalog caches at connect time so
 // the InconsistentUpdateReadNonPrefixKey test is not derailed by sanitizer-amplified per-backend
 // catalog warm-up: under SAN the first DML on a fresh connection pays 100s of ms loading
@@ -6586,7 +6586,7 @@ TEST_F_EX(PgLibPqTest, InconsistentUpdateReadNonPrefixKey, PgLibPqInconsistentRe
 // An unclean retry of ANALYZE having set SecurityRestrictionContext, in_progress_list_len, or
 // other variables causes assertion failure in StartTransactionCommand, making
 // its connection FATAL. So, retries on `ANALYZE` are disabled.
-TEST_F_EX(PgLibPqTest, ConcurrentAnalyzeWithDDL, PgLibPqTestTableLocksDisabled) {
+TEST_F(PgLibPqTest, ConcurrentAnalyzeWithDDL) {
   auto conn = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
 

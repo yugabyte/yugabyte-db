@@ -56,6 +56,7 @@
 #include "yb/dockv/pg_row.h"
 #include "yb/dockv/primitive_value_util.h"
 #include "yb/dockv/reader_projection.h"
+#include "yb/dockv/value_packing_v2.h"
 
 #include "yb/gutil/macros.h"
 
@@ -125,9 +126,6 @@ DEFINE_RUNTIME_bool(ysql_mark_update_packed_row, false,
     "Whether to mark packed rows created from UPDATE operations with a flag. "
     "This allows CDC to differentiate between INSERT and UPDATE packed rows."
     "Default is false.");
-
-DEFINE_RUNTIME_AUTO_bool(ysql_use_packed_row_v2, kExternal, false, true,
-    "Whether to use packed row V2 when row packing is enabled.");
 
 DEFINE_RUNTIME_AUTO_bool(ysql_skip_row_lock_for_update, kExternal, true, false,
     "By default DocDB operations for YSQL take row-level locks. If set to true, DocDB will instead "
@@ -1329,6 +1327,12 @@ class PgsqlWriteOperation::RowPackContext {
     }, packer_);
   }
 
+  Result<bool> Add(ColumnId column_id, dockv::PackedValueV2 value) {
+    return std::visit([column_id, value](auto& packer) {
+      return packer.AddValue(column_id, value, /* tail_size= */ 0);
+    }, packer_);
+  }
+
   Status Complete(const RefCntPrefix& encoded_doc_key) {
     return Complete(encoded_doc_key.as_slice());
   }
@@ -1674,11 +1678,11 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
               request_.packed_rows().empty(),
               InvalidArgument,
               "ON CONFLICT arbitration is not supported for packed inserts");
-      dockv::PgTableRow table_row(projection());
+      dockv::PgTableRow table_row(ConflictFactsProjection(data));
       // Non-backfill requests shouldn't use HasDuplicateUniqueIndexValue because
       // - they should error even if the conflicting row matches
       // - retrieving and calculating whether the conflicting row matches is a waste
-      if (VERIFY_RESULT(ReadRow(data, &table_row))) {
+      if (VERIFY_RESULT(ReadRowForConflictFacts(data, &table_row))) {
         VLOG(4) << "Duplicate row: " << table_row.ToString();
         switch (request_.on_conflict_action()) {
           case PgsqlWriteRequestPB::PGSQL_ON_CONFLICT_NONE:
@@ -1735,11 +1739,14 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
             DocPath(key), dockv::ValueControlFields(),
             ValueRef(packed_value), data.read_operation_data, request_.stmt_id()));
       } else {
-        SCHECK(packed_value.TryConsumeByte(dockv::ValueEntryTypeAsChar::kPackedRowV1),
-               InvalidArgument,
+        // pggate packs with V2 when ysql_use_packed_row_v2 was set at its start.
+        const auto version = dockv::GetPackedRowVersion(packed_value);
+        SCHECK(version, InvalidArgument,
                "Packed value in a wrong format: $0", packed_value.ToDebugHexString());
+        packed_value.RemovePrefix(1);
         const auto& packing = VERIFY_RESULT_REF(
             doc_read_context_->schema_packing_storage.GetPacking(&packed_value));
+        auto decoder = dockv::MakePackedRowDecoder(*version, packing, packed_value.data());
 
         std::optional<RowPackContext> pack_context;
         if (pack_row) {
@@ -1752,19 +1759,24 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
               ValueRef(dockv::ValueEntryType::kNullLow),
               data.read_operation_data, request_.stmt_id()));
         }
-        for (size_t idx = 0; idx != packing.columns(); ++idx) {
-          auto value = dockv::PackedValueV1(packing.GetValue(idx, packed_value));
-          auto column_id = packing.column_packing_data(idx).id;
-          if (!pack_context || !VERIFY_RESULT(pack_context->Add(column_id, value))) {
-            if (value->empty()) {
-              static char null_column_type = dockv::ValueEntryTypeAsChar::kNullLow;
-              value = dockv::PackedValueV1(Slice(&null_column_type, sizeof(null_column_type)));
+        auto add_columns = [this, &data, &key, &packing, &pack_context](
+            auto& row_decoder) -> Status {
+          ValueBuffer buffer;
+          for (size_t idx = 0; idx != packing.columns(); ++idx) {
+            const auto& column_data = packing.column_packing_data(idx);
+            auto value = row_decoder.FetchValue(idx);
+            if (pack_context && VERIFY_RESULT(pack_context->Add(column_data.id, value))) {
+              continue;
             }
-            DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_id));
+            DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_data.id));
+            const auto encoded_value = VERIFY_RESULT(
+                dockv::PackedToColumnValue(value, column_data.data_type, buffer));
             RETURN_NOT_OK(data.doc_write_batch->SetPrimitive(
-                sub_path, ValueRef(*value), data.read_operation_data, request_.stmt_id()));
+                sub_path, ValueRef(encoded_value), data.read_operation_data, request_.stmt_id()));
           }
-        }
+          return Status::OK();
+        };
+        RETURN_NOT_OK(std::visit(add_columns, decoder));
         if (pack_context) {
           RETURN_NOT_OK(pack_context->Complete(key));
         }
@@ -1875,11 +1887,14 @@ Status PgsqlWriteOperation::DoUpdateColumn(
 }
 
 Status PgsqlWriteOperation::ApplyUpdate(const DocOperationApplyData& data) {
-  dockv::PgTableRow table_row(projection());
+  dockv::PgTableRow table_row(ConflictFactsProjection(data));
 
-  if (!VERIFY_RESULT(ReadRow(data, &table_row))) {
+  if (!VERIFY_RESULT(ReadRowForConflictFacts(data, &table_row))) {
     // Row not found.
     response_->set_skipped(true);
+    return Status::OK();
+  }
+  if (RefuseOnConflict(data)) {
     return Status::OK();
   }
   dockv::PgTableRow returning_table_row(projection());
@@ -2035,8 +2050,8 @@ Status PgsqlWriteOperation::ApplyDelete(
     const DocOperationApplyData& data,
     const bool is_persist_needed) {
   int num_deleted = 1;
-  dockv::PgTableRow table_row(projection());
-  const bool row_found = VERIFY_RESULT(ReadRow(data, &table_row));
+  dockv::PgTableRow table_row(ConflictFactsProjection(data));
+  const bool row_found = VERIFY_RESULT(ReadRowForConflictFacts(data, &table_row));
   if (!row_found) {
     // Row not found.
     // Return early unless we still want to apply the delete for backfill purposes.  Deletes to
@@ -2049,6 +2064,10 @@ Status PgsqlWriteOperation::ApplyDelete(
       return Status::OK();
     }
     num_deleted = 0;
+  }
+
+  if (RefuseOnConflict(data)) {
+    return Status::OK();
   }
 
   // TODO(neil) Add support for WHERE clause.
@@ -2194,9 +2213,15 @@ const dockv::ReaderProjection& PgsqlWriteOperation::projection() const {
 }
 
 Result<bool> PgsqlWriteOperation::ReadRow(
-    const DocOperationApplyData& data, dockv::PgTableRow* table_row) {
+    const DocOperationApplyData& data, dockv::PgTableRow* table_row, ExistingRowFacts* facts) {
+  return ReadRow(data, table_row, projection(), facts);
+}
+
+Result<bool> PgsqlWriteOperation::ReadRow(
+    const DocOperationApplyData& data, dockv::PgTableRow* table_row,
+    const dockv::ReaderProjection& projection, ExistingRowFacts* facts) {
   if (request_.packed_rows().empty()) {
-    return ReadRow(data, doc_key_, table_row);
+    return ReadRow(data, doc_key_, table_row, projection, facts);
   }
 
   dockv::KeyBytes key_bytes(encoded_doc_key_.as_slice());
@@ -2206,7 +2231,7 @@ Result<bool> PgsqlWriteOperation::ReadRow(
     key_bytes.Truncate(encoded_doc_key_.size());
     key_bytes.AppendRawBytes(*it);
     RETURN_NOT_OK(doc_key.FullyDecodeFrom(key_bytes.AsSlice()));
-    if (VERIFY_RESULT(ReadRow(data, doc_key, table_row))) {
+    if (VERIFY_RESULT(ReadRow(data, doc_key, table_row, projection, facts))) {
       return true;
     }
   }
@@ -2214,22 +2239,141 @@ Result<bool> PgsqlWriteOperation::ReadRow(
 }
 
 Result<bool> PgsqlWriteOperation::ReadRow(
-    const DocOperationApplyData& data, const dockv::DocKey& doc_key, dockv::PgTableRow* table_row) {
+    const DocOperationApplyData& data, const dockv::DocKey& doc_key, dockv::PgTableRow* table_row,
+    const dockv::ReaderProjection& projection, ExistingRowFacts* facts) {
+  // An index tablet reports the base row's ybctid rather than its own control fields, so it has
+  // no reason to give up the exists-only short circuit.
+  const auto collect_control_fields = facts != nullptr && !doc_read_context_->is_index;
+
   // Filter the columns using primary key.
   DocPgsqlScanSpec spec(doc_read_context_->schema(), request_.stmt_id(), doc_key);
   auto iterator = DocRowwiseIterator(
-      projection(),
+      projection,
       *doc_read_context_,
       txn_op_context_,
       data.doc_write_batch->doc_db(),
       data.read_operation_data,
       data.doc_write_batch->pending_op());
+  iterator.SetCollectRowControlFields(collect_control_fields);
   RETURN_NOT_OK(iterator.Init(spec));
   if (!VERIFY_RESULT(iterator.PgFetchNext(table_row))) {
     return false;
   }
   data.read_restart_data->MakeAtLeast(VERIFY_RESULT(iterator.GetReadRestartData()));
 
+  if (collect_control_fields) {
+    const auto& control_fields = iterator.row_control_fields();
+    if (control_fields.has_cdr_metadata()) {
+      facts->cdr_metadata = control_fields.cdr_metadata;
+    }
+    facts->write_ht = VERIFY_RESULT(iterator.row_control_fields_write_ht());
+  } else if (facts && index_base_ybctid_column_ != kInvalidColumnId) {
+    const auto idx = projection.ColumnIdxById(index_base_ybctid_column_);
+    SCHECK_NE(
+        idx, dockv::ReaderProjection::kNotFoundIndex, Corruption,
+        "ybidxbasectid missing from the conflict facts projection");
+    const auto value = table_row->GetValueByIndex(idx);
+    SCHECK(value, Corruption, "ybidxbasectid not set in index row");
+    facts->index_base_ybctid = value->binary_value().ToBuffer();
+  }
+
+  return true;
+}
+
+const dockv::ReaderProjection& PgsqlWriteOperation::ConflictFactsProjection(
+    const DocOperationApplyData& data) const {
+  // Only an insert can find an entry other than the one it means to write, so only an insert has
+  // a base row to name. An index update or delete already targets a known entry, and widening its
+  // read would cost the exists-only short circuit for nothing.
+  if (request_.cdr_check() == PgsqlWriteRequestPB::CDR_CHECK_NONE ||
+      !doc_read_context_->is_index || request_.stmt_type() != PgsqlWriteRequestPB::PGSQL_INSERT ||
+      !data.doc_write_batch->RowControlFields().has_cdr_metadata()) {
+    return projection();
+  }
+
+  if (!conflict_facts_projection_) {
+    const auto& schema = doc_read_context_->schema();
+    const auto idx = schema.find_column("ybidxbasectid");
+    if (idx == Schema::kColumnNotFound) {
+      return projection();
+    }
+    index_base_ybctid_column_ = schema.column_id(idx);
+    std::vector<ColumnIdRep> ids;
+    ids.reserve(projection().columns.size() + 1);
+    for (const auto& column : projection().columns) {
+      ids.push_back(column.id.rep());
+    }
+    ids.push_back(index_base_ybctid_column_.rep());
+    conflict_facts_projection_.emplace();
+    conflict_facts_projection_->Init(schema, ids);
+  }
+
+  return *conflict_facts_projection_;
+}
+
+Result<bool> PgsqlWriteOperation::ReadRowForConflictFacts(
+    const DocOperationApplyData& data, dockv::PgTableRow* table_row) {
+  if (request_.cdr_check() == PgsqlWriteRequestPB::CDR_CHECK_NONE ||
+      !data.doc_write_batch->RowControlFields().has_cdr_metadata()) {
+    return ReadRow(data, table_row);
+  }
+
+  ExistingRowFacts facts;
+  const auto found = VERIFY_RESULT(
+      ReadRow(data, table_row, ConflictFactsProjection(data), &facts));
+  auto& conflict_facts = *response_->mutable_conflict_facts();
+
+  if (!found) {
+    conflict_facts.set_row_state(PgsqlConflictFactsPB::ROW_STATE_MISSING);
+    return found;
+  }
+
+  conflict_facts.set_row_state(PgsqlConflictFactsPB::ROW_STATE_PRESENT);
+
+  if (doc_read_context_->is_index) {
+    // An index entry's own stamp describes the last write to that index's key columns, not the
+    // last write to the row, so reporting it would let the resolver compare the wrong times.
+    // Name the base row instead and let YSQL read the real facts from there.
+    if (!facts.index_base_ybctid.empty()) {
+      conflict_facts.dup_existing_index_base_ybctid(facts.index_base_ybctid);
+    }
+    return found;
+  }
+
+  conflict_facts.set_existing_write_ht(facts.write_ht.ToUint64());
+  if (facts.cdr_metadata) {
+    conflict_facts.set_existing_origin(facts.cdr_metadata->source_origin);
+    conflict_facts.set_existing_source_write_ht(facts.cdr_metadata->source_write_ht.ToUint64());
+  }
+  return found;
+}
+
+bool PgsqlWriteOperation::RefuseOnConflict(const DocOperationApplyData& data) {
+  if (request_.cdr_check() != PgsqlWriteRequestPB::CDR_CHECK_REFUSE) {
+    return false;
+  }
+
+  // An index entry reports no origin of its own - only the base row it points at - so there is
+  // nothing here to compare. Uniqueness conflicts on an index arrive as a duplicate key instead.
+  if (doc_read_context_->is_index) {
+    return false;
+  }
+
+  const auto& facts = response_->conflict_facts();
+  // A missing row means this write would do nothing anyway. update_missing and delete_missing are
+  // real conflicts, but refusing a no-op only costs a round trip.
+  if (facts.row_state() != PgsqlConflictFactsPB::ROW_STATE_PRESENT) {
+    return false;
+  }
+
+  const auto applying_origin = data.doc_write_batch->RowControlFields().cdr_metadata.source_origin;
+  if (facts.has_existing_origin() && facts.existing_origin() == applying_origin) {
+    return false;
+  }
+
+  response_->set_status(PgsqlResponsePB::PGSQL_STATUS_CDR_REFUSED);
+  response_->ref_error_message(
+      "Replication apply conflicts with the row already at this key");
   return true;
 }
 

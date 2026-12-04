@@ -3890,6 +3890,15 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_conn_mgr_advisory_lock_permanent_sticky', type => 'bool', context => 'PGC_SIGHUP', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Keeps a Connection Manager connection that acquires a session-level advisory lock sticky until disconnect instead of unsticking it once all such locks are released.',
+  long_desc => 'Set through the ysql_yb_conn_mgr_reversible_stickiness_exclusions gflag.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_conn_mgr_advisory_lock_permanent_sticky',
+  boot_val => 'false',
+  assign_hook => 'yb_assign_conn_mgr_advisory_lock_permanent_sticky',
+},
+
 # YB: Internal GUCs written by YSQL Connection Manager on every logical
 # client attach. PGC_BACKEND so that users can't SET them, since
 # pg_stat_activity and inet_client_addr() report them.
@@ -4373,7 +4382,7 @@
   short_desc => 'Enables LISTEN/NOTIFY.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'yb_enable_listen_notify',
-  boot_val => 'false',
+  boot_val => 'true',
 },
 
 { name => 'yb_enable_mage', type => 'bool', context => 'PGC_POSTMASTER', group => 'DEVELOPER_OPTIONS',
@@ -5844,6 +5853,14 @@
   boot_val => 'InvalidOid',
   min => '0',
   max => 'FirstNormalObjectId',
+},
+
+{ name => 'ysql_conn_mgr_sticky_lock_count', type => 'int', context => 'PGC_INTERNAL', group => 'CUSTOM_OPTIONS',
+  short_desc => 'Shows the count of session-level advisory locks held by this session that require a sticky connection.',
+  variable => 'yb_ysql_conn_mgr_sticky_lock_count',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX',
 },
 
 { name => 'ysql_conn_mgr_sticky_object_count', type => 'int', context => 'PGC_INTERNAL', group => 'CUSTOM_OPTIONS',

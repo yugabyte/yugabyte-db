@@ -2993,6 +2993,15 @@ YbTrackAlteredTableId(Oid relid)
  *   catalog and increments the catalog version of every database, takes the
  *   lock only in the database it runs in, so it does not wait for the DDLs in
  *   other databases.
+ * - CREATE DATABASE. It changes no object in the database it runs in.
+ *   CREATE DATABASE ... TEMPLATE <db> waits for the master to clone, and the
+ *   clone replays the source schema, then allows connections to the new
+ *   database, through ysqlsh sessions connected to the default database
+ *   (yugabyte), each running a DDL there. Had the outer statement held the
+ *   lock, a clone issued from that database would wait for itself until it
+ *   timed out.
+ * - A DDL in a yb_binary_restore session, which replays a ysql_dump or
+ *   ysql_dumpall script, as a clone or a backup restore does.
  */
 void
 YbLockDatabaseToBlockDdlConcurrency(YbDdlMode mode)
@@ -3000,7 +3009,9 @@ YbLockDatabaseToBlockDdlConcurrency(YbDdlMode mode)
 	if (!*YBCGetGFlags()->ysql_enable_concurrent_ddl &&
 		YBCUsingObjectLocksGloballyForCurrentTxn() &&
 		(mode & YB_SYS_CAT_MOD_ASPECT_VERSION_INCREMENT) &&
-		!(yb_use_internal_auto_analyze_service_conn && CheckIsAnalyzeDDL()))
+		!(yb_use_internal_auto_analyze_service_conn && CheckIsAnalyzeDDL()) &&
+		ddl_transaction_state.current_stmt_node_tag != T_CreatedbStmt &&
+		!yb_binary_restore)
 		LockDatabaseObject(YbDdlConcurrencyLockOid, InvalidOid, 0,
 						   ExclusiveLock);
 }
@@ -9112,8 +9123,8 @@ bool		yb_ysql_conn_mgr_sticky_guc = false;
 bool		yb_ysql_conn_mgr_superuser_existed = false;
 
 /*
- * `yb_ysql_conn_mgr_sticky_locks` denotes whether any session-scoped locks
- * are/were held by the current session.
+ * `yb_ysql_conn_mgr_sticky_locks` permanently latches the session as sticky.
+ * See yb_ysql_conn_mgr_helper.h for its setters.
  */
 bool		yb_ysql_conn_mgr_sticky_locks = false;
 
@@ -9131,6 +9142,8 @@ bool		yb_ysql_conn_mgr_sticky_replication_origin = false;
 
 bool		yb_ysql_conn_mgr_sticky_cursor = false;
 
+int			yb_ysql_conn_mgr_sticky_lock_count = 0;
+
 bool		yb_conn_mgr_replication_origin_permanent_sticky = false;
 
 bool		yb_conn_mgr_prepare_permanent_sticky = false;
@@ -9138,6 +9151,8 @@ bool		yb_conn_mgr_prepare_permanent_sticky = false;
 bool		yb_conn_mgr_listen_permanent_sticky = false;
 
 bool		yb_conn_mgr_cursor_permanent_sticky = false;
+
+bool		yb_conn_mgr_advisory_lock_permanent_sticky = false;
 
 bool		yb_enable_mage = false;
 
@@ -9199,7 +9214,8 @@ YbIsStickyConnection(int *change)
 		 */
 		YbIsListening() ||
 		yb_ysql_conn_mgr_sticky_cursor ||
-		YbHasHoldablePortal();
+		YbHasHoldablePortal() ||
+		yb_ysql_conn_mgr_sticky_lock_count > 0;
 }
 
 void	  **

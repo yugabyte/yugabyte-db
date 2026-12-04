@@ -705,6 +705,10 @@ SELECT k FROM soft_error_test WHERE ts < '294277-01-01'::date ORDER BY k;
 RESET yb_enable_expression_pushdown;
 DROP TABLE soft_error_test;
 
+-- Test error reporting (too long error message).
+EXPLAIN (COSTS FALSE) SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+
 -- Test column ordering.
 CREATE TABLE single_row_col_order(a int, b int, c int, d int, e int, primary key(d, b));
 
