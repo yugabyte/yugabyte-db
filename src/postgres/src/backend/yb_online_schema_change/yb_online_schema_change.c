@@ -244,6 +244,18 @@ CopyStatusName(const YbcPgTableBackfillStatus *bf)
 	return "failed";			/* keep compiler quiet */
 }
 
+static YbcPgOid *
+OidArray(List *oids)
+{
+	YbcPgOid   *result = palloc(Max(list_length(oids), 1) * sizeof(YbcPgOid));
+	int			i = 0;
+	ListCell   *lc;
+
+	foreach(lc, oids)
+		result[i++] = lfirst_oid(lc);
+	return result;
+}
+
 static void
 BeginOnlineSchemaChange(YbOscStepArgs *args)
 {
@@ -254,21 +266,14 @@ BeginOnlineSchemaChange(YbOscStepArgs *args)
 	/*
 	 * ExclusiveLock blocks DML on the source until this transaction commits.
 	 * Writes committed before that are read by the backfill and writes after
-	 * it fire the trigger, so no write falls between the two.
+	 * it fire the trigger, so no write falls between the two.  Every node of
+	 * a partition hierarchy is locked, root first as PostgreSQL does, because
+	 * a statement that names a partition locks only that partition.
 	 */
 	Relation	srcRel = table_open(srcOid, ExclusiveLock);
 	Relation	dstRel = table_open(dstOid, ExclusiveLock);
-
-	if (!IsYBRelation(srcRel) || !IsYBRelation(dstRel))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("online schema change is only supported for Yugabyte-backed tables")));
-
-	if (srcRel->rd_rel->relkind != RELKIND_RELATION ||
-		dstRel->rd_rel->relkind != RELKIND_RELATION)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("online schema change is only supported for ordinary tables")));
+	List	   *srcNodes = YbOscHierarchyNodes(srcOid, ExclusiveLock);
+	List	   *dstNodes = YbOscHierarchyNodes(dstOid, ExclusiveLock);
 
 	/* Before validation, which would reject the target the job is filling. */
 	if (YbOscHasActiveJob(srcOid, dstOid))
@@ -294,24 +299,30 @@ BeginOnlineSchemaChange(YbOscStepArgs *args)
 	YbOscCreateTrigger(srcRel, triggerName, dstOid, transformOid);
 
 	/*
-	 * The master also takes the job's fence, which from begin's commit until
-	 * finish or abort commits blocks DDL on both tables and user writes on the
-	 * target.
+	 * The copy runs per source leaf, and the retention pins go on the target
+	 * leaves.  The master also takes the job's fence on every node of both
+	 * hierarchies, which from begin's commit until finish or abort commits
+	 * blocks DDL on both hierarchies and user writes on the target.
 	 */
-	YbcPgOid	srcNodeOid = srcOid;
-	YbcPgOid	dstNodeOid = dstOid;
+	List	   *srcLeaves = YbOscHierarchyLeaves(srcNodes);
+	List	   *dstLeaves = YbOscHierarchyLeaves(dstNodes);
 	YbcPgOnlineSchemaChangeTableLists lists = {
-		.source_node_oids = &srcNodeOid,
-		.num_source_node_oids = 1,
-		.target_node_oids = &dstNodeOid,
-		.num_target_node_oids = 1,
+		.source_leaf_oids = YbOscRelfileNodeArray(srcLeaves),
+		.num_source_leaf_oids = list_length(srcLeaves),
+		.target_leaf_oids = YbOscRelfileNodeArray(dstLeaves),
+		.num_target_leaf_oids = list_length(dstLeaves),
+		.source_node_oids = OidArray(srcNodes),
+		.num_source_node_oids = list_length(srcNodes),
+		.target_node_oids = OidArray(dstNodes),
+		.num_target_node_oids = list_length(dstNodes),
 	};
 
 	HandleYBStatus(YBCPgStartTableBackfill(MyDatabaseId,
 										   YbGetRelfileNodeId(srcRel),
 										   YbGetRelfileNodeId(dstRel),
 										   transformOid,
-										   backfillTimeHt, jobId, &lists));
+										   backfillTimeHt, jobId,
+										   &lists));
 
 	table_close(dstRel, NoLock);
 	table_close(srcRel, NoLock);
@@ -393,6 +404,10 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 	Relation	srcRel = table_open(srcOid, AccessExclusiveLock);
 	Relation	dstRel = table_open(dstOid, AccessExclusiveLock);
 
+	List	   *srcNodes = YbOscHierarchyNodes(srcOid, AccessExclusiveLock);
+	List	   *dstNodes = YbOscHierarchyNodes(dstOid, AccessExclusiveLock);
+	ListCell   *lc;
+
 	/* Again under the locks: a concurrent finish or abort may have ended it. */
 	YbOscJob	job;
 
@@ -417,8 +432,15 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 	 * the witness now, so check the transform's body against it again, not
 	 * only that a witness exists.
 	 */
-	YbOscCheckTransformBody(job.transform_fn_oid, srcRel, dstRel);
-	YbOscEnsureSrcNoIncomingForeignKeys(srcRel);
+	YbOscCheckTransformBody(job.transform_fn_oid, srcRel, dstRel, dstNodes);
+
+	foreach(lc, srcNodes)
+	{
+		Relation	rel = table_open(lfirst_oid(lc), NoLock);
+
+		YbOscEnsureSrcNoIncomingForeignKeys(rel);
+		table_close(rel, NoLock);
+	}
 
 	/* The job's fence goes when this transaction commits. */
 	HandleYBStatus(YBCPgAbortTableBackfill(MyDatabaseId, YbGetRelfileNodeId(srcRel),
@@ -460,10 +482,12 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
  *
  * Cut over: drop the capture trigger, move the source's foreign keys to the
  * target, rename the source to yb_osc_old_<job_id> and give the target the
- * source's name.  The old source is left for the operator to inspect and
- * drop.  AccessExclusiveLock on both tables keeps a write from landing on the
- * source between the trigger drop and the renames, where it would be lost.
- * If the commit fails, the job stays active and finish can be run again.
+ * source's name.  Only the roots are renamed; partitions follow them by OID.
+ * The old source is left for the operator to inspect and drop.
+ * AccessExclusiveLock on every node of both hierarchies (DML addressed to a
+ * leaf locks only that leaf) keeps a write from landing on the source between
+ * the trigger drop and the renames, where it would be lost.  If the commit
+ * fails, the job stays active and finish can be run again.
  */
 Datum
 yb_finish_mirror_table(PG_FUNCTION_ARGS)
@@ -498,6 +522,9 @@ AbortOnlineSchemaChange(YbOscStepArgs *args)
 	 * master's job entry with it, so only the row is left to update.
 	 */
 	Relation	srcRel = try_table_open(srcOid, AccessExclusiveLock);
+
+	if (srcRel != NULL)
+		(void) YbOscHierarchyNodes(srcOid, AccessExclusiveLock);
 
 	/* Again under the lock: a concurrent finish or abort may have ended it. */
 	YbOscJob	job;
