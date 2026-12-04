@@ -95,6 +95,11 @@ void CommonInit(
   op.mutable_request()->set_lock_mode(MapMode(mode));
 }
 
+client::YBTableName AdvisoryLocksTableName() {
+  return client::YBTableName{
+      YQL_DATABASE_CQL, master::kSystemNamespaceName, std::string(kPgAdvisoryLocksTableName)};
+}
+
 } // namespace
 
 YsqlAdvisoryLocksTable::YsqlAdvisoryLocksTable(std::shared_future<client::YBClient*> client_future)
@@ -103,13 +108,30 @@ YsqlAdvisoryLocksTable::YsqlAdvisoryLocksTable(std::shared_future<client::YBClie
 Result<client::YBTablePtr> YsqlAdvisoryLocksTable::GetTable() {
   std::lock_guard<std::mutex> l(mutex_);
   if (!table_) {
-    table_ = VERIFY_RESULT(client_future_.get()->OpenTable(client::YBTableName{
-        YQL_DATABASE_CQL, master::kSystemNamespaceName, std::string(kPgAdvisoryLocksTableName)}));
+    table_ = VERIFY_RESULT(client_future_.get()->OpenTable(AdvisoryLocksTableName()));
     schema_version_ = table_->schema().num_hash_key_columns() == 1
         ? AdvisoryLockTableSchemaVersion::kDbIdHash
         : AdvisoryLockTableSchemaVersion::kAllColsHash;
   }
   return table_;
+}
+
+Result<bool> YsqlAdvisoryLocksTable::TableExists() {
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    if (table_) {
+      return true;
+    }
+  }
+  // Ask the master without holding mutex_, so that concurrent calls don't queue behind each other's
+  // round trips while the table is missing.
+  if (!VERIFY_RESULT(client_future_.get()->TableExists(AdvisoryLocksTableName()))) {
+    return false;
+  }
+  // Cache the table, so that later calls don't ask the master again, e.g. when acquires fail
+  // because ysql_yb_enable_advisory_locks is off and never reach GetTable themselves.
+  RETURN_NOT_OK(GetTable());
+  return true;
 }
 
 Result<client::YBPgsqlLockOpPtr> YsqlAdvisoryLocksTable::MakeLockOp(

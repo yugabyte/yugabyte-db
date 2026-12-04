@@ -110,6 +110,58 @@ YbConnMgrCountSessionAdvisoryLockRelease(void)
 }
 
 /*
+ * Handles ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE, which the tserver returns
+ * only while ysql_yb_enable_advisory_locks is off and the advisory locks table
+ * doesn't exist (see AdvisoryLocksUnavailableStatus in pg_client_session.cc).
+ * With yb_silence_advisory_locks_not_supported_error set, consumes the status
+ * and returns true: the caller then returns success without taking or
+ * releasing a lock.  Otherwise raises it as FEATURE_NOT_SUPPORTED.  Any other
+ * status is left to the caller.
+ *
+ * On a cluster upgraded from a release without DocDB advisory locks (2024.2
+ * and earlier), the master doesn't create the advisory locks table until the
+ * YSQL major upgrade is finalized, and the ysql_yb_enable_advisory_locks
+ * AutoFlag is promoted only then too.  On those releases the GUC made every
+ * advisory lock function a successful no-op, and applications rely on that,
+ * so keep it until then.  Advisory locks aren't available before finalize, so
+ * the no-op takes nothing from anyone, but a lock silenced this way gives no
+ * protection after finalize either: it doesn't conflict with locks taken once
+ * the table exists.  After finalize, the GUC has no effect.
+ */
+static bool
+YbHandleAdvisoryLocksUnavailable(YbcStatus status)
+{
+	if (status && yb_silence_advisory_locks_not_supported_error &&
+		YBCStatusPgsqlError(status) == ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE)
+	{
+		YBCFreeStatus(status);
+		return true;
+	}
+	YbRaiseIfAdvisoryLocksUnavailable(status);
+	return false;
+}
+
+/*
+ * Raises ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE (see
+ * YbHandleAdvisoryLocksUnavailable) as FEATURE_NOT_SUPPORTED, so that YB012
+ * never reaches the client.  Any other status is left to the caller.
+ */
+void
+YbRaiseIfAdvisoryLocksUnavailable(YbcStatus status)
+{
+	if (!status ||
+		YBCStatusPgsqlError(status) != ERRCODE_YB_ADVISORY_LOCKS_UNAVAILABLE)
+		return;
+
+	YBCFreeStatus(status);
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("advisory locks are not available yet"),
+			 errdetail("The advisory locks table is created when the YSQL "
+					   "major upgrade is finalized.")));
+}
+
+/*
  * YB: If Connection Manager is enabled, make the connection sticky for any
  * locks that were acquired with a session-level scope.
  */
@@ -119,8 +171,11 @@ do { \
 	{ \
 		YbcStatus	yb_status = YBCAcquireAdvisoryLock( \
 			GetYBAdvisoryLockId(tag), mode, /* wait= */ false, session_level); \
+		\
 		if (session_level && YbIsClientYsqlConnMgr()) \
 			YbConnMgrCountSessionAdvisoryLockAcquire(yb_status); \
+		if (YbHandleAdvisoryLocksUnavailable(yb_status)) \
+			PG_RETURN_BOOL(true); \
 		PG_RETURN_BOOL(HandleStatusIgnoreSkipLocking(yb_status)); \
 	} \
 } while(0)
@@ -135,8 +190,11 @@ do { \
 	{ \
 		YbcStatus	yb_status = YBCAcquireAdvisoryLock( \
 			GetYBAdvisoryLockId(tag), mode, /* wait= */ true, session_level); \
+		\
 		if (session_level && YbIsClientYsqlConnMgr()) \
 			YbConnMgrCountSessionAdvisoryLockAcquire(yb_status); \
+		if (YbHandleAdvisoryLocksUnavailable(yb_status)) \
+			PG_RETURN_VOID(); \
 		HandleYBStatus(yb_status); \
 		PG_RETURN_VOID(); \
 	} \
@@ -146,8 +204,13 @@ do { \
 do { \
 	if (ShouldAcquireYBAdvisoryLocks()) \
 	{ \
-		bool		yb_released = HandleStatusIgnoreLockNotFound( \
-			YBCReleaseAdvisoryLock(GetYBAdvisoryLockId(tag), mode), mode); \
+		YbcStatus	yb_status = YBCReleaseAdvisoryLock( \
+			GetYBAdvisoryLockId(tag), mode); \
+		bool		yb_released; \
+		\
+		if (YbHandleAdvisoryLocksUnavailable(yb_status)) \
+			PG_RETURN_BOOL(true); \
+		yb_released = HandleStatusIgnoreLockNotFound(yb_status, mode); \
 		if (yb_released && YbIsClientYsqlConnMgr()) \
 			YbConnMgrCountSessionAdvisoryLockRelease(); \
 		PG_RETURN_BOOL(yb_released); \
@@ -1222,7 +1285,10 @@ pg_advisory_unlock_all(PG_FUNCTION_ARGS)
 {
 	if (ShouldAcquireYBAdvisoryLocks())
 	{
-		HandleYBStatus(YBCReleaseAllAdvisoryLocks(MyDatabaseId));
+		YbcStatus	yb_status = YBCReleaseAllAdvisoryLocks(MyDatabaseId);
+
+		if (!YbHandleAdvisoryLocksUnavailable(yb_status))
+			HandleYBStatus(yb_status);
 		yb_ysql_conn_mgr_sticky_lock_count = 0;
 		PG_RETURN_VOID();
 	}

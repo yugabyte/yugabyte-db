@@ -337,6 +337,7 @@ YbTryAcquireReplicationSlotLock(const char *slot_name, bool nowait)
 		break;
 	}
 
+	YbRaiseIfAdvisoryLocksUnavailable(status);
 	if (!HandleStatusIgnoreSkipLocking(status))
 		return false;
 
