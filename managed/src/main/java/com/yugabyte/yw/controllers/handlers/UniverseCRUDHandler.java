@@ -1958,6 +1958,10 @@ public class UniverseCRUDHandler {
     }
     taskParams.clusters.add(primaryCluster);
     validateConsistency(primaryCluster, readOnlyCluster);
+    // The new nodes join a universe already running the primary's version, so any other version,
+    // including a disabled release, can't be installed on them.
+    checkEquals(
+        c -> c.userIntent.ybSoftwareVersion, primaryCluster, readOnlyCluster, "Software version");
 
     if (readOnlyCluster.userIntent.provider != null) {
       // Oldstyle universe.

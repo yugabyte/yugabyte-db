@@ -8,6 +8,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
@@ -187,6 +188,64 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         ex.getLocalizedMessage(),
         ex.getMessage()
             .contains("Cannot have number of replicas 3 greater than the number of nodes 2"));
+  }
+
+  /**
+   * Configures a two-node read replica spread over the two zones of region r1 and returns params
+   * with the primary and the read replica clusters.
+   */
+  private UniverseDefinitionTaskParams configureReadReplica(Universe universe) {
+    UserIntent rrIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent.clone();
+    rrIntent.numNodes = 2;
+    rrIntent.replicationFactor = 2;
+    Cluster asyncCluster = new Cluster(ClusterType.ASYNC, rrIntent);
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    taskParams.nodePrefix = universe.getUniverseDetails().nodePrefix;
+    taskParams.clusters =
+        new ArrayList<>(
+            Arrays.asList(universe.getUniverseDetails().getPrimaryCluster(), asyncCluster));
+    taskParams.nodeDetailsSet = universe.getUniverseDetails().nodeDetailsSet;
+    taskParams.expectedUniverseVersion = -1;
+    PlacementInfoUtil.updateUniverseDefinition(
+        taskParams, customer.getId(), asyncCluster.uuid, ClusterOperationType.CREATE);
+    assertEquals(2, asyncCluster.placementInfo.azStream().count());
+    return taskParams;
+  }
+
+  /** Keeps only the read replica and its nodes in the params, as a create request does. */
+  private UniverseDefinitionTaskParams readReplicaOnly(UniverseDefinitionTaskParams taskParams) {
+    UUID rrUuid = taskParams.getReadOnlyClusters().get(0).uuid;
+    taskParams.clusters =
+        new ArrayList<>(Collections.singletonList(taskParams.getClusterByUuid(rrUuid)));
+    taskParams.nodeDetailsSet =
+        taskParams.nodeDetailsSet.stream()
+            .filter(n -> n.isInPlacement(rrUuid))
+            .collect(Collectors.toSet());
+    return taskParams;
+  }
+
+  @Test
+  public void createReadReplicaRejectsVersionDifferentFromPrimary() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "rr-version", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    String primaryVersion =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion;
+    taskParams.getReadOnlyClusters().get(0).userIntent.ybSoftwareVersion = "2.20.0.0-b1";
+
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.createCluster(customer, universe, taskParams));
+
+    assertEquals(BAD_REQUEST, ex.getHttpStatus());
+    assertEquals(
+        "Software version should be the same for primary and readonly replica "
+            + primaryVersion
+            + " vs 2.20.0.0-b1",
+        ex.getUserVisibleMessage());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   @Test
