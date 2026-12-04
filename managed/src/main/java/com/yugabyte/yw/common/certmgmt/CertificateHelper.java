@@ -98,11 +98,13 @@ import play.libs.Json;
 @Slf4j
 /* Helper class for Certificates */
 public class CertificateHelper {
-  // Internally generated one after the label is already validated with CERT_LABEL_REGEX.
+  // Finds the "~N" suffix YBA appends to make a generated label unique. It runs on stored labels
+  // (user, operator, generated and pre-validation ones), so a match does not mean the label
+  // passed CERT_LABEL_REGEX.
   public static final Pattern CERT_LABEL_PATTERN = Pattern.compile("(.*)~([0-9]+)(.*)");
 
   // Allowed characters for a certificate label given by a user. '~' is left out because YBA
-  // appends "~N" to make generated labels unique. The length leaves room for "-client~N" in the
+  // appends "~N" to make labels unique. The length leaves room for that suffix in the
   // varchar(255) label column.
   public static final int CERT_LABEL_MAX_LENGTH = 200;
   public static final Pattern CERT_LABEL_REGEX =
