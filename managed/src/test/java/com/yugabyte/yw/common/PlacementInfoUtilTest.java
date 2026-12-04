@@ -4585,6 +4585,34 @@ public class PlacementInfoUtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testConfigureChangeRFAndAssignPublicIP() {
+    Customer customer =
+        ModelFactory.testCustomer("customer", String.format("Test Customer %s", "customer"));
+    Provider provider = ModelFactory.newProvider(customer, aws);
+    Universe existing =
+        createFromConfig(provider, "Existing", "r1-z1r1-1-1;r1-z2r1-1-1;r1-z3r1-1-1");
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.setUniverseUUID(existing.getUniverseUUID());
+    params.currentClusterType = ClusterType.PRIMARY;
+    params.clusters = existing.getUniverseDetails().clusters;
+    params.nodeDetailsSet = existing.getUniverseDetails().nodeDetailsSet;
+    UserIntent userIntent = params.getPrimaryCluster().userIntent;
+    userIntent.replicationFactor = 5;
+    userIntent.numNodes = 5;
+    userIntent.assignPublicIP = !userIntent.assignPublicIP;
+
+    UnsupportedOperationException ex =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                PlacementInfoUtil.updateUniverseDefinition(
+                    params, customer.getId(), params.getPrimaryCluster().uuid, EDIT));
+    assertEquals(
+        "Cannot change anything but placement if replication factor is altered.", ex.getMessage());
+  }
+
+  @Test
   public void testChangeReplicasNum() {
     Customer customer =
         ModelFactory.testCustomer("customer", String.format("Test Customer %s", "customer"));
