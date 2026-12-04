@@ -1413,7 +1413,7 @@ spec:
 
 ### Support bundle
 
-Use the SupportBundle CRD to create a [support bundle](../../troubleshoot/universe-issues/#use-support-bundles):
+Use the SupportBundle CRD to create a [support bundle](../../troubleshoot/support-bundles/):
 
 ```sh
 kubectl apply -f supportbundle.yaml -n yb-platform

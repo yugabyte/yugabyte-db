@@ -37,6 +37,12 @@ type: indexpage
     icon="fa-thin fa-circle-nodes">}}
 
   {{<index/item
+    title="Support bundles"
+    body="Collect logs and diagnostics from universes and YugabyteDB Anywhere to share with Yugabyte Support."
+    href="support-bundles/"
+    icon="fa-thin fa-box-archive">}}
+
+  {{<index/item
     title="Cloud provider configuration issues"
     body="Troubleshoot issues encountered when creating provider configurations."
     href="cloud-provider-config-issues/"

@@ -151,6 +151,8 @@ yba --version
 
 Reference documentation for yba CLI commands and their flags is available in the [Docs folder](https://github.com/yugabyte/yugabyte-db/blob/master/managed/yba-cli/docs/yba.md) of the GitHub repository.
 
+For a task-based guide to the `yba universe support-bundlev2` commands, see [Create a support bundle using the YBA CLI](../../troubleshoot/support-bundles/support-bundle-v2/#use-the-yba-cli) in Support bundle v2.
+
 ### Global flags
 
 The following flags can be passed in with any command. These flags can also be added to your configuration file (see [Use CLI](#use-cli)).

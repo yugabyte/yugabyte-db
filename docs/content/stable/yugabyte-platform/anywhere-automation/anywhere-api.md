@@ -20,6 +20,7 @@ The YugabyteDB Anywhere REST API allows you to deploy and manage universes progr
 - Perform software upgrades
 - Run on-demand backups and restores
 - Resize nodes
+- Create and download [support bundles](../../troubleshoot/support-bundles/support-bundle-v2/#use-the-rest-api) for troubleshooting
 
 If you use Python, check out the Jupyter notebooks in the [yugabyte-db GitHub repository](https://github.com/yugabyte/yugabyte-db/tree/master/managed/api-examples) for examples of performing various tasks using the API.
 
