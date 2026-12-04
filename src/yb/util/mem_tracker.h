@@ -164,11 +164,6 @@ class MemTracker : public std::enable_shared_from_this<MemTracker> {
   static void ConfigureTCMalloc();
   static void PrintTCMallocConfigs();
 
-  // Starts the TCMalloc background thread if tcmalloc_background_thread is set and applies the
-  // tcmalloc_background_release_rate_bytes_per_sec and tcmalloc_skip_subrelease_*_interval_secs
-  // flags.
-  static Status StartTCMallocBackgroundThread();
-
   // Removes this tracker from its parent's children. This tracker retains its
   // link to its parent. Must be called on a tracker with a parent.
   //

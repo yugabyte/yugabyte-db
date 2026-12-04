@@ -489,7 +489,7 @@ TEST(MemTrackerTest, TcMallocBackgroundRelease) {
   // Large enough that free memory never exceeds this percentage of allocated memory.
   constexpr int32_t kNoExcessPercentage = 10000;
   ASSERT_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, kReleaseRate));
-  ASSERT_OK(MemTracker::StartTCMallocBackgroundThread());
+  ASSERT_OK(StartTCMallocBackgroundThread());
   // Restore the burst release for the tests that run after this one in the same process.
   auto se = ScopeExit([] {
     CHECK_OK(SET_FLAG(tcmalloc_max_free_bytes_percentage, 10));
@@ -546,12 +546,14 @@ TEST(MemTrackerTest, TcMallocBackgroundRelease) {
 TEST(MemTrackerTest, TcMallocBackgroundReleaseAboveSoftLimit) {
   constexpr int64_t kReleaseRate = 16_MB;
   ASSERT_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, kReleaseRate));
-  ASSERT_OK(MemTracker::StartTCMallocBackgroundThread());
+  ASSERT_OK(StartTCMallocBackgroundThread());
   auto se = ScopeExit([] {
     CHECK_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, int64_t{0}));
     CHECK_OK(SET_FLAG(TEST_tcmalloc_gc_soft_limit_bytes, int64_t{-1}));
   });
-  SetTCMallocBackgroundReleaseRate(0);
+  // Nothing has turned the background release on, so only the thread that frees memory can
+  // release it.
+  ASSERT_EQ(static_cast<int64_t>(tcmalloc::MallocExtension::GetBackgroundReleaseRate()), 0);
   // Any TCMalloc heap is above this limit, even though root consumption is not.
   ASSERT_OK(SET_FLAG(TEST_tcmalloc_gc_soft_limit_bytes, int64_t{1}));
 

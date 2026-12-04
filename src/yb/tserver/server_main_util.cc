@@ -41,6 +41,7 @@
 #include "yb/util/pg_util.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status.h"
+#include "yb/util/tcmalloc_util.h"
 #include "yb/util/tostring.h"
 
 DEFINE_NON_RUNTIME_bool(use_memory_defaults_optimized_for_ysql, false,
@@ -322,7 +323,7 @@ Status MasterTServerParseFlagsAndInit(
   }
 
   MemTracker::ConfigureTCMalloc();
-  RETURN_NOT_OK(MemTracker::StartTCMallocBackgroundThread());
+  RETURN_NOT_OK(StartTCMallocBackgroundThread());
   MemTracker::PrintTCMallocConfigs();
 
   return Status::OK();
