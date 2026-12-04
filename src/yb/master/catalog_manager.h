@@ -158,8 +158,6 @@ using TabletToTabletServerMap = std::unordered_map<TabletId, TabletServerId>;
 
 using TableToTabletInfos = std::unordered_map<TableId, std::vector<TabletInfoPtr>>;
 
-YB_STRONGLY_TYPED_BOOL(RequireLogicalReplication);
-
 YB_DEFINE_ENUM(CDCSDKStreamCreationState,
     // Stream has been initialized but no in-memory data structures or sys-catalog have been
     // modified.
@@ -1786,7 +1784,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // publication with a table list, a caller that tests many tables against it passes
   // 'stream_pg_table_oids' so it is built once;
   // otherwise it is null.
-  bool WillCDCSDKStreamAcceptTable(
+  bool CanUnprocessedTableBePartOfCDCSDKStream(
       const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
       const std::unordered_set<uint32_t>* stream_pg_table_oids) const
       REQUIRES_SHARED(mutex_);
@@ -3420,12 +3418,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void GetAllCDCStreams(std::vector<CDCStreamInfoPtr>* streams);
 
   // This method returns all tables in the namespace based on the criteria specified by
-  // 'allows_tables_without_primary_key'. If 'hidden_tables' is set, eligible tables that started
-  // hiding are returned in it instead of being skipped.
+  // 'allows_tables_without_primary_key'. With 'include_hidden_tables', it also returns eligible
+  // tables that are hiding, or that were hidden at or after 'min_hide_time', and are not being
+  // deleted.
   std::vector<TableInfoPtr> FindAllTablesForCDCSDK(
       const NamespaceId& ns_id, const bool allow_tables_without_primary_key,
       const bool include_catalog_tables = false,
-      std::vector<TableInfoPtr>* hidden_tables = nullptr) REQUIRES_SHARED(mutex_);
+      IncludeHiddenTables include_hidden_tables = IncludeHiddenTables::kFalse,
+      HybridTime min_hide_time = HybridTime::kMin) REQUIRES_SHARED(mutex_);
 
   // Find CDC streams for a table.
   std::vector<CDCStreamInfoPtr> GetXReplStreamsForTable(
@@ -3476,11 +3476,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_set<xrepl::StreamId> GetCDCSDKStreamsForTable(const TableId& table_id) const
       REQUIRES_SHARED(mutex_);
 
-  // Whether 'table_id' is in the unprocessed map and some stream would pick it up once the CDC bg
-  // thread registers it.
-  bool CanUnprocessedTableBePartOfCDCSDK(
-      const TableId& table_id, RequireLogicalReplication require_logical_replication) const
-      REQUIRES_SHARED(mutex_);
+  // Whether 'table_id' is in the unprocessed map, waiting for the CDC bg thread to add it to the
+  // streams that take it.
+  bool IsCDCSDKUnprocessedTable(const TableId& table_id) const REQUIRES_SHARED(mutex_);
 
   std::unordered_set<xrepl::StreamId> GetAllCDCSDKStreamsForNamespace(
       const NamespaceId& ns_id) const REQUIRES_SHARED(mutex_);
