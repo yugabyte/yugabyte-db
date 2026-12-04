@@ -329,8 +329,56 @@ class XClusterOutboundReplicationGroupMockedTest : public YBTest {
     return outbound_rg.GetNamespaceCheckpointInfoForTableIds(kNamespaceId, {table_id});
   }
 
+  struct CheckpointCall {
+    std::vector<std::pair<TableId, xrepl::StreamId>> table_streams;
+    std::vector<TabletId> op0_tablet_ids;
+  };
+
+  struct NewTableStreams {
+    xrepl::StreamId stream_id;
+    xrepl::StreamId anchor_stream_id;
+  };
+
+  // Creates the streams of a new table and leaves it checkpointing.
+  Result<NewTableStreams> CreateStreamsForNewTable(
+      XClusterOutboundReplicationGroup& outbound_rg, const TableId& table_id) {
+    RETURN_NOT_OK(outbound_rg.CreateStreamForNewTable(
+        kNamespaceId, table_id, /*needs_wal_anchor=*/true, kEpoch));
+    const auto pb = VERIFY_RESULT(outbound_rg.GetMetadata());
+    const auto& table_info = pb.namespace_infos().at(kNamespaceId).table_infos().at(table_id);
+    return NewTableStreams{
+        .stream_id = VERIFY_RESULT(xrepl::StreamId::FromString(table_info.stream_id())),
+        .anchor_stream_id =
+            VERIFY_RESULT(xrepl::StreamId::FromString(table_info.wal_anchor_stream_id()))};
+  }
+
+  // Returns the checkpoint calls that CheckpointNewTable made.
+  Result<std::vector<CheckpointCall>> CheckpointNewTable(
+      XClusterOutboundReplicationGroup& outbound_rg, const TableId& table_id) EXCLUDES(mutex_) {
+    {
+      std::lock_guard l(mutex_);
+      checkpoint_calls.clear();
+    }
+    Synchronizer sync;
+    RETURN_NOT_OK(outbound_rg.CheckpointNewTable(
+        kNamespaceId, table_id, kEpoch, sync.AsStdStatusCallback()));
+    RETURN_NOT_OK(sync.Wait());
+    SharedLock l(mutex_);
+    return checkpoint_calls;
+  }
+
+  void SetStreamBootstrapTablets(
+      const xrepl::StreamId& stream_id, std::vector<TabletId> tablet_ids) EXCLUDES(mutex_) {
+    std::lock_guard l(mutex_);
+    stream_bootstrap_tablets[stream_id] = std::move(tablet_ids);
+  }
+
   mutable std::shared_mutex mutex_;
   std::unordered_map<NamespaceId, std::vector<TableInfoPtr>> namespace_tables GUARDED_BY(mutex_);
+  // What get_stream_bootstrap_tablets_func returns. Nothing is recorded for the other streams.
+  std::unordered_map<xrepl::StreamId, std::vector<TabletId>> stream_bootstrap_tablets
+      GUARDED_BY(mutex_);
+  std::vector<CheckpointCall> checkpoint_calls GUARDED_BY(mutex_);
   std::unordered_map<NamespaceId, scoped_refptr<NamespaceInfo>> namespace_infos;
   std::unordered_set<xrepl::StreamId> xcluster_streams;
   std::unique_ptr<ThreadPool> thread_pool;
@@ -393,9 +441,15 @@ class XClusterOutboundReplicationGroupMockedTest : public YBTest {
             return create_context;
           },
       .checkpoint_xcluster_streams_func =
-          [](const std::vector<std::pair<TableId, xrepl::StreamId>>&, StreamCheckpointLocation,
-             const LeaderEpoch&, bool, std::function<void(Result<bool>)> user_callback,
-             const std::vector<TabletId>&) {
+          [this](const std::vector<std::pair<TableId, xrepl::StreamId>>& table_streams,
+                 StreamCheckpointLocation, const LeaderEpoch&, bool,
+                 std::function<void(Result<bool>)> user_callback,
+                 const std::vector<TabletId>& op0_tablet_ids) {
+            {
+              std::lock_guard l(mutex_);
+              checkpoint_calls.push_back(
+                  CheckpointCall{.table_streams = table_streams, .op0_tablet_ids = op0_tablet_ids});
+            }
             user_callback(false);  // No bootstrap required.
             return Status::OK();
           },
@@ -411,8 +465,10 @@ class XClusterOutboundReplicationGroupMockedTest : public YBTest {
       },
       .get_alive_streams_func = [this](const std::vector<TableId>&) { return xcluster_streams; },
       .get_stream_bootstrap_tablets_func =
-          [](const xrepl::StreamId&) -> Result<std::vector<TabletId>> {
-        return std::vector<TabletId>();
+          [this](const xrepl::StreamId& stream_id) -> Result<std::vector<TabletId>> {
+        SharedLock l(mutex_);
+        auto it = stream_bootstrap_tablets.find(stream_id);
+        return it == stream_bootstrap_tablets.end() ? std::vector<TabletId>() : it->second;
       },
       .upsert_to_sys_catalog_func =
           [](const LeaderEpoch&, XClusterOutboundReplicationGroupInfo*,
@@ -972,6 +1028,53 @@ TEST_F(
   ASSERT_TRUE(ns_info.has_value());
   ASSERT_EQ(ns_info->table_infos.front().stream_id.ToString(), new_stream_id);
   ASSERT_EQ(xcluster_streams.size(), streams_before + 1);
+}
+
+// An earlier attempt recorded the table stream but not its WAL anchor.
+TEST_F(XClusterOutboundReplicationGroupMockedAutomaticDDLMode, CheckpointUnrecordedAnchorAlone) {
+  auto outbound_rg = CreateReplicationGroup();
+  ASSERT_OK(outbound_rg->AddNamespaceSync(kEpoch, kNamespaceId, kTimeout));
+  const auto streams = ASSERT_RESULT(CreateStreamsForNewTable(*outbound_rg, kTableId1));
+  const std::vector<TabletId> tablet_ids{"tablet1"};
+
+  SetStreamBootstrapTablets(streams.stream_id, tablet_ids);
+  auto calls = ASSERT_RESULT(CheckpointNewTable(*outbound_rg, kTableId1));
+  ASSERT_EQ(calls.size(), 1);
+  ASSERT_EQ(calls[0].table_streams.size(), 1);
+  ASSERT_EQ(calls[0].table_streams[0].first, kTableId1);
+  ASSERT_EQ(calls[0].table_streams[0].second, streams.anchor_stream_id);
+  ASSERT_TRUE(calls[0].op0_tablet_ids.empty());
+
+  // With both streams recorded there is nothing left to checkpoint.
+  SetStreamBootstrapTablets(streams.anchor_stream_id, tablet_ids);
+  calls = ASSERT_RESULT(CheckpointNewTable(*outbound_rg, kTableId1));
+  ASSERT_TRUE(calls.empty());
+}
+
+// An earlier attempt recorded the WAL anchor but not the table stream.
+TEST_F(
+    XClusterOutboundReplicationGroupMockedAutomaticDDLMode,
+    CheckpointTableStreamFromRecordedAnchor) {
+  auto outbound_rg = CreateReplicationGroup();
+  ASSERT_OK(outbound_rg->AddNamespaceSync(kEpoch, kNamespaceId, kTimeout));
+  const auto streams = ASSERT_RESULT(CreateStreamsForNewTable(*outbound_rg, kTableId1));
+  const std::vector<TabletId> tablet_ids{"tablet1"};
+
+  // With neither stream recorded both are checkpointed together.
+  auto calls = ASSERT_RESULT(CheckpointNewTable(*outbound_rg, kTableId1));
+  ASSERT_EQ(calls.size(), 1);
+  ASSERT_EQ(calls[0].table_streams.size(), 2);
+  ASSERT_EQ(calls[0].table_streams[0].second, streams.stream_id);
+  ASSERT_EQ(calls[0].table_streams[1].second, streams.anchor_stream_id);
+  ASSERT_TRUE(calls[0].op0_tablet_ids.empty());
+
+  SetStreamBootstrapTablets(streams.anchor_stream_id, tablet_ids);
+  calls = ASSERT_RESULT(CheckpointNewTable(*outbound_rg, kTableId1));
+  ASSERT_EQ(calls.size(), 1);
+  ASSERT_EQ(calls[0].table_streams.size(), 1);
+  ASSERT_EQ(calls[0].table_streams[0].first, kTableId1);
+  ASSERT_EQ(calls[0].table_streams[0].second, streams.stream_id);
+  ASSERT_EQ(calls[0].op0_tablet_ids, tablet_ids);
 }
 
 TEST_F(XClusterOutboundReplicationGroupMockedAutomaticDDLMode, DisableWalAnchorStream) {
