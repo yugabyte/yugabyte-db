@@ -2650,7 +2650,19 @@ static void od_frontend_cleanup(od_client_t *client, char *context,
 	case OD_EATTACH_TOO_MANY_CONNECTIONS:
 		assert(server == NULL);
 		assert(client->route != NULL);
-		if (instance->config.yb_enable_multi_route_pool) {
+		/* YB: Postgres's messages for these limits */
+		if (client->yb_conn_limit_wait == YB_CONN_LIMIT_WAIT_ROLE) {
+			od_frontend_fatal(
+				client, KIWI_TOO_MANY_CONNECTIONS,
+				"too many connections for role \"%s\"",
+				client->startup.user.value);
+		} else if (client->yb_conn_limit_wait ==
+			   YB_CONN_LIMIT_WAIT_DB) {
+			od_frontend_fatal(
+				client, KIWI_TOO_MANY_CONNECTIONS,
+				"too many connections for database \"%s\"",
+				client->startup.database.value);
+		} else if (instance->config.yb_enable_multi_route_pool) {
 			od_frontend_fatal(
 				client, KIWI_TOO_MANY_CONNECTIONS,
 				"too many active clients across all pools, so no space for "

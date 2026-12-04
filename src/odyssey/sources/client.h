@@ -19,6 +19,13 @@ typedef struct yb_conn_limit_value {
 
 #define YB_CONN_LIMIT_UNKNOWN -2
 
+/* YB: Which connection limit an attach waited on, for its timeout error. */
+typedef enum {
+	YB_CONN_LIMIT_WAIT_NONE,
+	YB_CONN_LIMIT_WAIT_DB,
+	YB_CONN_LIMIT_WAIT_ROLE,
+} yb_conn_limit_wait_t;
+
 typedef enum {
 	OD_CLIENT_UNDEF,
 	OD_CLIENT_PENDING,
@@ -150,6 +157,8 @@ struct od_client {
 	/* YB: Limits learned while authenticating this client. */
 	yb_conn_limit_value_t yb_role_conn_limit;
 	yb_conn_limit_value_t yb_db_conn_limit;
+
+	yb_conn_limit_wait_t yb_conn_limit_wait;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -220,6 +229,7 @@ static inline void od_client_init(od_client_t *client)
 	/* YB */
 	client->yb_role_conn_limit.connlimit = YB_CONN_LIMIT_UNKNOWN;
 	client->yb_db_conn_limit.connlimit = YB_CONN_LIMIT_UNKNOWN;
+	client->yb_conn_limit_wait = YB_CONN_LIMIT_WAIT_NONE;
 }
 
 static inline od_client_t *od_client_allocate(void)
