@@ -68,6 +68,12 @@ extern std::shared_ptr<Cache> NewLRUCache(size_t capacity, int num_shard_bits);
 extern std::shared_ptr<Cache> NewLRUCache(size_t capacity, int num_shard_bits,
                                      bool strict_capacity_limit);
 
+// Create an LRU cache whose hits take the shard mutex in shared mode and whose Release takes no
+// lock, so threads reading the same blocks do not serialize. Hits move entries toward the newest
+// end only approximately (see --concurrent_lru_cache_promote_distance_ratio). No strict capacity
+// limit.
+extern std::shared_ptr<Cache> NewConcurrentLRUCache(size_t capacity, int num_shard_bits);
+
 // Create a cache with a lock-free CLOCK replacement policy, ported from upstream RocksDB's
 // HyperClockCache. Lookup and Release do not take a lock, so hot entries do not serialize
 // readers the way LRU shard mutexes do. It keeps a single pool: query ids only set how much clock

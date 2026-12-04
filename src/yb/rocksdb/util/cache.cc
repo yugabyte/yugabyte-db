@@ -55,6 +55,20 @@ DEFINE_NON_RUNTIME_bool(cache_overflow_multi_touch, true,
     "Whether the multi touch cache can grow past its share into space that the single touch cache "
     "is not using. Single touch insertions take that space back when the cache is full.");
 
+DEFINE_NON_RUNTIME_double(concurrent_lru_cache_promote_distance_ratio, 0.25,
+    "For --db_block_cache_type=concurrent_lru: a hit moves its entry to the newest end of its LRU "
+    "list only once the entry may have drifted more than this fraction of its pool's capacity "
+    "from that end. Lower keeps LRU order closer to exact at the cost of more exclusive locking. "
+    "Read when a cache is created.");
+
+DEFINE_NON_RUNTIME_uint32(concurrent_lru_cache_evict_max_steps, 64,
+    "For --db_block_cache_type=concurrent_lru: the most entries one eviction walk examines while "
+    "holding the exclusive lock. Read when a cache is created.");
+
+DEFINE_test_flag(bool, lru_cache_use_concurrent_shard, false,
+    "Make NewLRUCache return the cache NewConcurrentLRUCache returns, unless it has a strict "
+    "capacity limit. Lets the LRU cache tests run against that shard.");
+
 namespace rocksdb {
 
 Cache::~Cache() {
@@ -141,13 +155,106 @@ struct LRUHandle {
   SubCacheType GetSubCacheType() const {
     return (query_id == kInMultiTouchId) ? MULTI_TOUCH : SINGLE_TOUCH;
   }
+
+  QueryId GetQueryId() const { return query_id; }
+  void SetQueryId(QueryId id) { query_id = id; }
+  bool InCache() const { return in_cache; }
+  bool IdleInCache() const { return refs == 1; }
 };
+
+// Entry of ConcurrentLRUCache. Unlike LRUHandle, an entry is on its pool's LRU list for as long as
+// it is in the hash table, pinned or not, and pinning it does not need the exclusive lock.
+//
+// Rules the shard relies on:
+// 1. An entry is in the hash table if and only if it is on exactly one pool's LRU list.
+// 2. Only a holder of the exclusive lock changes the hash table, an LRU list, a pool's usage, an
+//    entry's pool (query_id), or the fields marked "exclusive lock" below.
+// 3. While the exclusive lock is held, an entry's external reference count can only go down:
+//    Lookup, the only way to add a reference, needs at least the shared lock.
+// 4. kInCache and the external reference count share one atomic word, so exactly one party frees
+//    an erased entry: the eraser if it saw no external references, otherwise the last Release.
+constexpr uint32_t kInCache = 1u << 31;
+constexpr uint32_t kExternalRefsMask = kInCache - 1;
+
+inline uint32_t ExternalRefs(uint32_t meta) { return meta & kExternalRefsMask; }
+
+struct ConcurrentLRUHandle {
+  void* value = nullptr;
+  void (*deleter)(const Slice&, void* value) = nullptr;
+  // Exclusive lock to write. Readers under the shared lock follow next_hash.
+  ConcurrentLRUHandle* next_hash = nullptr;
+  ConcurrentLRUHandle* next = nullptr;
+  ConcurrentLRUHandle* prev = nullptr;
+  size_t charge = 0;
+  size_t key_length = 0;
+  uint32_t hash = 0;
+  // Exclusive lock to write. The pool's head_seq when this entry was last placed at the newest
+  // end of its LRU list.
+  uint64_t promo_seq = 0;
+
+  std::atomic<uint32_t> meta{0};
+  // Exclusive lock to write. Atomic because GetSubCacheType() is called by holders of a handle
+  // without any lock.
+  std::atomic<QueryId> query_id{0};
+  // A hit wanted to move this entry to the newest end but could not get the lock. The eviction
+  // walk does the move instead of evicting it. Cleared whenever the entry is placed at the newest
+  // end.
+  std::atomic<bool> referenced{false};
+  // Set by the one thread that promotes this entry to the multi touch pool.
+  std::atomic<bool> multi_touch_pending{false};
+
+  char key_data[1];
+
+  // Unlike LRUHandle::key(), never looks at `next`: readers call it under the shared lock while a
+  // writer may relink the entry.
+  Slice key() const { return Slice(key_data, key_length); }
+
+  SubCacheType GetSubCacheType() const {
+    return GetQueryId() == kInMultiTouchId ? MULTI_TOUCH : SINGLE_TOUCH;
+  }
+
+  QueryId GetQueryId() const { return query_id.load(std::memory_order_relaxed); }
+  void SetQueryId(QueryId id) { query_id.store(id, std::memory_order_relaxed); }
+  bool InCache() const { return meta.load(std::memory_order_acquire) & kInCache; }
+  bool IdleInCache() const { return meta.load(std::memory_order_acquire) == kInCache; }
+
+  static ConcurrentLRUHandle* New(const Slice& key) {
+    char* buf = new char[sizeof(ConcurrentLRUHandle) - 1 + key.size()];
+    auto* e = new (buf) ConcurrentLRUHandle;
+    e->key_length = key.size();
+    memcpy(e->key_data, key.data(), key.size());
+    return e;
+  }
+
+  void Free(yb::CacheMetrics* metrics) {
+    DCHECK_EQ(ExternalRefs(meta.load(std::memory_order_acquire)), 0U);
+    (*deleter)(key(), value);
+    if (metrics != nullptr) {
+      if (GetSubCacheType() == MULTI_TOUCH) {
+        metrics->multi_touch_cache_usage->DecrementBy(charge);
+      } else {
+        metrics->single_touch_cache_usage->DecrementBy(charge);
+      }
+      metrics->cache_usage->DecrementBy(charge);
+    }
+    this->~ConcurrentLRUHandle();
+    delete[] reinterpret_cast<char*>(this);
+  }
+};
+
+// Reads before writing, so that hits on a hot entry do not keep dirtying its cache line.
+inline void SetIfClear(std::atomic<bool>* flag) {
+  if (!flag->load(std::memory_order_relaxed)) {
+    flag->store(true, std::memory_order_relaxed);
+  }
+}
 
 // We provide our own simple hash table since it removes a whole bunch
 // of porting hacks and is also faster than some of the built-in hash
 // table implementations in some of the compiler/runtime combinations
 // we have tested.  E.g., readrandom speeds up by ~5% over the g++
 // 4.4.3's builtin hashtable.
+template <class H>
 class HandleTable {
  public:
   HandleTable() :
@@ -156,10 +263,10 @@ class HandleTable {
   template <typename T>
   void ApplyToAllCacheEntries(T func) {
     for (uint32_t i = 0; i < length_; i++) {
-      LRUHandle* h = list_[i];
+      H* h = list_[i];
       while (h != nullptr) {
         auto n = h->next_hash;
-        assert(h->in_cache);
+        assert(h->InCache());
         func(h);
         h = n;
       }
@@ -167,15 +274,15 @@ class HandleTable {
   }
 
   ~HandleTable() {
-    ApplyToAllCacheEntries([this](LRUHandle* h) {
-      if (h->refs == 1) {
+    ApplyToAllCacheEntries([this](H* h) {
+      if (h->IdleInCache()) {
         h->Free(metrics_.get());
       }
     });
     delete[] list_;
   }
 
-  LRUHandle* Lookup(const Slice& key, uint32_t hash) const {
+  H* Lookup(const Slice& key, uint32_t hash) const {
     return *FindPointer(key, hash);
   }
 
@@ -184,22 +291,23 @@ class HandleTable {
   // Checks if the newly created handle is a candidate to be inserted into the multi touch cache.
   // It checks to see if the same value is in the multi touch cache, or if it is in the single
   // touch cache, checks to see if the query ids are different.
-  SubCacheType GetSubCacheTypeCandidate(LRUHandle* h) {
+  SubCacheType GetSubCacheTypeCandidate(H* h) {
     if (h->GetSubCacheType() == MULTI_TOUCH) {
       return MULTI_TOUCH;
     }
 
-    LRUHandle* val = Lookup(h->key(), h->hash);
-    if (val != nullptr && (val->GetSubCacheType() == MULTI_TOUCH || val->query_id != h->query_id)) {
-      h->query_id = kInMultiTouchId;
+    H* val = Lookup(h->key(), h->hash);
+    if (val != nullptr &&
+        (val->GetSubCacheType() == MULTI_TOUCH || val->GetQueryId() != h->GetQueryId())) {
+      h->SetQueryId(kInMultiTouchId);
       return MULTI_TOUCH;
     }
     return SINGLE_TOUCH;
   }
 
-  LRUHandle* Insert(LRUHandle* h) {
-    LRUHandle** ptr = FindPointer(h->key(), h->hash);
-    LRUHandle* old = *ptr;
+  H* Insert(H* h) {
+    H** ptr = FindPointer(h->key(), h->hash);
+    H* old = *ptr;
     h->next_hash = (old == nullptr ? nullptr : old->next_hash);
     *ptr = h;
     if (old == nullptr) {
@@ -213,9 +321,9 @@ class HandleTable {
     return old;
   }
 
-  LRUHandle* Remove(const Slice& key, uint32_t hash) {
-    LRUHandle** ptr = FindPointer(key, hash);
-    LRUHandle* result = *ptr;
+  H* Remove(const Slice& key, uint32_t hash) {
+    H** ptr = FindPointer(key, hash);
+    H* result = *ptr;
     if (result != nullptr) {
       *ptr = result->next_hash;
       --elems_;
@@ -228,14 +336,14 @@ class HandleTable {
   // a linked list of cache entries that hash into the bucket.
   uint32_t length_;
   uint32_t elems_;
-  LRUHandle** list_;
+  H** list_;
   shared_ptr<yb::CacheMetrics> metrics_;
 
   // Return a pointer to slot that points to a cache entry that
   // matches key/hash.  If there is no such cache entry, return a
   // pointer to the trailing slot in the corresponding linked list.
-  LRUHandle** FindPointer(const Slice& key, uint32_t hash) const {
-    LRUHandle** ptr = &list_[hash & (length_ - 1)];
+  H** FindPointer(const Slice& key, uint32_t hash) const {
+    H** ptr = &list_[hash & (length_ - 1)];
     while (*ptr != nullptr &&
            ((*ptr)->hash != hash || key != (*ptr)->key())) {
       ptr = &(*ptr)->next_hash;
@@ -248,12 +356,12 @@ class HandleTable {
     while (new_length < elems_ * 1.5) {
       new_length *= 2;
     }
-    LRUHandle** new_list = new LRUHandle*[new_length];
+    H** new_list = new H*[new_length];
     memset(new_list, 0, sizeof(new_list[0]) * new_length);
     uint32_t count __attribute__((unused)) = 0;
-    LRUHandle* h;
-    LRUHandle* next;
-    LRUHandle** ptr;
+    H* h;
+    H* next;
+    H** ptr;
     uint32_t hash;
     for (uint32_t i = 0; i < length_; i++) {
       h = list_[i];
@@ -360,48 +468,139 @@ void LRUSubCache::LRU_Append(LRUHandle *e) {
   lru_usage_ += e->charge;
 }
 
-class LRUHandleDeleter {
+// Pool of ConcurrentLRUCache. Every entry of the pool is on its list, pinned or not, so the usage
+// of the list is the usage of the pool. All members need the exclusive lock to write; Lookup reads
+// usage_ and head_seq_ under the shared lock.
+class ConcurrentLRUSubCache {
  public:
-  explicit LRUHandleDeleter(yb::CacheMetrics* metrics) : metrics_(metrics) {}
+  ConcurrentLRUSubCache() {
+    lru_.next = &lru_;
+    lru_.prev = &lru_;
+  }
 
-  void Add(LRUHandle* handle) {
+  size_t Usage() const { return usage_; }
+
+  void DecrementUsage(size_t charge) {
+    DCHECK_GE(usage_, charge);
+    usage_ -= charge;
+  }
+
+  void IncrementUsage(size_t charge) { usage_ += charge; }
+
+  bool IsLRUEmpty() const { return lru_.next == &lru_; }
+
+  ConcurrentLRUHandle* Oldest() { return lru_.next; }
+
+  void LRU_Remove(ConcurrentLRUHandle* e) {
+    DCHECK(e->next != nullptr && e->prev != nullptr);
+    e->next->prev = e->prev;
+    e->prev->next = e->next;
+    e->prev = e->next = nullptr;
+  }
+
+  void LRU_Append(ConcurrentLRUHandle* e) {
+    DCHECK(e->next == nullptr && e->prev == nullptr);
+    e->next = &lru_;
+    e->prev = lru_.prev;
+    e->prev->next = e;
+    e->next->prev = e;
+    head_seq_ += e->charge;
+    e->promo_seq = head_seq_;
+    // The entry's position is up to date, so no move is owed to it.
+    e->referenced.store(false, std::memory_order_relaxed);
+  }
+
+  void MoveToHead(ConcurrentLRUHandle* e) {
+    LRU_Remove(e);
+    LRU_Append(e);
+  }
+
+  // Bytes placed at the newest end since e was. Entries removed in between make it larger than
+  // e's actual distance from the newest end, never smaller, so an entry never looks fresher than
+  // it is.
+  uint64_t DistanceFromHead(const ConcurrentLRUHandle& e) const {
+    return head_seq_ - e.promo_seq;
+  }
+
+  template <class F>
+  void ForEach(const F& f) {
+    for (auto* e = lru_.next; e != &lru_; e = e->next) {
+      f(e);
+    }
+  }
+
+ private:
+  // Dummy head. lru_.prev is the newest entry, lru_.next the oldest.
+  ConcurrentLRUHandle lru_;
+  size_t usage_ = 0;
+  // Bytes ever placed at the newest end of the list.
+  uint64_t head_seq_ = 0;
+};
+
+template <class H>
+class HandleDeleter {
+ public:
+  explicit HandleDeleter(yb::CacheMetrics* metrics) : metrics_(metrics) {}
+
+  void Add(H* handle) {
     handles_.push_back(handle);
   }
 
   size_t TotalCharge() const {
     size_t result = 0;
-    for (LRUHandle* handle : handles_) {
+    for (H* handle : handles_) {
       result += handle->charge;
     }
     return result;
   }
 
-  ~LRUHandleDeleter() {
-    for (LRUHandle* handle : handles_) {
+  ~HandleDeleter() {
+    for (H* handle : handles_) {
       handle->Free(metrics_);
     }
   }
 
  private:
   yb::CacheMetrics* metrics_;
-  autovector<LRUHandle*> handles_;
+  autovector<H*> handles_;
 };
 
-// A single shard of sharded cache.
-class LRUCache {
+using LRUHandleDeleter = HandleDeleter<LRUHandle>;
+using ConcurrentLRUHandleDeleter = HandleDeleter<ConcurrentLRUHandle>;
+
+// What both shard types share: the two pools, the capacity split between them, the hash table and
+// the mutex. Derived::EvictFromLRU and Derived::DetachedUsage() supply the parts that differ.
+template <class Derived, class H, class SubCache>
+class LRUCacheShardBase {
  public:
-  LRUCache();
-  ~LRUCache();
+  using HandleType = H;
+  using Deleter = HandleDeleter<H>;
 
   // Separate from constructor so caller can easily make an array of LRUCache
   // if current usage is more than new capacity, the function will attempt to
   // free the needed space
-  void SetCapacity(size_t capacity);
+  void SetCapacity(size_t capacity) {
+    Deleter last_reference_list(metrics_.get());
+    absl::MutexLock l(&mutex_);
+    base_total_capacity_ = capacity;
+    UpdateCapacities(&last_reference_list);
+  }
 
   // Reserve/return space that is not backed by a cache entry. Reduces/restores the effective
   // capacity available to real entries and evicts as needed. See Cache::ConsumeSpace.
-  void ConsumeSpace(size_t bytes);
-  void ReleaseSpace(size_t bytes);
+  void ConsumeSpace(size_t bytes) {
+    Deleter last_reference_list(metrics_.get());
+    absl::MutexLock l(&mutex_);
+    space_consumed_ += bytes;
+    UpdateCapacities(&last_reference_list);
+  }
+
+  void ReleaseSpace(size_t bytes) {
+    Deleter last_reference_list(metrics_.get());
+    absl::MutexLock l(&mutex_);
+    space_consumed_ = SubtractOrZero(space_consumed_, bytes);
+    UpdateCapacities(&last_reference_list);
+  }
 
   void SetMetrics(shared_ptr<yb::CacheMetrics> metrics) {
     metrics_ = metrics;
@@ -409,7 +608,144 @@ class LRUCache {
   }
 
   // Set the flag to reject insertion if cache if full.
-  void SetStrictCapacityLimit(bool strict_capacity_limit);
+  void SetStrictCapacityLimit(bool strict_capacity_limit) {
+    absl::MutexLock l(&mutex_);
+    // Allow setting strict capacity limit only when there are no elements in the cache.
+    // This is because we disable overflow when strict_capacity_limit_ is true.
+    // We cannot ensure that neither subcache has already overflown when the cache already has
+    // elements in it.
+    DCHECK(TotalUsage() == 0 ||
+           (!FLAGS_cache_overflow_single_touch && !FLAGS_cache_overflow_multi_touch));
+    strict_capacity_limit_ = strict_capacity_limit;
+  }
+
+  void ApplyToAllCacheEntries(void (*callback)(void*, size_t), bool thread_safe) {
+    absl::MutexLockMaybe l{thread_safe ? &mutex_ : nullptr};
+    table_.ApplyToAllCacheEntries([callback](H* h) {
+      callback(h->value, h->charge);
+    });
+  }
+
+  std::pair<size_t, size_t> TEST_GetIndividualUsages() {
+    return std::pair<size_t, size_t>(
+        single_touch_sub_cache_.Usage(), multi_touch_sub_cache_.Usage());
+  }
+
+ protected:
+  Derived& derived() { return static_cast<Derived&>(*this); }
+  const Derived& derived() const { return static_cast<const Derived&>(*this); }
+
+  // Returns the correct SubCache based on the input argument.
+  SubCache* GetSubCache(const SubCacheType subcache_type) {
+    if (FLAGS_cache_single_touch_ratio == 0) {
+      return &multi_touch_sub_cache_;
+    } else if (FLAGS_cache_single_touch_ratio == 1) {
+      return &single_touch_sub_cache_;
+    }
+    return (subcache_type == SubCacheType::MULTI_TOUCH) ? &multi_touch_sub_cache_ :
+                                                          &single_touch_sub_cache_;
+  }
+
+  // Recomputes total_capacity_/multi_touch_share_ from base_total_capacity_ and space_consumed_,
+  // then evicts to fit. Caller must hold mutex_; evicted handles are freed via `deleted`.
+  void UpdateCapacities(Deleter* deleted) {
+    total_capacity_ = SubtractOrZero(base_total_capacity_, space_consumed_);
+    multi_touch_share_ = round((1 - FLAGS_cache_single_touch_ratio) * total_capacity_);
+    derived().EvictFromLRU(0, deleted, MULTI_TOUCH);
+    derived().EvictFromLRU(0, deleted, SINGLE_TOUCH);
+  }
+
+  // Returns the capacity of the subcache.
+  // Without overflow, each subcache is capped at its share of the cache. With overflow, the single
+  // touch cache can use any space that the multi touch cache is not using, and the multi touch
+  // cache can grow past its share into space that the single touch cache is not using.
+  size_t GetSubCacheCapacity(const SubCacheType subcache_type) {
+    switch (subcache_type) {
+      case SINGLE_TOUCH :
+        if (!CanOverflow(SINGLE_TOUCH)) {
+          return total_capacity_ - multi_touch_share_;
+        }
+        // total_capacity_ can drop below the multi-touch usage held by pinned entries once
+        // ConsumeSpace (block cache reservation) shrinks the effective capacity. Guard against the
+        // unsigned underflow; otherwise EvictFromLRU would compute a huge single-touch capacity
+        // and evict nothing, leaving the single-touch LRU non-empty while the cache reports full
+        // and tripping the IsLRUEmpty() assertion in Release.
+        return SubtractOrZero(
+            total_capacity_, multi_touch_sub_cache_.Usage() + derived().DetachedUsage());
+      case MULTI_TOUCH :
+        if (!CanOverflow(MULTI_TOUCH)) {
+          return multi_touch_share_;
+        }
+        // Like the single touch cache, the multi touch cache can use any space the other one is
+        // not using, but it keeps its share even when the single touch cache overflows into it.
+        return std::max(
+            multi_touch_share_,
+            SubtractOrZero(
+                total_capacity_, single_touch_sub_cache_.Usage() + derived().DetachedUsage()));
+    }
+    FATAL_INVALID_ENUM_VALUE(SubCacheType, subcache_type);
+  }
+
+  // Whether the subcache can grow past its share into space that the other one is not using.
+  bool CanOverflow(SubCacheType subcache_type) const {
+    if (strict_capacity_limit_) {
+      return false;
+    }
+    switch (subcache_type) {
+      case SINGLE_TOUCH: return FLAGS_cache_overflow_single_touch;
+      case MULTI_TOUCH: return FLAGS_cache_overflow_multi_touch;
+    }
+    FATAL_INVALID_ENUM_VALUE(SubCacheType, subcache_type);
+  }
+
+  // Checks if the corresponding subcache contains space.
+  bool HasFreeSpace(const SubCacheType subcache_type) {
+    switch(subcache_type) {
+      case SINGLE_TOUCH :
+        if (!CanOverflow(SINGLE_TOUCH)) {
+          return single_touch_sub_cache_.Usage() <= (total_capacity_ - multi_touch_share_);
+        }
+        return TotalUsage() <= total_capacity_;
+      case MULTI_TOUCH :
+        return multi_touch_sub_cache_.Usage() <= GetSubCacheCapacity(MULTI_TOUCH);
+    }
+    FATAL_INVALID_ENUM_VALUE(SubCacheType, subcache_type);
+  }
+
+  size_t TotalUsage() const {
+    return single_touch_sub_cache_.Usage() + multi_touch_sub_cache_.Usage() +
+           derived().DetachedUsage();
+  }
+
+  SubCache single_touch_sub_cache_;
+  SubCache multi_touch_sub_cache_;
+
+  // total_capacity_ is the effective capacity (base_total_capacity_ minus space_consumed_);
+  // multi_touch_share_ is derived from it. base_total_capacity_ is the configured capacity and
+  // space_consumed_ is reserved-but-not-stored space (see ConsumeSpace).
+  size_t total_capacity_ = 0;
+  size_t multi_touch_share_ = 0;
+  size_t base_total_capacity_ = 0;
+  size_t space_consumed_ = 0;
+
+  // Whether to reject insertion if cache reaches its full capacity.
+  bool strict_capacity_limit_ = false;
+
+  // mutex_ protects the following state.
+  // We don't count mutex_ as the cache's internal state so semantically we
+  // don't mind mutex_ invoking the non-const actions.
+  mutable absl::Mutex mutex_;
+
+  HandleTable<H> table_;
+
+  shared_ptr<yb::CacheMetrics> metrics_;
+};
+
+// A single shard of sharded cache.
+class LRUCache : public LRUCacheShardBase<LRUCache, LRUHandle, LRUSubCache> {
+ public:
+  LRUCache();
+  ~LRUCache();
 
   // Like Cache methods, but with an extra "hash" parameter.
   Status Insert(const Slice& key, uint32_t hash, const QueryId query_id,
@@ -435,56 +771,18 @@ class LRUCache {
     return single_touch_sub_cache_.GetPinnedUsage() + multi_touch_sub_cache_.GetPinnedUsage();
   }
 
-  void ApplyToAllCacheEntries(void (*callback)(void*, size_t),
-                              bool thread_safe);
-
-  std::pair<size_t, size_t> TEST_GetIndividualUsages() {
-    return std::pair<size_t, size_t>(
-        single_touch_sub_cache_.Usage(), multi_touch_sub_cache_.Usage());
-  }
-
  private:
+  friend class LRUCacheShardBase<LRUCache, LRUHandle, LRUSubCache>;
+
+  // An erased entry that is still pinned stays in its pool's usage until its last Release.
+  size_t DetachedUsage() const { return 0; }
+
   void LRU_Remove(LRUHandle* e);
   void LRU_Append(LRUHandle* e);
-
-  // Returns the correct SubCache based on the input argument.
-  LRUSubCache* GetSubCache(const SubCacheType subcache_type);
-  LRUSubCache single_touch_sub_cache_;
-  LRUSubCache multi_touch_sub_cache_;
-
-  // total_capacity_ is the effective capacity (base_total_capacity_ minus space_consumed_);
-  // multi_touch_share_ is derived from it. base_total_capacity_ is the configured capacity and
-  // space_consumed_ is reserved-but-not-stored space (see ConsumeSpace).
-  size_t total_capacity_;
-  size_t multi_touch_share_;
-  size_t base_total_capacity_ = 0;
-  size_t space_consumed_ = 0;
-
-  // Recomputes total_capacity_/multi_touch_share_ from base_total_capacity_ and space_consumed_,
-  // then evicts to fit. Caller must hold mutex_; evicted handles are freed via `deleted`.
-  void UpdateCapacities(LRUHandleDeleter* deleted);
 
   // Just reduce the reference count by 1.
   // Return true if last reference
   bool Unref(LRUHandle* e);
-
-  // Returns the capacity of the subcache.
-  // Without overflow, each subcache is capped at its share of the cache. With overflow, the single
-  // touch cache can use any space that the multi touch cache is not using, and the multi touch
-  // cache can grow past its share into space that the single touch cache is not using.
-  size_t GetSubCacheCapacity(const SubCacheType subcache_type);
-
-  // Whether the subcache can grow past its share into space that the other one is not using.
-  bool CanOverflow(SubCacheType subcache_type) const {
-    if (strict_capacity_limit_) {
-      return false;
-    }
-    switch (subcache_type) {
-      case SINGLE_TOUCH: return FLAGS_cache_overflow_single_touch;
-      case MULTI_TOUCH: return FLAGS_cache_overflow_multi_touch;
-    }
-    FATAL_INVALID_ENUM_VALUE(SubCacheType, subcache_type);
-  }
 
   // Evicts from the multi touch LRU while the multi touch cache is above its share and the cache
   // has no room for `charge` more bytes, so that single touch entries get their share back.
@@ -499,25 +797,6 @@ class LRUCache {
   void EvictFromLRU(size_t charge, LRUHandleDeleter* deleted, SubCacheType subcache_type);
 
   void DecrementUsage(const SubCacheType subcache_type, const size_t charge);
-
-  // Checks if the corresponding subcache contains space.
-  bool HasFreeSpace(const SubCacheType subcache_type);
-
-  size_t TotalUsage() const {
-    return single_touch_sub_cache_.Usage() + multi_touch_sub_cache_.Usage();
-  }
-
-  // Whether to reject insertion if cache reaches its full capacity.
-  bool strict_capacity_limit_ = false;
-
-  // mutex_ protects the following state.
-  // We don't count mutex_ as the cache's internal state so semantically we
-  // don't mind mutex_ invoking the non-const actions.
-  mutable absl::Mutex mutex_;
-
-  HandleTable table_;
-
-  shared_ptr<yb::CacheMetrics> metrics_;
 };
 
 LRUCache::LRUCache() {}
@@ -530,28 +809,8 @@ bool LRUCache::Unref(LRUHandle* e) {
   return e->refs == 0;
 }
 
-LRUSubCache* LRUCache::GetSubCache(const SubCacheType subcache_type) {
-  if (FLAGS_cache_single_touch_ratio == 0) {
-    return &multi_touch_sub_cache_;
-  } else if (FLAGS_cache_single_touch_ratio == 1) {
-    return &single_touch_sub_cache_;
-  }
-  return (subcache_type == SubCacheType::MULTI_TOUCH) ? &multi_touch_sub_cache_ :
-                                                        &single_touch_sub_cache_;
-}
-
 void LRUCache::DecrementUsage(const SubCacheType subcache_type, const size_t charge) {
   GetSubCache(subcache_type)->DecrementUsage(charge);
-}
-
-// Call deleter and free
-
-void LRUCache::ApplyToAllCacheEntries(void (*callback)(void*, size_t),
-                                      bool thread_safe) {
-  absl::MutexLockMaybe l{thread_safe ? &mutex_ : nullptr};
-  table_.ApplyToAllCacheEntries([callback](LRUHandle* h) {
-    callback(h->value, h->charge);
-  });
 }
 
 void LRUCache::LRU_Remove(LRUHandle* e) {
@@ -561,30 +820,6 @@ void LRUCache::LRU_Remove(LRUHandle* e) {
 void LRUCache::LRU_Append(LRUHandle* e) {
   // Make "e" newest entry by inserting just before lru_
   GetSubCache(e->GetSubCacheType())->LRU_Append(e);
-}
-
-size_t LRUCache::GetSubCacheCapacity(const SubCacheType subcache_type) {
-  switch (subcache_type) {
-    case SINGLE_TOUCH :
-      if (!CanOverflow(SINGLE_TOUCH)) {
-        return total_capacity_ - multi_touch_share_;
-      }
-      // total_capacity_ can drop below the multi-touch usage held by pinned entries once
-      // ConsumeSpace (block cache reservation) shrinks the effective capacity. Guard against the
-      // unsigned underflow; otherwise EvictFromLRU would compute a huge single-touch capacity and
-      // evict nothing, leaving the single-touch LRU non-empty while the cache reports full and
-      // tripping the IsLRUEmpty() assertion in Release.
-      return SubtractOrZero(total_capacity_, multi_touch_sub_cache_.Usage());
-    case MULTI_TOUCH :
-      if (!CanOverflow(MULTI_TOUCH)) {
-        return multi_touch_share_;
-      }
-      // Like the single touch cache, the multi touch cache can use any space the other one is not
-      // using, but it keeps its share even when the single touch cache overflows into it.
-      return std::max(
-          multi_touch_share_, SubtractOrZero(total_capacity_, single_touch_sub_cache_.Usage()));
-  }
-  FATAL_INVALID_ENUM_VALUE(SubCacheType, subcache_type);
 }
 
 void LRUCache::EvictLRUHead(LRUSubCache* sub_cache, LRUHandleDeleter* deleted) {
@@ -614,54 +849,6 @@ void LRUCache::EvictMultiTouchOverShare(const size_t charge, LRUHandleDeleter* d
          TotalUsage() + charge > total_capacity_ && !multi_touch_sub_cache_.IsLRUEmpty()) {
     EvictLRUHead(&multi_touch_sub_cache_, deleted);
   }
-}
-
-void LRUCache::UpdateCapacities(LRUHandleDeleter* deleted) {
-  total_capacity_ = SubtractOrZero(base_total_capacity_, space_consumed_);
-  multi_touch_share_ = round((1 - FLAGS_cache_single_touch_ratio) * total_capacity_);
-  EvictFromLRU(0, deleted, MULTI_TOUCH);
-  EvictFromLRU(0, deleted, SINGLE_TOUCH);
-}
-
-void LRUCache::SetCapacity(size_t capacity) {
-  LRUHandleDeleter last_reference_list(metrics_.get());
-
-  {
-    absl::MutexLock l(&mutex_);
-    base_total_capacity_ = capacity;
-    UpdateCapacities(&last_reference_list);
-  }
-}
-
-void LRUCache::ConsumeSpace(size_t bytes) {
-  LRUHandleDeleter last_reference_list(metrics_.get());
-
-  {
-    absl::MutexLock l(&mutex_);
-    space_consumed_ += bytes;
-    UpdateCapacities(&last_reference_list);
-  }
-}
-
-void LRUCache::ReleaseSpace(size_t bytes) {
-  LRUHandleDeleter last_reference_list(metrics_.get());
-
-  {
-    absl::MutexLock l(&mutex_);
-    space_consumed_ = SubtractOrZero(space_consumed_, bytes);
-    UpdateCapacities(&last_reference_list);
-  }
-}
-
-void LRUCache::SetStrictCapacityLimit(bool strict_capacity_limit) {
-  absl::MutexLock l(&mutex_);
-  // Allow setting strict capacity limit only when there are no elements in the cache.
-  // This is because we disable overflow when strict_capacity_limit_ is true.
-  // We cannot ensure that neither subcache has already overflown when the cache already has
-  // elements in it.
-  DCHECK(TotalUsage() == 0 ||
-         (!FLAGS_cache_overflow_single_touch && !FLAGS_cache_overflow_multi_touch));
-  strict_capacity_limit_ = strict_capacity_limit;
 }
 
 Cache::Handle* LRUCache::Lookup(const Slice& key, uint32_t hash, const QueryId query_id,
@@ -707,19 +894,6 @@ Cache::Handle* LRUCache::Lookup(const Slice& key, uint32_t hash, const QueryId q
     metrics_->single_touch_cache_usage->DecrementBy(multi_touch_increment);
   }
   return reinterpret_cast<Cache::Handle*>(e);
-}
-
-bool LRUCache::HasFreeSpace(const SubCacheType subcache_type) {
-  switch(subcache_type) {
-    case SINGLE_TOUCH :
-      if (!CanOverflow(SINGLE_TOUCH)) {
-        return single_touch_sub_cache_.Usage() <= (total_capacity_ - multi_touch_share_);
-      }
-      return TotalUsage() <= total_capacity_;
-    case MULTI_TOUCH :
-      return multi_touch_sub_cache_.Usage() <= GetSubCacheCapacity(MULTI_TOUCH);
-  }
-  FATAL_INVALID_ENUM_VALUE(SubCacheType, subcache_type);
 }
 
 void LRUCache::Release(Cache::Handle* handle) {
@@ -922,9 +1096,394 @@ void LRUCache::Erase(const Slice& key, uint32_t hash) {
   }
 }
 
+// A shard in which a hit does not wait for other hits (issue #37920). Same pools, capacity split
+// and Cache interface as LRUCache, with three differences:
+// - Lookup takes mutex_ in shared mode. A hit pins its entry with an atomic add, and takes the
+//   exclusive lock only to promote the entry to multi touch (once per entry, by one thread) or,
+//   if TryLock succeeds, to move an entry that has drifted far from the newest end.
+// - Release is an atomic subtract and takes no lock, except for one thread per shard that cleans
+//   up after the shard went over capacity.
+// - LRU order is approximate. A hit near the newest end does not move its entry. A hit further
+//   down moves it, or sets its `referenced` bit when the lock is busy, and the eviction walk gives
+//   such an entry a second chance instead of evicting it. The walk also skips pinned entries.
+// Strict capacity limit is not supported: NewLRUCache uses LRUCache for it.
+class ConcurrentLRUCache
+    : public LRUCacheShardBase<ConcurrentLRUCache, ConcurrentLRUHandle, ConcurrentLRUSubCache> {
+ public:
+  ConcurrentLRUCache()
+      : promote_distance_ratio_(FLAGS_concurrent_lru_cache_promote_distance_ratio),
+        evict_max_steps_(std::max<uint32_t>(FLAGS_concurrent_lru_cache_evict_max_steps, 1)) {}
+
+  Status Insert(const Slice& key, uint32_t hash, const QueryId query_id,
+                void* value, size_t charge, void (*deleter)(const Slice& key, void* value),
+                Cache::Handle** handle, Statistics* statistics);
+  Cache::Handle* Lookup(const Slice& key, uint32_t hash, const QueryId query_id,
+                        Statistics* statistics = nullptr);
+  void Release(Cache::Handle* handle);
+  void Erase(const Slice& key, uint32_t hash);
+  size_t Evict(size_t required);
+
+  size_t GetUsage() const {
+    absl::ReaderMutexLock l(&mutex_);
+    return TotalUsage();
+  }
+
+  // Walks both lists: pinned entries are no longer kept apart from the others. An exact counter
+  // would be a shard-wide atomic written on almost every hit.
+  size_t GetPinnedUsage() const;
+
+ private:
+  friend class LRUCacheShardBase<
+      ConcurrentLRUCache, ConcurrentLRUHandle, ConcurrentLRUSubCache>;
+  using H = ConcurrentLRUHandle;
+
+  // Usage of entries erased or replaced while pinned. They are on no list and in no pool, and
+  // their last Release, which takes no lock, subtracts their charge here.
+  size_t DetachedUsage() const { return detached_usage_.load(std::memory_order_relaxed); }
+
+  // Exclusive lock. Takes out of its pool an entry already removed from the hash table and its
+  // list, and frees it now or leaves that to its last Release (rule 4).
+  void Detach(H* e, ConcurrentLRUHandleDeleter* deleted);
+
+  // Shared lock. Whether e may be further from the newest end than the move threshold.
+  bool IsInColdPart(const H& e);
+
+  // Pool whose capacity governs entries of this type, given that GetSubCache() sends every entry
+  // to one pool when cache_single_touch_ratio is 0 or 1.
+  static SubCacheType EffectiveSubCacheType(SubCacheType type) {
+    if (FLAGS_cache_single_touch_ratio == 0) {
+      return MULTI_TOUCH;
+    }
+    if (FLAGS_cache_single_touch_ratio == 1) {
+      return SINGLE_TOUCH;
+    }
+    return type;
+  }
+
+  // Once per entry, so waiting for the exclusive lock is acceptable.
+  void PromoteBlocking(H* e);
+
+  // Can happen on every hit to a cold entry, so it never waits.
+  void TryMoveToHead(H* e);
+
+  // Exclusive lock. Walks from the oldest end of sc until fits() or evict_max_steps_ entries were
+  // examined, moving pinned and referenced entries to the newest end and evicting the others.
+  template <class Fits>
+  void EvictWhile(ConcurrentLRUSubCache* sc, const Fits& fits, ConcurrentLRUHandleDeleter* deleted);
+
+  void EvictFromLRU(size_t charge, ConcurrentLRUHandleDeleter* deleted, SubCacheType type);
+  void EvictMultiTouchOverShare(size_t charge, ConcurrentLRUHandleDeleter* deleted);
+
+  // Exclusive lock. Called after anything that can change usage or capacity.
+  void UpdateOverCapacity();
+
+  const double promote_distance_ratio_;
+  const uint32_t evict_max_steps_;
+
+  std::atomic<size_t> detached_usage_{0};
+  // A pool is over its capacity. Written only under the exclusive lock, and rarely, so that
+  // Release can read it on every call without contention.
+  std::atomic<bool> over_capacity_{false};
+  // Set by the one Release that cleans up after over_capacity_.
+  std::atomic<bool> cleanup_claimed_{false};
+};
+
+size_t ConcurrentLRUCache::GetPinnedUsage() const {
+  // The exclusive lock keeps pins from being added during the walk (rule 3).
+  absl::MutexLock l(&mutex_);
+  size_t result = DetachedUsage();
+  auto add_pinned = [&result](const H* e) {
+    if (ExternalRefs(e->meta.load(std::memory_order_acquire)) > 0) {
+      result += e->charge;
+    }
+  };
+  auto* self = const_cast<ConcurrentLRUCache*>(this);
+  self->single_touch_sub_cache_.ForEach(add_pinned);
+  self->multi_touch_sub_cache_.ForEach(add_pinned);
+  return result;
+}
+
+void ConcurrentLRUCache::Detach(H* e, ConcurrentLRUHandleDeleter* deleted) {
+  GetSubCache(e->GetSubCacheType())->DecrementUsage(e->charge);
+  // Count it as detached before clearing kInCache: from then on, its last Release may subtract it.
+  detached_usage_.fetch_add(e->charge, std::memory_order_relaxed);
+  const uint32_t prev = e->meta.fetch_and(~kInCache, std::memory_order_acq_rel);
+  DCHECK(prev & kInCache);
+  if (ExternalRefs(prev) == 0) {
+    detached_usage_.fetch_sub(e->charge, std::memory_order_relaxed);
+    deleted->Add(e);
+  }
+}
+
+bool ConcurrentLRUCache::IsInColdPart(const H& e) {
+  const SubCacheType type = EffectiveSubCacheType(e.GetSubCacheType());
+  return GetSubCache(type)->DistanceFromHead(e) >
+         GetSubCacheCapacity(type) * promote_distance_ratio_;
+}
+
+Cache::Handle* ConcurrentLRUCache::Lookup(const Slice& key, uint32_t hash, const QueryId query_id,
+                                          Statistics* statistics) {
+  H* e;
+  bool promote = false;
+  bool move_to_head = false;
+  {
+    absl::ReaderMutexLock l(&mutex_);
+    e = table_.Lookup(key, hash);
+    if (e != nullptr) {
+      // Pinning under the shared lock is safe: removing e from table_ needs the exclusive lock.
+      e->meta.fetch_add(1, std::memory_order_relaxed);
+      const QueryId owner = e->GetQueryId();
+      if (FLAGS_cache_single_touch_ratio < 1 && owner != kInMultiTouchId && owner != query_id) {
+        // exchange() returns the old value, so exactly one thread gets false.
+        promote = !e->multi_touch_pending.load(std::memory_order_relaxed) &&
+                  !e->multi_touch_pending.exchange(true, std::memory_order_acq_rel);
+      } else {
+        move_to_head = IsInColdPart(*e);
+      }
+    }
+  }
+  // The pin keeps e from being freed below, but another thread may erase it.
+  if (promote) {
+    PromoteBlocking(e);
+  } else if (move_to_head) {
+    TryMoveToHead(e);
+  }
+  RecordTick(statistics, e ? BLOCK_CACHE_HIT : BLOCK_CACHE_MISS);
+  return reinterpret_cast<Cache::Handle*>(e);
+}
+
+void ConcurrentLRUCache::PromoteBlocking(H* e) {
+  ConcurrentLRUHandleDeleter evicted(metrics_.get());
+  bool promoted = false;
+  {
+    absl::MutexLock l(&mutex_);
+    e->multi_touch_pending.store(false, std::memory_order_relaxed);
+    if (e->InCache() && e->GetSubCacheType() == SINGLE_TOUCH) {
+      // Remove from the single touch list before changing query_id, which selects the list.
+      single_touch_sub_cache_.LRU_Remove(e);
+      single_touch_sub_cache_.DecrementUsage(e->charge);
+      e->SetQueryId(kInMultiTouchId);
+      multi_touch_sub_cache_.IncrementUsage(e->charge);
+      multi_touch_sub_cache_.LRU_Append(e);
+      // Promotion does not change the total usage, so with overflow this normally evicts nothing.
+      EvictFromLRU(0, &evicted, MULTI_TOUCH);
+      promoted = true;
+    }
+  }
+  if (promoted && metrics_) {
+    metrics_->multi_touch_cache_usage->IncrementBy(e->charge);
+    metrics_->single_touch_cache_usage->DecrementBy(e->charge);
+  }
+}
+
+void ConcurrentLRUCache::TryMoveToHead(H* e) {
+  // Fails while any reader holds the lock, so on a busy shard the bit is the usual outcome.
+  if (!mutex_.TryLock()) {
+    SetIfClear(&e->referenced);
+    return;
+  }
+  if (e->InCache()) {
+    GetSubCache(e->GetSubCacheType())->MoveToHead(e);
+  }
+  mutex_.Unlock();
+}
+
+void ConcurrentLRUCache::Release(Cache::Handle* handle) {
+  if (handle == nullptr) {
+    return;
+  }
+  auto* e = reinterpret_cast<H*>(handle);
+  const uint32_t old = e->meta.fetch_sub(1, std::memory_order_acq_rel);
+  DCHECK_GE(ExternalRefs(old), 1U);
+  if (old == 1) {
+    // The last external reference, and kInCache was already clear: e was erased while pinned.
+    detached_usage_.fetch_sub(e->charge, std::memory_order_relaxed);
+    e->Free(metrics_.get());
+  }
+  // e must not be touched below this point.
+
+  // The shard can be over capacity because an insertion or capacity change found everything
+  // pinned. A release is the first chance to recover that memory, and a workload with no misses
+  // may not insert again for a long time.
+  if (!over_capacity_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (cleanup_claimed_.load(std::memory_order_relaxed) ||
+      cleanup_claimed_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  ConcurrentLRUHandleDeleter evicted(metrics_.get());
+  {
+    // Waits rather than TryLock, which almost always fails on a busy shard. At most one thread
+    // per shard waits here.
+    absl::MutexLock l(&mutex_);
+    EvictFromLRU(0, &evicted, MULTI_TOUCH);
+    EvictFromLRU(0, &evicted, SINGLE_TOUCH);
+  }
+  cleanup_claimed_.store(false, std::memory_order_release);
+}
+
+template <class Fits>
+void ConcurrentLRUCache::EvictWhile(
+    ConcurrentLRUSubCache* sc, const Fits& fits, ConcurrentLRUHandleDeleter* deleted) {
+  for (uint32_t steps = 0; steps < evict_max_steps_ && !fits() && !sc->IsLRUEmpty(); ++steps) {
+    H* e = sc->Oldest();
+    const uint32_t meta = e->meta.load(std::memory_order_acquire);
+    DCHECK(meta & kInCache);
+    if (ExternalRefs(meta) > 0 || e->referenced.load(std::memory_order_relaxed)) {
+      // Pinned, or used since its last move (second chance). MoveToHead clears `referenced`.
+      sc->MoveToHead(e);
+      continue;
+    }
+    sc->LRU_Remove(e);
+    table_.Remove(e->key(), e->hash);
+    // No external references, and none can be added while we hold the exclusive lock (rule 3).
+    e->meta.store(0, std::memory_order_release);
+    sc->DecrementUsage(e->charge);
+    deleted->Add(e);
+  }
+}
+
+void ConcurrentLRUCache::EvictFromLRU(
+    size_t charge, ConcurrentLRUHandleDeleter* deleted, SubCacheType type) {
+  auto* sc = GetSubCache(type);
+  const size_t capacity = GetSubCacheCapacity(type);
+  EvictWhile(sc, [sc, charge, capacity] { return sc->Usage() + charge <= capacity; }, deleted);
+  UpdateOverCapacity();
+}
+
+void ConcurrentLRUCache::EvictMultiTouchOverShare(
+    size_t charge, ConcurrentLRUHandleDeleter* deleted) {
+  EvictWhile(
+      &multi_touch_sub_cache_,
+      [this, charge] {
+        return multi_touch_sub_cache_.Usage() <= multi_touch_share_ ||
+               TotalUsage() + charge <= total_capacity_;
+      },
+      deleted);
+}
+
+void ConcurrentLRUCache::UpdateOverCapacity() {
+  const bool over =
+      single_touch_sub_cache_.Usage() > GetSubCacheCapacity(SINGLE_TOUCH) ||
+      multi_touch_sub_cache_.Usage() > GetSubCacheCapacity(MULTI_TOUCH);
+  if (over_capacity_.load(std::memory_order_relaxed) != over) {
+    over_capacity_.store(over, std::memory_order_relaxed);
+  }
+}
+
+size_t ConcurrentLRUCache::Evict(size_t required) {
+  ConcurrentLRUHandleDeleter evicted(metrics_.get());
+  {
+    absl::MutexLock l(&mutex_);
+    auto enough = [&evicted, required] { return evicted.TotalCharge() >= required; };
+    // Like Insert, evict multi touch entries above the multi touch share before single touch ones.
+    if (CanOverflow(MULTI_TOUCH)) {
+      EvictWhile(
+          &multi_touch_sub_cache_,
+          [this, &enough] {
+            return enough() || multi_touch_sub_cache_.Usage() <= multi_touch_share_;
+          },
+          &evicted);
+    }
+    for (auto* sub_cache : {&single_touch_sub_cache_, &multi_touch_sub_cache_}) {
+      EvictWhile(sub_cache, enough, &evicted);
+    }
+    UpdateOverCapacity();
+  }
+  return evicted.TotalCharge();
+}
+
+Status ConcurrentLRUCache::Insert(
+    const Slice& key, uint32_t hash, const QueryId query_id, void* value, size_t charge,
+    void (*deleter)(const Slice& key, void* value), Cache::Handle** handle,
+    Statistics* statistics) {
+  if (query_id == kNoCacheQueryId) {
+    return STATUS(InvalidArgument, "Inserting to cache when cache is disabled");
+  }
+  H* e = H::New(key);
+  e->value = value;
+  e->deleter = deleter;
+  e->charge = charge;
+  e->hash = hash;
+  e->SetQueryId(query_id);
+  e->meta.store(kInCache | (handle != nullptr ? 1 : 0), std::memory_order_relaxed);
+
+  ConcurrentLRUHandleDeleter last_reference_list(metrics_.get());
+  SubCacheType subcache_type;
+  {
+    absl::MutexLock l(&mutex_);
+    if (FLAGS_cache_single_touch_ratio == 0) {
+      e->SetQueryId(kInMultiTouchId);
+      subcache_type = MULTI_TOUCH;
+    } else if (FLAGS_cache_single_touch_ratio == 1) {
+      subcache_type = SINGLE_TOUCH;
+    } else {
+      subcache_type = table_.GetSubCacheTypeCandidate(e);
+    }
+    if (subcache_type == SINGLE_TOUCH && CanOverflow(MULTI_TOUCH)) {
+      EvictMultiTouchOverShare(charge, &last_reference_list);
+    }
+    EvictFromLRU(charge, &last_reference_list, subcache_type);
+    // The cache might get larger than its capacity if not enough space was freed.
+    auto* sub_cache = GetSubCache(subcache_type);
+    H* old = table_.Insert(e);
+    sub_cache->IncrementUsage(e->charge);
+    // Always on a list, even when the caller gets a handle (rule 1).
+    sub_cache->LRU_Append(e);
+    if (old != nullptr) {
+      GetSubCache(old->GetSubCacheType())->LRU_Remove(old);
+      Detach(old, &last_reference_list);
+    }
+    if (handle != nullptr) {
+      *handle = reinterpret_cast<Cache::Handle*>(e);
+    }
+    if (subcache_type == MULTI_TOUCH && FLAGS_cache_single_touch_ratio != 0) {
+      // Evict entries from single touch cache if the total size increases. This can happen if
+      // single touch entries has overflown and we insert entries directly into the multi touch
+      // cache without it going through the single touch cache.
+      EvictFromLRU(0, &last_reference_list, SINGLE_TOUCH);
+    }
+    UpdateOverCapacity();
+  }
+  if (statistics != nullptr) {
+    RecordTick(statistics, BLOCK_CACHE_ADD);
+    RecordTick(statistics, BLOCK_CACHE_BYTES_WRITE, charge);
+    if (subcache_type == SubCacheType::MULTI_TOUCH) {
+      RecordTick(statistics, BLOCK_CACHE_MULTI_TOUCH_BYTES_WRITE, charge);
+    } else {
+      RecordTick(statistics, BLOCK_CACHE_SINGLE_TOUCH_BYTES_WRITE, charge);
+    }
+  }
+  if (metrics_ != nullptr) {
+    if (subcache_type == MULTI_TOUCH) {
+      metrics_->multi_touch_cache_usage->IncrementBy(charge);
+    } else {
+      metrics_->single_touch_cache_usage->IncrementBy(charge);
+    }
+    metrics_->cache_usage->IncrementBy(charge);
+  }
+  return Status::OK();
+}
+
+void ConcurrentLRUCache::Erase(const Slice& key, uint32_t hash) {
+  ConcurrentLRUHandleDeleter deleted(metrics_.get());
+  absl::MutexLock l(&mutex_);
+  H* e = table_.Remove(key, hash);
+  if (e == nullptr) {
+    return;
+  }
+  GetSubCache(e->GetSubCacheType())->LRU_Remove(e);
+  Detach(e, &deleted);
+  UpdateOverCapacity();
+}
+
+template <class ShardType>
 class ShardedLRUCache : public Cache {
  private:
-  LRUCache* shards_;
+  using LRUHandle = typename ShardType::HandleType;
+
+  ShardType* shards_;
   port::Mutex id_mutex_;
   port::Mutex capacity_mutex_;
   uint64_t last_id_;
@@ -956,7 +1515,7 @@ class ShardedLRUCache : public Cache {
         strict_capacity_limit_(strict_capacity_limit),
         metrics_(nullptr) {
     int num_shards = 1 << num_shard_bits_;
-    shards_ = new LRUCache[num_shards];
+    shards_ = new ShardType[num_shards];
     const size_t per_shard = (capacity + (num_shards - 1)) / num_shards;
     for (int s = 0; s < num_shards; s++) {
       shards_[s].SetStrictCapacityLimit(strict_capacity_limit);
@@ -1137,8 +1696,20 @@ shared_ptr<Cache> NewLRUCache(size_t capacity, int num_shard_bits,
   if (num_shard_bits > kSharedLRUCacheMaxNumShardBits) {
     return nullptr;  // the cache cannot be sharded into too many fine pieces
   }
-  return std::make_shared<ShardedLRUCache>(capacity, num_shard_bits,
-                                           strict_capacity_limit);
+  // ConcurrentLRUCache does not track pinned usage, which strict capacity limit needs.
+  if (FLAGS_TEST_lru_cache_use_concurrent_shard && !strict_capacity_limit) {
+    return NewConcurrentLRUCache(capacity, num_shard_bits);
+  }
+  return std::make_shared<ShardedLRUCache<LRUCache>>(capacity, num_shard_bits,
+                                                     strict_capacity_limit);
+}
+
+shared_ptr<Cache> NewConcurrentLRUCache(size_t capacity, int num_shard_bits) {
+  if (num_shard_bits > kSharedLRUCacheMaxNumShardBits) {
+    return nullptr;
+  }
+  return std::make_shared<ShardedLRUCache<ConcurrentLRUCache>>(
+      capacity, num_shard_bits, false /* strict_capacity_limit */);
 }
 
 }  // namespace rocksdb
