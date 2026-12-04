@@ -20,10 +20,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Universe;
-import java.util.List;
-import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 
@@ -72,29 +69,8 @@ public class PauseUniverse extends UniverseTaskBase {
       log.error(msg);
       throw new RuntimeException(msg);
     }
-    if (isFirstTry() && !universe.getUniverseDetails().isImportedUniverse()) {
-      // Stopping processes fails on a node whose instance is gone, and by then the universe is
-      // frozen, which blocks the Replace Node or Remove Node that would fix it. Only existence is
-      // checked: a stopped VM must still pause.
-      Set<String> existingNodeNames =
-          getActiveUniverseNodes(universe).stream()
-              .map(n -> n.nodeName)
-              .collect(Collectors.toSet());
-      List<String> missingNodeNames =
-          universe.getNodes().stream()
-              .map(n -> n.nodeName)
-              .filter(name -> !existingNodeNames.contains(name))
-              .sorted()
-              .collect(Collectors.toList());
-      if (!missingNodeNames.isEmpty()) {
-        String msg =
-            String.format(
-                "Unable to pause universe \"%s\": no cloud instance found for nodes %s. Replace or"
-                    + " remove these nodes first.",
-                universe.getName(), missingNodeNames);
-        log.error(msg);
-        throw new RuntimeException(msg);
-      }
+    if (isFirstTry()) {
+      checkNodeInstancesExistForPause(universe);
     }
     super.createPrecheckTasks(universe);
   }

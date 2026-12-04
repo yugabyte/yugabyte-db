@@ -4,8 +4,12 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -24,6 +28,7 @@ import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
@@ -36,6 +41,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Predicate;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -55,22 +61,7 @@ public class PauseXClusterUniversesTest extends CommissionerBaseTest {
 
   @Before
   public void setUp() throws Exception {
-    when(mockNodeManager.nodeCommand(any(), any()))
-        .then(
-            invocation -> {
-              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.List)) {
-                NodeTaskParams params = invocation.getArgument(1);
-                ShellResponse listResponse = new ShellResponse();
-                listResponse.message =
-                    "{\"universe_uuid\":\""
-                        + params.getUniverseUUID()
-                        + "\", \"node_uuid\": \""
-                        + params.nodeUuid
-                        + "\"}";
-                return listResponse;
-              }
-              return ShellResponse.create(ShellResponse.ERROR_CODE_SUCCESS, "true");
-            });
+    mockNodeCommands(params -> false);
     mockClient = mock(YBClientApi.class);
     lenient().when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
     lenient().when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
@@ -90,6 +81,31 @@ public class PauseXClusterUniversesTest extends CommissionerBaseTest {
             new InstanceType.InstanceTypeDetails());
     sourceUniverse = createTestUniverse(region, instanceType, "source-universe", true);
     targetUniverse = createTestUniverse(region, instanceType, "target-universe", false);
+  }
+
+  // The List command returns no instance for the nodes that isMissing matches.
+  private void mockNodeCommands(Predicate<NodeTaskParams> isMissing) {
+    lenient()
+        .doAnswer(
+            invocation -> {
+              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.List)) {
+                NodeTaskParams params = invocation.getArgument(1);
+                ShellResponse listResponse = new ShellResponse();
+                if (isMissing.test(params)) {
+                  return listResponse;
+                }
+                listResponse.message =
+                    "{\"universe_uuid\":\""
+                        + params.getUniverseUUID()
+                        + "\", \"node_uuid\": \""
+                        + params.nodeUuid
+                        + "\"}";
+                return listResponse;
+              }
+              return ShellResponse.create(ShellResponse.ERROR_CODE_SUCCESS, "true");
+            })
+        .when(mockNodeManager)
+        .nodeCommand(any(), any());
   }
 
   private Universe createTestUniverse(
@@ -136,5 +152,39 @@ public class PauseXClusterUniversesTest extends CommissionerBaseTest {
     }
     verify(mockClient, times(NUM_NODES))
         .setFlag(any(), eq(GFlagsUtil.YSQL_PG_CONF_CSV), anyString(), anyBoolean());
+  }
+
+  // PLAT-24083: a missing instance on the target must fail the task before the source, which is
+  // locked first, is frozen.
+  @Test
+  public void testPauseFailsBeforeFreezeWhenTargetInstanceMissing() throws Exception {
+    String missingNodeName = targetUniverse.getNodes().iterator().next().nodeName;
+    // Both test universes can use the same node names, so match the target universe too.
+    mockNodeCommands(
+        params ->
+            params.getUniverseUUID().equals(targetUniverse.getUniverseUUID())
+                && params.nodeName.equals(missingNodeName));
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(
+            "test-config", sourceUniverse.getUniverseUUID(), targetUniverse.getUniverseUUID());
+    UUID taskUUID =
+        commissioner.submit(
+            TaskType.PauseXClusterUniverses, new XClusterConfigTaskParams(xClusterConfig));
+    TaskInfo taskInfo = waitForTask(taskUUID);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertTrue(taskInfo.getErrorMessage(), taskInfo.getErrorMessage().contains(missingNodeName));
+
+    for (UUID universeUUID :
+        List.of(sourceUniverse.getUniverseUUID(), targetUniverse.getUniverseUUID())) {
+      Universe universe = Universe.getOrBadRequest(universeUUID);
+      UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+      assertFalse(details.universePaused);
+      assertFalse(details.updateInProgress);
+      assertNull(details.updatingTaskUUID);
+      assertNull(details.placementModificationTaskUuid);
+      for (NodeDetails node : universe.getNodes()) {
+        assertEquals(NodeDetails.NodeState.Live, node.state);
+      }
+    }
   }
 }
