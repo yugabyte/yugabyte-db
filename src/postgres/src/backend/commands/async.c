@@ -314,6 +314,9 @@ typedef struct QueueBackendStatus
 	QueuePosition pos;			/* backend has read queue up to here */
 	bool		wakeupPending;	/* signal sent to backend, not yet processed */
 	bool		isAdvancing;	/* backend is advancing its position */
+
+	/* YB fields */
+	bool		ybNeedsChannelPurge;	/* stale globalChannelTable entries */
 } QueueBackendStatus;
 
 /*
@@ -387,6 +390,10 @@ const ShmemCallbacks AsyncShmemCallbacks = {
 #define QUEUE_BACKEND_POS(i)		(asyncQueueControl->backend[i].pos)
 #define QUEUE_BACKEND_WAKEUP_PENDING(i)	(asyncQueueControl->backend[i].wakeupPending)
 #define QUEUE_BACKEND_IS_ADVANCING(i)	(asyncQueueControl->backend[i].isAdvancing)
+
+/* YB macros */
+#define QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(i) \
+	(asyncQueueControl->backend[i].ybNeedsChannelPurge)
 
 /*
  * The SLRU buffer area through which we access the notification queue
@@ -907,6 +914,7 @@ static void ybInsertPendingNotifiesToTable(void);
 static Datum ybNotificationExtraOptions(int32 seq);
 
 /* YB: helper functions for LISTEN/UNLISTEN */
+static void ybPurgeStaleChannelEntries(void);
 static void ybCreateNotifsReplicationSlot(void);
 static void ybStartNotifsPollerBgWorker(void);
 static void ybWaitForNotifsPollerInit(void);
@@ -1182,6 +1190,9 @@ AsyncShmemInit(void *arg)
 		SET_QUEUE_POS(QUEUE_BACKEND_POS(i), 0, 0);
 		QUEUE_BACKEND_WAKEUP_PENDING(i) = false;
 		QUEUE_BACKEND_IS_ADVANCING(i) = false;
+
+		/* YB */
+		QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(i) = false;
 	}
 
 	/* YB */
@@ -1789,6 +1800,9 @@ BecomeRegisteredListener(void)
 
 	if (Trace_notify)
 		elog(DEBUG1, "BecomeRegisteredListener(%d)", MyProcPid);
+
+	if (IsYugaByteEnabled())
+		ybPurgeStaleChannelEntries();
 
 	/*
 	 * Before registering, make sure we will unlisten before dying. (Note:
@@ -2409,6 +2423,16 @@ YbCleanupListenStateForProc(PGPROC *proc)
 	/* Mark our entry as invalid */
 	QUEUE_BACKEND_PID(procNumber) = InvalidPid;
 	QUEUE_BACKEND_DBOID(procNumber) = InvalidOid;
+	QUEUE_BACKEND_WAKEUP_PENDING(procNumber) = false;
+	QUEUE_BACKEND_IS_ADVANCING(procNumber) = false;
+
+	/*
+	 * NOTE: The postmaster cannot attach to DSA, so the proc's
+	 * globalChannelTable entries stay. Flag the slot for
+	 * ybPurgeStaleChannelEntries().
+	 */
+	QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(procNumber) = true;
+
 	/* and remove it from the list */
 	if (QUEUE_FIRST_LISTENER == procNumber)
 		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(procNumber);
@@ -2938,6 +2962,10 @@ SignalBackends(void)
 
 			if (QUEUE_POS_EQUAL(pos, QUEUE_HEAD))
 				continue;		/* it's fully caught up already */
+
+			/* YB: left by a killed listener; see YbCleanupListenStateForProc */
+			if (IsYugaByteEnabled() && pid == InvalidPid)
+				continue;
 
 			Assert(pid != InvalidPid);
 
@@ -5139,6 +5167,61 @@ ybOnListenCommit(const char *channel)
 {
 	if (YbIsClientYsqlConnMgr() && yb_conn_mgr_listen_permanent_sticky)
 		yb_ysql_conn_mgr_sticky_listen = true;
+}
+
+/*
+ * Remove the globalChannelTable entries a killed listener left for
+ * MyProcNumber. The postmaster cannot attach to DSA, so it only flags the
+ * slot; the slot's next listener purges here. That frees the entries and
+ * stops SignalBackends() from waking this backend for the dead listener's
+ * channels.
+ *
+ * If the slot's later backends never LISTEN, the entries stay until restart.
+ * That is harmless: SignalBackends() skips them, and a slot holds at most
+ * one killed listener's entries.
+ *
+ * Derived from CleanupListenersOnExit(), but covers every database.
+ */
+static void
+ybPurgeStaleChannelEntries(void)
+{
+	dshash_seq_status status;
+	GlobalChannelEntry *entry;
+
+	/*
+	 * No lock for the read: only the postmaster, before it frees the PGPROC,
+	 * and this backend write the flag.
+	 */
+	if (!QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber))
+		return;
+
+	dshash_seq_init(&status, globalChannelTable, true);
+	while ((entry = dshash_seq_next(&status)) != NULL)
+	{
+		ListenerEntry *listeners = (ListenerEntry *)
+			dsa_get_address(globalChannelDSA, entry->listenersArray);
+
+		for (int i = 0; i < entry->numListeners; i++)
+		{
+			if (listeners[i].procNo != MyProcNumber)
+				continue;
+			entry->numListeners--;
+			if (i < entry->numListeners)
+				memmove(&listeners[i], &listeners[i + 1],
+						sizeof(ListenerEntry) * (entry->numListeners - i));
+			if (entry->numListeners == 0)
+			{
+				dsa_free(globalChannelDSA, entry->listenersArray);
+				dshash_delete_current(&status);
+			}
+			break;
+		}
+	}
+	dshash_seq_term(&status);
+
+	LWLockAcquire(NotifyQueueLock, LW_SHARED);
+	QUEUE_BACKEND_YB_NEEDS_CHANNEL_PURGE(MyProcNumber) = false;
+	LWLockRelease(NotifyQueueLock);
 }
 
 /*
