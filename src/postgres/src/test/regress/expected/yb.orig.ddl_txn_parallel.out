@@ -10,7 +10,7 @@
 -- A worker launched there fails with "invalid attnum 3 for relation".
 --
 SET yb_enable_cbo = on;
-SET force_parallel_mode = on;
+SET debug_parallel_query = on;
 SET parallel_setup_cost = 0;
 SET parallel_tuple_cost = 0;
 SET yb_parallel_setup_cost_per_relation = 0;
@@ -48,13 +48,13 @@ EXPLAIN (COSTS OFF) SELECT COUNT(*) FROM ddl_par WHERE c = 'g';
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
   SELECT COUNT(*) FROM ddl_par WHERE c = 'g';
-                             QUERY PLAN                              
----------------------------------------------------------------------
- Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1000 loops=1)
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1000.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Parallel Seq Scan on ddl_par (actual rows=1000 loops=1)
+         ->  Parallel Seq Scan on ddl_par (actual rows=1000.00 loops=1)
                Storage Filter: (c = 'g'::text)
 (6 rows)
 
@@ -76,14 +76,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_count;
 (6 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_count;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Noop Aggregate (actual rows=1 loops=1)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1 loops=1)
+         ->  Noop Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1.00 loops=1)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -99,14 +99,14 @@ DEALLOCATE ddl_par_count;
 -- Once the block ends, queries launch workers again, whether the block
 -- rolled back (above) or committed.
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT COUNT(*) FROM ddl_par;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -115,14 +115,14 @@ BEGIN;
 CREATE TABLE ddl_par_commit (k INT);
 COMMIT;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT COUNT(*) FROM ddl_par;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -146,14 +146,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_after;
 
 COMMIT;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_after;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -178,14 +178,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_alter;
 
 COMMIT;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_alter;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -208,14 +208,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_rb;
 
 ROLLBACK;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_rb;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -252,14 +252,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_fn_c;
 
 COMMIT;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_fn_c;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -282,14 +282,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_fn_r;
 
 ROLLBACK;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_fn_r;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -330,27 +330,27 @@ BEGIN;
 CREATE OR REPLACE FUNCTION ddl_par_unused() RETURNS INT LANGUAGE sql
   AS 'SELECT 2';
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_seq;
-                               QUERY PLAN                               
-------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Noop Aggregate (actual rows=1 loops=1)
-               ->  Parallel Seq Scan on ddl_par (actual rows=1 loops=1)
+         ->  Noop Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Seq Scan on ddl_par (actual rows=1.00 loops=1)
                      Storage Filter: (name ~~ 'n%'::text)
                      Partial Aggregate: true
 (8 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_idx;
-                                         QUERY PLAN                                          
----------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                           QUERY PLAN                                           
+------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Noop Aggregate (actual rows=1 loops=1)
-               ->  Parallel Index Scan using ddl_par_pkey on ddl_par (actual rows=1 loops=1)
+         ->  Noop Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Index Scan using ddl_par_pkey on ddl_par (actual rows=1.00 loops=1)
                      Index Cond: (id > 0)
                      Partial Aggregate: true
 (8 rows)
@@ -388,16 +388,16 @@ BEGIN;
 CREATE OR REPLACE FUNCTION ddl_par_unused() RETURNS INT LANGUAGE sql
   AS 'SELECT 3';
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_gm;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=3 loops=1)
-   ->  Gather Merge (actual rows=3 loops=1)
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=3.00 loops=1)
+   ->  Gather Merge (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Sort (actual rows=3 loops=1)
+         ->  Sort (actual rows=3.00 loops=1)
                Sort Key: name
                Sort Method: top-N heapsort
-               ->  Parallel Seq Scan on ddl_par (actual rows=1000 loops=1)
+               ->  Parallel Seq Scan on ddl_par (actual rows=1000.00 loops=1)
 (8 rows)
 
 EXECUTE ddl_par_gm;
@@ -419,14 +419,14 @@ NOTICE:  making create index for table "ddl_par_other" nonconcurrent
 DETAIL:  Create index in transaction block cannot be concurrent.
 HINT:  Consider running it outside of a transaction block. See https://github.com/yugabyte/yugabyte-db/issues/6240.
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT COUNT(*) FROM ddl_par;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Noop Aggregate (actual rows=1 loops=1)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1 loops=1)
+         ->  Noop Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1.00 loops=1)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -437,14 +437,14 @@ DROP TABLE ddl_par_other;
 -- launches workers again.
 CREATE TABLE ddl_par_auto (k INT);
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT COUNT(*) FROM ddl_par;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -475,13 +475,13 @@ EXPLAIN (COSTS OFF) SELECT COUNT(*) FROM ddl_par_sp WHERE c = 'g';
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
   SELECT COUNT(*) FROM ddl_par_sp WHERE c = 'g';
-                               QUERY PLAN                               
-------------------------------------------------------------------------
- Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1000 loops=1)
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1000.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Parallel Seq Scan on ddl_par_sp (actual rows=1000 loops=1)
+         ->  Parallel Seq Scan on ddl_par_sp (actual rows=1000.00 loops=1)
                Storage Filter: (c = 'g'::text)
 (6 rows)
 
@@ -501,14 +501,14 @@ DROP TABLE ddl_par_sp;
 BEGIN;
 CREATE TEMP TABLE ddl_par_tmp (k INT);
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT COUNT(*) FROM ddl_par;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Noop Aggregate (actual rows=1 loops=1)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1 loops=1)
+         ->  Noop Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1.00 loops=1)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -527,14 +527,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_tmp_q;
 
 COMMIT;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_tmp_q;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=3 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=3.00 loops=1)
          Workers Planned: 2
          Workers Launched: 2
-         ->  Noop Aggregate (actual rows=1 loops=3)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0 loops=3)
+         ->  Noop Aggregate (actual rows=1.00 loops=3)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=0.33 loops=3)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -547,14 +547,14 @@ DROP TABLE ddl_par_tmp;
 SET yb_disable_parallel_query_in_ddl = off;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
   CREATE TABLE ddl_par_ctas AS SELECT COUNT(*) FROM ddl_par;
-                                            QUERY PLAN                                            
---------------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                             QUERY PLAN                                              
+-----------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Noop Aggregate (actual rows=1 loops=1)
-               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1 loops=1)
+         ->  Noop Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Index Only Scan using ddl_par_pkey on ddl_par (actual rows=1.00 loops=1)
                      Heap Fetches: 0
                      Partial Aggregate: true
 (8 rows)
@@ -580,14 +580,14 @@ EXPLAIN (COSTS OFF) SELECT COUNT(*) FROM ddl_par_new;
 (6 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT COUNT(*) FROM ddl_par_new;
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Noop Aggregate (actual rows=1 loops=1)
-               ->  Parallel Seq Scan on ddl_par_new (actual rows=1 loops=1)
+         ->  Noop Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Seq Scan on ddl_par_new (actual rows=1.00 loops=1)
                      Partial Aggregate: true
 (7 rows)
 
@@ -651,14 +651,14 @@ EXPLAIN (COSTS OFF) SELECT SUM(ddl_par_f(k)) FROM ddl_par_gap;
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
   SELECT SUM(ddl_par_f(k)) FROM ddl_par_gap;
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Partial Aggregate (actual rows=1 loops=1)
-               ->  Parallel Seq Scan on ddl_par_gap (actual rows=1000 loops=1)
+         ->  Partial Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Seq Scan on ddl_par_gap (actual rows=1000.00 loops=1)
 (6 rows)
 
 SELECT SUM(ddl_par_f(k)) FROM ddl_par_gap;
@@ -678,14 +678,14 @@ EXPLAIN (COSTS OFF) EXECUTE ddl_par_sum;
 (5 rows)
 
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) EXECUTE ddl_par_sum;
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Gather (actual rows=1 loops=1)
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Gather (actual rows=1.00 loops=1)
          Workers Planned: 2
          Workers Launched: 0
-         ->  Partial Aggregate (actual rows=1 loops=1)
-               ->  Parallel Seq Scan on ddl_par_gap (actual rows=1000 loops=1)
+         ->  Partial Aggregate (actual rows=1.00 loops=1)
+               ->  Parallel Seq Scan on ddl_par_gap (actual rows=1000.00 loops=1)
 (6 rows)
 
 EXECUTE ddl_par_sum;
@@ -700,4 +700,4 @@ RESET parallel_leader_participation;
 DROP FUNCTION ddl_par_f(INT);
 DROP FUNCTION ddl_par_g();
 DROP TABLE ddl_par_gap;
-RESET force_parallel_mode;
+RESET debug_parallel_query;

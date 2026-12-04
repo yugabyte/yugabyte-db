@@ -33,9 +33,9 @@ explain (costs off)
          ->  Parallel Append
                ->  Parallel Seq Scan on part_pa_test_p1 pa2_1
                ->  Parallel Seq Scan on part_pa_test_p2 pa2_2
-   SubPlan 2
+   SubPlan expr_1
      ->  Result *RESULT*
-   SubPlan 1
+   SubPlan expr_2
      ->  Append
            ->  Seq Scan on part_pa_test_p1 pa1_1
                  Storage Filter: (a = pa2.a)
@@ -180,12 +180,12 @@ deallocate tenk1_count;
 explain (costs off)
 	select count(*) from tenk1 where (two, four) not in
 	(select hundred, thousand from tenk2 where thousand > 100);
-                       QUERY PLAN                       
---------------------------------------------------------
+                                                 QUERY PLAN                                                 
+------------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Seq Scan on tenk1
-         Filter: (NOT (hashed SubPlan 1))
-         SubPlan 1
+         Filter: (NOT (ANY ((two = (hashed SubPlan any_1).col1) AND (four = (hashed SubPlan any_1).col2))))
+         SubPlan any_1
            ->  Gather
                  Workers Planned: 4
                  ->  Parallel Seq Scan on tenk2
@@ -203,11 +203,11 @@ select count(*) from tenk1 where (two, four) not in
 explain (costs off)
 	select * from tenk1 where (unique1 + random())::integer not in
 	(select ten from tenk2);
-                QUERY PLAN                
-------------------------------------------
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
  Seq Scan on tenk1
-   Filter: (NOT (hashed SubPlan 1))
-   SubPlan 1
+   Filter: (NOT (ANY ((((unique1)::double precision + random()))::integer = (hashed SubPlan any_1).col1)))
+   SubPlan any_1
      ->  Gather
            Workers Planned: 4
            ->  Parallel Seq Scan on tenk2
@@ -220,10 +220,10 @@ set enable_bitmapscan = off;
 explain (costs off)
 	select count(*) from tenk1
         where tenk1.unique1 = (Select max(tenk2.unique1) from tenk2);
-                      QUERY PLAN                      
-------------------------------------------------------
+                            QUERY PLAN                            
+------------------------------------------------------------------
  Aggregate
-   InitPlan 1 (returns $2)
+   InitPlan expr_1
      ->  Finalize Aggregate
            ->  Gather
                  Workers Planned: 4
@@ -232,10 +232,9 @@ explain (costs off)
                              Partial Aggregate: true
    ->  Gather
          Workers Planned: 4
-         Params Evaluated: $2
          ->  Parallel Seq Scan on tenk1
-               Storage Filter: (unique1 = $2)
-(13 rows)
+               Storage Filter: (unique1 = (InitPlan expr_1).col1)
+(12 rows)
 
 select count(*) from tenk1
     where tenk1.unique1 = (Select max(tenk2.unique1) from tenk2);
@@ -701,7 +700,7 @@ BEGIN
 END;
 $$;
 SAVEPOINT settings;
-SET LOCAL force_parallel_mode = 1;
+SET LOCAL debug_parallel_query = 1;
 SELECT make_record(x) FROM (SELECT generate_series(1, 5) x) ss ORDER BY x;
  make_record 
 -------------
@@ -721,40 +720,41 @@ create role regress_parallel_worker;
 set role regress_parallel_worker;
 reset session authorization;
 drop role regress_parallel_worker;
-set force_parallel_mode = 1;
+set debug_parallel_query = 1;
 select count(*) from tenk1;
  count 
 -------
  10000
 (1 row)
 
-reset force_parallel_mode;
+reset debug_parallel_query;
 reset role;
 -- Window function calculation can't be pushed to workers.
 explain (costs off, verbose)
   select count(*) from tenk1 a where (unique1, two) in
     (select unique1, row_number() over() from tenk1 b);
-                                          QUERY PLAN                                          
-----------------------------------------------------------------------------------------------
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
  Aggregate
    Output: count(*)
-   ->  Hash Semi Join
-         Hash Cond: ((a.unique1 = b.unique1) AND (a.two = (row_number() OVER (?))))
-         ->  Gather
-               Output: a.unique1, a.two
-               Workers Planned: 4
-               ->  Parallel Seq Scan on public.tenk1 a
-                     Output: a.unique1, a.two
-         ->  Hash
-               Output: b.unique1, (row_number() OVER (?))
-               ->  WindowAgg
-                     Output: b.unique1, row_number() OVER (?)
-                     ->  Gather
+   ->  Hash Right Semi Join
+         Hash Cond: ((b.unique1 = a.unique1) AND ((row_number() OVER w1) = a.two))
+         ->  WindowAgg
+               Output: b.unique1, row_number() OVER w1
+               Window: w1 AS (ROWS UNBOUNDED PRECEDING)
+               ->  Gather
+                     Output: b.unique1
+                     Workers Planned: 4
+                     ->  Parallel Index Only Scan using tenk1_unique1 on public.tenk1 b
                            Output: b.unique1
-                           Workers Planned: 4
-                           ->  Parallel Index Only Scan using tenk1_unique1 on public.tenk1 b
-                                 Output: b.unique1
-(18 rows)
+         ->  Hash
+               Output: a.unique1, a.two
+               ->  Gather
+                     Output: a.unique1, a.two
+                     Workers Planned: 4
+                     ->  Parallel Seq Scan on public.tenk1 a
+                           Output: a.unique1, a.two
+(19 rows)
 
 -- LIMIT/OFFSET within sub-selects can't be pushed to workers.
 explain (costs off)
@@ -775,21 +775,21 @@ explain (costs off)
 
 -- to increase the parallel query test coverage
 SAVEPOINT settings;
-SET LOCAL force_parallel_mode = 1;
+SET LOCAL debug_parallel_query = 1;
 EXPLAIN (analyze, timing off, summary off, costs off) SELECT * FROM tenk1;
-                         QUERY PLAN                          
--------------------------------------------------------------
- Gather (actual rows=10000 loops=1)
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Gather (actual rows=10000.00 loops=1)
    Workers Planned: 4
    Workers Launched: 4
-   ->  Parallel Seq Scan on tenk1 (actual rows=2000 loops=5)
+   ->  Parallel Seq Scan on tenk1 (actual rows=2000.00 loops=5)
 (4 rows)
 
 ROLLBACK TO SAVEPOINT settings;
 -- provoke error in worker
 -- (make the error message long enough to require multiple bufferloads)
 SAVEPOINT settings;
-SET LOCAL force_parallel_mode = 1;
+SET LOCAL debug_parallel_query = 1;
 -- YB: keep leader participation off so the error surfaces from a worker (YB may otherwise cost-pick a leader-participating parallel plan for this lookup)
 SET LOCAL parallel_leader_participation = off;
 select (stringu1 || repeat('abcd', 5000))::int2 from tenk1 where unique1 = 1;
@@ -825,34 +825,32 @@ UNION ALL
 SELECT unique1 FROM tenk1 WHERE fivethous =
 	(SELECT unique2 FROM tenk1 WHERE fivethous = 1 LIMIT 1)
 ORDER BY 1;
-                             QUERY PLAN                             
---------------------------------------------------------------------
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
  Sort
    Sort Key: tenk1_1.unique1
    ->  Append
          ->  Gather
                Workers Planned: 4
-               Params Evaluated: $1
-               InitPlan 1 (returns $1)
+               InitPlan expr_1
                  ->  Limit
                        ->  Gather
                              Workers Planned: 4
                              ->  Parallel Seq Scan on tenk1
                                    Storage Filter: (fivethous = 1)
                ->  Parallel Seq Scan on tenk1 tenk1_1
-                     Storage Filter: (fivethous = $1)
+                     Storage Filter: (fivethous = (InitPlan expr_1).col1)
          ->  Gather
                Workers Planned: 4
-               Params Evaluated: $3
-               InitPlan 2 (returns $3)
+               InitPlan expr_2
                  ->  Limit
                        ->  Gather
                              Workers Planned: 4
                              ->  Parallel Seq Scan on tenk1 tenk1_2
                                    Storage Filter: (fivethous = 1)
                ->  Parallel Seq Scan on tenk1 tenk1_3
-                     Storage Filter: (fivethous = $3)
-(25 rows)
+                     Storage Filter: (fivethous = (InitPlan expr_2).col1)
+(23 rows)
 
 -- test passing expanded-value representations to workers
 CREATE FUNCTION make_some_array(int,int) returns int[] as
@@ -892,11 +890,11 @@ SELECT 1 FROM tenk1_vw_sec
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Subquery Scan on tenk1_vw_sec
-   Filter: ((SubPlan 1) < 100)
+   Filter: ((SubPlan expr_1) < 100)
    ->  Gather
          Workers Planned: 4
          ->  Parallel Index Only Scan using tenk1_unique1 on tenk1
-   SubPlan 1
+   SubPlan expr_1
      ->  Finalize Aggregate
            ->  Seq Scan on int4_tbl
                  Storage Filter: (f1 < tenk1_vw_sec.unique1)
@@ -978,28 +976,28 @@ WHERE
             DUMMY
     )
 $$);
-                                   explain_filter                                   
-------------------------------------------------------------------------------------
- Nested Loop (actual rows=N loops=N)
-   Join Filter: ((table2.col_varchar_key)::text = (table3.col_varchar_nokey)::text)
+                                    explain_filter                                    
+--------------------------------------------------------------------------------------
+ Nested Loop (actual rows=N.N loops=N)
+   Join Filter: ((table3.col_varchar_nokey)::text = (table2.col_varchar_key)::text)
    Rows Removed by Join Filter: N
-   ->  Nested Loop Semi Join (actual rows=N loops=N)
+   ->  Nested Loop Semi Join (actual rows=N.N loops=N)
          Join Filter: ((table2.col_varchar_nokey)::text <> ('j'::text))
          Rows Removed by Join Filter: N
-         ->  Gather (actual rows=N loops=N)
+         ->  Gather (actual rows=N.N loops=N)
                Workers Planned: N
                Workers Launched: N
-               ->  Parallel Seq Scan on d table2 (actual rows=N loops=N)
-         ->  Gather (actual rows=N loops=N)
+               ->  Parallel Seq Scan on d table2 (actual rows=N.N loops=N)
+         ->  Gather (actual rows=N.N loops=N)
                Workers Planned: N
                Workers Launched: N
-               ->  Parallel Append (actual rows=N loops=N)
-                     ->  Parallel Seq Scan on dummy (actual rows=N loops=N)
-                     ->  Parallel Seq Scan on dummy dummy_1 (actual rows=N loops=N)
-   ->  Gather (actual rows=N loops=N)
+               ->  Parallel Append (actual rows=N.N loops=N)
+                     ->  Parallel Seq Scan on dummy (actual rows=N.N loops=N)
+                     ->  Parallel Seq Scan on dummy dummy_1 (actual rows=N.N loops=N)
+   ->  Gather (actual rows=N.N loops=N)
          Workers Planned: N
          Workers Launched: N
-         ->  Parallel Seq Scan on c table3 (actual rows=N loops=N)
+         ->  Parallel Seq Scan on c table3 (actual rows=N.N loops=N)
 (20 rows)
 
 drop table c;

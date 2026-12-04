@@ -106,6 +106,7 @@ DECLARE_bool(TEST_enable_pg_client_mock);
 DECLARE_bool(TEST_fail_batcher_rpc);
 DECLARE_bool(TEST_force_master_leader_resolution);
 DECLARE_bool(TEST_no_schedule_remove_intents);
+DECLARE_bool(TEST_pause_catalog_manager_bg_loop_end);
 DECLARE_bool(TEST_request_unknown_tables_during_perform);
 DECLARE_bool(TEST_skip_process_apply);
 DECLARE_bool(TEST_tablet_pause_apply_write_ops);
@@ -135,7 +136,6 @@ DECLARE_double(auto_compact_percent_obsolete);
 DECLARE_int32(TEST_inject_mvcc_delay_add_leader_pending_ms);
 DECLARE_int32(TEST_txn_participant_inject_latency_on_apply_update_txn_ms);
 DECLARE_int32(auto_compact_check_interval_sec);
-DECLARE_int32(catalog_manager_bg_task_wait_ms);
 DECLARE_int32(gzip_stream_compression_level);
 DECLARE_int32(heartbeat_interval_ms);
 DECLARE_int32(history_cutoff_propagation_interval_ms);
@@ -1206,7 +1206,7 @@ TEST_F_EX(PgMiniTest, SmallParallelScan, PgMiniTestSingleNode) {
 
   ASSERT_OK(conn.Execute("SET yb_parallel_range_rows to 10"));
   ASSERT_OK(conn.Execute("SET yb_enable_base_scans_cost_model to true"));
-  ASSERT_OK(conn.Execute("SET force_parallel_mode = TRUE"));
+  ASSERT_OK(conn.Execute("SET debug_parallel_query = TRUE"));
 
   LOG(INFO) << "Starting scan";
   auto res = ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT COUNT(*) FROM t"));
@@ -5162,11 +5162,17 @@ TEST_F(PgMiniTest, TabletMetadataStateColumn) {
   ASSERT_EQ(peers.size(), 1);
   auto deleted_tablet_id = peers[0]->tablet_id();
 
-  // CleanUpDeletedTables marks the table DELETED on one cycle and erases it from tablet_map_ on
-  // the next, so DELETED is observable for a single cycle only. Stretch the cycle so that window
-  // outlives DROP, whose PG-side commit work is slow under sanitizers.
-  const auto bg_task_wait_ms = FLAGS_catalog_manager_bg_task_wait_ms;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 5000 * kTimeMultiplier;
+  // The DeleteTablet callback marks the table DELETED and the next bg task cycle, which DROP
+  // wakes right away, erases it from tablet_map_. Park the bg loop so DELETED stays observable.
+  // TEST_PAUSE_IF_FLAG logs this only once the loop has parked.
+  StringWaiterLogSink bg_loop_parked(
+      "Pausing due to flag TEST_pause_catalog_manager_bg_loop_end");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = true;
+  // Unpause on any exit, as a paused bg loop would hang master shutdown.
+  auto unpause_bg_loop = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = false;
+  });
+  ASSERT_OK(bg_loop_parked.WaitFor(10s * kTimeMultiplier));
 
   ASSERT_OK(pg_conn.Execute("DROP TABLE delete_test"));
 
@@ -5179,8 +5185,8 @@ TEST_F(PgMiniTest, TabletMetadataStateColumn) {
       },
       30s * kTimeMultiplier, "Wait for DELETED tablet state after DROP TABLE"));
   LOG(INFO) << "DELETED state verified for tablet " << deleted_tablet_id;
-  // The REPLACED phase below needs the background task back at its normal cadence.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = bg_task_wait_ms;
+  // The REPLACED phase below needs the background task running.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_catalog_manager_bg_loop_end) = false;
 
   // ======== REPLACED via creation timeout ========
   // Set a very low creation timeout, shut down 2 of 3 tservers so new tablets can't

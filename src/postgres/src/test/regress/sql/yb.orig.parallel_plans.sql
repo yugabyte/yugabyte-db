@@ -259,6 +259,9 @@ SELECT 0 FROM t1m t;
 -- parallel_setup_cost, which #33413 calibrated against the division.
 --
 
+-- Keep the self-join on the primary key from being eliminated.
+SET enable_self_join_elimination = off;
+
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(160/2-1) AND 5000+(160/2);
@@ -312,6 +315,8 @@ ORDER BY k1 LIMIT 10;
 EXPLAIN (COSTS off, SUMMARY off)
 SELECT a.id, b.k2 FROM t1m a JOIN t1m b ON b.id = a.id
 WHERE a.k1 BETWEEN 5000-(330/2-1) AND 5000+(330/2);
+
+RESET enable_self_join_elimination;
 
 
 --
