@@ -592,7 +592,9 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
                         + Util.base36hash(nodePrefix1)
                     : nodePrefix1)),
             eq(newNamingStyle ? NODE_PREFIX : ns1),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(1))
         .helmInstall(
             eq(defaultUniverse.getUniverseUUID()),
@@ -609,7 +611,9 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
                         + Util.base36hash(nodePrefix2)
                     : nodePrefix2)),
             eq(newNamingStyle ? NODE_PREFIX : ns2),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(1))
         .helmInstall(
             eq(defaultUniverse.getUniverseUUID()),
@@ -626,7 +630,9 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
                         + Util.base36hash(nodePrefix3)
                     : nodePrefix3)),
             eq(newNamingStyle ? NODE_PREFIX : ns3),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
 
     String overrideFileRegex = "(.*)" + defaultUniverse.getUniverseUUID() + "(.*).yml";
     assertThat(expectedOverrideFile.getValue(), RegexMatcher.matchesRegex(overrideFileRegex));
@@ -724,7 +730,9 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
             eq(kubernetesProvider.getUuid()),
             eq(NODE_PREFIX),
             eq(ns),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull(),
+            eq(true));
 
     String overrideFileRegex = "(.*)" + defaultUniverse.getUniverseUUID() + "(.*).yml";
     assertThat(expectedOverrideFile.getValue(), RegexMatcher.matchesRegex(overrideFileRegex));
@@ -816,7 +824,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
 
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
     verify(mockKubernetesManager, times(0))
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     verify(mockKubernetesManager, times(1))
         .helmInstall(
             eq(defaultUniverse.getUniverseUUID()),

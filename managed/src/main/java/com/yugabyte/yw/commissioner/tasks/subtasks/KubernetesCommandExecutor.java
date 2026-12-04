@@ -450,35 +450,19 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case HELM_INSTALL:
         overridesFile = this.generateHelmOverride();
-        if (taskParams().waitForReady) {
-          kubernetesManagerFactory
-              .getManager()
-              .helmInstall(
-                  taskParams().getUniverseUUID(),
-                  taskParams().ybSoftwareVersion,
-                  config,
-                  taskParams().providerUUID,
-                  taskParams().helmReleaseName,
-                  taskParams().namespace,
-                  overridesFile);
-        } else {
-          log.info(
-              "Installing release {} without waiting for its pods to be Ready: the tserver"
-                  + " readiness probe needs the placement, which is written later",
-              taskParams().helmReleaseName);
-          kubernetesManagerFactory
-              .getManager()
-              .helmInstall(
-                  taskParams().getUniverseUUID(),
-                  taskParams().ybSoftwareVersion,
-                  config,
-                  taskParams().providerUUID,
-                  taskParams().helmReleaseName,
-                  taskParams().namespace,
-                  overridesFile,
-                  null /* postRendererPath */,
-                  false /* waitForReady */);
-        }
+        logSkippedReadyWait();
+        kubernetesManagerFactory
+            .getManager()
+            .helmInstall(
+                taskParams().getUniverseUUID(),
+                taskParams().ybSoftwareVersion,
+                config,
+                taskParams().providerUUID,
+                taskParams().helmReleaseName,
+                taskParams().namespace,
+                overridesFile,
+                null /* postRendererPath */,
+                taskParams().waitForReady);
         break;
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
@@ -486,35 +470,19 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Only required for specific upgrade rollback task
         PgDataOwnershipPostRenderer.PostRenderer postRenderer =
             maybeCreatePgDataOwnershipPostRenderer(overridesFile);
+        logSkippedReadyWait();
         try {
-          if (taskParams().waitForReady) {
-            kubernetesManagerFactory
-                .getManager()
-                .helmUpgrade(
-                    taskParams().getUniverseUUID(),
-                    taskParams().ybSoftwareVersion,
-                    config,
-                    taskParams().helmReleaseName,
-                    taskParams().namespace,
-                    overridesFile,
-                    postRenderer != null ? postRenderer.getScriptPath() : null);
-          } else {
-            log.info(
-                "Upgrading release {} without waiting for its pods to be Ready: the tserver"
-                    + " readiness probe needs the placement, which is written later",
-                taskParams().helmReleaseName);
-            kubernetesManagerFactory
-                .getManager()
-                .helmUpgrade(
-                    taskParams().getUniverseUUID(),
-                    taskParams().ybSoftwareVersion,
-                    config,
-                    taskParams().helmReleaseName,
-                    taskParams().namespace,
-                    overridesFile,
-                    postRenderer != null ? postRenderer.getScriptPath() : null,
-                    false /* waitForReady */);
-          }
+          kubernetesManagerFactory
+              .getManager()
+              .helmUpgrade(
+                  taskParams().getUniverseUUID(),
+                  taskParams().ybSoftwareVersion,
+                  config,
+                  taskParams().helmReleaseName,
+                  taskParams().namespace,
+                  overridesFile,
+                  postRenderer != null ? postRenderer.getScriptPath() : null,
+                  taskParams().waitForReady);
         } finally {
           if (postRenderer != null) {
             postRenderer.cleanup();
@@ -2255,6 +2223,15 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     Map<String, Object> certs =
         certificates instanceof Map ? (Map<String, Object>) certificates : Map.of();
     CertificateHelper.verifyFipsCertManagerKey(certs.get("algorithm"), certs.get("keySize"));
+  }
+
+  private void logSkippedReadyWait() {
+    if (!taskParams().waitForReady) {
+      log.info(
+          "Running helm for release {} without waiting for its pods to be Ready: the tserver"
+              + " readiness probe needs the placement, which is written later",
+          taskParams().helmReleaseName);
+    }
   }
 
   private Map<String, Object> buildMergedHelmValues(String overridesFile) {
