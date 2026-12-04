@@ -12,7 +12,7 @@ properties:
     items:
       $ref: "./ResizeUpdateOption.yaml"
   has_resize_changes:
-    description: Whether the requested payload has resize changes.
+    description: Whether the requested payload has resize changes. Kubernetes resource spec updates are not counted here.
     type: boolean
     default: false
   resize_restrictions:
