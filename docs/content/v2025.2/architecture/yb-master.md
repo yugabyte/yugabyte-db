@@ -16,7 +16,7 @@ The YB-Master service keeps the system metadata and records, such as tables and 
 
 The YB-Master service is also responsible for coordinating background operations, such as cluster balancing or initiating replication of under-replicated data, as well as performing a variety of administrative operations such as creating, altering, and dropping tables.
 
-The YB-Master is [highly available](#high-availability), as it forms a Raft group with its peers, and it is not in the critical path of I/O against user tables.
+The YB-Master is [highly available](#high-availability), as it forms a Raft group with its peers.
 
 ![master_overview](/images/architecture/master_overview.png)
 
@@ -72,6 +72,10 @@ However, the YB-Master carefully throttles (limits) the rate of re-replication t
 
 ## High availability
 
-The YB-Master is not in the critical path of normal I/O operations. However, each YB-TServer must hold a [YSQL operation lease](../../reference/configuration/yb-master/#master-ysql-operation-lease-ttl-ms) from the YB-Master leader to host YSQL sessions. If a YB-TServer can't renew its lease from a YB-Master leader for longer than the lease TTL minus the [client buffer](../../reference/configuration/yb-master/#ysql-operation-lease-ttl-client-buffer-ms) (about 5 minutes by default), the YB-TServer terminates its PostgreSQL backends and stops accepting new YSQL connections until it obtains a new lease. The YB-Master is a part of a Raft group with the peers running on different nodes. The number of peers is decided by the [replication factor](../key-concepts/#replication-factor-rf) of the [universe](../key-concepts/#universe). One of these peers is the active master and the others are active standbys. If the active master (the YB-Master leader) fails, these peers detect the leader failure and re-elect a new YB-Master leader which becomes the active master in seconds of the failure.
+The YB-Master is part of a Raft group with its peers running on different nodes, one in each [fault domain](../key-concepts/#fault-tolerance) (node, zone, or region). The number of peers is determined by the [replication factor](../key-concepts/#replication-factor-rf) of the [universe](../key-concepts/#universe). One peer is the active master and the others are active standbys.
 
-Because a new leader is normally elected well within the lease period, a YB-Master leader failover doesn't by itself end YSQL sessions.
+If the active master (the YB-Master leader) fails, the remaining peers detect the leader failure and elect a new YB-Master leader, which becomes the active master within seconds. The universe keeps serving. A replication factor of 3 tolerates one YB-Master failure, and a replication factor of 5 tolerates two.
+
+The universe stops serving when a majority of YB-Masters are down or isolated from one another: two of three when the replication factor is 3, or three of five when it is 5.
+
+For more information, see [Synchronous replication](../docdb-replication/replication/).
