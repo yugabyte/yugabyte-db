@@ -947,6 +947,23 @@ void TSLocalLockManager::TrackDeadlineForGlobalAcquire(
   impl_->TrackDeadlineForGlobalAcquire(txn_id, subtxn_id, apply_after_ht);
 }
 
+HybridTime DeadlineToHybridTime(HybridTime now, CoarseTimePoint deadline) {
+  if (deadline == CoarseTimePoint::max()) {
+    return HybridTime::kMax;
+  }
+  return now.AddMicroseconds(ToMicroseconds(deadline - CoarseMonoClock::Now()));
+}
+
+std::optional<HybridTime> TSLocalLockManager::MaxAcquireDeadlineHtForTxn(
+    const TransactionId& txn_id) {
+  auto deadline = impl_->MaxDeadlineForTxn(txn_id, std::nullopt /* subtxn_id */);
+  // Unset for no deadline, so that the master uses its fallback.
+  if (!deadline || *deadline == CoarseTimePoint::max()) {
+    return std::nullopt;
+  }
+  return DeadlineToHybridTime(clock()->Now(), *deadline);
+}
+
 void TSLocalLockManager::ScheduleReleaseForLostMessages(
     yb::client::YBClient& client, std::weak_ptr<TSLocalLockManager> lock_manager_weak,
     const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id,
@@ -971,6 +988,12 @@ void ReleaseWithRetriesGlobal(
     return;
   }
 
+  // Read before ScheduleReleaseForLostMessages, which drops the tracked deadlines of a release-all.
+  if (!subtxn_id && release_req->object_locks().empty()) {
+    if (auto max_deadline_ht = ptr->MaxAcquireDeadlineHtForTxn(txn_id)) {
+      release_req->set_max_acquire_deadline_ht(max_deadline_ht->ToUint64());
+    }
+  }
   ptr->ScheduleReleaseForLostMessages(client, lock_manager_weak, txn_id, subtxn_id, release_req);
 
   std::optional<StdStatusCallback> opt_cb;
