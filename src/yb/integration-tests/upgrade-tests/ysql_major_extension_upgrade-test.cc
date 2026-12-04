@@ -536,6 +536,32 @@ TEST_F(YsqlMajorExtensionUpgradeTest, Upgrade) {
       PlPgsql(), YbYcqlUtils()});
 }
 
+// A single pg_upgrade --check reports every incompatible extension.
+TEST_F(YsqlMajorExtensionUpgradeTest, IncompatibleExtensions) {
+  ASSERT_OK(ExecuteStatement("CREATE EXTENSION pgrowlocks"));
+  ASSERT_OK(ExecuteStatement("CREATE EXTENSION pgstattuple"));
+  ASSERT_OK(ValidateUpgradeCompatibilityFailure(std::vector<std::string>{
+      "In database: yugabyte",
+      "  pgrowlocks",
+      "  pgstattuple",
+      "Your installation contains extensions that are not compatible",
+      "with YSQL major version upgrade. Please uninstall the extensions",
+      "using DROP EXTENSION, and reinstall them after the upgrade. A list of",
+      "extensions with problems is printed above and in the file:",
+  }));
+  ASSERT_OK(ExecuteStatements({
+      "DROP EXTENSION pgrowlocks",
+      "DROP EXTENSION pgstattuple",
+  }));
+  ASSERT_OK(UpgradeClusterToCurrentVersion());
+  // These two can no longer be created.
+  for (const auto* extension : {"pgrowlocks", "pgstattuple"}) {
+    ASSERT_NOK_STR_CONTAINS(
+        ExecuteStatement(Format("CREATE EXTENSION $0", extension)),
+        Format("extension \"$0\" is not available", extension));
+  }
+}
+
 // YugabyteDB releases based on PG19 or later do not include pg_stat_monitor, so the upgrade check
 // refuses the upgrade while the old cluster still uses it: installed in a database, or named in
 // shared_preload_libraries or session_preload_libraries, in the server configuration or in a role

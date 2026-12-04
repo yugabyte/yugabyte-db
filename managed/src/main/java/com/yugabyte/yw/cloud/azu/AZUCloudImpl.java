@@ -11,9 +11,11 @@ import com.azure.core.management.SubResource;
 import com.azure.identity.ClientSecretCredentialBuilder;
 import com.azure.identity.DefaultAzureCredentialBuilder;
 import com.azure.resourcemanager.compute.fluent.models.DiskInner;
+import com.azure.resourcemanager.compute.fluent.models.ResourceSkuInner;
 import com.azure.resourcemanager.compute.fluent.models.VirtualMachineInner;
 import com.azure.resourcemanager.compute.models.DataDisk;
 import com.azure.resourcemanager.compute.models.NetworkInterfaceReference;
+import com.azure.resourcemanager.compute.models.ResourceSkuCapabilities;
 import com.azure.resourcemanager.network.fluent.models.BackendAddressPoolInner;
 import com.azure.resourcemanager.network.fluent.models.FrontendIpConfigurationInner;
 import com.azure.resourcemanager.network.fluent.models.LoadBalancerInner;
@@ -36,6 +38,7 @@ import com.yugabyte.yw.common.CloudUtil.Protocol;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
@@ -65,6 +68,8 @@ import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
 public class AZUCloudImpl implements CloudAPI {
+
+  private static final String VIRTUAL_MACHINES_RESOURCE_TYPE = "virtualMachines";
 
   /**
    * Find the instance types offered in availabilityZones.
@@ -603,6 +608,69 @@ public class AZUCloudImpl implements CloudAPI {
       }
     }
     return new AZUResourceGroupApiClient(cloudInfo);
+  }
+
+  /**
+   * Returns the baseline disk limits of the given VM sizes, read from the Resource SKU capabilities
+   * UncachedDiskBytesPerSecond and UncachedDiskIOPS in the region. Sizes the region does not offer,
+   * or that have neither capability, are left out.
+   */
+  public Map<String, BaselineDiskLimit> getInstanceTypeDiskLimits(
+      Provider provider, String regionCode, Set<String> instanceTypes) {
+    if (CollectionUtils.isEmpty(instanceTypes)) {
+      return new HashMap<>();
+    }
+    Iterable<ResourceSkuInner> skus =
+        getApiClient(provider, regionCode).listResourceSkus(regionCode);
+    Map<String, BaselineDiskLimit> limits = new HashMap<>();
+    for (ResourceSkuInner sku : skus) {
+      if (!VIRTUAL_MACHINES_RESOURCE_TYPE.equalsIgnoreCase(sku.resourceType())
+          || !instanceTypes.contains(sku.name())
+          || sku.capabilities() == null) {
+        continue;
+      }
+      Long bytesPerSecond = null;
+      Integer iops = null;
+      for (ResourceSkuCapabilities capability : sku.capabilities()) {
+        if ("UncachedDiskBytesPerSecond".equals(capability.name())) {
+          bytesPerSecond = parseLong(capability.value());
+        } else if ("UncachedDiskIOPS".equals(capability.name())) {
+          Long value = parseLong(capability.value());
+          iops = value == null ? null : value.intValue();
+        }
+      }
+      BaselineDiskLimit limit = toBaselineDiskLimit(bytesPerSecond, iops);
+      if (limit != null) {
+        limits.put(sku.name(), limit);
+      }
+    }
+    return limits;
+  }
+
+  /**
+   * Converts the Azure uncached disk capabilities to a baseline limit. A missing or non-positive
+   * value stays null. Returns null when both are null.
+   */
+  static BaselineDiskLimit toBaselineDiskLimit(Long bytesPerSecond, Integer iops) {
+    BaselineDiskLimit limit = new BaselineDiskLimit();
+    if (bytesPerSecond != null && bytesPerSecond > 0) {
+      limit.throughputMBps = bytesPerSecond / 1_000_000.0;
+    }
+    if (iops != null && iops > 0) {
+      limit.iops = iops;
+    }
+    return limit.throughputMBps == null && limit.iops == null ? null : limit;
+  }
+
+  private static Long parseLong(String value) {
+    if (StringUtils.isBlank(value)) {
+      return null;
+    }
+    try {
+      return Long.parseLong(value.trim());
+    } catch (NumberFormatException e) {
+      return null;
+    }
   }
 
   // Managed load balancer methods

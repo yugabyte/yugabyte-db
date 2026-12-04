@@ -21,9 +21,12 @@ of them overridden, or --num_vectors_to_insert given, hnsw_tool computes the gro
 --ground_truth_path is given. For a dataset without ground truth, hnsw_tool computes it, and the
 script keeps it in the dataset's cache directory for later runs. --subset runs on the first base
 vectors of a dataset, and the script keeps the ground truth of each subset size the same way. For a
-subset of an .fbin base file that is not in the cache, only those vectors are downloaded. The output
-of hnsw_tool is also written to a log file in --run_log_dir, whose header gives the commands, the
-checkout revision and the modification time of hnsw_tool.
+subset of an .fbin base file that is not in the cache, only those vectors are downloaded. sift1b
+comes with the ground truth of some subset sizes, which hnsw_tool then does not compute. Its gzipped
+base file is downloaded whole, also for --subset, and decompressed into the cache, which takes
+230 GB until the 98 GB archive is deleted. The output of hnsw_tool is also written to a log file in
+--run_log_dir, whose header gives the commands, the checkout revision and the modification time of
+hnsw_tool.
 
 Examples:
   bin/vi_benchmark.py --list_datasets
@@ -52,7 +55,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import BinaryIO, Dict, Iterable, List, NoReturn, Optional, Set, Tuple
 
 
@@ -84,11 +87,20 @@ class Dataset:
     # A .tar.gz archive with the files above, or else the URL of their directory.
     archive_url: Optional[str] = None
     files_url: Optional[str] = None
-    # Where the ground truth file is when it is not with the other files.
+    # Whether the files in files_url are gzipped, with a .gz suffix.
+    gzipped: bool = False
+    # Where the ground truth file is when it is not with the other files, or a .tar.gz archive
+    # with it and the subset ground truth files.
     ground_truth_url: Optional[str] = None
+    # The ground truth files of the first N base vectors by N.
+    subset_ground_truth: Dict[int, str] = field(default_factory=dict)
 
     def files(self) -> List[str]:
         return [name for name in (self.base_file, self.query_file, self.ground_truth_file) if name]
+
+    def ground_truth_files(self) -> List[str]:
+        return [name for name in (self.ground_truth_file, *self.subset_ground_truth.values())
+                if name]
 
 
 def texmex(name: str, num_vectors: int, dimensions: int, num_queries: int) -> Dataset:
@@ -131,10 +143,28 @@ def big_ann(directory: str, size: str, dimensions: int, num_queries: int,
         distance_kind=distance_kind)
 
 
+def bigann() -> Dataset:
+    url = 'ftp://ftp.irisa.fr/local/texmex/corpus/'
+    return Dataset(
+        files_url=url,
+        gzipped=True,
+        base_file='bigann_base.bvecs',
+        query_file='bigann_query.bvecs',
+        num_vectors=10**9,
+        dimensions=128,
+        num_queries=10_000,
+        source='TEXMEX (Inria) BIGANN',
+        ground_truth_file='idx_1000M.ivecs',
+        ground_truth_url=f'{url}bigann_gnd.tar.gz',
+        subset_ground_truth={n * 10**6: f'idx_{n}M.ivecs'
+                             for n in (1, 2, 5, 10, 20, 50, 100, 200, 500)})
+
+
 DATASETS = {
     'siftsmall': texmex('siftsmall', 10_000, 128, 100),
     'sift': texmex('sift', 1_000_000, 128, 10_000),
     'gist': texmex('gist', 1_000_000, 960, 1_000),
+    'sift1b': bigann(),
     'deep10m': big_ann('DEEP', '10M', 96, 10_000, 'kL2Squared'),
     't2i10m': big_ann('T2I', '10M', 200, 100_000, 'kInnerProduct'),
     'deep1b': big_ann('DEEP', '1B', 96, 10_000, 'kL2Squared'),
@@ -153,13 +183,20 @@ def fbin_size(num_vectors: int, dimensions: int) -> int:
     return bin_size(num_vectors, dimensions, BIN_ITEM_SIZES['.fbin'])
 
 
+def vectors_file_size(name: str, num_vectors: int, dimensions: int) -> int:
+    if name.endswith('.fvecs'):
+        # Each vector is its number of dimensions as int32, then that many float32 coordinates.
+        return num_vectors * (4 + 4 * dimensions)
+    if name.endswith('.bvecs'):
+        # Each vector is its number of dimensions as int32, then that many uint8 coordinates.
+        return num_vectors * (4 + dimensions)
+    if name.endswith('.fbin'):
+        return fbin_size(num_vectors, dimensions)
+    raise ValueError(f'Unknown format of {name}')
+
+
 def base_file_size(dataset: Dataset) -> int:
-    if dataset.base_file.endswith('.fvecs'):
-        # .fvecs prefixes each vector with its dimensions as int32.
-        return dataset.num_vectors * 4 * (1 + dataset.dimensions)
-    if dataset.base_file.endswith('.fbin'):
-        return fbin_size(dataset.num_vectors, dataset.dimensions)
-    raise ValueError(f'Unknown format of {dataset.base_file}')
+    return vectors_file_size(dataset.base_file, dataset.num_vectors, dataset.dimensions)
 
 
 def format_size(size: int) -> str:
@@ -441,27 +478,64 @@ def extract(archive: str, dataset_dir: str, names: List[str]) -> None:
         os.replace(part, os.path.join(dataset_dir, name))
 
 
+def gunzip(archive: str, path: str, size: int) -> None:
+    print(f'Decompressing {archive}', flush=True)
+    partial = path + '.part'
+    progress = Progress(0, size)
+    try:
+        with gzip.open(archive) as stream, open(partial, 'wb') as output:
+            while chunk := stream.read(CHUNK_SIZE):
+                output.write(chunk)
+                progress.add(len(chunk))
+    except (EOFError, zlib.error, gzip.BadGzipFile) as e:
+        os.remove(partial)
+        os.remove(archive)
+        sys.exit(f'Failed to read {archive}, deleted it, rerun to download it again: {e}')
+    except OSError as e:
+        # Most likely a full disk: the archive and the decompressed file are both there.
+        if os.path.exists(partial):
+            os.remove(partial)
+        sys.exit(f'Failed to decompress {archive} to {path}, which takes {format_size(size)}: '
+                 f'{e}; kept the archive, rerun to decompress it')
+    os.rename(partial, path)
+
+
+def download_archive(url: str, dataset_dir: str, names: List[str]) -> None:
+    # All missing files are extracted, so a run with other arguments does not download again.
+    missing = [name for name in names if not os.path.exists(os.path.join(dataset_dir, name))]
+    archive = os.path.join(dataset_dir, os.path.basename(url))
+    if not os.path.exists(archive):
+        download(url, archive)
+    extract(archive, dataset_dir, missing)
+    os.remove(archive)
+
+
 def prepare(dataset: Dataset, dataset_dir: str, needed: List[str]) -> None:
     if all(os.path.exists(os.path.join(dataset_dir, name)) for name in needed):
         return
     os.makedirs(dataset_dir, exist_ok=True)
-    if dataset.archive_url is None:
-        for name in needed:
-            path = os.path.join(dataset_dir, name)
-            if not os.path.exists(path):
-                url = dataset.files_url + name
-                if name == dataset.ground_truth_file and dataset.ground_truth_url:
-                    url = dataset.ground_truth_url
-                download(url, path)
+    if dataset.archive_url is not None:
+        download_archive(dataset.archive_url, dataset_dir, dataset.files())
         return
-    # All missing files are extracted, so a run with other arguments does not download again.
-    missing = [name for name in dataset.files()
-               if not os.path.exists(os.path.join(dataset_dir, name))]
-    archive = os.path.join(dataset_dir, os.path.basename(dataset.archive_url))
-    if not os.path.exists(archive):
-        download(dataset.archive_url, archive)
-    extract(archive, dataset_dir, missing)
-    os.remove(archive)
+    for name in needed:
+        path = os.path.join(dataset_dir, name)
+        if os.path.exists(path):
+            continue
+        if name in dataset.ground_truth_files() and dataset.ground_truth_url:
+            if dataset.ground_truth_url.endswith('.tar.gz'):
+                download_archive(dataset.ground_truth_url, dataset_dir,
+                                 dataset.ground_truth_files())
+            else:
+                download(dataset.ground_truth_url, path)
+        elif dataset.gzipped:
+            archive = path + '.gz'
+            if not os.path.exists(archive):
+                download(dataset.files_url + name + '.gz', archive)
+            num_vectors = dataset.num_vectors if name == dataset.base_file else dataset.num_queries
+            gunzip(archive, path, vectors_file_size(name, num_vectors, dataset.dimensions))
+            os.remove(archive)
+        else:
+            download(dataset.files_url + name, path)
 
 
 def git_revision() -> str:
@@ -599,9 +673,9 @@ def main() -> int:
         '--build_vecs_path': base_file,
         '--query_vecs_path': dataset.query_file,
     }
-    # The dataset's ground truth is for all its base vectors.
-    if dataset.ground_truth_file and not subset:
-        dataset_files['--ground_truth_path'] = dataset.ground_truth_file
+    ground_truth = dataset.subset_ground_truth.get(subset) if subset else dataset.ground_truth_file
+    if ground_truth:
+        dataset_files['--ground_truth_path'] = ground_truth
     dataset_args = {option: os.path.join(dataset_dir, name)
                     for option, name in dataset_files.items()}
     dataset_args['--distance_kind'] = dataset.distance_kind

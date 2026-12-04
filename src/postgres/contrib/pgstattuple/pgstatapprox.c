@@ -25,6 +25,9 @@
 #include "storage/procarray.h"
 #include "storage/read_stream.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 PG_FUNCTION_INFO_V1(pgstattuple_approx);
 PG_FUNCTION_INFO_V1(pgstattuple_approx_v1_5);
 
@@ -345,6 +348,9 @@ pgstattuple_approx_internal(Oid relid, FunctionCallInfo fcinfo)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot access temporary tables of other sessions")));
+
+	/* YB: YB relations have no heap pages, visibility map, or free space map. */
+	YbRejectPageAccess(rel);
 
 	/*
 	 * We support only relation kinds with a visibility map and a free space
