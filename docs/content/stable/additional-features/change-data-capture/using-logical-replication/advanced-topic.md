@@ -152,7 +152,7 @@ Implicit publication is controlled by the following flags. Set them on both YB-M
 
 ### Periodic publication
 
-Periodic publication is the mechanism by which a logical replication stream learns of publication changes when [implicit publication](#implicit-publication) is disabled. The stream does not watch the catalog. Instead, on a fixed timer it re-reads the publication's table list, compares it with the list it is polling, and starts or stops polling the tables that differ. A change to the publication therefore takes effect only at the next refresh, not at the commit time of the `ALTER PUBLICATION`, and rows written to a newly added table before that refresh are not streamed. This behavior differs from PostgreSQL.
+Periodic publication refresh is the mechanism by which a logical replication stream learns of publication changes when [implicit publication refresh](#implicit-publication) is disabled. The stream does not watch the catalog. Instead, on a fixed timer it re-reads the publication's table list, compares it with the list it is polling, and starts or stops polling the tables that differ. A change to the publication therefore takes effect only at the next refresh, not at the commit time of the `ALTER PUBLICATION`, and rows written to a newly added table before that refresh are not streamed. This behavior differs from PostgreSQL.
 
 Periodic publication is used by every replication slot created while [ysql_yb_enable_implicit_dynamic_tables_logical_replication](../../../../reference/configuration/yb-tserver/#ysql-yb-enable-implicit-dynamic-tables-logical-replication) was `false`, or before an upgrade to v2026.1 was finalized. Setting the flag to `true` later does not change those slots.
 
