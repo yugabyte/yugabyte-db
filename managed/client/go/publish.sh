@@ -22,9 +22,8 @@ fi
 GEN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANAGED_DIR="$(cd "$GEN_DIR/../.." && pwd)"
 CLIENT_REPO="${1:-${PLATFORM_GO_CLIENT_DIR:-$HOME/code/platform-go-client}}"
-# The GitHub user that reviews each client PR. GitHub cannot request a review from the PR
-# author, so a PR opened by this user gets no review request.
-CLIENT_REVIEWER="${CLIENT_REVIEWER:-Deepti-yb}"
+# Optional GitHub user to request a review of the client PR from. Unset: no review request.
+CLIENT_REVIEWER="${CLIENT_REVIEWER:-}"
 
 die() {
   echo "ERROR: $*" >&2
@@ -332,10 +331,12 @@ BREAKS_TITLE+=" Go API changes that break callers (apidiff)"
 # GitHub refuses a review request from the PR author. Logins are case-insensitive. Look up the
 # author before the push, so a gh failure does not leave a pushed branch without a PR.
 lower() { tr '[:upper:]' '[:lower:]' <<< "$1"; }
-AUTHOR="$(gh api user -q .login)" || die "gh api user failed. Run gh auth login."
 REVIEWER_ARGS=()
-if [[ "$(lower "$AUTHOR")" != "$(lower "$CLIENT_REVIEWER")" ]]; then
-  REVIEWER_ARGS=(--reviewer "$CLIENT_REVIEWER")
+if [[ -n "$CLIENT_REVIEWER" ]]; then
+  AUTHOR="$(gh api user -q .login)" || die "gh api user failed. Run gh auth login."
+  if [[ "$(lower "$AUTHOR")" != "$(lower "$CLIENT_REVIEWER")" ]]; then
+    REVIEWER_ARGS=(--reviewer "$CLIENT_REVIEWER")
+  fi
 fi
 git push -q -u origin "$BRANCH"
 KEEP_BRANCH=true
