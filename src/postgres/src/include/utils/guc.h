@@ -528,4 +528,8 @@ extern void assign_xlog_sync_method(int new_sync_method, void *extra);
 extern bool check_recovery_prefetch(int *new_value, void **extra, GucSource source);
 extern void assign_recovery_prefetch(int new_value, void *extra);
 
+/* YB declarations */
+extern int	YbGetConfigFileIntValue(const char *name);
+extern GucSource YbGetConfigOptionSource(const char *name);
+
 #endif							/* GUC_H */
