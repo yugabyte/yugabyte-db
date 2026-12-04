@@ -102,7 +102,7 @@ Use this option for any of the following situations:
 
 With the on-premises provider, after creating VMs manually (that is, outside of YBA), you will add them to your on-premises provider's free pool of servers. Subsequently, when creating the universe, database nodes are taken from the on-premises provider's free pool of servers and added to the universe.
 
-Whether YugabyteDB Anywhere provisions the VM depends on the access you grant. Refer to [On-premises provisioning](./prepare/server-nodes-software/software-on-prem-legacy/).
+Whether YugabyteDB Anywhere provisions the VM depends on the access you grant. Refer to [On-premises provisioning](../prepare/server-nodes-software/software-on-prem-legacy/).
 
 ### Public cloud
 
