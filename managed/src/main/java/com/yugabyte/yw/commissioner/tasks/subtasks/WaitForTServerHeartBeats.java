@@ -81,6 +81,7 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
     boolean byAddress =
         confGetter.getConfForScope(universe, UniverseConfKeys.waitForTserversByAddress);
     int numTservers = missing.size();
+    int numEntries = -1;
     String lastError = null;
     int numTries = 1;
     long start = System.currentTimeMillis();
@@ -94,16 +95,18 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
                     .flatMap(server -> server.getRegisteredHosts().stream())
                     .collect(Collectors.toSet());
             missing.removeIf(name -> isRegistered(universe.getNode(name), registeredHosts));
-          } else if (response.getTabletServersCount() >= numTservers) {
-            missing.clear();
+          } else {
+            numEntries = response.getTabletServersCount();
+            if (numEntries >= numTservers) {
+              missing.clear();
+            }
           }
           if (missing.isEmpty()) {
             return;
           }
           log.info(
-              "Waiting for the tservers on {} to register with master leader; retrying after {}ms."
-                  + " Tried {} times.",
-              missing,
+              "Waiting for {}; retrying after {}ms. Tried {} times.",
+              describeWait(byAddress, missing, numTservers, numEntries),
               WAIT_EACH_ATTEMPT_MS,
               numTries);
         } catch (CancellationException e) {
@@ -115,8 +118,8 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
         if (System.currentTimeMillis() >= start + TIMEOUT_SERVER_WAIT_MS) {
           throw new RuntimeException(
               getName()
-                  + " timed out waiting for the tservers on "
-                  + missing
+                  + " timed out waiting for "
+                  + describeWait(byAddress, missing, numTservers, numEntries)
                   + (lastError == null ? "" : "; last error: " + lastError));
         }
         waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
@@ -127,6 +130,16 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
+  }
+
+  private static String describeWait(
+      boolean byAddress, Set<String> missing, int numTservers, int numEntries) {
+    if (byAddress) {
+      return "the tservers on " + missing + " to register with the master leader";
+    }
+    return String.format(
+        "%d tserver registry entries on the master leader (it has %s)",
+        numTservers, numEntries < 0 ? "not answered" : String.valueOf(numEntries));
   }
 
   // Matches from the node's side: a host maps to every node with that IP, not only the first.
