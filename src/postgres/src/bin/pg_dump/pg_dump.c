@@ -17313,15 +17313,16 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 	 * restore fails:
 	 * ERROR:  function pg_catalog.pg_stat_statements_reset(...) does not exist
 	 * D42796 avoided that by dropping the ACL, losing the operator's
-	 * privileges.  Write it against the function name alone instead, which
-	 * resolves to the new release's only pg_stat_statements_reset.
+	 * privileges.  pg_stat_statements 1.11 (PG17) added a fourth parameter, so
+	 * rewrite a PG15 source's signature to the PG19 one instead.  Match the
+	 * PG15 signature exactly, so that the ACL of any other pg_catalog function
+	 * named pg_stat_statements_reset keeps its own signature.
 	 *
-	 * pg_stat_statements_reset is the only member of a built-in extension whose
-	 * signature changes between PG11 and PG15: pg_stat_statements' other
-	 * members keep theirs, postgres_fdw only gains members, and plpgsql is not
-	 * dumped.  A pg_catalog function outside an extension hits the same restore
-	 * error, but yb_check_removed_renamed_catalog_acls() stops the upgrade and
-	 * prints fix commands for it, and that check skips extension members.
+	 * Other built-in extension members whose identity changes from PG15 to
+	 * PG19 are tracked in GH #40356.  A pg_catalog function outside an
+	 * extension hits the same restore error, but
+	 * yb_check_removed_renamed_catalog_acls() stops the upgrade and prints fix
+	 * commands for it, and that check skips extension members.
 	 *
 	 * This matches what the dump already does for every other ACL.  It does not
 	 * carry what the dump omits, such as an extension member's owner.
@@ -17333,9 +17334,9 @@ dumpACL(Archive *fout, DumpId objDumpId, DumpId altDumpId,
 	 */
 	if (IsYugabyteEnabled && dopt->binary_upgrade &&
 		nspname != NULL && strcmp(nspname, "pg_catalog") == 0 &&
-		strncmp(name, "\"pg_stat_statements_reset\"(",
-				strlen("\"pg_stat_statements_reset\"(")) == 0)
-		name = pnstrdup(name, strlen("\"pg_stat_statements_reset\""));
+		strcmp(name, "\"pg_stat_statements_reset\"(\"userid\" \"oid\", "
+			   "\"dbid\" \"oid\", \"queryid\" bigint)") == 0)
+		name = "\"pg_stat_statements_reset\"(oid, oid, bigint, boolean)";
 
 	/* --data-only skips ACLs *except* large object ACLs */
 	if (!dopt->dumpSchema && strcmp(type, "LARGE OBJECT") != 0)
