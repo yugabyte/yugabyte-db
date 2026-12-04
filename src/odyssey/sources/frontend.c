@@ -2961,7 +2961,11 @@ void od_frontend(void *arg)
 		return;
 	}
 
-	/* parse repl options */
+	/*
+	 * YB: Parse repl options once, into the client, as upstream Odyssey does
+	 * in od_frontend_startup. The router builds the route id from these
+	 * fields, and the control connections copy them.
+	 */
 	if (client->startup.replication.value_len != 0) {
 		if (strcmp(client->startup.replication.value, "database") ==
 		    0) {
