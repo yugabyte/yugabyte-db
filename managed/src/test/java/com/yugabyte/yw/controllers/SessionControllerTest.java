@@ -924,26 +924,6 @@ public class SessionControllerTest {
   }
 
   @Test
-  public void testRegisterCustomerInvalidCode()
-      throws InterruptedException, ExecutionException, TimeoutException {
-    startApp(true);
-    // The code ends up in node names and certificate labels (yb-<code>-<universe>).
-    for (String code : List.of("a#b", "a;b", "a_b", "a b", "-ab", "ab-", "a~1")) {
-      ObjectNode registerJson = Json.newObject();
-      registerJson.put("code", code);
-      registerJson.put("email", "foo2@bar.com");
-      registerJson.put("password", "pAssw_0rd");
-      registerJson.put("name", "Foo");
-
-      Result result =
-          routeWithYWErrHandler(app, fakeRequest("POST", "/api/register").bodyJson(registerJson));
-
-      assertBadRequest(result, "Invalid customer code '" + code + "'");
-    }
-    assertEquals(0, Customer.find.query().findCount());
-  }
-
-  @Test
   public void testRegisterMultiCustomer()
       throws InterruptedException, ExecutionException, TimeoutException {
     startApp(true);

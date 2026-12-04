@@ -6691,13 +6691,11 @@ components:
       - password
       properties:
         code:
-          description: Customer code. Letters, digits and '-', starting and ending
-            with a letter or digit.
+          description: Customer code
           type: string
           example: admin
           maxLength: 15
           minLength: 1
-          pattern: ^[a-zA-Z0-9]([-a-zA-Z0-9]*[a-zA-Z0-9])?$
         name:
           description: Customer name
           type: string

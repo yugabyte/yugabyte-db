@@ -2,16 +2,12 @@
 
 package com.yugabyte.yw.controllers.handlers;
 
-import static play.mvc.Http.Status.BAD_REQUEST;
-
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import com.google.inject.Provider;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
-import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
-import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.alerts.AlertConfigurationService;
 import com.yugabyte.yw.common.alerts.AlertDestinationService;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -139,16 +135,6 @@ public class CustomerRegistrationHandler {
    */
   @Transactional
   public Users register(String code, String name, String email, String password, Users.Role role) {
-    // The code is part of the node prefix (yb-<code>-<universe>), which names nodes and
-    // certificate labels, so it follows the same rule as universe names.
-    if (code == null || !Util.isValidUniverseNameFormat(code)) {
-      throw new PlatformServiceException(
-          BAD_REQUEST,
-          String.format(
-              "Invalid customer code '%s'. It must start and end with a letter or digit, and"
-                  + " contain only letters, digits and '-'.",
-              code));
-    }
     Customer cust = Customer.create(code, name);
     passwordPolicyService.checkPasswordPolicy(cust.getUuid(), password);
 
