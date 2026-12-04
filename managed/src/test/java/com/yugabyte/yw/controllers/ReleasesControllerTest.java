@@ -367,6 +367,23 @@ public class ReleasesControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testUpdateReleaseRejectsInvalidState() {
+    Release r1 = Release.create("2.21.0.1", "STS");
+    r1.addArtifact(
+        ReleaseArtifact.create(
+            "sha256", ReleaseArtifact.Platform.LINUX, Architecture.x86_64, "url"));
+    assertTrue(r1.getUniverses().isEmpty());
+    String url = releaseUrl(r1);
+    for (String state : new String[] {"INCOMPLETE", "foo"}) {
+      ObjectNode jsonBody = Json.newObject();
+      jsonBody.put("state", state);
+      Result result = assertPlatformException(() -> doPutRequest(url, jsonBody));
+      assertBadRequest(result, "Invalid release state: " + state);
+      assertEquals(Release.ReleaseState.ACTIVE, Release.get(r1.getReleaseUUID()).getState());
+    }
+  }
+
+  @Test
   public void testDisabledInUseReleaseRejectsDelete() {
     Release r1 = createInUseRelease();
     r1.saveState(Release.ReleaseState.DISABLED);
