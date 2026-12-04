@@ -10,6 +10,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
@@ -888,28 +889,38 @@ public class UniverseApiControllerTest extends UniverseTestBase {
         InstanceType.upsert(
             providerUuid, newInstanceType, 10, 5.5, new InstanceType.InstanceTypeDetails());
     ClusterNodeSpec nodeSpec = universeResp.getSpec().getClusters().get(0).getNodeSpec();
-    nodeSpec.getStorageSpec().volumeSize(500000);
 
     CheckResizeOptionsSpec spec =
         new CheckResizeOptionsSpec().nodeSpec(nodeSpec).clusterUuid(clusterSpec.getUuid());
 
     CheckResizeOptionsResp checkResizeOptionsResp =
         api.checkResizeOptions(customer.getUuid(), uUUID, spec);
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(false));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(empty()));
+
+    nodeSpec.getStorageSpec().volumeSize(500000);
+    checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.SMART_RESIZE_NON_RESTART, ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(empty()));
 
     nodeSpec.instanceType(newInstanceType);
     checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE, ResizeUpdateOption.SMART_RESIZE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(empty()));
 
     nodeSpec.getStorageSpec().numVolumes(100);
     checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
+    assertThat(checkResizeOptionsResp.getResizeRestrictions(), is(not(empty())));
   }
 
   @Test
@@ -939,6 +950,7 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
   }
 
   @Test
@@ -966,12 +978,14 @@ public class UniverseApiControllerTest extends UniverseTestBase {
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.SMART_RESIZE_NON_RESTART, ResizeUpdateOption.FULL_MOVE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
 
     providerNodesSpec.getNodesSpec().getTserverSpecification().instanceType(newInstanceType);
     checkResizeOptionsResp = api.checkResizeOptions(customer.getUuid(), uUUID, spec);
     assertThat(
         new HashSet<>(checkResizeOptionsResp.getOptions()),
         is(Set.of(ResizeUpdateOption.FULL_MOVE, ResizeUpdateOption.SMART_RESIZE)));
+    assertThat(checkResizeOptionsResp.getHasResizeChanges(), is(true));
   }
 
   @Test
