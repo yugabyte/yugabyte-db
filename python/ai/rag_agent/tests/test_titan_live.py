@@ -1,7 +1,7 @@
 """Titan itself agrees with the embed token budget (MEKO-1392). Calls Bedrock.
 
 Skipped unless TITAN_LIVE_REGION is set; the AWS credentials are boto3's usual
-ones. About 50 calls to Titan Text Embeddings, a fraction of a cent:
+ones. About 60 calls to Titan Text Embeddings, a fraction of a cent:
 
     TITAN_LIVE_REGION=us-east-1 pytest tests/test_titan_live.py
 
@@ -66,6 +66,7 @@ def test_the_saved_counts_still_hold(titan_tokens, name):
 @pytest.mark.parametrize("name", [
     "hu_legal", "en_meeting_notes", "en_table_as_prose",
     "csv_numeric", "zh_prose", "ja_prose", "en_prose",
+    "el_prose", "th_prose", "hi_prose", "ko_prose",
 ])
 def test_titan_accepts_every_part_and_the_estimate_holds(titan_tokens, name):
     # One heading-scoped chunk of 40,000 characters: over the old

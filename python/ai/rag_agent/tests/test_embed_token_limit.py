@@ -152,6 +152,14 @@ class TestEstimate:
     def test_numerals_and_cjk_marks_cost_one_token(self, ch):
         assert estimate_tokens(ch * 10) == 10
 
+    @pytest.mark.parametrize("ch", ["\u093e", "\u094d", "\u0e31", "\u0e48", "\u0301"])
+    def test_a_combining_mark_costs_what_a_letter_does(self, ch):
+        # Hindi vowel sign and virama, Thai vowel and tone marks, an accent.
+        assert estimate_tokens(ch) == estimate_tokens("a")
+
+    def test_a_hangul_syllable_costs_less_than_a_chinese_character(self):
+        assert estimate_tokens("한국어") == pytest.approx(2.1)
+
 
 class TestSplitEmbedText:
 
