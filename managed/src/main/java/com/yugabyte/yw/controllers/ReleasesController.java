@@ -126,7 +126,10 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Create);
+            request,
+            Audit.TargetType.Release,
+            release.getReleaseUUID().toString(),
+            Audit.ActionType.Create);
     return new YBPCreateSuccess(release.getReleaseUUID()).asResult();
   }
 
@@ -386,7 +389,7 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Update);
+            request, Audit.TargetType.Release, releaseUUID.toString(), Audit.ActionType.Update);
     return YBPSuccess.empty();
   }
 
