@@ -126,7 +126,10 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Create);
+            request,
+            Audit.TargetType.Release,
+            release.getReleaseUUID().toString(),
+            Audit.ActionType.Create);
     return new YBPCreateSuccess(release.getReleaseUUID()).asResult();
   }
 
@@ -295,16 +298,18 @@ public class ReleasesController extends AuthenticatedController {
         log.debug("updating release notes to {}", reqRelease.release_notes);
         release.saveReleaseNotes(reqRelease.release_notes);
       }
-      if (reqRelease.state != null
-          && !release.getState().equals(Release.ReleaseState.valueOf(reqRelease.state))) {
-        Release.ReleaseState newState = Release.ReleaseState.valueOf(reqRelease.state);
-        if (!isActiveDisabledToggle(release.getState(), newState)
-            && !release.getUniverses().isEmpty()) {
+      if (reqRelease.state != null) {
+        Release.ReleaseState newState;
+        try {
+          newState = Release.ReleaseState.valueOf(reqRelease.state);
+        } catch (IllegalArgumentException e) {
           throw new PlatformServiceException(
-              BAD_REQUEST, "cannot change state of in-use release " + releaseUUID);
+              BAD_REQUEST, "Invalid release state: " + reqRelease.state);
         }
-        log.info("updating release state to {}", reqRelease.state);
-        release.saveState(newState);
+        if (!release.getState().equals(newState)) {
+          log.info("updating release state to {}", reqRelease.state);
+          release.updateState(newState);
+        }
       }
 
       // Now, check if any artifacts have changed, and update them as needed
@@ -388,16 +393,8 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Update);
+            request, Audit.TargetType.Release, releaseUUID.toString(), Audit.ActionType.Update);
     return YBPSuccess.empty();
-  }
-
-  // Universes on a disabled release keep running and can still be upgraded off it, so disabling
-  // only blocks new selections of the version and is safe while the release is in use.
-  private static boolean isActiveDisabledToggle(
-      Release.ReleaseState from, Release.ReleaseState to) {
-    return (from == Release.ReleaseState.ACTIVE && to == Release.ReleaseState.DISABLED)
-        || (from == Release.ReleaseState.DISABLED && to == Release.ReleaseState.ACTIVE);
   }
 
   private ResponseRelease releaseToResponseRelease(
