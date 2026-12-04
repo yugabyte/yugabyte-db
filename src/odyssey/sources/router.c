@@ -39,6 +39,9 @@ void od_router_init(od_router_t *router, od_global_t *global)
 	router->router_err_logger = od_err_logger_create_default();
 	router->yb_max_logical_client_version = 0;
 	router->yb_backends_in_use = 0;
+	/* YB */
+	pthread_mutex_init(&router->yb_conn_limit_lock, NULL);
+	od_list_init(&router->yb_conn_limit_entries);
 }
 
 static inline int od_router_immed_close_server_cb(od_server_t *server,
@@ -487,6 +490,8 @@ static inline int od_router_gc_cb(od_route_t *route, void **argv)
 {
 	od_route_pool_t *pool = argv[0];
 	od_instance_t *instance = argv[1];
+	/* YB */
+	od_router_t *router = argv[2];
 	int index = route->id.yb_stats_index;
 	od_route_lock(route);
 
@@ -533,6 +538,10 @@ clean:
 	od_rules_unref(route->rule);
 	od_route_unlock(route);
 
+	/* YB */
+	yb_conn_limit_entries_unref(router, &route->yb_role_conn_limit,
+				    &route->yb_db_conn_limit);
+
 	/* free route object */
 	od_route_free(route);
 	return 0;
@@ -543,7 +552,9 @@ done:
 
 void od_router_gc(od_router_t *router)
 {
-	void *argv[] = { &router->route_pool, router->global->instance };
+	/* YB: Pass the router to free the route's connection limit entries */
+	void *argv[] = { &router->route_pool, router->global->instance,
+			 router };
 	od_router_foreach(router, od_router_gc_cb, argv);
 }
 
@@ -737,6 +748,15 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 			od_router_unlock(router);
 			return OD_ROUTER_ERROR;
 		}
+		/* YB */
+		if (id.yb_db_oid > YB_CTRL_CONN_OID &&
+		    id.yb_user_oid > YB_CTRL_CONN_OID) {
+			route->yb_role_conn_limit = yb_conn_limit_entry_ref(
+				router, YB_OID_PKT_ROLE_CONN_LIMIT,
+				id.yb_user_oid);
+			route->yb_db_conn_limit = yb_conn_limit_entry_ref(
+				router, YB_OID_PKT_DB_CONN_LIMIT, id.yb_db_oid);
+		}
 		od_log(&instance->logger, "routing", NULL, NULL,
 		       "new route: %s %s", startup->database.value, startup->user.value);
 		if (!is_auth_backend &&
@@ -787,6 +807,10 @@ od_router_status_t od_router_route(od_router_t *router, od_client_t *client)
 						  startup->user.value);
 		}
 	}
+
+	/* YB: The route now holds the entries the client's limits belong to. */
+	yb_update_conn_limits(router, &client->yb_role_conn_limit,
+			      &client->yb_db_conn_limit);
 
 	od_rules_ref(rule);
 

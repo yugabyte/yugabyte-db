@@ -528,6 +528,10 @@ YbCheckMyDatabase(const char *name, bool am_superuser,
 			return;
 		}
 
+		/* Sent before the check, so a refused start carries it too. */
+		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_CONN_LIMIT, db_oid,
+								 dbform->datconnlimit, false);
+
 		/*
 		 * Check connection limit for this database.  We enforce the limit
 		 * only for regular backends, since other process types have their own
@@ -693,6 +697,10 @@ CheckMyDatabase(const char *name, bool am_superuser, bool override_allow_connect
 					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 					 errmsg("permission denied for database \"%s\"", name),
 					 errdetail("User does not have CONNECT privilege.")));
+
+		/* YB: Sent before the check, so a refused start carries it too. */
+		YbSendConnLimitToConnMgr(YB_OID_PKT_DB_CONN_LIMIT, MyDatabaseId,
+								 dbform->datconnlimit, false);
 
 		/*
 		 * Check connection limit for this database.  We enforce the limit

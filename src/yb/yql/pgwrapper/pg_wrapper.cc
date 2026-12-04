@@ -1917,7 +1917,10 @@ key_t PgSupervisor::GetYsqlConnManagerStatsShmkey() {
   // Let's use a key start at 13000 + 997 (largest 3 digit prime number). Just decreasing
   // the chances of collision with the pg shared memory key space logic.
   key_t shmem_key = 13000 + 997;
-  size_t size_of_shmem = FLAGS_ysql_conn_mgr_max_pools * sizeof(struct ConnectionStats);
+  size_t size_of_shmem =
+      FLAGS_ysql_conn_mgr_max_pools * sizeof(struct ConnectionStats) +
+      YSQL_CONN_MGR_MAX_CONN_LIMIT_STATS(FLAGS_ysql_conn_mgr_max_pools) *
+          sizeof(struct YsqlConnMgrConnLimitStats);
   key_t shmid = -1;
 
   while (true) {

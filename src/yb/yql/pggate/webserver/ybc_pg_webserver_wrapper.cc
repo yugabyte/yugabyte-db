@@ -183,7 +183,8 @@ void initSqlServerDefaultLabels(const char *metric_node_name) {
 }
 
 static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
-                                uint64_t *last_updated_timestamp) {
+                                uint64_t *last_updated_timestamp,
+                                std::vector<YsqlConnMgrConnLimitStats> *conn_limits) {
   char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
   if(stats_shm_key == NULL)
     return;
@@ -217,6 +218,15 @@ static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
     *last_updated_timestamp = shmp[0].last_updated_timestamp;
   }
 
+  if (conn_limits != nullptr) {
+    struct YsqlConnMgrConnLimitStats *rows = YSQL_CONN_MGR_CONN_LIMIT_STATS(shmp, num_pools);
+    for (int32_t itr = 0; itr < YSQL_CONN_MGR_MAX_CONN_LIMIT_STATS(num_pools); itr++) {
+      if (rows[itr].oid == 0)
+        break;
+      conn_limits->push_back(rows[itr]);
+    }
+  }
+
   shmdt(shmp);
 }
 
@@ -232,7 +242,7 @@ void emitYsqlConnectionManagerMetrics(PrometheusWriter *pwriter) {
   std::vector<ConnectionStats> stats_list;
   uint64_t num_pools = 0, last_updated_timestamp = 0;
 
-  GetYsqlConnMgrStats(&stats_list, &last_updated_timestamp);
+  GetYsqlConnMgrStats(&stats_list, &last_updated_timestamp, nullptr);
   num_pools = stats_list.size();
 
   ysql_conn_mgr_prometheus_attr.erase(DATABASE);
@@ -511,7 +521,8 @@ static void PgLogicalRpczHandler(const Webserver::WebRequest &req, Webserver::We
   std::stringstream *output = &resp->output;
   JsonWriter writer(output, json_mode);
   std::vector<ConnectionStats> stats_list;
-  GetYsqlConnMgrStats(&stats_list, NULL);
+  std::vector<YsqlConnMgrConnLimitStats> conn_limits;
+  GetYsqlConnMgrStats(&stats_list, NULL, &conn_limits);
 
   writer.StartObject();
   writer.String("pools");
@@ -576,6 +587,22 @@ static void PgLogicalRpczHandler(const Webserver::WebRequest &req, Webserver::We
     writer.String("tps");
     writer.Int64(stat.transaction_rate);
 
+    writer.EndObject();
+  }
+  writer.EndArray();
+
+  writer.String("connection_limits");
+  writer.StartArray();
+  for (const auto &conn_limit : conn_limits) {
+    writer.StartObject();
+    writer.String("kind");
+    writer.String(conn_limit.is_role ? "role" : "database");
+    writer.String("oid");
+    writer.Int64(conn_limit.oid);
+    writer.String("connection_limit");
+    writer.Int64(conn_limit.connlimit);
+    writer.String("superuser");
+    writer.Bool(conn_limit.superuser);
     writer.EndObject();
   }
   writer.EndArray();

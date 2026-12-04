@@ -42,4 +42,37 @@ extern int yb_handle_object_dropped_pkt(od_server_t *server, char *data,
 
 extern void yb_apply_dropped_object(od_server_t *server);
 
+/*
+ * A role's or database's connection limit, keyed by (kind, oid). Only routes
+ * hold references; the entry is freed with the last route holding it.
+ */
+typedef struct yb_conn_limit_entry {
+	char kind;
+	uint32_t oid;
+	int connlimit;
+	/*
+	 * Only stored for roles, needed since limits aren't applied to
+	 * superusers.
+	 */
+	bool superuser;
+	int refs;
+	od_list_t link;
+} yb_conn_limit_entry_t;
+
+struct od_router;
+
+extern yb_conn_limit_entry_t *yb_conn_limit_entry_ref(struct od_router *router,
+						      char kind, uint32_t oid);
+
+extern void yb_conn_limit_entries_unref(struct od_router *router,
+					yb_conn_limit_entry_t **role,
+					yb_conn_limit_entry_t **db);
+
+extern void yb_update_conn_limits(struct od_router *router,
+				  const yb_conn_limit_value_t *role,
+				  const yb_conn_limit_value_t *db);
+
+extern void yb_conn_limit_entries_stat(struct od_router *router,
+				       od_instance_t *instance);
+
 #endif
