@@ -4023,27 +4023,45 @@ ybcBuildScanPlanForIndexBuild(Relation relation, IndexInfo *indexInfo)
 		TargetEntry *tle;
 		Form_pg_attribute attr;
 
-		/*
-		 * Only non-system columns should be in required_attrs. ybctid is
-		 * handled separately above, and other system columns cannot be indexed.
-		 */
-		Assert(attnum > 0);
+		if (attnum == InvalidAttrNumber)
+		{
+			/*
+			 * A whole-row reference in the index expressions or predicate.
+			 * ybcBuildRequiredAttrs fetches every column for a varattno 0
+			 * target.
+			 */
+			var = makeVar(varno,
+						  InvalidAttrNumber,
+						  RelationGetForm(relation)->reltype,
+						  -1,		/* typmod */
+						  InvalidOid,	/* collation */
+						  0);		/* varlevelsup */
+		}
+		else
+		{
+			/*
+			 * Only non-system columns should be in required_attrs. ybctid is
+			 * handled separately above, and other system columns cannot be
+			 * indexed.
+			 */
+			Assert(attnum > 0);
 
-		/*
-		 * Verify the column exists and is not dropped. The parser should have
-		 * already rejected any attempt to create an index on a dropped or
-		 * non-existent column, so this is just a sanity check.
-		 */
-		Assert(attnum <= tupdesc->natts);
-		attr = TupleDescAttr(tupdesc, attnum - 1);
-		Assert(!attr->attisdropped);
+			/*
+			 * Verify the column exists and is not dropped. The parser should
+			 * have already rejected any attempt to create an index on a
+			 * dropped or non-existent column, so this is just a sanity check.
+			 */
+			Assert(attnum <= tupdesc->natts);
+			attr = TupleDescAttr(tupdesc, attnum - 1);
+			Assert(!attr->attisdropped);
 
-		var = makeVar(varno,
-					  attnum,
-					  attr->atttypid,
-					  attr->atttypmod,
-					  attr->attcollation,
-					  0);	/* varlevelsup */
+			var = makeVar(varno,
+						  attnum,
+						  attr->atttypid,
+						  attr->atttypmod,
+						  attr->attcollation,
+						  0);	/* varlevelsup */
+		}
 
 		tle = makeTargetEntry((Expr *) var,
 							  resno++,
