@@ -225,6 +225,10 @@ class TransactionStatusManager {
   // for the transaction. Otherwise, returns boost::none.
   virtual std::optional<TransactionLocalState> LocalTxnData(const TransactionId& id) = 0;
 
+  // Transactions are considered cleanable if not tracked by the participant or if it is known to
+  // be in ABORTED state.
+  virtual void FilterUncleanableTxns(TransactionIdSet& ids) = 0;
+
   // Fetches status of specified transaction at specified time from transaction coordinator.
   // Callback would be invoked in any case.
   // There are the following potential cases:
