@@ -3415,6 +3415,21 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             "COMMIT"),
         receiveStringMessages(stream, 3));
     stream.close();
+
+    // SQL on the same connection after streaming works and runs under SERIALIZABLE again.
+    try (Statement stmt = conn.createStatement()) {
+      assertOneRow(stmt, "SELECT * FROM t1", 1, "abcd");
+      assertOneRow(stmt, "SHOW transaction_isolation", "serializable");
+
+      // SHOW reads PG's setting, which streaming never changes. A read at yb_read_time checks the
+      // isolation level pggate gets: pggate rejects it under SERIALIZABLE only.
+      long readTime = getSingleRow(stmt,
+          "SELECT ((EXTRACT (EPOCH FROM CURRENT_TIMESTAMP))*1000000)::bigint").getLong(0);
+      stmt.execute("SET yb_read_time TO " + readTime);
+      runInvalidQuery(stmt, "SELECT * FROM t1",
+          "Transactions with serializable isolation can not be performed while yb_read_time "
+              + "is set to nonzero");
+    }
     conn.close();
   }
 

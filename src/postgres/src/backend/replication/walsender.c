@@ -137,9 +137,6 @@ bool		log_replication_commands = false;
  */
 bool		wake_wal_senders = false;
 
-/* YB: true while StartLogicalReplication streams changes. */
-bool		yb_is_walsender_streaming = false;
-
 /*
  * xlogreader used for replication.  Note that a WAL sender doing physical
  * replication does not need xlogreader to read WAL, but it needs one to
@@ -371,8 +368,6 @@ WalSndErrorCleanup(void)
 		ReplicationSlotRelease();
 
 	ReplicationSlotCleanup();
-
-	yb_is_walsender_streaming = false;
 
 	replication_active = false;
 
@@ -1634,10 +1629,7 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 	SyncRepInitConfig();
 
 	if (IsYugaByteEnabled())
-	{
-		yb_is_walsender_streaming = true;
 		YBCInitVirtualWal(logical_decoding_ctx->options.yb_publication_names);
-	}
 
 	/* Main loop of walsender */
 	WalSndLoop(XLogSendLogical);
@@ -1646,10 +1638,7 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 	ReplicationSlotRelease();
 
 	if (IsYugaByteEnabled())
-	{
 		YBCDestroyVirtualWal();
-		yb_is_walsender_streaming = false;
-	}
 
 	replication_active = false;
 	if (got_STOPPING)
@@ -4305,4 +4294,14 @@ LagTrackerRead(int head, XLogRecPtr lsn, TimestampTz now)
 	/* Return the elapsed time since local flush time in microseconds. */
 	Assert(time != 0);
 	return now - time;
+}
+
+/*
+ * YB: Whether this walsender is inside START_REPLICATION, i.e. between
+ * starting to stream and the end of the stream or its error cleanup.
+ */
+bool
+YbIsWalSenderStreaming(void)
+{
+	return replication_active;
 }
