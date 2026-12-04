@@ -157,25 +157,6 @@ class TransactionPromotionTest : public TransactionTestBase<MiniCluster> {
     return result;
   }
 
-  Result<tablet::TabletPeerPtr> PeerOnTServer(size_t tserver_index) {
-    tablet::TabletPeerPtr result;
-    auto tserver_uuid = cluster_->mini_tablet_server(tserver_index)->server()->permanent_uuid();
-    RETURN_NOT_OK(WaitFor([this, tserver_uuid = std::move(tserver_uuid), &result] {
-      for (const auto& peer : ListTabletPeers(cluster_.get(), ListPeersFilter::kAll)) {
-        if (peer->Tserver_uuid() != tserver_uuid) {
-          continue;
-        }
-        auto tablet_ptr = peer->shared_tablet_maybe_null();
-        if (tablet_ptr && tablet_ptr->metadata()->table_name() == table_.name().table_name()) {
-          result = peer;
-          return true;
-        }
-      }
-      return false;
-    }, 15s * kTimeMultiplier, Format("peer on tserver $0 for kv table", tserver_index)));
-    return result;
-  }
-
   struct PromotedTxn {
     YBTransactionPtr transaction;
     TabletId old_status_tablet;
@@ -490,26 +471,25 @@ class TransactionPromotionRF3Test : public TransactionPromotionTest {
     SyncPoint::GetInstance()->LoadDependency(
         {{"TransactionParticipant::Impl::ProcessRemoveQueueUnlocked:cleared",
           "Wait for remove queue clear"},
-         {"Compaction finished", "Wait for compaction finish"},
-         {"CleanupAbortsTask::Done", "Wait for CleanupAbortsTask to finish"}});
-      TEST_SYNC_POINT("Wait for CleanupAbortsTask to finish");
+         {"Compaction finished", "Wait for compaction finish"}});
     SyncPoint::GetInstance()->EnableProcessing();
 
     if (compact) {
-      auto tablet = ASSERT_RESULT(ASSERT_RESULT(PeerOnTServer(kFollowerIdx))->shared_tablet());
       ANNOTATE_UNPROTECTED_WRITE(FLAGS_aborted_intent_cleanup_ms) = 10;
       std::this_thread::sleep_for(FLAGS_aborted_intent_cleanup_ms * 10ms);
+      Status status;
       tablet::ManualCompactionOptions tablet_compaction_options {
           .compaction_reason = rocksdb::CompactionReason::kAdminCompaction,
-          .compaction_completion_callback = [](const Status& status) {
-            CHECK_OK(status);
+          .compaction_completion_callback = [&status](const Status& s) {
+            status = s;
             TEST_SYNC_POINT("Compaction finished");
           },
           .vector_index_ids = nullptr,
           .vector_index_only = tablet::VectorIndexOnly::kFalse,
       };
-      ASSERT_OK(tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options));
+      ASSERT_OK(follower_tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options));
       TEST_SYNC_POINT("Wait for compaction finish");
+      ASSERT_OK(status);
     }
 
     ASSERT_OK(SetupConnectivity(
