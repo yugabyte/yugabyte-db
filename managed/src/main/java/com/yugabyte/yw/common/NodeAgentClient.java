@@ -159,6 +159,8 @@ public class NodeAgentClient {
   public static final String NODE_AGENT_SERVICE_CONFIG_FILE = "node_agent/service_config.json";
   public static final int FILE_UPLOAD_CHUNK_SIZE_BYTES = 4096;
   public static final int MAX_TRANSIENT_FAILURES = 2;
+  public static final String YBA_TOKEN_ISSUER = "https://www.yugabyte.com";
+  public static final String YBA_TOKEN_SUBJECT = "platform";
   // Passed as env to the python process so that the JWT is not visible in the process cmdline.
   public static final String NODE_AGENT_AUTH_TOKEN_ENV = "node_agent_auth_token";
   // Cap captured node-agent output included in task failures shown in the UI.
@@ -716,8 +718,8 @@ public class NodeAgentClient {
   public static String getNodeAgentJWT(NodeAgent nodeAgent, Duration tokenLifetime) {
     PrivateKey privateKey = nodeAgent.getSignerPrivateKey();
     return Jwts.builder()
-        .setIssuer("https://www.yugabyte.com")
-        .setSubject("Platform")
+        .setIssuer(YBA_TOKEN_ISSUER)
+        .setSubject(YBA_TOKEN_SUBJECT)
         .setExpiration(Date.from(Instant.now().plusSeconds(tokenLifetime.getSeconds())))
         .signWith(privateKey, SignatureAlgorithm.RS512)
         .compact();
