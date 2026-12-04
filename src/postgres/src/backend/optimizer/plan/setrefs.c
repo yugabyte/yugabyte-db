@@ -30,6 +30,8 @@
 
 /* YB includes */
 #include "nodes/execnodes.h"
+#include "optimizer/ybplan.h"
+#include "parser/parsetree.h"
 #include "pg_yb_utils.h"
 #include "utils/relcache.h"
 
@@ -191,6 +193,7 @@ static List *set_windowagg_runcondition_references(PlannerInfo *root,
 static void yb_fix_merge_scan_stream_conds(PlannerInfo *root,
 										   YbMergeScanInfo *yb_merge_scan_info,
 										   int rtoffset, double num_exec);
+static void yb_set_scan_required_attrs(PlannerInfo *root, Scan *scan);
 
 /*****************************************************************************
  *
@@ -582,6 +585,7 @@ set_plan_refs(PlannerInfo *root, Plan *plan, int rtoffset)
 								  NUM_EXEC_TLIST(plan));
 				splan->scan.plan.qual =
 					fix_scan_list(root, splan->scan.plan.qual, rtoffset, NUM_EXEC_QUAL(plan));
+				yb_set_scan_required_attrs(root, &splan->scan);
 			}
 			break;
 		case T_SampleScan:
@@ -660,6 +664,7 @@ set_plan_refs(PlannerInfo *root, Plan *plan, int rtoffset)
 								  rtoffset, NUM_EXEC_QUAL(plan));
 				yb_fix_merge_scan_stream_conds(root, splan->yb_merge_scan_info,
 											   rtoffset, NUM_EXEC_QUAL(plan));
+				yb_set_scan_required_attrs(root, &splan->scan);
 			}
 			break;
 		case T_IndexOnlyScan:
@@ -801,6 +806,7 @@ set_plan_refs(PlannerInfo *root, Plan *plan, int rtoffset)
 				splan->fallback_local_quals =
 					fix_scan_list(root, splan->fallback_local_quals, rtoffset,
 								  NUM_EXEC_QUAL(plan));
+				yb_set_scan_required_attrs(root, &splan->scan);
 			}
 			break;
 		case T_TidScan:
@@ -820,6 +826,8 @@ set_plan_refs(PlannerInfo *root, Plan *plan, int rtoffset)
 				splan->tidquals =
 					fix_scan_list(root, splan->tidquals,
 								  rtoffset, 1);
+
+				yb_set_scan_required_attrs(root, &splan->scan);
 			}
 			break;
 		case T_TidRangeScan:
@@ -1468,6 +1476,7 @@ set_indexonlyscan_references(PlannerInfo *root,
 									 rtoffset, NUM_EXEC_TLIST((Plan *) plan));
 	yb_fix_merge_scan_stream_conds(root, plan->yb_merge_scan_info,
 								   rtoffset, NUM_EXEC_QUAL((Plan *) plan));
+	yb_set_scan_required_attrs(root, &plan->scan);
 
 	pfree(index_itlist);
 
@@ -3829,4 +3838,25 @@ yb_fix_merge_scan_stream_conds(PlannerInfo *root,
 			fix_scan_expr(root, (Node *) stream_col->clause, rtoffset,
 						  num_exec);
 	}
+}
+
+/*
+ * yb_set_scan_required_attrs
+ *		Stores in a scan node of a YB relation the columns that the scan
+ *		fetches from DocDB.  The caller has finished the node's target list
+ *		and conditions.
+ */
+static void
+yb_set_scan_required_attrs(PlannerInfo *root, Scan *scan)
+{
+	RangeTblEntry *rte = rt_fetch(scan->scanrelid, root->glob->finalrtable);
+
+	if (rte->rtekind != RTE_RELATION || !IsYBRelationById(rte->relid))
+		return;
+
+	scan->yb_required_attrs = yb_plan_scan_required_attrs(scan, rte->relid,
+														  false);
+	if (IsA(scan, YbBitmapTableScan))
+		((YbBitmapTableScan *) scan)->fallback_required_attrs =
+			yb_plan_scan_required_attrs(scan, rte->relid, true);
 }

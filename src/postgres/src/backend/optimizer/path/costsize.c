@@ -112,6 +112,7 @@
 #include "optimizer/yb_merge_scan.h"
 #include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
+#include "utils/builtins.h"
 #include "utils/syscache.h"
 
 
@@ -7157,59 +7158,111 @@ yb_get_ybctid_width(Oid baserel_oid, IndexOptInfo *index, bool is_primary_index)
 }
 
 /*
- * yb_expand_whole_row_attrs
- *		Replaces the whole-row entry of attrs, a bitmap offset by minattr as in
- *		pull_varattnos_min_attr(), with every non-dropped column of the
- *		relation.
- *
- * DocDB has no whole-row result: the executor requests each non-dropped
- * column instead (see ybcBuildRequiredAttrs()).  A column also referenced on
- * its own is already in attrs, so it is counted once.
+ * Width of a bpchar value without its padding, varlena header included: the
+ * one-byte header for a value that fits it, as in a stored tuple.  Removing
+ * the trailing spaces is enough: the value comes from the statistics, which
+ * ANALYZE fills from DocDB, and a bpchar value in DocDB has no trailing
+ * whitespace of any kind (YbDatumToBPChar()).
  */
-static Bitmapset *
-yb_expand_whole_row_attrs(Bitmapset *attrs, AttrNumber minattr, Oid relid)
+static int
+yb_bpchar_unpadded_width(Datum value)
 {
-	int			wholerow_index;
-	Relation	rel;
-	TupleDesc	tupdesc;
+	BpChar	   *bpchar = DatumGetBpCharPP(value);
+	int			len = bpchartruelen(VARDATA_ANY(bpchar),
+									VARSIZE_ANY_EXHDR(bpchar));
 
-	wholerow_index = YBAttnumToBmsIndexWithMinAttr(minattr, InvalidAttrNumber);
-	if (!bms_is_member(wholerow_index, attrs))
-		return attrs;
+	return len + (len + VARHDRSZ_SHORT <= VARATT_SHORT_MAX ?
+				  VARHDRSZ_SHORT : VARHDRSZ);
+}
 
-	attrs = bms_del_member(attrs, wholerow_index);
+/*
+ * yb_bpchar_unpadded_avg_width
+ *		Average width of a bpchar column's values without their padding.
+ *
+ * A bpchar value is stored and sent without its trailing spaces
+ * (YbDatumToBPChar()), but ANALYZE measures the value padded to the column's
+ * length again, so avg_width, the column's average width from the
+ * statistics, counts the padding.  The statistics hold no unpadded width.
+ * Estimate one from the values they do hold: the most common values weighted
+ * by their frequencies, and the histogram bounds standing in equal shares
+ * for the other non-null values.  Returns avg_width for a column that has
+ * neither, which includes every column whose padded values are wider than
+ * WIDTH_THRESHOLD (analyze.c): ANALYZE keeps no value that wide.  Like
+ * avg_width, the result counts the varlena header.
+ */
+static int32
+yb_bpchar_unpadded_avg_width(PlannerInfo *root, RelOptInfo *baserel,
+							 Oid baserel_oid, AttrNumber attnum,
+							 int32 avg_width)
+{
+	HeapTuple	stats_tuple;
+	AttStatsSlot sslot;
+	double		mcv_frac = 0.0;
+	double		mcv_width = 0.0;	/* sum weighted by frequency */
+	double		hist_frac = 0.0;
+	double		hist_width = 0.0;	/* average */
+	int32		width = avg_width;
 
-	rel = table_open(relid, NoLock);
-	tupdesc = RelationGetDescr(rel);
-	for (AttrNumber attnum = 1; attnum <= tupdesc->natts; attnum++)
+	/* Reading the values is costly, so do it once for each column. */
+	if (baserel->yb_bpchar_unpadded_widths == NULL)
+		baserel->yb_bpchar_unpadded_widths =
+			MemoryContextAllocZero(root->planner_cxt,
+								   (baserel->max_attr + 1) * sizeof(int32));
+	else if (baserel->yb_bpchar_unpadded_widths[attnum] > 0)
+		return baserel->yb_bpchar_unpadded_widths[attnum];
+
+	stats_tuple = SearchSysCache3(STATRELATTINH,
+								  ObjectIdGetDatum(baserel_oid),
+								  Int16GetDatum(attnum),
+								  BoolGetDatum(false));
+	if (!HeapTupleIsValid(stats_tuple))
+		return width;
+
+	if (get_attstatsslot(&sslot, stats_tuple, STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
 	{
-		if (TupleDescAttr(tupdesc, attnum - 1)->attisdropped)
-			continue;
-
-		attrs = bms_add_member(attrs,
-							   YBAttnumToBmsIndexWithMinAttr(minattr, attnum));
+		for (int i = 0; i < sslot.nvalues && i < sslot.nnumbers; i++)
+		{
+			mcv_frac += sslot.numbers[i];
+			mcv_width += sslot.numbers[i] *
+				yb_bpchar_unpadded_width(sslot.values[i]);
+		}
+		free_attstatsslot(&sslot);
 	}
-	table_close(rel, NoLock);
 
-	return attrs;
+	if (get_attstatsslot(&sslot, stats_tuple, STATISTIC_KIND_HISTOGRAM,
+						 InvalidOid, ATTSTATSSLOT_VALUES))
+	{
+		if (sslot.nvalues > 0)
+		{
+			Form_pg_statistic stats =
+				(Form_pg_statistic) GETSTRUCT(stats_tuple);
+
+			for (int i = 0; i < sslot.nvalues; i++)
+				hist_width += yb_bpchar_unpadded_width(sslot.values[i]);
+			hist_width /= sslot.nvalues;
+			hist_frac = fmax(1.0 - stats->stanullfrac - mcv_frac, 0.0);
+		}
+		free_attstatsslot(&sslot);
+	}
+
+	ReleaseSysCache(stats_tuple);
+
+	if (mcv_frac + hist_frac > 0.0)
+		width = (int32) rint((mcv_width + hist_frac * hist_width) /
+							 (mcv_frac + hist_frac));
+
+	baserel->yb_bpchar_unpadded_widths[attnum] = width;
+	return width;
 }
 
 /*
  * yb_get_docdb_result_width
  *		Determines width of the result that is transferred from DocDB to pggate.
  *
- * DocDB sends ybctid in the cases where no columns are being projected
- * from the table. This happens when there is no columns in the select list
- * and no local filters. Additionally, this also happens when the select
- * list contains count(*). In these cases, pathtarget->width is 0.
- *
- * One exception to the above rule is when no columns are being projected
- * but filters are used in the query which are pushed down as index
- * conditions for Index Scan. In this case also, the pathtarget->width is
- * 0, but DocDB returns the index key columns that are used in the filters.
- *
- * When columns are being projected, either in select list or in local
- * filters then these columns are returned from DocDB.
+ * yb_scan_required_attrs() gives the columns that DocDB returns, from the
+ * path's target, the local filters and the index conditions, which the scan
+ * may recheck.  When none of them uses a column, DocDB returns the ybctid.
  */
 static int32
 yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
@@ -7221,12 +7274,13 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	ListCell   *lc;
 	Bitmapset  *attrs = NULL;
 	int32		result_width = 0;
-	IndexPath  *index_path = NULL;
+	IndexPath  *index_path = is_index_path ? (IndexPath *) path : NULL;
+	YbScanColumnSources sources = {0};
+	bool		ybctid_is_placeholder;
 
 	/*
 	 * Whether the planner has already committed to fetching ybctid for this
 	 * rel (target of an UPDATE/DELETE/MERGE, or a SELECT row mark).
-	 * Mirrors ybcBuildRequiredAttrs() in yb_scan.c.
 	 */
 	bool		ybctid_required_by_cmd_or_rowmark =
 		((parse->commandType == CMD_UPDATE ||
@@ -7248,78 +7302,45 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 		}
 	}
 
-	if (is_index_path)
+	/*
+	 * TODO(#20955) : pathtarget->exprs may have aggregate functions which
+	 * are pushed down to DocDB. We cannot detect aggregate pushdown during
+	 * query planning at this time. So we haven't modeled this properly here
+	 * for now.
+	 *
+	 * We assume that agg functions cannot be pushed down, and all columns
+	 * used as input to these functions will need to be transferred. This
+	 * produces inaccurate results in some cases, documented in the test
+	 * TestPgEstimatedDocdbResultWidth.java in method
+	 * testDocdbResultWidthEstimationAggregateFunctions().
+	 */
+	sources.varno = baserel->relid;
+	sources.relid = baserel_oid;
+	sources.targets = path->pathtarget->exprs;
+	sources.local_quals = local_clauses;
+	sources.recheck_quals = index_conditions;
+	if (is_index_only && index_path->indexinfo->yb_num_decoded_pk_cols > 0)
 	{
-		index_path = (IndexPath *) path;
+		IndexOptInfo *index = index_path->indexinfo;
+
+		sources.num_decoded_pk_cols = index->yb_num_decoded_pk_cols;
+		sources.num_stored_index_cols =
+			index->ncolumns - index->yb_num_decoded_pk_cols;
+		sources.indexkeys = index->indexkeys;
 	}
+	attrs = yb_scan_required_attrs(&sources, &ybctid_is_placeholder);
 
-	if (is_index_path &&
-		path->pathtarget->width == 0 &&
-		list_length(local_clauses) == 0)
+	/* True if the per-attribute loop below finds ybctid in attrs. */
+	bool		ybctid_in_attrs = false;
+
+	/*
+	 * A ybctid that is returned only because no column is required is
+	 * counted below, where result_width is 0.
+	 */
+	if (!ybctid_is_placeholder)
 	{
-		foreach(lc, index_conditions)
-		{
-			RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
-
-			pull_varattnos_min_attr((Node *) ri->clause, baserel->relid,
-									&attrs,
-									YBFirstLowInvalidAttributeNumber + 1);
-		}
-	}
-	else
-	{
-		/*
-		 * Collect the attributes used in each expression in the target
-		 * list.
-		 */
-
-		/*
-		 * TODO(#20955) : pathtarget->exprs may have aggregate functions
-		 * which are pushed down to DocDB. We cannot detect aggregate
-		 * pushdown during query planning at this time. So we haven't
-		 * modeled this properly here for now.
-		 *
-		 * We assume that agg functions cannot be pushed down, and all
-		 * columns used as input to these functions will need to be
-		 * transferred. This produces inaccurate results in some cases,
-		 * documented in the test TestPgEstimatedDocdbResultWidth.java in
-		 * method testDocdbResultWidthEstimationAggregateFunctions().
-		 */
-		foreach(lc, path->pathtarget->exprs)
-		{
-			Node	   *expr = (Node *) lfirst(lc);
-
-			pull_varattnos_min_attr(expr, baserel->relid, &attrs,
-									YBFirstLowInvalidAttributeNumber + 1);
-		}
-
-		/*
-		 * Collect the attributes used in each expression in the local
-		 * filters.
-		 */
-		foreach(lc, local_clauses)
-		{
-			Node	   *node = lfirst(lc);
-			Expr	   *local_qual = (IsA(node, RestrictInfo) ?
-									  ((RestrictInfo *) node)->clause :
-									  (Expr *) node);
-
-			pull_varattnos_min_attr((Node *) local_qual, baserel->relid, &attrs,
-									YBFirstLowInvalidAttributeNumber + 1);
-		}
-	}
-
-	/* True if the per-attribute loop below sees ybctid in its source set. */
-	bool		ybctid_in_pathtarget_or_local_clauses = false;
-
-	/* TODO(#20956): Columns needed for rechecking need to be added */
-	if (bms_num_members(attrs) > 0)
-	{
+		Relation	relation = table_open(baserel_oid, NoLock);
 		int			bms_index = -1;
-
-		attrs = yb_expand_whole_row_attrs(attrs,
-										  YBFirstLowInvalidAttributeNumber + 1,
-										  baserel_oid);
 
 		while ((bms_index = bms_first_member(attrs)) >= 0)
 		{
@@ -7328,22 +7349,33 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 
 			/* Adjust for system attributes. */
 			AttrNumber	attnum =
-				YBBmsIndexToAttnumWithMinAttr(YBFirstLowInvalidAttributeNumber + 1,
+				YBBmsIndexToAttnumWithMinAttr(YB_SCAN_REQUIRED_ATTRS_MIN_ATTR,
 											  bms_index);
 
 			if (attnum < 0)
 			{
 				if (attnum == YBTupleIdAttributeNumber)
-					ybctid_in_pathtarget_or_local_clauses = true;
-				/* Ignore system attributes */
+					ybctid_in_attrs = true;
+
+				/*
+				 * An Index Only Scan returns ybidxbasectid in place of the
+				 * primary key columns that it decodes from it.  The null
+				 * indicator is already counted.
+				 */
+				if (attnum == YBIdxBaseTupleIdAttributeNumber)
+					result_width +=
+						yb_get_base_table_ybctid_width(baserel_oid) - 1;
+
+				/* Ignore other system attributes */
 				continue;
 			}
 
-			/* The whole-row entry was replaced by its columns above. */
+			/* yb_scan_required_attrs() expands a whole-row reference. */
 			Assert(attnum > 0);
 
-			Relation	baserel = table_open(baserel_oid, NoLock);
-			Form_pg_attribute att = TupleDescAttr(baserel->rd_att, attnum - 1);
+			Form_pg_attribute att = TupleDescAttr(RelationGetDescr(relation),
+												  attnum - 1);
+			int32		avg_width = get_attavgwidth(baserel_oid, attnum);
 
 			if (att->attlen < 0)
 			{
@@ -7352,11 +7384,28 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 				 * prefixes the value with the 8 bytes length.
 				 */
 				result_width += 8;
-			}
-			table_close(baserel, NoLock);
 
-			result_width += get_attavgwidth(baserel_oid, attnum);
+				/* DocDB sends a bpchar value without its padding. */
+				if (att->atttypid == BPCHAROID)
+					avg_width = yb_bpchar_unpadded_avg_width(root, baserel,
+															 baserel_oid,
+															 attnum,
+															 avg_width);
+
+				/*
+				 * The average width counts the varlena header, which DocDB
+				 * does not send: one byte for a value of up to
+				 * VARATT_SHORT_MAX bytes, as much as the terminator DocDB
+				 * adds to a string, and VARHDRSZ bytes for a longer value.
+				 * Take off the longer header's extra bytes.
+				 */
+				if (att->attlen == -1 && avg_width > VARATT_SHORT_MAX)
+					avg_width -= VARHDRSZ - VARHDRSZ_SHORT;
+			}
+
+			result_width += avg_width;
 		}
+		table_close(relation, NoLock);
 	}
 
 	/*
@@ -7371,7 +7420,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 	bool		include_ybctid_target =
 		(!is_index_only &&
 		 (ybctid_required_by_cmd_or_rowmark ||
-		  ybctid_in_pathtarget_or_local_clauses));
+		  ybctid_in_attrs));
 
 	if (include_ybctid_target && result_width > 0)
 	{
@@ -7379,7 +7428,7 @@ yb_get_docdb_result_width(Path *path, PlannerInfo *root, bool is_index_path,
 			yb_get_base_table_ybctid_width(baserel_oid);
 
 		/* Avoid double-counting the null indicator the loop already charged. */
-		if (ybctid_in_pathtarget_or_local_clauses)
+		if (ybctid_in_attrs)
 			ybctid_target_width -= 1;
 
 		if (ybctid_target_width > 0)
@@ -9909,6 +9958,12 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		}
 	}
 
+	/*
+	 * The scan requests the columns of every index condition, including the
+	 * conditions dropped below (yb_get_docdb_result_width()).
+	 */
+	List	   *all_index_conditions = list_copy(index_conditions);
+
 	bool		yb_exist_conditions_on_all_hash_keys_;
 
 	yb_exist_conditions_on_all_hash_keys_ =
@@ -10324,7 +10379,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 												   true,	/* is_index_path */
 												   is_primary_index,
 												   index_only,
-												   index_conditions,
+												   all_index_conditions,
 												   local_clauses,
 												   baserel, baserel_oid);
 
