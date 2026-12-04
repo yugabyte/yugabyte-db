@@ -21,6 +21,7 @@ import io.jsonwebtoken.SignatureAlgorithm;
 import java.security.KeyPair;
 import java.security.Security;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.UUID;
 import org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider;
@@ -89,6 +90,46 @@ public class JWTVerifierTest {
             () -> verfier.verify(request, TokenAuthenticator.API_JWT_HEADER));
     assertThat(exception.getMessage(), containsString("Invalid token"));
     verify(keyProvider, never()).getKey(any(), any(), any(), any());
+  }
+
+  private String createToken(UUID nodeAgentUuid, String issuer, Date issuedAt, Date expiration) {
+    return Jwts.builder()
+        .setIssuer(issuer)
+        .setSubject(ClientType.NODE_AGENT.name())
+        .setIssuedAt(issuedAt)
+        .setExpiration(expiration)
+        .claim(JWTVerifier.CLIENT_ID_CLAIM.toString(), nodeAgentUuid.toString())
+        .claim(JWTVerifier.USER_ID_CLAIM.toString(), UUID.randomUUID().toString())
+        .signWith(keyPair.getPrivate(), SignatureAlgorithm.RS256)
+        .compact();
+  }
+
+  @Test
+  public void testAuthenticatorInvalidClaimsFailure() {
+    UUID nodeAgentUuid = UUID.randomUUID();
+    when(keyProvider.getKey(any(), eq(ClientType.NODE_AGENT), eq(nodeAgentUuid), any()))
+        .thenReturn(keyPair.getPublic());
+    Instant now = Instant.now();
+    Date issuedAt = Date.from(now);
+    Date expiration = Date.from(now.plusSeconds(600));
+    for (String jwt :
+        Arrays.asList(
+            createToken(nodeAgentUuid, JWTVerifier.TOKEN_ISSUER, null, expiration),
+            createToken(nodeAgentUuid, JWTVerifier.TOKEN_ISSUER, issuedAt, null),
+            createToken(
+                nodeAgentUuid,
+                JWTVerifier.TOKEN_ISSUER,
+                issuedAt,
+                Date.from(now.plus(JWTVerifier.MAX_TOKEN_LIFETIME).plusSeconds(1))),
+            createToken(nodeAgentUuid, "https://example.com", issuedAt, expiration),
+            createToken(nodeAgentUuid, null, issuedAt, expiration))) {
+      Request request = new RequestBuilder().header(TokenAuthenticator.API_JWT_HEADER, jwt).build();
+      Exception exception =
+          assertThrows(
+              PlatformServiceException.class,
+              () -> verfier.verify(request, TokenAuthenticator.API_JWT_HEADER));
+      assertThat(exception.getMessage(), containsString("Invalid token"));
+    }
   }
 
   @Test
