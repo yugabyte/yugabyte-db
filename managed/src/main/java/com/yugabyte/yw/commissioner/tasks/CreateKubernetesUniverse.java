@@ -21,6 +21,7 @@ import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.InstallThirdPartySoftwareK8s;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor;
+import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -28,11 +29,13 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.helm.HelmUtils;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater.UniverseState;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
@@ -42,6 +45,7 @@ import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -71,11 +75,38 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
   @Inject
   protected CreateKubernetesUniverse(
       BaseTaskDependencies baseTaskDependencies,
+      KubernetesManagerFactory kubernetesManagerFactory,
       OperatorStatusUpdaterFactory operatorStatusUpdaterFactory,
       PerfAdvisorService perfAdvisorService) {
-    super(baseTaskDependencies);
+    super(baseTaskDependencies, kubernetesManagerFactory);
     this.kubernetesStatus = operatorStatusUpdaterFactory.create();
     this.perfAdvisorService = perfAdvisorService;
+  }
+
+  /**
+   * Whether the chart, with its defaults for the DB version and the overrides of any of the
+   * cluster's AZs, gives the tserver a readiness probe.
+   */
+  private boolean hasTserverReadinessProbe(Cluster cluster) {
+    UserIntent primaryIntent = taskParams().getPrimaryCluster().userIntent;
+    String chartValues =
+        kubernetesManagerFactory
+            .getManager()
+            .helmShowValues(primaryIntent.ybSoftwareVersion, null /* config */);
+    try {
+      return KubernetesUtil.getFinalOverrides(
+              cluster, primaryIntent.universeOverrides, primaryIntent.azOverrides)
+          .values()
+          .stream()
+          .anyMatch(
+              overrides -> {
+                Map<String, Object> values = HelmUtils.convertYamlToMap(chartValues);
+                HelmUtils.mergeYaml(values, overrides);
+                return KubernetesUtil.isTserverReadinessProbeEnabled(values);
+              });
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to parse the helm overrides", e);
+    }
   }
 
   @Override
@@ -184,6 +215,14 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
 
       boolean isMultiAz = PlacementInfoUtil.isMultiAZ(provider);
 
+      // A tserver readiness probe can't pass before the placement is written, so helm must not
+      // wait for Ready.
+      List<Cluster> readClusters = taskParams().getReadOnlyClusters();
+      if (hasTserverReadinessProbe(primaryCluster)
+          || readClusters.stream().anyMatch(this::hasTserverReadinessProbe)) {
+        skipHelmReadyWait();
+      }
+
       createPodsTask(
           universe.getName(),
           placement,
@@ -205,8 +244,8 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
               .collect(Collectors.toSet());
 
       // Check if we need to create read cluster pods also.
-      List<Cluster> readClusters = taskParams().getReadOnlyClusters();
       Set<NodeDetails> readOnlyTserversAdded = new HashSet<>();
+      KubernetesPlacement readClusterPlacement = null;
       if (readClusters.size() > 1) {
         String msg = "Expected at most 1 read cluster but found " + readClusters.size();
         log.error(msg);
@@ -225,8 +264,7 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
           throw new IllegalArgumentException(msg);
         }
 
-        KubernetesPlacement readClusterPlacement =
-            new KubernetesPlacement(readClusterPI, /*isReadOnlyCluster*/ true);
+        readClusterPlacement = new KubernetesPlacement(readClusterPI, /*isReadOnlyCluster*/ true);
         // Skip choosing masters from read cluster.
         boolean isReadClusterMultiAz = PlacementInfoUtil.isMultiAZ(readClusterProvider);
         createPodsTask(
@@ -315,6 +353,13 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
           null /* masterNodes */,
           allTserversAdded /* newTservers */,
           nonRestartMasterGflagUpgrade);
+
+      createWaitForSkippedHelmReadyWaitTask(
+          universe.getName(), placement, false /* isReadOnlyCluster */);
+      if (readClusterPlacement != null) {
+        createWaitForSkippedHelmReadyWaitTask(
+            universe.getName(), readClusterPlacement, true /* isReadOnlyCluster */);
+      }
 
       if (confGetter.getConfForScope(
           Customer.get(universe.getCustomerId()), CustomerConfKeys.paAutoRegistrationEnabled)) {

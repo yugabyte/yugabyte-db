@@ -21,6 +21,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -53,7 +54,9 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
+import io.fabric8.kubernetes.api.model.ContainerStatusBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodConditionBuilder;
 import io.fabric8.kubernetes.api.model.PodList;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -768,6 +771,76 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
     verify(mockKubernetesManager, times(1)).createNamespace(any(), eq(ns), eq(labels));
     verify(mockKubernetesManager, times(1))
         .applySecret(any(), eq(ns), eq("/path/to/pull-secret.yml"), eq(labels));
+  }
+
+  @Test
+  public void testCreateKubernetesUniverseTserverReadinessProbeWaitsAfterPlacement()
+      throws Exception {
+    setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
+    setupCommon();
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.universeOverrides =
+                  "tserver:\n  readinessProbe:\n    enabled: true\n";
+              u.setUniverseDetails(details);
+            },
+            false);
+    when(mockKubernetesManager.helmShowValues(any(), any()))
+        .thenReturn("tserver:\n  readinessProbe:\n    enabled: false\n");
+    // The install skips helm's wait, so the task itself waits for the pods' containers to run.
+    when(mockKubernetesManager.getTimeoutSecs(any())).thenReturn(0L);
+    mockKubernetesManager
+        .getPodInfos(config, NODE_PREFIX, ns)
+        .forEach(
+            pod -> {
+              pod.getStatus()
+                  .setContainerStatuses(
+                      List.of(
+                          new ContainerStatusBuilder()
+                              .withName("yb-tserver")
+                              .withNewState()
+                              .withNewRunning()
+                              .endRunning()
+                              .endState()
+                              .build()));
+              pod.getStatus()
+                  .setConditions(
+                      List.of(
+                          new PodConditionBuilder().withType("Ready").withStatus("True").build()));
+            });
+
+    TaskInfo taskInfo = submitTask(new UniverseDefinitionTaskParams());
+
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    verify(mockKubernetesManager, times(0))
+        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+    verify(mockKubernetesManager, times(1))
+        .helmInstall(
+            eq(defaultUniverse.getUniverseUUID()),
+            eq(YB_SOFTWARE_VERSION),
+            eq(config),
+            eq(kubernetesProvider.getUuid()),
+            eq(NODE_PREFIX),
+            eq(ns),
+            any(),
+            isNull(),
+            eq(false));
+    List<TaskType> taskTypes =
+        taskInfo.getSubTasks().stream()
+            .collect(Collectors.groupingBy(TaskInfo::getPosition))
+            .entrySet()
+            .stream()
+            .sorted(Map.Entry.comparingByKey())
+            .map(e -> e.getValue().get(0).getTaskType())
+            .collect(Collectors.toList());
+    // The running-pods wait comes before the placement write, the ready-release wait after it.
+    int placement = taskTypes.indexOf(TaskType.UpdatePlacementInfo);
+    assertTrue(taskTypes.indexOf(TaskType.KubernetesCheckNumPod) < placement);
+    assertTrue(taskTypes.lastIndexOf(TaskType.KubernetesCheckNumPod) > placement);
+    verify(mockKubernetesManager, times(1)).getServices(any(), eq(NODE_PREFIX), eq(ns));
   }
 
   // A three-AZ universe with the new naming style and the AZs' overrides giving them different

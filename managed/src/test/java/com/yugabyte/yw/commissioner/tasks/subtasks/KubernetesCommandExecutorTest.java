@@ -14,6 +14,7 @@ import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doReturn;
@@ -852,6 +853,49 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
       assertEquals("true", gflags.get("yb_enable_read_committed_isolation"));
       assertEquals("yb_enable_cbo=on", gflags.get(GFlagsUtil.YSQL_PG_CONF_CSV));
     }
+  }
+
+  private KubernetesCommandExecutor executorWaitingForReady(
+      KubernetesCommandExecutor.CommandType commandType, boolean waitForReady) {
+    KubernetesCommandExecutor executor =
+        createExecutor(
+            commandType, defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+    executor.taskParams().namespace = namespace;
+    executor.taskParams().waitForReady = waitForReady;
+    return executor;
+  }
+
+  @Test
+  public void testHelmInstallWithoutReadyWait() {
+    executorWaitingForReady(KubernetesCommandExecutor.CommandType.HELM_INSTALL, false).run();
+    verify(kubernetesManager, times(1))
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(false));
+    verify(kubernetesManager, times(0))
+        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void testHelmUpgradeWithoutReadyWait() {
+    executorWaitingForReady(KubernetesCommandExecutor.CommandType.HELM_UPGRADE, false).run();
+    verify(kubernetesManager, times(1))
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(false));
+    verify(kubernetesManager, times(0))
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  // Params saved by a YBA without this field must keep helm's wait.
+  @Test
+  public void testHelmUpgradeWaitsForReadyByDefault() {
+    KubernetesCommandExecutor executor =
+        createExecutor(
+            KubernetesCommandExecutor.CommandType.HELM_UPGRADE,
+            defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+    executor.taskParams().namespace = namespace;
+    executor.run();
+    verify(kubernetesManager, times(1))
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+    verify(kubernetesManager, times(0))
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), anyBoolean());
   }
 
   @Test

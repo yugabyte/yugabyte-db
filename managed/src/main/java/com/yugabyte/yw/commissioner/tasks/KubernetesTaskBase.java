@@ -80,6 +80,11 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
   public static final String K8S_NODE_YW_DATA_DIR = "/mnt/disk0/yw-data";
   protected final KubernetesManagerFactory kubernetesManagerFactory;
 
+  // Set while planning: the helm install and upgrade this task plans skip helm's Ready wait, and
+  // the
+  // task waits for the pods itself (createWaitForSkippedHelmReadyWaitTask).
+  private boolean skipHelmReadyWait = false;
+
   @Inject
   protected KubernetesTaskBase(BaseTaskDependencies baseTaskDependencies) {
     this(baseTaskDependencies, null /* kubernetesManagerFactory */);
@@ -665,6 +670,18 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
                 enableYbc,
                 false /* usePreviousGflagsChecksum */,
                 namespacedServiceReleaseOwner));
+        // Without helm's wait, the steps after the install would read and copy into pods that may
+        // not exist or run yet.
+        if (skipHelmReadyWait) {
+          podsWait.addSubTask(
+              createKubernetesCheckPodNumTask(
+                  universeName,
+                  KubernetesCheckNumPod.CommandType.WAIT_FOR_RUNNING_PODS,
+                  azCode,
+                  config,
+                  newNumMasters + newNumTservers,
+                  isReadOnlyCluster));
+        }
 
         // Add zone to active configs.
         PlacementInfoUtil.addPlacementZone(azUUID, activeZones);
@@ -1262,6 +1279,42 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
           .forEach(azUUID -> serversToUpdate.put(azUUID, ServerType.TSERVER));
     }
     return serversToUpdate;
+  }
+
+  protected void skipHelmReadyWait() {
+    skipHelmReadyWait = true;
+  }
+
+  /**
+   * For the releases that skipped helm's Ready wait, waits for what helm would have checked: every
+   * pod Ready and every LoadBalancer service addressed.
+   */
+  public void createWaitForSkippedHelmReadyWaitTask(
+      String universeName, KubernetesPlacement placement, boolean isReadOnlyCluster) {
+    if (!skipHelmReadyWait) {
+      return;
+    }
+    Cluster cluster =
+        isReadOnlyCluster
+            ? taskParams().getReadOnlyClusters().get(0)
+            : taskParams().getPrimaryCluster();
+    boolean isMultiAz = PlacementInfoUtil.isMultiAZ(Util.getSingleProvider(cluster));
+    SubTaskGroup waitForReleases =
+        createSubTaskGroup(
+            KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE.getSubTaskGroupName(),
+            SubTaskGroupType.ConfigureUniverse);
+    placement.configs.forEach(
+        (azUUID, config) ->
+            waitForReleases.addSubTask(
+                createKubernetesCheckPodNumTask(
+                    universeName,
+                    KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE,
+                    isMultiAz ? AvailabilityZone.getOrBadRequest(azUUID).getCode() : null,
+                    config,
+                    placement.masters.getOrDefault(azUUID, 0)
+                        + placement.tservers.getOrDefault(azUUID, 0),
+                    isReadOnlyCluster)));
+    getRunnableTask().addSubTaskGroup(waitForReleases);
   }
 
   private void waitForAllServerTypePodsTask(
@@ -2583,6 +2636,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.commandType = commandType;
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.azCode = az;
+    params.waitForReady = !skipHelmReadyWait;
     params.helmReleaseName =
         KubernetesUtil.getHelmReleaseName(
             taskParams().nodePrefix,
@@ -3491,6 +3545,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     params.commandType = CommandType.HELM_UPGRADE;
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.azCode = az;
+    params.waitForReady = !skipHelmReadyWait;
     params.helmReleaseName =
         KubernetesUtil.getHelmReleaseName(
             taskParams().nodePrefix,

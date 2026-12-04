@@ -222,6 +222,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
 
   public static class Params extends UniverseTaskParams {
     public UUID providerUUID;
+    // False makes helm install and upgrade return without waiting for every pod to be Ready.
+    public boolean waitForReady = true;
     public String universeName;
     // universe details from user task params used to generate helm overrides
     public UniverseDefinitionTaskParams universeDetails;
@@ -448,16 +450,35 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case HELM_INSTALL:
         overridesFile = this.generateHelmOverride();
-        kubernetesManagerFactory
-            .getManager()
-            .helmInstall(
-                taskParams().getUniverseUUID(),
-                taskParams().ybSoftwareVersion,
-                config,
-                taskParams().providerUUID,
-                taskParams().helmReleaseName,
-                taskParams().namespace,
-                overridesFile);
+        if (taskParams().waitForReady) {
+          kubernetesManagerFactory
+              .getManager()
+              .helmInstall(
+                  taskParams().getUniverseUUID(),
+                  taskParams().ybSoftwareVersion,
+                  config,
+                  taskParams().providerUUID,
+                  taskParams().helmReleaseName,
+                  taskParams().namespace,
+                  overridesFile);
+        } else {
+          log.info(
+              "Installing release {} without waiting for its pods to be Ready: the tserver"
+                  + " readiness probe needs the placement, which is written later",
+              taskParams().helmReleaseName);
+          kubernetesManagerFactory
+              .getManager()
+              .helmInstall(
+                  taskParams().getUniverseUUID(),
+                  taskParams().ybSoftwareVersion,
+                  config,
+                  taskParams().providerUUID,
+                  taskParams().helmReleaseName,
+                  taskParams().namespace,
+                  overridesFile,
+                  null /* postRendererPath */,
+                  false /* waitForReady */);
+        }
         break;
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
@@ -466,16 +487,34 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         PgDataOwnershipPostRenderer.PostRenderer postRenderer =
             maybeCreatePgDataOwnershipPostRenderer(overridesFile);
         try {
-          kubernetesManagerFactory
-              .getManager()
-              .helmUpgrade(
-                  taskParams().getUniverseUUID(),
-                  taskParams().ybSoftwareVersion,
-                  config,
-                  taskParams().helmReleaseName,
-                  taskParams().namespace,
-                  overridesFile,
-                  postRenderer != null ? postRenderer.getScriptPath() : null);
+          if (taskParams().waitForReady) {
+            kubernetesManagerFactory
+                .getManager()
+                .helmUpgrade(
+                    taskParams().getUniverseUUID(),
+                    taskParams().ybSoftwareVersion,
+                    config,
+                    taskParams().helmReleaseName,
+                    taskParams().namespace,
+                    overridesFile,
+                    postRenderer != null ? postRenderer.getScriptPath() : null);
+          } else {
+            log.info(
+                "Upgrading release {} without waiting for its pods to be Ready: the tserver"
+                    + " readiness probe needs the placement, which is written later",
+                taskParams().helmReleaseName);
+            kubernetesManagerFactory
+                .getManager()
+                .helmUpgrade(
+                    taskParams().getUniverseUUID(),
+                    taskParams().ybSoftwareVersion,
+                    config,
+                    taskParams().helmReleaseName,
+                    taskParams().namespace,
+                    overridesFile,
+                    postRenderer != null ? postRenderer.getScriptPath() : null,
+                    false /* waitForReady */);
+          }
         } finally {
           if (postRenderer != null) {
             postRenderer.cleanup();
