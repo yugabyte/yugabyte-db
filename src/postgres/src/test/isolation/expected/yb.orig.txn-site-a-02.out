@@ -1,0 +1,272 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b_begin b_gate2 b_updr6 a_fsel b_c
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate2: SELECT pg_advisory_xact_lock(2);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_updr6: UPDATE tr SET v = v + 1 WHERE k = 6;
+step a_fsel: SELECT k, v, f(k) AS f FROM tr ORDER BY k; <waiting ...>
+step b_c: COMMIT;
+step a_fsel: <... completed>
+k| v|f
+-+--+-
+1|10|0
+2|20|0
+3|30|0
+4|40|0
+5|50|0
+6|60|0
+(6 rows)
+
+
+starting permutation: a_rc a_decl a_fetch1 b_updr6 a_other a_fetch a_c
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_decl: DECLARE c CURSOR FOR SELECT k, v FROM tr ORDER BY k;
+step a_fetch1: FETCH 1 FROM c;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_updr6: UPDATE tr SET v = v + 1 WHERE k = 6;
+step a_other: SELECT count(*) AS t2_rows FROM t2;
+t2_rows
+-------
+      0
+(1 row)
+
+step a_fetch: FETCH ALL FROM c;
+k| v
+-+--
+2|20
+3|30
+4|40
+5|50
+6|60
+(5 rows)
+
+step a_c: COMMIT;
+
+starting permutation: b_begin b_gate b_ins2 a_ins b_c a_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins2: INSERT INTO t2 VALUES (1);
+step a_ins: INSERT INTO trg_t SELECT k, 0 FROM t WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_ins: <... completed>
+step a_show: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
+tbl  |k|v
+-----+-+-
+trg_t|1|1
+(1 row)
+
+
+starting permutation: b_begin b_gate b_ins2 s_ins b_c s_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins2: INSERT INTO t2 VALUES (1);
+step s_ins: INSERT INTO trg_t SELECT k, 0 FROM t WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step s_ins: <... completed>
+step s_show: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
+tbl  |k|v
+-----+-+-
+trg_t|1|0
+(1 row)
+
+
+starting permutation: b_begin b_gate b_ins2 s_insa b_c s_show
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins2: INSERT INTO t2 VALUES (1);
+step s_insa: INSERT INTO trg_a SELECT k, 0 FROM t WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step s_insa: <... completed>
+step s_show: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
+tbl  |k|v
+-----+-+-
+audit|0| 
+trg_a|1|0
+(2 rows)
+
+
+starting permutation: a_rr a_sel b_ins2 a_ins a_show a_c
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_ins2: INSERT INTO t2 VALUES (1);
+step a_ins: INSERT INTO trg_t SELECT k, 0 FROM t WHERE k = 1;
+ERROR:  Restart read required (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_show: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel a_sleep b_ins2 a_ins a_show a_c
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_ins2: INSERT INTO t2 VALUES (1);
+step a_ins: INSERT INTO trg_t SELECT k, 0 FROM t WHERE k = 1;
+step a_show: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
+tbl  |k|v
+-----+-+-
+trg_t|1|0
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: b_begin b_gate b_ins2 a_call b_c
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins2: INSERT INTO t2 VALUES (1);
+a: NOTICE:  before COMMIT: 0
+step a_call: CALL pr(); <waiting ...>
+step b_c: COMMIT;
+a: NOTICE:  after COMMIT and gate: 1
+step a_call: <... completed>
+
+starting permutation: b_begin b_gate b_ins2 a_stable b_c
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_ins2: INSERT INTO t2 VALUES (1);
+step a_stable: SELECT k, scnt() AS cnt FROM t WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_stable: <... completed>
+k|cnt
+-+---
+1|  0
+(1 row)
+

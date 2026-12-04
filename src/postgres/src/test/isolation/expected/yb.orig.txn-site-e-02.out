@@ -1,0 +1,587 @@
+unused step name: a_lk1
+unused step name: a_lk2
+unused step name: b_lk2
+Parsed test spec with 7 sessions
+
+starting permutation: b_begin b_upd1 a_begin a_one a_updret b_c a_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_updret: UPDATE t SET v = v + 1 WHERE k = 1 RETURNING k, v; <waiting ...>
+step b_c: COMMIT;
+step a_updret: <... completed>
+k| v
+-+--
+1|21
+(1 row)
+
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|21
+2|20
+3|30
+(4 rows)
+
+r: NOTICE:  yb retried 1 x: UPDATE t SET v = v + $1 WHERE k = $2 RETURNING k, v
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: l_listen b_begin b_updn a_begin a_one a_updn b_c a_c l_poll r_retries
+step l_listen: LISTEN ch;
+ERROR:  LISTEN/NOTIFY is disabled
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updn: UPDATE tn SET v = v + 10 WHERE k = 1;
+ERROR:  LISTEN/NOTIFY is disabled
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_updn: UPDATE tn SET v = v + 1 WHERE k = 1;
+ERROR:  LISTEN/NOTIFY is disabled
+step b_c: COMMIT;
+step a_c: COMMIT;
+step l_poll: SELECT 1 AS poll;
+poll
+----
+   1
+(1 row)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_upd1 a_begin a_one a_fothers b_c a_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_fothers: SELECT f_others(); <waiting ...>
+step b_c: COMMIT;
+step a_fothers: <... completed>
+f_others    
+------------
+caught YB003
+(1 row)
+
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|20
+2|20
+3|30
+(4 rows)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: a_rr a_selall b_begin b_upd1 a_fser b_c a_c r_sel r_retries
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_selall: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|10
+2|20
+3|30
+(4 rows)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_fser: SELECT f_ser(); <waiting ...>
+step b_c: COMMIT;
+step a_fser: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|20
+2|20
+3|30
+(4 rows)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_upd1 a_begin a_upd2 a_upd1 b_c a_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd2: UPDATE t SET v = v + 1 WHERE k = 2;
+step a_upd1: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_upd1: <... completed>
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|21
+2|21
+3|30
+(4 rows)
+
+r: NOTICE:  yb retried 1 x: UPDATE t SET v = v + $1 WHERE k = $2
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: l_lock2 a_begin a_glock b_begin b_lkdesc l_unlock2 a_c b_c r_sel r_retries
+step l_lock2: SELECT pg_advisory_lock(2);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_glock: SELECT k FROM t WHERE k IN (1, 2) AND gate(k) FOR UPDATE; <waiting ...>
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lkdesc: SELECT k FROM t WHERE k IN (1, 2) ORDER BY k DESC FOR UPDATE; <waiting ...>
+step l_unlock2: SELECT pg_advisory_unlock(2);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step a_glock: <... completed>
+k
+-
+1
+2
+(2 rows)
+
+step a_c: COMMIT;
+step b_lkdesc: <... completed>
+k
+-
+2
+1
+(2 rows)
+
+step b_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|10
+2|20
+3|30
+(4 rows)
+
+r: NOTICE:  yb retried 2 x: SELECT k FROM t WHERE k IN ($1, $2) ORDER BY k DESC FOR UPDATE
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_upd1 a_upd01 b_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_upd01: UPDATE t SET v = v + 1 WHERE k IN (0, 1); <waiting ...>
+step b_c: COMMIT;
+step a_upd01: <... completed>
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 1
+1|21
+2|20
+3|30
+(4 rows)
+
+r: NOTICE:  yb retried 1 x: UPDATE t SET v = v + $1 WHERE k IN ($2, $3)
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_gate0 b_upd1 a_rr a_gupd b_c a_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate0: SELECT pg_advisory_xact_lock(0);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_gupd: UPDATE t SET v = v + 1 WHERE k IN (0, 1) AND gate(k); <waiting ...>
+step b_c: COMMIT;
+step a_gupd: <... completed>
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 1
+1|21
+2|20
+3|30
+(4 rows)
+
+r: NOTICE:  yb retried 1 x: UPDATE t SET v = v + $1 WHERE k IN ($2, $3) AND gate(k)
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_upda a_begin a_one a_upda b_c a_c r_aud r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upda: UPDATE ta SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_upda: UPDATE ta SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_upda: <... completed>
+step a_c: COMMIT;
+step r_aud: SELECT note, count(*) FROM aud GROUP BY note ORDER BY note;
+note   |count
+-------+-----
+ta 1 20|    1
+ta 1 21|    1
+(2 rows)
+
+r: NOTICE:  yb retried 1 x: UPDATE ta SET v = v + $1 WHERE k = $2
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_delp1 a_begin a_one a_insc b_c a_c r_fk r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delp1: DELETE FROM p WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_insc: INSERT INTO c VALUES (1, 1), (2, 2); <waiting ...>
+step b_c: COMMIT;
+step a_insc: <... completed>
+ERROR:  insert or update on table "c" violates foreign key constraint "c_pk_fkey"
+step a_c: COMMIT;
+step r_fk: SELECT c.k, c.pk, p.k IS NULL AS orphan FROM c LEFT JOIN p ON p.k = c.pk ORDER BY c.k;
+k|pk|orphan
+-+--+------
+(0 rows)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_delp12 a_begin a_one a_insc b_c a_c r_fk r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delp12: DELETE FROM p WHERE k IN (1, 2);
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_insc: INSERT INTO c VALUES (1, 1), (2, 2); <waiting ...>
+step b_c: COMMIT;
+step a_insc: <... completed>
+ERROR:  insert or update on table "c" violates foreign key constraint "c_pk_fkey"
+step a_c: COMMIT;
+step r_fk: SELECT c.k, c.pk, p.k IS NULL AS orphan FROM c LEFT JOIN p ON p.k = c.pk ORDER BY c.k;
+k|pk|orphan
+-+--+------
+(0 rows)
+
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_upd1 a_do b_c r_sel r_aud r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_do: 
+  DO $$ BEGIN
+    BEGIN
+      INSERT INTO aud VALUES ('do');
+      UPDATE t SET v = v + 1 WHERE k IN (0, 1);
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+  END $$;
+ <waiting ...>
+step b_c: COMMIT;
+step a_do: <... completed>
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 1
+1|21
+2|20
+3|30
+(4 rows)
+
+step r_aud: SELECT note, count(*) FROM aud GROUP BY note ORDER BY note;
+note|count
+----+-----
+do  |    1
+(1 row)
+
+r: NOTICE:  yb retried 1 x: DO $$ BEGIN
+    BEGIN
+      INSERT INTO aud VALUES ('do');
+      UPDATE t SET v = v + 1 WHERE k IN (0, 1);
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+  END $$
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_upd1 a_begin a_upd2 a_sp a_upd1 b_c a_rbsp a_c r_sel r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd2: UPDATE t SET v = v + 1 WHERE k = 2;
+step a_sp: SAVEPOINT s;
+step a_upd1: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_upd1: <... completed>
+step a_rbsp: ROLLBACK TO SAVEPOINT s;
+step a_c: COMMIT;
+step r_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1|20
+2|21
+3|30
+(4 rows)
+
+r: NOTICE:  yb retried 1 x: UPDATE t SET v = v + $1 WHERE k = $2
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: a_reset b_begin b_updb a_begin a_one a_updm b_c a_c a_stats r_tb r_retries
+step a_reset: DO $$ BEGIN PERFORM pg_stat_statements_reset(); EXCEPTION WHEN undefined_function THEN RAISE NOTICE 'no pg_stat_statements'; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updb: UPDATE tb SET v = v + 10 WHERE k = 1;
+step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step a_updm: UPDATE tb SET v = v - 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_updm: <... completed>
+step a_c: COMMIT;
+a: NOTICE:  calls=1 conflict_retries=1 total_retries=1
+step a_stats: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT calls, conflict_retries, total_retries FROM pg_stat_statements WHERE query LIKE ''UPDATE tb SET v = v - %''' LOOP
+      RAISE NOTICE 'calls=% conflict_retries=% total_retries=%', r.calls, r.conflict_retries, r.total_retries;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN RAISE NOTICE 'no pg_stat_statements';
+  END $$;
+
+step r_tb: SELECT * FROM tb;
+k| v
+-+--
+1|19
+(1 row)
+
+r: NOTICE:  yb retried 1 x: UPDATE tb SET v = v - $1 WHERE k = $2
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_upd1 d_begin d_one d_lk1 b_c d_c r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step d_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step d_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step d_lk1: <... completed>
+k| v
+-+--
+1|20
+(1 row)
+
+step d_c: COMMIT;
+r: NOTICE:  yb retried 2 x: SELECT * FROM t WHERE k = $1 FOR UPDATE
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: b_begin b_lk1 n_begin n_nowait b_c n_c r_retries
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k| v
+-+--
+1|10
+(1 row)
+
+step n_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step n_nowait: SELECT * FROM t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "t"
+step b_c: COMMIT;
+step n_c: COMMIT;
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+
+
+starting permutation: d_begin d_one e_begin e_one d_lk1 e_lk2 d_lk2 e_lk1 d_c e_c r_retries
+step d_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step d_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step e_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step e_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step d_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k| v
+-+--
+1|10
+(1 row)
+
+step e_lk2: SELECT * FROM t WHERE k = 2 FOR UPDATE;
+k| v
+-+--
+2|20
+(1 row)
+
+step d_lk2: SELECT * FROM t WHERE k = 2 FOR UPDATE; <waiting ...>
+step e_lk1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+ERROR:  deadlock detected (query layer retry isn't possible, READ COMMITTED transaction was aborted to break a deadlock cycle and some data was already sent to the user)
+step d_lk2: <... completed>
+k| v
+-+--
+2|20
+(1 row)
+
+step d_c: COMMIT;
+step e_c: COMMIT;
+step r_retries: 
+  DO $$ DECLARE r record; BEGIN
+    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
+      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
+    END LOOP;
+  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
+  END $$;
+

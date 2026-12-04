@@ -1,0 +1,117 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b_b b_delp1 a_b a_insc1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delp1: DELETE FROM p WHERE id = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_insc1: INSERT INTO c VALUES (1, 1, 0); <waiting ...>
+step b_c: COMMIT;
+step a_insc1: <... completed>
+ERROR:  insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+step a_c: COMMIT;
+
+starting permutation: b_b b_delpm a_b a_inscm b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delpm: DELETE FROM pm WHERE id = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_inscm: INSERT INTO cm VALUES (1, 1); <waiting ...>
+step b_c: COMMIT;
+step a_inscm: <... completed>
+ERROR:  insert or update on table "cm" violates foreign key constraint "cm_pid_fkey"
+step a_c: COMMIT;
+
+starting permutation: b_b b_delpp a_b a_inscp b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delpp: DELETE FROM pp WHERE id = 15;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_inscp: INSERT INTO cp VALUES (1, 15); <waiting ...>
+step b_c: COMMIT;
+step a_inscp: <... completed>
+ERROR:  insert or update on table "cp" violates foreign key constraint "cp_pid_fkey"
+step a_c: COMMIT;
+
+starting permutation: b_b b_delpu a_b a_inscu b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delpu: DELETE FROM pu WHERE id = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_inscu: INSERT INTO cu VALUES (1, 10); <waiting ...>
+step b_c: COMMIT;
+step a_inscu: <... completed>
+ERROR:  insert or update on table "cu" violates foreign key constraint "cu_u_fkey"
+step a_c: COMMIT;
+
+starting permutation: a_tiny b_b b_delp5 a_b a_ins6 b_c a_c a_showc
+step a_tiny: DO $$ BEGIN PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delp5: DELETE FROM p WHERE id = 5;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins6: INSERT INTO c SELECT g, g, 0 FROM generate_series(1, 6) g; <waiting ...>
+step b_c: COMMIT;
+step a_ins6: <... completed>
+ERROR:  insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+step a_c: COMMIT;
+step a_showc: SELECT id, pid FROM c ORDER BY id;
+ id|pid
+---+---
+100|  6
+(1 row)
+
+
+starting permutation: a_b a_updc b_delp6 a_c a_showc
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_updc: UPDATE c SET v = v + 1 WHERE id = 100;
+step b_delp6: DELETE FROM p WHERE id = 6;
+ERROR:  update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c"
+step a_c: COMMIT;
+step a_showc: SELECT id, pid FROM c ORDER BY id;
+ id|pid
+---+---
+100|  6
+(1 row)
+
+
+starting permutation: b_b b_delp2 a_b a_ins3 b_c a_c a_show3
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delp2: DELETE FROM p WHERE id = 2;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins3: INSERT INTO c3 VALUES (1, 2, 3); <waiting ...>
+step b_c: COMMIT;
+step a_ins3: <... completed>
+ERROR:  insert or update on table "c3" violates foreign key constraint "c3_p1_fkey"
+step a_c: COMMIT;
+step a_show3: SELECT * FROM c3 ORDER BY id;
+id|p1|p2
+--+--+--
+(0 rows)
+
+
+starting permutation: b_b b_delp3 a_b a_ins3 b_c a_c a_show3
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delp3: DELETE FROM p WHERE id = 3;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins3: INSERT INTO c3 VALUES (1, 2, 3);
+step b_c: COMMIT;
+step a_c: COMMIT;
+ERROR:  insert or update on table "c3" violates foreign key constraint "c3_p2_fkey"
+step a_show3: SELECT * FROM c3 ORDER BY id;
+id|p1|p2
+--+--+--
+(0 rows)
+
+
+starting permutation: a_b a_insc1 a_insc2 b_delp1 a_c a_showc
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_insc1: INSERT INTO c VALUES (1, 1, 0);
+step a_insc2: INSERT INTO c VALUES (2, 1, 0);
+step b_delp1: DELETE FROM p WHERE id = 1; <waiting ...>
+step a_c: COMMIT;
+step b_delp1: <... completed>
+ERROR:  update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c"
+step a_showc: SELECT id, pid FROM c ORDER BY id;
+ id|pid
+---+---
+  1|  1
+  2|  1
+100|  6
+(3 rows)
+

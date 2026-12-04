@@ -1,0 +1,3 @@
+# Site-derived YSQL transaction tests (expected output records today's YB behaviour).
+# Run with --yb-host-port-list=127.0.0.1:5433,127.0.0.1:5433,127.0.0.2:5433 (sessions on two nodes).
+test: yb.orig.txn-site-c-06

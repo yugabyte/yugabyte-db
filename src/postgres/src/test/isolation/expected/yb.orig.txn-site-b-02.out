@@ -1,0 +1,391 @@
+Parsed test spec with 2 sessions
+
+starting permutation: a_idx b_b b_t4u1 a_bser a_ios b_c a_c
+step a_idx: SET enable_seqscan = off; SET enable_bitmapscan = off;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4u1: SELECT k FROM t4 WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_ios: SELECT v FROM t4 WHERE v = 10 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_ios: <... completed>
+ v
+--
+10
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_idx a_bser a_ios b_b b_t4s1 a_c b_c
+step a_idx: SET enable_seqscan = off; SET enable_bitmapscan = off;
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_ios: SELECT v FROM t4 WHERE v = 10 FOR UPDATE;
+ v
+--
+10
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4s1: SELECT k FROM t4 WHERE k = 1 FOR SHARE; <waiting ...>
+step a_c: COMMIT;
+step b_t4s1: <... completed>
+k
+-
+1
+(1 row)
+
+step b_c: COMMIT;
+
+starting permutation: a_bm b_b b_t4s1 a_bser a_bmu b_c a_c
+step a_bm: SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = on;
+               DO $$ BEGIN PERFORM set_config('yb_enable_bitmapscan', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4s1: SELECT k FROM t4 WHERE k = 1 FOR SHARE;
+k
+-
+1
+(1 row)
+
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_bmu: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE;
+k|  w
+-+---
+1|100
+(1 row)
+
+step b_c: COMMIT;
+step a_c: COMMIT;
+
+starting permutation: a_bm a_bser a_bmu b_b b_t4s1 a_c b_c
+step a_bm: SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = on;
+               DO $$ BEGIN PERFORM set_config('yb_enable_bitmapscan', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_bmu: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE;
+k|  w
+-+---
+1|100
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4s1: SELECT k FROM t4 WHERE k = 1 FOR SHARE;
+k
+-
+1
+(1 row)
+
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: a_seq b_b b_t4u1 a_bser a_sequ b_c a_c
+step a_seq: SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4u1: SELECT k FROM t4 WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_sequ: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_sequ: <... completed>
+k|  w
+-+---
+1|100
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_seq a_bser a_sequ b_b b_t4s1 a_c b_c
+step a_seq: SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off;
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_sequ: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE;
+k|  w
+-+---
+1|100
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_t4s1: SELECT k FROM t4 WHERE k = 1 FOR SHARE; <waiting ...>
+step a_c: COMMIT;
+step b_t4s1: <... completed>
+k
+-
+1
+(1 row)
+
+step b_c: COMMIT;
+
+starting permutation: a_bser a_join b_b b_tbsh a_c b_c
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_join: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR SHARE OF ta FOR UPDATE OF tb;
+ak|bk
+--+--
+ 1| 1
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_tbsh: SELECT k FROM tb WHERE k = 1 FOR SHARE; <waiting ...>
+step a_c: COMMIT;
+step b_tbsh: <... completed>
+k
+-
+1
+(1 row)
+
+step b_c: COMMIT;
+
+starting permutation: a_bser a_join b_b b_tash b_c a_c
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_join: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR SHARE OF ta FOR UPDATE OF tb;
+ak|bk
+--+--
+ 1| 1
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_tash: SELECT k FROM ta WHERE k = 1 FOR SHARE; <waiting ...>
+step b_tash: <... completed>
+ERROR:  canceling statement due to statement timeout
+step b_c: COMMIT;
+step a_c: COMMIT;
+
+starting permutation: b_b b_lk1 a_bser a_nw1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+a: WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+step a_nw1: SELECT * FROM t WHERE k = 1 FOR UPDATE NOWAIT; <waiting ...>
+step b_c: COMMIT;
+a: WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+step a_nw1: <... completed>
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: b_b b_lk1 a_bser a_sk12 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+a: WARNING:  SKIP LOCKED clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+step a_sk12: SELECT k FROM t WHERE k IN (1, 2) ORDER BY k FOR UPDATE SKIP LOCKED; <waiting ...>
+step b_c: COMMIT;
+a: WARNING:  SKIP LOCKED clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+a: WARNING:  SKIP LOCKED clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
+step a_sk12: <... completed>
+k
+-
+1
+2
+(2 rows)
+
+step a_c: COMMIT;
+
+starting permutation: b_bser b_lk1 a_b a_nw1 a_c b_c
+step b_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_nw1: SELECT * FROM t WHERE k = 1 FOR UPDATE NOWAIT;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+step b_c: COMMIT;
+ERROR:  current transaction is expired or aborted (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+
+starting permutation: b_b b_upd1 a_b a_ks1 a_c b_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ks1: SELECT * FROM t WHERE k = 1 FOR KEY SHARE;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: b_b b_updu a_b a_ksu b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updu: UPDATE tu SET u = u + 100 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ksu: SELECT * FROM tu WHERE k = 1 FOR KEY SHARE;
+k| u|  v
+-+--+---
+1|10|100
+(1 row)
+
+step b_c: COMMIT;
+step a_c: COMMIT;
+
+starting permutation: b_b b_upd1 a_b a_sh1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_sh1: SELECT * FROM t WHERE k = 1 FOR SHARE; <waiting ...>
+step b_c: COMMIT;
+step a_sh1: <... completed>
+k| v
+-+--
+1|11
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: b_b b_ks1 a_b a_nku1 a_c b_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ks1: SELECT k FROM t WHERE k = 1 FOR KEY SHARE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_nku1: SELECT * FROM t WHERE k = 1 FOR NO KEY UPDATE;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: b_b b_ks1 a_b a_u1 b_c a_c
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ks1: SELECT k FROM t WHERE k = 1 FOR KEY SHARE;
+k
+-
+1
+(1 row)
+
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_u1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step b_c: COMMIT;
+step a_u1: <... completed>
+k| v
+-+--
+1|10
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: a_bser a_cntc b_bser b_cntc a_insc b_insc a_c b_c a_showc
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_cntc: SELECT count(*) FROM wc WHERE g = 1;
+count
+-----
+    0
+(1 row)
+
+step b_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_cntc: SELECT count(*) FROM wc WHERE g = 1;
+count
+-----
+    0
+(1 row)
+
+step a_insc: INSERT INTO wc VALUES (1, 1); <waiting ...>
+step b_insc: INSERT INTO wc VALUES (2, 1);
+ERROR:  deadlock detected (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_insc: <... completed>
+step a_c: COMMIT;
+step b_c: COMMIT;
+step a_showc: SELECT * FROM wc WHERE g = 1 ORDER BY k;
+k|g
+-+-
+1|1
+(1 row)
+
+
+starting permutation: a_bser a_cntc b_b b_insc a_c b_c a_showc
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_cntc: SELECT count(*) FROM wc WHERE g = 1;
+count
+-----
+    0
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_insc: INSERT INTO wc VALUES (2, 1); <waiting ...>
+step a_c: COMMIT;
+step b_insc: <... completed>
+step b_c: COMMIT;
+step a_showc: SELECT * FROM wc WHERE g = 1 ORDER BY k;
+k|g
+-+-
+2|1
+(1 row)
+
+
+starting permutation: a_bser a_cnth b_bser b_cnth a_insh b_insh a_c b_c a_showh
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_cnth: SELECT count(*) FROM wh WHERE g = 1;
+count
+-----
+    0
+(1 row)
+
+step b_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_cnth: SELECT count(*) FROM wh WHERE g = 1;
+count
+-----
+    0
+(1 row)
+
+step a_insh: INSERT INTO wh VALUES (1, 1); <waiting ...>
+step b_insh: INSERT INTO wh VALUES (2, 1);
+ERROR:  deadlock detected (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_insh: <... completed>
+step a_c: COMMIT;
+step b_c: COMMIT;
+step a_showh: SELECT * FROM wh WHERE g = 1 ORDER BY k;
+k|g
+-+-
+1|1
+(1 row)
+
+
+starting permutation: a_bser a_cnth b_b b_insh a_c b_c a_showh
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_cnth: SELECT count(*) FROM wh WHERE g = 1;
+count
+-----
+    0
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_insh: INSERT INTO wh VALUES (2, 1); <waiting ...>
+step a_c: COMMIT;
+step b_insh: <... completed>
+step b_c: COMMIT;
+step a_showh: SELECT * FROM wh WHERE g = 1 ORDER BY k;
+k|g
+-+-
+2|1
+(1 row)
+

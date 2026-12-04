@@ -1,0 +1,378 @@
+unused step name: a_c
+Parsed test spec with 4 sessions
+
+starting permutation: b_begin b_lock1 a_rc a_lt1 a_lock1 d_sleep3 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lt1: SET LOCAL lock_timeout = '1s';
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step b_c: COMMIT;
+step a_lock1: <... completed>
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_upd1 a_rc a_lt1 a_upd1 d_sleep3 b_rb a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lt1: SET LOCAL lock_timeout = '1s';
+step a_upd1: UPDATE t SET v = v + 10 WHERE k = 1; <waiting ...>
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step b_rb: ROLLBACK;
+step a_upd1: <... completed>
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_lock1 a_rc a_st1 a_lock1 d_sleep3 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_st1: SET LOCAL statement_timeout = '1s';
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+ERROR:  canceling statement due to statement timeout
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step b_c: COMMIT;
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_adv a_rc a_lt1 a_adv d_sleep3 b_c a_rb a_unall
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_adv: SELECT pg_advisory_xact_lock(20);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lt1: SET LOCAL lock_timeout = '1s';
+step a_adv: SELECT pg_advisory_lock(20);
+ERROR:  Timed out waiting for Acquire Advisory Lock
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step b_c: COMMIT;
+step a_rb: ROLLBACK;
+step a_unall: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+
+starting permutation: b_begin b_lt a_rc a_lt1 a_ltas d_sleep3 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lt: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lt1: SET LOCAL lock_timeout = '1s';
+step a_ltas: LOCK TABLE t IN ACCESS SHARE MODE;
+ERROR:  canceling statement due to lock timeout
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step b_c: COMMIT;
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_lt a_rc a_both a_ltas d_sleep5 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lt: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_both: SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '3s';
+step a_ltas: LOCK TABLE t IN ACCESS SHARE MODE;
+ERROR:  canceling statement due to lock timeout
+step d_sleep5: SELECT pg_sleep(5); <waiting ...>
+step b_c: COMMIT;
+step d_sleep5: <... completed>
+pg_sleep
+--------
+        
+(1 row)
+
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_adv a_rc a_both a_adv d_sleep5 b_c a_rb a_unall
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_adv: SELECT pg_advisory_xact_lock(20);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_both: SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '3s';
+step a_adv: SELECT pg_advisory_lock(20);
+ERROR:  Timed out waiting for Acquire Advisory Lock
+step d_sleep5: SELECT pg_sleep(5); <waiting ...>
+step b_c: COMMIT;
+step d_sleep5: <... completed>
+pg_sleep
+--------
+        
+(1 row)
+
+step a_rb: ROLLBACK;
+step a_unall: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+
+starting permutation: b_begin b_lock1 a_rc a_both a_lock1 d_sleep5 b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_both: SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '3s';
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step d_sleep5: SELECT pg_sleep(5); <waiting ...>
+step a_lock1: <... completed>
+ERROR:  canceling statement due to statement timeout
+step b_c: COMMIT;
+step d_sleep5: <... completed>
+pg_sleep
+--------
+        
+(1 row)
+
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_upd1 a_rc a_st1 a_upd1 c_upd1 d_sleep3 b_c a_rb a_upd1 a_t
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_st1: SET LOCAL statement_timeout = '1s';
+step a_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+ERROR:  canceling statement due to statement timeout
+step c_upd1: UPDATE t SET v = v + 100 WHERE k = 1; <waiting ...>
+step d_sleep3: SELECT pg_sleep(3);
+pg_sleep
+--------
+        
+(1 row)
+
+step b_c: COMMIT;
+step c_upd1: <... completed>
+step a_rb: ROLLBACK;
+step a_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_t: SELECT * FROM t ORDER BY k;
+k|  v
+-+---
+1|112
+2|  1
+(2 rows)
+
+
+starting permutation: b_begin b_lock1 a_rc a_lock1 c_locks c_wait b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE; <waiting ...>
+step c_locks: SELECT * FROM lv_locks();
+who|locktype|granted|n
+---+--------+-------+-
+a  |relation|f      |1
+a  |relation|t      |6
+a  |row     |f      |1
+b  |relation|t      |8
+b  |row     |t      |1
+(5 rows)
+
+step c_wait: SELECT * FROM lv_wait();
+who|pg_blocked_by|yb_blocked_by
+---+-------------+-------------
+a  |             |b            
+b  |             |             
+(2 rows)
+
+step b_c: COMMIT;
+step a_lock1: <... completed>
+k|v
+-+-
+1|1
+(1 row)
+
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_lock1 a_upd1 c_locks c_wait b_c
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_upd1: UPDATE t SET v = v + 10 WHERE k = 1; <waiting ...>
+step c_locks: SELECT * FROM lv_locks();
+who|locktype|granted|n
+---+--------+-------+-
+a  |relation|t      |8
+b  |relation|t      |8
+b  |row     |t      |1
+(3 rows)
+
+step c_wait: SELECT * FROM lv_wait();
+who|pg_blocked_by|yb_blocked_by
+---+-------------+-------------
+a  |             |             
+b  |             |             
+(2 rows)
+
+step b_c: COMMIT;
+step a_upd1: <... completed>
+
+starting permutation: b_begin b_adv a_rc a_adv c_locks c_wait b_c a_rb a_unall
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_adv: SELECT pg_advisory_xact_lock(20);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_adv: SELECT pg_advisory_lock(20); <waiting ...>
+step c_locks: SELECT * FROM lv_locks();
+who|locktype|granted|n
+---+--------+-------+-
+a  |relation|t      |1
+b  |advisory|t      |1
+b  |relation|t      |1
+(3 rows)
+
+step c_wait: SELECT * FROM lv_wait();
+who|pg_blocked_by|yb_blocked_by
+---+-------------+-------------
+a  |             |             
+b  |             |             
+(2 rows)
+
+step b_c: COMMIT;
+step a_adv: <... completed>
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step a_rb: ROLLBACK;
+step a_unall: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+
+starting permutation: b_begin b_lt a_rc a_ltas c_locks c_wait b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lt: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ltas: LOCK TABLE t IN ACCESS SHARE MODE; <waiting ...>
+step c_locks: SELECT * FROM lv_locks();
+who|locktype|granted|n
+---+--------+-------+-
+a  |relation|f      |1
+a  |relation|t      |1
+b  |relation|t      |2
+(3 rows)
+
+step c_wait: SELECT * FROM lv_wait();
+who|pg_blocked_by|yb_blocked_by
+---+-------------+-------------
+a  |             |b            
+b  |             |             
+(2 rows)
+
+step b_c: COMMIT;
+step a_ltas: <... completed>
+step a_rb: ROLLBACK;
+
+starting permutation: b_begin b_lockth a_rc a_updth c_locksg c_wait b_c a_rb
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_lockth: SELECT count(*) FROM (SELECT * FROM th FOR UPDATE) s;
+count
+-----
+   20
+(1 row)
+
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_updth: UPDATE th SET v = v + 1; <waiting ...>
+step c_locksg: SELECT who, locktype, granted, CASE WHEN granted THEN n::text ELSE 'some' END AS n FROM lv_locks();
+who|locktype|granted|n   
+---+--------+-------+----
+a  |column  |f      |some
+a  |relation|f      |some
+a  |relation|t      |10  
+a  |row     |f      |some
+b  |relation|t      |11  
+b  |row     |t      |20  
+(6 rows)
+
+step c_wait: SELECT * FROM lv_wait();
+who|pg_blocked_by|yb_blocked_by
+---+-------------+-------------
+a  |             |b            
+b  |             |             
+(2 rows)
+
+step b_c: COMMIT;
+step a_updth: <... completed>
+step a_rb: ROLLBACK;
+
+starting permutation: c_dflt a_rc a_lock1 c_seen a_rb
+step c_dflt: DO $$ BEGIN EXECUTE 'RESET yb_locks_min_txn_age'; EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lock1: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step c_seen: SELECT count(*) > 0 AS a_seen FROM pg_locks l JOIN pg_stat_activity s ON true WHERE s.application_name ~ 'yb.orig.txn-site-c-05/a$' AND s.datname = current_database() AND l.locktype <> 'virtualxid' AND (l.pid = s.pid OR l.pid IS NULL AND to_jsonb(l) -> 'ybdetails' ->> 'transactionid' = to_jsonb(s) ->> 'yb_backend_xid');
+a_seen
+------
+f     
+(1 row)
+
+step a_rb: ROLLBACK;

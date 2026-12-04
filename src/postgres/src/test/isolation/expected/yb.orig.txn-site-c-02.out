@@ -1,0 +1,354 @@
+Parsed test spec with 2 sessions
+
+starting permutation: a_push b_begin b_ins5 a_rc a_dn5 b_c a_c a_tio
+step a_push: DO $$ BEGIN PERFORM set_config('yb_enable_ioc_do_nothing_pushdown', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins5: INSERT INTO tio VALUES (5, 500);
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_dn5: INSERT INTO tio VALUES (5, 1) ON CONFLICT DO NOTHING RETURNING k, v; <waiting ...>
+step b_c: COMMIT;
+step a_dn5: <... completed>
+k|v
+-+-
+(0 rows)
+
+step a_c: COMMIT;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1| 10
+2| 20
+3| 30
+4| 40
+5|500
+6| 60
+(6 rows)
+
+
+starting permutation: a_push b_begin b_ins5 a_rc a_dn5 b_rb a_c a_tio
+step a_push: DO $$ BEGIN PERFORM set_config('yb_enable_ioc_do_nothing_pushdown', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins5: INSERT INTO tio VALUES (5, 500);
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_dn5: INSERT INTO tio VALUES (5, 1) ON CONFLICT DO NOTHING RETURNING k, v; <waiting ...>
+step b_rb: ROLLBACK;
+step a_dn5: <... completed>
+k|v
+-+-
+5|1
+(1 row)
+
+step a_c: COMMIT;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k| v
+-+--
+1|10
+2|20
+3|30
+4|40
+5| 1
+6|60
+(6 rows)
+
+
+starting permutation: a_push a_rr a_other b_begin b_ins5 a_dn5 b_c a_rb a_tio
+step a_push: DO $$ BEGIN PERFORM set_config('yb_enable_ioc_do_nothing_pushdown', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_other: SELECT * FROM other;
+k
+-
+1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins5: INSERT INTO tio VALUES (5, 500);
+step a_dn5: INSERT INTO tio VALUES (5, 1) ON CONFLICT DO NOTHING RETURNING k, v; <waiting ...>
+step b_c: COMMIT;
+step a_dn5: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_rb: ROLLBACK;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1| 10
+2| 20
+3| 30
+4| 40
+5|500
+6| 60
+(6 rows)
+
+
+starting permutation: a_push b_begin b_insu5 a_rc a_dnu7 b_c a_c a_tu
+step a_push: DO $$ BEGIN PERFORM set_config('yb_enable_ioc_do_nothing_pushdown', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_insu5: INSERT INTO tu VALUES (7, 7, 700);
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_dnu7: INSERT INTO tu VALUES (7, 7, 1) ON CONFLICT DO NOTHING RETURNING k, u, v; <waiting ...>
+step b_c: COMMIT;
+step a_dnu7: <... completed>
+k|u|v
+-+-+-
+(0 rows)
+
+step a_c: COMMIT;
+step a_tu: SELECT * FROM tu ORDER BY k;
+k|u|  v
+-+-+---
+5|5| 50
+7|7|700
+(2 rows)
+
+
+starting permutation: a_s2 b_begin b_ins5tt a_rc a_uptt b_c a_c a_tt a_tlog
+step a_s2: DO $$ BEGIN PERFORM set_config('yb_insert_on_conflict_read_batch_size', '2', false); PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins5tt: INSERT INTO tt VALUES (5, 500);
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_uptt: WITH u AS (INSERT INTO tt SELECT g, 0 FROM generate_series(1, 6) g ON CONFLICT (k) DO UPDATE SET v = tt.v + 1 RETURNING k, v) SELECT * FROM u ORDER BY k; <waiting ...>
+step b_c: COMMIT;
+step a_uptt: <... completed>
+k|  v
+-+---
+1| 11
+2| 21
+3| 31
+4| 41
+5|501
+6| 61
+(6 rows)
+
+step a_c: COMMIT;
+step a_tt: SELECT * FROM tt ORDER BY k;
+k|  v
+-+---
+1| 11
+2| 21
+3| 31
+4| 41
+5|501
+6| 61
+(6 rows)
+
+step a_tlog: SELECT k, op, count(*) FROM tlog GROUP BY k, op ORDER BY k, op;
+k|op    |count
+-+------+-----
+1|INSERT|    2
+2|INSERT|    2
+3|INSERT|    2
+4|INSERT|    2
+5|INSERT|    2
+6|INSERT|    2
+(6 rows)
+
+
+starting permutation: a_s2 b_begin b_delp5 a_rc a_upch b_c a_rb a_child
+step a_s2: DO $$ BEGIN PERFORM set_config('yb_insert_on_conflict_read_batch_size', '2', false); PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delp5: DELETE FROM parent WHERE k = 5;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upch: INSERT INTO child SELECT g, g FROM generate_series(1, 6) g ON CONFLICT (k) DO UPDATE SET p = excluded.p; <waiting ...>
+step b_c: COMMIT;
+step a_upch: <... completed>
+ERROR:  insert or update on table "child" violates foreign key constraint "child_p_fkey"
+step a_rb: ROLLBACK;
+step a_child: SELECT * FROM child ORDER BY k;
+k|p
+-+-
+1|1
+2|2
+3|3
+(3 rows)
+
+
+starting permutation: b_begin b_delu5 a_rc a_dnu b_c a_c a_tu
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delu5: DELETE FROM tu WHERE k = 5;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_dnu: INSERT INTO tu VALUES (6, 5, 1) ON CONFLICT DO NOTHING RETURNING k, u, v;
+k|u|v
+-+-+-
+(0 rows)
+
+step b_c: COMMIT;
+step a_c: COMMIT;
+step a_tu: SELECT * FROM tu ORDER BY k;
+k|u|v
+-+-+-
+(0 rows)
+
+
+starting permutation: b_begin b_upd1 a_rc a_up1 b_c a_c a_tio
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE tio SET v = v + 100 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_up1: INSERT INTO tio VALUES (1, 0) ON CONFLICT (k) DO UPDATE SET v = tio.v + 1 RETURNING k, v; <waiting ...>
+step b_c: COMMIT;
+step a_up1: <... completed>
+k|  v
+-+---
+1|111
+(1 row)
+
+step a_c: COMMIT;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1|111
+2| 20
+3| 30
+4| 40
+6| 60
+(5 rows)
+
+
+starting permutation: b_begin b_del1 a_rc a_up1 b_c a_c a_tio
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_del1: DELETE FROM tio WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_up1: INSERT INTO tio VALUES (1, 0) ON CONFLICT (k) DO UPDATE SET v = tio.v + 1 RETURNING k, v; <waiting ...>
+step b_c: COMMIT;
+step a_up1: <... completed>
+k|v
+-+-
+1|0
+(1 row)
+
+step a_c: COMMIT;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k| v
+-+--
+1| 0
+2|20
+3|30
+4|40
+6|60
+(5 rows)
+
+
+starting permutation: b_begin b_key1 a_rc a_up1 b_c a_c a_tio
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_key1: UPDATE tio SET k = 50 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_up1: INSERT INTO tio VALUES (1, 0) ON CONFLICT (k) DO UPDATE SET v = tio.v + 1 RETURNING k, v; <waiting ...>
+step b_c: COMMIT;
+step a_up1: <... completed>
+k|v
+-+-
+1|0
+(1 row)
+
+step a_c: COMMIT;
+step a_tio: SELECT * FROM tio ORDER BY k;
+ k| v
+--+--
+ 1| 0
+ 2|20
+ 3|30
+ 4|40
+ 6|60
+50|10
+(6 rows)
+
+
+starting permutation: a_rr a_other b_begin b_ins7 a_up7 b_c a_rb a_tio
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_other: SELECT * FROM other;
+k
+-
+1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins7: INSERT INTO tio VALUES (7, 700);
+step a_up7: INSERT INTO tio VALUES (7, 0) ON CONFLICT (k) DO UPDATE SET v = tio.v + 1 RETURNING k, v; <waiting ...>
+step b_c: COMMIT;
+step a_up7: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_rb: ROLLBACK;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1| 10
+2| 20
+3| 30
+4| 40
+6| 60
+7|700
+(6 rows)
+
+
+starting permutation: b_begin b_set1 a_rc a_upw1 b_c a_c a_tio
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_set1: UPDATE tio SET v = 1 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upw1: INSERT INTO tio VALUES (1, 0) ON CONFLICT (k) DO UPDATE SET v = 100 WHERE tio.v = 1 RETURNING k, v;
+k|v
+-+-
+(0 rows)
+
+step b_c: COMMIT;
+step a_c: COMMIT;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k| v
+-+--
+1| 1
+2|20
+3|30
+4|40
+6|60
+(5 rows)
+
+
+starting permutation: b_ins5all a_s2 b_begin b_upd5 a_rc a_upall b_c a_c a_tio
+step b_ins5all: INSERT INTO tio VALUES (5, 50);
+step a_s2: DO $$ BEGIN PERFORM set_config('yb_insert_on_conflict_read_batch_size', '2', false); PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd5: UPDATE tio SET v = v + 100 WHERE k = 5;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upall: WITH u AS (INSERT INTO tio SELECT g, 0 FROM generate_series(1, 6) g ON CONFLICT (k) DO UPDATE SET v = tio.v + 1 RETURNING k, v) SELECT * FROM u ORDER BY k; <waiting ...>
+step b_c: COMMIT;
+step a_upall: <... completed>
+k|  v
+-+---
+1| 11
+2| 21
+3| 31
+4| 41
+5|151
+6| 61
+(6 rows)
+
+step a_c: COMMIT;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1| 11
+2| 21
+3| 31
+4| 41
+5|151
+6| 61
+(6 rows)
+
+
+starting permutation: a_upsmode b_begin b_ins8 a_rc a_ins8 b_c a_rb a_tio
+step a_upsmode: DO $$ BEGIN PERFORM set_config('yb_enable_upsert_mode', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins8: INSERT INTO tio VALUES (8, 800);
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_ins8: INSERT INTO tio VALUES (8, 2); <waiting ...>
+step b_c: COMMIT;
+step a_ins8: <... completed>
+step a_rb: ROLLBACK;
+step a_tio: SELECT * FROM tio ORDER BY k;
+k|  v
+-+---
+1| 10
+2| 20
+3| 30
+4| 40
+6| 60
+8|800
+(6 rows)
+

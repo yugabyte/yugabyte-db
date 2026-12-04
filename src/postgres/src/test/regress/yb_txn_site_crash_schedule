@@ -1,0 +1,3 @@
+# Site-derived YSQL transaction test that today aborts the backend (#34969, case W-4-3).
+# Kept apart from yb_txn_site_schedule so the crash does not fail the other tests.
+test: yb.orig.txn_site_d_04

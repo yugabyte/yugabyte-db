@@ -1,0 +1,391 @@
+unused step name: a_rb
+Parsed test spec with 2 sessions
+
+starting permutation: a_rr a_sel b_insc a_delp_cas a_c a_show_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_insc: INSERT INTO c VALUES (200, 1);
+step a_delp_cas: DELETE FROM p WHERE k = 1;
+step a_c: COMMIT;
+step a_show_c: SELECT 'c' AS tbl, k, pref FROM c ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+
+
+starting permutation: a_rr a_sel a_sleep b_insc a_delp_cas a_c a_show_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_insc: INSERT INTO c VALUES (200, 1);
+step a_delp_cas: DELETE FROM p WHERE k = 1;
+step a_c: COMMIT;
+step a_show_c: SELECT 'c' AS tbl, k, pref FROM c ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+
+
+starting permutation: a_rr a_sel b_inscn a_delpn a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_inscn: INSERT INTO cn VALUES (200, 1);
+step a_delpn: DELETE FROM pn WHERE k = 1;
+ERROR:  update or delete on table "pn" violates foreign key constraint "cn_pref_fkey" on table "cn"
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel a_sleep b_inscn a_delpn a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_inscn: INSERT INTO cn VALUES (200, 1);
+step a_delpn: DELETE FROM pn WHERE k = 1;
+ERROR:  update or delete on table "pn" violates foreign key constraint "cn_pref_fkey" on table "cn"
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel b_orphan a_addfk a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_orphan: INSERT INTO c2 VALUES (2, 99);
+step a_addfk: ALTER TABLE c2 ADD FOREIGN KEY (pref) REFERENCES p;
+ERROR:  insert or update on table "c2" violates foreign key constraint "c2_pref_fkey"
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel a_sleep b_orphan a_addfk a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_orphan: INSERT INTO c2 VALUES (2, 99);
+step a_addfk: ALTER TABLE c2 ADD FOREIGN KEY (pref) REFERENCES p;
+ERROR:  insert or update on table "c2" violates foreign key constraint "c2_pref_fkey"
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel b_inspp a_inscpp a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_inspp: INSERT INTO pp VALUES (5);
+step a_inscpp: INSERT INTO cpp VALUES (1, 5);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel a_sleep b_inspp a_inscpp a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_inspp: INSERT INTO pp VALUES (5);
+step a_inscpp: INSERT INTO cpp VALUES (1, 5);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: b_begin b_gate b_delp2 a_c12_1 b_c a_show_c
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_delp2: DELETE FROM p WHERE k = 2;
+step a_c12_1: INSERT INTO c SELECT 100, k FROM p WHERE k = 2 AND vgate(1); <waiting ...>
+step b_c: COMMIT;
+step a_c12_1: <... completed>
+step a_show_c: SELECT 'c' AS tbl, k, pref FROM c ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+
+
+starting permutation: b_begin b_gate b_insp5 a_c12_2 b_c a_show_c
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_insp5: INSERT INTO p VALUES (5);
+step a_c12_2: INSERT INTO c SELECT 101, 5 FROM t WHERE k = 1 AND vgate(1); <waiting ...>
+step b_c: COMMIT;
+step a_c12_2: <... completed>
+step a_show_c: SELECT 'c' AS tbl, k, pref FROM c ORDER BY k;
+tbl|  k|pref
+---+---+----
+c  |101|   5
+(1 row)
+
+
+starting permutation: a_rr a_sel b_insp6 a_c12_3 a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_insp6: INSERT INTO p VALUES (6);
+step a_c12_3: INSERT INTO c VALUES (102, 6);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel a_sleep b_insp6 a_c12_3 a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_insp6: INSERT INTO p VALUES (6);
+step a_c12_3: INSERT INTO c VALUES (102, 6);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: b_begin b_gate b_inscc a_delpc b_c a_show_cc
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_inscc: INSERT INTO cc VALUES (200, 1);
+step a_delpc: DELETE FROM pc WHERE k = 1 AND vgate(1); <waiting ...>
+step b_c: COMMIT;
+step a_delpc: <... completed>
+step a_show_cc: SELECT 'cc' AS tbl, k, pref FROM cc ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+
+
+starting permutation: a_rr a_sel b_insg2 a_delg0 a_c a_show_g
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_insg2: INSERT INTO g2 VALUES (101, 10);
+step a_delg0: DELETE FROM g0 WHERE k = 1;
+step a_c: COMMIT;
+step a_show_g: SELECT 'g1' AS tbl, k FROM g1 UNION ALL SELECT 'g2', k FROM g2 ORDER BY 1, 2;
+tbl|k
+---+-
+(0 rows)
+
+
+starting permutation: a_rr a_sel a_sleep b_insg2 a_delg0 a_c a_show_g
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_insg2: INSERT INTO g2 VALUES (101, 10);
+step a_delg0: DELETE FROM g0 WHERE k = 1;
+step a_c: COMMIT;
+step a_show_g: SELECT 'g1' AS tbl, k FROM g1 UNION ALL SELECT 'g2', k FROM g2 ORDER BY 1, 2;
+tbl|k
+---+-
+(0 rows)
+
+
+starting permutation: b_begin b_gate b_inspm7 a_inscm7 b_c
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_gate: SELECT pg_advisory_xact_lock(1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step b_inspm7: INSERT INTO pm VALUES (7);
+step a_inscm7: INSERT INTO cm SELECT 300, 7 FROM t WHERE k = 1 AND vgate(1); <waiting ...>
+step b_c: COMMIT;
+step a_inscm7: <... completed>
+
+starting permutation: a_rr a_sel b_delpm8 a_inscm8 a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_delpm8: DELETE FROM pm WHERE k = 8;
+step a_inscm8: INSERT INTO cm VALUES (301, 8);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: a_rr a_sel a_sleep b_delpm8 a_inscm8 a_c
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_delpm8: DELETE FROM pm WHERE k = 8;
+step a_inscm8: INSERT INTO cm VALUES (301, 8);
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+
+starting permutation: b_begin b_delpd1 a_rc a_cd1 a_c b_c a_show_cd
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_delpd1: DELETE FROM pd WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_cd1: INSERT INTO cd VALUES (400, 1);
+step a_c: COMMIT; <waiting ...>
+step b_c: COMMIT;
+step a_c: <... completed>
+ERROR:  insert or update on table "cd" violates foreign key constraint "cd_pref_fkey"
+step a_show_cd: SELECT 'cd' AS tbl, k, pref FROM cd ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+
+
+starting permutation: a_rc a_cd2 b_delpd2 a_c a_show_cd
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_cd2: INSERT INTO cd VALUES (401, 2);
+step b_delpd2: DELETE FROM pd WHERE k = 2;
+step a_c: COMMIT;
+ERROR:  insert or update on table "cd" violates foreign key constraint "cd_pref_fkey"
+step a_show_cd: SELECT 'cd' AS tbl, k, pref FROM cd ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+
+
+starting permutation: a_rc a_cd9 b_inspd9 a_c a_show_cd
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_cd9: INSERT INTO cd VALUES (402, 9);
+step b_inspd9: INSERT INTO pd VALUES (9);
+step a_c: COMMIT;
+step a_show_cd: SELECT 'cd' AS tbl, k, pref FROM cd ORDER BY k;
+tbl|  k|pref
+---+---+----
+cd |402|   9
+(1 row)
+
+
+starting permutation: a_rr a_sel b_delpd3 a_cd3 a_c a_show_cd
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step b_delpd3: DELETE FROM pd WHERE k = 3;
+step a_cd3: INSERT INTO cd VALUES (403, 3);
+step a_c: COMMIT;
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_show_cd: SELECT 'cd' AS tbl, k, pref FROM cd ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+
+
+starting permutation: a_rr a_sel a_sleep b_delpd3 a_cd3 a_c a_show_cd
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_sel: SELECT k, v FROM t WHERE k = 1;
+k| v
+-+--
+1|10
+(1 row)
+
+step a_sleep: SELECT pg_sleep(0.7) IS NULL AS slept;
+slept
+-----
+f    
+(1 row)
+
+step b_delpd3: DELETE FROM pd WHERE k = 3;
+step a_cd3: INSERT INTO cd VALUES (403, 3);
+step a_c: COMMIT;
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_show_cd: SELECT 'cd' AS tbl, k, pref FROM cd ORDER BY k;
+tbl|k|pref
+---+-+----
+(0 rows)
+

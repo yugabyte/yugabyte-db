@@ -1,0 +1,23 @@
+# Site-derived YSQL transaction tests (expected output records today's YB behaviour).
+test: yb.orig.txn-site-a-01
+test: yb.orig.txn-site-a-02
+test: yb.orig.txn-site-a-03
+test: yb.orig.txn-site-a-04
+test: yb.orig.txn-site-b-01
+test: yb.orig.txn-site-b-02
+test: yb.orig.txn-site-b-03
+test: yb.orig.txn-site-b-04
+test: yb.orig.txn-site-c-01
+test: yb.orig.txn-site-c-02
+test: yb.orig.txn-site-c-03
+test: yb.orig.txn-site-c-04
+test: yb.orig.txn-site-c-05
+test: yb.orig.txn-site-d-01
+test: yb.orig.txn-site-d-02
+test: yb.orig.txn-site-d-03
+test: yb.orig.txn-site-e-01
+test: yb.orig.txn-site-e-02
+test: yb.orig.txn-site-e-03
+test: yb.orig.txn-site-e-04
+test: yb.orig.txn-site-f-01
+test: yb.orig.txn-site-f-02

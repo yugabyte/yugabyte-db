@@ -1,0 +1,12 @@
+# Site-derived YSQL transaction tests (expected output records today's YB behaviour).
+# yb.orig.txn_site_d_04 is in yb_txn_site_crash_schedule instead: today its case W-4-3 aborts
+# the backend (#34969), and pg_regress fails any test whose psql exits with status 2
+# (connection lost).
+test: yb.orig.txn_site_a_01
+test: yb.orig.txn_site_b_01
+test: yb.orig.txn_site_c_01
+test: yb.orig.txn_site_d_01
+test: yb.orig.txn_site_d_02
+test: yb.orig.txn_site_d_03
+test: yb.orig.txn_site_e_01
+test: yb.orig.txn_site_f_01

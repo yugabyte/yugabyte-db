@@ -1,0 +1,219 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b_b b_upd1 a_b a_upd1 b_c a_c a_show
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_upd1: <... completed>
+step a_c: COMMIT;
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|22
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: b_b b_upd1 a_b a_upd1 b_rb a_c a_show
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1; <waiting ...>
+step b_rb: ROLLBACK;
+step a_upd1: <... completed>
+step a_c: COMMIT;
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|20
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: a_brr a_rd2 b_b b_upd1 a_upd1 b_c a_c a_show
+step a_brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_rd2: SELECT v FROM t WHERE k = 2;
+ v
+--
+20
+(1 row)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_upd1: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_c: COMMIT;
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|11
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: b_b b_sp b_upd1 a_b a_upd1 b_rbsp b_c a_c a_show
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_sp: SAVEPOINT s;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1; <waiting ...>
+step b_rbsp: ROLLBACK TO SAVEPOINT s;
+step a_upd1: <... completed>
+step b_c: COMMIT;
+step a_c: COMMIT;
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|20
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: b_b b_upd1 b_sp b_upd2 a_b a_upd1 b_rbsp b_c a_c a_show
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step b_sp: SAVEPOINT s;
+step b_upd2: UPDATE t SET v = v + 1 WHERE k = 2;
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1; <waiting ...>
+step b_rbsp: ROLLBACK TO SAVEPOINT s;
+step b_c: COMMIT;
+step a_upd1: <... completed>
+step a_c: COMMIT;
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|22
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: a_b a_upd1 b_b b_upd2 a_upd2 b_upd1 a_c b_c a_show
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd2: UPDATE t SET v = v + 1 WHERE k = 2;
+step a_upd2: UPDATE t SET v = v * 2 WHERE k = 2; <waiting ...>
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+ERROR:  deadlock detected (query layer retry isn't possible, READ COMMITTED transaction was aborted to break a deadlock cycle and some data was already sent to the user)
+step a_upd2: <... completed>
+step a_c: COMMIT;
+step b_c: COMMIT;
+step a_show: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|20
+2|40
+3|30
+4|40
+5|50
+(5 rows)
+
+
+starting permutation: a_b a_hupd1 b_b b_hupd2 a_hupd2 b_hupd1 a_c b_c
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_hupd1: UPDATE th SET v = v * 2 WHERE k = 1;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_hupd2: UPDATE th SET v = v + 1 WHERE k = 2;
+step a_hupd2: UPDATE th SET v = v * 2 WHERE k = 2; <waiting ...>
+step b_hupd1: UPDATE th SET v = v + 1 WHERE k = 1;
+ERROR:  deadlock detected (query layer retry isn't possible, READ COMMITTED transaction was aborted to break a deadlock cycle and some data was already sent to the user)
+step a_hupd2: <... completed>
+step a_c: COMMIT;
+step b_c: COMMIT;
+
+starting permutation: a_b a_upd1 b_b b_upd1 c_b c_upd1 a_c b_c c_c a_show
+step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1;
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step c_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step c_upd1: UPDATE t SET v = v + 100 WHERE k = 1; <waiting ...>
+step a_c: COMMIT;
+step b_upd1: <... completed>
+step b_c: COMMIT;
+step c_upd1: <... completed>
+step c_c: COMMIT;
+step a_show: SELECT * FROM t ORDER BY k;
+k|  v
+-+---
+1|121
+2| 20
+3| 30
+4| 40
+5| 50
+(5 rows)
+
+
+starting permutation: a_bser a_lkh1 b_b b_updr12 a_c b_c a_showr
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_lkh1: SELECT * FROM r WHERE h = 1 ORDER BY r FOR UPDATE;
+h|r|v
+-+-+-
+1|1|0
+1|2|0
+(2 rows)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updr12: UPDATE r SET v = v + 1 WHERE h = 1 AND r = 2; <waiting ...>
+step a_c: COMMIT;
+step b_updr12: <... completed>
+step b_c: COMMIT;
+step a_showr: SELECT * FROM r ORDER BY h, r;
+h|r|v
+-+-+-
+1|1|0
+1|2|1
+2|1|0
+(3 rows)
+
+
+starting permutation: a_bser a_rdh1 b_b b_ins19 a_rdh1 a_c b_c a_showr
+step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_rdh1: SELECT * FROM r WHERE h = 1 ORDER BY r;
+h|r|v
+-+-+-
+1|1|0
+1|2|0
+(2 rows)
+
+step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins19: INSERT INTO r VALUES (1, 9, 0); <waiting ...>
+step a_rdh1: SELECT * FROM r WHERE h = 1 ORDER BY r;
+h|r|v
+-+-+-
+1|1|0
+1|2|0
+(2 rows)
+
+step a_c: COMMIT;
+step b_ins19: <... completed>
+step b_c: COMMIT;
+step a_showr: SELECT * FROM r ORDER BY h, r;
+h|r|v
+-+-+-
+1|1|0
+1|2|0
+1|9|0
+2|1|0
+(4 rows)
+
