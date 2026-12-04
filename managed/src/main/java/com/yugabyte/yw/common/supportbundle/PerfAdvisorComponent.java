@@ -68,7 +68,7 @@ public class PerfAdvisorComponent implements SupportBundleComponent {
     }
 
     PACollector collector = perfAdvisorService.getOrBadRequest(customer.getUuid(), paCollectorUuid);
-    if (collectedElsewhere(collector, universe)) {
+    if (nothingStoredHere(collector, universe)) {
       return;
     }
 
@@ -148,7 +148,7 @@ public class PerfAdvisorComponent implements SupportBundleComponent {
     }
 
     PACollector collector = perfAdvisorService.getOrBadRequest(customer.getUuid(), paCollectorUuid);
-    if (collectedElsewhere(collector, universe)) {
+    if (nothingStoredHere(collector, universe)) {
       return Collections.emptyMap();
     }
     return perfAdvisorClient.estimateSupportBundleSize(
@@ -160,11 +160,11 @@ public class PerfAdvisorComponent implements SupportBundleComponent {
   }
 
   /**
-   * A universe registered in online mode is scraped by this collector but stored on an external
-   * Perf Advisor, so there is nothing here to put in a bundle. Asking for one anyway would produce
-   * an empty dump and a misleading impression that the data was captured.
+   * Whether this collector stores nothing for the universe: in online mode the data goes to an
+   * external Perf Advisor, and with collection OFF nothing is collected. A bundle would be an empty
+   * dump that looks like the data was captured.
    */
-  private boolean collectedElsewhere(PACollector collector, Universe universe) {
+  private boolean nothingStoredHere(PACollector collector, Universe universe) {
     PerfAdvisorClient.UniverseMetadata metadata =
         perfAdvisorService.getUniverseMetadata(collector, universe);
     PaRegistrationMode mode = metadata == null ? null : PaRegistrationMode.of(metadata);
