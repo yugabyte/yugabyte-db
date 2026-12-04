@@ -60,17 +60,17 @@ yba task list --uuid <task-uuid>`,
 			Preview: util.YBAAllowPagedTaskListMinPreviewVersion,
 		})
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 		if !paged {
 			if err := checkNoPagedOnlyFlags(cmd, version); err != nil {
-				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 			}
 			listTasksV1(cmd, authAPI, taskCtx)
 			return
 		}
 
-		if taskUUID := getStringFlag(cmd, "uuid"); taskUUID != "" {
+		if taskUUID := strings.TrimSpace(util.MaybeGetFlagString(cmd, "uuid")); taskUUID != "" {
 			getTaskByUUID(cmd, authAPI, taskCtx, taskUUID)
 			return
 		}
@@ -102,28 +102,19 @@ func listTasksPaged(
 		return
 	}
 
-	pageSize, err := cmd.Flags().GetInt32("page-size")
-	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
+	pageSize := util.MustGetFlagInt32(cmd, "page-size")
 	if err := validatePageSize(pageSize); err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
-	limit, err := cmd.Flags().GetInt("limit")
-	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
-	offset, err := cmd.Flags().GetInt32("offset")
-	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
+	limit := util.MustGetFlagInt(cmd, "limit")
+	offset := util.MustGetFlagInt32(cmd, "offset")
 	if limit < 0 || limit > math.MaxInt32 || offset < 0 {
-		logrus.Fatalf(formatter.Colorize(fmt.Sprintf(
+		logrus.Fatal(formatter.Colorize(fmt.Sprintf(
 			"--limit and --offset must be from 0 to %d\n", math.MaxInt32), formatter.RedColor))
 	}
-	direction := strings.ToUpper(getStringFlag(cmd, "direction"))
+	direction := strings.ToUpper(strings.TrimSpace(util.MaybeGetFlagString(cmd, "direction")))
 	if direction != "ASC" && direction != "DESC" {
-		logrus.Fatalf(formatter.Colorize(
+		logrus.Fatal(formatter.Colorize(
 			"--direction must be asc or desc\n", formatter.RedColor))
 	}
 
@@ -134,7 +125,7 @@ func listTasksPaged(
 
 	tasks, err := collectTasks(spec, fetchTaskPage(authAPI), limit)
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	if len(tasks) == 0 {
 		logNoTasks("No tasks found")
@@ -149,7 +140,7 @@ func listTasksV1(
 	authAPI *ybaAuthClient.AuthAPIClient,
 	taskCtx formatter.Context,
 ) {
-	universeName := getStringFlag(cmd, "universe-name")
+	universeName := strings.TrimSpace(util.MaybeGetFlagString(cmd, "universe-name"))
 	listTasksRequest := authAPI.TasksList()
 	if universeName != "" {
 		r, response, err := authAPI.ListUniverses().Name(universeName).Execute()
@@ -167,7 +158,7 @@ func listTasksV1(
 	if err != nil {
 		util.FatalHTTPError(response, err, "Task", "List")
 	}
-	if taskUUID := getStringFlag(cmd, "uuid"); taskUUID != "" {
+	if taskUUID := strings.TrimSpace(util.MaybeGetFlagString(cmd, "uuid")); taskUUID != "" {
 		matched := make([]ybaclient.CustomerTaskData, 0, 1)
 		for _, t := range r {
 			if strings.Compare(t.GetId(), taskUUID) == 0 {
@@ -190,14 +181,6 @@ func listTasksV1(
 	writeTasks(taskCtx, r)
 }
 
-func getStringFlag(cmd *cobra.Command, name string) string {
-	value, err := cmd.Flags().GetString(name)
-	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-	}
-	return strings.TrimSpace(value)
-}
-
 func logNoTasks(message string) {
 	if util.IsOutputType(formatter.TableFormatKey) {
 		logrus.Info(message + "\n")
@@ -208,7 +191,7 @@ func logNoTasks(message string) {
 
 func writeTasks(taskCtx formatter.Context, tasks []ybaclient.CustomerTaskData) {
 	if err := task.Write(taskCtx, tasks); err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 }
 
@@ -219,22 +202,23 @@ func buildTaskFilter(
 ) (ybav2client.TaskApiFilter, bool) {
 	filter := ybav2client.TaskApiFilter{}
 
-	statuses, err := normalizeTaskStatuses(getStringFlag(cmd, "status"))
+	statuses, err := normalizeTaskStatuses(util.MaybeGetFlagString(cmd, "status"))
 	if err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	if len(statuses) > 0 {
 		filter.SetStatus(statuses)
 	}
-	if types := splitCSV(getStringFlag(cmd, "type")); len(types) > 0 {
+	if types := splitCSV(util.MaybeGetFlagString(cmd, "type")); len(types) > 0 {
 		filter.SetTypeList(types)
 	}
-	if targets := splitCSV(getStringFlag(cmd, "target")); len(targets) > 0 {
+	if targets := splitCSV(util.MaybeGetFlagString(cmd, "target")); len(targets) > 0 {
 		filter.SetTargetList(targets)
 	}
 
-	targetUUIDs := splitCSV(getStringFlag(cmd, "target-uuid"))
-	if universeName := getStringFlag(cmd, "universe-name"); universeName != "" {
+	targetUUIDs := splitCSV(util.MaybeGetFlagString(cmd, "target-uuid"))
+	universeName := strings.TrimSpace(util.MaybeGetFlagString(cmd, "universe-name"))
+	if universeName != "" {
 		r, response, err := authAPI.ListUniverses().Name(universeName).Execute()
 		if err != nil {
 			util.FatalHTTPError(response, err, "Task", "List - List Universes")
@@ -252,9 +236,9 @@ func buildTaskFilter(
 	for _, f := range []string{
 		"created-after", "created-before", "completed-after", "completed-before",
 	} {
-		t, err := parseTaskTime(f, getStringFlag(cmd, f))
+		t, err := parseTaskTime(f, util.MaybeGetFlagString(cmd, f))
 		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 		if t == nil {
 			continue
@@ -305,7 +289,8 @@ func getTaskByUUID(
 		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	// As in the v1 list, --universe-name limits the result to the tasks of that universe.
-	if universeName := getStringFlag(cmd, "universe-name"); universeName != "" {
+	universeName := strings.TrimSpace(util.MaybeGetFlagString(cmd, "universe-name"))
+	if universeName != "" {
 		r, response, err := authAPI.ListUniverses().Name(universeName).Execute()
 		if err != nil {
 			util.FatalHTTPError(response, err, "Task", "List - List Universes")
@@ -340,7 +325,7 @@ func getTaskByUUID(
 		return nil
 	}
 	if _, err := pageTasks(spec, fetchTaskPage(authAPI), emit); err != nil {
-		logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	if found == nil {
 		logNoTasks("No task with UUID " + taskUUID + " found")

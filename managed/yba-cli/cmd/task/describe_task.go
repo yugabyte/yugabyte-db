@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -28,7 +29,7 @@ var describeTaskCmd = &cobra.Command{
 	Example: `yba task describe --uuid <task-uuid>`,
 	Run: func(cmd *cobra.Command, args []string) {
 		authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
-		taskUUID := getStringFlag(cmd, "uuid")
+		taskUUID := strings.TrimSpace(util.MaybeGetFlagString(cmd, "uuid"))
 		if taskUUID == "" {
 			logrus.Fatal(formatter.Colorize("--uuid cannot be empty\n", formatter.RedColor))
 		}
