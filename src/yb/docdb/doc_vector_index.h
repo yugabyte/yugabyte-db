@@ -172,9 +172,15 @@ class DocVectorIndex {
   virtual const DocVectorIndexContext& context() const = 0;
   virtual const DocVectorIndexMetrics& metrics() const = 0;
 
+  // Whether the vector with the specified value is eligible for the index, see
+  // DocVectorIndexInsertEntry::value. Ineligible vectors are not added to the index. E.g. a zero
+  // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
+  virtual Result<bool> IsEligibleVector(Slice value) const = 0;
+
   virtual Result<DocVectorIndexViewPtr> CreateImmutableView() = 0;
 
-  virtual Status Insert(
+  // Returns the number of inserted entries, ineligible vectors are skipped.
+  virtual Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries, const InsertOptions& options) = 0;
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
