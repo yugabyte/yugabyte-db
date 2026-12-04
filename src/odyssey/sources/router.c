@@ -1071,12 +1071,11 @@ static inline bool yb_route_at_conn_limit(od_route_t *route)
 		if (l >= 0 && (limit < 0 || l < limit))
 			limit = l;
 	}
-	if (limit < 0)
+	/* At limit 0 the refused spawn fails the client at once, as before */
+	if (limit <= 0)
 		return false;
 
-	/* Only an active backend's detach wakes the waiter */
-	return route->server_pool.count_active > 0 &&
-	       od_server_pool_total(&route->server_pool) >= limit;
+	return od_server_pool_total(&route->server_pool) >= limit;
 }
 
 /*
