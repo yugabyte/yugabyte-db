@@ -62,17 +62,28 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
 ## Safety
 
 - The server runs the CLI with argv only (no shell) and stdin from the null device. The CLI
-  gets only an allowlist of variables (HOME, USER, PATH, TMPDIR, TZ, locale, proxy, CA and
-  GODEBUG), so cloud credentials and `YBA_*` variables in the environment never reach it. With
-  `--preview`, the server sets `YBA_FF_PREVIEW` itself. It also adds
-  `--config <target file> -o json`.
+  gets only the environment variables it needs to run (`PATH`, `HOME`, `TMPDIR`, `TZ`,
+  `LANG`, `LC_ALL`, proxy, CA and `GODEBUG`). No `YBA_*` variable and no cloud credential in
+  the environment passes; with `--preview`, the server sets `YBA_FF_PREVIEW` itself. It also
+  adds `--config <target file> -o json`.
 - The model cannot set `--host`, `--apiToken`, `--config`, `--directory`, `--ca-cert`,
   `--insecure`, `--output`, or `--force`.
+- The model cannot set a flag that takes a secret, for example `--secret-access-key`,
+  `--client-secret`, `--token`, or `--ysql-password`. The error tells the model which variable
+  or file to ask the user for. The user sets `YBA_MCP_<NAME>` in the `env` block of the client
+  config, for example `YBA_MCP_AWS_SECRET_ACCESS_KEY` or `YBA_MCP_VAULT_TOKEN`. The server
+  passes it to the CLI as `<NAME>`, and only on a write: never on a read, a help call, or the
+  manifest scan. A plain `AWS_SECRET_ACCESS_KEY` in the environment never passes, because the
+  server cannot tell it from one the shell set. A write gets only the variables that its
+  create reads in the CLI code (`SecretEnvByCommand` in `internal/manifest/scan.go`); a create
+  that reads none, such as `universe create`, gets none. Temporary AWS credentials are not
+  supported: the CLI does not send `AWS_SESSION_TOKEN`.
 - `internal/classes/classes.yaml` gives the reviewed class of every CLI command. A command with
-  no class is denied. Only the commands in `phase1_scope` run: the day-0 creates (providers,
-  storage configs, certs, KMS configs, universes, backups, backup schedules, restores), list
-  and describe of the same resources, and task list and task describe. Commands that run code
-  on DB nodes, print secrets, or write files to the user's disk are denied.
+  no class is denied. Only the commands in `phase1_scope` run: list and describe of the day-0
+  resources (providers, storage configs, certs, KMS configs, universes, backups, backup
+  schedules, restores), and task list and task describe. The scope also lists the day-0
+  creates, kept for a later write tool. Commands that run code on DB nodes, print secrets, or
+  write files to the user's disk are denied.
 - A flag of a read or write that names a file or directory (`--path`, `--*-file`, `--*-dir`,
   `--credentials` and similar), or whose help shows a file path in its value, fails
   `make test` unless it is in `reviewedFileFlags` in `internal/classes/classes.go`, with a
