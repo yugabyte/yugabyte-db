@@ -5,15 +5,17 @@ package com.yugabyte.yw.commissioner.tasks;
 import static com.yugabyte.yw.common.ApiUtils.getTestUserIntent;
 import static com.yugabyte.yw.common.AssertHelper.assertJsonEqual;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
@@ -32,9 +34,11 @@ import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.junit.Before;
@@ -49,14 +53,20 @@ public class PauseUniverseTest extends CommissionerBaseTest {
 
   @Before
   public void setUp() {
-    ShellResponse dummyShellResponse = new ShellResponse();
-    dummyShellResponse.message = "true";
-    when(mockNodeManager.nodeCommand(any(), any()))
-        .then(
+    mockNodeCommands(Collections.emptySet());
+  }
+
+  // The List command returns no instance for the nodes in missingNodeNames.
+  private void mockNodeCommands(Set<String> missingNodeNames) {
+    lenient()
+        .doAnswer(
             invocation -> {
               if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.List)) {
                 ShellResponse listResponse = new ShellResponse();
                 NodeTaskParams params = invocation.getArgument(1);
+                if (missingNodeNames.contains(params.nodeName)) {
+                  return listResponse;
+                }
                 if (params.nodeUuid == null) {
                   listResponse.message = "{\"universe_uuid\":\"" + params.getUniverseUUID() + "\"}";
                 } else {
@@ -71,7 +81,9 @@ public class PauseUniverseTest extends CommissionerBaseTest {
                 return listResponse;
               }
               return ShellResponse.create(ShellResponse.ERROR_CODE_SUCCESS, "true");
-            });
+            })
+        .when(mockNodeManager)
+        .nodeCommand(any(), any());
   }
 
   private void setupUniverse(boolean updateInProgress) {
@@ -239,5 +251,36 @@ public class PauseUniverseTest extends CommissionerBaseTest {
         taskParams.getUniverseUUID(),
         TaskType.PauseUniverse,
         taskParams);
+  }
+
+  // PLAT-24083: a node whose instance was terminated outside YBA must fail Pause before the
+  // universe is frozen, so the node can still be replaced or removed.
+  @Test
+  public void testPauseUniverseFailsBeforeFreezeWhenInstanceMissing() {
+    setupUniverse(false);
+    String missingNodeName =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getNodes()
+            .iterator()
+            .next()
+            .nodeName;
+    mockNodeCommands(Set.of(missingNodeName));
+    PauseUniverse.Params taskParams = new PauseUniverse.Params();
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertThat(taskInfo.getErrorMessage(), containsString("no cloud instance found"));
+    assertThat(taskInfo.getErrorMessage(), containsString(missingNodeName));
+    assertTrue(taskInfo.getSubTasks().isEmpty());
+
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    assertFalse(details.universePaused);
+    assertFalse(details.updateInProgress);
+    assertNull(details.updatingTaskUUID);
+    assertNull(details.placementModificationTaskUuid);
+    for (NodeDetails node : universe.getNodes()) {
+      assertEquals(NodeDetails.NodeState.Live, node.state);
+    }
   }
 }
