@@ -514,7 +514,9 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
       });
 
       RETURN_NOT_OK(ProcessNewRelations(query_info, new_relations, commit_time));
-      RETURN_NOT_OK(ProcessDDLQuery(query_info));
+      // Count failures of the setup statements too, e.g. SET ROLE for a role that only exists on
+      // the source, so that they also pause DDL replication instead of retrying forever.
+      RETURN_NOT_OK(ProcessFailedDDLQuery(ProcessDDLQuery(query_info), query_info));
 
       TEST_SYNC_POINT("XClusterDDLQueueHandler::DDLQueryProcessed");
 
@@ -624,7 +626,7 @@ Status XClusterDDLQueueHandler::ProcessDDLQuery(const XClusterDDLQueryInfo& quer
       "SET statement_timeout TO $0;", FLAGS_xcluster_ddl_queue_statement_timeout_ms);
 
   RETURN_NOT_OK(RunAndLogQuery(setup_query.str()));
-  RETURN_NOT_OK(ProcessFailedDDLQuery(RunAndLogQuery(query_info.query), query_info));
+  RETURN_NOT_OK(RunAndLogQuery(query_info.query));
   RETURN_NOT_OK(
       // The SELECT here can't be last; otherwise, RunAndLogQuery complains that rows are returned.
       RunAndLogQuery(
