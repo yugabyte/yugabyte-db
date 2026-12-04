@@ -344,6 +344,7 @@ public class MultiTableBackup extends UniverseTaskBase {
           // If the task failed, we don't want the loadbalancer to be
           // disabled, so we enable it again in case of errors.
           setTaskQueueAndRun(
+              t,
               () ->
                   createLoadBalancerStateChangeTask(true)
                       .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse));

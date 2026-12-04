@@ -218,7 +218,7 @@ public class CreateBackup extends UniverseTaskBase {
       try {
         log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
         List<Backup> backupList = Backup.fetchAllBackupsByTaskUUID(getUserTaskUUID());
-        handleFailedBackupAndRestore(backupList, null, isAbort, params().alterLoadBalancer);
+        handleFailedBackupAndRestore(t, backupList, null, isAbort, params().alterLoadBalancer);
         if (!isAbort) {
           // If platform restart causes abort, the task is resumed, so no need to increment metric.
           BACKUP_FAILURE_COUNTER.labelValues(metricLabelsBuilder.getPrometheusValues()).inc();
