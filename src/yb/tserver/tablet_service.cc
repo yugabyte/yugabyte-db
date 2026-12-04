@@ -2047,6 +2047,17 @@ Status TabletServiceAdminImpl::SetupCDCSDKRetentionOnNewTablet(
       set_failed_on_error(ResultToStatus(tablet_peer->SetAllInitialCDCSDKRetentionBarriers(
           data.op_id, server_->Clock()->Now(), true /* require_history_cutoff */))));
 
+  // For a stream without a replica identity map, the history of the table is kept from here on
+  // only while the field that this sets says so. The table starts with the replica identity it
+  // is created with. Any decision of the master is later than this one.
+  const auto schema = tablet_peer->tablet_metadata()->schema();
+  const auto& table_properties = schema->table_properties();
+  RETURN_NOT_OK(set_failed_on_error(tablet_peer->tablet_metadata()->SetCdcHistoryRetention(
+      TableId(),
+      table_properties.HasReplicaIdentity() &&
+          table_properties.replica_identity() != PgReplicaIdentity::CHANGE,
+      HybridTime::kMin)));
+
   TEST_SYNC_POINT("SetupCDCSDKRetentionOnNewTablet::End");
 
   data.op_id.ToPB(resp->mutable_cdc_sdk_safe_op_id());

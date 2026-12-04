@@ -172,6 +172,10 @@ message ChangeMetadataRequestPB {
   // For CDCSDK Stream creation with consistent snapshot
   optional bytes retention_requester_id = 18;
   optional bool cdc_sdk_require_history_cutoff = 19;
+  // If set, cdc_sdk_require_history_cutoff is also a decision on whether the history of the table
+  // (alter_table_id, or the primary table) is kept for CDC: see
+  // TableInfoPB::cdc_history_retention_required.
+  optional fixed64 cdc_sdk_history_retention_decision_time = 26;
 
   // Will insert the new schema into historical packing schema with schema version
   // [schema_version - 1], and then reinsert the current packing schema with [schema_version].

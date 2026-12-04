@@ -8939,7 +8939,17 @@ Status CatalogManager::AlterTable(const AlterTableRequestPB* req,
                                   AlterTableResponsePB* resp,
                                   rpc::RpcContext* rpc,
                                   const LeaderEpoch& epoch) {
-  return AlterTableWithBatchTracker(req, resp, rpc, epoch, /*cdc_alter_batch_tracker=*/nullptr);
+  RETURN_NOT_OK(
+      AlterTableWithBatchTracker(req, resp, rpc, epoch, /*cdc_alter_batch_tracker=*/nullptr));
+  if (req->alter_properties().has_ysql_replica_identity() && !resp->has_error()) {
+    // After the alter, which is before the statement can commit: the DocDB schema of the table
+    // has the new replica identity by now, which is what a table that enters the internal stream
+    // of its database from here on is set up by. A table that is in it is dealt with here.
+    RETURN_NOT_OK(cdcsdk_manager_->ReplicaIdentityAltered(
+        VERIFY_RESULT(FindTable(req->table())), req->alter_properties().ysql_replica_identity(),
+        rpc, epoch));
+  }
+  return Status::OK();
 }
 
 Status CatalogManager::AlterTableWithBatchTracker(
@@ -12422,6 +12432,10 @@ Status CatalogManager::SendAlterTableRequestInternal(
       call = std::make_shared<AsyncAlterTable>(
           master_, AsyncTaskPool(), tablet, table, txn_id, epoch, stream_id,
           req->cdc_sdk_require_history_cutoff(), throttler, cdc_alter_batch_tracker);
+      if (req->has_cdc_sdk_history_retention_decision_time()) {
+        call->set_cdc_sdk_history_retention_decision_time(
+            req->cdc_sdk_history_retention_decision_time());
+      }
     } else {
       call = std::make_shared<AsyncAlterTable>(
           master_, AsyncTaskPool(), tablet, table, txn_id, epoch, cdc_alter_batch_tracker);

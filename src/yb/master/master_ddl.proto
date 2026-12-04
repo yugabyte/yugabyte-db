@@ -521,6 +521,8 @@ message AlterTableRequestPB {
   // For CDCSDK Stream creation with consistent snapshot
   optional bytes cdc_sdk_stream_id = 13;
   optional bool cdc_sdk_require_history_cutoff = 14;
+  // See ChangeMetadataRequestPB::cdc_sdk_history_retention_decision_time.
+  optional fixed64 cdc_sdk_history_retention_decision_time = 16;
 
   // This is the sub-transaction performing the Alter operation.
   optional uint32 sub_transaction_id = 15;

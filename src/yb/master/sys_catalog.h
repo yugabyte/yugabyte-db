@@ -294,8 +294,13 @@ class SysCatalogTable {
 
   // Read read all 'column_name' (e.g. relnamespace) OIDs from the pg_class catalog table.
   // Return map: oid -> 'column_name' oid.
-  Result<PgOidToOidMap> ReadPgClassColumnWithOidValueMap(const PgOid database_oid,
-                                                         const std::string& column_name);
+  Result<PgOidToOidMap> ReadPgClassColumnWithOidValueMap(
+      const PgOid database_oid, const std::string& column_name,
+      const ReadHybridTime& read_time = ReadHybridTime());
+
+  // relreplident of every relation in pg_class, by the oid of the relation.
+  Result<std::unordered_map<PgOid, char>> ReadPgClassReplicaIdentities(
+      const PgOid database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   // Read 'column_name' (e.g. relnamespace) OID from the pg_class catalog table.
   Result<PgOid> ReadPgClassColumnWithOidValue(const PgOid database_oid,
@@ -336,11 +341,13 @@ class SysCatalogTable {
 
   // Read oid, pubname and puballtables from pg_publication catalog table of the given database.
   // Returns map: publication oid -> {pub_name, all_tables_pub}.
-  Result<PgPublicationInfoMap> ReadPgPublicationInfo(uint32_t database_oid);
+  Result<PgPublicationInfoMap> ReadPgPublicationInfo(
+      uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   // Read prpubid and prrelid from pg_publication_rel catalog table of the given database.
   // Returns map: publication oid -> relation oids of its member tables.
-  Result<PgPublicationToRelationOidsMap> ReadPgPublicationRelInfo(uint32_t database_oid);
+  Result<PgPublicationToRelationOidsMap> ReadPgPublicationRelInfo(
+      uint32_t database_oid, const ReadHybridTime& read_time = ReadHybridTime());
 
   Result<RelIdToAttributesMap> ReadPgAttributeInfo(
       uint32_t database_oid, std::vector<uint32_t> table_oids);

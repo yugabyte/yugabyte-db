@@ -138,6 +138,7 @@ DEFINE_test_flag(bool, cdc_make_consistent_stream_safe_time_invalid, false,
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_yb_enable_replica_identity);
 DECLARE_bool(ysql_yb_enable_replication_slot_transactional_ddl);
+DECLARE_bool(TEST_cdcsdk_enable_cdc_table);
 
 namespace yb::cdc {
 
@@ -313,6 +314,12 @@ Status AddColumnToMap(
     if (tablet_peer->tablet_metadata()->IsSysCatalog()) {
       cdc_datum_message->mutable_pg_catalog_value()->CopyFrom(ql_value);
       col_schema.type()->ToQLTypePB(cdc_datum_message->mutable_pg_catalog_type());
+      // The CDC table identifies a column by its attribute number. Only sent for it, to leave
+      // what a walsender receives unchanged.
+      if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+        cdc_datum_message->set_col_attr_num(col_schema.order());
+        cdc_datum_message->set_column_type(col_schema.pg_type_oid());
+      }
       return Status::OK();
     }
     cdc_datum_message->mutable_cql_value()->CopyFrom(ql_value);
@@ -980,28 +987,59 @@ bool IsColocatedTableQualifiedForStreaming(
   return qualified_tables_set.contains(table_id) && !unqualified_tables_set.contains(table_id);
 }
 
+// The replica identities that a CDC table poller sent with the request this thread is serving,
+// see GetChangesCdcTableOptionsPB. Set for the duration of GetChangesForCDCSDK, which runs on one
+// thread, rather than passed down to every function that reads a record.
+struct RequestReplicaIdentities {
+  // By table, in the order of the commit time that each holds from.
+  std::unordered_map<TableId, std::vector<std::pair<uint64_t, PgReplicaIdentity>>> tables;
+};
+thread_local const RequestReplicaIdentities* tl_request_replica_identities = nullptr;
+
+Result<CDCRecordType> RecordTypeOfReplicaIdentity(
+    PgReplicaIdentity replica_identity, const TableId& table_id) {
+  switch (replica_identity) {
+    case PgReplicaIdentity::CHANGE:
+      return CDCRecordType::CHANGE;
+    case PgReplicaIdentity::FULL:
+      return CDCRecordType::PG_FULL;
+    case PgReplicaIdentity::DEFAULT:
+      return CDCRecordType::PG_DEFAULT;
+    case PgReplicaIdentity::NOTHING:
+      return CDCRecordType::PG_NOTHING;
+    default:
+      return STATUS_FORMAT(
+          InternalError, "Unknown or unsupported replica identity for table: $0", table_id);
+  }
+}
+
+// commit_time is that of the change the record type is for.
 Result<CDCRecordType> GetRecordTypeForPopulatingBeforeImage(
-    const StreamMetadata& metadata, const TableId& table_id) {
+    const StreamMetadata& metadata, const TableId& table_id, HybridTime commit_time) {
+  if (const auto* request_identities = tl_request_replica_identities) {
+    const auto it = request_identities->tables.find(table_id);
+    if (it == request_identities->tables.end() || it->second.empty()) {
+      return CDCRecordType::CHANGE;
+    }
+    // A change that commits at the time a replica identity holds from is read with it: that is
+    // the commit time of the ALTER TABLE, and of what its transaction wrote to the table.
+    auto replica_identity = it->second.front().second;
+    for (const auto& [from_time, identity] : it->second) {
+      if (from_time > commit_time.ToUint64()) {
+        break;
+      }
+      replica_identity = identity;
+    }
+    return RecordTypeOfReplicaIdentity(replica_identity, table_id);
+  }
+
   // record_type is set only for gRPC streams without a replica_identity_map (legacy/backfilled/
   // yb-admin). Logical and PG-syntax gRPC streams use replica_identity_map instead.
   auto record_type = metadata.GetRecordType();
   if (FLAGS_ysql_yb_enable_replica_identity && !record_type.has_value()) {
     auto replica_identity_map = metadata.GetReplicaIdentities();
     if (replica_identity_map.find(table_id) != replica_identity_map.end()) {
-      PgReplicaIdentity replica_identity = replica_identity_map.at(table_id);
-      switch (replica_identity) {
-        case PgReplicaIdentity::CHANGE:
-          return CDCRecordType::CHANGE;
-        case PgReplicaIdentity::FULL:
-          return CDCRecordType::PG_FULL;
-        case PgReplicaIdentity::DEFAULT:
-          return CDCRecordType::PG_DEFAULT;
-        case PgReplicaIdentity::NOTHING:
-          return CDCRecordType::PG_NOTHING;
-        default:
-          return STATUS_FORMAT(
-              InternalError, "Unknown or unsupported replica identity for table: $0", table_id);
-      }
+      return RecordTypeOfReplicaIdentity(replica_identity_map.at(table_id), table_id);
     } else {
       return STATUS_FORMAT(InternalError, "Replica Identity not found for table: $0", table_id);
     }
@@ -1247,7 +1285,8 @@ Status PopulateCDCSDKIntentRecord(
           client, resp, throughput_metrics));
       intent_schema_state.MarkIfLoadedInTxn(table_id, schema_version);
 
-      record_type = VERIFY_RESULT(GetRecordTypeForPopulatingBeforeImage(metadata, table_id));
+      record_type = VERIFY_RESULT(
+          GetRecordTypeForPopulatingBeforeImage(metadata, table_id, commit_time));
       table_info = VERIFY_RESULT(tablet->metadata()->GetTableInfo(table_id));
     }
 
@@ -1333,7 +1372,8 @@ Status PopulateCDCSDKIntentRecord(
         intent_schema_state.MarkIfLoadedInTxn(table_id, schema_version);
 
         table_name = table_info->table_name;
-        record_type = VERIFY_RESULT(GetRecordTypeForPopulatingBeforeImage(metadata, table_id));
+        record_type = VERIFY_RESULT(
+            GetRecordTypeForPopulatingBeforeImage(metadata, table_id, commit_time));
       }
 
       // Check whether operation is WRITE or DELETE.
@@ -1656,7 +1696,8 @@ Status PopulateCDCSDKWriteRecord(
           cached_schema_details, schema_packing_storage, IsPackedRow(value_type), value_slice,
           client, resp, throughput_metrics));
 
-      record_type = VERIFY_RESULT(GetRecordTypeForPopulatingBeforeImage(metadata, table_id));
+      record_type = VERIFY_RESULT(GetRecordTypeForPopulatingBeforeImage(
+          metadata, table_id, HybridTime(msg->hybrid_time())));
       table_info = VERIFY_RESULT(tablet_ptr->metadata()->GetTableInfo(table_id));
     }
 
@@ -1703,7 +1744,8 @@ Status PopulateCDCSDKWriteRecord(
             throughput_metrics));
 
         table_name = table_info->table_name;
-        record_type = VERIFY_RESULT(GetRecordTypeForPopulatingBeforeImage(metadata, table_id));
+        record_type = VERIFY_RESULT(GetRecordTypeForPopulatingBeforeImage(
+            metadata, table_id, HybridTime(msg->hybrid_time())));
       }
 
       if (row_message != nullptr && row_message->op() == RowMessage::UPDATE) {
@@ -2932,9 +2974,43 @@ Status GetChangesForCDCSDK(
     const TableId& colocated_table_id,
     CoarseTimePoint deadline,
     std::optional<uint64> getchanges_resp_max_size_bytes,
-    CDCThroughputMetrics* throughput_metrics) {
+    CDCThroughputMetrics* throughput_metrics,
+    const GetChangesCdcTableOptionsPB* cdc_table_options) {
   // Delete the memory context if it was created for decoding the QLValuePB.
   auto scope_exit = ScopeExit([&] { docdb::DeleteMemoryContextForCDCWrapper(); });
+
+  RequestReplicaIdentities request_replica_identities;
+  if (cdc_table_options) {
+    for (const auto& table : cdc_table_options->tables()) {
+      auto& identities = request_replica_identities.tables[table.table_id()];
+      for (const auto& entry : table.replica_identities()) {
+        identities.emplace_back(entry.from_time(), entry.replica_identity());
+      }
+    }
+    tl_request_replica_identities = &request_replica_identities;
+  }
+  auto se_request_replica_identities =
+      ScopeExit([] { tl_request_replica_identities = nullptr; });
+
+  // The request of a CDC table poller says up to which commit time the replica identities it sent
+  // are complete. Nothing that commits after it is returned, and the safe time of the response
+  // stops there. Never below the safe time of the request, though: the changes up to that have
+  // been returned, by a tserver that knew the replica identities further.
+  std::optional<uint64_t> max_commit_time;
+  if (cdc_table_options && cdc_table_options->has_max_commit_time()) {
+    max_commit_time = std::max<uint64_t>(
+        cdc_table_options->max_commit_time(),
+        safe_hybrid_time_req > 0 ? static_cast<uint64_t>(safe_hybrid_time_req) : 0);
+  }
+  const bool max_commit_time_reached =
+      max_commit_time &&
+      *max_commit_time <= (safe_hybrid_time_req > 0 ? static_cast<uint64_t>(safe_hybrid_time_req)
+                                                    : 0);
+  const auto apply_max_commit_time = [&max_commit_time](uint64_t* consistent_stream_safe_time) {
+    if (max_commit_time && HybridTime(*consistent_stream_safe_time).is_valid()) {
+      *consistent_stream_safe_time = std::min(*consistent_stream_safe_time, *max_commit_time);
+    }
+  };
 
   DCHECK(throughput_metrics);
   auto op_id = OpId::FromPB(from_op_id);
@@ -2970,6 +3046,7 @@ Status GetChangesForCDCSDK(
     wait_for_wal_update = true;
   }
   uint64_t consistent_stream_safe_time = consistent_stream_safe_hybrid_time.ToUint64();
+  apply_max_commit_time(&consistent_stream_safe_time);
   OpId historical_max_op_id = tablet_ptr->transaction_participant()
                                   ? tablet_ptr->transaction_participant()->GetHistoricalMaxOpId()
                                   : OpId::Invalid();
@@ -3010,6 +3087,7 @@ Status GetChangesForCDCSDK(
           historical_max_op_id, &wait_for_wal_update, &last_seen_op_id, &last_skipped_op_id,
           *last_readable_opid_index, safe_hybrid_time_req, max_index_in_sort_window_req, deadline,
           &wal_records, &all_checkpoints, &last_read_wal_op_record_time, &is_entire_wal_read));
+      apply_max_commit_time(&consistent_stream_safe_time);
       max_wal_op_index_read = last_seen_op_id.index;
     } else {
       // 'skip_intents' is true here because we want the first transaction to be the partially
@@ -3116,6 +3194,14 @@ Status GetChangesForCDCSDK(
     do {
       size_t next_checkpoint_index = 0;
 
+      if (max_commit_time_reached) {
+        // Nothing that the request allows is left to return. Not reading the WAL either: this is
+        // what every request comes to while the replica identities are not known any further,
+        // which lasts for as long as the catalog changes of the database are not polled.
+        wait_for_wal_update = true;
+        break;
+      }
+
       consistent_stream_safe_hybrid_time = VERIFY_RESULT(GetConsistentStreamSafeTime(
           tablet_peer, tablet_ptr, leader_safe_time, safe_hybrid_time_req, deadline,
           &txn_load_in_progress));
@@ -3123,6 +3209,7 @@ Status GetChangesForCDCSDK(
         wait_for_wal_update = true;
       }
       consistent_stream_safe_time = consistent_stream_safe_hybrid_time.ToUint64();
+      apply_max_commit_time(&consistent_stream_safe_time);
 
       if (txn_load_in_progress) {
         LOG(INFO) << "Loading of transactions is in progress for tablet: " << tablet_id
@@ -3137,6 +3224,9 @@ Status GetChangesForCDCSDK(
             historical_max_op_id, &wait_for_wal_update, &last_seen_op_id, &last_skipped_op_id,
             *last_readable_opid_index, safe_hybrid_time_req, max_index_in_sort_window_req, deadline,
             &wal_records, &all_checkpoints, &last_read_wal_op_record_time, &is_entire_wal_read));
+        // After the read: for a closed WAL segment it replaces the time with the one in the
+        // footer of the segment.
+        apply_max_commit_time(&consistent_stream_safe_time);
         max_wal_op_index_read = last_seen_op_id.index;
       } else {
         // 'skip_intents' is false otherwise in case the complete wal segment is filled with

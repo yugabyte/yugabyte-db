@@ -266,7 +266,9 @@ TableInfo::TableInfo(const TableInfo& other,
       deleted_cols(other.deleted_cols),
       cdcsdk_schema_version_boundaries(other.cdcsdk_schema_version_boundaries),
       vector_index_deactivated_ht(other.vector_index_deactivated_ht),
-      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending) {
+      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending),
+      cdc_history_retention_required(other.cdc_history_retention_required),
+      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time) {
   this->deleted_cols.insert(this->deleted_cols.end(), deleted_cols.begin(), deleted_cols.end());
   CompleteInit();
 }
@@ -294,7 +296,9 @@ TableInfo::TableInfo(const TableInfo& other,
       deleted_cols(other.deleted_cols),
       cdcsdk_schema_version_boundaries(other.cdcsdk_schema_version_boundaries),
       vector_index_deactivated_ht(other.vector_index_deactivated_ht),
-      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending) {
+      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending),
+      cdc_history_retention_required(other.cdc_history_retention_required),
+      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time) {
   CompleteInit();
 }
 
@@ -319,7 +323,9 @@ TableInfo::TableInfo(const TableInfo& other, SchemaVersion min_schema_version)
       deleted_cols(other.deleted_cols),
       cdcsdk_schema_version_boundaries(other.cdcsdk_schema_version_boundaries),
       vector_index_deactivated_ht(other.vector_index_deactivated_ht),
-      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending) {
+      vector_reverse_mapping_repair_pending(other.vector_reverse_mapping_repair_pending),
+      cdc_history_retention_required(other.cdc_history_retention_required),
+      cdc_history_retention_decision_time(other.cdc_history_retention_decision_time) {
   // Prune boundaries together with the packings dropped by this copy.
   const auto min_version = std::min(min_schema_version, other.schema_version);
   cdcsdk_schema_version_boundaries.erase(
@@ -393,6 +399,11 @@ Status TableInfo::DoLoadFromPB(Primary primary, const TableInfoPB& pb) {
     vector_index_deactivated_ht = HybridTime::FromPB(pb.vector_index_deactivated_ht());
   }
   vector_reverse_mapping_repair_pending = pb.vector_reverse_mapping_repair_pending();
+  cdc_history_retention_required = pb.cdc_history_retention_required();
+  if (pb.has_cdc_history_retention_decision_time()) {
+    cdc_history_retention_decision_time =
+        HybridTime::FromPB(pb.cdc_history_retention_decision_time());
+  }
 
   RETURN_NOT_OK(dockv::PartitionSchema::FromPB(pb.partition_schema(), schema(), &partition_schema));
 
@@ -482,6 +493,12 @@ void TableInfo::ToPB(TableInfoPB* pb) const {
   if (vector_reverse_mapping_repair_pending) {
     pb->set_vector_reverse_mapping_repair_pending(true);
   }
+  if (cdc_history_retention_required) {
+    pb->set_cdc_history_retention_required(true);
+  }
+  if (cdc_history_retention_decision_time.is_valid()) {
+    pb->set_cdc_history_retention_decision_time(cdc_history_retention_decision_time.ToPB());
+  }
 }
 
 const Schema& TableInfo::schema() const {
@@ -555,7 +572,9 @@ bool TableInfo::TEST_Equals(const TableInfo& lhs, const TableInfo& rhs) {
                           cdcsdk_schema_version_boundaries,
                           wal_retention_secs,
                           vector_index_deactivated_ht,
-                          vector_reverse_mapping_repair_pending) &&
+                          vector_reverse_mapping_repair_pending,
+                          cdc_history_retention_required,
+                          cdc_history_retention_decision_time) &&
          DereferencedEqual(lhs.doc_read_context,
                            rhs.doc_read_context,
                            &docdb::DocReadContext::TEST_Equals) &&
@@ -1092,8 +1111,7 @@ Status MakeTableNotFound(TableIdView table_id, const RaftGroupId& raft_group_id,
   std::string msg = string_stream.str();
 #ifndef NDEBUG
   // This very large message should be logged instead of being appended to STATUS.
-  std::string suffix = Format(". Tables: $0.", tables);
-  VLOG(1) << msg << suffix;
+  VLOG(1) << msg << Format(". Tables: $0.", tables);
 #endif
   return Status(Status::kNotFound, file_name, line_number, msg);
 }
@@ -2951,6 +2969,49 @@ Status RaftGroupMetadata::SetVectorReverseMappingRepairPending(
   auto new_info = std::make_shared<TableInfo>(old_info, old_info.schema());
   new_info->vector_reverse_mapping_repair_pending = pending;
   return SetTableInfoUnlocked(it, new_info);
+}
+
+Status RaftGroupMetadata::SetCdcHistoryRetention(
+    const TableId& table_id, bool required, HybridTime decision_time) {
+  {
+    std::lock_guard lock(data_mutex_);
+    const auto& id = table_id.empty() ? primary_table_id_ : table_id;
+    auto it = kv_store_.tables.find(id);
+    if (it == kv_store_.tables.end()) {
+      RETURN_TABLE_NOT_FOUND(id, kv_store_.tables);
+    }
+    const auto& old_info = *it->second;
+    if (old_info.cdc_history_retention_decision_time.is_valid() &&
+        decision_time < old_info.cdc_history_retention_decision_time) {
+      LOG_WITH_PREFIX(INFO)
+          << "Ignoring the decision of " << decision_time << " on keeping the history of table "
+          << id << " for CDC (" << required << "): the one of "
+          << old_info.cdc_history_retention_decision_time << " stands ("
+          << old_info.cdc_history_retention_required << ")";
+      return Status::OK();
+    }
+    if (old_info.cdc_history_retention_required == required &&
+        old_info.cdc_history_retention_decision_time == decision_time) {
+      return Status::OK();
+    }
+    LOG_WITH_PREFIX(INFO) << "History of table " << id << " kept for CDC: " << required
+                          << ", as of the decision of " << decision_time;
+    auto new_info = std::make_shared<TableInfo>(old_info, old_info.schema());
+    new_info->cdc_history_retention_required = required;
+    new_info->cdc_history_retention_decision_time = decision_time;
+    RETURN_NOT_OK(SetTableInfoUnlocked(it, new_info));
+  }
+  return Flush();
+}
+
+bool RaftGroupMetadata::IsCdcHistoryRetentionRequired() const {
+  std::lock_guard lock(data_mutex_);
+  for (const auto& [_, table_info] : kv_store_.tables) {
+    if (table_info->cdc_history_retention_required) {
+      return true;
+    }
+  }
+  return false;
 }
 
 namespace {

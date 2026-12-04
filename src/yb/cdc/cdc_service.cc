@@ -279,6 +279,8 @@ DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 
 DECLARE_bool(ysql_yb_enable_replication_slot_transactional_ddl);
 
+DECLARE_bool(TEST_cdcsdk_enable_cdc_table);
+
 DECLARE_bool(cdc_enable_dynamic_schema_changes);
 
 METRIC_DEFINE_entity(xcluster);
@@ -1931,7 +1933,8 @@ void CDCServiceImpl::GetChanges(
         req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
         req->max_index_in_sort_window(), &last_readable_index,
         tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+        get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+        req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     // This specific error from the docdb_pgapi layer is used to identify enum cache entry is
     // out of date, hence we need to repopulate.
     if (status.IsCacheMissError()) {
@@ -1968,7 +1971,8 @@ void CDCServiceImpl::GetChanges(
           req->safe_hybrid_time(), consistent_snapshot_time, req->wal_segment_index(),
           req->max_index_in_sort_window(), &last_readable_index,
           tablet_peer->tablet_metadata()->colocated() ? req->table_id() : "",
-          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics);
+          get_changes_deadline, getchanges_resp_max_size_bytes, &throughput_metrics,
+          req->has_cdc_table_options() ? &req->cdc_table_options() : nullptr);
     }
     // This specific error indicates that a tablet split occured on the tablet.
     if (status.IsTabletSplit()) {
@@ -2023,6 +2027,15 @@ void CDCServiceImpl::GetChanges(
           tablet_peer->LeaderTerm() == original_leader_term,
       STATUS_FORMAT(NotFound, "Not leader for $0", req->tablet_id()), resp->mutable_error(),
       CDCErrorPB::TABLET_NOT_FOUND, context);
+
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table && record.GetSourceType() == CDCSDK &&
+      req->tablet_id() == master::kSysCatalogTabletId) {
+    // Before the caller gets the response: see CdcsdkManager::ProcessSysCatalogChanges for why
+    // the order matters. If this fails, the caller asks for the same changes again.
+    RPC_STATUS_RETURN_ERROR(
+        context_->ProcessCdcTableSysCatalogChanges(stream_id, *resp), resp->mutable_error(),
+        CDCErrorPB::INTERNAL_ERROR, context);
+  }
 
   // Store information about the last server read & remote client ACK.
   uint64_t last_record_hybrid_time =
@@ -2715,8 +2728,15 @@ void CDCServiceImpl::ProcessEntryForCdcsdk(
        tablet_peer->tablet_metadata()->IsSysCatalog())) {
     // For replication slot consumption we can set the cdc_sdk_safe_time to the minimum
     // acknowledged commit time among all the slots on the namespace.
+    //
+    // Not when the changes are written to a CDC table: no slot is consumed then, and that time
+    // never moves. The tablet's own row is used, as for a gRPC stream. A CDC table poller that
+    // starts on the tablet reads from that row, and asks for the before images of the changes that
+    // commit after its safe time. The CDC safe time of the database would not do: it follows what
+    // the pollers have applied, and is ahead of the row by up to
+    // cdc_state_checkpoint_update_interval_ms.
     if (stream_metadata.IsLogicalReplicationStream() &&
-        FLAGS_ysql_yb_enable_replication_slot_consumption) {
+        FLAGS_ysql_yb_enable_replication_slot_consumption && !FLAGS_TEST_cdcsdk_enable_cdc_table) {
       if (slot_entries_to_be_deleted && !slot_entries_to_be_deleted->contains(stream_id)) {
         // This is possible when Update Peers and Metrics thread comes into action before the slot
         // entry is added to the cdc_state table.
@@ -2867,6 +2887,15 @@ void CDCServiceImpl::RemoveTabletEntriesToBeDeletedByAllStreams(
 Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     const TabletId& tablet_id, const StreamMetadata& stream_metadata,
     const tablet::TabletPeerPtr& tablet_peer) {
+  // No replica identity map. The master tells the tablet when the history of one of its tables
+  // has to be kept, and when it no longer has to be: before a replica identity that takes before
+  // images can commit, and after the changes from before one that takes none have been read. A
+  // map that this tserver has cached would be neither.
+  if (stream_metadata.IsCdcTableInternalStream()) {
+    return !tablet_peer->tablet_metadata()->IsSysCatalog() &&
+           tablet_peer->tablet_metadata()->IsCdcHistoryRetentionRequired();
+  }
+
   bool is_before_image_active = false;
   // record_type is set only for gRPC streams without a replica_identity_map (legacy/backfilled/
   // yb-admin). Logical and PG-syntax gRPC streams use replica_identity_map instead.
@@ -3881,6 +3910,13 @@ CDCServiceImpl::PopulateSysCatalogTabletCheckPointInfo(TableIdToStreamIdMap* exp
     info.cdc_sdk_safe_time = std::min(info.cdc_sdk_safe_time, safe_time);
   }
 
+  // Also when the changes are written to a CDC table, although nothing moves the restart time then
+  // (see ProcessEntryForCdcsdk for the user tablets). A walsender that reads the CDC table reads
+  // the catalog as of its restart time, and as of the commit time of every DDL after that. Once
+  // one exists, the barrier has to be the lower of the restart times and of what the pollers still
+  // read as of a past time: the schemas of the tables as of the changes they return, and the
+  // publications as of the changes to them (CdcsdkManager::ProcessSysCatalogChanges). That is the
+  // lowest cdc_sdk_safe_time of the polled tablets' rows, not the CDC safe time.
   for (const auto& [stream_id, restart_time] : logical_replication_stream_to_restart_time) {
     if (streams_expired.contains(stream_id) || !streams_not_expired.contains(stream_id)) {
       continue;
@@ -5319,6 +5355,13 @@ Status CDCServiceImpl::UpdateChildrenTabletsOnSplitOpForCDCSDK(const TabletStrea
     }
   }
 
+  if (FLAGS_TEST_cdcsdk_enable_cdc_table) {
+    // A CDC table poller keeps polling a tablet while it is split, and can get here before the
+    // tablet list from the master has the children. The poller tries again.
+    SCHECK_EQ(
+        found_children, 2U, TryAgain,
+        Format("The split children of tablet $0 are not known yet", info.tablet_id));
+  }
   RSTATUS_DCHECK(
       found_children == 2, InternalError,
       Format("Could not find the two split children for tablet: $0", info.tablet_id));
@@ -5575,6 +5618,15 @@ void CDCServiceImpl::InitVirtualWALForCDC(
       stream_metadata_result.ok(),
       STATUS_FORMAT(NotFound, "Stream metadata not found for stream id $0", stream_id),
       resp->mutable_error(), CDCErrorPB::INTERNAL_ERROR, context);
+
+  // The CDC table pollers call GetChanges on the stream of the slot and own its checkpoints. A
+  // virtual WAL polling the same stream would overwrite them.
+  RPC_CHECK_AND_RETURN_ERROR(
+      !FLAGS_TEST_cdcsdk_enable_cdc_table || stream_metadata_result->get()->IsNotificationSlot(),
+      STATUS(
+          NotSupported,
+          "Replication slots cannot be consumed while TEST_cdcsdk_enable_cdc_table is set"),
+      resp->mutable_error(), CDCErrorPB::INVALID_REQUEST, context);
 
   auto lsn_type = stream_metadata_result->get()->GetReplicationSlotLsnType().value_or(
       ReplicationSlotLsnType_SEQUENCE);

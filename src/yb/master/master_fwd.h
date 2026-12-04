@@ -58,6 +58,7 @@ class CatalogManagerIf;
 class CatalogManagerBgTasks;
 class CatalogManagerCdcBgTasks;
 class CdcsdkManager;
+struct CdcTableHistoryDecision;
 class CdcsdkManagerIf;
 class CloneStateManager;
 class XClusterRpcTasks;
