@@ -14,7 +14,7 @@ type: docs
 
 YugabyteDB Anywhere v2026.2 bundles PostgreSQL 18, replacing PostgreSQL 14, which reached end of life in November 2026. When you upgrade YugabyteDB Anywhere, the existing database is migrated in place using `pg_upgrade`. The migration runs automatically, and there's no setting to turn it on or off.
 
-The migration requires no manual steps, but you should back up YugabyteDB Anywhere and check free disk space first. After the migration completes, you can't roll back to the previous PostgreSQL version except by restoring a backup.
+The migration requires no manual steps, but you should back up YugabyteDB Anywhere and check free disk space first.
 
 ## What is migrated
 
@@ -31,12 +31,16 @@ The following are not migrated:
 
 ## Before you upgrade
 
-- **Back up YugabyteDB Anywhere**, and keep the backup off the YugabyteDB Anywhere host or pod. See [Back up and restore YugabyteDB Anywhere](../../administer-yugabyte-platform/back-up-restore-yba/). On Kubernetes, also take a VolumeSnapshot of the `yugaware-storage` PVC if your storage class supports it. After the migration completes, the backup and the snapshot are the only way to return to the previous version.
+- **Back up YugabyteDB Anywhere**, and keep the backup off the YugabyteDB Anywhere host or pod. See [Back up and restore YugabyteDB Anywhere](../../administer-yugabyte-platform/back-up-restore-yba/). On Kubernetes, also take a VolumeSnapshot of the `yugaware-storage` PVC if your storage class supports it.
 - **Check free disk space.**
   - Kubernetes: the PVC needs free space of at least 1.4 times the size of the PostgreSQL data. The migration checks this and stops before writing anything if there isn't enough space.
   - YBA Installer: you need free space for a second copy of the database plus the pre-upgrade backup. The installer's standard 25 GB free-space check doesn't account for the size of the database.
 - **Plan for downtime.** The upgrade copies the database and rebuilds its indexes, so downtime grows with the size of the database. To measure it, rehearse the upgrade on a copy of your YugabyteDB Anywhere restored from a backup.
-- **Air-gapped Kubernetes:** mirror the migration image `quay.io/yugabyte/yba-postgres-upgrade:pg-18-b1` and the new PostgreSQL image to your registry before upgrading. See [Helm values](#helm-values).
+- **Air-gapped Kubernetes:** before upgrading, mirror the following images to your registry. For an image listed without a tag, use the tag set in the chart's values for your release. See [Helm values](#helm-values).
+  - The migration image, `quay.io/yugabyte/yba-postgres-upgrade:pg-18-b1`
+  - The PostgreSQL image, [`quay.io/yugabyte/hardened-postgres:18.7`](https://quay.io/repository/yugabyte/hardened-postgres)
+  - The Prometheus image, [`quay.io/yugabyte/hardened-prometheus`](https://quay.io/repository/yugabyte/hardened-prometheus)
+  - If you use Performance Advisor, [`quay.io/yugabyte/yb-troubleshoot-platform`](https://quay.io/repository/yugabyte/yb-troubleshoot-platform)
 - **OpenShift:** the release's service account needs `get` on `pods` and `create` on `pods/exec` in the namespace. The `yugabyte-management` Role grants these, but `openshift.values.yaml` sets `rbac.create: false`, so grant them before upgrading.
 - **YBA Installer with FIPS:** set `postgres.install.password` in `yba-ctl.yml`. The installer uses it to re-hash the install user's MD5 password as SCRAM-SHA-256.
 

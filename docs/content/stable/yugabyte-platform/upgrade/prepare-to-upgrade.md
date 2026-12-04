@@ -41,7 +41,7 @@ In addition, both python and python3 must symbolically link to Python 3. Refer t
 
 YugabyteDB Anywhere v2026.2 bundles PostgreSQL 18. If you use the bundled PostgreSQL, the database is migrated automatically from PostgreSQL 14 (Red Hat PostgreSQL 13 on OpenShift) during the upgrade. External PostgreSQL databases aren't migrated.
 
-Before upgrading, back up YugabyteDB Anywhere and check free disk space. Air-gapped Kubernetes, OpenShift, and FIPS installations need additional preparation. After the migration completes, you can't roll back except by restoring a backup. See [PostgreSQL 18 upgrade](../upgrade-yba-postgres/).
+Before upgrading, back up YugabyteDB Anywhere and check free disk space. Air-gapped Kubernetes, OpenShift, and FIPS installations need additional preparation. See [PostgreSQL 18 upgrade](../upgrade-yba-postgres/).
 
 ## Kubernetes installations
 
