@@ -39,6 +39,7 @@ set client_min_messages to 'warning';
 --          closing its last group), so the full-pull estimate exceeds the
 --          actuals by design.
 
+drop view if exists check_limit_run_cost;
 drop view if exists check_first_fetch_limit_estimates;
 drop type if exists limit_plan_rows cascade;
 create type limit_plan_rows as (
@@ -177,6 +178,81 @@ from
     ) expected;
 
 
+-- A scan's startup cost pays for every row of its first response, so the
+-- Limit above it charges none of the scan's run cost when the first response
+-- holds the rows the Limit reads, and some of it when the scan has to make a
+-- further request (#36851).  "Limit Cost" compares the two: the Limit's run
+-- cost, its total less its startup cost, is 0 exactly when the scan made at
+-- most one table read request and at most one index read request.  A Limit
+-- that reads its whole input is not compared.
+-- A local filter and a Unique work on every row, whichever response the row
+-- comes in, and the Limit is charged for that work on the rows it reads.  With
+-- a local filter in the scan, or a Unique as the Limit's input, and one
+-- request of each kind, the Limit's run cost is therefore above 0 and below
+-- its share of its input's run cost (Limit rows over input rows), by more
+-- than the rounding of the printed costs.  With more requests, only above 0
+-- is checked.  The Unique over a distinct index scan has no cost of its own
+-- and is compared like a plain scan.
+-- With LIMIT 1 the rows the Limit skips for its OFFSET are all but one of the
+-- rows it reads, so its startup cost, which pays for the skipped rows, is
+-- compared in the same way: it is the startup cost of the Limit's input
+-- exactly when the scan made at most one request of each kind.
+create view check_limit_run_cost as
+with limits as (
+    select
+        q.qid,
+        js.explain_line::jsonb #>> '{0,Plan,Node Type}' top_type,
+        js.explain_line::jsonb #>> '{0,Plan,Plans,0,Node Type}' input_type,
+        (js.explain_line::jsonb #>> '{0,Plan,Total Cost}')::numeric -
+        (js.explain_line::jsonb #>> '{0,Plan,Startup Cost}')::numeric limit_run_cost,
+        (js.explain_line::jsonb #>> '{0,Plan,Startup Cost}')::numeric -
+        (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Startup Cost}')::numeric limit_startup_run_cost,
+        (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Total Cost}')::numeric -
+        (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Startup Cost}')::numeric input_run_cost,
+        (js.explain_line::jsonb #>> '{0,Plan,Plan Rows}')::float8 limit_rows,
+        (js.explain_line::jsonb #>> '{0,Plan,Plans,0,Plan Rows}')::float8 input_rows
+    from
+        queries q,
+        explain_query_options opt,
+        lateral explain_query_json(q.query, opt.with_analyze) js
+)
+select
+    l.qid,
+    s."Node Type",
+    s."Index Name",
+    s."First Fetch Limit",
+    l.input_rows "Input Rows",
+    l.limit_rows "Limit Rows",
+    s."Storage Table Read Requests",
+    s."Storage Index Read Requests",
+    l.limit_run_cost > 0 "Limit Charged Run Cost",
+    case
+        when l.limit_rows >= l.input_rows then 'whole input'
+        when (s."Filter" is not null
+              or (l.input_type = 'Unique'
+                  and s."Node Type" not like 'Distinct%'))
+             and s."Storage Table Read Requests" <= 1
+             and s."Storage Index Read Requests" <= 1 then
+            case when l.limit_run_cost > 0
+                      and l.limit_run_cost <
+                          l.input_run_cost * l.limit_rows / l.input_rows - 0.02
+                 then 'passed' else 'failed' end
+        when (s."Storage Table Read Requests" <= 1
+              and s."Storage Index Read Requests" <= 1) <> (l.limit_run_cost = 0)
+            then 'failed'
+        when l.limit_rows = 1
+             and (s."Storage Table Read Requests" <= 1
+                  and s."Storage Index Read Requests" <= 1) <>
+                 (l.limit_startup_run_cost = 0)
+            then 'failed'
+        else 'passed'
+    end "Limit Cost"
+from
+    limits l
+    join check_first_fetch_limit_estimates s using (qid)
+where l.top_type = 'Limit';
+
+
 delete from queries;
 
 -- 81xxx: contiguous ranges x scan kind x LIMIT k.
@@ -214,7 +290,8 @@ insert into queries values
 insert into queries values
     (83001, $$select * from ce.r where pk between 1 and 12345 limit 10 offset 90$$),
     (83002, $$select b from ce.r where b between 1 and 12345 limit 100 offset 1000$$),
-    (83003, $$select v from ce.rC where b between 1 and 12345 limit 5 offset 2$$);
+    (83003, $$select v from ce.rC where b between 1 and 12345 limit 5 offset 2$$),
+    (83004, $$select b from ce.r where b between 1 and 12345 limit 1 offset 3000$$);
 
 -- 84xxx: no trim, but the scan is fully consumed: est == act full pull.
 insert into queries values
@@ -308,6 +385,18 @@ from check_first_fetch_limit_estimates
 where qid < 89000 and "Estimates" <> 'passed'
 order by qid, nid;
 
+-- should return only the rows explained below.
+-- 82002: the cost model takes the rows of a response as the scan's rows over
+-- its estimated pages, which is 4215 / 5 = 843 rows where a response holds
+-- 1024, so it prices the bound's 1000 rows as reaching into a second request.
+select qid, "Node Type", "Index Name", "First Fetch Limit",
+       "Input Rows", "Limit Rows",
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Limit Charged Run Cost", "Limit Cost"
+from check_limit_run_cost
+where "Limit Cost" = 'failed'
+order by qid;
+
 -- Fetch limit variant: row-count pagination
 set yb_fetch_size_limit = 0;
 set yb_fetch_row_limit = 128;
@@ -336,6 +425,19 @@ select qid, nid, "Node Type", "Index Name",
 from check_first_fetch_limit_estimates
 where qid < 89000 and "Estimates" <> 'passed'
 order by qid, nid;
+
+-- should return only the rows explained below.
+-- LIMIT 128 with 128 rows to a response: for the same reason as 82002 above,
+-- the cost model takes a response as the scan's rows over its 97 estimated
+-- pages, about 127.3 rows, and prices the last row of the bound as reaching
+-- into a second request.
+select qid, "Node Type", "Index Name", "First Fetch Limit",
+       "Input Rows", "Limit Rows",
+       "Storage Table Read Requests" act_t, "Storage Index Read Requests" act_i,
+       "Limit Charged Run Cost", "Limit Cost"
+from check_limit_run_cost
+where "Limit Cost" = 'failed'
+order by qid;
 
 -- Fetch limit variant: byte-size pagination
 set yb_fetch_size_limit = '8kB';
@@ -454,7 +556,8 @@ drop view incsort_first_fetch;
 -- planner costs and reports the trim.  That decision is made on the estimated
 -- bitmap size, so between the two settings below lies a window where the
 -- planner reports a trim the executor does not take; both settings sit
--- outside it.
+-- outside it.  At both settings the scan's first response holds the LIMIT's
+-- rows, so the Limit is charged none of the scan's run cost (#36851).
 set enable_bitmapscan = on;
 set yb_enable_bitmapscan = on;
 set max_parallel_workers_per_gather = 0;
@@ -463,12 +566,16 @@ create temp view bitmap_first_fetch as
 select node->>'Node Type' "Node Type",
        coalesce((node->>'Exceeded work_mem')::bool, false) "Exceeded work_mem",
        coalesce((node->>'First Fetch Limit')::float8, 0) "First Fetch Limit",
-       (node->>'Storage Table Rows Scanned')::float8 "Storage Table Rows Scanned"
+       (node->>'Storage Table Rows Scanned')::float8 "Storage Table Rows Scanned",
+       (node->>'Storage Table Read Requests')::float8 "Storage Table Read Requests",
+       (lim->>'Total Cost')::numeric > (lim->>'Startup Cost')::numeric
+           "Limit Charged Run Cost"
 from explain_query_json(
          $$/*+ BitmapScan(r) */
            select pk, a, b from ce.r where a < 500 or b > 12000 limit 10$$,
          true) js,
-     lateral (select js.explain_line::jsonb #> '{0,Plan,Plans,0}') n(node);
+     lateral (select js.explain_line::jsonb #> '{0,Plan,Plans,0}',
+                     js.explain_line::jsonb #> '{0,Plan}') n(node, lim);
 
 set work_mem to '4MB';
 table bitmap_first_fetch;
@@ -478,5 +585,35 @@ table bitmap_first_fetch;
 
 reset work_mem;
 drop view bitmap_first_fetch;
+
+-- A nested loop returns the join rows of an outer row before it reads the
+-- next outer row.  The Limit above it is therefore charged none of the outer
+-- scan's run cost when the outer scan's first response holds the rows the
+-- Limit needs, and some of it when the outer scan makes a further request
+-- (#36851).  "Limit Charged Outer Scan Run Cost" tells whether the Limit's
+-- run cost is above its share (Limit rows over join rows) of the join's run
+-- cost less the outer scan's run cost, by more than the rounding of the
+-- printed costs.
+set yb_prefer_bnl = off;
+select k "LIMIT",
+       jn->>'Node Type' "Limit Input",
+       (jn #>> '{Plans,0,Storage Table Read Requests}')::float8
+           "Outer Scan Read Requests",
+       (lim->>'Total Cost')::numeric - (lim->>'Startup Cost')::numeric >
+       (((jn->>'Total Cost')::numeric - (jn->>'Startup Cost')::numeric) -
+        ((jn #>> '{Plans,0,Total Cost}')::numeric -
+         (jn #>> '{Plans,0,Startup Cost}')::numeric)) *
+       (lim->>'Plan Rows')::numeric / (jn->>'Plan Rows')::numeric + 0.02
+           "Limit Charged Outer Scan Run Cost"
+from (values (100), (1500)) limits(k),
+     lateral explain_query_json(
+         format($$/*+ NestLoop(r1 r2) IndexScan(r1) IndexScan(r2) */
+                  select r1.pk, r2.v from ce.r r1 left join ce.r r2
+                      on r2.pk = r1.pk
+                  where r1.pk between 1 and 12345 limit %s$$, k),
+         true) js,
+     lateral (select js.explain_line::jsonb #> '{0,Plan,Plans,0}',
+                     js.explain_line::jsonb #> '{0,Plan}') n(jn, lim)
+order by k;
 
 drop table baseline_scan_nodes;

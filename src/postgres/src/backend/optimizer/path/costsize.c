@@ -282,6 +282,10 @@ static void yb_get_roundtrip_transfer_costs(Oid tablespace_id,
 											Cost *transfer_cost);
 static Cardinality yb_first_fetch_limit(PlannerInfo *root, Path *path,
 										bool has_local_quals);
+static Cardinality yb_plan_limit_bound(PlannerInfo *root, Path *path);
+static double yb_worker_rows_before_leader_reads(PlannerInfo *root,
+												 Path *gather_path,
+												 Path *subpath);
 
 
 /*
@@ -517,6 +521,52 @@ cost_gather(GatherPath *path, PlannerInfo *root,
 	startup_cost += parallel_setup_cost;
 	run_cost += parallel_tuple_cost * path->path.rows;
 
+	/*
+	 * YB: as in cost_gather_merge, what a worker does before the leader can
+	 * read any of the worker's rows is charged as startup cost, but only with
+	 * parallel_leader_participation off.  A Gather returns the first row that
+	 * any process has, and a leader that scans has rows of its own after its
+	 * first response, so the Gather's first row then costs what upstream
+	 * charges for it.  Unlike in cost_gather_merge, the rows that the startup
+	 * cost pays for are those of one process, because the Gather does not
+	 * wait for the other processes.
+	 *
+	 * Passing a row to the leader costs the same for every row, so that cost
+	 * is spread over all rows.  What is left of the workers' cost after the
+	 * move is for their later rows.
+	 */
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
+	{
+		Path	   *subpath = path->subpath;
+		Cardinality startup_rows = yb_path_startup_rows(subpath);
+		Cost		subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		Cost		tuple_queue_cost = parallel_tuple_cost * path->path.rows;
+
+		if (!parallel_leader_participation)
+		{
+			double		unread_rows;
+			Cost		unread_cost;
+
+			unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
+															 subpath);
+			unread_cost = yb_run_cost_for_rows(subpath->total_cost -
+											   subpath->startup_cost,
+											   subpath_even_run_cost,
+											   subpath->rows, startup_rows,
+											   unread_rows);
+			startup_cost += unread_cost;
+			run_cost -= unread_cost;
+			path->path.yb_startup_rows = fmax(startup_rows, unread_rows);
+			path->path.yb_even_run_cost = tuple_queue_cost;
+		}
+		else
+		{
+			path->path.yb_startup_rows = startup_rows;
+			path->path.yb_even_run_cost = subpath_even_run_cost +
+				tuple_queue_cost;
+		}
+	}
+
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = (startup_cost + run_cost);
 }
@@ -583,6 +633,56 @@ cost_gather_merge(GatherMergePath *path, PlannerInfo *root,
 	 */
 	startup_cost += parallel_setup_cost;
 	run_cost += parallel_tuple_cost * path->path.rows * 1.05;
+
+	/*
+	 * YB: upstream leaves in run cost everything a worker does after its
+	 * first row, and a Limit above pays a share of the run cost.  But a
+	 * Gather Merge returns its first row only once it has a row from every
+	 * worker, and the leader can read none of a worker's rows until the
+	 * worker has produced yb_worker_rows_before_leader_reads() of them.  A
+	 * worker scanning a YB relation gets its rows one storage request at a
+	 * time, each for a whole parallel range whatever the LIMIT
+	 * (yb_scan_apply_next_parallel_range), so with a selective filter the
+	 * worker makes several requests to produce that many rows.  The Gather
+	 * Merge has no row to return until that work is done, so that work is
+	 * startup cost, which a Limit pays in full.
+	 *
+	 * When the subpath has to be sorted, the input costs are the Sort's.  A
+	 * Sort's run cost is spread over all of its rows, so its startup cost
+	 * pays for none of them.
+	 *
+	 * What upstream has put in run_cost up to here is the leader's work for
+	 * each row, which is spread over all rows.  What is left of the workers'
+	 * cost after the move is for their later rows.
+	 */
+	if (IsYugaByteEnabled() && yb_enable_base_scans_cost_model)
+	{
+		Path	   *subpath = path->subpath;
+		double		unread_rows;
+		Cardinality startup_rows = 0;
+		Cost		subpath_even_run_cost = 0;
+		Cost		unread_cost;
+
+		unread_rows = yb_worker_rows_before_leader_reads(root, &path->path,
+														 subpath);
+		if (pathkeys_contained_in(path->path.pathkeys, subpath->pathkeys))
+		{
+			startup_rows = yb_path_startup_rows(subpath);
+			subpath_even_run_cost = yb_path_even_run_cost(subpath);
+		}
+		unread_cost = yb_run_cost_for_rows(input_total_cost -
+										   input_startup_cost,
+										   subpath_even_run_cost,
+										   subpath->rows, startup_rows,
+										   unread_rows);
+		path->path.yb_even_run_cost = run_cost;
+		startup_cost += unread_cost;
+		run_cost -= unread_cost;
+		if (subpath->rows > 0)
+			path->path.yb_startup_rows =
+				fmax(startup_rows, unread_rows) * path->path.rows /
+				subpath->rows;
+	}
 
 	path->path.startup_cost = startup_cost + input_startup_cost;
 	path->path.total_cost = (startup_cost + run_cost + input_total_cost);
@@ -7598,6 +7698,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 {
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	int32		tuple_width = 0;
 	Oid			reloid = planner_rt_fetch(baserel->relid, root)->relid;
 	Cardinality	num_blocks;
@@ -7764,6 +7865,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	path->yb_plan_info.estimated_docdb_result_width = docdb_result_width;
 	path->yb_plan_info.estimated_num_seeks = num_seeks;
@@ -7776,11 +7878,13 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	path->yb_plan_info.estimated_num_bmscan_seeks = 0;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = 0;
 	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
+	path->yb_startup_rows = first_batch_frac * path->rows;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * remote_filtered_rows;
+	even_run_cost += qual_cost.per_tuple * remote_filtered_rows;
 
 	/*
 	 * A fractional parallel per-executor page count (< 1) credits negative
@@ -7794,6 +7898,7 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -9704,6 +9809,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	List	   *qpquals;
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity index_conditions_selectivity;
 	Selectivity index_selectivity;
 	Selectivity all_conditions_and_remote_filters_selectivity;
@@ -10734,15 +10840,18 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	path->yb_plan_info.estimated_num_bmscan_prevs = bmscan_num_prevs;
 	path->yb_plan_info.estimated_num_bmscan_result_pages = ybctid_num_pages;
 	path->yb_plan_info.first_fetch_limit = first_fetch_limit;
+	path->path.yb_startup_rows = table_first_batch_frac * path->path.rows;
 
 	/* Local filter costs */
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * num_baserel_result_rows;
+	even_run_cost += qual_cost.per_tuple * num_baserel_result_rows;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->path.pathtarget->cost.startup;
 	run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
+	even_run_cost += path->path.pathtarget->cost.per_tuple * path->path.rows;
 
 	/* we don't need to check enable_index_onlyscan; indxpath.c does that */
 	if (!enable_indexscan || ybShouldPenalizeMergeOption(path))
@@ -10790,6 +10899,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		startup_cost = plain_startup_cost * 1.02;
 		run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
 			0.02 * plain_startup_cost;
+		even_run_cost += Max(merge_cost, 0.02 * plain_total_cost) -
+			0.02 * plain_startup_cost;
 	}
 
 	/*
@@ -10804,6 +10915,7 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		run_cost = 0.0;
 	}
 
+	path->path.yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = startup_cost + run_cost;
 }
@@ -10936,6 +11048,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 {
 	Cost		startup_cost = 0;
 	Cost		run_cost = 0;
+	Cost		even_run_cost = 0;
 	Selectivity indexSelectivity;
 	Cost		indexTotalCost;
 	int32		tuple_width = 0;
@@ -11172,6 +11285,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	path->yb_plan_info.estimated_num_bmscan_nexts = 0;
 	path->yb_plan_info.estimated_num_bmscan_prevs = 0;
 	path->yb_plan_info.first_fetch_limit = 0;
+	path->yb_startup_rows = first_batch_frac * path->rows;
 	/*
 	 * Initialize to -1 to indicate the values are not set.
 	 *
@@ -11186,10 +11300,12 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	cost_qual_eval(&qual_cost, local_clauses, root);
 	startup_cost += qual_cost.startup;
 	run_cost += qual_cost.per_tuple * result_tuples;
+	even_run_cost += qual_cost.per_tuple * result_tuples;
 
 	/* tlist eval costs are paid per output row, not per tuple scanned */
 	startup_cost += path->pathtarget->cost.startup;
 	run_cost += path->pathtarget->cost.per_tuple * path->rows;
+	even_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	/*
 	 * A fractional parallel per-executor page count (< 1) credits negative
@@ -11203,6 +11319,7 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		run_cost = 0.0;
 	}
 
+	path->yb_even_run_cost = fmin(even_run_cost, run_cost);
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
 }
@@ -11391,15 +11508,20 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  * cancellation rules applies.  Each rule clears plan_limit, and each check
  * below mirrors one:
  *
- * - a Limit with a known bound (root->yb_limit_tuples) and no grouping,
- *   aggregation, window function or set-returning function above the scan
- *   (nodeAgg.c clears the bound; the others consume the whole input before
- *   producing).  DISTINCT passes: a Unique over the path's own ordering
- *   keeps the bound, but only the first request is trimmed, so the trim
- *   counts only when the input's duplication (rows per distinct group over
- *   the path's rows; duplicates are adjacent in sorted input) leaves the
- *   bound's rows all distinct.  Otherwise the Unique pulls a default-sized
- *   second page and the untrimmed costing is the closer estimate.
+ * - a Limit with a known bound (root->yb_limit_tuples).
+ * - no grouping, aggregation, window function or set-returning function
+ *   above the scan: nodeAgg.c clears the bound, and the others consume the
+ *   whole input before producing.
+ * - DISTINCT: a Unique over the path's own ordering keeps the bound, but
+ *   only the first request is trimmed.  The trim is modeled when that
+ *   request is expected to give the Unique all the rows it needs, that
+ *   is, when the rows up to the bound are all distinct at the path's rows
+ *   per group (duplicates are adjacent in sorted input).  Otherwise the
+ *   Unique pulls a default-sized second page and the untrimmed costing is
+ *   the closer estimate.  A group estimate within 1% of the path's rows
+ *   is taken as one row per group: for several DISTINCT columns the
+ *   estimate falls a little short of the rows even where every row is
+ *   distinct.
  * - serial only: a parallel range is fetched whole, with the row and size
  *   limits lifted, regardless of any LIMIT
  *   (yb_scan_apply_next_parallel_range).
@@ -11427,12 +11549,27 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 static Cardinality
 yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 {
-	Query	   *parse = root->parse;
-
-	if (root->yb_limit_tuples <= 0 ||
-		path->parallel_workers > 0 ||
+	if (path->parallel_workers > 0 ||
 		has_local_quals ||
 		path->param_info != NULL)
+		return 0.0;
+
+	return yb_plan_limit_bound(root, path);
+}
+
+/*
+ * yb_plan_limit_bound
+ *	  The row bound the LIMIT clause puts on a path with the given path's
+ *	  ordering (LIMIT count + OFFSET), or 0 when the plan above the path
+ *	  clears the bound.  These are the rules of yb_first_fetch_limit that do
+ *	  not depend on the scan itself.
+ */
+static Cardinality
+yb_plan_limit_bound(PlannerInfo *root, Path *path)
+{
+	Query	   *parse = root->parse;
+
+	if (root->yb_limit_tuples <= 0)
 		return 0.0;
 
 	if (!pathkeys_contained_in(root->query_pathkeys, path->pathkeys) &&
@@ -11458,7 +11595,8 @@ yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 		Cardinality	needed_rows = root->yb_limit_tuples * path->rows /
 			fmax(ngroups, 1.0);
 
-		if (clamp_row_est(needed_rows) > root->yb_limit_tuples)
+		if (clamp_row_est(needed_rows) > root->yb_limit_tuples &&
+			ngroups < 0.99 * path->rows)
 			return 0.0;
 	}
 
@@ -11662,4 +11800,162 @@ yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
 	pfree(rows_scale);
 
 	return result;
+}
+
+/*
+ * yb_worker_rows_before_leader_reads
+ *	  The number of rows a worker under the given Gather or Gather Merge
+ *	  produces before the leader can read any of them.
+ *
+ * A worker puts its rows in a tuple queue, and the leader sees the rows in
+ * the queue only once they fill a quarter of it or the worker finishes
+ * (tqueue.c sends without force_flush, see shm_mq_sendv).  A worker therefore
+ * produces enough rows to fill a quarter of the queue, or all of its rows,
+ * before the leader can read the first of them.
+ *
+ * A worker finishes before filling a quarter of the queue, after LIMIT count
+ * + OFFSET rows, only when the executor gives the Gather or Gather Merge the
+ * LIMIT's bound (ExecSetTupleBound).  The bound passes through no node that
+ * can discard or combine rows, and a LIMIT WITH TIES sets none.  The Gather
+ * or Gather Merge must therefore be above the whole scan/join tree, either at
+ * the topmost scan/join rel or at an upper rel, with no DISTINCT above it.
+ * The Gather of a set operation does not count: the node that removes the
+ * duplicates or the Sort of the query's ORDER BY can be above it.  A Sort,
+ * grouping, aggregates, window functions or set-returning functions above the
+ * path stop the bound as well, and yb_plan_limit_bound returns 0 for those.
+ */
+static double
+yb_worker_rows_before_leader_reads(PlannerInfo *root, Path *gather_path,
+								   Path *subpath)
+{
+	/* a quarter of PARALLEL_TUPLE_QUEUE_SIZE (execParallel.c) */
+	const double queue_bytes = 65536 / 4;
+
+	/* a minimal tuple's header and the queue's length word */
+	double		tuple_bytes = subpath->pathtarget->width + 24;
+	double		rows = ceil(queue_bytes / tuple_bytes);
+	RelOptInfo *rel = gather_path->parent;
+
+	if (root->parse->distinctClause == NIL &&
+		root->parse->setOperations == NULL &&
+		root->parse->limitOption != LIMIT_OPTION_WITH_TIES &&
+		(IS_UPPER_REL(rel) || bms_equal(rel->relids, root->all_baserels)))
+	{
+		Cardinality limit_bound = yb_plan_limit_bound(root, gather_path);
+
+		if (limit_bound > 0 && limit_bound < rows)
+			rows = limit_bound;
+	}
+
+	return fmin(rows, subpath->rows);
+}
+
+/*
+ * yb_path_startup_rows
+ *	  The number of the path's rows that the path's startup_cost pays for
+ *	  (yb_startup_rows), looking through the path types that pass the number
+ *	  of their subpath on without storing it.
+ *
+ * A nested loop returns the join rows of an outer row before it reads the
+ * next outer row, so it passes on the number of its outer side.  A batched
+ * nested loop does not: it reads a batch of outer rows before it returns a
+ * row.
+ */
+Cardinality
+yb_path_startup_rows(Path *path)
+{
+	switch (nodeTag(path))
+	{
+		case T_ProjectionPath:
+			return yb_path_startup_rows(((ProjectionPath *) path)->subpath);
+		case T_NestPath:
+			{
+				/* The join rows of the outer side's rows. */
+				Path	   *outer_path = ((NestPath *) path)->jpath.outerjoinpath;
+
+				if (yb_is_nestloop_batched((NestPath *) path) ||
+					outer_path->rows <= 0)
+					return 0.0;
+				return yb_path_startup_rows(outer_path) *
+					path->rows / outer_path->rows;
+			}
+		case T_UpperUniquePath:
+			{
+				/* The subpath's rows less their share of the duplicates. */
+				Path	   *subpath = ((UpperUniquePath *) path)->subpath;
+
+				if (subpath->rows <= 0)
+					return 0.0;
+				return yb_path_startup_rows(subpath) *
+					path->rows / subpath->rows;
+			}
+		default:
+			return path->yb_startup_rows;
+	}
+}
+
+/*
+ * yb_path_even_run_cost
+ *	  The part of the path's run cost that is spread evenly over all of the
+ *	  path's rows (yb_even_run_cost), looking through the same path types as
+ *	  yb_path_startup_rows.  Those add their own work for each row to the
+ *	  run cost of their subpath.  For a nested loop, that work includes the
+ *	  scans of the inner side, and the subpath is the outer side.
+ */
+Cost
+yb_path_even_run_cost(Path *path)
+{
+	Path	   *subpath;
+
+	switch (nodeTag(path))
+	{
+		case T_ProjectionPath:
+			subpath = ((ProjectionPath *) path)->subpath;
+			break;
+		case T_NestPath:
+			if (yb_is_nestloop_batched((NestPath *) path))
+				return 0.0;
+			subpath = ((NestPath *) path)->jpath.outerjoinpath;
+			break;
+		case T_UpperUniquePath:
+			subpath = ((UpperUniquePath *) path)->subpath;
+			break;
+		default:
+			return path->yb_even_run_cost;
+	}
+
+	return yb_path_even_run_cost(subpath) +
+		(path->total_cost - path->startup_cost) -
+		(subpath->total_cost - subpath->startup_cost);
+}
+
+/*
+ * yb_run_cost_for_rows
+ *	  The part of a path's run cost that producing its first 'rows' rows
+ *	  takes, for a path of path_rows rows whose startup cost pays for
+ *	  startup_rows of them.
+ *
+ * even_run_cost is the part of the run cost that is spread evenly over all
+ * of the path's rows: what PostgreSQL does for each row, such as local
+ * filters and the target list.  The rest of the run cost is the storage work
+ * for the rows after the first startup_rows, so it is spread over those later
+ * rows only.
+ */
+Cost
+yb_run_cost_for_rows(Cost run_cost, Cost even_run_cost, double path_rows,
+					 double startup_rows, double rows)
+{
+	double		later_rows = path_rows - startup_rows;
+	Cost		cost;
+
+	if (path_rows <= 0)
+		return 0.0;
+
+	even_run_cost = fmax(fmin(even_run_cost, run_cost), 0.0);
+	cost = even_run_cost * fmin(rows, path_rows) / path_rows;
+	if (rows > startup_rows && later_rows > 0)
+		cost += (run_cost - even_run_cost) *
+			fmin(rows - startup_rows, later_rows) / later_rows;
+
+	return cost;
 }
