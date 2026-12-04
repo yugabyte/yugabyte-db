@@ -1044,6 +1044,43 @@ void yb_release_backend_slot(od_router_t *router)
 }
 
 /*
+ * YB: True when the route already holds as many backends as its role's or
+ * database's connection limit, so a new one would be refused. Gated on
+ * pool_timeout like the retry after a refusal in od_frontend_attach, so the
+ * client waits for an idle backend exactly where it would after the refusal.
+ * Other routes sharing the limit are not counted: their extra spawns are
+ * still refused and retried.
+ */
+static inline bool yb_route_at_conn_limit(od_route_t *route)
+{
+	yb_conn_limit_entry_t *role = route->yb_role_conn_limit;
+	yb_conn_limit_entry_t *db = route->yb_db_conn_limit;
+	int in_pool;
+	int limit = -1;
+
+	if (route->rule->pool->timeout == 0 || route->id.logical_rep)
+		return false;
+	if (role != NULL && __atomic_load_n(&role->superuser, __ATOMIC_SEQ_CST))
+		return false;
+	if (role != NULL) {
+		int l = __atomic_load_n(&role->connlimit, __ATOMIC_SEQ_CST);
+		if (l >= 0)
+			limit = l;
+	}
+	if (db != NULL) {
+		int l = __atomic_load_n(&db->connlimit, __ATOMIC_SEQ_CST);
+		if (l >= 0 && (limit < 0 || l < limit))
+			limit = l;
+	}
+	if (limit < 0)
+		return false;
+
+	/* With no backend of its own nothing would wake the waiter */
+	in_pool = od_server_pool_total(&route->server_pool);
+	return in_pool > 0 && in_pool >= limit;
+}
+
+/*
  * od_router_attach is a function used to attach a client object to a server object.
  * client_for_router represents the internal client used for
  * route matching and server attachment. On the other hand,
@@ -1205,7 +1242,8 @@ od_router_status_t od_router_attach(od_router_t *router,
 				od_route_unlock(route);
 				return OD_ROUTER_ERROR_TIMEDOUT;
 			}
-		} else if (yb_spawn_new_connection_if_needed) {
+		} else if (yb_spawn_new_connection_if_needed &&
+			   !yb_route_at_conn_limit(route)) {
 			/* YB: Only come here if spawning a new connection is allowed */
 			/* Maybe start new connection, if pool_size is zero */
 			/* Maybe start new connection, if we still have capacity for it */

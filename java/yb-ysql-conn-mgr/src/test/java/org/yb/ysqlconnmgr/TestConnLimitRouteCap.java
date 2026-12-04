@@ -1,0 +1,135 @@
+// Copyright (c) YugabyteDB, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+// in compliance with the License. You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software distributed under the License
+// is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+// or implied. See the License for the specific language governing permissions and limitations
+// under the License.
+//
+package org.yb.ysqlconnmgr;
+
+import static org.yb.AssertionWrappers.*;
+
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
+import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.pgsql.ConnectionEndpoint;
+import org.yb.util.RequiresLinux;
+
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
+public class TestConnLimitRouteCap extends BaseYsqlConnMgr {
+  private static final int POOL_TIMEOUT_MS = 10000;
+  private static final int CLIENTS = 10;
+  private static final int LIMIT = 5;
+  private static final long LOAD_MS = 5000;
+
+  @Override
+  protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
+    super.customizeMiniClusterBuilder(builder);
+    disableWarmupRandomMode(builder);
+    builder.addCommonTServerFlag("ysql_conn_mgr_pool_timeout",
+        Integer.toString(POOL_TIMEOUT_MS));
+  }
+
+  private void execDirect(String sql) throws Exception {
+    try (Connection conn = getConnectionBuilder()
+             .withTServer(TSERVER_IDX)
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute(sql);
+    }
+  }
+
+  private List<Connection> connectAll(int n, String db, String user) throws Exception {
+    List<Connection> conns = new ArrayList<>();
+    for (int i = 0; i < n; ++i) {
+      conns.add(getConnectionBuilder()
+          .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+          .withDatabase(db)
+          .withUser(user)
+          .connect());
+    }
+    return conns;
+  }
+
+  // Each client starts 100 ms after the previous one, so the first backend is up before the rest
+  // arrive (a cold burst is not covered by the per-route cap).
+  private int runLoad(List<Connection> conns) throws Exception {
+    long deadline = System.currentTimeMillis() + LOAD_MS;
+    AtomicInteger txns = new AtomicInteger();
+    AtomicReference<Exception> error = new AtomicReference<>();
+    List<Thread> threads = new ArrayList<>();
+    for (Connection conn : conns) {
+      Thread t = new Thread(() -> {
+        try (Statement stmt = conn.createStatement()) {
+          while (System.currentTimeMillis() < deadline) {
+            stmt.execute("SELECT pg_sleep(0.05)");
+            txns.incrementAndGet();
+          }
+        } catch (Exception e) {
+          error.compareAndSet(null, e);
+        }
+      });
+      t.start();
+      threads.add(t);
+      Thread.sleep(100);
+    }
+    for (Thread t : threads)
+      t.join();
+    if (error.get() != null)
+      throw error.get();
+    return txns.get();
+  }
+
+  private static void closeAll(List<Connection> conns) throws Exception {
+    for (Connection conn : conns)
+      conn.close();
+  }
+
+  // Ten clients at a database limit of 5 share five backends, and no backend start is refused.
+  // A role limit needs no such test: logins over it are refused before any backend starts.
+  @Test
+  public void testSteadyLoadAtDatabaseLimit() throws Exception {
+    execDirect("CREATE ROLE cap_db_role LOGIN");
+    execDirect("CREATE DATABASE cap_db CONNECTION LIMIT " + LIMIT);
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+
+    List<Connection> conns = connectAll(CLIENTS, "cap_db", "cap_db_role");
+    int txns = runLoad(conns);
+    LOG.info("database limit: {} transactions", txns);
+    assertGreaterThan(txns, 0);
+    assertLessThanOrEqualTo(getTotalPhysicalConnections("cap_db", "cap_db_role", 0), LIMIT);
+    closeAll(conns);
+    tailer.assertNoMatch("53300");
+  }
+
+  // Two roles share a database limit. Each route is capped at the full limit, so together they
+  // can try to exceed it; those spawns are refused and the clients wait as before, with no client
+  // error.
+  @Test
+  public void testRoutesSharingDatabaseLimitDontFail() throws Exception {
+    execDirect("CREATE ROLE cap_shared_role1 LOGIN");
+    execDirect("CREATE ROLE cap_shared_role2 LOGIN");
+    execDirect("CREATE DATABASE cap_shared_db CONNECTION LIMIT " + LIMIT);
+
+    List<Connection> conns = connectAll(CLIENTS / 2, "cap_shared_db", "cap_shared_role1");
+    conns.addAll(connectAll(CLIENTS / 2, "cap_shared_db", "cap_shared_role2"));
+    int txns = runLoad(conns);
+    LOG.info("shared database limit: {} transactions", txns);
+    assertGreaterThan(txns, 0);
+    closeAll(conns);
+  }
+}
