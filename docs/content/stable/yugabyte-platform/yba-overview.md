@@ -79,16 +79,15 @@ YBA uses the cloud configuration information in a provider to deploy and manage 
 
 YBA supports three major types of provider configurations:
 
-1. On-premises.
+1. On-premises (private cloud, bare metal, AWS, Azure, GCP, or OCI).
 1. Public Cloud (AWS, GCP, Azure, or OCI).
 1. Kubernetes (for example, VMware Tanzu, Red Hat OpenShift, or Managed Kubernetes Service).
 
-| | On-premises | Cloud | Kubernetes |
-| :--- | :--- | :--- | :--- |
-| Advantages | Maximum flexibility | Maximum automation | It's&nbsp;Kubernetes |
-| Platforms | Private cloud, bare metal,<br>AWS, Azure, GCP, OCI | AWS, Azure, GCP, OCI | Kubernetes |
-| Permissions for YBA | SSH during provisioning only if you grant [privileged access](./prepare/server-nodes-software/software-on-prem-auto/). Otherwise none. | Cloud and OS permissions | As required for Kubernetes |
-| Node&nbsp;provisioning | You create the VMs. YBA provisions them over SSH, or you run the [provisioning script](./prepare/server-nodes-software/software-on-prem/). | Automatically created and provisioned | Via Helm |
+| | Platforms | Permissions for YBA | Node&nbsp;provisioning | Advantages |
+| :--- | :--- | :--- | :--- | :--- |
+| On-premises | Private&nbsp;cloud, bare metal,<br>AWS, Azure, GCP, OCI | SSH during provisioning only if you grant [privileged access](../prepare/server-nodes-software/software-on-prem-legacy/). Otherwise none. | You create the VMs.<br>YBA provisions them over SSH, or you run the [provisioning script](../prepare/server-nodes-software/software-on-prem/). | Maximum flexibility |
+| Cloud | AWS, Azure, GCP, OCI | Cloud and OS permissions | Automatically created and provisioned | Maximum automation |
+| Kubernetes | Kubernetes | As required for Kubernetes | Via Helm | It's&nbsp;Kubernetes |
 
 ### On-premises
 
@@ -107,12 +106,12 @@ Whether YugabyteDB Anywhere provisions the VM depends on the access you grant. R
 
 ### Public cloud
 
-If you are deploying a universe to a public cloud (AWS, Azure, GCP, or OCI) and want maximum automation when managing clusters (creating them, scaling them, patching the OS, and so on), use a public cloud provider configuration. This approach does require that you provide YBA with cloud and OS privileges.
+If you are deploying a universe to a public cloud (AWS, Azure, GCP, or OCI) and want maximum automation when managing clusters (creating them, scaling them, patching the OS, and so on), use a public cloud provider configuration. This approach does require that you provide YugabyteDB Anywhere with cloud and OS privileges.
 
 For example:
 
-- YBA must be given privileges to create a VM.
-- YBA must initially have root-level SSH login access to that VM for initial installation of a management agent. After installation of the agent, SSH access can be removed.
+- YugabyteDB Anywhere must be given privileges to create a VM.
+- YugabyteDB Anywhere must initially have root-level SSH login access to that VM for initial installation of a management agent. After installation of the agent, SSH access can be removed.
 
 This approach allows for maximum automation. Also, you do have the option to specify a custom OS image that otherwise meets all other enterprise security rules.
 

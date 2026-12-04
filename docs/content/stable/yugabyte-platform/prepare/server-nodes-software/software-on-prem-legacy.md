@@ -18,16 +18,16 @@ type: docs
 
 YugabyteDB Anywhere does not create the VMs for an on-premises provider. You create them, then prepare them for YugabyteDB. What you do next depends on whether you give YugabyteDB Anywhere SSH access to those VMs.
 
-| Access | [Provider settings](../../../configure-yugabyte-platform/on-premises/) | Who prepares the node |
+| Access | Who prepares the node | [Provider settings](../../../configure-yugabyte-platform/on-premises/) |
 | :--- | :--- | :--- |
-| [Non-privileged](../software-on-prem/) | **SSH Key Pairs** empty. **Manually Provision Nodes** on. | You run `node-agent-provision.sh` on the VM. The script can create the provider and add the node. |
-| [Privileged](../software-on-prem-auto/) | SSH user and private key set. **Manually Provision Nodes** off. | YugabyteDB Anywhere signs in and provisions the VM when you add it. |
+| [Non-privileged](../software-on-prem/) | You run `node-agent-provision.sh` on each VM. The script can create the on-premises provider configuration and add the node. | **SSH Key Pairs** empty. **Manually Provision Nodes** on. |
+| [Privileged](../software-on-prem-auto/) | You create the on-premises provider configuration. YugabyteDB Anywhere signs in and provisions the VMs when you add them. | SSH user and private key set. **Manually Provision Nodes** off. |
 
-Give YugabyteDB Anywhere SSH access when it should provision the nodes. When it must not sign in to the VMs, use the provisioning script.
+Give YugabyteDB Anywhere SSH access when you want it to provision and manage the nodes. When you can't grant YugabyteDB Anywhere SSH permissions for the VMs, use the provisioning script.
 
-A provider the script creates has **Manually Provision Nodes** on in the provider configuration. The script leaves a privileged provider unchanged: if **Manually Provision Nodes** is off, the script stops.
+An on-premises provider configuration created by the script has the **Manually Provision Nodes** setting _on_. The script does not change a privileged provider: if **Manually Provision Nodes** is off, the script stops.
 
-To prepare a node yourself, without the script and without giving YugabyteDB Anywhere SSH access, follow [Prepare nodes yourself](../software-on-prem-manual/). Use that path when you have your own automation for managing your nodes. Otherwise, for a provider with no SSH access, use the provisioning script.
+To prepare a node yourself, without using the script and without giving YugabyteDB Anywhere SSH access, follow [Prepare nodes yourself](../software-on-prem-manual/). Use that path when you have your own automation for managing your nodes. Otherwise, for a provider with no SSH access, use the provisioning script.
 
 You can upgrade YugabyteDB Anywhere without changing your provisioning method. Universes already using privileged access, the provisioning script, or hand preparation keep working. Refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
 
