@@ -1004,6 +1004,7 @@ extern bool yb_enable_invalidation_messages;
 extern bool yb_enable_invalidate_table_cache_entry;
 extern int	yb_invalidation_message_expiration_secs;
 extern int	yb_max_num_invalidation_messages;
+extern bool yb_legacy_shared_inval_queue_writes;
 
 extern int	yb_ddl_wait_for_master_prefetch_drain_ms;
 

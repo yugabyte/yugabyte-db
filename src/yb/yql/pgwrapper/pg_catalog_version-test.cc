@@ -2188,15 +2188,16 @@ TEST_F(PgCatalogVersionTest, InvalMessageExceedPgMaxNumMessagesTest) {
   VerifyCatCacheRefreshMetricsHelper(
       0 /* num_full_refreshes */, 2 /* num_delta_refreshes */, {false, false}, 1 /* ts_idx */);
 
-  // But on the same node (ts_idx = 0), we will see a full refresh because the local shared
-  // memory buffer overflowed (it has a hardcoded limit of 4096 messages).
+  // The same node (ts_idx = 0) does no full refresh either. YSQL no longer writes to the shared
+  // invalidation queue (4096 messages), so the DO block's messages cannot overflow it and reset
+  // the backend that sent them (#28008).
   auto conn_same_node_2 = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(0)));
   ASSERT_OK(conn_same_node_2.Execute("SET log_min_messages = DEBUG1"));
   result = ASSERT_RESULT(conn_same_node_2.FetchAllAsString(query));
   ASSERT_EQ(result, "1");
 
   VerifyCatCacheRefreshMetricsHelper(
-      1 /* num_full_refreshes */, 0 /* num_delta_refreshes */, {true, true}, 0 /* ts_idx */);
+      0 /* num_full_refreshes */, 0 /* num_delta_refreshes */, {false, true}, 0 /* ts_idx */);
 }
 
 TEST_F(PgCatalogVersionTest, WaitForSharedCatalogVersionToCatchup) {

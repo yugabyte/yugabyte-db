@@ -1456,6 +1456,12 @@ ProcessCommittedInvalidationMessages(SharedInvalidationMessage *msgs,
  * we can skip immediate local processing of anything that's still in
  * CurrentCmdInvalidMsgs, and just send that list out too.
  *
+ * YB Note: YSQL does not write to the queue (see SendSharedInvalidMessages),
+ * so the messages never come back to this backend.  It processes
+ * PriorCmdInvalidMsgs, with CurrentCmdInvalidMsgs appended, locally instead.
+ * With yb_legacy_shared_inval_queue_writes on, they also come back through
+ * the queue; applying them again is harmless.
+ *
  * If not isCommit, we are aborting, and must locally process the messages
  * in PriorCmdInvalidMsgs.  No messages need be sent to other backends,
  * since they'll not have seen our changed tuples anyway.  We can forget
@@ -1499,6 +1505,19 @@ AtEOXact_Inval(bool isCommit)
 
 		ProcessInvalidationMessagesMulti(&transInvalInfo->PriorCmdInvalidMsgs,
 										 SendSharedInvalidMessages);
+
+		/*
+		 * YB: PG reads all of these messages back from the queue at the next
+		 * AcceptInvalidationMessages, so every command's messages are applied
+		 * again after the commit.  YSQL does not write them to the queue, so
+		 * apply them here.  The second application matters for the DocDB
+		 * table cache: the master raises a table's schema version again when
+		 * a DDL transaction commits, so an entry loaded after the DDL statement
+		 * is stale once the transaction commits.
+		 */
+		if (YBIsEnabledInPostgresEnvVar())
+			ProcessInvalidationMessages(&transInvalInfo->PriorCmdInvalidMsgs,
+										LocalExecuteInvalidationMessage);
 
 		if (transInvalInfo->RelcacheInitFileInval)
 			RelationCacheInitFilePostInvalidate();

@@ -23,6 +23,9 @@
 #include "storage/sinvaladt.h"
 #include "utils/inval.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 
 uint64		SharedInvalidMessageCounter;
 
@@ -49,6 +52,16 @@ volatile sig_atomic_t catchupInterruptPending = false;
 void
 SendSharedInvalidMessages(const SharedInvalidationMessage *msgs, int n)
 {
+	/*
+	 * YB: a YSQL backend applies only the invalidation messages it sent
+	 * itself, and it applies them without the queue (see AtEOXact_Inval).
+	 * Writing them would only let the queue fill and reset a backend, which
+	 * drops its catalog version to 0 (#28008).
+	 * yb_legacy_shared_inval_queue_writes brings the writes back.
+	 */
+	if (YBIsEnabledInPostgresEnvVar() && !yb_legacy_shared_inval_queue_writes)
+		return;
+
 	SIInsertDataEntries(msgs, n);
 }
 

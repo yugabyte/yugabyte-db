@@ -90,6 +90,11 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_max_num_invalidation_messages, 8192,
     "caused by this DDL statement. This effetively turns off incremental "
     "catalog cache refresh for this new catalog version.");
 
+DEFINE_RUNTIME_PG_FLAG(bool, yb_legacy_shared_inval_queue_writes, false,
+    "Write invalidation messages to the shared invalidation queue, as before #28008. "
+    "A COMMIT whose messages overflow the queue then resets backends to catalog version 0. "
+    "Only for backing out the change; to be removed.");
+
 DEFINE_RUNTIME_uint32(ysql_max_invalidation_message_queue_size, 1024,
                       "Maximum number of invalidation messages we keep for a given database.");
 

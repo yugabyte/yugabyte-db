@@ -2774,6 +2774,19 @@ static struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"yb_legacy_shared_inval_queue_writes", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("Write invalidation messages to the shared invalidation queue, as "
+						 "before #28008.  A COMMIT whose messages overflow the queue then "
+						 "resets backends to catalog version 0."),
+			NULL,
+			GUC_NOT_IN_SAMPLE
+		},
+		&yb_legacy_shared_inval_queue_writes,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_enable_replication_slot_consumption", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Enable consumption of changes via replication slots. "
 						 "This feature is currently in active development and "
