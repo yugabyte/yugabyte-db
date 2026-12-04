@@ -41,6 +41,7 @@ public class UnregisterUniverseFromPACollector extends UniverseTaskBase {
       UnregisterUniverseFromPaCollector.Params subtaskParams =
           new UnregisterUniverseFromPaCollector.Params();
       subtaskParams.setUniverseUUID(taskParams().getUniverseUUID());
+      subtaskParams.keepForAdvancedMetrics = true;
       UnregisterUniverseFromPaCollector task = createTask(UnregisterUniverseFromPaCollector.class);
       task.initialize(subtaskParams);
       task.setUserTaskUUID(getUserTaskUUID());

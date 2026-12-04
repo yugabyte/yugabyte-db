@@ -17,7 +17,9 @@ export enum QUERY_KEY {
 export enum PaRegistrationMode {
   BASIC = 'BASIC',
   ADVANCED = 'ADVANCED',
-  ONLINE = 'ONLINE'
+  ONLINE = 'ONLINE',
+  // Registered automatically for Advanced Metrics; reported with success=false.
+  OFF = 'OFF'
 }
 
 export const AXIOS_INSTANCE = axios.create({ baseURL: ROOT_URL, withCredentials: true });
@@ -141,7 +143,6 @@ class ApiService {
       })
       .then((res) => res.data);
   };
-
 }
 
 export const PerfAdvisorAPI = new ApiService();

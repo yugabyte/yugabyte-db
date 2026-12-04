@@ -29,7 +29,8 @@ interface PaUniverseInfo {
 const MODE_LABEL: Record<PaRegistrationMode, string> = {
   [PaRegistrationMode.BASIC]: 'Basic',
   [PaRegistrationMode.ADVANCED]: 'Advanced observability',
-  [PaRegistrationMode.ONLINE]: 'Online'
+  [PaRegistrationMode.ONLINE]: 'Online',
+  [PaRegistrationMode.OFF]: 'Collection off'
 };
 
 interface PagedResponse {

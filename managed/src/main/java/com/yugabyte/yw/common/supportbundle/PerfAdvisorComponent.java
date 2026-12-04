@@ -167,13 +167,15 @@ public class PerfAdvisorComponent implements SupportBundleComponent {
   private boolean collectedElsewhere(PACollector collector, Universe universe) {
     PerfAdvisorClient.UniverseMetadata metadata =
         perfAdvisorService.getUniverseMetadata(collector, universe);
-    if (metadata == null || PaRegistrationMode.of(metadata).storesLocally()) {
+    PaRegistrationMode mode = metadata == null ? null : PaRegistrationMode.of(metadata);
+    if (mode == null || mode.storesLocally()) {
       return false;
     }
     log.warn(
-        "Universe {} is collected in online mode - its Performance Advisor data lives on an"
-            + " external collector. Skipping PA support bundle.",
-        universe.getUniverseUUID());
+        "Universe {} is registered in {} mode - no Performance Advisor data is stored here."
+            + " Skipping PA support bundle.",
+        universe.getUniverseUUID(),
+        mode);
     return true;
   }
 }

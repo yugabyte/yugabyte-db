@@ -12,6 +12,7 @@ import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.metrics.MetricUrlProvider;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
@@ -343,12 +344,58 @@ public class PACollectorSync {
             lastPushed.put(embeddedCollector.getUuid(), push);
           }
         }
+        if (!isFollower) {
+          registerForAdvancedMetrics(customer);
+        }
         metricService.setOkStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       } catch (Exception e) {
         log.error("Failed to sync PA collectors for customer {}", customer.getUuid(), e);
         metricService.setFailureStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
+      }
+    }
+  }
+
+  /**
+   * Registers every universe Perf Advisor doesn't know about with the embedded collector in {@link
+   * PaRegistrationMode#OFF}, so Advanced Metrics works without collection. Failures retry next
+   * tick.
+   */
+  private void registerForAdvancedMetrics(Customer customer) {
+    if (!confGetter.getGlobalConf(GlobalConfKeys.paAdvancedMetricsEnabled)) {
+      return;
+    }
+    List<PACollector> embedded =
+        perfAdvisorService.list(
+            PACollectorFilter.builder().customerUuid(customer.getUuid()).embedded(true).build());
+    if (embedded.isEmpty()) {
+      return;
+    }
+    PACollector collector = embedded.get(0);
+    for (Universe universe : Universe.getAllWithoutResources(customer)) {
+      UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+      // PA can't fetch a paused universe's details; a busy one is picked up once its task ends.
+      if (details.getPaCollectorUuid() != null
+          || details.universePaused
+          || details.updateInProgress) {
+        continue;
+      }
+      try {
+        perfAdvisorService.putUniverse(collector, universe, PaRegistrationMode.OFF, null);
+        // No version bump, so an edit the user has open isn't rejected as stale.
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> u.getUniverseDetails().setPaCollectorUuid(collector.getUuid()),
+            false);
+        log.info(
+            "Registered universe {} with PA Collector for Advanced Metrics",
+            universe.getUniverseUUID());
+      } catch (Exception e) {
+        log.warn(
+            "Failed to register universe {} with PA Collector for Advanced Metrics: {}",
+            universe.getUniverseUUID(),
+            e.getMessage());
       }
     }
   }

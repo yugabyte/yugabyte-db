@@ -5,13 +5,20 @@ package com.yugabyte.yw.common.pa;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UnregisterUniverseFromPaCollector;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfService;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.PlatformInstance;
+import com.yugabyte.yw.models.ScopedRuntimeConfig;
+import com.yugabyte.yw.models.Universe;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -129,5 +136,111 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
     int afterRetry = embeddedPa.getRequestCount();
     sync.initialize(customer);
     assertThat(embeddedPa.getRequestCount() - afterRetry, equalTo(0));
+  }
+
+  @Test
+  public void testTurningAdvancedMetricsOnRegistersUniverses() throws Exception {
+    Universe universe = ModelFactory.createUniverse("plain", customer.getId());
+    Universe paused = ModelFactory.createUniverse("paused", customer.getId());
+    Universe.saveDetails(
+        paused.getUniverseUUID(), u -> u.getUniverseDetails().universePaused = true);
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+
+    // No explicit sync: the flag's listener runs one.
+    enableAdvancedMetrics();
+    assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS), notNullValue());
+
+    RecordedRequest register = embeddedPa.takeRequest(30, TimeUnit.SECONDS);
+    assertThat(register.getMethod(), equalTo("PUT"));
+    assertThat(register.getPath(), containsString("/universes/" + universe.getUniverseUUID()));
+    assertThat(
+        register.getBody().readUtf8(),
+        containsString("\"advanced_metrics_collection_enabled\":false"));
+    awaitCollector(universe);
+    assertThat(
+        Universe.getOrBadRequest(universe.getUniverseUUID())
+            .getUniverseDetails()
+            .getPaCollectorUuid(),
+        equalTo(customer.getUuid()));
+    assertThat(
+        Universe.getOrBadRequest(paused.getUniverseUUID())
+            .getUniverseDetails()
+            .getPaCollectorUuid(),
+        nullValue());
+
+    // Registered now, so the next tick sends nothing.
+    int afterRegister = embeddedPa.getRequestCount();
+    sync.initialize(customer);
+    assertThat(embeddedPa.getRequestCount() - afterRegister, equalTo(0));
+  }
+
+  @Test
+  public void testDisablingPaWithAdvancedMetricsOnSwitchesCollectionOff() throws Exception {
+    Universe universe = ModelFactory.createUniverse("plain", customer.getId());
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    enableAdvancedMetrics();
+    embeddedPa.takeRequest(30, TimeUnit.SECONDS);
+    embeddedPa.takeRequest(30, TimeUnit.SECONDS);
+    awaitCollector(universe);
+
+    // The user disabling PA keeps the universe on the collector, with collection off.
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    unregister(universe, true);
+    RecordedRequest off = embeddedPa.takeRequest(30, TimeUnit.SECONDS);
+    assertThat(off.getMethod(), equalTo("PUT"));
+    assertThat(
+        off.getBody().readUtf8(), containsString("\"advanced_metrics_collection_enabled\":false"));
+    assertThat(
+        Universe.getOrBadRequest(universe.getUniverseUUID())
+            .getUniverseDetails()
+            .getPaCollectorUuid(),
+        equalTo(customer.getUuid()));
+
+    // Destroying the universe still deletes it.
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    unregister(universe, false);
+    assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS).getMethod(), equalTo("DELETE"));
+    assertThat(
+        Universe.getOrBadRequest(universe.getUniverseUUID())
+            .getUniverseDetails()
+            .getPaCollectorUuid(),
+        nullValue());
+  }
+
+  private void enableAdvancedMetrics() {
+    // Set the way the API sets it, so the flag's listener runs.
+    app.injector()
+        .instanceOf(RuntimeConfService.class)
+        .setKey(
+            customer.getUuid(),
+            ScopedRuntimeConfig.GLOBAL_SCOPE_UUID,
+            GlobalConfKeys.paAdvancedMetricsEnabled.getKey(),
+            "true",
+            true);
+  }
+
+  // Saved after PA answers, on the sync's thread.
+  private void awaitCollector(Universe universe) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 30_000;
+    while (Universe.getOrBadRequest(universe.getUniverseUUID())
+                .getUniverseDetails()
+                .getPaCollectorUuid()
+            == null
+        && System.currentTimeMillis() < deadline) {
+      Thread.sleep(100);
+    }
+  }
+
+  private void unregister(Universe universe, boolean keepForAdvancedMetrics) {
+    UnregisterUniverseFromPaCollector.Params params =
+        new UnregisterUniverseFromPaCollector.Params();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.keepForAdvancedMetrics = keepForAdvancedMetrics;
+    UnregisterUniverseFromPaCollector task =
+        app.injector().instanceOf(UnregisterUniverseFromPaCollector.class);
+    task.initialize(params);
+    task.run();
   }
 }
