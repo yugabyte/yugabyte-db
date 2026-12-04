@@ -388,6 +388,8 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 	Oid			dstOid = args->dstOid;
 	int64		jobId = args->jobId;
 
+	YbOscLockForeignKeyReferencedTables(srcOid);
+
 	Relation	srcRel = table_open(srcOid, AccessExclusiveLock);
 	Relation	dstRel = table_open(dstOid, AccessExclusiveLock);
 
@@ -416,8 +418,7 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 	 * only that a witness exists.
 	 */
 	YbOscCheckTransformBody(job.transform_fn_oid, srcRel, dstRel);
-
-	YbOscEnsureSrcNoForeignKeys(srcRel);
+	YbOscEnsureSrcNoIncomingForeignKeys(srcRel);
 
 	/* The job's fence goes when this transaction commits. */
 	HandleYBStatus(YBCPgAbortTableBackfill(MyDatabaseId, YbGetRelfileNodeId(srcRel),
@@ -432,6 +433,19 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 
 	const char *srcName = pstrdup(RelationGetRelationName(srcRel));
 
+	/*
+	 * Closed, keeping the locks, around the ALTER TABLEs that move the foreign
+	 * keys; see CheckTableNotInUse.
+	 */
+	table_close(dstRel, NoLock);
+	table_close(srcRel, NoLock);
+
+	YbOscCarryOverForeignKeys(srcOid, dstOid);
+	YbOscDropForeignKeys(srcOid);
+
+	srcRel = table_open(srcOid, NoLock);
+	dstRel = table_open(dstOid, NoLock);
+
 	YbOscRenameTable(srcRel, oldName);
 	YbOscRenameTable(dstRel, srcName);
 
@@ -444,12 +458,12 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 /*
  * yb_finish_mirror_table(job_id)
  *
- * Cut over: drop the capture trigger, rename the source to
- * yb_osc_old_<job_id> and give the target the source's name.  The old source
- * is left for the operator to inspect and drop.  AccessExclusiveLock on both
- * tables keeps a write from landing on the source between the trigger drop
- * and the renames, where it would be lost.  If the commit fails, the job stays
- * active and finish can be run again.
+ * Cut over: drop the capture trigger, move the source's foreign keys to the
+ * target, rename the source to yb_osc_old_<job_id> and give the target the
+ * source's name.  The old source is left for the operator to inspect and
+ * drop.  AccessExclusiveLock on both tables keeps a write from landing on the
+ * source between the trigger drop and the renames, where it would be lost.
+ * If the commit fails, the job stays active and finish can be run again.
  */
 Datum
 yb_finish_mirror_table(PG_FUNCTION_ARGS)
