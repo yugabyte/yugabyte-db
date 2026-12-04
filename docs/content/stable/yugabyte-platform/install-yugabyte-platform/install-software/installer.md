@@ -509,7 +509,7 @@ If you are setting these values on an existing system, run `yba-ctl reconfigure`
 
 ### Configure PostgreSQL
 
-By default, YBA Installer provides a version of PostgreSQL. If you prefer, you can use your own version of PostgreSQL.
+By default, YBA Installer installs PostgreSQL 18. If you prefer, you can use your own PostgreSQL instance, which must be PostgreSQL 14.
 
 PostgreSQL configuration is divided into two different subsections:
 

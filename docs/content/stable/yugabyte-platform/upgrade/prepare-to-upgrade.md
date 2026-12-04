@@ -39,10 +39,9 @@ In addition, both python and python3 must symbolically link to Python 3. Refer t
 
 ## PostgreSQL database
 
-YugabyteDB Anywhere v2026.2 bundles PostgreSQL 18. If you're upgrading from a version that bundles PostgreSQL 14, the database is upgraded automatically using the standard PostgreSQL major version upgrade (`pg_upgrade`), and no action is required.
+YugabyteDB Anywhere v2026.2 bundles PostgreSQL 18. If you use the bundled PostgreSQL, the database is migrated automatically from PostgreSQL 14 (Red Hat PostgreSQL 13 on OpenShift) during the upgrade. External PostgreSQL databases aren't migrated.
 
-- For YBA Installer installations, YBA Installer performs the upgrade. See [Upgrade YugabyteDB Anywhere using YBA Installer](../upgrade-yp-installer/).
-- For Kubernetes installations, the upgrade runs in an init container during the Helm upgrade. See [Upgrade YugabyteDB Anywhere on Kubernetes](../upgrade-yp-kubernetes/).
+Before upgrading, back up YugabyteDB Anywhere and check free disk space. Air-gapped Kubernetes, OpenShift, and FIPS installations need additional preparation. After the migration completes, you can't roll back except by restoring a backup. See [PostgreSQL 18 upgrade](../upgrade-yba-postgres/).
 
 ## Kubernetes installations
 
