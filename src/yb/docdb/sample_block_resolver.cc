@@ -99,9 +99,8 @@ Status SampleBlockResolver::Init() {
     upper_key = rocksdb::InternalKey::MaxPossibleForUserKey(upper_bound_key).Encode().ToBuffer();
   }
   std::vector<File> files;
-  // GetSampleBlocks() skips only the entry its Seek() lands on. Of several entries equal to
-  // table_rows_start, which one that is is arbitrary, and skipping any of them leaves the same
-  // keys, so the resolver skips the first by file.
+  // Like the walk, skip one index entry whose user key is table_rows_start, even if several files
+  // have one. Which one is skipped doesn't change the blocks.
   std::optional<size_t> start_key_file_idx;
   for (auto& sst_file : sst_files_.files) {
     auto* iter = sst_file.index_iter.get();
@@ -124,8 +123,8 @@ Status SampleBlockResolver::Init() {
     file.end = last_item_end;
     if (!upper_key.empty()) {
       file.end = std::min(file.end, VERIFY_RESULT(iter->PositionOf(upper_key)));
-      // GetSampleBlocks() stops on the DocKey, which can be below upper_bound_key for an index key
-      // above it.
+      // GetSampleBlocks() stops at the first entry whose DocKey is at or past upper_bound_key
+      // which can come after the entry PositionOf() finds.
       while (file.end < last_item_end && iter->Valid() &&
              BlockBound(iter->key()).compare(upper_bound_key) < 0) {
         ++file.end;
@@ -258,8 +257,8 @@ std::optional<SampleBlock> SampleBlockResolver::MakeBlock(
   SampleBlock block;
   block.first.Assign(lower ? lower->AsSlice() : bounds_.lower.AsSlice());
   block.second.Assign(upper);
-  // As in GetSampleBlocks(), both bounds empty means the whole tablet. Unlike it, an inverted
-  // block, possible only first, is dropped too.
+  // As in GetSampleBlocks(), an empty upper bound means the block runs to the end of the tablet,
+  // and a block whose bounds are equal is empty and dropped.
   if (!block.second.empty() && block.first.AsSlice().compare(block.second.AsSlice()) >= 0) {
     return std::nullopt;
   }

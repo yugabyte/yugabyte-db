@@ -79,7 +79,7 @@ constexpr uint8_t kCumulativeEntryCountTag = 1;
 
 void IndexValue::EncodeTo(std::string* dst) const {
   handle.AppendEncodedTo(dst);
-  if (cumulative_entry_count) {
+  if (cumulative_entry_count.has_value()) {
     dst->push_back(kCumulativeEntryCountTag);
     PutVarint64(dst, *cumulative_entry_count);
   }

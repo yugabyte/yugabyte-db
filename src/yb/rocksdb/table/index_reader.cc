@@ -319,7 +319,7 @@ Result<uint64_t> GetCumulativeEntryCount(const BlockIterWrapper& iter) {
   IndexValue index_value;
   Slice value = iter.value();
   RETURN_NOT_OK(index_value.DecodeFrom(&value));
-  if (!index_value.cumulative_entry_count) {
+  if (!index_value.cumulative_entry_count.has_value()) {
     return STATUS(NotSupported, "Index entry has no cumulative entry count");
   }
   return *index_value.cumulative_entry_count;
@@ -487,8 +487,6 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       SaveError(status);
       return status;
     };
-    // Bottom-level entries before `iter`'s block, and the number in that block (known below the top
-    // level).
     uint64_t entries_before = 0;
     uint64_t num_entries = 0;
     auto* iter = iter_.data();
@@ -497,8 +495,8 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       const auto entries_through_result =
           SeekToCumulativeEntryCount(iter, position, &entries_before);
       if (!entries_through_result.ok()) {
-        // status_ is sticky, so NotSupported (a file without counts) is only returned: the caller
-        // can still reposition this iterator with Seek and walk from there.
+        // NotSupported (a file without counts) doesn't break the iterator, so it isn't saved and
+        // Seek still works.
         if (!entries_through_result.status().IsNotSupported()) {
           SaveError(entries_through_result.status());
         }
@@ -531,14 +529,14 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
     return iter->Valid() ? Entry() : fail_count_mismatch();
   }
 
-  // For a single-level index, the position is the restart index Seek lands on. Otherwise, the
-  // parent of the bottom-level block stores the count through the end of that block. The count
-  // before the block is stored on the entry just before the parent's, so this steps back one entry
-  // at the lowest upper level that isn't on its block's first entry, reads it, and steps forward
-  // again, leaving the iterator where Seek put it.
+  // Returns the position of the entry Seek(target) lands on, counting all bottom-level entries in
+  // the file, or the number of entries if Seek goes past the last one. Leaves the iterator where
+  // Seek put it. Each upper-level entry stores the count through the end of its child block, so
+  // the entries before a bottom-level block are counted on the closest earlier entry at any upper
+  // level, or 0 if there is none.
   Result<uint64_t> PositionOf(Slice target) override {
     Seek(target);
-    // On a prefix miss Seek stops without reaching the entry the position would count up to.
+    // On a prefix miss Seek skips the search, so the position would be wrong.
     if (index_iterator_state_->check_prefix_may_match) {
       return STATUS(NotSupported, "PositionOf() requires an index without prefix checks");
     }
@@ -555,8 +553,8 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       return Valid() ? bottom_level_iter_->iter()->GetCurrentRestart() : num_entries;
     }
     if (!Valid()) {
-      // Moving the top level doesn't make the iterator valid: only a positioned bottom level is,
-      // and the next Seek starts from the top again.
+      // Every entry is below `target`, so the position is the file's entry count, stored on the
+      // last top-level entry. Moving only the top level leaves the iterator invalid, as Seek did.
       iter_[0].SeekToLast();
       return save_error(GetCumulativeEntryCount(iter_[0]));
     }
@@ -784,11 +782,9 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
     return !iter->Valid() || block_iter.GetCurrentRestart() == 1;
   }
 
-  // Checks the bottom-level block loaded in `leaf` against the `num_entries` its parent's counts
-  // give it. Any restart interval above 1 gives fewer restart points than entries, which is
-  // NotSupported. More, none, or fewer while every entry is a restart point means the block
-  // doesn't match the counts: Corruption, which status() keeps reporting. Moves `leaf` within its
-  // block when the numbers differ.
+  // Checks that the block in `leaf` has one restart point for each of the `num_entries` its parent's
+  // counts give it. NotSupported if the file uses index_block_restart_interval > 1, Corruption
+  // (saved) if the counts are wrong. Can move `leaf` within its block.
   Status CheckLeafEntryCount(BlockIterWrapper* leaf, uint64_t num_entries) {
     const uint64_t num_restarts = leaf->iter()->GetNumRestarts();
     if (num_restarts == num_entries) {

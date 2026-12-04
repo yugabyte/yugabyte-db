@@ -174,7 +174,7 @@ void MultiLevelIndexBuilder::AddIndexEntry(
   // Values pointing to index blocks carry a count when write_cumulative_index_entry_counts is on;
   // values pointing to data blocks don't, and each is one bottom-level entry.
   const auto& count = index_value.cumulative_entry_count;
-  cumulative_entry_count_ = count ? *count : cumulative_entry_count_ + 1;
+  cumulative_entry_count_ = count.has_value() ? *count : cumulative_entry_count_ + 1;
 
   current_level_index_block_builder_->AddIndexEntry(
       last_key_in_current_block, first_key_in_next_block, block_handle_encoding_, shorten_keys);

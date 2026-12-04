@@ -448,8 +448,8 @@ class Version {
       const ReadOptions& read_options, const EnvOptions& soptions,
       MergeIteratorBuilderType* merge_iter_builder);
 
-  // In AddIndexIterators()'s order. NotSupported for more than one non-empty level, where
-  // AddIndexIterators() fails fatally, so there is nothing to fall back to.
+  // One index iterator per SST file. NotSupported for more than one non-empty level, where
+  // AddIndexIterators() fails fatally.
   yb::Result<std::vector<SstFileIndexIterators::File>> NewSstFileIndexIterators(
       const ReadOptions& read_options, const EnvOptions& soptions);
 

@@ -285,9 +285,8 @@ class MultiLevelIndexBuilder : public IndexBuilder {
   // Size of index blocks at the current level.
   size_t current_level_size_ = 0;
 
-  // Data blocks in the file through the last entry added at this level. With
-  // write_cumulative_index_entry_counts off, levels above the bottom count their own entries
-  // instead.
+  // Data blocks in the file through the last entry added at this level. Unused when
+  // write_cumulative_index_entry_counts is off.
   uint64_t cumulative_entry_count_ = 0;
 
   struct IndexBlockInfo {

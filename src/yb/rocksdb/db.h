@@ -401,9 +401,9 @@ class DB {
     return NewDataBlockAwareIndexIterator(options, skip_last_index_entry, DefaultColumnFamily());
   }
 
-  // For the default column family. NotSupported where the DB can't provide them, and for read
-  // options that would make them differ from NewDataBlockAwareIndexIterator(): a read tier other
-  // than kReadAllTier, a managed or tailing iterator, or a file or iterator filter.
+  // Returns one index iterator per SST file of the default column family, seeing the same entries
+  // as NewDataBlockAwareIndexIterator(). NotSupported where they can't, or the DB can't provide
+  // them.
   virtual yb::Result<std::unique_ptr<SstFileIndexIterators>> NewSstFileIndexIterators(
       const ReadOptions& options) {
     return STATUS(NotSupported, "NewSstFileIndexIterators() not supported for this DB");

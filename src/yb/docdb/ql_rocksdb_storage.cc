@@ -662,8 +662,7 @@ void PutSampleBlockToReservoir(const std::pair<Slice, Slice> sample_block, size_
 // This tablet's picks in a uniform sample over earlier tablets' blocks and this tablet's items.
 std::vector<uint64_t> PickPositions(
     uint64_t num_blocks_processed, uint64_t num_items, size_t num_blocks_for_sample) {
-  auto picks = FloydSample(
-      num_blocks_processed + num_items, num_blocks_for_sample, /* rng = */ nullptr);
+  auto picks = FloydSample(num_blocks_processed + num_items, num_blocks_for_sample);
   const auto first_in_tablet = std::lower_bound(picks.begin(), picks.end(), num_blocks_processed);
   std::vector<uint64_t> positions;
   positions.reserve(picks.end() - first_in_tablet);
@@ -687,7 +686,7 @@ YQLStorageIf::SampleBlocksReservoir PlaceInReservoir(
     reservoir[slot] = std::move(*next_block++);
   }
   const auto num_evicted = static_cast<uint64_t>(blocks.end() - next_block);
-  for (const auto slot : FloydSample(num_collected, num_evicted, /* rng = */ nullptr)) {
+  for (const auto slot : FloydSample(num_collected, num_evicted)) {
     reservoir[slot] = std::move(*next_block++);
   }
   state->num_blocks_collected += num_filled;

@@ -113,9 +113,9 @@ struct IndexValue {
   std::optional<uint64_t> cumulative_entry_count;
 
   IndexValue() = default;
-  explicit IndexValue(const BlockHandle& handle_) : handle(handle_) {}
-  IndexValue(const BlockHandle& handle_, uint64_t cumulative_entry_count_)
-      : handle(handle_), cumulative_entry_count(cumulative_entry_count_) {}
+  explicit IndexValue(const BlockHandle& block_handle) : handle(block_handle) {}
+  IndexValue(const BlockHandle& block_handle, uint64_t count)
+      : handle(block_handle), cumulative_entry_count(count) {}
 
   // Writes the handle, then the count's tag and varint if cumulative_entry_count is set.
   // BlockHandle::DecodeFrom ignores trailing bytes, so older binaries can still read these values.

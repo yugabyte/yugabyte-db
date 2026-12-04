@@ -5504,7 +5504,8 @@ yb::Result<std::unique_ptr<SstFileIndexIterators>> DBImpl::NewSstFileIndexIterat
   }
   // The merged index iterator drops the files these filters reject.
   if (read_options.file_filter || read_options.iterator_filter) {
-    return STATUS(NotSupported, "NewSstFileIndexIterators() doesn't support file filters");
+    return STATUS(
+        NotSupported, "NewSstFileIndexIterators() doesn't support file_filter or iterator_filter");
   }
   auto cfd = down_cast<ColumnFamilyHandleImpl*>(DefaultColumnFamily())->cfd();
   SuperVersion* sv = cfd->GetReferencedSuperVersion(&mutex_);

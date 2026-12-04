@@ -51,9 +51,6 @@ using SampleBlock = std::pair<KeyBuffer, KeyBuffer>;
 // orders equal keys in different files arbitrarily; the resolver orders them by file, which gives
 // the same blocks.
 //
-// Unlike the walk, a first block whose lower bound is above its upper bound is dropped, since it
-// holds nothing of the tablet.
-//
 // Init() and Resolve() return NotSupported if an SST file can't be read by position, and the caller
 // falls back to the walk.
 //
@@ -67,8 +64,8 @@ class SampleBlockResolver {
   // Call once, before anything else.
   Status Init();
 
-  // Includes the tail block's item and items Resolve() drops, so the number of blocks is
-  // num_items() times the share of resolved items that aren't dropped.
+  // Includes the tail block's item and items Resolve() drops. The number of blocks is num_items()
+  // times the fraction of items that Resolve() doesn't drop.
   uint64_t num_items() const { return num_boundary_items_ + 1; }
 
   // Returns nullopt if the item at `position` is dropped.

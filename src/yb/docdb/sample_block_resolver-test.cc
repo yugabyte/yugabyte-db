@@ -122,8 +122,6 @@ struct CheckStats {
   uint64_t num_items = 0;
   size_t num_blocks = 0;
   size_t num_dropped = 0;
-  // First blocks GetSampleBlocks() keeps although their lower bound is above their upper bound.
-  size_t num_inverted = 0;
 };
 
 } // namespace
@@ -247,9 +245,8 @@ class SampleBlockResolverTest : public DocDBTestBase {
 
   // Checks every item against the SPLIT_INTERSECTING_BLOCKS_V3 walk in GetSampleBlocks(). The
   // reservoir only holds blocks, so the walk's result per entry is rebuilt from the entries it
-  // visits, and the rebuild is checked against the reservoir first. The resolver must match it
-  // except for an inverted first block, which it drops. Results are compared as sorted lists,
-  // because the resolver numbers items file by file, not in the walk's order.
+  // visits, and the rebuild is checked against the reservoir first. Results are compared as sorted
+  // lists, because the resolver numbers items file by file, not in the walk's order.
   void CheckItems(
       const DocReadContext& doc_read_context, const EncodedPartitionBounds& partition_bounds,
       CheckStats* stats_out) {
@@ -288,28 +285,19 @@ class SampleBlockResolverTest : public DocDBTestBase {
       }
       return SampleBlock(KeyBuffer(block_lower), KeyBuffer(block_upper));
     };
-    const auto resolver_block = [&stats](const std::optional<SampleBlock>& block) {
-      if (block && !block->second.empty() &&
-          block->first.AsSlice().compare(block->second.AsSlice()) > 0) {
-        ++stats.num_inverted;
-        return std::optional<SampleBlock>();
-      }
-      return block;
-    };
     std::vector<std::string> expected_items;
     std::vector<std::string> expected_blocks;
     for (size_t i = 0; i != walked.size(); ++i) {
       const auto block = make_block(
           i == 0 ? lower : TryExtractDocKey(walked[i - 1].AsSlice()),
           TryExtractDocKey(walked[i].AsSlice()));
-      expected_items.push_back(BlockToString(resolver_block(block)));
+      expected_items.push_back(BlockToString(block));
       if (block) {
         expected_blocks.push_back(BlockToString(block));
       }
     }
     const auto final_block_v3 = make_block(
         walked.empty() ? lower : TryExtractDocKey(walked.back().AsSlice()), upper);
-    const auto expected_final_block = resolver_block(final_block_v3);
     if (final_block_v3) {
       expected_blocks.push_back(BlockToString(final_block_v3));
     }
@@ -335,16 +323,16 @@ class SampleBlockResolverTest : public DocDBTestBase {
       }
     }
     // The last item is the tail block.
-    ASSERT_EQ(actual_items.back(), BlockToString(expected_final_block));
+    ASSERT_EQ(actual_items.back(), BlockToString(final_block_v3));
     actual_items.pop_back();
     std::sort(expected_items.begin(), expected_items.end());
     std::sort(actual_items.begin(), actual_items.end());
     ASSERT_EQ(expected_items, actual_items);
-    ASSERT_EQ(stats.num_blocks + stats.num_inverted, reservoir.size());
+    ASSERT_EQ(stats.num_blocks, reservoir.size());
     ASSERT_EQ(stats.num_items, stats.num_blocks + stats.num_dropped);
     LOG(INFO) << "lower: " << lower.ToDebugHexString() << ", upper: " << upper.ToDebugHexString()
               << ", items: " << stats.num_items << ", blocks: " << stats.num_blocks
-              << ", dropped: " << stats.num_dropped << ", inverted: " << stats.num_inverted;
+              << ", dropped: " << stats.num_dropped;
     if (stats_out) {
       *stats_out = stats;
     }
@@ -430,22 +418,6 @@ TEST_F(SampleBlockResolverTest, HashPartitioned) {
   ASSERT_NO_FATALS(CheckItems(
       doc_read_context, EncodedPartitionBounds{.start_key = KeyBuffer(), .end_key = wide_row_key},
       /* stats_out = */ nullptr));
-  // A lower bound inside the wide row: the first index keys above it have the wide row's DocKey,
-  // which is below the bound, so the first block is inverted.
-  std::vector<KeyBuffer> wide_row_keys;
-  for (const auto& key : walked) {
-    if (TryExtractDocKey(key.AsSlice()) == wide_row_key.AsSlice() &&
-        key.AsSlice() != wide_row_key.AsSlice()) {
-      wide_row_keys.push_back(key);
-    }
-  }
-  ASSERT_GT(wide_row_keys.size(), 2);
-  CheckStats inside_wide_row;
-  ASSERT_NO_FATALS(CheckItems(
-      doc_read_context,
-      EncodedPartitionBounds{.start_key = wide_row_keys[1], .end_key = KeyBuffer()},
-      &inside_wide_row));
-  ASSERT_EQ(inside_wide_row.num_inverted, 1);
 
   // Bounds with no index entry between them.
   const auto empty_lower = EncodedHashPartitionKey(narrow_cast<DocKeyHash>(HashOfRow(200) + 50));
@@ -521,7 +493,7 @@ TEST_F(SampleBlockResolverTest, FallsBackWhenUnsupported) {
   ASSERT_TRUE(status.IsNotSupported()) << status;
 
   // Files without counts, next to files with them. A single-level index is read by position without
-  // counts, so the files must have more.
+  // counts, so these files need more than one index level.
   ASSERT_NO_FATALS(WriteFilesWithoutCounts(2));
   ASSERT_NO_FATALS(CheckIndexLevels(4));
   status = InitResolver(rocksdb::ReadOptions());
@@ -554,15 +526,14 @@ TEST_F(SampleBlockResolverTest, NumDataBlocksMismatch) {
   }
 }
 
-// Picking blocks by position gives a uniform subset of the walk's blocks, or all of them when the
-// sample is as large as the tablet. A file without counts makes GetSampleBlocks() walk the index.
+// Picking blocks by position gives a subset of the walk's blocks, or all of them when the sample is
+// as large as the tablet. A file without counts makes GetSampleBlocks() walk the index.
 TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_NO_FATALS(WriteHashFiles(4));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
   const auto [walk, walk_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
 
-  // The whole tablet has no inverted first block, so every block the walk gives is resolved.
   const auto [all, all_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
   ASSERT_EQ(all, walk);
   ASSERT_EQ(all_state.num_blocks_collected, walk_state.num_blocks_collected);
