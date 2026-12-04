@@ -216,6 +216,7 @@ YbRowBounds
 YbRunWithPrefetcherContext
 YbSample
 YbSampleData
+YbScanColumnSources
 YbScanPlan
 YbScanPlanData
 YbSendDirectFn

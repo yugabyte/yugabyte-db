@@ -24,6 +24,7 @@
 
 #include "access/relscan.h"
 #include "access/tableam.h"
+#include "access/yb_scan_plan.h"
 #include "access/yb_table_scan.h"
 #include "access/yb_table_scan_options.h"
 #include "executor/executor.h"
@@ -252,13 +253,20 @@ CreateYbBitmapTableScanDesc(YbBitmapTableScanState *scanstate)
 	YbBitmapTableScan plan = *(YbBitmapTableScan *) scanstate->ss.ps.plan;
 
 	/*
-	 * If we don't need the local quals, remove them. ybcSetupTargets will
-	 * add their required columns to the target if they exist.
+	 * After the bitmap has exceeded work_mem, the scan evaluates
+	 * fallback_local_quals, so it fetches their columns as well.
 	 */
-	if (!scanstate->work_mem_exceeded)
-		plan.fallback_local_quals = NULL;
-	if (!scanstate->recheck_local_quals)
-		plan.recheck_local_quals = NULL;
+	if (scanstate->work_mem_exceeded)
+	{
+		Relation	rel = scanstate->ss.ss_currentRelation;
+
+		/* A plan node that was not made by the planner has no stored set. */
+		plan.scan.yb_required_attrs =
+			(plan.fallback_required_attrs ?
+			 plan.fallback_required_attrs :
+			 yb_plan_scan_required_attrs(&plan.scan, RelationGetRelid(rel),
+										 true /* bitmap_fallback */ ));
+	}
 
 	YbResetScanPushdownCxt(scanstate->pushdown_cxt);
 	yb_pushdown = YbInstantiateScanPushdownExprs(&scanstate->pushdown_cxt,

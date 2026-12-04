@@ -1870,6 +1870,7 @@ ReadCommonScan(Scan *local_node)
 	/* YB */
 	READ_STRING_FIELD(ybScannedObjectName);
 	READ_NODE_FIELD(ybOptions);
+	READ_BITMAPSET_FIELD(yb_required_attrs);
 }
 
 /*
@@ -2059,6 +2060,7 @@ _readYbBitmapTableScan(void)
 	READ_NODE_FIELD(fallback_pushdown.quals);
 	READ_NODE_FIELD(fallback_pushdown.colrefs);
 	READ_NODE_FIELD(fallback_local_quals);
+	READ_BITMAPSET_FIELD(fallback_required_attrs);
 
 	READ_DONE();
 }

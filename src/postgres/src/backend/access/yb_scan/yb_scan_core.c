@@ -65,7 +65,7 @@ ybcAttnumBmsConstruct()
 	return (YbAttnumBmsState)
 	{
 		.bms = NULL,
-			.min_attr = YBSystemFirstLowInvalidAttributeNumber,
+			.min_attr = YB_SCAN_REQUIRED_ATTRS_MIN_ATTR,
 	};
 }
 
@@ -92,34 +92,6 @@ static inline void
 ybcAttnumBmsAdd(YbAttnumBmsState *state, AttrNumber attnum)
 {
 	state->bms = bms_add_member(state->bms, ybcAttnumBmsIndex(state, attnum));
-}
-
-static inline void
-ybcAttnumBmsDel(YbAttnumBmsState *state, AttrNumber attnum)
-{
-	state->bms = bms_del_member(state->bms, ybcAttnumBmsIndex(state, attnum));
-}
-
-static inline bool
-ybcAttnumBmsExists(const YbAttnumBmsState *state, AttrNumber attnum)
-{
-	return bms_is_member(ybcAttnumBmsIndex(state, attnum), state->bms);
-}
-
-static inline bool
-ybcAttnumBmsDelIfExists(YbAttnumBmsState *state, AttrNumber attnum)
-{
-	if (!ybcAttnumBmsExists(state, attnum))
-		return false;
-
-	ybcAttnumBmsDel(state, attnum);
-	return true;
-}
-
-static inline bool
-ybcAttnumBmsIsEmpty(const YbAttnumBmsState *state)
-{
-	return bms_is_empty(state->bms);
 }
 
 /*
@@ -3160,23 +3132,6 @@ ybcPullVarattnosIntoAttnumBms(List *list, Index varno, YbAttnumBmsState *state)
 								state->min_attr);
 }
 
-/*
- * Adds any columns referenced by the bitmap scan local quals to the
- * required_attrs bitmap.
- *
- * If the local quals will not be used, the caller is responsible for ensuring
- * that they are removed from the YbBitmapTableScan node before calling this.
- */
-static void
-YbAddBitmapScanRecheckColumns(YbBitmapTableScan *plan, Index target_relid,
-							  YbAttnumBmsState *required_attrs)
-{
-	ybcPullVarattnosIntoAttnumBms(plan->fallback_local_quals, target_relid,
-								  required_attrs);
-	ybcPullVarattnosIntoAttnumBms(plan->recheck_local_quals, target_relid,
-								  required_attrs);
-}
-
 static void
 ybcAddNonDroppedAttr(const TupleDesc tup_desc,
 					 AttrNumber attnum,
@@ -3187,31 +3142,8 @@ ybcAddNonDroppedAttr(const TupleDesc tup_desc,
 }
 
 /*
- * Replace decoded PK column requests with a request for ybidxbasectid.
- */
-static void
-ybcReplacePkReqWithBasectid(IndexOnlyScan *ios_plan,
-							YbAttnumBmsState *result)
-{
-	if (ios_plan->yb_num_decoded_pk_cols > 0)
-	{
-		int			phys_natts = list_length(ios_plan->indextlist) -
-								 ios_plan->yb_num_decoded_pk_cols;
-		bool		removed = false;
-		int			bms_idx = ybcAttnumBmsIndex(result, phys_natts);
-
-		while ((bms_idx = bms_next_member(result->bms, bms_idx)) >= 0)
-		{
-			result->bms = bms_del_member(result->bms, bms_idx);
-			removed = true;
-		}
-		if (removed)
-			ybcAttnumBmsAdd(result, YBIdxBaseTupleIdAttributeNumber);
-	}
-}
-
-/*
- * Returns list of target columns required by scan plan.
+ * Returns the columns that the scan fetches from DocDB.  For a scan that has
+ * a plan node, the planner determines them (yb_plan_scan_required_attrs()).
  */
 static YbAttnumBmsState
 ybcBuildRequiredAttrs(YbOpaque yb_scan, YbScanPlan scan_plan,
@@ -3219,8 +3151,9 @@ ybcBuildRequiredAttrs(YbOpaque yb_scan, YbScanPlan scan_plan,
 {
 	const YbcPgPrepareParameters *params = &yb_scan->prepare_params;
 	const bool	is_index_only_scan = params->index_only_scan;
-	bool		all_attrs_required = !params->fetch_ybctids_only;
 	Relation	index = yb_scan->index;
+	TupleDesc	target_desc = yb_scan->target_desc;
+	bool		all_attrs_required;
 
 	Assert(!is_index_only_scan || index);
 
@@ -3236,74 +3169,41 @@ ybcBuildRequiredAttrs(YbOpaque yb_scan, YbScanPlan scan_plan,
 		return result;
 	}
 
-	/* Catalog requests do not have a pg_scan_plan and require ybctid */
-	if (!pg_scan_plan)
-		ybcAttnumBmsAdd(&result, YBTupleIdAttributeNumber);
+	if (pg_scan_plan)
+	{
+		int			wholerow_idx;
+
+		/*
+		 * set_plan_references() stores the columns in the plan node.  A plan
+		 * node that was not made by the planner has none: the plan of an
+		 * index build, of yb_index_check() or of an extension.
+		 */
+		if (pg_scan_plan->yb_required_attrs)
+			result.bms = bms_copy(pg_scan_plan->yb_required_attrs);
+		else
+			result.bms =
+				yb_plan_scan_required_attrs(pg_scan_plan,
+											RelationGetRelid(scan_plan->target_relation),
+											false /* bitmap_fallback */ );
+
+		/*
+		 * The planner expands a whole-row reference to a table, and leaves
+		 * one whose Vars number index columns.
+		 */
+		wholerow_idx = ybcAttnumBmsIndex(&result, InvalidAttrNumber);
+		all_attrs_required = bms_is_member(wholerow_idx, result.bms);
+		if (all_attrs_required)
+			result.bms = bms_del_member(result.bms, wholerow_idx);
+	}
 	else
 	{
-		Index		target_relid = (is_index_only_scan ?
-									INDEX_VAR :
-									pg_scan_plan->scanrelid);
-
-		/* Collect target attributes */
-		ybcPullVarattnosIntoAttnumBms(pg_scan_plan->plan.targetlist,
-									  target_relid, &result);
-
-		/* Collect local table filter attributes */
-		ybcPullVarattnosIntoAttnumBms(pg_scan_plan->plan.qual, target_relid,
-									  &result);
-
-		/*
-		 * Collect local YB/PG recheck attributes
-		 *
-		 * TODO(jason): only do this if YB/PG recheck is needed.
-		 */
-		if (IsA(pg_scan_plan, YbBitmapTableScan))
-			YbAddBitmapScanRecheckColumns((YbBitmapTableScan *) pg_scan_plan,
-										  target_relid,
-										  &result);
-		else if (IsA(pg_scan_plan, IndexOnlyScan))
-			ybcPullVarattnosIntoAttnumBms(((IndexOnlyScan *) pg_scan_plan)->recheckqual,
-										  target_relid,
-										  &result);
-		else if (IsA(pg_scan_plan, IndexScan))
-			ybcPullVarattnosIntoAttnumBms(((IndexScan *) pg_scan_plan)->indexqualorig,
-										  target_relid,
-										  &result);
-
-		/* TableOidAttrNumber is a virtual column, do not send it */
-		if (ybcAttnumBmsDelIfExists(&result, TableOidAttributeNumber))
-		{
-			/*
-			 * TODO(#18870): A HeapTuple is required to store
-			 * TableOidAttrNumber. Force its creation by including ybctid.
-			 */
-			ybcAttnumBmsAdd(&result, YBTupleIdAttributeNumber);
-		}
-
-		/*
-		 * TODO(#16717): Such placeholder target can be removed once the pg_dml
-		 * fetcher can recognize empty rows in a response with no explict
-		 * targets.
-		 *
-		 * TODO(#18870): ybctid can be large. Can we use a smaller placeholder
-		 * than this? (e.g. NULL)
-		 */
-		if (ybcAttnumBmsIsEmpty(&result))
-			ybcAttnumBmsAdd(&result, YBTupleIdAttributeNumber);
-
-		/*
-		 * Postgres uses InvalidAttrNumber as a marker that all columns are
-		 * required. It must not be set as a target.
-		 */
-		all_attrs_required = ybcAttnumBmsDelIfExists(&result,
-													 InvalidAttrNumber);
+		/* Catalog requests do not have a pg_scan_plan and require ybctid */
+		ybcAttnumBmsAdd(&result, YBTupleIdAttributeNumber);
+		all_attrs_required = true;
 	}
 
 	if (all_attrs_required)
 	{
-		TupleDesc	target_desc = yb_scan->target_desc;
-
 		if (is_index_only_scan && index->rd_index->indisprimary)
 		{
 			/*
@@ -3320,13 +3220,6 @@ ybcBuildRequiredAttrs(YbOpaque yb_scan, YbScanPlan scan_plan,
 			for (AttrNumber attnum = 1; attnum <= target_desc->natts; ++attnum)
 				ybcAddNonDroppedAttr(target_desc, attnum, &result);
 	}
-
-	/*
-	 * For index-only scans with decoded primary key columns, do not request
-	 * their values from DocDB. Instead, request ybidxbasectid for decoding.
-	 */
-	if (pg_scan_plan && IsA(pg_scan_plan, IndexOnlyScan))
-		ybcReplacePkReqWithBasectid((IndexOnlyScan *) pg_scan_plan, &result);
 
 	return result;
 }
@@ -3446,7 +3339,7 @@ ybcSetupTargets(YbOpaque yb_scan, YbScanPlan scan_plan, Scan *pg_scan_plan)
 
 	ybSetupMergeSortTargets(yb_scan, pg_scan_plan, &required_attrs);
 
-	Assert(!ybcAttnumBmsIsEmpty(&required_attrs));
+	Assert(!bms_is_empty(required_attrs.bms));
 	int			idx = -1;
 
 	while ((idx = bms_next_member(required_attrs.bms, idx)) >= 0)

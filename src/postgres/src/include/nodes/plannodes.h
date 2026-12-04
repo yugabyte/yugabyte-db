@@ -526,6 +526,7 @@ typedef struct Scan
 	/* YB declarations */
 	char	   *ybScannedObjectName;
 	List	   *ybOptions;
+	Bitmapset  *yb_required_attrs;	/* columns to fetch from DocDB */
 } Scan;
 
 /* ----------------
@@ -762,6 +763,8 @@ typedef struct YbBitmapTableScan
 	List	   *recheck_local_quals;	/* non-pushable index quals */
 	YbPushdownExprs fallback_pushdown;	/* all pushable quals */
 	List	   *fallback_local_quals;	/* all non-pushable quals */
+	Bitmapset  *fallback_required_attrs;	/* columns to fetch after the
+											 * bitmap exceeded work_mem */
 	YbPlanInfo	yb_plan_info;
 } YbBitmapTableScan;
 

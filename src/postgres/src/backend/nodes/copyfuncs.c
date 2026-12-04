@@ -444,6 +444,7 @@ CopyScanFields(const Scan *from, Scan *newnode)
 	/* YB */
 	COPY_STRING_FIELD(ybScannedObjectName);
 	COPY_NODE_FIELD(ybOptions);
+	COPY_BITMAPSET_FIELD(yb_required_attrs);
 }
 
 /*
@@ -684,6 +685,7 @@ _copyYbBitmapTableScan(const YbBitmapTableScan *from)
 	COPY_NODE_FIELD(fallback_pushdown.quals);
 	COPY_NODE_FIELD(fallback_pushdown.colrefs);
 	COPY_NODE_FIELD(fallback_local_quals);
+	COPY_BITMAPSET_FIELD(fallback_required_attrs);
 
 	return newnode;
 }
