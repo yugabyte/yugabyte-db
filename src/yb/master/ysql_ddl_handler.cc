@@ -113,7 +113,8 @@ Status CatalogManager::ScheduleYsqlTxnVerification(
     const TableInfoPtr& table, const TransactionMetadata& txn,
     const LeaderEpoch& epoch) {
 
-  bool new_transaction = CreateOrUpdateDdlTxnVerificationState(table, txn);
+  TxnState txn_state = TxnState::kUnknown;
+  bool new_transaction = CreateOrUpdateDdlTxnVerificationState(table, txn, &txn_state);
 
   if (FLAGS_TEST_disable_ysql_ddl_txn_verification) {
     LOG(INFO) << "Skip scheduling table " << table->ToString() << " for transaction verification "
@@ -124,11 +125,27 @@ Status CatalogManager::ScheduleYsqlTxnVerification(
   if (new_transaction) {
     return ScheduleVerifyTransaction(table, txn, epoch);
   }
+
+  if (txn_state == TxnState::kCommitted || txn_state == TxnState::kAborted) {
+    // The outcome of txn became known after the request that changed this table passed
+    // CheckDdlTxnOutcomeUnknown, so the verifier may have processed the tables of txn without this
+    // one. Process them again so that this table is rolled back or forward too.
+    LOG(INFO) << "Transaction " << txn << " is already " << txn_state << ", processing table "
+              << table->ToString() << " again";
+    return background_tasks_thread_pool_->SubmitFunc(
+        [this, table, pb_txn_id = txn.transaction_id.AsSlice().ToBuffer(),
+         is_committed = txn_state == TxnState::kCommitted, epoch]() {
+          WARN_NOT_OK(
+              YsqlDdlTxnCompleteCallback(
+                  table, pb_txn_id, is_committed, epoch, "ScheduleYsqlTxnVerification"),
+              Format("YsqlDdlTxnCompleteCallback failed, table: $0", table->id()));
+        });
+  }
   return Status::OK();
 }
 
 bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
-    const TableInfoPtr& table, const TransactionMetadata& txn) {
+    const TableInfoPtr& table, const TransactionMetadata& txn, TxnState* txn_state) {
   LockGuard lock(ddl_txn_verifier_mutex_);
   auto state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn.transaction_id);
   if (state) {
@@ -140,7 +157,14 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
     LOG(INFO) << "Enqueuing table " << table->ToString()
               << " to the list of tables being verified for transaction " << txn
               << ", txn_state: " << state->txn_state << ", state: " << state->state;
-    state->tables.push_back(table);
+    // A table is listed once: RemoveDdlTransactionState removes all of its copies at once.
+    if (std::none_of(state->tables.begin(), state->tables.end(),
+                     [&table](const TableInfoPtr& t) { return t->id() == table->id(); })) {
+      state->tables.push_back(table);
+    }
+    if (txn_state) {
+      *txn_state = state->txn_state;
+    }
     return false;
   }
 
@@ -1038,9 +1062,12 @@ Status CatalogManager::TriggerDdlVerificationIfNeeded(
   }
 
   // There is no verifier state for the transaction yet the table has the DDL verifier state.
-  // Schedule transaction verification so that the table marker can be cleared.
-  LOG(WARNING) << "Table " << table->ToString() << " is marked by DDL transaction " << txn
-               << " which has no DDL verification state, scheduling its verification";
+  // Either the verifier is done with the transaction and left the mark behind, or the DDL that
+  // marked the table has yet to register the table. Schedule transaction verification so that
+  // the table marker is cleared in the first case. In the second case, the registration finds
+  // the verifier state that this creates.
+  LOG(INFO) << "Table " << table->ToString() << " is marked by DDL transaction " << txn
+            << " which has no DDL verification state, scheduling its verification";
   return ScheduleYsqlTxnVerification(table, txn, epoch);
 }
 

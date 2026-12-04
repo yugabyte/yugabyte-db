@@ -573,9 +573,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // If YsqlDdlVerificationState already exists for 'txn', update it by adding an entry for 'table'.
   // Otherwise, create a new YsqlDdlVerificationState for 'txn' with an entry for 'table'.
-  // Returns true if a new YsqlDdlVerificationState was created.
+  // Returns true if a new YsqlDdlVerificationState was created. Otherwise sets txn_state, if given,
+  // to the outcome of txn known to the existing YsqlDdlVerificationState.
   bool CreateOrUpdateDdlTxnVerificationState(
-      const TableInfoPtr& table, const TransactionMetadata& txn)
+      const TableInfoPtr& table, const TransactionMetadata& txn, TxnState* txn_state = nullptr)
       EXCLUDES(ddl_txn_verifier_mutex_);
 
   // Fails if the DDL verifier already knows whether txn committed or aborted.
@@ -683,8 +684,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   Status TriggerDdlVerificationIfNeeded(const TransactionMetadata& txn, const LeaderEpoch& epoch);
   // Like the above for the transaction txn that table is marked by. If the verifier has no state
-  // for txn, schedules the verification of txn for table instead, so that the mark gets cleared.
-  // The caller must hold a lock on table.
+  // for txn, schedules the verification of txn for table instead, so that a mark left behind gets
+  // cleared. The caller must hold a lock on table.
   Status TriggerDdlVerificationIfNeeded(
       const TableInfoPtr& table, const TransactionMetadata& txn, const LeaderEpoch& epoch)
       EXCLUDES(ddl_txn_verifier_mutex_);

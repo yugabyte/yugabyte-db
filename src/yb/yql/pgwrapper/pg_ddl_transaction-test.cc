@@ -47,7 +47,7 @@ DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retrying_ts_rpc_max_delay_ms);
 DECLARE_int32(unresponsive_ts_rpc_retry_limit);
 DECLARE_int32(ysql_ddl_post_processing_failed_verification_retry_secs);
-DECLARE_int32(TEST_alter_schema_delay_ms);
+DECLARE_bool(TEST_pause_alter_schema);
 
 namespace yb::pgwrapper {
 
@@ -502,7 +502,7 @@ TEST_F(PgDdlTransactionMiniClusterTest, LateAlterTableFromAbortedDdlTxn) {
 
   // Keep the tablets from applying the rollback of t after it clears the mark on t, so that the
   // verifier still tracks the transaction and knows that it aborted.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = 5000 * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_alter_schema) = true;
   // ROLLBACK can wait for the verifier to finish, so run it in the background.
   TestThreadHolder thread_holder;
   thread_holder.AddThreadFunctor([&conn]() { ASSERT_OK(conn.Execute("ROLLBACK")); });
@@ -525,7 +525,7 @@ TEST_F(PgDdlTransactionMiniClusterTest, LateAlterTableFromAbortedDdlTxn) {
   ASSERT_FALSE(table->LockForRead()->has_ysql_ddl_txn_verifier_state());
 
   // Once the rollback finishes, the verifier forgets the transaction and t takes new DDL.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_alter_schema_delay_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_alter_schema) = false;
   thread_holder.JoinAll();
   ASSERT_OK(LoggedWaitFor(
       [&]() {
