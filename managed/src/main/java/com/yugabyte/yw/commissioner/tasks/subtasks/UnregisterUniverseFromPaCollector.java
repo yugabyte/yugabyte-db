@@ -67,7 +67,8 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
       UUID paEndpointUuid = universe.getUniverseDetails().getPaEndpointUuid();
       PACollector collector =
           perfAdvisorService.getOrBadRequest(customer.getUuid(), paCollectorUuid);
-      if (keepsAdvancedMetrics(collector, universe)) {
+      boolean keepForAdvancedMetrics = keepsAdvancedMetrics(collector, universe);
+      if (keepForAdvancedMetrics) {
         perfAdvisorService.putUniverse(collector, universe, PaRegistrationMode.OFF, null);
         Universe.saveDetails(
             taskParams().getUniverseUUID(), u -> u.getUniverseDetails().setPaEndpointUuid(null));
@@ -80,14 +81,17 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
               u.getUniverseDetails().setPaEndpointUuid(null);
             });
       }
-      // Now that this universe is gone from the collector, the destination it was using may have
-      // no reason to stay there. Best effort - the collector refuses while another universe still
+      // Now that this universe no longer exports, the destination it was using may have no reason
+      // to stay there. Best effort - the collector refuses while another universe still
       // names it, and PACollectorSync retries the rest.
       if (paEndpointUuid != null) {
         endpointService.removeIfUnused(collector, paEndpointUuid);
       }
       log.info(
-          "Unregistered universe {} from PA Collector {}",
+          keepForAdvancedMetrics
+              ? "Turned collection off for universe {} on PA Collector {}, kept for Advanced"
+                  + " Metrics"
+              : "Unregistered universe {} from PA Collector {}",
           universe.getUniverseUUID(),
           paCollectorUuid);
     } catch (Exception e) {

@@ -648,6 +648,10 @@ public class PerfAdvisorService {
     client.deleteUniverseMetadata(paCollector, universe.getUniverseUUID());
   }
 
+  public void deleteUniverse(PACollector paCollector, UUID universeUuid) {
+    client.deleteUniverseMetadata(paCollector, universeUuid);
+  }
+
   public void validate(PACollector platform) {
     beanValidator.validate(platform);
 

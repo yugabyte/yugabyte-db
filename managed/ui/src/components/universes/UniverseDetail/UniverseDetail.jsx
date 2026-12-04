@@ -640,15 +640,16 @@ class UniverseDetail extends Component {
     // Cluster Load reads Prometheus, which only advanced mode writes.
     const showClusterLoad =
       showPerfAdvisor && universePaRegistrationStatus?.data?.mode === PaRegistrationMode.ADVANCED;
-    // Advanced Metrics graphs YBA's own metrics, so any local registration, OFF included, is
-    // enough.
+    // Advanced Metrics graphs YBA's own metrics: always in advanced mode, and in any mode once
+    // yb.pa.advanced_metrics.enabled is on. PA still needs the universe registered for its details.
     const paRegistrationMode = universePaRegistrationStatus?.data?.mode;
     const showAdvancedMetrics =
       isFeatureShown('universes.details.performance') &&
       isEmbeddedPerfAdvisorUiEnabled(runtimeConfigs) &&
       ybaToPaServiceDetails?.data?.length > 0 &&
-      !!paRegistrationMode &&
-      paRegistrationMode !== PaRegistrationMode.ONLINE;
+      (paRegistrationMode === PaRegistrationMode.ADVANCED ||
+        (!!paRegistrationMode &&
+          runtimeConfigEnabled(runtimeConfigs, RuntimeConfigKey.PA_ADVANCED_METRICS)));
     const isLoaded = (state) => {
       const promiseState = state && getPromiseState(state);
       return !!promiseState && !promiseState.isInit() && !promiseState.isLoading();
