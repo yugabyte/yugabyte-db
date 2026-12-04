@@ -184,11 +184,12 @@ public class RemoveTabletServers extends UniverseTaskBase {
   }
 
   /**
-   * Tries to remove every registry entry whose broadcast or private RPC host is one of the node's
-   * IPs. An IP reused from an earlier tserver can match more than one entry. Returns true when the
-   * node is finished: each entry was removed, was already gone, or was refused for a reason that
-   * does not clear with time (logged; the entry stays). Returns false when the node needs another
-   * try: the master refused an entry for a reason that clears with time, or the call failed.
+   * Tries to remove every registry entry that registered one of the node's IPs, as a broadcast or
+   * private RPC address. An IP reused from an earlier tserver can match more than one entry.
+   * Returns true when the node is finished: each entry was removed, was already gone, or was
+   * refused for a reason that does not clear with time (logged; the entry stays). Returns false
+   * when the node needs another try: the master refused an entry for a reason that clears with
+   * time, or the call failed.
    */
   private boolean tryRemove(
       YBClientApi client,
@@ -198,7 +199,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
       AtomicReference<String> lastError) {
     Set<String> uuids =
         servers.stream()
-            .filter(s -> ips.contains(s.getHost()) || ips.contains(s.getPrivateRpcHost()))
+            .filter(s -> s.getRegisteredHosts().stream().anyMatch(ips::contains))
             .map(ServerInfo::getUuid)
             .collect(Collectors.toSet());
     boolean done = true;
