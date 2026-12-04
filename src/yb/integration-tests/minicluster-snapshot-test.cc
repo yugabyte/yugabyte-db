@@ -1032,26 +1032,31 @@ TEST_F(PgCloneTest, PitrCompactsFilteredFiles) {
   }
 }
 
-// A restart while the compaction of the filtered files runs completes, and the tablets compact
-// them when they open again.
+// A restart while the compaction of the filtered files runs completes, and the tablets and the
+// sys catalog compact them when they open again.
 TEST_F(PgCloneTest, PitrCompactsFilteredFilesAfterRestart) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
   constexpr int64_t kNumRows = 1000;
   ASSERT_OK(source_conn_->ExecuteFormat(
       "INSERT INTO $0 SELECT i, i FROM generate_series(1, $1) i", kSourceTableName, kNumRows));
   auto restore_time = ASSERT_RESULT(GetCurrentTime());
+  // Newer versions of every row, and new catalog entries of the database.
   ASSERT_OK(source_conn_->ExecuteFormat("UPDATE $0 SET value = value + 1", kSourceTableName));
+  ASSERT_OK(source_conn_->ExecuteFormat("ALTER TABLE $0 ADD COLUMN extra INT", kSourceTableName));
   ASSERT_OK(mini_cluster()->FlushTablets());
 
   // The restore starts the compactions, which sleep until the shutdown waits for them.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms) =
-      3000 * kTimeMultiplier;
+      15000 * kTimeMultiplier;
   auto restoration_id = ASSERT_RESULT(RestoreSnapshotSchedule(
       master_backup_proxy_.get(), schedule_id_,
       ASSERT_RESULT(HybridTime::ParseHybridTime(restore_time.ToString())), kTimeout));
   ASSERT_OK(WaitForRestoration(master_backup_proxy_.get(), restoration_id, kTimeout));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_sleep_before_hybrid_time_filter_compaction_ms) = 0;
   source_conn_.reset();
+  // The cluster restart stops the tablet servers first, and each waits for its compactions, so the
+  // master's would finish before the master stops.
+  ASSERT_OK(mini_cluster()->mini_master()->Restart());
   ASSERT_OK(mini_cluster()->RestartSync());
 
   auto table = ASSERT_RESULT(GetTable(kSourceTableName, kSourceNamespaceName));
@@ -1060,8 +1065,13 @@ TEST_F(PgCloneTest, PitrCompactsFilteredFilesAfterRestart) {
     if (peers.empty()) {
       return false;
     }
+    std::vector<tablet::TabletPtr> tablets;
     for (const auto& peer : peers) {
-      auto tablet = VERIFY_RESULT(peer->shared_tablet());
+      tablets.push_back(VERIFY_RESULT(peer->shared_tablet()));
+    }
+    tablets.push_back(VERIFY_RESULT(
+        mini_cluster()->mini_master()->sys_catalog().tablet_peer()->shared_tablet()));
+    for (const auto& tablet : tablets) {
       for (const auto& file : tablet->regular_db()->GetLiveFilesMetaData()) {
         if (file.largest.user_frontier &&
             down_cast<docdb::ConsensusFrontier&>(*file.largest.user_frontier).HasFilter()) {
