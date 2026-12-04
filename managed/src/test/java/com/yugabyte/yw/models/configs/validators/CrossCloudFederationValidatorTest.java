@@ -15,15 +15,16 @@ import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
+import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import java.util.Arrays;
 import java.util.Collections;
 import org.junit.Before;
 import org.junit.Test;
 
 /**
- * Federated-IAM target validation on the AWS and GCP providers. On-prem is covered by {@link
- * OnPremValidatorTest}; all three share one implementation, so the point here is that the same
- * payload is judged identically whichever provider carries it.
+ * Federated-IAM target validation on the AWS, GCP and OCI providers. On-prem is covered by {@link
+ * OnPremValidatorTest}. AWS, GCP and on-prem judge the same payload identically; OCI also rejects
+ * targets its nodes cannot reach and needs an identity domain URL.
  */
 public class CrossCloudFederationValidatorTest extends FakeDBApplication {
 
@@ -33,10 +34,12 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
   private static final String ROLE_ARN = "arn:aws:iam::123456789012:role/yb-s3-fed-role";
 
   private Customer customer;
+  private Provider ociProvider;
 
   @Before
   public void setUp() {
     customer = ModelFactory.testCustomer();
+    ociProvider = ModelFactory.ociProvider(customer);
   }
 
   private static CrossCloudFederationTarget target(
@@ -155,5 +158,62 @@ public class CrossCloudFederationValidatorTest extends FakeDBApplication {
     info.setCrossCloudFederationTargets(
         Collections.singletonList(target(CloudType.aws, "not a valid audience!!", null)));
     app.injector().instanceOf(GCPProviderValidator.class).validate(provider);
+  }
+
+  private static final String DOMAIN_URL = "https://idcs-abc123.identity.oraclecloud.com";
+
+  /** The shared federation check only: OCIProviderValidator.validate also checks creds on OCI. */
+  private void validateOci(
+      boolean enabled, String domainUrl, CrossCloudFederationTarget... targets) {
+    OCICloudInfo info = CloudInfoInterface.get(ociProvider);
+    info.enableFederatedIam = enabled;
+    info.ociIdentityDomainUrl = domainUrl;
+    info.crossCloudFederationTargets = Arrays.asList(targets);
+    app.injector()
+        .instanceOf(OCIProviderValidator.class)
+        .validateCrossCloudFederationTargets(ociProvider);
+  }
+
+  private void assertOciRejects(
+      String expected, String domainUrl, CrossCloudFederationTarget... targets) {
+    String message =
+        assertThrows(PlatformServiceException.class, () -> validateOci(true, domainUrl, targets))
+            .getMessage();
+    assertTrue(message, message.contains(expected));
+  }
+
+  @Test
+  public void testOciProviderAcceptsGcpTargetWithIdentityDomain() {
+    // The OCI console shows the domain URL with the port, so a pasted value carries it.
+    validateOci(true, DOMAIN_URL + ":443", target(CloudType.gcp, AUDIENCE, null));
+  }
+
+  @Test
+  public void testOciProviderRejectsWhatItsNodesCannotUse() {
+    CrossCloudFederationTarget gcs = target(CloudType.gcp, AUDIENCE, null);
+    assertOciRejects(
+        "cloud aws for a provider on oci. Supported: [gcp]",
+        DOMAIN_URL,
+        target(CloudType.aws, AUDIENCE, ROLE_ARN));
+    assertOciRejects("no OCI identity domain URL is set", null, gcs);
+    assertOciRejects("must be an https URL", DOMAIN_URL + "/oauth2/v1/token", gcs);
+    assertOciRejects("no target is configured", DOMAIN_URL);
+  }
+
+  @Test
+  public void testOciProviderWithFederationOffIsNotValidated() {
+    validateOci(false, "not a url", target(CloudType.aws, "bad audience!!", null));
+  }
+
+  /** Nothing can be reached on OCI by federation yet, whichever provider names it. */
+  @Test
+  public void testOciIsNotAValidTargetCloud() {
+    Provider provider = awsProvider();
+    AWSCloudInfo info = CloudInfoInterface.get(provider);
+    info.crossCloudFederationTargets =
+        Collections.singletonList(target(CloudType.oci, AUDIENCE, null));
+    String message =
+        validateAndGetMessage(provider, app.injector().instanceOf(AWSProviderValidator.class));
+    assertTrue(message, message.contains("oci"));
   }
 }

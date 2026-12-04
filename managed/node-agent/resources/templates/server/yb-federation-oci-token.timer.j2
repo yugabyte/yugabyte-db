@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the OCI identity token used for cross-cloud federation
+
+[Timer]
+# Setup needs tokens that live at least 30 minutes; an hour-long one survives a missed run.
+OnBootSec=1min
+OnUnitActiveSec=20min
+Unit=yb-federation-oci-token.service
+
+[Install]
+WantedBy=timers.target

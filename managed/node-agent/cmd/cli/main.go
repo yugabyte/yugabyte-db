@@ -3,6 +3,8 @@
 package main
 
 import (
+	"os"
+
 	"node-agent/app/executor"
 	"node-agent/app/scheduler"
 	"node-agent/app/server"
@@ -84,6 +86,12 @@ func setDefaultConfigs() {
 	}
 }
 
+// isFederationCommand reports whether args run a federation subcommand. These run as the DB user,
+// who may have no node-agent home, so they skip the server init.
+func isFederationCommand(args []string) bool {
+	return len(args) > 1 && args[1] == "federation"
+}
+
 // Entry for all commands.
 func main() {
 	defer func() {
@@ -93,6 +101,10 @@ func main() {
 					"installed and the right user is running the command.", r)
 		}
 	}()
+	if isFederationCommand(os.Args) {
+		cli.Execute()
+		return
+	}
 	executor.Init(server.Context())
 	defer executor.GetInstance().WaitOnShutdown()
 	scheduler.Init(server.Context())

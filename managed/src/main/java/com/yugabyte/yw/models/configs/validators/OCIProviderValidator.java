@@ -53,6 +53,9 @@ public class OCIProviderValidator extends ProviderFieldsValidator {
 
   @Override
   public void validate(Provider provider) {
+    // Format checks only, so they run even when live validation is off.
+    validateCrossCloudFederationTargets(provider);
+
     if (!runtimeConfGetter.getGlobalConf(GlobalConfKeys.enableOciProviderValidation)) {
       log.warn("OCI provider validation is not enabled");
       return;

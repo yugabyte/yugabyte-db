@@ -787,6 +787,21 @@ public class NodeAgentClient {
   }
 
   /**
+   * Fails unless the node agent runs YBA's version, compared as NodeAgentPoller does: a version it
+   * cannot parse matches, as the poller would never upgrade it. {@code why} ends the message.
+   */
+  public static void requireVersionMatchesYba(NodeAgent nodeAgent, String why) {
+    String ybaVersion = Util.getYbaVersion();
+    String version = nodeAgent.getVersion();
+    if (version == null || !Util.areYbVersionsEqual(ybaVersion, version, true)) {
+      throw new IllegalStateException(
+          String.format(
+              "Node agent %s is at version %s, not %s. %s",
+              nodeAgent.getIp(), version, ybaVersion, why));
+    }
+  }
+
+  /**
    * Returns true if the cloudType supports node agent.
    *
    * @param cloudType the given cloud type.

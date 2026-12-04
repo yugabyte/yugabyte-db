@@ -134,6 +134,7 @@ import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationDirections;
 import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
@@ -1584,9 +1585,9 @@ public abstract class UniverseDefinitionTaskBase extends UniverseTaskBase {
       return;
     }
     Common.CloudType providerCloud = userIntent.providerType;
-    if ((providerCloud != Common.CloudType.aws
-            && providerCloud != Common.CloudType.onprem
-            && providerCloud != Common.CloudType.gcp)
+    // On-prem nodes may run on any cloud; other providers must be a federation source.
+    if ((providerCloud != Common.CloudType.onprem
+            && !CrossCloudFederationDirections.isSource(providerCloud))
         || !NodeAgentClient.isCloudTypeSupported(providerCloud)) {
       return;
     }
