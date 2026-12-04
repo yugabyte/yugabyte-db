@@ -23,6 +23,7 @@ constexpr auto kCreatedDb = "created_before_finalize";
 constexpr auto kDroppedDb = "dropped_before_finalize";
 constexpr auto kOldVersionDb = "created_on_old_version";
 constexpr auto kAfterRollbackDb = "created_after_rollback";
+constexpr auto kRole = "lcv_role";
 
 } // namespace
 
@@ -40,6 +41,20 @@ class LogicalClientVersionUpgradeTest : public UpgradeTestBase {
     RETURN_NOT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kCreatedDb));
     RETURN_NOT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kDroppedDb));
     return conn.ExecuteFormat("DROP DATABASE $0", kDroppedDb);
+  }
+
+  Status RunVersionBumpingStatements() {
+    auto conn = VERIFY_RESULT(cluster_->ConnectToDB());
+    RETURN_NOT_OK(conn.ExecuteFormat("ALTER ROLE $0 SET statement_timeout = '10s'", kRole));
+    RETURN_NOT_OK(conn.Execute("ALTER DATABASE yugabyte SET statement_timeout = '20s'"));
+    RETURN_NOT_OK(conn.ExecuteFormat("ALTER ROLE $0 NOSUPERUSER CREATEDB", kRole));
+    return conn.ExecuteFormat("ALTER ROLE $0 SUPERUSER", kRole);
+  }
+
+  Result<std::string> FetchLogicalClientVersionRows() {
+    auto conn = VERIFY_RESULT(cluster_->ConnectToDB());
+    return conn.FetchAllAsString(
+        "SELECT db_oid, current_version FROM pg_yb_logical_client_version ORDER BY db_oid");
   }
 };
 
@@ -84,6 +99,33 @@ TEST_F(LogicalClientVersionUpgradeTest, CreateDatabaseBeforeFinalize) {
   ASSERT_OK(conn.ExecuteFormat("DROP DATABASE $0", kDroppedDb));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString(
       "SELECT db_oid FROM pg_yb_logical_client_version")), "0");
+}
+
+// Statements that bump the logical client version must succeed before finalize, when there is no
+// db_oid = 0 row to bump, and leave the per-database rows alone. After finalize they bump the
+// db_oid = 0 row.
+TEST_F(LogicalClientVersionUpgradeTest, AlterRoleBeforeFinalize) {
+  ASSERT_OK(StartClusterInOldVersion());
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+    ASSERT_OK(conn.ExecuteFormat("CREATE ROLE $0 SUPERUSER LOGIN", kRole));
+  }
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes, /*auto_finalize=*/false));
+
+  const auto rows_before = ASSERT_RESULT(FetchLogicalClientVersionRows());
+  ASSERT_OK(RunVersionBumpingStatements());
+  ASSERT_EQ(ASSERT_RESULT(FetchLogicalClientVersionRows()), rows_before);
+
+  ASSERT_OK(FinalizeUpgrade());
+
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  constexpr auto kGlobalVersionQuery =
+      "SELECT current_version FROM pg_yb_logical_client_version WHERE db_oid = 0";
+  const auto version_before = ASSERT_RESULT(conn.FetchRow<pgwrapper::PGUint64>(
+      kGlobalVersionQuery));
+  ASSERT_OK(conn.ExecuteFormat("ALTER ROLE $0 SET statement_timeout = '30s'", kRole));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<pgwrapper::PGUint64>(kGlobalVersionQuery)),
+            version_before + 1);
 }
 
 } // namespace yb
