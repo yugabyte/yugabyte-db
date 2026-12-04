@@ -225,11 +225,6 @@ if [[ ${YB_COMPILE_ONLY} != "1" ]]; then
       # Without it the archive goes through Spark.
       if [[ -n "${YB_SPARK_ARCHIVE_PREFIX:-}" ]]; then
         run_tests_extra_args+=( "--archive_storage_prefix" "$YB_SPARK_ARCHIVE_PREFIX" )
-      elif [[ "${YB_SPARK_ARCHIVE_GCS_PREFIX:-}" == gs://* ]] && is_running_on_gcp; then
-        # A pipeline that does not pass YB_SPARK_ARCHIVE_PREFIX yet sets this GCS prefix on every
-        # lane, and only a host on GCP may use it.
-        # TODO(DEVOPS-4059): remove once the pipeline passes YB_SPARK_ARCHIVE_PREFIX on every lane.
-        run_tests_extra_args+=( "--archive_storage_prefix" "$YB_SPARK_ARCHIVE_GCS_PREFIX" )
       fi
 
       # Workers use /private path, which caused mis-match when check is done by yb_dist_tests that
