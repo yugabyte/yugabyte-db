@@ -193,6 +193,8 @@ extern bool YbGetNumYsqlConnMgrConnections(const Oid db_oid,
 										   uint32_t *num_logical_conn,
 										   uint32_t *num_physical_conn);
 
+extern bool YbGetYsqlConnMgrStatsTimestamp(uint64_t *timestamp_ms);
+
 extern void yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extra);
 
 extern void YbSendParameterStatusForConnectionManager(const char *name, const char *value);
@@ -211,3 +213,7 @@ extern int YbAuthFailedErrorLevel(const bool auth_passthrough);
 extern bool YbIsAuthPassthroughInProgress(struct Port *port);
 
 extern bool YbIsConnMgrReservedStartupParameter(const char *name);
+
+extern const char *YbGetStartupOption(struct Port *port, const char *name);
+
+extern bool YbIsConnMgrPooledServerStartup(struct Port *port);
