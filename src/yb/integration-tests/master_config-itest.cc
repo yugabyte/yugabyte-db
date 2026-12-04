@@ -33,9 +33,16 @@
 
 #include "yb/integration-tests/external_mini_cluster.h"
 
+#include "yb/master/master_admin.proxy.h"
+#include "yb/master/master_ddl.proxy.h"
+#include "yb/master/sys_catalog_constants.h"
+
+#include "yb/rpc/rpc_controller.h"
+
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/format.h"
+#include "yb/util/metrics.h"
 #include "yb/util/result.h"
 #include "yb/util/status.h"
 #include "yb/util/test_macros.h"
@@ -48,6 +55,10 @@ using std::min;
 using yb::tserver::TabletServerErrorPB;
 
 using namespace std::chrono_literals;
+
+METRIC_DECLARE_entity(tablet);
+METRIC_DECLARE_gauge_int64(follower_needs_remote_bootstrap);
+METRIC_DECLARE_gauge_uint64(log_wal_size);
 
 DECLARE_int32(consensus_rpc_timeout_ms);
 
@@ -72,6 +83,7 @@ class MasterChangeConfigTest : public YBTest {
     // Master failovers should not be happening concurrently with us trying to load an initial sys
     // catalog snapshot. At least this is not supported as of 05/27/2019.
     opts.enable_ysql = false;
+    opts.extra_master_flags = ExtraMasterFlags();
     cluster_.reset(new ExternalMiniCluster(opts));
     ASSERT_OK(cluster_->Start());
 
@@ -129,6 +141,8 @@ class MasterChangeConfigTest : public YBTest {
 
   // API to capture the latest commit index on the master leader.
   void SetCurLogIndex();
+
+  virtual std::vector<std::string> ExtraMasterFlags() { return {}; }
 
   size_t num_masters_;
   int64_t cur_log_index_;
@@ -203,6 +217,84 @@ void MasterChangeConfigTest::SetCurLogIndex() {
   ASSERT_OK(cluster_->GetLastOpIdForLeader(&op_id));
   cur_log_index_ = op_id.index();
   LOG(INFO) << "cur_log_index_ " << cur_log_index_;
+}
+
+class MasterLaggingFollowerTest : public MasterChangeConfigTest {
+ protected:
+  std::vector<std::string> ExtraMasterFlags() override {
+    // Roll and retire WAL segments quickly, so a few thousand sys catalog writes are enough to
+    // garbage collect what a paused follower needs.
+    return {
+      "--initial_log_segment_size_bytes=65536",
+      "--log_segment_size_bytes=65536",
+      "--log_cache_size_limit_mb=1",
+      "--log_min_segments_to_retain=1",
+      "--log_min_seconds_to_retain=0",
+      "--xcluster_checkpoint_max_staleness_secs=0",
+      "--maintenance_manager_polling_interval_ms=100",
+    };
+  }
+};
+
+// A master follower that is down while the leader garbage collects the WAL segments it needs can
+// never catch up by replication. The leader tells it so on every heartbeat and it reports that as
+// a gauge. This covers detection only: evicting the follower and re-adding it for remote bootstrap
+// is not implemented yet.
+TEST_F(MasterLaggingFollowerTest, TestFollowerBehindLogGCReportsNeedsRemoteBootstrap) {
+  const auto leader_idx = ASSERT_RESULT(cluster_->GetLeaderMasterIndex());
+  const auto lagging_idx = (leader_idx + 1) % num_masters_;
+  const auto healthy_idx = (leader_idx + 2) % num_masters_;
+  ASSERT_OK(cluster_->master(lagging_idx)->Pause());
+
+  auto proxy = cluster_->GetLeaderMasterProxy<master::MasterDdlProxy>();
+  for (int i = 0; i < 2000; ++i) {
+    master::CreateNamespaceRequestPB req;
+    master::CreateNamespaceResponsePB resp;
+    req.set_name(Format("ks$0", i));
+    req.set_database_type(YQL_DATABASE_CQL);
+    rpc::RpcController rpc;
+    rpc.set_timeout(30s);
+    ASSERT_OK(proxy.CreateNamespace(req, &resp, &rpc));
+    ASSERT_FALSE(resp.has_error()) << resp.error().ShortDebugString();
+  }
+
+  // Log GC keeps every segment the sys catalog has not flushed, so flush, then hold the follower
+  // down until the leader has dropped the segments it needs.
+  auto* leader = cluster_->master(leader_idx);
+  auto leader_wal_size = [&]() -> Result<int64_t> {
+    return leader->GetMetric<int64>(
+        &METRIC_ENTITY_tablet, master::kSysCatalogTabletId, &METRIC_log_wal_size, "value");
+  };
+  const auto wal_size_before_gc = ASSERT_RESULT(leader_wal_size());
+  {
+    master::FlushSysCatalogRequestPB req;
+    master::FlushSysCatalogResponsePB resp;
+    rpc::RpcController rpc;
+    rpc.set_timeout(30s);
+    ASSERT_OK(cluster_->GetProxy<master::MasterAdminProxy>(leader).FlushSysCatalog(
+        req, &resp, &rpc));
+    ASSERT_FALSE(resp.has_error()) << resp.error().ShortDebugString();
+  }
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(leader_wal_size()) < wal_size_before_gc / 2;
+  }, 60s * kTimeMultiplier, "leader garbage collects its WAL"));
+
+  ASSERT_OK(cluster_->master(lagging_idx)->Resume());
+
+  auto needs_remote_bootstrap = [&](size_t idx) -> Result<int64_t> {
+    return cluster_->master(idx)->GetMetric<int64>(
+        &METRIC_ENTITY_tablet, master::kSysCatalogTabletId,
+        &METRIC_follower_needs_remote_bootstrap, "value");
+  };
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(needs_remote_bootstrap(lagging_idx)) == 1;
+  }, 60s * kTimeMultiplier, "lagging master reports it needs a remote bootstrap"));
+  ASSERT_EQ(0, ASSERT_RESULT(needs_remote_bootstrap(healthy_idx)));
+  ASSERT_EQ(0, ASSERT_RESULT(needs_remote_bootstrap(leader_idx)));
+
+  // TODO: once the leader evicts such a follower and it re-adds itself, wait here for it to
+  // rejoin through remote bootstrap and for the gauge to return to 0.
+  VerifyLeaderMasterPeerCount();
 }
 
 TEST_F(MasterChangeConfigTest, TestAddMaster) {

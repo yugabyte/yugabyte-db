@@ -360,6 +360,11 @@ message ConsensusRequestPB {
 
   // The last op replicated to all peers tracked by the leader.
   optional OpIdPB all_replicated_op_id = 13;
+
+  // The lowest op index the leader can still read from its log. A follower whose last received
+  // index is below log_floor_index - 1 can never catch up by replication and can only recover by
+  // remote bootstrap. Absent when the leader has no log yet.
+  optional int64 log_floor_index = 14;
 }
 
 message ConsensusResponsePB {

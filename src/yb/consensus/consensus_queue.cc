@@ -632,6 +632,13 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
 
   request->clear_propagated_safe_time();
 
+  // Every request carries the lowest index the leader can still send, so a follower can tell on
+  // its own whether it can be caught up by replication (RaftConsensus::UpdateReplica).
+  auto log_floor_index = log_cache_.earliest_op_index();
+  if (log_floor_index.ok() && *log_floor_index >= 0) {
+    request->set_log_floor_index(*log_floor_index);
+  }
+
   // If we've never communicated with the peer, we don't know what messages to send, so we'll send a
   // status-only request. If the peer has not responded to the point that our to_index == next_index
   // due to exponential backoff of replicated segment size, we also send a status-only request.
@@ -646,56 +653,62 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
         previously_sent_index, to_index, max_batch_size, uuid, log::ObeyMemoryLimit::kFalse);
 
     if (PREDICT_FALSE(!result.ok())) {
-      if (PREDICT_TRUE(result.status().IsNotFound())) {
-        std::string msg = Format("The logs necessary to catch up peer $0 have been "
-                                 "garbage collected. The follower will never be able "
-                                 "to catch up ($1)", uuid, result.status());
-        NotifyObserversOfFailedFollower(uuid, current_term, msg);
+      if (!result.status().IsNotFound()) {
+        return result.status();
       }
-      return result.status();
-    }
-
-    preceding_id = result->preceding_op;
-    // We use AddAllocated rather than copy, because we pin the log cache at the "all replicated"
-    // point. At some point we may want to allow partially loading (and not pinning) earlier
-    // messages. At that point we'll need to do something smarter here, like copy or ref-count.
-    for (const auto& msg : result->messages) {
-      request->mutable_ops()->push_back_ref(msg.get());
-    }
-
-    {
-      LockGuard lock(queue_lock_);
-      auto peer = FindPtrOrNull(peers_map_, uuid);
-      if (PREDICT_FALSE(peer == nullptr)) {
-        return STATUS(NotFound, "Peer not tracked.");
+      std::string msg = Format("The logs necessary to catch up peer $0 have been "
+                               "garbage collected. The follower will never be able "
+                               "to catch up ($1)", uuid, result.status());
+      NotifyObserversOfFailedFollower(uuid, current_term, msg);
+      // Still send a status-only request, so the peer sees from log_floor_index that it can never
+      // catch up: without it the peer hears nothing from the leader for as long as it stays in
+      // the config, which for a master (evict_failed_followers=false) is forever. preceding_id
+      // stays at last_appended, as on the backoff path, so the peer answers
+      // PRECEDING_ENTRY_DIDNT_MATCH and commits nothing.
+    } else {
+      preceding_id = result->preceding_op;
+      // We use AddAllocated rather than copy, because we pin the log cache at the "all replicated"
+      // point. At some point we may want to allow partially loading (and not pinning) earlier
+      // messages. At that point we'll need to do something smarter here, like copy or ref-count.
+      for (const auto& msg : result->messages) {
+        request->mutable_ops()->push_back_ref(msg.get());
       }
 
-      peer->last_num_messages_sent = result->messages.size();
-      if (batch_reaches_majority_replicated &&
-          queue_state_.majority_replicated_op_id.is_valid_not_empty()) {
-        const auto majority_index = queue_state_.majority_replicated_op_id.index;
-        int64_t index_after_batch;
-        if (!request->ops().empty()) {
-          index_after_batch = request->ops().rbegin()->id().index();
-        } else {
-          index_after_batch = peer->last_received.index;
+      {
+        LockGuard lock(queue_lock_);
+        auto peer = FindPtrOrNull(peers_map_, uuid);
+        if (PREDICT_FALSE(peer == nullptr)) {
+          return STATUS(NotFound, "Peer not tracked.");
         }
-        *batch_reaches_majority_replicated =
-            majority_index > 0 && index_after_batch >= majority_index;
+
+        peer->last_num_messages_sent = result->messages.size();
+        if (batch_reaches_majority_replicated &&
+            queue_state_.majority_replicated_op_id.is_valid_not_empty()) {
+          const auto majority_index = queue_state_.majority_replicated_op_id.index;
+          int64_t index_after_batch;
+          if (!request->ops().empty()) {
+            index_after_batch = request->ops().rbegin()->id().index();
+          } else {
+            index_after_batch = peer->last_received.index;
+          }
+          *batch_reaches_majority_replicated =
+              majority_index > 0 && index_after_batch >= majority_index;
+        }
       }
-    }
 
-    ScopedTrackedConsumption consumption;
-    if (result->read_from_disk_size) {
-      consumption = ScopedTrackedConsumption(operations_mem_tracker_, result->read_from_disk_size);
-    }
-    *msgs_holder = LWReplicateMsgsHolder(std::move(result->messages), std::move(consumption));
+      ScopedTrackedConsumption consumption;
+      if (result->read_from_disk_size) {
+        consumption =
+            ScopedTrackedConsumption(operations_mem_tracker_, result->read_from_disk_size);
+      }
+      *msgs_holder = LWReplicateMsgsHolder(std::move(result->messages), std::move(consumption));
 
-    if (propagated_safe_time &&
-        !result->have_more_messages &&
-        num_log_ops_to_send == kSendUnboundedLogOps) {
-      // Get the current local safe time on the leader and propagate it to the follower.
-      request->set_propagated_safe_time(propagated_safe_time.ToUint64());
+      if (propagated_safe_time &&
+          !result->have_more_messages &&
+          num_log_ops_to_send == kSendUnboundedLogOps) {
+        // Get the current local safe time on the leader and propagate it to the follower.
+        request->set_propagated_safe_time(propagated_safe_time.ToUint64());
+      }
     }
   }
 

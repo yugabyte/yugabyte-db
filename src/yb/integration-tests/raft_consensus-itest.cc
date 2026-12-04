@@ -116,6 +116,7 @@ DECLARE_int32(rpc_timeout);
 
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_counter(not_leader_rejections);
+METRIC_DECLARE_gauge_int64(follower_needs_remote_bootstrap);
 METRIC_DECLARE_gauge_int64(raft_term);
 METRIC_DECLARE_counter(log_cache_disk_reads);
 METRIC_DECLARE_gauge_int64(log_cache_num_ops);
@@ -1559,6 +1560,22 @@ TEST_F(RaftConsensusITest, TestFollowerFallsBehindLeaderGC) {
   ASSERT_EQ(1, active_tablet_servers.erase(follower_uuid));
   ASSERT_OK(WaitForServersToAgree(MonoDelta::FromSeconds(30), active_tablet_servers, tablet_id_,
                                   1));
+
+  // The leader keeps telling the abandoned follower, on every heartbeat, that the ops it needs
+  // are gone; the follower reports that as a gauge. The caught-up follower reports 0.
+  auto needs_remote_bootstrap = [&](const std::string& uuid) -> Result<int64_t> {
+    return cluster_->tablet_server_by_uuid(uuid)->GetMetric<int64>(
+        &METRIC_ENTITY_tablet, tablet_id_.c_str(), &METRIC_follower_needs_remote_bootstrap,
+        "value");
+  };
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(needs_remote_bootstrap(follower_uuid)) == 1;
+  }, MonoDelta::FromSeconds(30), "abandoned follower reports it needs a remote bootstrap"));
+  for (const auto& [uuid, _] : active_tablet_servers) {
+    if (uuid != leader_uuid) {
+      ASSERT_EQ(0, ASSERT_RESULT(needs_remote_bootstrap(uuid)));
+    }
+  }
 
   if (AllowSlowTests()) {
     // Sleep long enough that the "abandoned" server's leader election interval
