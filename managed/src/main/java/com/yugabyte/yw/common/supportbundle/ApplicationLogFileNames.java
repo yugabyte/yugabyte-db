@@ -3,9 +3,10 @@
 package com.yugabyte.yw.common.supportbundle;
 
 import com.typesafe.config.Config;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
-import com.yugabyte.yw.models.ScopedRuntimeConfig;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import lombok.Value;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -13,6 +14,7 @@ import org.apache.commons.lang3.StringUtils;
  * with: the live {@code <prefix>application.log} and archives {@code
  * <prefix>application-log-<rollover pattern>.<index>.gz}.
  */
+@Slf4j
 @Value
 public class ApplicationLogFileNames {
 
@@ -22,65 +24,66 @@ public class ApplicationLogFileNames {
   private static final String ROLLOVER_PATTERN_KEY = "yb.logging.rollover_pattern";
   // logback.xml's default when no rollover pattern is set.
   private static final String DEFAULT_ROLLOVER_PATTERN = "yyyy-MM-dd";
+  // The date fields yba_utils.sh can convert to strptime, so that v1 and v2 read the same names.
+  private static final Pattern DATE_FIELD = Pattern.compile("yyyy|MM|dd|HH|mm|ss");
+  private static final Pattern SUPPORTED_ROLLOVER_PATTERN =
+      Pattern.compile("(?:yyyy|MM|dd|HH|mm|ss|[^A-Za-z'])+");
 
   String liveLogName;
-  // Matches the archive names, which sdfPattern then dates.
+  // Matches the archive names, which archiveSdfPattern then dates.
   String archiveRegex;
   String archiveSdfPattern;
 
   /**
    * Reads the names from the global runtime config. The support bundle regex and SDF keys predate
-   * the prefix and rollover pattern settings; each still wins when it has been set explicitly.
+   * the prefix and rollover pattern settings, so each still wins when overridden, in a config file
+   * or through the runtime config API. They are also used for a rollover pattern with other fields.
    */
   public static ApplicationLogFileNames fromConfig(Config globalConf) {
     String prefix = StringUtils.defaultString(globalConf.getString(FILE_NAME_PREFIX_KEY));
     String rolloverPattern =
         StringUtils.defaultIfBlank(
             globalConf.getString(ROLLOVER_PATTERN_KEY), DEFAULT_ROLLOVER_PATTERN);
+    String liveLogName = prefix + "application.log";
+    if (!SUPPORTED_ROLLOVER_PATTERN.matcher(rolloverPattern).matches()) {
+      log.warn(
+          "Rollover pattern '{}' uses date fields other than {}; matching archives with {}",
+          rolloverPattern,
+          DATE_FIELD.pattern(),
+          REGEX_PATTERN_KEY);
+      return new ApplicationLogFileNames(
+          liveLogName,
+          globalConf.getString(REGEX_PATTERN_KEY),
+          globalConf.getString(SDF_PATTERN_KEY));
+    }
     String archiveStem = prefix + "application-log-";
     String archiveRegex =
-        isOverridden(REGEX_PATTERN_KEY)
+        isOverridden(globalConf, REGEX_PATTERN_KEY)
             ? globalConf.getString(REGEX_PATTERN_KEY)
             : escapeRegex(archiveStem) + dateRegex(rolloverPattern) + "(\\.\\d+)?(\\.gz)?";
     String archiveSdfPattern =
-        isOverridden(SDF_PATTERN_KEY)
+        isOverridden(globalConf, SDF_PATTERN_KEY)
             ? globalConf.getString(SDF_PATTERN_KEY)
             : "'" + archiveStem.replace("'", "''") + "'" + rolloverPattern;
-    return new ApplicationLogFileNames(prefix + "application.log", archiveRegex, archiveSdfPattern);
+    return new ApplicationLogFileNames(liveLogName, archiveRegex, archiveSdfPattern);
   }
 
-  private static boolean isOverridden(String key) {
-    return RuntimeConfigEntry.maybeGet(ScopedRuntimeConfig.GLOBAL_SCOPE_UUID, key).isPresent();
+  // A value from anywhere but reference.conf: a config file or a runtime config entry.
+  private static boolean isOverridden(Config globalConf, String key) {
+    return globalConf.hasPath(key)
+        && !"reference.conf".equals(globalConf.getValue(key).origin().resource());
   }
 
-  /**
-   * A regex for the dates a SimpleDateFormat pattern writes, with each run of pattern letters taken
-   * as digits. Text fields such as MMM are not matched.
-   */
-  private static String dateRegex(String sdfPattern) {
+  private static String dateRegex(String rolloverPattern) {
     StringBuilder regex = new StringBuilder();
-    int i = 0;
-    while (i < sdfPattern.length()) {
-      char c = sdfPattern.charAt(i);
-      if (c == '\'') {
-        int end = sdfPattern.indexOf('\'', i + 1);
-        if (end < 0) {
-          end = sdfPattern.length();
-        }
-        // Quoted text is literal, and an empty pair stands for a quote.
-        regex.append(escapeRegex(end == i + 1 ? "'" : sdfPattern.substring(i + 1, end)));
-        i = end + 1;
-      } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-        while (i < sdfPattern.length() && Character.isLetter(sdfPattern.charAt(i))) {
-          i++;
-        }
-        regex.append("\\d+");
-      } else {
-        regex.append(escapeRegex(String.valueOf(c)));
-        i++;
-      }
+    Matcher field = DATE_FIELD.matcher(rolloverPattern);
+    int end = 0;
+    while (field.find()) {
+      regex.append(escapeRegex(rolloverPattern.substring(end, field.start())));
+      regex.append(field.group().length() == 4 ? "\\d{4}" : "\\d{2}");
+      end = field.end();
     }
-    return regex.toString();
+    return regex.append(escapeRegex(rolloverPattern.substring(end))).toString();
   }
 
   // Backslash escapes rather than Pattern.quote, because yba_utils.sh matches with Python's re,

@@ -9,25 +9,35 @@ import static org.junit.Assert.assertTrue;
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
 import com.yugabyte.yw.common.FakeDBApplication;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import java.text.SimpleDateFormat;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
+import org.junit.Before;
 import org.junit.Test;
 
 public class ApplicationLogFileNamesTest extends FakeDBApplication {
 
-  private static final String OVERRIDE_REGEX = "custom-log-\\d{8}(\\.gz)?";
-  private static final String OVERRIDE_SDF = "'custom-log-'yyyyMMdd";
+  private static final String DEFAULT_REGEX =
+      "application-log-\\d{4}-\\d{2}-\\d{2}(\\.\\d+)?(\\.gz)?";
+  private static final String DEFAULT_SDF = "'application-log-'yyyy-MM-dd";
 
-  private static Config conf(String prefix, String rolloverPattern) {
-    Map<String, String> values = new HashMap<>();
-    values.put("yb.logging.fileNamePrefix", prefix);
-    values.put("yb.logging.rollover_pattern", rolloverPattern);
-    values.put(ApplicationLogFileNames.REGEX_PATTERN_KEY, OVERRIDE_REGEX);
-    values.put(ApplicationLogFileNames.SDF_PATTERN_KEY, OVERRIDE_SDF);
-    return ConfigFactory.parseMap(values);
+  private SettableRuntimeConfigFactory configFactory;
+
+  @Before
+  public void setUp() {
+    configFactory = app.injector().instanceOf(SettableRuntimeConfigFactory.class);
+  }
+
+  // The application's config, so the support bundle keys keep their reference.conf origin.
+  private Config conf(String prefix, String rolloverPattern) {
+    return ConfigFactory.parseMap(
+            Map.of(
+                "yb.logging.fileNamePrefix",
+                prefix,
+                "yb.logging.rollover_pattern",
+                rolloverPattern))
+        .withFallback(configFactory.staticApplicationConf());
   }
 
   private static boolean matches(ApplicationLogFileNames names, String fileName) {
@@ -45,6 +55,7 @@ public class ApplicationLogFileNamesTest extends FakeDBApplication {
     ApplicationLogFileNames names = ApplicationLogFileNames.fromConfig(conf("", "yyyy-MM-dd"));
 
     assertEquals("application.log", names.getLiveLogName());
+    assertEquals("'application-log-'yyyy-MM-dd", names.getArchiveSdfPattern());
     assertTrue(matches(names, "application-log-2026-08-19.gz"));
     assertTrue(matches(names, "application-log-2026-08-19.3.gz"));
     assertTrue(matches(names, "application-log-2026-08-19.3"));
@@ -57,12 +68,14 @@ public class ApplicationLogFileNamesTest extends FakeDBApplication {
   @Test
   public void testPrefixedNames() throws Exception {
     ApplicationLogFileNames names =
-        ApplicationLogFileNames.fromConfig(conf("yb-platform-", "yyyy-MM-dd"));
+        ApplicationLogFileNames.fromConfig(conf("yb.platform-", "yyyy-MM-dd"));
 
-    assertEquals("yb-platform-application.log", names.getLiveLogName());
-    assertTrue(matches(names, "yb-platform-application-log-2026-08-19.0.gz"));
+    assertEquals("yb.platform-application.log", names.getLiveLogName());
+    assertTrue(matches(names, "yb.platform-application-log-2026-08-19.0.gz"));
+    // The prefix is literal text, not a regex.
+    assertFalse(matches(names, "ybXplatform-application-log-2026-08-19.0.gz"));
     assertFalse(matches(names, "application-log-2026-08-19.0.gz"));
-    assertEquals("2026-08-19 00", formatDate(names, "yb-platform-application-log-2026-08-19.0.gz"));
+    assertEquals("2026-08-19 00", formatDate(names, "yb.platform-application-log-2026-08-19.0.gz"));
   }
 
   @Test
@@ -75,32 +88,52 @@ public class ApplicationLogFileNamesTest extends FakeDBApplication {
   }
 
   @Test
-  public void testPrefixIsTakenLiterally() throws Exception {
-    // Regex and date pattern metacharacters in a prefix must not change what is matched.
-    String prefix = "a.b+'c'%-";
-    ApplicationLogFileNames names = ApplicationLogFileNames.fromConfig(conf(prefix, "yyyy-MM-dd"));
+  public void testUnsupportedRolloverPatternUsesTheSupportBundleKeys() {
+    // yba_utils.sh can't convert "yy", so neither v1 nor v2 builds names from it.
+    ApplicationLogFileNames names =
+        ApplicationLogFileNames.fromConfig(conf("yb-platform-", "yy-MM-dd"));
 
-    String archive = prefix + "application-log-2026-08-19.0.gz";
-    assertTrue(matches(names, archive));
-    assertFalse(matches(names, "aXb+'c'%-application-log-2026-08-19.0.gz"));
-    assertEquals("2026-08-19 00", formatDate(names, archive));
+    assertEquals("yb-platform-application.log", names.getLiveLogName());
+    assertEquals(DEFAULT_REGEX, names.getArchiveRegex());
+    assertEquals(DEFAULT_SDF, names.getArchiveSdfPattern());
   }
 
   @Test
-  public void testExplicitOverridesWin() {
-    RuntimeConfigEntry.upsertGlobal(ApplicationLogFileNames.REGEX_PATTERN_KEY, OVERRIDE_REGEX);
+  public void testGlobalRuntimeConfigDefaultsBuildTheNames() {
+    // The support bundle code passes globalRuntimeConf(); untouched, it builds the names.
     ApplicationLogFileNames names =
-        ApplicationLogFileNames.fromConfig(conf("yb-platform-", "yyyy-MM-dd"));
+        ApplicationLogFileNames.fromConfig(configFactory.globalRuntimeConf());
 
-    assertEquals(OVERRIDE_REGEX, names.getArchiveRegex());
-    // Each key is independent, and the live log name always follows the prefix.
-    assertEquals("'yb-platform-application-log-'yyyy-MM-dd", names.getArchiveSdfPattern());
-    assertEquals("yb-platform-application.log", names.getLiveLogName());
-
-    RuntimeConfigEntry.upsertGlobal(ApplicationLogFileNames.SDF_PATTERN_KEY, OVERRIDE_SDF);
+    assertEquals("application.log", names.getLiveLogName());
     assertEquals(
-        OVERRIDE_SDF,
-        ApplicationLogFileNames.fromConfig(conf("yb-platform-", "yyyy-MM-dd"))
-            .getArchiveSdfPattern());
+        "application\\-log\\-\\d{4}\\-\\d{2}\\-\\d{2}(\\.\\d+)?(\\.gz)?", names.getArchiveRegex());
+  }
+
+  @Test
+  public void testRuntimeConfigOverrideWins() {
+    String overrideRegex = "custom-log-\\d{8}(\\.gz)?";
+    configFactory
+        .globalRuntimeConf()
+        .setValue(ApplicationLogFileNames.REGEX_PATTERN_KEY, overrideRegex);
+
+    ApplicationLogFileNames names =
+        ApplicationLogFileNames.fromConfig(configFactory.globalRuntimeConf());
+
+    assertEquals(overrideRegex, names.getArchiveRegex());
+    assertEquals("application.log", names.getLiveLogName());
+  }
+
+  @Test
+  public void testConfigFileOverrideWins() {
+    // As set in application.conf or by the installer, before the keys became runtime config.
+    Config conf =
+        ConfigFactory.parseString(
+                ApplicationLogFileNames.SDF_PATTERN_KEY + " = \"'custom-log-'yyyyMMdd\"")
+            .withFallback(conf("yb-platform-", "yyyy-MM-dd"));
+
+    ApplicationLogFileNames names = ApplicationLogFileNames.fromConfig(conf);
+
+    assertEquals("'custom-log-'yyyyMMdd", names.getArchiveSdfPattern());
+    assertTrue(matches(names, "yb-platform-application-log-2026-08-19.0.gz"));
   }
 }

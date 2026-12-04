@@ -208,21 +208,11 @@ def java_simple_date_format_to_strptime(pattern: str) -> str:
     i = 0
     while i < len(pattern):
         if pattern[i] == "'":
-            # Quoted text, such as a log file name prefix, where '' stands for a quote.
-            literal = []
-            i += 1
-            while True:
-                end = pattern.find("'", i)
-                if end == -1:
-                    raise ValueError(f"invalid sdf pattern {pattern!r}")
-                literal.append(pattern[i:end])
-                i = end + 1
-                if not pattern.startswith("'", i):
-                    break
-                literal.append("'")
-                i += 1
-            # An empty pair outside quotes is a quote too.
-            result.append("".join(literal).replace("%", "%%") or "'")
+            end = pattern.find("'", i + 1)
+            if end == -1:
+                raise ValueError(f"invalid sdf pattern {pattern!r}")
+            result.append(pattern[i + 1 : end])
+            i = end + 1
             continue
         matched = False
         for token in ("yyyy", "MM", "dd", "HH", "mm", "ss"):
@@ -232,7 +222,7 @@ def java_simple_date_format_to_strptime(pattern: str) -> str:
                 matched = True
                 break
         if not matched:
-            result.append(pattern[i].replace("%", "%%"))
+            result.append(pattern[i])
             i += 1
     return "".join(result)
 
