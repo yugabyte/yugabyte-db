@@ -205,15 +205,16 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       return !Objects.equals(curType, newIntent.getBaseInstanceType(providerUuid))
           && Arrays.asList("dev", "xsmall").contains(curType);
     }
-    // Read replicas carry no master spec.
-    if (curIntent.masterK8SNodeResourceSpec == null
-        || newIntent.masterK8SNodeResourceSpec == null) {
-      return false;
-    }
-    return !curIntent.masterK8SNodeResourceSpec.memoryGib.equals(
-            newIntent.masterK8SNodeResourceSpec.memoryGib)
-        || !curIntent.masterK8SNodeResourceSpec.cpuCoreCount.equals(
-            newIntent.masterK8SNodeResourceSpec.cpuCoreCount);
+    // KubernetesCommandExecutor treats null as new K8SNodeResourceSpec(), so compare effective
+    // values.
+    UserIntent.K8SNodeResourceSpec curSpec =
+        Optional.ofNullable(curIntent.getMasterK8SNodeResourceSpec(providerUuid))
+            .orElse(new UserIntent.K8SNodeResourceSpec());
+    UserIntent.K8SNodeResourceSpec newSpec =
+        Optional.ofNullable(newIntent.getMasterK8SNodeResourceSpec(providerUuid))
+            .orElse(new UserIntent.K8SNodeResourceSpec());
+    return !Objects.equals(curSpec.memoryGib, newSpec.memoryGib)
+        || !Objects.equals(curSpec.cpuCoreCount, newSpec.cpuCoreCount);
   }
 
   /**

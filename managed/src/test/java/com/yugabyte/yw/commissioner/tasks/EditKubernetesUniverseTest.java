@@ -2287,6 +2287,25 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
         .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
   }
 
+  // A null master spec means the default resources, so setting one is a master resource change.
+  @Test
+  public void testMasterResourceEditFromNullSpecFailsKmsCheck() {
+    resourceEditWithKmsDown(FULL_MOVE_VERSION);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.masterK8SNodeResourceSpec =
+                    null);
+    UniverseDefinitionTaskParams.UserIntent newIntent = currentIntent();
+    newIntent.masterK8SNodeResourceSpec = new K8SNodeResourceSpec();
+    newIntent.masterK8SNodeResourceSpec.cpuCoreCount += 1;
+    TaskInfo taskInfo = submitEdit(newIntent, currentPlacement(), null);
+    assertKmsCheckFailed(taskInfo);
+    verify(mockKubernetesManager, never())
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+  }
+
   // A tserver-only resource change leaves the masters running, so it needs no KMS.
   @Test
   public void testTserverResourceEditSkipsKmsCheck() {
