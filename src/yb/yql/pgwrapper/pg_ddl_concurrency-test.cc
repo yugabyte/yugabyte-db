@@ -183,6 +183,30 @@ TEST_F(PgDDLConcurrencyWithObjectLockingTest, TableDrop) {
   thread_holder.Stop();
 }
 
+// The same scenario as TableDrop, but conn2 catches up through the full cache flush in
+// YbMaybeRefreshCache instead of an incremental refresh: with yb_max_num_invalidation_messages = 0,
+// conn1's DROP stores no invalidation messages for its catalog version. The flush must count as a
+// catalog cache refresh for RangeVarGetRelidExtended to repeat the name lookup that waited on the
+// lock.
+TEST_F(PgDDLConcurrencyWithObjectLockingTest, TableDropFullRefresh) {
+  TestThreadHolder thread_holder;
+  auto conn1 = CHECK_RESULT(Connect());
+  ASSERT_OK(conn1.Execute("CREATE TABLE sample (i INT)"));
+  ASSERT_OK(conn1.Execute("SET yb_max_num_invalidation_messages = 0"));
+  ASSERT_OK(conn1.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+  ASSERT_OK(conn1.Execute("DROP TABLE sample"));
+  thread_holder.AddThreadFunctor(
+      [this] {
+    auto conn2 = CHECK_RESULT(Connect());
+    ASSERT_OK(conn2.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+    ASSERT_NOK_STR_CONTAINS(conn2.Execute("DROP TABLE sample"), "table \"sample\" does not exist");
+  });
+  // With object locking, this sleep will block the DROP statement on conn2 for 5 seconds.
+  SleepFor(5s);
+  ASSERT_OK(conn1.Execute("COMMIT"));
+  thread_holder.Stop();
+}
+
 // https://github.com/yugabyte/yugabyte-db/issues/28563
 TEST_F(PgDDLConcurrencyWithObjectLockingTest, TableDropCascade) {
   TestThreadHolder thread_holder;
