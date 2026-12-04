@@ -239,8 +239,11 @@ class VectorIndexChecker {
       return Status::OK();
     }
     buckets_[BucketIndex(entry.vector_id)].live_vectors_sum += ToInt(entry.vector_id);
-    if (row_value.data != entry.vector) {
-      Add(VectorIndexInconsistencyKind::VECTOR_MISMATCH, entry.vector_id, ybctid, ybctid, "");
+    // A row vector that fails to decode is a mismatch of that row, not a failure of the check.
+    auto matches = vector_index_.VectorMatches(row_value.data, entry.vector);
+    if (!matches.ok() || !*matches) {
+      Add(VectorIndexInconsistencyKind::VECTOR_MISMATCH, entry.vector_id, ybctid, ybctid,
+          matches.ok() ? std::string() : matches.status().ToString());
     }
     return Status::OK();
   }

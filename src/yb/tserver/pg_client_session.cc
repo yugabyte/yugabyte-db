@@ -184,6 +184,10 @@ DEFINE_test_flag(bool, pause_perform_with_paging_state, false,
     "Pause Perform requests that contain a read operation with a "
     "paging state, until the flag is reset.");
 
+DEFINE_test_flag(bool, pause_perform_with_packed_rows, false,
+    "Pause Perform requests that contain a write operation with packed rows, until the flag is "
+    "reset.");
+
 DEFINE_test_flag(bool, pause_session_lock_after_release, false,
     "Pause after releasing session object lock.");
 
@@ -294,7 +298,9 @@ Status TryAppendTxnConflictOpIndex(
         const auto ops_end = ops.end();
         const auto op_it = std::find_if(
             ops.begin(), ops_end,
-            [failed_op = &error->failed_op()](const auto& op) {return op.op.get() == failed_op; });
+            [failed_op = error->failed_op().SplitOrigin()](const auto& op) {
+              return op.op.get() == failed_op;
+            });
 
         if (PREDICT_FALSE(op_it == ops_end)) {
           LOG(DFATAL) << "Unknown operation failed with conflict";
@@ -337,6 +343,19 @@ void MaybePauseReadWithPagingStateForTesting(const PgPerformRequestMsg& req) {
     }
     if (read->has_paging_state()) {
       TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_paging_state);
+      return;
+    }
+  }
+}
+
+void MaybePauseWriteWithPackedRowsForTesting(const PgPerformRequestMsg& req) {
+  if (PREDICT_TRUE(!ANNOTATE_UNPROTECTED_READ(FLAGS_TEST_pause_perform_with_packed_rows))) {
+    return;
+  }
+
+  for (const auto& op : req.ops()) {
+    if (op.has_write() && !op.write().packed_rows().empty()) {
+      TEST_PAUSE_IF_FLAG(TEST_pause_perform_with_packed_rows);
       return;
     }
   }
@@ -678,7 +697,9 @@ class VectorIndexQuery {
       // may find rows the earlier one missed, so a skipped row may be returned again. Keep only
       // the rows farther than all fetched before. Rows the re-run newly finds within that distance
       // are lost, as approximate search allows, and so are ties past
-      // vector_index_max_extra_tied_results.
+      // vector_index_max_extra_tied_results. A compaction that moves a cosine vector between
+      // chunks with and without VectorLSMChunkPB::vectors_normalized can change its distance in
+      // the last bits, so a row at the page boundary may be returned twice.
       const auto skip_distances_up_to = partition_state.max_fetched_distance;
       const auto dropped_before = partition_state.number_of_vectors_dropped;
       size_t sidecar_offset = 8;
@@ -981,19 +1002,21 @@ struct QueryData<PerformQueryTraits> final : public QueryDataBase<PerformQueryTr
       }
       // In case of write operations, increase mutation counters for non-index relations.
       if (!op.op->read_only() && !op.op->table()->IsIndex() && pg_node_level_mutation_counter) {
-        const auto& table_id = down_cast<const client::YBPgsqlWriteOp&>(*op.op).table()->id();
+        const auto& write_op = down_cast<const client::YBPgsqlWriteOp&>(*op.op);
+        const auto& table_id = write_op.table()->id();
+        const auto num_rows = write_op.NumRows();
 
         VLOG_WITH_PREFIX(4)
             << "Increasing "
             << (transaction ? "transaction's mutation counters" : "pg_node_level_mutation_counter")
-            << " by 1 for table_id: " << table_id;
+            << " by " << num_rows << " for table_id: " << table_id;
 
         // If there is no distributed transaction, it means we can directly update the TServer
         // level aggregate. Otherwise increase the transaction level aggregate.
         if (!transaction) {
-          pg_node_level_mutation_counter->Increase(table_id, 1);
+          pg_node_level_mutation_counter->Increase(table_id, num_rows);
         } else {
-          transaction->IncreaseMutationCounts(subtxn_id, table_id, 1);
+          transaction->IncreaseMutationCounts(subtxn_id, table_id, num_rows);
         }
       }
       if (op.op->response().is_backfill_batch_done() &&
@@ -2120,6 +2143,9 @@ class PgClientSession::Impl {
       alterer->part_of_transaction(txn);
     }
     alterer->part_of_sub_transaction(req.options().active_sub_transaction_id());
+    if (req.innermost_savepoint_sub_transaction_id()) {
+      alterer->innermost_savepoint_sub_transaction(req.innermost_savepoint_sub_transaction_id());
+    }
     if (req.increment_schema_version()) {
       alterer->set_increment_schema_version();
     }
@@ -3945,6 +3971,7 @@ class PgClientSession::Impl {
     RETURN_NOT_OK(ValidateRequestForXCluster(options, data));
 
     MaybePauseReadWithPagingStateForTesting(data->req);
+    MaybePauseWriteWithPackedRowsForTesting(data->req);
 
     const auto database_oid = EnsureSessionDatabase(options);
     // Only the session's own exchange thread may be moved into the database's cgroup, never an RPC

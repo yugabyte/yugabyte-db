@@ -42,27 +42,26 @@ CROSS JOIN yb_pg_stat_get_backend_catalog_version(beid) AS be_catalog_version
 WHERE be_catalog_version IS NOT NULL;
 
 -- Test pg_stat_get_backend_dbid for backends with yugabyte database.  With
--- Connection Manager, this also includes its control connection.
-SELECT beid,
-       backend_type,
+-- Connection Manager, this also includes its control connection.  beid
+-- depends on backend slot assignment order, so do not output it.
+SELECT backend_type,
        d.datname AS database_name
 FROM pg_stat_get_backend_idset() AS beid
 JOIN pg_database d ON pg_stat_get_backend_dbid(beid) = d.oid
 JOIN pg_stat_activity s ON pg_stat_get_backend_pid(beid) = s.pid
 WHERE d.datname = current_database()
-ORDER BY beid;
+ORDER BY backend_type;
 
 -- Test pg_stat_get_backend_dbid for backends with postgres database after
 -- switching current connection to postgres database.
 \c postgres
-SELECT beid,
-       backend_type,
+SELECT backend_type,
        d.datname AS database_name
 FROM pg_stat_get_backend_idset() AS beid
 JOIN pg_database d ON pg_stat_get_backend_dbid(beid) = d.oid
 JOIN pg_stat_activity s ON pg_stat_get_backend_pid(beid) = s.pid
 WHERE d.datname = current_database()
-ORDER BY beid;
+ORDER BY backend_type;
 
 
 -- Test yb_pg_stat_get_backend_catalog_version follows yb_catalog_version
