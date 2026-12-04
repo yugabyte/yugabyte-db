@@ -336,8 +336,11 @@ static void yb_update_conn_limit(od_router_t *router, char kind,
 	yb_conn_limit_entry_t *entry =
 		yb_conn_limit_entry_find_locked(router, kind, value->oid);
 	if (entry != NULL) {
-		entry->connlimit = value->connlimit;
-		entry->superuser = value->superuser;
+		/* YB: od_router_attach reads these without the lock */
+		__atomic_store_n(&entry->connlimit, value->connlimit,
+				 __ATOMIC_SEQ_CST);
+		__atomic_store_n(&entry->superuser, value->superuser,
+				 __ATOMIC_SEQ_CST);
 	}
 	pthread_mutex_unlock(&router->yb_conn_limit_lock);
 }

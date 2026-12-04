@@ -887,50 +887,121 @@ bool od_should_not_spun_connection_yet(int connections_in_pool, int pool_size,
 #define MAX_BUZYLOOP_RETRY 10
 
 /*
- * Count the number of active routes i.e. routes with at least one in_use or
- * pending client.
- *
+ * YB: A role's or database's connection limit as it applies to the route's
+ * backends, or -1. Superusers are exempt from both in Postgres. Limit 0 is
+ * left to Postgres so the refused spawn fails the client at once, and
+ * pool_timeout 0 keeps today's refuse-then-fail path.
+ */
+typedef struct {
+	int role;
+	int db;
+} yb_route_conn_limits_t;
+
+static inline bool yb_route_is_superuser(od_route_t *route)
+{
+	yb_conn_limit_entry_t *role = route->yb_role_conn_limit;
+	return role != NULL &&
+	       __atomic_load_n(&role->superuser, __ATOMIC_SEQ_CST);
+}
+
+static inline int yb_conn_limit_load(yb_conn_limit_entry_t *entry)
+{
+	int limit;
+
+	if (entry == NULL)
+		return -1;
+	limit = __atomic_load_n(&entry->connlimit, __ATOMIC_SEQ_CST);
+	return limit > 0 ? limit : -1;
+}
+
+static bool yb_route_conn_limits(od_route_t *route,
+				 yb_route_conn_limits_t *limits)
+{
+	limits->role = -1;
+	limits->db = -1;
+	if (route->rule->pool->timeout == 0 || route->id.logical_rep ||
+	    yb_route_is_superuser(route))
+		return false;
+	limits->role = yb_conn_limit_load(route->yb_role_conn_limit);
+	limits->db = yb_conn_limit_load(route->yb_db_conn_limit);
+	return limits->role > 0 || limits->db > 0;
+}
+
+/*
+ * YB: Active routes (at least one server or client) overall and among the
+ * routes bound by the current route's database and role limits, and the
+ * backends held under those limits. Backends count wherever Postgres counts
+ * them (superuser and replication routes too); only routes the limit binds
+ * count as active, since only they get a share of it.
+ */
+typedef struct {
+	uint32_t all_active;
+	uint32_t db_active;
+	uint32_t role_active;
+	int db_in_use;
+	int role_in_use;
+} yb_route_usage_t;
+
+/*
  * IMPORTANT: The caller must not hold any locks on any of the routes.
  */
-static uint32_t yb_count_all_active_routes(od_router_t *router, od_route_t *current_route) {
+static void yb_count_route_usage(od_router_t *router,
+				 od_route_t *current_route,
+				 yb_route_usage_t *usage)
+{
+	memset(usage, 0, sizeof(*usage));
 	od_router_lock(router);
 
 	od_route_pool_t *pool = &router->route_pool;
 	od_list_t *i;
-	uint32_t active_routes = 0;
 	od_list_foreach(&pool->list, i)
 	{
 		od_route_t *route;
 		route = od_container_of(i, od_route_t, link);
 
-		if (yb_is_route_invalid(route) ||
-			(route->id.logical_rep))
-			continue;
-
-		/*
-		 * The current route must be counted as an active route since we have an
-		 * active request on it.
-		 */
-		if (od_route_id_compare(&route->id, &current_route->id)) {
-			active_routes++;
-			continue;
-		}
+		bool same_db = route->id.yb_db_oid == current_route->id.yb_db_oid;
+		bool same_role =
+			route->id.yb_user_oid == current_route->id.yb_user_oid;
+		bool is_current =
+			od_route_id_compare(&route->id, &current_route->id);
 
 		od_route_lock(route);
-		active_routes +=
-			(od_server_pool_total(&route->server_pool) +
-				 od_client_pool_total(&route->client_pool) >
-			 0) ? 1 : 0;
+		int servers = od_server_pool_total(&route->server_pool);
+		/*
+		 * The current route counts as active since we have an active
+		 * request on it.
+		 */
+		bool active = is_current ||
+			      servers + od_client_pool_total(
+						&route->client_pool) > 0;
 		od_route_unlock(route);
+
+		if (same_db)
+			usage->db_in_use += servers;
+		if (same_role)
+			usage->role_in_use += servers;
+
+		/* The current route always counts: callers divide by these */
+		if (!is_current && (!active || yb_is_route_invalid(route) ||
+				    route->id.logical_rep))
+			continue;
+		usage->all_active++;
+		if (yb_route_is_superuser(route))
+			continue;
+		if (same_db)
+			usage->db_active++;
+		if (same_role)
+			usage->role_active++;
 	}
 
 	od_router_unlock(router);
-	return active_routes;
 }
 
 /*
  * Return an idle server to close from a route different from the current route.
- * The route must be exceeding the per_route_quota.
+ * The route must be exceeding donor_quota. With a filter OID >= 0, only routes
+ * bound by the current route's full database (db_oid) or role (user_oid)
+ * limit qualify, since only their backends free a slot under it.
  * Returns NULL if no such route is found.
  *
  * IMPORTANT: Must not hold a lock on any of the route before calling this
@@ -941,8 +1012,10 @@ static uint32_t yb_count_all_active_routes(od_router_t *router, od_route_t *curr
  */
 static od_server_t *yb_get_idle_server_to_close(od_router_t *router,
 					 od_route_t *current_route,
-					 uint32_t per_route_quota,
-					 uint32_t recipient_pool_size)
+					 uint32_t donor_quota,
+					 uint32_t recipient_quota,
+					 uint32_t recipient_pool_size,
+					 int db_oid, int user_oid)
 {
 	od_server_t *idle_server = NULL;
 	od_instance_t *instance = router->global->instance;
@@ -959,10 +1032,16 @@ static od_server_t *yb_get_idle_server_to_close(od_router_t *router,
 		    yb_is_route_invalid(route))
 			continue;
 
+		if ((db_oid >= 0 || user_oid >= 0) &&
+		    (route->id.logical_rep || yb_route_is_superuser(route) ||
+		     (db_oid >= 0 && route->id.yb_db_oid != db_oid) ||
+		     (user_oid >= 0 && route->id.yb_user_oid != user_oid)))
+			continue;
+
 		od_route_lock(route);
 		uint32_t route_yb_in_use =
 			od_server_pool_total(&route->server_pool);
-		if (route_yb_in_use > per_route_quota) {
+		if (route_yb_in_use > donor_quota) {
 			/*
 			 * YB: When the recipient route is at or over quota, only evict
 			 * from a donor route that has at least two more connections than
@@ -970,7 +1049,7 @@ static od_server_t *yb_get_idle_server_to_close(od_router_t *router,
 			 * overshoot the donor.
 			 */
 			bool donor_is_up_by_two = route_yb_in_use > recipient_pool_size + 1;
-			bool recipient_is_under_quota = recipient_pool_size < per_route_quota;
+			bool recipient_is_under_quota = recipient_pool_size < recipient_quota;
 			if (recipient_is_under_quota || donor_is_up_by_two) {
 				idle_server = od_pg_server_pool_next(
 					&route->server_pool, OD_SERVER_IDLE);
@@ -1218,6 +1297,11 @@ od_router_status_t od_router_attach(od_router_t *router,
 						       ->server_max_routing;
 
 			bool yb_is_slot_available = false;
+			yb_route_conn_limits_t yb_limits = { -1, -1 };
+			yb_route_usage_t yb_usage;
+			bool yb_usage_counted = false;
+			bool yb_db_full = false;
+			bool yb_role_full = false;
 
 			// For replication connection, PG has a different pool from ysql connections.
 			// Replication connections are not detached after txn is committed similar to sticky
@@ -1227,10 +1311,32 @@ od_router_status_t od_router_attach(od_router_t *router,
 			if (route->id.logical_rep) {
 				yb_is_slot_available = true;
 			} else if (instance->config.yb_enable_multi_route_pool) {
+				/*
+				 * YB: Don't start a backend that the role's or
+				 * database's connection limit would refuse. The
+				 * counts are a snapshot: a spawn that races past
+				 * them is refused by Postgres and waits as before.
+				 */
+				if (yb_route_conn_limits(route, &yb_limits)) {
+					od_route_unlock(route);
+					yb_count_route_usage(router, route,
+							     &yb_usage);
+					od_route_lock(route);
+					yb_usage_counted = true;
+					yb_db_full = yb_limits.db > 0 &&
+						     yb_usage.db_in_use >=
+							     yb_limits.db;
+					yb_role_full = yb_limits.role > 0 &&
+						       yb_usage.role_in_use >=
+							       yb_limits.role;
+				}
 				/* YB: Atomically claim a backend slot for the multi-route pool limit */
-				yb_is_slot_available =
-					yb_try_claim_backend_slot(router);
-				yb_slot_claimed = yb_is_slot_available;
+				if (!yb_db_full && !yb_role_full) {
+					yb_is_slot_available =
+						yb_try_claim_backend_slot(
+							router);
+					yb_slot_claimed = yb_is_slot_available;
+				}
 			} else {
 				yb_is_slot_available = pool_size == 0 ||
 					connections_in_pool < pool_size;
@@ -1263,26 +1369,65 @@ od_router_status_t od_router_attach(od_router_t *router,
 					break;
 				}
 			} else if (instance->config.yb_enable_multi_route_pool) {
-				// We have reached ysql_max_connections limit. We need to close
-				// a physical connection before we can start a new one.
-				// Find a route which has more entries than per_route_quota and
-				// get a machine from it if possible. If found, we close that
-				// machine, otherwise, we add ourselves to the pending count
-				// and wait.
+				// We have reached ysql_max_connections limit, or the role's or
+				// database's connection limit. We need to close a physical
+				// connection before we can start a new one. Find a route
+				// bound by the full limit which has more entries than its
+				// share and get a machine from it if possible. If found, we
+				// close that machine, otherwise, we add ourselves to the
+				// pending count and wait.
 
 				// We need to unlock the route before we can call
-				// yb_count_all_active_routes and yb_get_idle_server_to_close
+				// yb_count_route_usage and yb_get_idle_server_to_close
 				// functions.
 				od_route_unlock(route);
-				uint32_t num_active_routes =
-					yb_count_all_active_routes(router, route);
-				uint32_t per_route_quota =
+				if (!yb_usage_counted)
+					yb_count_route_usage(router, route,
+							     &yb_usage);
+
+				/*
+				 * YB: A route's share is the smallest of its
+				 * shares of each limit binding it. The donor is
+				 * judged by its share of the full limit.
+				 */
+				uint32_t global_quota =
 					(uint32_t)instance->config.yb_ysql_max_connections /
-						num_active_routes;
-				od_server_t *idle_server =
-					yb_get_idle_server_to_close(
-						router, route, per_route_quota,
-						connections_in_pool);
+					yb_usage.all_active;
+				uint32_t share = global_quota;
+				uint32_t donor_quota = global_quota;
+				if (yb_limits.db > 0) {
+					uint32_t q = (uint32_t)yb_limits.db /
+						     yb_usage.db_active;
+					if (q < share)
+						share = q;
+					if (yb_db_full)
+						donor_quota = q;
+				}
+				if (yb_limits.role > 0) {
+					uint32_t q = (uint32_t)yb_limits.role /
+						     yb_usage.role_active;
+					if (q < share)
+						share = q;
+					if (yb_role_full)
+						donor_quota = q;
+				}
+
+				/*
+				 * YB: With both the role and database limits
+				 * full, only a route of this role in this
+				 * database, i.e. this one, frees a slot under
+				 * both, so wait. Closing a backend for one limit
+				 * at a time was rejected: its route re-spawns
+				 * into the freed slot before this one retries.
+				 */
+				od_server_t *idle_server = NULL;
+				if (!yb_db_full || !yb_role_full)
+					idle_server = yb_get_idle_server_to_close(
+						router, route, donor_quota, share,
+						connections_in_pool,
+						yb_db_full ? route->id.yb_db_oid : -1,
+						yb_role_full ? route->id.yb_user_oid :
+							       -1);
 				if (idle_server) {
 					// Close the server and make space for ourselves.
 					od_route_t *idle_route = idle_server->route;
