@@ -13,6 +13,8 @@
 
 #include <future>
 
+#include <gmock/gmock.h>
+
 #include "yb/client/session.h"
 #include "yb/client/transaction.h"
 #include "yb/client/transaction_manager.h"
@@ -21,11 +23,13 @@
 
 #include "yb/common/common_net.pb.h"
 #include "yb/common/transaction.h"
+#include "yb/common/transaction-test-util.h"
 
 #include "yb/docdb/docdb.h"
 
 #include "yb/integration-tests/mini_cluster.h"
 
+#include "yb/tablet/cleanup_aborts_task.h"
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -51,6 +55,7 @@ using namespace std::literals;
 DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_consider_all_local_transaction_tables_local);
 DECLARE_bool(TEST_disable_flush_on_shutdown);
+DECLARE_bool(TEST_disable_proactive_txn_cleanup_on_abort);
 DECLARE_bool(TEST_pause_sending_txn_status_requests);
 DECLARE_bool(TEST_simulate_failing_heartbeats_to_old_status_tablet);
 DECLARE_bool(auto_promote_nonlocal_transactions_to_global);
@@ -351,9 +356,140 @@ TEST_F(TransactionPromotionTest, RollbackWithHeartbeatInFlight) {
       << "transaction destroyed with a rollback heartbeat rpc still registered";
 }
 
+namespace {
+
+// Record cleanup decisions without allowing this component test to delete any intents.
+class MockIntentApplier final : public tablet::TransactionIntentApplier {
+ public:
+  MOCK_METHOD(Status, WriteTransactionMetadataUpdate,
+              (OpId, HybridTime, Slice, const LWTransactionMetadataPB&), (override));
+  MOCK_METHOD(docdb::ApplyTransactionState, ApplyIntents,
+              (const tablet::TransactionApplyData&), (override));
+  MOCK_METHOD(Status, RemoveIntents,
+              (const tablet::RemoveIntentsData&, tablet::RemoveReason, const TransactionId&),
+              (override));
+  MOCK_METHOD(Status, RemoveIntents,
+              (const tablet::RemoveIntentsData&, tablet::RemoveReason, const TransactionIdSet&),
+              (override));
+  MOCK_METHOD(Status, WritePostApplyMetadata, (std::span<const PostApplyTransactionMetadata>),
+              (override));
+  MOCK_METHOD(Status, RemoveAdvisoryLocks, (const TransactionId&, rocksdb::DirectWriteHandler&),
+              (override));
+  MOCK_METHOD(Status, RemoveAdvisoryLock,
+              (const TransactionId&, const Slice&, const dockv::IntentTypeSet&,
+               rocksdb::DirectWriteHandler&), (override));
+  MOCK_METHOD(HybridTime, ApplierSafeTime, (HybridTime, CoarseTimePoint), (override));
+  MOCK_METHOD(void, MinRunningHybridTimeSatisfied, (), (override));
+};
+
+class CleanupStatusManager : public TransactionStatusManagerMock {
+ public:
+  const TransactionId moved = TransactionId::GenerateRandom();
+  const TransactionId aborted = TransactionId::GenerateRandom();
+  const TransactionId orphan = TransactionId::GenerateRandom();
+  const TransactionId committed = TransactionId::GenerateRandom();
+  const TransactionId lookup_error = TransactionId::GenerateRandom();
+  bool promotion_applied = false;
+  size_t status_tablet_lookups = 0;
+  TransactionIdSet checked_before_promotion;
+
+  void RequestStatusAt(const StatusRequest& request) override {
+    if (!promotion_applied) {
+      checked_before_promotion.insert(*request.id);
+    }
+    if (*request.id == orphan) {
+      request.callback(STATUS(NotFound, "No local transaction"));
+      return;
+    }
+    const bool pending = promotion_applied && *request.id == moved;
+    request.callback(TransactionStatusResult{
+        pending ? TransactionStatus::PENDING : TransactionStatus::ABORTED, request.read_ht, {},
+        pending ? "new" : "old"});
+  }
+
+  // The orphan is the only candidate this participant does not track.
+  std::optional<TransactionLocalState> LocalTxnData(const TransactionId& id) override {
+    if (id == orphan) {
+      return std::nullopt;
+    }
+    return TransactionLocalState{
+        .commit_ht = promotion_applied && id == committed ? HybridTime::kInitial
+                                                          : HybridTime::kInvalid,
+        .aborted_subtxn_set = {}};
+  }
+
+  HybridTime LocalCommitTime(const TransactionId& id) override {
+    const auto local_state = LocalTxnData(id);
+    return local_state ? local_state->commit_ht : HybridTime::kInvalid;
+  }
+
+  Result<std::optional<TabletId>> FindStatusTablet(const TransactionId& id) override {
+    ++status_tablet_lookups;
+    if (id == lookup_error) {
+      return STATUS(Aborted, "Participant is shutting down");
+    }
+    return promotion_applied && id == moved ? std::make_optional<TabletId>("new") : std::nullopt;
+  }
+};
+
+}  // namespace
+
+TEST_F(TransactionPromotionTest, CompactionCleanupRechecksPromotedCandidate) {
+  const auto peer = ASSERT_RESULT(LeaderPeer());
+  CleanupStatusManager statuses;
+  MockIntentApplier applier;
+  const TransactionIdSet candidates{
+      statuses.moved, statuses.aborted, statuses.orphan, statuses.committed, statuses.lookup_error};
+  const std::string prefix = "cleanup test: ";
+  tablet::CleanupAbortsTask task(
+      &applier, TransactionIdSet(candidates), peer.get(), &statuses, nullptr, prefix);
+
+  EXPECT_CALL(applier, ApplierSafeTime(testing::_, testing::_))
+      .WillOnce(testing::Return(HybridTime::kInvalid))
+      .WillOnce(testing::ReturnArg<0>());
+  TransactionIdSet removed;
+  EXPECT_CALL(applier, RemoveIntents(testing::_, tablet::RemoveReason::kCleanupAborts,
+                                     testing::A<const TransactionIdSet&>()))
+      .WillOnce([&](const auto&, auto, const TransactionIdSet& ids) {
+        removed = ids;
+        return Status::OK();
+      });
+
+  task.Run();
+  ASSERT_EQ(statuses.checked_before_promotion, candidates);
+  ASSERT_TRUE(removed.empty());
+  statuses.promotion_applied = true;
+  // Resume the same task, not a new compaction with a freshly filtered candidate set.
+  task.Run();
+  const TransactionIdSet expected{statuses.aborted, statuses.orphan};
+  EXPECT_EQ(removed, expected);
+  // Neither the untracked orphan nor the locally committed transaction needs the lookup.
+  EXPECT_EQ(statuses.status_tablet_lookups, 3);
+}
+
+TEST_F(TransactionPromotionTest, CompactionCleanupSkipsEmptyRemovalBatch) {
+  const auto peer = ASSERT_RESULT(LeaderPeer());
+  CleanupStatusManager statuses;
+  MockIntentApplier applier;
+  const std::string prefix = "cleanup test: ";
+  tablet::CleanupAbortsTask task(
+      &applier, {statuses.moved}, peer.get(), &statuses, nullptr, prefix);
+  EXPECT_CALL(applier, ApplierSafeTime(testing::_, testing::_))
+      .WillOnce([&](HybridTime min_time, CoarseTimePoint) {
+        statuses.promotion_applied = true;
+        return min_time;
+      });
+  EXPECT_CALL(applier, RemoveIntents(testing::_, tablet::RemoveReason::kCleanupAborts,
+                                     testing::A<const TransactionIdSet&>())).Times(0);
+  task.Run();
+}
+
 class TransactionPromotionRF3Test : public TransactionPromotionTest {
  protected:
   size_t NumTabletServers() const override { return 3; }
+
+  enum class Outcome { kCommit, kAbort };
+  void CheckLaggingFollower(Outcome outcome);
 
   const std::string& TabletServerUuid(size_t idx) {
     return cluster_->mini_tablet_server(idx)->server()->permanent_uuid();
@@ -406,8 +542,12 @@ class TransactionPromotionRF3Test : public TransactionPromotionTest {
 // yet gets ABORTED from the old status tablet in its abort check and removes the transaction with
 // its intents, then skips the APPLY of the committed transaction.
 // https://github.com/yugabyte/yugabyte-db/issues/35417
-TEST_F(TransactionPromotionRF3Test, LaggingFollowerAppliesPromotedTransaction) {
+void TransactionPromotionRF3Test::CheckLaggingFollower(Outcome outcome) {
   DisableTransactionTimeout();
+  if (outcome == Outcome::kAbort) {
+    // Otherwise the client's direct cleanup can mask a participant stuck on OLD's abort.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_proactive_txn_cleanup_on_abort) = true;
+  }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_abort_check_interval_ms) = 100;
   SetIsolationLevel(IsolationLevel::SNAPSHOT_ISOLATION);
 
@@ -485,8 +625,17 @@ TEST_F(TransactionPromotionRF3Test, LaggingFollowerAppliesPromotedTransaction) {
   LOG(INFO) << "Running transactions on the follower before commit: "
             << follower_participant->GetNumRunningTransactions();
 
-  ASSERT_OK(txn->CommitFuture().get());
-  VERIFY_ROW(CreateSession(), 1, 1);
+  if (outcome == Outcome::kCommit) {
+    ASSERT_OK(txn->CommitFuture().get());
+    VERIFY_ROW(CreateSession(), 1, 1);
+  } else {
+    // Check the provisional write itself, not just the presence of transaction metadata.
+    std::vector<docdb::IntentKeyValueForCDC> intents;
+    docdb::ApplyTransactionState apply_state;
+    ASSERT_OK(follower_tablet->GetIntentsForCDC(txn->id(), SubtxnSet(), &intents, &apply_state));
+    ASSERT_FALSE(intents.empty());
+    txn->Abort();
+  }
 
   ASSERT_OK(WaitFor(
       [&]-> Result<bool> {
@@ -503,7 +652,12 @@ TEST_F(TransactionPromotionRF3Test, LaggingFollowerAppliesPromotedTransaction) {
         }
         return true;
       },
-      30s * kTimeMultiplier, "Transaction applied on all peers"));
+      30s * kTimeMultiplier, "Transaction and intents retired on all peers"));
+  if (outcome == Outcome::kAbort) {
+    const auto row = SelectRow(CreateSession(), 1);
+    ASSERT_FALSE(row.ok());
+    ASSERT_TRUE(row.status().IsNotFound()) << row.status();
+  }
 
   const auto leader_dump = ASSERT_RESULT(leader->shared_tablet())->TEST_DocDBDumpStr();
   LOG(INFO) << "Leader DocDB:\n" << leader_dump;
@@ -511,6 +665,14 @@ TEST_F(TransactionPromotionRF3Test, LaggingFollowerAppliesPromotedTransaction) {
     const auto peer_dump = ASSERT_RESULT(peer->shared_tablet())->TEST_DocDBDumpStr();
     EXPECT_EQ(leader_dump, peer_dump) << "Peer " << peer->permanent_uuid() << " diverged";
   }
+}
+
+TEST_F(TransactionPromotionRF3Test, LaggingFollowerAppliesPromotedTransaction) {
+  CheckLaggingFollower(Outcome::kCommit);
+}
+
+TEST_F(TransactionPromotionRF3Test, LaggingFollowerCleansGenuineAbortAfterPromotion) {
+  CheckLaggingFollower(Outcome::kAbort);
 }
 
 }  // namespace client
