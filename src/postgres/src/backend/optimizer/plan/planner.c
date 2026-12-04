@@ -8231,7 +8231,6 @@ ybGenerateHintStringBlock(PlannedStmt *plannedStmt, Plan *plan, int *maxBlockSca
 			}
 
 			appendStringInfoString(&leadingBuf, methodBuf.data);
-			pfree(methodBuf.data);
 		}
 
 		if (subPlanHintStrings != NULL)
@@ -8256,18 +8255,16 @@ ybGenerateHintStringBlock(PlannedStmt *plannedStmt, Plan *plan, int *maxBlockSca
 				appendStringInfoString(&leadingBuf, subPlanHintStr);
 				first = false;
 			}
-
-			list_free_deep(subPlanHintStrings);
 		}
 
 		if (leadingBuf.len > 0)
-		{
 			hintStr = pstrdup(leadingBuf.data);
-			pfree(leadingBuf.data);
-		}
-
-		list_free(scanList);
 	}
+
+	pfree(leadingBuf.data);
+	pfree(methodBuf.data);
+	list_free(scanList);
+	list_free_deep(subPlanHintStrings);
 
 	return hintStr;
 }
@@ -9534,45 +9531,16 @@ ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 					 * places and there are no guarantees the field is set by all the
 					 * callers.
 					 */
-					 if (rte1->ybScannedObjectName == NULL && rte1->relid != InvalidOid)
-					{
-						char *relName = get_rel_name(rte1->relid);
-						if (relName != NULL)
-							rte1->ybScannedObjectName = pstrdup(relName);
-					}
+					char *relName1 = ybGetRteRelName(rte1);
+					char *relName2 = ybGetRteRelName(rte2);
 
-					if (rte2->ybScannedObjectName == NULL && rte2->relid != InvalidOid)
-					{
-						char *relName = get_rel_name(rte2->relid);
-						if (relName != NULL)
-							rte2->ybScannedObjectName = pstrdup(relName);
-					}
-
-					if (rte1->ybScannedObjectName != NULL &&
-						rte2->ybScannedObjectName != NULL)
-					{
-						cmp = strcmp(rte1->ybScannedObjectName, rte2->ybScannedObjectName);
-					}
+					if (relName1 != NULL && relName2 != NULL)
+						cmp = strcmp(relName1, relName2);
 
 					if (cmp == 0)
 					{
-						char *schemaName1 = rte1->ybSchemaName;
-
-						if (schemaName1 == NULL)
-						{
-							Oid schemaOid1 = get_rel_namespace(rte1->relid);
-							schemaName1 = get_namespace_name(schemaOid1);
-							rte1->ybSchemaName = schemaName1;
-						}
-
-						char *schemaName2 = rte2->ybSchemaName;
-
-						if (schemaName2 == NULL)
-						{
-							Oid schemaOid2 = get_rel_namespace(rte2->relid);
-							schemaName2 = get_namespace_name(schemaOid2);
-							rte2->ybSchemaName = schemaName2;
-						}
+						char *schemaName1 = ybGetRteSchemaName(rte1);
+						char *schemaName2 = ybGetRteSchemaName(rte2);
 
 						if (schemaName1 != NULL && schemaName2 != NULL)
 							cmp = strcmp(schemaName1, schemaName2);
@@ -9781,15 +9749,8 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 		foreach(lc, plannedStmt->rtable)
 		{
 			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
-			char *relName = rte->ybScannedObjectName;
 
-			if (relName == NULL)
-			{
-				relName = get_rel_name(rte->relid);
-				rte->ybScannedObjectName = relName;
-			}
-
-			rte->eref->aliasname = relName;
+			rte->eref->aliasname = ybGetRteRelName(rte);
 		}
 
 	list_sort(sortedRtable, ybCmpRangeTblEntry);
@@ -9834,6 +9795,7 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 	/* Clean up. */
 	list_free(sortedRtable);
 	pfree(jstate->ybRtIndexMap);
+	pfree(jstate->jumble);
 	pfree(jstate);
 }
 
@@ -9853,3 +9815,44 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 
 	return plannedStmt->ybPlanId;
  }
+
+/*
+ * Get the relation name of a range table entry, caching it on the entry.
+ *
+ * The cached copy is allocated in the entry's own memory context: callers can
+ * run in a shorter-lived context than the entry, e.g. a portal executing a
+ * cached plan.
+ */
+char *
+ybGetRteRelName(RangeTblEntry *rte)
+{
+	if (rte->ybScannedObjectName == NULL && OidIsValid(rte->relid))
+	{
+		MemoryContext oldContext;
+
+		oldContext = MemoryContextSwitchTo(GetMemoryChunkContext(rte));
+		rte->ybScannedObjectName = get_rel_name(rte->relid);
+		MemoryContextSwitchTo(oldContext);
+	}
+
+	return rte->ybScannedObjectName;
+}
+
+/*
+ * Get the schema name of a range table entry's relation, caching it on the
+ * entry the same way as ybGetRteRelName.
+ */
+char *
+ybGetRteSchemaName(RangeTblEntry *rte)
+{
+	if (rte->ybSchemaName == NULL && OidIsValid(rte->relid))
+	{
+		MemoryContext oldContext;
+
+		oldContext = MemoryContextSwitchTo(GetMemoryChunkContext(rte));
+		rte->ybSchemaName = get_namespace_name(get_rel_namespace(rte->relid));
+		MemoryContextSwitchTo(oldContext);
+	}
+
+	return rte->ybSchemaName;
+}
