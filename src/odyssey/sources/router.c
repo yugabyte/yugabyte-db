@@ -1026,26 +1026,16 @@ static od_server_t *yb_get_idle_server_to_close(od_router_t *router,
 		    yb_is_route_invalid(route))
 			continue;
 
-		bool limit_filter = db_oid >= 0 || user_oid >= 0;
-		if (limit_filter &&
+		if ((db_oid >= 0 || user_oid >= 0) &&
 		    (route->id.logical_rep ||
 		     (db_oid >= 0 && route->id.yb_db_oid != db_oid) ||
 		     (user_oid >= 0 && route->id.yb_user_oid != user_oid)))
 			continue;
 
-		/*
-		 * YB: Superusers get no share of a db/role limit. Postgres lets them
-		 * re-spawn over it, so the recipient keeps the freed slot.
-		 */
-		uint32_t route_quota =
-			limit_filter && yb_route_is_superuser(route) ?
-				0 :
-				donor_quota;
-
 		od_route_lock(route);
 		uint32_t route_yb_in_use =
 			od_server_pool_total(&route->server_pool);
-		if (route_yb_in_use > route_quota) {
+		if (route_yb_in_use > donor_quota) {
 			/*
 			 * YB: When the recipient route is at or over quota, only evict
 			 * from a donor route that has at least two more connections than
@@ -1413,11 +1403,21 @@ od_router_status_t od_router_attach(od_router_t *router,
 				}
 
 				/*
+				 * YB: Superusers can take a database over its
+				 * limit; a one-for-one steal then still gets 53300.
+				 */
+				bool yb_over_limit =
+					(yb_db_full &&
+					 yb_usage.db_in_use > yb_limits.db) ||
+					(yb_role_full &&
+					 yb_usage.role_in_use > yb_limits.role);
+				/*
 				 * YB: If both db and role limits are full, freeing
 				 * one server won't help. Do nothing instead
 				 */
 				od_server_t *idle_server = NULL;
-				if (!yb_db_full || !yb_role_full)
+				if ((!yb_db_full || !yb_role_full) &&
+				    !yb_over_limit)
 					idle_server = yb_get_idle_server_to_close(
 						router, route, donor_quota,
 						my_share, connections_in_pool,

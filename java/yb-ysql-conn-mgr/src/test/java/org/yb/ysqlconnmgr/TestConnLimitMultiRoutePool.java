@@ -121,11 +121,14 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
 
     List<Connection> conns = connectAll(CLIENTS, "mrp_db", "mrp_db_role");
-    int[] txns = runLoad(conns);
-    LOG.info("database limit: {} transactions", sum(txns, 0, txns.length));
-    assertGreaterThan(sum(txns, 0, txns.length), 0);
-    assertLessThanOrEqualTo(getTotalPhysicalConnections("mrp_db", "mrp_db_role", 0), LIMIT);
-    closeAll(conns);
+    try {
+      int[] txns = runLoad(conns);
+      LOG.info("database limit: {} transactions", sum(txns, 0, txns.length));
+      assertGreaterThan(sum(txns, 0, txns.length), 0);
+      assertLessThanOrEqualTo(getTotalPhysicalConnections("mrp_db", "mrp_db_role", 0), LIMIT);
+    } finally {
+      closeAll(conns);
+    }
     tailer.assertNoMatch("FATAL 53300 too many connections for database \"mrp_db\"");
   }
 
@@ -141,40 +144,21 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     int half = CLIENTS / 2;
     List<Connection> conns = connectAll(half, "mrp_shared_db", "mrp_shared_role1");
     conns.addAll(connectAll(half, "mrp_shared_db", "mrp_shared_role2"));
-    int[] txns = runLoad(conns);
-    int role1Txns = sum(txns, 0, half);
-    int role2Txns = sum(txns, half, CLIENTS);
-    LOG.info("shared database limit: role1 {} transactions, role2 {}", role1Txns, role2Txns);
-    assertGreaterThan(role1Txns, 0);
-    assertGreaterThan(role2Txns, 0);
-    assertLessThanOrEqualTo(
-        getTotalPhysicalConnections("mrp_shared_db", "mrp_shared_role1", 0)
-            + getTotalPhysicalConnections("mrp_shared_db", "mrp_shared_role2", 0),
-        LIMIT);
-    closeAll(conns);
+    try {
+      int[] txns = runLoad(conns);
+      int role1Txns = sum(txns, 0, half);
+      int role2Txns = sum(txns, half, CLIENTS);
+      LOG.info("shared database limit: role1 {} transactions, role2 {}", role1Txns, role2Txns);
+      assertGreaterThan(role1Txns, 0);
+      assertGreaterThan(role2Txns, 0);
+      assertLessThanOrEqualTo(
+          getTotalPhysicalConnections("mrp_shared_db", "mrp_shared_role1", 0)
+              + getTotalPhysicalConnections("mrp_shared_db", "mrp_shared_role2", 0),
+          LIMIT);
+    } finally {
+      closeAll(conns);
+    }
     tailer.assertNoMatch("FATAL 53300 too many connections for database \"mrp_shared_db\"");
-  }
-
-  // Superuser clients leave four idle backends in a database with a limit of 4. A normal role's
-  // clients then take those backends over instead of starting backends that get refused.
-  @Test
-  public void testTakesIdleSuperuserBackends() throws Exception {
-    execDirect("CREATE ROLE mrp_take_su SUPERUSER LOGIN");
-    execDirect("CREATE ROLE mrp_take_role LOGIN");
-    execDirect("CREATE DATABASE mrp_take_db CONNECTION LIMIT " + LIMIT);
-    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
-
-    List<Connection> suConns = connectAll(LIMIT, "mrp_take_db", "mrp_take_su");
-    runLoad(suConns);
-    closeAll(suConns);
-    assertEquals(LIMIT, getTotalPhysicalConnections("mrp_take_db", "mrp_take_su", 0));
-
-    List<Connection> conns = connectAll(CLIENTS, "mrp_take_db", "mrp_take_role");
-    int[] txns = runLoad(conns);
-    LOG.info("idle superuser backends: {} transactions", sum(txns, 0, txns.length));
-    assertGreaterThan(sum(txns, 0, txns.length), 0);
-    closeAll(conns);
-    tailer.assertNoMatch("FATAL 53300 too many connections for database \"mrp_take_db\"");
   }
 
   // Superusers aren't held to a database limit, as in Postgres: ten superuser clients holding
