@@ -72,6 +72,13 @@ static int64 yb_heap_growth_crossed_bytes = 0;
 static uint32 yb_heap_growth_skipped = 0;
 
 /*
+ * Whether growth logging has started in this process, and the heap size it
+ * started from.  See YbStartHeapSnapshotOnGrowth.
+ */
+static bool yb_heap_growth_started = false;
+static int64 yb_heap_growth_baseline_bytes = 0;
+
+/*
  * One slot per power-of-two heap size: the level a crossing falls in is the
  * floor of log2 of the threshold it crossed.  Keying by size rather than by
  * doubling step keeps backends with different thresholds in the same slots.
@@ -430,6 +437,7 @@ YbReleaseTCMallocMemoryAfterStatement(void)
 /*
  * Called with the backend's heap size each time the memory tracker refreshes
  * it.  When the heap first reaches yb_log_heap_snapshot_on_growth_threshold,
+ * or twice the baseline from YbStartHeapSnapshotOnGrowth if that is higher,
  * and again each time it doubles past that, schedule a heap snapshot log.
  *
  * The snapshot is logged while memory is growing, not when the backend dies:
@@ -461,13 +469,26 @@ YbMaybeScheduleHeapSnapshotOnGrowth(int64 heap_bytes)
 	if (!IsUnderPostmaster)
 		return;
 
+	/*
+	 * A client connection (MyProcPort set) starts at the end of connection
+	 * startup.  B_INVALID is a process forked by the postmaster that hasn't
+	 * set its type yet, which is still early in a client connection's startup.
+	 */
+	if (!yb_heap_growth_started)
+	{
+		if (MyProcPort != NULL || MyBackendType == B_INVALID)
+			return;
+		yb_heap_growth_started = true;
+	}
+
 	if (yb_heap_growth_armed_threshold_kb !=
 		yb_log_heap_snapshot_on_growth_threshold)
 	{
 		yb_heap_growth_armed_threshold_kb =
 			yb_log_heap_snapshot_on_growth_threshold;
 		yb_heap_growth_next_log_bytes =
-			(int64) Max(yb_heap_growth_armed_threshold_kb, 1) * 1024;
+			Max((int64) Max(yb_heap_growth_armed_threshold_kb, 1) * 1024,
+				2 * yb_heap_growth_baseline_bytes);
 	}
 
 	if (heap_bytes < yb_heap_growth_next_log_bytes)
@@ -504,15 +525,41 @@ YbProcessLogHeapSnapshotOnGrowthInterrupt(void)
 	ereport(LOG,
 			(errmsg("logging peak heap snapshot of PID %d: heap reached "
 					INT64_FORMAT " KB, crossing the " INT64_FORMAT " KB threshold; "
-					"next threshold " INT64_FORMAT " KB, query id " INT64_FORMAT
+					"next threshold " INT64_FORMAT " KB, baseline " INT64_FORMAT
+					" KB, query id " INT64_FORMAT
 					"; crossings of this level skipped since it was last logged: %u",
 					MyProcPid,
 					PgMemTracker.backend_cur_allocated_mem_bytes / 1024,
 					yb_heap_growth_crossed_bytes / 1024,
 					yb_heap_growth_next_log_bytes / 1024,
+					yb_heap_growth_baseline_bytes / 1024,
 					(int64) pgstat_get_my_query_id(),
 					yb_heap_growth_skipped)));
 	YBCDumpTcMallocHeapProfile(true, 100);
+}
+
+/*
+ * Called by a client backend once connection startup is done, after the
+ * memory startup freed has been released.  Startup is often a backend's
+ * largest allocation: catalog preload can take hundreds of MB, and that is
+ * expected, so logging it would produce a snapshot for every connection.
+ * Growth logging starts only now, and its first level is at least twice the
+ * heap left after startup.  A startup that itself runs away is not logged.
+ *
+ * Other processes have no such startup, so they log from the threshold from
+ * the start.
+ */
+void
+YbStartHeapSnapshotOnGrowth(void)
+{
+	YbcTcmallocStats stats;
+
+	HandleYBStatus(YBCGetHeapConsumption(&stats));
+	yb_heap_growth_baseline_bytes =
+		Max(stats.heap_size_bytes - stats.pageheap_free_bytes, 0);
+	yb_heap_growth_started = true;
+	/* Re-arm on the next check, now from the baseline. */
+	yb_heap_growth_armed_threshold_kb = -1;
 }
 
 Size

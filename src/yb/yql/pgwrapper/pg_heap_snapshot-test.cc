@@ -309,9 +309,9 @@ TEST_F(PgHeapSnapshotOnGrowthTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(LogOnEac
   auto growth_lines = collector.LinesContaining(kGrowthLog);
   ASSERT_EQ(growth_lines.size(), 2) << AsString(growth_lines);
   ASSERT_STR_CONTAINS(
-      growth_lines[0], "crossing the 65536 KB threshold; next threshold 131072 KB, query id ");
+      growth_lines[0], "crossing the 65536 KB threshold; next threshold 131072 KB, baseline ");
   ASSERT_STR_CONTAINS(
-      growth_lines[1], "crossing the 131072 KB threshold; next threshold 262144 KB, query id ");
+      growth_lines[1], "crossing the 131072 KB threshold; next threshold 262144 KB, baseline ");
 
   // The same peak again is not a new high, so nothing more is logged. The on-demand snapshot is
   // a barrier: the backend logs in order, so a repeated growth log would come before it.
@@ -374,6 +374,39 @@ TEST_F(PgHeapSnapshotOnGrowthTest,
   ASSERT_STR_CONTAINS(growth_lines[2], "skipped since it was last logged: 1");
   ASSERT_STR_CONTAINS(growth_lines[3], "crossing the 131072 KB threshold");
   ASSERT_STR_CONTAINS(growth_lines[3], "skipped since it was last logged: 1");
+}
+
+// A client backend logs nothing during connection startup, and its first level is at least twice
+// the heap it has after startup, so expected startup memory such as catalog preload doesn't log on
+// every connection.
+TEST_F(PgHeapSnapshotOnGrowthTest,
+       YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(StartFromStartupBaseline)) {
+  const auto timeout = 60s * kTimeMultiplier;
+  auto* ts = cluster_->tablet_server(0);
+  LogLineCollector collector({ts}, {kGrowthLog});
+
+  // Set in the startup packet, a 1 MB threshold would have startup itself cross several levels.
+  auto conn = ASSERT_RESULT(ConnectUsingString(Format(
+      "host=$0 port=$1 dbname=yugabyte user=$2 "
+      "options='-c yb_log_heap_snapshot_on_growth_threshold=1MB "
+      "-c yb_log_heap_snapshot_on_growth_interval=0'",
+      ts->bind_host(), ts->ysql_port(), PGConnSettings::kDefaultUser)));
+  ASSERT_OK(conn.Execute("SET work_mem = '1GB'"));
+  ASSERT_RESULT(conn.Fetch(kSort));
+  ASSERT_OK(WaitFor(
+      [&collector] { return !collector.LinesContaining(kGrowthLog).empty(); }, timeout,
+      "Growth snapshot logged"));
+
+  const auto kb_after = [](const std::string& line, const std::string& prefix) {
+    const auto pos = line.find(prefix);
+    return pos == std::string::npos ? -1 : std::stoll(line.substr(pos + prefix.size()));
+  };
+  const auto first = collector.LinesContaining(kGrowthLog).front();
+  const auto baseline_kb = kb_after(first, "baseline ");
+  const auto crossed_kb = kb_after(first, "crossing the ");
+  ASSERT_GT(baseline_kb, 1024) << first;
+  ASSERT_GE(crossed_kb, 2 * baseline_kb) << first;
+  ASSERT_LE(crossed_kb, 2 * baseline_kb + 1) << first;
 }
 
 }  // namespace yb::pgwrapper

@@ -6721,7 +6721,8 @@ static struct config_int ConfigureNamesInt[] =
 						 "and again each time it doubles past it, log a peak "
 						 "heap snapshot showing the approximate memory usage of "
 						 "each malloc call stack. Set to -1 to disable."),
-			NULL,
+			gettext_noop("A client backend starts after connection startup, "
+						 "from twice its heap at that point if that is higher."),
 			GUC_UNIT_KB | GUC_NOT_IN_SAMPLE
 		},
 		&yb_log_heap_snapshot_on_growth_threshold,

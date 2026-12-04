@@ -6903,6 +6903,7 @@ PostgresMain(const char *dbname, const char *username)
 	}
 
 	YbReleaseFreeMemoryAfterStartup();
+	YbStartHeapSnapshotOnGrowth();
 
 	/*
 	 * Also set up handler to log session end; we have to wait till now to be

@@ -571,7 +571,9 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_log_heap_snapshot_on_growth_threshold, 102400,
     "When a process's heap first reaches this size in KB, and again each time it doubles past "
     "it, log a peak heap snapshot showing the approximate memory usage of each malloc call "
     "stack. The snapshot is logged while memory grows, so it survives an OOM kill that leaves "
-    "no chance to log on exit. Set to -1 to disable.");
+    "no chance to log on exit. A client backend starts after connection startup, from twice "
+    "its heap at that point if that is higher, so expected startup memory such as catalog "
+    "preload is not logged. Set to -1 to disable.");
 
 DEFINE_RUNTIME_PG_FLAG(int32, yb_log_heap_snapshot_on_growth_interval, 600,
     "Minimum time in seconds between two heap snapshots logged on a node for the same "

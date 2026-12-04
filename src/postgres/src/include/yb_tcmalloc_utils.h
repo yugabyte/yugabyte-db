@@ -52,6 +52,7 @@ extern void YbReleaseTCMallocMemoryAfterStatement(void);
 
 extern void YbMaybeScheduleHeapSnapshotOnGrowth(int64 heap_bytes);
 extern void YbProcessLogHeapSnapshotOnGrowthInterrupt(void);
+extern void YbStartHeapSnapshotOnGrowth(void);
 extern Size YbHeapGrowthShmemSize(void);
 extern void YbHeapGrowthShmemInit(void);
 
