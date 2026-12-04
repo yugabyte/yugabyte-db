@@ -149,15 +149,23 @@ id=$(gh api /repos/yugabyte/yugabyte-db/issues/<pr-number>/comments --paginate \
 gh api -X PATCH /repos/yugabyte/yugabyte-db/issues/comments/$id -F body=@/tmp/claude/pr-conflicts-<pr-number>.md
 ```
 
-A PR opened before this convention may have the notes in a `## Merge conflicts` section of its body instead: remove that section from the body and post the comment.
+A PR opened before this convention may have the notes in a `## Merge conflicts` section of its body instead: remove that section from the body (commands in `.agents/docs/pr-metadata-sync.md`) and post the comment.
 
-The script copies the original's summary and test plan into the PR body verbatim. Most resolutions (a different argument list, a moved flag) leave them accurate. When a resolution makes them wrong for this branch, such as a behavior, flag or test that differs or is absent here, correct the body too: it becomes the commit message on the release branch. The script builds every PR body from the original commit, so repeat the correction on each branch chained from this one. Fetch it with `gh pr view <pr-number> -R yugabyte/yugabyte-db --json body -q .body`, edit it, and push it with `jq -Rs '{body: .}' < <file> | gh api -X PATCH /repos/yugabyte/yugabyte-db/pulls/<pr-number> --input -`. **Do not use `gh pr edit --body-file`**: it fails on this repo with `GraphQL: Projects (classic) is being deprecated`.
+### Step 5: Check each PR body against its branch
 
-### Step 5: Report back to the user
+The script copies the original's summary and test plan into every PR body verbatim, and the body becomes the commit message on the release branch. Check the body of every backport PR, conflicted or clean, and correct whatever is wrong for its branch:
+
+- **Summary:** a behavior, flag, tool or test that differs or is absent on the branch. A resolution is the most common cause, but not the only one: the summary may describe `master` state that the branch never had.
+- **Test plan:** it records what was run on `master`. Say what was run on this branch instead, with build commands adjusted to the flags the branch takes, and drop results nobody checked here, such as "fails without the fix".
+
+Each PR body is built from the original commit, so a correction made on one branch does not reach the branches chained from it: check each one. Update a body with the commands in `.agents/docs/pr-metadata-sync.md`.
+
+### Step 6: Report back to the user
 
 Output a single summary listing, per branch:
 - The PR URL.
 - Whether merge conflicts were resolved on that branch (and trivial vs. non-trivial), or whether it chained cleanly from a resolved predecessor.
+- What you corrected in its body.
 - Any branch that was skipped or aborted, and why.
 
 ## Notes

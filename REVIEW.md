@@ -31,9 +31,9 @@ When you review a backport PR, **switch to backport mode**:
 5. **Flag only**:
    - Hunks that diverge from the originating commit AND are *not* documented in the conflict notes. Either the backport author silently changed the behavior, or the notes are incomplete.
    - Documented conflict resolutions that appear logically incorrect (e.g., the release branch lost a parameter and the backport elided a check that the original had).
-   - A summary or test plan that a documented resolution made inaccurate for the release branch (e.g. it describes a behavior or test the backport dropped). The body becomes the release branch's commit message, so it must be corrected there, not only in the conflict notes.
+   - A summary or test plan that is wrong for the release branch, whether a resolution made it so or the branch differs from `master` (e.g. it describes a behavior, tool or test the branch lacks, or a build command with flags the branch does not take). The body becomes the release branch's commit message, so it must be corrected there, not only in the conflict notes.
    - Mismatched commit metadata (subject doesn't reference the right issue, or the `Original commit:` line is missing/wrong).
-6. **If the backport diff is byte-identical to the originating commit and its conflict notes are absent or every step in them says `No conflicts.`, leave a single approval-style comment confirming the clean cherry-pick.** No further review is necessary — the repo's CI will validate that the build still passes on the release branch.
+6. **If the backport diff is byte-identical to the originating commit, its conflict notes are absent or every step in them says `No conflicts.`, and nothing in its summary or test plan is wrong for the branch, leave a single approval-style comment confirming the clean cherry-pick.** No further review is necessary — the repo's CI will validate that the build still passes on the release branch.
 
 This mode exists because backports re-traverse code that was already reviewed; treating them as fresh PRs creates duplicate review work for changes that were already accepted upstream.
 
