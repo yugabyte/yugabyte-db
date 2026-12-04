@@ -95,10 +95,26 @@ func TestDeniedCommands(t *testing.T) {
 			t.Errorf("%s: class %s, want denied", k, got)
 		}
 	}
-	for _, k := range []string{"universe list", "telemetry-provider types", "task list"} {
+	for _, k := range []string{"universe list", "backup restore describe", "task list",
+		"task describe"} {
 		if got := f.Of(k); got != Read {
 			t.Errorf("%s: class %s, want read", k, got)
 		}
+	}
+	for _, k := range []string{"provider aws create", "ear oci create", "backup schedule create"} {
+		if got := f.Of(k); got != Write {
+			t.Errorf("%s: class %s, want write", k, got)
+		}
+	}
+	for _, k := range []string{"telemetry-provider types", "alert list", "universe delete",
+		"provider onprem create", "storage-config oci create", "ear ciphertrust create"} {
+		if got := f.Of(k); got != Denied || !f.OutOfScope(k) {
+			t.Errorf("%s: class %s, out of scope %t; want denied and out of scope", k, got,
+				f.OutOfScope(k))
+		}
+	}
+	if f.OutOfScope("ha describe") || f.OutOfScope("universe list") {
+		t.Error("OutOfScope is true for a denied or an in-scope command")
 	}
 	if !f.PromptsPerPage("backup list") || f.PromptsPerPage("universe support-bundlev2 list") {
 		t.Error("prompts_per_page set is wrong")
@@ -111,6 +127,10 @@ func TestParseRejectsBadClass(t *testing.T) {
 	}
 	if _, err := parse([]byte("prompts_per_page: [a]\ncommands:\n  a: write\n")); err == nil {
 		t.Error("expected error for a prompts_per_page write")
+	}
+	bad := "phase1_scope: [a, b]\ncommands:\n  a: read\n  b: denied\n"
+	if _, err := parse([]byte(bad)); err == nil {
+		t.Error("expected error for a denied command in phase1_scope")
 	}
 }
 

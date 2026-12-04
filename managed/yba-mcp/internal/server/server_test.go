@@ -36,6 +36,7 @@ func testManifest() *manifest.Manifest {
 		{Path: []string{}},
 		{Path: []string{"universe"}},
 		leaf("universe list", "name:string", "path:string"),
+		leaf("universe create", "name:string"),
 		leaf("universe delete", "name:string", "force:bool"),
 		{Path: []string{"backup"}},
 		leaf("backup list", "universe-names:string", "force:bool"),
@@ -138,8 +139,10 @@ func TestRunReadRejects(t *testing.T) {
 		args map[string]any
 		want string
 	}{
-		{map[string]any{"command": []any{"universe", "delete"},
+		{map[string]any{"command": []any{"universe", "create"},
 			"flags": map[string]any{"name": "u1"}}, "class write"},
+		{map[string]any{"command": []any{"universe", "delete"},
+			"flags": map[string]any{"name": "u1"}}, "outside the Phase 1 scope"},
 		{map[string]any{"command": []any{"ha", "describe"}}, "class denied"},
 		{map[string]any{"command": []any{"auth"}}, "not available"},
 		{map[string]any{"command": []any{"universe"}}, "command group"},

@@ -2,6 +2,7 @@
 #   read:   yba_run_read can run it.
 #   write:  changes YBA state. No tool runs it until yba_run_write exists.
 #   denied: no tool runs it. The comment gives the reason.
+# Only commands in phase1_scope run; a read or write outside it is denied.
 # A leaf with no entry here is denied, and TestEveryLeafHasAClass fails. Review every new entry.
 # A file flag of a read or write must also be in reviewedFileFlags in classes.go. A read runs
 # with no confirmation, so a read whose file flag would read a local file stays denied.
@@ -15,6 +16,94 @@ prompts_per_page:
   - backup list
   - backup restore list
   - backup schedule list
+
+phase1_scope:
+  # Providers
+  - provider list
+  - provider describe
+  - provider aws create
+  - provider aws list
+  - provider aws describe
+  - provider aws instance-type list
+  - provider aws instance-type describe
+  - provider gcp create
+  - provider gcp list
+  - provider gcp describe
+  - provider gcp instance-type list
+  - provider gcp instance-type describe
+  - provider azure create
+  - provider azure list
+  - provider azure describe
+  - provider azure instance-type list
+  - provider azure instance-type describe
+  - provider kubernetes create
+  - provider kubernetes list
+  - provider kubernetes describe
+  # Storage configs
+  - storage-config list
+  - storage-config describe
+  - storage-config s3 create
+  - storage-config s3 list
+  - storage-config s3 describe
+  - storage-config gcs create
+  - storage-config gcs list
+  - storage-config gcs describe
+  - storage-config azure create
+  - storage-config azure list
+  - storage-config azure describe
+  - storage-config nfs create
+  - storage-config nfs list
+  - storage-config nfs describe
+  # Certs (encryption in transit)
+  - eit list
+  - eit describe
+  - eit self-signed create
+  - eit self-signed list
+  - eit self-signed describe
+  - eit custom-ca create
+  - eit custom-ca list
+  - eit custom-ca describe
+  - eit hashicorp-vault create
+  - eit hashicorp-vault list
+  - eit hashicorp-vault describe
+  - eit k8s-cert-manager create
+  - eit k8s-cert-manager list
+  - eit k8s-cert-manager describe
+  # KMS configs (encryption at rest)
+  - ear list
+  - ear describe
+  - ear aws create
+  - ear aws list
+  - ear aws describe
+  - ear gcp create
+  - ear gcp list
+  - ear gcp describe
+  - ear azure create
+  - ear azure list
+  - ear azure describe
+  - ear hashicorp-vault create
+  - ear hashicorp-vault list
+  - ear hashicorp-vault describe
+  - ear oci create
+  - ear oci list
+  - ear oci describe
+  # Universes
+  - universe create
+  - universe list
+  - universe describe
+  # Backups, schedules, and restores
+  - backup create
+  - backup list
+  - backup describe
+  - backup schedule create
+  - backup schedule list
+  - backup schedule describe
+  - backup restore create
+  - backup restore list
+  - backup restore describe
+  # Tasks
+  - task list
+  - task describe
 
 commands:
   alert acknowledge: write

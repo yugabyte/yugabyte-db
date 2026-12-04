@@ -97,9 +97,8 @@ func (s *Server) MCP() *mcp.Server {
 			"page with total, truncated, next_offset and output_id; call again with that " +
 			"offset and output_id for more. One object over the budget comes back as an " +
 			"outline of its keys; call again with 'fields'. Leave out output_id for fresh " +
-			"data. For " +
-			"backup list, backup restore list, backup schedule list, alert list, and alert " +
-			"policy list, always pass a filter, because the server fetches every page. " +
+			"data. For backup list, backup restore list, and backup schedule list, always " +
+			"pass a filter, because the server fetches every page. " +
 			"Examples: " +
 			`{"target":"prod","command":["universe","describe"],"flags":{"name":"u1"}}, ` +
 			`{"target":"prod","command":["universe","list"],"fields":["name",` +
@@ -380,6 +379,11 @@ func (s *Server) runRead(ctx context.Context, _ *mcp.CallToolRequest,
 	if !c.Leaf {
 		return errResult("%q is a command group; pick one of its subcommands with "+
 			"yba_search_commands", key), nil, nil
+	}
+	if s.classes.OutOfScope(key) {
+		return errResult("%q is outside the Phase 1 scope of yba-mcp. Phase 1 runs the "+
+			"day-0 creates, list and describe of the same resources, and task list and "+
+			"task describe", key), nil, nil
 	}
 	if cl := s.classes.Of(key); cl != classes.Read {
 		return errResult("%q is class %s; yba_run_read runs only reads", key, cl), nil, nil
