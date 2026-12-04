@@ -363,7 +363,8 @@ message ConsensusRequestPB {
 
   // The lowest op index the leader can still read from its log. A follower whose last received
   // index is below log_floor_index - 1 can never catch up by replication and can only recover by
-  // remote bootstrap. Absent when the leader has no log yet.
+  // remote bootstrap. 0 when the leader's log is empty. Absent only from a leader that predates the
+  // field or whose log is unavailable.
   optional int64 log_floor_index = 14;
 }
 

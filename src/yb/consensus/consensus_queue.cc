@@ -634,9 +634,16 @@ Status PeerMessageQueue::RequestForPeer(const string& uuid,
 
   // Every request carries the lowest index the leader can still send, so a follower can tell on
   // its own whether it can be caught up by replication (RaftConsensus::UpdateReplica).
+  // An empty log reports kInvalidOpIdIndex: nothing has been garbage collected, so the floor is 0.
   auto log_floor_index = log_cache_.earliest_op_index();
-  if (log_floor_index.ok() && *log_floor_index >= 0) {
-    request->set_log_floor_index(*log_floor_index);
+  if (log_floor_index.ok()) {
+    if (*log_floor_index == kInvalidOpIdIndex) {
+      request->set_log_floor_index(kMinimumOpIdIndex);
+    } else if (*log_floor_index < 0) {
+      LOG_WITH_PREFIX(DFATAL) << "Negative earliest op index in the log: " << *log_floor_index;
+    } else {
+      request->set_log_floor_index(*log_floor_index);
+    }
   }
 
   // If we've never communicated with the peer, we don't know what messages to send, so we'll send a
