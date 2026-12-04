@@ -20,6 +20,8 @@ import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
 import api.v2.models.ClusterNodeSpec;
 import api.v2.models.ClusterPerProviderSpec;
+import api.v2.models.ClusterProviderEditSpec;
+import api.v2.models.ClusterProviderSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.ClusterSpec.ClusterTypeEnum;
 import api.v2.models.CollectFilesRequest;
@@ -143,6 +145,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import javax.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
@@ -380,10 +383,25 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     log.info("Edit Universe with v2 spec: {}", prettyPrint(universeEditSpec));
     if (universeEditSpec.getClusters() != null) {
       for (ClusterEditSpec clusterEditSpec : universeEditSpec.getClusters()) {
-        validateProviderSpecs(cUUID, clusterEditSpec.getProviderSpecs());
+        validateProviderSpecs(
+            cUUID,
+            clusterEditSpec.getProviderSpecs(),
+            dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid()));
         checkClusterAllowsProviderSpecs(
             dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid()),
             clusterEditSpec.getProviderSpecs());
+        Cluster storedCluster =
+            dbUniverse.getUniverseDetails().getClusterByUuid(clusterEditSpec.getUuid());
+        // The mapper applies these fields to a single stored provider specification, but can't
+        // tell which of several they are meant for.
+        checkNoSingleProviderFields(
+            !CollectionUtils.isEmpty(clusterEditSpec.getProviderSpecs())
+                || (storedCluster != null
+                    && storedCluster.userIntent.providerSpecifications != null
+                    && storedCluster.userIntent.providerSpecifications.size() > 1),
+            clusterEditSpec.getNodeSpec(),
+            hasProviderEditSpecFields(clusterEditSpec.getProviderSpec()),
+            clusterEditSpec.getInstanceTags());
       }
     }
     UniverseSpec v2Universe =
@@ -682,24 +700,89 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     if (universeSpec.getSpec() == null || universeSpec.getSpec().getClusters() == null) {
       return;
     }
+    List<ClusterPerProviderSpec> primaryProviderSpecs =
+        universeSpec.getSpec().getClusters().stream()
+            .filter(c -> ClusterTypeEnum.PRIMARY.equals(c.getClusterType()))
+            .map(ClusterSpec::getProviderSpecs)
+            .filter(Objects::nonNull)
+            .findAny()
+            .orElse(null);
     for (ClusterSpec clusterSpec : universeSpec.getSpec().getClusters()) {
       if (clusterSpec.getProviderSpec() != null
           && clusterSpec.getProviderSpec().getProvider() != null) {
         Provider.getOrBadRequest(cUUID, clusterSpec.getProviderSpec().getProvider());
       }
-      validateProviderSpecs(cUUID, clusterSpec.getProviderSpecs());
+      validateProviderSpecs(cUUID, clusterSpec.getProviderSpecs(), null);
+      // A read replica without its own provider_specs inherits the primary's.
+      List<ClusterPerProviderSpec> providerSpecs =
+          clusterSpec.getProviderSpecs() != null
+                  || ClusterTypeEnum.PRIMARY.equals(clusterSpec.getClusterType())
+              ? clusterSpec.getProviderSpecs()
+              : primaryProviderSpecs;
+      ClusterProviderSpec providerSpec = clusterSpec.getProviderSpec();
+      checkNoSingleProviderFields(
+          !CollectionUtils.isEmpty(providerSpecs),
+          clusterSpec.getNodeSpec(),
+          providerSpec != null
+              && !providerSpec.equals(
+                  new ClusterProviderSpec()
+                      .regionList(providerSpec.getRegionList())
+                      .preferredRegion(providerSpec.getPreferredRegion())),
+          clusterSpec.getInstanceTags());
     }
+  }
+
+  // Once a cluster is on provider specifications, the mappers clear its single-provider fields
+  // (Util.cleanOldProviderFields), so a request setting them with provider_specs would lose them.
+  // Only node_spec.dedicated_nodes and provider_spec's regions apply to the whole cluster.
+  private static void checkNoSingleProviderFields(
+      boolean usesProviderSpecs,
+      ClusterNodeSpec nodeSpec,
+      boolean hasProviderSpecFields,
+      Map<String, String> instanceTags) {
+    if (!usesProviderSpecs) {
+      return;
+    }
+    List<String> fields = new ArrayList<>();
+    if (nodeSpec != null
+        && !nodeSpec.equals(new ClusterNodeSpec().dedicatedNodes(nodeSpec.getDedicatedNodes()))) {
+      fields.add("node_spec");
+    }
+    if (hasProviderSpecFields) {
+      fields.add("provider_spec");
+    }
+    if (MapUtils.isNotEmpty(instanceTags)) {
+      fields.add("instance_tags");
+    }
+    if (!fields.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.join(", ", fields)
+              + " cannot be set on a cluster with provider_specs; set them per provider in"
+              + " provider_specs. Only node_spec.dedicated_nodes and the regions of"
+              + " provider_spec apply to the whole cluster.");
+    }
+  }
+
+  private static boolean hasProviderEditSpecFields(ClusterProviderEditSpec providerSpec) {
+    return providerSpec != null
+        && !providerSpec.equals(
+            new ClusterProviderEditSpec().regionList(providerSpec.getRegionList()));
   }
 
   // The mappers and the v1 handlers look providers up by UUID alone, so a provider of another
   // customer has to be rejected before the spec is mapped.
-  private void validateProviderSpecs(UUID cUUID, List<ClusterPerProviderSpec> providerSpecs) {
+  // storedCluster is the cluster the specs apply to, or the one it is copied from; null on create.
+  private void validateProviderSpecs(
+      UUID cUUID, List<ClusterPerProviderSpec> providerSpecs, @Nullable Cluster storedCluster) {
     if (CollectionUtils.isEmpty(providerSpecs)) {
       return;
     }
     // The v1 API shows provider specifications as the single-provider fields only when multicloud
-    // is enabled, so without it a cluster stored with them has no provider for v1 clients.
-    if (!confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)) {
+    // is enabled, so without it a cluster moved to them has no provider for v1 clients. A cluster
+    // already stored with them has that problem anyway, so it can still be edited.
+    if (!confGetter.getGlobalConf(GlobalConfKeys.multicloudEnabled)
+        && (storedCluster == null || !storedCluster.userIntent.isMulticloudSupport())) {
       throw new PlatformServiceException(
           BAD_REQUEST, "provider_specs requires yb.multicloud.enabled to be set");
     }
@@ -752,10 +835,27 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     boolean primaryUsesPartitions =
         usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails());
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
-    validateProviderSpecs(cUUID, clusterAddSpec.getProviderSpecs());
+    validateProviderSpecs(
+        cUUID,
+        clusterAddSpec.getProviderSpecs(),
+        dbUniverse.getUniverseDetails().getPrimaryCluster());
     // The read replica starts as a copy of the primary.
     checkClusterAllowsProviderSpecs(
         dbUniverse.getUniverseDetails().getPrimaryCluster(), clusterAddSpec.getProviderSpecs());
+    // The read replica would inherit the primary's provider specifications and lose its node_spec
+    // and instance_tags (Util.cleanOldProviderFields), so it has to state its own.
+    if (CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs())
+        && dbUniverse.getUniverseDetails().getPrimaryCluster().userIntent.isMulticloudSupport()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "provider_specs is required to add a read replica to a universe whose primary cluster"
+              + " uses provider_specs");
+    }
+    checkNoSingleProviderFields(
+        !CollectionUtils.isEmpty(clusterAddSpec.getProviderSpecs()),
+        clusterAddSpec.getNodeSpec(),
+        hasProviderEditSpecFields(clusterAddSpec.getProviderSpec()),
+        clusterAddSpec.getInstanceTags());
 
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(

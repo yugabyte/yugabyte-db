@@ -5,23 +5,33 @@ package com.yugabyte.yw.controllers;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ProviderSpecification;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.K8SNodeResourceSpec;
+import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Universe;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.Test;
+import org.mockito.MockedStatic;
 import play.libs.Json;
 
 public class UniverseControllerRequestBinderProviderSpecTest {
@@ -106,9 +116,109 @@ public class UniverseControllerRequestBinderProviderSpecTest {
         storedUniverse(twoProviders()));
   }
 
+  // A read replica a v1 client builds from a copy of the primary's userIntent.
+  private static UniverseDefinitionTaskParams newReadReplicaRequest(
+      List<ProviderSpecification> specs) {
+    UniverseDefinitionTaskParams params = params(null);
+    params.clusters.clear();
+    UserIntent userIntent = new UserIntent();
+    userIntent.providerSpecifications = new ArrayList<>(specs);
+    Cluster cluster = new Cluster(ClusterType.ASYNC, userIntent);
+    cluster.uuid = UUID.randomUUID();
+    params.clusters.add(cluster);
+    return Json.fromJson(Json.toJson(params), UniverseDefinitionTaskParams.class);
+  }
+
+  @Test
+  public void testAllowsNewClusterWithPrimarySpecifications() {
+    UniverseControllerRequestBinder.rejectProviderSpecificationChanges(
+        newReadReplicaRequest(twoProviders()), storedUniverse(twoProviders()));
+  }
+
+  @Test
+  public void testRejectsNewClusterWithOtherSpecifications() {
+    assertRejected(
+        newReadReplicaRequest(List.of(spec(PROVIDER_1, Map.of("a", "1")))),
+        storedUniverse(twoProviders()));
+  }
+
+  // v1 finds a cluster sent without a uuid by its type, so a read replica is matched against the
+  // stored read replica rather than the primary.
+  @Test
+  public void testAllowsReadReplicaWithoutUuidSendingItsStoredSpecifications() {
+    List<ProviderSpecification> replicaSpecs = List.of(spec(PROVIDER_2, Map.of("rr", "1")));
+    UniverseDefinitionTaskParams details = params(twoProviders());
+    UserIntent replicaIntent = new UserIntent();
+    replicaIntent.providerSpecifications = new ArrayList<>(replicaSpecs);
+    Cluster storedReplica = new Cluster(ClusterType.ASYNC, replicaIntent);
+    storedReplica.uuid = UUID.randomUUID();
+    details.clusters.add(storedReplica);
+    Universe universe = mock(Universe.class);
+    when(universe.getUniverseDetails())
+        .thenReturn(Json.fromJson(Json.toJson(details), UniverseDefinitionTaskParams.class));
+
+    UniverseDefinitionTaskParams request = newReadReplicaRequest(replicaSpecs);
+    request.clusters.get(0).uuid = null;
+    UniverseControllerRequestBinder.rejectProviderSpecificationChanges(request, universe);
+  }
+
   @Test
   public void testRejectsAddedProvider() {
     assertRejected(
         request(twoProviders()), storedUniverse(List.of(spec(PROVIDER_1, Map.of("a", "1")))));
+  }
+
+  private static K8SNodeResourceSpec resourceSpec(double cpu, double memoryGib) {
+    K8SNodeResourceSpec spec = new K8SNodeResourceSpec();
+    spec.cpuCoreCount = cpu;
+    spec.memoryGib = memoryGib;
+    return spec;
+  }
+
+  // With custom k8s resources, binding derives the resource specs from the instance type. A stored
+  // spec whose resources differ from the instance type must still match when sent back unchanged.
+  @Test
+  public void testAllowsUnchangedKubernetesSpecificationWithCustomResources() {
+    UserIntent userIntent = new UserIntent();
+    TestUtils.specificationProviderInitializer(userIntent, PROVIDER_1)
+        .setProviderType(CloudType.kubernetes)
+        .setInstanceType("small")
+        .setNodeResourceSpec(resourceSpec(5.0, 6.0), ServerType.TSERVER)
+        .setNodeResourceSpec(resourceSpec(5.0, 6.0), ServerType.MASTER);
+    Cluster cluster = new Cluster(ClusterType.PRIMARY, userIntent);
+    cluster.uuid = CLUSTER_UUID;
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.clusters = new ArrayList<>(List.of(cluster));
+    UniverseDefinitionTaskParams details =
+        Json.fromJson(Json.toJson(params), UniverseDefinitionTaskParams.class);
+    Universe universe = mock(Universe.class);
+    when(universe.getUniverseDetails()).thenReturn(details);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    when(confGetter.getGlobalConf(eq(GlobalConfKeys.usek8sCustomResources))).thenReturn(true);
+    InstanceType instanceType = mock(InstanceType.class);
+    when(instanceType.getNumCores()).thenReturn(1.0);
+    when(instanceType.getMemSizeGB()).thenReturn(2.0);
+
+    try (MockedStatic<InstanceType> instanceTypes = mockStatic(InstanceType.class)) {
+      instanceTypes
+          .when(() -> InstanceType.getOrBadRequest(PROVIDER_1, "small"))
+          .thenReturn(instanceType);
+      UniverseDefinitionTaskParams bound =
+          UniverseControllerRequestBinder.bindJsonToTaskParams(
+              (ObjectNode) Json.toJson(params),
+              UniverseDefinitionTaskParams.class,
+              p -> universe,
+              confGetter);
+
+      // The resource specs are still derived, after the comparison.
+      assertEquals(
+          1.0,
+          bound
+              .getPrimaryCluster()
+              .userIntent
+              .getTserverK8SNodeResourceSpec(PROVIDER_1)
+              .cpuCoreCount,
+          0.001);
+    }
   }
 }

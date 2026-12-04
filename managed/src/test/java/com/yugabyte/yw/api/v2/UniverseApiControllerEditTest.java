@@ -346,7 +346,12 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         new UniverseEditSpec()
             .expectedUniverseVersion(-1)
             .addClustersItem(
-                new ClusterEditSpec().uuid(rrClusterUuid).instanceTags(Map.of("zone-test", "1")));
+                new ClusterEditSpec()
+                    .uuid(rrClusterUuid)
+                    .addProviderSpecsItem(
+                        new ClusterPerProviderSpec()
+                            .provider(providerUuid)
+                            .instanceTags(Map.of("zone-test", "1"))));
     UniverseApi api = new UniverseApi();
 
     ApiException ex =
@@ -383,6 +388,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         .forEach(az -> az.setReplicationFactor(0));
     ClusterAddSpec clusterAddSpec =
         getReadReplicaClusterAddSpec()
+            .nodeSpec(new ClusterNodeSpec())
             .providerSpecs(primaryClusterSpec.getProviderSpecs())
             .addPartitionsSpecItem(
                 new ClusterPartitionSpec()
@@ -423,9 +429,9 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     ClusterAddSpec clusterAddSpec =
         getReadReplicaClusterAddSpec()
             .numNodes(3)
+            .nodeSpec(new ClusterNodeSpec())
             .providerSpec(new ClusterProviderEditSpec().regionList(List.of(rrRegion.getUuid())))
             .providerSpecs(List.of(rrProviderSpec))
-            .instanceTags(Map.of("flat-tag", "flat-value"))
             .addPartitionsSpecItem(
                 new ClusterPartitionSpec()
                     .name("default")
@@ -466,6 +472,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     Region rrRegion = Region.getByProvider(providerUuid).get(1);
     return getReadReplicaClusterAddSpec()
         .numNodes(3)
+        .nodeSpec(new ClusterNodeSpec())
         .providerSpec(new ClusterProviderEditSpec().regionList(List.of(rrRegion.getUuid())))
         .addPartitionsSpecItem(
             new ClusterPartitionSpec()
@@ -494,63 +501,51 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
   }
 
-  private UserIntent addReadReplica(UUID targetUniverseUuid, ClusterAddSpec clusterAddSpec)
+  private void assertAddReadReplicaWithoutProviderSpecsRejected(UUID targetUniverseUuid)
       throws ApiException {
-    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
-    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
-        .thenReturn(fakeTaskUUID);
-    UUID rrUuid =
-        new UniverseApi()
-            .addCluster(customer.getUuid(), targetUniverseUuid, clusterAddSpec)
-            .getResourceUuid();
-    ArgumentCaptor<UniverseConfigureTaskParams> captor =
-        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
-    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), captor.capture());
-    return captor.getValue().getClusterByUuid(rrUuid).userIntent;
-  }
-
-  private void assertInheritsPrimaryProviderSpecs(UUID targetUniverseUuid, int numProviders)
-      throws ApiException {
-    List<ProviderSpecification> primarySpecs =
+    assertThat(
         Universe.getOrBadRequest(targetUniverseUuid)
             .getUniverseDetails()
             .getPrimaryCluster()
             .userIntent
-            .providerSpecifications;
-    assertThat(primarySpecs, hasSize(numProviders));
+            .isMulticloudSupport(),
+        is(true));
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseConfigureTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+    ClusterAddSpec clusterAddSpec =
+        multiproviderReadReplicaAddSpec()
+            .nodeSpec(new ClusterNodeSpec().instanceType("c5.medium"))
+            .instanceTags(Map.of("flat-tag", "flat-value"));
 
-    UserIntent rrIntent =
-        addReadReplica(
-            targetUniverseUuid,
-            multiproviderReadReplicaAddSpec().instanceTags(Map.of("flat-tag", "flat-value")));
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () ->
+                new UniverseApi()
+                    .addCluster(customer.getUuid(), targetUniverseUuid, clusterAddSpec));
 
-    assertThat(rrIntent.providerSpecifications, hasSize(numProviders));
-    for (ProviderSpecification primarySpec : primarySpecs) {
-      ProviderSpecification rrSpec =
-          rrIntent.getProviderSpecification(primarySpec.getProviderUUID());
-      assertThat(rrSpec, notNullValue());
-      assertThat(rrSpec.getInstanceTags(), is(primarySpec.getInstanceTags()));
-      assertThat(rrSpec.getNodesSpecs(), is(primarySpec.getNodesSpecs()));
-    }
-    // node_spec, provider_spec and instance_tags of the request are ignored.
-    assertThat(rrIntent.provider, nullValue());
+    assertEquals(400, ex.getCode());
     assertThat(
-        rrIntent.regionList, is(List.of(Region.getByProvider(providerUuid).get(1).getUuid())));
-    assertThat(rrIntent.instanceType, nullValue());
-    assertThat(rrIntent.instanceTags, nullValue());
+        ex.getResponseBody(),
+        containsString(
+            "provider_specs is required to add a read replica to a universe whose primary"));
+    verify(mockCommissioner, never())
+        .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
   }
 
   @Test
-  public void testAddReadReplicaInheritsPrimaryProviderSpecs() throws ApiException, IOException {
+  public void testAddReadReplicaRequiresProviderSpecs() throws ApiException, IOException {
     setNewUIEnabled();
-    assertInheritsPrimaryProviderSpecs(setupUniverse(true), 1);
+    assertAddReadReplicaWithoutProviderSpecsRejected(setupUniverse(true));
   }
 
   @Test
-  public void testAddReadReplicaInheritsMultiproviderPrimaryProviderSpecs()
+  public void testAddReadReplicaRequiresProviderSpecsForMultiproviderPrimary()
       throws ApiException, IOException {
     setNewUIEnabled();
-    assertInheritsPrimaryProviderSpecs(setupMultiproviderUniverse(createDuplicateProvider()), 2);
+    assertAddReadReplicaWithoutProviderSpecsRejected(
+        setupMultiproviderUniverse(createDuplicateProvider()));
   }
 
   @Test
@@ -589,6 +584,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
   // from the cluster's old fields.
   private void assertConvertsToProviderSpecs(boolean convertPrimary, boolean convertReadReplica)
       throws ApiException, IOException {
+    setMulticloudEnabled(true);
     UniverseCreateSpec createSpec = getUniverseCreateSpecWithRRV2();
     createSpec.getSpec().name("Test-V2-Universe-Convert");
     UUID plainUniverseUuid = setupUniverse(createSpec, null);
@@ -660,6 +656,74 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     assertConvertsToProviderSpecs(true, true);
   }
 
+  private static void assertSingleProviderFieldsRejected(ThrowingRunnable call, String fields) {
+    ApiException ex = assertThrows(ApiException.class, call);
+    assertEquals(400, ex.getCode());
+    assertThat(
+        ex.getResponseBody(),
+        containsString(fields + " cannot be set on a cluster with provider_specs"));
+  }
+
+  @Test
+  public void testCreateUniverseV2RejectsNodeSpecWithProviderSpecs() {
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2(true);
+    createSpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .nodeSpec(new ClusterNodeSpec().instanceType("m5.xlarge"))
+        .instanceTags(Map.of("flat-tag", "flat-value"));
+
+    assertSingleProviderFieldsRejected(
+        () -> new UniverseApi().createUniverse(customer.getUuid(), createSpec),
+        "node_spec, instance_tags");
+  }
+
+  @Test
+  public void testCreateUniverseV2RejectsReadReplicaNodeSpecWithInheritedProviderSpecs() {
+    UniverseCreateSpec createSpec = getUniverseCreateSpecV2(true);
+    createSpec
+        .getSpec()
+        .addClustersItem(
+            new ClusterSpec()
+                .clusterType(ClusterTypeEnum.ASYNC)
+                .numNodes(3)
+                .nodeSpec(new ClusterNodeSpec().instanceType("m5.xlarge")));
+
+    assertSingleProviderFieldsRejected(
+        () -> new UniverseApi().createUniverse(customer.getUuid(), createSpec), "node_spec");
+  }
+
+  @Test
+  public void testEditUniverseV2RejectsSingleProviderFieldsWithProviderSpecs() {
+    setMulticloudEnabled(true);
+    UUID primaryUuid =
+        Universe.getOrBadRequest(universeUuid).getUniverseDetails().getPrimaryCluster().uuid;
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .clusters(
+                List.of(
+                    convertingEditSpec(primaryUuid)
+                        .nodeSpec(new ClusterNodeSpec().instanceType("m5.xlarge"))
+                        .providerSpec(
+                            new ClusterProviderEditSpec().awsInstanceProfile("arn:profile"))));
+
+    assertSingleProviderFieldsRejected(
+        () -> new UniverseApi().editUniverse(customer.getUuid(), universeUuid, universeEditSpec),
+        "node_spec, provider_spec");
+  }
+
+  @Test
+  public void testAddReadReplicaRejectsInstanceTagsWithProviderSpecs()
+      throws ApiException, IOException {
+    assertAddReadReplicaRejected(
+        multiproviderReadReplicaAddSpec()
+            .providerSpecs(List.of(new ClusterPerProviderSpec().provider(providerUuid)))
+            .instanceTags(Map.of("flat-tag", "flat-value")),
+        "instance_tags cannot be set on a cluster with provider_specs");
+  }
+
   private static void assertKubernetesProviderSpecsRejected(ThrowingRunnable call) {
     ApiException ex = assertThrows(ApiException.class, call);
     assertEquals(400, ex.getCode());
@@ -686,6 +750,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
 
   @Test
   public void testEditUniverseV2RejectsKubernetesProviderSpecs() {
+    setMulticloudEnabled(true);
     Provider k8sProvider = ModelFactory.kubernetesProvider(customer);
     UniverseEditSpec universeEditSpec =
         new UniverseEditSpec()
@@ -723,6 +788,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
 
   @Test
   public void testEditUniverseV2RejectsProviderSpecsOnKubernetesCluster() {
+    setMulticloudEnabled(true);
     UUID primaryUuid = makePrimaryKubernetes();
     UniverseEditSpec universeEditSpec =
         new UniverseEditSpec()
@@ -742,6 +808,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
 
   @Test
   public void testAddReadReplicaRejectsProviderSpecsOnKubernetesPrimary() {
+    setMulticloudEnabled(true);
     makePrimaryKubernetes();
     ClusterAddSpec clusterAddSpec =
         getReadReplicaClusterAddSpec()
@@ -787,12 +854,13 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
 
   @Test
   public void testProviderSpecsRejectedWhenMulticloudDisabled() {
-    setMulticloudEnabled(false);
     UniverseApi api = new UniverseApi();
     ClusterPerProviderSpec providerSpec = new ClusterPerProviderSpec().provider(providerUuid);
 
     UniverseCreateSpec createSpec = getUniverseCreateSpecV2(true);
     createSpec.getSpec().name("Test-V2-Universe-No-Multicloud");
+    // The multicloud spec builder enables it.
+    setMulticloudEnabled(false);
     assertMulticloudRequired(() -> api.createUniverse(customer.getUuid(), createSpec));
 
     UUID primaryUuid =
@@ -817,8 +885,94 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
         .submit(eq(TaskType.ReadOnlyClusterCreate), any(UniverseConfigureTaskParams.class));
   }
 
+  // A cluster already stored with provider specifications stays editable through provider_specs
+  // after multicloud is turned off.
+  @Test
+  public void testProviderSpecsEditAllowedForStoredSpecsWhenMulticloudDisabled()
+      throws ApiException, IOException {
+    UUID multicloudUniverseUuid = setupUniverse(true);
+    setMulticloudEnabled(false);
+    UUID primaryUuid =
+        Universe.getOrBadRequest(multicloudUniverseUuid)
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .uuid;
+
+    UniverseConfigureTaskParams v1Params =
+        runEditUniverseV2(
+            multicloudUniverseUuid,
+            new UniverseEditSpec()
+                .expectedUniverseVersion(-1)
+                .clusters(List.of(convertingEditSpec(primaryUuid))));
+
+    assertThat(
+        v1Params.getClusterByUuid(primaryUuid).userIntent.getInstanceTagsForProvider(providerUuid),
+        is(Map.of("conv-tag", primaryUuid.toString())));
+  }
+
+  // On a cluster stored with one provider specification, the single-provider fields edit it.
+  @Test
+  public void testEditUniverseV2InstanceTagsEditSingleProviderSpec()
+      throws ApiException, IOException {
+    UUID multicloudUniverseUuid = setupUniverse(true);
+    UUID primaryUuid =
+        Universe.getOrBadRequest(multicloudUniverseUuid)
+            .getUniverseDetails()
+            .getPrimaryCluster()
+            .uuid;
+
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(fakeTaskUUID);
+
+    new UniverseApi()
+        .editUniverse(
+            customer.getUuid(),
+            multicloudUniverseUuid,
+            new UniverseEditSpec()
+                .expectedUniverseVersion(-1)
+                .clusters(
+                    List.of(
+                        new ClusterEditSpec()
+                            .uuid(primaryUuid)
+                            .instanceTags(Map.of("edited", "tag")))));
+
+    ArgumentCaptor<UniverseConfigureTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseConfigureTaskParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), captor.capture());
+    UserIntent intent = captor.getValue().getClusterByUuid(primaryUuid).userIntent;
+    assertThat(intent.providerSpecifications, hasSize(1));
+    assertThat(
+        intent.getProviderSpecification(providerUuid).getInstanceTags(),
+        is(Map.of("edited", "tag")));
+    assertThat(intent.provider, nullValue());
+  }
+
+  @Test
+  public void testEditUniverseV2RejectsNodeSpecOnMultiproviderCluster()
+      throws ApiException, IOException {
+    setNewUIEnabled();
+    UUID multiUniverseUuid = setupMultiproviderUniverse(createDuplicateProvider());
+    UUID primaryUuid =
+        Universe.getOrBadRequest(multiUniverseUuid).getUniverseDetails().getPrimaryCluster().uuid;
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .clusters(
+                List.of(
+                    new ClusterEditSpec()
+                        .uuid(primaryUuid)
+                        .nodeSpec(new ClusterNodeSpec().instanceType("m5.xlarge"))));
+
+    assertSingleProviderFieldsRejected(
+        () ->
+            new UniverseApi().editUniverse(customer.getUuid(), multiUniverseUuid, universeEditSpec),
+        "node_spec");
+  }
+
   @Test
   public void testEditUniverseV2RejectsDuplicateProvider() {
+    setMulticloudEnabled(true);
     setNewUIEnabled();
     UUID primaryUuid =
         Universe.getOrBadRequest(universeUuid).getUniverseDetails().getPrimaryCluster().uuid;

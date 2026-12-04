@@ -1211,6 +1211,16 @@ public class Util {
     userIntent.providerSpecifications = null;
   }
 
+  /**
+   * Like {@link #convertSingleProviderSpecToOldSchema}, without checking whether multicloud is
+   * enabled. The intent must have exactly one provider specification.
+   */
+  public static void doConvertSingleProviderSpecToOldSchema(UserIntent userIntent) {
+    fillOldSchemaFieldsFromProviderSpecification(
+        userIntent, userIntent.providerSpecifications.get(0));
+    userIntent.providerSpecifications = null;
+  }
+
   /** Applies {@link #convertSingleProviderSpecToOldSchema} to every cluster in {@code params}. */
   public static void convertSingleProviderSpecsToOldSchema(
       RuntimeConfGetter confGetter, UniverseDefinitionTaskParams params) {
