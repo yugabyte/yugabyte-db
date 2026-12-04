@@ -28,10 +28,12 @@ class YsqlMajorUpgradePasswordcheckTest : public YsqlMajorUpgradeTestBase {
   }
 };
 
+INSTANTIATE_YSQL_MAJOR_UPGRADE_TEST_SUITE(YsqlMajorUpgradePasswordcheckTest);
+
 // The upgrade restores each role's password pre-hashed, so passwordcheck must accept a pre-hashed
 // SCRAM password. passwordcheck must still refuse a password equal to the user name, before and
 // after the upgrade.
-TEST_F(YsqlMajorUpgradePasswordcheckTest, ScramPassword) {
+TEST_P(YsqlMajorUpgradePasswordcheckTest, ScramPassword) {
   static constexpr auto kPasswordQuery =
       "SELECT rolpassword FROM pg_authid WHERE rolname = 'scram_user'";
   static constexpr auto kNamePasswordStatement = "CREATE USER name_user PASSWORD 'name_user'";
