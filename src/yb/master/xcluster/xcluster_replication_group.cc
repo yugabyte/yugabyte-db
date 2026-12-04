@@ -593,8 +593,14 @@ Status RemoveNamespaceFromReplicationGroup(
   RETURN_NOT_OK(RemoveTablesFromReplicationGroupInternal(
       *universe, l, producer_table_ids, catalog_manager, epoch, /*cleanup_source_streams=*/false));
 
+  // No-op if already committed. The steps below block and do not need the universe lock.
+  l.Unlock();
+
   if (is_automatic_ddl_mode) {
-    // Drop the namespace from the safe time map before its role stops being a target.
+    // The namespace should leave the safe time map before its role stops being a target: a TServer
+    // that sees a non-target role while the namespace is still in the map refuses its DMLs.
+    // Best effort: the removal is already committed and a retry would skip the role change, so a
+    // failure must not block it. The periodic safe time task then drops the stale entry.
     WARN_NOT_OK(
         catalog_manager.GetXClusterManager()->RefreshXClusterSafeTimeMap(epoch),
         "Failed to refresh xCluster safe time map");
@@ -738,22 +744,15 @@ Status DeleteUniverseReplication(
   auto xcluster_manager = catalog_manager.GetXClusterManager();
   auto sys_catalog = catalog_manager.sys_catalog();
 
+  bool is_automatic_ddl_mode;
   {
     auto l = universe.LockForWrite();
+    is_automatic_ddl_mode = l->IsAutomaticDdlMode();
     l.mutable_data()->pb.set_state(SysUniverseReplicationEntryPB::DELETING);
     Status s = sys_catalog->Upsert(epoch, &universe);
     RETURN_NOT_OK(
         CheckLeaderStatus(s, "Updating delete universe replication info into sys-catalog"));
     l.Commit();
-  }
-
-  auto l = universe.LockForWrite();
-  l.mutable_data()->pb.set_state(SysUniverseReplicationEntryPB::DELETED);
-
-  // We can skip the deletion of individual streams for DB Scoped replication since deletion of the
-  // outbound replication group will clean it up.
-  if (l->IsDbScoped()) {
-    skip_producer_stream_deletion = true;
   }
 
   // Delete subscribers on the Consumer Registry (removes from TServers).
@@ -775,6 +774,25 @@ Status DeleteUniverseReplication(
           replication_group_id, *replication_group_map);
       cl.Commit();
     }
+  }
+
+  if (is_automatic_ddl_mode) {
+    // The namespaces must leave the safe time map before their role stops being a target: a
+    // TServer that sees a non-target role while the namespace is still in the map refuses its
+    // DMLs. Done before taking the universe lock, since the refresh blocks.
+    // With ignore_errors a failure must not block the delete: the cleanup of a DELETING group
+    // after a master failover runs only once.
+    RETURN_NOT_OK(ReturnErrorOrAddWarning(
+        xcluster_manager->RefreshXClusterSafeTimeMap(epoch), ignore_errors, resp));
+  }
+
+  auto l = universe.LockForWrite();
+  l.mutable_data()->pb.set_state(SysUniverseReplicationEntryPB::DELETED);
+
+  // We can skip the deletion of individual streams for DB Scoped replication since deletion of the
+  // outbound replication group will clean it up.
+  if (l->IsDbScoped()) {
+    skip_producer_stream_deletion = true;
   }
 
   // Delete CDC stream config on the Producer.
@@ -825,12 +843,7 @@ Status DeleteUniverseReplication(
   }
 
   // For each namespace, also cleanup the DDL Replication extension if needed.
-  if (l->IsAutomaticDdlMode()) {
-    // Drop the namespaces from the safe time map before their role stops being a target, so no
-    // heartbeat carries a non-target role while the namespace is still read-only (refusing DMLs).
-    WARN_NOT_OK(
-        xcluster_manager->RefreshXClusterSafeTimeMap(epoch),
-        "Failed to refresh xCluster safe time map");
+  if (is_automatic_ddl_mode) {
     for (const auto& namespace_info : l->pb.db_scoped_info().namespace_infos()) {
       RETURN_NOT_OK(HandleExtensionOnDropReplication(
           catalog_manager, namespace_info.consumer_namespace_id()));
