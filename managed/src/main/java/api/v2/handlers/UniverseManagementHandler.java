@@ -73,6 +73,7 @@ import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
+import com.yugabyte.yw.common.operator.utils.UniverseImporter;
 import com.yugabyte.yw.controllers.handlers.KubernetesOverridesHandler;
 import com.yugabyte.yw.controllers.handlers.UniverseCRUDHandler;
 import com.yugabyte.yw.controllers.handlers.UniverseInfoHandler;
@@ -1140,6 +1141,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                   + " operator.",
               kmsConfig.getKeyProvider()));
     }
+
+    // Throws for a per-AZ gflags entry the operator can't resolve by AZ code. Checking here keeps
+    // it from failing the import halfway through.
+    UniverseImporter.getPerAZGFlagsByAzCode(universe);
     log.info("Universe {} precheck for operator import success", universe.getName());
   }
 
