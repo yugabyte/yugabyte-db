@@ -115,18 +115,15 @@ The focus is to ensure that support bundle generation is successful in most case
 Starting in YugabyteDB Anywhere v2026.1.2.0, the [YBA installer](../../install-yugabyte-platform/install-software/installer/) automatically registers a Perf Advisor collector service during installation. On Kubernetes, [installing](../../install-yugabyte-platform/install-software/kubernetes/) or [upgrading](../../upgrade/upgrade-yp-kubernetes/) YugabyteDB Anywhere with Helm to v2026.1.2.0 or later automatically deploys the collector as a separate pod that requires 0.1 CPU and 512Mi of RAM. The collector is registered by default, but you must enable it for each universe before it begins collecting metadata.
 {{< /note >}}
 
-To enable the PA collector for a universe:
-
-- In versions earlier than v2026.1.3.0, open the universe and click **Actions > More > Enable Perf Advisor Collector**.
-- In v2026.1.3.0 and later, open the universe and click **Actions > More > Enable Performance Monitoring**, choose **Basic** to only enable PA Collector, or **Advanced** to also enable Advanced Observability features, and click **Apply changes**.
+To enable the PA collector for a universe, choose **Basic** to only enable PA Collector, or **Advanced** to also enable Advanced Observability features, and click **Apply changes**.
 
 After you enable the collector, it runs in the background and gathers metadata for that universe, such as PostgreSQL Statement Statistics (PGSS) and ASH data.
 
-To disable collection, click **Actions > More > Disable Perf Advisor Collector** or in v2026.1.3.0 **Actions > More > Disable Performance Monitoring**.
+To disable collection, click **Actions > More > Disable Performance Monitoring**.
 
 When you create a support bundle, select the **Perf Advisor metrics** component to include this data in the archive. Note that if the PA collector is not enabled for the universe, the **Perf Advisor metrics** option is not displayed. For more information about the component, see [Perf Advisor metrics](#perf-advisor-metrics).
 
-For performance recommendations based on live cluster metrics, see [Performance Advisor](../../alerts-monitoring/performance-advisor/). To see whether the universe was overloaded, and why, use [Cluster Load](../../alerts-monitoring/cluster-load/) on the **Performance** tab (requires **Advanced**).
+For performance recommendations based on live cluster metrics, see [Performance Advisor](../../alerts-monitoring/performance-advisor/). To see whether the universe was overloaded, and why, use [Cluster Load](../../alerts-monitoring/cluster-load/) on the **Performance** tab (requires **Advanced**). To find large or busy databases, tables, and tablets, use [Databases](../../alerts-monitoring/databases/) (v2026.2 and later; size, load, and top queries require **Advanced**).
 
 ### Create support bundles
 
