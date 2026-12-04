@@ -3678,6 +3678,45 @@ dbase_redo(XLogReaderState *record)
 }
 
 /*
+ * Read Connection Manager's logical client count for the database from a stats
+ * sample taken entirely after this call began. A plain read can be up to one
+ * stats interval old, missing clients that connected or still counting clients
+ * that disconnected within it. Odyssey stamps last_updated_timestamp before it
+ * writes a sample's pool counts, so the sample that started at the first change
+ * of the stamp is complete once the stamp changes again. Returns false if the
+ * stats cannot be read or that does not happen within two stats intervals plus
+ * a second.
+ */
+static bool
+YbReadFreshConnMgrLogicalCount(Oid db_id, uint32_t *nlogical)
+{
+	uint64_t	prev_timestamp;
+	uint64_t	timestamp;
+	uint32_t	nphysical;
+	int			changes = 0;
+	int			max_tries;
+
+	if (!YbGetYsqlConnMgrStatsTimestamp(&prev_timestamp))
+		return false;
+
+	max_tries = (2 * *(YBCGetGFlags()->ysql_conn_mgr_stats_interval) + 1) * 10;
+	for (int tries = 0; tries < max_tries; tries++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(100 * 1000L);
+		if (!YbGetYsqlConnMgrStatsTimestamp(&timestamp))
+			return false;
+		if (timestamp == prev_timestamp)
+			continue;
+		prev_timestamp = timestamp;
+		if (++changes == 2)
+			return YbGetNumYsqlConnMgrConnections(db_id, -1, nlogical,
+												  &nphysical);
+	}
+	return false;
+}
+
+/*
  * Error out if another session uses the database, for DROP and RENAME
  * DATABASE.
  *
@@ -3688,9 +3727,9 @@ dbase_redo(XLogReaderState *record)
  * servers have just been signalled to exit, so they are waited for like any
  * other backend.
  *
- * The stats are a periodic sample, so a client that disconnected just now may
- * still be counted. Re-read them for up to 5 seconds, the same budget
- * CountOtherDBBackends gives backends.
+ * When pooled servers or logical clients are seen and nothing else uses the
+ * database, the decision waits for a fresh stats sample. A client that
+ * connects after that sample is still missed.
  */
 static void
 YbErrorIfDbInUse(Oid db_id, const char *dbname, bool force)
@@ -3701,7 +3740,6 @@ YbErrorIfDbInUse(Oid db_id, const char *dbname, bool force)
 	uint32_t	nlogical;
 	uint32_t	nphysical;
 	int			nsessions;
-	int			tries;
 
 	CountOtherDBBackends(db_id, &ndirect, &nprepared,
 						 force ? NULL : &npooled);
@@ -3709,23 +3747,12 @@ YbErrorIfDbInUse(Oid db_id, const char *dbname, bool force)
 	nsessions = ndirect;
 	if (!YbGetNumYsqlConnMgrConnections(db_id, -1, &nlogical, &nphysical))
 		nsessions += npooled;
-	else
-	{
-		for (tries = 0;
-			 nlogical > 0 && ndirect == 0 && nprepared == 0 && tries < 50;
-			 tries++)
-		{
-			uint32_t	retry_nlogical;
-
-			CHECK_FOR_INTERRUPTS();
-			pg_usleep(100 * 1000L);
-			if (!YbGetNumYsqlConnMgrConnections(db_id, -1, &retry_nlogical,
-												&nphysical))
-				break;
-			nlogical = retry_nlogical;
-		}
+	else if (ndirect > 0 || nprepared > 0 || (npooled == 0 && nlogical == 0))
 		nsessions += nlogical;
-	}
+	else if (YbReadFreshConnMgrLogicalCount(db_id, &nlogical))
+		nsessions += nlogical;
+	else
+		nsessions += Max((uint32_t) npooled, nlogical);
 
 	if (nsessions > 0 || nprepared > 0)
 		ereport(ERROR,

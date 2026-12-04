@@ -50,6 +50,8 @@ public class TestDropAndRenameDb extends BaseYsqlConnMgr {
   private static final String DB_PREFIX_CONCURRENCY_TEST = "test_db_concurrency";
   private static final String TEST_DB_RENAME_DB_FAILS = "test_db_name_rename_fails";
   private static final String TEST_DB_RENAME_AFTER_DISCONNECT = "test_db_rename_after_disconnect";
+  private static final String TEST_DB_DIRECT_DROP_AFTER_CONNECT =
+      "test_db_direct_drop_after_connect";
   private static final String TEST_DB_MOVE_DB_FAILS = "test_db_name_move_db_fails";
 
   private static final int NUM_THREADS_DB_CONCURRENCY_TESTING = 30;
@@ -82,8 +84,12 @@ public class TestDropAndRenameDb extends BaseYsqlConnMgr {
   }
 
   private void executeDDL(String query, boolean shouldSucceed) {
+    executeDDL(query, shouldSucceed, ConnectionEndpoint.YSQL_CONN_MGR);
+  }
+
+  private void executeDDL(String query, boolean shouldSucceed, ConnectionEndpoint endpoint) {
     try (Connection conn = getConnectionBuilder()
-            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR).connect();
+            .withConnectionEndpoint(endpoint).connect();
         Statement stmt = conn.createStatement()) {
       stmt.execute(query);
       assertTrue("Executed '" + query +"' successfully, but it was expected to fail",
@@ -510,5 +516,18 @@ public class TestDropAndRenameDb extends BaseYsqlConnMgr {
     }
     renameDb(TEST_DB_RENAME_AFTER_DISCONNECT, newDb, true);
     dropDatabase(newDb, true);
+  }
+
+  // A DROP from the direct endpoint has no stats-interval sleep, so it must still see a Connection
+  // Manager client that connected before the latest stats sample.
+  @Test
+  public void testDirectDropRightAfterConnect() throws Exception {
+    String dropQuery = "DROP DATABASE " + TEST_DB_DIRECT_DROP_AFTER_CONNECT;
+    try (Connection conn = createAndConnectOnDb(TEST_DB_DIRECT_DROP_AFTER_CONNECT, 0);
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("SELECT 1");
+      executeDDL(dropQuery, false, ConnectionEndpoint.POSTGRES);
+    }
+    executeDDL(dropQuery, true, ConnectionEndpoint.POSTGRES);
   }
 }

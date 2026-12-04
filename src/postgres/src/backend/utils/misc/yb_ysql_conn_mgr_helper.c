@@ -1027,34 +1027,22 @@ yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extras)
 }
 
 /*
- * If one out of db_oid or user_oid is invalid (invalid entries are marked with -1),
- * calculate number of logical and physical connections across all pools corresponding to the
- * provided valid db_oid or user_oid.
- * If both db_oid and usr_oid are valid, then connections will be calculated for that specific
- * pool.
- *
- * These values are read from the shared memory segment for Ysql Connection
- * Manager stats.
+ * The stats shared-memory segment is created once by tserver at startup and
+ * lives for the entire lifetime of this backend, and the environment
+ * variables describing it never change. YbGetNumYsqlConnMgrConnections is on
+ * the per-connection auth path, so attaching (shmget + shmat) and detaching
+ * (shmdt) on every call adds several syscalls plus page-table/TLB work per
+ * connection. Attach lazily once and cache the mapping (and the derived
+ * pool count) in process-local statics for all subsequent calls. This
+ * mirrors how Odyssey caches the same mapping in instance->yb_stats.
  */
-bool
-YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
-							   uint32_t *num_logical_conn,
-							   uint32_t *num_physical_conn)
-{
-	/*
-	 * The stats shared-memory segment is created once by tserver at startup and
-	 * lives for the entire lifetime of this backend, and the environment
-	 * variables describing it never change. This function is on the
-	 * per-connection auth path, so attaching (shmget + shmat) and detaching
-	 * (shmdt) on every call adds several syscalls plus page-table/TLB work per
-	 * connection. Attach lazily once and cache the mapping (and the derived
-	 * pool count) in process-local statics for all subsequent calls. This
-	 * mirrors how Odyssey caches the same mapping in instance->yb_stats.
-	 */
-	static struct ConnectionStats *shmp = NULL;
-	static int	max_pools = 0;
+static struct ConnectionStats *yb_conn_mgr_stats = NULL;
+static int	yb_conn_mgr_max_pools = 0;
 
-	if (shmp == NULL)
+static bool
+YbAttachYsqlConnMgrStats(void)
+{
+	if (yb_conn_mgr_stats == NULL)
 	{
 		const char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
 
@@ -1099,10 +1087,34 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 			return false;
 		}
 
-		max_pools = atoi(max_pools_char);
+		yb_conn_mgr_max_pools = atoi(max_pools_char);
 
-		shmp = (struct ConnectionStats *) addr;
+		yb_conn_mgr_stats = (struct ConnectionStats *) addr;
 	}
+
+	return true;
+}
+
+/*
+ * If one out of db_oid or user_oid is invalid (invalid entries are marked with -1),
+ * calculate number of logical and physical connections across all pools corresponding to the
+ * provided valid db_oid or user_oid.
+ * If both db_oid and usr_oid are valid, then connections will be calculated for that specific
+ * pool.
+ *
+ * These values are read from the shared memory segment for Ysql Connection
+ * Manager stats.
+ */
+bool
+YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
+							   uint32_t *num_logical_conn,
+							   uint32_t *num_physical_conn)
+{
+	struct ConnectionStats *shmp;
+
+	if (!YbAttachYsqlConnMgrStats())
+		return false;
+	shmp = yb_conn_mgr_stats;
 
 	/*
 	 * Count the number of logical and physical connections associated with
@@ -1110,7 +1122,7 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 	 */
 	*num_logical_conn = 0;
 	*num_physical_conn = 0;
-	for (int32_t itr = 0; itr < max_pools; ++itr)
+	for (int32_t itr = 0; itr < yb_conn_mgr_max_pools; ++itr)
 	{
 		if (shmp[itr].user_oid == -1 ||
 			shmp[itr].database_oid == -1)
@@ -1132,6 +1144,20 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 		*num_physical_conn += shmp[itr].active_servers + shmp[itr].idle_servers;
 	}
 
+	return true;
+}
+
+/*
+ * When Connection Manager last started writing its stats, in milliseconds
+ * since the epoch. Odyssey stamps this before it writes the pool counts of
+ * that sample.
+ */
+bool
+YbGetYsqlConnMgrStatsTimestamp(uint64_t *timestamp_ms)
+{
+	if (!YbAttachYsqlConnMgrStats())
+		return false;
+	*timestamp_ms = yb_conn_mgr_stats[0].last_updated_timestamp;
 	return true;
 }
 
