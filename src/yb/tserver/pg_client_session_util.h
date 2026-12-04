@@ -25,6 +25,7 @@
 #include "yb/client/client_fwd.h"
 #include "yb/client/table.h"
 
+#include "yb/common/common_types.pb.h"
 #include "yb/common/consistent_read_point.h"
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/read_hybrid_time.h"
@@ -36,6 +37,7 @@
 #include "yb/rpc/rpc_context.h"
 
 #include "yb/tserver/pg_client.fwd.h"
+#include "yb/tserver/pg_client.pb.h"
 #include "yb/tserver/pg_table_cache.h"
 #include "yb/tserver/tserver_fwd.h"
 
@@ -180,6 +182,8 @@ class ReadPointHistory {
 };
 
 Status CombineErrorsToStatus(const client::CollectedErrors& errors, const Status& status);
+
+Result<PgReplicaIdentity> GetReplicaIdentityEnumValue(PgReplicaIdentityType replica_identity_proto);
 
 // A follower read's read time: `staleness_ms` behind the read point's own clock, as one time with
 // no uncertainty window.

@@ -1288,7 +1288,8 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 					   tablespaceId,
 					   YbGetRelfileNodeId(rel),
 					   InvalidOid /* oldRelfileNodeId */ ,
-					   false /* isTruncate */ );
+					   false /* isTruncate */ ,
+					   rel->rd_rel->relreplident);
 	}
 
 	/*
