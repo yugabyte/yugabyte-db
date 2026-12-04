@@ -83,8 +83,8 @@ static char defGetGeneratedColsOption(DefElem *def);
 
 /* YB declarations */
 
-static void YbAlterPublicationAddTables(const char *pubname, Oid pubid,
-										List *old_relids);
+static void YbAlterPublicationModifyTables(const char *pubname, Oid pubid,
+										   List *old_relids);
 static bool YbPublicationDDLSendsMasterRPC(void);
 
 static void
@@ -1766,7 +1766,7 @@ AlterPublication(ParseState *pstate, AlterPublicationStmt *stmt)
 
 		relations = list_concat(relations, exceptrelations);
 
-		if (YbPublicationDDLSendsMasterRPC() && stmt->action != AP_DropObjects)
+		if (YbPublicationDDLSendsMasterRPC())
 			yb_old_relids =
 				GetIncludedPublicationRelations(pubid, PUBLICATION_PART_ROOT);
 
@@ -1776,17 +1776,11 @@ AlterPublication(ParseState *pstate, AlterPublicationStmt *stmt)
 		AlterPublicationAllFlags(stmt, rel, tup);
 
 		/*
-		 * YB: Add the tables this publication now covers to the replication
-		 * slots bound to it. Only the additive actions go through here: taking
-		 * a table back out of a slot is #33312's work, so dropping a table
-		 * from publication is skipped and SET passes through for its additive
-		 * half alone.
+		 * YB: Tell the master which tables this DDL adds to and drops from
+		 * the publication, for the replication slots bound to it.
 		 */
-		if (stmt->action != AP_DropObjects)
-		{
-			YbAlterPublicationAddTables(stmt->pubname, pubid, yb_old_relids);
-			list_free(yb_old_relids);
-		}
+		YbAlterPublicationModifyTables(stmt->pubname, pubid, yb_old_relids);
+		list_free(yb_old_relids);
 	}
 
 	/* Cleanup. */
@@ -2422,28 +2416,30 @@ YbIsSimpleRowFilterExpr(Node *node)
 }
 
 /*
- * YbAlterPublicationAddTables
- *		Hand the tables this DDL adds to the publication to the master.
+ * YbAlterPublicationModifyTables
+ *		Hand the tables this DDL adds to and drops from the publication to the
+ *		master.
  *
  * CDC retention barriers have to reach the added tables before the
  * membership change becomes visible, otherwise writes made in the gap can
  * have their WAL garbage collected before a publication scoped replication
  * slot is protected.  That is why this runs inline, inside the DDL, rather
- * than from a post-commit hook: an error here aborts the DDL.
+ * than from a post-commit hook: an error here aborts the DDL.  The dropped
+ * tables go in the same call, so that the master knows them when the DDL
+ * commits.
  *
- * Only the added tables are sent, i.e. the members now minus 'old_relids':
- * the master undoes exactly those if the transaction aborts, so a DDL must
- * never claim a table that was a member before it.
+ * Only the tables this DDL changes are sent, i.e. the members now minus
+ * 'old_relids' and the other way round: the master undoes exactly the added
+ * ones if the transaction aborts, so a DDL must never claim a table that was
+ * a member before it.
  */
 static void
-YbAlterPublicationAddTables(const char *pubname, Oid pubid, List *old_relids)
+YbAlterPublicationModifyTables(const char *pubname, Oid pubid,
+							   List *old_relids)
 {
 	List	   *relids;
 	List	   *added_relids;
-	ListCell   *lc;
-	Oid		   *relations;
-	size_t		numrelations;
-	int			idx = 0;
+	List	   *dropped_relids;
 
 	if (!YbPublicationDDLSendsMasterRPC())
 		return;
@@ -2453,25 +2449,20 @@ YbAlterPublicationAddTables(const char *pubname, Oid pubid, List *old_relids)
 
 	relids = GetIncludedPublicationRelations(pubid, PUBLICATION_PART_ROOT);
 	added_relids = list_difference_oid(relids, old_relids);
+	dropped_relids = list_difference_oid(old_relids, relids);
 
-	numrelations = list_length(added_relids);
-	if (numrelations > 0)
-	{
-		relations = palloc(sizeof(Oid) * numrelations);
-		foreach(lc, added_relids)
-			relations[idx++] = lfirst_oid(lc);
+	if (added_relids != NIL || dropped_relids != NIL)
+		YBCAlterPublicationModifyTables(pubname, added_relids, dropped_relids);
 
-		YBCAlterPublicationAddTables(pubname, relations, numrelations);
-		pfree(relations);
-	}
-
+	list_free(dropped_relids);
 	list_free(added_relids);
 	list_free(relids);
 }
 
 /*
  * YbPublicationDDLSendsMasterRPC
- *		Whether a publication DDL that adds tables sends them to the master.
+ *		Whether a publication DDL that adds or drops tables sends them to the
+ *		master.
  *
  * Not during a major upgrade's catalog restore: it re-adds every table of
  * every publication, and the streams of the slots bound to them already

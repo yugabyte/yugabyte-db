@@ -2214,9 +2214,9 @@ class PgClientSession::Impl {
     return client_.TruncateTable(PgObjectId::GetYbTableIdFromPB(req.table_id()));
   }
 
-  Status AlterPublicationAddTables(
-      const PgAlterPublicationAddTablesRequestPB& req,
-      PgAlterPublicationAddTablesResponsePB* resp, rpc::RpcContext* context) {
+  Status AlterPublicationModifyTables(
+      const PgAlterPublicationModifyTablesRequestPB& req,
+      PgAlterPublicationModifyTablesResponsePB* resp, rpc::RpcContext* context) {
     RETURN_NOT_OK(SetupSessionForDdl(
         req.use_regular_transaction_block(), req.options(), context->GetClientDeadline()));
     const auto* metadata = VERIFY_RESULT(GetDdlTransactionMetadata(
@@ -2224,10 +2224,11 @@ class PgClientSession::Impl {
         context->GetClientDeadline(),
         IsTxnUsingTableLocks(req.options().using_table_locks_globally()),
         GetDeferReadPoint(req)));
-    TableIds table_ids(req.added_table_ids().begin(), req.added_table_ids().end());
-    const auto master_time = VERIFY_RESULT(client_.AlterPublicationAddTables(
-        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), table_ids, *metadata,
-        context->GetClientDeadline()));
+    TableIds tables_to_add(req.added_table_ids().begin(), req.added_table_ids().end());
+    TableIds tables_to_drop(req.dropped_table_ids().begin(), req.dropped_table_ids().end());
+    const auto master_time = VERIFY_RESULT(client_.AlterPublicationModifyTables(
+        GetPgsqlNamespaceId(req.database_oid()), req.publication_name(), tables_to_add,
+        tables_to_drop, *metadata, clock()->Now(), context->GetClientDeadline()));
     if (master_time.is_valid()) {
       clock()->Update(master_time);
     }
