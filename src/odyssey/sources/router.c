@@ -1026,24 +1026,26 @@ static od_server_t *yb_get_idle_server_to_close(od_router_t *router,
 		    yb_is_route_invalid(route))
 			continue;
 
-		/*
-		 * If db/role connection limits are the limiting factor, then
-		 * we skip the following routes:
-		 * 1. logical replication
-		 * 2. superuser route, they don't count against the quota so taking
-		 *    an idle backend from them might not make required space
-		 * 3. Routes not of the same db/role as the conn limiting factor
-		 */
-		if ((db_oid >= 0 || user_oid >= 0) &&
-		    (route->id.logical_rep || yb_route_is_superuser(route) ||
+		bool limit_filter = db_oid >= 0 || user_oid >= 0;
+		if (limit_filter &&
+		    (route->id.logical_rep ||
 		     (db_oid >= 0 && route->id.yb_db_oid != db_oid) ||
 		     (user_oid >= 0 && route->id.yb_user_oid != user_oid)))
 			continue;
 
+		/*
+		 * YB: Superusers get no share of a db/role limit. Postgres lets them
+		 * re-spawn over it, so the recipient keeps the freed slot.
+		 */
+		uint32_t route_quota =
+			limit_filter && yb_route_is_superuser(route) ?
+				0 :
+				donor_quota;
+
 		od_route_lock(route);
 		uint32_t route_yb_in_use =
 			od_server_pool_total(&route->server_pool);
-		if (route_yb_in_use > donor_quota) {
+		if (route_yb_in_use > route_quota) {
 			/*
 			 * YB: When the recipient route is at or over quota, only evict
 			 * from a donor route that has at least two more connections than

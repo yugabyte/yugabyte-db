@@ -155,6 +155,28 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     tailer.assertNoMatch("FATAL 53300 too many connections for database \"mrp_shared_db\"");
   }
 
+  // Superuser clients leave four idle backends in a database with a limit of 4. A normal role's
+  // clients then take those backends over instead of starting backends that get refused.
+  @Test
+  public void testTakesIdleSuperuserBackends() throws Exception {
+    execDirect("CREATE ROLE mrp_take_su SUPERUSER LOGIN");
+    execDirect("CREATE ROLE mrp_take_role LOGIN");
+    execDirect("CREATE DATABASE mrp_take_db CONNECTION LIMIT " + LIMIT);
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+
+    List<Connection> suConns = connectAll(LIMIT, "mrp_take_db", "mrp_take_su");
+    runLoad(suConns);
+    closeAll(suConns);
+    assertEquals(LIMIT, getTotalPhysicalConnections("mrp_take_db", "mrp_take_su", 0));
+
+    List<Connection> conns = connectAll(CLIENTS, "mrp_take_db", "mrp_take_role");
+    int[] txns = runLoad(conns);
+    LOG.info("idle superuser backends: {} transactions", sum(txns, 0, txns.length));
+    assertGreaterThan(sum(txns, 0, txns.length), 0);
+    closeAll(conns);
+    tailer.assertNoMatch("FATAL 53300 too many connections for database \"mrp_take_db\"");
+  }
+
   // Superusers aren't held to a database limit, as in Postgres: ten superuser clients holding
   // transactions open at a limit of 4 get ten backends.
   @Test
