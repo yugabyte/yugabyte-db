@@ -44,55 +44,6 @@ k| v
 (1 row)
 
 
-starting permutation: a_ntx b_begin b_insu a_insu b_c a_selu a_selu_ix a_selu_k6
-step a_ntx: DO $$ BEGIN PERFORM set_config('yb_disable_transactional_writes', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_insu: INSERT INTO tu VALUES (5, 50);
-step a_insu: INSERT INTO tu VALUES (6, 50); <waiting ...>
-step b_c: COMMIT;
-step a_insu: <... completed>
-step a_selu: SELECT k, v FROM tu ORDER BY k;
-k| v
--+--
-5|50
-6|50
-(2 rows)
-
-step a_selu_ix: SELECT k FROM tu WHERE v = 50;
-k
--
-6
-(1 row)
-
-step a_selu_k6: SELECT count(*) AS k6_rows FROM tu WHERE k = 6;
-k6_rows
--------
-      1
-(1 row)
-
-
-starting permutation: a_rr b_begin b_gate a_do19 b_ins5 b_c a_sel
-step a_rr: SET default_transaction_isolation = 'repeatable read';
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_gate: SELECT pg_advisory_xact_lock(0);
-pg_advisory_xact_lock
----------------------
-                     
-(1 row)
-
-step a_do19: DO $$ BEGIN PERFORM count(*) FROM t; PERFORM gate(0); EXECUTE 'EXECUTE p_ins(5, 5)'; END $$; <waiting ...>
-step b_ins5: INSERT INTO t VALUES (5, 55);
-step b_c: COMMIT;
-step a_do19: <... completed>
-ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because retry of DO has not been validated.)
-step a_sel: SELECT * FROM t ORDER BY k;
-k| v
--+--
-1| 1
-5|55
-(2 rows)
-
-
 starting permutation: b_begin b_gate a_do19 b_ins5 b_c a_sel
 step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
 step b_gate: SELECT pg_advisory_xact_lock(0);

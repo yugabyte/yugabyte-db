@@ -63,11 +63,6 @@ step b_ins19 { INSERT INTO r VALUES (1, 9, 0); }
 step b_c     { COMMIT; }
 step b_rb    { ROLLBACK; }
 
-session c
-setup { RESET ALL; SET statement_timeout = '30s'; }
-step c_b     { BEGIN ISOLATION LEVEL READ COMMITTED; }
-step c_upd1  { UPDATE t SET v = v + 100 WHERE k = 1; }
-step c_c     { COMMIT; }
 
 # ---------------- L-7 ----------------
 
@@ -103,14 +98,6 @@ permutation a_b a_upd1 b_b b_upd2 a_upd2 b_upd1 a_c b_c a_show
 # settings: context=later; placement=hash-split (rows 1 and 2 on different tablets)
 # checks: CON-3  expect: one session gets 40P01, the other completes
 permutation a_b a_hupd1 b_b b_hupd2 a_hupd2 b_hupd1 a_c b_c
-
-# case: id=L-9-6 kind=3 other=P5 own=O0 timing=T3 level=RC shape=S1
-# settings: context=later (third session)
-# checks: CON-10  expect: a commits -> b completes, c still waits; b commits -> c completes; no 40P01; row 1 = 10*2+1+100 = 121
-# YB: known failure #36996 (similar) (flaky); PostgreSQL 17 gives B gets the lock first then C; YB
-#   gives waiters sometimes released out of order (c before b; b then hits statement_timeout, row 1
-#   = 120); the expected file holds the PG17 outcome.
-permutation a_b a_upd1 b_b b_upd1 c_b c_upd1 a_c b_c c_c a_show
 
 # ---------------- L-10 ----------------
 

@@ -1,11 +1,6 @@
-Parsed test spec with 3 sessions
+Parsed test spec with 2 sessions
 
 starting permutation: b_begin b_gate2 b_updr6 a_fsel b_c
-count
------
-    1
-(1 row)
-
 count
 -----
     1
@@ -34,11 +29,6 @@ k| v|f
 
 
 starting permutation: a_rc a_decl a_fetch1 b_updr6 a_other a_fetch a_c
-count
------
-    1
-(1 row)
-
 count
 -----
     1
@@ -77,11 +67,6 @@ count
     1
 (1 row)
 
-count
------
-    1
-(1 row)
-
 step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
 step b_gate: SELECT pg_advisory_xact_lock(1);
 pg_advisory_xact_lock
@@ -100,71 +85,7 @@ trg_t|1|1
 (1 row)
 
 
-starting permutation: b_begin b_gate b_ins2 s_ins b_c s_show
-count
------
-    1
-(1 row)
-
-count
------
-    1
-(1 row)
-
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_gate: SELECT pg_advisory_xact_lock(1);
-pg_advisory_xact_lock
----------------------
-                     
-(1 row)
-
-step b_ins2: INSERT INTO t2 VALUES (1);
-step s_ins: INSERT INTO trg_t SELECT k, 0 FROM t WHERE k = 1; <waiting ...>
-step b_c: COMMIT;
-step s_ins: <... completed>
-step s_show: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
-tbl  |k|v
------+-+-
-trg_t|1|0
-(1 row)
-
-
-starting permutation: b_begin b_gate b_ins2 s_insa b_c s_show
-count
------
-    1
-(1 row)
-
-count
------
-    1
-(1 row)
-
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_gate: SELECT pg_advisory_xact_lock(1);
-pg_advisory_xact_lock
----------------------
-                     
-(1 row)
-
-step b_ins2: INSERT INTO t2 VALUES (1);
-step s_insa: INSERT INTO trg_a SELECT k, 0 FROM t WHERE k = 1; <waiting ...>
-step b_c: COMMIT;
-step s_insa: <... completed>
-step s_show: SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2;
-tbl  |k|v
------+-+-
-audit|0| 
-trg_a|1|0
-(2 rows)
-
-
 starting permutation: a_rr a_sel b_ins2 a_ins a_show a_c
-count
------
-    1
-(1 row)
-
 count
 -----
     1
@@ -185,11 +106,6 @@ ERROR:  current transaction is aborted, commands ignored until end of transactio
 step a_c: COMMIT;
 
 starting permutation: a_rr a_sel a_sleep b_ins2 a_ins a_show a_c
-count
------
-    1
-(1 row)
-
 count
 -----
     1
@@ -224,11 +140,6 @@ count
     1
 (1 row)
 
-count
------
-    1
-(1 row)
-
 step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
 step b_gate: SELECT pg_advisory_xact_lock(1);
 pg_advisory_xact_lock
@@ -244,11 +155,6 @@ a: NOTICE:  after COMMIT and gate: 1
 step a_call: <... completed>
 
 starting permutation: b_begin b_gate b_ins2 a_stable b_c
-count
------
-    1
-(1 row)
-
 count
 -----
     1

@@ -112,31 +112,6 @@ k|p
 (0 rows)
 
 
-starting permutation: a_begin a_cdins b_begin b_pdel5 a_commit b_commit a_showcd a_showp
-step a_begin: BEGIN;
-step a_cdins: INSERT INTO cd SELECT g, g FROM generate_series(1, 6) g;
-step b_begin: BEGIN;
-step b_pdel5: DELETE FROM p WHERE k = 5;
-step a_commit: COMMIT; <waiting ...>
-step b_commit: COMMIT;
-step a_commit: <... completed>
-ERROR:  could not serialize access due to concurrent update (query layer retries not possible for COMMIT commands)
-step a_showcd: SELECT k, p FROM cd ORDER BY k;
-k|p
--+-
-(0 rows)
-
-step a_showp: SELECT k, v FROM p ORDER BY k;
-k|v
--+-
-1|0
-2|0
-3|0
-4|0
-6|0
-(5 rows)
-
-
 starting permutation: a_nv b_nv a_nv b_nv
 step a_nv: SELECT nextval('s');
 nextval
@@ -226,22 +201,4 @@ nextval
 -------
       8
 (1 row)
-
-
-starting permutation: b_begin b_tcins5 a_copy b_commit a_showtc
-step b_begin: BEGIN;
-step b_tcins5: INSERT INTO tc VALUES (5);
-step a_copy: COPY tc FROM PROGRAM 'seq 1 6'; <waiting ...>
-step b_commit: COMMIT;
-step a_copy: <... completed>
-ERROR:  could not serialize access due to concurrent update (query layer retries not possible for COPY commands)
-step a_showtc: SELECT k FROM tc ORDER BY k;
-k
--
-1
-2
-3
-4
-5
-(5 rows)
 

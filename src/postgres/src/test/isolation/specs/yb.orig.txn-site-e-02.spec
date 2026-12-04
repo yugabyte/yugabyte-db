@@ -105,7 +105,6 @@ setup          { SET lock_timeout = '30s';
 step a_begin   { BEGIN ISOLATION LEVEL READ COMMITTED; }
 step a_rr      { BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step a_one     { SELECT 1; }
-step a_selall  { SELECT * FROM t ORDER BY k; }
 step a_upd1    { UPDATE t SET v = v + 1 WHERE k = 1; }
 step a_upd2    { UPDATE t SET v = v + 1 WHERE k = 2; }
 step a_updm    { UPDATE tb SET v = v - 1 WHERE k = 1; }
@@ -115,8 +114,6 @@ step a_updn    { UPDATE tn SET v = v + 1 WHERE k = 1; }
 step a_upda    { UPDATE ta SET v = v + 1 WHERE k = 1; }
 step a_gupd    { UPDATE t SET v = v + 1 WHERE k IN (0, 1) AND gate(k); }
 step a_glock   { SELECT k FROM t WHERE k IN (1, 2) AND gate(k) FOR UPDATE; }
-step a_fothers { SELECT f_others(); }
-step a_fser    { SELECT f_ser(); }
 step a_insc    { INSERT INTO c VALUES (1, 1), (2, 2); }
 step a_sp      { SAVEPOINT s; }
 step a_rbsp    { ROLLBACK TO SAVEPOINT s; }
@@ -200,20 +197,6 @@ permutation b_begin b_upd1 a_begin a_one a_updret b_c a_c r_sel r_retries
 # settings: config=yb_enable_listen_notify:true; context=later
 # checks: RET-9  expect: listener gets exactly one notification on ch
 permutation l_listen b_begin b_updn a_begin a_one a_updn b_c a_c l_poll r_retries
-
-# case: id=R-1-4 kind=12 other=P2 own=O3 timing=T3 level=RC shape=S1
-# settings: context=in-function
-# checks: RC-2  expect: f_others returns 'ok' after the wait; row 1 = 21
-# YB: known failure #20731; PostgreSQL 17 gives waits, returns 'ok'; row 1 = 21; YB gives f_others
-#   returns 'caught YB003'; row 1 = 20 (both runs).
-permutation b_begin b_upd1 a_begin a_one a_fothers b_c a_c r_sel r_retries
-
-# case: id=R-1-5 kind=12 other=P2 own=O3 timing=T3 level=RR shape=S1
-# settings: context=later
-# checks: ERR-2  expect: f_ser returns 'caught 40001' after the wait; row 1 = 20
-# YB: known failure #36740; PostgreSQL 17 gives handler catches 40001, returns 'caught 40001'; YB
-#   gives 40001 escapes WHEN serialization_failure handler.
-permutation a_rr a_selall b_begin b_upd1 a_fser b_c a_c r_sel r_retries
 
 # ---------------- R-2 ----------------
 

@@ -1,3 +1,4 @@
-# Site-derived YSQL transaction tests (expected output records today's YB behaviour).
+# Site-derived YSQL transaction tests that need sessions on two nodes; cases YB gets wrong today
+# are in yb_txn_site_known_failures_schedule.
 # Run with --yb-host-port-list=127.0.0.1:5433,127.0.0.1:5433,127.0.0.2:5433 (sessions on two nodes).
 test: yb.orig.txn-site-c-06

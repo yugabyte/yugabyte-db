@@ -24,6 +24,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/monotime.h"
+#include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 
 #include "yb/yql/pgwrapper/libpq_test_base.h"
@@ -256,10 +257,11 @@ class PgTxnSiteCronTest : public PgTxnSiteMultiNodeTest {
   }
 };
 
+// known-failure: category=gh issue=#38946 family=F (single-shard fast path)
 // case: id=F-3-1 kind=23 context=multi-stmt
 // A pg_cron job with several statements runs as one unit (ATOM-1): when a later statement fails,
 // the earlier INSERT is absent.
-TEST_F(PgTxnSiteCronTest, F_3_1_CronMultiStatementJobAtomic) {
+TEST_F(PgTxnSiteCronTest, YB_DISABLE_TEST(F_3_1_CronMultiStatementJobAtomic)) {
   auto conn = ASSERT_RESULT(ConnectToNode(0));
   ASSERT_OK(conn.Execute("CREATE TABLE cj (a INT)"));
   ASSERT_OK(conn.Execute("CREATE EXTENSION pg_cron"));

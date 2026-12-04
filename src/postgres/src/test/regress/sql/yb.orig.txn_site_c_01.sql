@@ -64,44 +64,6 @@ ROLLBACK;
 RESET ALL;
 SET client_min_messages = notice;
 
--- case: id=L-16-1 kind=12 other=none own=O3 timing=- level=RC shape=S1
--- checks: TXN-7; INT-2  expect: all 3 rows inserted, no 23503
--- YB: known failure #34970; PostgreSQL 17 gives 3 rows inserted; 6 in block variant; YB gives
---   23503 Key (p)=(1) (autocommit) and (p)=(4) (in block); 0 rows.
-CREATE FUNCTION trg_catch() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  BEGIN
-    IF NEW.p = 2 THEN PERFORM 1 / 0; END IF;
-  EXCEPTION WHEN division_by_zero THEN NULL;
-  END;
-  RETURN NEW;
-END $$;
-CREATE TRIGGER child_bi BEFORE INSERT ON child FOR EACH ROW EXECUTE FUNCTION trg_catch();
-INSERT INTO child VALUES (11, 1), (12, 2), (13, 3);
-SELECT * FROM child WHERE k BETWEEN 11 AND 13 ORDER BY k;
--- same inside a transaction block
-BEGIN;
-INSERT INTO child VALUES (14, 4), (15, 2), (16, 5);
-COMMIT;
-SELECT * FROM child WHERE k BETWEEN 11 AND 16 ORDER BY k;
-DROP TRIGGER child_bi ON child;
-DELETE FROM child;
-
--- case: id=L-16-2 kind=12 other=none own=O3 timing=- level=RC shape=S1
--- checks: TXN-7; INT-2  expect: succeeds; 3 rows
--- YB: known failure #34970; PostgreSQL 17 gives 3 rows inserted; YB gives 23503 Key (p)=(1).
-CREATE FUNCTION f_catch(g int) RETURNS int LANGUAGE plpgsql AS $$
-BEGIN
-  BEGIN
-    IF g = 2 THEN PERFORM 1 / 0; END IF;
-  EXCEPTION WHEN division_by_zero THEN NULL;
-  END;
-  RETURN g;
-END $$;
-INSERT INTO child SELECT g, f_catch(g) FROM generate_series(1, 3) g;
-SELECT * FROM child ORDER BY k;
-DELETE FROM child;
-
 -- case: id=L-16-4 kind=10 other=none own=O2 timing=- level=RC shape=S1
 -- checks: INT-17; TXN-6  expect: COMMIT succeeds; only row (2,1) kept
 BEGIN;
@@ -135,13 +97,7 @@ SELECT * FROM t ORDER BY k;
 INSERT INTO t VALUES (3, 0), (300, 5) ON CONFLICT (k) DO UPDATE SET k = 300 RETURNING *;
 SELECT * FROM t ORDER BY k;
 
--- case: id=L-19-1 kind=4 other=P1 own=O0 timing=T1 level=RC shape=S1
--- settings: yb_enable_upsert_mode=true (YB only)
--- checks: INT-1  expect: 23505 (PostgreSQL 17)
--- YB: known failure new; PostgreSQL 17 gives 23505; YB gives INSERT 0 1; row overwritten (v=999).
 DO $$ BEGIN PERFORM set_config('yb_enable_upsert_mode', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-INSERT INTO t VALUES (3, 999);
-SELECT * FROM t ORDER BY k;
 
 -- case: id=L-19-2 kind=4 other=P1 own=O0 timing=T1 level=RC shape=non-unique-index
 -- settings: yb_enable_upsert_mode=true (YB only)
@@ -152,19 +108,6 @@ INSERT INTO tsec VALUES (1, 1);
 INSERT INTO tsec VALUES (1, 2);
 SELECT * FROM tsec ORDER BY k;
 
--- case: id=L-19-3 kind=4 other=P1 own=O0 timing=T1 level=RC shape=partitioned
--- settings: yb_enable_upsert_mode=true (YB only)
--- checks: INT-1  expect: 23505 on every leaf (PostgreSQL 17)
--- YB: known failure new; PostgreSQL 17 gives 23505 on both leaves; YB gives leaf without index:
---   row overwritten; leaf with index: WARNING then 23505.
-CREATE TABLE tpart (k int, part int, v int, PRIMARY KEY (k, part)) PARTITION BY LIST (part);
-CREATE TABLE tpart1 PARTITION OF tpart FOR VALUES IN (1);
-CREATE TABLE tpart2 PARTITION OF tpart FOR VALUES IN (2);
-CREATE INDEX tpart2_v ON tpart2 (v);
-INSERT INTO tpart VALUES (1, 1, 1), (1, 2, 1);
-INSERT INTO tpart VALUES (1, 1, 2);
-INSERT INTO tpart VALUES (1, 2, 2);
-SELECT tableoid::regclass, * FROM tpart ORDER BY part;
 RESET ALL;
 SET client_min_messages = notice;
 

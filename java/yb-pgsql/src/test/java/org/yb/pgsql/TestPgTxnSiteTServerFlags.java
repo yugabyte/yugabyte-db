@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Future;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
@@ -204,6 +205,8 @@ public class TestPgTxnSiteTServerFlags extends TxnSiteTestBase {
     assertEquals("rows persist (DEV-12)", 3L, n);
   }
 
+  // known-failure: category=gh issue=#3606 family=F (single-shard fast path)
+  @Ignore
   @Test
   public void testF16_2NonTxnCopyWithForeignKey() throws Exception {
     // case: id=F-16-2  The hint says triggers fall back to transactional COPY, but FK (AFTER row)

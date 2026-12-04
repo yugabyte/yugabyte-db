@@ -65,17 +65,12 @@ setup
 }
 step a_rr      { SET default_transaction_isolation = 'repeatable read'; }
 step a_push    { DO $$ BEGIN PERFORM set_config('yb_enable_ioc_do_nothing_pushdown', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$; }
-step a_ntx     { DO $$ BEGIN PERFORM set_config('yb_disable_transactional_writes', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$; }
 step a_ioc1    { INSERT INTO t VALUES (1, 100) ON CONFLICT DO NOTHING; }
 step a_ioc5    { INSERT INTO t VALUES (5, 5) ON CONFLICT DO NOTHING; }
 step a_iocp5   { INSERT INTO tp VALUES (5, 5) ON CONFLICT DO NOTHING; }
-step a_insu    { INSERT INTO tu VALUES (6, 50); }
 step a_do19    { DO $$ BEGIN PERFORM count(*) FROM t; PERFORM gate(0); EXECUTE 'EXECUTE p_ins(5, 5)'; END $$; }
 step a_sel     { SELECT * FROM t ORDER BY k; }
 step a_selp    { SELECT * FROM tp ORDER BY k; }
-step a_selu    { SELECT k, v FROM tu ORDER BY k; }
-step a_selu_ix { SELECT k FROM tu WHERE v = 50; }
-step a_selu_k6 { SELECT count(*) AS k6_rows FROM tu WHERE k = 6; }
 
 session b
 setup
@@ -89,7 +84,6 @@ step b_gate    { SELECT pg_advisory_xact_lock(0); }
 step b_ins5    { INSERT INTO t VALUES (5, 55); }
 step b_insp5   { INSERT INTO tp VALUES (5, 55); }
 step b_del1    { DELETE FROM t WHERE k = 1; }
-step b_insu    { INSERT INTO tu VALUES (5, 50); }
 step b_c       { COMMIT; }
 
 # case: id=F-13-3 kind=6 other=P4 own=O0 timing=T3 level=RC shape=S1
@@ -108,20 +102,6 @@ permutation a_push a_rr b_begin b_ins5 a_ioc5 b_c a_sel
 # settings: config=yb_enable_ioc_do_nothing_pushdown:true; placement=partitioned
 # checks: INT-5  expect: waits, then INSERT 0 0 via the non-pushdown path
 permutation a_push b_begin b_insp5 a_iocp5 b_c a_selp
-
-# case: id=F-14-3 kind=4 other=P1 own=O0 timing=T3 level=RC shape=S1
-# settings: config=yb_disable_transactional_writes:on
-# checks: INT-1  expect: one row; the other side gets 23505; no orphan index entry
-# YB: known failure #26752; PostgreSQL 17 gives waits, then 23505; one row; YB gives no error;
-#   rows (5,50) and (6,50); index on v finds only k=6.
-permutation a_ntx b_begin b_insu a_insu b_c a_selu a_selu_ix a_selu_k6
-
-# case: id=F-19-1 kind=23 other=P1 own=O0 timing=T2 level=RR shape=S1
-# settings: context=in-function
-# checks: INT-1  expect: 23505; never two rows or an overwrite (row 5 keeps v=55)
-# YB: known failure #38938; PostgreSQL 17 gives 23505; YB gives 40001 (retry of DO has not been
-#   validated); row 5 keeps v=55 (both runs).
-permutation a_rr b_begin b_gate a_do19 b_ins5 b_c a_sel
 
 # case: id=F-19-2 kind=23 other=P1 own=O0 timing=T2 level=RC shape=S1
 # settings: context=in-function

@@ -1,7 +1,7 @@
-# Site-derived YSQL transaction tests (expected output records today's YB behaviour).
-# yb.orig.txn_site_d_04 is in yb_txn_site_crash_schedule instead: today its case W-4-3 aborts
-# the backend (#34969), and pg_regress fails any test whose psql exits with status 2
-# (connection lost).
+# Site-derived YSQL transaction tests. Cases YB gets wrong today are in
+# yb_txn_site_known_failures_schedule (expected output: PostgreSQL 17's answer) and
+# yb_txn_site_crash_schedule. The few known failures left here (marked 'YB: known failure') have
+# no PostgreSQL answer to expect, so their expected output records today's YB behaviour.
 test: yb.orig.txn_site_a_01
 test: yb.orig.txn_site_b_01
 test: yb.orig.txn_site_c_01

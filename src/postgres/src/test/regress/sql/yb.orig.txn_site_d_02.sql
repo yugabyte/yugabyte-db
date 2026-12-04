@@ -88,33 +88,6 @@ COPY w93_t FROM STDIN;
 \.
 SELECT (SELECT count(*) FROM w93_t) AS t_rows, (SELECT count(*) FROM w93_log) AS log_rows;
 
--- case: id=W-9-4 kind=20 other=none own=O4 timing=- level=RC shape=S2
--- settings: context=in-function (autocommit DO block)
--- checks: ATOM-1  expect: PG17 leaves no rows; if YB keeps committed batches, ATOM-1 and DEV-9 conflict (owner to decide)
--- YB: known failure #35085; PostgreSQL 17 gives no rows in all three variants; YB gives COPY rows
---   kept after the DO block raises: 6 rows (rows_per_txn 2), 4 more after a bad row, and 6 with the
---   default 20000.
-DROP TABLE IF EXISTS w94_t CASCADE;
-CREATE TABLE w94_t (k int PRIMARY KEY);
-DO $$BEGIN
-  EXECUTE 'COPY w94_t FROM PROGRAM ''seq 1 6''';
-  RAISE EXCEPTION 'after copy';
-END$$;
-SELECT count(*) AS rows_after_raise FROM w94_t;
--- variant: the COPY itself fails in batch 3 inside the DO block
-DO $$BEGIN
-  EXECUTE 'COPY w94_t FROM PROGRAM ''printf "11\n12\n13\n14\nx\n16\n"''';
-END$$;
-SELECT count(*) AS rows_after_bad_row FROM w94_t;
--- variant: default rows per transaction (20000), the 6-row COPY is one batch; the block raises after it
-SELECT ybset('yb_default_copy_from_rows_per_transaction', '20000');
-DO $$BEGIN
-  EXECUTE 'COPY w94_t FROM PROGRAM ''seq 21 26''';
-  RAISE EXCEPTION 'after copy';
-END$$;
-SELECT count(*) AS rows_after_raise_default FROM w94_t WHERE k > 20;
-SELECT ybset('yb_default_copy_from_rows_per_transaction', '2');
-
 -- case: id=W-9-6 kind=20 other=none own=O4 timing=- level=RC shape=S2
 -- settings: context=autocommit
 -- checks: INT-12  expect: orphan child row in batch 2: batch 1 committed (DEV-9), 23503, no row of batch 2 persists; PG17 keeps none

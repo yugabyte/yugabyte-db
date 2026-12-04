@@ -108,11 +108,6 @@ step a_doddl   { DO $$ BEGIN CREATE TABLE n1 (k int); INSERT INTO n1 VALUES (1);
 step a_cntn1   { SELECT count(*) AS n1_rows FROM n1; }
 step a_selp    { SELECT * FROM p ORDER BY k; }
 step a_inscd   { INSERT INTO cd VALUES (1, 1); }
-step a_decl    { DECLARE cur CURSOR FOR SELECT * FROM t ORDER BY k FOR UPDATE; }
-step a_fetch   { FETCH 1 FROM cur; }
-step a_newtab  { CREATE TABLE nt (k int PRIMARY KEY); }
-step a_insnew  { INSERT INTO nt VALUES (1); }
-step a_fddl2   { SELECT f_ddl2(); }
 step a_c       { COMMIT; }
 
 # m: retry limit 0; q: retry limit 1.
@@ -150,11 +145,6 @@ setup          { SET lock_timeout = '30s'; SET default_transaction_isolation = '
                  DO $$ BEGIN PERFORM set_config('yb_extra_commands_to_retry', 'DO', false); EXCEPTION WHEN undefined_object THEN NULL; END $$; }
 step w_dogate  { DO $$ BEGIN UPDATE t SET v = v + 1 WHERE k IN (0, 1) AND gate(k); END $$; }
 step w_doan    { DO $$ BEGIN ANALYZE t2s; UPDATE t SET v = v + 1 WHERE k IN (0, 1) AND gate(k); END $$; }
-
-session x
-setup          { SET lock_timeout = '30s'; SET default_transaction_isolation = 'repeatable read';
-                 DO $$ BEGIN PERFORM set_config('yb_extra_commands_to_retry', 'CALL', false); EXCEPTION WHEN undefined_object THEN NULL; END $$; }
-step x_callsql { CALL p_sql(); }
 
 session r
 step r_sel     { SELECT * FROM t ORDER BY k; }
@@ -268,43 +258,14 @@ permutation b_begin b_gate0 b_upd1 w_dogate b_c r_sel r_retries
 # checks: RET-6  expect: 40001 with the 'not been validated' note
 permutation b_begin b_gate0 b_upd1 w_doan b_c r_sel r_retries
 
-# case: id=G-11-5 kind=15 other=P2 own=O0 timing=T2 level=RR shape=S1
-# settings: config=yb_extra_commands_to_retry:CALL; context=autocommit
-# checks: RET-6  expect: not retried (40001), same as a PL/pgSQL body
-# YB: known failure new; PostgreSQL 17 gives 40001; YB gives E-04: CALL of LANGUAGE SQL proc that
-#   ran COPY is retried; rows 0 = 1, 1 = 21 (both runs). E-03 (ANALYZE body): 40001 with
-#   catalog-change note.
-permutation b_begin b_gate0 b_upd1 x_callsql b_c r_sel r_retries
-
 # ---------------- G-12 to G-14 ----------------
-
-# case: id=G-12-1 kind=24 other=P2 own=O0 timing=T3 level=RC shape=S1
-# settings: context=later
-# checks: RET-10  expect: FETCHes return rows 0, 1 (v=20), 2, 3 once each
-# YB: known failure #37420; PostgreSQL 17 gives FETCH returns rows 1 (v=20), 2, 3 once; YB gives
-#   second FETCH: ERROR portal "cur" cannot be run; txn aborted (both runs).
-permutation a_begin a_decl a_fetch b_begin b_upd1 a_fetch b_c a_fetch a_fetch a_c r_sel r_retries
 
 # case: id=G-12-3 kind=3 other=P2 own=O0 timing=T2 level=RR shape=S1
 # settings: context=first
 # checks: RET-2  expect (YB rule): EXECUTE retried like UPDATE; row 1 = 21. PG17: 40001.
 permutation v_prep b_begin b_gate0 b_upd1 v_begin v_exec b_c v_c r_sel r_retries
 
-# case: id=G-13-1 kind=3 other=P2 own=O1 timing=T3 level=RC shape=S1
-# settings: context=later
-# checks: RC-3  expect: owner to decide; code gives 40001 with the skipped-intents note. PG17: waits, applies.
-# YB: known failure #32062; PostgreSQL 17 gives waits; applies; YB gives 40001 'we have skipped
-#   intents write'.
-permutation b_begin b_upd1 a_begin a_newtab a_insnew a_upd1 b_c a_c r_sel r_n r_retries
-
 # case: id=G-14-1 kind=19 other=P2 own=O0 timing=T2 level=RR shape=S1
 # settings: context=autocommit
 # checks: DDL-1  expect: 40001; n3 does not exist afterwards
 permutation b_begin b_gate0 b_upd1 v_fddl b_c r_sel r_n r_retries
-
-# case: id=G-14-2 kind=19 other=P2 own=O0 timing=T3 level=RC shape=S1
-# settings: context=autocommit
-# checks: RC-3  expect: owner to decide; code gives 40001 with the catalog note. PG17: waits, applies.
-# YB: known failure #37930; PostgreSQL 17 gives waits; applies; YB gives 40001 catalog-change
-#   note; n4 absent.
-permutation b_begin b_upd1 a_fddl2 b_c r_sel r_n r_retries

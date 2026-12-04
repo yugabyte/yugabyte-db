@@ -161,23 +161,6 @@ k|p
 (3 rows)
 
 
-starting permutation: b_begin b_delu5 a_rc a_dnu b_c a_c a_tu
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_delu5: DELETE FROM tu WHERE k = 5;
-step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_dnu: INSERT INTO tu VALUES (6, 5, 1) ON CONFLICT DO NOTHING RETURNING k, u, v;
-k|u|v
--+-+-
-(0 rows)
-
-step b_c: COMMIT;
-step a_c: COMMIT;
-step a_tu: SELECT * FROM tu ORDER BY k;
-k|u|v
--+-+-
-(0 rows)
-
-
 starting permutation: b_begin b_upd1 a_rc a_up1 b_c a_c a_tio
 step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
 step b_upd1: UPDATE tio SET v = v + 100 WHERE k = 1;
@@ -278,28 +261,6 @@ k|  v
 (6 rows)
 
 
-starting permutation: b_begin b_set1 a_rc a_upw1 b_c a_c a_tio
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_set1: UPDATE tio SET v = 1 WHERE k = 1;
-step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_upw1: INSERT INTO tio VALUES (1, 0) ON CONFLICT (k) DO UPDATE SET v = 100 WHERE tio.v = 1 RETURNING k, v;
-k|v
--+-
-(0 rows)
-
-step b_c: COMMIT;
-step a_c: COMMIT;
-step a_tio: SELECT * FROM tio ORDER BY k;
-k| v
--+--
-1| 1
-2|20
-3|30
-4|40
-6|60
-(5 rows)
-
-
 starting permutation: b_ins5all a_s2 b_begin b_upd5 a_rc a_upall b_c a_c a_tio
 step b_ins5all: INSERT INTO tio VALUES (5, 50);
 step a_s2: DO $$ BEGIN PERFORM set_config('yb_insert_on_conflict_read_batch_size', '2', false); PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
@@ -329,26 +290,5 @@ k|  v
 4| 41
 5|151
 6| 61
-(6 rows)
-
-
-starting permutation: a_upsmode b_begin b_ins8 a_rc a_ins8 b_c a_rb a_tio
-step a_upsmode: DO $$ BEGIN PERFORM set_config('yb_enable_upsert_mode', 'true', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_ins8: INSERT INTO tio VALUES (8, 800);
-step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_ins8: INSERT INTO tio VALUES (8, 2); <waiting ...>
-step b_c: COMMIT;
-step a_ins8: <... completed>
-step a_rb: ROLLBACK;
-step a_tio: SELECT * FROM tio ORDER BY k;
-k|  v
--+---
-1| 10
-2| 20
-3| 30
-4| 40
-6| 60
-8|800
 (6 rows)
 

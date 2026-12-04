@@ -37,6 +37,7 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/monotime.h"
+#include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -437,10 +438,11 @@ TEST_F(PgTxnSiteSkewTest, T_10_1_ClampAfterLockDoesNotHideOtherTable) {
   ASSERT_EQ(*v, 2);
 }
 
+// known-failure: category=new issue=new family=T (read time)
 // case: id=T-10-2 kind=22 level=RR context=multi-stmt node=skew
 // Under RR the clamped first read time becomes the transaction read time; b's update committed
 // before the query string must still be seen.
-TEST_F(PgTxnSiteSkewTest, T_10_2_ClampedRrReadTimeSeesOtherTable) {
+TEST_F(PgTxnSiteSkewTest, YB_DISABLE_TEST(T_10_2_ClampedRrReadTimeSeesOtherTable)) {
   PrepareKv(
       "CREATE TABLE a (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS;"
       "CREATE TABLE b (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS;"

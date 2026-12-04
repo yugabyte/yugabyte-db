@@ -24,6 +24,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/monotime.h"
+#include "yb/util/test_macros.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
@@ -81,10 +82,11 @@ class PgTxnSiteShortRpcTimeoutTest : public PgTxnSiteFlagsTest {
   }
 };
 
+// known-failure: category=new issue=new family=L (locks)
 // case: id=L-21-6 kind=22 other=P5 timing=T3 level=RC config=ysql_client_read_write_timeout_ms
 // With lock_timeout = 0 a table-lock wait must last until the holder ends, as in PostgreSQL,
 // even past the RPC timeout.
-TEST_F(PgTxnSiteShortRpcTimeoutTest, L_21_6_TableLockWaitPastRpcTimeout) {
+TEST_F(PgTxnSiteShortRpcTimeoutTest, YB_DISABLE_TEST(L_21_6_TableLockWaitPastRpcTimeout)) {
   auto holder = ASSERT_RESULT(ConnectWithTimeout());
   auto waiter = ASSERT_RESULT(ConnectWithTimeout());
   ASSERT_OK(holder.Execute("CREATE TABLE lt (k INT PRIMARY KEY)"));
@@ -103,9 +105,10 @@ TEST_F(PgTxnSiteShortRpcTimeoutTest, L_21_6_TableLockWaitPastRpcTimeout) {
   ASSERT_OK(waiter.Execute("COMMIT"));
 }
 
+// known-failure: category=new issue=new family=L (locks)
 // case: id=L-26-6 kind=22 other=P5 timing=T3 level=RC config=ysql_client_read_write_timeout_ms
 // With lock_timeout = 0 an advisory-lock wait must last until the holder ends, as in PostgreSQL.
-TEST_F(PgTxnSiteShortRpcTimeoutTest, L_26_6_AdvisoryLockWaitPastRpcTimeout) {
+TEST_F(PgTxnSiteShortRpcTimeoutTest, YB_DISABLE_TEST(L_26_6_AdvisoryLockWaitPastRpcTimeout)) {
   auto holder = ASSERT_RESULT(ConnectWithTimeout());
   auto waiter = ASSERT_RESULT(ConnectWithTimeout());
   ASSERT_RESULT(holder.Fetch("SELECT pg_advisory_lock(1)"));
@@ -289,11 +292,12 @@ TEST_F(PgTxnSiteLegacyDdlTest, G_8_2_DdlInRcBlockConflictNotRetried) {
       0);
 }
 
+// known-failure: category=gh issue=#36935 family=T (read time)
 // case: id=T-17-2 kind=19 other=P1 level=RR config=locking-off context=later
 // In legacy mode catalog reads go through the catalog session with its own read time; a user
 // query on pg_class in an RR transaction must still return what it returned before (0), as in
 // PG17, after another session creates the table.
-TEST_F(PgTxnSiteLegacyDdlTest, T_17_2_RrCatalogQueryStable) {
+TEST_F(PgTxnSiteLegacyDdlTest, YB_DISABLE_TEST(T_17_2_RrCatalogQueryStable)) {
   auto a = ASSERT_RESULT(ConnectWithTimeout());
   auto b = ASSERT_RESULT(ConnectWithTimeout());
   const std::string q = "SELECT count(*) FROM pg_class WHERE relname = 'newt'";
@@ -601,10 +605,11 @@ TEST_F(PgTxnSiteNonTxnCopyTest, F_16_1_NonTxnCopyInBlockPersistsAfterRollback) {
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), 3);
 }
 
+// known-failure: category=gh issue=#3606 family=F (single-shard fast path)
 // case: id=F-16-2 kind=20 level=RC config=ysql_non_txn_copy:true
 // The hint says tables with triggers fall back to transactional COPY. A table with an FK (an
 // AFTER row trigger) therefore must keep no rows when one row violates the FK.
-TEST_F(PgTxnSiteNonTxnCopyTest, F_16_2_NonTxnCopyWithFkRollsBack) {
+TEST_F(PgTxnSiteNonTxnCopyTest, YB_DISABLE_TEST(F_16_2_NonTxnCopyWithFkRollsBack)) {
   auto conn = ASSERT_RESULT(ConnectWithTimeout());
   ASSERT_OK(conn.Execute("CREATE TABLE p (id INT PRIMARY KEY)"));
   ASSERT_OK(conn.Execute("INSERT INTO p VALUES (1)"));

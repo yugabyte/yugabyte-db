@@ -1,4 +1,4 @@
-Parsed test spec with 4 sessions
+Parsed test spec with 3 sessions
 
 starting permutation: a_rc a_sel b_upd a_sel a_c
 step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -10,26 +10,6 @@ k| v
 
 step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
 step a_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|11
-(1 row)
-
-step a_c: COMMIT;
-
-starting permutation: b_begin b_gate b_upd a_rc a_selg b_c a_c
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_gate: SELECT pg_advisory_xact_lock(1);
-pg_advisory_xact_lock
----------------------
-                     
-(1 row)
-
-step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
-step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_selg: SELECT k, v FROM t WHERE k = 1 AND gate(1); <waiting ...>
-step b_c: COMMIT;
-step a_selg: <... completed>
 k| v
 -+--
 1|11
@@ -56,23 +36,6 @@ step a_c: COMMIT;
 
 starting permutation: a_rr b_upd a_sel a_c
 step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
-step a_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|11
-(1 row)
-
-step a_c: COMMIT;
-
-starting permutation: a_rr a_one b_upd a_sel a_c
-step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step a_one: SELECT 1 AS one;
-one
----
-  1
-(1 row)
-
 step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
 step a_sel: SELECT k, v FROM t WHERE k = 1;
 k| v
@@ -164,68 +127,6 @@ k| v
 
 step a_c: COMMIT;
 
-starting permutation: z_ro z_sel z_chain z_iso z_sel b_upd z_sel z_c
-step z_ro: BEGIN READ ONLY;
-step z_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|10
-(1 row)
-
-step z_chain: COMMIT AND CHAIN;
-step z_iso: SHOW transaction_read_only;
-transaction_read_only
----------------------
-on                   
-(1 row)
-
-step z_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|10
-(1 row)
-
-step b_upd: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
-step z_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|10
-(1 row)
-
-step z_c: COMMIT;
-step b_upd: <... completed>
-
-starting permutation: z_rod z_sel z_chain z_iso z_sel b_upd z_sel z_c
-step z_rod: BEGIN READ ONLY DEFERRABLE;
-step z_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|10
-(1 row)
-
-step z_chain: COMMIT AND CHAIN;
-step z_iso: SHOW transaction_read_only;
-transaction_read_only
----------------------
-on                   
-(1 row)
-
-step z_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|10
-(1 row)
-
-step b_upd: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
-step z_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|10
-(1 row)
-
-step z_c: COMMIT;
-step b_upd: <... completed>
-
 starting permutation: a_serro a_sel b_upd a_sel a_c
 step a_serro: BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY;
 step a_sel: SELECT k, v FROM t WHERE k = 1;
@@ -263,36 +164,6 @@ step a_sel: SELECT k, v FROM t WHERE k = 1;
 k| v
 -+--
 1|10
-(1 row)
-
-step a_c: COMMIT;
-
-starting permutation: a_rc a_decl b_upd a_fetch a_c
-step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_decl: DECLARE c CURSOR FOR SELECT k, v FROM t WHERE k <= 2 ORDER BY k;
-step b_upd: UPDATE t SET v = v + 1 WHERE k = 1;
-step a_fetch: FETCH ALL c;
-k| v
--+--
-1|11
-2|20
-(2 rows)
-
-step a_c: COMMIT;
-
-starting permutation: a_rr a_sel b_ddl a_cat a_c
-step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step a_sel: SELECT k, v FROM t WHERE k = 1;
-k| v
--+--
-1|10
-(1 row)
-
-step b_ddl: CREATE TABLE newt (k int);
-step a_cat: SELECT count(*) AS newt_in_pg_class FROM pg_class WHERE relname = 'newt';
-newt_in_pg_class
-----------------
-               1
 (1 row)
 
 step a_c: COMMIT;

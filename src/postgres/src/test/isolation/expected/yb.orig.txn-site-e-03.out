@@ -1,4 +1,4 @@
-Parsed test spec with 8 sessions
+Parsed test spec with 7 sessions
 
 starting permutation: b_begin b_upd1 a_multi b_c r_sel r_retries
 step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -506,75 +506,6 @@ step r_retries:
   END $$;
 
 
-starting permutation: b_begin b_gate0 b_upd1 x_callsql b_c r_sel r_retries
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_gate0: SELECT pg_advisory_xact_lock(0);
-pg_advisory_xact_lock
----------------------
-                     
-(1 row)
-
-step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
-step x_callsql: CALL p_sql(); <waiting ...>
-step b_c: COMMIT;
-step x_callsql: <... completed>
-ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because the statement changed the catalog (for example, it ran DDL), and retrying it would redo that without aborting the failed attempt)
-step r_sel: SELECT * FROM t ORDER BY k;
-k| v
--+--
-0| 0
-1|20
-2|20
-3|30
-(4 rows)
-
-step r_retries: 
-  DO $$ DECLARE r record; BEGIN
-    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
-      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
-    END LOOP;
-  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
-  END $$;
-
-
-starting permutation: a_begin a_decl a_fetch b_begin b_upd1 a_fetch b_c a_fetch a_fetch a_c r_sel r_retries
-step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_decl: DECLARE cur CURSOR FOR SELECT * FROM t ORDER BY k FOR UPDATE;
-step a_fetch: FETCH 1 FROM cur;
-k|v
--+-
-0|0
-(1 row)
-
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
-step a_fetch: FETCH 1 FROM cur; <waiting ...>
-step b_c: COMMIT;
-step a_fetch: <... completed>
-ERROR:  portal "cur" cannot be run
-step a_fetch: FETCH 1 FROM cur;
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-step a_fetch: FETCH 1 FROM cur;
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-step a_c: COMMIT;
-step r_sel: SELECT * FROM t ORDER BY k;
-k| v
--+--
-0| 0
-1|20
-2|20
-3|30
-(4 rows)
-
-step r_retries: 
-  DO $$ DECLARE r record; BEGIN
-    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
-      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
-    END LOOP;
-  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
-  END $$;
-
-
 starting permutation: v_prep b_begin b_gate0 b_upd1 v_begin v_exec b_c v_c r_sel r_retries
 step v_prep: PREPARE pu AS UPDATE t SET v = v + 1 WHERE k IN (0, 1) AND gate(k);
 step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -609,40 +540,6 @@ step r_retries:
   END $$;
 
 
-starting permutation: b_begin b_upd1 a_begin a_newtab a_insnew a_upd1 b_c a_c r_sel r_n r_retries
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
-step a_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_newtab: CREATE TABLE nt (k int PRIMARY KEY);
-step a_insnew: INSERT INTO nt VALUES (1);
-step a_upd1: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
-step b_c: COMMIT;
-step a_upd1: <... completed>
-ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because we have skipped intents write)
-step a_c: COMMIT;
-step r_sel: SELECT * FROM t ORDER BY k;
-k| v
--+--
-0| 0
-1|20
-2|20
-3|30
-(4 rows)
-
-step r_n: SELECT relname FROM pg_class WHERE relname IN ('n1', 'n3', 'n4', 'nt') ORDER BY relname;
-relname
--------
-(0 rows)
-
-step r_retries: 
-  DO $$ DECLARE r record; BEGIN
-    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
-      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
-    END LOOP;
-  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
-  END $$;
-
-
 starting permutation: b_begin b_gate0 b_upd1 v_fddl b_c r_sel r_n r_retries
 step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
 step b_gate0: SELECT pg_advisory_xact_lock(0);
@@ -655,36 +552,6 @@ step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
 step v_fddl: SELECT f_ddl(); <waiting ...>
 step b_c: COMMIT;
 step v_fddl: <... completed>
-ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because the statement changed the catalog (for example, it ran DDL), and retrying it would redo that without aborting the failed attempt)
-step r_sel: SELECT * FROM t ORDER BY k;
-k| v
--+--
-0| 0
-1|20
-2|20
-3|30
-(4 rows)
-
-step r_n: SELECT relname FROM pg_class WHERE relname IN ('n1', 'n3', 'n4', 'nt') ORDER BY relname;
-relname
--------
-(0 rows)
-
-step r_retries: 
-  DO $$ DECLARE r record; BEGIN
-    FOR r IN EXECUTE 'SELECT query, total_retries FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND total_retries > 0 ORDER BY query' LOOP
-      RAISE NOTICE 'yb retried % x: %', r.total_retries, r.query;
-    END LOOP;
-  EXCEPTION WHEN undefined_table OR undefined_column THEN NULL;
-  END $$;
-
-
-starting permutation: b_begin b_upd1 a_fddl2 b_c r_sel r_n r_retries
-step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
-step a_fddl2: SELECT f_ddl2(); <waiting ...>
-step b_c: COMMIT;
-step a_fddl2: <... completed>
 ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because the statement changed the catalog (for example, it ran DDL), and retrying it would redo that without aborting the failed attempt)
 step r_sel: SELECT * FROM t ORDER BY k;
 k| v

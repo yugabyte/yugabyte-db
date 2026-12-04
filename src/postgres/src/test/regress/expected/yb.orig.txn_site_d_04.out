@@ -1,8 +1,8 @@
 -- Site-derived YSQL transaction tests, group D: write buffering and batching (W sites). Each case
 -- was derived from a code site (the branch it must reach and the rule it checks are in its 'case:'
--- / 'checks:' lines) and was validated on PostgreSQL 17 first; source D-04.sql. The expected
--- output records today's YB behaviour, including known failures and deviations, which are marked
--- with 'YB:' comments.
+-- / 'checks:' lines) and was validated on PostgreSQL 17 first; source D-04.sql. Its one case is
+-- a known failure: the expected output is PostgreSQL 17's correct answer, so this test fails on YB
+-- until #34969 is fixed.
 --
 -- Group D, regress file 4: cases that crash the YB backend (kept apart so the other files run to the end).
 -- Run with psql -X -a -v ON_ERROR_STOP=0 on PG17 and YB; diff after dropping LOCATION lines.
@@ -24,6 +24,7 @@ $$DECLARE r text; BEGIN
     IF r ~ 'Storage .*(Flush|Write)' THEN RAISE NOTICE 'ybdist %', trim(r); END IF;
   END LOOP;
 EXCEPTION WHEN syntax_error THEN NULL; END$$;
+-- known-failure: category=gh issue=#34969 family=W (write buffering)
 -- case: id=W-4-3 kind=5 other=none own=O3 timing=- level=RC shape=S2
 -- settings: yb_insert_on_conflict_read_batch_size=2 (S2)
 -- checks: INT-5  expect: DO UPDATE with key 1 repeated in batch 2 and an EXCEPTION block in the SET function: 21000
@@ -48,7 +49,30 @@ SELECT ybset('yb_insert_on_conflict_read_batch_size', '2');
 
 INSERT INTO w43_t VALUES (1, 1), (2, 2), (3, 3), (1, 4)
   ON CONFLICT (k) DO UPDATE SET v = w43_f(excluded.v);
-server closed the connection unexpectedly
-	This probably means the server terminated abnormally
-	before or while processing the request.
-connection to server was lost
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+SELECT * FROM w43_t ORDER BY k;
+ k | v 
+---+---
+ 1 | 0
+ 2 | 0
+(2 rows)
+
+-- same key twice where the first is a new key
+INSERT INTO w43_t VALUES (7, 1), (8, 2), (7, 3)
+  ON CONFLICT (k) DO UPDATE SET v = w43_f(excluded.v);
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+SELECT * FROM w43_t ORDER BY k;
+ k | v 
+---+---
+ 1 | 0
+ 2 | 0
+(2 rows)
+
+SELECT ybset('yb_insert_on_conflict_read_batch_size', '1024');
+ ybset 
+-------
+ 
+(1 row)
+

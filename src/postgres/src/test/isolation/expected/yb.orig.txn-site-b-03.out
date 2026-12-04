@@ -1,4 +1,4 @@
-Parsed test spec with 3 sessions
+Parsed test spec with 2 sessions
 
 starting permutation: b_b b_upd1 a_b a_upd1 b_c a_c a_show
 step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -140,29 +140,6 @@ ERROR:  deadlock detected (query layer retry isn't possible, READ COMMITTED tran
 step a_hupd2: <... completed>
 step a_c: COMMIT;
 step b_c: COMMIT;
-
-starting permutation: a_b a_upd1 b_b b_upd1 c_b c_upd1 a_c b_c c_c a_show
-step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_upd1: UPDATE t SET v = v * 2 WHERE k = 1;
-step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
-step c_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step c_upd1: UPDATE t SET v = v + 100 WHERE k = 1; <waiting ...>
-step a_c: COMMIT;
-step b_upd1: <... completed>
-step b_c: COMMIT;
-step c_upd1: <... completed>
-step c_c: COMMIT;
-step a_show: SELECT * FROM t ORDER BY k;
-k|  v
--+---
-1|121
-2| 20
-3| 30
-4| 40
-5| 50
-(5 rows)
-
 
 starting permutation: a_bser a_lkh1 b_b b_updr12 a_c b_c a_showr
 step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;

@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Future;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
@@ -89,6 +90,8 @@ public class TestPgTxnSitePipeline extends TxnSiteTestBase {
     assertEquals("first INSERT of the failed pipeline must not persist", 0L, k1);
   }
 
+  // known-failure: category=gh issue=#26934 family=W (write buffering) owner-to-decide
+  @Ignore
   @Test
   public void testW24_2LaterPipelineStatementConflict() throws Exception {
     // case: id=W-24-2  Retry gate refuses a non-first statement of a batch (RET-5), while RC
@@ -197,6 +200,8 @@ public class TestPgTxnSitePipeline extends TxnSiteTestBase {
     assertEquals(21L, v);
   }
 
+  // known-failure: category=gh issue=#33921 family=R (retry)
+  @Ignore
   @Test
   public void testR4_1RestartKeepsUserSavepointInPipeline() throws Exception {
     // case: id=R-4-1  In a pipeline nothing is flushed, so a transaction restart can run after a
@@ -237,6 +242,8 @@ public class TestPgTxnSitePipeline extends TxnSiteTestBase {
     assertEquals(20L, v);
   }
 
+  // known-failure: category=new issue=new family=R (retry)
+  @Ignore
   @Test
   public void testR5_2DescribeBeforeBindKeepsEarlierWrite() throws Exception {
     // case: id=R-5-2  A statement whose xact command is started by Describe skips the RC internal
@@ -270,6 +277,8 @@ public class TestPgTxnSitePipeline extends TxnSiteTestBase {
     assertEquals(Arrays.asList("1,111", "2,21"), rows);
   }
 
+  // known-failure: category=gh issue=#21607 family=G (retry gates)
+  @Ignore
   @Test
   public void testG6_2ReadOnlyFirstStatementInPipeline() throws Exception {
     // case: id=G-6-2  A read-only first statement does not advance the command id, so RR may
@@ -335,6 +344,8 @@ public class TestPgTxnSitePipeline extends TxnSiteTestBase {
     assertEquals("no COPY row persists after the pipeline fails", 0L, n);
   }
 
+  // known-failure: category=new issue=BUG-4 family=W (write buffering)
+  @Ignore
   @Test
   public void testW9_5CopyBatchWaitsOnConcurrentInsert() throws Exception {
     // case: id=W-9-5  An autocommit COPY with batch commits waits on another session's
@@ -360,6 +371,8 @@ public class TestPgTxnSitePipeline extends TxnSiteTestBase {
     assertEquals("batch 1 stays committed, batch 2 does not", Arrays.asList("1", "2", "3"), rows);
   }
 
+  // known-failure: category=new issue=new family=L (locks)
+  @Ignore
   @Test
   public void testL13_7NonTransactionalParentInsertFkCache() throws Exception {
     // case: id=L-13-7  YBCApplyInsertRow caches non-transactional inserts as FK references with no

@@ -31,41 +31,11 @@ INSERT INTO pt VALUES (1);
 CREATE TABLE ct (id int PRIMARY KEY, pid int REFERENCES pt);
 RESET client_min_messages;
 
--- case: id=L-2-6 kind=27 other=none own=O1 timing=- level=RC shape=S1
--- checks: LCK-1  expect: same rows as PostgreSQL 17
--- YB: known failure #39173; PostgreSQL 17 gives returns 0 rows (TM_SelfModified skip); YB gives
---   WITH u AS (UPDATE ... k=2) SELECT ... JOIN u FOR UPDATE returns (2;2).
-BEGIN ISOLATION LEVEL READ COMMITTED;
-WITH u AS (UPDATE w SET v = 1 WHERE k = 1 RETURNING k) SELECT * FROM w WHERE k = 1 FOR UPDATE;
-WITH u AS (UPDATE w SET v = 2 WHERE k = 2 RETURNING k) SELECT w.* FROM w JOIN u ON w.k = u.k FOR UPDATE OF w;
-SELECT * FROM w ORDER BY k;
-COMMIT;
-
 -- case: id=L-11-4 kind=8 other=none own=O0 timing=- level=RC shape=fk-type-mismatch
 -- checks: INT-2, ERR-2  expect: 23503, not a cast error
 INSERT INTO ci VALUES (1, 40000);
 INSERT INTO ci VALUES (2, 1);
 SELECT * FROM ci ORDER BY id;
-
--- case: id=L-11-5 kind=10 other=none own=O1 timing=- level=RC shape=S1
--- checks: INT-4, INT-17  expect: COMMIT succeeds
--- YB: known failure #17657; PostgreSQL 17 gives COMMIT succeeds; YB gives COMMIT fails 23503 for
---   the deleted child.
-BEGIN ISOLATION LEVEL READ COMMITTED;
-INSERT INTO cd VALUES (1, 99);
-DELETE FROM cd WHERE id = 1;
-COMMIT;
-SELECT * FROM cd ORDER BY id;
-
--- case: id=L-11-6 kind=10 other=none own=O1 timing=- level=RC shape=S1
--- checks: INT-4, INT-17  expect: COMMIT succeeds; row (2,1)
--- YB: known failure #17657; PostgreSQL 17 gives COMMIT succeeds; row (2;1); YB gives COMMIT fails
---   23503 for the overwritten pid=99.
-BEGIN ISOLATION LEVEL READ COMMITTED;
-INSERT INTO cd VALUES (2, 99);
-UPDATE cd SET pid = 1 WHERE id = 2;
-COMMIT;
-SELECT * FROM cd ORDER BY id;
 
 -- case: id=L-11-8 kind=7 other=none own=O0 timing=- level=RC shape=composite-fk
 -- checks: INT-2  expect: 23503 for (1, NULL) under MATCH FULL; (NULL, NULL) passes
@@ -73,42 +43,6 @@ INSERT INTO cc VALUES (1, 1, NULL);
 INSERT INTO cc VALUES (2, NULL, NULL);
 INSERT INTO cc VALUES (3, 1, 1);
 SELECT * FROM cc ORDER BY id;
-
--- case: id=L-13-1 kind=7 other=none own=O5 timing=- level=RC shape=S1
--- checks: INT-17  expect: no error; COMMIT succeeds
--- YB: known failure BUG-3 / #34311; PostgreSQL 17 gives no error; COMMIT; YB gives SET CONSTRAINTS
---   ALL IMMEDIATE fails 23503 (parent exists).
-BEGIN ISOLATION LEVEL READ COMMITTED;
-INSERT INTO cd VALUES (3, 1);
-SET CONSTRAINTS ALL IMMEDIATE;
-COMMIT;
-SELECT * FROM cd ORDER BY id;
-
--- case: id=L-13-2 kind=7 other=none own=O1 timing=- level=RC shape=S2
--- settings: ysql_session_max_batch_size=2
--- checks: INT-2, INT-14  expect: INSERT of 6 self-referencing rows (FK to UNIQUE u) succeeds
--- YB: known failure #39365; PostgreSQL 17 gives INSERT 0 6; YB gives 6-row self-referencing INSERT
---   (FK to UNIQUE) fails 23503 with session batch 2; passes at default batch.
-DO $$ BEGIN PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-INSERT INTO sr VALUES (1, 10, 40), (2, 20, 50), (3, 30, 60), (4, 40, NULL), (5, 50, NULL), (6, 60, NULL);
-SELECT count(*) FROM sr;
--- same at the default batch size (control)
-DELETE FROM sr;
-DO $$ BEGIN PERFORM set_config('ysql_session_max_batch_size', '0', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-INSERT INTO sr VALUES (1, 10, 40), (2, 20, 50), (3, 30, 60), (4, 40, NULL), (5, 50, NULL), (6, 60, NULL);
-SELECT count(*) FROM sr;
-
--- case: id=L-13-3 kind=7 other=none own=O1 timing=- level=RC shape=S2
--- settings: batching=tiny (ysql_session_max_batch_size=2, yb_fk_references_cache_limit=0)
--- checks: INT-2  expect: INSERT of 6 self-referencing rows (FK to PK) succeeds
--- YB: known failure #39365; PostgreSQL 17 gives INSERT 0 6; YB gives 6-row self-referencing INSERT
---   (FK to PK) fails 23503 with batch 2 and cache limit 0.
-DO $$ BEGIN PERFORM set_config('ysql_session_max_batch_size', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-DO $$ BEGIN PERFORM set_config('yb_fk_references_cache_limit', '0', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-INSERT INTO sp VALUES (1, 4), (2, 5), (3, 6), (4, NULL), (5, NULL), (6, NULL);
-SELECT count(*) FROM sp;
-DO $$ BEGIN PERFORM set_config('ysql_session_max_batch_size', '0', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-DO $$ BEGIN PERFORM set_config('yb_fk_references_cache_limit', '65535', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
 
 -- case: id=L-13-4 kind=7 other=none own=O1 timing=- level=RC shape=fk-to-unique
 -- checks: INT-2  expect: last INSERT fails with 23503

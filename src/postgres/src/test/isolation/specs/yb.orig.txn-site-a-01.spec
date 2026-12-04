@@ -41,15 +41,10 @@ step a_serro  { BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY; }
 step a_begin  { BEGIN; }
 step a_setrr  { SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; }
 step a_sel    { SELECT k, v FROM t WHERE k = 1; }
-step a_selg   { SELECT k, v FROM t WHERE k = 1 AND gate(1); }
-step a_one    { SELECT 1 AS one; }
 step a_range  { SELECT k, v FROM t WHERE k BETWEEN 1 AND 8 ORDER BY k; }
 step a_sp     { SAVEPOINT s1; }
 step a_chain  { COMMIT AND CHAIN; }
 step a_iso    { SHOW transaction_isolation; }
-step a_decl   { DECLARE c CURSOR FOR SELECT k, v FROM t WHERE k <= 2 ORDER BY k; }
-step a_fetch  { FETCH ALL c; }
-step a_cat    { SELECT count(*) AS newt_in_pg_class FROM pg_class WHERE relname = 'newt'; }
 step a_mixed  { SELECT (SELECT v FROM t WHERE k = 1) AS v1, (SELECT count(*) FROM pg_class WHERE relname = 't') AS cat, (SELECT v FROM t WHERE k = 1) AS v2; }
 step a_mark   { INSERT INTO marks SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint; SELECT pg_sleep(0.3); }
 # set_config through pg_settings: a no-op on PG17. (A DO block with EXCEPTION opens a
@@ -57,19 +52,6 @@ step a_mark   { INSERT INTO marks SELECT (extract(epoch FROM clock_timestamp()) 
 step a_setrt  { SELECT count(set_config(name, (SELECT max(ts)::text FROM marks), false)) AS set FROM pg_settings WHERE name = 'yb_read_time'; }
 step a_unsetrt { SELECT count(set_config(name, '0', false)) AS unset FROM pg_settings WHERE name = 'yb_read_time'; }
 step a_c      { COMMIT; }
-
-session z
-setup
-{
-  SET lock_timeout = '20s'; SET statement_timeout = '60s';
-  SET default_transaction_isolation = 'serializable';
-}
-step z_ro     { BEGIN READ ONLY; }
-step z_rod    { BEGIN READ ONLY DEFERRABLE; }
-step z_sel    { SELECT k, v FROM t WHERE k = 1; }
-step z_chain  { COMMIT AND CHAIN; }
-step z_iso    { SHOW transaction_read_only; }
-step z_c      { COMMIT; }
 
 session p
 setup
@@ -89,23 +71,13 @@ step p_c      { COMMIT; }
 
 session b
 setup         { SET lock_timeout = '20s'; SET statement_timeout = '60s'; }
-step b_begin  { BEGIN ISOLATION LEVEL READ COMMITTED; }
-step b_gate   { SELECT pg_advisory_xact_lock(1); }
 step b_upd    { UPDATE t SET v = v + 1 WHERE k = 1; }
 step b_ins    { INSERT INTO t VALUES (7, 70); }
-step b_ddl    { CREATE TABLE newt (k int); }
-step b_c      { COMMIT; }
 
 # case: id=T-1-1 kind=1 other=P2 own=O0 timing=T1 level=RC shape=S1
 # settings: context=later
 # checks: RC-1  expect: second SELECT sees the update (v=11)
 permutation a_rc a_sel b_upd a_sel a_c
-
-# case: id=T-1-2 kind=1 other=P2 own=O0 timing=T2 level=RC shape=S1
-# checks: RC-1  expect: a_selg shows v=10 (snapshot at statement start)
-# YB: known failure BUG-9; PostgreSQL 17 gives returns v=10; YB gives returns v=11 (commit after
-#   statement start).
-permutation b_begin b_gate b_upd a_rc a_selg b_c a_c
 
 # case: id=T-2-1 kind=1 other=P2 own=O0 timing=T1 level=RR shape=S1
 # settings: context=later
@@ -116,12 +88,6 @@ permutation a_rr a_sel b_upd a_sel a_c
 # settings: context=first
 # checks: RR-1  expect: first SELECT sees v=11 (update committed after BEGIN)
 permutation a_rr b_upd a_sel a_c
-
-# case: id=T-2-3 kind=1 other=P2 own=O0 timing=T1 level=RR shape=S1
-# settings: context=later
-# checks: RR-1  expect: SELECT 1 fixes the snapshot; SELECT v returns 10
-# YB: known failure BUG-9; PostgreSQL 17 gives returns v=10; YB gives second SELECT returns v=11.
-permutation a_rr a_one b_upd a_sel a_c
 
 # case: id=T-2-4 kind=1 other=P1 own=O0 timing=T2 level=SER shape=S1
 # settings: context=later
@@ -140,14 +106,6 @@ permutation a_begin a_setrr a_sel b_upd a_sel a_iso a_c
 # checks: TXN-9, RR-1  expect: chained txn is RR; both SELECTs after the chain return v=10
 permutation a_rr a_sel a_chain a_iso a_sel b_upd a_sel a_c
 
-# case: id=T-6-5 kind=1 other=P2 own=O6 timing=T2 level=SER shape=S1
-# settings: context=later; default_transaction_isolation=serializable
-# checks: TXN-9, SER-6  expect: chained READ ONLY txn takes no read locks: b_upd does not wait
-# YB: known failure #39482; PostgreSQL 17 gives no wait; YB gives b UPDATE waits on the chained
-#   READ ONLY txn (both READ ONLY and READ ONLY DEFERRABLE).
-permutation z_ro z_sel z_chain z_iso z_sel b_upd z_sel z_c
-permutation z_rod z_sel z_chain z_iso z_sel b_upd z_sel z_c
-
 # case: id=T-7-1,T-7-2 kind=1 other=P2 own=O0 timing=T2 level=SER shape=S1
 # settings: context=later
 # checks: SER-6, SER-2  expect: b_upd does not wait; second SELECT returns v=10
@@ -157,18 +115,6 @@ permutation a_serro a_sel b_upd a_sel a_c
 # settings: context=later
 # checks: SER-6  expect: after SAVEPOINT, b_upd does not wait; SELECT returns v=10
 permutation a_serro a_sel a_sp a_sel b_upd a_sel a_c
-
-# case: id=T-9-1 kind=24 other=P2 own=O0 timing=T2 level=RC shape=S1
-# settings: context=later
-# checks: RC-1, TXN-7  expect: FETCH ALL returns old values (1,10),(2,20) (snapshot at DECLARE)
-# YB: known failure BUG-9; PostgreSQL 17 gives returns v=10; YB gives FETCH ALL returns v=11.
-permutation a_rc a_decl b_upd a_fetch a_c
-
-# case: id=T-17-1 kind=19 other=P1 own=O0 timing=T1 level=RR shape=S1
-# settings: context=later
-# checks: RR-1, DDL-3  expect: count = 0 (catalog query uses the transaction snapshot)
-# YB: known failure #36935; PostgreSQL 17 gives count = 0; YB gives count = 1 (sees newt).
-permutation a_rr a_sel b_ddl a_cat a_c
 
 # case: id=T-17-3 kind=1 other=P2 own=O0 timing=T1 level=RR shape=S1
 # settings: context=later

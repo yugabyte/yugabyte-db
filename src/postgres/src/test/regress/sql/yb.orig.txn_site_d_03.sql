@@ -187,46 +187,6 @@ COMMIT;
 SELECT * FROM w264_t ORDER BY k;
 SELECT ybset('ysql_session_max_batch_size', '0');
 
--- case: id=W-26-5 kind=10 other=none own=O5 timing=- level=RC shape=S2
--- settings: ysql_session_max_batch_size=2 (S2). Deferred triggers are the RI triggers of two
---   DEFERRABLE INITIALLY DEFERRED foreign keys c1 (p1) and c2 (p2).
--- checks: INT-17  expect: SET CONSTRAINTS c2 IMMEDIATE checks c2 on every row with its own row, then COMMIT checks c1:
---   run 1 all valid: commits; run 2 bad p2 on k=3: 23503 at SET CONSTRAINTS on (p2)=(999);
---   run 3 bad p1 on k=5: SET CONSTRAINTS passes, 23503 at COMMIT on (p1)=(888)
--- YB: known failure BUG-3; PostgreSQL 17 gives run 1 commits; run 2 23503 at SET CONSTRAINTS
---   (p2)=(999); run 3 23503 at COMMIT (p1)=(888); YB gives SET CONSTRAINTS c2 IMMEDIATE: false 23503
---   with Key (p2)=(0) on valid rows; all 3 runs rolled back.
-DROP TABLE IF EXISTS w265_t, w265_p1, w265_p2 CASCADE;
-CREATE TABLE w265_p1 (k int PRIMARY KEY);
-CREATE TABLE w265_p2 (k int PRIMARY KEY);
-INSERT INTO w265_p1 SELECT generate_series(1, 10);
-INSERT INTO w265_p2 SELECT generate_series(101, 110);
-CREATE TABLE w265_t (k int PRIMARY KEY, p1 int, p2 int,
-  CONSTRAINT c1 FOREIGN KEY (p1) REFERENCES w265_p1 DEFERRABLE INITIALLY DEFERRED,
-  CONSTRAINT c2 FOREIGN KEY (p2) REFERENCES w265_p2 DEFERRABLE INITIALLY DEFERRED);
-SELECT ybset('ysql_session_max_batch_size', '2');
-BEGIN;
-INSERT INTO w265_t SELECT g, g, g + 100 FROM generate_series(1, 6) g;
-UPDATE w265_t SET p1 = 7, p2 = 107 WHERE k IN (2, 5);
-SET CONSTRAINTS c2 IMMEDIATE;
-SELECT 'before commit';
-COMMIT;
-SELECT * FROM w265_t ORDER BY k;
-BEGIN;
-INSERT INTO w265_t SELECT g, g - 10, g + 90 FROM generate_series(11, 16) g;
-UPDATE w265_t SET p2 = 999 WHERE k = 13;
-SET CONSTRAINTS c2 IMMEDIATE;
-SELECT 'before commit';
-COMMIT;
-BEGIN;
-INSERT INTO w265_t SELECT g, g - 20, g + 80 FROM generate_series(21, 26) g;
-UPDATE w265_t SET p1 = 888 WHERE k = 25;
-SET CONSTRAINTS c2 IMMEDIATE;
-SELECT 'before commit';
-COMMIT;
-SELECT count(*) FROM w265_t;
-SELECT ybset('ysql_session_max_batch_size', '0');
-
 -- case: id=W-26-7 kind=11 other=none own=O3 timing=- level=RC shape=S1
 -- checks: INT-16b  expect: outer AFTER triggers fire once; triggers of the rolled-back inner statement do not fire
 DROP TABLE IF EXISTS w267_t, w267_u, w267_log, w267_pp CASCADE;

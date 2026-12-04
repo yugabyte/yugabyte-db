@@ -103,16 +103,6 @@ step a_show   { SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a',
 step a_sleep  { SELECT pg_sleep(0.7) IS NULL AS slept; }
 step a_c      { COMMIT; }
 
-session s
-setup
-{
-  SET lock_timeout = '20s'; SET statement_timeout = '60s';
-  SELECT count(set_config(name, 'on', false)) FROM pg_settings WHERE name = 'yb_speculatively_execute_pl_statements';
-}
-step s_ins    { INSERT INTO trg_t SELECT k, 0 FROM t WHERE k = 1; }
-step s_insa   { INSERT INTO trg_a SELECT k, 0 FROM t WHERE k = 1; }
-step s_show   { SELECT 'trg_t' AS tbl, k, v FROM trg_t UNION ALL SELECT 'trg_a', k, v FROM trg_a UNION ALL SELECT 'audit', n, NULL FROM audit ORDER BY 1, 2; }
-
 session b
 setup         { SET lock_timeout = '20s'; SET statement_timeout = '60s'; }
 step b_begin  { BEGIN ISOLATION LEVEL READ COMMITTED; }
@@ -135,19 +125,6 @@ permutation a_rc a_decl a_fetch1 b_updr6 a_other a_fetch a_c
 # case: id=T-14-1 kind=11 other=P1 own=O0 timing=T2 level=RC shape=S1
 # checks: RC-6  expect: the trigger's SELECT sees b's row: trg_t.v = 1
 permutation b_begin b_gate b_ins2 a_ins b_c a_show
-
-# case: id=T-14-2 kind=11 other=P1 own=O0 timing=T2 level=RC shape=S1
-# settings: batching=speculative-pl
-# checks: RC-6  expect: the trigger's SELECT still sees b's row: trg_t.v = 1
-# YB: known failure new; PostgreSQL 17 gives v=1; YB gives trigger SELECT INTO misses b row: v=0.
-permutation b_begin b_gate b_ins2 s_ins b_c s_show
-
-# case: id=T-14-3 kind=11 other=P1 own=O0 timing=T2 level=RC shape=S1
-# settings: batching=speculative-pl
-# checks: DEV-13  expect: audit.n may be 0 (DEV-13: DML reuses the outer read point); trg_a.v = 1 (SELECT INTO is fresh). PG17: 1 and 1
-# YB: known failure new; PostgreSQL 17 gives audit=1, v=1; YB gives audit=0 (DEV-13 allowed) but
-#   SELECT INTO v=0.
-permutation b_begin b_gate b_ins2 s_insa b_c s_show
 
 # case: id=T-14-4 kind=11 other=P1 own=O0 timing=T1 level=RR shape=S1
 # settings: context=later

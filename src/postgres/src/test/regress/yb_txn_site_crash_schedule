@@ -1,3 +1,5 @@
-# Site-derived YSQL transaction test that today aborts the backend (#34969, case W-4-3).
-# Kept apart from yb_txn_site_schedule so the crash does not fail the other tests.
+# Site-derived YSQL transaction test that today aborts the backend (#34969, case W-4-3). Its
+# expected output is PostgreSQL 17's correct answer, so it fails on YB until the issue is fixed.
+# Kept apart from yb_txn_site_known_failures_schedule so the crash does not fail the other tests;
+# once it passes, move it to yb_txn_site_schedule.
 test: yb.orig.txn_site_d_04

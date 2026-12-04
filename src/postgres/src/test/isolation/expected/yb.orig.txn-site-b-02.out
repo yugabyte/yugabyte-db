@@ -40,46 +40,6 @@ k
 
 step b_c: COMMIT;
 
-starting permutation: a_bm b_b b_t4s1 a_bser a_bmu b_c a_c
-step a_bm: SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = on;
-               DO $$ BEGIN PERFORM set_config('yb_enable_bitmapscan', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_t4s1: SELECT k FROM t4 WHERE k = 1 FOR SHARE;
-k
--
-1
-(1 row)
-
-step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step a_bmu: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE;
-k|  w
--+---
-1|100
-(1 row)
-
-step b_c: COMMIT;
-step a_c: COMMIT;
-
-starting permutation: a_bm a_bser a_bmu b_b b_t4s1 a_c b_c
-step a_bm: SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = on;
-               DO $$ BEGIN PERFORM set_config('yb_enable_bitmapscan', 'on', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
-step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step a_bmu: SELECT k, w FROM t4 WHERE w = 100 FOR UPDATE;
-k|  w
--+---
-1|100
-(1 row)
-
-step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_t4s1: SELECT k FROM t4 WHERE k = 1 FOR SHARE;
-k
--
-1
-(1 row)
-
-step a_c: COMMIT;
-step b_c: COMMIT;
-
 starting permutation: a_seq b_b b_t4u1 a_bser a_sequ b_c a_c
 step a_seq: SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off;
 step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -119,40 +79,6 @@ k
 (1 row)
 
 step b_c: COMMIT;
-
-starting permutation: a_bser a_join b_b b_tbsh a_c b_c
-step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step a_join: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR SHARE OF ta FOR UPDATE OF tb;
-ak|bk
---+--
- 1| 1
-(1 row)
-
-step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_tbsh: SELECT k FROM tb WHERE k = 1 FOR SHARE; <waiting ...>
-step a_c: COMMIT;
-step b_tbsh: <... completed>
-k
--
-1
-(1 row)
-
-step b_c: COMMIT;
-
-starting permutation: a_bser a_join b_b b_tash b_c a_c
-step a_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step a_join: SELECT ta.k AS ak, tb.k AS bk FROM ta JOIN tb ON ta.k = tb.k WHERE ta.k = 1 FOR SHARE OF ta FOR UPDATE OF tb;
-ak|bk
---+--
- 1| 1
-(1 row)
-
-step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_tash: SELECT k FROM ta WHERE k = 1 FOR SHARE; <waiting ...>
-step b_tash: <... completed>
-ERROR:  canceling statement due to statement timeout
-step b_c: COMMIT;
-step a_c: COMMIT;
 
 starting permutation: b_b b_lk1 a_bser a_nw1 b_c a_c
 step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -198,25 +124,6 @@ k
 
 step a_c: COMMIT;
 
-starting permutation: b_bser b_lk1 a_b a_nw1 a_c b_c
-step b_bser: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step b_lk1: SELECT k FROM t WHERE k = 1 FOR UPDATE;
-k
--
-1
-(1 row)
-
-step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_nw1: SELECT * FROM t WHERE k = 1 FOR UPDATE NOWAIT;
-k| v
--+--
-1|10
-(1 row)
-
-step a_c: COMMIT;
-step b_c: COMMIT;
-ERROR:  current transaction is expired or aborted (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
-
 starting permutation: b_b b_upd1 a_b a_ks1 a_c b_c
 step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
 step b_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
@@ -229,19 +136,6 @@ k| v
 
 step a_c: COMMIT;
 step b_c: COMMIT;
-
-starting permutation: b_b b_updu a_b a_ksu b_c a_c
-step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step b_updu: UPDATE tu SET u = u + 100 WHERE k = 1;
-step a_b: BEGIN ISOLATION LEVEL READ COMMITTED;
-step a_ksu: SELECT * FROM tu WHERE k = 1 FOR KEY SHARE;
-k| u|  v
--+--+---
-1|10|100
-(1 row)
-
-step b_c: COMMIT;
-step a_c: COMMIT;
 
 starting permutation: b_b b_upd1 a_b a_sh1 b_c a_c
 step b_b: BEGIN ISOLATION LEVEL READ COMMITTED;

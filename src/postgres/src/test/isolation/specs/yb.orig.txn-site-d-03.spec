@@ -44,23 +44,16 @@ setup
   DO $$BEGIN PERFORM set_config('yb_fk_references_cache_limit', '0', false); EXCEPTION WHEN undefined_object THEN NULL; END$$;
   DO $$BEGIN PERFORM set_config('yb_default_copy_from_rows_per_transaction', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END$$;
 }
-step a_begin    { BEGIN; }
 step a_begin_rr { BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step a_prior    { SELECT count(*) FROM t; }
 step a_priorp   { SELECT count(*) FROM p; }
 step a_upsert   { INSERT INTO t SELECT g, 0 FROM generate_series(1, 6) g ON CONFLICT (k) DO UPDATE SET v = t.v + 1; }
 step a_cins     { INSERT INTO c SELECT g, g FROM generate_series(1, 6) g; }
-step a_cdins    { INSERT INTO cd SELECT g, g FROM generate_series(1, 6) g; }
-step a_commit   { COMMIT; }
 step a_rollback { ROLLBACK; }
 step a_nv       { SELECT nextval('s'); }
 step a_sequpd   { UPDATE t SET v = nextval('s') WHERE gate(k); }
-step a_copy     { COPY tc FROM PROGRAM 'seq 1 6'; }
 step a_show     { SELECT k, v FROM t ORDER BY k; }
 step a_showc    { SELECT k, p FROM c ORDER BY k; }
-step a_showcd   { SELECT k, p FROM cd ORDER BY k; }
-step a_showp    { SELECT k, v FROM p ORDER BY k; }
-step a_showtc   { SELECT k FROM tc ORDER BY k; }
 
 session b
 setup { SET statement_timeout = '20s'; SET lock_timeout = '20s'; }
@@ -74,7 +67,6 @@ step b_pkey5    { UPDATE p SET k = 50 WHERE k = 5; }
 step b_pdel5    { DELETE FROM p WHERE k = 5; }
 step b_nv       { SELECT nextval('s'); }
 step b_setval   { SELECT setval('s', 1000); }
-step b_tcins5   { INSERT INTO tc VALUES (5); }
 step b_commit   { COMMIT; }
 step b_rollback { ROLLBACK; }
 
@@ -112,12 +104,6 @@ permutation b_begin b_pkey5 a_cins b_commit a_showc
 # checks: RR-2  expect: 40001, not 23503 (CF-1)
 permutation a_begin_rr a_priorp b_pdel5 a_cins a_rollback a_showc
 
-# case: id=W-23-6 kind=10 other=P4 own=O0 timing=T3 level=RC shape=S2
-# checks: INT-4  expect: COMMIT waits, then 23503; whole transaction rolled back
-# YB: known failure #37970 (flaky); PostgreSQL 17 gives COMMIT waits, then 23503; YB gives yb1:
-#   COMMIT 40001 (retries not possible for COMMIT); yb2: 23503.
-permutation a_begin a_cdins b_begin b_pdel5 a_commit b_commit a_showcd a_showp
-
 # case: id=W-25-2 kind=28 other=P8 own=O0 timing=T2 level=RC shape=S1
 # checks: INT-11  expect: interleaved nextval calls from two sessions are not in call order (DEV-8); PG17: 1,2,3,4
 # YB: deviation DEV-8: PostgreSQL 17 gives 1,2,3,4; YB gives 1,101,2,102.
@@ -132,10 +118,3 @@ permutation a_nv b_setval a_nv b_nv a_nv
 # case: id=W-25-4 kind=28 other=P2 own=O0 timing=T2 level=RC shape=S1
 # checks: RC-5  expect: re-run consumes new values; each row gets a value from the final attempt; values distinct
 permutation c_lock1 a_sequpd b_upd2 c_unlock1 a_show a_nv
-
-# case: id=W-9-5 kind=20 other=P1 own=O0 timing=T3 level=RC shape=S2
-# settings: context=autocommit; yb_default_copy_from_rows_per_transaction=2 (COPY FROM PROGRAM instead of STDIN)
-# checks: INT-12  expect: the batch holding key 5 waits, then 23505 after b commits; earlier batches stay committed (DEV-9); PG17 keeps none
-# YB: known failure BUG-4; PostgreSQL 17 gives waits, then 23505; no rows; YB gives waits, then
-#   40001 (retries not possible for COPY); rows 1-4 kept (both runs).
-permutation b_begin b_tcins5 a_copy b_commit a_showtc

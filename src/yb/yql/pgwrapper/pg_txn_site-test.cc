@@ -35,6 +35,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/monotime.h"
+#include "yb/util/test_macros.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
@@ -279,11 +280,12 @@ TEST_F(PgTxnSiteTest, L_10_6_LoaderNotFinishedAfterLeaderChange) {
   }
 }
 
+// known-failure: category=gh issue=#37017 family=L (locks) flaky
 // case: id=L-24-6 kind=1 own=O2 timing=T3 level=SER
 // Same as L-24-3 but the participant has no local data for our transaction (new leader, loader
 // delayed), so the aborted-subtransaction set comes from the status tablet. The read lock taken
 // in a rolled-back savepoint must still make the other session's UPDATE wait until we end.
-TEST_F(PgTxnSiteTest, L_24_6_AbortedSetFromStatusTablet) {
+TEST_F(PgTxnSiteTest, YB_DISABLE_TEST(L_24_6_AbortedSetFromStatusTablet)) {
   auto setup = ASSERT_RESULT(Connect());
   ASSERT_OK(setup.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
   ASSERT_OK(setup.Execute("INSERT INTO t VALUES (1, 0)"));

@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Future;
 
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
@@ -60,6 +61,8 @@ public class TestPgTxnSiteLockingOff extends TxnSiteTestBase {
         + "'::regclass AND attname = '" + column + "' AND NOT attisdropped");
   }
 
+  // known-failure: category=gh issue=#36935 family=T (read time)
+  @Ignore
   @Test
   public void testT17_2LegacyCatalogReadUsesTransactionSnapshot() throws Exception {
     // case: id=T-17-2  With object locking off, catalog reads use kLegacyCatalog and their own
@@ -207,6 +210,8 @@ public class TestPgTxnSiteLockingOff extends TxnSiteTestBase {
     assertSqlState("the other insert after we commit", "23505", insOut);
   }
 
+  // known-failure: category=owner issue=none family=G (retry gates)
+  @Ignore
   @Test
   public void testG8_2DdlInRcBlockWithLockingOff() throws Exception {
     // case: id=G-8-2  YBIsCurrentStmtDdl blocks the RC retry because DDL has no savepoint

@@ -1,0 +1,124 @@
+Parsed test spec with 6 sessions
+
+starting permutation: o_rc o_upd1 o_fail a_rc a_upd1 o_rb a_c b_sel
+step o_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step o_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step o_fail: SELECT 1/0;
+ERROR:  division by zero
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v + 100 WHERE k = 1;
+step o_rb: ROLLBACK;
+step a_c: COMMIT;
+step b_sel: SELECT * FROM t ORDER BY k;
+k|  v
+-+---
+0|  0
+1|110
+2| 20
+3| 30
+(4 rows)
+
+
+starting permutation: o_rc o_lock o_fail a_rc a_lock o_rb a_c
+step o_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step o_lock: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step o_fail: SELECT 1/0;
+ERROR:  division by zero
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_lock: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step o_rb: ROLLBACK;
+step a_c: COMMIT;
+
+starting permutation: o_rc o_adv o_fail a_rc a_adv o_rb o_unl a_c
+step o_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step o_adv: SELECT pg_advisory_xact_lock(101), pg_advisory_lock(102);
+pg_advisory_xact_lock|pg_advisory_lock
+---------------------+----------------
+                     |                
+(1 row)
+
+step o_fail: SELECT 1/0;
+ERROR:  division by zero
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_adv: SELECT pg_try_advisory_xact_lock(101) AS xact_free, pg_try_advisory_lock(102) AS session_free;
+xact_free|session_free
+---------+------------
+t        |f           
+(1 row)
+
+step o_rb: ROLLBACK;
+step o_unl: SELECT pg_advisory_unlock_all();
+pg_advisory_unlock_all
+----------------------
+                      
+(1 row)
+
+step a_c: COMMIT;
+
+starting permutation: c_ser c_one c_cch d_ser d_one d_cch c_sum d_sum c_w1 d_w2 c_c d_c b_sel
+step c_ser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step c_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step c_cch: COMMIT AND CHAIN;
+step d_ser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step d_one: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step d_cch: COMMIT AND CHAIN;
+step c_sum: SELECT sum(v) FROM t WHERE k IN (1, 2);
+sum
+---
+ 30
+(1 row)
+
+step d_sum: SELECT sum(v) FROM t WHERE k IN (1, 2);
+sum
+---
+ 30
+(1 row)
+
+step c_w1: UPDATE t SET v = v - 5 WHERE k = 1;
+step d_w2: UPDATE t SET v = v - 5 WHERE k = 2;
+step c_c: COMMIT;
+step d_c: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step b_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+0| 0
+1| 5
+2|20
+3|30
+(4 rows)
+
+
+starting permutation: o_rc o_upd1 a_rc a_upd1 z_rc z_upd1 o_fail o_rb a_c z_c b_sel
+step o_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step o_upd1: UPDATE t SET v = v + 1 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_upd1: UPDATE t SET v = v + 100 WHERE k = 1; <waiting ...>
+step z_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step z_upd1: UPDATE t SET v = v + 1000 WHERE k = 1; <waiting ...>
+step o_fail: SELECT 1/0;
+ERROR:  division by zero
+step a_upd1: <... completed>
+step o_rb: ROLLBACK;
+step a_c: COMMIT;
+step z_upd1: <... completed>
+step z_c: COMMIT;
+step b_sel: SELECT * FROM t ORDER BY k;
+k|   v
+-+----
+0|   0
+1|1110
+2|  20
+3|  30
+(4 rows)
+

@@ -12,21 +12,6 @@ DROP TABLE IF EXISTS r1, r2, r3, r4, sr, nn, nd, pi, rt CASCADE;
 DROP FUNCTION IF EXISTS cnt();
 CREATE FUNCTION ybset(text, text) RETURNS int LANGUAGE sql AS
   $$ SELECT count(set_config(name, $2, false))::int FROM pg_settings WHERE name = $1 $$;
--- case: id=T-11-1 kind=27 other=none own=O1 timing=- level=RC shape=S1
--- checks: INT-10, TXN-5  expect: the scan of r1 does not show the CTE-inserted row: 3 rows
--- YB: known failure #35981; PostgreSQL 17 gives 3 rows; YB gives scan shows the CTE-inserted row
---   (4 rows).
-CREATE TABLE r1 (k int PRIMARY KEY, v int);
-INSERT INTO r1 VALUES (1, 10), (2, 20), (3, 30);
-WITH a AS (INSERT INTO r1 VALUES (10, 100) RETURNING *) SELECT a.k AS ak, r1.k FROM a, r1 ORDER BY r1.k;
- ak | k  
-----+----
- 10 |  1
- 10 |  2
- 10 |  3
- 10 | 10
-(4 rows)
-
 -- case: id=T-11-2 kind=4 other=none own=O1 timing=- level=RC shape=S2
 -- settings: yb_fetch_row_limit=2, ysql_session_max_batch_size=2
 -- checks: TXN-5, INT-14  expect: row count doubles exactly: 20 -> 40
@@ -45,39 +30,6 @@ SELECT count(*) FROM r2;
     40
 (1 row)
 
--- case: id=T-11-3 kind=4 other=none own=O1 timing=- level=SER shape=S2
--- settings: yb_fetch_row_limit=2, ysql_session_max_batch_size=2
--- checks: TXN-5  expect: row count doubles exactly: 40 -> 80
--- YB: known failure #33802; PostgreSQL 17 gives 40; YB gives SERIALIZABLE INSERT ... SELECT FROM
---   same table inserts 64 rows, not 40.
-BEGIN ISOLATION LEVEL SERIALIZABLE;
-INSERT INTO r2 SELECT k + 10000, v FROM r2;
--- the number of extra rows on YB varies from run to run (104 and 106 rows seen)
-SELECT count(*) = 80 AS doubled_exactly, count(*) > 80 AS extra_rows FROM r2;
- doubled_exactly | extra_rows 
------------------+------------
- f               | t
-(1 row)
-
-COMMIT;
--- case: id=T-11-4 kind=24 other=none own=O1 timing=- level=RC shape=S1
--- settings: context=later
--- checks: TXN-5, TXN-7  expect: FETCH ALL returns pre-update values 10, 20, 30, 100
--- YB: known failure new; PostgreSQL 17 gives pre-update values; YB gives FETCH ALL shows
---   post-update values.
-BEGIN;
-DECLARE c1 CURSOR FOR SELECT k, v FROM r1 ORDER BY k;
-UPDATE r1 SET v = v + 1;
-FETCH ALL c1;
- k  |  v  
-----+-----
-  1 |  11
-  2 |  21
-  3 |  31
- 10 | 101
-(4 rows)
-
-COMMIT;
 -- case: id=T-11-5 kind=24 other=none own=O1 timing=- level=RC shape=S2
 -- settings: context=later; yb_fetch_row_limit=2; range primary key on YB
 -- checks: TXN-5, TXN-7  expect: rows after the first page keep pre-update values (v = k)
@@ -111,24 +63,6 @@ FETCH ALL FROM c2;
 (7 rows)
 
 COMMIT;
--- case: id=T-11-6 kind=4 other=none own=O1 timing=- level=RC shape=S1
--- settings: context=in-function
--- checks: TXN-5, INT-6  expect: every row gets the starting count 0
--- YB: known failure #36147; PostgreSQL 17 gives 0 for every row; YB gives STABLE cnt() returns
---   0,1,2,3,4.
-CREATE TABLE r4 (k int PRIMARY KEY, c bigint);
-CREATE FUNCTION cnt() RETURNS bigint LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN (SELECT count(*) FROM r4); END $$;
-INSERT INTO r4 SELECT g, cnt() FROM generate_series(1, 5) g;
-SELECT k, c FROM r4 ORDER BY k;
- k | c 
----+---
- 1 | 0
- 2 | 1
- 3 | 2
- 4 | 3
- 5 | 4
-(5 rows)
-
 SELECT ybset('yb_fetch_row_limit', '1024') + ybset('ysql_session_max_batch_size', '0') AS ybset;
  ybset 
 -------

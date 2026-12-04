@@ -1,4 +1,7 @@
-# Site-derived YSQL transaction tests (expected output records today's YB behaviour).
+# Site-derived YSQL transaction tests. Cases YB gets wrong today are in
+# yb_txn_site_known_failures_schedule (expected output: PostgreSQL 17's answer). The few known
+# failures left here (marked 'YB: known failure') have no PostgreSQL answer to expect, so their
+# expected output records today's YB behaviour.
 test: yb.orig.txn-site-a-01
 test: yb.orig.txn-site-a-02
 test: yb.orig.txn-site-a-03
