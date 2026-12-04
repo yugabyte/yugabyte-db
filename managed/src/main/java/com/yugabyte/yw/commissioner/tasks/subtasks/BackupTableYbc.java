@@ -216,29 +216,27 @@ public class BackupTableYbc extends YbcTaskBase {
             e.getMessage());
         Throwables.propagate(e);
       }
-    } catch (CancellationException ce) {
-      if (!taskExecutor.isShutdown()
-          || !getRunnableTask().getTaskInfo().getTaskType().equals(TaskType.CreateBackup)) {
-        if (StringUtils.contains(ce.getMessage(), "Task aborted on YB-Controller")) {
-          // Remove task on YB-Controller server.
-          ybcManager.deleteYbcBackupTask(taskParams().taskID, ybcClient);
-        } else {
-          // Explicit abort sent to YB-Controller server to abort process there.
-          if (StringUtils.isNotBlank(taskParams().taskID)) {
-            ybcManager.abortBackupTask(
-                taskParams().customerUuid, taskParams().backupUuid, taskParams().taskID, ybcClient);
-            ybcManager.deleteYbcBackupTask(taskParams().taskID, ybcClient);
-          }
-        }
-      }
-      Throwables.propagate(new CancellationException(ce.getMessage()));
     } catch (Throwable e) {
-      // Backup state will be set to Failed in main task.
-      if (StringUtils.isNotBlank(taskParams().taskID)) {
-        // Try abort on YB-Controller server.
-        ybcManager.abortBackupTask(
-            taskParams().customerUuid, taskParams().backupUuid, taskParams().taskID, ybcClient);
-        ybcManager.deleteYbcBackupTask(taskParams().taskID, ybcClient);
+      // Backup state is set to Stopped or Failed in the main task.
+      boolean cancelled = isCancellation(e);
+      // A CreateBackup stopped by YBA shutdown resumes after restart and picks up the task.
+      boolean resumesAfterRestart =
+          cancelled
+              && taskExecutor.isShutdown()
+              && getRunnableTask().getTaskInfo().getTaskType().equals(TaskType.CreateBackup);
+      if (!resumesAfterRestart) {
+        boolean abortedOnYbc =
+            StringUtils.contains(e.getMessage(), "Task aborted on YB-Controller");
+        ybcManager.stopYbcTask(
+            taskParams().getUniverseUUID(),
+            taskParams().nodeIp,
+            taskParams().taskID,
+            !abortedOnYbc);
+      }
+      if (cancelled) {
+        CancellationException ce = new CancellationException(e.getMessage());
+        ce.initCause(e);
+        throw ce;
       }
       Throwables.propagate(e);
     } finally {

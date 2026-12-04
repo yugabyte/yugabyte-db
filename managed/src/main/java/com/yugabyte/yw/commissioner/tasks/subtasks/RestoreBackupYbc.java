@@ -238,25 +238,28 @@ public class RestoreBackupYbc extends YbcTaskBase {
       if (restoreKeyspace != null) {
         restoreKeyspace.update(getTaskUUID(), RestoreKeyspace.State.Completed);
       }
-    } catch (CancellationException ce) {
-      if (!taskExecutor.isShutdown()
-          || !getRunnableTask().getTaskInfo().getTaskType().equals(TaskType.RestoreBackup)) {
-        // update aborted/failed - not showing aborted from here.
-        if (restoreKeyspace != null) {
-          restoreKeyspace.update(getTaskUUID(), RestoreKeyspace.State.Aborted);
-        }
-        ybcManager.abortRestoreTask(
-            taskParams().customerUUID, taskParams().prefixUUID, taskId, ybcClient);
-        ybcManager.deleteYbcBackupTask(taskId, ybcClient);
-      }
-      Throwables.propagate(ce);
     } catch (Throwable e) {
-      log.error(String.format("Failed with error %s", e.getMessage()));
-      if (restoreKeyspace != null) {
-        restoreKeyspace.update(getTaskUUID(), RestoreKeyspace.State.Failed);
+      boolean cancelled = isCancellation(e);
+      // A RestoreBackup stopped by YBA shutdown resumes after restart and picks up the task.
+      boolean resumesAfterRestart =
+          cancelled
+              && taskExecutor.isShutdown()
+              && getRunnableTask().getTaskInfo().getTaskType().equals(TaskType.RestoreBackup);
+      if (!cancelled) {
+        log.error(String.format("Failed with error %s", e.getMessage()));
       }
-      if (StringUtils.isNotBlank(taskId)) {
-        ybcManager.deleteYbcBackupTask(taskId, ybcClient);
+      if (!resumesAfterRestart) {
+        if (restoreKeyspace != null) {
+          restoreKeyspace.update(
+              getTaskUUID(),
+              cancelled ? RestoreKeyspace.State.Aborted : RestoreKeyspace.State.Failed);
+        }
+        ybcManager.stopYbcTask(taskParams().getUniverseUUID(), nodeIp, taskId, cancelled);
+      }
+      if (cancelled) {
+        CancellationException ce = new CancellationException(e.getMessage());
+        ce.initCause(e);
+        throw ce;
       }
       Throwables.propagate(e);
     } finally {
