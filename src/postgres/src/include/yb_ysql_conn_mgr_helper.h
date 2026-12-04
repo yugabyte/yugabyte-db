@@ -178,6 +178,7 @@ extern void YbHandleSetSessionParam(int yb_client_id);
  */
 extern int  YbCreateClientId(Oid *database_oid);
 extern void YbCreateClientIdWithDatabaseOid(Oid database_oid);
+extern void YbAuthPassthroughSetupLogicalClient(void);
 
 extern void YbSetUserContext(const Oid roleid, const bool is_superuser, const char *rname);
 

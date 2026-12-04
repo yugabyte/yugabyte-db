@@ -4719,6 +4719,11 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 					ParseLongOption(optarg, &name, &value);
 					if (!value)
 					{
+						/*
+						 * YB: An auth passthrough control backend survives
+						 * this ERROR, so do not leak name.
+						 */
+						free(name);
 						if (flag == '-')
 							ereport(ERROR,
 									(errcode(ERRCODE_SYNTAX_ERROR),
@@ -4768,10 +4773,21 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 						break;
 					}
 
-					SetConfigOption(name, value, ctx, gucsource);
-					free(name);
-					if (value)
-						free(value);
+					/*
+					 * YB: An auth passthrough control backend survives an
+					 * ERROR here too, so free name and value on an ERROR.
+					 */
+					PG_TRY();
+					{
+						SetConfigOption(name, value, ctx, gucsource);
+					}
+					PG_FINALLY();	/* YB */
+					{
+						free(name);
+						if (value)
+							free(value);
+					}
+					PG_END_TRY();	/* YB */
 					break;
 				}
 
@@ -4794,6 +4810,16 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 	{
 		if (errs)
 			optind--;			/* complain about the previous argument */
+
+		/*
+		 * YB: In auth passthrough, raise an ERROR so that only the logical
+		 * connection fails, see YbAuthPassthroughSetupLogicalClient().
+		 */
+		if (YbIsAuthPassthroughInProgress(MyProcPort))
+			ereport(ERROR,
+					errcode(ERRCODE_SYNTAX_ERROR),
+					errmsg("invalid command-line argument for server process: %s", argv[optind]),
+					errhint("Try \"%s --help\" for more information.", progname));
 
 		/* spell the error message a bit differently depending on context */
 		if (IsUnderPostmaster)
@@ -8306,12 +8332,8 @@ PostgresMain(const char *dbname, const char *username)
 						 */
 						if (!MyProcPort->yb_has_auth_passthrough_finished)
 						{
-							Oid			database_oid;
-
 							YbLogAuthPassthroughConnAuthenticated(MyProcPort);
-
-							if (YbCreateClientId(&database_oid) == 0)
-								YbAuthPassthroughSetupGUCAndReport(database_oid);
+							YbAuthPassthroughSetupLogicalClient();
 						}
 
 						MyProcPort->yb_has_auth_passthrough_finished = true;

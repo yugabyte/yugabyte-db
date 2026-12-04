@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_role_profile.h"
@@ -40,6 +41,7 @@
 #include "libpq/libpq-be.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
+#include "miscadmin.h"
 #include "pg_yb_utils.h"
 #include "storage/dsm_impl.h"
 #include "storage/procarray.h"
@@ -915,6 +917,60 @@ YbCreateClientIdWithDatabaseOid(Oid database_oid)
 }
 
 /*
+ * Set up the logical client after an auth passthrough request authenticated
+ * it: create its client id, then apply the GUCs from its startup packet.
+ *
+ * An ERROR here (for example an invalid value in the startup "options") must
+ * fail only this logical connection. Raising it would skip the restore of the
+ * control backend's MyProcPort fields, and a FATAL would close the control
+ * backend that other clients share. So send it as a
+ * FatalForLogicalConnection followed by a WARNING, the same way a failed
+ * login is reported. The caller aborts the transaction, which rolls back the
+ * GUCs that were already set.
+ */
+void
+YbAuthPassthroughSetupLogicalClient(void)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	Assert(YbIsAuthPassthroughInProgress(MyProcPort));
+
+	PG_TRY();
+	{
+		Oid			database_oid;
+
+		if (YbCreateClientId(&database_oid) == 0)
+			YbAuthPassthroughSetupGUCAndReport(database_oid);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcontext);
+		edata = CopyErrorData();
+		FlushErrorState();
+
+		/*
+		 * A reserved name in "options" may have failed this logical
+		 * connection already. Report only the first failure, as
+		 * process_postgres_switches() does.
+		 */
+		if (!MyProcPort->yb_has_auth_passthrough_finished)
+		{
+			MyProcPort->yb_has_auth_passthrough_finished = true;
+			YbSendFatalForLogicalConnectionPacket();
+			ereport(YbAuthFailedErrorLevel(true /* auth_passthrough */ ),
+					(errcode(edata->sqlerrcode),
+					 errmsg_internal("%s", edata->message),
+					 edata->detail ? errdetail_internal("%s", edata->detail) : 0,
+					 edata->hint ? errhint("%s", edata->hint) : 0));
+		}
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+}
+
+/*
  * `FATALFORLOGICALCONNECTION` packet informs the odyssey that the upcoming
  * WARNING packet should be treated as a FATAL packet.
  */
@@ -925,6 +981,22 @@ YbSendFatalForLogicalConnectionPacket()
 	StringInfoData buf;
 
 	CHECK_FOR_INTERRUPTS();
+
+	/*
+	 * Conn mgr takes the message after this packet as the client's FATAL, so
+	 * the WARNING sent next must not be filtered out. The client's startup
+	 * options may have raised client_min_messages above WARNING; conn mgr
+	 * would then take the ReadyForQuery for it and wait for another one
+	 * forever. Lower it until the auth passthrough transaction ends. Unlike
+	 * PGC_S_SESSION, PGC_S_OVERRIDE is not reported to conn mgr when the
+	 * transaction rolls it back.
+	 */
+	if (YbIsAuthPassthroughInProgress(MyProcPort) && IsTransactionState() &&
+		client_min_messages > WARNING)
+		(void) set_config_option("client_min_messages", "warning",
+								 PGC_SUSET, PGC_S_OVERRIDE, GUC_ACTION_LOCAL,
+								 true /* changeVal */ , 0 /* elevel */ ,
+								 false /* is_reload */ );
 
 	pq_beginmessage(&buf, 'F');
 	pq_endmessage(&buf);
