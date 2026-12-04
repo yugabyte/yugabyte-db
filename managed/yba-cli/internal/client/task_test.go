@@ -32,9 +32,13 @@ func newTaskStatusClient(t *testing.T, status string) *AuthAPIClient {
 	if err != nil {
 		t.Fatal(err)
 	}
+	insecure, timeout := viper.Get("insecure"), viper.Get("timeout")
+	t.Cleanup(func() {
+		viper.Set("insecure", insecure)
+		viper.Set("timeout", timeout)
+	})
 	viper.Set("insecure", true)
 	viper.Set("timeout", 30*time.Second)
-	t.Cleanup(func() { viper.Set("timeout", nil) })
 	c, err := NewAuthAPIClientInitialize(u, "token")
 	if err != nil {
 		t.Fatal(err)

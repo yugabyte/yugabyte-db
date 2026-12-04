@@ -5,9 +5,9 @@
 package task
 
 import (
+	"errors"
 	"fmt"
 	"math"
-	"net/http"
 	"os"
 	"strings"
 
@@ -294,15 +294,15 @@ func getTaskByUUID(
 	taskCtx formatter.Context,
 	taskUUID string,
 ) {
-	status, response, err := authAPI.GetCustomerTaskStatus(taskUUID).Execute()
+	status, err := authAPI.GetTaskStatus(taskUUID, "List - Get Task Status")
+	if errors.Is(err, ybaAuthClient.ErrTaskNotFound) {
+		// As in v1, an unknown UUID is no match, not an error
+		logrus.Debug(err.Error())
+		logNoTasks("No task with UUID " + taskUUID + " found")
+		return
+	}
 	if err != nil {
-		// The server returns 400 for an unknown or malformed UUID. As in v1, that is no match.
-		if response != nil && (response.StatusCode == http.StatusBadRequest ||
-			response.StatusCode == http.StatusNotFound) {
-			logNoTasks("No task with UUID " + taskUUID + " found")
-			return
-		}
-		util.FatalHTTPError(response, err, "Task", "List - Get Task Status")
+		logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 	}
 	// As in the v1 list, --universe-name limits the result to the tasks of that universe.
 	if universeName := getStringFlag(cmd, "universe-name"); universeName != "" {
