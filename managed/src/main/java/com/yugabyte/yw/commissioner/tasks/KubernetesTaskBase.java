@@ -1306,13 +1306,12 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     placement.configs.forEach(
         (azUUID, config) ->
             waitForReleases.addSubTask(
-                createKubernetesCheckPodNumTask(
+                createKubernetesReadyReleaseTask(
                     universeName,
-                    KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE,
                     isMultiAz ? AvailabilityZone.getOrBadRequest(azUUID).getCode() : null,
                     config,
-                    placement.masters.getOrDefault(azUUID, 0)
-                        + placement.tservers.getOrDefault(azUUID, 0),
+                    placement.masters.getOrDefault(azUUID, 0),
+                    placement.tservers.getOrDefault(azUUID, 0),
                     isReadOnlyCluster)));
     getRunnableTask().addSubTaskGroup(waitForReleases);
   }
@@ -3678,7 +3677,45 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     subTaskGroup.setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.KubernetesWaitForPod);
   }
 
+  /** Waits for the release's StatefulSets to be ready and its LoadBalancers addressed. */
+  private KubernetesCheckNumPod createKubernetesReadyReleaseTask(
+      String universeName,
+      String az,
+      Map<String, String> config,
+      int numMasters,
+      int numTservers,
+      boolean isReadOnlyCluster) {
+    KubernetesCheckNumPod.Params params =
+        getKubernetesCheckPodNumParams(
+            universeName,
+            KubernetesCheckNumPod.CommandType.WAIT_FOR_READY_RELEASE,
+            az,
+            config,
+            numMasters + numTservers,
+            isReadOnlyCluster);
+    params.masterNum = numMasters;
+    params.tserverNum = numTservers;
+    params.newNamingStyle = taskParams().useNewHelmNamingStyle;
+    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
+    task.initialize(params);
+    return task;
+  }
+
   public KubernetesCheckNumPod createKubernetesCheckPodNumTask(
+      String universeName,
+      KubernetesCheckNumPod.CommandType commandType,
+      String az,
+      Map<String, String> config,
+      int numPods,
+      boolean isReadOnlyCluster) {
+    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
+    task.initialize(
+        getKubernetesCheckPodNumParams(
+            universeName, commandType, az, config, numPods, isReadOnlyCluster));
+    return task;
+  }
+
+  private KubernetesCheckNumPod.Params getKubernetesCheckPodNumParams(
       String universeName,
       KubernetesCheckNumPod.CommandType commandType,
       String az,
@@ -3717,9 +3754,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     }
     params.universeUUID = taskParams().getUniverseUUID();
     params.podNum = numPods;
-    KubernetesCheckNumPod task = createTask(KubernetesCheckNumPod.class);
-    task.initialize(params);
-    return task;
+    return params;
   }
 
   protected void createPostUpgradeChecks(

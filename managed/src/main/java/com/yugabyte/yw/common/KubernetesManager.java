@@ -1255,6 +1255,16 @@ public abstract class KubernetesManager {
 
   public abstract String getKubeconfigCluster(Map<String, String> config);
 
+  // Ready means the StatefulSet has exactly replicaCount pods and all of them are ready. Missing
+  // status fields parse as -1: Kubernetes omits readyReplicas when it is 0, and older clusters do
+  // not report availableReplicas, so either ready count is accepted.
+  protected static boolean isStatefulSetReady(Map<String, Integer> status, int replicaCount) {
+    return status.get("replicas") == replicaCount
+        && (replicaCount == 0
+            || status.get("readyReplicas") == replicaCount
+            || status.get("availableReplicas") == replicaCount);
+  }
+
   public abstract boolean checkStatefulSetStatus(
       Map<String, String> config, String namespace, String labelSelector, int replicaCount);
 
