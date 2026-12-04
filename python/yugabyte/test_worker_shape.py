@@ -28,14 +28,17 @@ import pytest
 from yugabyte import worker_shape
 
 AWS_TOKEN = 'token-for-test'
+REDIRECT_TARGET_PATH = '/redirect-target'
 
 
 class FakeMetadataHandler(http.server.BaseHTTPRequestHandler):
     """Answers as the server's cloud ('gcp' or 'aws') does, and records the requests it gets."""
 
-    def answer(self, status: int, body: str = '') -> None:
+    def answer(self, status: int, body: str = '', location: str = '') -> None:
         self.send_response(status)
         self.send_header('Content-Length', str(len(body)))
+        if location:
+            self.send_header('Location', location)
         self.end_headers()
         self.wfile.write(body.encode())
 
@@ -43,6 +46,10 @@ class FakeMetadataHandler(http.server.BaseHTTPRequestHandler):
         server: Any = self.server
         server.requests.append((self.command, self.path))
         gcp_path = worker_shape.GCP_MACHINE_TYPE_PATH
+        if server.cloud == 'redirecting':
+            if self.path == REDIRECT_TARGET_PATH:
+                return self.answer(200, 'n2d-standard-16')
+            return self.answer(302, location=REDIRECT_TARGET_PATH)
         if server.cloud == 'gcp' and (self.command, self.path) == ('GET', gcp_path):
             if self.headers.get('Metadata-Flavor') != 'Google':
                 return self.answer(403)
@@ -115,6 +122,13 @@ def test_a_server_of_neither_cloud_gives_no_machine_type(fake_metadata_server: A
     assert worker_shape.cloud_machine_type() == ''
 
 
+def test_a_redirect_is_not_followed(fake_metadata_server: Any) -> None:
+    fake_metadata_server.cloud = 'redirecting'
+    assert worker_shape.cloud_machine_type() == ''
+    assert ('GET', REDIRECT_TARGET_PATH) not in requests_of(fake_metadata_server)
+    assert ('PUT', REDIRECT_TARGET_PATH) not in requests_of(fake_metadata_server)
+
+
 def test_no_server_is_asked_once(monkeypatch: pytest.MonkeyPatch) -> None:
     # A port that was just free: connecting to it is refused.
     with socket.socket() as probe:
@@ -168,6 +182,7 @@ def test_a_failure_gives_an_empty_shape(monkeypatch: pytest.MonkeyPatch) -> None
     def fail() -> str:
         raise RuntimeError('for the test')
 
+    monkeypatch.setattr(worker_shape, 'cloud_machine_type', lambda: '')
     monkeypatch.setattr(worker_shape, 'cpu_model', fail)
     worker_shape.get_worker_shape.cache_clear()
     try:

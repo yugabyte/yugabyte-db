@@ -29,7 +29,7 @@ import subprocess
 import urllib.error
 import urllib.request
 
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from yugabyte.common_util import is_macos
 
@@ -51,6 +51,16 @@ OS_COMMAND_TIMEOUT_SEC = 5.0
 MACHINE_TYPE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 
 
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """
+    Refuses every redirect, which then surfaces as the HTTP error it is. Neither cloud's server
+    redirects these requests, and a redirect to a host name would bring a DNS lookup back.
+    """
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 def metadata_request(
         path: str, headers: Dict[str, str], method: str = 'GET') -> Tuple[bool, Optional[str]]:
     """
@@ -59,7 +69,7 @@ def metadata_request(
     """
     request = urllib.request.Request(METADATA_BASE_URL + path, headers=headers, method=method)
     # The address is link-local: a proxy from the environment cannot reach it.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
     try:
         with opener.open(request, timeout=METADATA_TIMEOUT_SEC) as response:
             return True, response.read(4096).decode('utf-8', errors='replace').strip()
