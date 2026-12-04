@@ -3,6 +3,7 @@
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -13,6 +14,8 @@ import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Universe;
@@ -36,6 +39,7 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
   @Mock private YBClientService mockYbClientService;
   @Mock private TaskExecutor mockTaskExecutor;
   @Mock private RunnableTask mockRunnable;
+  @Mock private RuntimeConfGetter mockConfGetter;
 
   private Universe universe;
 
@@ -47,6 +51,8 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     when(mockBaseTaskDependencies.getTaskExecutor()).thenReturn(mockTaskExecutor);
     when(mockTaskExecutor.getRunnableTask(any())).thenReturn(mockRunnable);
     when(mockYbClientService.getUniverseClient(any())).thenReturn(mockClient);
+    when(mockBaseTaskDependencies.getConfGetter()).thenReturn(mockConfGetter);
+    setMatchByAddress(true);
     addNode("n1", "10.0.0.1");
     addNode("n2", "10.0.0.2");
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
@@ -63,6 +69,12 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     Universe.saveDetails(
         universe.getUniverseUUID(), u -> u.getUniverseDetails().nodeDetailsSet.add(node));
     return node;
+  }
+
+  private void setMatchByAddress(boolean value) {
+    when(mockConfGetter.getConfForScope(
+            any(Universe.class), eq(UniverseConfKeys.waitForTserversByAddress)))
+        .thenReturn(value);
   }
 
   private static ListTabletServersResponse registered(String... ips) {
@@ -144,6 +156,20 @@ public class WaitForTServerHeartBeatsTest extends FakeDBApplication {
     run();
 
     verify(mockClient, times(1)).listTabletServers();
+  }
+
+  @Test
+  public void testCountsEntriesWhenMatchByAddressIsOff() throws Exception {
+    setMatchByAddress(false);
+    ListTabletServersResponse oneEntry = mock(ListTabletServersResponse.class);
+    when(oneEntry.getTabletServersCount()).thenReturn(1);
+    ListTabletServersResponse otherAddresses = registered("10.0.0.8", "10.0.0.9");
+    when(otherAddresses.getTabletServersCount()).thenReturn(2);
+    when(mockClient.listTabletServers()).thenReturn(oneEntry).thenReturn(otherAddresses);
+
+    run();
+
+    verify(mockClient, times(2)).listTabletServers();
   }
 
   @Test

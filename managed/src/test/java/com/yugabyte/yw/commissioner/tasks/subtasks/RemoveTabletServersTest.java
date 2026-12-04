@@ -328,8 +328,9 @@ public class RemoveTabletServersTest extends FakeDBApplication {
   public void testIsSupported() {
     assertTrue(RemoveTabletServers.isSupported("2025.1.0.0-b1"));
     assertTrue(RemoveTabletServers.isSupported("2026.1.2.0-b54"));
+    assertTrue(RemoveTabletServers.isSupported("2.25.0.0-b87"));
     assertTrue(RemoveTabletServers.isSupported("2.25.1.0-b1"));
     assertFalse(RemoveTabletServers.isSupported("2024.2.12.0-b28"));
-    assertFalse(RemoveTabletServers.isSupported("2.25.0.0-b489"));
+    assertFalse(RemoveTabletServers.isSupported("2.25.0.0-b80"));
   }
 }

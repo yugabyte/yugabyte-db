@@ -48,7 +48,7 @@ public class RemoveTabletServers extends UniverseTaskBase {
 
   // First builds whose master has the RemoveTabletServer RPC.
   public static final String MIN_VERSION_REMOVE_TSERVER_STABLE = "2025.1.0.0-b1";
-  public static final String MIN_VERSION_REMOVE_TSERVER_PREVIEW = "2.25.1.0-b1";
+  public static final String MIN_VERSION_REMOVE_TSERVER_PREVIEW = "2.25.0.0-b87";
 
   // Refusals that clear on their own without a heartbeat from the tserver. The master stops
   // treating it as live after tserver_unresponsive_timeout_ms (60 s by default). Masters that hold
