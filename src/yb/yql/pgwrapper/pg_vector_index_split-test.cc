@@ -471,21 +471,28 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
       std::this_thread::sleep_for(100ms * kTimeMultiplier);
     }
   });
-  // Watch for the tablet split. When it happens, the vector index backfill must already be done:
-  // the split has to wait until the backfill completes. The master gates the split on the tablet
-  // leader's backfill state, which completes before CREATE INDEX returns, so check that leader.
-  // Followers may legitimately still be backfilling.
+  // Watch for the tablet split: it has to wait until the backfill completes. The master gates the
+  // split on the tablet leader's backfill state, which completes before CREATE INDEX returns, so
+  // check that leader. Followers may legitimately still be backfilling.
   threads.AddThreadFunctor([leader = peers.front(), &leader_term, initial_leader_term,
                             &num_tablets, &stop = threads.stop_flag()] {
     while (!stop.load(std::memory_order_acquire)) {
+      // Sampled just before the split becomes visible. This only detects a split whose child
+      // tablets appear while the leader is still backfilling: the master decides earlier, so a
+      // backfill that ends between that decision and this sample is missed.
+      auto tablet = ASSERT_RESULT(leader->shared_tablet());
+      auto list = tablet->vector_indexes().List();
+      const auto has_index = list && !list->empty();
+      const auto backfill_active = tablet->vector_indexes().HasActiveBackfill();
       if (ASSERT_RESULT(num_tablets()) > 1) {
-        // Leading in the same term since before the backfill, this is the replica the master
-        // consulted. Its backfill done state is sticky.
-        ASSERT_EQ(ASSERT_RESULT(leader_term()), initial_leader_term) << "Parent leader changed";
-        auto tablet = ASSERT_RESULT(leader->shared_tablet());
-        auto list = tablet->vector_indexes().List();
-        ASSERT_TRUE(list && !list->empty()) << "Parent leader has no vector index";
-        ASSERT_FALSE(tablet->vector_indexes().HasActiveBackfill())
+        // Only a replica leading in the same term since before the backfill is known to be the one
+        // the master consulted.
+        if (ASSERT_RESULT(leader_term()) != initial_leader_term) {
+          LOG(WARNING) << "Parent leader changed, skipping the backfill state check";
+          break;
+        }
+        ASSERT_TRUE(has_index) << "Parent leader has no vector index";
+        ASSERT_FALSE(backfill_active)
             << "Tablet split started before the vector index backfill finished";
         break;
       }
