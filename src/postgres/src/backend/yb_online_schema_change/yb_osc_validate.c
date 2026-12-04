@@ -467,6 +467,8 @@ typedef Node *(*YbOscSingleReturnExprFn) (Oid fnOid, const char **why);
 typedef struct YbOscTransformCheck
 {
 	const char *fnName;
+	/* ALTER TABLE ... CONCURRENTLY wrote the transform, not the caller. */
+	bool		forAlter;
 } YbOscTransformCheck;
 
 static void
@@ -482,17 +484,23 @@ TransformShapeNotSupported(const YbOscTransformCheck *chk, const char *why)
 					 "column>)::<target>; END.")));
 }
 
-/* Report a column the transform computes in a way it must not. */
+/*
+ * Report a column the transform computes in a way it must not: with alterMsg
+ * if ALTER TABLE ... CONCURRENTLY wrote the transform, else with fnMsg.
+ */
 static void
 pg_attribute_noreturn()
-TransformColumnNotSupported(const char *msg, const char *detail,
-							const char *hint)
+TransformColumnNotSupported(const YbOscTransformCheck *chk, const char *alterMsg,
+							const char *fnMsg, const char *detail,
+							const char *fnHint)
 {
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			 errmsg("%s", msg),
+			 errmsg("%s", chk->forAlter ? alterMsg : fnMsg),
 			 errdetail("%s", detail),
-			 hint ? errhint("%s", hint) : 0));
+			 chk->forAlter ?
+			 errhint("Run the ALTER TABLE without CONCURRENTLY.") :
+			 (fnHint ? errhint("%s", fnHint) : 0)));
 }
 
 /*
@@ -517,14 +525,20 @@ CheckTransformColumn(const YbOscTransformCheck *chk, Node *expr,
 	Oid			notBuiltin = InvalidOid;
 
 	if (contain_subplans(expr))
-		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a subquery",
+		TransformColumnNotSupported(chk,
+									psprintf("ALTER TABLE ... CONCURRENTLY does not support a subquery in the expression for column \"%s\"",
+											 attname),
+									psprintf("transform function %s computes column \"%s\" with a subquery",
 											 chk->fnName, attname),
 									"Its result depends on when it runs, so the change-capture "
 									"trigger could compute a different row than the copy wrote.",
 									NULL);
 
 	if (ContainNotBuiltinFunctionsWalker(expr, &notBuiltin))
-		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a user-defined function",
+		TransformColumnNotSupported(chk,
+									psprintf("ALTER TABLE ... CONCURRENTLY does not support a user-defined function in the expression for column \"%s\"",
+											 attname),
+									psprintf("transform function %s computes column \"%s\" with a user-defined function",
 											 chk->fnName, attname),
 									psprintf("Function %s is not built in.  Only built-in "
 											 "functions are allowed, since a user-defined "
@@ -533,7 +547,10 @@ CheckTransformColumn(const YbOscTransformCheck *chk, Node *expr,
 									NULL);
 
 	if (ContainSequenceFunctionsWalker(expr, NULL))
-		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a sequence function",
+		TransformColumnNotSupported(chk,
+									psprintf("ALTER TABLE ... CONCURRENTLY does not support a sequence function in the expression for column \"%s\"",
+											 attname),
+									psprintf("transform function %s computes column \"%s\" with a sequence function",
 											 chk->fnName, attname),
 									"The copy and the change-capture triggers can evaluate the "
 									"expression more than once for a row, and each evaluation "
@@ -541,14 +558,20 @@ CheckTransformColumn(const YbOscTransformCheck *chk, Node *expr,
 									NULL);
 
 	if (ContainStableFunctionsWalker(expr, NULL))
-		TransformColumnNotSupported(psprintf("transform function %s computes column \"%s\" with a stable expression",
+		TransformColumnNotSupported(chk,
+									psprintf("ALTER TABLE ... CONCURRENTLY does not support a stable expression for column \"%s\"",
+											 attname),
+									psprintf("transform function %s computes column \"%s\" with a stable expression",
 											 chk->fnName, attname),
 									"The copy and the change-capture triggers would evaluate it at "
 									"different times and under different settings.",
 									NULL);
 
 	if (indexed && contain_volatile_functions(expr))
-		TransformColumnNotSupported(psprintf("transform function %s computes indexed column \"%s\" with a volatile expression",
+		TransformColumnNotSupported(chk,
+									psprintf("ALTER TABLE ... CONCURRENTLY does not support a volatile expression for indexed column \"%s\"",
+											 attname),
+									psprintf("transform function %s computes indexed column \"%s\" with a volatile expression",
 											 chk->fnName, attname),
 									"The change-capture triggers find a row's index entries by "
 									"recomputing its values, so an indexed column must get the same "
@@ -568,10 +591,10 @@ CheckTransformColumn(const YbOscTransformCheck *chk, Node *expr,
  * change-capture trigger need no per-row check of what the transform returns.
  * Each key-witness column (YbOscGetKeyWitnessAttnums) must be its source
  * column, unchanged: that is what makes the witness prove that distinct source
- * rows reach distinct target rows.  So must each column of a source foreign
- * key, which the cutover carries over to the target without checking its rows
- * again (see yb_osc_constraints.c).  CheckTransformColumn checks the other
- * columns.
+ * rows reach distinct target rows.  With movesForeignKeys, so must each
+ * column of a source foreign key, which a rename cutover carries over to the
+ * target without checking its rows again (see yb_osc_constraints.c).
+ * CheckTransformColumn checks the other columns.
  *
  * PL/pgSQL resolves names in the body when the function first runs, so they
  * are resolved here under the function's own SET clauses, as a call would.
@@ -579,7 +602,7 @@ CheckTransformColumn(const YbOscTransformCheck *chk, Node *expr,
  */
 void
 YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel,
-						List *dstNodes)
+						List *dstNodes, bool forAlter, bool movesForeignKeys)
 {
 	YbOscSingleReturnExprFn singleReturnExpr = (YbOscSingleReturnExprFn)
 		load_external_function("$libdir/plpgsql",
@@ -587,6 +610,7 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel,
 							   true /* signalNotFound */ , NULL);
 	YbOscTransformCheck chk = {
 		.fnName = format_procedure(transformFnOid),
+		.forAlter = forAlter,
 	};
 	TupleDesc	srcDesc = RelationGetDescr(srcRel);
 	TupleDesc	dstDesc = RelationGetDescr(dstRel);
@@ -631,12 +655,15 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel,
 	row = (RowExpr *) expr;
 
 	witness = YbOscGetKeyWitnessAttnums(srcRel, dstRel);
-	foreach(lc, RelationGetFKeyList(srcRel))
+	if (movesForeignKeys)
 	{
-		ForeignKeyCacheInfo *fk = (ForeignKeyCacheInfo *) lfirst(lc);
+		foreach(lc, RelationGetFKeyList(srcRel))
+		{
+			ForeignKeyCacheInfo *fk = (ForeignKeyCacheInfo *) lfirst(lc);
 
-		for (int k = 0; k < fk->nkeys; k++)
-			fkeyCols = bms_add_member(fkeyCols, fk->conkey[k]);
+			for (int k = 0; k < fk->nkeys; k++)
+				fkeyCols = bms_add_member(fkeyCols, fk->conkey[k]);
+		}
 	}
 	indexed = IndexedTargetColumns(dstRel, dstNodes, &allIndexed);
 
@@ -664,7 +691,10 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel,
 			((Var *) colExpr)->varattno == srcAttnum;
 
 		if (list_member_int(witness, srcAttnum) && !passedThrough)
-			TransformColumnNotSupported(psprintf("transform function %s must pass key column \"%s\" through unchanged",
+			TransformColumnNotSupported(&chk,
+										psprintf("ALTER TABLE ... CONCURRENTLY cannot change the values of key column \"%s\"",
+												 attname),
+										psprintf("transform function %s must pass key column \"%s\" through unchanged",
 												 chk.fnName, attname),
 										"The online schema change relies on a unique index over that "
 										"column to prove that distinct source rows reach distinct "
@@ -674,7 +704,10 @@ YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel, Relation dstRel,
 												 attname));
 
 		if (bms_is_member(srcAttnum, fkeyCols) && !passedThrough)
-			TransformColumnNotSupported(psprintf("transform function %s must pass foreign-key column \"%s\" through unchanged",
+			TransformColumnNotSupported(&chk,
+										psprintf("ALTER TABLE ... CONCURRENTLY cannot change the values of foreign-key column \"%s\"",
+												 attname),
+										psprintf("transform function %s must pass foreign-key column \"%s\" through unchanged",
 												 chk.fnName, attname),
 										"The online schema change carries the source's foreign keys "
 										"over to the target without checking its rows again, which "
@@ -1044,8 +1077,16 @@ HierarchyHasDefaultPartition(Relation root, List *nodes)
  * what could reach a table behind its back, is checked on every node.
  */
 void
-YbOscValidate(Relation srcRel, Relation dstRel, Oid transformFnOid)
+YbOscValidate(Relation srcRel, Relation dstRel, Oid transformFnOid,
+			  const YbOscBeginOptions *opts)
 {
+	/*
+	 * A rename cutover gives the data a new OID: the source's foreign keys
+	 * move to the target, and incoming ones would keep pointing at the
+	 * archived source.  A swap cutover keeps the source's OID and its
+	 * constraints.
+	 */
+	bool		movesForeignKeys = opts->cutover_mode == YB_OSC_CUTOVER_RENAME;
 	List	   *srcNodes = YbOscHierarchyNodes(RelationGetRelid(srcRel), NoLock);
 	List	   *dstNodes = YbOscHierarchyNodes(RelationGetRelid(dstRel), NoLock);
 	ListCell   *lc;
@@ -1054,11 +1095,16 @@ YbOscValidate(Relation srcRel, Relation dstRel, Oid transformFnOid)
 	EnsureHierarchySupported(srcRel, srcNodes, true /* isSource */ );
 	EnsureHierarchySupported(dstRel, dstNodes, false /* isSource */ );
 	ValidateKeyWitness(srcRel, dstRel);
-	EnsureForeignKeyColumnsOnTarget(srcRel, dstRel);
-	EnsureForeignKeysValidForPartitionedTarget(srcRel, dstRel);
+	if (movesForeignKeys)
+	{
+		EnsureForeignKeyColumnsOnTarget(srcRel, dstRel);
+		EnsureForeignKeysValidForPartitionedTarget(srcRel, dstRel);
+	}
 
 	(void) ValidateTransformFn(transformFnOid, srcRel, dstRel);
-	YbOscCheckTransformBody(transformFnOid, srcRel, dstRel, dstNodes);
+	YbOscCheckTransformBody(transformFnOid, srcRel, dstRel, dstNodes,
+							strcmp(opts->origin, YB_OSC_ORIGIN_ALTER_TABLE) == 0,
+							movesForeignKeys);
 
 	foreach(lc, dstNodes)
 	{
@@ -1070,12 +1116,15 @@ YbOscValidate(Relation srcRel, Relation dstRel, Oid transformFnOid)
 		NodeClose(rel, dstRel);
 	}
 
-	foreach(lc, srcNodes)
+	if (movesForeignKeys)
 	{
-		Relation	rel = NodeOpen(lfirst_oid(lc), srcRel);
+		foreach(lc, srcNodes)
+		{
+			Relation	rel = NodeOpen(lfirst_oid(lc), srcRel);
 
-		YbOscEnsureSrcNoIncomingForeignKeys(rel);
-		NodeClose(rel, srcRel);
+			YbOscEnsureSrcNoIncomingForeignKeys(rel);
+			NodeClose(rel, srcRel);
+		}
 	}
 
 	EnsureTransformOwnerCanCopy(transformFnOid, srcNodes, dstRel);

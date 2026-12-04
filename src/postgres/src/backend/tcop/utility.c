@@ -75,12 +75,14 @@
 
 /* YB includes */
 #include "commands/trigger.h"
+#include "commands/yb_alter_concurrently.h"
 #include "commands/yb_cmds.h"
 #include "commands/yb_profile.h"
 #include "commands/yb_tablegroup.h"
 #include "libpq/libpq-be.h"
 #include "pg_yb_utils.h"
 #include "utils/backend_status.h"
+#include "utils/yb_online_schema_change.h"
 
 /* Hook for plugins to get control in ProcessUtility() */
 /*
@@ -1433,13 +1435,51 @@ ProcessUtilitySlow(ParseState *pstate,
 					}
 
 					/*
+					 * YB: ALTER TABLE ... CONCURRENTLY spans several
+					 * transactions, so it cannot run in a transaction block.
+					 * It takes only ShareUpdateExclusiveLock here; the driver
+					 * takes stronger locks for the brief begin and cutover
+					 * steps itself.
+					 */
+					if (atstmt->yb_concurrent)
+					{
+						if (atstmt->objtype != OBJECT_TABLE)
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("CONCURRENTLY is only supported for ALTER TABLE")));
+						if (!yb_enable_alter_table_concurrently)
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("ALTER TABLE ... CONCURRENTLY is disabled"),
+									 errhint("Set yb_enable_alter_table_concurrently to true.")));
+						PreventInTransactionBlock(isTopLevel,
+												  "ALTER TABLE ... CONCURRENTLY");
+					}
+
+					/*
 					 * Figure out lock mode, and acquire lock.  This also does
 					 * basic permissions checks, so that we won't wait for a
 					 * lock on (for example) a relation on which we have no
 					 * permissions.
 					 */
-					lockmode = AlterTableGetLockLevel(atstmt->cmds);
+					if (atstmt->yb_concurrent)
+						lockmode = ShareUpdateExclusiveLock;
+					else
+						lockmode = AlterTableGetLockLevel(atstmt->cmds);
+					/*
+					 * YB: a re-run of ALTER TABLE ... CONCURRENTLY resumes
+					 * the table's job, so its lock passes the job's fence.
+					 */
+					if (atstmt->yb_concurrent)
+					{
+						Oid			yb_named_relid = RangeVarGetRelid(atstmt->relation,
+																	  NoLock, true);
+
+						YbSetObjectLockFenceJob(YbOscActiveAlterTableJob(yb_named_relid));
+					}
 					relid = AlterTableLookupRelation(atstmt, lockmode);
+					if (atstmt->yb_concurrent)
+						YbSetObjectLockFenceJob(0);
 
 					if (OidIsValid(relid))
 					{
@@ -1454,13 +1494,20 @@ ProcessUtilitySlow(ParseState *pstate,
 						atcontext.relid = relid;
 						atcontext.params = params;
 						atcontext.queryEnv = queryEnv;
+						/* YB */
+						atcontext.yb_osc_capture = NULL;
+						atcontext.yb_osc_shadow_oid = InvalidOid;
 
 						/* ... ensure we have an event trigger context ... */
 						EventTriggerAlterTableStart(parsetree);
 						EventTriggerAlterTableRelid(relid);
 
 						/* ... and do it */
-						AlterTable(atstmt, lockmode, &atcontext);
+						if (atstmt->yb_concurrent)
+							YbAlterTableConcurrently(atstmt, relid, lockmode,
+													 &atcontext);
+						else
+							AlterTable(atstmt, lockmode, &atcontext);
 
 						/* done */
 						EventTriggerAlterTableEnd();

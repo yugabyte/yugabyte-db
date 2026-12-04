@@ -135,6 +135,7 @@
 #include "catalog/yb_oid_assignment.h"
 #include "commands/dbcommands.h"
 #include "commands/view.h"
+#include "commands/yb_alter_concurrently.h"
 #include "commands/yb_cmds.h"
 #include "commands/yb_tablegroup.h"
 #include "executor/ybModifyTable.h"
@@ -733,6 +734,8 @@ static void YbATSetPKRewriteChildPartitions(List **yb_wqueue,
 static void YbATCopyIndexSplitOptions(Oid oldId, IndexStmt *stmt,
 									  AlteredTableInfo *tab);
 static bool YbIsTablePartOfPublication(Oid relOid);
+static bool YbATIsOscCutover(AlterTableUtilityContext *context);
+static void YbATReportRewrite(List *wqueue, AlterTableUtilityContext *context);
 static ObjectAddress YbATExecAlterIndexAttributeType(AlteredTableInfo *tab,
 													 Relation rel,
 													 AlterTableCmd *cmd,
@@ -5034,6 +5037,8 @@ ATController(AlterTableStmt *parsetree,
 	/* YB: wrap in try-catch for DDL rollback and cache invalidation */
 	PG_TRY();
 	{
+		if (context)
+			YbATReportRewrite(wqueue, context);
 		ATRewriteTables(parsetree, &wqueue, lockmode, context);
 		YbInvalidateTableCacheForAlteredTables();
 	}
@@ -5500,6 +5505,16 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 											   &yb_rollback_handle,
 											   false /* isPartitionOfAlteredTable */ ,
 											   lockmode);
+
+	/*
+	 * YB: an ALTER TABLE ... CONCURRENTLY cutover adopts the shadow's DocDB
+	 * table, which already has the new schema, so no DocDB alter is sent.
+	 */
+	if (YbATIsOscCutover(context))
+	{
+		handles = NIL;
+		yb_rollback_handle = NULL;
+	}
 
 	if (yb_rollback_handle)
 		*yb_rollback_handles = lappend(*yb_rollback_handles, yb_rollback_handle);
@@ -6293,7 +6308,8 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 						 errhint("See https://github.com/yugabyte/yugabyte-db/issues/13278. "
 								 "React with thumbs up to raise its priority.")));
 
-			if (IsYBRelation(OldHeap) && !YBSuppressUnsafeAlterNotice())
+			if (IsYBRelation(OldHeap) && !YBSuppressUnsafeAlterNotice() &&
+				!YbATIsOscCutover(context))
 				ereport(NOTICE,
 						(errmsg("table rewrite may lead to inconsistencies"),
 						 errdetail("Concurrent DMLs may not be reflected in"
@@ -6386,6 +6402,17 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 				EventTriggerTableRewrite((Node *) parsetree,
 										 tab->relid,
 										 tab->rewrite);
+
+			/*
+			 * YB: an ALTER TABLE ... CONCURRENTLY cutover takes the rewritten
+			 * table, rows, constraints and indexes, from its shadow.
+			 */
+			if (YbATIsOscCutover(context) && tab->relid == context->relid)
+			{
+				YbOscSwapWithShadow(tab->relid, context->yb_osc_shadow_oid);
+				InvokeObjectPostAlterHook(RelationRelationId, tab->relid, 0);
+				continue;
+			}
 
 			/*
 			 * Create transient table that will receive the modified data.
@@ -24249,4 +24276,56 @@ YbCheckAlterTypeOfVectorIndexColumn(Oid indoid, const char *colName)
 						   getObjectDescription(&obj, false), colName),
 				 errhint("Drop the index first, or add a new column with the new type.")));
 	}
+}
+
+/*
+ * YB: whether this ALTER TABLE is the cutover of an ALTER TABLE ...
+ * CONCURRENTLY job.  Only the outermost ALTER TABLE of a statement has these
+ * fields set: nested ones get a context of their own.
+ */
+static bool
+YbATIsOscCutover(AlterTableUtilityContext *context)
+{
+	return context != NULL && OidIsValid(context->yb_osc_shadow_oid);
+}
+
+/*
+ * YB: between phase 2 and phase 3, tell ALTER TABLE ... CONCURRENTLY what
+ * phase 2 decided for the main relation.  Run on the shadow, it records how
+ * each column is recomputed; at the cutover, a statement that no longer
+ * rewrites means the source and the shadow disagree.
+ */
+static void
+YbATReportRewrite(List *wqueue, AlterTableUtilityContext *context)
+{
+	AlteredTableInfo *tab = NULL;
+	ListCell   *lc;
+
+	foreach(lc, wqueue)
+	{
+		if (((AlteredTableInfo *) lfirst(lc))->relid == context->relid)
+			tab = (AlteredTableInfo *) lfirst(lc);
+	}
+
+	if (context->yb_osc_capture && tab)
+	{
+		YbAlterTableCapture *capture = context->yb_osc_capture;
+
+		capture->rewrite = tab->rewrite;
+		foreach(lc, tab->newvals)
+		{
+			NewColumnValue *ex = (NewColumnValue *) lfirst(lc);
+			YbNewColumnValue *val = palloc(sizeof(YbNewColumnValue));
+
+			val->attnum = ex->attnum;
+			val->expr = copyObject(ex->expr);
+			val->is_generated = ex->is_generated;
+			capture->newvals = lappend(capture->newvals, val);
+		}
+	}
+
+	if (YbATIsOscCutover(context) && (tab == NULL || tab->rewrite == 0))
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("ALTER TABLE ... CONCURRENTLY cutover expected a table rewrite")));
 }
