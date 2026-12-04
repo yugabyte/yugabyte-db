@@ -1045,17 +1045,16 @@ void yb_release_backend_slot(od_router_t *router)
 
 /*
  * YB: True when the route already holds as many backends as its role's or
- * database's connection limit, so a new one would be refused. Gated on
- * pool_timeout like the retry after a refusal in od_frontend_attach, so the
- * client waits for an idle backend exactly where it would after the refusal.
- * Other routes sharing the limit are not counted: their extra spawns are
- * still refused and retried.
+ * database's connection limit, so a new one would be refused. The client then
+ * waits for one of the route's backends to go idle, as the retry after a
+ * refusal in od_frontend_attach does, and only when pool_timeout allows that
+ * retry. Other routes sharing the limit are not counted: their extra spawns
+ * are still refused and retried.
  */
 static inline bool yb_route_at_conn_limit(od_route_t *route)
 {
 	yb_conn_limit_entry_t *role = route->yb_role_conn_limit;
 	yb_conn_limit_entry_t *db = route->yb_db_conn_limit;
-	int in_pool;
 	int limit = -1;
 
 	if (route->rule->pool->timeout == 0 || route->id.logical_rep)
@@ -1075,9 +1074,9 @@ static inline bool yb_route_at_conn_limit(od_route_t *route)
 	if (limit < 0)
 		return false;
 
-	/* With no backend of its own nothing would wake the waiter */
-	in_pool = od_server_pool_total(&route->server_pool);
-	return in_pool > 0 && in_pool >= limit;
+	/* Only an active backend's detach wakes the waiter */
+	return route->server_pool.count_active > 0 &&
+	       od_server_pool_total(&route->server_pool) >= limit;
 }
 
 /*

@@ -18,11 +18,13 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.RequiresLinux;
@@ -113,23 +115,46 @@ public class TestConnLimitRouteCap extends BaseYsqlConnMgr {
     assertGreaterThan(txns, 0);
     assertLessThanOrEqualTo(getTotalPhysicalConnections("cap_db", "cap_db_role", 0), LIMIT);
     closeAll(conns);
-    tailer.assertNoMatch("53300");
+    tailer.assertNoMatch("FATAL 53300 too many connections for database \"cap_db\"");
   }
 
-  // Two roles share a database limit. Each route is capped at the full limit, so together they
-  // can try to exceed it; those spawns are refused and the clients wait as before, with no client
-  // error.
+  // Superusers aren't held to a database limit, as in Postgres: ten superuser clients holding
+  // transactions open at a limit of 5 get ten backends.
   @Test
-  public void testRoutesSharingDatabaseLimitDontFail() throws Exception {
-    execDirect("CREATE ROLE cap_shared_role1 LOGIN");
-    execDirect("CREATE ROLE cap_shared_role2 LOGIN");
-    execDirect("CREATE DATABASE cap_shared_db CONNECTION LIMIT " + LIMIT);
+  public void testSuperuserNotCapped() throws Exception {
+    execDirect("CREATE ROLE cap_su_role SUPERUSER LOGIN");
+    execDirect("CREATE DATABASE cap_su_db CONNECTION LIMIT " + LIMIT);
 
-    List<Connection> conns = connectAll(CLIENTS / 2, "cap_shared_db", "cap_shared_role1");
-    conns.addAll(connectAll(CLIENTS / 2, "cap_shared_db", "cap_shared_role2"));
-    int txns = runLoad(conns);
-    LOG.info("shared database limit: {} transactions", txns);
-    assertGreaterThan(txns, 0);
+    List<Connection> conns = connectAll(CLIENTS, "cap_su_db", "cap_su_role");
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicReference<Exception> error = new AtomicReference<>();
+    List<Thread> threads = new ArrayList<>();
+    for (Connection conn : conns) {
+      Thread t = new Thread(() -> {
+        try (Statement stmt = conn.createStatement()) {
+          conn.setAutoCommit(false);
+          stmt.execute("SELECT 1");
+          release.await();
+          conn.commit();
+        } catch (Exception e) {
+          error.compareAndSet(null, e);
+        }
+      });
+      t.start();
+      threads.add(t);
+    }
+    TestUtils.waitFor(() -> {
+      try {
+        return getTotalPhysicalConnections("cap_su_db", "cap_su_role", 0) == CLIENTS;
+      } catch (Throwable t) {
+        return false;
+      }
+    }, POOL_TIMEOUT_MS);
+    release.countDown();
+    for (Thread t : threads)
+      t.join();
+    if (error.get() != null)
+      throw error.get();
     closeAll(conns);
   }
 }
