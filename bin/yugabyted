@@ -8510,7 +8510,9 @@ class ControlScript(object):
             self.configs.saved_data["additional_data_dir"] = \
                                             ','.join(data_dir_paths[1:])
         log_dir = self.configs.saved_data["log_dir"]
-        self.configs.save_configs()
+        # status only reads the conf; saving its stale copy could undo a concurrent start's updates.
+        if args.parser != "status":
+            self.configs.save_configs()
 
         for dir_path in data_dir_paths:
             if not os.path.isdir(dir_path):
@@ -9847,7 +9849,9 @@ class ControlScript(object):
                     and v != self.configs.saved_data.get(k)):
                 self.configs.saved_data[k] = v
 
-        self.configs.save_configs()
+        # See validate_and_set_parent_configs.
+        if args.parser != "status":
+            self.configs.save_configs()
 
     def parse_bool(self, config):
         return config in TRUE_CHOICES
@@ -10681,12 +10685,28 @@ class Configs(object):
     # Saves current configs to config file.
     def save_configs(self):
         if os.path.exists(self.config_file):
-            # Write atomically: concurrent yugabyted commands (e.g. start and status)
-            # read and save this file, and in-place writes can leave it empty or corrupt.
+            # Replace atomically so concurrent readers never see a torn file. This does not
+            # prevent lost updates from concurrent writers.
             tmp_file = "{}.tmp.{}".format(self.config_file, uuid.uuid4().hex)
-            with open(tmp_file, "w") as f:
-                json.dump(self.saved_data, f, indent=4)
-            os.replace(tmp_file, self.config_file)
+            try:
+                # Create as 0600 since the file holds database_password, then copy the
+                # original mode and owner.
+                fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    json.dump(self.saved_data, f, indent=4)
+                shutil.copymode(self.config_file, tmp_file)
+                try:
+                    st = os.stat(self.config_file)
+                    os.chown(tmp_file, st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+                os.replace(tmp_file, self.config_file)
+            except BaseException:
+                try:
+                    os.remove(tmp_file)
+                except OSError:
+                    pass
+                raise
 
     # Custom parser for reading config file.
     @staticmethod
@@ -10695,7 +10715,8 @@ class Configs(object):
         if os.path.isfile(config_file):
             try:
                 with open(config_file) as f:
-                   configs.saved_data.update(json.load(f))
+                   # "start" creates the file empty before its first save.
+                   configs.saved_data.update(json.loads(f.read().strip() or "{}"))
             except ValueError as e:
                 Output.log_error_and_exit(
                     "Failed to read config file {}: {}".format(config_file, str(e)))
