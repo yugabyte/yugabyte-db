@@ -70,6 +70,8 @@ extern void YbOscForceSpeculativePl(void);
 
 extern void YbOscValidate(Relation srcRel, Relation dstRel,
 						  Oid transformFnOid);
+extern void YbOscCheckTransformBody(Oid transformFnOid, Relation srcRel,
+									Relation dstRel);
 extern void YbOscEnsureSrcNoForeignKeys(Relation srcRel);
 
 

@@ -411,10 +411,11 @@ FinishOnlineSchemaChange(YbOscStepArgs *args)
 	/*
 	 * The key witness may be a secondary unique index, which unlike a YB
 	 * primary key can be dropped while the job runs: the job's fence blocks
-	 * that, but not while object locking is off, so check again before the
-	 * swap.
+	 * that, but not while object locking is off.  Then another index may be
+	 * the witness now, so check the transform's body against it again, not
+	 * only that a witness exists.
 	 */
-	YbOscGetKeyWitnessAttnums(srcRel, dstRel);
+	YbOscCheckTransformBody(job.transform_fn_oid, srcRel, dstRel);
 
 	YbOscEnsureSrcNoForeignKeys(srcRel);
 

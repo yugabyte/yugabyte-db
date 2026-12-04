@@ -28,6 +28,10 @@ OBJS = \
 	pl_handler.o \
 	pl_scanner.o
 
+# YB: the online schema change transform check
+OBJS += yb_pl_transform.o
+yb_pl_transform.o: plpgsql.h pl_gram.h plerrcodes.h
+
 DATA = plpgsql.control plpgsql--1.0.sql
 
 REGRESS_OPTS = --dbname=$(PL_TESTDB)

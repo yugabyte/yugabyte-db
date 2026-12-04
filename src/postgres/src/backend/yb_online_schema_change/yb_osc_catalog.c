@@ -34,6 +34,8 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/queryjumble.h"
+#include "utils/regproc.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_osc_internal.h"
@@ -253,4 +255,73 @@ bool
 YbOscHasActiveJob(Oid srcOid, Oid dstOid)
 {
 	return YbOscFindActiveJob(list_make2_oid(srcOid, dstOid)) != 0;
+}
+
+/*
+ * Returns the id of an active job whose transform is fnOid, or 0.  A full scan:
+ * the catalog has no index on the transform, and holds one row per job.
+ */
+static int64
+FindActiveJobByTransform(Oid fnOid)
+{
+	Relation	catalog = table_open(YbOnlineSchemaChangeRelationId, AccessShareLock);
+	ScanKeyData key;
+	int64		jobId = 0;
+
+	ScanKeyInit(&key, Anum_pg_yb_online_schema_change_transform_fn_oid,
+				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(fnOid));
+
+	SysScanDesc scan = systable_beginscan(catalog, InvalidOid, false, NULL, 1, &key);
+	HeapTuple	tuple;
+
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		if (strcmp(JobStatus(tuple, RelationGetDescr(catalog)),
+				   YB_OSC_STATUS_ACTIVE) == 0)
+		{
+			jobId = ((Form_pg_yb_online_schema_change) GETSTRUCT(tuple))->job_id;
+			break;
+		}
+	}
+
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+	return jobId;
+}
+
+/*
+ * Refuse a DDL that would change or remove function fnOid while it is the
+ * transform of an active online schema change job.
+ *
+ * Begin checks the transform's body once (YbOscValidate), and the copy and the
+ * change-capture trigger rely on that check instead of checking each row, so
+ * the function must stay as it was until the job ends.
+ *
+ * A DDL that commits before begin does is seen by begin's check.  One that
+ * runs concurrently with begin conflicts with it on the catalog version, which
+ * both increment, so one of them fails.
+ */
+void
+YbOscCheckTransformChange(Oid fnOid, const char *ddl)
+{
+	if (!IsYugaByteEnabled() || YBCIsInitDbModeEnvVarSet())
+		return;
+
+	/*
+	 * Every function DDL passes through here, including on a cluster whose
+	 * YSQL upgrade has not yet created pg_yb_online_schema_change.
+	 */
+	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(YbOnlineSchemaChangeRelationId)))
+		return;
+
+	int64		jobId = FindActiveJobByTransform(fnOid);
+
+	if (jobId != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot %s function %s while it is the transform of online schema change job %lld",
+						ddl, format_procedure(fnOid), (long long) jobId),
+				 errdetail("The job checked the function's definition when it began and "
+						   "relies on it until it ends."),
+				 errhint("Finish or abort the job, then retry.")));
 }
