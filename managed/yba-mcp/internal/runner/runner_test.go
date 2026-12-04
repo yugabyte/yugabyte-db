@@ -27,22 +27,48 @@ func fakeCLI(t *testing.T, body string) string {
 func TestCleanEnvAndArgs(t *testing.T) {
 	t.Setenv("YBA_HOST", "http://wrong")
 	t.Setenv("YBA_APITOKEN", "leak")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "leak")
-	t.Setenv("VAULT_TOKEN", "leak")
+	t.Setenv("OTHER_SECRET", "leak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "inherited")
+	t.Setenv("YBA_MCP_AWS_SECRET_ACCESS_KEY", "by-reference")
+	t.Setenv("YBA_MCP_OTHER", "leak")
 	t.Setenv("GODEBUG", "fips140=on")
-	cli := fakeCLI(t, `echo "args=$*"; env | grep -E '^(YBA_|AWS_|VAULT_)' | sort; `+
-		`test -n "$PATH" || echo no-path; echo "GODEBUG=$GODEBUG"; echo err >&2; exit 3`)
+	// Only names this test sets are checked, so other vars in the shell do not change the
+	// output.
+	cli := fakeCLI(t, `echo "args=$*"; env | grep -E '^(YBA_|OTHER_|AWS_SECRET_ACCESS_KEY=|HOME=)' `+
+		`| sort; test -n "$PATH" || echo no-path; echo "GODEBUG=$GODEBUG"
+echo err >&2; exit 3`)
 	r := New(cli, true, 5*time.Second, 1024, 2)
-	res, err := r.Run(context.Background(), "", []string{"universe", "list", "--name=a b"})
+	res, err := r.Run(context.Background(), "/h", []string{"universe", "list", "--name=a b"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.ExitCode != 3 || strings.TrimSpace(res.Stderr) != "err" {
 		t.Errorf("exit %d stderr %q", res.ExitCode, res.Stderr)
 	}
-	want := "args=universe list --name=a b\nYBA_FF_PREVIEW=true\nGODEBUG=fips140=on\n"
+	// A read gets no secret, and the server's HOME wins over the parent's.
+	want := "args=universe list --name=a b\nHOME=/h\nYBA_FF_PREVIEW=true\nGODEBUG=fips140=on\n"
 	if res.Stdout != want {
-		t.Errorf("stdout %q, want %q", res.Stdout, want)
+		t.Errorf("read stdout %q, want %q", res.Stdout, want)
+	}
+	// A write gets YBA_MCP_AWS_SECRET_ACCESS_KEY as AWS_SECRET_ACCESS_KEY, never the
+	// inherited one, and no YBA_MCP_ var outside the secret list.
+	res, err = r.RunWrite(context.Background(), "/h", []string{"storage-config", "s3", "create"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = "args=storage-config s3 create\nAWS_SECRET_ACCESS_KEY=by-reference\nHOME=/h\n" +
+		"YBA_FF_PREVIEW=true\nGODEBUG=fips140=on\n"
+	if res.Stdout != want {
+		t.Errorf("write stdout %q, want %q", res.Stdout, want)
+	}
+	// A write whose CLI code reads no secret gets none.
+	res, err = r.RunWrite(context.Background(), "/h", []string{"universe", "create"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = "args=universe create\nHOME=/h\nYBA_FF_PREVIEW=true\nGODEBUG=fips140=on\n"
+	if res.Stdout != want {
+		t.Errorf("universe create stdout %q, want %q", res.Stdout, want)
 	}
 }
 

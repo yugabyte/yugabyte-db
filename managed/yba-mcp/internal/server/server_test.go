@@ -36,7 +36,7 @@ func testManifest() *manifest.Manifest {
 		{Path: []string{}},
 		{Path: []string{"universe"}},
 		leaf("universe list", "name:string", "path:string"),
-		leaf("universe create", "name:string"),
+		leaf("universe create", "name:string", "ysql-password:string"),
 		leaf("universe delete", "name:string", "force:bool"),
 		{Path: []string{"backup"}},
 		leaf("backup list", "universe-names:string", "force:bool"),
@@ -327,6 +327,22 @@ func TestPagesFollowTheirOutput(t *testing.T) {
 	}
 	if out := page("stale"); !strings.Contains(out, "ran again") {
 		t.Errorf("an unknown output_id must run the CLI again and say so:\n%s", out)
+	}
+}
+
+func TestSecretFlagsRejected(t *testing.T) {
+	c := &testManifest().Commands[3]
+	if manifest.Key(c.Path) != "universe create" {
+		t.Fatalf("test manifest order changed: %v", c.Path)
+	}
+	_, err := BuildArgs(c, map[string]any{"name": "u1", "ysql-password": "pw-SECRET-123"}, "cfg")
+	if err == nil || !strings.Contains(err.Error(), "--config-template") ||
+		strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("secret flag: %v", err)
+	}
+	// The secret flag is named in the help summary, with its reference.
+	if s := flagSummary(c); !strings.Contains(s, "--ysql-password (put ysql-password in") {
+		t.Errorf("summary: %q", s)
 	}
 }
 

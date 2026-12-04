@@ -172,6 +172,53 @@ func UnreviewedFileFlag(key, name, help string) bool {
 	return IsFileFlag(name, help) && !ok
 }
 
+// SecretFlags take a secret value, which must never go through the model or show in the
+// process list. Each maps to the reference to use.
+var SecretFlags = map[string]string{
+	"access-key-id":     awsHint,
+	"secret-access-key": awsHint,
+	"client-secret":     "set YBA_MCP_AZURE_CLIENT_SECRET" + inEnvBlock,
+	"sas-token":         "set YBA_MCP_AZURE_STORAGE_SAS_TOKEN" + inEnvBlock,
+	"token":             "set YBA_MCP_VAULT_TOKEN" + inEnvBlock,
+	"secret-id": "Vault AppRole is not supported; set YBA_MCP_VAULT_TOKEN" + inEnvBlock +
+		", and do not pass --role-id",
+	"password":                  "no reference is supported for this command",
+	"refresh-token":             "no reference is supported for this command",
+	"ssh-keypair-file-contents": "pass the key file with --ssh-keypair-file-path",
+	"ysql-password":             "put ysql-password in a YAML or JSON file" + inTemplate,
+	"ycql-password":             "put ycql-password in a YAML or JSON file" + inTemplate,
+}
+
+const (
+	inEnvBlock = " in the env block of the client config"
+	inTemplate = " passed with --config-template"
+)
+
+// The CLI reads both AWS variables only when both key flags are empty.
+const awsHint = "set YBA_MCP_AWS_ACCESS_KEY_ID and YBA_MCP_AWS_SECRET_ACCESS_KEY" + inEnvBlock +
+	", or pass --use-iam-instance-profile"
+
+// secretHintByCommand replaces the SecretFlags hint for "<command> --<flag>" where the CLI
+// reads the variable only when other flags are empty too.
+var secretHintByCommand = map[string]string{
+	"provider azure create --client-secret": "set YBA_MCP_AZURE_CLIENT_ID, " +
+		"YBA_MCP_AZURE_CLIENT_SECRET, YBA_MCP_AZURE_SUBSCRIPTION_ID, YBA_MCP_AZURE_TENANT_ID " +
+		"and YBA_MCP_AZURE_RG" + inEnvBlock + ", and pass none of --client-id, " +
+		"--client-secret, --rg, --subscription-id, --tenant-id",
+	"ear hashicorp-vault create --token": "set YBA_MCP_VAULT_TOKEN" + inEnvBlock +
+		", and do not pass --role-id",
+}
+
+// SecretHint returns the reference to use for secret flag name of command key, and whether
+// the flag takes a secret.
+func SecretHint(key, name string) (string, bool) {
+	if h, ok := secretHintByCommand[key+" --"+name]; ok {
+		return h, true
+	}
+	h, ok := SecretFlags[name]
+	return h, ok
+}
+
 //go:embed classes.yaml
 var classesYAML []byte
 
