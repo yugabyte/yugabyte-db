@@ -292,19 +292,20 @@ public class UniverseCRUDHandler {
   }
 
   /**
-   * Settings that can only be applied to a cluster by replacing its nodes. True if for any provider
-   * (contained in both old and new cluster states) {@link
-   * #areNodeSettingsChanged(UniverseDefinitionTaskParams, Universe, Cluster, Cluster, Provider)}
-   * returns true.
+   * Settings that can only be applied to a cluster by replacing its nodes: the cluster-wide ones,
+   * plus the per-provider ones for every provider in both the old and new cluster states.
    */
   public static boolean areNodeSettingsChanged(
       UniverseDefinitionTaskParams taskParams, Universe universe, Cluster cluster) {
     Cluster currentCluster = universe.getCluster(cluster.uuid);
+    if (areClusterNodeSettingsChanged(taskParams, universe, cluster, currentCluster)) {
+      return true;
+    }
     Set<UUID> providerUUIDs = new HashSet<>(cluster.userIntent.getAllProviderUUIDs());
     providerUUIDs.retainAll(currentCluster.userIntent.getAllProviderUUIDs());
     for (UUID providerUUID : providerUUIDs) {
-      if (areNodeSettingsChanged(taskParams, universe, cluster, currentCluster,
-          Provider.getOrBadRequest(providerUUID))) {
+      if (areProviderNodeSettingsChanged(
+          cluster, currentCluster, Provider.getOrBadRequest(providerUUID))) {
         return true;
       }
     }
@@ -322,9 +323,15 @@ public class UniverseCRUDHandler {
       Cluster cluster,
       Cluster currentCluster,
       Provider provider) {
-    if (isAwsArnChanged(cluster, currentCluster, provider)) {
-      return true;
-    }
+    return areClusterNodeSettingsChanged(taskParams, universe, cluster, currentCluster)
+        || areProviderNodeSettingsChanged(cluster, currentCluster, provider);
+  }
+
+  private static boolean areClusterNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams,
+      Universe universe,
+      Cluster cluster,
+      Cluster currentCluster) {
     if (areCommunicationPortsChanged(taskParams, universe)) {
       LOG.debug(
           "communicationPorts has changed from {} to {}",
@@ -339,7 +346,16 @@ public class UniverseCRUDHandler {
           cluster.userIntent.assignPublicIP);
       return true;
     }
-    UUID currentBundle = currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+    return false;
+  }
+
+  private static boolean areProviderNodeSettingsChanged(
+      Cluster cluster, Cluster currentCluster, Provider provider) {
+    if (isAwsArnChanged(cluster, currentCluster, provider)) {
+      return true;
+    }
+    UUID currentBundle =
+        currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
     UUID newBundle = cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
     if (!Objects.equals(currentBundle, newBundle)) {
       LOG.debug("imageBundleUUID has changed from {} to {}", currentBundle, newBundle);
@@ -440,16 +456,6 @@ public class UniverseCRUDHandler {
       }
     }
     return true;
-  }
-
-  public static boolean isAwsArnChanged(Cluster cluster, Cluster currentCluster) {
-    for (UUID providerUUID : cluster.userIntent.getAllProviderUUIDs()) {
-      Provider provider = Provider.getOrBadRequest(providerUUID);
-      if (isAwsArnChanged(cluster, currentCluster, provider)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   public static boolean isAwsArnChanged(
