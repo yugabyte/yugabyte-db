@@ -732,8 +732,27 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
     assertFalse(universe.getUniverseDetails().updateInProgress);
     assertNull(universe.getUniverseDetails().updatingTaskUUID);
     assertNull(universe.getUniverseDetails().placementModificationTaskUuid);
+
+    // The universe doesn't point at the failed task, so it can't be retried past the check; the
+    // user has to submit a new Start, which runs the check again.
+    CustomerTask.create(
+        defaultCustomer,
+        universe.getUniverseUUID(),
+        taskInfo.getUuid(),
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Start,
+        "host-n1");
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                customerTaskManager.retryCustomerTask(
+                    defaultCustomer.getUuid(), taskInfo.getUuid()));
+    assertTrue(e.getMessage(), e.getMessage().contains("cannot be retried"));
   }
 
+  // Only a task that froze the universe can be retried, so the retry is already past the
+  // precheck stage.
   @Test
   public void testStartNodeSkipsCheckNodeCommandExecutionOnRetry() {
     setMasters(defaultUniverse, "host-n2");
