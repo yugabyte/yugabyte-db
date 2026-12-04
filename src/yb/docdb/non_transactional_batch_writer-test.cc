@@ -49,11 +49,11 @@ class CountingVectorIndex : public DocVectorIndex {
   ColumnId column_id() const override { return column_id_; }
   HybridTime hybrid_time() const override { return hybrid_time_; }
   uint64_t split_generation() const override { return 0; }
-  Status Insert(
+  Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries, const InsertOptions& options) override {
     inserted_entries_ += entries.size();
     ++insert_calls_;
-    return Status::OK();
+    return entries.size();
   }
   size_t inserted_entries() const { return inserted_entries_; }
   size_t insert_calls() const { return insert_calls_; }
@@ -69,6 +69,7 @@ class CountingVectorIndex : public DocVectorIndex {
   const DocVectorIndexContext& context() const override { LOG(FATAL) << "Unexpected call"; }
   const DocVectorIndexMetrics& metrics() const override { LOG(FATAL) << "Unexpected call"; }
   bool HasReverseMapping() const override { LOG(FATAL) << "Unexpected call"; }
+  Result<bool> IsEligibleVector(Slice) const override { LOG(FATAL) << "Unexpected call"; }
   Result<DocVectorIndexViewPtr> CreateImmutableView() override {
     LOG(FATAL) << "Unexpected call";
   }
