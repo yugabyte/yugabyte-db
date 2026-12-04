@@ -2501,7 +2501,10 @@ TEST_F(IntentsFlushDeadlockTest, YB_DEBUG_ONLY_TEST(ForceFlushBehindStalledWrite
   ASSERT_OK(WaitFor(
       [&] { return regular_flushes.load() >= 2; }, kTimeout, "requested regular DB flush"));
   ASSERT_OK(WaitFor(
-      [&] { return intents_db->GetFlushAbility() == rocksdb::FlushAbility::kNoNewData; },
+      [&] {
+        return intents_db->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kTrue) ==
+               rocksdb::FlushAbility::kNoNewData;
+      },
       kTimeout, "intents DB flush"));
 }
 

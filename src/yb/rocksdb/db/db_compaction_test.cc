@@ -311,7 +311,10 @@ TEST_F(DBCompactionTest, FlushFrontiersWithoutEntries) {
   ASSERT_EQ(value(dbfull()->GetFlushedFrontier()), 1U);
 
   ASSERT_OK(write(2, /* with_entry= */ false));
-  ASSERT_EQ(dbfull()->GetFlushAbility(), FlushAbility::kHasNewData);
+  ASSERT_EQ(dbfull()->GetFlushAbility(IncludeMemTableWithoutEntries::kTrue),
+            FlushAbility::kHasNewData);
+  ASSERT_EQ(dbfull()->GetFlushAbility(IncludeMemTableWithoutEntries::kFalse),
+            FlushAbility::kNoNewData);
   auto mem_frontier = [this](IncludeMemTableWithoutEntries include_without_entries) {
     return dbfull()->GetMutableMemTableFrontier(
         yb::storage::UpdateUserValueType::kLargest, include_without_entries);
@@ -322,12 +325,14 @@ TEST_F(DBCompactionTest, FlushFrontiersWithoutEntries) {
   ASSERT_EQ(value(frontier), 2U);
   ASSERT_OK(dbfull()->TEST_FlushMemTable(true));
   ASSERT_EQ(value(dbfull()->GetFlushedFrontier()), 2U);
-  ASSERT_EQ(dbfull()->GetFlushAbility(), FlushAbility::kNoNewData);
+  ASSERT_EQ(dbfull()->GetFlushAbility(IncludeMemTableWithoutEntries::kTrue),
+            FlushAbility::kNoNewData);
 
   // Reopen, so that only UpdateFrontiers leaves data to flush on shutdown.
   ASSERT_OK(TryReopen(options));
   ASSERT_OK(dbfull()->UpdateFrontiers(yb::storage::TestUserFrontiers(3, 3)));
-  ASSERT_EQ(dbfull()->GetFlushAbility(), FlushAbility::kHasNewData);
+  ASSERT_EQ(dbfull()->GetFlushAbility(IncludeMemTableWithoutEntries::kTrue),
+            FlushAbility::kHasNewData);
   ASSERT_OK(TryReopen(options));
   ASSERT_EQ(value(dbfull()->GetFlushedFrontier()), 3U);
 

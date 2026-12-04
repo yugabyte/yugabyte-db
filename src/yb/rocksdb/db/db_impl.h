@@ -246,7 +246,6 @@ class DBImpl : public DB {
       yb::storage::UserFrontierPtr frontier,
       FrontierModificationMode mode) override;
 
-  using DB::GetFlushAbility;
   FlushAbility GetFlushAbility(IncludeMemTableWithoutEntries include_without_entries) override;
 
   yb::storage::UserFrontierPtr GetMutableMemTableFrontier(

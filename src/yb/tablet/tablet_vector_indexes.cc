@@ -1403,7 +1403,9 @@ void TabletVectorIndexes::FlushDeactivated() {
     return;
   }
   for (const auto& index : *list) {
-    if (index->IsDeactivated() && index->GetFlushAbility() == storage::FlushAbility::kHasNewData) {
+    if (index->IsDeactivated() &&
+        index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+            storage::FlushAbility::kHasNewData) {
       WARN_NOT_OK(index->Flush(), Format("Flush deactivated vector index $0", index->table_id()));
     }
   }

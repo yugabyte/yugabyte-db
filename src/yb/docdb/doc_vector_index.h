@@ -263,10 +263,6 @@ class DocVectorIndex {
   virtual storage::FlushAbility GetFlushAbility(
       storage::IncludeMemTableWithoutEntries include_without_entries) = 0;
 
-  storage::FlushAbility GetFlushAbility() {
-    return GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue);
-  }
-
   // Returns terminal failure without waiting for in-flight saves.
   virtual Status GetFlushStatus() const = 0;
   virtual Status CreateCheckpoint(const std::string& out) = 0;

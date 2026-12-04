@@ -6929,7 +6929,10 @@ TEST_F(XClusterDDLReplicationTest, VectorIndexFlushDuringUnpublishedApply) {
       [&index] { return !index->TEST_HasBackgroundInserts(); }, kTimeout,
       "Wait for vector inserts"));
   ASSERT_NOK(WaitFor(
-      [&index] { return index->GetFlushAbility() == storage::FlushAbility::kNoNewData; },
+      [&index] {
+        return index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+               storage::FlushAbility::kNoNewData;
+      },
       3s * kTimeMultiplier, "Wait for the chunk of the parked apply to be saved"))
       << "The chunk of an unpublished apply was saved";
 

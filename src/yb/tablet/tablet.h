@@ -1774,16 +1774,6 @@ class Tablet : public AbstractTablet,
   // memtable, so GetFlushAbility() reports kHasNewData and the force-advance is skipped.
   std::atomic<bool> can_advance_intents_flush_op_id_{true};
 
-  // The largest intents memtable frontier op id FlushIntentsDbIfNecessary saw, and when it first
-  // saw it. Measured locally: on a replica that catches up, op hybrid times are old though writes
-  // keep coming.
-  struct IntentsIdleState {
-    OpId op_id;
-    CoarseTimePoint since;
-  };
-  std::mutex intents_idle_mutex_;
-  IntentsIdleState intents_idle_ GUARDED_BY(intents_idle_mutex_);
-
   HybridTimeLeaseProvider ht_lease_provider_;
 
   Result<HybridTime> DoGetSafeTime(

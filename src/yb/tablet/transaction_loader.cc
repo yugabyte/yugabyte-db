@@ -101,7 +101,9 @@ class TransactionLoader::Executor {
         docdb::CreateIntentHybridTimeFileFilter(min_replay_txn_first_write_ht));
     // The loader starts at tablet open, before WAL replay, and the regular DB has no RocksDB WAL,
     // so every apply state it reads comes from a flushed file. LoadPendingApplies relies on that.
-    DCHECK_EQ(db.regular->GetFlushAbility(), storage::FlushAbility::kNoNewData);
+    DCHECK_EQ(
+        db.regular->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kFalse),
+        storage::FlushAbility::kNoNewData);
     regular_db_ = db.regular;
     loader_.state_.store(TransactionLoaderState::kLoading, std::memory_order_release);
     CHECK_OK(yb::Thread::Create(

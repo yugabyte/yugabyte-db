@@ -978,10 +978,6 @@ class DB {
     return FlushAbility::kHasNewData;
   }
 
-  FlushAbility GetFlushAbility() {
-    return GetFlushAbility(IncludeMemTableWithoutEntries::kTrue);
-  }
-
   // Might return stale frontiers if invoked after records have been written to the memtable, but
   // before frontiers are updated.
   // A memtable with frontiers but no entries is taken only with include_without_entries.

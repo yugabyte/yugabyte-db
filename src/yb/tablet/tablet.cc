@@ -172,12 +172,6 @@ DEFINE_UNKNOWN_int32(num_raft_ops_to_force_idle_intents_db_to_flush, 1000,
     "the last write to the intents RocksDB "
     "is greater than this value, the intents RocksDB would be requested to flush.");
 
-DEFINE_RUNTIME_int32(force_idle_intents_db_flush_sec, 600,
-    "When the intents RocksDB gets no writes for this many seconds, it is requested to flush, so "
-    "that it does not hold WAL GC on a tablet with few writes. "
-    "0 disables it.");
-TAG_FLAG(force_idle_intents_db_flush_sec, advanced);
-
 DEFINE_RUNTIME_bool(delete_intents_sst_files, true,
     "Delete whole intents .SST files when possible.");
 
@@ -1220,7 +1214,8 @@ Result<bool> Tablet::IntentsDbFlushFilter(
         regular_db_->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kFalse));
     if (state->vector_indexes) {
       for (const auto& index : *state->vector_indexes) {
-        state->flush_ability.push_back(index->GetFlushAbility());
+        state->flush_ability.push_back(
+            index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue));
       }
     }
     VLOG_WITH_PREFIX_AND_FUNC(4) << "Flush ability: " << AsString(state->flush_ability);
@@ -5135,7 +5130,8 @@ Result<int64_t> Tablet::EarliestNeededLogIndexForVectorIndexes(
   // with several of them does not emit a row per index with no way to tell them apart.
   std::string details;
   for (const auto& vector_index : *vector_indexes) {
-    auto flush_ability = vector_index->GetFlushAbility();
+    auto flush_ability =
+        vector_index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue);
     if (flush_ability == rocksdb::FlushAbility::kNoNewData) {
       continue;
     }
@@ -5189,26 +5185,15 @@ void Tablet::FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id) 
   if (!intents_frontier) {
     return;
   }
-  auto op_id = down_cast<const docdb::ConsensusFrontier&>(*intents_frontier).op_id();
-  auto index_delta = lastest_log_entry_op_id.index - op_id.index;
-  auto max_idle = MonoDelta::FromSeconds(FLAGS_force_idle_intents_db_flush_sec);
-  auto now = CoarseMonoClock::Now();
-  MonoDelta idle;
-  {
-    std::lock_guard lock(intents_idle_mutex_);
-    if (intents_idle_.op_id != op_id) {
-      intents_idle_ = {.op_id = op_id, .since = now};
-    }
-    idle = now - intents_idle_.since;
-  }
-  if (index_delta <= FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush &&
-      (max_idle <= MonoDelta::kZero || idle <= max_idle)) {
+  auto index_delta = lastest_log_entry_op_id.index -
+                     down_cast<const docdb::ConsensusFrontier&>(*intents_frontier).op_id().index;
+  if (index_delta <= FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) {
     return;
   }
   LOG_WITH_PREFIX(INFO)
-      << "Force flushing idle intents DB, its last write is " << index_delta
-      << " operations behind and unchanged for " << idle << ", while the limits are "
-      << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush << " operations and " << max_idle;
+      << "Force flushing intents DB since it was not flushed for " << index_delta
+      << " operations, while only " << FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush
+      << " is allowed";
   rocksdb::FlushOptions options(rocksdb::FlushReason::kIdleIntents);
   options.wait = false;
   WARN_NOT_OK(intents_db_->Flush(options), "Flush intents db failed");
@@ -5270,7 +5255,9 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
     return Status::OK();
   }
 
-  auto intents_flush_ability = intents_db_->GetFlushAbility();
+  // Frontiers alone count: advancing the flushed op id past them would lose them on restart.
+  auto intents_flush_ability =
+      intents_db_->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kTrue);
   VLOG_WITH_PREFIX(4) << "regular_op_id: " << regular_op_id << ", intents_op_id: " << intents_op_id
                       << ", intents_flush_ability: " << intents_flush_ability;
 
@@ -5297,7 +5284,8 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
         storage::FrontierKind::kFlushed, storage::FrontierKind::kInMemorySmallest};
     for (const auto& vector_index : *vector_indexes) {
       auto frontiers = vector_index->GetFrontiers(frontier_kinds);
-      if (vector_index->GetFlushAbility() == rocksdb::FlushAbility::kNoNewData) {
+      if (vector_index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+              rocksdb::FlushAbility::kNoNewData) {
         continue;
       }
       // A clamped index has no term, so only the flushed OpId itself can bound the advance.

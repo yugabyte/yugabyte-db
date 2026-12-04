@@ -351,7 +351,9 @@ TEST_P(PgVectorIndexColocationOnlyTest, SnapshotRestoreKeepsUnflushedVectorIndex
   auto indexes = ListVectorIndexes(cluster_.get());
   ASSERT_FALSE(indexes.empty());
   for (const auto& index : indexes) {
-    ASSERT_EQ(index->GetFlushAbility(), storage::FlushAbility::kHasNewData) << index->ToString();
+    ASSERT_EQ(
+        index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue),
+        storage::FlushAbility::kHasNewData) << index->ToString();
   }
   indexes.clear();
 
@@ -567,7 +569,8 @@ void PgVectorIndexColocationOnlyTest::TestDroppedIndexKeepsUnflushedRows(
   ASSERT_OK(WaitFor(
       [&index_replicas] {
         return std::ranges::all_of(index_replicas(), [](const auto& index) {
-          return index->GetFlushAbility() == storage::FlushAbility::kNoNewData;
+          return index->GetFlushAbility(storage::IncludeMemTableWithoutEntries::kTrue) ==
+                 storage::FlushAbility::kNoNewData;
         });
       },
       30s * kTimeMultiplier, "Deactivated index flushed"));
