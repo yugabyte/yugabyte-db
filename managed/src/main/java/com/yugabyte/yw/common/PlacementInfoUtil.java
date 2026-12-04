@@ -811,30 +811,8 @@ public class PlacementInfoUtil {
         LOG.debug("Device info has changed from {} to {}", currentDeviceInfo, newDeviceInfo);
         return true;
       }
-      if (UniverseCRUDHandler.isAwsArnChanged(cluster, currentCluster, provider)) {
-        return true;
-      }
-      if (UniverseCRUDHandler.areCommunicationPortsChanged(taskParams, universe)) {
-        LOG.debug(
-            "communicationPorts has changed from {} to {}",
-            universe.getUniverseDetails().communicationPorts,
-            taskParams.communicationPorts);
-        return true;
-      }
-      if (currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP) {
-        LOG.debug(
-            "assignPublicIP has changed from {} to {}",
-            currentCluster.userIntent.assignPublicIP,
-            cluster.userIntent.assignPublicIP);
-        return true;
-      }
-      if (!Objects.equals(
-          currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()),
-          cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()))) {
-        LOG.debug(
-            "imageBundleUUID has changed from {} to {}",
-            currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()),
-            cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid()));
+      if (UniverseCRUDHandler.areNodeSettingsChanged(
+          taskParams, universe, cluster, currentCluster, provider)) {
         return true;
       }
     }

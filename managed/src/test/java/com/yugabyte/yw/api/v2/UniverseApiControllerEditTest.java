@@ -1711,6 +1711,32 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     runEditUniverseV2(universeEditSpec);
   }
 
+  // networking_spec applies to every cluster, so changing assign_public_ip with only the primary
+  // listed must still replace the read replica's nodes.
+  @Test
+  public void testEditUniverseV2AssignPublicIpReplacesReadReplicaNodes() throws ApiException {
+    UUID rrClusterUuid = addReadReplicaInDB(Region.getByProvider(providerUuid).get(0)).uuid;
+    Universe universe = Universe.getOrBadRequest(universeUuid);
+    UUID primaryClusterUuid = universe.getUniverseDetails().getPrimaryCluster().uuid;
+    boolean assignPublicIp =
+        !universe.getUniverseDetails().getPrimaryCluster().userIntent.assignPublicIP;
+    UniverseEditSpec universeEditSpec =
+        new UniverseEditSpec()
+            .expectedUniverseVersion(-1)
+            .addClustersItem(new ClusterEditSpec().uuid(primaryClusterUuid))
+            .networkingSpec(new UniverseNetworkingSpec().assignPublicIp(assignPublicIp));
+
+    UniverseConfigureTaskParams v1EditParams = runEditUniverseV2(universeEditSpec);
+
+    Cluster editedReadReplica = v1EditParams.getClusterByUuid(rrClusterUuid);
+    assertEquals(assignPublicIp, editedReadReplica.userIntent.assignPublicIP);
+    Set<NodeState> rrNodeStates =
+        v1EditParams.getNodesInCluster(rrClusterUuid).stream()
+            .map(n -> n.state)
+            .collect(Collectors.toSet());
+    assertEquals(Set.of(NodeState.ToBeAdded, NodeState.ToBeRemoved), rrNodeStates);
+  }
+
   // Fields omitted from a read replica edit spec must keep the replica's own values rather than
   // be filled in from the primary.
   @Test
