@@ -2,6 +2,7 @@
 
 package api.v2.mappers;
 
+import api.v2.models.ExportType;
 import api.v2.models.Task;
 import api.v2.models.TaskDetails;
 import api.v2.models.TaskInfo;
@@ -9,14 +10,18 @@ import api.v2.models.TaskSubtaskGroupDetails;
 import api.v2.models.TaskVersionNumbers;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yugabyte.yw.forms.CustomerTaskFormData;
+import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
+import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
+import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
+import java.util.ArrayList;
 import java.util.List;
 import org.mapstruct.AfterMapping;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
 import org.mapstruct.MappingTarget;
 import org.mapstruct.factory.Mappers;
-import play.libs.Json;
 
 @Mapper(config = CentralConfig.class, uses = DateTimeMapper.class)
 public interface TaskMapper {
@@ -43,58 +48,70 @@ public interface TaskMapper {
 
   /**
    * Maps internal commissioner task-status JSON (camelCase keys) to v2 {@link TaskDetails}
-   * (snake_case API fields with {@code @JsonAlias} for deserialization).
+   * (snake_case API fields with {@code @JsonAlias} for deserialization). Telemetry configs go
+   * through the server classes and {@link UserIntentMapper}, as in the GET universe API.
    */
   default TaskDetails toTaskDetails(JsonNode node) {
     if (node == null || node.isNull()) {
       return null;
     }
 
+    ObjectMapper mapper = LenientEnumMapper.get();
     TaskDetails details = new TaskDetails();
 
     if (hasRawJson(node, "taskDetails")) {
       List<TaskSubtaskGroupDetails> groups =
-          Json.mapper().convertValue(node.get("taskDetails"), new TypeReference<>() {});
+          mapper.convertValue(node.get("taskDetails"), new TypeReference<>() {});
       details.setTaskDetails(groups);
     }
 
     if (hasRawJson(node, "versionNumbers")) {
       details.setVersionNumbers(
-          Json.mapper().convertValue(node.get("versionNumbers"), TaskVersionNumbers.class));
+          mapper.convertValue(node.get("versionNumbers"), TaskVersionNumbers.class));
     }
 
     if (hasRawJson(node, "softwareUpgradeProgress")) {
       details.setSoftwareUpgradeProgress(
-          Json.mapper()
-              .convertValue(
-                  node.get("softwareUpgradeProgress"),
-                  api.v2.models.SoftwareUpgradeProgress.class));
+          mapper.convertValue(
+              node.get("softwareUpgradeProgress"), api.v2.models.SoftwareUpgradeProgress.class));
     }
 
     if (hasRawJson(node, "auditLogConfig")) {
       details.setAuditLogConfig(
-          Json.mapper()
-              .convertValue(node.get("auditLogConfig"), api.v2.models.AuditLogConfig.class));
+          UserIntentMapper.INSTANCE.toV2AuditLogConfig(
+              mapper.convertValue(node.get("auditLogConfig"), AuditLogConfig.class)));
     }
 
     if (hasRawJson(node, "queryLogConfig")) {
       details.setQueryLogConfig(
-          Json.mapper()
-              .convertValue(node.get("queryLogConfig"), api.v2.models.QueryLogConfig.class));
+          UserIntentMapper.INSTANCE.toV2QueryLogConfig(
+              mapper.convertValue(node.get("queryLogConfig"), QueryLogConfig.class)));
     }
 
     if (hasRawJson(node, "metricsExportConfig")) {
       details.setMetricsExportConfig(
-          Json.mapper()
-              .convertValue(
-                  node.get("metricsExportConfig"), api.v2.models.MetricsExportConfig.class));
+          UserIntentMapper.INSTANCE.toV2MetricsExportConfig(
+              mapper.convertValue(node.get("metricsExportConfig"), MetricsExportConfig.class)));
     }
 
     if (hasRawJson(node, "modifiedExportTypes")) {
-      details.setModifiedExportTypes(
-          Json.mapper().convertValue(node.get("modifiedExportTypes"), new TypeReference<>() {}));
+      details.setModifiedExportTypes(publicExportTypes(node.get("modifiedExportTypes")));
     }
 
     return details;
+  }
+
+  // The v2 enum has only the public export types. Internal log types are left out, so that
+  // clients generated from the public spec can parse the response.
+  private static List<ExportType> publicExportTypes(JsonNode node) {
+    List<ExportType> types = new ArrayList<>();
+    for (JsonNode value : node) {
+      for (ExportType type : ExportType.values()) {
+        if (type.toString().equals(value.asText())) {
+          types.add(type);
+        }
+      }
+    }
+    return types;
   }
 }

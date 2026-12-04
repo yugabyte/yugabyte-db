@@ -91,7 +91,8 @@ public class {{classname}} {{#parent}}extends {{{.}}}{{/parent}} {{#vendorExtens
 
   public {{classname}} add{{nameInPascalCase}}Item({{{items.datatypeWithEnum}}} {{name}}Item) {
     if (this.{{name}} == null) {
-      this.{{name}} = {{{defaultValue}}}{{^defaultValue}}new {{#uniqueItems}}LinkedHashSet{{/uniqueItems}}{{^uniqueItems}}ArrayList{{/uniqueItems}}<>(){{/defaultValue}};
+      {{#uniqueItems}}this.{{name}} = new LinkedHashSet<>();{{/uniqueItems}}
+      {{^uniqueItems}}this.{{name}} = new ArrayList<>();{{/uniqueItems}}
     }
     {{name}}.add({{name}}Item);
     return this;
