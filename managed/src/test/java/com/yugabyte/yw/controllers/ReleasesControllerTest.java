@@ -19,6 +19,7 @@ import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper.ConfigType;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Release;
 import com.yugabyte.yw.models.ReleaseArtifact;
@@ -86,6 +87,10 @@ public class ReleasesControllerTest extends FakeDBApplication {
     assertEquals("sha256:1234asdf", artifacts.get(0).getFormattedSha256());
     assertEquals(ReleaseArtifact.Platform.LINUX, artifacts.get(0).getPlatform());
     assertEquals(Architecture.x86_64, artifacts.get(0).getArchitecture());
+    List<Audit> audits = Audit.getAll(defaultCustomer.getUuid());
+    assertEquals(1, audits.size());
+    assertEquals(Audit.ActionType.Create, audits.get(0).getAction());
+    assertEquals(r1UUID.toString(), audits.get(0).getTargetID());
   }
 
   @Test
@@ -328,6 +333,10 @@ public class ReleasesControllerTest extends FakeDBApplication {
     assertOk(result);
     Release found = Release.get(r1.getReleaseUUID());
     assertEquals(Release.ReleaseState.DISABLED, found.getState());
+    List<Audit> audits = Audit.getAll(defaultCustomer.getUuid());
+    assertEquals(1, audits.size());
+    assertEquals(Audit.ActionType.Update, audits.get(0).getAction());
+    assertEquals(r1.getReleaseUUID().toString(), audits.get(0).getTargetID());
   }
 
   @Test
