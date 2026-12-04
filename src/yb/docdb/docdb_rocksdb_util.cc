@@ -195,9 +195,9 @@ DEFINE_UNKNOWN_int32(block_restart_interval, kDefaultDataBlockRestartInterval,
 DEFINE_UNKNOWN_int32(index_block_restart_interval, kDefaultIndexBlockRestartInterval,
     "Controls the number of data blocks to be indexed inside an index block.");
 
-DEFINE_NON_RUNTIME_bool(db_write_cumulative_index_entry_counts, false,
+DEFINE_NON_RUNTIME_PREVIEW_bool(db_write_cumulative_index_entry_counts, false,
     "Write cumulative data block counts into the upper-level entries of multi-level SST indexes, "
-    "and have ANALYZE use them to pick sample blocks by position.");
+    "for analyze_sample_blocks_by_position.");
 
 DEFINE_NON_RUNTIME_bool(prioritize_tasks_by_disk, false,
     "Consider disk load when considering compaction and flush priorities.");

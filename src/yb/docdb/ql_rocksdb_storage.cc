@@ -34,12 +34,35 @@
 
 #include "yb/qlexpr/ql_expr_util.h"
 
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/random_util.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 
 DECLARE_bool(db_write_cumulative_index_entry_counts);
+
+DEFINE_RUNTIME_PREVIEW_bool(analyze_sample_blocks_by_position, false,
+    "Have ANALYZE pick sample blocks by position, using the counts that "
+    "db_write_cumulative_index_entry_counts writes into SST indexes. Requires that flag to be on. "
+    "A tablet walks the index instead if any of its SST files can't be read by position, such as "
+    "one written before the counts were on.");
+
+namespace {
+
+bool ValidateAnalyzeSampleBlocksByPosition(const char* flag_name, bool value) {
+  // Depends on db_write_cumulative_index_entry_counts.
+  DELAY_FLAG_VALIDATION_ON_STARTUP(flag_name);
+  if (!value || FINAL_FLAG_VALUE(db_write_cumulative_index_entry_counts)) {
+    return true;
+  }
+  LOG_FLAG_VALIDATION_ERROR(flag_name, value) << "Requires db_write_cumulative_index_entry_counts";
+  return false;
+}
+
+} // namespace
+
+DEFINE_validator(analyze_sample_blocks_by_position, &ValidateAnalyzeSampleBlocksByPosition);
 
 namespace yb::docdb {
 
@@ -767,9 +790,7 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     read_options.statistics = scoped_stats->docdb_stats.RegularDBStatistics();
   }
 
-  // The counts that db_write_cumulative_index_entry_counts writes let ANALYZE pick blocks by
-  // position instead of walking the whole index.
-  if (FLAGS_db_write_cumulative_index_entry_counts &&
+  if (FLAGS_analyze_sample_blocks_by_position &&
       blocks_sampling_method == DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3) {
     auto blocks = GetSampleBlocksByPosition(
         doc_db_.regular, read_options,

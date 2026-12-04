@@ -44,6 +44,7 @@
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
 
+DECLARE_bool(analyze_sample_blocks_by_position);
 DECLARE_bool(db_write_cumulative_index_entry_counts);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_int32(index_block_restart_interval);
@@ -134,6 +135,7 @@ class SampleBlockResolverTest : public DocDBTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_index_block_size_bytes) = kIndexBlockSize;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_min_keys_per_index_block) = 2;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
     // Every flush must stay its own SST file, so the files overlap.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
     DocDBTestBase::SetUp();
@@ -267,13 +269,14 @@ class SampleBlockResolverTest : public DocDBTestBase {
 
     QLRocksDBStorage storage("", doc_db(), partition_bounds);
     YQLStorageIf::BlocksSamplingState state{.num_blocks_processed = 0, .num_blocks_collected = 0};
-    // Without counts in play, GetSampleBlocks() walks the index, which is what to compare against.
-    const bool write_counts = FLAGS_db_write_cumulative_index_entry_counts;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = false;
+    // Without position sampling, GetSampleBlocks() walks the index, which is what to compare
+    // against.
+    const bool by_position = FLAGS_analyze_sample_blocks_by_position;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
     auto reservoir_result = storage.GetSampleBlocks(
         doc_read_context, DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3,
         kNumBlocksForSample, &state);
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = write_counts;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = by_position;
     auto reservoir = ASSERT_RESULT(std::move(reservoir_result));
     ASSERT_LT(state.num_blocks_collected, kNumBlocksForSample);
     reservoir.resize(state.num_blocks_collected);
@@ -553,13 +556,11 @@ TEST_F(SampleBlockResolverTest, NumDataBlocksMismatch) {
 
 // Picking blocks by position gives a uniform subset of the walk's blocks, or all of them when the
 // sample is as large as the tablet. A file without counts makes GetSampleBlocks() walk the index.
-// Changing db_write_cumulative_index_entry_counts without ReinitDBOptions() only switches
-// GetSampleBlocks() between the two.
 TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_NO_FATALS(WriteHashFiles(4));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
   const auto [walk, walk_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
 
   // The whole tablet has no inverted first block, so every block the walk gives is resolved.
   const auto [all, all_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
@@ -612,9 +613,8 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
 
   ASSERT_NO_FATALS(WriteFilesWithoutCounts(1));
   ASSERT_NO_FATALS(CheckIndexLevels(5));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = true;
   const auto [fallback, fallback_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
   const auto [walk_without_counts, walk_without_counts_state] =
       ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
   ASSERT_EQ(fallback, walk_without_counts);
