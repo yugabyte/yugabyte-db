@@ -256,11 +256,7 @@ public class UniverseCRUDHandler {
                 != currentCluster.userIntent.enableExposingService
             || ManagedLoadBalancerUtil.isChanged(currentCluster, cluster);
 
-    boolean nodeSettingsChanges =
-        isAwsArnChanged(cluster, currentCluster)
-            || areCommunicationPortsChanged(taskParams, universe)
-            || currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP
-            || imageBundleChanged(currentCluster, cluster);
+    boolean nodeSettingsChanges = areNodeSettingsChanged(taskParams, universe, cluster);
 
     for (NodeDetails node : nodesInCluster) {
       if (node.state == NodeState.ToBeAdded || node.state == NodeState.ToBeRemoved) {
@@ -293,6 +289,16 @@ public class UniverseCRUDHandler {
       }
     }
     return result;
+  }
+
+  /** Settings that can only be applied to a cluster by replacing its nodes. */
+  public static boolean areNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams, Universe universe, Cluster cluster) {
+    Cluster currentCluster = universe.getCluster(cluster.uuid);
+    return isAwsArnChanged(cluster, currentCluster)
+        || areCommunicationPortsChanged(taskParams, universe)
+        || currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP
+        || imageBundleChanged(currentCluster, cluster);
   }
 
   private static boolean imageBundleChanged(Cluster currentCluster, Cluster cluster) {
