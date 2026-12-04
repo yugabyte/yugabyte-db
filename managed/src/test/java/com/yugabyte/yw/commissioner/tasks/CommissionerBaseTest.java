@@ -184,11 +184,13 @@ import org.yb.WireProtocol.AppStatusPB.ErrorCode;
 import org.yb.client.AreNodesSafeToTakeDownResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.ListLiveTabletServersResponse;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass.PromoteAutoFlagsResponsePB;
 import org.yb.master.MasterTypes.MasterErrorPB;
+import org.yb.util.ServerInfo;
 import org.yb.util.TabletServerInfo;
 import play.Application;
 import play.Environment;
@@ -1272,6 +1274,34 @@ public abstract class CommissionerBaseTest extends PlatformGuiceApplicationBaseT
               }
               return chronycPresent;
             });
+  }
+
+  /**
+   * Reports every tserver node with an IP, in every universe, as registered with the master leader,
+   * read when the call is made. For tasks whose heartbeat wait checks nodes that get their IPs
+   * during the task.
+   */
+  protected void mockTabletServersFromUniverses(YBClientApi mockClient) throws Exception {
+    ListTabletServersResponse response = mock(ListTabletServersResponse.class);
+    lenient()
+        .when(response.getTabletServersList())
+        .thenAnswer(
+            invocation -> {
+              List<ServerInfo> servers = new ArrayList<>();
+              for (Universe universe : Universe.getAllWithoutResources()) {
+                for (NodeDetails node : universe.getTServers()) {
+                  servers.add(
+                      new ServerInfo(
+                          node.getNodeName(),
+                          node.cloudInfo.private_ip,
+                          node.tserverRpcPort,
+                          false,
+                          ""));
+                }
+              }
+              return servers;
+            });
+    lenient().when(mockClient.listTabletServers()).thenReturn(response);
   }
 
   protected void setMockLiveTabletServers(YBClientApi mockClient, Universe universe) {

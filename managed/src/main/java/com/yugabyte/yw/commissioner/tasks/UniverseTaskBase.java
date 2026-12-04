@@ -6000,7 +6000,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Removes tservers that were just deleted from the server blacklist, after waiting {@code
    * yb.edit.wait_before_blacklist_clear} (when set) so the master stops treating them as live
-   * first.
+   * first. Before the clear, also removes them from the master's registry when {@code
+   * yb.edit.remove_dead_tservers} is on and the DB version has the master RPC.
    */
   public void createClearTserverBlacklistTasks(
       Universe universe, Collection<NodeDetails> tservers) {
@@ -6011,8 +6012,32 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       createWaitForDurationSubtask(universe, sleepBeforeClear)
           .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
     }
+    createRemoveTabletServersTask(universe, tservers, SubTaskGroupType.RemovingUnusedServers);
     createModifyBlackListTask(null /* addNodes */, tservers, false /* isLeaderBlacklist */)
         .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+  }
+
+  /**
+   * Removes the tservers of nodes that are gone for good from the master's registry. Must run while
+   * the nodes are still on the server blacklist. Adds nothing when {@code
+   * yb.edit.remove_dead_tservers} is off or the DB version lacks the master RPC.
+   */
+  public void createRemoveTabletServersTask(
+      Universe universe, Collection<NodeDetails> nodes, SubTaskGroupType subTaskGroupType) {
+    if (CollectionUtils.isEmpty(nodes)
+        || !confGetter.getConfForScope(universe, UniverseConfKeys.ybEditRemoveDeadTservers)
+        || !RemoveTabletServers.isSupported(
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion)) {
+      return;
+    }
+    SubTaskGroup subTaskGroup = createSubTaskGroup("RemoveTabletServers", subTaskGroupType);
+    RemoveTabletServers.Params params = new RemoveTabletServers.Params();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.nodes = new ArrayList<>(nodes);
+    RemoveTabletServers task = createTask(RemoveTabletServers.class);
+    task.initialize(params);
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 
   /**
@@ -6350,7 +6375,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Creates a task list to wait for a minimum number of tservers to heartbeat to the master leader.
+   * Creates a task list to wait until the master leader has a registry entry for every tserver of
+   * the universe, matched by the node's IPs, or, with {@code yb.task.wait_for_tservers_by_address}
+   * off, as many registry entries as the universe has tservers.
    */
   public SubTaskGroup createWaitForTServerHeartBeatsTask() {
     SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForTServerHeartBeats");

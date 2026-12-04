@@ -78,7 +78,6 @@ import org.yb.client.ChangeMasterClusterConfigResponse;
 import org.yb.client.DeleteUniverseReplicationResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.IsServerReadyResponse;
-import org.yb.client.ListTabletServersResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
@@ -171,13 +170,10 @@ public class DestroyUniverseTest extends UniverseModifyBaseTest {
           new GetMasterClusterConfigResponse(1111, "", configBuilder.build(), null);
       ChangeMasterClusterConfigResponse mockMasterChangeConfigResponse =
           new ChangeMasterClusterConfigResponse(1111, "", null);
-      ListTabletServersResponse mockListTabletServersResponse =
-          mock(ListTabletServersResponse.class);
-      when(mockListTabletServersResponse.getTabletServersCount()).thenReturn(10);
       when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
       when(mockClient.getMasterClusterConfig()).thenReturn(mockConfigResponse);
       when(mockClient.changeMasterClusterConfig(any())).thenReturn(mockMasterChangeConfigResponse);
-      when(mockClient.listTabletServers()).thenReturn(mockListTabletServersResponse);
+      mockTabletServersFromUniverses(mockClient);
       mockClockSyncResponse(mockNodeUniverseManager);
       mockLocaleCheckResponse(mockNodeUniverseManager);
       doAnswer(inv -> Json.newObject())
