@@ -15,6 +15,7 @@ package org.yb.ysqlconnmgr;
 import static org.yb.AssertionWrappers.*;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,6 +27,7 @@ import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
 import org.yb.client.TestUtils;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.pgsql.BasePgSQLTest;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.RequiresLinux;
 
@@ -43,6 +45,8 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     disableWarmupRandomMode(builder);
     builder.addCommonTServerFlag("ysql_conn_mgr_pool_timeout",
         Integer.toString(POOL_TIMEOUT_MS));
+    builder.addCommonTServerFlag("ysql_conn_mgr_stats_interval",
+        Integer.toString(BasePgSQLTest.CONNECTIONS_STATS_UPDATE_INTERVAL_SECS));
   }
 
   private void execDirect(String sql) throws Exception {
@@ -113,6 +117,57 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
       conn.close();
   }
 
+  // Each connection holds a transaction open until release is counted down.
+  private static List<Thread> holdTransactions(List<Connection> conns, CountDownLatch release,
+      AtomicReference<Exception> error) {
+    List<Thread> threads = new ArrayList<>();
+    for (Connection conn : conns) {
+      Thread t = new Thread(() -> {
+        try (Statement stmt = conn.createStatement()) {
+          conn.setAutoCommit(false);
+          stmt.execute("SELECT 1");
+          release.await();
+          conn.commit();
+        } catch (Exception e) {
+          error.compareAndSet(null, e);
+        }
+      });
+      t.start();
+      threads.add(t);
+    }
+    return threads;
+  }
+
+  private void waitForBackends(String db, String user, int count) throws Exception {
+    TestUtils.waitFor(() -> {
+      try {
+        return getTotalPhysicalConnections(db, user, 0) == count;
+      } catch (Throwable t) {
+        return false;
+      }
+    }, POOL_TIMEOUT_MS);
+  }
+
+  // Leaves count idle backends of the role on the database, with its clients closed.
+  private void leaveIdleBackends(String db, String user, int count) throws Exception {
+    List<Connection> conns = connectAll(count, db, user);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicReference<Exception> error = new AtomicReference<>();
+    List<Thread> threads = holdTransactions(conns, release, error);
+    try {
+      waitForBackends(db, user, count);
+    } finally {
+      release.countDown();
+      for (Thread t : threads)
+        t.join();
+      closeAll(conns);
+    }
+    if (error.get() != null)
+      throw error.get();
+    // The role's login limit counts logical clients from these stats.
+    BasePgSQLTest.waitForStatsToGetUpdated();
+  }
+
   // Ten clients at a database limit of 4 share four backends, and no backend start is refused.
   @Test
   public void testSteadyLoadAtDatabaseLimit() throws Exception {
@@ -171,29 +226,9 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     List<Connection> conns = connectAll(CLIENTS, "mrp_su_db", "mrp_su_role");
     CountDownLatch release = new CountDownLatch(1);
     AtomicReference<Exception> error = new AtomicReference<>();
-    List<Thread> threads = new ArrayList<>();
-    for (Connection conn : conns) {
-      Thread t = new Thread(() -> {
-        try (Statement stmt = conn.createStatement()) {
-          conn.setAutoCommit(false);
-          stmt.execute("SELECT 1");
-          release.await();
-          conn.commit();
-        } catch (Exception e) {
-          error.compareAndSet(null, e);
-        }
-      });
-      t.start();
-      threads.add(t);
-    }
+    List<Thread> threads = holdTransactions(conns, release, error);
     try {
-      TestUtils.waitFor(() -> {
-        try {
-          return getTotalPhysicalConnections("mrp_su_db", "mrp_su_role", 0) == CLIENTS;
-        } catch (Throwable t) {
-          return false;
-        }
-      }, POOL_TIMEOUT_MS);
+      waitForBackends("mrp_su_db", "mrp_su_role", CLIENTS);
     } finally {
       release.countDown();
       for (Thread t : threads)
@@ -202,5 +237,72 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     }
     if (error.get() != null)
       throw error.get();
+  }
+
+  // A role at its limit across two databases: its clients on the second database take over the
+  // role's idle backends on the first instead of starting backends that get refused.
+  @Test
+  public void testRoutesShareRoleLimit() throws Exception {
+    execDirect("CREATE ROLE mrp_role LOGIN CONNECTION LIMIT " + LIMIT);
+    execDirect("CREATE DATABASE mrp_role_db1");
+    execDirect("CREATE DATABASE mrp_role_db2");
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+
+    leaveIdleBackends("mrp_role_db1", "mrp_role", LIMIT);
+    List<Connection> conns = connectAll(LIMIT, "mrp_role_db2", "mrp_role");
+    try {
+      int[] txns = runLoad(conns);
+      LOG.info("shared role limit: {} transactions on the second database",
+          sum(txns, 0, txns.length));
+      assertGreaterThan(sum(txns, 0, txns.length), 0);
+      assertLessThanOrEqualTo(
+          getTotalPhysicalConnections("mrp_role_db1", "mrp_role", 0)
+              + getTotalPhysicalConnections("mrp_role_db2", "mrp_role", 0),
+          LIMIT);
+    } finally {
+      closeAll(conns);
+    }
+    tailer.assertNoMatch("FATAL 53300 too many connections for role \"mrp_role\"");
+  }
+
+  // With the role and database limits both full, no backend can be taken over: the client waits
+  // without starting one, then gets the role's limit error.
+  @Test
+  public void testRoleAndDatabaseLimitsFull() throws Exception {
+    int limit = 2;
+    execDirect("CREATE ROLE mrp_both_role LOGIN CONNECTION LIMIT " + limit);
+    execDirect("CREATE ROLE mrp_both_other_role LOGIN");
+    execDirect("CREATE DATABASE mrp_both_db CONNECTION LIMIT " + limit);
+    execDirect("CREATE DATABASE mrp_both_other_db");
+    ConnMgrLogTailer tailer = ConnMgrLogTailer.create(miniCluster, TSERVER_IDX);
+
+    leaveIdleBackends("mrp_both_other_db", "mrp_both_role", limit);
+    List<Connection> holders = connectAll(limit, "mrp_both_db", "mrp_both_other_role");
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicReference<Exception> error = new AtomicReference<>();
+    List<Thread> threads = holdTransactions(holders, release, error);
+    try {
+      waitForBackends("mrp_both_db", "mrp_both_other_role", limit);
+      try (Connection conn = getConnectionBuilder()
+               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+               .withDatabase("mrp_both_db")
+               .withUser("mrp_both_role")
+               .connect();
+           Statement stmt = conn.createStatement()) {
+        stmt.execute("SELECT 1");
+        fail("Expected the wait at full role and database limits to time out");
+      } catch (SQLException e) {
+        assertTrue(e.getMessage(),
+            e.getMessage().contains("too many connections for role \"mrp_both_role\""));
+      }
+    } finally {
+      release.countDown();
+      for (Thread t : threads)
+        t.join();
+      closeAll(holders);
+    }
+    if (error.get() != null)
+      throw error.get();
+    tailer.assertNoMatch("FATAL 53300 too many connections");
   }
 }
