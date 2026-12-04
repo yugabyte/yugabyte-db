@@ -3305,6 +3305,12 @@ YBStartTransactionCommandInternal(bool yb_skip_read_committed_internal_savepoint
 			/*
 			 * YB specific logic.
 			 *
+			 * Every statement of a transaction block runs under an internal
+			 * savepoint so that a query layer retry can undo the failed
+			 * attempt with a subtransaction abort (yb_restart_current_stmt).
+			 * This was introduced for READ COMMITTED and is used for every
+			 * isolation level when yb_enable_savepoint_based_txn_retry is on.
+			 *
 			 * For READ COMMITTED isolation, we want to reset the read point to current ht time so that
 			 * the query works on a newer snapshot that will include all txns committed before this
 			 * command.
@@ -3322,38 +3328,8 @@ YBStartTransactionCommandInternal(bool yb_skip_read_committed_internal_savepoint
 			 * Read restart retries are handled transparently for every statement in the txn in
 			 * yb_attempt_to_restart_on_error().
 			 */
-			if (YBTransactionsEnabled() && IsYBReadCommitted() && !yb_skip_read_committed_internal_savepoint)
-			{
-				/*
-				 * Create a new internal sub txn before any execution. This aids in rolling back any changes
-				 * before restarting the statement.
-				 *
-				 * We don't rely on the name of the internal sub transaction for rolling back to it in
-				 * yb_attempt_to_restart_on_error(). We just assert that the name of the current sub txn
-				 * matches before calling RollbackAndReleaseCurrentSubTransaction() to restart the
-				 * statement.
-				 *
-				 * Instead of calling BeginInternalSubTransaction(), we have copy-pasted necessary logic
-				 * into a new function since BeginInternalSubTransaction() again calls
-				 * CommitTransactionCommand() and StartTransactionCommand() which will result in recursion.
-				 * We could have solved the recursion problem by plumbing a flag to skip calling
-				 * BeginInternalSubTransaction() again, but it is simpler and less error-prone to just copy
-				 * the minimal required logic.
-				 *
-				 * Release any previous internal savepoints. This avoids a long
-				 * chain of nested CurTransactionContexts and a subsequent crash
-				 * at COMMIT time when we attempt to MemoryContextDelete the
-				 * TopTransactionContext.
-				 */
-				const char *cur_transaction_name = GetCurrentTransactionName();
-				if (cur_transaction_name && (strcmp(cur_transaction_name,
-													YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME) == 0))
-				{
-					ReleaseCurrentSubTransaction();
-				}
-
-				YbBeginInternalSubTransactionForReadCommittedStatement();
-			}
+			if (YbUsesInternalStatementSavepoint())
+				YbReplaceInternalStatementSavepoint(!yb_skip_read_committed_internal_savepoint);
 
 			break;
 
@@ -5186,6 +5162,56 @@ BeginInternalSubTransaction(const char *name)
 }
 
 /*
+ * Whether statements inside a transaction block run under the internal
+ * per-statement savepoint that yb_restart_current_stmt rolls back to.
+ */
+bool
+YbUsesInternalStatementSavepoint(void)
+{
+	return YBTransactionsEnabled() &&
+		(IsYBReadCommitted() || yb_enable_savepoint_based_txn_retry);
+}
+
+/*
+ * pggate callback: whether the transaction has a savepoint the user can roll
+ * back to (a SAVEPOINT or a PL/pgSQL exception block), as opposed to only the
+ * internal per-statement savepoint. Object locks taken under such a savepoint
+ * must be releasable on its rollback, which needs a DocDB transaction; the
+ * internal savepoint does not, so read-only transactions stay non-transactional.
+ */
+bool
+YbHasUserSavepoint(void)
+{
+	return YBTransactionContainsNonReadCommittedSavepoint(true /* skip_backward_compat_escape_hatch */ );
+}
+
+/*
+ * Release the previous statement's internal savepoint, if it is the current
+ * subtransaction, and push a new one for the statement about to run when
+ * push_new is set. A statement that must not run under the internal savepoint
+ * (yb_skip_read_committed_internal_savepoint: SET TRANSACTION and the
+ * transaction control statements that check IsSubTransaction()) still has the
+ * previous one released, so that it sees the same transaction state as in
+ * PostgreSQL.
+ *
+ * Releasing the previous savepoint before pushing the next one also avoids a
+ * long chain of nested CurTransactionContexts and a crash at COMMIT when
+ * TopTransactionContext is deleted.
+ */
+void
+YbReplaceInternalStatementSavepoint(bool push_new)
+{
+	const char *cur_transaction_name = GetCurrentTransactionName();
+
+	if (cur_transaction_name &&
+		strcmp(cur_transaction_name, YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME) == 0)
+		ReleaseCurrentSubTransaction();
+
+	if (push_new)
+		YbBeginInternalSubTransactionForReadCommittedStatement();
+}
+
+/*
  * YbBeginInternalSubTransactionForReadCommittedStatement
  *		This is similar to BeginInternalSubTransaction() but doesn't call CommitTransactionCommand()
  *    and StartTransactionCommand(). It is okay to not call those since this method is called only
@@ -5770,6 +5796,20 @@ CommitSubTransaction(void)
 
 	/* YB: Conserve sticky object count before popping transaction state. */
 	s->parent->ybUncommittedStickyObjectCount = s->ybUncommittedStickyObjectCount;
+
+	/*
+	 * YB: DDL operations postponed to commit were saved on this
+	 * subtransaction (a statement runs under the internal savepoint). The
+	 * parent inherits them; PopTransaction would drop them.
+	 */
+	if (s->YBPostponedDdlOps != NIL)
+	{
+		MemoryContext yb_oldcontext = MemoryContextSwitchTo(TopTransactionContext);
+
+		s->parent->YBPostponedDdlOps = list_concat(s->parent->YBPostponedDdlOps,
+												   s->YBPostponedDdlOps);
+		MemoryContextSwitchTo(yb_oldcontext);
+	}
 
 	PopTransaction();
 }
@@ -7018,7 +7058,11 @@ xact_redo(XLogReaderState *record)
 void
 YBSaveDdlHandle(YbcPgStatement handle)
 {
+	/* The list outlives the subtransaction it is saved in (CommitSubTransaction). */
+	MemoryContext oldcontext = MemoryContextSwitchTo(TopTransactionContext);
+
 	CurrentTransactionState->YBPostponedDdlOps = lappend(CurrentTransactionState->YBPostponedDdlOps, handle);
+	MemoryContextSwitchTo(oldcontext);
 }
 
 List *

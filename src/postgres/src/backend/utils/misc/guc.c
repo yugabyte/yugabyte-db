@@ -2511,6 +2511,24 @@ static struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"yb_enable_savepoint_based_txn_retry", PGC_USERSET, COMPAT_OPTIONS_PREVIOUS,
+			gettext_noop("Retry a statement inside a transaction block only by rolling "
+						 "back to its internal savepoint, in every isolation level."),
+			gettext_noop("REPEATABLE READ and SERIALIZABLE blocks get the per-statement "
+						 "savepoint READ COMMITTED always had, and kDeadlock/kAborted "
+						 "errors inside any block are returned to the client instead "
+						 "of restarting the transaction. When disabled, such errors "
+						 "restart the transaction in place without aborting the "
+						 "PostgreSQL-side transaction, which can leak state of the "
+						 "failed attempt into the retry. Provided only as a fallback "
+						 "to the old behavior."),
+		},
+		&yb_enable_savepoint_based_txn_retry,
+		true,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_debug_log_docdb_requests", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Log the contents of all internal (protobuf) requests to DocDB."),
 			NULL,

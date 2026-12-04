@@ -1235,6 +1235,7 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.GetSessionReplicationOriginTimestamp = &YbGetSessionReplicationOriginTimestamp,
 			.HasProcessableAbortInterrupt = &YBHasProcessableAbortInterrupt,
 			.IsInParallelMode = &IsInParallelMode,
+			.HasUserSavepoint = &YbHasUserSavepoint,
 			.GetInnermostSavepointSubTransactionId = &YbGetInnermostSavepointSubTransactionId,
 		};
 
@@ -2503,6 +2504,8 @@ bool		yb_debug_log_internal_restarts = false;
 bool		yb_is_non_atomic_commit_done = false;
 
 bool		yb_enable_retry_after_non_atomic_commit = false;
+
+bool		yb_enable_savepoint_based_txn_retry = true;
 
 char	   *yb_extra_commands_to_retry_string = NULL;
 bool	   *yb_extra_commands_to_retry = NULL;

@@ -171,12 +171,12 @@ YBCDropDBSequences(Oid dboid)
 	YbcPgStatement sequences_handle;
 
 	/*
-	 * We need to create the sequences handle in the CurTransactionContext
-	 * because it is executed after the transaction commits.
-	 * The PortalContext is reset by that time, hence we cannot use it.
+	 * The handle is executed when the transaction commits, so it must outlive
+	 * the portal and the statement's internal subtransaction: create it in
+	 * TopTransactionContext.
 	 */
-	Assert(CurTransactionContext != NULL);
-	MemoryContext oldcontext = MemoryContextSwitchTo(CurTransactionContext);
+	Assert(TopTransactionContext != NULL);
+	MemoryContext oldcontext = MemoryContextSwitchTo(TopTransactionContext);
 
 	HandleYBStatus(YBCPgNewDropDBSequences(dboid, &sequences_handle));
 	YBSaveDdlHandle(sequences_handle);
@@ -992,11 +992,19 @@ YBCDropTable(Relation relation)
 	{
 		YbcPgStatement handle = NULL;
 
+		/*
+		 * Without DDL rollback the handle is postponed to commit (below), so
+		 * it must outlive the portal and the statement's internal
+		 * subtransaction.
+		 */
+		MemoryContext oldcontext = MemoryContextSwitchTo(TopTransactionContext);
+
 		HandleYBStatusIgnoreNotFound(YBCPgNewDropTable(YBCGetDatabaseOid(relation),
 													   YbGetRelfileNodeId(relation),
 													   false /* if_exists */ ,
 													   &handle),
 									 &not_found);
+		MemoryContextSwitchTo(oldcontext);
 		if (not_found)
 		{
 			return;
@@ -1028,12 +1036,12 @@ YBCDropSequence(Oid sequence_oid)
 	YbcPgStatement handle;
 
 	/*
-	 * We need to create the handle in the CurTransactionContext because it is
-	 * executed after the transaction commits.
-	 * The PortalContext is reset by that time, hence we cannot use it.
+	 * The handle is executed when the transaction commits, so it must outlive
+	 * the portal and the statement's internal subtransaction: create it in
+	 * TopTransactionContext.
 	 */
-	Assert(CurTransactionContext != NULL);
-	MemoryContext oldcontext = MemoryContextSwitchTo(CurTransactionContext);
+	Assert(TopTransactionContext != NULL);
+	MemoryContext oldcontext = MemoryContextSwitchTo(TopTransactionContext);
 
 	HandleYBStatus(YBCPgNewDropSequence(MyDatabaseId, sequence_oid, &handle));
 	YBSaveDdlHandle(handle);

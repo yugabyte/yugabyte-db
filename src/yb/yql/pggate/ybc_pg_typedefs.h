@@ -413,6 +413,7 @@ typedef struct {
   bool (*HasProcessableAbortInterrupt)();
   /* xact.h */
   bool (*IsInParallelMode)();
+  bool (*HasUserSavepoint)();
   uint32_t (*GetInnermostSavepointSubTransactionId)();
 } YbcPgCallbacks;
 

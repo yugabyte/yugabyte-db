@@ -221,6 +221,18 @@ static bool yb_need_cache_refresh = false;
 static bool yb_is_multi_statement_query = false;
 
 /*
+ * Whether the transaction snapshot already existed when the current statement
+ * began, i.e. an earlier statement of the transaction block took it. Captured
+ * by the statement's first protocol message (Query, or Parse/Bind in the
+ * extended protocol) because Parse and Bind take the snapshot themselves for
+ * analysis and parameter evaluation. A REPEATABLE READ / SERIALIZABLE retry
+ * takes a new snapshot, which is only sound while no earlier statement used
+ * the old one.
+ */
+static bool yb_xact_snapshot_preexisted = false;
+static bool yb_xact_snapshot_captured = false;
+
+/*
  * YB: template1's shared catalog version at which, and the time when, this auth
  * passthrough control backend started its auth catalog table prefetcher.  The
  * version is YB_CATCACHE_VERSION_UNINITIALIZED when the prefetcher is stopped.
@@ -275,6 +287,8 @@ static void disable_statement_timeout(void);
 
 static void yb_start_xact_command_internal(bool yb_skip_read_committed_internal_savepoint);
 static void yb_abort_xact_command(void);
+static void yb_capture_xact_snapshot_state(void);
+static bool yb_stmt_has_internal_savepoint(void);
 
 static YbTraceparentResult YbExtractTraceParentFromComment(const char *query, char *traceparent_out);
 static YbcOtelSpanContext yb_maybe_start_trace_root_span(const char *query_string, bool is_query_string_redacted, YbcOtelSpanContext comment_span_ctx, bool sample);
@@ -1821,6 +1835,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	yb_redacted_query_string = YbRedactPasswordIfExists(query_string,
 														yb_command_tag);
 	pgstat_report_activity(STATE_RUNNING, yb_redacted_query_string);
+	yb_capture_xact_snapshot_state();
 
 	/*
 	 * YB: Drain any deferred query_id from the previous message so it is not
@@ -2095,6 +2110,8 @@ exec_bind_message(StringInfo input_message)
 
 	const char *yb_redacted_query_string;
 	uint64		yb_msg_query_id = YbAshGetConstQueryId();
+
+	yb_capture_xact_snapshot_state();
 
 	/* Get the fixed part of the message */
 	portal_name = pq_getmsgstring(input_message);
@@ -2686,6 +2703,17 @@ exec_execute_message(const char *portal_name, long max_rows)
 	 * case already due to prior BIND).
 	 */
 	yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(portal->commandTag));
+
+	/*
+	 * YB: in a pipeline, the command started above stays open until Sync, so
+	 * the internal savepoint pushed with it is shared by every Execute of the
+	 * batch, and is missing altogether when the first statement's tag skipped
+	 * it. A retry would then roll back the wrong subtransaction, so give each
+	 * Execute its own savepoint.
+	 */
+	if (YbUsesInternalStatementSavepoint() && IsTransactionBlock() &&
+		!IsAbortedTransactionBlockState())
+		YbReplaceInternalStatementSavepoint(!yb_skip_read_committed_internal_savepoint(portal->commandTag));
 
 	/*
 	 * If we re-issue an Execute protocol request against an existing portal,
@@ -5556,10 +5584,9 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	}
 
 	/*
-	 * kConflict and kReadRestartRequired are retried by restarting the whole
-	 * transaction in case of Repeatable Read and Serializable isolation
-	 * levels. In case of Read Committed isolation, these are retried by
-	 * undoing and retrying just the statement that failed.
+	 * kConflict and kReadRestartRequired are retried inside a transaction
+	 * block by undoing and retrying just the statement that failed, and
+	 * outside one by restarting the whole transaction.
 	 */
 	bool		is_read_restart_error = edata->sqlerrcode == ERRCODE_YB_RESTART_READ;
 	bool		is_conflict_error = edata->sqlerrcode == ERRCODE_YB_TXN_CONFLICT;
@@ -5618,7 +5645,28 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * So, we need to restart the whole transaction if we want to retry kDeadlock/kAborted errors.
 	 * And we can only do that if YBIsDataSent() is false because we can't retry the transaction if
 	 * some data has already been sent to the external client as part of this transaction.
+	 *
+	 * With the internal savepoint (yb_enable_savepoint_based_txn_retry, every
+	 * isolation level including READ COMMITTED), a statement inside a block is
+	 * only ever retried by rolling that savepoint back, so kDeadlock/kAborted
+	 * are returned to the client there. Before, READ COMMITTED restarted the
+	 * whole transaction for them while no output had been sent.
 	 */
+	if (yb_stmt_has_internal_savepoint() && (is_deadlock_error || is_aborted_error))
+	{
+		const char *retry_err = psprintf("query layer retry isn't possible because "
+										 "the transaction was aborted%s and only the "
+										 "failed statement can be retried inside a "
+										 "transaction block",
+										 (is_deadlock_error ?
+										  " to break a deadlock cycle" : ""));
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
+		if (yb_debug_log_internal_restarts)
+			elog(LOG, "%s", retry_err);
+		return false;
+	}
+
 	if (IsYBReadCommitted() && (is_deadlock_error || is_aborted_error) && YBIsDataSent())
 	{
 		const char *retry_err = "";
@@ -5698,6 +5746,27 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	}
 
 	/*
+	 * A REPEATABLE READ / SERIALIZABLE statement retry inside a block takes a
+	 * new transaction snapshot (YbForgetTransactionSnapshot). That is only
+	 * sound while nothing before this statement used the old one. The checks
+	 * above don't see a read: in a batch, a SELECT or DECLARE CURSOR flushes
+	 * nothing and advances no command id, yet its rows are in the reply at
+	 * the old read point and a cursor keeps reading at it.
+	 */
+	if (yb_stmt_has_internal_savepoint() && IsolationUsesXactSnapshot() &&
+		yb_xact_snapshot_preexisted)
+	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "an earlier statement of the transaction "
+								 "already used its snapshot");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
+		if (yb_debug_log_internal_restarts)
+			elog(LOG, "%s", retry_err);
+		return false;
+	}
+
+	/*
 	 * If a non-atomic (in-procedure) COMMIT has been executed during this
 	 * top-level query (e.g., inside a CALL or DO block), we cannot safely
 	 * retry. Retrying would re-execute the entire CALL/DO from the beginning,
@@ -5723,18 +5792,18 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	}
 
 	/*
-	 * In READ COMMITTED isolation, if the current statement is a DDL, then we
+	 * Inside a transaction block, if the current statement is a DDL, then we
 	 * don't support retrying it, if transactional DDL is enabled. This is
 	 * because we don't support savepoint rollback for DDLs, so we can't rely
 	 * on that mechanism to perform statement level retries.
 	 */
-	if (IsYBReadCommitted() &&
+	if (yb_stmt_has_internal_savepoint() &&
 		YBIsDdlTransactionBlockEnabled() &&
 		YBIsCurrentStmtDdl())
 	{
 		const char *retry_err = ("query layer retry isn't possible because "
-								 "retrying DDL statements are not supported in "
-								 "READ COMMITTED isolation level when "
+								 "retrying DDL statements is not supported "
+								 "inside a transaction block when "
 								 "transactional DDL is enabled. If object "
 								 "locking is enabled, kConflict and "
 								 "kReadRestart errors won't occur.");
@@ -5867,8 +5936,10 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * Supported retries:
 	 *
 	 * 1. READ COMMITTED:
-	 *    a. kConflict/kDeadlock/kAborted: any command tag retried
-	 *       (historical RC behavior).
+	 *    a. kConflict: any command tag retried (historical RC behavior).
+	 *       kDeadlock/kAborted: the same outside a transaction block; inside
+	 *       one they are refused above (the statement runs under the
+	 *       internal savepoint and the YB transaction is gone).
 	 *    b. kReadRestart: SELECT/INSERT/UPDATE/DELETE, plus CALL/DO whose
 	 *       body ran only the same four statements or nested CALL/DO
 	 *       (extendable via yb_extra_commands_to_retry_in_proc). Other
@@ -5959,29 +6030,30 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 
 	/*
 	 * With transactional DDL, a statement whose transaction changed the catalog
-	 * can't be retried, except in READ COMMITTED within a transaction block.
-	 * That is a statement whose transaction has DDL transaction state: a DDL,
-	 * a statement that runs one (such as a DO block or a function call), or
-	 * one that registers a catalog change through YBAddDdlTxnState without a
-	 * DDL statement (such as the statistics restore functions, or a write to
-	 * the hint table, whose trigger bumps the catalog version).
+	 * can't be retried, except within a transaction block whose statements run
+	 * under the internal savepoint. That is a statement whose transaction has
+	 * DDL transaction state: a DDL, a statement that runs one (such as a DO
+	 * block or a function call), or one that registers a catalog change
+	 * through YBAddDdlTxnState without a DDL statement (such as the statistics
+	 * restore functions, or a write to the hint table, whose trigger bumps the
+	 * catalog version).
 	 *
-	 * Outside a transaction block in any isolation level, and in a REPEATABLE
-	 * READ or SERIALIZABLE block, the retry (yb_restart_transaction) starts a
-	 * new DocDB transaction without aborting the PG-side transaction, and no
-	 * internal subtransaction is open for it to roll back. So nothing discards
-	 * the relcache and catcache entries built from the failed attempt's catalog
-	 * changes, which DocDB has discarded, and the re-run can write inconsistent
-	 * catalog entries (#37717) or fail on other state the failed attempt left
-	 * behind. In a READ COMMITTED block, the statement runs in an internal
+	 * Outside a transaction block, and in a REPEATABLE READ or SERIALIZABLE
+	 * block without the internal savepoint (yb_enable_savepoint_based_txn_retry
+	 * off), the retry (yb_restart_transaction) starts a new DocDB transaction
+	 * without aborting the PG-side transaction, and no internal subtransaction
+	 * is open for it to roll back. So nothing discards the relcache and
+	 * catcache entries built from the failed attempt's catalog changes, which
+	 * DocDB has discarded, and the re-run can write inconsistent catalog
+	 * entries (#37717) or fail on other state the failed attempt left behind.
+	 * With the internal savepoint, the statement runs in an internal
 	 * subtransaction, and both retry paths roll it back first
 	 * (yb_restart_current_stmt, and YBCRestartWriteTransaction in
 	 * yb_restart_transaction), which discards the statement's own PG-side
 	 * state; a commit-time error there comes from a COMMIT statement, which is
-	 * never retried. Catalog changes from an earlier statement of a READ
-	 * COMMITTED block are not covered when kDeadlock or kAborted restarts the
-	 * whole transaction, a case refused above only once output has been sent
-	 * (#37930).
+	 * never retried. Catalog changes from an earlier statement of a block were
+	 * not covered when kDeadlock or kAborted restarted the whole transaction
+	 * (#37930); with the internal savepoint that restart is refused above.
 	 *
 	 * YBIsCurrentStmtDdl() is not enough: it is cleared once the DDL statement
 	 * finishes, before the rest of the statement and before the commit, and
@@ -5994,7 +6066,7 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * transaction, so it comes after the statement's own reasons.
 	 */
 	if (YBIsDdlTransactionBlockEnabled() &&
-		!(IsYBReadCommitted() && IsTransactionBlock()) &&
+		!yb_stmt_has_internal_savepoint() &&
 		(YBGetDdlUseRegularTransactionBlock() ||
 		 YBIsDdlTxnBlockCommitInProgress()))
 	{
@@ -6281,8 +6353,8 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	 */
 
 	/*
-	 * Rollback to the savepoint that was started in StartTransactionCommand()
-	 * for READ COMMITTED isolation.
+	 * Rollback to the internal savepoint that was started for this statement
+	 * (YBStartTransactionCommandInternal, exec_execute_message).
 	 */
 
 	/* TODO(read committed): remove this once the feature is GA */
@@ -6290,6 +6362,16 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 				   YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME));
 	RollbackAndReleaseCurrentSubTransaction();
 	YbBeginInternalSubTransactionForReadCommittedStatement();
+
+	/*
+	 * In REPEATABLE READ and SERIALIZABLE the transaction snapshot taken by
+	 * the failed attempt is pinned to the read point the retry moves away
+	 * from, and a subtransaction abort keeps it (as ROLLBACK TO SAVEPOINT
+	 * must). Forget it so the retry takes a new one; nothing before this
+	 * statement used it, or the retry would have been refused.
+	 */
+	if (IsolationUsesXactSnapshot())
+		YbForgetTransactionSnapshot();
 
 	if (is_read_restart)
 	{
@@ -6356,16 +6438,14 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 static void
 yb_prepare_transaction_for_retry(int attempt, bool is_read_restart, bool statement_retry_possible)
 {
-	if (IsYBReadCommitted() && IsTransactionBlock() && statement_retry_possible)
+	if (yb_stmt_has_internal_savepoint() && statement_retry_possible)
 	{
 		/*
-		 * If using RC, we can retry the failed statement by just undoing it
-		 * instead of restarting the whole transaction. This is not possible if the
-		 * transaction is already aborted which happens in case of a
+		 * Inside a transaction block the failed statement is undone by rolling
+		 * back to the internal savepoint registered before it, and re-run on
+		 * the same YB transaction at a new read point. This is not possible if
+		 * the transaction is already aborted which happens in case of a
 		 * kAbort/kDeadlock error.
-		 *
-		 * The undo is done by rolling back to the internal savepoint registered
-		 * before executing any statement in a RC transaction block.
 		 */
 		yb_restart_current_stmt(attempt, is_read_restart);
 	}
@@ -6556,6 +6636,38 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 		yb_exec_query_wrapper_one_attempt(exec_context, retry_data, functor,
 										  functor_context, attempt, &retry);
 	}
+
+	/* The next statement's first message captures afresh. */
+	yb_xact_snapshot_captured = false;
+}
+
+/*
+ * Record whether the transaction snapshot existed before the current
+ * statement, at its first protocol message. Later messages of the same
+ * statement (Bind after Parse) keep the first capture.
+ */
+static void
+yb_capture_xact_snapshot_state(void)
+{
+	if (yb_xact_snapshot_captured)
+		return;
+	yb_xact_snapshot_preexisted = FirstSnapshotSet;
+	yb_xact_snapshot_captured = true;
+}
+
+/*
+ * Whether the current statement runs under the internal per-statement
+ * savepoint, i.e. it can be undone by rolling that savepoint back. Decided
+ * from the transaction state, not from yb_enable_savepoint_based_txn_retry:
+ * the statement may have changed the GUC.
+ */
+static bool
+yb_stmt_has_internal_savepoint(void)
+{
+	const char *cur_transaction_name = GetCurrentTransactionName();
+
+	return IsTransactionBlock() && cur_transaction_name &&
+		strcmp(cur_transaction_name, YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME) == 0;
 }
 
 static void
@@ -6582,6 +6694,8 @@ yb_exec_simple_query(const char *query_string, MemoryContext exec_context)
 		},
 	};
 
+	yb_xact_snapshot_captured = false;
+	yb_capture_xact_snapshot_state();
 	yb_exec_query_wrapper(exec_context, &retry_data,
 						  &yb_exec_simple_query_impl, &retry_data.query);
 
@@ -7971,6 +8085,8 @@ PostgresMain(const char *dbname, const char *username)
 			case 'S':			/* sync */
 				yb_maybe_start_trace_root_span(debug_query_string, false, NULL, false);
 				YB_DIST_TRACE_START_SPAN("ext.sync");
+				/* YB: a Parse or Bind that failed before Execute left a capture behind. */
+				yb_xact_snapshot_captured = false;
 
 				/*
 				 * YB: TODO(kramanathan): Display commit stats for the extended

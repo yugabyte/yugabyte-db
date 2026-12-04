@@ -2839,3 +2839,35 @@ YbInvalidateCatalogSnapshot(void)
 
 	InvalidateCatalogSnapshot();
 }
+
+/*
+ * Drop the transaction snapshot so that the next GetTransactionSnapshot takes
+ * a new one, at a new YB read point. Used by a query layer retry inside a
+ * REPEATABLE READ or SERIALIZABLE block, after the failed statement's
+ * subtransaction was rolled back: the snapshot it took is pinned to the read
+ * point that the retry moves away from. The caller (yb_is_retry_possible)
+ * guarantees that the snapshot was taken by the failed statement itself, not
+ * by an earlier statement of the transaction, so no result at the old read
+ * point has left the transaction.
+ *
+ * SERIALIZABLE registers an SSI transaction (MySerializableXact) with its
+ * snapshot, and GetSerializableTransactionSnapshotInt requires that none is
+ * registered yet, so the failed attempt's is released as at abort.
+ */
+void
+YbForgetTransactionSnapshot(void)
+{
+	if (FirstXactSnapshot != NULL)
+	{
+		Assert(FirstXactSnapshot->regd_count > 0);
+		pairingheap_remove(&RegisteredSnapshots, &FirstXactSnapshot->ph_node);
+		YbNoteReadPointRemoved(FirstXactSnapshot->yb_read_point_handle);
+		FirstXactSnapshot = NULL;
+	}
+	if (IsolationIsSerializable())
+		ReleasePredicateLocks(false /* isCommit */ , false /* isReadOnlySafe */ );
+	InvalidateCatalogSnapshot();
+	CurrentSnapshot = NULL;
+	SecondarySnapshot = NULL;
+	FirstSnapshotSet = false;
+}
