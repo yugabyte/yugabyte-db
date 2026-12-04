@@ -380,6 +380,19 @@ public interface UserIntentMapper {
         && !StringUtils.isBlank(userIntent.provider)) {
       Util.doConvertOldSchemaToProviderSpecification(userIntent);
     }
+    // On a cluster stored with a single provider specification, the single-provider fields edit
+    // that specification: it moves to the old fields for the edit and back. The handler rejects
+    // them for a cluster with several providers.
+    boolean editsSingleSpec =
+        CollectionUtils.isEmpty(clusterEditSpec.getProviderSpecs())
+            && userIntent.providerSpecifications != null
+            && userIntent.providerSpecifications.size() == 1
+            && (clusterEditSpec.getNodeSpec() != null
+                || clusterEditSpec.getProviderSpec() != null
+                || clusterEditSpec.getInstanceTags() != null);
+    if (editsSingleSpec) {
+      Util.doConvertSingleProviderSpecToOldSchema(userIntent);
+    }
     if (clusterEditSpec.getNumNodes() != null) {
       userIntent.numNodes = clusterEditSpec.getNumNodes();
     }
@@ -419,6 +432,9 @@ public interface UserIntentMapper {
         }
       }
       Util.cleanOldProviderFields(userIntent);
+    }
+    if (editsSingleSpec) {
+      Util.doConvertOldSchemaToProviderSpecification(userIntent);
     }
     return userIntent;
   }

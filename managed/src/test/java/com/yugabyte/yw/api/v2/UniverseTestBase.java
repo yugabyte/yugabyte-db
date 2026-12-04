@@ -248,12 +248,12 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     String basePath = String.format("http://localhost:%d/api/v2", port);
     v2ApiClient = v2ApiClient.setBasePath(basePath).addDefaultHeader("X-AUTH-TOKEN", authToken);
     Configuration.setDefaultApiClient(v2ApiClient);
-    setMulticloudEnabled(true);
     setupProvider(CloudType.aws);
     setupCerts();
   }
 
-  // provider_specs is rejected unless multicloud is enabled.
+  // provider_specs is rejected unless multicloud is enabled. It is off by default, as in
+  // production; the multicloud spec builders turn it on.
   protected void setMulticloudEnabled(boolean enabled) {
     when(mockRuntimeConfig.getBoolean(GlobalConfKeys.multicloudEnabled.getKey()))
         .thenReturn(enabled);
@@ -524,6 +524,9 @@ public class UniverseTestBase extends UniverseControllerTestBase {
   }
 
   protected UniverseCreateSpec getUniverseCreateSpecV2(boolean multicloud) {
+    if (multicloud) {
+      setMulticloudEnabled(true);
+    }
     UniverseCreateSpec universeCreateSpec = new UniverseCreateSpec();
     universeCreateSpec.arch(ArchEnum.AARCH64);
     UniverseSpec universeSpec = new UniverseSpec();
