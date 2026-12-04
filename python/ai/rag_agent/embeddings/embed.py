@@ -18,7 +18,11 @@ from rag_pipeline.markdown_finetuning_chunker import is_markdown_finetuning_enab
 from rag_pipeline.markdown_finetuning_chunker import chunk_markdown_whole_file
 from rag_pipeline.pdf_finetuning_chunker import is_pdf_finetuning_enabled
 from rag_pipeline.pdf_finetuning_chunker import chunk_pdf_whole_file
-from rag_pipeline.md_parser import split_embed_text, token_limit_overrun
+from rag_pipeline.md_parser import (
+    MAX_EMBED_TOKENS,
+    split_embed_text,
+    token_limit_overrun,
+)
 
 AI_PROVIDER_OPENAI = "OPENAI"
 AI_PROVIDER_AWS_BEDROCK = "AWS_BEDROCK"
@@ -115,6 +119,10 @@ class EmbeddingsGenerator:
             self.ai_provider == AI_PROVIDER_AWS_BEDROCK
             and self._bedrock_provider() == "amazon"
         )
+        # The estimated-token budget is fitted to Titan's tokenizer. Other
+        # providers keep the parts they had before it (the character cap only).
+        self.embed_token_budget = (
+            MAX_EMBED_TOKENS if self.resplits_rejected_texts else None)
 
         # self.model = ChatOpenAI(temperature=0.6, model="gpt-4o-mini",
         #                         callbacks=[ConsoleCallbackHandler()])
@@ -434,7 +442,8 @@ class EmbeddingsGenerator:
         return self._generate_embeddings_for_finetuning_chunks(
             pipeline_id,
             file_location,
-            chunk_markdown_whole_file(file_location, chunk_args),
+            chunk_markdown_whole_file(file_location, chunk_args,
+                                      max_tokens=self.embed_token_budget),
             label="markdown fine-tuning",
         )
 
@@ -447,7 +456,8 @@ class EmbeddingsGenerator:
         return self._generate_embeddings_for_finetuning_chunks(
             pipeline_id,
             file_location,
-            chunk_pdf_whole_file(file_location, chunk_args),
+            chunk_pdf_whole_file(file_location, chunk_args,
+                                 max_tokens=self.embed_token_budget),
             label="PDF fine-tuning",
         )
 
