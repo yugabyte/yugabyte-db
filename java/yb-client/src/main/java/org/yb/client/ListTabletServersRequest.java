@@ -43,6 +43,8 @@ import io.netty.buffer.ByteBuf;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @InterfaceAudience.Private
 public class ListTabletServersRequest extends YRpc<ListTabletServersResponse> {
@@ -85,6 +87,13 @@ public class ListTabletServersRequest extends YRpc<ListTabletServersResponse> {
                                 hostPort.getHost(),
                                 hostPort.getPort(),
                                 false, ""); // Leader info is not present as its for all tservers.
+        server.setRegisteredHosts(
+            Stream.concat(
+                    common.getBroadcastAddressesList().stream(),
+                    common.getPrivateRpcAddressesList().stream())
+                .map(HostPortPB::getHost)
+                .distinct()
+                .collect(Collectors.toList()));
         servers.add(server);
       }
     }
