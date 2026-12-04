@@ -54,6 +54,7 @@
 #include "yb_ash.h"
 #include "yb_qpm.h"
 #include "yb_query_diagnostics.h"
+#include "yb_tcmalloc_utils.h"
 #include "yb_terminated_queries.h"
 
 /* GUCs */
@@ -163,6 +164,9 @@ CalculateShmemSize(int *num_semaphores)
 
 	/* include additional shmem for yb_terminated_queries */
 	size = add_size(size, YbTerminatedQueriesShmemSize());
+
+	if (YBIsEnabledInPostgresEnvVar())
+		size = add_size(size, YbHeapGrowthShmemSize());
 
 	/* include additional requested shmem from preload libraries */
 	size = add_size(size, total_addin_request);
@@ -324,6 +328,9 @@ CreateSharedMemoryAndSemaphores(void)
 
 	/* Setting up yb_terminated_queries shared memory space. */
 	YbTerminatedQueriesShmemInit();
+
+	if (YBIsEnabledInPostgresEnvVar())
+		YbHeapGrowthShmemInit();
 
 #ifdef EXEC_BACKEND
 

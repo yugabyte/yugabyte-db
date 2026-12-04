@@ -6716,6 +6716,40 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_log_heap_snapshot_on_growth_threshold", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("When a process's heap first reaches this size in KB, "
+						 "and again each time it doubles past it, log a peak "
+						 "heap snapshot showing the approximate memory usage of "
+						 "each malloc call stack. Set to -1 to disable."),
+			gettext_noop("A client backend starts after connection startup, "
+						 "from twice its heap at that point if that is higher."),
+			GUC_UNIT_KB | GUC_NOT_IN_SAMPLE
+		},
+		&yb_log_heap_snapshot_on_growth_threshold,
+		102400,
+		-1,
+		INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"yb_log_heap_snapshot_on_growth_interval", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("Minimum time between two heap snapshots logged on a "
+						 "node for the same yb_log_heap_snapshot_on_growth_threshold "
+						 "level, across all processes. Crossings within the "
+						 "interval are counted but not logged. Set to 0 to "
+						 "log every crossing."),
+			NULL,
+			GUC_UNIT_S | GUC_NOT_IN_SAMPLE
+		},
+		&yb_log_heap_snapshot_on_growth_interval,
+		600,
+		0,
+		INT_MAX / 1000,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_tcmalloc_skip_subrelease_short_interval", PGC_SUSET, RESOURCES_MEM,
 			gettext_noop("How far back the release after each statement looks "
 						 "for short-term peaks in demand when it decides which "
