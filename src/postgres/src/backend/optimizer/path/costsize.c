@@ -8588,10 +8588,16 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 									  Selectivity index_conditions_selectivity,
 									  List **index_conditions_on_each_column,
 									  Cardinality *num_seeks,
-									  Cardinality *num_nexts)
+									  Cardinality *num_nexts,
+									  bool short_groups)
 {
 	Cardinality *num_groups_of_index_key_prefixes;
 	List	   *index_key_list = NIL;
+	int			suffix = -1;
+	bool		gap = false;
+	bool		eligible = short_groups;
+	bool		filtered = false;
+	bool		unique_prefix = false;
 
 	Assert(*num_seeks == 0);
 	Assert(*num_nexts == 0);
@@ -8608,6 +8614,66 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 			 ((TargetEntry *) lfirst(list_nth_cell(index->indextlist, index_col)))->expr);
 		num_groups_of_index_key_prefixes[index_col] =
 			yb_estimate_num_groups(root, index_key_list, index->tuples, NULL, NULL);
+	}
+
+	/* Only one contiguous suffix behind an unbound range-key gap. */
+	for (int col = 0; eligible && col < index->nkeycolumns; col++)
+	{
+		ListCell   *lc;
+		YbIndexCondTypes type = 0;
+		int			length;
+		double		share;
+
+		/* Inspect every clause, not just the strictest (which can hide IN). */
+		foreach(lc, index_conditions_on_each_column[col])
+		{
+			Expr	   *clause = lfirst_node(RestrictInfo, lc)->clause;
+
+			if (!IsA(clause, OpExpr) || !IsA(get_rightop(clause), Const))
+				eligible = false;
+		}
+		yb_analyze_conditions_on_current_column(root, baserel, index, col,
+												index_conditions_on_each_column[col], &type, &length, &share);
+		if (type == NO_CONDITIONS)
+		{
+			if (col >= index->nhashcolumns)
+				gap = true;
+		}
+		else if (gap)
+		{
+			if (suffix >= 0 || (type & IN_EXPR))
+				eligible = false;
+			suffix = col;
+		}
+		else if (type != EQUALITY_EXPR)
+			eligible = false;
+		else
+			filtered = true;
+	}
+
+	for (int col = 0; eligible && col < suffix; col++)
+	{
+		VariableStatData vardata;
+		Node	   *expr = (Node *) ((TargetEntry *)
+									 list_nth(index->indextlist, col))->expr;
+
+		examine_variable(root, expr, baserel->relid, &vardata);
+
+		/*
+		 * The recurrence's first-key NDV lookup returns zero for expressions,
+		 * and isunique without unique statistics can come from a predOK
+		 * partial index, which says nothing about this index's groups.
+		 */
+		if (index->indexkeys[col] == 0 ||
+			!HeapTupleIsValid(vardata.statsTuple) ||
+			((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stadistinct == 0 ||
+			(vardata.isunique &&
+			 ((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stadistinct != -1))
+			eligible = false;
+		else if (((Form_pg_statistic) GETSTRUCT(vardata.statsTuple))->stadistinct == -1 &&
+				 index_conditions_on_each_column[col] == NIL)
+			unique_prefix = true;
+		ReleaseVariableStats(vardata);
 	}
 
 	/*
@@ -8898,6 +8964,36 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 	if (*num_seeks == 0)
 	{
 		++(*num_seeks);
+	}
+
+	/* Table-wide prefix NDV does not describe a partial index's rows. */
+	if (eligible && suffix > 0 && (!filtered || unique_prefix) &&
+		(index->indpred == NIL || unique_prefix))
+	{
+		double		occupancy = index->tuples /
+			fmax(num_groups_of_index_key_prefixes[suffix - 1], 1.0);
+
+		if (occupancy < 2.0)
+		{
+			List	  **walk_conditions = palloc(sizeof(List *) * index->nkeycolumns);
+			Cardinality walk_seeks = 0;
+			Cardinality walk_nexts = 0;
+			double		q = unique_prefix ? 0.0 : fmin(fmax(occupancy - 1.0, 0.0), 1.0);
+
+			memcpy(walk_conditions, index_conditions_on_each_column,
+				   sizeof(List *) * index->nkeycolumns);
+			walk_conditions[suffix] = NIL;
+			yb_estimate_seeks_nexts_in_index_scan(root, index, baserel, baserel_oid,
+												  index_conditions_selectivity, walk_conditions,
+												  &walk_seeks, &walk_nexts, false);
+			/* The unbound gap separates suffix seeks from prefix positioning. */
+			if (*num_seeks >= walk_seeks)
+			{
+				*num_seeks = walk_seeks + q * (*num_seeks - walk_seeks);
+				*num_nexts = walk_nexts + q * (*num_nexts - walk_nexts);
+			}
+			pfree(walk_conditions);
+		}
 	}
 
 	pfree(num_groups_of_index_key_prefixes);
@@ -10593,13 +10689,14 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	else if (yb_exist_conditions_on_all_hash_keys_)
 	{
 		/*
-		 * The estimator walks the index in scan order and is direction
-		 * agnostic, so its "nexts" are direction steps.
+		 * The legacy recurrence counts direction steps; the short-group
+		 * correction applies only to forward scans.
 		 */
 		yb_estimate_seeks_nexts_in_index_scan(root, index, baserel, baserel_oid,
 											  index_conditions_selectivity,
 											  index_conditions_on_each_column,
-											  &num_seeks, &num_dir_steps);
+											  &num_seeks, &num_dir_steps,
+											  path->indexscandir != BackwardScanDirection);
 	}
 	else
 	{
