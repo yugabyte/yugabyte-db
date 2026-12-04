@@ -1,5 +1,8 @@
 import { defineConfig } from 'orval';
 
+const makeCUUIDOptional = require('./src/v2/helpers/transformers/makeCUUIDOptional.js');
+const inlineEnumRefs = require('./src/v2/helpers/transformers/inlineEnumRefs.js');
+
 const inputYamlFile = '../src/main/resources/openapi.yaml';
 const targetWorkspace = `./src/v2/`;
 
@@ -54,7 +57,7 @@ export default defineConfig({
         },
         input: {
             override: {
-                transformer: 'src/v2/helpers/transformers/makeCUUIDOptional.js',
+                transformer: (spec) => inlineEnumRefs(makeCUUIDOptional(spec)),
             },
             target: inputYamlFile,
             converterOptions: true
