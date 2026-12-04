@@ -137,6 +137,8 @@ DECLARE_int32(TEST_slowdown_backfill_by_ms);
 DECLARE_int32(index_backfill_rpc_max_retries);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_uint64(online_schema_change_backfill_rows_per_chunk);
+DECLARE_uint32(TEST_online_schema_change_backfill_replay_chunks_per_tablet);
+DECLARE_uint32(online_schema_change_backfill_pin_release_margin_ms);
 
 DECLARE_double(TEST_respond_write_failed_probability);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
@@ -160,6 +162,7 @@ DECLARE_int32(txn_max_apply_batch_records);
 DECLARE_int32(yb_num_shards_per_tserver);
 DECLARE_int32(ysql_yb_ash_sample_size);
 DECLARE_int32(ysql_ddl_rpc_timeout_sec);
+DECLARE_int32(ysql_index_backfill_rpc_timeout_ms);
 DECLARE_uint32(auto_compact_min_obsolete_keys_found);
 DECLARE_uint32(auto_compact_stat_window_seconds);
 DECLARE_uint32(yb_max_recursion_depth);
@@ -298,6 +301,21 @@ auto FewerChunkRetries() {
   });
 }
 
+// A successful copy keeps the target's delete-marker retention for about the chunk RPC timeout
+// (5 min) past its success, in case a chunk an earlier leader sent is still writing. For tests that
+// wait for the release once the copy is done: the margin is read when the release is considered.
+auto ShortOnlineSchemaChangePinReleaseMargin() {
+  const auto old_timeout = FLAGS_ysql_index_backfill_rpc_timeout_ms;
+  const auto old_margin = FLAGS_online_schema_change_backfill_pin_release_margin_ms;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_index_backfill_rpc_timeout_ms) = 1000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_pin_release_margin_ms) = 0;
+  return ScopeExit([old_timeout, old_margin] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_index_backfill_rpc_timeout_ms) = old_timeout;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_pin_release_margin_ms) =
+        old_margin;
+  });
+}
+
 // Slows the start of every copy chunk, so that a test can run DML while the copy is known to be
 // still running.
 auto SlowOnlineSchemaChangeCopy(int delay_ms = 10000) {
@@ -313,6 +331,19 @@ constexpr int kAbortedChunkDelayMs = 3000;
 // tablet server's shutdown.
 void WaitOutAbortedChunks() {
   SleepFor(MonoDelta::FromMilliseconds(kAbortedChunkDelayMs * kTimeMultiplier + 1000));
+}
+
+// Waits until `dml_ops` DML statements have succeeded against the source while the copy is still
+// running, then lets the copy finish and waits for it.
+Status OverlapDmlWithCopy(PGConn* conn, const std::atomic<int64_t>& dml_ops) {
+  constexpr int64_t kMinOps = 20;
+  RETURN_NOT_OK(WaitFor(
+      [&dml_ops] { return dml_ops.load() >= kMinOps; }, 60s * kTimeMultiplier,
+      "Wait for DML to run against the source during the copy"));
+  const auto status = VERIFY_RESULT(LatestOnlineSchemaChangeJobStatus(conn));
+  SCHECK_EQ(status, "backfilling", IllegalState, "The copy finished before the DML overlapped it");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_slowdown_backfill_by_ms) = 0;
+  return WaitForOnlineSchemaChange(conn, "t1", "t2");
 }
 
 Result<bool> IsCatalogVersionChangedDuringDdl(PGConn* conn, const std::string& ddl_query) {
@@ -917,6 +948,719 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeSourceColumnsNamedLikeAli
   ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
 }
 
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeDistributedBackfill) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT) SPLIT INTO 3 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, 100) AS i"));
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  ASSERT_OK(WaitFor([&conn]() -> Result<bool> {
+    auto status = VERIFY_RESULT(conn.FetchRow<std::string>(
+        "SELECT status FROM pg_catalog.yb_online_schema_change "
+        "ORDER BY job_id DESC LIMIT 1"));
+    return status == "ready";
+  }, 60s, "Wait for online schema change backfill to complete"));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // After the swap, t1 is the former t2.
+  const auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(count, 100);
+
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeConcurrentDml) {
+  constexpr int kNumRows = 200;
+  constexpr int kNumThreads = 4;
+  constexpr int kDmlDurationMs = 2000;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT) SPLIT INTO 4 TABLETS"));
+  ASSERT_OK(conn.Execute(Format(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows)));
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT) "
+                         "SPLIT INTO 4 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  auto slow_copy = SlowOnlineSchemaChangeCopy();
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  std::atomic<int64_t> dml_ops{0};
+  std::atomic<int64_t> insert_count{0};
+  std::atomic<int64_t> update_count{0};
+  std::atomic<int64_t> delete_count{0};
+
+  TestThreadHolder thread_holder;
+  for (int i = 0; i < kNumThreads; ++i) {
+    thread_holder.AddThreadFunctor(
+        [this, &stop = thread_holder.stop_flag(), &dml_ops,
+         &insert_count, &update_count, &delete_count] {
+      auto dml_conn = ASSERT_RESULT(Connect());
+      while (!stop.load(std::memory_order_acquire)) {
+        const auto key = RandomUniformInt(1, kNumRows);
+        const auto value = RandomHumanReadableString(16);
+        const auto op = RandomUniformInt(0, 2);
+
+        if (op == 0) {
+          auto status = dml_conn.Execute(Format(
+              "INSERT INTO t1(id, v) VALUES ($0, '$1') "
+              "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", key, value));
+          if (status.ok()) {
+            insert_count++;
+            dml_ops++;
+          }
+        } else if (op == 1) {
+          auto status = dml_conn.Execute(Format(
+              "UPDATE t1 SET v = '$1' WHERE id = $0", key, value));
+          if (status.ok()) {
+            update_count++;
+            dml_ops++;
+          }
+        } else {
+          auto status = dml_conn.Execute(Format("DELETE FROM t1 WHERE id = $0", key));
+          if (status.ok()) {
+            delete_count++;
+            dml_ops++;
+          }
+        }
+      }
+    });
+  }
+
+  ASSERT_OK(OverlapDmlWithCopy(&conn, dml_ops));
+  // DML after the copy is done is replayed by the trigger alone.
+  SleepFor(MonoDelta::FromMilliseconds(kDmlDurationMs / 2));
+
+  thread_holder.Stop();
+
+  LOG(INFO) << "Operations completed - inserts: " << insert_count.load()
+            << ", updates: " << update_count.load()
+            << ", deletes: " << delete_count.load();
+
+  auto job_id = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT job_id FROM pg_catalog.pg_yb_online_schema_change "
+      "WHERE source_table_oid = 't1'::regclass ORDER BY job_id DESC LIMIT 1"));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  std::string old_table_name = Format("yb_osc_old_$0", job_id);
+
+  // The renamed old source is the ground truth.
+  std::map<int, std::string> expected_state;
+  auto old_rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string>(
+      Format("SELECT id, v FROM $0", old_table_name))));
+  for (const auto& [id, v] : old_rows) {
+    expected_state[id] = v;
+  }
+
+  std::map<int, std::string> actual_state;
+  auto new_rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string>("SELECT id, v FROM t1")));
+  for (const auto& [id, v] : new_rows) {
+    actual_state[id] = v;
+  }
+
+  LOG(INFO) << "Old source row count: " << expected_state.size()
+            << ", New target row count: " << actual_state.size();
+
+  int missing_count = 0, extra_count = 0, mismatch_count = 0;
+
+  for (const auto& [id, v] : expected_state) {
+    auto it = actual_state.find(id);
+    if (it == actual_state.end()) {
+      if (missing_count < 10) {
+        LOG(ERROR) << "Row id=" << id << " in old source (v='" << v
+                   << "') but not in new target";
+      }
+      missing_count++;
+    } else if (it->second != v) {
+      if (mismatch_count < 5) {
+        LOG(ERROR) << "Row id=" << id << " value mismatch: old='" << v
+                   << "', new='" << it->second << "'";
+      }
+      mismatch_count++;
+    }
+  }
+
+  for (const auto& [id, v] : actual_state) {
+    if (expected_state.count(id) == 0) {
+      if (extra_count < 5) {
+        LOG(ERROR) << "Row id=" << id << " in new target but not in old source";
+      }
+      extra_count++;
+    }
+  }
+
+  if (missing_count > 0 || extra_count > 0 || mismatch_count > 0) {
+    LOG(ERROR) << "Verification failed - missing: " << missing_count
+               << ", extra: " << extra_count << ", mismatched: " << mismatch_count;
+  }
+
+  ASSERT_EQ(missing_count, 0) << "Some rows from old source are missing in new target";
+  ASSERT_EQ(extra_count, 0) << "Some rows in new target don't exist in old source";
+  ASSERT_EQ(mismatch_count, 0)
+      << "Some rows have different values between old source and new target";
+
+  const auto transform_mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(transform_mismatched, 0) << "Transform function not applied correctly";
+}
+
+// Only the target has a unique index on v. A row inserted after begin duplicates the v of an
+// existing row, and the trigger writes it to the target first. When the copy then writes the
+// existing row at the earlier read time, the uniqueness check must see the later entry, as it does
+// for online CREATE INDEX, and fail the backfill.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeUniqueIndexViolation) {
+  auto retries = FewerChunkRetries();
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 'a'), (2, 'b')"));
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX ON t2 (v)"));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 'a')"));
+
+  auto backfill_status = WaitForOnlineSchemaChange(&conn, "t1", "t2");
+  ASSERT_NOK(backfill_status);
+  ASSERT_STR_CONTAINS(backfill_status.ToString(), "failed");
+}
+
+// The target has non-unique, unique, multi-column, expression and partial indexes. DML runs between
+// begin and the end of the backfill, so rows written by both the trigger and the copy must be
+// reachable through each index.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeIndexes) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, name TEXT, age INT, city TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 VALUES"
+      " (1, 'alice', 30, 'nyc'),"
+      " (2, 'bob', 25, 'sfo'),"
+      " (3, 'carol', 35, 'nyc'),"
+      " (4, 'dave', 40, 'sea'),"
+      " (5, 'eve', 28, 'sfo'),"
+      " (6, 'frank', 33, 'nyc'),"
+      " (7, 'grace', 45, 'sea'),"
+      " (8, 'heidi', 22, 'sfo')"));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, name TEXT, age INT, city TEXT, tag TEXT)"));
+
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_city_idx ON t2 (city)"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t2_name_idx ON t2 (name)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_city_age_idx ON t2 (city, age)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_lower_name_idx ON t2 (lower(name))"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_senior_idx ON t2 (age) WHERE age >= 30"));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.name, src.age, src.city, src.city || "
+      "'_' || src.age::text)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (9, 'ivan', 38, 'nyc')"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET age = 31 WHERE id = 1"));
+  ASSERT_OK(conn.Execute("DELETE FROM t1 WHERE id = 8"));
+  ASSERT_OK(conn.Execute("UPDATE t1 SET name = 'robert' WHERE id = 2"));
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // The current t1 is the ground truth.
+  auto expected_rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string, int32_t, std::string>(
+      "SELECT id, name, age, city FROM t1 ORDER BY id")));
+
+  {
+    auto t2_count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2"));
+    ASSERT_EQ(static_cast<size_t>(t2_count), expected_rows.size()) << "row count differs";
+  }
+
+  {
+    auto t2_rows = ASSERT_RESULT((conn.FetchRows<int32_t, std::string, int32_t, std::string>(
+        "SELECT id, name, age, city FROM t2 ORDER BY id")));
+    ASSERT_EQ(expected_rows.size(), t2_rows.size());
+    for (size_t i = 0; i < expected_rows.size(); ++i) {
+      ASSERT_EQ(expected_rows[i], t2_rows[i]) << "row mismatch at position " << i;
+    }
+  }
+
+  {
+    auto bad = ASSERT_RESULT(conn.FetchRow<int64_t>(
+        "SELECT count(*) FROM t2 WHERE tag IS DISTINCT FROM (city || '_' || age)"));
+    ASSERT_EQ(bad, 0) << "transform function not applied correctly";
+  }
+
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+
+  for (const auto& [id, name, age, city] : expected_rows) {
+    {
+      auto t2_id = ASSERT_RESULT(conn.FetchRow<int32_t>(Format(
+          "SELECT id FROM t2 WHERE name = '$0'", name)));
+      ASSERT_EQ(t2_id, id) << "unique index lookup for name='" << name << "' returned wrong id";
+    }
+
+    {
+      auto found = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+          "SELECT count(*) FROM t2 WHERE city = '$0' AND id = $1", city, id)));
+      ASSERT_EQ(found, 1) << "city index: row id=" << id << " not found via city='" << city << "'";
+    }
+
+    {
+      auto found = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+          "SELECT count(*) FROM t2 WHERE city = '$0' AND age = $1 AND id = $2",
+          city, age, id)));
+      ASSERT_EQ(found, 1) << "multi-column index: row id=" << id << " not found";
+    }
+
+    {
+      auto t2_id = ASSERT_RESULT(conn.FetchRow<int32_t>(Format(
+          "SELECT id FROM t2 WHERE lower(name) = lower('$0')", name)));
+      ASSERT_EQ(t2_id, id) << "expression index: lower('" << name << "') returned wrong id";
+    }
+
+    if (age >= 30) {
+      auto found = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+          "SELECT count(*) FROM t2 WHERE age = $0 AND id = $1", age, id)));
+      ASSERT_EQ(found, 1) << "partial index: row id=" << id << " (age=" << age << ") not found";
+    }
+  }
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBulkUpdateFlushRequests) {
+  constexpr int kNumRows = 500;
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'val_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  auto explain_json = ASSERT_RESULT(conn.FetchRow<JsonDocument>(Format(
+      "EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) "
+      "UPDATE t1 SET v = 'new_' || v")));
+
+  LOG(INFO) << "EXPLAIN output: " << ASSERT_RESULT(explain_json.Root().ToString());
+
+  auto flush_requests = ASSERT_RESULT(
+      explain_json.Root()[0]["Storage Flush Requests"].GetDouble());
+  LOG(INFO) << "Storage Flush Requests for bulk UPDATE on a captured source (" << kNumRows
+            << " rows): " << flush_requests;
+  ASSERT_LE(flush_requests, 10)
+      << "Statement-level capture trigger should batch writes into very few flushes";
+
+  auto write_requests = ASSERT_RESULT(
+      explain_json.Root()[0]["Storage Write Requests"].GetDouble());
+  LOG(INFO) << "Storage Write Requests: " << write_requests;
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+// Each tablet's copy must scan only its own range of a range-sharded source.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRangePartitioned) {
+  constexpr int kNumRows = 400;
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC)) "
+      "SPLIT AT VALUES ((100), (200), (300))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT, v TEXT, v2 TEXT, PRIMARY KEY (id ASC)) "
+      "SPLIT AT VALUES ((100), (200), (300))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(count, kNumRows);
+
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+
+  // Spot-check rows from each tablet's range.
+  for (int id : {1, 100, 200, 300, 400}) {
+    const auto row = ASSERT_RESULT((conn.FetchRow<std::string, std::string>(Format(
+        "SELECT v, v2 FROM t1 WHERE id = $0", id))));
+    ASSERT_EQ(row, (decltype(row){Format("v_$0", id), Format("v_$0_x", id)}));
+  }
+}
+
+// The trigger and the copy write by primary key value, so the sharding schemes of the source and
+// the target are independent.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeCrossSchemeRangeToHash) {
+  constexpr int kNumRows = 200;
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC)) "
+      "SPLIT AT VALUES ((50), (100), (150))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT) SPLIT INTO 4 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(count, kNumRows);
+
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRangeConcurrentDml) {
+  constexpr int kNumRows = 300;
+  constexpr int kNumThreads = 4;
+  constexpr int kDmlDurationMs = 2000;
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC)) "
+      "SPLIT AT VALUES ((75), (150), (225))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT, v TEXT, v2 TEXT, PRIMARY KEY (id ASC)) "
+      "SPLIT AT VALUES ((75), (150), (225))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  auto slow_copy = SlowOnlineSchemaChangeCopy();
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  std::atomic<int64_t> dml_ops{0};
+  TestThreadHolder thread_holder;
+  for (int i = 0; i < kNumThreads; ++i) {
+    thread_holder.AddThreadFunctor(
+        [this, &stop = thread_holder.stop_flag(), &dml_ops] {
+      auto dml_conn = ASSERT_RESULT(Connect());
+      while (!stop.load(std::memory_order_acquire)) {
+        const auto key = RandomUniformInt(1, kNumRows);
+        const auto value = RandomHumanReadableString(16);
+        const auto op = RandomUniformInt(0, 2);
+        Status status;
+        if (op == 0) {
+          status = dml_conn.ExecuteFormat(
+              "INSERT INTO t1(id, v) VALUES ($0, '$1') "
+              "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", key, value);
+        } else if (op == 1) {
+          status = dml_conn.ExecuteFormat(
+              "UPDATE t1 SET v = '$1' WHERE id = $0", key, value);
+        } else {
+          status = dml_conn.ExecuteFormat("DELETE FROM t1 WHERE id = $0", key);
+        }
+        if (status.ok()) {
+          dml_ops++;
+        }
+      }
+    });
+  }
+
+  ASSERT_OK(OverlapDmlWithCopy(&conn, dml_ops));
+  // DML after the copy is done is replayed by the trigger alone.
+  SleepFor(MonoDelta::FromMilliseconds(kDmlDurationMs / 2));
+
+  thread_holder.Stop();
+
+  auto job_id = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT job_id FROM pg_catalog.pg_yb_online_schema_change "
+      "WHERE source_table_oid = 't1'::regclass ORDER BY job_id DESC LIMIT 1"));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // The renamed old source is the ground truth.
+  std::string old_table_name = Format("yb_osc_old_$0", job_id);
+  std::map<int, std::string> expected;
+  for (const auto& [id, v] : ASSERT_RESULT((conn.FetchRows<int32_t, std::string>(
+           Format("SELECT id, v FROM $0", old_table_name))))) {
+    expected[id] = v;
+  }
+  std::map<int, std::string> actual;
+  for (const auto& [id, v] : ASSERT_RESULT((conn.FetchRows<int32_t, std::string>(
+           "SELECT id, v FROM t1")))) {
+    actual[id] = v;
+  }
+  ASSERT_EQ(actual, expected);
+
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+// Tablets that hold more than one prefetch page (yb_fetch_row_limit, default 1024) of rows, so the
+// copy must resume across pages via the backfill spec's next_row_key.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeMultiPageTabletRange) {
+  constexpr int kNumRows = 3000;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT, v TEXT, v2 TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(count, kNumRows);
+  const auto out_of_range = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      Format("SELECT count(*) FROM t1 WHERE id < 1 OR id > $0", kNumRows)));
+  ASSERT_EQ(out_of_range, 0);
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeMultiPageTabletHash) {
+  // Several tablets: a single hash tablet spans the whole hash space, so any resume key falls in
+  // its bounds, which would hide a scan that ignores the tablet's partition key.
+  constexpr int kNumRows = 6000;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT) SPLIT INTO 3 TABLETS"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT) SPLIT INTO 3 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(count, kNumRows);
+  const auto out_of_range = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      Format("SELECT count(*) FROM t1 WHERE id < 1 OR id > $0", kNumRows)));
+  ASSERT_EQ(out_of_range, 0);
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+// backfill_index_rate_rows_per_sec paces the online schema change backfill as it paces an index
+// backfill. Only a lower bound on the elapsed time is asserted; the unthrottled copy takes a
+// fraction of a second.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRateLimited) {
+  // More than one page, in one tablet, so a single copy does all the pacing.
+  constexpr int kNumRows = 2000;
+  constexpr int kRowsPerSec = 500;
+  // The final chunk is not paced, so the floor comes from the chunks before it.
+  constexpr auto kMinDuration = 1500ms;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = kRowsPerSec;
+  auto se = ScopeExit(
+      [] { ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 0; });
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT, v TEXT, v2 TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  const auto start = MonoTime::Now();
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  const auto elapsed = MonoTime::Now() - start;
+  LOG(INFO) << "Throttled backfill of " << kNumRows << " rows at " << kRowsPerSec
+            << " rows/s took " << elapsed;
+  ASSERT_GE(elapsed, MonoDelta(kMinDuration));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(count, kNumRows);
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+// online_schema_change_backfill_rows_per_chunk splits the copy of one tablet into several chunk
+// RPCs, and the master persists the resume key, a raw DocDB key, between them. A key that does not
+// round-trip exactly shows up as missing or duplicated rows, and as a rows_done that differs from
+// the row count.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeMultiChunkTablet) {
+  constexpr int kNumRows = 6000;
+  // Not page-aligned, so a chunk boundary falls mid-page.
+  constexpr int kRowsPerChunk = 700;
+
+  const auto old_rows_per_chunk = FLAGS_online_schema_change_backfill_rows_per_chunk;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) = kRowsPerChunk;
+  auto se = ScopeExit([old_rows_per_chunk] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) =
+        old_rows_per_chunk;
+  });
+
+  auto conn = ASSERT_RESULT(Connect());
+  // Range-sharded and single-tablet, so every chunk of the run resumes the same scan.
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT, v TEXT, v2 TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // Accumulated per chunk, so it catches a chunk counted twice or skipped.
+  const auto rows_done = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT rows_done FROM pg_catalog.yb_online_schema_change ORDER BY job_id DESC LIMIT 1"));
+  ASSERT_EQ(rows_done, kNumRows);
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  const auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1"));
+  ASSERT_EQ(count, kNumRows);
+  const auto out_of_range = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      Format("SELECT count(*) FROM t1 WHERE id < 1 OR id > $0", kNumRows)));
+  ASSERT_EQ(out_of_range, 0);
+  const auto mismatched = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 IS DISTINCT FROM (v || '_x')"));
+  ASSERT_EQ(mismatched, 0);
+}
+
+// A chunk whose response never reached the master is copied again over the same range, and that
+// must not fail: the base-table write is blind, and a unique index entry rewritten with identical
+// bytes passes the duplicate check. The bytes are identical because indexed transform columns
+// must be immutable.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeChunkReplayIsIdempotent) {
+  constexpr int kNumRows = 3000;
+  // Not page-aligned, so the re-copied range is not either.
+  constexpr int kRowsPerChunk = 700;
+  constexpr uint32_t kReplaysPerTablet = 2;
+
+  const auto old_rows_per_chunk = FLAGS_online_schema_change_backfill_rows_per_chunk;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) = kRowsPerChunk;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_online_schema_change_backfill_replay_chunks_per_tablet) =
+      kReplaysPerTablet;
+  auto se = ScopeExit([old_rows_per_chunk] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_online_schema_change_backfill_rows_per_chunk) =
+        old_rows_per_chunk;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_online_schema_change_backfill_replay_chunks_per_tablet) =
+        0;
+  });
+
+  auto conn = ASSERT_RESULT(Connect());
+  // Range-sharded and single-tablet, so every chunk of the run resumes the same scan.
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  // A unique index, whose entries a replayed chunk rewrites.
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT, v TEXT, u TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t2_u_idx ON t2 (u)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_v_idx ON t2 (v)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, 'u_' || src.id::text)::t2; END $$"));
+
+  StringWaiterLogSink dropped_chunks("TEST: dropping the response of a chunk");
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+
+  // Make sure that a chunk was actually replayed.
+  ASSERT_GE(dropped_chunks.GetEventCount(), kReplaysPerTablet);
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2")), kNumRows);
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<int64_t>(
+          "SELECT count(*) FROM t2 WHERE v IS DISTINCT FROM ('v_' || id) "
+          "OR u IS DISTINCT FROM ('u_' || id)")),
+      0);
+
+  // Through the unique index, every row is reached exactly once.
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t2 WHERE u >= 'u_'")), kNumRows);
+  for (int id : {1, kRowsPerChunk, kNumRows / 2, kNumRows}) {
+    ASSERT_EQ(
+        ASSERT_RESULT(conn.FetchRow<int32_t>(Format("SELECT id FROM t2 WHERE u = 'u_$0'", id))),
+        id);
+  }
+  ASSERT_OK(conn.Execute("SET enable_seqscan = on"));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), kNumRows);
+  ASSERT_EQ(
+      ASSERT_RESULT(conn.FetchRow<int64_t>(
+          "SELECT count(*) FROM t1 WHERE u IS DISTINCT FROM ('u_' || id)")),
+      0);
+}
+
 // An abort takes effect between chunks, because a running chunk RPC cannot be interrupted. With
 // small chunks and a throttled copy, the copy must stop short of the full row count.
 TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortObservedMidCopy) {
@@ -965,6 +1709,96 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortObservedMidCopy) {
   ASSERT_OK(conn.Execute("DROP TABLE t2 CASCADE"));
 }
 
+// The backfill pins delete-marker retention on the target and on each of its indexes while it runs,
+// and releases the pins when it finishes. The trigger's blind deletes write tombstones into the
+// indexes too, and a unique index insert reads at the backfill time, which fails with
+// SnapshotTooOld without the pin.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRetentionPinnedDuringBackfill) {
+  constexpr int kNumRows = 2000;
+  // Slow the copy down enough to observe the pin while it is held.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 500;
+  auto se = ScopeExit(
+      [] { ANNOTATE_UNPROTECTED_WRITE(FLAGS_backfill_index_rate_rows_per_sec) = 0; });
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT, v TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT, v TEXT, v2 TEXT, PRIMARY KEY (id ASC))"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX t2_v_uniq ON t2 (v)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_v2_idx ON t2 (v2)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  // CREATE INDEX releases its own retention pins asynchronously; wait for that first.
+  ASSERT_OK(WaitFor(
+      [this] { return TablesRetainingDeleteMarkers(cluster_.get()).empty(); }, 30s,
+      "Wait for CREATE INDEX to release delete-marker retention"));
+
+  // The throttled copy spans several controller passes. A pass must not build a chunk task for
+  // the tablet whose chunk is in flight and then destroy it unrun (a DFATAL in debug builds).
+  StringWaiterLogSink dropped_task("task in a wrong state");
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+
+  // The target and its two indexes.
+  ASSERT_OK(WaitFor(
+      [this] { return TablesRetainingDeleteMarkers(cluster_.get()).size() == 3; }, 30s,
+      "Wait for the online schema change backfill to pin the target and its indexes"));
+
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(dropped_task.GetEventCount(), 0);
+
+  // Kept past the success, in case a chunk an earlier leader sent is still writing, then
+  // released without waiting for the cutover.
+  ASSERT_EQ(TablesRetainingDeleteMarkers(cluster_.get()).size(), 3);
+  auto short_margin = ShortOnlineSchemaChangePinReleaseMargin();
+  ASSERT_OK(WaitFor(
+      [this] { return TablesRetainingDeleteMarkers(cluster_.get()).empty(); }, 30s,
+      "Wait for the online schema change backfill to release its delete-marker retention pins"));
+
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t1")), kNumRows);
+}
+
+// The target's indexes serve reads as soon as the cutover commits, while the target still retains
+// delete markers. These two indexes are built without a backfill, so they have no birth time of
+// their own, and a pinned index with no birth time has its reads retried until the pin is released:
+// the copy's success gives them its read time as their birth time.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeIndexesReadableRightAfterCutover) {
+  constexpr int kNumRows = 100;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT UNIQUE, v2 TEXT)"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_v2_idx ON t2 (v2)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_OK(conn.Execute("SET statement_timeout = '20s'"));
+  for (const auto& [column, value, index] : {
+           std::tuple{"v", "v_7", "t2_v_key"},
+           std::tuple{"v2", "v_7_x", "t2_v2_idx"}}) {
+    const auto query = Format("SELECT id FROM t1 WHERE $0 = '$1'", column, value);
+    auto plan = ASSERT_RESULT(conn.FetchRow<JsonDocument>("EXPLAIN (FORMAT JSON) " + query));
+    ASSERT_EQ(ASSERT_RESULT(plan.Root()[0]["Plan"]["Index Name"].GetString()), index)
+        << ASSERT_RESULT(plan.Root().ToString());
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(query)), 7);
+  }
+  ASSERT_FALSE(TablesRetainingDeleteMarkers(cluster_.get()).empty())
+      << "the pin was gone before the reads, so they did not test the birth time";
+}
+
 // After an abort from "ready", the trigger is gone, the source is untouched, and the pair can be
 // changed again.
 TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortAfterReady) {
@@ -997,6 +1831,43 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeAbortAfterReady) {
   ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
   ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
   ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+}
+
+// A rewrite gives a table a new relfilenode, and the DocDB table id comes from it, so the master
+// must not be sent the OIDs. The source has had its column type changed, and the target has been
+// emptied the way begin's hint for a non-empty target suggests.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeRewrittenTables) {
+  constexpr int kNumRows = 100;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t1 (id INT PRIMARY KEY, v VARCHAR(20))"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'v_' || i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 ALTER COLUMN v TYPE TEXT USING v || ''"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, v2 TEXT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, src.v || '_x')::t2; END $$"));
+  ASSERT_OK(conn.Execute("INSERT INTO t2 VALUES (0, 'stale', 'stale')"));
+  ASSERT_OK(conn.Execute("TRUNCATE t2"));
+  const auto num_rewritten = [&conn] {
+    return conn.FetchRow<int64_t>(
+        "SELECT count(*) FROM pg_class WHERE relname IN ('t1', 't2') AND relfilenode <> oid");
+  };
+  ASSERT_EQ(ASSERT_RESULT(num_rewritten()), 2);
+
+  // Abort names the source to the master too.
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(AbortOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
+
+  ASSERT_OK(conn.Execute("TRUNCATE t2"));
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (0, 'v_0')"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "ready");
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE v2 = v || '_x'")), kNumRows + 1);
 }
 
 // A copy that completes after the abort must not bring the job back.
@@ -1658,6 +2529,39 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeChunkFunctionIsTserverOnl
   status = conn.Execute(kCall);
   ASSERT_NOK(status);
   ASSERT_STR_CONTAINS(status.ToString(), "permission denied for function");
+}
+
+// The copy writes GIN and vector index entries as backfill writes, like the base-table rows; a
+// transactional index write would share a write batch with them, which is not allowed.
+TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeGinAndVectorIndexes) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION vector"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT, e vector(3)) SPLIT INTO 3 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t1 SELECT i, 'v_' || i, format('[%s,%s,%s]', i, i, i)::vector "
+      "FROM generate_series(1, 100) AS i"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT, tags TEXT[], e vector(3))"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_tags ON t2 USING ybgin (tags)"));
+  ASSERT_OK(conn.Execute("CREATE INDEX t2_e ON t2 USING ybhnsw (e vector_l2_ops)"));
+  // The transform may call only built-in functions, so it passes the vector through.
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION t1_to_t2(src t1) RETURNS t2 LANGUAGE plpgsql IMMUTABLE SET search_path "
+      "FROM CURRENT AS $$ BEGIN RETURN ROW(src.id, src.v, ARRAY[src.v], src.e)::t2; END $$"));
+
+  ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
+  ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (101, 'v_101', '[101,101,101]')"));
+  ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+  ASSERT_OK(FinishOnlineSchemaChange(&conn, "t1", "t2"));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t1 WHERE tags = ARRAY[v] AND e IS NOT NULL")), 101);
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(
+      "SELECT id FROM t1 ORDER BY e <-> '[42,42,42]' LIMIT 1")), 42);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>(
+      "SELECT id FROM t1 ORDER BY e <-> '[101,101,101]' LIMIT 1")), 101);
 }
 
 // The cutover rename would leave the archived table in the inheritance hierarchy.
@@ -2454,6 +3358,33 @@ TEST_F(PgMiniOnlineSchemaChangeTest, OnlineSchemaChangeBeginRefusesRowLevelSecur
   ASSERT_OK(conn.Execute("ALTER ROLE osc_owner BYPASSRLS"));
   ASSERT_RESULT(BeginOnlineSchemaChange(&conn, "t1", "t2", "t1_to_t2"));
   ASSERT_OK(WaitForOnlineSchemaChange(&conn, "t1", "t2"));
+}
+
+TEST_F(PgMiniTestSingleNode, BulkUpdateFlushRequestsNoOnlineSchemaChange) {
+  constexpr int kNumRows = 500;
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t1 SELECT i, 'val_' || i FROM generate_series(1, $0) AS i", kNumRows));
+
+  auto explain_json = ASSERT_RESULT(conn.FetchRow<JsonDocument>(
+      "EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) "
+      "UPDATE t1 SET v = 'new_' || v"));
+
+  LOG(INFO) << "EXPLAIN output (no capture trigger): "
+            << ASSERT_RESULT(explain_json.Root().ToString());
+
+  auto flush_requests = ASSERT_RESULT(
+      explain_json.Root()[0]["Storage Flush Requests"].GetDouble());
+  LOG(INFO) << "Storage Flush Requests for bulk UPDATE without capture trigger ("
+            << kNumRows << " rows): " << flush_requests;
+
+  auto write_requests = ASSERT_RESULT(
+      explain_json.Root()[0]["Storage Write Requests"].GetDouble());
+  LOG(INFO) << "Storage Write Requests (no capture trigger): " << write_requests;
 }
 
 class PgMiniTestTracing : public PgMiniTest, public ::testing::WithParamInterface<bool> {
