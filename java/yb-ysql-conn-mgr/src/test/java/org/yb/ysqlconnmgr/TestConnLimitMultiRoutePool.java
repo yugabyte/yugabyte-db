@@ -186,18 +186,21 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
       t.start();
       threads.add(t);
     }
-    TestUtils.waitFor(() -> {
-      try {
-        return getTotalPhysicalConnections("mrp_su_db", "mrp_su_role", 0) == CLIENTS;
-      } catch (Throwable t) {
-        return false;
-      }
-    }, POOL_TIMEOUT_MS);
-    release.countDown();
-    for (Thread t : threads)
-      t.join();
+    try {
+      TestUtils.waitFor(() -> {
+        try {
+          return getTotalPhysicalConnections("mrp_su_db", "mrp_su_role", 0) == CLIENTS;
+        } catch (Throwable t) {
+          return false;
+        }
+      }, POOL_TIMEOUT_MS);
+    } finally {
+      release.countDown();
+      for (Thread t : threads)
+        t.join();
+      closeAll(conns);
+    }
     if (error.get() != null)
       throw error.get();
-    closeAll(conns);
   }
 }

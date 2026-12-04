@@ -981,7 +981,8 @@ static void yb_count_route_usage(od_router_t *router,
 				    route->id.logical_rep))
 			continue;
 		usage->all_active++;
-		if (yb_route_is_superuser(route))
+		/* The flag can flip after the caller read it */
+		if (!is_current && yb_route_is_superuser(route))
 			continue;
 		if (same_db)
 			usage->db_active++;
