@@ -365,7 +365,9 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "yb.support_bundle.application_logs_regex_pattern",
           ScopeType.GLOBAL,
           "Application Logs Regex Pattern",
-          "Regex pattern used to filter application log files when creating support bundles.",
+          "Regex pattern used to filter application log files when creating support bundles."
+              + " Used only when set explicitly; otherwise it is built from the application log"
+              + " file name prefix and rollover pattern.",
           ConfDataType.RawStringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<String> supportBundleApplicationLogsSdfPattern =
@@ -374,7 +376,8 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           ScopeType.GLOBAL,
           "Application Logs SDF Pattern",
           "SimpleDateFormat pattern used to parse dates from application log file names when"
-              + " creating support bundles.",
+              + " creating support bundles. Used only when set explicitly; otherwise it is built"
+              + " from the application log file name prefix and rollover pattern.",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> snapshotCreationMaxAttempts =
