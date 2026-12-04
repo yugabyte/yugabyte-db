@@ -50,7 +50,7 @@ Confirm the title starts with `[BACKPORT <version>]`, and save the title, descri
 **GitHub PR** (`#12345` or a PR URL):
 
 ```
-gh pr view <n> --repo yugabyte/yugabyte-db --json title,body,baseRefName,state,commits,comments
+gh pr view <n> --repo yugabyte/yugabyte-db --json title,body,author,baseRefName,state,commits,comments
 gh pr diff <n> --repo yugabyte/yugabyte-db > /tmp/claude/backport-<n>.diff
 ```
 
@@ -93,7 +93,7 @@ Either way, check that the version in the title matches the target branch (e.g. 
 
    Collect them all, then drop every reference that also appears in the original commit's body (`git log -1 --format=%b <original_sha>`): `/backport-commit` copies that body into the backport verbatim, so its issue number and regression references are not changes the backport author added.
 
-3. **Documented conflict resolutions**: the PR comment headed `## Merge conflicts` (older PRs have that section in the body instead), or the `Merge conflicts:` block in a Phorge summary.
+3. **Documented conflict resolutions**: the PR comment headed `## Merge conflicts` posted by the PR's author, ignoring one by anyone else (older PRs have that section in the body instead), or the `Merge conflicts:` block in a Phorge summary.
 
 ### Step 3: Get the original and any additional changes
 
