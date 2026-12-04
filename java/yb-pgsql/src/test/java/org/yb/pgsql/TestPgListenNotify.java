@@ -302,6 +302,40 @@ public class TestPgListenNotify extends BasePgListenNotifyTest {
   }
 
   /**
+   * Validates that Postgres does not restart when the only listening backend on a node is
+   * killed with SIGKILL. The postmaster cleans up the LISTEN state of the killed backend, and
+   * an error in that cleanup makes the postmaster exit.
+   */
+  @Test
+  public void testNoPostmasterRestartAfterSoloListenerCrash() throws Exception {
+    final String startTimeQuery = "SELECT pg_postmaster_start_time()::text";
+
+    String startTimeBefore;
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      startTimeBefore = getSingleRow(stmt, startTimeQuery).getString(0);
+    }
+
+    // Start the only listener on the node, then crash it.
+    Connection listenerConn = getConnectionBuilder().withTServer(0).connect();
+    try (Statement stmt = listenerConn.createStatement()) {
+      stmt.execute("LISTEN c");
+    }
+    int listenerPid = getPgBackendPid(listenerConn);
+    ProcessUtil.signalProcess(listenerPid, "KILL");
+    LOG.info("Sent SIGKILL to the listener (pid " + listenerPid + ")");
+
+    // Give the postmaster a moment to clean up the crashed backend.
+    Thread.sleep(Timeouts.adjustTimeoutSecForBuildType(2000));
+
+    try (Connection conn = getConnectionBuilder().withTServer(0).connect();
+         Statement stmt = conn.createStatement()) {
+      assertEquals("Postgres restarted after the listener crash",
+          startTimeBefore, getSingleRow(stmt, startTimeQuery).getString(0));
+    }
+  }
+
+  /**
    * Validates that LISTEN/NOTIFY continues to work for a surviving listener after another
    * listening backend on the same node is killed with SIGKILL.
    *
