@@ -5198,6 +5198,9 @@ create_yb_bitmap_scan_plan(PlannerInfo *root,
 	List	   *fallback_colrefs = NIL;
 	List	   *fallback_local_quals = NIL;
 
+	/* Sort clauses into security order; DocDB evaluates them in list order */
+	scan_clauses = order_qual_clauses(root, scan_clauses);
+
 	yb_extract_pushdown_clauses(scan_clauses, NULL, /* index_info */
 								false, /* bitmapindex */ &fallback_local_quals,
 								&fallback_remote_quals, &fallback_colrefs,

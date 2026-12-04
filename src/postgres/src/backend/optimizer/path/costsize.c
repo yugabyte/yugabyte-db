@@ -7613,6 +7613,9 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	Cost		per_next_cost = 0.0;
 	List	   *pushed_down_clauses = NIL;
 	List	   *local_clauses = NIL;
+	List	   *plan_local_quals = NIL;
+	List	   *plan_remote_quals = NIL;
+	List	   *plan_colrefs = NIL;
 	ListCell   *lc;
 	Cardinality	remote_filtered_rows;
 	Cardinality	num_result_pages;
@@ -7667,16 +7670,27 @@ yb_cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	per_next_cost = ((yb_docdb_next_cpu_cycles * cpu_operator_cost) +
 					 per_merge_cost);
 
-	/* Identify pushed down clauses */
+	/*
+	 * Identify pushed down clauses. Split them the same way as
+	 * create_seqscan_plan, which keeps a pushable clause local when it must
+	 * not run before a non-pushable row-level security qual.
+	 */
+	yb_extract_pushdown_clauses(baserel->baserestrictinfo, NULL,
+								false,	/* bitmapindex */
+								&plan_local_quals, &plan_remote_quals,
+								&plan_colrefs, NULL, NULL, reloid, NULL);
 	foreach(lc, baserel->baserestrictinfo)
 	{
 		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
 
-		if (ri->yb_pushable)
+		if (ri->yb_pushable && !list_member_ptr(plan_local_quals, ri->clause))
 			pushed_down_clauses = lappend(pushed_down_clauses, ri);
 		else
 			local_clauses = lappend(local_clauses, ri);
 	}
+	list_free(plan_local_quals);
+	list_free(plan_remote_quals);
+	list_free(plan_colrefs);
 
 	remote_filtered_rows =
 		clamp_row_est(baserel->tuples *
