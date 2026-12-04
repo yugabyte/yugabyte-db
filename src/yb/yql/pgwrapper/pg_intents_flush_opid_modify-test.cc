@@ -23,7 +23,9 @@
 #include "yb/util/test_macros.h"
 
 DECLARE_bool(advance_intents_flushed_op_id_to_match_regular);
+DECLARE_int32(force_idle_intents_db_flush_sec);
 DECLARE_int32(intents_flush_max_delay_ms);
+DECLARE_int32(num_raft_ops_to_force_idle_intents_db_to_flush);
 
 namespace yb::pgwrapper {
 
@@ -123,6 +125,25 @@ TEST_F(PgMiniTestIntentsFlushOpId, LockOnlyApplyDoesNotHoldIntentsFlush) {
 
   auto persistent_state = ASSERT_RESULT(tablet->GetPersistentState(true));
   ASSERT_FALSE(persistent_state.regular.valid()) << persistent_state.regular;
+}
+
+// An intents DB that gets no more writes is flushed after force_idle_intents_db_flush_sec, even
+// with fewer than num_raft_ops_to_force_idle_intents_db_to_flush operations after its last write.
+TEST_F(PgMiniTestIntentsFlushOpId, ForceIdleIntentsFlushByTime) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_num_raft_ops_to_force_idle_intents_db_to_flush) = 1000000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_idle_intents_db_flush_sec) = 1;
+
+  auto conn = ASSERT_RESULT(Connect());
+  auto tablet = ASSERT_RESULT(CreateTableAndGetTablet(conn));
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO test_table VALUES (1, 'a'), (2, 'b')"));
+  ASSERT_OK(conn.CommitTransaction());
+
+  auto* intents_db = tablet->intents_db();
+  ASSERT_OK(WaitFor([intents_db] {
+    return intents_db->GetFlushAbility(rocksdb::IncludeMemTableWithoutEntries::kTrue) ==
+           rocksdb::FlushAbility::kNoNewData;
+  }, 30s, "Idle intents DB flush"));
 }
 
 } // namespace yb::pgwrapper
