@@ -2695,7 +2695,7 @@ TEST_F(LogTest, QuiescentMarkerLeftoverSegments) {
 
 // A lookup of the marker op that started before the marker was written still finds it after the
 // covered segments are deleted.
-TEST_F(LogTest, LookupOpIdRacesQuiescentMarker) {
+TEST_F(LogTest, YB_DEBUG_ONLY_TEST(LookupOpIdRacesQuiescentMarker)) {
   BuildLog();
   auto op_id = MakeOpId(1, 1);
   ASSERT_OK(AppendNoOps(&op_id, 5));

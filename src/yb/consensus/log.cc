@@ -2508,9 +2508,15 @@ std::optional<QuiescentMarkerPB> Log::quiescent_marker() const {
 }
 
 Result<OpId> Log::LookupOpId(int64_t op_index) const {
-  auto marker_op_id = quiescent_marker_op_id();
-  if (!marker_op_id.empty() && op_index == marker_op_id.index) {
-    return marker_op_id;
+  auto marker_op_id_at_index = [this, op_index]() -> std::optional<OpId> {
+    const auto marker_op_id = quiescent_marker_op_id();
+    if (!marker_op_id.empty() && op_index == marker_op_id.index) {
+      return marker_op_id;
+    }
+    return std::nullopt;
+  };
+  if (auto marker_op_id = marker_op_id_at_index()) {
+    return *marker_op_id;
   }
   DEBUG_ONLY_TEST_SYNC_POINT("Log::LookupOpId:AfterMarkerCheck");
   auto result = VERIFY_RESULT(GetLogReader())->LookupOpId(op_index);
@@ -2519,9 +2525,8 @@ Result<OpId> Log::LookupOpId(int64_t op_index) const {
   }
   // The marker could be written and the segments with op_index deleted since the check above.
   // The marker is stored before the log index GC, so it is visible once the GC is.
-  marker_op_id = quiescent_marker_op_id();
-  if (!marker_op_id.empty() && op_index == marker_op_id.index) {
-    return marker_op_id;
+  if (auto marker_op_id = marker_op_id_at_index()) {
+    return *marker_op_id;
   }
   return result;
 }
