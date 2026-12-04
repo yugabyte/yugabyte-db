@@ -1659,12 +1659,8 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     if (!intent_doc_ht.empty()) {
       // Cleanup intent doc hybrid time when we don't need it anymore, packed rows included.
       // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
-      new_value_buffer_.Clear();
-
-      // We are reusing the existing encoded value without decoding/encoding it.
-      control_fields.AppendEncoded(&new_value_buffer_);
-      new_value_buffer_.Append(value_slice);
-      new_value = new_value_buffer_.AsSlice();
+      // Applying a transaction puts the intent doc hybrid time at the start of the value.
+      new_value = Slice(intent_doc_ht.end(), value.end());
     }
     if (IsPackedRow(value_type)) {
       return packed_row_.ProcessPackedRow(
