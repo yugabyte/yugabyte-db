@@ -1178,9 +1178,10 @@ public class DrConfigHelper {
       Long oldSnapshotIntervalSec = drConfig.getPitrSnapshotIntervalSec();
 
       if (!(oldRetentionPeriodSec != null
-          && oldRetentionPeriodSec.equals(formData.pitrParams.retentionPeriodSec)
-          && oldSnapshotIntervalSec != null
-          && oldSnapshotIntervalSec.equals(formData.pitrParams.snapshotIntervalSec))) {
+              && oldRetentionPeriodSec.equals(formData.pitrParams.retentionPeriodSec)
+              && oldSnapshotIntervalSec != null
+              && oldSnapshotIntervalSec.equals(formData.pitrParams.snapshotIntervalSec))
+          || !arePitrConfigsInSync(drConfig, formData.pitrParams)) {
         changeInParams = true;
       }
     }
@@ -1204,6 +1205,24 @@ public class DrConfigHelper {
     if (!changeInParams) {
       throw new PlatformServiceException(BAD_REQUEST, "No changes were made to drConfig");
     }
+  }
+
+  /**
+   * Whether the PITR configs of the DR config are known to have the PITR parameters. They can be
+   * out of sync with the parameters on the DR config when a previous edit failed midway, in which
+   * case applying parameters that are already on the DR config is not a no-op.
+   */
+  private boolean arePitrConfigsInSync(DrConfig drConfig, PitrParams pitrParams) {
+    if (!drConfig.hasActiveXClusterConfig()) {
+      return true;
+    }
+    XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
+    return xClusterConfig.getStatus() != XClusterConfigStatusType.Failed
+        && xClusterConfig.getPitrConfigs().stream()
+            .allMatch(
+                pitrConfig ->
+                    pitrConfig.getRetentionPeriod() == pitrParams.retentionPeriodSec
+                        && pitrConfig.getScheduleInterval() == pitrParams.snapshotIntervalSec);
   }
 
   public void validateBackupRequestParamsForBootstrapping(

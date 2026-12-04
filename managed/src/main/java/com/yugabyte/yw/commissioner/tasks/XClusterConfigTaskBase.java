@@ -52,6 +52,7 @@ import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.common.table.TableInfoUtil;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.handlers.UniverseTableHandler;
+import com.yugabyte.yw.forms.DrConfigCreateForm;
 import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.TableInfoForm.NamespaceInfoResp;
@@ -3539,6 +3540,92 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       task.setUserTaskUUID(getUserTaskUUID());
       subTaskGroup.addSubTask(task);
       getRunnableTask().addSubTaskGroup(subTaskGroup);
+    }
+  }
+
+  /**
+   * Adds the subtasks that make the database on the universe have a PITR config with the parameters
+   * that the xCluster config requires, and that attach it to the xCluster config. It is safe to
+   * call again after a failed attempt: a PITR config that already has the right parameters is
+   * reused, one with other parameters is replaced, and a missing one is created. The ownership
+   * ({@code createdForDr}) of a replaced PITR config is preserved.
+   *
+   * @param pitrParams The PITR parameters to use for a DR config; if null, or the xCluster config
+   *     is not used for DR, the defaults from the runtime config are used
+   */
+  protected void createPitrConfigIfRequired(
+      XClusterConfig xClusterConfig,
+      Universe universe,
+      TableType tableType,
+      String dbName,
+      @Nullable DrConfigCreateForm.PitrParams pitrParams) {
+    long retentionPeriodSeconds;
+    long snapshotIntervalSeconds;
+    if (xClusterConfig.isUsedForDr() && Objects.nonNull(pitrParams)) {
+      retentionPeriodSeconds = pitrParams.retentionPeriodSec;
+      snapshotIntervalSeconds = pitrParams.snapshotIntervalSec;
+    } else {
+      retentionPeriodSeconds =
+          confGetter
+              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultRetentionPeriod)
+              .getSeconds();
+      snapshotIntervalSeconds =
+          confGetter
+              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultSnapshotInterval)
+              .getSeconds();
+    }
+    log.info(
+        "Using retentionPeriodSeconds={} and snapshotIntervalSeconds={} as PITR params",
+        retentionPeriodSeconds,
+        snapshotIntervalSeconds);
+    Optional<PitrConfig> pitrConfigOptional =
+        PitrConfig.maybeGet(universe.getUniverseUUID(), tableType, dbName);
+    if (pitrConfigOptional.isPresent()) {
+      // Only delete and recreate if the PITR config parameters differ from taskParams.
+      if (pitrConfigOptional.get().getRetentionPeriod() != retentionPeriodSeconds
+          || pitrConfigOptional.get().getScheduleInterval() != snapshotIntervalSeconds) {
+        log.info(
+            "Deleting the existing PITR config and creating a new one with the new"
+                + " parameters");
+        // The new PITR config keeps the ownership of the one it replaces: one that was not
+        // created for DR must not be deleted with the DR config. In Future, we will set the PITR
+        // config with old params if it not required by DR.
+        boolean createdForDr = pitrConfigOptional.get().isCreatedForDr();
+        if (!createdForDr) {
+          // Record the ownership so that an attempt after a failure between the following two
+          // subtasks recreates the PITR config with the same ownership.
+          xClusterConfig.markPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
+        }
+        createDeletePitrConfigTask(
+            pitrConfigOptional.get().getUuid(),
+            universe.getUniverseUUID(),
+            false /* ignoreErrors */);
+        createCreatePitrConfigTask(
+            universe,
+            dbName,
+            tableType,
+            retentionPeriodSeconds,
+            snapshotIntervalSeconds,
+            xClusterConfig,
+            createdForDr);
+      } else {
+        // Reusing the existing PITR config.
+        createAddExistingPitrToXClusterConfig(xClusterConfig, pitrConfigOptional.get());
+      }
+    } else {
+      // It is created for DR unless it replaces a PITR config that was not, which a previous
+      // attempt has deleted.
+      boolean createdForDr =
+          !xClusterConfig.isPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
+      log.info("Creating a new PITR config with createdForDr={}", createdForDr);
+      createCreatePitrConfigTask(
+          universe,
+          dbName,
+          tableType,
+          retentionPeriodSeconds,
+          snapshotIntervalSeconds,
+          xClusterConfig,
+          createdForDr);
     }
   }
 

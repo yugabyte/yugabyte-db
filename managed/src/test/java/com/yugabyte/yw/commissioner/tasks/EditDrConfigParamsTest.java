@@ -1,0 +1,324 @@
+// Copyright (c) YugabyteDB, Inc.
+
+package com.yugabyte.yw.commissioner.tasks;
+
+import static com.yugabyte.yw.common.ModelFactory.createUniverse;
+import static com.yugabyte.yw.common.ModelFactory.testCustomer;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
+import static com.yugabyte.yw.models.TaskInfo.State.Success;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.google.protobuf.ByteString;
+import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.forms.CreatePitrConfigParams;
+import com.yugabyte.yw.forms.DrConfigCreateForm.PitrParams;
+import com.yugabyte.yw.forms.DrConfigTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.XClusterConfigCreateFormData.BootstrapParams.BootstrapBackupParams;
+import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.CustomerTask.TargetType;
+import com.yugabyte.yw.models.DrConfig;
+import com.yugabyte.yw.models.PitrConfig;
+import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.XClusterConfig;
+import com.yugabyte.yw.models.XClusterConfig.XClusterConfigStatusType;
+import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.TaskType;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.mockito.junit.MockitoJUnitRunner;
+import org.yb.CommonTypes.TableType;
+import org.yb.CommonTypes.YQLDatabase;
+import org.yb.client.CreateSnapshotScheduleResponse;
+import org.yb.client.ListNamespacesResponse;
+import org.yb.client.ListSnapshotSchedulesResponse;
+import org.yb.client.ListSnapshotsResponse;
+import org.yb.client.SnapshotInfo;
+import org.yb.client.SnapshotScheduleInfo;
+import org.yb.client.YBClientApi;
+import org.yb.master.CatalogEntityInfo;
+import org.yb.master.MasterTypes;
+import play.libs.Json;
+
+@RunWith(MockitoJUnitRunner.class)
+public class EditDrConfigParamsTest extends CommissionerBaseTest {
+
+  private static final String DB_NAME = "db1";
+  private static final long OLD_RETENTION_SEC = 3600L;
+  private static final long OLD_INTERVAL_SEC = 600L;
+  private static final long NEW_RETENTION_SEC = 7200L;
+  private static final long NEW_INTERVAL_SEC = 1200L;
+
+  private Universe sourceUniverse;
+  private Universe targetUniverse;
+  private Users defaultUser;
+  private DrConfig drConfig;
+  private XClusterConfig xClusterConfig;
+  // Makes the next create snapshot schedule rpc fail; it resets itself once it has failed one.
+  private final AtomicBoolean failNextPitrCreation = new AtomicBoolean(false);
+
+  @Before
+  public void setUp() throws Exception {
+    defaultCustomer = testCustomer("EditDrConfigParamsTest-customer");
+    defaultUser = ModelFactory.testUser(defaultCustomer);
+
+    JsonNode storageFormData =
+        Json.parse(
+            "{\"name\": \"Test\", \"configName\": \"Test\", \"type\": "
+                + "\"STORAGE\", \"data\": {\"foo\": \"bar\"}}");
+    UUID storageConfigUUID =
+        CustomerConfig.createWithFormData(defaultCustomer.getUuid(), storageFormData)
+            .getConfigUUID();
+
+    sourceUniverse = createUniverse("source-universe", UUID.randomUUID());
+    addNodeDetails(sourceUniverse, "1.1.1.1");
+    targetUniverse = createUniverse("target-universe", UUID.randomUUID());
+    addNodeDetails(targetUniverse, "2.2.2.2");
+
+    String namespaceId = UUID.randomUUID().toString().replace("-", "");
+    BootstrapBackupParams backupParams = new BootstrapBackupParams();
+    backupParams.storageConfigUUID = storageConfigUUID;
+    drConfig =
+        DrConfig.create(
+            "edit-params-test-dr",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            backupParams,
+            getPitrParams(OLD_RETENTION_SEC, OLD_INTERVAL_SEC),
+            Set.of(namespaceId),
+            false /* isAutomaticDdlMode */);
+    xClusterConfig = drConfig.getActiveXClusterConfig();
+    xClusterConfig.updateStatus(XClusterConfigStatusType.Running);
+
+    YBClientApi mockClient = mock(YBClientApi.class);
+    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+    when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
+
+    ListNamespacesResponse listNamespacesResponse = mock(ListNamespacesResponse.class);
+    when(listNamespacesResponse.getNamespacesList())
+        .thenReturn(
+            List.of(
+                MasterTypes.NamespaceIdentifierPB.newBuilder()
+                    .setDatabaseType(YQLDatabase.YQL_DATABASE_PGSQL)
+                    .setId(ByteString.copyFromUtf8(namespaceId))
+                    .setName(DB_NAME)
+                    .build()));
+    when(mockClient.getNamespacesList()).thenReturn(listNamespacesResponse);
+
+    // A snapshot schedule is created with a new uuid, and it has a complete snapshot right away.
+    SnapshotInfo snapshotInfo =
+        new SnapshotInfo(
+            UUID.randomUUID(), 0L, 0L, CatalogEntityInfo.SysSnapshotEntryPB.State.COMPLETE);
+    lenient()
+        .when(
+            mockClient.createSnapshotSchedule(
+                any(), anyString(), anyString(), anyLong(), anyLong()))
+        .thenAnswer(
+            invocation -> {
+              CreateSnapshotScheduleResponse response = mock(CreateSnapshotScheduleResponse.class);
+              lenient().when(response.hasError()).thenReturn(failNextPitrCreation.getAndSet(false));
+              lenient().when(response.getSnapshotScheduleUUID()).thenReturn(UUID.randomUUID());
+              return response;
+            });
+    lenient()
+        .when(mockClient.listSnapshotSchedules(any()))
+        .thenAnswer(
+            invocation -> {
+              UUID scheduleUuid = invocation.getArgument(0);
+              ListSnapshotSchedulesResponse response = mock(ListSnapshotSchedulesResponse.class);
+              lenient()
+                  .when(response.getSnapshotScheduleInfoList())
+                  .thenReturn(
+                      scheduleUuid == null
+                          ? List.of()
+                          : List.of(
+                              new SnapshotScheduleInfo(
+                                  scheduleUuid,
+                                  0L,
+                                  0L,
+                                  List.of(snapshotInfo),
+                                  null,
+                                  null,
+                                  YQLDatabase.YQL_DATABASE_PGSQL)));
+              return response;
+            });
+    ListSnapshotsResponse listSnapshotsResponse = mock(ListSnapshotsResponse.class);
+    lenient().when(listSnapshotsResponse.getSnapshotInfoList()).thenReturn(List.of(snapshotInfo));
+    lenient().when(mockClient.listSnapshots(any(), anyBoolean())).thenReturn(listSnapshotsResponse);
+  }
+
+  private void addNodeDetails(Universe universe, String privateIp) {
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    NodeDetails node = new NodeDetails();
+    node.nodeName = universe.getName() + "-node";
+    node.isMaster = true;
+    node.isTserver = true;
+    node.state = NodeState.Live;
+    node.cloudInfo = new CloudSpecificInfo();
+    node.cloudInfo.private_ip = privateIp;
+    node.placementUuid = details.getPrimaryCluster().uuid;
+    details.nodeDetailsSet.add(node);
+    universe.setUniverseDetails(details);
+    universe.update();
+  }
+
+  private static PitrParams getPitrParams(long retentionPeriodSec, long snapshotIntervalSec) {
+    PitrParams pitrParams = new PitrParams();
+    pitrParams.retentionPeriodSec = retentionPeriodSec;
+    pitrParams.snapshotIntervalSec = snapshotIntervalSec;
+    return pitrParams;
+  }
+
+  /** Creates a PITR config with the old parameters and attaches it to the xCluster config. */
+  private PitrConfig addPitrConfig(Universe universe, boolean createdForDr) {
+    CreatePitrConfigParams params = new CreatePitrConfigParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.customerUUID = defaultCustomer.getUuid();
+    params.keyspaceName = DB_NAME;
+    params.tableType = TableType.PGSQL_TABLE_TYPE;
+    params.retentionPeriodInSeconds = OLD_RETENTION_SEC;
+    params.intervalInSeconds = OLD_INTERVAL_SEC;
+    params.createdForDr = createdForDr;
+    PitrConfig pitrConfig = PitrConfig.create(UUID.randomUUID(), params);
+    xClusterConfig.addPitrConfig(pitrConfig);
+    return pitrConfig;
+  }
+
+  private TaskInfo editPitrParams() {
+    DrConfigTaskParams taskParams =
+        new DrConfigTaskParams(
+            DrConfig.getOrBadRequest(drConfig.getUuid()),
+            null /* bootstrapParams */,
+            getPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC),
+            null /* webhookUrls */);
+    try {
+      UUID taskUUID = commissioner.submit(TaskType.EditDrConfigParams, taskParams);
+      TestUtils.setFakeHttpContext(defaultUser);
+      CustomerTask.create(
+          defaultCustomer,
+          sourceUniverse.getUniverseUUID(),
+          taskUUID,
+          TargetType.DrConfig,
+          CustomerTask.TaskType.Edit,
+          drConfig.getName());
+      return waitForTask(taskUUID);
+    } catch (InterruptedException e) {
+      assertNull(e.getMessage());
+    }
+    return null;
+  }
+
+  private Map<UUID, PitrConfig> getPitrConfigByUniverseUuid() {
+    return XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).getPitrConfigs().stream()
+        .collect(
+            Collectors.toMap(
+                pitrConfig -> pitrConfig.getUniverse().getUniverseUUID(),
+                pitrConfig -> pitrConfig));
+  }
+
+  private void assertPitrConfig(PitrConfig pitrConfig, boolean createdForDr) {
+    assertNotNull(pitrConfig);
+    assertEquals(NEW_RETENTION_SEC, pitrConfig.getRetentionPeriod());
+    assertEquals(NEW_INTERVAL_SEC, pitrConfig.getScheduleInterval());
+    assertEquals(createdForDr, pitrConfig.isCreatedForDr());
+  }
+
+  private void assertDrConfigPitrParams(long retentionPeriodSec, long snapshotIntervalSec) {
+    DrConfig found = DrConfig.getOrBadRequest(drConfig.getUuid());
+    assertEquals(Long.valueOf(retentionPeriodSec), found.getPitrRetentionPeriodSec());
+    assertEquals(Long.valueOf(snapshotIntervalSec), found.getPitrSnapshotIntervalSec());
+  }
+
+  // A PITR config that the user had before DR and that DR reused must not become owned by DR when
+  // it is recreated with the new parameters; otherwise it would be deleted with the DR config.
+  @Test
+  public void testEditPitrParamsKeepsOwnership() {
+    PitrConfig oldSourcePitr = addPitrConfig(sourceUniverse, true /* createdForDr */);
+    PitrConfig oldTargetPitr = addPitrConfig(targetUniverse, false /* createdForDr */);
+
+    TaskInfo taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    assertFalse(PitrConfig.maybeGet(oldSourcePitr.getUuid()).isPresent());
+    assertFalse(PitrConfig.maybeGet(oldTargetPitr.getUuid()).isPresent());
+    Map<UUID, PitrConfig> pitrConfigs = getPitrConfigByUniverseUuid();
+    assertEquals(2, pitrConfigs.size());
+    assertPitrConfig(pitrConfigs.get(sourceUniverse.getUniverseUUID()), true /* createdForDr */);
+    assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), false /* createdForDr */);
+    assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
+    assertEquals(
+        XClusterConfigStatusType.Running,
+        XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).getStatus());
+  }
+
+  // When the edit fails after deleting a PITR config and before recreating it, running the edit
+  // again must recreate it, with its ownership, although it is not there to be found anymore.
+  @Test
+  public void testEditPitrParamsAgainAfterFailureRecreatesDeletedPitr() {
+    addPitrConfig(sourceUniverse, true /* createdForDr */);
+    addPitrConfig(targetUniverse, false /* createdForDr */);
+
+    failNextPitrCreation.set(true);
+    TaskInfo taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Failure, taskInfo.getTaskState());
+    // One PITR config is deleted and not recreated, and the other one is not updated yet.
+    assertEquals(1, getPitrConfigByUniverseUuid().size());
+    // The DR config must not claim the parameters that were not applied, which also keeps the
+    // same edit from being rejected as a no-op.
+    assertDrConfigPitrParams(OLD_RETENTION_SEC, OLD_INTERVAL_SEC);
+    assertEquals(
+        XClusterConfigStatusType.Failed,
+        XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).getStatus());
+
+    taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+    Map<UUID, PitrConfig> pitrConfigs = getPitrConfigByUniverseUuid();
+    assertEquals(2, pitrConfigs.size());
+    assertPitrConfig(pitrConfigs.get(sourceUniverse.getUniverseUUID()), true /* createdForDr */);
+    assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), false /* createdForDr */);
+    assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
+  }
+
+  // A DR config that has lost a PITR config is repaired by editing its PITR parameters.
+  @Test
+  public void testEditPitrParamsCreatesMissingPitr() {
+    addPitrConfig(sourceUniverse, true /* createdForDr */);
+
+    TaskInfo taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+    Map<UUID, PitrConfig> pitrConfigs = getPitrConfigByUniverseUuid();
+    assertEquals(2, pitrConfigs.size());
+    assertPitrConfig(pitrConfigs.get(sourceUniverse.getUniverseUUID()), true /* createdForDr */);
+    assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), true /* createdForDr */);
+    assertTrue(taskInfo.getSubTasks().stream().allMatch(ti -> ti.getTaskState() == Success));
+  }
+}

@@ -61,7 +61,6 @@ import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.yb.CommonTypes;
-import org.yb.CommonTypes.TableType;
 import org.yb.client.IsXClusterBootstrapRequiredResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.MasterDdlOuterClass;
@@ -1244,79 +1243,6 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
           cert ->
               createTransferXClusterCertsCopyTasks(
                   sourceUniverse.getNodes(), replicationGroupName, cert, sourceUniverse));
-    }
-  }
-
-  protected void createPitrConfigIfRequired(
-      XClusterConfig xClusterConfig,
-      Universe universe,
-      TableType tableType,
-      String dbName,
-      @Nullable DrConfigCreateForm.PitrParams pitrParams) {
-    long retentionPeriodSeconds;
-    long snapshotIntervalSeconds;
-    if (xClusterConfig.isUsedForDr() && Objects.nonNull(pitrParams)) {
-      retentionPeriodSeconds = pitrParams.retentionPeriodSec;
-      snapshotIntervalSeconds = pitrParams.snapshotIntervalSec;
-    } else {
-      retentionPeriodSeconds =
-          confGetter
-              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultRetentionPeriod)
-              .getSeconds();
-      snapshotIntervalSeconds =
-          confGetter
-              .getConfForScope(universe, UniverseConfKeys.txnXClusterPitrDefaultSnapshotInterval)
-              .getSeconds();
-    }
-    log.info(
-        "Using retentionPeriodSeconds={} and snapshotIntervalSeconds={} as PITR params",
-        retentionPeriodSeconds,
-        snapshotIntervalSeconds);
-    Optional<PitrConfig> pitrConfigOptional =
-        PitrConfig.maybeGet(universe.getUniverseUUID(), tableType, dbName);
-    if (pitrConfigOptional.isPresent()) {
-      // Only delete and recreate if the PITR config parameters differ from taskParams.
-      if (pitrConfigOptional.get().getRetentionPeriod() != retentionPeriodSeconds
-          || pitrConfigOptional.get().getScheduleInterval() != snapshotIntervalSeconds) {
-        log.info(
-            "Deleting the existing PITR config and creating a new one with the new"
-                + " parameters");
-        // Record the ownership so that an attempt after a failure between the following two
-        // subtasks recreates the PITR config with the same ownership.
-        xClusterConfig.markPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
-        createDeletePitrConfigTask(
-            pitrConfigOptional.get().getUuid(),
-            universe.getUniverseUUID(),
-            false /* ignoreErrors */);
-        // We mark this PITR config as not created during DR as it existed before DR with
-        // different params.
-        // In Future, we will set the PITR config with old params if it not required by DR.
-        createCreatePitrConfigTask(
-            universe,
-            dbName,
-            tableType,
-            retentionPeriodSeconds,
-            snapshotIntervalSeconds,
-            xClusterConfig,
-            false /* createdForDr */);
-      } else {
-        // Reusing the existing PITR config.
-        createAddExistingPitrToXClusterConfig(xClusterConfig, pitrConfigOptional.get());
-      }
-    } else {
-      // It is created for DR unless it replaces a PITR config that was not, which a previous
-      // attempt has deleted.
-      boolean createdForDr =
-          !xClusterConfig.isPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
-      log.info("Creating a new PITR config with createdForDr={}", createdForDr);
-      createCreatePitrConfigTask(
-          universe,
-          dbName,
-          tableType,
-          retentionPeriodSeconds,
-          snapshotIntervalSeconds,
-          xClusterConfig,
-          createdForDr);
     }
   }
 }
