@@ -5023,6 +5023,16 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_parallel_setup_cost_per_relation', type => 'real', context => 'PGC_USERSET', group => 'QUERY_TUNING_COST',
+  short_desc => 'Sets the planner\'s estimate of the cost of the catalog data that parallel workers load for each table and index scanned below a Gather.',
+  long_desc => 'The cost is charged on top of parallel_setup_cost. Where a new backend preloads its catalog caches, the planner charges for the preload instead and scales that charge by this value over its default. Setting this to 0 removes both charges.',
+  flags => 'GUC_EXPLAIN',
+  variable => 'yb_parallel_setup_cost_per_relation',
+  boot_val => 'YB_DEFAULT_PARALLEL_SETUP_COST_PER_RELATION',
+  min => '0',
+  max => 'DBL_MAX',
+},
+
 # Count window only: an unbounded count would retain every password forever.
 { name => 'yb_password_reuse_history', type => 'int', context => 'PGC_SUSET', group => 'CONN_AUTH_AUTH',
   short_desc => 'Number of most recent passwords per role that may not be reused.',
