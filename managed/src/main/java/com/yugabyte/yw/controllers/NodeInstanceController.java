@@ -63,6 +63,7 @@ import io.swagger.annotations.ApiImplicitParams;
 import io.swagger.annotations.ApiOperation;
 import io.swagger.annotations.Authorization;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -340,6 +341,19 @@ public class NodeInstanceController extends AuthenticatedController {
     return PlatformResults.withData(regionList);
   }
 
+  // A request with a node agent token may only add or validate the agent's own node.
+  private void checkNodeAgentOwnsNodeIps(UUID customerUuid, List<String> nodeIps) {
+    Optional<ClientType> clientTypeOp = maybeGetJWTClientType();
+    if (clientTypeOp.isEmpty() || clientTypeOp.get() != ClientType.NODE_AGENT) {
+      return;
+    }
+    NodeAgent nodeAgent = NodeAgent.getOrBadRequest(customerUuid, getJWTClientUuid());
+    if (nodeIps.stream().anyMatch(ip -> !Objects.equals(ip, nodeAgent.getIp()))) {
+      log.warn("Node agent {} sent a node IP other than its own", nodeAgent.getUuid());
+      throw new PlatformServiceException(FORBIDDEN, "Forbidden");
+    }
+  }
+
   /**
    * Validates the node instance.
    *
@@ -368,6 +382,7 @@ public class NodeInstanceController extends AuthenticatedController {
     NodeInstanceData nodeData = parseJsonAndValidate(request, NodeInstanceData.class);
     Customer.getOrBadRequest(customerUuid);
     AvailabilityZone az = AvailabilityZone.getOrBadRequest(zoneUuid);
+    checkNodeAgentOwnsNodeIps(customerUuid, Collections.singletonList(nodeData.ip));
     return PlatformResults.withData(
         nodeConfigValidator.validateNodeConfigs(az.getProvider(), nodeData, true));
   }
@@ -404,6 +419,8 @@ public class NodeInstanceController extends AuthenticatedController {
     NodeInstanceFormData nodeInstanceFormData =
         parseJsonAndValidate(request, NodeInstanceFormData.class);
     List<NodeInstanceData> nodeDataList = nodeInstanceFormData.nodes;
+    checkNodeAgentOwnsNodeIps(
+        customerUuid, nodeDataList.stream().map(n -> n.ip).collect(Collectors.toList()));
     Optional<ClientType> clientTypeOp = maybeGetJWTClientType();
     List<String> createdNodeUuids = new ArrayList<>(nodeDataList.size());
     Provider provider = az.getProvider();

@@ -1156,6 +1156,15 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "Path to the tmp directory to be used by YBA",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> nodeAgentRestrictJwtRoutes =
+      new ConfKeyInfo<>(
+          "yb.node_agent.restrict_jwt_routes",
+          ScopeType.GLOBAL,
+          "Restrict Node Agent Token Routes",
+          "Allow requests authenticated with a node agent token only on the endpoints the node"
+              + " agent calls, for its own customer, node agent and node IP",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> nodeAgentTokenLifetime =
       new ConfKeyInfo<>(
           "yb.node_agent.client.token_lifetime",
