@@ -739,11 +739,11 @@ export const getPlacementRegions = (
         return existing ? existing.rank !== az.preffered : az.preffered > AZ_NOT_PREFERRED;
       });
 
-  // An AZ with no stored values must not change the preferred set: it is excluded when
-  // any surviving AZ in the cluster is excluded, otherwise (nothing preferred) it stays affinitized.
-  const newAzAffinity = !excludedAzOutsideEdit && !values(azsWithNodes)
-    .flat()
-    .some((az) => existingAzs?.get(az.uuid)?.leader_affinity === false);
+  // An AZ with no stored values must not change the preferred set. Once the stored placement
+  // excludes any AZ, the affinitized ones are the preferred set, so the new AZ is excluded too;
+  // this includes an excluded AZ removed in this edit, whose removal must not promote the rest.
+  const newAzAffinity =
+    !excludedAzOutsideEdit && ![...(existingAzs?.values() ?? [])].some((az) => !az.leader_affinity);
 
   let flatIndex = 0;
   const regionList: PlacementRegion[] = keys(azsWithNodes).map((regionuuid) => {
