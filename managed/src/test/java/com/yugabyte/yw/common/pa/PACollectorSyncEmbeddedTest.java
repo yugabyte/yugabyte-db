@@ -209,7 +209,57 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
         nullValue());
   }
 
+  @Test
+  public void testTurningAdvancedMetricsOffRemovesTheOffRegistrations() throws Exception {
+    Universe universe = ModelFactory.createUniverse("plain", customer.getId());
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    enableAdvancedMetrics();
+    embeddedPa.takeRequest(30, TimeUnit.SECONDS);
+    embeddedPa.takeRequest(30, TimeUnit.SECONDS);
+    awaitCollector(universe);
+
+    String off =
+        "{\"info\": {\"universe_uuid\": \""
+            + universe.getUniverseUUID()
+            + "\"}, \"spec\": {\"customer_uuid\": \""
+            + customer.getUuid()
+            + "\", \"collection_mode\": \"LOCAL\","
+            + " \"advanced_metrics_collection_enabled\": false}}";
+    embeddedPa.enqueue(
+        new MockResponse()
+            .setHeader("Content-Type", "application/json")
+            .setBody("{\"entities\": [" + off + "], \"has_next\": false}"));
+    embeddedPa.enqueue(
+        new MockResponse().setHeader("Content-Type", "application/json").setBody(off));
+    embeddedPa.enqueue(new MockResponse().setBody("{}"));
+    setAdvancedMetrics(false);
+
+    assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS).getMethod(), equalTo("GET"));
+    assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS).getMethod(), equalTo("GET"));
+    RecordedRequest delete = embeddedPa.takeRequest(30, TimeUnit.SECONDS);
+    assertThat(delete.getMethod(), equalTo("DELETE"));
+    assertThat(delete.getPath(), containsString("/universes/" + universe.getUniverseUUID()));
+    long deadline = System.currentTimeMillis() + 30_000;
+    while (Universe.getOrBadRequest(universe.getUniverseUUID())
+                .getUniverseDetails()
+                .getPaCollectorUuid()
+            != null
+        && System.currentTimeMillis() < deadline) {
+      Thread.sleep(100);
+    }
+    assertThat(
+        Universe.getOrBadRequest(universe.getUniverseUUID())
+            .getUniverseDetails()
+            .getPaCollectorUuid(),
+        nullValue());
+  }
+
   private void enableAdvancedMetrics() {
+    setAdvancedMetrics(true);
+  }
+
+  private void setAdvancedMetrics(boolean enabled) {
     // Set the way the API sets it, so the flag's listener runs.
     app.injector()
         .instanceOf(RuntimeConfService.class)
@@ -217,7 +267,7 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
             customer.getUuid(),
             ScopedRuntimeConfig.GLOBAL_SCOPE_UUID,
             GlobalConfKeys.paAdvancedMetricsEnabled.getKey(),
-            "true",
+            String.valueOf(enabled),
             true);
   }
 
