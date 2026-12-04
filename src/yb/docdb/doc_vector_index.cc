@@ -159,6 +159,10 @@ vector_index::HNSWOptions ConvertToHnswOptions(
   };
 }
 
+Result<HybridTime> PayloadWriteTime(Slice payload) {
+  return VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(payload)).write_time.hybrid_time();
+}
+
 template<vector_index::IndexableVectorType Vector,
          vector_index::ValidDistanceResultType DistanceResult>
 Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> HnswTraits(
@@ -533,6 +537,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
             OpId(), HybridTime::kInvalid,
             HistoryCutoff { .cotables_cutoff_ht = {}, .primary_cutoff_ht = history_cutoff });
       },
+      .payload_write_time = StoresPayload() ? &PayloadWriteTime : nullptr,
       .file_extension = GetVectorIndexChunkFileExtension(options_),
       .metric_entity = metric_entity_,
       .block_cache_capacity = block_cache_ ? block_cache_->capacity() : 0,

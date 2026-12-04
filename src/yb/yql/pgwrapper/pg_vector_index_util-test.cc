@@ -1494,8 +1494,11 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadFastPathDelete) {
 
 // A restore to a time uses a later snapshot, whose vector index keeps the vectors replaced after
 // that time, while the regular DB is rolled back. The tablet keeps checking rows after a restart.
+// The restore marks the chunks with its time, so a compaction removes the vectors written after it.
 TEST_F(PgVectorIndexUtilTest, StoredPayloadRestoreToTime) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // So the chunks keep the marks until the compaction below.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
 
   client::SnapshotTestUtil snapshot_util;
   snapshot_util.SetProxy(&client_->proxy_cache());
@@ -1521,6 +1524,22 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadRestoreToTime) {
   // The query waits for the tablet leader, which HasVectorDeletion requires.
   ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
   ASSERT_TRUE(ASSERT_RESULT(HasVectorDeletion()));
+
+  for (const auto& index : ListVectorIndexes(cluster_.get())) {
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_EQ(HybridTime(chunk.restore_hybrid_time()), restore_at) << chunk.ShortDebugString();
+      }
+    }
+    // The vectors of the rows and the vector of the update.
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows + 1);
+    ASSERT_OK(index->Compact());
+    ASSERT_OK(index->WaitForCompaction());
+    ASSERT_EQ(ASSERT_RESULT(index->TotalEntries()), kNumRows);
+  }
+  ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
 }
 
 // A committed transaction is visible through its intents until it is applied, while the index

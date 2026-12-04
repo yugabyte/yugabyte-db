@@ -184,11 +184,12 @@ class VectorLSMDeletionsLookup {
     chunks_.reserve(num_chunks);
   }
 
-  // Adds the deletions of chunk, when it has any.
-  void Add(VectorDeletionsReaderPtr chunk);
+  // Adds the deletions of chunk, when it has any. Ignores those above restore, the restore time of
+  // the chunk, see VectorLSMChunkPB::restore_hybrid_time.
+  void Add(VectorDeletionsReaderPtr chunk, HybridTime restore = HybridTime::kInvalid);
 
   // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted. A vector is
-  // deleted only once, so at most one chunk has its deletion.
+  // deleted only once, so at most one chunk has its deletion that is not ignored.
   Result<HybridTime> Find(const VectorId& vector_id);
 
  private:
@@ -196,6 +197,7 @@ class VectorLSMDeletionsLookup {
     VectorDeletionsReaderPtr reader;
     // Declared after reader, so destroyed before it.
     VectorDeletionsLookupPtr lookup;
+    HybridTime restore;
   };
 
   std::vector<Chunk> chunks_;
