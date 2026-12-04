@@ -1594,6 +1594,16 @@ TEST_F(CDCSDKConsistentStreamTest, TestGetChangesDoesNotSpinAndMakesProgressOnPe
   }
   // Only the first row: the held write committed after the response's safe time was computed.
   ASSERT_EQ(record_count[1], 1);
+
+  // The held write comes in the next GetChanges call.
+  change_resp = ASSERT_RESULT(GetChangesFromCDC(
+      stream_id, tablets, &change_resp.cdc_sdk_checkpoint(), 0, change_resp.safe_hybrid_time(),
+      change_resp.wal_segment_index()));
+  std::fill(std::begin(record_count), std::end(record_count), 0);
+  for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+    UpdateRecordCount(record, record_count);
+  }
+  ASSERT_EQ(record_count[1], 1);
 }
 
 }  // namespace cdc
