@@ -3267,6 +3267,51 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   @Test
+  public void testReplicaIdentityChangeWithPublishViaPartitionRoot() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE parent (id int, x int, y int, PRIMARY KEY (id)) "
+          + "PARTITION BY RANGE (id)");
+      stmt.execute("CREATE TABLE leaf (y int, x int, id int, PRIMARY KEY (id))");
+      stmt.execute("ALTER TABLE parent ATTACH PARTITION leaf FOR VALUES FROM (0) TO (100)");
+      stmt.execute("ALTER TABLE parent REPLICA IDENTITY CHANGE");
+      stmt.execute("ALTER TABLE leaf REPLICA IDENTITY CHANGE");
+      stmt.execute(
+          "CREATE PUBLICATION pub FOR ALL TABLES WITH (publish_via_partition_root = true)");
+    }
+
+    String slotName = "testReplicaIdentityChangeWithPublishViaPartitionRoot";
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, slotName, YB_OUTPUT_PLUGIN_NAME);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO parent VALUES (1, 10, 20)");
+      stmt.execute("UPDATE parent SET x = 11 WHERE id = 1");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName(slotName)
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("proto_version", 1)
+                                     .withSlotOption("publication_names", "pub")
+                                     .start();
+
+    // BEGIN, RELATION parent, RELATION leaf, INSERT, COMMIT, BEGIN, UPDATE, COMMIT.
+    List<PgOutputMessage> result = receiveMessage(stream, 8);
+
+    PgOutputMessage expectedUpdate = PgOutputUpdateMessage.CreateForComparison(null,
+        new PgOutputMessageTuple((short) 3,
+            Arrays.asList(new PgOutputMessageTupleColumnValue("1"),
+                new PgOutputMessageTupleColumnValue("11"),
+                new PgOutputMessageTupleColumnToasted())));
+    assertEquals(expectedUpdate, result.get(6));
+
+    stream.close();
+    conn.close();
+  }
+
+  @Test
   public void testWithTestDecodingPlugin() throws Exception {
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("DROP TABLE IF EXISTS t1");
