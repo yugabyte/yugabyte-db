@@ -752,25 +752,37 @@ public class StartNodeInUniverseTest extends CommissionerBaseTest {
   }
 
   // Only a task that froze the universe can be retried, so the retry is already past the
-  // precheck stage.
+  // precheck stage and skips the check.
   @Test
-  public void testStartNodeSkipsCheckNodeCommandExecutionOnRetry() {
-    setMasters(defaultUniverse, "host-n2");
-    NodeTaskParams taskParams1 = new NodeTaskParams();
-    taskParams1.setUniverseUUID(defaultUniverse.getUniverseUUID());
-    TaskInfo taskInfo1 = submitTask(taskParams1, "host-n1");
-    assertEquals(TaskInfo.State.Success, taskInfo1.getTaskState());
-
+  public void testStartNodeRetrySkipsCheckNodeCommandExecution() throws Exception {
     factory
         .forUniverse(defaultUniverse)
         .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "true");
+    mockNodeCommandExecutionCheck(true /* reachable */);
+    // Fail the first Start after the freeze.
+    when(mockClient.waitForServer(any(), anyLong())).thenReturn(false);
+    setMasters(defaultUniverse, "host-n2");
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertTrue(hasCheckNodeCommandExecution(taskInfo));
+    Universe universe = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    assertEquals(taskInfo.getUuid(), universe.getUniverseDetails().updatingTaskUUID);
+
     mockNodeCommandExecutionCheck(false /* reachable */);
-    NodeTaskParams taskParams2 = new NodeTaskParams();
-    taskParams2.setUniverseUUID(defaultUniverse.getUniverseUUID());
-    taskParams2.setPreviousTaskUUID(taskInfo1.getUuid());
-    taskParams2.setRunOnlyPrechecks(true);
-    TaskInfo taskInfo2 = submitTask(taskParams2, "host-n1");
-    assertEquals(TaskInfo.State.Success, taskInfo2.getTaskState());
-    assertFalse(hasCheckNodeCommandExecution(taskInfo2));
+    when(mockClient.waitForServer(any(), anyLong())).thenReturn(true);
+    CustomerTask.create(
+        defaultCustomer,
+        universe.getUniverseUUID(),
+        taskInfo.getUuid(),
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Start,
+        "host-n1");
+    CustomerTask retryTask =
+        customerTaskManager.retryCustomerTask(defaultCustomer.getUuid(), taskInfo.getUuid());
+    TaskInfo retryTaskInfo = waitForTask(retryTask.getTaskUUID());
+    assertEquals(TaskInfo.State.Success, retryTaskInfo.getTaskState());
+    assertFalse(hasCheckNodeCommandExecution(retryTaskInfo));
   }
 }
