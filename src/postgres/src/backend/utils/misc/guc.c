@@ -4866,6 +4866,19 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_notifications_poller_ack_interval_ms", PGC_SIGHUP, DEVELOPER_OPTIONS,
+			gettext_noop("Minimum time in milliseconds between the notifications"
+						 " poller's acks of its replication slot."),
+			gettext_noop("The poller also acks once it has caught up. 0 acks"
+						 " after every transaction."),
+			GUC_UNIT_MS
+		},
+		&yb_notifications_poller_ack_interval_ms,
+		100, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_reorderbuffer_max_memory_kb", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Maximum reorder buffer memory in kilobytes before logical "
 						 "replication changes are streamed or spilled to disk."),
