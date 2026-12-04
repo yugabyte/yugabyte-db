@@ -1782,8 +1782,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // Returns true if the CDC bg thread would add 'table' to 'stream_info'. For a stream bound to a
   // publication with a table list, a caller that tests many tables against it passes
-  // 'stream_pg_table_oids' so it is built once;
-  // otherwise it is null.
+  // 'stream_pg_table_oids' so it is built once; otherwise it is null.
   bool CanUnprocessedTableBePartOfCDCSDKStream(
       const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
       const std::unordered_set<uint32_t>* stream_pg_table_oids) const
@@ -1840,7 +1839,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
   // publication with a table list takes it only if it is a rewrite of one of its tables.
-  bool CDCSDKStreamTakesNewTable(const CDCStreamInfo& stream, const TableInfo& table) const
+  // 'stream_pg_table_oids', if given, is GetPgTableOidsOfCDCSDKStreamTables of the stream's tables,
+  // so a caller testing many tables builds it once; otherwise it is computed here when needed.
+  bool CDCSDKStreamTakesNewTable(
+      const CDCStreamInfo& stream, const TableInfo& table,
+      const std::unordered_set<uint32_t>* stream_pg_table_oids = nullptr) const
       REQUIRES_SHARED(mutex_);
 
   // Whether 'table' is a rewrite of one of the tables of a CDCSDK stream, whose tables have the PG
@@ -3476,8 +3479,6 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_set<xrepl::StreamId> GetCDCSDKStreamsForTable(const TableId& table_id) const
       REQUIRES_SHARED(mutex_);
 
-  // Whether 'table_id' is in the unprocessed map, waiting for the CDC bg thread to add it to the
-  // streams that take it.
   bool IsCDCSDKUnprocessedTable(const TableId& table_id) const REQUIRES_SHARED(mutex_);
 
   std::unordered_set<xrepl::StreamId> GetAllCDCSDKStreamsForNamespace(

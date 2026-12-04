@@ -377,10 +377,9 @@ class CDCStreamLoader : public Visitor<PersistentCDCStreamInfo> {
           !metadata.cdcsdk_ysql_include_new_tables()) {
         auto stream_pg_table_oids =
             catalog_manager_->GetPgTableOidsOfCDCSDKStreamTables(metadata.table_id());
-        auto is_not_rewrite = [&](const TableInfoPtr& table_info) {
+        std::erase_if(eligible_tables_info, [&](const TableInfoPtr& table_info) {
           return !CatalogManager::IsRewriteOfStreamTable(stream_pg_table_oids, *table_info);
-        };
-        std::erase_if(eligible_tables_info, is_not_rewrite);
+        });
       }
       catalog_manager_->FindAllTablesMissingInCDCSDKStream(
           stream_id, metadata.table_id(), eligible_tables_info, metadata.unqualified_table_id());
@@ -2428,8 +2427,7 @@ bool CatalogManager::CanUnprocessedTableBePartOfCDCSDKStream(
     return false;
   }
 
-  if (stream_pg_table_oids ? !IsRewriteOfStreamTable(*stream_pg_table_oids, *table)
-                           : !CDCSDKStreamTakesNewTable(*stream_info, *table)) {
+  if (!CDCSDKStreamTakesNewTable(*stream_info, *table, stream_pg_table_oids)) {
     return false;
   }
 
@@ -2589,11 +2587,15 @@ std::unordered_set<uint32_t> CatalogManager::GetPgTableOidsOfCDCSDKStreamTables(
 }
 
 bool CatalogManager::CDCSDKStreamTakesNewTable(
-    const CDCStreamInfo& stream, const TableInfo& table) const {
+    const CDCStreamInfo& stream, const TableInfo& table,
+    const std::unordered_set<uint32_t>* stream_pg_table_oids) const {
   auto ltm = stream.LockForRead();
   if (!ltm->pb.cdcsdk_ysql_publications_bound_stream() ||
       ltm->pb.cdcsdk_ysql_include_new_tables()) {
     return true;
+  }
+  if (stream_pg_table_oids) {
+    return IsRewriteOfStreamTable(*stream_pg_table_oids, table);
   }
   return IsRewriteOfStreamTable(GetPgTableOidsOfCDCSDKStreamTables(ltm->table_id()), table);
 }
@@ -3153,7 +3155,6 @@ Status CatalogManager::ProcessNewTablesForCDCSDKStreams(
       }
     }
 
-    // Taken up front: if every stream is skipped below, the table must still leave the map.
     const NamespaceId namespace_id = streams.front()->namespace_id();
     bool stream_pending = false;
     Status status;
