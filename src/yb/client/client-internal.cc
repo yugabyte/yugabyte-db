@@ -306,6 +306,7 @@ YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetCDCStream);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, ListCDCStreams);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, UpdateCDCStream);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RemoveTablesFromCDCSDKStream);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, AlterPublicationAddTables);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsObjectPartOfXRepl);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsNamespacePartOfCDCSDK);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsBootstrapRequired);
@@ -2444,6 +2445,12 @@ class AcquireObjectLocksGlobalRpc
       return false;
     }
     return true;
+  }
+
+  // The master acquires the lock on all tservers, which includes waiting for conflicting locks to
+  // be released. ASH has no visibility into the master, so attribute the whole wait to a lock wait.
+  ash::WaitStateCode WaitingOnMasterCode() const override {
+    return ash::WaitStateCode::kObjectLock_WaitOnMaster;
   }
 
   void CallRemoteMethod() override {
