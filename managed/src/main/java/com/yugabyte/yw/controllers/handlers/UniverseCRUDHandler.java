@@ -320,8 +320,7 @@ public class UniverseCRUDHandler {
     // supported yet; the support will be added in https://yugabyte.atlassian.net/browse/PLAT-21849
     addIf(
         nonNodeChanges,
-        cluster.userIntent.enableExposingService
-            != currentCluster.userIntent.enableExposingService,
+        cluster.userIntent.enableExposingService != currentCluster.userIntent.enableExposingService,
         "Kubernetes load balancer exposing state is changed");
     addIf(
         nonNodeChanges,
