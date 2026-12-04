@@ -198,6 +198,14 @@ extern struct YbPgExecOutParam *yb_osc_backfill_out_param;
 extern bool yb_osc_backfill_outer_started;
 
 /*
+ * Whether the object locks this backend requests may pass an online schema
+ * change fence: the given job's (0 for none), or any.  Callers restore the
+ * previous setting in PG_FINALLY.
+ */
+extern void YbSetObjectLockFenceJob(int64 jobId);
+extern void YbSetObjectLockPassAnyFence(bool pass);
+
+/*
  * Parsed span context from the yb_dist_tracecontext GUC.
  * Allocated in TopMemoryContext to ensure it persists across query executions.
  */
