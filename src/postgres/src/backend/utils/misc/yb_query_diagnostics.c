@@ -1319,8 +1319,10 @@ StartBgWorkerIfStopped()
  * InsertNewBundleInfo
  *		Adds the entry into bundles_in_progress hash table.
  *		Entry is inserted only if it is not already present,
- *		otherwise an error is raised. This function also starts
- *		yb_query_diagnostics bgworker if it is not already running.
+ *		otherwise an error is raised. An error is also raised if
+ *		max_bundles_in_progress bundles are already in progress.
+ *		This function also starts yb_query_diagnostics bgworker
+ *		if it is not already running.
  */
 static void
 InsertNewBundleInfo(YbQueryDiagnosticsMetadata *metadata)
@@ -1337,11 +1339,32 @@ InsertNewBundleInfo(YbQueryDiagnosticsMetadata *metadata)
 	 */
 	StartBgWorkerIfStopped();
 
-	entry = (YbQueryDiagnosticsEntry *) hash_search(bundles_in_progress, &key,
-													HASH_ENTER, &found);
+	hash_search(bundles_in_progress, &key, HASH_FIND, &found);
+
+	/*
+	 * Enforce the limit while holding the EXCLUSIVE lock, so that concurrent
+	 * sessions cannot all pass the check and exceed it together.
+	 * FlushAndCleanBundles relies on this limit to size its array of expired
+	 * entries. A duplicate query id is reported as a duplicate even when the
+	 * limit is reached.
+	 */
+	if (!found &&
+		hash_get_num_entries(bundles_in_progress) >= max_bundles_in_progress)
+	{
+		LWLockRelease(bundles_in_progress_lock);
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("too many query diagnostics bundles in progress"),
+				 errdetail("At most %d bundles can be in progress at the same time.",
+						   max_bundles_in_progress),
+				 errhint("Wait for a bundle to complete, or cancel one with "
+						 "yb_cancel_query_diagnostics().")));
+	}
 
 	if (!found)
 	{
+		entry = (YbQueryDiagnosticsEntry *) hash_search(bundles_in_progress, &key,
+														HASH_ENTER, NULL);
 		entry->metadata = *metadata;
 		entry->metadata.directory_created = false;
 		entry->metadata.flush_only_schema_details = false;
@@ -1481,14 +1504,24 @@ FlushAndCleanBundles()
 
 		if (has_expired)
 		{
+			/*
+			 * expired_entries has room for max_bundles_in_progress entries.
+			 * InsertNewBundleInfo enforces that limit, but do not depend on it
+			 * for memory safety: once the array is full, leave the remaining
+			 * expired entries in the table to be handled on the next run.
+			 */
+			if (expired_entries_index >= max_bundles_in_progress)
+				goto end_of_loop;
+
 			SpinLockAcquire(&entry->mutex);
 			/*
 			 * To avoid holding the lock while flushing to disk, we create a copy of the data
 			 * that is to be dumped, this protects us from potential overwriting of the entry
 			 * during the flushing process.
 			 */
-			memcpy(&expired_entries[expired_entries_index++], entry, sizeof(YbQueryDiagnosticsEntry));
+			memcpy(&expired_entries[expired_entries_index], entry, sizeof(YbQueryDiagnosticsEntry));
 			SpinLockRelease(&entry->mutex);
+			expired_entries_index++;
 		}
 		else
 		{
