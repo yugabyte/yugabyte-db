@@ -38,6 +38,7 @@
 #include "yb/util/env.h"
 #include "yb/util/path_util.h"
 #include "yb/util/physical_time.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/test_util.h"
@@ -53,6 +54,7 @@ using yb::client::YBTableName;
 
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(TEST_mark_snapshot_as_failed);
+DECLARE_bool(TEST_pause_issuing_tserver_snapshot_requests);
 DECLARE_bool(TEST_use_custom_varz);
 DECLARE_bool(enable_pg_anonymizer);
 DECLARE_bool(ysql_beta_features);
@@ -601,6 +603,60 @@ TEST_P(YBBackupTestWithColocationParam, CleanNamespaceAnchoringAfterFailedSnapsh
       },
       30s, "Wait for dropped table to be hard deleted"));
   LOG(INFO) << "Test finished: " << CURRENT_TEST_CASE_AND_TEST_NAME_STR();
+}
+
+// A snapshot deleted while it is still CREATING must stop retaining its namespace, so that a
+// table dropped during the create is hard deleted.
+TEST_P(YBBackupTestWithColocationParam, CleanNamespaceAnchoringAfterSnapshotDeletedDuringCreate) {
+  auto conn = ASSERT_RESULT(ConnectToDB(kBackupSourceDbName));
+  const std::string table_name = "test_table", table2_name = "test_table2";
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v TEXT)", table_name));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v TEXT)", table2_name));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 (k, v) VALUES (1, '10')", table_name));
+  master::ListTablesResponsePB list_tables_resp =
+      ASSERT_RESULT(client_->ListTables(table_name, /* ysql_db_filter */ kBackupSourceDbName));
+  ASSERT_EQ(list_tables_resp.tables_size(), 2);
+
+  auto master_leader = ASSERT_RESULT(cluster_->GetLeaderMiniMaster());
+  auto* snapshot_coordinator = &master_leader->master()->snapshot_coordinator();
+
+  master::GetNamespaceInfoResponsePB namespace_resp;
+  ASSERT_OK(client_->GetNamespaceInfo(kBackupSourceDbName, YQL_DATABASE_PGSQL, &namespace_resp));
+  auto namespace_id = namespace_resp.namespace_().id();
+
+  master::CreateSnapshotRequestPB req;
+  auto table = req.add_tables();
+  table->mutable_namespace_()->set_name(kBackupSourceDbName);
+  table->mutable_namespace_()->set_database_type(YQL_DATABASE_PGSQL);
+  table->mutable_namespace_()->set_id(namespace_id);
+
+  // Hold the tablet requests on the master, so the snapshot stays in CREATING.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = true;
+  auto resume_requests = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = false;
+  });
+
+  TxnSnapshotId snapshot_id = ASSERT_RESULT(CreateSnapshotAsync(req).get());
+  ASSERT_TRUE(snapshot_coordinator->IsNamespaceRetained(namespace_id))
+      << "Namespace should be retained during snapshot creation";
+
+  ASSERT_OK(conn.ExecuteFormat("DROP TABLE $0", table2_name));
+
+  ASSERT_OK(snapshot_util_->DeleteSnapshot(snapshot_id));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = false;
+  ASSERT_OK(snapshot_util_->WaitSnapshotInState(snapshot_id, master::SysSnapshotEntryPB::DELETED));
+
+  ASSERT_FALSE(snapshot_coordinator->IsNamespaceRetained(namespace_id))
+      << "Namespace should no longer be retained after the snapshot is deleted";
+
+  // Wait for the dropped table to be hard deleted, ListTables should return only 1 table.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        master::ListTablesResponsePB resp = VERIFY_RESULT(
+            client_->ListTables(table_name, /* ysql_db_filter */ kBackupSourceDbName));
+        return resp.tables_size() == 1;
+      },
+      30s, "Wait for dropped table to be hard deleted"));
 }
 
 // Base class for Backup creation during ALTER TABLE tests.

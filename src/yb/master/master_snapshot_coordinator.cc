@@ -62,6 +62,9 @@
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/pb_util.h"
+#include "yb/util/rw_mutex.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/shared_lock.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
@@ -200,12 +203,12 @@ struct NoOp {
 
 // Utility to create callback that is invoked when operation done.
 // Finds appropriate entry in passed collection and invokes Done on it.
-template <class Collection, class PostProcess = NoOp>
+template <class Mutex, class Collection, class PostProcess = NoOp>
 auto MakeDoneCallback(
-    std::mutex* mutex, const Collection* collection, const typename Collection::key_type& key,
+    Mutex* mutex, const Collection* collection, const typename Collection::key_type& key,
     const TabletId& tablet_id, int64_t serial_no, const PostProcess& post_process = PostProcess()) {
   struct DoneFunctor {
-    std::mutex& mutex;
+    Mutex& mutex;
     const Collection& collection;
     typename Collection::key_type key;
     TabletId tablet_id;
@@ -213,7 +216,7 @@ auto MakeDoneCallback(
     PostProcess post_process;
 
     void operator()(Result<const tserver::TabletSnapshotOpResponsePB&> resp) const {
-      std::unique_lock<std::mutex> lock(mutex);
+      std::unique_lock<Mutex> lock(mutex);
       auto it = collection.find(key);
       if (it == collection.end()) {
         LOG(DFATAL) << "Received reply for unknown " << key;
@@ -284,10 +287,12 @@ class MasterSnapshotCoordinator::Impl {
     // Add namespace to retained set to prevent hard deleting tables during snapshot creation
     {
       std::lock_guard lock(mutex_);
-      retained_namespaces_.insert(namespace_id);
-      VLOG(1) << "Added namespace " << namespace_id << " to retained_namespaces_ for snapshot "
-              << snapshot_id;
+      AddNamespaceToRetainedSet(namespace_id, snapshot_id);
     }
+    auto release_anchor_on_error = CancelableScopeExit([this, snapshot_id] {
+      std::lock_guard lock(mutex_);
+      RemoveNamespaceFromRetainedSet(snapshot_id);
+    });
 
     TEST_SYNC_POINT("YBBackupTestWithColocationParam::ContinueSnapshotCreation");
     // Select hybrid time for the snapshot
@@ -305,7 +310,19 @@ class MasterSnapshotCoordinator::Impl {
     RETURN_NOT_OK(SubmitCreate(
         entries_as_snapshot_ht, snapshot_hybrid_time, imported, SnapshotScheduleId::Nil(),
         HybridTime::kInvalid, snapshot_id, leader_term, retention_duration_hours,
-        tablet::MakeWeakSynchronizerOperationCompletionCallback(synchronizer)));
+        [this, wsynchronizer = std::weak_ptr<Synchronizer>(synchronizer), snapshot_id](
+            const Status& status) {
+          if (!status.ok()) {
+            std::lock_guard lock(mutex_);
+            if (!snapshots_.contains(snapshot_id)) {
+              RemoveNamespaceFromRetainedSet(snapshot_id);
+            }
+          }
+          if (auto locked_synchronizer = wsynchronizer.lock()) {
+            locked_synchronizer->StatusCB(status);
+          }
+        }));
+    release_anchor_on_error.Cancel();
     RETURN_NOT_OK(synchronizer->WaitUntil(ToSteady(deadline)));
 
     return snapshot_id;
@@ -484,6 +501,9 @@ class MasterSnapshotCoordinator::Impl {
       }
       bool erased = map->erase(typename Map::key_type(id)) != 0;
       LOG_IF(DFATAL, !erased) << "Unknown entry tombstoned: " << id.ToString();
+      if constexpr (std::is_same_v<Map, Snapshots>) {
+        RemoveNamespaceFromRetainedSet(TxnSnapshotId(id));
+      }
       return Status::OK();
     }
 
@@ -501,7 +521,7 @@ class MasterSnapshotCoordinator::Impl {
   Status ListSnapshots(
       const TxnSnapshotId& snapshot_id, bool list_deleted,
       ListSnapshotsDetailOptionsPB options, ListSnapshotsResponsePB* resp) {
-    std::lock_guard lock(mutex_);
+    SharedLock lock(mutex_);
     if (snapshot_id.IsNil()) {
       for (const auto& p : snapshots_.get<ScheduleTag>()) {
         if (!list_deleted) {
@@ -515,7 +535,7 @@ class MasterSnapshotCoordinator::Impl {
       return Status::OK();
     }
 
-    SnapshotState& snapshot = VERIFY_RESULT(FindSnapshot(snapshot_id));
+    const SnapshotState& snapshot = VERIFY_RESULT_REF(FindConstSnapshot(snapshot_id));
     return snapshot.ToPB(resp->add_snapshots(), options);
   }
 
@@ -550,9 +570,24 @@ class MasterSnapshotCoordinator::Impl {
     {
       std::lock_guard lock(mutex_);
       auto restoration_ptr = &VERIFY_RESULT(FindRestoration(restoration_id)).get();
+      SCHECK(
+          restoration_ptr->IsSysCatalogRestorationDone(), IllegalState,
+          "Cannot abort restoration while sys catalog restore is in progress");
       RETURN_NOT_OK_PREPEND(restoration_ptr->Abort(), "Failed to abort tasks");
 
-      // Update restoration entry to sys catalog.
+      if (restoration_ptr->AllTabletsDone()) {
+        // No tablet tasks are in flight, so no Done() callback will trigger FinishRestoration().
+        // Persist FAILED together with complete_time_ht now so tablets receive RESTORE_FINISHED
+        // and heartbeats advertise completion. If a concurrent schedule write defers completion,
+        // fall through to persist FAILED now so Poll() finishes it once that write completes.
+        if (VERIFY_RESULT_PREPEND(
+                CompleteRestoration(restoration_ptr, leader_term),
+                "Failed to complete aborted restoration")) {
+          return Status::OK();
+        }
+      }
+
+      // Update restoration entry to sys catalog so in-flight retries observe FAILED immediately.
       LOG(INFO) << Format(
           "Marking restoration $0 as FAILED in sys catalog", restoration_id.ToString());
       docdb::KeyValueWriteBatchPB write_batch;
@@ -581,6 +616,7 @@ class MasterSnapshotCoordinator::Impl {
         delete_sys_catalog_snapshot = true;
       }
       snapshot.SetInitialTabletsState(SysSnapshotEntryPB::DELETING);
+      RemoveNamespaceFromRetainedSet(snapshot);
       RETURN_NOT_OK(snapshot.StoreToWriteBatch(&write_batch));
       if (leader_term >= 0) {
         snapshot.PrepareOperations(&operations);
@@ -658,7 +694,7 @@ class MasterSnapshotCoordinator::Impl {
   Status ListRestorations(
       const TxnSnapshotRestorationId& restoration_id, const TxnSnapshotId& snapshot_id,
       ListSnapshotRestorationsResponsePB* resp) {
-    std::lock_guard lock(mutex_);
+    SharedLock lock(mutex_);
     if (!restoration_id) {
       for (const auto& p : restorations_) {
         if (!snapshot_id || p->snapshot_id() == snapshot_id) {
@@ -668,7 +704,7 @@ class MasterSnapshotCoordinator::Impl {
       return Status::OK();
     }
 
-    RestorationState& restoration = VERIFY_RESULT(FindRestoration(restoration_id));
+    const RestorationState& restoration = VERIFY_RESULT_REF(FindConstRestoration(restoration_id));
     return restoration.ToPB(resp->add_restorations());
   }
 
@@ -745,7 +781,7 @@ class MasterSnapshotCoordinator::Impl {
 
   Status ListSnapshotSchedules(
       const SnapshotScheduleId& snapshot_schedule_id, ListSnapshotSchedulesResponsePB* resp) {
-    std::lock_guard lock(mutex_);
+    SharedLock lock(mutex_);
     if (snapshot_schedule_id.IsNil()) {
       for (const auto& p : schedules_) {
         RETURN_NOT_OK(FillSchedule(*p, resp->add_schedules()));
@@ -753,35 +789,31 @@ class MasterSnapshotCoordinator::Impl {
       return Status::OK();
     }
 
-    SnapshotScheduleState& schedule = VERIFY_RESULT(FindSnapshotSchedule(snapshot_schedule_id));
+    const SnapshotScheduleState& schedule =
+        VERIFY_RESULT_REF(FindConstSnapshotSchedule(snapshot_schedule_id));
     return FillSchedule(schedule, resp->add_schedules());
   }
 
   Status DeleteSnapshotSchedule(
       const SnapshotScheduleId& snapshot_schedule_id, int64_t leader_term,
       CoarseTimePoint deadline) {
-    docdb::KeyValueWriteBatchPB write_batch;
-    {
-      std::lock_guard lock(mutex_);
-      SnapshotScheduleState& schedule = VERIFY_RESULT(FindSnapshotSchedule(snapshot_schedule_id));
-      SnapshotScheduleOptionsPB updated_options = schedule.options();
-      updated_options.set_delete_time(context_.Clock()->Now().ToUint64());
-      RETURN_NOT_OK(schedule.StoreToWriteBatch(updated_options, &write_batch));
-    }
-    return SynchronizedWrite(std::move(write_batch), leader_term, deadline, &context_);
+    return RunSerializedScheduleWrite(
+        snapshot_schedule_id, leader_term, deadline,
+        [this](const SnapshotScheduleState& schedule) -> Result<SnapshotScheduleOptionsPB> {
+          SnapshotScheduleOptionsPB updated_options = schedule.options();
+          updated_options.set_delete_time(context_.Clock()->Now().ToUint64());
+          return updated_options;
+        });
   }
 
   Result<SnapshotScheduleInfoPB> EditSnapshotSchedule(
       const SnapshotScheduleId& id, const EditSnapshotScheduleRequestPB& req, int64_t leader_term,
       CoarseTimePoint deadline) {
-    docdb::KeyValueWriteBatchPB write_batch;
-    {
-      std::lock_guard lock(mutex_);
-      SnapshotScheduleState& schedule = VERIFY_RESULT(FindSnapshotSchedule(id));
-      auto updated_options = VERIFY_RESULT(schedule.GetUpdatedOptions(req));
-      RETURN_NOT_OK(schedule.StoreToWriteBatch(updated_options, &write_batch));
-    }
-    auto status = SynchronizedWrite(std::move(write_batch), leader_term, deadline, &context_);
+    RETURN_NOT_OK(RunSerializedScheduleWrite(
+        id, leader_term, deadline,
+        [&req](const SnapshotScheduleState& schedule) {
+          return schedule.GetUpdatedOptions(req);
+        }));
     std::lock_guard lock(mutex_);
     SnapshotScheduleState& schedule = VERIFY_RESULT(FindSnapshotSchedule(id));
     SnapshotScheduleInfoPB result;
@@ -910,15 +942,15 @@ class MasterSnapshotCoordinator::Impl {
   Status CheckNoYsqlDdlVerificationInProgressForSnapshot(const TxnSnapshotId& snapshot_id) {
     NamespaceId namespace_id;
     {
-      std::lock_guard lock(mutex_);
-      const auto& snapshot = VERIFY_RESULT_REF(FindSnapshot(snapshot_id));
+      SharedLock lock(mutex_);
+      const auto& snapshot = VERIFY_RESULT_REF(FindConstSnapshot(snapshot_id));
       namespace_id = VERIFY_RESULT(snapshot.GetNamespaceId());
     }
     return context_.CheckNoYsqlDdlVerificationInProgress(namespace_id);
   }
 
   Status FillHeartbeatResponse(TSHeartbeatResponsePB* resp) {
-    std::lock_guard lock(mutex_);
+    SharedLock lock(mutex_);
     auto* out = resp->mutable_snapshots_info();
     for (const auto& schedule : schedules_) {
       // Don't send deleted schedules.
@@ -951,7 +983,7 @@ class MasterSnapshotCoordinator::Impl {
       tablet::RaftGroupMetadata* metadata) {
     HybridTime min_last_snapshot_ht = HybridTime::kMax;
     HybridTime min_retention = HybridTime::kMax;
-    std::lock_guard lock(mutex_);
+    SharedLock lock(mutex_);
     for (const auto& schedule : schedules_) {
       if (schedule->deleted()) {
         continue;
@@ -1053,6 +1085,13 @@ class MasterSnapshotCoordinator::Impl {
 
       // TODO(pitr) cancel restorations.
       for (const auto& restoration : restorations_) {
+        // A terminal restoration without complete_time_ht only needs Poll() to persist its
+        // completion, and that must not depend on its source snapshot still existing.
+        if (!restoration->complete_time() && restoration->IsSysCatalogRestorationDone() &&
+            restoration->AllTabletsDone()) {
+          restoration->SetLeaderTerm(leader_term);
+          continue;
+        }
         auto snapshot = ValidateRestoreAndGetSnapshot(restoration.get());
         if (!snapshot) {
           continue;
@@ -1172,7 +1211,7 @@ class MasterSnapshotCoordinator::Impl {
   }
 
   bool IsNamespaceRetained(const NamespaceId& namespace_id) const {
-    std::lock_guard l(mutex_);
+    SharedLock l(mutex_);
     return retained_namespaces_.contains(namespace_id);
   }
 
@@ -1319,7 +1358,7 @@ class MasterSnapshotCoordinator::Impl {
 
   bool IsTabletCoveredBySnapshot(const TabletId& tablet_id, const TxnSnapshotId& snapshot_id) const
       EXCLUDES(mutex_) {
-    std::lock_guard l(mutex_);
+    SharedLock l(mutex_);
     // Potential optimization opportunity:
     // For colocated tables, the following scenario could happen.
     // 1. Snapshot has colocated tables t1, t2 and t3.
@@ -1359,6 +1398,20 @@ class MasterSnapshotCoordinator::Impl {
 
   void Shutdown() {
     poller_.Shutdown();
+    std::vector<std::shared_ptr<InFlightScheduleWrite>> gates;
+    {
+      std::lock_guard lock(mutex_);
+      shutting_down_ = true;
+      gates.reserve(in_flight_schedule_writes_.size());
+      for (auto& [_, gate] : in_flight_schedule_writes_) {
+        gates.push_back(std::move(gate));
+      }
+      in_flight_schedule_writes_.clear();
+    }
+    const auto shutdown_status = STATUS(Aborted, "MasterSnapshotCoordinator shutting down");
+    for (const auto& gate : gates) {
+      gate->Complete(shutdown_status);
+    }
   }
 
  private:
@@ -1404,6 +1457,11 @@ class MasterSnapshotCoordinator::Impl {
   }
 
   Result<SnapshotState&> FindSnapshot(const TxnSnapshotId& snapshot_id) REQUIRES(mutex_) {
+    return const_cast<SnapshotState&>(VERIFY_RESULT_REF(FindConstSnapshot(snapshot_id)));
+  }
+
+  Result<const SnapshotState&> FindConstSnapshot(const TxnSnapshotId& snapshot_id) const
+      REQUIRES_SHARED(mutex_) {
     auto it = snapshots_.find(snapshot_id);
     if (it == snapshots_.end()) {
       return STATUS(NotFound, "Could not find snapshot", snapshot_id.ToString(),
@@ -1414,6 +1472,11 @@ class MasterSnapshotCoordinator::Impl {
 
   Result<RestorationState&> FindRestoration(
       const TxnSnapshotRestorationId& restoration_id) REQUIRES(mutex_) {
+    return const_cast<RestorationState&>(VERIFY_RESULT_REF(FindConstRestoration(restoration_id)));
+  }
+
+  Result<const RestorationState&> FindConstRestoration(
+      const TxnSnapshotRestorationId& restoration_id) const REQUIRES_SHARED(mutex_) {
     auto it = restorations_.find(restoration_id);
     if (it == restorations_.end()) {
       return STATUS(NotFound, "Could not find restoration", restoration_id.ToString(),
@@ -1445,6 +1508,11 @@ class MasterSnapshotCoordinator::Impl {
 
   Result<SnapshotScheduleState&> FindSnapshotSchedule(
       const SnapshotScheduleId& id) REQUIRES(mutex_) {
+    return const_cast<SnapshotScheduleState&>(VERIFY_RESULT_REF(FindConstSnapshotSchedule(id)));
+  }
+
+  Result<const SnapshotScheduleState&> FindConstSnapshotSchedule(
+      const SnapshotScheduleId& id) const REQUIRES_SHARED(mutex_) {
     auto it = schedules_.find(id);
     if (it == schedules_.end()) {
       return STATUS(NotFound, "Could not find snapshot schedule", id.ToString(),
@@ -1548,6 +1616,9 @@ class MasterSnapshotCoordinator::Impl {
     PollSchedulesData schedules_data;
     {
       std::lock_guard lock(mutex_);
+      if (shutting_down_) {
+        return;
+      }
       for (const auto& p : snapshots_) {
         // Refresh the throttle limit.
         p->Throttler().RefreshLimit(
@@ -1571,8 +1642,23 @@ class MasterSnapshotCoordinator::Impl {
       }
       PollSchedulesPrepare(&schedules_data);
       for (const auto& r : restorations_) {
+        if (r->complete_time() || !r->IsSysCatalogRestorationDone() ||
+            r->GetLeaderTerm() != leader_term) {
+          continue;
+        }
+        // Complete restorations whose tablets are all terminal but lack complete_time_ht (after
+        // a master failover following AbortRestore, a transient write failure, or a completion
+        // deferred behind a schedule write). This must not depend on the source snapshot still
+        // existing: schedule retention can delete it while a terminal restoration awaits
+        // completion, and tablets stay write-fenced until complete_time_ht is advertised.
+        if (r->AllTabletsDone()) {
+          WARN_NOT_OK(
+              CompleteRestoration(r.get(), leader_term),
+              Format("Failed to complete restoration $0", r->restoration_id()));
+          continue;
+        }
         auto snapshot = ValidateRestoreAndGetSnapshot(r.get());
-        if (!snapshot || r->GetLeaderTerm() != leader_term) {
+        if (!snapshot) {
           continue;
         }
         r->Throttler().RefreshLimit(GetRpcLimit(
@@ -1698,9 +1784,9 @@ class MasterSnapshotCoordinator::Impl {
     context_.CleanupHiddenObjects(data.schedule_min_restore_time, epoch);
   }
 
-  SnapshotState* BoundingSnapshot(const SnapshotScheduleId& schedule_id, Bound bound)
-      REQUIRES(mutex_) {
-    auto& index = snapshots_.get<ScheduleTag>();
+  const SnapshotState* BoundingSnapshot(const SnapshotScheduleId& schedule_id, Bound bound) const
+      REQUIRES_SHARED(mutex_) {
+    const auto& index = snapshots_.get<ScheduleTag>();
     decltype(index.begin()) it;
     if (bound == Bound::kFirst) {
       it = index.lower_bound(schedule_id);
@@ -1717,7 +1803,8 @@ class MasterSnapshotCoordinator::Impl {
     return (**it).schedule_id() == schedule_id ? it->get() : nullptr;
   }
 
-  HybridTime LastSnapshotTime(const SnapshotScheduleId& schedule_id) REQUIRES(mutex_) {
+  HybridTime LastSnapshotTime(const SnapshotScheduleId& schedule_id) const
+      REQUIRES_SHARED(mutex_) {
     auto snapshot = BoundingSnapshot(schedule_id, Bound::kLast);
     return snapshot ? snapshot->snapshot_hybrid_time() : HybridTime::kInvalid;
   }
@@ -1945,7 +2032,7 @@ class MasterSnapshotCoordinator::Impl {
   }
 
   void UpdateSnapshot(
-      SnapshotState* snapshot, int64_t leader_term, std::unique_lock<std::mutex>* lock)
+      SnapshotState* snapshot, int64_t leader_term, std::unique_lock<RWMutex>* lock)
       REQUIRES(mutex_) {
     bool batch_done = false;
     bool is_empty = snapshot->Empty();
@@ -1953,8 +2040,10 @@ class MasterSnapshotCoordinator::Impl {
     if (!is_empty) {
       batch_done = snapshot->Throttler().RemoveOutstandingTask();
     }
-    // Remove namespace from retained set if snapshot is in final failure state.
-    if (snapshot->ShouldRemoveNamespaceAnchor()) {
+    // Remove this snapshot's namespace anchor if it is in a terminal failure state.
+    if (!snapshot_to_retained_namespace_.empty() &&
+        snapshot_to_retained_namespace_.contains(snapshot->id()) &&
+        snapshot->ShouldRemoveNamespaceAnchor()) {
       RemoveNamespaceFromRetainedSet(*snapshot);
     }
     if (!snapshot->AllTabletsDone()) {
@@ -2007,44 +2096,138 @@ class MasterSnapshotCoordinator::Impl {
       }
     }
 
-    auto complete_time = context_.Clock()->Now();
-    LOG(INFO) << "Setting restore complete time to " << complete_time;
+    WARN_NOT_OK(
+        CompleteRestoration(restoration, leader_term),
+        Format("Failed to complete restoration $0", restoration->restoration_id()));
+  }
 
-    if (restoration->schedule_id()) {
-      auto schedule = FindSnapshotSchedule(restoration->schedule_id());
-      if (schedule.ok()) {
-        docdb::KeyValueWriteBatchPB write_batch;
-        schedule->mutable_options().add_restoration_times(complete_time.ToUint64());
-        Status store_to_write_batch_status = schedule->StoreToWriteBatch(&write_batch);
-        if (store_to_write_batch_status.ok()) {
-          Status submit_status = SubmitWrite(std::move(write_batch), leader_term, &context_);
-          if (!submit_status.ok()) {
-            // TODO(submit_error): is this sufficient to handle this error?
-            LOG(DFATAL) << "Failed to submit schedule update operation: " << submit_status;
-            return;
-          }
-        } else {
-          LOG(INFO) << "Unable to prepare write batch for schedule "
-                    << schedule->id() << ": " << store_to_write_batch_status;
+  // Tracks an in-flight sys.catalog write for a schedule so concurrent schedule mutations
+  // (EditSnapshotSchedule, DeleteSnapshotSchedule, and PersistRestorationComplete's
+  // restoration_times append) serialize through Raft apply and never overwrite each other.
+  struct InFlightScheduleWrite {
+    Synchronizer synchronizer;
+    std::atomic<bool> completed{false};
+    // Guarded by MasterSnapshotCoordinator::Impl::mutex_.
+    bool notify_poll = false;
+
+    void Complete(const Status& status) {
+      if (!completed.exchange(true, std::memory_order_acq_rel)) {
+        synchronizer.StatusCB(status);
+      }
+    }
+  };
+
+  bool ReleaseScheduleWriteGateLocked(
+      const SnapshotScheduleId& id,
+      const std::shared_ptr<InFlightScheduleWrite>& gate) REQUIRES(mutex_) {
+    auto it = in_flight_schedule_writes_.find(id);
+    if (it == in_flight_schedule_writes_.end() || it->second != gate) {
+      return false;
+    }
+    const bool should_poll = gate->notify_poll && !shutting_down_;
+    in_flight_schedule_writes_.erase(it);
+    return should_poll;
+  }
+
+  void CompleteScheduleWriteGate(
+      const std::shared_ptr<InFlightScheduleWrite>& gate,
+      const Status& status, bool should_poll) EXCLUDES(mutex_) {
+    if (gate) {
+      gate->Complete(status);
+    }
+    if (should_poll) {
+      context_.Scheduler().io_service().post([this]() { Poll(); });
+    }
+  }
+
+  template <class BuildOptions>
+  Status RunSerializedScheduleWrite(
+      const SnapshotScheduleId& id, int64_t leader_term, CoarseTimePoint deadline,
+      const BuildOptions& build_options) EXCLUDES(mutex_) {
+    auto gate = std::make_shared<InFlightScheduleWrite>();
+    docdb::KeyValueWriteBatchPB write_batch;
+    for (;;) {
+      std::shared_ptr<InFlightScheduleWrite> pending;
+      {
+        std::lock_guard lock(mutex_);
+        if (shutting_down_) {
+          return STATUS(Aborted, "MasterSnapshotCoordinator shutting down");
         }
-      } else {
-        LOG(INFO) << "Snapshot Schedule with id " << restoration->schedule_id()
-                  << " not found" << ": " << schedule.status();
+        auto it = in_flight_schedule_writes_.find(id);
+        if (it != in_flight_schedule_writes_.end()) {
+          pending = it->second;
+        } else {
+          SnapshotScheduleState& schedule = VERIFY_RESULT(FindSnapshotSchedule(id));
+          auto updated_options = VERIFY_RESULT(build_options(schedule));
+          RETURN_NOT_OK(schedule.StoreToWriteBatch(updated_options, &write_batch));
+          in_flight_schedule_writes_.emplace(id, gate);
+          break;
+        }
+      }
+      TEST_SYNC_POINT("MasterSnapshotCoordinator::RunSerializedScheduleWrite:BeforeWait");
+      auto wait_status = pending->synchronizer.WaitUntil(ToSteady(deadline));
+      if (wait_status.IsTimedOut()) {
+        return wait_status;
       }
     }
 
-    PersistRestorationComplete(restoration, complete_time, leader_term);
+    // Tie gate lifetime to the Raft operation completion callback (not caller timeout) so a
+    // timed-out caller cannot release the gate while its write is still in flight in Raft.
+    auto release_gate = [this, id, gate](const Status& write_status) {
+      bool should_poll = false;
+      {
+        std::lock_guard lock(mutex_);
+        should_poll = ReleaseScheduleWriteGateLocked(id, gate);
+      }
+      CompleteScheduleWriteGate(gate, write_status, should_poll);
+    };
+
+    Status submit_status = SubmitWrite(
+        std::move(write_batch), leader_term, &context_, release_gate);
+    if (!submit_status.ok()) {
+      release_gate(submit_status);
+      return submit_status;
+    }
+    return gate->synchronizer.WaitUntil(ToSteady(deadline));
+  }
+
+  Result<bool> CompleteRestoration(RestorationState* restoration, int64_t leader_term)
+      REQUIRES(mutex_) {
+    if (shutting_down_ || restoration->complete_time() || restoration->CompletionInProgress()) {
+      return true;
+    }
+    const auto schedule_id = restoration->schedule_id();
+    if (schedule_id) {
+      auto it = in_flight_schedule_writes_.find(schedule_id);
+      if (it != in_flight_schedule_writes_.end()) {
+        // Wait for the concurrent schedule write to apply so restoration_times is appended on top
+        // of the latest schedule options.
+        it->second->notify_poll = true;
+        return false;
+      }
+    }
+    const uint64_t attempt = restoration->StartCompletion();
+    auto abort_on_error = CancelableScopeExit([restoration, attempt] {
+      restoration->AbortCompletion(attempt);
+    });
+
+    auto complete_time = context_.Clock()->Now();
+    LOG(INFO) << "Setting restore complete time to " << complete_time;
+
+    RETURN_NOT_OK(PersistRestorationComplete(restoration, complete_time, leader_term, attempt));
+    abort_on_error.Cancel();
+    return true;
   }
 
   // Tablets accept writes again as soon as they learn complete_time, so it is set in memory only
   // when the write is applied (LoadEntry). Otherwise a new leader could re-run the restoration
   // and wipe writes made after it.
-  void PersistRestorationComplete(
-      RestorationState* restoration, HybridTime complete_time, int64_t leader_term)
-      REQUIRES(mutex_) {
+  Status PersistRestorationComplete(
+      RestorationState* restoration, HybridTime complete_time, int64_t leader_term,
+      uint64_t attempt) REQUIRES(mutex_) {
     if (FLAGS_TEST_skip_persisting_restore_complete) {
       LOG(INFO) << "Skip persisting completion of restoration " << restoration->restoration_id();
-      return;
+      return Status::OK();
     }
     LOG(INFO) << "Marking restoration " << restoration->restoration_id()
               << " as complete in sys catalog";
@@ -2052,64 +2235,156 @@ class MasterSnapshotCoordinator::Impl {
     auto status = restoration->StoreCompletionToWriteBatch(complete_time, &write_batch);
     if (!status.ok()) {
       LOG(DFATAL) << "Failed to prepare write batch for snapshot: " << status;
-      return;
+      return status;
+    }
+    const auto schedule_id = restoration->schedule_id();
+    std::shared_ptr<InFlightScheduleWrite> schedule_gate;
+    if (schedule_id) {
+      auto schedule = FindSnapshotSchedule(schedule_id);
+      if (schedule.ok()) {
+        auto updated_options = schedule->options();
+        updated_options.add_restoration_times(complete_time.ToUint64());
+        Status schedule_status = schedule->StoreToWriteBatch(updated_options, &write_batch);
+        if (schedule_status.ok()) {
+          schedule_gate = std::make_shared<InFlightScheduleWrite>();
+          const bool inserted =
+              in_flight_schedule_writes_.emplace(schedule_id, schedule_gate).second;
+          LOG_IF(DFATAL, !inserted) << "Duplicate in-flight schedule write for " << schedule_id;
+        } else {
+          LOG(INFO) << "Unable to prepare write batch for schedule "
+                    << schedule->id() << ": " << schedule_status;
+        }
+      } else {
+        LOG(INFO) << "Snapshot Schedule with id " << schedule_id
+                  << " not found" << ": " << schedule.status();
+      }
     }
     status = SubmitWrite(
         std::move(write_batch), leader_term, &context_,
-        [this, restoration_id = restoration->restoration_id(), leader_term](
-            const Status& write_status) {
+        [this, restoration_id = restoration->restoration_id(), schedule_id, schedule_gate,
+         leader_term, attempt](const Status& write_status) {
           // Runs from Raft apply, or inline from SubmitWrite with mutex_ held.
           context_.Scheduler().io_service().post(
-              [this, restoration_id, leader_term, write_status] {
-            RestorationCompletePersisted(restoration_id, leader_term, write_status);
+              [this, restoration_id, schedule_id, schedule_gate, leader_term, attempt,
+               write_status] {
+            RestorationCompletePersisted(
+                restoration_id, schedule_id, schedule_gate, leader_term, attempt, write_status);
           });
         });
     if (!status.ok()) {
       // TODO(submit_error): is this sufficient to handle this error?
       LOG(DFATAL) << "Failed to submit snapshot operation: " << status;
+      if (schedule_gate) {
+        const bool should_poll = ReleaseScheduleWriteGateLocked(schedule_id, schedule_gate);
+        context_.Scheduler().io_service().post([this, schedule_gate, status, should_poll]() {
+          CompleteScheduleWriteGate(schedule_gate, status, should_poll);
+        });
+      }
     }
+    return status;
   }
 
   void RestorationCompletePersisted(
-      const TxnSnapshotRestorationId& restoration_id, int64_t leader_term, const Status& status)
-      EXCLUDES(mutex_) {
-    if (!status.ok()) {
-      // Tablets keep rejecting writes until a new leader re-runs the restoration.
-      LOG(WARNING) << "Failed to persist completion of restoration " << restoration_id << ": "
-                   << status;
-      return;
-    }
-    std::lock_guard lock(mutex_);
-    if (context_.LeaderTerm() != leader_term) {
-      LOG(INFO) << "Leader term changed from " << leader_term << " after persisting completion of "
-                << "restoration " << restoration_id;
-      return;
-    }
-    // complete_time was loaded when the write was applied.
-    last_restorations_update_ht_ = context_.Clock()->Now();
-    auto restoration_result = FindRestoration(restoration_id);
-    if (!restoration_result.ok()) {
-      LOG(WARNING) << "Restoration " << restoration_id << " not found after persisting completion: "
-                   << restoration_result.status();
-      return;
-    }
-    auto* restoration = &*restoration_result;
-
+      const TxnSnapshotRestorationId& restoration_id, const SnapshotScheduleId& schedule_id,
+      const std::shared_ptr<InFlightScheduleWrite>& schedule_gate, int64_t leader_term,
+      uint64_t attempt, const Status& status) EXCLUDES(mutex_) {
+    bool failed = false;
+    HybridTime complete_time;
+    SnapshotScheduleId loaded_schedule_id = SnapshotScheduleId::Nil();
     std::vector<TabletId> tablet_ids;
-    if (!FLAGS_TEST_skip_sending_restore_finished) {
-      tablet_ids = restoration->TabletIdsInState(SysSnapshotEntryPB::RESTORED);
+    std::vector<TableId> backfill_table_ids;
+    std::vector<NamespaceId> namespaces_to_advance;
+    {
+      bool notify_poll = false;
+      auto wake_schedule_waiters = ScopeExit([this, &schedule_gate, &status, &notify_poll] {
+        CompleteScheduleWriteGate(schedule_gate, status, notify_poll);
+      });
+      std::lock_guard lock(mutex_);
+      if (schedule_gate) {
+        notify_poll = ReleaseScheduleWriteGateLocked(schedule_id, schedule_gate);
+      }
+      if (!status.ok()) {
+        // Tablets keep rejecting writes until a new leader or Poll retries completion.
+        LOG(WARNING) << "Failed to persist completion of restoration " << restoration_id << ": "
+                     << status;
+        if (auto restoration_result = FindRestoration(restoration_id); restoration_result.ok()) {
+          restoration_result->AbortCompletion(attempt);
+        }
+        return;
+      }
+      if (context_.LeaderTerm() != leader_term) {
+        LOG(INFO) << "Leader term changed from " << leader_term << " after persisting completion "
+                  << "of restoration " << restoration_id;
+        return;
+      }
+      // complete_time was loaded when the write was applied.
+      last_restorations_update_ht_ = context_.Clock()->Now();
+      auto restoration_result = FindRestoration(restoration_id);
+      if (!restoration_result.ok()) {
+        LOG(WARNING) << "Restoration " << restoration_id << " not found after persisting "
+                     << "completion: " << restoration_result.status();
+        return;
+      }
+      auto* restoration = &*restoration_result;
+      failed = restoration->HasInState(SysSnapshotEntryPB::FAILED);
+      complete_time = restoration->complete_time();
+      loaded_schedule_id = restoration->schedule_id();
+
+      if (!FLAGS_TEST_skip_sending_restore_finished) {
+        if (failed) {
+          // Send RESTORE_FINISHED to all tablets of a failed/aborted restoration so both
+          // already-RESTORED tablets and in-flight tablets whose RESTORE_ON_TABLET raced with
+          // abort receive cleanup ordered after any RESTORE_ON_TABLET in tablet Raft.
+          auto all_ids = restoration->tablet_ids();
+          tablet_ids.assign(all_ids.begin(), all_ids.end());
+        } else {
+          tablet_ids = restoration->TabletIdsInState(SysSnapshotEntryPB::RESTORED);
+        }
+      }
+      if (loaded_schedule_id) {
+        for (const auto& entry : restoration->MasterMetadata()) {
+          if (entry.second == SysRowEntryType::TABLE) {
+            backfill_table_ids.push_back(entry.first);
+          }
+        }
+        auto schedule = FindSnapshotSchedule(loaded_schedule_id);
+        if (!schedule.ok()) {
+          LOG(WARNING) << "PITR: Skipping OID counter advance for restoration "
+                       << restoration_id << " because snapshot schedule " << loaded_schedule_id
+                       << " could not be found: " << schedule.status()
+                       << ". Post-restore OID collisions may occur.";
+        } else {
+          for (const auto& table : schedule->options().filter().tables().tables()) {
+            if (table.has_namespace_() && table.namespace_().has_id() &&
+                table.namespace_().database_type() == YQL_DATABASE_PGSQL) {
+              namespaces_to_advance.push_back(table.namespace_().id());
+            }
+          }
+        }
+      }
     }
+
+    // Release mutex_ before GetTabletInfos()/tablet->LockForRead() to avoid lock-order inversion
+    // with ShouldRetainHiddenTablet() (which acquires tablet LockForRead() then mutex_).
     auto tablets = context_.GetTabletInfos(tablet_ids);
     auto epoch = LeaderEpoch(leader_term, context_.pitr_count());
     int tablet_ids_counter = 0;
     for (const auto& tablet : tablets) {
       if (tablet) {
+        if (failed && tablet->LockForRead()->is_deleted()) {
+          tablet_ids_counter++;
+          continue;
+        }
         auto task = context_.CreateAsyncTabletSnapshotOp(
             tablet, std::string(), tserver::TabletSnapshotOpRequestPB::RESTORE_FINISHED, epoch,
             /* callback= */ nullptr);
-        task->SetRestorationId(restoration->restoration_id());
-        task->SetRestorationTime(restoration->complete_time());
+        task->SetRestorationId(restoration_id);
+        task->SetRestorationTime(complete_time);
         context_.ScheduleTabletSnapshotOp(task);
+      } else if (failed) {
+        LOG(WARNING) << Format(
+            "Tablet info not found for $0 while cleaning up failed restoration $1",
+            tablet_ids[tablet_ids_counter], restoration_id);
       } else {
         LOG(DFATAL) << Format("Tablet info not found for $0", tablet_ids[tablet_ids_counter]);
       }
@@ -2118,16 +2393,12 @@ class MasterSnapshotCoordinator::Impl {
 
     // Resume index backfill for restored tables.
     // They are actually resumed by the catalog manager bg tasks thread.
-    if (restoration->schedule_id()) {
-      for (const auto& entry : restoration->MasterMetadata()) {
-        if (entry.second == SysRowEntryType::TABLE) {
-          context_.AddPendingBackFill(entry.first);
-        }
-      }
+    for (const auto& table_id : backfill_table_ids) {
+      context_.AddPendingBackFill(table_id);
     }
 
     // Enable tablet splitting again.
-    if (restoration->schedule_id()) {
+    if (loaded_schedule_id) {
       tablet_split_manager_.ReenableSplittingFor(kPitrFeatureName);
     }
 
@@ -2140,35 +2411,17 @@ class MasterSnapshotCoordinator::Impl {
     // synchronous ReservePgsqlOids RPCs that must not run while mutex_ is held, or
     // concurrent restoration progress stalls. PITR does NOT invalidate tserver OID
     // caches - see SnapshotCoordinatorContext::AdvanceOidCounters doc for rationale.
-    if (restoration->schedule_id()) {
-      auto schedule = FindSnapshotSchedule(restoration->schedule_id());
-      if (!schedule.ok()) {
-        LOG(WARNING) << "PITR: Skipping OID counter advance for restoration "
-                     << restoration->restoration_id()
-                     << " because snapshot schedule " << restoration->schedule_id()
-                     << " could not be found: " << schedule.status()
-                     << ". Post-restore OID collisions may occur.";
-      } else {
-        std::vector<NamespaceId> namespaces_to_advance;
-        for (const auto& table : schedule->options().filter().tables().tables()) {
-          if (table.has_namespace_() && table.namespace_().has_id() &&
-              table.namespace_().database_type() == YQL_DATABASE_PGSQL) {
-            namespaces_to_advance.push_back(table.namespace_().id());
-          }
-        }
-        if (!namespaces_to_advance.empty()) {
-          context_.Scheduler().io_service().post(
-              [this, namespaces = std::move(namespaces_to_advance)]() mutable {
-                for (const auto& ns_id : namespaces) {
-                  WARN_NOT_OK(
-                      context_.AdvanceOidCounters(ns_id),
-                      Format("Failed to advance OID counters for namespace $0 after "
-                             "restore. Post-restore OID collisions may occur.",
-                             ns_id));
-                }
-              });
-        }
-      }
+    if (!namespaces_to_advance.empty()) {
+      context_.Scheduler().io_service().post(
+          [this, namespaces = std::move(namespaces_to_advance)]() mutable {
+            for (const auto& ns_id : namespaces) {
+              WARN_NOT_OK(
+                  context_.AdvanceOidCounters(ns_id),
+                  Format("Failed to advance OID counters for namespace $0 after "
+                         "restore. Post-restore OID collisions may occur.",
+                         ns_id));
+            }
+          });
     }
   }
 
@@ -2200,8 +2453,8 @@ class MasterSnapshotCoordinator::Impl {
     (**it).SnapshotFinished(snapshot.id(), status);
   }
 
-  Status FillSchedule(const SnapshotScheduleState& schedule, SnapshotScheduleInfoPB* out)
-      REQUIRES(mutex_) {
+  Status FillSchedule(const SnapshotScheduleState& schedule, SnapshotScheduleInfoPB* out) const
+      REQUIRES_SHARED(mutex_) {
     RETURN_NOT_OK(schedule.ToPB(out));
     const auto& index = snapshots_.get<ScheduleTag>();
     auto p = index.equal_range(boost::make_tuple(schedule.id()));
@@ -2387,31 +2640,55 @@ class MasterSnapshotCoordinator::Impl {
       RemoveCoveringSnapshot(snapshot);
     } else if (snapshot.ShouldAddToCoveringMap()) {
       AddCoveringSnapshot(snapshot);
-      // Remove namespace from retained set when snapshot successfully completes (COMPLETE state).
+    }
+    // Release this snapshot's namespace anchor once it completes (after covering entries are added
+    // above), fails/cancels, or transitions to DELETING.
+    if (snapshot.AllInState(SysSnapshotEntryPB::COMPLETE) ||
+        snapshot.initial_state() == SysSnapshotEntryPB::DELETING ||
+        snapshot.ShouldRemoveNamespaceAnchor()) {
       RemoveNamespaceFromRetainedSet(snapshot);
     }
     VLOG_WITH_FUNC(2) << "Tablet to covering snapshots: " << AsString(tablet_to_covering_snapshots_)
                       << ", retained namespaces: " << AsString(retained_namespaces_);
   }
 
-  void RemoveNamespaceFromRetainedSet(const SnapshotState& snapshot) REQUIRES(mutex_) {
-    auto namespace_id_result = snapshot.GetNamespaceId();
-    if (!namespace_id_result.ok()) {
-      LOG(WARNING) << "Could not get namespace ID for snapshot " << snapshot.id() << ": "
-                   << namespace_id_result.status();
-      return;
-    }
+  void AddNamespaceToRetainedSet(
+      const NamespaceId& namespace_id, const TxnSnapshotId& snapshot_id) REQUIRES(mutex_) {
+    retained_namespaces_[namespace_id].insert(snapshot_id);
+    snapshot_to_retained_namespace_.emplace(snapshot_id, namespace_id);
+    VLOG(1) << "Added namespace " << namespace_id << " to retained_namespaces_ for snapshot "
+            << snapshot_id;
+  }
 
-    const auto& namespace_id = *namespace_id_result;
-    auto it = retained_namespaces_.find(namespace_id);
-    if (it == retained_namespaces_.end()) {
+  void RemoveNamespaceFromRetainedSet(
+      const TxnSnapshotId& snapshot_id,
+      std::optional<SysSnapshotEntryPB::State> final_state = std::nullopt) REQUIRES(mutex_) {
+    auto snap_it = snapshot_to_retained_namespace_.find(snapshot_id);
+    if (snap_it == snapshot_to_retained_namespace_.end()) {
       return;
     }
-    retained_namespaces_.erase(it);
-    VLOG(1) << "Removed anchor for namespace " << namespace_id << " for snapshot " << snapshot.id()
-            << ". Final state: "
-            << SysSnapshotEntryPB::State_Name(
-                   ResultToValue(snapshot.AggregatedState(), SysSnapshotEntryPB::UNKNOWN));
+    const NamespaceId namespace_id = std::move(snap_it->second);
+    snapshot_to_retained_namespace_.erase(snap_it);
+
+    auto ns_it = retained_namespaces_.find(namespace_id);
+    if (ns_it != retained_namespaces_.end()) {
+      ns_it->second.erase(snapshot_id);
+      if (ns_it->second.empty()) {
+        retained_namespaces_.erase(ns_it);
+      }
+    }
+    VLOG(1) << "Removed anchor for namespace " << namespace_id << " for snapshot " << snapshot_id
+            << (final_state
+                    ? Format(". Final state: $0", SysSnapshotEntryPB::State_Name(*final_state))
+                    : std::string());
+  }
+
+  void RemoveNamespaceFromRetainedSet(const SnapshotState& snapshot) REQUIRES(mutex_) {
+    if (!snapshot_to_retained_namespace_.contains(snapshot.id())) {
+      return;
+    }
+    RemoveNamespaceFromRetainedSet(
+        snapshot.id(), ResultToValue(snapshot.AggregatedState(), SysSnapshotEntryPB::UNKNOWN));
   }
 
   bool ShouldRetain(
@@ -2438,9 +2715,11 @@ class MasterSnapshotCoordinator::Impl {
   CatalogManager* cm_;
   TabletSplitManager& tablet_split_manager_;
 
-  // Guards the maps below and their members. Members should not be accessed without holding the
-  // mutex to avoid data races, though this is currently unenforced.
-  mutable std::mutex mutex_;
+  // Guards the maps below and their members. Read-only queries (TSHeartbeat, ListSnapshots,
+  // retention checks) take shared locks so they do not serialize against each other; writer
+  // preference prevents overlapping ListSnapshots ToPB serializations from starving Raft apply
+  // or snapshot completion callbacks.
+  mutable RWMutex mutex_{RWMutex::Priority::PREFER_WRITING};
   class ScheduleTag;
   class SnapshotIdTag;
   using Snapshots = boost::multi_index_container<
@@ -2502,6 +2781,9 @@ class MasterSnapshotCoordinator::Impl {
   Restorations restorations_ GUARDED_BY(mutex_);
   HybridTime last_restorations_update_ht_ GUARDED_BY(mutex_);
   Schedules schedules_ GUARDED_BY(mutex_);
+  bool shutting_down_ GUARDED_BY(mutex_) = false;
+  std::unordered_map<SnapshotScheduleId, std::shared_ptr<InFlightScheduleWrite>>
+      in_flight_schedule_writes_ GUARDED_BY(mutex_);
   // Stores tablets and their associated snapshots that are preventing the tablet
   // from getting deleted. A snapshot covers a tablet iff:
   // 1. The tablet is a part of that snapshot
@@ -2510,11 +2792,13 @@ class MasterSnapshotCoordinator::Impl {
   std::unordered_map<TabletId, std::unordered_set<TxnSnapshotId>>
       tablet_to_covering_snapshots_ GUARDED_BY(mutex_);
 
-  // Stores namespaces that are currently retained due to ongoing create snapshot operation.
-  // This prevents hard deletion of tables and tablets belonging to these namespaces while snapshots
-  // are being created. A namespace is retained from the moment CreateSnapshot RPC is received until
-  // the snapshot reaches a terminal state.
-  std::unordered_set<NamespaceId> retained_namespaces_ GUARDED_BY(mutex_);
+  // Maps each anchored namespace to the set of snapshot IDs retaining it during CreateSnapshot,
+  // with a reverse map by snapshot ID so anchor release is O(1), idempotent, and cannot clear an
+  // anchor held by another snapshot on the same namespace.
+  std::unordered_map<NamespaceId, std::unordered_set<TxnSnapshotId>>
+      retained_namespaces_ GUARDED_BY(mutex_);
+  std::unordered_map<TxnSnapshotId, NamespaceId>
+      snapshot_to_retained_namespace_ GUARDED_BY(mutex_);
 
   rpc::Poller poller_;
 };
