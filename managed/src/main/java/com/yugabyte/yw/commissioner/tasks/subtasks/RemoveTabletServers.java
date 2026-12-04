@@ -41,7 +41,7 @@ import org.yb.util.ServerInfo;
  * Removes the tservers of nodes that are gone for good from the master's tserver registry. Without
  * this the master keeps a dead entry that every tserver keeps pinging. Runs before the nodes are
  * cleared from the server blacklist, which the master requires. It never fails the task: a node
- * whose tserver cannot be removed keeps its dead entry, as before.
+ * whose tserver cannot be removed keeps its registry entry, as before.
  */
 @Slf4j
 public class RemoveTabletServers extends UniverseTaskBase {
@@ -54,8 +54,9 @@ public class RemoveTabletServers extends UniverseTaskBase {
   // treating it as live after tserver_unresponsive_timeout_ms (60 s by default). Masters that hold
   // xCluster-guarded leases release the lease after xcluster_guarded_lease_duration_ms (120 s by
   // default) plus twice the maximum clock skew.
+  private static final String LIVE_REFUSAL = "because it is live";
   private static final List<String> RETRYABLE_REFUSALS =
-      List.of("because it is live", "xCluster-guarded information lease");
+      List.of(LIVE_REFUSAL, "xCluster-guarded information lease");
 
   private static final Duration RETRY_INTERVAL = Duration.ofSeconds(5);
 
@@ -111,12 +112,23 @@ public class RemoveTabletServers extends UniverseTaskBase {
           return;
         }
         if (System.currentTimeMillis() >= deadline) {
-          log.warn(
-              "Gave up removing the tservers of nodes {} from the master after {}; they stay"
-                  + " registered as dead. Last error: {}",
-              pendingIps.keySet(),
-              timeout,
-              lastError.get());
+          String error = lastError.get();
+          if (error != null && error.contains(LIVE_REFUSAL)) {
+            log.warn(
+                "Gave up removing the tservers of nodes {} from the master after {}; the master"
+                    + " still sees a tserver on them as live, so its process may still be"
+                    + " running. Last error: {}",
+                pendingIps.keySet(),
+                timeout,
+                error);
+          } else {
+            log.warn(
+                "Gave up removing the tservers of nodes {} from the master after {}; they stay"
+                    + " registered as dead. Last error: {}",
+                pendingIps.keySet(),
+                timeout,
+                error);
+          }
           return;
         }
         waitFor(RETRY_INTERVAL);
