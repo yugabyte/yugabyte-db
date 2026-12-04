@@ -63,6 +63,7 @@ import io.swagger.annotations.ApiImplicitParams;
 import io.swagger.annotations.ApiOperation;
 import io.swagger.annotations.Authorization;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -340,6 +341,28 @@ public class NodeInstanceController extends AuthenticatedController {
     return PlatformResults.withData(regionList);
   }
 
+  // The zone UUID comes from the path, so check that it belongs to the customer in the path.
+  private static AvailabilityZone getZoneOrBadRequest(UUID customerUuid, UUID zoneUuid) {
+    AvailabilityZone az = AvailabilityZone.getOrBadRequest(zoneUuid);
+    if (!customerUuid.equals(az.getProvider().getCustomerUUID())) {
+      throw new PlatformServiceException(BAD_REQUEST, "Invalid AvailabilityZone UUID: " + zoneUuid);
+    }
+    return az;
+  }
+
+  // A request with a node agent token may only add or validate the agent's own node.
+  private void checkNodeAgentOwnsNodeIps(UUID customerUuid, List<String> nodeIps) {
+    Optional<ClientType> clientTypeOp = maybeGetJWTClientType();
+    if (clientTypeOp.isEmpty() || clientTypeOp.get() != ClientType.NODE_AGENT) {
+      return;
+    }
+    NodeAgent nodeAgent = NodeAgent.getOrBadRequest(customerUuid, getJWTClientUuid());
+    if (nodeIps.stream().anyMatch(ip -> !Objects.equals(ip, nodeAgent.getIp()))) {
+      log.warn("Node agent {} sent a node IP other than its own", nodeAgent.getUuid());
+      throw new PlatformServiceException(FORBIDDEN, "Forbidden");
+    }
+  }
+
   /**
    * Validates the node instance.
    *
@@ -367,7 +390,8 @@ public class NodeInstanceController extends AuthenticatedController {
   public Result validate(UUID customerUuid, UUID zoneUuid, Http.Request request) {
     NodeInstanceData nodeData = parseJsonAndValidate(request, NodeInstanceData.class);
     Customer.getOrBadRequest(customerUuid);
-    AvailabilityZone az = AvailabilityZone.getOrBadRequest(zoneUuid);
+    AvailabilityZone az = getZoneOrBadRequest(customerUuid, zoneUuid);
+    checkNodeAgentOwnsNodeIps(customerUuid, Collections.singletonList(nodeData.ip));
     return PlatformResults.withData(
         nodeConfigValidator.validateNodeConfigs(az.getProvider(), nodeData, true));
   }
@@ -400,10 +424,12 @@ public class NodeInstanceController extends AuthenticatedController {
   })
   public Result create(UUID customerUuid, UUID zoneUuid, Http.Request request) {
     Customer.getOrBadRequest(customerUuid);
-    AvailabilityZone az = AvailabilityZone.getOrBadRequest(zoneUuid);
+    AvailabilityZone az = getZoneOrBadRequest(customerUuid, zoneUuid);
     NodeInstanceFormData nodeInstanceFormData =
         parseJsonAndValidate(request, NodeInstanceFormData.class);
     List<NodeInstanceData> nodeDataList = nodeInstanceFormData.nodes;
+    checkNodeAgentOwnsNodeIps(
+        customerUuid, nodeDataList.stream().map(n -> n.ip).collect(Collectors.toList()));
     Optional<ClientType> clientTypeOp = maybeGetJWTClientType();
     List<String> createdNodeUuids = new ArrayList<>(nodeDataList.size());
     Provider provider = az.getProvider();
@@ -515,6 +541,10 @@ public class NodeInstanceController extends AuthenticatedController {
       UUID customerUUID, UUID providerUUID, String instanceIP, Http.Request request) {
     Customer.getOrBadRequest(customerUUID);
     Provider provider = Provider.getOrBadRequest(providerUUID);
+    // The provider UUID comes from the path, so check that it belongs to the customer in the path.
+    if (!customerUUID.equals(provider.getCustomerUUID())) {
+      throw new PlatformServiceException(BAD_REQUEST, "Cannot find provider " + providerUUID);
+    }
     NodeInstance nodeToBeFound = findNodeOrThrow(provider, instanceIP);
     if (nodeToBeFound.isUsed()) {
       throw new PlatformServiceException(BAD_REQUEST, "Node is in use");

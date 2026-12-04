@@ -3,6 +3,7 @@
 package com.yugabyte.yw.controllers;
 
 import static com.yugabyte.yw.common.AssertHelper.assertBadRequest;
+import static com.yugabyte.yw.common.AssertHelper.assertForbidden;
 import static com.yugabyte.yw.common.AssertHelper.assertOk;
 import static com.yugabyte.yw.common.AssertHelper.assertPlatformException;
 import static com.yugabyte.yw.common.AssertHelper.assertUnauthorized;
@@ -15,7 +16,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.test.Helpers.contentAsString;
 
@@ -35,6 +36,7 @@ import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.rbac.Permission;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
+import com.yugabyte.yw.controllers.JWTVerifier.ClientType;
 import com.yugabyte.yw.controllers.handlers.NodeAgentHandler;
 import com.yugabyte.yw.forms.NodeAgentForm;
 import com.yugabyte.yw.forms.NodeInstanceFormData;
@@ -48,6 +50,7 @@ import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.NodeAgent.ArchType;
 import com.yugabyte.yw.models.NodeAgent.OSType;
 import com.yugabyte.yw.models.NodeAgent.State;
+import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Users;
@@ -58,7 +61,10 @@ import com.yugabyte.yw.models.rbac.Role;
 import com.yugabyte.yw.models.rbac.Role.RoleType;
 import com.yugabyte.yw.models.rbac.RoleBinding;
 import com.yugabyte.yw.models.rbac.RoleBinding.RoleBindingType;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.SignatureAlgorithm;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Date;
@@ -122,7 +128,9 @@ public class NodeAgentControllerTest extends FakeDBApplication {
         2.0 /* mem in GB */,
         new InstanceTypeDetails());
     ShellResponse response = ShellResponse.create(0, "{}");
-    when(mockShellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
+    // Lenient because only some tests run a shell command.
+    lenient()
+        .when(mockShellProcessHandler.run(anyList(), any(ShellProcessContext.class)))
         .thenReturn(response);
     configHelper.loadConfigToDB(ConfigType.SoftwareVersion, ImmutableMap.of("version", "2.16.0.0"));
     role =
@@ -182,6 +190,49 @@ public class NodeAgentControllerTest extends FakeDBApplication {
         "DELETE", "/api/customers/" + customer.getUuid() + "/node_agents/" + nodeAgentUuid, jwt);
   }
 
+  // Signs a token with the claims the node agent uses (node-agent util.GenerateJWT).
+  private String createNodeAgentToken(UUID nodeAgentUuid, UUID userUuid) {
+    Instant now = Instant.now();
+    return createNodeAgentToken(
+        nodeAgentUuid, userUuid, Date.from(now), Date.from(now.plus(Duration.ofMinutes(10))));
+  }
+
+  private String createNodeAgentToken(
+      UUID nodeAgentUuid, UUID userUuid, Date issuedAt, Date expiration) {
+    return Jwts.builder()
+        .setIssuer(JWTVerifier.TOKEN_ISSUER)
+        .setSubject(ClientType.NODE_AGENT.name())
+        .setIssuedAt(issuedAt)
+        .setExpiration(expiration)
+        .claim(JWTVerifier.CLIENT_ID_CLAIM.toString(), nodeAgentUuid.toString())
+        .claim(JWTVerifier.USER_ID_CLAIM.toString(), userUuid.toString())
+        .signWith(NodeAgentManager.getNodeAgentPrivateKey(nodeAgentUuid), SignatureAlgorithm.RS256)
+        .compact();
+  }
+
+  // Registers a node agent at 10.20.30.40 and marks it ready.
+  private NodeAgent registerReadyNodeAgent() {
+    NodeAgentForm formData = new NodeAgentForm();
+    formData.name = "test";
+    formData.ip = "10.20.30.40";
+    formData.version = "2.12.0";
+    formData.osType = OSType.LINUX.name();
+    formData.archType = ArchType.AMD64.name();
+    formData.home = "/home/yugabyte/node-agent";
+    Result result = registerNodeAgent(formData);
+    assertOk(result);
+    UUID nodeAgentUuid =
+        Json.fromJson(Json.parse(contentAsString(result)), NodeAgent.class).getUuid();
+    NodeAgent nodeAgent = NodeAgent.getOrBadRequest(customer.getUuid(), nodeAgentUuid);
+    nodeAgent.saveState(State.READY);
+    return nodeAgent;
+  }
+
+  private void assertForbiddenRequest(String method, String uri, String jwt) {
+    Result result = assertPlatformException(() -> doRequestWithJWT(method, uri, jwt));
+    assertForbidden(result, "Forbidden");
+  }
+
   @Test
   public void testNodeAgentRegistrationWorkflow() {
     NodeAgentForm formData = new NodeAgentForm();
@@ -199,7 +250,7 @@ public class NodeAgentControllerTest extends FakeDBApplication {
     UUID nodeAgentUuid = nodeAgent.getUuid();
     nodeAgent = NodeAgent.getOrBadRequest(customer.getUuid(), nodeAgentUuid);
     assertEquals(State.REGISTERING, nodeAgent.getState());
-    String jwt = nodeAgentManager.getClientToken(nodeAgentUuid, user.getUuid());
+    String jwt = createNodeAgentToken(nodeAgentUuid, user.getUuid());
     result = assertPlatformException(() -> registerNodeAgent(formData));
     assertBadRequest(result, "Node agent is already registered");
     // Report live to the server.
@@ -281,6 +332,123 @@ public class NodeAgentControllerTest extends FakeDBApplication {
     } catch (Exception e) {
       fail(e.getMessage());
     }
+  }
+
+  @Test
+  public void testNodeAgentTokenLimitedToAgentRoutes() {
+    NodeAgent nodeAgent = registerReadyNodeAgent();
+    String jwt = createNodeAgentToken(nodeAgent.getUuid(), user.getUuid());
+    String customerPath = "/api/customers/" + customer.getUuid();
+    String v1CustomerPath = "/api/v1/customers/" + customer.getUuid();
+    // Routes the node agent calls, for its own customer, UUID and node IP.
+    assertOk(doRequestWithJWT("GET", customerPath + "/providers/" + provider.getUuid(), jwt));
+    assertOk(doRequestWithJWT("GET", v1CustomerPath + "/node_agents?nodeIp=10.20.30.40", jwt));
+    // Routes the node agent does not call.
+    assertForbiddenRequest("GET", customerPath + "/providers", jwt);
+    assertForbiddenRequest("GET", customerPath + "/universes", jwt);
+    assertForbiddenRequest("GET", customerPath + "/node_agents/" + nodeAgent.getUuid(), jwt);
+    // Agent routes, but for another node agent, node IP or customer.
+    assertForbiddenRequest(
+        "PUT", customerPath + "/node_agents/" + UUID.randomUUID() + "/state", jwt);
+    assertForbiddenRequest("DELETE", customerPath + "/node_agents/" + UUID.randomUUID(), jwt);
+    assertForbiddenRequest("GET", v1CustomerPath + "/node_agents?nodeIp=10.20.30.41", jwt);
+    assertForbiddenRequest("GET", v1CustomerPath + "/node_agents", jwt);
+    assertForbiddenRequest(
+        "DELETE",
+        customerPath + "/providers/" + provider.getUuid() + "/instances/10.20.30.41",
+        jwt);
+    Customer otherCustomer = ModelFactory.testCustomer("tc2", "Test Customer 2");
+    assertForbiddenRequest(
+        "GET",
+        "/api/customers/" + otherCustomer.getUuid() + "/providers/" + provider.getUuid(),
+        jwt);
+  }
+
+  @Test
+  public void testNodeAgentTokenForOtherCustomerUserRejected() {
+    NodeAgent nodeAgent = registerReadyNodeAgent();
+    Customer otherCustomer = ModelFactory.testCustomer("tc2", "Test Customer 2");
+    Users otherUser =
+        ModelFactory.testUser(otherCustomer, "other@customer.com", Users.Role.SuperAdmin);
+    String jwt = createNodeAgentToken(nodeAgent.getUuid(), otherUser.getUuid());
+    assertForbiddenRequest(
+        "GET", "/api/customers/" + customer.getUuid() + "/providers/" + provider.getUuid(), jwt);
+  }
+
+  @Test
+  public void testNodeAgentTokenClaimsValidated() {
+    NodeAgent nodeAgent = registerReadyNodeAgent();
+    String uri = "/api/customers/" + customer.getUuid() + "/providers/" + provider.getUuid();
+    Instant now = Instant.now();
+    Date expiration = Date.from(now.plus(Duration.ofMinutes(10)));
+    for (String jwt :
+        Arrays.asList(
+            // Longer than JWTVerifier.MAX_TOKEN_LIFETIME.
+            createNodeAgentToken(
+                nodeAgent.getUuid(),
+                user.getUuid(),
+                Date.from(now),
+                Date.from(now.plus(JWTVerifier.MAX_TOKEN_LIFETIME).plusSeconds(1))),
+            createNodeAgentToken(nodeAgent.getUuid(), user.getUuid(), null, expiration),
+            createNodeAgentToken(nodeAgent.getUuid(), user.getUuid(), Date.from(now), null))) {
+      Result result = assertPlatformException(() -> doRequestWithJWT("GET", uri, jwt));
+      assertUnauthorized(result, "Invalid token");
+    }
+  }
+
+  @Test
+  public void testNodeAgentTokenCannotAddOtherNode() {
+    NodeAgent nodeAgent = registerReadyNodeAgent();
+    String jwt = createNodeAgentToken(nodeAgent.getUuid(), user.getUuid());
+    NodeInstanceData otherNode = new NodeInstanceData();
+    otherNode.ip = "10.20.30.41";
+    otherNode.region = region.getCode();
+    otherNode.zone = zone.getCode();
+    otherNode.instanceType = "c5.xlarge";
+    otherNode.sshUser = "ssh-user";
+    otherNode.nodeConfigs = getTestNodeConfigsSet();
+    Result result = assertPlatformException(() -> createNode(zone.getUuid(), otherNode, jwt));
+    assertForbidden(result, "Forbidden");
+    assertTrue(NodeInstance.listByZone(zone.getUuid(), null).isEmpty());
+  }
+
+  @Test
+  public void testNodeAgentTokenRejectedForOtherCustomerZoneAndProvider() {
+    NodeAgent nodeAgent = registerReadyNodeAgent();
+    String jwt = createNodeAgentToken(nodeAgent.getUuid(), user.getUuid());
+    Customer otherCustomer = ModelFactory.testCustomer("tc2", "Test Customer 2");
+    Provider otherProvider = ModelFactory.onpremProvider(otherCustomer);
+    Region otherRegion = Region.create(otherProvider, "region-2", "Region 2", "yb-image-1");
+    AvailabilityZone otherZone =
+        AvailabilityZone.createOrThrow(otherRegion, "az-2", "AZ 2", "subnet-2");
+    NodeInstanceData node = new NodeInstanceData();
+    node.ip = nodeAgent.getIp();
+    node.region = otherRegion.getCode();
+    node.zone = otherZone.getCode();
+    node.instanceType = "c5.xlarge";
+    node.sshUser = "ssh-user";
+    node.nodeConfigs = getTestNodeConfigsSet();
+    // The path names this agent's customer, but the zone and provider belong to another one.
+    Result result = assertPlatformException(() -> createNode(otherZone.getUuid(), node, jwt));
+    assertBadRequest(result, "Invalid AvailabilityZone UUID");
+    assertTrue(NodeInstance.listByZone(otherZone.getUuid(), null).isEmpty());
+    String uri =
+        "/api/customers/"
+            + customer.getUuid()
+            + "/providers/"
+            + otherProvider.getUuid()
+            + "/instances/"
+            + nodeAgent.getIp();
+    result = assertPlatformException(() -> doRequestWithJWT("DELETE", uri, jwt));
+    assertBadRequest(result, "Cannot find provider");
+  }
+
+  @Test
+  public void testNodeAgentTokenRoutesUnrestrictedWhenDisabled() {
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.node_agent.restrict_jwt_routes", "false");
+    NodeAgent nodeAgent = registerReadyNodeAgent();
+    String jwt = createNodeAgentToken(nodeAgent.getUuid(), user.getUuid());
+    assertOk(doRequestWithJWT("GET", "/api/customers/" + customer.getUuid() + "/providers", jwt));
   }
 
   @Test
