@@ -207,7 +207,7 @@ Rewriting `ALTER TABLE` and `TRUNCATE` on a _colocated_ table are blocked with a
 
 ### Slots using periodic publication
 
-A replication slot created while [implicit publication](#implicit-publication) was disabled, or before an upgrade to v2026.1 was finalized (including slots created on v2026.1 binaries before the `cdc_enable_dynamic_schema_changes` auto flag was promoted), uses [periodic publication](#periodic-publication) for its lifetime. While such a slot exists on a table, rewriting `ALTER TABLE` and `TRUNCATE` on that table are blocked with an error that names the mechanism. To lift the restriction, drop and recreate those slots. Use [yb-admin list_cdc_streams](../../../../admin/yb-admin/#list-cdc-streams) to find streams whose `detect_publication_changes_implicitly` is not `true`.
+A replication slot created while [implicit publication](#implicit-publication) was disabled, or before an upgrade to v2026.1 was finalized (including slots created on v2026.1 binaries before the `cdc_enable_dynamic_schema_changes` auto flag was promoted), uses [periodic publication refresh](#periodic-publication) for its lifetime. While such a slot exists on a table, rewriting `ALTER TABLE` and `TRUNCATE` on that table are blocked with an error that names the mechanism. To lift the restriction, drop and recreate those slots. Use [yb-admin list_cdc_streams](../../../../admin/yb-admin/#list-cdc-streams) to find streams whose `detect_publication_changes_implicitly` is not `true`.
 
 ### Flags
 
