@@ -6,6 +6,7 @@ tokens at a fixed number of characters per token and rejects an input over
 the limit with Bedrock's own message.
 """
 
+import re
 import threading
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,7 @@ from rag_pipeline.md_parser import (
     EmbedText,
     estimate_tokens,
     split_embed_text,
+    stream_markdown,
     token_limit_overrun,
 )
 from titan_samples import HU_LEGAL, SAMPLES, TITAN_V1_TOKENS, sample
@@ -71,6 +73,53 @@ def titan_generator():
                 embed_concurrency=concurrency,
             )
     return make
+
+
+def split_before_meko_1392(text, max_chars=MAX_EMBED_CHARS, header=""):
+    """split_embed_text as it was before the token budget, verbatim."""
+    if len(text) <= max_chars:
+        return [text]
+
+    body = text
+    if header and text.startswith(header + "\n\n"):
+        body = text[len(header) + 2:]
+    else:
+        header = ""
+
+    budget = max(1, max_chars - len(header) - 2)
+    parts = []
+    current = ""
+    for para in re.split(r"\n{2,}", body):
+        if not para.strip():
+            continue
+        candidate = f"{current}\n\n{para}" if current else para
+        if len(candidate) <= budget:
+            current = candidate
+            continue
+        if current:
+            parts.append(current)
+            current = ""
+        if len(para) <= budget:
+            current = para
+        else:
+            for i in range(0, len(para), budget):
+                parts.append(para[i:i + budget])
+    if current:
+        parts.append(current)
+
+    return [f"{header}\n\n{p}" if header else p for p in parts] or [text]
+
+
+# A document whose sections the Titan budget splits and the old character cap
+# doesn't, and one paragraph over the character cap, which the two cut in
+# different places.
+DENSE_MARKDOWN = (
+    "# Notes\n\n"
+    + "\n\n".join(sample(SAMPLES["en_meeting_notes"], 900) for _ in range(20))
+    + "\n\n# Figures\n\n" + SAMPLES["csv_numeric"].replace("\n", " ") * 2
+    + "\n\n# Terms\n\n" + " ".join(["clause"] * 6000)
+    + "\n\n" + sample(SAMPLES["zh_prose"], 3000) + "\n"
+)
 
 
 def hungarian_section(chars):
@@ -311,3 +360,40 @@ class TestOtherProviders:
         gen = EmbeddingsGenerator(embedding_model_params={"dimensions": 1})
         assert not gen.resplits_rejected_texts
         assert gen._embed_rows([EmbedText("a", "h")]) == [("a", [1.0])]
+
+    @pytest.mark.parametrize("model, budget", [
+        ("amazon.titan-embed-text-v1", MAX_EMBED_TOKENS),
+        ("amazon.titan-embed-text-v2:0", MAX_EMBED_TOKENS),
+        ("cohere.embed-english-v3", None),
+    ])
+    def test_only_titan_gets_the_token_budget(self, titan_generator, model, budget):
+        assert titan_generator(Mock(), model=model).embed_token_budget == budget
+
+    @patch("embeddings.embed.PipelineTracking")
+    @patch("embeddings.embed.PDFProcessor")
+    @patch("embeddings.embed.OpenAIEmbeddings")
+    def test_openai_embeds_the_parts_it_did_before_the_token_budget(
+            self, mock_openai, mock_pdf, mock_pt, tmp_path):
+        embedder = Mock()
+        embedder.embed_documents.side_effect = lambda texts: [[0.0]] * len(texts)
+        mock_openai.return_value = embedder
+        gen = EmbeddingsGenerator(embedding_model_params={"dimensions": 1})
+        f = tmp_path / "dense.md"
+        f.write_text(DENSE_MARKDOWN, encoding="utf-8")
+
+        embedded = [t for t, _ in gen._generate_embeddings_for_markdown_finetuning(1, str(f))]
+
+        doc, chunks = stream_markdown(DENSE_MARKDOWN, source_file=str(f))
+        before = [part for chunk in chunks
+                  for part in split_before_meko_1392(chunk.to_embed_text(doc.title),
+                                                     header=chunk.embed_header(doc.title))]
+        assert embedded == before
+        # The document is one the Titan budget does split differently.
+        assert [p for c in stream_markdown(DENSE_MARKDOWN)[1]
+                for p in split_embed_text(c.to_embed_text(doc.title),
+                                          header=c.embed_header(doc.title))] != before
+
+    def test_no_token_budget_cuts_where_it_used_to(self):
+        para = " ".join(["clause"] * 6000)  # 41,999 characters, no blank line
+        assert split_embed_text(para, max_tokens=None) == split_before_meko_1392(para)
+        assert split_embed_text(para, max_tokens=float("inf")) != split_before_meko_1392(para)

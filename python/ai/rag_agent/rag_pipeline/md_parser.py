@@ -980,7 +980,9 @@ def parse_file(path: str | Path) -> ParsedDocument:
 # of Titan's count on every sample measured (tests/test_embed_token_limit.py),
 # and MAX_EMBED_TOKENS leaves room for 0.95x. The embedding step still
 # re-splits a part Titan rejects, so an underestimate costs one extra request,
-# not the document.
+# not the document. The budget is Titan's alone: for other providers the
+# embedding step passes max_tokens=None, which keeps parts as they were before
+# it, under MAX_EMBED_CHARS only.
 
 MAX_EMBED_TOKENS = 7000
 # Never larger than parts were before the token budget, and under Titan v2's
@@ -1056,8 +1058,15 @@ class EmbedText(str):
         return obj
 
 
-def _hard_split(para: str, max_tokens: float, max_chars: int) -> list[str]:
-    """Cut one paragraph into pieces under both budgets, preferring whitespace."""
+def _hard_split(para: str, max_tokens: float, max_chars: int,
+                at_whitespace: bool = True) -> list[str]:
+    """Cut one paragraph into pieces under both budgets, preferring whitespace.
+
+    Without ``at_whitespace``, cut every ``max_chars`` characters, where parts
+    were cut before the token budget.
+    """
+    if not at_whitespace:
+        return [para[i:i + max_chars] for i in range(0, len(para), max_chars)]
     pieces: list[str] = []
     start, tokens, last_space = 0, 0.0, -1
     for i, ch in enumerate(para):
@@ -1075,24 +1084,30 @@ def _hard_split(para: str, max_tokens: float, max_chars: int) -> list[str]:
     return [p for p in pieces if p.strip()]
 
 
-def split_embed_text(text: str, max_tokens: float = MAX_EMBED_TOKENS,
+def split_embed_text(text: str, max_tokens: Optional[float] = MAX_EMBED_TOKENS,
                      header: str = "",
                      max_chars: int = MAX_EMBED_CHARS) -> list[EmbedText]:
     """Split an embed-ready block into a few parts if it is over budget.
 
     A part has to fit both ``max_tokens``, estimated by :func:`estimate_tokens`,
-    and ``max_chars``. Returns ``[text]`` unchanged when it fits (the common
-    case). Oversized text is packed into the fewest parts that each fit,
-    breaking on paragraph boundaries; a single paragraph over budget is cut
-    at whitespace, or anywhere when it has none. ``header`` is the
-    ``Document:``/``Section:`` block that :meth:`ParsedChunk.embed_header` put
-    at the start of ``text``; it is repeated on each part so every piece keeps
-    its context. The caller passes it rather than this function guessing it
-    from the text, because a chunk with no heading has no header and its first
-    paragraph may itself start with "Section:".
+    and ``max_chars``. ``max_tokens=None`` means no token budget, and parts
+    exactly as they were before there was one, so an embedder other than Titan
+    gets the same parts and chunk ids as before MEKO-1392. Returns ``[text]``
+    unchanged when it fits (the common case). Oversized text is packed into the
+    fewest parts that each fit, breaking on paragraph boundaries; a single
+    paragraph over budget is cut at whitespace, or anywhere when it has none.
+    ``header`` is the ``Document:``/``Section:`` block that
+    :meth:`ParsedChunk.embed_header` put at the start of ``text``; it is
+    repeated on each part so every piece keeps its context. The caller passes it
+    rather than this function guessing it from the text, because a chunk with no
+    heading has no header and its first paragraph may itself start with
+    "Section:".
     """
     if header and not text.startswith(header + "\n\n"):
         header = ""
+    at_whitespace = max_tokens is not None
+    if max_tokens is None:
+        max_tokens = float("inf")
     if len(text) <= max_chars and estimate_tokens(text) <= max_tokens:
         return [EmbedText(text, header)]
 
@@ -1118,7 +1133,7 @@ def split_embed_text(text: str, max_tokens: float = MAX_EMBED_TOKENS,
         if para_tokens <= token_budget and len(para) <= char_budget:
             current, current_tokens = para, para_tokens
         else:
-            parts.extend(_hard_split(para, token_budget, char_budget))
+            parts.extend(_hard_split(para, token_budget, char_budget, at_whitespace))
     if current:
         parts.append(current)
 
