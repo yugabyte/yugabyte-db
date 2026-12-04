@@ -1999,11 +1999,12 @@ The [all_masters_have_universe_key_in_memory](#all-masters-have-universe-key-in-
 
 ```sh
 yb-admin \
-    --master_addresses <master-addresses> rotate_universe_key_in_memory <key-id>
+    --master_addresses <master-addresses> rotate_universe_key_in_memory <key-id> [allow_short_key]
 ```
 
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *key-id*: Universe-unique identifier (can be any string, such as a string of a UUID) that will be associated to the universe key contained in the contents of *key-path* as a byte[].
+* `allow_short_key`: (Optional) Rotate to the key even if it is shorter than the cluster's data keys, such as a 32-byte key on a cluster that uses AES-256. Without it, the rotation fails, because a shorter universe key limits the protection of every data key it encrypts to its own size. If the YB-Master flag `encryption_reject_short_universe_key` is true, such a rotation fails even with `allow_short_key`.
 
 #### set_encryption_algorithm
 
