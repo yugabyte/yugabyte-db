@@ -749,13 +749,10 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
       // Once the restore has completed, the backup is not needed anymore and may already be
       // deleted, so on a retry neither the backup nor the restore subtasks must run again.
       boolean restoreCompleted = restore != null && restore.getState() == Restore.State.Completed;
-      // PITR configs are required for txn and db scoped xCluster, unless snapshot schedules are
-      // disabled.
+      // PITR configs are required for txn and db scoped xCluster, unless the config was created
+      // without snapshot schedules.
       boolean pitrConfigsRequired =
-          xClusterConfig.getType() != ConfigType.Basic
-              && !(xClusterConfig.isAutomaticDdlMode()
-                  && confGetter.getConfForScope(
-                      targetUniverse, UniverseConfKeys.skipXClusterSnapshotSchedules));
+          xClusterConfig.getType() != ConfigType.Basic && !xClusterConfig.isSkipSnapshotSchedules();
 
       if (!restoreCompleted
           && (backup == null || backup.getState() != Backup.BackupState.Completed)) {
@@ -808,6 +805,12 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
           if (pitrConfigOnTargetOptional.isPresent()) {
             PitrConfig pitrConfig = pitrConfigOnTargetOptional.get();
             oldPitrCreatedForDr = pitrConfig.isCreatedForDr();
+            if (!oldPitrCreatedForDr) {
+              // The PITR config is deleted long before it is recreated; record its ownership so
+              // that an attempt after a failure in between recreates it with the same ownership.
+              xClusterConfig.markPitrConfigExternallyOwned(
+                  targetUniverse.getUniverseUUID(), namespaceName);
+            }
             // if new PITR will not be created, need to add pitr config to existing xcluster config.
             // If PITR is dropped, this will dropped from cascade.
             if (pitrConfig.getRetentionPeriod() == retentionPeriodSeconds
@@ -942,7 +945,8 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
                 retentionPeriodSeconds,
                 snapshotIntervalSeconds,
                 xClusterConfig,
-                true /* createdForDr */);
+                !xClusterConfig.isPitrConfigExternallyOwned(
+                    targetUniverse.getUniverseUUID(), namespaceName) /* createdForDr */);
           }
           createPitrConfigIfRequired(
               xClusterConfig, sourceUniverse, tableType, namespaceName, pitrParams);
@@ -1277,6 +1281,9 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
         log.info(
             "Deleting the existing PITR config and creating a new one with the new"
                 + " parameters");
+        // Record the ownership so that an attempt after a failure between the following two
+        // subtasks recreates the PITR config with the same ownership.
+        xClusterConfig.markPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
         createDeletePitrConfigTask(
             pitrConfigOptional.get().getUuid(),
             universe.getUniverseUUID(),
@@ -1297,7 +1304,11 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
         createAddExistingPitrToXClusterConfig(xClusterConfig, pitrConfigOptional.get());
       }
     } else {
-      log.info("Creating a new PITR config");
+      // It is created for DR unless it replaces a PITR config that was not, which a previous
+      // attempt has deleted.
+      boolean createdForDr =
+          !xClusterConfig.isPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
+      log.info("Creating a new PITR config with createdForDr={}", createdForDr);
       createCreatePitrConfigTask(
           universe,
           dbName,
@@ -1305,7 +1316,7 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
           retentionPeriodSeconds,
           snapshotIntervalSeconds,
           xClusterConfig,
-          true /* createdForDr */);
+          createdForDr);
     }
   }
 }

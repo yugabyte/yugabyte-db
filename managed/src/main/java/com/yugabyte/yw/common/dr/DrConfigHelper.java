@@ -238,7 +238,8 @@ public class DrConfigHelper {
               createForm.bootstrapParams.backupRequestParams,
               createForm.pitrParams,
               createForm.dbs,
-              isAutomaticDdlMode);
+              isAutomaticDdlMode,
+              shouldSkipSnapshotSchedules(isAutomaticDdlMode, createForm.targetUniverseUUID));
 
       if (createForm.getKubernetesResourceDetails() != null) {
         drConfig.setKubernetesResourceDetails(createForm.getKubernetesResourceDetails());
@@ -458,7 +459,9 @@ public class DrConfigHelper {
             sourceUniverse.getUniverseUUID(),
             newTargetUniverse.getUniverseUUID(),
             xClusterConfig.getType(),
-            xClusterConfig.isAutomaticDdlMode());
+            xClusterConfig.isAutomaticDdlMode(),
+            shouldSkipSnapshotSchedules(
+                xClusterConfig.isAutomaticDdlMode(), newTargetUniverse.getUniverseUUID()));
 
     try {
       if (xClusterConfig.getType() != ConfigType.Db) {
@@ -717,7 +720,9 @@ public class DrConfigHelper {
             xClusterConfig.getTargetUniverseUUID(),
             xClusterConfig.getSourceUniverseUUID(),
             xClusterConfig.getType(),
-            xClusterConfig.isAutomaticDdlMode());
+            xClusterConfig.isAutomaticDdlMode(),
+            shouldSkipSnapshotSchedules(
+                xClusterConfig.isAutomaticDdlMode(), xClusterConfig.getSourceUniverseUUID()));
     switchoverXClusterConfig.setSecondary(true);
     switchoverXClusterConfig.update();
 
@@ -907,7 +912,9 @@ public class DrConfigHelper {
             xClusterConfig.getTargetUniverseUUID(),
             xClusterConfig.getSourceUniverseUUID(),
             xClusterConfig.getType(),
-            xClusterConfig.isAutomaticDdlMode());
+            xClusterConfig.isAutomaticDdlMode(),
+            shouldSkipSnapshotSchedules(
+                xClusterConfig.isAutomaticDdlMode(), xClusterConfig.getSourceUniverseUUID()));
 
     try {
       if (xClusterConfig.getType() != ConfigType.Db) {
@@ -1203,6 +1210,18 @@ public class DrConfigHelper {
       BootstrapBackupParams bootstrapBackupParams, UUID customerUUID) {
     XClusterConfigTaskBase.validateBackupRequestParamsForBootstrapping(
         customerConfigService, backupHelper, bootstrapBackupParams, customerUUID);
+  }
+
+  /**
+   * Whether a new xCluster config must be set up without PITR snapshot schedules. It is decided
+   * here, once, and recorded on the xCluster config, so that a later change to the runtime config
+   * does not change how an existing xCluster config is retried, edited, or failed over.
+   */
+  private boolean shouldSkipSnapshotSchedules(boolean automaticDdlMode, UUID targetUniverseUuid) {
+    return automaticDdlMode
+        && confGetter.getConfForScope(
+            Universe.getOrBadRequest(targetUniverseUuid),
+            UniverseConfKeys.skipXClusterSnapshotSchedules);
   }
 
   private void validatePitrParams(PitrParams pitrParams) {

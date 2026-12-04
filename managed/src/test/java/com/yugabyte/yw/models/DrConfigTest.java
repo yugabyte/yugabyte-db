@@ -20,6 +20,7 @@ import com.yugabyte.yw.models.configs.CustomerConfig;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
 import play.libs.Json;
@@ -202,6 +203,41 @@ public class DrConfigTest extends FakeDBApplication {
     xClusterConfig.update();
     assertFalse(drConfig.hasActiveXClusterConfig());
     assertThrows(IllegalStateException.class, drConfig::getActiveXClusterConfig);
+  }
+
+  @Test
+  public void testSkipSnapshotSchedulesIsRecordedOnXClusterConfig() {
+    DrConfig drConfig =
+        DrConfig.create(
+            "replication1",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            backupRequestParams,
+            new PitrParams(),
+            Set.of("db1"),
+            true /* isAutomaticDdlMode */,
+            true /* skipSnapshotSchedules */);
+    UUID xClusterConfigUuid = drConfig.getActiveXClusterConfig().getUuid();
+    assertTrue(XClusterConfig.getOrBadRequest(xClusterConfigUuid).isSkipSnapshotSchedules());
+
+    // The default is to use PITR snapshot schedules.
+    XClusterConfig withSnapshotSchedules =
+        drConfig.addXClusterConfig(
+            targetUniverse.getUniverseUUID(),
+            sourceUniverse.getUniverseUUID(),
+            ConfigType.Db,
+            true /* isAutomaticDdlMode */);
+    assertFalse(withSnapshotSchedules.isSkipSnapshotSchedules());
+
+    // Snapshot schedules can be skipped only in automatic DDL mode.
+    XClusterConfig notAutomaticDdlMode =
+        drConfig.addXClusterConfig(
+            targetUniverse.getUniverseUUID(),
+            sourceUniverse.getUniverseUUID(),
+            ConfigType.Db,
+            false /* isAutomaticDdlMode */,
+            true /* skipSnapshotSchedules */);
+    assertFalse(notAutomaticDdlMode.isSkipSnapshotSchedules());
   }
 
   @Test

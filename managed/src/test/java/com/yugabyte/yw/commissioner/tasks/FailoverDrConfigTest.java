@@ -21,6 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.protobuf.ByteString;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
@@ -53,14 +54,17 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.yb.CommonTypes.YQLDatabase;
 import org.yb.WireProtocol.AppStatusPB;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.IsXClusterFailoverDoneResponse;
+import org.yb.client.ListNamespacesResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.XClusterFailoverResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass;
+import org.yb.master.MasterTypes;
 import play.libs.Json;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -139,10 +143,14 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
   }
 
   private DrConfig createDbScopedDrConfig() {
+    return createDbScopedDrConfig(true /* skipSnapshotSchedules */);
+  }
+
+  private DrConfig createDbScopedDrConfig(boolean skipSnapshotSchedules) {
     BootstrapBackupParams backupParams = new BootstrapBackupParams();
     backupParams.storageConfigUUID = storageConfigUUID;
-    // Automatic DDL mode + no PITR configs is what FailoverDrConfig uses to detect that the
-    // config was created to use on-demand snapshots for xCluster Failover.
+    // Being created without snapshot schedules is what FailoverDrConfig uses to detect that the
+    // config uses on-demand snapshots for xCluster Failover.
     return DrConfig.create(
         "failover-test-dr",
         sourceUniverse.getUniverseUUID(),
@@ -150,7 +158,8 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
         backupParams,
         new PitrParams(),
         Set.of(namespace1Id),
-        true /* isAutomaticDdlMode */);
+        true /* isAutomaticDdlMode */,
+        skipSnapshotSchedules);
   }
 
   private DrConfigTaskParams createFailoverParams(DrConfig drConfig) {
@@ -228,6 +237,38 @@ public class FailoverDrConfigTest extends CommissionerBaseTest {
 
     drConfig.refresh();
     assertEquals(com.yugabyte.yw.common.DrConfigStates.State.Halted, drConfig.getState());
+
+    assertUniversesUnlocked();
+  }
+
+  // A config that was created with snapshot schedules but has no PITR config, e.g., because it
+  // lost them, must not silently fail over with on-demand snapshots.
+  @Test
+  public void testFailover_MissingPitrConfigDoesNotUseOnDemandFailover() throws Exception {
+    DrConfig drConfig = createDbScopedDrConfig(false /* skipSnapshotSchedules */);
+    DrConfigTaskParams params = createFailoverParams(drConfig);
+    assertTrue(drConfig.getActiveXClusterConfig().getPitrConfigs().isEmpty());
+
+    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+    ListNamespacesResponse listNamespacesResponse = mock(ListNamespacesResponse.class);
+    when(listNamespacesResponse.getNamespacesList())
+        .thenReturn(
+            List.of(
+                MasterTypes.NamespaceIdentifierPB.newBuilder()
+                    .setDatabaseType(YQLDatabase.YQL_DATABASE_PGSQL)
+                    .setId(ByteString.copyFromUtf8(namespace1Id))
+                    .setName("db1")
+                    .build()));
+    when(mockClient.getNamespacesList()).thenReturn(listNamespacesResponse);
+
+    TaskInfo taskInfo = submitTask(params);
+    assertNotNull(taskInfo);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertTrue(taskInfo.getErrorMessage(), taskInfo.getErrorMessage().contains("No PITR config"));
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(ti -> ti.getTaskType() == TaskType.XClusterFailoverWithOnDemandSnapshot));
+    verify(mockClient, never()).xClusterFailover(anyString());
 
     assertUniversesUnlocked();
   }

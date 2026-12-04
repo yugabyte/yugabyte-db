@@ -4,6 +4,8 @@ package com.yugabyte.yw.models;
 
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
@@ -29,6 +31,33 @@ public class XClusterConfigTest extends FakeDBApplication {
     defaultCustomer = ModelFactory.testCustomer();
     sourceUniverse = createUniverse("source Universe");
     targetUniverse = createUniverse("target Universe");
+  }
+
+  @Test
+  public void testMarkPitrConfigExternallyOwned() {
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(
+            "xcluster config",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            XClusterConfigStatusType.Initialized,
+            false /* imported */);
+    assertFalse(
+        xClusterConfig.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1"));
+
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1");
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db2");
+    xClusterConfig.markPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db1");
+    // Marking is idempotent.
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1");
+
+    // It must survive a reload because it is read by a later attempt of the task.
+    XClusterConfig found = XClusterConfig.getOrBadRequest(xClusterConfig.getUuid());
+    assertTrue(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1"));
+    assertTrue(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db2"));
+    assertTrue(found.isPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db1"));
+    assertFalse(found.isPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db2"));
+    assertFalse(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db3"));
   }
 
   @Test
