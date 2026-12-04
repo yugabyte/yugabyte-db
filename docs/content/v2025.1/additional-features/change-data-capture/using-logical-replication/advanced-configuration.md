@@ -30,6 +30,8 @@ Retaining resources has an impact on the system. Clients are expected to consume
 
 Use the [cdc_intent_retention_ms](../../../../reference/configuration/yb-tserver/#cdc-intent-retention-ms) and [cdc_wal_retention_time_secs](../../../../reference/configuration/yb-tserver/#cdc-wal-retention-time-secs) flags to control the duration for which resources are retained.
 
+`cdc_intent_retention_ms` must be no larger than `cdc_wal_retention_time_secs * 1000`. Equal values are valid, and the defaults (8 hours) are equal. When you change the flags at runtime, set them in an order that keeps intent retention no larger than WAL retention: to increase retention, raise `cdc_wal_retention_time_secs` first; to decrease it, lower `cdc_intent_retention_ms` first. A runtime change that violates the constraint is rejected, and the running process is not affected. A YB-Master or YB-TServer doesn't start when its own flags violate this constraint, and the log reports `Must be less than cdc_wal_retention_time_secs * 1000` or `Must be greater than cdc_intent_retention_ms (in seconds)`, depending on which flag is out of range. An equal value is accepted.
+
 Resources are retained for each tablet of a table that is part of a database whose changes are being consumed using a replication slot. This includes those tables that may not be currently part of the publication specification.
 
 Starting from v2024.2.1, the default data retention for CDC is 8 hours, with support for maximum retention up to 24 hours. Prior to v2024.2.1, the default retention for CDC is 4 hours.

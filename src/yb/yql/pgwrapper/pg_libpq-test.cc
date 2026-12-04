@@ -6401,17 +6401,6 @@ TEST_F(PgLibPqTest, InconsistentIndexRead) {
   thread_holder.WaitAndStop(std::chrono::seconds(30));
 }
 
-class PgLibPqTestTableLocksDisabled : public PgLibPqTest {
- protected:
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    // TODO(#28742): Fix interaction with ysql_yb_ddl_transaction_block_enabled here.
-    // Enabling table locks+concurrent DDLs causes the ConcurrentAnalyzeWithDDL fail.
-    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
-    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
-    PgLibPqTest::UpdateMiniClusterOptions(options);
-  }
-};
-
 // Widens the read-restart uncertainty window and warms PG catalog caches at connect time so
 // the InconsistentUpdateReadNonPrefixKey test is not derailed by sanitizer-amplified per-backend
 // catalog warm-up: under SAN the first DML on a fresh connection pays 100s of ms loading
@@ -6494,7 +6483,7 @@ TEST_F_EX(PgLibPqTest, InconsistentUpdateReadNonPrefixKey, PgLibPqInconsistentRe
 // An unclean retry of ANALYZE having set SecurityRestrictionContext, in_progress_list_len, or
 // other variables causes assertion failure in StartTransactionCommand, making
 // its connection FATAL. So, retries on `ANALYZE` are disabled.
-TEST_F_EX(PgLibPqTest, ConcurrentAnalyzeWithDDL, PgLibPqTestTableLocksDisabled) {
+TEST_F(PgLibPqTest, ConcurrentAnalyzeWithDDL) {
   auto conn = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
 

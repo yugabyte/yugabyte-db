@@ -6,6 +6,7 @@ import static com.yugabyte.yw.common.Util.SYSTEM_PLATFORM_DB;
 import static com.yugabyte.yw.common.Util.WRITE_READ_TABLE;
 import static com.yugabyte.yw.common.Util.getUUIDRepresentation;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -128,6 +129,7 @@ import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData;
 import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.forms.YbcThrottleParameters;
+import com.yugabyte.yw.forms.backuprestore.BackupScheduleTaskParams;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Backup;
@@ -193,6 +195,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -3272,21 +3275,48 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Universe universe,
       @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
       NodeUIApiHelper nodeUIApiHelper) {
-    // Wait for a maximum of 10 seconds for url to succeed.
-    NodeDetails masterLeaderNode = universe.getMasterLeaderNodeOrThrow();
-    HostAndPort masterLeaderHostPort =
-        HostAndPort.fromParts(
-            masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
-    String masterLeaderUrl =
-        String.format("http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
+    return dumpDbEntities(universe, moreStopCondition, nodeUIApiHelper, 60);
+  }
 
+  @VisibleForTesting
+  static DumpEntitiesResponse dumpDbEntities(
+      Universe universe,
+      @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
+      NodeUIApiHelper nodeUIApiHelper,
+      long timeoutSecs) {
+    // The leader is looked up on every attempt: it can move while this waits, e.g. when a new
+    // placement makes the current leader step down.
+    String noLeaderError =
+        "Could not find the master leader node in universe " + universe.getUniverseUUID();
+    AtomicBoolean leaderMissing = new AtomicBoolean();
     RetryTaskUntilCondition<DumpEntitiesResponse> waitForCheck =
         new RetryTaskUntilCondition<>(
             () -> {
+              NodeDetails masterLeaderNode = universe.getMasterLeaderNode();
+              leaderMissing.set(masterLeaderNode == null);
+              if (masterLeaderNode == null) {
+                log.warn(noLeaderError);
+                return null;
+              }
+              HostAndPort masterLeaderHostPort =
+                  HostAndPort.fromParts(
+                      masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
+              String masterLeaderUrl =
+                  String.format(
+                      "http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
               try {
                 log.debug("Making url request to endpoint: {}", masterLeaderUrl);
                 JsonNode masterLeaderDumpJson = nodeUIApiHelper.getRequest(masterLeaderUrl);
-                return Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                DumpEntitiesResponse response =
+                    Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                if (response.getError() != null) {
+                  log.warn(
+                      "Url request to {} failed with error {}",
+                      masterLeaderUrl,
+                      response.getError());
+                  return null;
+                }
+                return response;
               } catch (RuntimeException e) {
                 String errMsg =
                     String.format(
@@ -3296,17 +3326,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
               }
               return null;
             },
-            d -> {
-              if (d == null) {
-                return false;
-              }
-              if (d.getError() != null) {
-                log.warn("Url request to {} failed with error {}", masterLeaderUrl, d.getError());
-                return false;
-              }
-              return moreStopCondition == null ? true : moreStopCondition.test(d);
-            });
-    return waitForCheck.retryWithBackoff(1, 2, 60);
+            d -> d != null && (moreStopCondition == null || moreStopCondition.test(d)));
+    try {
+      return waitForCheck.retryWithBackoff(1, 2, timeoutSecs);
+    } catch (RuntimeException e) {
+      if (leaderMissing.get()) {
+        throw new IllegalStateException(noLeaderError, e);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -8058,16 +8086,22 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   // Start Schedule backup methods
 
+  /**
+   * @param createTaskParams the create task's params; for the v2 create, their {@code
+   *     newScheduleUUID} is the UUID to create the schedule with
+   */
   protected void addAllCreateBackupScheduleTasks(
       Runnable backupScheduleSubTasks,
       BackupRequestParams scheduleParams,
       UUID customerUUID,
-      String stableYbcVersion) {
+      String stableYbcVersion,
+      BackupScheduleTaskParams createTaskParams) {
     addAllCreateBackupScheduleTasks(
         backupScheduleSubTasks,
         scheduleParams,
         customerUUID,
         stableYbcVersion,
+        createTaskParams,
         null /* kubernetesStatus */);
   }
 
@@ -8076,16 +8110,27 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       BackupRequestParams scheduleParams,
       UUID customerUUID,
       String stableYbcVersion,
+      BackupScheduleTaskParams createTaskParams,
       @Nullable KubernetesOperatorStatusUpdater kubernetesStatus) {
     Universe universe = getUniverse();
+    // The v2 create: the request picked the schedule's UUID; the row is created below, under the
+    // universe lock, as v1 creates it.
+    boolean v2Create = createTaskParams.newScheduleUUID != null;
     Schedule schedule = null;
-
-    // Lock universe
-    lockAndFreezeUniverseForUpdate(
-        universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    boolean locked = false;
+    // Whether the subtasks that change the universe's history retention may have run.
+    boolean retentionMayHaveChanged = false;
     try {
+      // Lock universe. This runs the prechecks; a failure there leaves no schedule for the v2
+      // create.
+      lockAndFreezeUniverseForUpdate(
+          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      locked = true;
       // Create schedule
-      schedule = Schedule.getOrCreateSchedule(customerUUID, scheduleParams);
+      schedule =
+          v2Create
+              ? createTaskParams.findOrCreateNewSchedule()
+              : Schedule.getOrCreateSchedule(customerUUID, scheduleParams);
       UUID scheduleUUID = schedule.getScheduleUUID();
       log.info(
           "Creating backup schedule for customer {}, schedule uuid = {}.",
@@ -8127,6 +8172,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.PreflightChecks);
 
       if (scheduleParams.enablePointInTimeRestore) {
+        // Run the checks above first, so that a failure in them is told apart from one after the
+        // history retention may have changed.
+        getRunnableTask().runSubTasks();
+        retentionMayHaveChanged = true;
         backupScheduleSubTasks.run();
       }
 
@@ -8144,8 +8193,16 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
     } catch (Throwable t) {
       log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
-      // Update schedule state to Error
-      if (schedule != null) {
+      if (v2Create && !retentionMayHaveChanged) {
+        // The v2 create: remove the schedule this task created, if it got that far, so that the
+        // name is free for a retry. The task fails with this error. Once the history retention
+        // may have changed, the schedule is kept in Error as in v1, so that deleting it restores
+        // the retention.
+        if (schedule != null) {
+          BackupScheduleTaskParams.removeCreatingSchedule(customerUUID, schedule.getScheduleUUID());
+        }
+      } else if (schedule != null) {
+        // Update schedule state to Error
         schedule =
             Schedule.updateStatusAndSave(
                 customerUUID, schedule.getScheduleUUID(), Schedule.State.Error);
@@ -8156,8 +8213,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
       throw t;
     } finally {
-      // Unlock the universe.
-      unlockUniverseForUpdate(universe.getUniverseUUID());
+      // Unlock the universe. A failed lock call unlocks it itself.
+      if (locked) {
+        unlockUniverseForUpdate(universe.getUniverseUUID());
+      }
     }
   }
 
@@ -8186,11 +8245,24 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Ok to fail, don't put this inside try block.
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
-
-    // Lock universe if PIT based schedule
-    if (scheduleParams.enablePointInTimeRestore) {
-      lockAndFreezeUniverseForUpdate(
-          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    try {
+      // The schedule may have changed since the request checked it, e.g. a create or delete task
+      // moved it on. Fail without touching it when it can't be edited now.
+      State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
+      if (!state.stateTransitionAllowed(State.Editing)) {
+        throw new PlatformServiceException(
+            CONFLICT, String.format("Schedule is %s, so it can't be edited now", state));
+      }
+      // Lock universe if PIT based schedule
+      if (scheduleParams.enablePointInTimeRestore) {
+        lockAndFreezeUniverseForUpdate(
+            universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      }
+    } catch (Throwable t) {
+      // Nothing changed; just release the schedule.
+      Schedule.modifyScheduleRunningAndSave(
+          customerUUID, schedule.getScheduleUUID(), false /* isRunning */);
+      throw t;
     }
     try {
       log.info(
@@ -8221,7 +8293,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
                 backup -> {
                   Date newExpiry =
                       new DateTime(backup.getCreateTime())
-                          .plusMillis((int) scheduleParams.timeBeforeDelete)
+                          .plus(scheduleParams.timeBeforeDelete)
                           .toDate();
                   backup.setExpiry(newExpiry);
                   backup.save();
@@ -8287,11 +8359,29 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Ok to fail, don't put this inside try block.
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
-
-    // Lock universe if PIT based schedule
-    if (scheduleParams.enablePointInTimeRestore) {
-      lockAndFreezeUniverseForUpdate(
-          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    try {
+      // The schedule may have changed since the request checked it, e.g. an edit task ran while
+      // this task was queued. Fail without touching it when it can't be deleted now.
+      State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
+      if (!state.stateTransitionAllowed(State.Deleting)) {
+        throw new PlatformServiceException(
+            CONFLICT, String.format("Schedule is %s, so it can't be deleted now", state));
+      }
+      // Lock universe if PIT based schedule
+      if (scheduleParams.enablePointInTimeRestore) {
+        lockAndFreezeUniverseForUpdate(
+            universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      }
+    } catch (Throwable t) {
+      // Nothing changed; just release the schedule, so that a later delete can run. The original
+      // error is the one reported.
+      try {
+        Schedule.modifyScheduleRunningAndSave(
+            customerUUID, schedule.getScheduleUUID(), false /* isRunning */);
+      } catch (Throwable releaseError) {
+        t.addSuppressed(releaseError);
+      }
+      throw t;
     }
     try {
       log.info(
