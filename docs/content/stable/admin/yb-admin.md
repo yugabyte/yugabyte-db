@@ -37,6 +37,7 @@ yb-admin \
     [ --init_master_addrs <master-address> ]  \
     [ --timeout_ms <millisec> ] \
     [ --certs_dir_name <dir-name> ] \
+    [ --xcluster_source_certs_dir_name <dir-name> ] \
     [ --flagfile <path-to-file> ] \
     <command> [ command_flags ]
 ```
@@ -47,6 +48,7 @@ yb-admin \
 * `certs_dir_name`: The directory with certificates to use for secure server connections. Default is `""`.
 
   To connect to a cluster with TLS enabled, you must include the `-certs_dir_name` flag with the directory location where the root certificate is located.
+* `xcluster_source_certs_dir_name`: The directory with certificates for connecting to the source universe, used only by [verify_xcluster_slice](#verify-xcluster-slice) and [verify_xcluster_group](#verify-xcluster-group). If empty (the default), yb-admin uses `certs_dir_name`, which works only when both universes share a certificate authority.
 * `flagfile`: The path to a file containing flags to pass to yb-admin. Use this flag with the YB-Master's `server.conf` configuration file to automatically pick up `master_addresses` and `certs_dir_name`, avoiding manual flag entry. For example:
 
   ```sh
@@ -857,7 +859,7 @@ yb-admin \
 
 * *master-addresses*: Comma-separated list of YB-Master hosts and ports. Default is `localhost:7100`.
 * *table-id*: UUID of the table to hash. Obtain this from [list_tables](#list-tables).
-* *read-ht*: Hybrid timestamp at which to read, as a 64-bit integer. Defaults to the current time; pass `0` to keep the default when supplying later positional arguments. Use the same value on both clusters when comparing hashes.
+* *read-ht*: Hybrid timestamp at which to read, as a 64-bit integer. Defaults to the current time; pass `0` to keep the default when supplying later positional arguments. Use the same value on both clusters when comparing hashes. To compare an xCluster target with its source, take the database's `safe_time_epoch` from [get_xcluster_safe_time](#get-xcluster-safe-time) on the target and multiply it by 4096, or reuse a `read_ht` printed by [verify_xcluster_slice](#verify-xcluster-slice).
 * *start-key-hex*: Inclusive lower bound of the key range to hash, hex-encoded. Use a tablet's `partition_key_start_hex` from the JSON output of [list_tablets](#list-tablets), or a `Next key` returned by an earlier capped scan. Pass an empty string (`""`) for no lower bound.
 * *end-key-hex*: Exclusive upper bound of the key range, hex-encoded. Use a tablet's `partition_key_end_hex` from the JSON output of `list_tablets`; it is already exclusive, so pass it through unchanged. Pass an empty string (`""`) for no upper bound. If you use an inclusive `hash_split` end from the text output, add 1; use an empty bound for the last tablet's `0xFFFF` end.
 * *max-rows*: Maximum number of rows to hash. Default is `0`; `0` means unlimited.
@@ -3005,14 +3007,13 @@ yb-admin \
 
 * *target-master-addresses*: Comma-separated list of target YB-Master hosts and ports. Default is `localhost:7100`.
 * *replication-group-id*: The replication group identifier.
+* *max-rows*: Maximum rows in one slice. Default is `0`; `0` hashes each range in one slice.
+* *max-concurrent-ranges*: How many ranges are verified at once. Default is `1`. Values below 1 are rejected.
+* *skip-source-table-ids*: Comma-separated list of source table IDs not to verify. Skipped IDs, and IDs that match no table, are reported on stderr. Skipping every table in the group is an error.
 
 **How the work is divided**
 
 Each table is split into key ranges taken from the source's tablet boundaries, and each range is verified independently. A range is key values, not a reference to a tablet, so it means the same thing on both universes even when the target is split differently.
-
-* *max-rows* caps one slice. Default is `0`; `0` hashes each range in one slice.
-* *max-concurrent-ranges* sets how many ranges are verified at once. Default is `1`. Values below 1 are rejected.
-* *skip-source-table-ids* is a comma-separated list of source table IDs not to verify. Skips and IDs that match no table are reported on stderr. Skipping every table in the group is an error, because nothing would be verified.
 
 Slices within one range are sequential because each starts where the last stopped. Ranges can finish in any order when *max-concurrent-ranges* is greater than 1.
 
@@ -3020,7 +3021,7 @@ Slices within one range are sequential because each starts where the last stoppe
 
 Every table the replication group names, plus the tables it can only name indirectly.
 
-A colocated database replicates through a single stream on its colocation parent, so the group names that parent and never the tables holding the rows. The parent itself has no rows, so it is expanded into the user tables and indexes of its namespace, matched between the two universes on schema-qualified table name — the same identity xCluster setup matches on. Tables created in that database with colocation disabled are picked up by the same expansion.
+A colocated database replicates through a single stream on its colocation parent, so the group names that parent and never the tables holding the rows. The parent itself has no rows, so it is expanded into the user tables and indexes of its namespace, matched between the two universes on schema-qualified table name, which is the same identity xCluster setup matches on. Tables created in that database with colocation disabled are picked up by the same expansion.
 
 Regular indexes are verified. Vector indexes are skipped and reported on stderr because their data is not hashed. A pair where only one side is a vector index is reported in `unpaired` instead.
 
@@ -3048,7 +3049,7 @@ The summary carries:
 * `result`: the worst verdict: `kDiverged`, then `kError`, `kSchemaMismatch`, `kTryAgain`, and `kMatch`.
 * `slices` and `tables`: how many slices ran, and how many tables the sweep started. A table listed in `unfinished` counts here too.
 * `counts`: slices per verdict.
-* `unfinished`: source table ids the sweep did not cover completely, present only when there are any.
+* `unfinished`: source table IDs the sweep did not cover completely, present only when there are any.
 * `unpaired`: tables the sweep could not pair, present only when there are any. Re-running does not help. A table on one universe only, or one matching several target tables, needs the catalogs reconciled; a table the group names without a target table is a stream that is not fully set up yet.
 
 The exit status is 0 only for `kMatch` and nonzero for every other group result.
