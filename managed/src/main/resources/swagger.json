@@ -15348,7 +15348,8 @@
           "enum" : [
             "BASIC",
             "ADVANCED",
-            "ONLINE"
+            "ONLINE",
+            "OFF"
           ],
           "type" : "string"
         },
@@ -15384,7 +15385,8 @@
           "enum" : [
             "BASIC",
             "ADVANCED",
-            "ONLINE"
+            "ONLINE",
+            "OFF"
           ],
           "type" : "string"
         },

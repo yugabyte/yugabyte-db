@@ -12,6 +12,8 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.common.pa.PaRegistrationMode;
 import com.yugabyte.yw.common.pa.PerfAdvisorEndpointService;
 import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.forms.UniverseTaskParams;
@@ -38,7 +40,10 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
     this.endpointService = endpointService;
   }
 
-  public static class Params extends UniverseTaskParams {}
+  public static class Params extends UniverseTaskParams {
+    // Set when the user disables PA: with Advanced Metrics on, collection is switched OFF instead.
+    public boolean keepForAdvancedMetrics;
+  }
 
   protected Params taskParams() {
     return (Params) taskParams;
@@ -62,13 +67,19 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
       UUID paEndpointUuid = universe.getUniverseDetails().getPaEndpointUuid();
       PACollector collector =
           perfAdvisorService.getOrBadRequest(customer.getUuid(), paCollectorUuid);
-      perfAdvisorService.deleteUniverse(collector, universe);
-      Universe.saveDetails(
-          taskParams().getUniverseUUID(),
-          u -> {
-            u.getUniverseDetails().setPaCollectorUuid(null);
-            u.getUniverseDetails().setPaEndpointUuid(null);
-          });
+      if (keepsAdvancedMetrics(collector, universe)) {
+        perfAdvisorService.putUniverse(collector, universe, PaRegistrationMode.OFF, null);
+        Universe.saveDetails(
+            taskParams().getUniverseUUID(), u -> u.getUniverseDetails().setPaEndpointUuid(null));
+      } else {
+        perfAdvisorService.deleteUniverse(collector, universe);
+        Universe.saveDetails(
+            taskParams().getUniverseUUID(),
+            u -> {
+              u.getUniverseDetails().setPaCollectorUuid(null);
+              u.getUniverseDetails().setPaEndpointUuid(null);
+            });
+      }
       // Now that this universe is gone from the collector, the destination it was using may have
       // no reason to stay there. Best effort - the collector refuses while another universe still
       // names it, and PACollectorSync retries the rest.
@@ -80,6 +91,8 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
           universe.getUniverseUUID(),
           paCollectorUuid);
     } catch (Exception e) {
+      // A failed switch to OFF leaves the universe unregistered; PACollectorSync registers it
+      // again.
       log.warn(
           "Failed to unregister universe {} from PA Collector: {}. Clearing paCollectorUuid.",
           taskParams().getUniverseUUID(),
@@ -96,5 +109,13 @@ public class UnregisterUniverseFromPaCollector extends UniverseTaskBase {
         throw new RuntimeException(getName() + " failed: " + e.getMessage(), e);
       }
     }
+  }
+
+  /** Whether to switch collection OFF rather than delete, so Advanced Metrics keep working. */
+  private boolean keepsAdvancedMetrics(PACollector collector, Universe universe) {
+    return taskParams().keepForAdvancedMetrics
+        && collector.isEmbedded()
+        && !universe.getUniverseDetails().universePaused
+        && confGetter.getGlobalConf(GlobalConfKeys.paAdvancedMetricsEnabled);
   }
 }
