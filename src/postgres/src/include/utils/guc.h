@@ -529,6 +529,7 @@ extern void YbValidateConfigFile(const char *config_file);
 extern int	YbGetConfigFileIntValue(const char *name);
 extern void YbSetYsqlConnMgrGucDefaults(const char *data, int len);
 extern void YbResetYsqlConnMgrGucDefaults(void);
+extern void YbRemoveUnsetGucPlaceholders(void);
 extern void YbSetParallelWorker();
 extern char *YbResolveGucValue(const char *name, const char *value);
 extern bool YbIsValidConfigFileName(const char *name);
