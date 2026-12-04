@@ -389,6 +389,13 @@ public class ReleasesUtils {
 
   public ReleaseMetadata releaseToReleaseMetadata(Release release) {
     ReleaseMetadata metadata = ReleaseMetadata.create(release.getVersion());
+    // The legacy enum has no INCOMPLETE; a helm-only INCOMPLETE release is still usable for
+    // Kubernetes universes, so it stays ACTIVE.
+    if (release.getState() == Release.ReleaseState.DISABLED) {
+      metadata.state = ReleaseManager.ReleaseState.DISABLED;
+    } else if (release.getState() == Release.ReleaseState.DELETED) {
+      metadata.state = ReleaseManager.ReleaseState.DELETED;
+    }
     for (ReleaseArtifact artifact : release.getArtifacts()) {
       String path = null;
       if (artifact.getPackageFileID() != null) {
