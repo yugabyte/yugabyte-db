@@ -18,9 +18,10 @@ import {
   TRANSITORY_PROVIDER_STATUSES
 } from '../constants';
 import { fetchGlobalRunTimeConfigs } from '../../../../api/admin';
-import { AccessKey, YBProvider } from '../types';
+import { AccessKey, OnPremProvider, YBProvider } from '../types';
 import { NonEditableInUseProviderField } from './constants';
-import { runtimeConfigQueryKey } from '../../../../redesign/helpers/api';
+import { api, runtimeConfigQueryKey } from '../../../../redesign/helpers/api';
+import { RuntimeConfigKey } from '../../../../redesign/helpers/constants';
 import { RunTimeConfigEntry } from '../../../../redesign/features/universe/universe-form/utils/dto';
 
 export const readFileAsText = (sshKeyFile: File) => {
@@ -230,6 +231,35 @@ const ProviderValidationRuntimeConfigKeys = {
   [CloudType.kubernetes]: 'yb.provider.kubernetes_provider_validation',
   [CloudType.onprem]: 'yb.provider.onprem_provider_validation'
 };
+
+/**
+ * YBA rejects user changes to an on-prem provider created by YNP unless
+ * yb.provider.allow_ynp_managed_provider_edit is set for the provider.
+ * A failed config read stays locked, since the API would reject the change anyway.
+ */
+export function useIsYnpManagedProviderLocked(providerConfig: OnPremProvider): {
+  isLoading: boolean;
+  isYnpManagedLocked: boolean;
+} {
+  const isYnpManagedProvider = providerConfig.details.cloudInfo.onprem.ynpManaged === true;
+  const providerRuntimeConfigQuery = useQuery(
+    runtimeConfigQueryKey.providerScope(providerConfig.uuid),
+    () => api.fetchRuntimeConfigs(providerConfig.uuid, true),
+    { enabled: isYnpManagedProvider }
+  );
+  const allowYnpManagedProviderEdit =
+    providerRuntimeConfigQuery.data?.configEntries?.some(
+      (configEntry: { key: string; value: string }) =>
+        configEntry.key === RuntimeConfigKey.ALLOW_YNP_MANAGED_PROVIDER_EDIT &&
+        configEntry.value === 'true'
+    ) ?? false;
+  return {
+    isLoading:
+      isYnpManagedProvider &&
+      (providerRuntimeConfigQuery.isLoading || providerRuntimeConfigQuery.isIdle),
+    isYnpManagedLocked: isYnpManagedProvider && !allowYnpManagedProviderEdit
+  };
+}
 
 export function useIsProviderValidationEnabled(
   provider: CloudType
