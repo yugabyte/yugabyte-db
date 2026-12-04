@@ -61,6 +61,7 @@ DECLARE_bool(vector_index_include_into_post_split_compaction);
 DECLARE_bool(vector_index_no_deletions_skip_filter_check);
 DECLARE_bool(vector_index_store_payload);
 DECLARE_bool(ysql_enable_cdr_metadata);
+DECLARE_bool(ysql_enable_pack_full_row_update);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(yb_enable_read_committed_isolation);
 DECLARE_bool(TEST_vector_index_exact);
@@ -906,6 +907,113 @@ TEST_P(PgVectorIndexTest, IndexCheck) {
   // Rows 1 and 3 and the inserted row have no vector.
   ASSERT_EQ(leader_rows, kNumRows - 2);
   ASSERT_GT(num_follower_checks, 0);
+}
+
+// An UPDATE that writes a row's vector again with the same value, as an ORM save does, must not
+// add a vector to the index (#38096).
+TEST_P(PgVectorIndexTest, UpdateWithSameVector) {
+  // Multi-row UPDATE and ON CONFLICT read the table without a ybctid.
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_fail_on_seq_scan_with_vector_indexes) = false;
+  constexpr size_t kNumRows = 64;
+  constexpr int kNumUpdates = 3;
+  const std::string kDistantVector = "[100, 500, 9000]";
+  const std::string kOtherDistantVector = "[200, 600, 9500]";
+
+  auto conn = ASSERT_RESULT(MakeIndexAndFill(kNumRows));
+
+  auto check_index = [this](size_t expected_invisible_vectors) -> Status {
+    RETURN_NOT_OK(WaitNoBackgroundInserts(WaitForIntents::kTrue, 30s * kTimeMultiplier));
+    size_t num_vectors = 0;
+    size_t num_invisible_vectors = 0;
+    for (const auto& check : VERIFY_RESULT(VerifyVectorIndexes())) {
+      SCHECK_EQ(
+          check.result().inconsistencies_size(), 0, IllegalState, check.ShortDebugString());
+      if (check.role() == PeerRole::LEADER) {
+        num_vectors += check.result().num_vectors();
+        num_invisible_vectors += check.result().num_invisible_vectors();
+      }
+    }
+    SCHECK_EQ(
+        num_invisible_vectors, expected_invisible_vectors, IllegalState, "Wrong invisible vectors");
+    SCHECK_EQ(
+        num_vectors, kNumRows + expected_invisible_vectors, IllegalState, "Wrong vectors");
+    return Status::OK();
+  };
+
+  // An UPDATE that names both columns is a full row update, which is packed into one row entry
+  // when ysql_enable_pack_full_row_update is set.
+  ASSERT_OK(conn.Execute("ALTER TABLE test ADD COLUMN views INT DEFAULT 0"));
+  for (auto pack_full_row_update : {false, true}) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_pack_full_row_update) = pack_full_row_update;
+    for (int i = 0; i != kNumUpdates; ++i) {
+      ASSERT_OK(conn.Execute("UPDATE test SET embedding = embedding WHERE id = 1"));
+      ASSERT_OK(conn.ExecuteFormat(
+          "UPDATE test SET embedding = '$0' WHERE id = 2", AsString(Vector(2))));
+      ASSERT_OK(conn.Execute(
+          "UPDATE test SET views = views + 1, embedding = embedding WHERE id IN (4, 5, 6)"));
+      ASSERT_OK(conn.ExecuteFormat(
+          "INSERT INTO test VALUES (8, '$0') ON CONFLICT (id) DO UPDATE "
+          "SET embedding = EXCLUDED.embedding", AsString(Vector(8))));
+      for (auto isolation :
+           {IsolationLevel::SNAPSHOT_ISOLATION, IsolationLevel::SERIALIZABLE_ISOLATION}) {
+        ASSERT_OK(conn.StartTransaction(isolation));
+        ASSERT_OK(conn.Execute("UPDATE test SET embedding = embedding WHERE id = 7"));
+        ASSERT_OK(conn.Execute(
+            "UPDATE test SET views = views + 1, embedding = embedding WHERE id = 7"));
+        ASSERT_OK(conn.Execute("UPDATE test SET embedding = embedding WHERE id = 7"));
+        ASSERT_OK(conn.CommitTransaction());
+      }
+    }
+  }
+  ASSERT_OK(check_index(0));
+  auto views = ASSERT_RESULT(conn.FetchRows<int32_t>(
+      "SELECT views FROM test WHERE id IN (4, 7) ORDER BY id"));
+  ASSERT_EQ(views, (std::vector<int32_t>{2 * kNumUpdates, 4 * kNumUpdates}));
+
+  // A different vector still replaces the old one, also in a packed full row update.
+  ASSERT_OK(conn.ExecuteFormat(
+      "UPDATE test SET views = 0, embedding = '$0' WHERE id = 3", kDistantVector));
+  ASSERT_OK(check_index(1));
+
+  // The second UPDATE compares with the vector the first one wrote in the same transaction.
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  for (int i = 0; i != 2; ++i) {
+    ASSERT_OK(conn.ExecuteFormat(
+        "UPDATE test SET embedding = '$0' WHERE id = 9", kOtherDistantVector));
+  }
+  ASSERT_OK(conn.CommitTransaction());
+  ASSERT_OK(check_index(2));
+
+  // After the rollback the UPDATE writes the vector the row has, so the row keeps its vector id,
+  // and the rolled back removal of that id must not hide the row.
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("SAVEPOINT s"));
+  ASSERT_OK(conn.ExecuteFormat("UPDATE test SET embedding = '$0' WHERE id = 10", kDistantVector));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT s"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "UPDATE test SET embedding = '$0' WHERE id = 10", AsString(Vector(10))));
+  ASSERT_OK(conn.CommitTransaction());
+  ASSERT_OK(check_index(2));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+                "SELECT id FROM test" + IndexQuerySuffix(AsString(Vector(10)), 1))),
+            10);
+
+  auto ids = ASSERT_RESULT(conn.FetchRows<int64_t>(
+      "SELECT id FROM test" + IndexQuerySuffix("[0.0, 0.0, 0.0]", 5)));
+  ASSERT_EQ(ids, (std::vector<int64_t>{1, 2, 4, 5, 6}));
+
+  // Without an index on the vector column, a single-row UPDATE takes RETURNING values from DocDB
+  // when it also returns a column that is not set. The vector must come without the vector id that
+  // the stored value has, which the text form would not show, so compare the datum size.
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE no_index (id INT PRIMARY KEY, embedding vector(3), views INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO no_index VALUES (1, '[1, 2, 3]', 0)"));
+  const auto vector_size = ASSERT_RESULT(conn.FetchRow<int32_t>(
+      "SELECT pg_column_size('[1, 2, 3]'::vector)"));
+  auto returned_size = ASSERT_RESULT(conn.FetchRow<int32_t>(
+      "UPDATE no_index SET embedding = '[1, 2, 3]' WHERE id = 1 "
+      "RETURNING pg_column_size(embedding) + views"));
+  ASSERT_EQ(returned_size, vector_size);
 }
 
 void PgVectorIndexTest::TestRandom() {
