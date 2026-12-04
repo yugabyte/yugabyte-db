@@ -25,11 +25,14 @@
 #define YB_TCMALLOC_UTILS_H
 
 extern int	yb_log_heap_snapshot_on_exit_threshold;
+extern int	yb_log_heap_snapshot_on_growth_threshold;
+extern int	yb_log_heap_snapshot_on_growth_interval;
 extern int	yb_startup_free_memory_release_threshold;
 extern int	yb_tcmalloc_skip_subrelease_short_interval;
 extern int	yb_tcmalloc_skip_subrelease_long_interval;
 extern bool yb_tcmalloc_release_after_statement;
 extern bool yb_tcmalloc_drain_cpu_caches_after_statement;
+extern bool YbLogHeapSnapshotOnGrowthPending;
 
 /*
  * Handle and process logging of heap snapshot interrupt.
@@ -46,5 +49,10 @@ extern void YbSetupHeapSnapshotProcExit(void);
 extern void YbReleaseFreeMemoryAfterStartup(void);
 
 extern void YbReleaseTCMallocMemoryAfterStatement(void);
+
+extern void YbMaybeScheduleHeapSnapshotOnGrowth(int64 heap_bytes);
+extern void YbProcessLogHeapSnapshotOnGrowthInterrupt(void);
+extern Size YbHeapGrowthShmemSize(void);
+extern void YbHeapGrowthShmemInit(void);
 
 #endif							/* YB_TCMALLOC_UTILS_H */

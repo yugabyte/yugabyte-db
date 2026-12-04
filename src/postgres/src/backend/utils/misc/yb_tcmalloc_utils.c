@@ -33,25 +33,66 @@
 #include "catalog/pg_authid.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "pg_yb_utils.h"
+#include "port/atomics.h"
+#include "port/pg_bitutils.h"
 #include "storage/ipc.h"
 #include "storage/procarray.h"
+#include "storage/shmem.h"
 #include "utils/acl.h"
+#include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/memutils.h"
+#include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_tcmalloc_utils.h"
 
 int			yb_log_heap_snapshot_on_exit_threshold = -1;
+int			yb_log_heap_snapshot_on_growth_threshold = 102400;
+int			yb_log_heap_snapshot_on_growth_interval = 600;
 int			yb_startup_free_memory_release_threshold = 0;
 int			yb_tcmalloc_skip_subrelease_short_interval = 0;
 int			yb_tcmalloc_skip_subrelease_long_interval = 0;
 bool		yb_tcmalloc_release_after_statement = true;
 bool		yb_tcmalloc_drain_cpu_caches_after_statement = false;
+bool		YbLogHeapSnapshotOnGrowthPending = false;
+
+/*
+ * The heap size, in bytes, at which this backend next logs a heap snapshot,
+ * and the yb_log_heap_snapshot_on_growth_threshold value it was derived from.
+ * A change to the GUC restarts the doubling from the new value.
+ */
+static int64 yb_heap_growth_next_log_bytes = -1;
+static int	yb_heap_growth_armed_threshold_kb = -1;
+static int64 yb_heap_growth_crossed_bytes = 0;
+static uint32 yb_heap_growth_skipped = 0;
+
+/*
+ * One slot per power-of-two heap size: the level a crossing falls in is the
+ * floor of log2 of the threshold it crossed.  Keying by size rather than by
+ * doubling step keeps backends with different thresholds in the same slots.
+ */
+#define YB_HEAP_GROWTH_LEVELS 64
+
+/*
+ * Node-wide rate limit for growth snapshots, shared by all backends of this
+ * postmaster.  For each level: when a backend last logged a snapshot for it,
+ * and how many crossings of it were skipped since.
+ */
+typedef struct YbHeapGrowthShmemData
+{
+	pg_atomic_uint64 last_logged[YB_HEAP_GROWTH_LEVELS];
+	pg_atomic_uint32 skipped[YB_HEAP_GROWTH_LEVELS];
+} YbHeapGrowthShmemData;
+
+static YbHeapGrowthShmemData *yb_heap_growth_shmem = NULL;
 
 static void YbLogHeapSnapshotProcExit(int status, Datum arg);
+static bool YbClaimHeapGrowthLevel(int64 level_bytes);
 
 static void
 			YbPutHeapSnapshotTupleStore(Tuplestorestate *tupstore, TupleDesc tupdesc,
@@ -384,4 +425,154 @@ YbReleaseTCMallocMemoryAfterStatement(void)
 		YBCTCMallocReleaseMemoryToSystemWithLookbacks(PG_INT64_MAX,
 													  yb_tcmalloc_skip_subrelease_short_interval,
 													  yb_tcmalloc_skip_subrelease_long_interval);
+}
+
+/*
+ * Called with the backend's heap size each time the memory tracker refreshes
+ * it.  When the heap first reaches yb_log_heap_snapshot_on_growth_threshold,
+ * and again each time it doubles past that, schedule a heap snapshot log.
+ *
+ * The snapshot is logged while memory is growing, not when the backend dies:
+ * a kernel OOM kill, a cgroup OOM kill and earlyoom's SIGKILL all leave the
+ * backend no chance to run code, so an on-exit dump never fires for the
+ * backends we most need to explain.
+ *
+ * Only one backend per node logs each level per
+ * yb_log_heap_snapshot_on_growth_interval (see YbClaimHeapGrowthLevel).
+ * Backends that grow through the same code path, such as hundreds of
+ * connections preloading the same catalog, would otherwise all log the same
+ * profile.  A backend that loses the claim keeps doubling, so it can still log
+ * a higher level.
+ *
+ * This runs inside memory allocation, where logging is unsafe, so the work is
+ * deferred to CHECK_FOR_INTERRUPTS.
+ */
+void
+YbMaybeScheduleHeapSnapshotOnGrowth(int64 heap_bytes)
+{
+	if (yb_log_heap_snapshot_on_growth_threshold < 0 ||
+		YbLogHeapSnapshotOnGrowthPending)
+		return;
+
+	/*
+	 * The postmaster never processes interrupts, and if it advanced the
+	 * threshold, every child would inherit the advanced value through fork().
+	 */
+	if (!IsUnderPostmaster)
+		return;
+
+	if (yb_heap_growth_armed_threshold_kb !=
+		yb_log_heap_snapshot_on_growth_threshold)
+	{
+		yb_heap_growth_armed_threshold_kb =
+			yb_log_heap_snapshot_on_growth_threshold;
+		yb_heap_growth_next_log_bytes =
+			(int64) Max(yb_heap_growth_armed_threshold_kb, 1) * 1024;
+	}
+
+	if (heap_bytes < yb_heap_growth_next_log_bytes)
+		return;
+
+	/*
+	 * Log once per jump, even if the heap crossed several doublings since the
+	 * last refresh.
+	 */
+	yb_heap_growth_crossed_bytes = yb_heap_growth_next_log_bytes;
+	while (yb_heap_growth_next_log_bytes <= heap_bytes)
+		yb_heap_growth_next_log_bytes *= 2;
+
+	if (!YbClaimHeapGrowthLevel(yb_heap_growth_crossed_bytes))
+		return;
+
+	YbLogHeapSnapshotOnGrowthPending = true;
+	InterruptPending = true;
+}
+
+/*
+ * Log the peak heap snapshot scheduled by YbMaybeScheduleHeapSnapshotOnGrowth.
+ * The heap is at a new high when the snapshot is scheduled, so the peak
+ * profile shows that high even if memory was freed before this ran.
+ *
+ * Log the query id, not the query text: the text can carry user data into the
+ * server log.  Join the id against pg_stat_statements to get the query.
+ */
+void
+YbProcessLogHeapSnapshotOnGrowthInterrupt(void)
+{
+	YbLogHeapSnapshotOnGrowthPending = false;
+
+	ereport(LOG,
+			(errmsg("logging peak heap snapshot of PID %d: heap reached "
+					INT64_FORMAT " KB, crossing the " INT64_FORMAT " KB threshold; "
+					"next threshold " INT64_FORMAT " KB, query id " INT64_FORMAT
+					"; crossings of this level skipped since it was last logged: %u",
+					MyProcPid,
+					PgMemTracker.backend_cur_allocated_mem_bytes / 1024,
+					yb_heap_growth_crossed_bytes / 1024,
+					yb_heap_growth_next_log_bytes / 1024,
+					(int64) pgstat_get_my_query_id(),
+					yb_heap_growth_skipped)));
+	YBCDumpTcMallocHeapProfile(true, 100);
+}
+
+Size
+YbHeapGrowthShmemSize(void)
+{
+	return sizeof(YbHeapGrowthShmemData);
+}
+
+void
+YbHeapGrowthShmemInit(void)
+{
+	bool		found;
+
+	yb_heap_growth_shmem = ShmemInitStruct("YbHeapGrowth",
+										   YbHeapGrowthShmemSize(), &found);
+	if (found)
+		return;
+
+	for (int i = 0; i < YB_HEAP_GROWTH_LEVELS; i++)
+	{
+		pg_atomic_init_u64(&yb_heap_growth_shmem->last_logged[i], 0);
+		pg_atomic_init_u32(&yb_heap_growth_shmem->skipped[i], 0);
+	}
+}
+
+/*
+ * Decide whether this backend logs its crossing of level_bytes: it does unless
+ * another backend on the node logged the same level within
+ * yb_log_heap_snapshot_on_growth_interval.  A skipped crossing is counted, and
+ * the winner reports and resets the count.
+ *
+ * Runs inside memory allocation, so it must not allocate.
+ */
+static bool
+YbClaimHeapGrowthLevel(int64 level_bytes)
+{
+	int			level;
+	TimestampTz now;
+	uint64		last;
+
+	yb_heap_growth_skipped = 0;
+	if (yb_log_heap_snapshot_on_growth_interval == 0 ||
+		yb_heap_growth_shmem == NULL)
+		return true;
+
+	level = pg_leftmost_one_pos64((uint64) level_bytes);
+	now = GetCurrentTimestamp();
+	last = pg_atomic_read_u64(&yb_heap_growth_shmem->last_logged[level]);
+
+	if ((last != 0 &&
+		 !TimestampDifferenceExceeds((TimestampTz) last, now,
+									 yb_log_heap_snapshot_on_growth_interval * 1000)) ||
+		!pg_atomic_compare_exchange_u64(&yb_heap_growth_shmem->last_logged[level],
+										&last, (uint64) now))
+	{
+		pg_atomic_fetch_add_u32(&yb_heap_growth_shmem->skipped[level], 1);
+		return false;
+	}
+
+	yb_heap_growth_skipped =
+		pg_atomic_exchange_u32(&yb_heap_growth_shmem->skipped[level], 0);
+	return true;
 }

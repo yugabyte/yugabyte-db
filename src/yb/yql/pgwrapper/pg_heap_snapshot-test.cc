@@ -14,13 +14,17 @@
 //--------------------------------------------------------------------------------------------------
 
 #include <chrono>
+#include <mutex>
 
 #include "yb/common/common_flags.h"
 #include "yb/common/ddl_mode-test-util.h"
+#include "yb/integration-tests/external_mini_cluster.h"
+#include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
 #include "yb/yql/pggate/ybc_pggate.h"
 
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/size_literals.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
@@ -225,6 +229,151 @@ TEST_F(PgHeapSnapshotTest, TestYsqlLogHeapSnapshotPermissions) {
     Format("SELECT yb_log_backend_heap_snapshot($0)", test_user2_pid));
   ASSERT_TRUE(res.ok()) << "Expected success when executing yb_log_backend_heap_snapshot() "
                         << "with same role permissions";
+}
+
+// Postgres log lines reach the test only through an external cluster's daemon output.
+class PgHeapSnapshotOnGrowthTest : public LibPqTestBase {};
+
+namespace {
+
+// Collects the log lines that contain any of the given substrings. A daemon holds one log
+// listener at a time, so a test that watches for several lines at once can't use one LogWaiter
+// per line.
+class LogLineCollector : public ExternalDaemon::StringListener {
+ public:
+  LogLineCollector(std::vector<ExternalDaemon*> daemons, std::vector<std::string> substrings)
+      : daemons_(std::move(daemons)), substrings_(std::move(substrings)) {
+    for (auto* daemon : daemons_) {
+      daemon->SetLogListener(this);
+    }
+  }
+
+  ~LogLineCollector() {
+    for (auto* daemon : daemons_) {
+      daemon->RemoveLogListener(this);
+    }
+  }
+
+  void Handle(const GStringPiece& s) override {
+    for (const auto& substring : substrings_) {
+      if (s.contains(substring)) {
+        std::lock_guard lock(mutex_);
+        lines_.push_back(s.as_string());
+        return;
+      }
+    }
+  }
+
+  std::vector<std::string> LinesContaining(const std::string& substring) const {
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> result;
+    for (const auto& line : lines_) {
+      if (line.find(substring) != std::string::npos) {
+        result.push_back(line);
+      }
+    }
+    return result;
+  }
+
+ private:
+  const std::vector<ExternalDaemon*> daemons_;
+  const std::vector<std::string> substrings_;
+  mutable std::mutex mutex_;
+  std::vector<std::string> lines_ GUARDED_BY(mutex_);
+};
+
+// Sorts about 160 MB in memory, so the heap grows past 64 MB and 128 MB but not 256 MB. A
+// connection's heap starts well below 64 MB, and the sort grows it in steps of at most a few MB,
+// so each threshold is logged on its own.
+constexpr auto kSort =
+    "SELECT count(*) FROM (SELECT repeat('x', 1000) || i AS s "
+    "FROM generate_series(1, 150000) i ORDER BY s) t";
+constexpr auto kGrowthLog = "logging peak heap snapshot of PID";
+constexpr auto kProfileLog = "Heap Profile:";
+constexpr auto kOnDemandLog = "logging heap snapshot of PID";
+
+}  // namespace
+
+TEST_F(PgHeapSnapshotOnGrowthTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(LogOnEachDoubling)) {
+  const auto timeout = 60s * kTimeMultiplier;
+  auto* ts = cluster_->tablet_server(0);
+  LogLineCollector collector({ts}, {kGrowthLog, kProfileLog, kOnDemandLog});
+
+  auto conn = ASSERT_RESULT(ConnectToTs(*ts));
+  ASSERT_OK(conn.Execute("SET work_mem = '1GB'"));
+  ASSERT_OK(conn.Execute("SET yb_log_heap_snapshot_on_growth_threshold = '64MB'"));
+  ASSERT_RESULT(conn.Fetch(kSort));
+  ASSERT_OK(WaitFor(
+      [&collector] { return collector.LinesContaining(kProfileLog).size() >= 2; }, timeout,
+      "Two heap profiles logged"));
+  auto growth_lines = collector.LinesContaining(kGrowthLog);
+  ASSERT_EQ(growth_lines.size(), 2) << AsString(growth_lines);
+  ASSERT_STR_CONTAINS(
+      growth_lines[0], "crossing the 65536 KB threshold; next threshold 131072 KB, query id ");
+  ASSERT_STR_CONTAINS(
+      growth_lines[1], "crossing the 131072 KB threshold; next threshold 262144 KB, query id ");
+
+  // The same peak again is not a new high, so nothing more is logged. The on-demand snapshot is
+  // a barrier: the backend logs in order, so a repeated growth log would come before it.
+  ASSERT_RESULT(conn.Fetch(kSort));
+  ASSERT_RESULT(conn.Fetch("SELECT yb_log_backend_heap_snapshot(pg_backend_pid())"));
+  ASSERT_OK(WaitFor(
+      [&collector] { return !collector.LinesContaining(kOnDemandLog).empty(); }, timeout,
+      "On-demand heap snapshot logged"));
+  growth_lines = collector.LinesContaining(kGrowthLog);
+  ASSERT_EQ(growth_lines.size(), 2) << AsString(growth_lines);
+}
+
+// The rate limit is per node, so all connections go to the same tserver.
+TEST_F(PgHeapSnapshotOnGrowthTest,
+       YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(RateLimitAcrossBackends)) {
+  const auto timeout = 60s * kTimeMultiplier;
+  auto* ts = cluster_->tablet_server(0);
+  LogLineCollector collector({ts}, {kGrowthLog, kOnDemandLog});
+  auto connect = [this, ts](const std::string& interval) -> Result<PGConn> {
+    auto conn = VERIFY_RESULT(ConnectToTs(*ts));
+    RETURN_NOT_OK(conn.Execute("SET work_mem = '1GB'"));
+    RETURN_NOT_OK(conn.Execute("SET yb_log_heap_snapshot_on_growth_threshold = '64MB'"));
+    RETURN_NOT_OK(
+        conn.ExecuteFormat("SET yb_log_heap_snapshot_on_growth_interval = '$0'", interval));
+    return conn;
+  };
+  auto wait_for_growth_lines = [&collector, timeout](size_t count) {
+    return WaitFor(
+        [&collector, count] { return collector.LinesContaining(kGrowthLog).size() >= count; },
+        timeout, Format("$0 growth snapshots logged", count));
+  };
+
+  // The first backend to cross each level logs it.
+  auto conn1 = ASSERT_RESULT(connect("1h"));
+  ASSERT_RESULT(conn1.Fetch(kSort));
+  ASSERT_OK(wait_for_growth_lines(2));
+
+  // A second backend crossing the same levels within the interval logs nothing. The on-demand
+  // snapshot is a barrier: the backend logs in order, so a growth log would come before it.
+  auto conn2 = ASSERT_RESULT(connect("1h"));
+  ASSERT_RESULT(conn2.Fetch(kSort));
+  ASSERT_RESULT(conn2.Fetch("SELECT yb_log_backend_heap_snapshot(pg_backend_pid())"));
+  ASSERT_OK(WaitFor(
+      [&collector] { return !collector.LinesContaining(kOnDemandLog).empty(); }, timeout,
+      "On-demand heap snapshot logged"));
+  ASSERT_EQ(collector.LinesContaining(kGrowthLog).size(), 2);
+
+  // Once the interval has passed, the next backend logs again and reports the crossing that
+  // the second backend skipped.
+  SleepFor(2s);
+  auto conn3 = ASSERT_RESULT(connect("1s"));
+  ASSERT_RESULT(conn3.Fetch(kSort));
+  ASSERT_OK(wait_for_growth_lines(4));
+  const auto growth_lines = collector.LinesContaining(kGrowthLog);
+  ASSERT_EQ(growth_lines.size(), 4) << AsString(growth_lines);
+  for (size_t i : {0, 1}) {
+    ASSERT_STR_CONTAINS(growth_lines[i], "skipped since it was last logged: 0");
+  }
+  ASSERT_STR_CONTAINS(growth_lines[2], "crossing the 65536 KB threshold");
+  ASSERT_STR_CONTAINS(growth_lines[2], "skipped since it was last logged: 1");
+  ASSERT_STR_CONTAINS(growth_lines[3], "crossing the 131072 KB threshold");
+  ASSERT_STR_CONTAINS(growth_lines[3], "skipped since it was last logged: 1");
 }
 
 }  // namespace yb::pgwrapper

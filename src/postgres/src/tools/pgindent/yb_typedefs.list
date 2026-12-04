@@ -113,6 +113,7 @@ YbGetNewOuterTupleFn_t
 YbGetNormalizedQueryFuncPtr
 YbGucOidAssignHook
 YbGucOidCheckHook
+YbHeapGrowthShmemData
 YbHistInterval
 YbHistPair
 YbHistParseState
