@@ -527,7 +527,9 @@ public class CertsRotateParams extends UpgradeTaskParams {
 
     boolean changeInClientRootCA = !Objects.equals(currentClientRootCA, clientRootCA);
 
-    if (!changeInRootCA
+    // A retry after the root CA rotation's Reset step is already on the new root CA.
+    if (isFirstTry
+        && !changeInRootCA
         && !changeInClientRootCA
         && !selfSignedServerCertRotate
         && !selfSignedClientCertRotate) {

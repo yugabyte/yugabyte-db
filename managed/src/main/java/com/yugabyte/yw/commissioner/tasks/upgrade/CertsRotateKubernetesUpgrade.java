@@ -138,7 +138,13 @@ public class CertsRotateKubernetesUpgrade extends KubernetesUpgradeTaskBase {
 
     // Step 1: Create temporary multi-cert with old cert first, new cert later
     // This ensures node certs are still generated with old rootCA
-    UUID temporaryRootCAUUID = CertificateHelper.getTemporaryRootCAUUID(universe);
+    // A retry after step 3 is on the new CA alone, which steps 1 to 3 then leave as it is. A
+    // temporary copy of it would outlive the task, as step 3 deletes only the one in use.
+    UUID temporaryRootCAUUID =
+        taskParams().rootCA != null
+                && taskParams().rootCA.equals(universe.getUniverseDetails().rootCA)
+            ? taskParams().rootCA
+            : CertificateHelper.getTemporaryRootCAUUID(universe);
     createUniverseUpdateRootCertTask(UpdateRootCertAction.MultiCert, temporaryRootCAUUID);
 
     // The universe's root CA is now the old and new CAs together. Peers must trust both before

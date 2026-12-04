@@ -4,6 +4,7 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import static com.yugabyte.yw.common.TestHelper.createTempFile;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -23,6 +24,7 @@ import com.yugabyte.yw.forms.CertsRotateParams.CertRotationType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeOption;
 import com.yugabyte.yw.models.CertificateInfo;
+import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
@@ -34,6 +36,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.junit.Before;
 import org.junit.Test;
@@ -132,14 +135,31 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
         .uploadFileToNode(any(), any(), anyString(), anyString(), anyString());
   }
 
-  private TaskInfo rotateRootCA() {
+  private CertsRotateParams rootCARotationParams() {
     CertsRotateParams params = new CertsRotateParams();
     params.rootCA = newRootCA;
     params.setClientRootCA(newRootCA);
     params.rootAndClientRootCASame = true;
     params.rootCARotationType = CertRotationType.RootCert;
     params.upgradeOption = UpgradeOption.ROLLING_UPGRADE;
-    return submitTask(params, TaskType.CertsRotateKubernetesUpgrade, commissioner);
+    params.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    params.clusters = defaultUniverse.getUniverseDetails().clusters;
+    params.nodePrefix = NODE_PREFIX;
+    params.expectedUniverseVersion = -1;
+    params.sleepAfterMasterRestartMillis = 0;
+    params.sleepAfterTServerRestartMillis = 0;
+    return params;
+  }
+
+  private TaskInfo rotateRootCA() {
+    return submitTask(rootCARotationParams(), TaskType.CertsRotateKubernetesUpgrade, commissioner);
+  }
+
+  private void assertPeerUnlockedAndNotFrozen(@Nullable UUID updatingTaskUuid) {
+    UniverseDefinitionTaskParams details =
+        Universe.getOrBadRequest(peer.getUniverseUUID()).getUniverseDetails();
+    assertFalse(details.updateInProgress);
+    assertEquals(updatingTaskUuid, details.updatingTaskUUID);
   }
 
   private static List<Integer> positionsOf(TaskInfo taskInfo, TaskType taskType) {
@@ -214,6 +234,72 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
         subTasksOnPeer(taskInfo, TaskType.TransferXClusterCerts).size());
     assertEquals(OLD_CA + NEW_CA, uploadedToPeer.get(0));
     assertEquals(NEW_CA, uploadedToPeer.get(uploadedToPeer.size() - 1));
+  }
+
+  @Test
+  public void testRootCARotationRetriesWithXClusterPeer() {
+    createPeer(true /* hasCertsDir */, true /* hotReloadable */);
+    XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), peer.getUniverseUUID());
+
+    verifyTaskRetries(
+        defaultCustomer,
+        CustomerTask.TaskType.CertsRotate,
+        CustomerTask.TargetType.Universe,
+        defaultUniverse.getUniverseUUID(),
+        TaskType.CertsRotateKubernetesUpgrade,
+        rootCARotationParams());
+
+    assertEquals(
+        newRootCA,
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getUniverseDetails().rootCA);
+    for (String uploaded : uploadedToPeer) {
+      assertTrue(uploaded, uploaded.contains(NEW_CA));
+    }
+    assertEquals(NEW_CA, uploadedToPeer.get(uploadedToPeer.size() - 1));
+    assertPeerUnlockedAndNotFrozen(null);
+  }
+
+  @Test
+  public void testRootCARotationRetriesAfterAnotherTaskFreezesXClusterPeer() throws Exception {
+    createPeer(true /* hasCertsDir */, true /* hotReloadable */);
+    XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), peer.getUniverseUUID());
+    UUID taskUuid;
+    try {
+      // Pause past the freeze for the rest of the subtasks to exist, then abort after the peer
+      // gets the bundle of both CAs.
+      setPausePosition(0);
+      taskUuid = commissioner.submit(TaskType.CertsRotateKubernetesUpgrade, rootCARotationParams());
+      CustomerTask.create(
+          defaultCustomer,
+          defaultUniverse.getUniverseUUID(),
+          taskUuid,
+          CustomerTask.TargetType.Universe,
+          CustomerTask.TaskType.CertsRotate,
+          "fake-name");
+      waitForTaskPaused(taskUuid);
+      setPausePosition(firstSubTaskPosition(taskUuid, TaskType.FreezeUniverse) + 1);
+      commissioner.resumeTask(taskUuid);
+      waitForTaskPaused(taskUuid);
+      setAbortPosition(firstSubTaskPosition(taskUuid, TaskType.TransferXClusterCerts) + 1);
+      commissioner.resumeTask(taskUuid);
+      assertEquals(TaskInfo.State.Aborted, waitForTask(taskUuid).getTaskState());
+    } finally {
+      clearAbortOrPausePositions();
+    }
+    UUID otherTaskUuid = UUID.randomUUID();
+    Universe.saveDetails(
+        peer.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.updatingTaskUUID = otherTaskUuid;
+          u.setUniverseDetails(details);
+        });
+
+    CustomerTask retry = customerTaskManager.retryCustomerTask(defaultCustomer.getUuid(), taskUuid);
+
+    assertEquals(TaskInfo.State.Success, waitForTask(retry.getTaskUUID()).getTaskState());
+    assertEquals(NEW_CA, uploadedToPeer.get(uploadedToPeer.size() - 1));
+    assertPeerUnlockedAndNotFrozen(otherTaskUuid);
   }
 
   @Test

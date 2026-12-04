@@ -1137,7 +1137,13 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           log.error(msg);
           throw new UniverseInProgressException(msg);
         }
-        if (taskParams().getPreviousTaskUUID() != null) {
+        // Another universe that this task locks without freezing never records the task, so a
+        // retry locks it as the first try did.
+        boolean isRetryOnThisUniverse =
+            taskParams().getPreviousTaskUUID() != null
+                && (getConfig().isFreezeUniverse()
+                    || universe.getUniverseUUID().equals(taskParams().getUniverseUUID()));
+        if (isRetryOnThisUniverse) {
           // Check this condition only on retry to retain same behavior as before.
           boolean isLastTaskOrLastPlacementTaskRetry = true;
           // For xCluster tasks, don't perform this check because the updatingTaskUUID is not set
@@ -7745,10 +7751,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       lockedUniverseUuids.addAll(lockedXClusterUniversesUuidSet);
     }
     lockedXClusterUniversesUuidSet = lockedUniverseUuids;
+    // Freezing would record this task as the peer's last task. That blocks the retry of the
+    // peer's own failed task, and the retry of this one once another task freezes the peer.
+    UniverseUpdaterConfig updaterConfig =
+        UniverseUpdaterConfig.builder().freezeUniverse(false).ignoreAbsence(true).build();
     peerToConfigs
         .keySet()
         .removeIf(
-            peerUuid -> lockUniverseIfExist(peerUuid, -1 /* expectedUniverseVersion */) == null);
+            peerUuid ->
+                lockUniverseForUpdate(peerUuid, getLockingUniverseUpdater(updaterConfig)) == null);
     return peerToConfigs;
   }
 
