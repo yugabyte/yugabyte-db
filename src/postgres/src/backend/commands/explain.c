@@ -3303,12 +3303,16 @@ ExplainNode(PlanState *planstate, List *ancestors,
 										 bnl->nullsFirst, ancestors, es);
 
 				/*
-				 * Without the hash strategy every inner row is compared with
-				 * every outer row of the batch; report that, since it is the
-				 * costly case.
+				 * Report the strategies other than hashing.  A sorted array
+				 * finds an inner row's matches by binary search; without a
+				 * key to sort the batch by, every inner row is compared with
+				 * every outer row of the batch, the costly case.
 				 */
 				if (!YbBnlUseHash(bnl))
-					ExplainPropertyText("Batch Matching", "Tuplestore", es);
+					ExplainPropertyText("Batch Matching",
+										YbBnlSortedArrayHasKey(bnl) ?
+										"Sorted Array" : "Linear",
+										es);
 
 				if (is_yb_planning_stats_required &&
 					bnl->first_batch_size > 0)

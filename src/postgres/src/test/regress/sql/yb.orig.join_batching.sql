@@ -1555,3 +1555,36 @@ SELECT o.n, o.lo, s.a
        LATERAL (SELECT ss1.a FROM rk1 ss1, rk2 ss2
                 WHERE ss1.a = ss2.a AND ss1.a > o.lo
                 ORDER BY ss1.a LIMIT o.n) s;
+
+-- #39021: with tuplestore batch matching, a batch larger than work_mem spills
+-- to disk and frees the tuplestore's in-memory tuples. The batch's
+-- pass-by-reference join keys (varchar here) must not point into them. Every
+-- bnl_bo row matches 4 bnl_bi rows, so the join returns 8000 rows. The same
+-- holds when the join key is a stored generated column (gv, text).
+CREATE TABLE bnl_bo (k int PRIMARY KEY, v varchar(10), pad text,
+                     gv text GENERATED ALWAYS AS ('v' || (k % 50)) STORED);
+CREATE TABLE bnl_bi (k int PRIMARY KEY, v varchar(10));
+CREATE INDEX bnl_bi_v ON bnl_bi (v);
+INSERT INTO bnl_bo
+  SELECT g, 'v' || (g % 50), repeat('x', 200) FROM generate_series(1, 2000) g;
+INSERT INTO bnl_bi SELECT g, 'v' || (g % 50) FROM generate_series(1, 200) g;
+ANALYZE bnl_bo, bnl_bi;
+SET work_mem = 64;
+SET yb_bnl_enable_hashing = off;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.v;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.v;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.gv;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.gv;
+RESET yb_bnl_enable_hashing;
+RESET work_mem;
+DROP TABLE bnl_bo, bnl_bi;

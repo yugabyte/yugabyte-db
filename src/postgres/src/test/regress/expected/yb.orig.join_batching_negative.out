@@ -254,7 +254,7 @@ insert into date_key values (to_date('27 Nov 2100 08:14:30', 'DD MON YYYY')), (t
 --------------------------------------------------------------------------------------------------------------------------------------------------------
  YB Batched Nested Loop Join
    Join Filter: (ts_key.a = date_key.a)
-   Batch Matching: Tuplestore
+   Batch Matching: Sorted Array
    ->  Seq Scan on date_key
    ->  Index Scan using ts_key_pkey on ts_key
          Index Cond: (a = ANY (ARRAY[(date_key.a)::timestamp without time zone, ($1)::timestamp without time zone, ($2)::timestamp without time zone]))

@@ -1421,13 +1421,12 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM m1 t1 JOIN m
 ------------------------------------------------------------------
  YB Batched Nested Loop Join (actual rows=5 loops=1)
    Join Filter: (t1.a = t2.a)
-   Rows Removed by Join Filter: 8
-   Batch Matching: Tuplestore
+   Batch Matching: Sorted Array
    ->  Index Scan using m1_pkey on m1 t1 (actual rows=25 loops=1)
          Index Cond: (a <= (50)::money)
    ->  Index Scan using m2_pkey on m2 t2 (actual rows=1 loops=9)
          Index Cond: (a = ANY (ARRAY[t1.a, $1, $2]))
-(8 rows)
+(7 rows)
 
 SELECT * FROM m1 t1 JOIN m2 t2 ON t1.a = t2.a WHERE t1.a <= 50::money;
    a    |   a    
@@ -1444,13 +1443,12 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM m2 t1 LEFT J
 ------------------------------------------------------------------
  YB Batched Nested Loop Left Join (actual rows=10 loops=1)
    Join Filter: (t1.a = t2.a)
-   Rows Removed by Join Filter: 7
-   Batch Matching: Tuplestore
+   Batch Matching: Sorted Array
    ->  Index Scan using m2_pkey on m2 t1 (actual rows=10 loops=1)
          Index Cond: (a <= (50)::money)
    ->  Index Scan using m1_pkey on m1 t2 (actual rows=1 loops=4)
          Index Cond: (a = ANY (ARRAY[t1.a, $1, $2]))
-(8 rows)
+(7 rows)
 
 SELECT * FROM m2 t1 LEFT JOIN m1 t2 ON t1.a = t2.a WHERE t1.a <= 50::money;
    a    |   a    
@@ -1472,13 +1470,12 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM m2 t1 WHERE 
 ------------------------------------------------------------------
  YB Batched Nested Loop Anti Join (actual rows=5 loops=1)
    Join Filter: (t1.a = t2.a)
-   Rows Removed by Join Filter: 8
-   Batch Matching: Tuplestore
+   Batch Matching: Sorted Array
    ->  Index Scan using m2_pkey on m2 t1 (actual rows=10 loops=1)
          Index Cond: (a <= (50)::money)
    ->  Index Scan using m1_pkey on m1 t2 (actual rows=1 loops=4)
          Index Cond: (a = ANY (ARRAY[t1.a, $1, $2]))
-(8 rows)
+(7 rows)
 
 SELECT * FROM m2 t1 WHERE NOT EXISTS (SELECT 1 FROM m1 t2 WHERE t1.a = t2.a) AND t1.a <= 50::money;
    a    
@@ -1956,7 +1953,7 @@ WHERE n.namespace_id = r.namespace_id AND n.name_id = r.ref_names[pos.i];
  YB Batched Nested Loop Join (actual rows=6 loops=1)
    Join Filter: (r.ref_names[pos.i] = n.name_id)
    Rows Removed by Join Filter: 186
-   Batch Matching: Tuplestore
+   Batch Matching: Linear
    ->  Function Scan on generate_series pos (actual rows=32 loops=1)
    ->  Nested Loop (actual rows=6 loops=1)
          ->  Seq Scan on name_refs r (actual rows=5 loops=1)
@@ -2623,7 +2620,7 @@ WHERE t3.c_vc_key  = t2.c_vc
          ->  Seq Scan on repro31724 t2
          ->  YB Batched Nested Loop Join
                Join Filter: ((t2.c_int + t1.pk) = t3.c_int_key)
-               Batch Matching: Tuplestore
+               Batch Matching: Sorted Array
                ->  Seq Scan on repro31724 t1
                ->  Index Scan using repro31724_c_int_key_idx on repro31724 t3
                      Index Cond: (c_int_key = ANY (ARRAY[(t2.c_int + t1.pk), (t2.c_int + $2), (t2.c_int + $3), ..., (t2.c_int + $10)]))
@@ -2669,7 +2666,7 @@ WHERE t3.c_vc_key  = t2.c_vc
          ->  Seq Scan on repro31724 t2
          ->  YB Batched Nested Loop Join
                Join Filter: (((t2.c_int + t1.pk) = t3.c_int_key) AND (SubPlan 1))
-               Batch Matching: Tuplestore
+               Batch Matching: Sorted Array
                ->  Seq Scan on repro31724 t1
                ->  Index Scan using repro31724_c_int_key_idx on repro31724 t3
                      Index Cond: (c_int_key = ANY (ARRAY[(t2.c_int + t1.pk), (t2.c_int + $4), (t2.c_int + $5), ..., (t2.c_int + $12)]))
@@ -3754,7 +3751,7 @@ SELECT count(*) FROM bnl_uniq t
  Aggregate
    ->  YB Batched Nested Loop Join
          Join Filter: ((t.k1 = bnl_uniq.k1) AND (t.k2 = bnl_uniq.k2))
-         Batch Matching: Tuplestore
+         Batch Matching: Sorted Array
          ->  Unique
                ->  Sort
                      Sort Key: bnl_uniq.k1, bnl_uniq.k2
@@ -4167,3 +4164,67 @@ SELECT o.n, o.lo, s.a
  10 |  0 | 2
 (15 rows)
 
+-- #39021: with tuplestore batch matching, a batch larger than work_mem spills
+-- to disk and frees the tuplestore's in-memory tuples. The batch's
+-- pass-by-reference join keys (varchar here) must not point into them. Every
+-- bnl_bo row matches 4 bnl_bi rows, so the join returns 8000 rows. The same
+-- holds when the join key is a stored generated column (gv, text).
+CREATE TABLE bnl_bo (k int PRIMARY KEY, v varchar(10), pad text,
+                     gv text GENERATED ALWAYS AS ('v' || (k % 50)) STORED);
+CREATE TABLE bnl_bi (k int PRIMARY KEY, v varchar(10));
+CREATE INDEX bnl_bi_v ON bnl_bi (v);
+INSERT INTO bnl_bo
+  SELECT g, 'v' || (g % 50), repeat('x', 200) FROM generate_series(1, 2000) g;
+INSERT INTO bnl_bi SELECT g, 'v' || (g % 50) FROM generate_series(1, 200) g;
+ANALYZE bnl_bo, bnl_bi;
+SET work_mem = 64;
+SET yb_bnl_enable_hashing = off;
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.v;
+                                                    QUERY PLAN                                                     
+-------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  YB Batched Nested Loop Join
+         Join Filter: ((bnl_bo.v)::text = (bnl_bi.v)::text)
+         Batch Matching: Sorted Array
+         ->  Seq Scan on bnl_bo
+         ->  Index Scan using bnl_bi_v on bnl_bi
+               Index Cond: ((v)::text = ANY (ARRAY[(bnl_bo.v)::text, ($1)::text, ($2)::text, ..., ($1023)::text]))
+(7 rows)
+
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.v;
+ count 
+-------
+  8000
+(1 row)
+
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.gv;
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Aggregate
+   ->  YB Batched Nested Loop Join
+         Join Filter: (bnl_bo.gv = (bnl_bi.v)::text)
+         Batch Matching: Sorted Array
+         ->  Seq Scan on bnl_bo
+         ->  Index Scan using bnl_bi_v on bnl_bi
+               Index Cond: ((v)::text = ANY (ARRAY[bnl_bo.gv, $1, $2, ..., $1023]))
+(7 rows)
+
+/*+ Leading((bnl_bo bnl_bi)) YbBatchedNL(bnl_bo bnl_bi)
+    IndexScan(bnl_bi bnl_bi_v) Set(yb_bnl_batch_size 1024) */
+SELECT count(*) FROM bnl_bo JOIN bnl_bi ON bnl_bi.v = bnl_bo.gv;
+ count 
+-------
+  8000
+(1 row)
+
+RESET yb_bnl_enable_hashing;
+RESET work_mem;
+DROP TABLE bnl_bo, bnl_bi;
