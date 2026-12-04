@@ -3,4 +3,3 @@ test: yb.orig.create_function
 
 test: yb.orig.cacheinfo
 test: yb.orig.catalog_cache_hashing
-test: yb.orig.catalog_cache_commit_inval

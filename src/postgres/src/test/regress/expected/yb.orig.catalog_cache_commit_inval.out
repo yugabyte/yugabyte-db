@@ -3,9 +3,10 @@
 -- back from the shared invalidation queue after the commit.
 --
 -- Inside the procedure, the INSERT after DROP COLUMN reloads t's DocDB table
--- entry.  The master raises t's schema version again when the DDL transaction
--- commits, so the INSERT after COMMIT must not use the entry loaded before the
--- commit.  The test asserts that every row commits.
+-- entry.  With transactional DDL, the master raises t's schema version again
+-- when the DDL transaction commits, so the INSERT after COMMIT must not use the
+-- entry loaded before the commit.  TestPgRegressCatalogCachingTxnDdl pins that
+-- mode.  The test asserts that every row commits.
 CREATE TABLE t (a int PRIMARY KEY, b int, c int);
 INSERT INTO t VALUES (1, 1, 1);
 CREATE PROCEDURE write_after_ddl() LANGUAGE plpgsql AS $$

@@ -635,6 +635,89 @@ class PgCatalogVersionTest : public LibPqTestBase {
     ASSERT_EQ(CountRelCacheInitFiles(pg_data_root, yb_system_prefix), 0);
   }
 
+  // A DDL block generates more than the 4096 messages the node's shared invalidation queue
+  // holds, but fewer than yb_max_num_invalidation_messages. legacy_queue_writes sets
+  // ysql_yb_legacy_shared_inval_queue_writes, the way back to writing to that queue.
+  void TestInvalMessageExceedPgMaxNumMessages(bool legacy_queue_writes) {
+    std::vector<std::string> extra_tserver_flags;
+    std::vector<std::string> extra_master_flags;
+    ToggleDDLMode(extra_tserver_flags, /* use_legacy = */ false);
+    ToggleDDLMode(extra_master_flags, /* use_legacy = */ false);
+    extra_tserver_flags.push_back(
+        Format("--ysql_yb_legacy_shared_inval_queue_writes=$0", legacy_queue_writes));
+    RestartClusterWithInvalMessageEnabled(extra_tserver_flags, extra_master_flags);
+    auto conn_same_node = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(0)));
+    auto conn_other_node = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(1)));
+    ASSERT_OK(conn_same_node.Execute("SET log_min_messages = DEBUG1"));
+    ASSERT_OK(conn_other_node.Execute("SET log_min_messages = DEBUG1"));
+
+    auto query = "SELECT 1"s;
+    auto result = ASSERT_RESULT(conn_other_node.FetchAllAsString(query));
+    ASSERT_EQ(result, "1");
+
+    // Execute a DDL block that generates > 4096 messages, but < 8192.
+    // Each CREATE TABLE generates ~24 messages. 200 * 24 = 4800 messages.
+    // Use a tablegroup: creating 600 tablet replicas overloads tservers in sanitizer builds.
+    // Heartbeat propagation timing varies; query until conn_other_node does a delta refresh.
+    auto wait_for_delta_refresh = [&](int64_t expected) {
+      return WaitFor([&]() -> Result<bool> {
+        result = VERIFY_RESULT(conn_other_node.FetchAllAsString(query));
+        return GetInt64MetricsHelper("CatCacheDeltaRefresh", 1) >= expected ||
+               GetInt64MetricsHelper("CatCacheRefresh", 1) > 0;
+      }, 60s * kTimeMultiplier, "Catalog cache refresh on other node");
+    };
+    // CREATE TABLEGROUP bumps the catalog version, so let it be applied separately first.
+    ASSERT_OK(conn_same_node.Execute("CREATE TABLEGROUP tg"));
+    ASSERT_OK(wait_for_delta_refresh(1));
+    ASSERT_OK(conn_same_node.Execute(
+        "DO $$ "
+        "BEGIN "
+        "  FOR i IN 1..200 LOOP "
+        "    EXECUTE 'CREATE TABLE foo_' || i || '(id INT) TABLEGROUP tg'; "
+        "  END LOOP; "
+        "END $$;"));
+
+    ASSERT_OK(wait_for_delta_refresh(2));
+    ASSERT_EQ(result, "1");
+
+    auto yugabyte_db_oid = ASSERT_RESULT(GetDatabaseOid(&conn_same_node, kYugabyteDatabase));
+    auto msg_length_result = ASSERT_RESULT(conn_same_node.FetchRow<int32_t>(
+        Format("SELECT length(messages) FROM pg_yb_invalidation_messages "
+               "WHERE db_oid = $0 ORDER BY current_version DESC LIMIT 1", yugabyte_db_oid)));
+
+    // Verify we generated more than 4096 messages (4096 * 24 bytes = 98304 bytes)
+    // The size of SharedInvalidationMessage is hardcoded to 24 bytes in PostgreSQL.
+    // There is a static_assert in src/postgres/src/backend/utils/cache/inval.c:
+    // static_assert(sizeof(SharedInvalidationMessage) == 24, "size mismatch");
+    const int kSharedInvalidationMessageSize = 24;
+    ASSERT_GT(msg_length_result, 4096 * kSharedInvalidationMessageSize);
+    // Verify we stayed under 8192 messages (8192 * 24 bytes = 196608 bytes)
+    ASSERT_LT(msg_length_result, 8192 * kSharedInvalidationMessageSize);
+
+    // Since the number of messages is > 4096 but < 8192, we should see an incremental refresh
+    // on conn_other_node (ts_idx = 1), NOT a full refresh. One more delta refresh is from
+    // CREATE TABLEGROUP.
+    VerifyCatCacheRefreshMetricsHelper(
+        0 /* num_full_refreshes */, 2 /* num_delta_refreshes */, {false, false}, 1 /* ts_idx */);
+
+    auto conn_same_node_2 = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(0)));
+    ASSERT_OK(conn_same_node_2.Execute("SET log_min_messages = DEBUG1"));
+    result = ASSERT_RESULT(conn_same_node_2.FetchAllAsString(query));
+    ASSERT_EQ(result, "1");
+
+    if (legacy_queue_writes) {
+      // The DO block's messages overflow the node's shared invalidation queue (4096 messages)
+      // and reset the backend that sent them, so the same node (ts_idx = 0) refreshes in full.
+      VerifyCatCacheRefreshMetricsHelper(
+          1 /* num_full_refreshes */, 0 /* num_delta_refreshes */, {true, true}, 0 /* ts_idx */);
+    } else {
+      // YSQL does not write to the shared invalidation queue (#28008), so nothing overflows it
+      // and the same node (ts_idx = 0) does no full refresh either.
+      VerifyCatCacheRefreshMetricsHelper(
+          0 /* num_full_refreshes */, 0 /* num_delta_refreshes */, {false, true}, 0 /* ts_idx */);
+    }
+  }
+
   void VerifyCatCacheRefreshMetricsHelper(
       int num_full_refreshes, int num_delta_refreshes,
       std::pair<bool, bool> at_least = {false, false},
@@ -2129,75 +2212,11 @@ TEST_F(PgCatalogVersionTest, InvalMessageQueueOverflowTest) {
 }
 
 TEST_F(PgCatalogVersionTest, InvalMessageExceedPgMaxNumMessagesTest) {
-  std::vector<std::string> extra_tserver_flags;
-  std::vector<std::string> extra_master_flags;
-  ToggleDDLMode(extra_tserver_flags, /* use_legacy = */ false);
-  ToggleDDLMode(extra_master_flags, /* use_legacy = */ false);
-  RestartClusterWithInvalMessageEnabled(extra_tserver_flags, extra_master_flags);
-  auto conn_same_node = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(0)));
-  auto conn_other_node = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(1)));
-  ASSERT_OK(conn_same_node.Execute("SET log_min_messages = DEBUG1"));
-  ASSERT_OK(conn_other_node.Execute("SET log_min_messages = DEBUG1"));
+  TestInvalMessageExceedPgMaxNumMessages(false /* legacy_queue_writes */);
+}
 
-  auto query = "SELECT 1"s;
-  auto result = ASSERT_RESULT(conn_other_node.FetchAllAsString(query));
-  ASSERT_EQ(result, "1");
-
-  // Execute a DDL block that generates > 4096 messages, but < 8192.
-  // Each CREATE TABLE generates ~24 messages. 200 * 24 = 4800 messages.
-  // Use a tablegroup: creating 600 tablet replicas overloads tservers in sanitizer builds.
-  // Heartbeat propagation timing varies; query until conn_other_node does a delta refresh.
-  auto wait_for_delta_refresh = [&](int64_t expected) {
-    return WaitFor([&]() -> Result<bool> {
-      result = VERIFY_RESULT(conn_other_node.FetchAllAsString(query));
-      return GetInt64MetricsHelper("CatCacheDeltaRefresh", 1) >= expected ||
-             GetInt64MetricsHelper("CatCacheRefresh", 1) > 0;
-    }, 60s * kTimeMultiplier, "Catalog cache refresh on other node");
-  };
-  // CREATE TABLEGROUP bumps the catalog version, so let it be applied separately first.
-  ASSERT_OK(conn_same_node.Execute("CREATE TABLEGROUP tg"));
-  ASSERT_OK(wait_for_delta_refresh(1));
-  ASSERT_OK(conn_same_node.Execute(
-      "DO $$ "
-      "BEGIN "
-      "  FOR i IN 1..200 LOOP "
-      "    EXECUTE 'CREATE TABLE foo_' || i || '(id INT) TABLEGROUP tg'; "
-      "  END LOOP; "
-      "END $$;"));
-
-  ASSERT_OK(wait_for_delta_refresh(2));
-  ASSERT_EQ(result, "1");
-
-  auto yugabyte_db_oid = ASSERT_RESULT(GetDatabaseOid(&conn_same_node, kYugabyteDatabase));
-  auto msg_length_result = ASSERT_RESULT(conn_same_node.FetchRow<int32_t>(
-      Format("SELECT length(messages) FROM pg_yb_invalidation_messages "
-             "WHERE db_oid = $0 ORDER BY current_version DESC LIMIT 1", yugabyte_db_oid)));
-
-  // Verify we generated more than 4096 messages (4096 * 24 bytes = 98304 bytes)
-  // The size of SharedInvalidationMessage is hardcoded to 24 bytes in PostgreSQL.
-  // There is a static_assert in src/postgres/src/backend/utils/cache/inval.c:
-  // static_assert(sizeof(SharedInvalidationMessage) == 24, "size mismatch");
-  const int kSharedInvalidationMessageSize = 24;
-  ASSERT_GT(msg_length_result, 4096 * kSharedInvalidationMessageSize);
-  // Verify we stayed under 8192 messages (8192 * 24 bytes = 196608 bytes)
-  ASSERT_LT(msg_length_result, 8192 * kSharedInvalidationMessageSize);
-
-  // Since the number of messages is > 4096 but < 8192, we should see an incremental refresh
-  // on conn_other_node (ts_idx = 1), NOT a full refresh. One more delta refresh is from
-  // CREATE TABLEGROUP.
-  VerifyCatCacheRefreshMetricsHelper(
-      0 /* num_full_refreshes */, 2 /* num_delta_refreshes */, {false, false}, 1 /* ts_idx */);
-
-  // The same node (ts_idx = 0) does no full refresh either. YSQL no longer writes to the shared
-  // invalidation queue (4096 messages), so the DO block's messages cannot overflow it and reset
-  // the backend that sent them (#28008).
-  auto conn_same_node_2 = ASSERT_RESULT(ConnectToTs(*cluster_->tablet_server(0)));
-  ASSERT_OK(conn_same_node_2.Execute("SET log_min_messages = DEBUG1"));
-  result = ASSERT_RESULT(conn_same_node_2.FetchAllAsString(query));
-  ASSERT_EQ(result, "1");
-
-  VerifyCatCacheRefreshMetricsHelper(
-      0 /* num_full_refreshes */, 0 /* num_delta_refreshes */, {false, true}, 0 /* ts_idx */);
+TEST_F(PgCatalogVersionTest, InvalMessageExceedPgMaxNumMessagesLegacyQueueWritesTest) {
+  TestInvalMessageExceedPgMaxNumMessages(true /* legacy_queue_writes */);
 }
 
 TEST_F(PgCatalogVersionTest, WaitForSharedCatalogVersionToCatchup) {
