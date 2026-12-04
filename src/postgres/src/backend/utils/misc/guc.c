@@ -6716,6 +6716,22 @@ static struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"yb_log_heap_snapshot_on_growth_threshold", PGC_SUSET, DEVELOPER_OPTIONS,
+			gettext_noop("When a process's heap first reaches this size in KB, "
+						 "and again each time it doubles past it, log a peak "
+						 "heap snapshot showing the approximate memory usage of "
+						 "each malloc call stack. Set to -1 to disable."),
+			NULL,
+			GUC_UNIT_KB | GUC_NOT_IN_SAMPLE
+		},
+		&yb_log_heap_snapshot_on_growth_threshold,
+		102400,
+		-1,
+		INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_tcmalloc_skip_subrelease_short_interval", PGC_SUSET, RESOURCES_MEM,
 			gettext_noop("How far back the release after each statement looks "
 						 "for short-term peaks in demand when it decides which "

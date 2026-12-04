@@ -38,6 +38,7 @@
 #include "pgstat.h"
 #include "utils/builtins.h"
 #include "yb/yql/pggate/ybc_pggate.h"
+#include "yb_tcmalloc_utils.h"
 #ifndef __linux__
 #include <libproc.h>
 #else
@@ -91,6 +92,7 @@ YbPgMemUpdateCur()
 #if YB_TCMALLOC_ENABLED
 	PgMemTracker.backend_cur_allocated_mem_bytes = YBCGetActualHeapSizeBytes();
 	yb_pgstat_report_allocated_mem_bytes();
+	YbMaybeScheduleHeapSnapshotOnGrowth(PgMemTracker.backend_cur_allocated_mem_bytes);
 #endif
 }
 

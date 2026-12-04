@@ -567,6 +567,12 @@ DEFINE_RUNTIME_PG_FLAG(int32, yb_log_heap_snapshot_on_exit_threshold, -1,
     "approximate memory usage of each malloc call stack if its peak RSS "
     "is greater than or equal to this threshold in KB. Set to -1 to disable.");
 
+DEFINE_RUNTIME_PG_FLAG(int32, yb_log_heap_snapshot_on_growth_threshold, 102400,
+    "When a process's heap first reaches this size in KB, and again each time it doubles past "
+    "it, log a peak heap snapshot showing the approximate memory usage of each malloc call "
+    "stack. The snapshot is logged while memory grows, so it survives an OOM kill that leaves "
+    "no chance to log on exit. Set to -1 to disable.");
+
 DEFINE_RUNTIME_PG_FLAG(int32, yb_startup_free_memory_release_threshold, 0,
     "When a backend finishes connection startup, if the TCMalloc page heap holds at least this "
     "much free memory in KB, return that memory to the operating system. Connection startup "

@@ -4079,6 +4079,9 @@ ProcessInterrupts(void)
 
 	if (LogHeapSnapshotPending)
 		ProcessLogHeapSnapshotInterrupt();
+
+	if (YbLogHeapSnapshotOnGrowthPending)
+		YbProcessLogHeapSnapshotOnGrowthInterrupt();
 }
 
 
