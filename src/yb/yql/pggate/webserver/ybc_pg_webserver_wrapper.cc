@@ -182,19 +182,20 @@ void initSqlServerDefaultLabels(const char *metric_node_name) {
   ysql_conn_mgr_prometheus_attr = prometheus_attr;
 }
 
-static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
+static bool GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
                                 uint64_t *last_updated_timestamp,
                                 YsqlConnMgrInstanceStats *instance_stats) {
   char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
   if(stats_shm_key == NULL)
-    return;
+    return false;
 
   key_t key = (key_t)atoi(stats_shm_key);
   std::ostringstream errMsg;
   int shmid = shmget(key, 0, 0666);
   if (shmid == -1) {
     errMsg << "Unable to find the stats from the shared memory segment, " << strerror(errno);
-    return;
+    YB_LOG_EVERY_N_SECS(WARNING, 60) << errMsg.str();
+    return false;
   }
 
   static const int32_t num_pools = atoi(getenv("FLAGS_ysql_conn_mgr_max_pools"));
@@ -202,7 +203,8 @@ static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
   struct ConnectionStats *shmp = (struct ConnectionStats *)shmat(shmid, NULL, 0);
   if (shmp == reinterpret_cast<ConnectionStats *>(-1)) {
     errMsg << "Unable to find the stats from the shared memory segment, " << strerror(errno);
-    return;
+    YB_LOG_EVERY_N_SECS(WARNING, 60) << errMsg.str();
+    return false;
   }
 
   for (int32_t itr = 0; itr < num_pools; itr++) {
@@ -223,6 +225,7 @@ static void GetYsqlConnMgrStats(std::vector<ConnectionStats> *stats,
   }
 
   shmdt(shmp);
+  return true;
 }
 
 typedef struct {
@@ -238,7 +241,7 @@ void emitYsqlConnectionManagerMetrics(PrometheusWriter *pwriter) {
   uint64_t num_pools = 0, last_updated_timestamp = 0;
   YsqlConnMgrInstanceStats instance_stats = {};
 
-  GetYsqlConnMgrStats(&stats_list, &last_updated_timestamp, &instance_stats);
+  bool read_stats = GetYsqlConnMgrStats(&stats_list, &last_updated_timestamp, &instance_stats);
   num_pools = stats_list.size();
 
   ysql_conn_mgr_prometheus_attr.erase(DATABASE);
@@ -269,22 +272,26 @@ void emitYsqlConnectionManagerMetrics(PrometheusWriter *pwriter) {
           "Connection Manager"),
       "Cannot publish Ysql Connection Manager metric to Prometheus-metrics endpoint");
 
-  WARN_NOT_OK(
-      pwriter->WriteSingleEntry(
-          ysql_conn_mgr_prometheus_attr, "ysql_conn_mgr_logger_dropped_lines",
-          instance_stats.logger_dropped_lines, AggregationFunction::kSum, kServerLevel,
-          METRIC_TYPE_SERVER, "counter",
-          "Number of log lines YSQL Connection Manager dropped because its logger queue was over "
-          "its limit"),
-      "Cannot publish Ysql Connection Manager metric to Prometheus-metrics endpoint");
+  // Unread stats would export as 0 dropped lines, which an alert can't tell from a healthy
+  // logger.
+  if (read_stats) {
+    WARN_NOT_OK(
+        pwriter->WriteSingleEntry(
+            ysql_conn_mgr_prometheus_attr, "ysql_conn_mgr_logger_dropped_lines",
+            instance_stats.logger_dropped_lines, AggregationFunction::kSum, kServerLevel,
+            METRIC_TYPE_SERVER, "counter",
+            "Number of log lines YSQL Connection Manager dropped because its logger queue was over "
+            "its limit"),
+        "Cannot publish Ysql Connection Manager metric to Prometheus-metrics endpoint");
 
-  WARN_NOT_OK(
-      pwriter->WriteSingleEntry(
-          ysql_conn_mgr_prometheus_attr, "ysql_conn_mgr_logger_queue_size",
-          instance_stats.logger_queue_size, AggregationFunction::kSum, kServerLevel,
-          METRIC_TYPE_SERVER, "gauge",
-          "Number of log lines waiting in the YSQL Connection Manager logger queue"),
-      "Cannot publish Ysql Connection Manager metric to Prometheus-metrics endpoint");
+    WARN_NOT_OK(
+        pwriter->WriteSingleEntry(
+            ysql_conn_mgr_prometheus_attr, "ysql_conn_mgr_logger_queue_size",
+            instance_stats.logger_queue_size, AggregationFunction::kSum, kServerLevel,
+            METRIC_TYPE_SERVER, "gauge",
+            "Number of log lines waiting in the YSQL Connection Manager logger queue"),
+        "Cannot publish Ysql Connection Manager metric to Prometheus-metrics endpoint");
+  }
 
   // Iterate over stats collected for each DB (pool), publish them iteratively.
   for (ConnectionStats stats : stats_list) {

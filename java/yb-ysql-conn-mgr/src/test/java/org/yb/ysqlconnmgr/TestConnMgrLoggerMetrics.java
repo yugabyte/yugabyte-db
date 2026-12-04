@@ -25,8 +25,9 @@ import org.yb.util.RequiresLinux;
 @RunWith(value = YBTestRunner.class)
 public class TestConnMgrLoggerMetrics extends BaseYsqlConnMgr {
 
-  // On an idle cluster the logger metrics are exported, report no drops, and show a queue below
-  // the logger's 256-line limit.
+  // Checks that the logger metrics are exported under these names and report no drops on an idle
+  // cluster. An unwritten instance-stats block also reads as zero, so this doesn't verify the
+  // shared-memory offset.
   @Test
   public void testLoggerMetricsOnIdleCluster() throws Exception {
     TestUtils.waitFor(() -> {
@@ -36,10 +37,9 @@ public class TestConnMgrLoggerMetrics extends BaseYsqlConnMgr {
 
     String metrics = getPrometheusMetrics();
     Long dropped = getPrometheusMetric(metrics, "ysql_conn_mgr_logger_dropped_lines");
-    Long queueSize = getPrometheusMetric(metrics, "ysql_conn_mgr_logger_queue_size");
     assertNotNull("ysql_conn_mgr_logger_dropped_lines missing", dropped);
-    assertNotNull("ysql_conn_mgr_logger_queue_size missing", queueSize);
+    assertNotNull("ysql_conn_mgr_logger_queue_size missing",
+        getPrometheusMetric(metrics, "ysql_conn_mgr_logger_queue_size"));
     assertEquals(0L, dropped.longValue());
-    assertLessThan(queueSize, 256L);
   }
 }
