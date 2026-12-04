@@ -89,16 +89,28 @@ void CleanupAbortsTask::Run() {
   VLOG_WITH_PREFIX(1) << "CleanupAbortsTask: applier safe time reached " << safetime
                       << " (was waiting for " << wait_safe_time_ << ")";
 
-  for (auto it = transactions_to_cleanup_.begin(); it != transactions_to_cleanup_.end();) {
-    // If transaction is committed, no action required
-    // TODO(dtxn) : Do batch processing of transactions,
-    // because LocalCommitData will acquire lock per each call.
-    auto commit_time = status_manager_.LocalCommitTime(*it);
-    if (commit_time.is_valid()) {
-      it = transactions_to_cleanup_.erase(it);
-    } else {
-      ++it;
+  std::erase_if(transactions_to_cleanup_, [this](const TransactionId& id) {
+    // Untracked transactions stay eligible. Checking here first also keeps the status tablet
+    // lookup below from counting them as not found a second time.
+    const auto local_state = status_manager_.LocalTxnData(id);
+    if (!local_state) {
+      return false;
     }
+    if (local_state->commit_ht.is_valid()) {
+      return true;
+    }
+    // The abort may have come from the old coordinator. After safe time catches up,
+    // a peer that applied the promotion can still be tracking the live transaction.
+    const auto status_tablet = status_manager_.FindStatusTablet(id);
+    if (!status_tablet.ok()) {
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 60)
+          << "Skipping intent cleanup for " << id << ": " << status_tablet.status();
+      return true;
+    }
+    return status_tablet->has_value();
+  });
+  if (transactions_to_cleanup_.empty()) {
+    return;
   }
 
   RemoveIntentsData data;
