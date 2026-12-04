@@ -16,6 +16,7 @@
 #include "yb/common/transaction.h"
 
 #include "yb/docdb/doc_read_context.h"
+#include "yb/docdb/docdb.messages.h"
 #include "yb/docdb/docdb_compaction_context.h"
 #include "yb/docdb/intent_aware_iterator.h"
 #include "yb/docdb/read_operation_data.h"
@@ -30,6 +31,7 @@
 DECLARE_uint32(xcluster_colocated_missing_schema_rows_retention_sec);
 DECLARE_bool(ycql_enable_packed_row);
 DECLARE_bool(ysql_enable_cdr_metadata);
+DECLARE_bool(ysql_yb_enable_command_id_infra);
 
 namespace yb::docdb {
 
@@ -152,6 +154,26 @@ void DocDBTestQl::TestTableTombstone(T id) {
       IdToString(id)));
   VerifyDocument(doc_key_1, 4000_usec_ht, "");
   VerifyDocument(doc_key_1, 1500_usec_ht, "1");
+}
+
+// The leader records command ids in the replicated write pairs only once the AutoFlag is promoted,
+// so that no intent carries one while a binary that cannot decode it may still run.
+TEST_F(DocDBTestQl, CommandIdRecordedAfterAutoFlagPromotion) {
+  google::FlagSaver flag_saver;
+  const auto encoded = MakeDocKey("k1").Encode();
+  auto value = MakeLWValue(QLValue::Primitive("v1"));
+  for (auto promoted : {false, true}) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_command_id_infra) = promoted;
+    auto dwb = MakeDocWriteBatch();
+    dwb.SetCommandId(7);
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(encoded, KeyEntryValue::MakeColumnId(ColumnId(1))), ValueRef(*value)));
+    ThreadSafeArena arena;
+    LWKeyValueWriteBatchPB kv_pb(&arena);
+    dwb.MoveToWriteBatchPB(&kv_pb);
+    ASSERT_EQ(kv_pb.write_pairs().size(), 1);
+    ASSERT_EQ(kv_pb.write_pairs().front().has_command_id(), promoted);
+  }
 }
 
 TEST_F(DocDBTestQl, ColocatedTableTombstone) {
