@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import re
 import hashlib
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator, MutableMapping, Optional, Sequence
@@ -975,22 +976,26 @@ def parse_file(path: str | Path) -> ParsedDocument:
 # rendered as prose, 1.7 for Chinese, 1.06 for numeric CSV: it appears to count
 # each digit as a token. Titan's tokenizer is not published, and tiktoken's
 # counts are 0.64x-1.63x of Titan's, so neither is used here. The estimate
-# counts a letter as 0.4 of a token, a space as nothing, and a digit,
-# punctuation mark, newline or CJK character as one. That came to 0.99x-1.99x
-# of Titan's count on every sample measured (tests/test_embed_token_limit.py),
-# and MAX_EMBED_TOKENS leaves room for 0.95x. The embedding step still
-# re-splits a part Titan rejects, so an underestimate costs one extra request,
-# not the document. The budget is Titan's alone: for other providers the
-# embedding step passes max_tokens=None, which keeps parts as they were before
-# it, under MAX_EMBED_CHARS only.
+# counts a letter or combining mark as 0.4 of a token, a Hangul syllable as
+# 0.7, a space as nothing, and a digit, punctuation mark, newline or Chinese or
+# Japanese character as one. That came to 0.96x-1.99x of Titan's count on all
+# 17 samples measured, in 13 languages plus code and CSV
+# (tests/titan_samples.py), and MAX_EMBED_TOKENS leaves room for 0.95x. The
+# embedding step still re-splits a part Titan rejects, so an underestimate
+# costs one extra request, not the document. The budget is Titan's alone: for
+# other providers the embedding step passes max_tokens=None, which keeps parts
+# as they were before it, under MAX_EMBED_CHARS only.
 
 MAX_EMBED_TOKENS = 7000
 # Never larger than parts were before the token budget, and under Titan v2's
 # 50,000-character limit.
 MAX_EMBED_CHARS = 24000
 
-_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _LETTER_TOKENS = 0.4
+# Titan counts about 0.43 tokens per Korean syllable; 0.7 keeps a margin, as
+# only one Korean sample was measured.
+_HANGUL_TOKENS = 0.7
 
 
 @functools.lru_cache(maxsize=65536)
@@ -1000,11 +1005,16 @@ def _char_tokens(ch: str) -> float:
     The only definition of the rule, so a part :func:`_hard_split` cuts is
     measured the same way as a paragraph :func:`split_embed_text` packs.
     Numerals that are not letters (``①``, ``²``) cost a full token, like
-    digits.
+    digits. A combining mark (a Hindi or Thai vowel sign) is part of a letter,
+    and costs what a letter does.
     """
     if ch.isspace():
         return 1.0 if ch == "\n" else 0.0
+    if "\uac00" <= ch <= "\ud7af":
+        return _HANGUL_TOKENS
     if ch.isalpha() and not _CJK_RE.match(ch):
+        return _LETTER_TOKENS
+    if unicodedata.category(ch).startswith("M"):
         return _LETTER_TOKENS
     return 1.0
 
