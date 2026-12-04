@@ -282,5 +282,22 @@ public class PauseUniverseTest extends CommissionerBaseTest {
     for (NodeDetails node : universe.getNodes()) {
       assertEquals(NodeDetails.NodeState.Live, node.state);
     }
+
+    // The universe doesn't point at the failed task, so it can't be retried past the check; the
+    // user has to submit a new Pause, which runs the check again.
+    CustomerTask.create(
+        defaultCustomer,
+        universe.getUniverseUUID(),
+        taskInfo.getUuid(),
+        CustomerTask.TargetType.Universe,
+        CustomerTask.TaskType.Pause,
+        universe.getName());
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                customerTaskManager.retryCustomerTask(
+                    defaultCustomer.getUuid(), taskInfo.getUuid()));
+    assertThat(e.getMessage(), containsString("cannot be retried"));
   }
 }
