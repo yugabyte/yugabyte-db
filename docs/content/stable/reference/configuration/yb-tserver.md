@@ -704,6 +704,46 @@ Enables querying of [cluster-wide database views](../../../explore/observability
 
 The `gv$` views always exist in `pg_catalog`; querying one while this parameter is off fails. Querying a cluster-wide database view also requires membership in `pg_read_all_stats`. See [Enable cluster-wide database views](../../../launch-and-manage/monitor-and-alert/cluster-wide-db-views/#enable-cluster-wide-database-views).
 
+#### Password expiry and reuse
+
+These parameters apply to roles, not to databases or sessions. Set them cluster-wide using `ysql_pg_conf_csv` or `ALTER ROLE ALL SET`, or for one role using `ALTER ROLE <role> SET`. For details, see [Password expiry and reuse](../../../secure/enable-authentication/ysql-password-policy/).
+
+##### yb_password_validity
+
+{{% tags/wrap %}}
+
+Default: `0`
+{{% /tags/wrap %}}
+
+Time after a password is set before it expires. A value without a unit is in minutes. `0` means passwords don't expire. A `VALID UNTIL` clause in `CREATE ROLE` or `ALTER ROLE` takes precedence. See [Password expiry](../../../secure/enable-authentication/ysql-password-policy/#password-expiry).
+
+##### yb_password_reuse_history
+
+{{% tags/wrap %}}
+
+Default: `0`
+{{% /tags/wrap %}}
+
+Number of most recent passwords a role can't reuse, from `0` to `1024`. `0` turns off this check. Requires `yb_allow_prehashed_passwords` to be `off`. See [Password reuse prevention](../../../secure/enable-authentication/ysql-password-policy/#password-reuse-prevention).
+
+##### yb_password_reuse_interval
+
+{{% tags/wrap %}}
+
+Default: `0`
+{{% /tags/wrap %}}
+
+Time during which a password, once set, can't be reused, up to 100 years. A value without a unit is in minutes. `0` turns off this check. Requires `yb_allow_prehashed_passwords` to be `off`. See [Password reuse prevention](../../../secure/enable-authentication/ysql-password-policy/#password-reuse-prevention).
+
+##### yb_allow_prehashed_passwords
+
+{{% tags/wrap %}}
+
+Default: `true`
+{{% /tags/wrap %}}
+
+Whether `CREATE ROLE` and `ALTER ROLE` accept a password that the client has already hashed. Must be `false` to set a password reuse policy. Applies to the whole cluster. See [Pre-hashed passwords](../../../secure/enable-authentication/ysql-password-policy/#pre-hashed-passwords).
+
 #### Faster writes to new tables
 
 To try the optimization, see [Faster writes to new tables](../../../explore/transactions/new-table-writes/). For write-path details, see [Skip intents optimization](../../../architecture/transactions/skip-intents/).
