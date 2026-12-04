@@ -129,9 +129,8 @@ public class TestConnLimitMultiRoutePool extends BaseYsqlConnMgr {
     tailer.assertNoMatch("FATAL 53300 too many connections for database \"mrp_db\"");
   }
 
-  // Two roles share a database limit. The first role's clients start first and take every
-  // backend; the second role's clients then close the first role's idle backends above its share
-  // of the limit instead of starting backends Postgres would refuse.
+  // Two roles share a database limit of 4. The first role takes every backend, then the second
+  // role takes some over instead of starting backends that get refused.
   @Test
   public void testRoutesShareDatabaseLimit() throws Exception {
     execDirect("CREATE ROLE mrp_shared_role1 LOGIN");
