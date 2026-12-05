@@ -59,6 +59,8 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/math_util.h"
+#include "yb/util/monotime.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
@@ -2069,10 +2071,11 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
 
   std::vector<cdc::CDCStateTableEntry> entries;
 
-  // cdc_state reads last_replication_time back truncated to milliseconds. Round it up, so that it
-  // does not fall below this stream's MVCC-tracked retention barrier op and show a false sent lag.
-  const auto last_replication_time =
-      (proposed_snapshot_time.GetPhysicalValueMicros() + 999) / 1000 * 1000;
+  // Rows read from cdc_state carry TIMESTAMP values with millisecond precision. Round up, so that
+  // the value read back is not below the retention barrier op of this stream, which would show as
+  // sent lag on a tablet that has no changes to send.
+  const auto last_replication_time = round_up_multiple_of<MicrosTime>(
+      proposed_snapshot_time.GetPhysicalValueMicros(), MonoTime::kMicrosecondsPerMillisecond);
 
   cdc::CDCStateTableEntry entry(tablet_id, cdc_sdk_stream_id);
   entry.checkpoint = OpId::FromPB(snapshot_safe_opid);
