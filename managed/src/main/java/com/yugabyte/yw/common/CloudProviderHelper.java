@@ -1254,22 +1254,26 @@ public class CloudProviderHelper {
   }
 
   /**
-   * The federation settings a node is configured from: the audience, and the role ARN for S3. A
-   * node never federates to the cloud it runs on, so on an AWS or GCP provider the target for its
-   * own cloud is not read by any node.
+   * The federation settings a node is configured from: the audience, the role ARN for S3, and on
+   * OCI the identity domain URL. A node never federates to the cloud it runs on, so on an AWS or
+   * GCP provider the target for its own cloud is not read by any node.
    *
    * <p>Returns one entry per target, each {@code [targetCloud (CloudType), audience (String),
-   * roleArn (String, or null)]}. roleArn is kept only for an S3 ({@code aws}) target and is null
-   * for any other, since no node reads it there.
+   * roleArn (String, or null), ociIdentityDomainUrl (String, or null)]}. roleArn is kept only for
+   * an S3 ({@code aws}) target and is null for any other, since no node reads it there.
    */
   private static Set<List<Object>> federationSettingsNodesUse(Provider provider) {
     CloudType providerCloud = provider.getCloudCode();
+    String ociIdentityDomainUrl = CloudInfoInterface.getOciIdentityDomainUrl(provider);
     return CloudInfoInterface.getCrossCloudFederationTargets(provider).stream()
         .filter(t -> providerCloud == CloudType.onprem || t.targetCloud != providerCloud)
         .map(
             t ->
                 Arrays.<Object>asList(
-                    t.targetCloud, t.audience, t.targetCloud == CloudType.aws ? t.roleArn : null))
+                    t.targetCloud,
+                    t.audience,
+                    t.targetCloud == CloudType.aws ? t.roleArn : null,
+                    ociIdentityDomainUrl))
         .collect(Collectors.toSet());
   }
 

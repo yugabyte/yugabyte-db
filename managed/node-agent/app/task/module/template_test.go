@@ -6,9 +6,12 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -511,5 +514,65 @@ func TestConvertBoolString(t *testing.T) {
 			t.Fatalf("Unexpected output: %s, found %s", value.ExpectedOutput, output)
 		}
 		t.Logf("Output: %s", output)
+	}
+}
+
+// A link at the destination is replaced, not written through; a missing variable fails.
+func TestInstallFile(t *testing.T) {
+	dir := t.TempDir()
+	tpl, dest, target := filepath.Join(dir, "t.j2"), filepath.Join(dir, "unit"), dir+"/target"
+	err := os.WriteFile(tpl, []byte("ExecStart={{ cmd }}\n"), 0644)
+	if err != nil || os.Mkdir(target, 0755) != nil || os.Symlink(target, dest) != nil {
+		t.Fatal("Could not set up the test")
+	}
+	ctx, values := context.Background(), map[string]any{"cmd": "run"}
+	if err := InstallFile(ctx, values, tpl, dest, 0600, "", false); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dest)
+	if data, _ := os.ReadFile(dest); err != nil || !info.Mode().IsRegular() ||
+		info.Mode().Perm() != 0600 || string(data) != "ExecStart=run" {
+		t.Fatalf("Expected a regular 0600 file holding ExecStart=run at %s, got %v", dest, info)
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("Expected nothing written through the link, got %v %v", entries, err)
+	}
+	if InstallFile(ctx, map[string]any{}, tpl, dest, 0600, "", false) == nil {
+		t.Fatal("Expected a missing variable to fail")
+	}
+	if InstallFile(ctx, values, tpl, target, 0600, "", false) == nil {
+		t.Fatal("Expected a directory at the destination to fail")
+	}
+}
+
+// As root does for the DB user: the content comes on a pipe the user can read but not reopen.
+func TestInstallFileAsAnotherUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("Needs root to run a command as another user")
+	}
+	nobody, err := user.Lookup("nobody")
+	if err != nil {
+		t.Skip("No nobody user to install as")
+	}
+	if _, err := os.Stat(nobody.HomeDir); err != nil {
+		t.Skipf("The home of nobody, %s, does not exist", nobody.HomeDir)
+	}
+	uid, _ := strconv.Atoi(nobody.Uid)
+	gid, _ := strconv.Atoi(nobody.Gid)
+	dir, err := os.MkdirTemp("", "install-file-") // not t.TempDir(): nobody must reach it
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	tpl, dest := filepath.Join(t.TempDir(), "t.j2"), filepath.Join(dir, "creds")
+	if err != nil || os.Chmod(dir, 0755) != nil || os.Chown(dir, uid, gid) != nil ||
+		os.WriteFile(tpl, []byte("ExecStart={{ cmd }}\n"), 0644) != nil {
+		t.Fatal("Could not set up the test")
+	}
+	ctx, values := context.Background(), map[string]any{"cmd": "run"}
+	if err := InstallFile(ctx, values, tpl, dest, 0600, "nobody", false); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dest)
+	if data, _ := os.ReadFile(dest); err != nil || info.Mode().Perm() != 0600 ||
+		info.Sys().(*syscall.Stat_t).Uid != uint32(uid) || string(data) != "ExecStart=run" {
+		t.Fatalf("Expected a 0600 file of nobody holding ExecStart=run, got %v %q", info, data)
 	}
 }

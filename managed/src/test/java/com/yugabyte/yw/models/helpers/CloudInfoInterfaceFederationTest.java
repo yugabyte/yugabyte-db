@@ -14,6 +14,7 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
+import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
 import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import java.util.Arrays;
 import java.util.List;
@@ -178,5 +179,37 @@ public class CloudInfoInterfaceFederationTest extends FakeDBApplication {
     assertTrue(!target(CloudType.aws, S3_AUDIENCE, null).isUsable());
     assertTrue(!target(CloudType.gcp, null, null).isUsable());
     assertTrue(!target(null, GCS_AUDIENCE, null).isUsable());
+  }
+
+  /** OCI carries its targets as the list alone: federation on OCI never had flat fields. */
+  @Test
+  public void testOciProviderResolvesItsTargetListOnlyWhenEnabled() {
+    Provider provider = ModelFactory.ociProvider(customer);
+    OCICloudInfo info = CloudInfoInterface.get(provider);
+    info.enableFederatedIam = true;
+    assertTrue(CloudInfoInterface.getCrossCloudFederationTargets(provider).isEmpty());
+    info.crossCloudFederationTargets = List.of(target(CloudType.gcp, GCS_AUDIENCE, null));
+    assertEquals(Set.of(CloudType.gcp), targetClouds(provider));
+    assertEquals(
+        GCS_AUDIENCE,
+        CloudInfoInterface.getCrossCloudFederationTarget(provider, CloudType.gcp).audience);
+    info.enableFederatedIam = false;
+    assertTrue(CloudInfoInterface.getCrossCloudFederationTargets(provider).isEmpty());
+  }
+
+  @Test
+  public void testOciIdentityDomainUrlIsTrimmedAndOnlyOnOci() {
+    String url = "https://idcs-abc123.identity.oraclecloud.com";
+    Provider provider = ModelFactory.ociProvider(customer);
+    OCICloudInfo info = CloudInfoInterface.get(provider);
+    info.ociIdentityDomainUrl = "  " + url + " ";
+    assertEquals(url, CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    info.ociIdentityDomainUrl = "   ";
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    info.ociIdentityDomainUrl = null;
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(provider));
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.awsProvider(customer)));
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.gcpProvider(customer)));
+    assertNull(CloudInfoInterface.getOciIdentityDomainUrl(ModelFactory.onpremProvider(customer)));
   }
 }
