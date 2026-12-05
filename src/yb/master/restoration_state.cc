@@ -130,7 +130,7 @@ Result<bool> RestorationState::RestorationComplete() const {
   return VERIFY_RESULT(AggregatedState()) == SysSnapshotEntryPB::RESTORED;
 }
 
-Status RestorationState::ToPB(RestorationInfoPB* out) {
+Status RestorationState::ToPB(RestorationInfoPB* out) const {
   out->set_id(restoration_id_.data(), restoration_id_.size());
   return ToEntryPB(ForClient::kTrue, out->mutable_entry());
 }
@@ -161,26 +161,12 @@ void RestorationState::PrepareOperations(
 
 Status RestorationState::Abort() {
   SCHECK(!VERIFY_RESULT(RestorationComplete()), IllegalState, "Cannot abort completed restoration");
-  auto tablets_ = tablets();
-  for (auto it = tablets_.begin(); it != tablets_.end(); ++it) {
-    const auto& tablet_id = it->id;
-    auto status = STATUS(
+  AbortTablets([this](const TabletId& tablet_id) {
+    return STATUS(
         Aborted, Format(
                      "Failed at state $0 for tablet $1: Aborted by user request",
                      InitialStateName(), tablet_id));
-    tablets_.modify(it, [&status](TabletData& data) {
-      data.aborted = true;
-      data.last_error = status;
-      data.state = SysSnapshotEntryPB::FAILED;
-    });
-
-    // Only decrement if the given tablet is in the initial state and is NOT running. If the task IS
-    // running, the value will be decremented in Done when the task itself finishes.
-    if (it->state == initial_state_ && it->running_task_serial_no == 0) {
-      DecrementTablets();
-    }
-  }
-
+  });
   return Status::OK();
 }
 
@@ -194,7 +180,7 @@ std::optional<SysSnapshotEntryPB::State> RestorationState::GetTerminalStateForSt
   return std::nullopt;
 }
 
-Status RestorationState::ToEntryPB(ForClient for_client, SysRestorationEntryPB* out) {
+Status RestorationState::ToEntryPB(ForClient for_client, SysRestorationEntryPB* out) const {
   out->set_state(for_client ? VERIFY_RESULT(AggregatedState()) : initial_state());
   if (complete_time_) {
     out->set_complete_time_ht(complete_time_.ToUint64());
