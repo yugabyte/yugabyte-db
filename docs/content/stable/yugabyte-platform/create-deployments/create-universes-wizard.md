@@ -131,9 +131,13 @@ Specify the instance to use for the universe nodes:
 
   - **GCP**: Persistent, Local Scratch, Hyperdisk Balanced, or Hyperdisk Extreme.
   - **Azure**: Standard, Premium, PremiumV2, or Ultra.
-  - **OCI**: Balanced, Higher Performance, or Lower Cost. The default is Balanced.
+  - **OCI**: Balanced, Higher Performance, or Lower Cost. The default is Balanced. These types apply to block-volume instance types.
 
-    NVMe (local disk) instance types are not supported. Choose a remote block-volume instance type.
+    Dense I/O and HPC instance types use the local NVMe disks that come with the instance type. **Storage Type**, volume count, and volume size are fixed, and you can't change them. Data on those disks is wiped if the node is stopped, rebooted, or fails. You can't pause the universe, resize its disks, change its instance type, or upgrade its Linux version in place. Refer to [Ephemeral disks](../../../deploy/checklist/#ephemeral-disks).
+
+    <!-- QUESTION: The source note names DenseIO. The product also treats HPC shapes this way, including Flex shapes and both VM and bare metal. Confirm the set to document. -->
+    <!-- QUESTION: In-place Linux upgrade is rejected for these shapes. Is a node-replacement Linux upgrade (Edit Universe) also blocked? -->
+    <!-- QUESTION: ResizeNode rejects an instance-type change. Is a full move the supported way to change shape, and should this page say so? -->
 
 #### Additional AWS fields
 
