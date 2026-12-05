@@ -15,16 +15,16 @@
  *
  * The reuse windows are gated by yb_password_reuse_history and
  * yb_password_reuse_interval (superuser-only).  yb_allow_prehashed_passwords
- * rejects an already-hashed PASSWORD clause on its own, and cannot be on
- * while a reuse window is on.  A globals dump has only the verifier, so
+ * rejects an already-hashed PASSWORD clause on its own, and so does a reuse
+ * window for a role's own password.  A globals dump has only the verifier, so
  * binary upgrade and yb_binary_restore may load it anyway.
  *
  * Those windows are the session's, loaded for the authenticated user at
  * login.  An admin resetting another role's password does not apply them:
  * the admin's window can prune history the target's own policy still
- * protects.  That reset records and prunes under the target's windows, read
- * from pg_db_role_setting, so history stays bounded for a role whose
- * password only an operator changes.
+ * protects.  That reset records and prunes under the target's windows, which
+ * user.c reads from pg_db_role_setting or ysql_pg.conf and passes in, so
+ * history stays bounded for a role whose password only an operator changes.
  *
  * Copyright (c) YugabyteDB, Inc.
  *
@@ -40,18 +40,14 @@
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/indexing.h"
-#include "catalog/pg_db_role_setting.h"
-#include "catalog/pg_type.h"
 #include "catalog/pg_yb_password_history.h"
 #include "catalog/yb_password_history.h"
 #include "libpq/crypt.h"
 #include "miscadmin.h"
 #include "pg_yb_utils.h"
-#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
-#include "utils/guc_tables.h"
 #include "utils/rel.h"
 #include "utils/timestamp.h"
 
@@ -79,8 +75,7 @@ yb_password_history_catalog_exists(void)
 
 /*
  * Returns true when the given reuse windows are on and enforceable at DDL
- * time. Errors if they are on together with yb_allow_prehashed_passwords,
- * since pre-hashed secrets cannot be compared and reuse would be skipped.
+ * time.
  *
  * warn_if_catalog_missing is set only from YbApplyPasswordHistory(). The
  * pre-hashed check calls this too, and one password change should warn once.
@@ -105,41 +100,31 @@ YbPasswordReusePolicyActive(int reuse_max, int reuse_time_mins,
 		return false;
 	}
 
-	if (yb_allow_prehashed_passwords)	/* path should not be reachable unless
-										 * a setting is overridden */
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("password reuse policy cannot be enforced while pre-hashed passwords are accepted"),
-				 errdetail("yb_allow_prehashed_passwords is on while yb_password_reuse_history is %d and yb_password_reuse_interval is %d.",
-						   reuse_max, reuse_time_mins),
-				 errhint("Set yb_allow_prehashed_passwords to off.")));
-
 	return true;
 }
 
 /*
- * Reject pre-hashed passwords when yb_allow_prehashed_passwords is off.
- * That rejection stands on its own: both reuse windows may be 0, in which
- * case nothing is recorded, but an already-hashed PASSWORD clause is still
- * refused.  Mutual exclusion with the reuse GUCs is enforced at SET time in
- * guc.c and, for combinations that skip that check, at DDL time inside
- * YbPasswordReusePolicyActive().
+ * Check the password given for role roleid (InvalidOid for a role being
+ * created), in this order:
+ * - A plaintext password is always accepted irrespective of policy.
+ * - A pre-hashed password is accepted on major version upgrade and restore
+ *   (yb_binary_restore).
+ * - A pre-hashed password is refused when yb_allow_prehashed_passwords is
+ *   off.
+ * - A pre-hashed password for the role that logged in is refused when a
+ *   password reuse window is on: it cannot be compared with the history.
+ *   The windows were loaded for that role at login; SET ROLE and SECURITY
+ *   DEFINER functions do not change them.
+ * - Any other pre-hashed password is accepted: a password set for another
+ *   role, or for a new one, is not compared with the history.
+ *
+ * guc.c refuses turning both settings on at SET time, but saved settings for
+ * a role or for all roles can still combine them.
  */
 void
-YbCheckPreHashedPasswordAllowed(const char *password)
+YbCheckPreHashedPasswordAllowed(const char *password, Oid roleid)
 {
-	if (!IsYugaByteEnabled())
-		return;
-
-	/*
-	 * Errors when a reuse window is on while pre-hashed passwords are
-	 * accepted. False when no window is configured, or when the history
-	 * catalog does not exist yet.
-	 */
-	(void) YbPasswordReusePolicyActive(yb_password_reuse_history,
-									   yb_password_reuse_interval, false);
-
-	if (yb_allow_prehashed_passwords ||
+	if (!IsYugaByteEnabled() ||
 		get_password_type(password) == PASSWORD_TYPE_PLAINTEXT)
 		return;
 
@@ -152,11 +137,22 @@ YbCheckPreHashedPasswordAllowed(const char *password)
 	if (IsBinaryUpgrade || yb_binary_restore)
 		return;
 
-	ereport(ERROR,
-			(errcode(ERRCODE_INVALID_PASSWORD),
-			 errmsg("pre-hashed passwords are not accepted"),
-			 errdetail("yb_allow_prehashed_passwords is off."),
-			 errhint("Supply the password in plaintext; it is encrypted before being stored.")));
+	if (!yb_allow_prehashed_passwords)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PASSWORD),
+				 errmsg("pre-hashed passwords are not accepted"),
+				 errdetail("yb_allow_prehashed_passwords is off."),
+				 errhint("Supply the password in plaintext; it is encrypted before being stored.")));
+
+	if (roleid == GetAuthenticatedUserId() &&
+		YbPasswordReusePolicyActive(yb_password_reuse_history,
+									yb_password_reuse_interval, false))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PASSWORD),
+				 errmsg("pre-hashed passwords are not accepted while a password reuse policy is in force"),
+				 errdetail("yb_password_reuse_history is %d and yb_password_reuse_interval is %d.",
+						   yb_password_reuse_history, yb_password_reuse_interval),
+				 errhint("Supply the password in plaintext; it is encrypted before being stored.")));
 }
 
 /*
@@ -249,125 +245,13 @@ yb_password_matches(const char *rolename, const char *stored,
 }
 
 /*
- * Look up name in the role-wide pg_db_role_setting row for roleid
- * (InvalidOid for ALTER ROLE ALL SET).
- */
-static bool
-yb_role_setting_int(Relation settings, Oid roleid, const char *name,
-					int flags, int *result)
-{
-	ScanKeyData keys[2];
-	SysScanDesc scan;
-	HeapTuple	tuple;
-	bool		found = false;
-
-	ScanKeyInit(&keys[0], Anum_pg_db_role_setting_setdatabase,
-				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(InvalidOid));
-	ScanKeyInit(&keys[1], Anum_pg_db_role_setting_setrole,
-				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(roleid));
-	scan = systable_beginscan(settings, DbRoleSettingDatidRolidIndexId, true,
-							  NULL, 2, keys);
-
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
-	{
-		bool		isnull;
-		Datum		config = heap_getattr(tuple, Anum_pg_db_role_setting_setconfig,
-										  RelationGetDescr(settings), &isnull);
-		Datum	   *elems;
-		int			nelems;
-
-		if (!isnull)
-		{
-			deconstruct_array(DatumGetArrayTypeP(config), TEXTOID, -1, false,
-							  TYPALIGN_INT, &elems, NULL, &nelems);
-			for (int i = 0; i < nelems && !found; i++)
-			{
-				char	   *item = TextDatumGetCString(elems[i]);
-				char	   *itemname;
-				char	   *itemvalue;
-
-				/* ParseLongOption() mallocs both strings. */
-				ParseLongOption(item, &itemname, &itemvalue);
-				if (itemvalue && pg_strcasecmp(itemname, name) == 0)
-					found = parse_int(itemvalue, result, flags, NULL);
-				free(itemname);
-				free(itemvalue);
-				pfree(item);
-			}
-		}
-	}
-
-	systable_endscan(scan);
-	return found;
-}
-
-static GucSource
-yb_guc_source(const char *name)
-{
-	struct config_generic **vars = get_guc_variables();
-	int			nvars = GetNumConfigOptions();
-
-	for (int i = 0; i < nvars; i++)
-		if (strcmp(vars[i]->name, name) == 0)
-			return vars[i]->source;
-	elog(ERROR, "unrecognized configuration parameter \"%s\"", name);
-	return PGC_S_DEFAULT;		/* keep compiler quiet */
-}
-
-static bool
-yb_role_reuse_window(Relation settings, Oid roleid, const char *name,
-					 int flags, int session_value, int *result)
-{
-	if (yb_role_setting_int(settings, roleid, name, flags, result) ||
-		yb_role_setting_int(settings, InvalidOid, name, flags, result))
-		return true;
-
-	/*
-	 * Only the configuration file or the default is left. This session holds
-	 * that value unless its own value came from a role setting, which
-	 * replaced it at login.
-	 */
-	if (yb_guc_source(name) <= PGC_S_ARGV)
-	{
-		*result = session_value;
-		return true;
-	}
-	return false;
-}
-
-/*
- * The reuse windows that roleid's own login would load: its ALTER ROLE SET
- * value, else ALTER ROLE ALL SET, else the configuration file, the order
- * process_settings() applies them in. AlterSetting() rejects per-database
- * forms. Returns false when the configuration-file value is not visible in
- * this session.
- */
-static bool
-yb_role_reuse_windows(Oid roleid, int *reuse_max, int *reuse_time_mins)
-{
-	Relation	settings = table_open(DbRoleSettingRelationId, AccessShareLock);
-	bool		known;
-
-	known = yb_role_reuse_window(settings, roleid, "yb_password_reuse_history",
-								 0, yb_password_reuse_history, reuse_max) &&
-		yb_role_reuse_window(settings, roleid, "yb_password_reuse_interval",
-							 GUC_UNIT_MIN, yb_password_reuse_interval,
-							 reuse_time_mins);
-	table_close(settings, AccessShareLock);
-	return known;
-}
-
-/*
  * Reject a reused password, then record the new secret and prune rows that
  * have aged out of both reuse windows.
  *
+ * reuse_max and reuse_time_mins are the windows to record and prune under.
  * enforce_reuse is false unless the role is changing its own password (an
- * admin reset, or CREATE ROLE). This session's windows are then another
- * role's (see file header), so the target's own windows are resolved from
- * the catalog instead and used to record and prune; a reused password is not
- * rejected. When those windows cannot be resolved, the secret is recorded
- * and nothing is pruned: dropping a row the target's policy still protects
- * would be worse than one extra row.
+ * admin reset, or CREATE ROLE); the caller then passes the target's windows
+ * (see file header), and a reused password is not rejected.
  *
  * The PK (pwdhstrole, pwdhstchangetime) makes a forward scan return this
  * role's rows in ascending pwdhstchangetime order, so a row's count-window rank
@@ -381,11 +265,8 @@ yb_role_reuse_windows(Oid roleid, int *reuse_max, int *reuse_time_mins)
 bool
 YbApplyPasswordHistory(Oid roleid, const char *rolename,
 					   const char *password, const char *shadow_pass,
-					   bool enforce_reuse)
+					   bool enforce_reuse, int reuse_max, int reuse_time_mins)
 {
-	int			reuse_max = yb_password_reuse_history;
-	int			reuse_time_mins = yb_password_reuse_interval;
-	bool		prune = true;
 	Relation	rel;
 	ScanKeyData skey;
 	TableScanDesc scan;
@@ -405,32 +286,11 @@ YbApplyPasswordHistory(Oid roleid, const char *rolename,
 	if (!IsYugaByteEnabled())
 		return false;
 
-	if (enforce_reuse ||
-		yb_role_reuse_windows(roleid, &reuse_max, &reuse_time_mins))
-	{
-		if (!YbPasswordReusePolicyActive(reuse_max, reuse_time_mins, true))
-			return false;
-	}
-	else
-	{
-		prune = false;
-		if (!yb_password_history_catalog_exists())
-			return false;
-	}
+	if (!YbPasswordReusePolicyActive(reuse_max, reuse_time_mins, true))
+		return false;
 
 	now = GetCurrentTimestamp();
 	rel = table_open(YbPasswordHistoryRelationId, RowExclusiveLock);
-
-	if (!prune)
-	{
-		yb_record_password(rel, roleid, shadow_pass, now);
-		elog(DEBUG1,
-			 "recorded password for role %u; its reuse windows are not visible in this session",
-			 roleid);
-		/* Keep the lock on pg_yb_password_history until commit */
-		table_close(rel, NoLock);
-		return true;
-	}
 
 	time_cutoff = (reuse_time_mins > 0)
 		? TimestampTzPlusMilliseconds(now, -60000 * (int64) reuse_time_mins)

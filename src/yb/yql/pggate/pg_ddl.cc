@@ -46,11 +46,11 @@ namespace yb::pggate {
 
 using namespace std::literals;  // NOLINT
 
-namespace {
-
 CoarseTimePoint DdlDeadline() {
   return CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s);
 }
+
+namespace {
 
 CoarseTimePoint CreateTableDeadline(
     const PgSessionPtr& pg_session, const tserver::PgCreateTableRequestPB& req) {
@@ -514,6 +514,12 @@ Status PgAlterTable::SetSchema(const char *schema_name) {
 
 Status PgAlterTable::Exec() {
   RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req_));
+  // A separate DDL transaction has no sub-transactions: its DDL states carry sub-transaction id 0,
+  // not PG's ids, so don't send one.
+  if (!req_.drop_columns().empty() && req_.use_regular_transaction_block()) {
+    req_.set_innermost_savepoint_sub_transaction_id(
+        pg_session_->InnermostSavepointSubTransactionId());
+  }
   RETURN_NOT_OK(pg_session_->pg_client().AlterTable(&req_, DdlDeadline()));
   pg_session_->InvalidateTableCache(
       PgObjectId::FromPB(req_.table_id()), InvalidateOnPgClient::kFalse);

@@ -22,6 +22,7 @@ import com.yugabyte.yw.commissioner.tasks.MultiTableBackup;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ScheduleUtil;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.common.concurrent.KeyLock;
 import com.yugabyte.yw.forms.BackupRequestParams;
 import com.yugabyte.yw.forms.BackupRequestParams.KeyspaceTable;
@@ -62,6 +63,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
@@ -242,6 +244,17 @@ public class Schedule extends Model {
   public void setIsKubernetesOperatorControlled(boolean isKubernetesOperatorControlled) {
     this.isKubernetesOperatorControlled = isKubernetesOperatorControlled;
     this.save();
+  }
+
+  /**
+   * Whether the Kubernetes operator manages the schedule. The column is set only when a schedule is
+   * imported into the operator; a schedule the operator creates from a BackupSchedule custom
+   * resource is known by the resource recorded in its task params.
+   */
+  @JsonIgnore
+  public boolean isOperatorManaged() {
+    return isKubernetesOperatorControlled
+        || (taskParams != null && taskParams.hasNonNull("kubernetesResourceDetails"));
   }
 
   public void updateNextScheduleTaskTime(Date nextScheduleTime) {
@@ -438,29 +451,38 @@ public class Schedule extends Model {
           if (s.isRunningState() && newState == State.Stopped) {
             throw new RuntimeException("Schedule is currently locked");
           }
-          s.updateStatus(newState);
-          if (newState == State.Active) {
-            // Run a full backup if requested and if the schedule is expired.
-            if (s.nextScheduleTaskTime != null
-                && Util.isTimeExpired(s.nextScheduleTaskTime)
-                && immediateBackup
-                && s.getTaskType() == TaskType.CreateBackup) {
-              LOG.debug("found expired CreateBackup schedule, setting backlog status to true");
-              s.updateBacklogStatus(true);
-            }
-            if (s.nextIncrementScheduleTaskTime != null
-                && Util.isTimeExpired(s.nextIncrementScheduleTaskTime)
-                && immediateBackup
-                && s.getTaskType() == TaskType.CreateBackup) {
-              LOG.debug(
-                  "found expired CreateBackup incremental schedule, setting increment backlog"
-                      + " status to true");
-              s.updateIncrementBacklogStatus(true);
-            }
-            s.updateNewBackupScheduleTimes();
-          }
+          s.toggle(newState, immediateBackup);
         };
     return saveDetails(customerUUID, scheduleUUID, updater);
+  }
+
+  /**
+   * Pauses (Stopped) or resumes (Active) the schedule, without toggleBackupSchedule's checks; run
+   * it in a {@link #saveDetails} updater. On resume, a backup that came due while the schedule was
+   * stopped runs at the next scheduler run when {@code immediateBackup} is set.
+   */
+  public void toggle(State newState, boolean immediateBackup) {
+    updateStatus(newState);
+    if (newState == State.Active) {
+      // Run a full backup if requested and if the schedule is expired.
+      if (nextScheduleTaskTime != null
+          && Util.isTimeExpired(nextScheduleTaskTime)
+          && immediateBackup
+          && getTaskType() == TaskType.CreateBackup) {
+        LOG.debug("found expired CreateBackup schedule, setting backlog status to true");
+        updateBacklogStatus(true);
+      }
+      if (nextIncrementScheduleTaskTime != null
+          && Util.isTimeExpired(nextIncrementScheduleTaskTime)
+          && immediateBackup
+          && getTaskType() == TaskType.CreateBackup) {
+        LOG.debug(
+            "found expired CreateBackup incremental schedule, setting increment backlog"
+                + " status to true");
+        updateIncrementBacklogStatus(true);
+      }
+      updateNewBackupScheduleTimes();
+    }
   }
 
   // On frequency or cron expression change, modify new full/incremental backup schedule time and
@@ -587,8 +609,35 @@ public class Schedule extends Model {
       TimeUnit frequencyTimeUnit,
       String scheduleName,
       State status) {
+    return create(
+        UUID.randomUUID(),
+        customerUUID,
+        ownerUUID,
+        params,
+        taskType,
+        frequency,
+        cronExpression,
+        useLocalTimezone,
+        frequencyTimeUnit,
+        scheduleName,
+        status);
+  }
+
+  /** Creates a schedule with the given UUID, which a v2 create picks before its task runs. */
+  public static Schedule create(
+      UUID scheduleUUID,
+      UUID customerUUID,
+      UUID ownerUUID,
+      ITaskParams params,
+      TaskType taskType,
+      long frequency,
+      String cronExpression,
+      boolean useLocalTimezone,
+      TimeUnit frequencyTimeUnit,
+      String scheduleName,
+      State status) {
     Schedule schedule = new Schedule();
-    schedule.setScheduleUUID(UUID.randomUUID());
+    schedule.setScheduleUUID(scheduleUUID);
     schedule.customerUUID = customerUUID;
     schedule.failureCount = 0;
     schedule.taskType = taskType;
@@ -727,28 +776,41 @@ public class Schedule extends Model {
         .findList();
   }
 
+  /**
+   * Backup schedules that keep their storage config from being deleted: all but those being deleted
+   * or failed. Their storage config is only in their task params.
+   */
+  private static ExpressionList<Schedule> backupSchedulesUsingStorageConfig() {
+    return find.query()
+        .where()
+        .in("task_type", BackupUtil.BACKUP_TASK_TYPES)
+        .notIn("status", State.Deleting, State.Error);
+  }
+
+  /** A backup schedule's storage config UUID, which is only in its task params. */
+  public static final String STORAGE_CONFIG_UUID_PARAM = "task_params->>'storageConfigUUID'";
+
+  /** The customer's backup schedules that keep one of these storage configs from being deleted. */
+  public static List<Schedule> findBackupSchedulesUsingStorageConfigs(
+      UUID customerUUID, Collection<UUID> storageConfigUUIDs) {
+    if (storageConfigUUIDs.isEmpty()) {
+      return new ArrayList<>();
+    }
+    return backupSchedulesUsingStorageConfig()
+        .eq("customer_uuid", customerUUID)
+        .in(STORAGE_CONFIG_UUID_PARAM, toStrings(storageConfigUUIDs))
+        .findList();
+  }
+
   public static List<Schedule> findAllScheduleWithCustomerConfig(UUID customerConfigUUID) {
-    List<Schedule> scheduleList =
-        find.query()
-            .where()
-            .in(
-                "task_type",
-                TaskType.BackupUniverse,
-                TaskType.MultiTableBackup,
-                TaskType.CreateBackup)
-            .notIn("status", State.Deleting, State.Error)
-            .findList();
-    // This should be safe to do since storageConfigUUID is a required constraint.
-    scheduleList =
-        scheduleList.stream()
-            .filter(
-                s ->
-                    s.getTaskParams()
-                        .path("storageConfigUUID")
-                        .asText()
-                        .equals(customerConfigUUID.toString()))
-            .collect(Collectors.toList());
-    return scheduleList;
+    return backupSchedulesUsingStorageConfig()
+        .eq(STORAGE_CONFIG_UUID_PARAM, customerConfigUUID.toString())
+        .findList();
+  }
+
+  /** UUIDs as the strings the JSON task params hold. */
+  public static List<String> toStrings(Collection<UUID> uuids) {
+    return uuids.stream().map(UUID::toString).collect(Collectors.toList());
   }
 
   public static SchedulePagedApiResponse pagedList(SchedulePagedQuery pagedQuery) {

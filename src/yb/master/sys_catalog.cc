@@ -145,6 +145,9 @@ METRIC_DEFINE_counter(
   yb::MetricUnit::kRequests,
   "Number of writes to disk handled by the system catalog.");
 
+THREAD_POOL_METRICS_DEFINE(server, sys_catalog_full_compaction_pool,
+    "Thread pool for scheduled and statistics-based full compactions of the sys catalog tablet.");
+
 DECLARE_bool(create_initial_sys_catalog_snapshot);
 DECLARE_int32(master_discovery_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
@@ -219,6 +222,11 @@ Status SysCatalogTable::Start(ElectedLeaderCallback leader_cb) {
   RETURN_NOT_OK(ThreadPoolBuilder("append").set_min_threads(1).Build(&append_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("log-sync").set_min_threads(1).Build(&log_sync_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("log-alloc").set_min_threads(1).Build(&allocation_pool_));
+  RETURN_NOT_OK(ThreadPoolBuilder("full-compaction")
+                    .set_max_threads(1)
+                    .set_metrics(THREAD_POOL_METRICS_INSTANCE(
+                        metric_entity_, sys_catalog_full_compaction_pool))
+                    .Build(&full_compaction_pool_));
 
   setup_config_dns_stats_ = METRIC_dns_resolve_latency_during_sys_catalog_setup.Instantiate(
       metric_entity_);
@@ -237,6 +245,9 @@ void SysCatalogTable::StartShutdown() {
 
   if (mem_manager_) {
     mem_manager_->Shutdown();
+  }
+  if (full_compaction_manager_) {
+    full_compaction_manager_->Shutdown();
   }
   auto peer = tablet_peer();
   if (peer) {
@@ -261,6 +272,7 @@ void SysCatalogTable::CompleteShutdown() {
   }
   inform_removed_master_pool_->Shutdown();
   snapshot_cleanup_pool_->Shutdown();
+  full_compaction_pool_->Shutdown();
   raft_pool_->Shutdown();
   tablet_prepare_pool_->Shutdown();
   if (multi_raft_manager_) {
@@ -648,10 +660,18 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
   RETURN_NOT_OK(tablet_peer()->SetBootstrapping());
   tablet::TabletOptions tablet_options;
 
-  // Returns a vector that includes the tablet peer associated with master.
+  // Returns a vector that includes the tablet peer associated with master, or an empty vector if
+  // there is no tablet peer.
   const auto get_peers_lambda = [this]() -> std::vector<tablet::TabletPeerPtr> {
-    return { tablet_peer() };
+    auto peer = tablet_peer();
+    if (!peer) {
+      return {};
+    }
+    return { std::move(peer) };
   };
+
+  full_compaction_manager_ = std::make_unique<tserver::FullCompactionManager>(
+      get_peers_lambda, server::ClockPtr(master_->clock()));
 
   mem_manager_ = std::make_shared<tserver::TabletMemoryManager>(
       &tablet_options,
@@ -693,8 +713,7 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
           std::placeholders::_1),
       .transaction_manager_provider = nullptr,
       .auto_flags_manager = master_->GetAutoFlagsManagerImpl(),
-      // We won't be doing full compactions on the catalog tablet.
-      .full_compaction_pool = nullptr,
+      .full_compaction_pool = full_compaction_pool_.get(),
       .admin_triggered_compaction_pool = nullptr,
       .intent_cleanup_pool = raft_pool(),
       // We don't support splitting the catalog tablet, this field is unneeded.
@@ -746,7 +765,8 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
   if (!tablet->schema()->Equals(doc_read_context_->schema())) {
     return STATUS(Corruption, "Unexpected schema", tablet->schema()->ToString());
   }
-  return mem_manager_->Init();
+  RETURN_NOT_OK(mem_manager_->Init());
+  return full_compaction_manager_->Init();
 }
 
 std::string SysCatalogTable::LogPrefix() const {
@@ -1240,6 +1260,76 @@ Result<shared_ptr<TablespaceIdToReplicationInfoMap>> SysCatalogTable::ReadPgTabl
   }
 
   return tablespace_map;
+}
+
+Result<PgPublicationInfoMap> SysCatalogTable::ReadPgPublicationInfo(const uint32_t database_oid) {
+  TRACE_EVENT0("master", "ReadPgPublicationInfo");
+
+  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgPublicationOid, ReadHybridTime()));
+  const auto& schema = read_data.schema();
+
+  const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kOidColumnName)).rep();
+  const auto pubname_col_id = VERIFY_RESULT(schema.ColumnIdByName("pubname")).rep();
+  const auto puballtables_col_id = VERIFY_RESULT(schema.ColumnIdByName("puballtables")).rep();
+
+  dockv::ReaderProjection projection(schema, {oid_col_id, pubname_col_id, puballtables_col_id});
+  auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
+  auto iter = VERIFY_RESULT(read_data.NewIterator(projection));
+
+  PgPublicationInfoMap publication_map;
+  qlexpr::QLTableRow row;
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    const auto& oid_col = row.GetValue(oid_col_id);
+    SCHECK(oid_col, Corruption, "Could not read oid column from pg_publication");
+    const PgOid pub_oid = oid_col->get().uint32_value();
+
+    const auto& pubname_col = row.GetValue(pubname_col_id);
+    SCHECK(pubname_col, Corruption, "Could not read pubname column from pg_publication");
+    std::string pubname = pubname_col->get().string_value();
+
+    const auto& puballtables_col = row.GetValue(puballtables_col_id);
+    SCHECK(puballtables_col, Corruption, "Could not read puballtables column from pg_publication");
+    const bool puballtables = puballtables_col->get().bool_value();
+
+    VLOG(2) << "Publication oid: " << pub_oid << " pubname: " << pubname
+            << " puballtables: " << puballtables;
+    publication_map.emplace(pub_oid, PgPublicationInfo{std::move(pubname), puballtables});
+  }
+
+  return publication_map;
+}
+
+Result<PgPublicationToRelationOidsMap> SysCatalogTable::ReadPgPublicationRelInfo(
+    const uint32_t database_oid) {
+  TRACE_EVENT0("master", "ReadPgPublicationRelInfo");
+
+  auto read_data =
+      VERIFY_RESULT(TableReadData(database_oid, kPgPublicationRelOid, ReadHybridTime()));
+  const auto& schema = read_data.schema();
+
+  const auto prpubid_col_id = VERIFY_RESULT(schema.ColumnIdByName("prpubid")).rep();
+  const auto prrelid_col_id = VERIFY_RESULT(schema.ColumnIdByName("prrelid")).rep();
+
+  dockv::ReaderProjection projection(schema, {prpubid_col_id, prrelid_col_id});
+  auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
+  auto iter = VERIFY_RESULT(read_data.NewIterator(projection));
+
+  PgPublicationToRelationOidsMap publication_relations_map;
+  qlexpr::QLTableRow row;
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    const auto& prpubid_col = row.GetValue(prpubid_col_id);
+    SCHECK(prpubid_col, Corruption, "Could not read prpubid column from pg_publication_rel");
+    const PgOid pub_oid = prpubid_col->get().uint32_value();
+
+    const auto& prrelid_col = row.GetValue(prrelid_col_id);
+    SCHECK(prrelid_col, Corruption, "Could not read prrelid column from pg_publication_rel");
+    const PgOid relation_oid = prrelid_col->get().uint32_value();
+
+    VLOG(2) << "Publication oid: " << pub_oid << " member relation oid: " << relation_oid;
+    publication_relations_map[pub_oid].push_back(relation_oid);
+  }
+
+  return publication_relations_map;
 }
 
 Status SysCatalogTable::ReadTablespaceInfoFromPgYbTablegroup(
@@ -2145,7 +2235,6 @@ Result<RelIdToAttributesMap> SysCatalogTable::ReadPgAttributeInfo(
   const auto attlen_col_id = VERIFY_RESULT(schema.ColumnIdByName("attlen")).rep();
   const auto attnum_col_id = VERIFY_RESULT(schema.ColumnIdByName("attnum")).rep();
   const auto attndims_col_id = VERIFY_RESULT(schema.ColumnIdByName("attndims")).rep();
-  const auto attcacheoff_col_id = VERIFY_RESULT(schema.ColumnIdByName("attcacheoff")).rep();
   const auto atttypmod_col_id = VERIFY_RESULT(schema.ColumnIdByName("atttypmod")).rep();
   const auto attbyval_col_id = VERIFY_RESULT(schema.ColumnIdByName("attbyval")).rep();
   const auto attstorage_col_id = VERIFY_RESULT(schema.ColumnIdByName("attstorage")).rep();
@@ -2184,7 +2273,6 @@ Result<RelIdToAttributesMap> SysCatalogTable::ReadPgAttributeInfo(
     const auto& attlen_col = row.GetValue(attlen_col_id);
     const auto& attnum_col = row.GetValue(attnum_col_id);
     const auto& attndims_col = row.GetValue(attndims_col_id);
-    const auto& attcacheoff_col = row.GetValue(attcacheoff_col_id);
     const auto& atttypmod_col = row.GetValue(atttypmod_col_id);
     const auto& attbyval_col = row.GetValue(attbyval_col_id);
     const auto& attstorage_col = row.GetValue(attstorage_col_id);
@@ -2207,7 +2295,7 @@ Result<RelIdToAttributesMap> SysCatalogTable::ReadPgAttributeInfo(
     uint32_t attrelid = attrelid_col->get().uint32_value();
 
     if (!attname_col || !atttypid_col || !attstattarget_col || !attlen_col || !attnum_col ||
-        !attndims_col || !attcacheoff_col || !atttypmod_col || !attbyval_col || !attstorage_col ||
+        !attndims_col || !atttypmod_col || !attbyval_col || !attstorage_col ||
         !attalign_col || !attnotnull_col || !atthasdef_col || !atthasmissing_col ||
         !attidentity_col || !attisdropped_col || !attislocal_col || !attinhcount_col ||
         !attcollation_col) {
@@ -2243,7 +2331,9 @@ Result<RelIdToAttributesMap> SysCatalogTable::ReadPgAttributeInfo(
     attribute.set_attstattarget(attstattarget_col->get().int32_value());
     attribute.set_attlen(attlen_col->get().int16_value());
     attribute.set_attndims(attndims_col->get().int32_value());
-    attribute.set_attcacheoff(attcacheoff_col->get().int32_value());
+    // attcacheoff removed upstream PG; the proto field is kept required for cross-version
+    // CDC/xCluster wire compat, so always emit -1. See PgAttributePB in master_replication.proto.
+    attribute.set_attcacheoff(-1);
     attribute.set_atttypmod(atttypmod_col->get().int32_value());
     attribute.set_attbyval(attbyval_col->get().bool_value());
     attribute.set_attstorage(attstorage_col->get().int8_value());

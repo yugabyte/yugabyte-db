@@ -38,7 +38,7 @@ ybgincostestimate(struct PlannerInfo *root, struct IndexPath *path,
 				  Cost *indexTotalCost, Selectivity *indexSelectivity,
 				  double *indexCorrelation, double *indexPages)
 {
-	Assert(!path->yb_index_path_info.merge_scan_stream_cols);
+	Assert(!path->yb_index_path_info.merge_scan_info);
 
 	gincostestimate(root, path, loop_count, indexStartupCost, indexTotalCost,
 					indexSelectivity, indexCorrelation, indexPages);
@@ -105,8 +105,8 @@ void
 ybginbindschema(YbcPgStatement handle,
 				struct IndexInfo *indexInfo,
 				TupleDesc indexTupleDesc,
-				int16 *coloptions,
-				Oid *opclassOids,
+				const int16 *coloptions,
+				const Oid *opclassOids,
 				Datum reloptions)
 {
 	YBCBindCreateIndexColumns(handle,

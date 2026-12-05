@@ -17,6 +17,7 @@
 #include "yb/common/common.pb.h"
 #include "yb/common/pgsql_error.h"
 #include "yb/common/wire_protocol.h"
+#include "yb/master/master_defaults.h"
 #include "yb/rpc/rpc_controller.h"
 #include "yb/tserver/tserver_service.proxy.h"
 #include "yb/tserver/tserver_shared_mem.h"
@@ -52,6 +53,11 @@ Result<PGConn> LibPqTestBase::Connect(bool simple_query_protocol) {
 
 Result<PGConn> LibPqTestBase::ConnectToDB(const string& db_name, bool simple_query_protocol) {
   return ConnectToDBAsUser(db_name, PGConnSettings::kDefaultUser, simple_query_protocol);
+}
+
+Status LibPqTestBase::WaitForListenNotifyBootstrap() {
+  return pgwrapper::WaitForListenNotifyBootstrap(
+      [this] { return ConnectToDB(master::kYbSystemDbName); });
 }
 
 Result<PGConn> LibPqTestBase::ConnectToDBAsUser(

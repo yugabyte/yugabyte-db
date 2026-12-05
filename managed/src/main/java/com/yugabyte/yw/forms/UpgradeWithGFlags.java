@@ -5,7 +5,7 @@ package com.yugabyte.yw.forms;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
-import com.datadoghq.com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -34,6 +34,10 @@ public class UpgradeWithGFlags extends UpgradeTaskParams {
       "No changes in gflags (modify specificGflags in cluster)";
   public static final String EMPTY_SPECIFIC_GFLAGS =
       "Primary cluster should have non-empty specificGFlags";
+  public static final String PARTIAL_TOP_LEVEL_GFLAGS_ERROR =
+      "Set both masterGFlags and tserverGFlags";
+  public static final String MISSING_PRIMARY_CLUSTER_GFLAGS_ERROR =
+      "Include the primary cluster in clusters, or set both masterGFlags and tserverGFlags";
 
   public Map<String, String> masterGFlags;
   public Map<String, String> tserverGFlags;

@@ -30,40 +30,60 @@ using vector_index::VectorId;
 using vector_index::ValidDistanceResultType;
 
 template<IndexableVectorType Vector>
-class YbHnswIterator : public AbstractIterator<vector_index::VectorIndexIteratorEntry<Vector>> {
+class YbHnswIterator : public vector_index::VectorIndexIterator<Vector> {
  public:
-  using ValueType = vector_index::VectorIndexIteratorEntry<Vector>;
-  using Base = AbstractIterator<ValueType>;
+  using EntryType = typename vector_index::VectorIndexIterator<Vector>::EntryType;
 
-  YbHnswIterator(const hnsw::YbHnsw& hnsw, size_t index)
-      : cache_scope_(cache_, hnsw), dimensions_(hnsw.header().dimensions), index_(index) {
+  explicit YbHnswIterator(const hnsw::YbHnsw& hnsw)
+      : cache_scope_(cache_, hnsw), dimensions_(hnsw.header().dimensions),
+        size_(hnsw.header().layers.front().size) {
+    Load();
   }
 
   void Next() override {
     ++index_;
+    Load();
   }
 
-  ValueType Dereference() const override {
-    const auto* coordinates = cache_.CoordinatesPtr(index_);
-    ValueType result;
-    auto [vector_id, payload] = cache_.GetVectorIdAndPayload(index_);
-    result.vector_id = vector_id;
+  EntryType Entry() const override {
+    EntryType result;
+    result.vector_id = vector_id_;
     result.vector.resize(dimensions_);
-    memcpy(result.vector.data(), coordinates, dimensions_ * sizeof(typename Vector::value_type));
-    result.payload = payload;
+    memcpy(result.vector.data(), coordinates_, dimensions_ * sizeof(typename Vector::value_type));
+    result.payload = payload_;
     return result;
   }
 
-  bool NotEquals(const Base& other) const override {
-    auto& rhs = down_cast<const YbHnswIterator&>(other);
-    return index_ != rhs.index_;
+ protected:
+  bool DoValid() const override {
+    return index_ < size_;
+  }
+
+  Status DoStatus() const override {
+    return cache_.status();
   }
 
  private:
-  mutable hnsw::SearchCache cache_;
+  // Reads the current vector, so that a read error ends the iteration before Entry.
+  void Load() {
+    if (index_ >= size_) {
+      return;
+    }
+    coordinates_ = cache_.CoordinatesPtr(index_);
+    std::tie(vector_id_, payload_) = cache_.GetVectorIdAndPayload(index_);
+    if (!cache_.status().ok()) {
+      index_ = size_;
+    }
+  }
+
+  hnsw::SearchCache cache_;
   hnsw::SearchCacheScope cache_scope_;
   const size_t dimensions_;
-  size_t index_;
+  const size_t size_;
+  size_t index_ = 0;
+  const std::byte* coordinates_ = nullptr;
+  VectorId vector_id_;
+  Slice payload_;
 };
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -75,7 +95,9 @@ class YbHnswIndex :
         YbHnswIndex<Vector, DistanceResult>, Vector, DistanceResult>;
 
   template <class... Args>
-  explicit YbHnswIndex(Args&&... args) : index_(std::forward<Args>(args)...) {}
+  // Its deletions are in its file, so it tracks none.
+  explicit YbHnswIndex(Args&&... args)
+      : Base(/* mem_tracker= */ MemTrackerPtr()), index_(std::forward<Args>(args)...) {}
 
   ~YbHnswIndex() {
     while (auto* context = search_contexts_.Pop()) {
@@ -85,26 +107,40 @@ class YbHnswIndex :
 
   Status Import(
       const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
-      const vector_index::VectorPayloadMap* payloads) {
-    VLOG_WITH_FUNC(3) << "index: " << index.size() << ", path: " << path;
-    return index_.Import(index, path, payloads);
+      const vector_index::VectorPayloadMap* payloads,
+      std::span<const vector_index::VectorLSMDeletion> deletions) {
+    VLOG_WITH_FUNC(3)
+        << "index: " << index.size() << ", deletions: " << deletions.size() << ", path: " << path;
+    return index_.Import(index, path, payloads, deletions);
   }
 
   Status Import(
       const hnsw::HnswlibIndex<DistanceResult>& index, const std::string& path,
-      const vector_index::VectorPayloadMap* payloads) {
-    VLOG_WITH_FUNC(3) << "index: " << index.cur_element_count << ", path: " << path;
-    return index_.Import(index, path, payloads);
+      const vector_index::VectorPayloadMap* payloads,
+      std::span<const vector_index::VectorLSMDeletion> deletions) {
+    VLOG_WITH_FUNC(3)
+        << "index: " << index.cur_element_count << ", deletions: " << deletions.size()
+        << ", path: " << path;
+    return index_.Import(index, path, payloads, deletions);
   }
 
-  std::unique_ptr<AbstractIterator<vector_index::VectorIndexIteratorEntry<Vector>>> BeginImpl()
-      const override {
-    return std::make_unique<YbHnswIterator<Vector>>(index_, 0);
+  size_t NumDeletions() const override {
+    return index_.header().num_deletions;
   }
 
-  std::unique_ptr<AbstractIterator<vector_index::VectorIndexIteratorEntry<Vector>>> EndImpl()
-      const override {
-    return std::make_unique<YbHnswIterator<Vector>>(index_, Size());
+  vector_index::VectorDeletionsLookupPtr CreateDeletionsLookup() const override {
+    if (!NumDeletions()) {
+      return nullptr;
+    }
+    return std::make_unique<hnsw::YbHnswDeletionsLookup>(index_);
+  }
+
+  Status ForEachDeletion(const vector_index::VectorLSMDeletionCallback& f) const override {
+    return index_.ForEachDeletion(f);
+  }
+
+  std::unique_ptr<vector_index::VectorIndexIterator<Vector>> CreateIterator() const override {
+    return std::make_unique<YbHnswIterator<Vector>>(index_);
   }
 
   Status Reserve(
@@ -164,7 +200,8 @@ class YbHnswIndex :
     return STATUS_FORMAT(NotSupported, "DoInsert not implemented");
   }
 
-  Status DoSaveToFile(const std::string& path) {
+  Status DoSaveToFile(
+      const std::string& path, std::span<const vector_index::VectorLSMDeletion> deletions) {
     return STATUS_FORMAT(NotSupported, "DoSaveToFile not implemented");
   }
 
@@ -187,10 +224,11 @@ class YbHnswIndex :
 template <class Vector, class DistanceResult>
 Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
     const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
-    const hnsw::BlockCachePtr& block_cache, const vector_index::VectorPayloadMap* payloads) {
+    const hnsw::BlockCachePtr& block_cache, const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions) {
   auto result = std::make_shared<YbHnswIndex<Vector, DistanceResult>>(
       std::make_unique<hnsw::UsearchMetric>(index.metric()), block_cache);
-  RETURN_NOT_OK(result->Import(index, path, payloads));
+  RETURN_NOT_OK(result->Import(index, path, payloads, deletions));
   return result;
 }
 
@@ -198,23 +236,26 @@ template <class Vector, class DistanceResult>
 Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> ImportYbHnsw(
     const hnsw::HnswlibIndex<DistanceResult>& index, const std::string& path,
     const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
-    const vector_index::VectorPayloadMap* payloads) {
+    const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions) {
   auto result = std::make_shared<YbHnswIndex<Vector, DistanceResult>>(
       std::make_unique<hnsw::UsearchMetric>(options.CreateMetric<Vector>()), block_cache);
-  RETURN_NOT_OK(result->Import(index, path, payloads));
+  RETURN_NOT_OK(result->Import(index, path, payloads, deletions));
   return result;
 }
 
 template
 Result<vector_index::VectorIndexIfPtr<FloatVector, float>> ImportYbHnsw<FloatVector, float>(
     const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
-    const hnsw::BlockCachePtr& block_cache, const vector_index::VectorPayloadMap* payloads);
+    const hnsw::BlockCachePtr& block_cache, const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions);
 
 template
 Result<vector_index::VectorIndexIfPtr<FloatVector, float>> ImportYbHnsw<FloatVector, float>(
     const hnsw::HnswlibIndex<float>& index, const std::string& path,
     const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
-    const vector_index::VectorPayloadMap* payloads);
+    const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions);
 
 template <class Vector, class DistanceResult>
 vector_index::VectorIndexIfPtr<Vector, DistanceResult> CreateYbHnsw(

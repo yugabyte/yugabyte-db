@@ -87,8 +87,6 @@ public class CertificateController extends AuthenticatedController {
     Form<CertificateParams> formData =
         formFactory.getFormDataOrBadRequest(request, CertificateParams.class);
 
-    Date certStart = new Date(formData.get().certStart);
-    Date certExpiry = new Date(formData.get().certExpiry);
     String label = formData.get().label;
     CertConfigType certType = formData.get().certType;
     String certContent = formData.get().certContent;
@@ -98,6 +96,7 @@ public class CertificateController extends AuthenticatedController {
     CertificateParams.CustomServerCertData customServerCertData =
         formData.get().customServerCertData;
     HashicorpVaultConfigParams hcVaultParams = formData.get().hcVaultCertParams;
+    CertificateHelper.validateCertLabel(label);
     checkForDuplicateCertConfig(customerUUID, label);
     switch (certType) {
       case SelfSigned:
@@ -215,6 +214,7 @@ public class CertificateController extends AuthenticatedController {
       throw new PlatformServiceException(BAD_REQUEST, "Certificate label can't be null");
     }
     String certLabel = jsonData.asText();
+    CertificateHelper.validateCertLabel(certLabel);
     LOG.info("CertificateController: creating self signed certificate with label {}", certLabel);
     UUID certUUID =
         certificateHelper.createRootCA(runtimeConfGetter.getStaticConf(), certLabel, customerUUID);

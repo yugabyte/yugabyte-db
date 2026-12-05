@@ -8,6 +8,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
@@ -41,6 +43,7 @@ import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.region.KubernetesRegionInfo;
 import java.lang.reflect.Field;
@@ -52,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -59,6 +63,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
+import play.libs.Json;
 
 @RunWith(JUnitParamsRunner.class)
 public class UniverseCRUDHandlerTest extends FakeDBApplication {
@@ -192,6 +197,331 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
         ex.getLocalizedMessage(),
         ex.getMessage()
             .contains("Cannot have number of replicas 3 greater than the number of nodes 2"));
+  }
+
+  // Only the cross-cloud federation API changes federationConfigured on an existing cluster. An
+  // edit whose request omits it must keep the stored value.
+  @Test
+  public void updateKeepsFederationConfiguredFromUniverse() {
+    Universe universe = ModelFactory.createFromConfig(provider, "fed-edit", "r1-az1-3-3");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails()
+                    .getPrimaryCluster()
+                    .userIntent
+                    .setFederationConfigured(true));
+    UniverseDefinitionTaskParams taskParams = universe.getUniverseDetails();
+    // An edit that adds a node, as sent by a client that omits the field.
+    UniverseDefinitionTaskParams.Cluster primary = taskParams.getPrimaryCluster();
+    primary.userIntent.numNodes += 1;
+    primary.userIntent.setFederationConfigured(false);
+    PlacementInfoUtil.updateUniverseDefinition(
+        taskParams,
+        customer.getId(),
+        primary.uuid,
+        UniverseConfigureTaskParams.ClusterOperationType.EDIT);
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse));
+
+    universeCRUDHandler.update(
+        customer, Universe.getOrBadRequest(universe.getUniverseUUID()), taskParams);
+
+    ArgumentCaptor<UniverseDefinitionTaskParams> captor =
+        ArgumentCaptor.forClass(UniverseDefinitionTaskParams.class);
+    verify(mockCommissioner).submit(any(TaskType.class), captor.capture());
+    assertTrue(captor.getValue().getPrimaryCluster().userIntent.isFederationConfigured());
+  }
+
+  /*--- Zones that share a code are the same zone to the master, which rejects such a placement ---*/
+
+  private static void makeZoneCodesCollide(Provider provider, String zoneCode, String newCode) {
+    AvailabilityZone az = AvailabilityZone.getByCode(provider, zoneCode);
+    az.setCode(newCode);
+    az.save();
+  }
+
+  private void assertDuplicateZoneRejected(PlatformServiceException ex) {
+    assertEquals(BAD_REQUEST, ex.getHttpStatus());
+    assertTrue(
+        ex.getUserVisibleMessage(),
+        ex.getUserVisibleMessage()
+            .contains(
+                String.format(
+                    "Found duplicate zone: az1 in region r1 in cloud %s", provider.getCode())));
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void updatePrimaryRejectsDuplicateZoneCodes() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "dup-zone-edit", "r1-az1-3-3;r1-az2-2-2");
+    UniverseDefinitionTaskParams taskParams = universe.getUniverseDetails();
+    addInstanceTag(taskParams.getPrimaryCluster());
+    makeZoneCodesCollide(provider, "az2", "az1");
+
+    assertDuplicateZoneRejected(
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                universeCRUDHandler.update(
+                    customer, Universe.getOrBadRequest(universe.getUniverseUUID()), taskParams)));
+  }
+
+  @Test
+  public void updatePrimaryAcceptsDistinctZoneCodes() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "no-dup-zone-edit", "r1-az1-3-3;r1-az2-2-2");
+    UniverseDefinitionTaskParams taskParams = universe.getUniverseDetails();
+    addInstanceTag(taskParams.getPrimaryCluster());
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.EditUniverse));
+
+    universeCRUDHandler.update(
+        customer, Universe.getOrBadRequest(universe.getUniverseUUID()), taskParams);
+
+    verify(mockCommissioner).submit(eq(TaskType.EditUniverse), any());
+  }
+
+  /** An edit is rejected as a no-op unless something changes; a tag is the simplest change. */
+  private static void addInstanceTag(Cluster cluster) {
+    cluster.userIntent.instanceTags = new HashMap<>(Map.of("zone-test", "1"));
+  }
+
+  /**
+   * Configures a two-node read replica spread over the two zones of region r1 and returns params
+   * with the primary and the read replica clusters.
+   */
+  private UniverseDefinitionTaskParams configureReadReplica(Universe universe) {
+    UserIntent rrIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent.clone();
+    rrIntent.numNodes = 2;
+    rrIntent.replicationFactor = 2;
+    Cluster asyncCluster = new Cluster(ClusterType.ASYNC, rrIntent);
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    taskParams.nodePrefix = universe.getUniverseDetails().nodePrefix;
+    taskParams.clusters =
+        new ArrayList<>(
+            Arrays.asList(universe.getUniverseDetails().getPrimaryCluster(), asyncCluster));
+    taskParams.nodeDetailsSet = universe.getUniverseDetails().nodeDetailsSet;
+    taskParams.expectedUniverseVersion = -1;
+    PlacementInfoUtil.updateUniverseDefinition(
+        taskParams, customer.getId(), asyncCluster.uuid, ClusterOperationType.CREATE);
+    assertEquals(2, asyncCluster.placementInfo.azStream().count());
+    return taskParams;
+  }
+
+  /** Keeps only the read replica and its nodes in the params, as a create request does. */
+  private UniverseDefinitionTaskParams readReplicaOnly(UniverseDefinitionTaskParams taskParams) {
+    UUID rrUuid = taskParams.getReadOnlyClusters().get(0).uuid;
+    taskParams.clusters =
+        new ArrayList<>(Collections.singletonList(taskParams.getClusterByUuid(rrUuid)));
+    taskParams.nodeDetailsSet =
+        taskParams.nodeDetailsSet.stream()
+            .filter(n -> n.isInPlacement(rrUuid))
+            .collect(Collectors.toSet());
+    return taskParams;
+  }
+
+  @Test
+  public void createReadReplicaRejectsDuplicateZoneCodes() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "dup-zone-rr", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    makeZoneCodesCollide(provider, "az2", "az1");
+
+    assertDuplicateZoneRejected(
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.createCluster(customer, universe, taskParams)));
+  }
+
+  /** Adds partitions with a default region to the read replica only. */
+  private UniverseDefinitionTaskParams readReplicaPartitionsWithDefaultRegion(String name) {
+    Universe universe = ModelFactory.createFromConfig(provider, name, "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = configureReadReplica(universe);
+    Cluster readReplica = taskParams.getReadOnlyClusters().get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(readReplica.placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion =
+        partitionPlacement.cloudList.get(0).regionList.get(0).uuid;
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(readReplica.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    readReplica.setPartitions(List.of(partition));
+    return taskParams;
+  }
+
+  private void assertReadReplicaDefaultRegionRejected(
+      UniverseDefinitionTaskParams taskParams, UniverseCRUDHandler.OpType op) {
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.checkGeoPartitioningParameters(customer, taskParams, op));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertEquals(
+        "Default region cannot be set for a read replica cluster with partitions", e.getMessage());
+  }
+
+  @Test
+  public void configureChecksDefaultRegionWithPartitionsForCurrentClusterOnly() {
+    UniverseDefinitionTaskParams defnParams =
+        readReplicaPartitionsWithDefaultRegion("current-cluster-default-region");
+    UniverseConfigureTaskParams taskParams = new UniverseConfigureTaskParams();
+    taskParams.clusters = defnParams.clusters;
+    taskParams.nodeDetailsSet = defnParams.nodeDetailsSet;
+
+    // Configuring the plain primary does not look at the read replica.
+    taskParams.currentClusterType = ClusterType.PRIMARY;
+    universeCRUDHandler.checkGeoPartitioningParameters(
+        customer, taskParams, UniverseCRUDHandler.OpType.CONFIGURE);
+
+    taskParams.currentClusterType = ClusterType.ASYNC;
+    assertReadReplicaDefaultRegionRejected(taskParams, UniverseCRUDHandler.OpType.CONFIGURE);
+
+    // The partitions path does not skip the check.
+    taskParams.newUI = true;
+    assertReadReplicaDefaultRegionRejected(taskParams, UniverseCRUDHandler.OpType.CONFIGURE);
+  }
+
+  // Create and update requests are not scoped to one cluster, so every cluster is checked.
+  @Test
+  public void createAndUpdateCheckDefaultRegionWithPartitionsForAllClusters() {
+    UniverseDefinitionTaskParams taskParams =
+        readReplicaPartitionsWithDefaultRegion("all-clusters-default-region");
+    taskParams.currentClusterType = ClusterType.PRIMARY;
+    assertReadReplicaDefaultRegionRejected(taskParams, UniverseCRUDHandler.OpType.CREATE);
+    assertReadReplicaDefaultRegionRejected(taskParams, UniverseCRUDHandler.OpType.UPDATE);
+
+    // PUT .../clusters/primary binds UniverseConfigureTaskParams scoped to the primary, but the
+    // update still submits the read replica it carries.
+    UniverseConfigureTaskParams configureParams = new UniverseConfigureTaskParams();
+    configureParams.clusters = taskParams.clusters;
+    configureParams.nodeDetailsSet = taskParams.nodeDetailsSet;
+    configureParams.currentClusterType = ClusterType.PRIMARY;
+    assertReadReplicaDefaultRegionRejected(configureParams, UniverseCRUDHandler.OpType.CREATE);
+    assertReadReplicaDefaultRegionRejected(configureParams, UniverseCRUDHandler.OpType.UPDATE);
+  }
+
+  // createCluster is also reached without configure, so it checks this itself.
+  private void assertCreateReadReplicaRejectsDefaultRegion(boolean onClusterPlacement) {
+    Universe universe =
+        ModelFactory.createFromConfig(
+            provider, "rr-partitions-default-region", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    Cluster readReplica = taskParams.getReadOnlyClusters().get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(readReplica.placementInfo), PlacementInfo.class);
+    PlacementInfo withDefaultRegion =
+        onClusterPlacement ? readReplica.placementInfo : partitionPlacement;
+    withDefaultRegion.cloudList.get(0).defaultRegion =
+        withDefaultRegion.cloudList.get(0).regionList.get(0).uuid;
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(readReplica.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    readReplica.setPartitions(List.of(partition));
+
+    PlatformServiceException e =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.createCluster(customer, universe, taskParams));
+    assertEquals(BAD_REQUEST, e.getHttpStatus());
+    assertEquals(
+        "Default region cannot be set for a read replica cluster with partitions", e.getMessage());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void createReadReplicaRejectsPartitionsWithDefaultRegion() {
+    assertCreateReadReplicaRejectsDefaultRegion(true /* onClusterPlacement */);
+  }
+
+  @Test
+  public void createReadReplicaRejectsPartitionPlacementWithDefaultRegion() {
+    assertCreateReadReplicaRejectsDefaultRegion(false /* onClusterPlacement */);
+  }
+
+  @Test
+  public void createReadReplicaAcceptsDistinctZoneCodes() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "no-dup-zone-rr", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    when(mockCommissioner.submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class)))
+        .thenReturn(FakeDBApplication.buildTaskInfo(null, TaskType.ReadOnlyClusterCreate));
+
+    universeCRUDHandler.createCluster(customer, universe, taskParams);
+
+    verify(mockCommissioner).submit(eq(TaskType.ReadOnlyClusterCreate), any());
+  }
+
+  @Test
+  public void createReadReplicaRejectsVersionDifferentFromPrimary() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "rr-version", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    String primaryVersion =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion;
+    taskParams.getReadOnlyClusters().get(0).userIntent.ybSoftwareVersion = "2.20.0.0-b1";
+
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.createCluster(customer, universe, taskParams));
+
+    assertEquals(BAD_REQUEST, ex.getHttpStatus());
+    assertEquals(
+        "Software version should be the same for primary and readonly replica "
+            + primaryVersion
+            + " vs 2.20.0.0-b1",
+        ex.getUserVisibleMessage());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void updateReadReplicaRejectsDuplicateZoneCodes() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "dup-zone-rr-edit", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams configured = configureReadReplica(universe);
+    // Persist the read replica so that it is an existing cluster that can be edited. The nodes
+    // are named by the create task, so name them here. They are shared with `configured`.
+    UUID rrUuid = configured.getReadOnlyClusters().get(0).uuid;
+    AtomicInteger nodeIdx = new AtomicInteger();
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.clusters.add(configured.getReadOnlyClusters().get(0));
+          configured.nodeDetailsSet.stream()
+              .filter(n -> n.isInPlacement(rrUuid))
+              .forEach(
+                  n -> {
+                    n.state = NodeState.Live;
+                    n.nodeName = "host-rr-n" + nodeIdx.incrementAndGet();
+                    n.nodeUuid = UUID.randomUUID();
+                    details.nodeDetailsSet.add(n);
+                  });
+          u.setUniverseDetails(details);
+        });
+    // An edit request carries only the read replica cluster, but all the universe nodes.
+    Cluster readReplica = configured.getReadOnlyClusters().get(0);
+    addInstanceTag(readReplica);
+    configured.clusters = new ArrayList<>(Collections.singletonList(readReplica));
+    configured.currentClusterType = ClusterType.ASYNC;
+    makeZoneCodesCollide(provider, "az2", "az1");
+
+    assertDuplicateZoneRejected(
+        assertThrows(
+            PlatformServiceException.class,
+            () ->
+                universeCRUDHandler.update(
+                    customer, Universe.getOrBadRequest(universe.getUniverseUUID()), configured)));
   }
 
   private UniverseDefinitionTaskParams.UserIntent testIntent() {
@@ -740,5 +1070,61 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
     taskParams.clusterOperation = ClusterOperationType.EDIT;
     taskParams.clusters.add(cluster);
     return taskParams;
+  }
+
+  // The requested intent has no providerType, as an edit request can omit it.
+  @Test
+  @Parameters({
+    "aws, true, true",
+    "kubernetes, true, false",
+    "unknown, true, false",
+    "aws, false, false"
+  })
+  public void testCheckYbdbInbuiltYbcIsK8sOnlyUsesTypeIntent(
+      Common.CloudType typeIntentType, boolean useYbdbInbuiltYbc, boolean rejected) {
+    UserIntent requested = new UserIntent();
+    requested.setUseYbdbInbuiltYbc(useYbdbInbuiltYbc);
+    Cluster cluster = new Cluster(ClusterType.PRIMARY, requested);
+    UserIntent typeIntent = new UserIntent();
+    typeIntent.providerType = typeIntentType;
+    if (rejected) {
+      PlatformServiceException ex =
+          assertThrows(
+              PlatformServiceException.class,
+              () -> UniverseCRUDHandler.checkYbdbInbuiltYbcIsK8sOnly(cluster, typeIntent));
+      assertEquals(BAD_REQUEST, ex.getHttpStatus());
+    } else {
+      UniverseCRUDHandler.checkYbdbInbuiltYbcIsK8sOnly(cluster, typeIntent);
+    }
+  }
+
+  private static Cluster k8sNodeSpecCluster(
+      ClusterType clusterType, UUID providerUUID, double masterCpu, double tserverCpu) {
+    UserIntent intent = new UserIntent();
+    intent.providerType = Common.CloudType.kubernetes;
+    intent.provider = providerUUID.toString();
+    intent.masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+    intent.masterK8SNodeResourceSpec.cpuCoreCount = masterCpu;
+    intent.tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+    intent.tserverK8SNodeResourceSpec.cpuCoreCount = tserverCpu;
+    return new Cluster(clusterType, intent);
+  }
+
+  // Masters run only in the primary cluster, so a master spec diff on a read replica is ignored.
+  @Test
+  @Parameters({
+    "PRIMARY, 4.0, 2.0, true",
+    "PRIMARY, 2.0, 4.0, true",
+    "PRIMARY, 2.0, 2.0, false",
+    "ASYNC, 4.0, 2.0, false",
+    "ASYNC, 2.0, 4.0, true",
+    "ASYNC, 2.0, 2.0, false"
+  })
+  public void testIsKubernetesNodeSpecUpdate(
+      ClusterType clusterType, double newMasterCpu, double newTserverCpu, boolean expected) {
+    UUID providerUUID = UUID.randomUUID();
+    Cluster current = k8sNodeSpecCluster(clusterType, providerUUID, 2.0, 2.0);
+    Cluster updated = k8sNodeSpecCluster(clusterType, providerUUID, newMasterCpu, newTserverCpu);
+    assertEquals(expected, UniverseCRUDHandler.isKubernetesNodeSpecUpdate(updated, current));
   }
 }
