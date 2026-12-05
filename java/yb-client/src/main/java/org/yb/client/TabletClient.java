@@ -41,6 +41,7 @@
 //
 package org.yb.client;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.stumbleupon.async.Deferred;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -536,10 +537,21 @@ public class TabletClient extends ReplayingDecoder<Void> {
     return null;
   }
 
-  private Exception dispatchCDCErrorOrReturnException(YRpc rpc,
-                                                     CdcService.CDCErrorPB error) {
+  @VisibleForTesting
+  Exception dispatchCDCErrorOrReturnException(YRpc rpc, CdcService.CDCErrorPB error) {
     WireProtocol.AppStatusPB.ErrorCode code = error.getStatus().getCode();
     CDCErrorException ex = new CDCErrorException(uuid, error);
+    // CHECKPOINT_TOO_OLD (WAL GC'd) and TABLE_NOT_FOUND (table not in the stream's table list)
+    // come with a NOT_FOUND status, which the branch below retries as a moved tablet until the
+    // deadline. TABLE_NOT_FOUND is permanent only for a table the stream already listed: the
+    // master adds a newly created table to its streams in a background task, so a caller must
+    // wait until getDBStreamInfo lists a new table before asking for its tablets. Other codes
+    // sent with NOT_FOUND, such as INTERNAL_ERROR, can be transient tablet-location misses, so
+    // they keep that retry.
+    if (error.getCode() == CdcService.CDCErrorPB.Code.CHECKPOINT_TOO_OLD ||
+        error.getCode() == CdcService.CDCErrorPB.Code.TABLE_NOT_FOUND) {
+      return ex;
+    }
     if (error.getCode() == CdcService.CDCErrorPB.Code.TABLET_NOT_RUNNING ||
       error.getCode() == CdcService.CDCErrorPB.Code.LEADER_NOT_READY ||
       error.getCode() == CdcService.CDCErrorPB.Code.NOT_LEADER ||
