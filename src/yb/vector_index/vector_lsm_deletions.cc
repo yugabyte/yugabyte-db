@@ -152,17 +152,22 @@ void SortDeletions(VectorLSMDeletionList& deletions) {
   std::ranges::sort(deletions, VectorIdBytesLess, &VectorLSMDeletion::vector_id);
 }
 
-void VectorLSMDeletionsLookup::Add(VectorDeletionsReaderPtr chunk) {
+void VectorLSMDeletionsLookup::Add(VectorDeletionsReaderPtr chunk, HybridTime restore) {
   auto lookup = chunk->CreateDeletionsLookup();
   if (lookup) {
-    chunks_.push_back({.reader = std::move(chunk), .lookup = std::move(lookup)});
+    chunks_.push_back({
+      .reader = std::move(chunk),
+      .lookup = std::move(lookup),
+      .restore = restore,
+    });
   }
 }
 
 Result<HybridTime> VectorLSMDeletionsLookup::Find(const VectorId& vector_id) {
   for (auto& chunk : chunks_) {
     auto result = VERIFY_RESULT(chunk.lookup->Find(vector_id));
-    if (result) {
+    // A restore brought back the row of a deletion above it, which a later one can delete again.
+    if (result && result <= chunk.restore) {
       return result;
     }
   }

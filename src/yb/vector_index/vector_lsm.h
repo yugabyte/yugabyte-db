@@ -111,6 +111,9 @@ using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter>;
 // VectorLSMChunkPB::vectors_normalized.
 YB_STRONGLY_TYPED_BOOL(VectorsNormalized);
 
+// Returns the hybrid time the vector with the payload was written at, invalid when unknown.
+using PayloadWriteTimeExtractor = std::function<Result<HybridTime>(Slice payload)>;
+
 template<IndexableVectorType Vector,
          ValidDistanceResultType DistanceResult>
 struct VectorLSMOptions {
@@ -120,6 +123,7 @@ struct VectorLSMOptions {
   using FrontierDurabilityWaiter = std::function<void(const storage::UserFrontier&)>;
   using DeletionsCutoffProvider = std::function<Result<HybridTime>()>;
   using CompactionFrontierFactory = std::function<storage::UserFrontierPtr(HybridTime)>;
+  using PayloadWriteTimeExtractor = vector_index::PayloadWriteTimeExtractor;
 
   std::string log_prefix;
   std::string storage_dir;
@@ -141,6 +145,9 @@ struct VectorLSMOptions {
   // with the passed cutoff, as a regular DB compaction records its history cutoff. Reads below it
   // could miss the vectors the compaction removed.
   CompactionFrontierFactory compaction_frontier = {};
+  // Without it, the vectors written above the restore time of their chunk stay, see
+  // VectorLSMChunkPB::restore_hybrid_time.
+  PayloadWriteTimeExtractor payload_write_time = {};
   std::string file_extension;
   MetricEntityPtr metric_entity;
   size_t block_cache_capacity = 0;
@@ -391,7 +398,13 @@ class VectorLSM {
   Status CreateNewMutableChunk(
       size_t num_entries, const VectorLSMInsertContext& context) REQUIRES(mutex_);
 
-  Result<std::vector<VectorIndexPtr>> AllIndexes() const EXCLUDES(mutex_);
+  struct ChunkIndex {
+    VectorIndexPtr index;
+    // See VectorLSMChunkPB::restore_hybrid_time, invalid when not set.
+    HybridTime restore = HybridTime::kInvalid;
+  };
+
+  Result<std::vector<ChunkIndex>> AllIndexes() const EXCLUDES(mutex_);
 
   // Creates new file metadata for the vector index file and attaches to the one.
   VectorLSMFileMetaDataPtr CreateVectorLSMFileMetaData(

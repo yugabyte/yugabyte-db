@@ -57,6 +57,8 @@
 #include "yb/util/status_log.h"
 #include "yb/util/stol_utils.h"
 
+#include "yb/vector_index/vector_lsm_metadata.h"
+
 using std::string;
 
 using namespace std::literals;
@@ -522,6 +524,19 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
     RETURN_NOT_OK(patcher.Load());
     RETURN_NOT_OK(patcher.SetHybridTimeFilter(std::nullopt, snapshot_hybrid_time));
+    // The vector index storages have the writes after snapshot_hybrid_time too.
+    // TODO(vector_index): on an xCluster target the deletions are at local hybrid times, while the
+    // rows keep the hybrid times of the source.
+    for (const auto& child : VERIFY_RESULT(env.GetChildren(tmp_snapshot_dir, ExcludeDots::kTrue))) {
+      if (!child.starts_with(docdb::kVectorIndexDirPrefix)) {
+        continue;
+      }
+      // The same env VectorLSM loads its manifest with.
+      const auto dir = docdb::GetStorageCheckpointDir(tmp_snapshot_dir, child);
+      SCHECK(VERIFY_RESULT(vector_index::VectorLSMRestoreToTime(
+                 Env::Default(), dir, snapshot_hybrid_time)),
+             IllegalState, Format("Failed to load the vector index manifest in $0", dir));
+    }
     step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot hybrid time filter", step_start);
   }
 
@@ -835,7 +850,15 @@ Status TabletSnapshots::RestoreCheckpoint(
     // which bootstrap would then replay and fail again: the merge may leave it unlisted, and it is
     // deleted below. One that stays listed fails OpenStorages as without the stamp.
     for (const auto& dir : vector_index_dirs) {
-      RETURN_NOT_OK(ResultToStatus(docdb::ForceVectorIndexStorageOpId(dir, frontier.op_id())));
+      const auto stamped = VERIFY_RESULT(docdb::ForceVectorIndexStorageOpId(dir, frontier.op_id()));
+      // The storages are from a later point than restore_at, which the regular DB is cut at.
+      // TODO(vector_index): on an xCluster target the deletions are at local hybrid times, while
+      // restore_at is compared with the hybrid times of the source that the rows keep.
+      // The stamp has just loaded the manifest, so failing to load it again is unexpected.
+      if (stamped && restore_at) {
+        SCHECK(VERIFY_RESULT(vector_index::VectorLSMRestoreToTime(Env::Default(), dir, restore_at)),
+               IllegalState, Format("Failed to load the vector index manifest in $0", dir));
+      }
     }
   }
 
