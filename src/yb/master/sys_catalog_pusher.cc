@@ -19,10 +19,9 @@
 #include <map>
 #include <utility>
 
-#include <google/protobuf/wire_format_lite.h>
-
 #include "yb/cdc/cdc_error.h"
 #include "yb/cdc/cdc_producer.h"
+#include "yb/cdc/xrepl_stream_metadata.h"
 
 #include "yb/common/common_flags.h"
 #include "yb/common/ysql_operation_lease.h"
@@ -31,6 +30,7 @@
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/log_cache.h"
 #include "yb/consensus/raft_consensus.h"
+#include "yb/consensus/replicate_msgs_holder.h"
 
 #include "yb/master/catalog_manager.h"
 #include "yb/master/object_lock_info_manager.h"
@@ -67,11 +67,6 @@ DEFINE_RUNTIME_int32(local_catalog_push_interval_ms, 60000,
     "caught up by the last push.");
 DEFINE_validator(local_catalog_push_interval_ms, FLAG_GT_VALUE_VALIDATOR(0));
 
-DEFINE_RUNTIME_uint64(local_catalog_push_batch_max_bytes, 1_MB,
-    "Approximate maximum size of the change records in one push to a tserver copy of the "
-    "catalog.");
-DEFINE_validator(local_catalog_push_batch_max_bytes, FLAG_GT_VALUE_VALIDATOR(0));
-
 DEFINE_RUNTIME_int32(local_catalog_push_max_inflight_rpcs, 64,
     "Maximum number of push RPCs to the tserver copies of the catalog in flight at once. Further "
     "tservers wait for a free slot in arrival order.");
@@ -84,14 +79,6 @@ DEFINE_test_flag(int32, local_catalog_push_delay_before_term_check_ms, 0,
 DEFINE_test_flag(int32, local_catalog_push_delay_before_send_ms, 0,
     "Delay each system catalog push cycle by this many milliseconds after it checks the leader "
     "term and before it sends to the tservers.");
-DEFINE_test_flag(int32, local_catalog_push_log_gone_at_read, 0,
-    "Have this read of the system catalog log in each push batch, counting from 1, find that the "
-    "log no longer holds the entries after what the batch has read so far. 0 means no read does.");
-
-DEFINE_test_flag(int32, local_catalog_push_empty_at_read, 0,
-    "Have this read of the system catalog log in each push batch, counting from 1, return no "
-    "entries, as when the log cache is over its memory limit. 0 means no read does.");
-
 DEFINE_test_flag(bool, local_catalog_push_fail_batch_build, false,
     "Have every build of a system catalog push batch fail.");
 
@@ -167,14 +154,14 @@ using tserver::PushCatalogChangesResponsePB;
 // A target that, this many times in one cycle, answers without progress is left for the next cycle.
 constexpr int kMaxStallsPerCycle = 3;
 
-// How often to check whether the committed index has reached a majority-replicated entry.
-constexpr auto kCommitWaitInterval = 10ms;
-
 // How often a cycle waiting for the safe time or for intents to resolve checks for shutdown.
 constexpr auto kShutdownCheckInterval = 1s;
 
 // How soon the pusher thread runs another cycle after one fails, when the push interval is longer.
 constexpr std::chrono::milliseconds kFailedCycleRetryInterval = 1s;
+
+// How long BuildBatch waits between retries when the log cache is over its memory limit.
+constexpr auto kCommitWaitInterval = 10ms;
 
 Status ShutdownStatus() {
   return STATUS(ShutdownInProgress, "System catalog pusher is shutting down");
@@ -203,14 +190,6 @@ bool LeaseLapsed(const consensus::Consensus& consensus, int64_t term) {
 
 Status LeaseLapsedStatus() {
   return STATUS(TryAgain, "System catalog leader has no leader lease");
-}
-
-// Whether the entry restores the system catalog to an earlier time, as a point-in-time restore
-// does. Applying it rewrites catalog rows that the log does not hold.
-bool IsSysCatalogRestore(const consensus::LWReplicateMsg& msg) {
-  return msg.op_type() == consensus::OperationType::SNAPSHOT_OP &&
-         msg.snapshot_request().operation() ==
-             tserver::TabletSnapshotOpRequestPB::RESTORE_SYS_CATALOG;
 }
 
 tserver::PushCatalogChangesRequestPB NewBatch(const OpId& from) {
@@ -762,7 +741,7 @@ Result<std::optional<SysCatalogPusher::Certificate>> SysCatalogPusher::Certify(
 }
 
 Result<std::optional<SysCatalogPusher::PushCycleResult>> SysCatalogPusher::CertifyAndPush(
-    CycleLeader leader, CoarseTimePoint cycle_start) {
+    CycleLeader leader, MonoTime cycle_start) {
   const auto certificate = VERIFY_RESULT(Certify(leader));
   if (!certificate) {
     return std::nullopt;
@@ -1059,8 +1038,7 @@ void SysCatalogPusher::Send(CycleState* cycle, Target* target) {
   }
   // TODO: The batch is serialized again for every target sent it, and these copies are not charged
   // to the memory tracker. Serialize each batch once and send the bytes, and bound the bytes in
-  // flight rather than only the number of RPCs, so a catch-up of large batches cannot hold
-  // local_catalog_push_max_inflight_rpcs times local_catalog_push_batch_max_bytes at once.
+  // flight rather than only the number of RPCs.
   proxy->PushCatalogChangesAsync(
       batch->request, &call->resp, &call->controller,
       [inbox = inbox_, call, uuid = target->ts->permanent_uuid()]() mutable {
@@ -1116,111 +1094,75 @@ Result<const SysCatalogPusher::Batch*> SysCatalogPusher::BuildBatch(
     return reseed();
   }
 
-  cdc::XClusterRecordsContext records_context {
-    .tablet_peer = *cycle->tablet_peer,
-    .db_oid_to_get_sequences_for = std::nullopt,
-    .include_subtransactions = true,
-    .update_on_split_op_func = {},
-  };
-  const auto max_bytes = FLAGS_local_catalog_push_batch_max_bytes;
-  // Room for the request's fields other than its records.
-  constexpr size_t kRequestOverheadBytes = 1_KB;
-  const size_t rpc_limit = FLAGS_rpc_max_message_size > kRequestOverheadBytes
-      ? FLAGS_rpc_max_message_size - kRequestOverheadBytes : 0;
+  // Build a fresh StreamMetadata for each call: a fresh object bypasses the periodic gate so
+  // ResolveIntents always runs and safe_time is attached when the batch reaches the certified end.
+  auto stream_metadata = std::make_unique<cdc::StreamMetadata>();
+  stream_metadata->InitForSysCatalogChangeStream();
+  const auto& tablet_id = cycle->tablet_peer->tablet_id();
+  const auto stream_id = stream_metadata->GetStreamId();
 
-  auto batch = NewBatch(from);
-  size_t batch_bytes = 0;
-  OpId cursor = from;
-  // When the log no longer holds the entries after the cursor, the copy is sent what was read so
-  // far, if anything.
-  auto send_partial_or_reseed = [cycle, &from, &cursor, &batch, &reseed]() -> Result<const Batch*> {
-    if (cursor == from) {
-      return reseed();
-    }
-    return cycle->AddBatch(from, std::move(batch));
+  cdc::GetChangesResponsePB response;
+  consensus::HaveMoreMessages have_more_messages = consensus::HaveMoreMessages::kFalse;
+  int64_t last_readable_opid_index = 0;
+  consensus::ReplicateMsgsHolder msgs_holder;
+
+  cdc::XClusterGetChangesContext xcluster_context{
+      .stream_id = stream_id,
+      .tablet_id = tablet_id,
+      .from_op_id = from,
+      .tablet_peer = cycle->tablet_peer,
+      .update_on_split_op_func =
+          [](const consensus::ReplicateMsg&) -> Status { return Status::OK(); },
+      .mem_tracker = metrics_->mem_tracker,
+      .deadline = deadline,
+      .stream_metadata = stream_metadata.get(),
+      .msgs_holder = &msgs_holder,
+      .resp = &response,
+      .have_more_messages = &have_more_messages,
+      .last_readable_opid_index = &last_readable_opid_index,
+      .override_include_subtransactions = true,
   };
-  int reads = 0;
-  int attempts = 0;
+
+  OpId checkpoint;
   while (true) {
-    auto read_result = cycle->consensus->ReadReplicatedMessagesForXCluster(
-        cursor, deadline, /* fetch_single_entry = */ false);
-    if (!read_result.ok()) {
-      if (cdc::CDCError(read_result.status()) == cdc::CDCErrorPB::CHECKPOINT_TOO_OLD) {
-        return send_partial_or_reseed();
+    response.Clear();
+    auto status = cdc::GetChangesForXCluster(xcluster_context);
+    if (!status.ok()) {
+      if (cdc::CDCError(status) == cdc::CDCErrorPB::CHECKPOINT_TOO_OLD) {
+        return reseed();
       }
-      return read_result.status();
-    }
-    auto& messages = read_result->result.messages;
-    if (++attempts == FLAGS_TEST_local_catalog_push_empty_at_read) {
-      messages.clear();
-    }
-    if (messages.empty()) {
-      // The committed index has not reached end yet, or the log cache is over its memory limit.
-      // The copy is sent what was read so far rather than waiting with it.
-      if (cursor != from) {
-        return cycle->AddBatch(from, std::move(batch));
-      }
-      if (CoarseMonoClock::Now() >= deadline) {
-        return STATUS_FORMAT(
-            TimedOut, "No committed entries after $0 to read up to $1; the committed index may be "
-            "behind or the log cache over its memory limit", cursor, cycle->end.index);
-      }
-      if (!WaitUnlessClosing(kCommitWaitInterval)) {
-        return ShutdownStatus();
-      }
-      continue;
-    }
-    ++reads;
-    // The log no longer holds the entry right after the cursor.
-    if (messages.front()->id().index() != cursor.index + 1 ||
-        reads == FLAGS_TEST_local_catalog_push_log_gone_at_read) {
-      return send_partial_or_reseed();
+      return status;
     }
 
-    // TODO: Each batch rereads the log from its start, and the conversion runs once per message.
-    // Convert a read range once, passing PopulateXClusterRecords a span of it, and cut batches at
-    // record boundaries.
-    for (const auto& msg : messages) {
-      // A copy cannot be caught up past a restore of the catalog, whose rows are not in the log.
-      if (IsSysCatalogRestore(*msg)) {
-        return send_partial_or_reseed();
-      }
-      const auto records_before = batch.records_size();
-      auto converted = VERIFY_RESULT(cdc::PopulateXClusterRecords(
-          records_context, consensus::ReplicateMsgs{msg}, batch.mutable_records()));
-      size_t entry_bytes = 0;
-      for (int i = records_before; i < batch.records_size(); ++i) {
-        // One byte for the records field tag.
-        entry_bytes += 1 + google::protobuf::internal::WireFormatLite::LengthDelimitedSize(
-            batch.records(i).ByteSizeLong());
-      }
-      // A batch never exceeds the RPC size limit. The entry starts the next batch, and a copy
-      // whose next entry alone exceeds the limit is reseeded.
-      if (batch_bytes + entry_bytes > rpc_limit) {
-        if (cursor == from) {
-          YB_LOG_EVERY_N_SECS(WARNING, 60)
-              << "Entry " << OpId::FromPB(msg->id()) << " converts to " << entry_bytes
-              << " bytes of change records, over the RPC size limit of " << rpc_limit
-              << "; reseeding the copy at " << from;
-          return reseed();
-        }
-        batch.mutable_records()->DeleteSubrange(
-            records_before, batch.records_size() - records_before);
-        return cycle->AddBatch(from, std::move(batch));
-      }
-      batch_bytes += entry_bytes;
-      cursor = OpId::FromPB(msg->id());
-      cursor.ToPB(batch.mutable_to_op_id());
-
-      const bool at_end = cursor.index == cycle->end.index;
-      if (at_end || converted.stopped_at_change_metadata || batch_bytes >= max_bytes) {
-        if (at_end) {
-          batch.set_safe_time(cycle->safe_time.ToUint64());
-        }
-        return cycle->AddBatch(from, std::move(batch));
-      }
+    checkpoint = OpId::FromPB(response.checkpoint().op_id());
+    if (checkpoint != from) {
+      break;
+    }
+    // No progress: the log cache may be over its memory limit. Retry until the deadline.
+    if (CoarseMonoClock::Now() >= deadline) {
+      return STATUS_FORMAT(
+          TimedOut, "No committed entries after $0 to read up to $1; the committed index may be "
+          "behind or the log cache over its memory limit", from, cycle->end.index);
+    }
+    if (!WaitUnlessClosing(kCommitWaitInterval)) {
+      return ShutdownStatus();
     }
   }
+
+  // A response too large for the RPC layer cannot be delivered; reseed.
+  if (static_cast<uint64_t>(response.ByteSizeLong()) > FLAGS_rpc_max_message_size) {
+    return reseed();
+  }
+
+  auto batch = NewBatch(from);
+  *batch.mutable_records() = std::move(*response.mutable_records());
+  checkpoint.ToPB(batch.mutable_to_op_id());
+  if (checkpoint.index >= cycle->end.index) {
+    batch.set_safe_time(cycle->safe_time.ToUint64());
+  } else if (response.has_safe_hybrid_time()) {
+    batch.set_safe_time(response.safe_hybrid_time());
+  }
+  return cycle->AddBatch(from, std::move(batch));
 }
 
 std::optional<SysCatalogPusher::TargetState> SysCatalogPusher::TEST_GetTargetState(
