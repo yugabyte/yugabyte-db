@@ -302,6 +302,11 @@
 #include "utils/usercontext.h"
 #include "utils/wait_event.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+#include "utils/catcache.h"
+#include "yb/yql/pggate/ybc_pggate.h"
+
 #define NAPTIME_PER_CYCLE 1000	/* max sleep time between cycles (1s) */
 
 typedef struct FlushPosition
@@ -636,6 +641,26 @@ static void set_wal_receiver_timeout(void);
 
 static void on_exit_clear_xact_state(int code, Datum arg);
 
+/* YB declarations */
+/*
+ * YB: subscription-lock acquire attempts (1s apart) before a losing apply
+ * worker concludes another node owns the subscription and stands down.
+ * More than one only to ride out the window in which a launcher's probe
+ * transiently holds the lock.
+ */
+#define YB_SUBSCRIPTION_LOCK_ATTEMPTS 3
+
+static void yb_force_subscription_reread(void);
+static void yb_catch_up_catalog_version(void);
+static void yb_apply_worker_onexit(int code, Datum arg);
+static void yb_acquire_subscription_lock(void);
+
+/*
+ * YB: the shared catalog version read just before this worker last read its
+ * subscription.  The apply loop re-reads once the shared version differs.
+ */
+static uint64_t yb_subscription_read_catalog_version = 0;
+
 /*
  * Form the origin name for the subscription.
  *
@@ -736,7 +761,26 @@ begin_replication_step(void)
 
 	if (!IsTransactionState())
 	{
+		/*
+		 * YB: without object locking, AcceptInvalidationMessages does not
+		 * refresh the caches when another session's DDL bumps the catalog
+		 * version, and the catalog read time stays where it was, so the
+		 * worker keeps acting on relations as they were before that DDL.  A
+		 * background worker never runs PostgresMain's per-statement reset and
+		 * check, so do both here.
+		 */
+		if (IsYugaByteEnabled())
+		{
+			YbInvalidateCatalogSnapshot();
+			YBCheckSharedCatalogCacheVersion();
+		}
+
 		StartTransactionCommand();
+
+		/* YB: DDL may have committed since the check above */
+		if (IsYugaByteEnabled())
+			yb_catch_up_catalog_version();
+
 		maybe_reread_subscription();
 	}
 
@@ -4061,6 +4105,9 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 	ErrorContextCallback errcallback;
 	RetainDeadTuplesData rdt_data = {0};
 
+	/* YB declarations */
+	TimestampTz yb_last_sub_reread = GetCurrentTimestamp();
+
 	/*
 	 * Init the ApplyMessageContext which we clean up after each replication
 	 * protocol message.
@@ -4233,6 +4280,26 @@ LogicalRepApplyLoop(XLogRecPtr last_received)
 			 * now.
 			 */
 			AcceptInvalidationMessages();
+
+			/* YB: cross-node DDL sends no sinval; re-read on version change. */
+			if (IsYugaByteEnabled())
+			{
+				TimestampTz now = GetCurrentTimestamp();
+
+				if (TimestampDifferenceExceeds(yb_last_sub_reread, now,
+											   yb_subscription_reread_interval_ms))
+				{
+					uint64_t	yb_catalog_version = YbGetSharedCatalogVersion();
+
+					if (yb_catalog_version != yb_subscription_read_catalog_version)
+					{
+						yb_force_subscription_reread();
+						yb_subscription_read_catalog_version = yb_catalog_version;
+					}
+					yb_last_sub_reread = now;
+				}
+			}
+
 			maybe_reread_subscription();
 
 			/*
@@ -5129,6 +5196,10 @@ maybe_reread_subscription(void)
 		started_tx = true;
 	}
 
+	/* YB: else the pinned read time would re-cache the pre-change tuple. */
+	if (IsYugaByteEnabled())
+		YbInvalidateCatalogSnapshot();
+
 	newsub = GetSubscription(MyLogicalRepWorker->subid, true);
 
 	if (newsub)
@@ -5757,6 +5828,9 @@ run_apply_worker(void)
 	char	   *err;
 	bool		must_use_password;
 
+	if (IsYugaByteEnabled())
+		yb_acquire_subscription_lock();
+
 	slotname = MySubscription->slotname;
 
 	/*
@@ -5904,6 +5978,10 @@ InitializeLogRepWorker(void)
 	 */
 	LockSharedObject(SubscriptionRelationId, MyLogicalRepWorker->subid, 0,
 					 AccessShareLock);
+
+	/* YB: read before the subscription, so a DDL in between still differs. */
+	if (IsYugaByteEnabled())
+		yb_subscription_read_catalog_version = YbGetSharedCatalogVersion();
 
 	MySubscription = GetSubscription(MyLogicalRepWorker->subid, true);
 
@@ -6311,7 +6389,9 @@ clear_subscription_skip_lsn(XLogRecPtr finish_lsn)
 
 		tup = heap_modify_tuple(tup, RelationGetDescr(rel), values, nulls,
 								replaces);
+		YB_BEGIN_NON_DDL_SYS_TABLE_WRITE();
 		CatalogTupleUpdate(rel, &tup->t_self, tup);
+		YB_END_NON_DDL_SYS_TABLE_WRITE();
 
 		if (myskiplsn != finish_lsn)
 			ereport(WARNING,
@@ -6529,4 +6609,167 @@ get_transaction_apply_action(TransactionId xid, ParallelApplyWorkerInfo **winfo)
 	{
 		return TRANS_LEADER_APPLY;
 	}
+}
+
+/*
+ * YB: before_shmem_exit callback of an apply worker that took its
+ * subscription's lock.  Tablesync workers must not outlive it: the SYNCWAIT /
+ * CATCHUP handoff lives in this node's shared memory, and once the lock is
+ * free another node can take the subscription over and start a second
+ * tablesync worker for a table one of them is still syncing.  So stop them
+ * first, then release the lock.  This runs for every exit except a signal
+ * kill, which restarts the whole postmaster anyway.
+ */
+static void
+yb_apply_worker_onexit(int code, Datum arg)
+{
+	YbcAdvisoryLockId lock_id =
+		YbSubscriptionAdvisoryLockId(MyLogicalRepWorker->subid);
+	List	   *workers;
+	List	   *stop_types = NIL;
+	List	   *stop_relids = NIL;
+	ListCell   *lc;
+	ListCell   *lc2;
+	YbcStatus	status;
+
+	/* An ERROR exit can get here holding LWLocks; nothing below needs them. */
+	LWLockReleaseAll();
+
+	/*
+	 * Copy the sync workers' identities under the lock: a slot freed and
+	 * reused after it is released could belong to another subscription.
+	 */
+	LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+	workers = logicalrep_workers_find(MyLogicalRepWorker->subid, false, false);
+	foreach(lc, workers)
+	{
+		LogicalRepWorker *w = (LogicalRepWorker *) lfirst(lc);
+
+		if (w->type == WORKERTYPE_TABLESYNC ||
+			w->type == WORKERTYPE_SEQUENCESYNC)
+		{
+			stop_types = lappend_int(stop_types, w->type);
+			stop_relids = lappend_oid(stop_relids, w->relid);
+		}
+	}
+	LWLockRelease(LogicalRepWorkerLock);
+	list_free(workers);
+
+	forboth(lc, stop_types, lc2, stop_relids)
+		logicalrep_worker_stop((LogicalRepWorkerType) lfirst_int(lc),
+							   MyLogicalRepWorker->subid, lfirst_oid(lc2));
+
+	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
+	MyLogicalRepWorker->yb_owns_subscription = false;
+	LWLockRelease(LogicalRepWorkerLock);
+
+	/*
+	 * The session's end releases the lock too; this only does it sooner.  It
+	 * fails on a SIGTERM exit, which has already shut the session down.
+	 */
+	status = YBCReleaseAdvisoryLock(lock_id, YB_ADVISORY_LOCK_EXCLUSIVE);
+	if (status)
+	{
+		ereport(DEBUG1,
+				(errmsg("logical replication apply worker for subscription %u could not release its advisory lock",
+						MyLogicalRepWorker->subid),
+				 errdetail("%s", YBCStatusMessageBegin(status))));
+		YBCFreeStatus(status);
+	}
+}
+
+/* YB: drop this worker's subscription caches; the next lookup goes to storage. */
+static void
+yb_force_subscription_reread(void)
+{
+	YbInvalidateCatalogSnapshot();
+	CatalogCacheFlushCatalog(SubscriptionRelRelationId);
+	CatalogCacheFlushCatalog(SubscriptionRelationId);
+	MySubscriptionValid = false;
+}
+
+/*
+ * YB: StartTransaction stamps a background worker's origination time, which
+ * must not be later than the catalog its writes are built on (see
+ * YbRefreshOriginationTime).  YBCheckSharedCatalogCacheVersion is a no-op
+ * inside a transaction, so if DDL committed since the last check, restart the
+ * transaction on the newer catalog.
+ */
+static void
+yb_catch_up_catalog_version(void)
+{
+	for (int retries = 0;
+		 retries < 3 && YbGetSharedCatalogVersion() > YbGetCatalogCacheVersion();
+		 retries++)
+	{
+		CommitTransactionCommand();
+		YbInvalidateCatalogSnapshot();
+		YBCheckSharedCatalogCacheVersion();
+		StartTransactionCommand();
+	}
+}
+
+/*
+ * YB: only the holder of the subscription's advisory lock streams.  Retry
+ * briefly, then stand down.
+ */
+static void
+yb_acquire_subscription_lock(void)
+{
+	YbcAdvisoryLockId lock_id =
+		YbSubscriptionAdvisoryLockId(MySubscription->oid);
+	int			attempts = 0;
+
+	for (;;)
+	{
+		YbcStatus	status = YBCAcquireAdvisoryLock(lock_id,
+												   YB_ADVISORY_LOCK_EXCLUSIVE,
+												   false /* wait */ ,
+												   true /* session */ );
+		int			rc;
+
+		if (!status)
+			break;			/* this worker owns the subscription */
+
+		/*
+		 * Skip-locking is the expected failure: another worker holds the
+		 * lock.  Anything else - advisory locks disabled being the
+		 * likely one - will not resolve by retrying.
+		 */
+		if (YBCStatusPgsqlError(status) != ERRCODE_YB_TXN_SKIP_LOCKING)
+		{
+			ereport(WARNING,
+					(errmsg("logical replication apply worker for subscription \"%s\" is not started",
+							MySubscription->name),
+					 errdetail("Could not acquire the subscription's advisory lock: %s",
+							   YBCStatusMessageBegin(status)),
+					 YBCStatusIsNotSupported(status) ?
+					 errhint("Without the lock, apply workers on other nodes cannot be excluded and changes could be applied more than once.  Advisory locks require ysql_yb_enable_advisory_locks.") : 0));
+			YBCFreeStatus(status);
+			proc_exit(0);
+		}
+
+		YBCFreeStatus(status);
+
+		if (++attempts >= YB_SUBSCRIPTION_LOCK_ATTEMPTS)
+		{
+			ereport(LOG,
+					(errmsg("logical replication apply worker for subscription \"%s\" is standing down: a worker on another node runs this subscription",
+							MySubscription->name)));
+			proc_exit(0);
+		}
+
+		rc = WaitLatch(MyLatch,
+					   WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   1000L /* ms */ ,
+					   WAIT_EVENT_LOGICAL_APPLY_MAIN);
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	before_shmem_exit(yb_apply_worker_onexit, (Datum) 0);
+	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
+	MyLogicalRepWorker->yb_owns_subscription = true;
+	LWLockRelease(LogicalRepWorkerLock);
 }
