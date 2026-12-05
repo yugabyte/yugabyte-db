@@ -249,6 +249,8 @@ DEFINE_test_flag(int32, leader_stepdown_delay_ms, 0,
 
 DEFINE_test_flag(int32, alter_schema_delay_ms, 0, "Delay before processing AlterSchema.");
 
+DEFINE_test_flag(bool, pause_alter_schema, false, "Pause before processing AlterSchema while set.");
+
 DEFINE_test_flag(bool, disable_post_split_tablet_rbs_check, false,
     "If true, bypass any checks made to reject remote boostrap requests for post "
     "split tablets whose parent tablets are still present.");
@@ -1282,6 +1284,7 @@ void TabletServiceAdminImpl::AlterSchema(const tablet::ChangeMetadataRequestPB* 
     SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_alter_schema_delay_ms));
     LOG(INFO) << __func__ << ": done sleeping for " << FLAGS_TEST_alter_schema_delay_ms << "ms";
   }
+  TEST_PAUSE_IF_FLAG(TEST_pause_alter_schema);
 
   server::UpdateClock(*req, server_->Clock());
 
