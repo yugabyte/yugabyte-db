@@ -807,6 +807,8 @@ YbcStatus YBCPgResetTransactionReadPoint(bool is_catalog_snapshot);
 YbcStatus YBCPgEnsureReadPoint();
 YbcStatus YBCPgRestartReadPoint();
 void YBCPgResetRetryReadLimitCaps();
+void YBCPgStashTxnStateForRetry();
+void YBCPgApplyStashedTxnStateForRetry();
 bool YBCPgIsReadRestartRetryInProgress();
 YbcStatus YBCPgCommitPlainTransaction();
 YbcStatus YBCPgCommitPlainTransactionContainingDDL(
