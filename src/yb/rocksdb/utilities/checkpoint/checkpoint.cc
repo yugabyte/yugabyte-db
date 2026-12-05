@@ -31,6 +31,7 @@
 #include <inttypes.h>
 #include <algorithm>
 #include <string>
+#include <vector>
 
 #include "yb/ash/wait_state.h"
 
@@ -51,6 +52,18 @@ using std::unique_ptr;
 namespace rocksdb {
 namespace checkpoint {
 
+namespace {
+
+struct CheckpointDir {
+  std::string path;
+  // Empty until a file is put in this directory.
+  std::string tmp_path;
+  bool same_fs = true;
+  bool renamed = false;
+};
+
+} // namespace
+
 // Builds an openable snapshot of RocksDB on the same disk, which
 // accepts an output directory on the same disk, and under the directory
 // (1) hard-linked SST files pointing to existing live SST files
@@ -59,18 +72,27 @@ namespace checkpoint {
 // The directory should not already exist and will be created by this API.
 // The directory will be an absolute path
 Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
+  return CreateCheckpoint(db, std::vector<std::string>{checkpoint_dir});
+}
+
+Status CreateCheckpoint(DB* db, const std::vector<std::string>& checkpoint_dirs) {
   SCOPED_WAIT_STATUS(RocksDB_CreateCheckpoint);
-  if (!db->GetCheckpointEnv()->IsPlainText()) {
+  if (checkpoint_dirs.empty()) {
+    return STATUS(InvalidArgument, "No checkpoint directory");
+  }
+  auto* env = db->GetCheckpointEnv();
+  if (!env->IsPlainText()) {
     return STATUS(InvalidArgument, "db's checkpoint env is not plaintext.");
   }
+  const auto& checkpoint_dir = checkpoint_dirs[0];
   std::vector<std::string> live_files;
+  std::vector<uint32_t> live_file_path_ids;
   uint64_t manifest_file_size = 0;
   uint64_t sequence_number = db->GetLatestSequenceNumber();
-  bool same_fs = true;
   VectorLogPtr live_wal_files;
   bool delete_checkpoint_dir = false;
 
-  Status s = db->GetCheckpointEnv()->FileExists(checkpoint_dir);
+  Status s = env->FileExists(checkpoint_dir);
   if (s.ok()) {
     delete_checkpoint_dir = true;
   } else if (!s.IsNotFound()) {
@@ -81,7 +103,9 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
   s = db->DisableFileDeletions();
   if (s.ok()) {
     // this will return live_files prefixed with "/"
-    s = db->GetLiveFiles(live_files, &manifest_file_size, true, FlushReason::kCheckpointCreation);
+    s = db->GetLiveFilesWithPathIds(
+        live_files, &live_file_path_ids, &manifest_file_size, true,
+        FlushReason::kCheckpointCreation);
   }
   // if we have more than one column family, we need to also get WAL files
   if (s.ok()) {
@@ -96,11 +120,27 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
   VLOG(1) << "Started the snapshot process -- creating snapshot in directory "
           << checkpoint_dir.c_str();
 
-  const std::string full_private_path =
-      checkpoint_dir + ".tmp." + ToString(yb::RandomUniformInt<uint64_t>());
+  const auto tmp_suffix = ".tmp." + ToString(yb::RandomUniformInt<uint64_t>());
+  std::vector<CheckpointDir> dirs;
+  dirs.reserve(checkpoint_dirs.size());
+  for (const auto& dir : checkpoint_dirs) {
+    dirs.push_back({.path = dir});
+  }
+  auto create_tmp_dir = [env, &tmp_suffix](CheckpointDir* dir) -> Status {
+    if (!dir->tmp_path.empty()) {
+      return Status::OK();
+    }
+    auto tmp_path = dir->path + tmp_suffix;
+    RETURN_NOT_OK(env->CreateDir(tmp_path));
+    dir->tmp_path = std::move(tmp_path);
+    return Status::OK();
+  };
 
   // create snapshot directory
-  s = db->GetCheckpointEnv()->CreateDir(full_private_path);
+  s = create_tmp_dir(&dirs[0]);
+  const std::string& full_private_path = dirs[0].tmp_path;
+
+  const auto& db_paths = db->GetOptions().db_paths;
 
   // copy/hard link live_files
   for (size_t i = 0; s.ok() && i < live_files.size(); ++i) {
@@ -122,19 +162,35 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
     // * if it's kDescriptorFile, limit the size to manifest_file_size
     // * always copy if cross-device link
     bool is_table_file = type == kTableFile || type == kTableSBlockFile;
-    if (is_table_file && same_fs) {
+    // A table file is in the db path its path id resolves to; everything else is in the DB dir.
+    const bool in_db_path = is_table_file && !db_paths.empty();
+    const auto path_id = in_db_path ? EffectivePathId(db_paths, live_file_path_ids[i]) : 0;
+    if (path_id >= dirs.size() || dirs[path_id].path.empty()) {
+      // Not NotSupported: remote bootstrap reads that as a tablet without a RocksDB.
+      s = STATUS_FORMAT(
+          IllegalState,
+          "SST file $0 is on db path $1 ($2), and the checkpoint has no directory for that path",
+          number, path_id, db_paths[path_id].path);
+      break;
+    }
+    const std::string& src_dir = in_db_path ? db_paths[path_id].path : db->GetName();
+    auto& dir = dirs[path_id];
+    s = create_tmp_dir(&dir);
+    if (!s.ok()) {
+      break;
+    }
+    if (is_table_file && dir.same_fs) {
       VLOG(1) << "Hard Linking " << src_fname.c_str();
-      s = db->GetCheckpointEnv()->LinkFile(db->GetName() + src_fname,
-                                 full_private_path + src_fname);
+      s = env->LinkFile(src_dir + src_fname, dir.tmp_path + src_fname);
       if (s.IsNotSupported()) {
-        same_fs = false;
+        dir.same_fs = false;
         s = Status::OK();
       }
     }
-    if (!is_table_file || !same_fs) {
+    if (!is_table_file || !dir.same_fs) {
       VLOG(1) << "Copying " << src_fname.c_str();
-      std::string dest_name = full_private_path + src_fname;
-      s = CopyFile(db->GetCheckpointEnv(), db->GetName() + src_fname, dest_name,
+      std::string dest_name = dir.tmp_path + src_fname;
+      s = CopyFile(env, src_dir + src_fname, dest_name,
                    type == kDescriptorFile ? manifest_file_size : 0, CopyFileSync::kTrue);
     }
   }
@@ -142,12 +198,13 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
 
   // Link WAL files. Copy exact size of last one because it is the only one
   // that has changes after the last flush.
+  bool same_fs = dirs[0].same_fs;
   for (size_t i = 0; s.ok() && i < wal_size; ++i) {
     if ((live_wal_files[i]->Type() == kAliveLogFile) &&
         (live_wal_files[i]->StartSequence() >= sequence_number)) {
       if (i + 1 == wal_size) {
         VLOG(1) << "Copying " << live_wal_files[i]->PathName().c_str();
-        s = CopyFile(db->GetCheckpointEnv(),
+        s = CopyFile(env,
                      db->GetOptions().wal_dir + live_wal_files[i]->PathName(),
                      full_private_path + live_wal_files[i]->PathName(),
                      live_wal_files[i]->SizeFileBytes(), CopyFileSync::kTrue);
@@ -156,7 +213,7 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
       if (same_fs) {
         // we only care about live log files
         VLOG(1) << "Hard Linking " << live_wal_files[i]->PathName().c_str();
-        s = db->GetCheckpointEnv()->LinkFile(
+        s = env->LinkFile(
              db->GetOptions().wal_dir + live_wal_files[i]->PathName(),
              full_private_path + live_wal_files[i]->PathName());
         if (s.IsNotSupported()) {
@@ -166,7 +223,7 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
       }
       if (!same_fs) {
         VLOG(1) << "Copying " << live_wal_files[i]->PathName().c_str();
-        s = CopyFile(db->GetCheckpointEnv(),
+        s = CopyFile(env,
                      db->GetOptions().wal_dir + live_wal_files[i]->PathName(),
                      full_private_path + live_wal_files[i]->PathName(), 0, CopyFileSync::kTrue);
       }
@@ -174,21 +231,33 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
   }
 
   // we copied all the files, enable file deletions
-  RETURN_NOT_OK(db->EnableFileDeletions(false));
-
+  auto enable_status = db->EnableFileDeletions(false);
   if (s.ok()) {
-    if (delete_checkpoint_dir) {
-      const Status s_del = DeleteRecursively(db->GetCheckpointEnv(), checkpoint_dir);
-      VLOG(1) << "Deleted dir " << checkpoint_dir.c_str() << " -- " << s_del.ToString().c_str();
-    }
-
-    // move tmp private backup to real snapshot directory
-    s = db->GetCheckpointEnv()->RenameFile(full_private_path, checkpoint_dir);
+    s = enable_status;
   }
-  if (s.ok()) {
+
+  // Move every tmp private dir to its real directory. The first directory holds the MANIFEST and
+  // is what makes the checkpoint visible, so it goes last.
+  for (size_t i = dirs.size(); s.ok() && i-- > 0;) {
+    auto& dir = dirs[i];
+    if (dir.path.empty()) {
+      continue;
+    }
+    if (i == 0 ? delete_checkpoint_dir : env->FileExists(dir.path).ok()) {
+      const Status s_del = DeleteRecursively(env, dir.path);
+      VLOG(1) << "Deleted dir " << dir.path.c_str() << " -- " << s_del.ToString().c_str();
+    }
+    if (dir.tmp_path.empty()) {
+      continue;
+    }
+    s = env->RenameFile(dir.tmp_path, dir.path);
+    if (!s.ok()) {
+      break;
+    }
+    dir.renamed = true;
     unique_ptr<Directory> checkpoint_directory;
-    RETURN_NOT_OK(db->GetCheckpointEnv()->NewDirectory(checkpoint_dir, &checkpoint_directory));
-    if (checkpoint_directory != nullptr) {
+    s = env->NewDirectory(dir.path, &checkpoint_directory);
+    if (s.ok() && checkpoint_directory != nullptr) {
       s = checkpoint_directory->Fsync();
     }
   }
@@ -197,11 +266,17 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
     // clean all the files we might have created
     RLOG(db->GetOptions().info_log, "Snapshot failed -- %s",
          s.ToString().c_str());
-    // we have to delete the dir and all its children
-    const Status s_del = DeleteRecursively(db->GetCheckpointEnv(), full_private_path);
-    RLOG(
-        db->GetOptions().info_log, "Deleted dir %s -- %s",
-        full_private_path.c_str(), s_del.ToString().c_str());
+    // we have to delete the dirs and all their children
+    for (const auto& dir : dirs) {
+      if (dir.tmp_path.empty()) {
+        continue;
+      }
+      const auto& created_path = dir.renamed ? dir.path : dir.tmp_path;
+      const Status s_del = DeleteRecursively(env, created_path);
+      RLOG(
+          db->GetOptions().info_log, "Deleted dir %s -- %s",
+          created_path.c_str(), s_del.ToString().c_str());
+    }
     return s;
   }
 
