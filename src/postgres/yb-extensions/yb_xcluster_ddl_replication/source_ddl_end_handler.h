@@ -37,7 +37,7 @@ extern bool IsPassThroughDdlCommandSupported(CommandTag command_tag);
  *    the DDL are temp) - This function returns false.
  * 3. The DDL is valid and should be replicated - This function returns true.
  */
-extern bool ProcessSourceEventTriggerDDLCommands(JsonbParseState *state);
+extern bool ProcessSourceEventTriggerDDLCommands(JsonbInState *state);
 
 /*
  * Same as above but for pg_catalog.pg_event_trigger_dropped_objects().
@@ -55,6 +55,6 @@ extern void ClearRewrittenTableOidList();
  * Records the analyzed relation in the ddl_queue entry being built, and returns
  * the ANALYZE statement naming it (or NULL if the relation has gone away).
  */
-extern char *PushAnalyzedRelation(JsonbParseState *state, Oid relid);
+extern char *PushAnalyzedRelation(JsonbInState *state, Oid relid);
 
 #endif

@@ -149,11 +149,14 @@ class CreateKubernetesConfiguration extends Component {
           KUBECONFIG_PROVIDER
         } = resp.data.config;
         const { regionList, name } = resp.data;
-        const fileObj = new File([KUBECONFIG_PULL_SECRET_CONTENT], KUBECONFIG_PULL_SECRET_NAME, {
-          type: 'text/plain',
-          lastModified: new Date().getTime()
-        });
-        setFieldValue('pullSecret', fileObj);
+        // The suggested config has no pull secret when YBA's namespace has none.
+        if (KUBECONFIG_PULL_SECRET_CONTENT) {
+          const fileObj = new File([KUBECONFIG_PULL_SECRET_CONTENT], KUBECONFIG_PULL_SECRET_NAME, {
+            type: 'text/plain',
+            lastModified: new Date().getTime()
+          });
+          setFieldValue('pullSecret', fileObj);
+        }
         setFieldValue('accountName', name);
         setFieldValue('imageRegistry', KUBECONFIG_IMAGE_REGISTRY);
         const provider = _.find(KUBERNETES_PROVIDERS, { code: KUBECONFIG_PROVIDER.toLowerCase() });
