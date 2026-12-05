@@ -848,6 +848,9 @@ TEST_F(XClusterFailoverMasterFailoverTest, MasterLeaderChangeDuringFailover) {
 
   ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
       namespace_id, /*is_read_only=*/false, &consumer_cluster_));
+  ASSERT_OK(WaitForXClusterRoleOnAllTServers(
+      namespace_id, XClusterNamespaceInfoPB_XClusterRole_NOT_AUTOMATIC_MODE, consumer_cluster_,
+      kTimeout));
   ASSERT_OK(WaitForFailoverCleanup());
 
   ASSERT_OK(consumer_conn_->Execute("INSERT INTO test_table_0(key) VALUES (3)"));

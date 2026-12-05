@@ -376,7 +376,7 @@ Status XClusterDDLReplicationSwitchoverTest::Switchover() {
       VERIFY_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
   RETURN_NOT_OK(WaitForXClusterRoleOnAllTServers(
       VERIFY_RESULT(GetNamespaceId(producer_client())),
-      XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_SOURCE, *cluster_B_));
+      XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_SOURCE, *cluster_B_, propagation_timeout_));
   LOG(INFO) << "===== Switchover done";
 
   return Status::OK();
@@ -385,8 +385,7 @@ Status XClusterDDLReplicationSwitchoverTest::Switchover() {
 Status XClusterDDLReplicationTestBase::WaitForXClusterRoleOnAllTServers(
     const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster,
     MonoDelta timeout) {
-  const auto deadline =
-      timeout.Initialized() ? CoarseMonoClock::Now() + timeout : PropagationDeadline();
+  const auto deadline = CoarseMonoClock::Now() + timeout;
   for (auto& tserver : cluster.mini_cluster_->mini_tablet_servers()) {
     RETURN_NOT_OK(Wait(
         [&]() -> Result<bool> {

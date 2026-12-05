@@ -93,10 +93,9 @@ class XClusterDDLReplicationTestBase : public XClusterYsqlTestBase {
 
   // Waits until every TServer of cluster reports role for namespace_id. Leaving read-only mode does
   // not mean the role has changed yet, as the old role may still refuse DMLs and DDLs.
-  // Waits up to timeout, or propagation_timeout_ if timeout is not set.
   Status WaitForXClusterRoleOnAllTServers(
       const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster,
-      MonoDelta timeout = MonoDelta());
+      MonoDelta timeout);
 
   // Swaps producer_cluster_ and consumer_cluster_ if the replication_direction is different.
   // Returns if the direction was changed.
