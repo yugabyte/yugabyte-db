@@ -2353,7 +2353,9 @@ Status PgApiImpl::SetActiveSubTransaction(SubTransactionId id) {
   // SubTransactionMetadata for use in construction of RPCs for already-queued operations, thereby
   // ensuring that previous operations use previous SubTransactionMetadata. If we do not flush here,
   // already queued operations may incorrectly use this newly modified SubTransactionMetadata when
-  // they are eventually sent to DocDB.
+  // they are eventually sent to DocDB. The rows pending in packed inserts are sent to the buffer
+  // first, for the same reason.
+  RETURN_NOT_OK(pg_session_->SendAllPendingRows());
   RETURN_NOT_OK(FlushBufferedOperations(PgFlushDebugContext::ActivateSubTxn(id)));
   pg_txn_manager_->SetActiveSubTransactionId(id);
   return Status::OK();
