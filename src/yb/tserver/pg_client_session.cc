@@ -4210,12 +4210,13 @@ class PgClientSession::Impl {
                         << ", read_time_serial_no: " << read_time_serial_no
                         << ", read_time_serial_no_: " << read_time_serial_no_;
 
-    auto& read_point = *Session(PgClientSessionKind::kPlain)->read_point();
     switch (manipulation) {
       case ReadTimeManipulation::ENSURE_READ_TIME_IS_SET:
-        if (!read_point.GetReadTime() || (read_time_serial_no_ != read_time_serial_no)) {
-          read_point.SetCurrentReadTime();
-          VLOG(1) << "Setting current ht as read point " << read_point.GetReadTime();
+        // The new read time is picked after UpdateReadPointForXClusterConsistentReads, so that on
+        // an xCluster target it is the safe time, not a current time that a safe time which has
+        // stopped advancing never reaches (#37675).
+        if (read_time_serial_no_ != read_time_serial_no) {
+          Session(PgClientSessionKind::kPlain)->ResetReadPoint();
         }
         return;
       case ReadTimeManipulation::NONE:
@@ -4501,6 +4502,14 @@ class PgClientSession::Impl {
     if (!skip_read_time) {
       RETURN_NOT_OK(
           UpdateReadPointForXClusterConsistentReads(options, deadline, session.read_point()));
+
+      if (read_time_options.read_time_manipulation() ==
+              ReadTimeManipulation::ENSURE_READ_TIME_IS_SET &&
+          !session.read_point()->GetReadTime()) {
+        session.read_point()->SetCurrentReadTime();
+        VLOG_WITH_PREFIX(1) << "Setting current ht as read point "
+                            << session.read_point()->GetReadTime();
+      }
 
       if (!options.ddl_mode() && !options.use_legacy_catalog_session() &&
           read_time_options.defer_read_point()) {
