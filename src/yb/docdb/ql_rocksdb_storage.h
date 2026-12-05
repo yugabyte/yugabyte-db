@@ -20,6 +20,8 @@
 #include "yb/docdb/ql_rowwise_iterator_interface.h"
 #include "yb/docdb/ql_storage_interface.h"
 
+#include "yb/rocksdb/rocksdb_fwd.h"
+
 #include "yb/util/status_fwd.h"
 
 namespace yb {
@@ -99,6 +101,18 @@ class QLRocksDBStorage : public YQLStorageIf {
   const std::string& LogPrefix() const {
     return log_prefix_;
   }
+
+  // GetSampleBlocks() by picking positions. A dropped pick isn't replaced. Leaves `state` alone on
+  // error, so the caller can fall back to the walk.
+  Result<SampleBlocksReservoir> GetSampleBlocksByPosition(
+      const rocksdb::ReadOptions& read_options, const KeyBounds& bounds,
+      size_t num_blocks_for_sample, BlocksSamplingState* state) const;
+
+  // GetSampleBlocks() by walking every SST index entry within the bounds.
+  Result<SampleBlocksReservoir> GetSampleBlocksByWalk(
+      const rocksdb::ReadOptions& read_options, DocDbBlocksSamplingMethod blocks_sampling_method,
+      Slice partition_lower_bound_key, Slice partition_upper_bound_key,
+      size_t num_blocks_for_sample, BlocksSamplingState* state) const;
 
   const std::string log_prefix_;
   const DocDB doc_db_;
