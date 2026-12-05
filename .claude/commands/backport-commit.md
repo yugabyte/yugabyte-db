@@ -150,7 +150,7 @@ A PR opened before this convention may have the notes in a `## Merge conflicts` 
 The script copies the original's summary and test plan into every PR body verbatim, and the body becomes the commit message on the release branch. Check the body of every backport PR, conflicted or clean, and correct whatever is wrong for its branch:
 
 - **Summary:** a behavior, flag, tool or test that differs or is absent on the branch. A resolution is the most common cause, but not the only one: the summary may describe `master` state that the branch never had.
-- **Test plan:** it records what was run on `master`. Say what was run on this branch: this command runs lint only on a branch whose conflicts you resolved, and Jenkins runs the tests. Adjust any build command you keep to the flags the branch takes, and drop results nobody checked here, such as "fails without the fix".
+- **Test plan:** it records what was run on `master`. Say what was run on this branch: the script lints every branch it publishes, and Jenkins runs the tests. Adjust any build command you keep to the flags the branch takes, and drop results nobody checked here, such as "fails without the fix".
 
 Each PR body is built from the original commit, so a correction made on one branch does not reach the branches chained from it: check each one. Update a body with the commands in `.agents/docs/pr-metadata-sync.md`.
 
