@@ -1153,10 +1153,10 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     Universe.saveDetails(
         universe.getUniverseUUID(),
         univ -> {
-          TestUtils.getProviderInitializerForTests(
-                  univ.getUniverseDetails().getPrimaryCluster().userIntent, providerUUID)
-              .setProviderUUID(providerUUID)
-              .setProviderType(Common.CloudType.gcp);
+          UniverseDefinitionTaskParams.UserIntent userIntent =
+              univ.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.provider = providerUUID.toString();
+          userIntent.providerType = Common.CloudType.gcp;
         });
     Result providerRes = getProvider(p.getUuid());
     ObjectNode bodyJson = (ObjectNode) Json.parse(contentAsString(providerRes));
