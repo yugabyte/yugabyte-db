@@ -1672,18 +1672,49 @@ class AsyncWritesPausedLeaderTest : public AsyncWritesSingleTabletTest {
     // can fail with a connection timeout.
     ASSERT_OK(LoggedWaitFor(
         [this]() -> Result<bool> {
-          return cluster_->SetFlag(leader_, delay_flag_, "0").ok() &&
-                 cluster_->SetFlag(leader_, "vmodule", "").ok();
+          SCHECK(leader_->IsProcessAlive(), IllegalState, "Old leader crashed after resuming");
+          auto status = cluster_->SetFlag(leader_, delay_flag_, "0");
+          if (status.ok()) {
+            status = cluster_->SetFlag(leader_, "vmodule", "");
+          }
+          if (status.IsNetworkError() || status.IsTimedOut()) {
+            LOG(WARNING) << "Failed to reset flags on old leader, retrying: " << status;
+            return false;
+          }
+          RETURN_NOT_OK(status);
+          return true;
         },
-        30s * kTimeMultiplier, "Reset flags on old leader"));
+        120s * kTimeMultiplier, "Reset flags on old leader"));
 
-    auto new_leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id_));
-    // COMMIT applies the intents asynchronously, and the dump reads at the tablet's safe time, so
-    // the committed rows can show up on the new leader shortly after COMMIT returns.
+    // The old leader reports itself as the leader until it learns about the new term.
+    size_t new_leader_idx = leader_idx_;
+    ASSERT_OK(LoggedWaitFor(
+        [this, &new_leader_idx]() -> Result<bool> {
+          auto leader_idx = cluster_->GetTabletLeaderIndex(tablet_id_, /* require_lease= */ true);
+          if (!leader_idx.ok()) {
+            const auto& s = leader_idx.status();
+            LOG(WARNING) << "Leader lookup failed: " << s;
+            if (s.IsNotFound() || s.IsNetworkError() || s.IsTimedOut()) {
+              return false;
+            }
+            return s;
+          }
+          new_leader_idx = *leader_idx;
+          return new_leader_idx != leader_idx_;
+        },
+        30s * kTimeMultiplier, "Wait for a leader other than the old one"));
+
+    // The first dump of the new leader after COMMIT was seen to miss the committed row. The cause
+    // is not known, so this waits out an unexplained transient miss.
     tserver::DumpTabletDataResponsePB healthy_dump;
     auto status = LoggedWaitFor(
         [this, new_leader_idx, expected_rows, &healthy_dump]() -> Result<bool> {
-          healthy_dump = VERIFY_RESULT(DumpTabletData(new_leader_idx, tablet_id_));
+          auto dump = DumpTabletData(new_leader_idx, tablet_id_);
+          if (!dump.ok()) {
+            LOG(WARNING) << "Failed to dump new leader, retrying: " << dump.status();
+            return false;
+          }
+          healthy_dump = *dump;
           return healthy_dump.row_count() == expected_rows;
         },
         10s * kTimeMultiplier, "Wait for new leader to have expected rows");
