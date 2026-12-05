@@ -49,4 +49,5 @@ var rebootNodeCmd = &cobra.Command{
 
 func init() {
 	rebootNodeCmd.Flags().SortFlags = false
+	addForceFlag(rebootNodeCmd)
 }
