@@ -19,6 +19,7 @@ import io.fabric8.kubernetes.api.model.Secret;
 import io.fabric8.kubernetes.api.model.Service;
 import io.fabric8.kubernetes.api.model.apps.StatefulSet;
 import io.fabric8.kubernetes.api.model.apps.StatefulSetList;
+import io.fabric8.kubernetes.api.model.apps.StatefulSetStatus;
 import io.fabric8.kubernetes.api.model.events.v1.Event;
 import io.fabric8.kubernetes.api.model.storage.StorageClass;
 import io.fabric8.kubernetes.client.Config;
@@ -665,6 +666,38 @@ public class NativeKubernetesManager extends KubernetesManager {
   @Override
   public boolean checkStatefulSetStatus(
       Map<String, String> config, String namespace, String labelSelector, int replicaCount) {
-    throw new UnsupportedOperationException("Not implemented");
+    try (KubernetesClient client = getClient(config)) {
+      List<StatefulSet> statefulSets =
+          client
+              .apps()
+              .statefulSets()
+              .inNamespace(namespace)
+              .withLabelSelector(labelSelector)
+              .list()
+              .getItems();
+      if (statefulSets.size() != 1) {
+        throw new RuntimeException(
+            String.format(
+                "Expected one StatefulSet for label selector %s, found %d",
+                labelSelector, statefulSets.size()));
+      }
+      StatefulSetStatus statefulSetStatus = statefulSets.get(0).getStatus();
+      Map<String, Integer> status = new HashMap<>();
+      status.put("replicas", -1);
+      status.put("readyReplicas", -1);
+      status.put("availableReplicas", -1);
+      if (statefulSetStatus != null) {
+        if (statefulSetStatus.getReplicas() != null) {
+          status.put("replicas", statefulSetStatus.getReplicas());
+        }
+        if (statefulSetStatus.getReadyReplicas() != null) {
+          status.put("readyReplicas", statefulSetStatus.getReadyReplicas());
+        }
+        if (statefulSetStatus.getAvailableReplicas() != null) {
+          status.put("availableReplicas", statefulSetStatus.getAvailableReplicas());
+        }
+      }
+      return isStatefulSetReady(status, replicaCount);
+    }
   }
 }

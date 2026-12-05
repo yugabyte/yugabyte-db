@@ -571,7 +571,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(3))
         .getPodInfos(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedNamespace.capture());
@@ -656,7 +657,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(2))
         .getPodInfos(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedNamespace.capture());
@@ -747,7 +749,8 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
             expectedOverrideFile.capture(),
-            isNull());
+            isNull(),
+            eq(true));
     verify(mockKubernetesManager, times(3))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -980,7 +983,14 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     ArgumentCaptor<String> overrideFile = ArgumentCaptor.forClass(String.class);
     verify(mockKubernetesManager, times(times))
         .helmUpgrade(
-            any(), any(), any(), releaseName.capture(), any(), overrideFile.capture(), isNull());
+            any(),
+            any(),
+            any(),
+            releaseName.capture(),
+            any(),
+            overrideFile.capture(),
+            isNull(),
+            eq(true));
     Map<String, String> result = new HashMap<>();
     for (int i = 0; i < times; i++) {
       result.put(releaseName.getAllValues().get(i), overrideFile.getAllValues().get(i));
@@ -1042,7 +1052,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // The tserver roll applies the new setting; no separate upgrade is added.
     ArgumentCaptor<String> overrideFile = ArgumentCaptor.forClass(String.class);
     verify(mockKubernetesManager, times(3))
-        .helmUpgrade(any(), any(), any(), any(), any(), overrideFile.capture(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), overrideFile.capture(), isNull(), eq(true));
     for (String file : overrideFile.getAllValues()) {
       assertEquals(true, readEnableLoadBalancer(file));
     }
@@ -1708,7 +1718,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // checkpoint). The freeze already captured the delta with rollbackSafe=true.
     doThrow(new RuntimeException("helm boom"))
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
 
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     taskParams.setUniverseUUID(universe.getUniverseUUID());
@@ -1742,7 +1752,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // Scale-back-down rollback: helm succeeds, pods report the restored pre-edit set.
     doNothing()
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     when(mockKubernetesManager.getPodInfos(any(), any(), any()))
         .thenReturn(rollbackPods(tserversBefore));
 
@@ -1778,7 +1788,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
 
     // A scale-down helm upgrade was issued to shrink the StatefulSet back to the pre-edit size.
     verify(mockKubernetesManager, atLeastOnce())
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
 
     List<KubernetesCommandExecutor.Params> helmUpgrades =
         rollbackInfo.getSubTasks().stream()
@@ -1852,7 +1862,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
       // The pod roll is the first helm upgrade, and it runs after MarkRollbackUnsafe.
       doThrow(new RuntimeException("helm boom"))
           .when(mockKubernetesManager)
-          .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+          .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
       TaskInfo firstEdit = waitForTask(submitTserverMemoryEdit(1.0));
       assertEquals(describeFailure(firstEdit), Failure, firstEdit.getTaskState());
     } else {
@@ -2080,12 +2090,12 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(rollbackPods(3));
     doThrow(new RuntimeException("helm boom"))
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     TaskInfo failedEdit =
         waitForTask(commissioner.submit(TaskType.EditKubernetesUniverse, taskParams));
     assertEquals(describeFailure(failedEdit), Failure, failedEdit.getTaskState());
     verify(mockKubernetesManager, atLeastOnce())
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     return failedEdit;
   }
 
@@ -2093,7 +2103,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
   private void rollBackReadReplicaOnlyEdit(TaskInfo failedEdit) throws InterruptedException {
     doNothing()
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     // The rollback waits for the pre-edit pod count of each cluster: the primary's masters and
     // tservers, and the read replica's single tserver (its helm release name ends in "-rr").
     when(mockKubernetesManager.getPodInfos(any(), any(), any()))
@@ -2215,11 +2225,11 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     // Fail the edit when the new zone's pods start, before the MarkRollbackUnsafe checkpoint.
     doThrow(new RuntimeException("helm boom"))
         .when(mockKubernetesManager)
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     TaskInfo failedEdit = submitTask(taskParams, newUserIntent, pi);
     assertEquals(describeFailure(failedEdit), Failure, failedEdit.getTaskState());
     verify(mockKubernetesManager, atLeastOnce())
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
     assertTrue(commissioner.canTaskRollbackDetailed(failedEdit));
@@ -2268,10 +2278,10 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     when(mockKubernetesManager.getStorageClass(any(), any())).thenReturn(mock(StorageClass.class));
     doThrow(new RuntimeException("stop after planning"))
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), eq(true));
     doThrow(new RuntimeException("stop after planning"))
         .when(mockKubernetesManager)
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
   }
 
   private UniverseDefinitionTaskParams.UserIntent currentIntent() {
@@ -3760,7 +3770,7 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
               throw new RuntimeException("stop after planning");
             })
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), eq(true));
     when(mockClient.changeMasterClusterConfig(any()))
         .thenAnswer(
             inv -> {
@@ -4376,10 +4386,10 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
               return null;
             })
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), eq(true));
     doNothing()
         .when(mockKubernetesManager)
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
 
     return submitEdit(currentIntent(), pi, null);
   }
@@ -4477,10 +4487,10 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
             };
     doAnswer(applyOverrides.apply(4))
         .when(mockKubernetesManager)
-        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), eq(true));
     doAnswer(applyOverrides.apply(5))
         .when(mockKubernetesManager)
-        .helmInstall(any(), any(), any(), any(), any(), any(), any());
+        .helmInstall(any(), any(), any(), any(), any(), any(), any(), isNull(), eq(true));
     doAnswer(
             inv -> {
               podsByNamespace.remove(inv.<String>getArgument(2));
