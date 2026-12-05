@@ -251,6 +251,21 @@ Result<VectorLSMFiles> ListVectorLSMFiles(Env* env, const std::string& dir) {
   return result;
 }
 
+namespace {
+
+// Writes update to a new manifest file of the vector LSM in dir, which is not open.
+Status WriteManifestFile(
+    Env* env, const std::string& dir, size_t file_no, const VectorLSMUpdatePB& update) {
+  auto file = VERIFY_RESULT(VectorLSMMetadataOpenFile(env, dir, file_no));
+  RETURN_NOT_OK(VectorLSMMetadataAppendUpdate(*env, *file, update));
+  RETURN_NOT_OK(file->Close());
+  // A caller can rely on the update surviving a crash, e.g. to skip a replay, so the new file
+  // must not be lost with its directory entry.
+  return env->SyncDir(dir);
+}
+
+} // namespace
+
 Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     Env* env, const std::string& dir,
     const std::function<storage::UserFrontiersPtr()>& frontiers_factory,
@@ -290,14 +305,40 @@ Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     return false;
   }
 
-  auto file = VERIFY_RESULT(VectorLSMMetadataOpenFile(env, dir, *next_free_file_no));
-  RETURN_NOT_OK(VectorLSMMetadataAppendUpdate(*env, *file, update));
-  RETURN_NOT_OK(file->Close());
-  // A caller can rely on the update surviving a crash, e.g. to skip a replay, so the new file
-  // must not be lost with its directory entry.
-  RETURN_NOT_OK(env->SyncDir(dir));
+  RETURN_NOT_OK(WriteManifestFile(env, dir, *next_free_file_no, update));
   LOG(INFO) << "Modified frontiers of " << update.add_chunks_size() - 1 << " chunks in " << dir
             << ", manifest file no: " << *next_free_file_no;
+  return true;
+}
+
+Result<bool> VectorLSMRestoreToTime(Env* env, const std::string& dir, HybridTime hybrid_time) {
+  if (!env->DirExists(dir)) {
+    return true;
+  }
+  // Only reads, so a failure leaves the storage as it is.
+  auto metadata = VectorLSMMetadataLoad(env, dir);
+  if (!metadata.ok()) {
+    LOG(WARNING) << "Not restoring vector index storage " << dir << " to " << hybrid_time
+                 << ", failed to load its manifest: " << metadata.status();
+    return false;
+  }
+
+  VectorLSMUpdatePB update;
+  update.set_reset(true);
+  for (auto& chunk : metadata->chunks) {
+    // A chunk without a file has no vectors and no deletions.
+    if (chunk.serial_no()) {
+      // An earlier restore to a lower time rolled back more.
+      const auto existing = chunk.restore_hybrid_time();
+      if (!existing || hybrid_time.ToUint64() < existing) {
+        chunk.set_restore_hybrid_time(hybrid_time.ToUint64());
+      }
+    }
+    *update.add_add_chunks() = std::move(chunk);
+  }
+  RETURN_NOT_OK(WriteManifestFile(env, dir, metadata->next_free_file_no, update));
+  LOG(INFO) << "Restored vector index storage " << dir << " to " << hybrid_time
+            << ", manifest file no: " << metadata->next_free_file_no;
   return true;
 }
 

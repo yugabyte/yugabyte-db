@@ -48,6 +48,11 @@ message VectorLSMChunkPB {
 
   // No vector deleted at or below this time is left in the chunk.
   fixed64 deletions_applied_hybrid_time = 8;
+
+  // 0 when not set. Set by a snapshot or a restore to this hybrid time whose storage is from a
+  // later point, see VectorLSMRestoreToTime: the deletions of the chunk above it are ignored, and
+  // its vectors written above it are dead.
+  fixed64 restore_hybrid_time = 9;
 }
 
 message VectorLSMUpdatePB {

@@ -15,6 +15,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 
 #include <google/protobuf/any.pb.h>
 
@@ -400,6 +401,8 @@ class VectorLSMTestBase : public hnsw::VectorIndexTestBase {
   // Passed by OpenVectorLSM as VectorLSMOptions::normalize_vectors, with the inner product traits
   // as DocDB does for cosine. Without a value, the LSM gets no such traits, like an older binary.
   std::optional<NormalizeVectors> normalize_vectors_;
+  // See VectorLSMOptions::payload_write_time, of the storages opened by OpenVectorLSM.
+  FloatVectorLSM::Options::PayloadWriteTimeExtractor payload_write_time_;
 
   MetricEntityPtr vector_index_metric_entity_ =
       METRIC_ENTITY_table.Instantiate(metric_registry_.get(), "test_table");
@@ -620,6 +623,7 @@ Status VectorLSMTestBase::OpenVectorLSM(
       result->SetHistoryCutoff(history_cutoff);
       return result;
     },
+    .payload_write_time = payload_write_time_,
     .file_extension = "",
     .metric_entity = vector_index_metric_entity_,
     .block_cache_capacity = block_cache_->capacity(),
@@ -1925,6 +1929,113 @@ TEST_F(VectorLSMHnswlibTest, CompactionOutputWithoutVectors) {
   ASSERT_NO_FATALS(CheckDeletions(lsm, first_chunk_deletions));
   auto lookup = lsm.DeletionsLookup();
   ASSERT_EQ(ASSERT_RESULT(lookup.Find(deletions[0].vector_id)), HybridTime::kInvalid);
+}
+
+// A restore to a time marks the chunks of a storage from a later point. Their deletions above that
+// time are ignored, since the rows are back, and their vectors written above it are dead: search
+// skips them and a compaction removes them. A later deletion of a vector whose row is back is
+// found.
+TEST_P(VectorLSMTest, RestoreToTime) {
+  if (!store_vector_payload()) {
+    GTEST_SKIP() << "Only payloads have write times";
+  }
+  constexpr size_t kDimensions = 4;
+  constexpr size_t kNumVectors = 4;
+  const HybridTime kRestoreTime(30);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = false;
+
+  // Written before and after the restore time.
+  const auto before = RandomEntries(kDimensions, kNumVectors, store_vector_payload());
+  const auto after = RandomEntries(kDimensions, kNumVectors, store_vector_payload());
+  const auto before_ids = VectorIds(before);
+  std::unordered_map<std::string, HybridTime> write_times;
+  for (const auto& entry : before) {
+    write_times[entry.payload.AsSlice().ToBuffer()] = HybridTime(10);
+  }
+  for (const auto& entry : after) {
+    write_times[entry.payload.AsSlice().ToBuffer()] = HybridTime(35);
+  }
+  payload_write_time_ = [&write_times](Slice payload) {
+    auto it = write_times.find(payload.ToBuffer());
+    return it != write_times.end() ? it->second : HybridTime::kInvalid;
+  };
+
+  TestFrontiers frontiers(before);
+  const vector_index::VectorLSMDeletionList deletions = {
+    Deletion(before_ids[0], HybridTime(20)),
+    Deletion(before_ids[1], HybridTime(40)),
+  };
+  std::string storage_dir;
+  {
+    FloatVectorLSM lsm;
+    ASSERT_OK(OpenVectorLSM(lsm, kDimensions, kDefaultChunkSize));
+    storage_dir = lsm.StorageDir();
+    ASSERT_OK(lsm.Insert(before, {
+      .frontiers = &frontiers,
+      .min_vector_hybrid_time = HybridTime(10),
+    }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+    ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = deletions }));
+    ASSERT_OK(lsm.Insert(after, {
+      .frontiers = &frontiers,
+      .min_vector_hybrid_time = HybridTime(35),
+    }));
+    ASSERT_OK(WaitForBackgroundInsertsDone(lsm));
+    ASSERT_OK(lsm.Flush(/* wait = */ true));
+  }
+
+  auto* env = Env::Default();
+  ASSERT_TRUE(ASSERT_RESULT(vector_index::VectorLSMRestoreToTime(env, storage_dir, kRestoreTime)));
+  // A restore to a later time keeps the lower one.
+  ASSERT_TRUE(ASSERT_RESULT(vector_index::VectorLSMRestoreToTime(
+      env, storage_dir, HybridTime(50))));
+  for (const auto& chunk : ASSERT_RESULT(LoadAliveManifestChunks(env, storage_dir))) {
+    ASSERT_EQ(chunk.restore_hybrid_time(), chunk.serial_no() ? kRestoreTime.ToUint64() : 0)
+        << chunk.ShortDebugString();
+  }
+
+  FloatVectorLSM lsm;
+  ASSERT_OK(OpenVectorLSM(
+      lsm, kDimensions, kDefaultChunkSize, vector_index::DistanceKind::kL2Squared,
+      /* mem_tracker = */ {}, storage_dir));
+  ASSERT_NO_FATALS(CheckDeletions(lsm, { deletions[0] }));
+  ASSERT_EQ(ASSERT_RESULT(lsm.DeletionsLookup().Find(before_ids[1])), HybridTime::kInvalid);
+
+  auto search_result = ASSERT_RESULT(lsm.Search(after[0].vector, vector_index::SearchOptions {
+    .max_num_results = 2 * kNumVectors,
+    .ef = 2 * kNumVectors,
+  }));
+  std::set<VectorId> found;
+  for (const auto& entry : search_result) {
+    found.insert(entry.vector_id);
+  }
+  ASSERT_EQ(found, std::set<VectorId>(before_ids.begin(), before_ids.end()));
+
+  const vector_index::VectorLSMDeletionList later_deletions = {
+    Deletion(before_ids[1], HybridTime(60)),
+  };
+  ASSERT_OK(lsm.Insert({}, { .frontiers = &frontiers, .deletions = later_deletions }));
+  ASSERT_OK(lsm.Flush(/* wait = */ true));
+  ASSERT_NO_FATALS(CheckDeletions(lsm, { deletions[0], later_deletions[0] }));
+
+  // Below the ignored deletion, which the compaction would keep otherwise.
+  deletions_cutoff_ = HybridTime(35);
+  ASSERT_OK(lsm.Compact(/* wait = */ true));
+  ASSERT_EQ(
+      ASSERT_RESULT(StoredVectorIds(lsm)),
+      std::set<VectorId>(before_ids.begin() + 1, before_ids.end()));
+  ASSERT_NO_FATALS(CheckDeletions(lsm, later_deletions));
+  size_t num_deletions = 0;
+  for (const auto& index : ASSERT_RESULT(lsm.ManifestIndexes())) {
+    num_deletions += index->NumDeletions();
+  }
+  ASSERT_EQ(num_deletions, later_deletions.size());
+  ASSERT_EQ(ASSERT_RESULT(lsm.DeletionsLookup().Find(before_ids[0])), HybridTime::kInvalid);
+  for (const auto& chunk : ASSERT_RESULT(LoadAliveManifestChunks(env, storage_dir))) {
+    ASSERT_EQ(chunk.restore_hybrid_time(), 0) << chunk.ShortDebugString();
+  }
 }
 
 // VectorLSMMetadataModifyChunkFrontiers does the same as ModifyChunkFrontiers for an index that is
