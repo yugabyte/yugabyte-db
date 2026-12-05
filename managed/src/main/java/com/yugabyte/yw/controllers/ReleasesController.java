@@ -1,7 +1,6 @@
 package com.yugabyte.yw.controllers;
 
 import com.google.inject.Inject;
-import com.jayway.jsonpath.JsonPath;
 import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
@@ -38,6 +37,7 @@ import io.swagger.annotations.Authorization;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -47,6 +47,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.EnumUtils;
 import play.mvc.Http;
 import play.mvc.Result;
 
@@ -127,7 +128,10 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Create);
+            request,
+            Audit.TargetType.Release,
+            release.getReleaseUUID().toString(),
+            Audit.ActionType.Create);
     return new YBPCreateSuccess(release.getReleaseUUID()).asResult();
   }
 
@@ -137,8 +141,7 @@ public class ReleasesController extends AuthenticatedController {
         gFlagsValidation.getSensitiveJsonPathsForVersion(release.getVersion());
     release.setSensitiveGflags(sensitiveGflags);
     release.save();
-    RedactingService.SECRET_JSON_PATHS_LOGS.addAll(
-        sensitiveGflags.stream().map(JsonPath::compile).collect(Collectors.toList()));
+    RedactingService.addSensitiveGFlagPathsForLogs(sensitiveGflags);
   }
 
   @ApiOperation(
@@ -271,6 +274,17 @@ public class ReleasesController extends AuthenticatedController {
     Release release = Release.getOrBadRequest(releaseUUID);
     UpdateRelease reqRelease =
         formFactory.getFormDataOrBadRequest(request.body().asJson(), UpdateRelease.class);
+    Release.ReleaseState newState = null;
+    if (reqRelease.state != null) {
+      newState = EnumUtils.getEnumIgnoreCase(Release.ReleaseState.class, reqRelease.state);
+      if (newState == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "invalid state '%s', must be one of %s",
+                reqRelease.state, Arrays.toString(Release.ReleaseState.values())));
+      }
+    }
 
     // Update the release in a transaction
     try (Transaction transaction = DB.beginTransaction()) {
@@ -297,14 +311,9 @@ public class ReleasesController extends AuthenticatedController {
         log.debug("updating release notes to {}", reqRelease.release_notes);
         release.saveReleaseNotes(reqRelease.release_notes);
       }
-      if (reqRelease.state != null
-          && !release.getState().equals(Release.ReleaseState.valueOf(reqRelease.state))) {
-        if (!release.getUniverses().isEmpty()) {
-          throw new PlatformServiceException(
-              BAD_REQUEST, "cannot change state of in-use release " + releaseUUID);
-        }
-        log.info("updating release state to {}", reqRelease.state);
-        release.saveState(Release.ReleaseState.valueOf(reqRelease.state));
+      if (newState != null && !release.getState().equals(newState)) {
+        log.info("updating release state to {}", newState);
+        release.updateState(newState);
       }
 
       // Now, check if any artifacts have changed, and update them as needed
@@ -388,7 +397,7 @@ public class ReleasesController extends AuthenticatedController {
     }
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, reqRelease.toString(), Audit.ActionType.Update);
+            request, Audit.TargetType.Release, releaseUUID.toString(), Audit.ActionType.Update);
     return YBPSuccess.empty();
   }
 

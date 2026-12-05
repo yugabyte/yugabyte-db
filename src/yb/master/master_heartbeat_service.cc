@@ -74,6 +74,12 @@ DEFINE_RUNTIME_AUTO_bool(use_tablet_report_pending_config_op_id, kLocalVolatile,
     "When true, allows master to rely on pending_config_op_id received within TServer->Master "
     "heartbeats.");
 
+DEFINE_RUNTIME_AUTO_bool(use_tablet_report_pending_config_op_index, kLocalVolatile, false, true,
+    "When true, master treats pending_config_op_id received within TServer->Master heartbeats as "
+    "no longer pending if its index is not higher than the committed config op index known to "
+    "the master. Requires TServers to report the larger of their own pending config op id and "
+    "the one received with the remote bootstrap request.");
+
 DEFINE_test_flag(bool, skip_processing_tablet_metadata, false,
                  "Whether to skip processing tablet metadata for TSHeartbeat.");
 
@@ -536,6 +542,12 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       resp->set_needs_full_tablet_report(true);
     }
 
+    // The tserver marks this replication status as sent once we reply, so always process it.
+    for (const auto& consumer_replication_state : req->xcluster_consumer_replication_status()) {
+      catalog_manager_->GetXClusterManager()->StoreConsumerReplicationStatus(
+          consumer_replication_state);
+    }
+
     if (!req->has_tablet_report() || req->tablet_report().is_incremental()) {
       // Only process metadata if we have plenty of time to process the work (> 50% of
       // timeout).
@@ -556,11 +568,6 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
         }
       }
 
-      for (const auto& consumer_replication_state : req->xcluster_consumer_replication_status()) {
-        catalog_manager_->GetXClusterManager()->StoreConsumerReplicationStatus(
-            consumer_replication_state);
-      }
-
       // Only process the full compaction statuses if we have plenty of time to process the work (>
       // 50% of timeout).
       safe_time_left = CoarseMonoClock::Now() + (FLAGS_heartbeat_rpc_timeout_ms * 1ms / 2);
@@ -579,33 +586,36 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       *resp->add_tservers() = desc->GetTSInformationPB();
     }
 
-    auto cluster_config = server_->catalog_manager()->GetClusterConfig();
-    if (cluster_config) {
-      if (!FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
-        resp->set_deprecated_oid_cache_invalidations_count(
-            cluster_config->oid_cache_invalidations_count());
+    if (!FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
+      auto invalidations_count = catalog_manager_->GetOidCacheInvalidationsCount();
+      if (invalidations_count) {
+        resp->set_deprecated_oid_cache_invalidations_count(*invalidations_count);
+      } else {
+        LOG(WARNING) << "Could not get OID cache invalidations count for heartbeat response: "
+                     << invalidations_count.status().ToUserMessage();
       }
+    }
 
-      uint32_t leader_drain_version = ts_desc->pending_leader_drain_notification();
-      if (leader_drain_version && FLAGS_send_leader_blacklisted_tservers_on_heartbeat) {
-        auto leader_blacklist = ToBlacklistSet(
-            GetBlacklist(*cluster_config, /*blacklist_leader=*/ true));
+    uint32_t leader_drain_version = ts_desc->pending_leader_drain_notification();
+    if (leader_drain_version && FLAGS_send_leader_blacklisted_tservers_on_heartbeat) {
+      auto leader_blacklist = catalog_manager_->BlacklistSetFromPB(/*leader_blacklist=*/true);
+      if (leader_blacklist) {
         auto leaders_drained = !std::any_of(descs.begin(), descs.end(), [&](const auto& desc) {
-          return IsBlacklisted(desc->GetRegistration(), leader_blacklist) &&
+          return IsBlacklisted(desc->GetRegistration(), *leader_blacklist) &&
                  desc->leader_count() != 0;
         });
         if (leaders_drained) {
           for (const auto& desc : descs) {
-            if (IsBlacklisted(desc->GetRegistration(), leader_blacklist)) {
+            if (IsBlacklisted(desc->GetRegistration(), *leader_blacklist)) {
               resp->add_leader_blacklisted_tservers_with_no_leaders(desc->permanent_uuid());
             }
           }
           ts_desc->exchg_pending_leader_drain_notification(leader_drain_version, 0);
         }
+      } else {
+        LOG(WARNING) << "Could not get leader blacklist for heartbeat response: "
+                     << leader_blacklist.status().ToUserMessage();
       }
-    } else {
-      LOG(WARNING) << "Could not get cluster config for heartbeat response: "
-                   << cluster_config.status().ToUserMessage();
     }
 
     uint64_t transaction_tables_version = catalog_manager_->GetTransactionTablesVersion();
@@ -861,8 +871,6 @@ Result<std::optional<OpId>> GetPendingConfigOpId(const ReportedTabletPB& report)
 bool ShouldDeleteNonMember(
     const ReportedTabletPB& report,
     const ConsensusStatePB& prev_cstate,
-    int64_t prev_opid_index,
-    int64_t report_opid_index,
     const TSDescriptorPtr& ts_desc) {
   if (!FLAGS_master_tombstone_evicted_tablet_replicas ||
     report.tablet_data_state() == TABLET_DATA_TOMBSTONED ||
@@ -870,9 +878,13 @@ bool ShouldDeleteNonMember(
     return false;
   }
 
+  const int64_t last_known_committed_config_opid_index =
+      prev_cstate.config().committed_op_index();
+  const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
+
   if (!FLAGS_use_tablet_report_pending_config_op_id) {
     // For backward compatibility.
-    return report_opid_index < prev_opid_index;
+    return report_opid_index < last_known_committed_config_opid_index;
   }
 
   const auto pending_config_op_id_result = GetPendingConfigOpId(report);
@@ -882,14 +894,18 @@ bool ShouldDeleteNonMember(
         << " report from " << ts_desc->permanent_uuid() << ": "
         << pending_config_op_id_result.status();
     // Fallback to pre-pending_config_op_id logic.
-    return report_opid_index < prev_opid_index;
+    return report_opid_index < last_known_committed_config_opid_index;
   }
 
   const auto pending_config_op_id = pending_config_op_id_result.get();
+  // An op with an index not higher than a committed op index can't be pending.
   const auto reported_config_may_still_be_pending =
       pending_config_op_id.has_value() &&
-      pending_config_op_id->term >= prev_cstate.current_term();
-  return report_opid_index <= prev_opid_index && !reported_config_may_still_be_pending;
+      pending_config_op_id->term >= prev_cstate.current_term() &&
+      (!FLAGS_use_tablet_report_pending_config_op_index ||
+       pending_config_op_id->index > last_known_committed_config_opid_index);
+  return report_opid_index <= last_known_committed_config_opid_index &&
+         !reported_config_may_still_be_pending;
 }
 
 Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
@@ -989,17 +1005,20 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     // Tombstone a replica that is no longer part of the Raft config and should be deleted as
     // decided by ShouldDeleteNonMember.
     const ConsensusStatePB& prev_cstate = tablet_lock->pb.committed_consensus_state();
-    const int64_t prev_opid_index = prev_cstate.config().committed_op_index();
-    const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
-    if (ShouldDeleteNonMember(report, prev_cstate, prev_opid_index, report_opid_index, ts_desc) &&
+    if (ShouldDeleteNonMember(report, prev_cstate, ts_desc) &&
         !IsRaftConfigMember(ts_desc->permanent_uuid(), prev_cstate.config())) {
+      const int64_t last_known_committed_config_opid_index =
+          prev_cstate.config().committed_op_index();
+      const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
       const string delete_msg = (report_opid_index == consensus::kInvalidOpIdIndex) ?
           "Replica has no consensus available" :
           Format("Replica with old config index $0", report_opid_index);
       rpcs->push_back(catalog_manager_->MakeDeleteReplicaTask(
           ts_desc->permanent_uuid(), table, tablet_id, TABLET_DATA_TOMBSTONED,
-          prev_opid_index, epoch,
-          Format("$0 (current committed config index is $1)", delete_msg, prev_opid_index)));
+          last_known_committed_config_opid_index, epoch,
+          Format(
+              "$0 (current committed config index is $1)", delete_msg,
+              last_known_committed_config_opid_index)));
       continue;
     }
 
@@ -1448,15 +1467,24 @@ void MasterHeartbeatServiceImpl::UpdateTabletReplicasAfterConfigChange(
     const auto& ts_desc = *ts_desc_result;
 
     const TabletReplica* existing_replica = FindOrNull(*prev_rl, ts_desc->permanent_uuid());
+    const bool is_sender = sender_uuid == ts_desc->permanent_uuid();
     // The RaftGroupStatePB in the report is only applicable to the replica that is owned by the
     // sender. Initialize the other replicas with an unknown state.
     const RaftGroupStatePB replica_state =
-        (sender_uuid == ts_desc->permanent_uuid()) ? report.state() : RaftGroupStatePB::UNKNOWN;
+        is_sender ? report.state() : RaftGroupStatePB::UNKNOWN;
 
     auto replica = CreateNewReplicaForLocalMemory(ts_desc, &consensus_state, report, replica_state);
     if (existing_replica) {
       replica.UpdateDriveInfo(existing_replica->drive_info);
       replica.UpdateLeaderLeaseInfo(existing_replica->leader_lease_info);
+    }
+    if (!is_sender) {
+      // Like the state, the report's should_disable_lb_move and tier fields describe the sender's
+      // replica only. The other replicas keep what they last reported for themselves, nothing
+      // until then.
+      replica.should_disable_lb_move =
+          existing_replica && existing_replica->should_disable_lb_move;
+      replica.UpdateStorageTierInfo(existing_replica);
     }
     auto result = replica_locations.get()->insert({ts_desc->id(), replica});
     LOG_IF(FATAL, !result.second) << "duplicate uuid: " << ts_desc->id();
@@ -1496,6 +1524,15 @@ TabletReplica MasterHeartbeatServiceImpl::CreateNewReplicaForLocalMemory(
   }
   if (report.has_fs_data_dir()) {
     replica.fs_data_dir = report.fs_data_dir();
+  }
+  if (report.has_current_storage_tier()) {
+    replica.current_storage_tier = report.current_storage_tier();
+  }
+  if (report.has_target_storage_tier()) {
+    replica.target_storage_tier = report.target_storage_tier();
+  }
+  if (report.has_tier_migration_state()) {
+    replica.tier_migration_state = report.tier_migration_state();
   }
   replica.state = state;
   replica.ts_desc = ts_desc;
@@ -1641,15 +1678,13 @@ Status MasterHeartbeatServiceImpl::ValidateTServerUniverseOrRespond(
     const TSHeartbeatRequestPB& req, TSHeartbeatResponsePB* resp, rpc::RpcContext* rpc) {
   // At the time of this check, we need to know that we're the master leader to access the
   // cluster config.
-  auto cluster_config_result = catalog_manager_->GetClusterConfig();
-  if (!cluster_config_result.ok()) {
-    auto& s = cluster_config_result.status();
-    LOG(WARNING) << "Unable to get cluster configuration: " << s.ToString();
+  auto cluster_config_uuids = catalog_manager_->GetClusterConfigUuids();
+  if (!cluster_config_uuids.ok()) {
+    auto& s = cluster_config_uuids.status();
+    LOG(WARNING) << "Unable to get cluster configuration UUIDs: " << s.ToString();
     rpc->RespondFailure(s);
     return s;
   }
-  const auto& cluster_config = *cluster_config_result;
-
   auto tserver_universe_uuid_res = UniverseUuid::FromString(req.universe_uuid());
   if (!tserver_universe_uuid_res) {
     LOG(WARNING) << "Could not decode request universe_uuid: "
@@ -1663,7 +1698,7 @@ Status MasterHeartbeatServiceImpl::ValidateTServerUniverseOrRespond(
   std::string test_master_universe_uuid;
   CHECK(google::GetCommandLineOption("TEST_master_universe_uuid", &test_master_universe_uuid));
   auto master_universe_uuid_res = UniverseUuid::FromString(
-      test_master_universe_uuid.empty() ? cluster_config.universe_uuid()
+      test_master_universe_uuid.empty() ? cluster_config_uuids->universe_uuid
                                         : test_master_universe_uuid);
   if (!master_universe_uuid_res) {
     LOG(WARNING) << "Could not decode cluster config universe_uuid: "
@@ -1698,7 +1733,7 @@ Status MasterHeartbeatServiceImpl::ValidateTServerUniverseOrRespond(
     return s;
   }
   if (req.has_registration()) {
-    resp->set_cluster_uuid(cluster_config.cluster_uuid());
+    resp->set_cluster_uuid(cluster_config_uuids->cluster_uuid);
   }
 
   return Status::OK();

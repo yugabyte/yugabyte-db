@@ -74,7 +74,7 @@ CREATE VIEW test_tablesample_v2 AS
 --------+---------+-----------+----------+---------+---------+-------------
  id     | integer |           |          |         | plain   | 
 View definition:
- SELECT test_tablesample.id
+ SELECT id
    FROM test_tablesample TABLESAMPLE system ((10 * 2)) REPEATABLE (2);
 
 \d+ test_tablesample_v2
@@ -83,7 +83,7 @@ View definition:
 --------+---------+-----------+----------+---------+---------+-------------
  id     | integer |           |          |         | plain   | 
 View definition:
- SELECT test_tablesample.id
+ SELECT id
    FROM test_tablesample TABLESAMPLE system (99);
 
 -- check a sampled query doesn't affect cursor in progress
@@ -274,6 +274,38 @@ select pct, count(unique1) from
   (values (0),(100)) v(pct),
   lateral (select * from tenk1 tablesample system (pct)) ss
   group by pct;
+ pct | count 
+-----+-------
+ 100 | 10000
+(1 row)
+
+-- check that a join alias Var in a pulled-up LATERAL subquery's TABLESAMPLE
+-- clause gets flattened
+explain (costs off)
+select pct, count(unique1) from
+  ((values (0)) v(pct) full join (values (100)) w(pct) using (pct)),
+  lateral (select * from tenk1 tablesample bernoulli (pct)) ss
+  group by pct order by pct;
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ GroupAggregate
+   Group Key: (COALESCE((0), (100)))
+   ->  Sort
+         Sort Key: (COALESCE((0), (100)))
+         ->  Nested Loop
+               ->  Hash Full Join
+                     Hash Cond: ((0) = (100))
+                     ->  Result
+                     ->  Hash
+                           ->  Result
+               ->  Sample Scan on tenk1
+                     Sampling: bernoulli (COALESCE((0), (100)))
+(12 rows)
+
+select pct, count(unique1) from
+  ((values (0)) v(pct) full join (values (100)) w(pct) using (pct)),
+  lateral (select * from tenk1 tablesample bernoulli (pct)) ss
+  group by pct order by pct;
  pct | count 
 -----+-------
  100 | 10000

@@ -2414,10 +2414,21 @@ Result<std::string> Version::FindTargetKey(
                         << " cross: " << candidate_cross << " window: [" << low_cross << ", "
                         << high_cross << "] target: " << target_size;
 
-      // Only a Cross strictly inside the window subdivides it. Anything else means this file is
-      // spent: the window would not move, so the next call returns the same key. Breaking here
-      // carries termination for the inner loop, not just accuracy -- keep it in any refactor.
-      if (candidate_cross <= low_cross || candidate_cross >= high_cross) {
+      // Ends the inner loop: every pass below moves low_buf up or high_buf down, strictly. A
+      // candidate at or below low_buf breaks that contract; stop asking this file rather than fail
+      // the split, keeping the bounds found so far (neither has been touched by this candidate).
+      if (icmp.Compare(*candidate, low_buf) <= 0) {
+        LOG_WITH_FUNC(DFATAL)
+            << "GetMiddleKeyWithinBounds must return a key above its lower bound, candidate: "
+            << Slice(*candidate).ToDebugHexString() << " cross: " << candidate_cross
+            << " low: " << Slice(low_buf).ToDebugHexString() << " cross: " << low_cross
+            << " high: " << Slice(high_buf).ToDebugHexString() << " cross: " << high_cross;
+        break;
+      }
+
+      // No low-side check: low_buf may be a truncated key that shares low_cross with real keys
+      // above it. Only high_buf itself measures high_cross, and moving onto it changes nothing.
+      if (candidate_cross >= high_cross) {
         break;
       }
 
@@ -2439,10 +2450,10 @@ Result<std::string> Version::FindTargetKey(
   const uint64_t chosen_dist = prefer_low ? low_dist : high_dist;
 
   // Refuse a cut too far off target to be worth making. This is also what rules out the bounds the
-  // search never improved on: an unmoved high_buf is the scan-derived maximum key, an unmoved
-  // low_buf is the caller's own lower bound, and both sit a whole child's share or more from the
-  // target -- so a ratio below 1.0 rejects them on arithmetic alone, with no need to track where
-  // either bound came from.
+  // search never improved on: an unmoved high_buf is the scan-derived maximum key, a low_buf that
+  // never changed its Cross is the caller's own lower bound or the first key above it, and both
+  // sit a whole child's share or more from the target -- so a ratio below 1.0 rejects them on
+  // arithmetic alone, with no need to track where either bound came from.
   if (chosen_dist > max_deviation) {
     return STATUS_FORMAT(
         Incomplete,
@@ -2596,6 +2607,7 @@ Status VersionSet::LogAndApply(ColumnFamilyData* column_family_data,
   // queue our request
   ManifestWriter w(mu, column_family_data, edit);
   manifest_writers_.push_back(&w);
+  DEBUG_ONLY_TEST_SYNC_POINT("VersionSet::LogAndApply:Queued");
   while (!w.done && &w != manifest_writers_.front()) {
     w.cv.Wait();
   }
@@ -2826,8 +2838,19 @@ Status VersionSet::LogAndApply(ColumnFamilyData* column_family_data,
     prev_log_number_ = edit->prev_log_number_.value_or(0);
     if (flushed_frontier_override) {
       flushed_frontier_ = flushed_frontier_override;
-    } else if (edit->flushed_frontier_) {
-      UpdateFlushedFrontier(edit->flushed_frontier_, edit->frontier_modification_mode_);
+    } else {
+      if (edit->flushed_frontier_) {
+        UpdateFlushedFrontier(edit->flushed_frontier_, edit->frontier_modification_mode_);
+      }
+      // The other edits of the group were written to the MANIFEST as well, and recovery merges the
+      // flushed frontier of every edit, so do the same here. Without the non-decreasing check:
+      // LogAndApplyHelper merged the previous flushed frontier into each edit, so the frontier of
+      // one edit can be below the one of an earlier edit of the same group.
+      for (auto* batch_edit : batch_edits) {
+        if (batch_edit != edit && batch_edit->flushed_frontier_) {
+          UpdateFlushedFrontierNoSanityChecking(batch_edit->flushed_frontier_);
+        }
+      }
     }
   } else {
     RLOG(InfoLogLevel::ERROR_LEVEL, db_options_->info_log,

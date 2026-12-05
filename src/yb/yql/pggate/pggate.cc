@@ -103,11 +103,14 @@ DECLARE_int32(backfill_index_client_rpc_timeout_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_margin_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms);
 DECLARE_bool(use_node_hostname_for_local_tserver);
+DECLARE_int32(ysql_ddl_rpc_timeout_sec);
 
+// TODO(#20713): Turn into an AutoFlag before enabling it by default. Packed rows go to the tablet
+// leaders, and in a cluster being upgraded an old leader may not accept the format a new pggate
+// packs, e.g. packed row V2 when it writes the row column by column.
 DEFINE_RUNTIME_PREVIEW_bool(ysql_pack_inserted_value, false,
      "Enabled packing inserted columns into a single packed value in postgres layer.");
 
-DECLARE_bool(enable_object_locking_for_table_locks);
 
 namespace yb::pggate {
 namespace {
@@ -182,7 +185,8 @@ Result<std::unique_ptr<PgStatement>> MakeSelectStatement(
     const YbcPgTableLocalityInfo& locality_info,
     const YbcPgSkipIntentsOptimizationInfo& skip_intents_info) {
   if (params && params->index_only_scan) {
-    return PgSelectIndex::Make(pg_session, index_id, locality_info, skip_intents_info);
+    return PgSelectIndex::Make(
+        pg_session, index_id, locality_info, IndexSkipIntentsInfo(skip_intents_info));
   }
   return PgSelect::Make(
       pg_session, table_id, locality_info, skip_intents_info, MakeIndexQueryInfo(index_id, params));
@@ -506,11 +510,6 @@ Result<bool> RetrieveYbctidsImpl(
       });
 }
 
-[[nodiscard]] bool ShouldEnableTableLocks() {
-  return FLAGS_enable_object_locking_for_table_locks && !YBCIsInitDbModeEnvVarSet() &&
-         !YBCIsBinaryUpgrade();
-}
-
 tserver::TServerSharedData& GetTServerSharedData() {
   PgBackendSetupSharedMemory();
   // This is an RCU object, but there are no concurrent updates on PG side, only on tserver, so
@@ -783,8 +782,10 @@ PgApiImpl::PgApiImpl(
       // For parallel query, multiple PgTxnManager(s) make parallel requests to pg_client_session
       // projecting as a single ysql backend. When object locking is enabled, only the leader worker
       // should acquire object locks and issue finish transaction rpcs to ensure correctness.
-      enable_table_locking_(ShouldEnableTableLocks() && !is_parallel_worker_),
-      pg_txn_manager_(new PgTxnManager(&pg_client_, pg_callbacks_, enable_table_locking_,
+      pg_txn_manager_(new PgTxnManager(
+          &pg_client_, pg_callbacks_,
+          /* backend_should_take_object_locks= */
+          !YBCIsInitDbModeEnvVarSet() && !YBCIsBinaryUpgrade() && !is_parallel_worker_,
           pg_shared_data_->next_read_time_serial_no)),
       pg_session_(PgSession::Make(
           pg_client_, pg_txn_manager_, pg_callbacks_, session_stats, is_binary_upgrade,
@@ -914,7 +915,7 @@ Status PgApiImpl::InsertSequenceTuple(
     int64_t last_val, bool is_called) {
   return pg_client_.InsertSequenceTuple(
       db_oid, seq_oid, ysql_catalog_version,
-      pg_txn_manager_->IsTableLockingEnabledForCurrentTxn(), last_val, is_called);
+      pg_txn_manager_->UsingObjectLocksGloballyForCurrentTxn(), last_val, is_called);
 }
 
 Status PgApiImpl::UpdateSequenceTupleConditionally(
@@ -923,7 +924,7 @@ Status PgApiImpl::UpdateSequenceTupleConditionally(
     bool *skipped) {
   *skipped = VERIFY_RESULT(pg_client_.UpdateSequenceTuple(
       db_oid, seq_oid, ysql_catalog_version,
-      pg_txn_manager_->IsTableLockingEnabledForCurrentTxn(), last_val, is_called,
+      pg_txn_manager_->UsingObjectLocksGloballyForCurrentTxn(), last_val, is_called,
       expected_last_val, expected_is_called));
   return Status::OK();
 }
@@ -933,7 +934,7 @@ Status PgApiImpl::UpdateSequenceTuple(
     int64_t last_val, bool is_called, bool* skipped) {
   auto result = VERIFY_RESULT(pg_client_.UpdateSequenceTuple(
       db_oid, seq_oid, ysql_catalog_version,
-      pg_txn_manager_->IsTableLockingEnabledForCurrentTxn(), last_val,
+      pg_txn_manager_->UsingObjectLocksGloballyForCurrentTxn(), last_val,
       is_called, std::nullopt, std::nullopt));
   if (skipped) {
     *skipped = result;
@@ -947,7 +948,7 @@ Status PgApiImpl::FetchSequenceTuple(
     int64_t *first_value, int64_t *last_value) {
   auto res = VERIFY_RESULT(pg_client_.FetchSequenceTuple(
       db_oid, seq_oid, ysql_catalog_version,
-      pg_txn_manager_->IsTableLockingEnabledForCurrentTxn(), fetch_count, inc_by,
+      pg_txn_manager_->UsingObjectLocksGloballyForCurrentTxn(), fetch_count, inc_by,
       min_value, max_value, cycle));
   *first_value = res.first;
   *last_value = res.second;
@@ -962,7 +963,7 @@ Status PgApiImpl::ReadSequenceTuple(
   const auto actual_yb_read_time = yb_read_time ? std::optional(yb_read_time) : std::nullopt;
   const auto res = VERIFY_RESULT(pg_client_.ReadSequenceTuple(
       db_oid, seq_oid, actual_ysql_catalog_version,
-      pg_txn_manager_->IsTableLockingEnabledForCurrentTxn(), actual_yb_read_time));
+      pg_txn_manager_->UsingObjectLocksGloballyForCurrentTxn(), actual_yb_read_time));
   if (last_val) {
     *last_val = res.first;
   }
@@ -1460,6 +1461,20 @@ Status PgApiImpl::BackfillIndex(const PgObjectId& table_id, bool use_regular_tra
       &req, CoarseMonoClock::Now() + FLAGS_backfill_index_client_rpc_timeout_ms * 1ms);
 }
 
+Status PgApiImpl::StartTableBackfill(
+    const PgObjectId& source_table_id, uint32_t target_table_oid,
+    uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id) {
+  tserver::PgStartTableBackfillRequestPB req;
+  source_table_id.ToPB(req.mutable_source_table_id());
+  req.set_target_table_oid(target_table_oid);
+  req.set_transform_fn_oid(transform_fn_oid);
+  req.set_backfill_timestamp(backfill_timestamp);
+  req.set_pg_job_id(pg_job_id);
+  // Unlike BackfillIndex, this RPC only starts the job and does not wait for the copy, so a DDL
+  // deadline is enough.
+  return pg_client_.StartTableBackfill(&req, DdlDeadline());
+}
+
 Status PgApiImpl::WaitVectorIndexReady(const PgObjectId& table_id) {
   while (!VERIFY_RESULT(pg_client_.PollVectorIndexReady(table_id))) {}
   return Status::OK();
@@ -1471,8 +1486,17 @@ Status PgApiImpl::WaitVectorIndexReady(const PgObjectId& table_id) {
 
 Status PgApiImpl::DmlAppendTarget(
     PgStatement* handle, PgExpr* target, bool is_for_secondary_index) {
-  return VERIFY_RESULT_REF(
-      GetStatementAs<PgDml>(handle)).AppendTarget(target, is_for_secondary_index);
+  SCHECK(target->is_colref(), InvalidArgument, "target must be a column reference");
+  return VERIFY_RESULT_REF(GetStatementAs<PgDml>(handle))
+      .AppendTarget(target, is_for_secondary_index);
+}
+
+Status PgApiImpl::DmlAppendAggregateTarget(PgStatement* handle, PgExpr* target, int index) {
+  SCHECK(target->is_aggregate(), InvalidArgument, "target must be an aggregate");
+  SCHECK_GE(index, 0, InvalidArgument, "aggregate tuple index must be non-negative");
+  down_cast<PgAggregateOperator*>(target)->set_index(index);
+  return VERIFY_RESULT_REF(GetStatementAs<PgDml>(handle))
+      .AppendTarget(target, false /* is_for_secondary_index */);
 }
 
 Status PgApiImpl::DmlAppendQual(
@@ -1846,7 +1870,7 @@ Status PgApiImpl::FetchRequestedYbctids(
   return select.Exec(exec_params);
 }
 
-Status PgApiImpl::BindYbctids(PgStatement* handle, int n, uintptr_t* ybctids) {
+Status PgApiImpl::BindYbctids(PgStatement* handle, int n, uint64_t* ybctids) {
   const auto sz = yb::make_unsigned(n);
   const auto ybctids_span = std::span{ybctids, sz};
   VERIFY_RESULT_REF(GetStatementAs<PgSelect>(handle)).SetRequestedYbctids(
@@ -2209,13 +2233,11 @@ Status PgApiImpl::BeginTransaction(int64_t start_time, uint64_t origination_time
 }
 
 Status PgApiImpl::RecreateTransaction() {
-  ClearSessionState();
-  return pg_txn_manager_->RecreateTransaction();
+  return pg_txn_manager_->RecreateTransaction(ClearSessionState());
 }
 
 Status PgApiImpl::RestartTransaction() {
-  ClearSessionState();
-  return pg_txn_manager_->RestartTransaction();
+  return pg_txn_manager_->RestartTransaction(ClearSessionState());
 }
 
 Status PgApiImpl::ResetTransactionReadPoint(bool is_catalog_snapshot) {
@@ -2227,11 +2249,15 @@ Status PgApiImpl::EnsureReadPoint() {
 }
 
 Status PgApiImpl::RestartReadPoint() {
-  return pg_txn_manager_->RestartReadPoint();
+  return pg_txn_manager_->RestartReadPoint(ClearSessionState());
 }
 
-bool PgApiImpl::IsRestartReadPointRequested() {
-  return pg_txn_manager_->IsRestartReadPointRequested();
+void PgApiImpl::ResetRetryReadLimitCaps() {
+  pg_txn_manager_->ResetRetryReadLimitCaps();
+}
+
+bool PgApiImpl::IsReadRestartRetryInProgress() const {
+  return pg_txn_manager_->IsReadRestartRetryInProgress();
 }
 
 Status PgApiImpl::CommitPlainTransaction(const std::optional<PgDdlCommitInfo>& ddl_commit_info) {
@@ -2289,6 +2315,11 @@ Status PgApiImpl::SetReadOnlyStmt(bool read_only_stmt) {
 }
 
 Status PgApiImpl::SetDdlStateInPlainTransaction() {
+  // Collect the outcome of the writes still buffered or in flight first. A trigger that registers
+  // a catalog change, such as the hint table's, runs before its statement's write is flushed. A
+  // conflict of that write must surface before the transaction has DDL state, while the query layer
+  // can still retry the statement (#39047).
+  RETURN_NOT_OK(FlushBufferedOperations(PgFlushDebugContext::EnterDdlTxnMode()));
   pg_session_->ResetHasCatalogWriteOperationsInDdlMode();
   return pg_txn_manager_->SetDdlStateInPlainTransaction();
 }
@@ -2386,8 +2417,12 @@ bool PgApiImpl::IsDdlModeWithRegularTransactionBlock() const {
   return pg_txn_manager_->IsDdlModeWithRegularTransactionBlock();
 }
 
-bool PgApiImpl::IsTableLockingEnabledForCurrentTxn() const {
-  return pg_txn_manager_->IsTableLockingEnabledForCurrentTxn();
+bool PgApiImpl::UsingObjectLocksLocally() const {
+  return pg_txn_manager_->UsingObjectLocksLocally();
+}
+
+bool PgApiImpl::UsingObjectLocksGloballyForCurrentTxn() const {
+  return pg_txn_manager_->UsingObjectLocksGloballyForCurrentTxn();
 }
 
 Result<bool> PgApiImpl::CurrentTransactionUsesFastPath() const {
@@ -2667,6 +2702,25 @@ Result<cdc::InitVirtualWALForCDCResponsePB> PgApiImpl::InitVirtualWALForCDC(
 Result<cdc::GetLagMetricsResponsePB> PgApiImpl::GetLagMetrics(
     const std::string& stream_id, int64_t* lag_metric) {
   return pg_client_.GetLagMetrics(stream_id, lag_metric);
+}
+
+Status PgApiImpl::AlterPublicationAddTables(
+    PgOid database_oid, const std::string& publication_name,
+    const std::vector<PgObjectId>& tables_to_add) {
+  SCHECK(pg_txn_manager_->IsDdlMode(), IllegalState,
+         "Publication bound CDCSDK streams are being updated outside of DDL mode");
+  tserver::PgAlterPublicationAddTablesRequestPB req;
+  req.set_database_oid(database_oid);
+  req.set_publication_name(publication_name);
+  for (const auto& table_id : tables_to_add) {
+    *req.add_added_table_ids() = table_id.GetYbTableId();
+  }
+  req.set_use_regular_transaction_block(pg_txn_manager_->IsDdlModeWithRegularTransactionBlock());
+  RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
+  // Before sending: if this call times out, the abort still has to reach the master.
+  pg_txn_manager_->SetDdlHasSyscatalogChanges();
+  return pg_client_.AlterPublicationAddTables(
+      &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
 }
 
 Result<cdc::UpdatePublicationTableListResponsePB> PgApiImpl::UpdatePublicationTableList(

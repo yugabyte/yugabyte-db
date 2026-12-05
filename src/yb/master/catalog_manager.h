@@ -148,6 +148,7 @@ struct TabletDeleteRetainerInfo;
 class AlterTableBatchTracker;
 class RestoreSysCatalogState;
 class YsqlInitDBAndMajorUpgradeHandler;
+class OnlineSchemaChangeController;
 class YsqlManager;
 class YsqlManagerIf;
 
@@ -203,6 +204,10 @@ YB_DEFINE_ENUM(DeleteYsqlDBTablesType,
 );
 
 YB_DEFINE_ENUM(CDCStreamType, (kNone)(kLogicalReplication)(kgRPC));
+
+YB_DEFINE_ENUM(PrepareSlotForTxnDdlResult,
+               (kPrepared)(kNotReadyForConversion)(kNotLogicalReplication)(kNotificationSlot)
+               (kDeleting)(kAlreadyUnusable));
 
 struct YsqlTableDdlTxnState;
 using google::protobuf::RepeatedPtrField;
@@ -447,8 +452,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // the callback for every index from the indexes argument. If the indexes argument is empty,
   // the result is provided for every index of the specified indexed table. The callback must have
   // the following signature:
-  // void (const Status&, const TableId&, IndexStatusPB::BackfillStatus, uint64_t birth_time).
-  // birth_time is the value persisted on the index table's IndexInfo (0 if unset).
+  // void (const Status&, const TableId&, IndexStatusPB::BackfillStatus, uint64_t birth_time,
+  //       IndexInfoPB::BirthTimeState birth_time_state).
+  // birth_time and birth_time_state are the values persisted on the index table's IndexInfo
+  // (birth_time is 0 if unset).
   void GetBackfillStatus(const TableId& indexed_table_id, TableIdSet&& indexes, auto&& callback);
 
   // Backfill the indexes for the specified table.
@@ -457,6 +464,38 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
                                      LaunchBackfillIndexForTableResponsePB* resp,
                                      rpc::RpcContext* rpc,
                                      const LeaderEpoch& epoch);
+
+  Status StartTableBackfill(const StartTableBackfillRequestPB* req,
+                            StartTableBackfillResponsePB* resp,
+                            rpc::RpcContext* rpc,
+                            const LeaderEpoch& epoch);
+
+  // The target of an online schema change backfill always lives in the source table's namespace.
+  Result<scoped_refptr<TableInfo>> GetOnlineSchemaChangeTargetTable(
+      const NamespaceId& source_namespace_id, uint32_t target_table_oid);
+
+  // Sets retain_delete_markers and table_backfill_pin_job_id on an online schema change backfill's
+  // target and on each of its indexes, for the life of the backfill.
+  //
+  // The capture trigger writes a source DELETE as tombstones on the target and its indexes at the
+  // delete's hybrid time, which is above the backfill read time. The backfill then writes the same
+  // row at the read time, below those tombstones. A compaction that removed a tombstone first
+  // would make the row live again. retain_delete_markers also waives the snapshot-too-old check in
+  // TabletRetentionPolicy::RegisterReaderTimestamp, which backfill writes to the target and its
+  // unique indexes would otherwise fail once the job outlives the history retention cutoff.
+  //
+  // Idempotent for the same job. Returns TryAgain if a table already has retain_delete_markers set
+  // by someone else, e.g. an index backfill that has not finished releasing it.
+  Status PinOnlineSchemaChangeTargetDeleteMarkers(
+      const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch);
+
+  // Releases the pin that PinOnlineSchemaChangeTargetDeleteMarkers placed for `pg_job_id`. Only
+  // clears tables whose table_backfill_pin_job_id matches, so it never takes a pin owned by an
+  // index backfill or by another online schema change job. The clear reaches the tablets through
+  // the BACKFILL_DONE op, as for the index backfill, because an alter does not see a
+  // retain_delete_markers change. Idempotent.
+  Status UnpinOnlineSchemaChangeTargetDeleteMarkers(
+      const scoped_refptr<TableInfo>& target, int64_t pg_job_id, const LeaderEpoch& epoch);
 
   void AcquireObjectLocksGlobal(
       const AcquireObjectLocksGlobalRequestPB* req, AcquireObjectLocksGlobalResponsePB* resp,
@@ -618,7 +657,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
                                       const SubTransactionId sub_txn_id,
                                       YsqlDdlSubTransactionRollbackState state);
 
-  bool HasDdlVerificationState(const TransactionId& txn) const EXCLUDES(ddl_txn_verifier_mutex_);
+  // Returns true if txn has a DDL verification entry, in which case the caller must not apply its
+  // release request yet. txn's locks are then released when the entry goes away: by the DDL
+  // verifier once txn finishes, or by txn's own release-all if the entry was erased while txn was
+  // running.
+  bool DeferObjectLockReleaseToDdlVerifier(const TransactionId& txn, bool release_all)
+      EXCLUDES(ddl_txn_verifier_mutex_);
   void RemoveDdlTransactionStateUnlocked(
       const TableId& table_id, const std::vector<TransactionId>& txn_ids)
       REQUIRES(ddl_txn_verifier_mutex_);
@@ -869,6 +913,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status ChangeEncryptionInfo(
       const ChangeEncryptionInfoRequestPB* req, ChangeEncryptionInfoResponsePB* resp);
 
+  Status SetEncryptionAlgorithm(
+      const SetEncryptionAlgorithmRequestPB* req, SetEncryptionAlgorithmResponsePB* resp);
+
+  // Applies update to the cluster config's encryption info, persists it, and resends the universe
+  // key registry to tservers on their next heartbeat.
+  Status UpdateEncryptionInfo(const std::function<Status(EncryptionInfoPB*)>& update);
+
   Status GetFullUniverseKeyRegistry(const GetFullUniverseKeyRegistryRequestPB* req,
                                     GetFullUniverseKeyRegistryResponsePB* resp);
 
@@ -917,6 +968,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status GetYsqlAllDBCatalogVersions(
       bool use_cache, DbOidToCatalogVersionMap* versions, uint64_t* fingerprint,
       HybridTime* out_read_ht = nullptr) override;
+  // False until initdb creates pg_yb_catalog_version, or its prior-version copy during a YSQL major
+  // upgrade.
+  Result<bool> IsYsqlCatalogVersionTableCreated() const;
   Result<DbOidVersionToMessageListMap> GetYsqlCatalogInvalationMessages(bool use_cache) override;
 
   Status GetYsqlDBCatalogVersion(
@@ -965,6 +1019,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   }
 
   YsqlManagerIf& GetYsqlManager();
+
+  OnlineSchemaChangeController& online_schema_change() { return *online_schema_change_; }
   YsqlManager& GetYsqlManagerImpl() { return *DCHECK_NOTNULL(ysql_manager_.get()); }
 
   // Dump all of the current state about tables and tablets to the
@@ -1075,6 +1131,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
                                  const TSDescriptorVector& ts_descs,
                                  ValidateReplicationInfoResponsePB* resp);
 
+  // How many replicas SelectReplicasForPlacement can put on ts_descs under placement_info:
+  // exact unless placement blocks overlap, then an upper bound.
+  Result<size_t> CountPlaceableReplicas(
+      const PlacementInfoPB& placement_info, const TSDescriptorVector& ts_descs);
+
   // The tservers allowed to host a table's replicas under one PlacementInfoPB (live or read
   // replica). Built once per table and reused for every tablet of that table; the bool vectors
   // are indexed like the ts_descs the candidates were built from.
@@ -1146,6 +1207,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // on the server, the change will fail and the client will have to retry the get, as someone
   // must have updated the config in the meantime.
   Result<SysClusterConfigEntryPB> GetClusterConfig() override;
+  struct ClusterConfigUuids {
+    std::string cluster_uuid;
+    std::string universe_uuid;
+  };
+  Result<ClusterConfigUuids> GetClusterConfigUuids();
   Result<int32_t> GetClusterConfigVersion();
   Result<uint32_t> GetOidCacheInvalidationsCount();
 
@@ -1186,6 +1252,16 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // to avoid this call and make this private?
   Status VisitSysCatalog(SysCatalogLoadingState* state);
   Status RunLoaders(SysCatalogLoadingState* state) REQUIRES(mutex_);
+
+  // Adds a post-load task that calls ScheduleAddTableToTablet for each PREPARING colocated table
+  // the tablet loader collected.
+  void AddPostLoadTaskToSendAddTableToTablet(SysCatalogLoadingState* state);
+
+  // Sends AddTableToTablet for a PREPARING colocated table to each of its tablets. The table is
+  // promoted to RUNNING once all of them have added it.
+  void ScheduleAddTableToTablet(
+      const TableInfoPtr& table, const TabletInfos& tablets, const LeaderEpoch& epoch)
+      EXCLUDES(mutex_);
 
   // Waits for the worker queue to finish processing, returns OK if worker queue is idle before
   // the provided timeout, TimedOut Status otherwise.
@@ -1615,6 +1691,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // were created with an empty plugin name.
   Status BackfillNotificationsStreamsPluginName(const LeaderEpoch& epoch);
 
+  // Converts paused pub-refresh slots to implicit slots and marks the other pub-refresh slots
+  // unusable. Then adds the catalog tables used to decode transactional DDL to implicit slots
+  // created without them.
+  Status PrepareReplicationSlotsForTransactionalDDL(
+      const PrepareReplicationSlotsForTransactionalDDLRequestPB* req,
+      PrepareReplicationSlotsForTransactionalDDLResponsePB* resp, rpc::RpcContext* rpc)
+      EXCLUDES(mutex_);
+
   Status DisableDynamicTableAdditionOnCDCSDKStream(
       const DisableDynamicTableAdditionOnCDCSDKStreamRequestPB* req,
       DisableDynamicTableAdditionOnCDCSDKStreamResponsePB* resp, rpc::RpcContext* rpc);
@@ -1635,6 +1719,25 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Status RemoveTablesFromCDCSDKStream(
       const RemoveTablesFromCDCSDKStreamRequestPB* req,
       RemoveTablesFromCDCSDKStreamResponsePB* resp, rpc::RpcContext* rpc);
+
+  Status SetReplicationSlotCatalogBarrier(
+      const SetReplicationSlotCatalogBarrierRequestPB* req,
+      SetReplicationSlotCatalogBarrierResponsePB* resp, rpc::RpcContext* rpc);
+
+  Status PauseReplicationSlot(
+      const PauseReplicationSlotRequestPB* req, PauseReplicationSlotResponsePB* resp,
+      rpc::RpcContext* rpc);
+
+  Status ReleaseReplicationSlot(
+      const ReleaseReplicationSlotRequestPB* req, ReleaseReplicationSlotResponsePB* resp,
+      rpc::RpcContext* rpc);
+
+  // Adds the tables a publication newly covers to the CDCSDK streams bound to that
+  // publication. Issued by a PG backend from ALTER PUBLICATION ... ADD TABLE / SET TABLE while the
+  // DDL is still uncommitted. A non-OK return aborts the DDL.
+  Status AlterPublicationAddTables(
+      const AlterPublicationAddTablesRequestPB* req, AlterPublicationAddTablesResponsePB* resp,
+      rpc::RpcContext* rpc, const LeaderEpoch& epoch);
 
   // Query if Bootstrapping is required for a CDC stream (e.g. Are we missing logs).
   Status IsBootstrapRequired(
@@ -1706,8 +1809,20 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   using TableStreamIdsMap = std::unordered_map<TableId, std::list<CDCStreamInfoPtr>>;
 
+  // Returns true if the CDC bg thread would add 'table' to 'stream_info'. For a stream bound to a
+  // publication with a table list, a caller that tests many tables against it passes
+  // 'stream_pg_table_oids' so it is built once; otherwise it is null.
+  bool CanUnprocessedTableBePartOfCDCSDKStream(
+      const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
+      const std::unordered_set<uint32_t>* stream_pg_table_oids) const
+      REQUIRES_SHARED(mutex_);
+
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
   Status FindCDCSDKStreamsForAddedTables(TableStreamIdsMap* table_to_unprocessed_streams_map);
+
+  // Background task that undoes every ABORTED publication DDL record, then deletes it.
+  Status CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epoch)
+      EXCLUDES(ddl_txn_verifier_mutex_);
 
   // Find all CDCSDK streams that contain non eligible tables like indexes, mat views etc. in
   // their metadata.
@@ -1724,8 +1839,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Returns true if the table is created internally by a YugabyteDB feature/extension (e.g.
   // xCluster DDL replication) and must be excluded from CDCSDK streams. Such tables look like
   // ordinary user PG tables but exist solely to drive those features, so they should never be
-  // streamed. This is the single place to register such tables: when a new feature/extension
-  // introduces a table that CDCSDK must exclude, add a check for it here.
+  // streamed. When a new feature/extension introduces a table that CDCSDK must exclude, add a
+  // check for it here and in yb_is_internal_table_to_be_excluded_from_cdc() in pg_publication.c,
+  // which keeps the table out of every logical replication slot's table list.
   bool IsInternalTableToBeExcludedFromCDCSDKStream(const TableInfo::ReadLock& lock) const;
 
   // Returns true if the given CDCSDK stream is an internal LISTEN/NOTIFY notifications stream.
@@ -1752,6 +1868,22 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_set<uint32_t> GetPgTableOidsOfCDCSDKStreamTables(
       const google::protobuf::RepeatedPtrField<std::string>& table_ids) const
       REQUIRES_SHARED(mutex_);
+
+  // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
+  // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
+  // publication with a table list takes it only if it is a rewrite of one of its tables.
+  // 'stream_pg_table_oids', if given, is GetPgTableOidsOfCDCSDKStreamTables of the stream's tables,
+  // so a caller testing many tables builds it once; otherwise it is computed here when needed.
+  bool CDCSDKStreamTakesNewTable(
+      const CDCStreamInfo& stream, const TableInfo& table,
+      const std::unordered_set<uint32_t>* stream_pg_table_oids = nullptr) const
+      REQUIRES_SHARED(mutex_);
+
+  // Whether 'table' is a rewrite of one of the tables of a CDCSDK stream, whose tables have the PG
+  // table oids 'stream_pg_table_oids'. A rewrite gives the PG table a new DocDB table with the same
+  // PG table oid, so sharing a PG table oid with a stream table is what identifies one.
+  static bool IsRewriteOfStreamTable(
+      const std::unordered_set<uint32_t>& stream_pg_table_oids, const TableInfo& table);
 
   // This method compares all tables in the namespace eligible for a CDCSDK stream to all the tables
   // added to a CDCSDK stream, to find indexes / mat views that are part of the CDCSDK streams.
@@ -1843,6 +1975,16 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   // Delete specified CDC streams metadata.
   Status CleanUpCDCSDKStreamsMetadata(const LeaderEpoch& epoch) EXCLUDES(mutex_);
+
+  Result<PrepareSlotForTxnDdlResult> PrepareStreamForTransactionalDDL(
+      const CDCStreamInfoPtr& stream) EXCLUDES(mutex_);
+
+  Result<CDCStreamInfoPtr> GetPubRefreshStream(const std::string& slot_name) EXCLUDES(mutex_);
+  Result<bool> HasSysCatalogRetentionBarrier(const xrepl::StreamId& stream_id);
+  Status ClearImplicitConversionState(const CDCStreamInfoPtr& stream) EXCLUDES(mutex_);
+  // Requires cdcsdk_sys_catalog_barrier_mutex_.
+  Status ReleaseSysCatalogRetentionBarriersIfUnused(const xrepl::StreamId& stream_id)
+      EXCLUDES(mutex_);
 
   // Returns CDCSDK streams that need metadata cleanup. This includes streams with non-empty
   // dropped_table_id list and, when FLAGS_cdcsdk_use_dropped_table_list_for_cleanup is false,
@@ -2068,11 +2210,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   friend class MultiStageAlterTable;
   friend class BackfillTable;
   friend class BackfillTablet;
+  friend class OnlineSchemaChangeController;
   friend class YsqlBackendsManager;
   friend class BackendsCatalogVersionJob;
   friend class AddTableToXClusterTargetTask;
   friend class VerifyDdlTransactionTask;
   friend class ObjectLockLoader;
+  friend class CdcsdkPublicationDdlStateLoader;
 
   FRIEND_TEST(yb::MasterPartitionedTest, VerifyOldLeaderStepsDown);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasWithoutPlacementBlocks);
@@ -2082,6 +2226,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   FRIEND_TEST(TestCatalogManager, PlaceReplicasExcludesOtherPlacementUuids);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasBlockWithTooFewTservers);
   FRIEND_TEST(TestCatalogManager, PlaceReplicasOverlappingBlocksFail);
+  FRIEND_TEST(MasterTestXRepl, TestXReplBgTasksRunDuringSharedLockHold);
 
   // Called by SysCatalog::SysCatalogStateChanged when this node
   // becomes the leader of a consensus configuration.
@@ -2365,6 +2510,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const AlterTableRequestPB* req = nullptr,
       std::shared_ptr<AlterTableBatchTracker> cdc_alter_batch_tracker = nullptr);
 
+  // The target and its indexes: the capture trigger writes tombstones into all of them. Indexes
+  // that have since been dropped are skipped.
+  std::vector<scoped_refptr<TableInfo>> GetOnlineSchemaChangePinnedTables(
+      const scoped_refptr<TableInfo>& target);
+
   // Starts the background task to send the SplitTablet RPC to the leader for the specified tablet.
   Status SendSplitTabletRequest(
       const TabletInfoPtr& tablet, std::vector<TabletId>& new_tablet_ids,
@@ -2462,6 +2612,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const consensus::ConsensusStatePB& cstate, const std::string& change_config_ts_uuid,
       const LeaderEpoch& epoch, const std::string& reason);
 
+  // Tiered storage: start a task that tells the replica of 'tablet' on 'ts_uuid' to move its
+  // SSTs to 'target_tier' (AlterTabletTier).
+  Result<std::shared_ptr<RetryingRpcTask>> ScheduleAlterTabletTierTask(
+      const TabletInfoPtr& tablet, const TabletServerId& ts_uuid, const std::string& target_tier,
+      const LeaderEpoch& epoch, const std::string& reason);
+
   // Abort creation of 'table': abort all mutation for TabletInfo and
   // TableInfo objects (releasing all COW locks), abort all pending
   // tasks associated with the table, and erase any state related to
@@ -2491,6 +2647,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Aborts all tasks belonging to 'tables' and waits for them to finish.
   void AbortAndWaitForAllTasks() EXCLUDES(mutex_);
   void AbortAndWaitForAllTasksUnlocked(bool call_task_finisher) REQUIRES_SHARED(mutex_);
+  std::vector<std::shared_ptr<CdcsdkPublicationDdlStateInfo>> GetAllPublicationDdlStates() const
+      EXCLUDES(ddl_txn_verifier_mutex_);
 
   // Can be used to create background_tasks_ field for this master.
   // Used on normal master startup or when master comes out of the shell mode.
@@ -2553,6 +2711,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Is this table part of xCluster or CDCSDK?
   bool IsTablePartOfXRepl(const TableId& table_id) const REQUIRES_SHARED(mutex_);
 
+  // Returns true if the table is in a CDCSDK stream, or is waiting in the unprocessed map and a
+  // stream would accept it once the CDC bg thread runs.
   bool IsTablePartOfCDCSDK(const TableId& table_id, bool require_logical_replication = false) const
       REQUIRES_SHARED(mutex_);
 
@@ -2869,6 +3029,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   std::unique_ptr<YsqlManager> ysql_manager_;
 
+  std::unique_ptr<OnlineSchemaChangeController> online_schema_change_;
+
   Status CanAddPartitionsToTable(
       size_t desired_partitions, const PlacementInfoPB& placement_info) override;
 
@@ -2986,6 +3148,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Attempts to remove a colocated table from tablegroup.
   // NOOP if the table does not belong to one.
   Status TryRemoveFromTablegroup(const TableId& table_id);
+
+  // Deletes or hides the tablets of a table dropped by DeleteTableInternal(). A secondary table,
+  // e.g. a vector index, is removed from the tablets it lives on instead.
+  Status DeleteOrHideTablets(const DeletingTableData& table, const LeaderEpoch& epoch);
 
   // Returns an AsyncDeleteReplica task throttler for the given tserver uuid.
   AsyncTaskThrottlerBase* GetDeleteReplicaTaskThrottler(const std::string& ts_uuid)
@@ -3251,7 +3417,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   Status CreateNewCdcsdkStream(
       const CreateCDCStreamRequestPB& req, const std::vector<TableId>& table_ids,
-      const std::optional<const NamespaceId>& namespace_id, CreateCDCStreamResponsePB* resp,
+      const std::optional<const NamespaceId>& namespace_id,
+      bool detect_publication_changes_implicitly, CreateCDCStreamResponsePB* resp,
       const LeaderEpoch& epoch, rpc::RpcContext* rpc);
 
   Status PopulateCDCStateTable(
@@ -3259,10 +3426,76 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       bool has_consistent_snapshot_option, bool consistent_snapshot_option_use,
       uint64_t consistent_snapshot_time, uint64_t stream_creation_time, bool create_slot_entry);
 
+  // The tablets of 'tables_to_skip_cdc_state_update' already have the stream's cdc_state rows: only
+  // their retention barriers are set.
   Status SetAllCDCSDKRetentionBarriers(
-      const CreateCDCStreamRequestPB& req, rpc::RpcContext* rpc, const LeaderEpoch& epoch,
-      const std::vector<TableId>& table_ids, const xrepl::StreamId& stream_id,
-      const bool has_consistent_snapshot_option, bool require_history_cutoff);
+      rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
+      const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
+      bool require_history_cutoff, UseAlterTableThrottler use_throttler,
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {});
+
+  // Sets up 'table_ids' for a publication bound stream: writes their placeholder cdc_state rows,
+  // sets their retention barriers, checks that the barriers were applied, and adds the tables to
+  // the stream's metadata. The stream metadata, not an in-memory queue, is what keeps the tables
+  // across a master failover until the DDL's outcome is known. A colocated table on a tablet the
+  // stream already reads keeps that tablet's cdc_state row, and gets only the barriers it may lack.
+  // Sys catalog tables are not supported.
+  Status SetupTablesAdditionInPublication(
+      const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids, rpc::RpcContext* rpc,
+      const LeaderEpoch& epoch, UseAlterTableThrottler use_throttler);
+
+  // Undoes the work done by SetupTablesAdditionInPublication.
+  Status RollbackTablesAdditionInPublication(
+      const CDCStreamInfoPtr& stream, const std::vector<TableId>& table_ids,
+      const LeaderEpoch& epoch);
+
+  // Marks the record (SysCdcsdkPublicationDdlStateEntryPB) ABORTED, which is all a failing
+  // publication DDL has to do. The undo itself is left to CleanUpAbortedPublicationDdlStates. If
+  // the sys catalog write fails, the record is still ABORTED in memory and the error is returned.
+  Status MarkPublicationDdlStateAborted(
+      const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
+
+  // The AlterPublicationAddTables RPC's last step to change the state from IN_PROGRESS ->
+  // AWAITING_COMMIT for the persisted SysCdcsdkPublicationDdlStateEntryPB record. Fails if the
+  // transaction was reported aborted in the meantime, which sends the RPC down its failure path
+  // instead.
+  Status MarkPublicationDdlStateAwaitingCommit(
+      const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch);
+
+  // Checks whether an AlterPublicationAddTables request from the transaction that owns
+  // 'existing_ddl_record' is a resend of a call that already finished its work. Returns OK if so,
+  // and an error otherwise.
+  static Status CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
+      const CdcsdkPublicationDdlStateInfo& existing_ddl_record,
+      const std::vector<TableId>& tables_to_add, const std::string& publication_name);
+
+  // Whether a publication DDL record of 'txn_id' still exists, i.e. the master is not done with it.
+  bool HasPublicationDdlState(const TransactionId& txn_id) const
+      REQUIRES(ddl_txn_verifier_mutex_);
+
+  // Applies a transaction's outcome, as reported by the tserver at commit/abort, to every
+  // publication DDL record of that transaction. No-op when there are none.
+  Status HandlePublicationDdlTxnCompletion(
+      const TransactionId& txn_id, bool committed, const LeaderEpoch& epoch)
+      EXCLUDES(ddl_txn_verifier_mutex_);
+
+  // Applies the DDL's outcome to one record: an AWAITING_COMMIT record is deleted (on commit) or
+  // marked ABORTED; an IN_PROGRESS one only learns of an abort, for its RPC to act on, unless its
+  // RPC was lost with an earlier leader, in which case it is marked ABORTED.
+  Status ResolvePublicationDdlState(
+      const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, bool committed,
+      const LeaderEpoch& epoch);
+
+  // Starts a PublicationVerificationTask on an AWAITING_COMMIT record, or on an IN_PROGRESS one
+  // whose RPC was lost. It finds the outcome if the tserver's commit/abort report never arrives.
+  void ScheduleVerifyPublicationDdl(
+      std::shared_ptr<CdcsdkPublicationDdlStateInfo> state, const LeaderEpoch& epoch);
+
+  // Deletes the record from both the sys catalog and the in-memory index, which also unlocks the
+  // publication for the next DDL.
+  Status DeletePublicationDdlState(
+      const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch)
+      EXCLUDES(ddl_txn_verifier_mutex_);
 
   // Helper for SetAllCDCSDKRetentionBarriers: flushes one accumulated batch of TableInfo
   // entries by pre-counting tablets, building an AlterTableBatchTracker, dispatching one
@@ -3277,7 +3510,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       rpc::RpcContext* rpc, const LeaderEpoch& epoch,
       const xrepl::StreamId& stream_id,
       bool has_consistent_snapshot_option, bool require_history_cutoff,
-      CoarseTimePoint deadline);
+      CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update);
 
   Status SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
       const TableInfoPtr& table, const xrepl::StreamId& stream_id);
@@ -3296,10 +3530,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void GetAllCDCStreams(std::vector<CDCStreamInfoPtr>* streams);
 
   // This method returns all tables in the namespace based on the criteria specified by
-  // 'allows_tables_without_primary_key'.
+  // 'allows_tables_without_primary_key'. With 'include_hidden_tables', it also returns eligible
+  // tables that are hiding, or that were hidden at or after 'min_hide_time', and are not being
+  // deleted.
   std::vector<TableInfoPtr> FindAllTablesForCDCSDK(
       const NamespaceId& ns_id, const bool allow_tables_without_primary_key,
-      const bool include_catalog_tables = false) REQUIRES_SHARED(mutex_);
+      const bool include_catalog_tables = false,
+      IncludeHiddenTables include_hidden_tables = IncludeHiddenTables::kFalse,
+      HybridTime min_hide_time = HybridTime::kMin) REQUIRES_SHARED(mutex_);
 
   // Find CDC streams for a table.
   std::vector<CDCStreamInfoPtr> GetXReplStreamsForTable(
@@ -3316,18 +3554,17 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<std::optional<CDCStreamInfoPtr>> GetReplicationSlotStreamForDelete(
       const ReplicationSlotName& slot_name, bool force_delete) REQUIRES_SHARED(mutex_);
 
-  Status FillHeartbeatResponseEncryption(
-      const SysClusterConfigEntryPB& cluster_config,
-      const TSHeartbeatRequestPB& req,
-      TSHeartbeatResponsePB* resp);
-
   void FillHeartbeatResponseClusterConfig(
       const SysClusterConfigEntryPB& cluster_config,
       const TSHeartbeatRequestPB& req,
       TSHeartbeatResponsePB* resp);
 
-  Status FillHeartbeatResponseCDC(
+  void FillHeartbeatResponseCDCClusterConfig(
       const SysClusterConfigEntryPB& cluster_config,
+      const TSHeartbeatRequestPB& req,
+      TSHeartbeatResponsePB* resp);
+
+  Status FillHeartbeatResponseCDC(
       const TSHeartbeatRequestPB& req,
       TSHeartbeatResponsePB* resp);
 
@@ -3350,13 +3587,20 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_set<xrepl::StreamId> GetCDCSDKStreamsForTable(const TableId& table_id) const
       REQUIRES_SHARED(mutex_);
 
+  bool IsCDCSDKUnprocessedTable(const TableId& table_id) const REQUIRES_SHARED(mutex_);
+
   std::unordered_set<xrepl::StreamId> GetAllCDCSDKStreamsForNamespace(
       const NamespaceId& ns_id) const REQUIRES_SHARED(mutex_);
+
+  // Returns true if stream_ids is non-empty and the streams are logical replication streams (see
+  // IsCdcLogicalReplicationStream). Returns NotFound if none of the streams is in cdc_stream_map_.
+  Result<bool> AreCdcLogicalReplicationStreams(
+      const std::unordered_set<xrepl::StreamId>& stream_ids) REQUIRES_SHARED(mutex_);
 
   // Reads the slot entries for all the stream_ids provided and returns the minimum restart time
   // across them.
   Result<HybridTime> GetMinRestartTimeAcrossSlots(
-      const std::unordered_set<xrepl::StreamId>& stream_ids) REQUIRES_SHARED(mutex_);
+      const std::unordered_set<xrepl::StreamId>& stream_ids) EXCLUDES(mutex_);
 
   Result<std::unordered_map<xrepl::StreamId, std::optional<HybridTime>>>
   GetCDCSDKStreamCreationTimeMap(const std::unordered_set<xrepl::StreamId>& stream_ids)
@@ -3530,6 +3774,13 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   void DoReleaseObjectLocksIfNecessary(const TransactionId& txn_id);
 
+  // Submits DoReleaseObjectLocksIfNecessary for txn_id to the background pool.
+  void ScheduleReleaseObjectLocks(const TransactionId& txn_id);
+
+  // Releases the object locks of txns in ysql_ddl_txns_release_all_deferred_, i.e. those whose
+  // deferred release-all was carried across a sys catalog reload but got no verification entry.
+  void ReleaseObjectLocksOfDeferredTxnsPostLoad() EXCLUDES(ddl_txn_verifier_mutex_);
+
   Status RegisterFlagCallbacks();
 
   // Should be bumped up when tablet locations are changed.
@@ -3547,6 +3798,12 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // No clients are expected to update the manager, they take a lock merely to copy the
   // shared_ptr and read from it.
   std::shared_ptr<YsqlTablespaceManager> tablespace_manager_ GUARDED_BY(tablespace_mutex_);
+
+  // Number of slots bound to each publication that are being created right now. An entry blocks
+  // DDLs on its publication. In memory only, because a slot creation does not outlive the master
+  // serving it.
+  std::unordered_map<CdcsdkPublicationId, int> cdcsdk_publications_with_slot_creation_
+      GUARDED_BY(mutex_);
 
   struct YsqlDdlTransactionState {
     // Indicates whether the transaction is committed or aborted or unknown.
@@ -3567,6 +3824,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
     std::unordered_set<TableId> processed_tables;
     // Set of tables whose DocDB schema do not change.
     std::unordered_set<TableId> nochange_tables;
+    // A release of all the txn's object locks was dropped while this entry existed.
+    bool release_all_deferred = false;
   };
 
   struct YsqlDdlSubTransactionRollbackMetadata {
@@ -3594,6 +3853,19 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   std::unordered_map<TransactionId, YsqlDdlSubTransactionRollbackMetadata>
       ysql_ddl_txn_undergoing_subtransaction_rollback_map_ GUARDED_BY(ddl_txn_verifier_mutex_);
 
+  // Txns whose release_all_deferred was set when a reload in the same term (e.g. after a PITR)
+  // cleared ysql_ddl_txn_verfication_state_map_. The flag lives only in memory and the finished
+  // txn will not resend its release-all, so it is reattached to the txn's reloaded entry.
+  std::unordered_set<TransactionId> ysql_ddl_txns_release_all_deferred_
+      GUARDED_BY(ddl_txn_verifier_mutex_);
+
+  // Publication DDLs whose outcome the master is still acting on. An entry blocks other DDLs on
+  // its publication and the creation of slots bound to it. AlterPublicationAddTables and slot
+  // creation also read mutex_-guarded state with it, so they take ddl_txn_verifier_mutex_ while
+  // holding mutex_. Take no other lock while holding ddl_txn_verifier_mutex_ for this map.
+  std::unordered_map<CdcsdkPublicationId, std::shared_ptr<CdcsdkPublicationDdlStateInfo>>
+      cdcsdk_publication_ddl_state_map_ GUARDED_BY(ddl_txn_verifier_mutex_);
+
   ServerRegistrationPB server_registration_;
 
   mutable MutexType delete_replica_task_throttler_per_ts_mutex_;
@@ -3620,6 +3892,10 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   bool xrepl_maps_loaded_ GUARDED_BY(mutex_) = false;
 
   std::mutex xrepl_stream_ids_in_use_mutex_;
+
+  // Serializes releasing the sys catalog retention barriers with setting them, so that a release
+  // never drops a barrier that a stream being created or a catalog barrier command just set.
+  std::mutex cdcsdk_sys_catalog_barrier_mutex_;
   std::unordered_set<xrepl::StreamId> xrepl_stream_ids_in_use_
       GUARDED_BY(xrepl_stream_ids_in_use_mutex_);
 

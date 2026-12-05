@@ -76,11 +76,6 @@ class YBBackupTestColocatedTablesWithTablespaces : public YBBackupTest {
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     YBBackupTest::UpdateMiniClusterOptions(options);
     options->replication_factor = 3;
-    options->extra_master_flags.emplace_back(
-        "--ysql_enable_colocated_tables_with_tablespaces=true");
-
-    options->extra_tserver_flags.emplace_back(
-        "--ysql_enable_colocated_tables_with_tablespaces=true");
   }
   void SetupTablespaces() {
     const std::string placement_info_1 = R"#(
@@ -1182,8 +1177,6 @@ TEST_F_EX(YBBackupTest,
 }
 
 // Test backup/restore on a colocated database which has colocated tables with tablespaces.
-// (Colocated tables support tablespaces only if preview flag
-// ysql_enable_colocated_tables_with_tablespaces is enabled.)
 // Backup/Restore on such a database performed with --use_tablespaces option specified, will restore
 // the tables to the corresponding tablespaces.
 TEST_F(
@@ -1264,9 +1257,8 @@ TEST_F(
 }
 
 // Test backup/restore on a colocated database which has colocated tables with tablespaces.
-// If Backup & Restore is performed on a database with ysql_enable_colocated_tables_with_tablespaces
-// enabled without the --use-tablespaces flag then we restore the tables to the pg_default
-// tablespace.
+// If Backup & Restore is performed on such a database without the --use-tablespaces flag then we
+// restore the tables to the pg_default tablespace.
 TEST_F(
     YBBackupTestColocatedTablesWithTablespaces,
     YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedTablesWithoutTablespaces)) {
@@ -1366,8 +1358,8 @@ TEST_F(
   --------------------------+-------------+------+-------+----------
    colocation_restore_16387 | postgres    | t1   | table | yugabyte
    colocation_restore_16387 | postgres    | t5   | table | yugabyte
-   colocation_restore_16393 | postgres    | t2   | table | yugabyte
-   colocation_restore_16399 | postgres    | t3   | table | yugabyte
+   colocation_restore_16394 | postgres    | t2   | table | yugabyte
+   colocation_restore_16401 | postgres    | t3   | table | yugabyte
    default                  | postgres    | t4   | table | yugabyte
   (5 rows)
   )#");
@@ -1911,12 +1903,12 @@ TEST_F(
                              List of tablegroup tables
             Group Name        | Group Owner |    Name    | Type  |  Owner
     --------------------------+-------------+------------+-------+----------
-     colocation_restore_16393 | postgres    | t1_1       | table | yugabyte
-     colocation_restore_16393 | postgres    | t2_1       | table | yugabyte
-     colocation_restore_16399 | postgres    | t2_2       | table | yugabyte
-     colocation_restore_16399 | postgres    | t1_2       | table | yugabyte
-     colocation_restore_16405 | postgres    | t2_3       | table | yugabyte
-     colocation_restore_16405 | postgres    | t1_3       | table | yugabyte
+     colocation_restore_16395 | postgres    | t1_1       | table | yugabyte
+     colocation_restore_16395 | postgres    | t2_1       | table | yugabyte
+     colocation_restore_16403 | postgres    | t2_2       | table | yugabyte
+     colocation_restore_16403 | postgres    | t1_2       | table | yugabyte
+     colocation_restore_16411 | postgres    | t2_3       | table | yugabyte
+     colocation_restore_16411 | postgres    | t1_3       | table | yugabyte
      default                  | postgres    | t2         | table | yugabyte
      default                  | postgres    | t1_default | table | yugabyte
      default                  | postgres    | t1         | table | yugabyte
@@ -1931,9 +1923,9 @@ TEST_F(
         oid  |         grpname          | grpowner | grptablespace | grpacl | grpoptions
       -------+--------------------------+----------+---------------+--------+------------
        16387 | default                  |       10 |             0 |        |
-       16393 | colocation_restore_16393 |       10 |             0 |        |
-       16399 | colocation_restore_16399 |       10 |             0 |        |
-       16405 | colocation_restore_16405 |       10 |             0 |        |
+       16395 | colocation_restore_16395 |       10 |             0 |        |
+       16403 | colocation_restore_16403 |       10 |             0 |        |
+       16411 | colocation_restore_16411 |       10 |             0 |        |
       (4 rows)
     )#");
 }
@@ -2220,8 +2212,8 @@ TEST_F(
                              List of tablegroup tables
             Group Name        | Group Owner | Name | Type  |  Owner
     --------------------------+-------------+------+-------+----------
-     colocation_restore_16398 | postgres    | t1_2 | table | yugabyte
-     colocation_restore_16404 | postgres    | t1_3 | table | yugabyte
+     colocation_restore_16402 | postgres    | t1_2 | table | yugabyte
+     colocation_restore_16410 | postgres    | t1_3 | table | yugabyte
      default                  | postgres    | t1   | table | yugabyte
      default                  | postgres    | t2   | table | yugabyte
     (4 rows)
@@ -2234,8 +2226,8 @@ TEST_F(
         oid  |         grpname          | grpowner | grptablespace | grpacl | grpoptions
       -------+--------------------------+----------+---------------+--------+------------
        16387 | default                  |       10 |             0 |        |
-       16398 | colocation_restore_16398 |       10 |             0 |        |
-       16404 | colocation_restore_16404 |       10 |             0 |        |
+       16402 | colocation_restore_16402 |       10 |             0 |        |
+       16410 | colocation_restore_16410 |       10 |             0 |        |
       (3 rows)
     )#");
 }
@@ -4276,6 +4268,45 @@ TEST_F(
       ASSERT_RESULT(restored_conn.FetchAllAsString(
           Format("SELECT * FROM $0 ORDER BY vec <-> '[1.0, 0.4, 0.3]'", table_name))),
       "1, [1, 0.5, 0.25]; 2, [0.125, 0.375, 0.25]");
+}
+
+class YBBackupTestPgDuckdb : public YBBackupTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    YBBackupTest::UpdateMiniClusterOptions(options);
+    AppendFlagToAllowedPreviewFlagsCsv(options->extra_tserver_flags, "ysql_yb_enable_pg_duckdb");
+    options->extra_tserver_flags.push_back("--ysql_yb_enable_pg_duckdb=true");
+  }
+};
+
+// The restore replays pg_duckdb's members one by one and creates the secret's FOREIGN SERVER
+// before any extension sequence. The server's validator opens a DuckDB connection, which must not
+// depend on duckdb.extensions_table_seq existing yet.
+TEST_F_EX(
+    YBBackupTest, YB_DISABLE_TEST_IN_SANITIZERS(PgDuckdbSecretRestore), YBBackupTestPgDuckdb) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION pg_duckdb"));
+  ASSERT_OK(conn.Fetch(
+      "SELECT duckdb.create_simple_secret(type := 'S3', key_id := 'k', secret := 's', "
+      "region := 'us-west-2')"));
+
+  const std::string kServerQuery =
+      "SELECT s.srvname, s.srvtype, s.srvoptions::text, m.umuser::regrole::text, "
+      "m.umoptions::text FROM pg_foreign_server s "
+      "JOIN pg_user_mapping m ON m.umserver = s.oid ORDER BY 1";
+  const auto expected = ASSERT_RESULT(conn.FetchAllAsString(kServerQuery));
+  ASSERT_STR_CONTAINS(expected, "simple_s3_secret");
+
+  const std::string backup_dir = GetTempDir("backup");
+  ASSERT_OK(RunBackupCommand(
+      {"--backup_location", backup_dir, "--keyspace", "ysql.yugabyte", "create"}));
+  const std::string restored_db_name{"restored_pgd_db"};
+  ASSERT_OK(RunBackupCommand(
+      {"--backup_location", backup_dir, "--keyspace", Format("ysql.$0", restored_db_name),
+       "restore"}));
+
+  auto restored_conn = ASSERT_RESULT(cluster_->ConnectToDB(restored_db_name));
+  ASSERT_EQ(ASSERT_RESULT(restored_conn.FetchAllAsString(kServerQuery)), expected);
 }
 
 }  // namespace tools

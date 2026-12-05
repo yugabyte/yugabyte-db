@@ -448,6 +448,9 @@ class PgApiImpl {
   Result<int> WaitForBackendsCatalogVersion(PgOid dboid, uint64_t version, pid_t pid);
 
   Status BackfillIndex(const PgObjectId& table_id, bool use_regular_transaction_block);
+  Status StartTableBackfill(
+      const PgObjectId& source_table_id, uint32_t target_table_oid,
+      uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id);
   Status WaitVectorIndexReady(const PgObjectId& table_id);
 
   Status NewDropSequence(const YbcPgOid database_oid,
@@ -462,6 +465,7 @@ class PgApiImpl {
   //------------------------------------------------------------------------------------------------
   // All DML statements
   Status DmlAppendTarget(PgStatement *handle, PgExpr *expr, bool is_for_secondary_index);
+  Status DmlAppendAggregateTarget(PgStatement *handle, PgExpr *expr, int index);
 
   Status DmlAppendQual(
       PgStatement *handle, PgExpr *expr, uint32_t serialization_version,
@@ -647,7 +651,7 @@ class PgApiImpl {
   Status FetchRequestedYbctids(PgStatement *handle, const YbcPgExecParameters *exec_params,
                                YbcConstSliceVector ybctids);
 
-  Status BindYbctids(PgStatement* handle, int n, uintptr_t* ybctids);
+  Status BindYbctids(PgStatement* handle, int n, uint64_t* ybctids);
 
   bool IsValidYbctid(uint64_t ybctid);
 
@@ -703,7 +707,8 @@ class PgApiImpl {
   Status ResetTransactionReadPoint(bool is_catalog_snapshot);
   Status EnsureReadPoint();
   Status RestartReadPoint();
-  bool IsRestartReadPointRequested();
+  void ResetRetryReadLimitCaps();
+  bool IsReadRestartRetryInProgress() const;
   Status CommitPlainTransaction(
         const std::optional<PgDdlCommitInfo>& ddl_commit_info = std::nullopt);
   Status AbortPlainTransaction();
@@ -728,7 +733,8 @@ class PgApiImpl {
   Status GetActiveTransactions(YbcPgSessionTxnInfo* infos, size_t num_infos);
   bool IsDdlMode() const;
   bool IsDdlModeWithRegularTransactionBlock() const;
-  bool IsTableLockingEnabledForCurrentTxn() const;
+  bool UsingObjectLocksLocally() const;
+  bool UsingObjectLocksGloballyForCurrentTxn() const;
   Result<bool> CurrentTransactionUsesFastPath() const;
 
   //------------------------------------------------------------------------------------------------
@@ -883,6 +889,13 @@ class PgApiImpl {
       const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
       const std::vector<PgOid>& publication_oids, bool pub_all_tables);
+
+  // Called from ALTER PUBLICATION ... ADD TABLE / SET TABLE before the DDL commits, so that CDC
+  // retention barriers are in place on the newly covered tables before the membership change
+  // becomes visible.
+  Status AlterPublicationAddTables(
+      PgOid database_oid, const std::string& publication_name,
+      const std::vector<PgObjectId>& tables_to_add);
 
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
@@ -1051,7 +1064,6 @@ class PgApiImpl {
 
   scoped_refptr<server::HybridClock> clock_;
 
-  const bool enable_table_locking_;
   scoped_refptr<PgTxnManager> pg_txn_manager_;
   std::optional<PgSysTablePrefetcher> pg_sys_table_prefetcher_;
   std::unordered_set<std::unique_ptr<PgMemctx>, PgMemctxHasher, PgMemctxComparator> mem_contexts_;

@@ -6,6 +6,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -126,6 +127,7 @@ public class ResizeNodeRollbackComputer implements TaskRollbackComputer {
     details.requireRollbackable();
 
     UniverseDefinitionTaskParams beforeDetails = details.getBeforeUniverseDetails();
+    rejectCgroupRemoval(universe, beforeDetails, details.getTargetUniverseDetails());
     Map<String, CloudAPI.NodeDiskSpec> diskSpecByNode =
         describeCloudNodes(universe, failedParams.clusters);
     ResizeNodeParams rollbackParams =
@@ -195,6 +197,48 @@ public class ResizeNodeRollbackComputer implements TaskRollbackComputer {
     return rollbackParams;
   }
 
+  /**
+   * Rolling back a resize that targeted a cgroup limit for a node that had none would have to
+   * remove that limit wherever it was applied, and no code path can remove one: {@code
+   * ChangeInstanceType} only sets a cgroup when its size is positive. Nodes record no cgroup, so
+   * the rollback can't tell whether a node got the limit; it would report success while any node
+   * that did keeps it, so refuse the rollback instead.
+   */
+  private void rejectCgroupRemoval(
+      Universe universe, UniverseDefinitionTaskParams before, UniverseDefinitionTaskParams target) {
+    // "before" is the whole pre-resize universe, but "target" is the resize's own params, and a
+    // read-replica-only resize carries no primary there. Like the forward task's cgroup lookup,
+    // fall back to the primary it did not change.
+    Cluster beforePrimary = before.getPrimaryCluster();
+    Cluster targetPrimary = target.getPrimaryCluster();
+    if (targetPrimary == null) {
+      targetPrimary = beforePrimary;
+    }
+    for (NodeDetails node : universe.getNodes()) {
+      Cluster beforeCluster = before.getClusterByUuid(node.placementUuid);
+      Cluster targetCluster = target.getClusterByUuid(node.placementUuid);
+      if (beforeCluster == null || targetCluster == null) {
+        // The resize did not carry this node's cluster, so it did not change its cgroup.
+        continue;
+      }
+      int beforeSize =
+          UniverseDefinitionTaskBase.getCGroupSize(
+              confGetter, universe, beforePrimary, beforeCluster, node);
+      int targetSize =
+          UniverseDefinitionTaskBase.getCGroupSize(
+              confGetter, universe, targetPrimary, targetCluster, node);
+      if (beforeSize <= 0 && targetSize > 0) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Cannot roll back resize node: the failed resize targeted a %d MB cgroup limit for"
+                    + " node %s, which had none before. The limit may already be applied, and"
+                    + " removing a cgroup limit is not supported",
+                targetSize, node.nodeName));
+      }
+    }
+  }
+
   private static Map<String, String> cloneMap(Map<String, String> src) {
     return src == null ? null : new HashMap<>(src);
   }
@@ -248,11 +292,10 @@ public class ResizeNodeRollbackComputer implements TaskRollbackComputer {
   /**
    * The rollback must not shrink a disk, and must not grow one to cover another. A cluster-wide
    * cloud maximum would grow every AZ that inherits the cluster default to the size of the largest
-   * per-AZ override. So, per node, if the size the rollback sets is below the node's
-   * current-intent size (an AZ override persisted larger than {@code before}) or its cloud data-disk
-   * size, refuse the rollback instead of picking a size. A forward size grow leaves the
-   * rollback-safe window before its first disk update, so neither should happen for a rollbackable
-   * resize.
+   * per-AZ override. So, per node, if the size the rollback sets is below the node's current-intent
+   * size (an AZ override persisted larger than {@code before}) or its cloud data-disk size, refuse
+   * the rollback instead of picking a size. A forward size grow leaves the rollback-safe window
+   * before its first disk update, so neither should happen for a rollbackable resize.
    */
   private static void rejectShrinkingDisks(
       UserIntent restored,
@@ -274,9 +317,7 @@ public class ResizeNodeRollbackComputer implements TaskRollbackComputer {
                 "Cannot roll back resize node: the universe records %d GB for node %s, larger than"
                     + " the %d GB the rollback would set for it, so it can't be rolled back. Retry"
                     + " the resize to drive it forward instead.",
-                currentDevice.volumeSize,
-                node.nodeName,
-                wanted.volumeSize));
+                currentDevice.volumeSize, node.nodeName, wanted.volumeSize));
       }
       CloudAPI.NodeDiskSpec diskSpec = diskSpecByNode.get(node.nodeName);
       if (diskSpec != null
@@ -288,9 +329,7 @@ public class ResizeNodeRollbackComputer implements TaskRollbackComputer {
                 "Cannot roll back resize node: the data disk of node %s is %d GB in the cloud,"
                     + " larger than the %d GB the rollback would set for it, so it can't be rolled"
                     + " back. Retry the resize to drive it forward instead.",
-                node.nodeName,
-                diskSpec.getVolumeSizeGb(),
-                wanted.volumeSize));
+                node.nodeName, diskSpec.getVolumeSizeGb(), wanted.volumeSize));
       }
     }
   }

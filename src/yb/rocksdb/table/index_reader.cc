@@ -20,6 +20,7 @@
 #include "yb/util/flags.h"
 #include "yb/util/slice.h"
 #include "yb/util/status_format.h"
+#include "yb/util/strongly_typed_bool.h"
 
 DEFINE_RUNTIME_bool(rocksdb_multi_level_index_range_cache_enabled, true,
     "Enable per-iterator caching of the bottom-level (leaf) index block's internal key range. "
@@ -229,14 +230,12 @@ namespace {
 
 using BlockIteratorWrapper = IteratorWrapperBase<BlockIter, /* kSkipLastEntry = */ false>;
 using BlockBoundaryRestarts = std::pair<uint32_t, uint32_t>;
+YB_STRONGLY_TYPED_BOOL(IsIndexBlock);
 
-// Get the bounding restarts of an index or data block, restricted to the inclusive bounds
-// [lower_bound_key, upper_bound_key]. Bounds are resolved at restart granularity: the
-// returned restarts are the ones holding the boundary entries, so with a restart interval greater
-// than 1 the first restart can start below lower_bound_key. Empty range (no key >= lower_bound_key,
-// or no key <= upper_bound_key) is signaled by second < first.
+// Get the bounding restarts of an index or data block.
 Result<BlockBoundaryRestarts> GetBlockBoundaryRestarts(
-    BlockIter* block_iter, Slice lower_bound_key, Slice upper_bound_key = Slice{}) {
+    BlockIter* block_iter, IsIndexBlock is_index_block, Slice lower_bound_key,
+    Slice upper_bound_key = Slice{}) {
   if (DCHECK_NOTNULL(block_iter)->GetNumRestarts() == 0) {
     // Not possible to have less than 1 restart at all, refer to the BlockBuilder's constructor.
     return STATUS(Corruption, "Restarts number cannot be zero, this might be a data corruption!");
@@ -274,13 +273,14 @@ Result<BlockBoundaryRestarts> GetBlockBoundaryRestarts(
     return restarts;
   }
 
-  // Seek lands on the first entry >= upper_bound_key under the block's comparator, so the only
-  // question left is whether it *is* the bound -- and comparator-equality is byte-equality for
-  // internal keys, hence compare() != 0 rather than an icmp call. Past the end of the block, the
-  // whole block qualifies.
+  // Seek lands on the first entry >= upper_bound_key under the block's comparator. In an index
+  // block that entry qualifies (see above). In a data block the only question left is whether it
+  // *is* the bound -- and comparator-equality is byte-equality for internal keys, hence compare()
+  // != 0 rather than an icmp call. Past the end of the block, the whole block qualifies.
   block_iter->Seek(upper_bound_key);
   RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to seek to upper bound entry");
-  if (block_iter->Valid() && block_iter->key().compare(upper_bound_key) != 0) {
+  if (!is_index_block && block_iter->Valid() &&
+      block_iter->key().compare(upper_bound_key) != 0) {
     block_iter->Prev();
     RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to step back from upper bound entry");
     if (!block_iter->Valid()) {
@@ -466,11 +466,14 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       //   2. The middle key is obtained from a data block, where the default interval is 16
       // We should add checks for the index block restart interval and handle data blocks better.
 
+      // Levels 0 to num_levels_ - 1 hold index blocks; level num_levels_ holds the data block.
+      const auto is_index_block = IsIndexBlock(cur_level < num_levels_);
+
       // Find the bounding restarts for the main block. The main block should contain the lower
       // bound (the index routed us here); if it does not qualify under the upper bound either
       // (second < first), there is no midpoint in this range.
-      const auto main_bounds = VERIFY_RESULT(
-          GetBlockBoundaryRestarts(main_block_iter, lower_bound_key, upper_bound_key));
+      const auto main_bounds = VERIFY_RESULT(GetBlockBoundaryRestarts(
+          main_block_iter, is_index_block, lower_bound_key, upper_bound_key));
       if (main_bounds.second < main_bounds.first) {
         return STATUS(Incomplete, "No qualifying entries in range for middle key");
       }
@@ -483,9 +486,12 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       if (aux_block_iter) {
         // The aux block sits entirely above the main block, so the lower bound is satisfied by
         // construction but the upper bound is not -- counting the whole block would inflate
-        // num_total_entries and let the midpoint land above upper_bound_key.
+        // num_total_entries and let the midpoint land above upper_bound_key. The descent below
+        // takes the aux block from the last qualifying entry of the level above, so it never lies
+        // wholly above upper_bound_key; only a data block can come up empty.
         aux_bounds =
-            VERIFY_RESULT(GetBlockBoundaryRestarts(aux_block_iter, Slice{}, upper_bound_key));
+            VERIFY_RESULT(GetBlockBoundaryRestarts(
+                aux_block_iter, is_index_block, Slice{}, upper_bound_key));
         if (aux_bounds.second < aux_bounds.first) {
           // Nothing in the aux block qualifies. Drop it so the midpoint selection and the descent
           // below behave as if there were no aux block at all.
