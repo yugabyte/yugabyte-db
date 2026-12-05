@@ -808,6 +808,7 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       SaveError(iter.status());
       return iter.status();
     }
+    // TODO(#40378): support index_block_restart_interval > 1.
     if (iter.Valid() && iter.GetCurrentRestart() != 1) {
       return STATUS(NotSupported, "Positions require index_block_restart_interval = 1");
     }

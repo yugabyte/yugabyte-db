@@ -213,6 +213,7 @@ void MultiLevelIndexBuilder::AddToNextLevelIfReady(
     IndexValue index_value(block_handle);
     // Positions need one restart point per bottom-level entry, so a file with a larger interval
     // gets no counts and is never read by position.
+    // TODO(#40378): support index_block_restart_interval > 1.
     if (table_opt_.write_cumulative_index_entry_counts &&
         table_opt_.index_block_restart_interval == 1) {
       index_value.cumulative_entry_count = block_info->cumulative_entry_count;
