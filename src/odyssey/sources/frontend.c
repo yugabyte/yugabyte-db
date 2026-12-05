@@ -2455,6 +2455,46 @@ od_frontend_remote_process_server(od_server_t *server, od_client_t *client)
 	return OD_OK;
 }
 
+/*
+ * YB: A client paused after a Sync is read at most until its readahead is
+ * full, so its EOF can sit unread behind the bytes it pipelined. Poll it for
+ * a disconnect instead, about once a second, as Postgres does with
+ * client_connection_check_interval. A half-closed client counts as
+ * disconnected.
+ *
+ * The disconnect is seen before the bytes queued ahead of the FIN are read, so
+ * batches the client pipelined after this Sync are dropped, not run. Postgres
+ * does the same once client_connection_check_interval fires; with its default
+ * of 0 it runs them.
+ *
+ * Poll only once the whole batch is on the server: on exit we flush the rest
+ * after we stop reading the server, which blocks forever if the server is
+ * blocked writing results.
+ */
+#define YB_PAUSED_CLIENT_POLL_MS 1000
+
+static bool yb_paused_client_disconnected(od_client_t *client,
+					  uint64_t *last_poll_ms)
+{
+	od_relay_t *relay = &client->relay;
+
+	if (!yb_is_relay_paused(relay) || machine_iov_pending(relay->iov))
+		return false;
+	if (machine_time_ms() - *last_poll_ms < YB_PAUSED_CLIENT_POLL_MS)
+		return false;
+	*last_poll_ms = machine_time_ms();
+
+	od_io_poll(relay->src);
+	if (machine_connected(relay->src->io))
+		return false;
+	/* Name the cause in the cleanup log instead of a stale errno string. */
+	snprintf(relay->src->yb_error, sizeof(relay->src->yb_error),
+		 "seen by poll while paused after Sync");
+	/* Level-triggered epoll would keep reporting it during the cleanup. */
+	od_io_read_stop(relay->src);
+	return true;
+}
+
 static od_frontend_status_t od_frontend_remote(od_client_t *client)
 {
 	od_route_t *route = client->route;
@@ -2488,6 +2528,8 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 
 	od_server_t *server = NULL;
 	od_instance_t *instance = client->global->instance;
+	/* YB */
+	uint64_t yb_last_poll_ms = 0;
 
 	for (;;) {
 		for (;;) {
@@ -2495,6 +2537,15 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 				/* Odyssey is going to shut down or client conn is dropped
 				* due some idle timeout, we drop the connection  */
 				/* a sort of EAGAIN */
+				status = OD_ECLIENT_READ;
+				break;
+			}
+
+			/* YB */
+			if (yb_paused_client_disconnected(client,
+							  &yb_last_poll_ms)) {
+				od_debug(&instance->logger, "wait sync", client, server,
+					 "client disconnected while paused after Sync");
 				status = OD_ECLIENT_READ;
 				break;
 			}
@@ -2513,7 +2564,11 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 #endif
 #endif
 			/* one minute */
-			if (machine_cond_wait(client->cond, 60000) == 0) {
+			/* YB: Or the disconnect poll interval while paused */
+			if (machine_cond_wait(client->cond,
+					      yb_is_relay_paused(&client->relay) ?
+						      YB_PAUSED_CLIENT_POLL_MS :
+						      60000) == 0) {
 				client->time_last_active = machine_time_us();
 #ifndef YB_SUPPORT_FOUND
 				od_dbg_printf_on_dvl_lvl(
