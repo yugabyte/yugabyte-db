@@ -163,6 +163,9 @@ class YugabyteDBVectorStore:
             lease_check: Optional callable returning False once the task's
                 lease is lost. Checked before each batch commits, so a worker
                 whose task was redelivered stops writing chunks for it.
+
+        After the last batch, rows an earlier attempt stored for this document
+        that this attempt did not write are deleted (see _delete_stale_rows).
         """
         # Resolve schema per call (caller-supplied beats constructor default).
         target_schema = schema or self.schema
@@ -188,6 +191,7 @@ class YugabyteDBVectorStore:
             )
 
             batch = []
+            written_ids = []
             total_inserted = 0
             items_yielded = 0
             for chunk_text, embedding_vector in embedding_iterator:
@@ -196,8 +200,10 @@ class YugabyteDBVectorStore:
                 # interrupted run committed (rate limit, a worker that died)
                 # conflict and are skipped instead of stored twice. The
                 # chunker is deterministic for a given file and settings.
+                row_id = chunk_id(document_id, items_yielded, chunk_text)
+                written_ids.append(row_id)
                 batch.append(
-                    (chunk_id(document_id, items_yielded, chunk_text), chunk_text,
+                    (row_id, chunk_text,
                      embedding_vector, document_id, tenant_id, metadata_json)
                 )
                 if len(batch) >= batch_size:
@@ -261,6 +267,10 @@ class YugabyteDBVectorStore:
                 f"{target_schema}.{table_name} (total items yielded by "
                 f"generator: {items_yielded})"
             )
+            if written_ids:
+                self._delete_stale_rows(
+                    conn, cur, target_schema, table_name, document_id,
+                    tenant_id, written_ids, pipeline_id, lease_check)
             cur.close()
 
         except Exception as e:
@@ -272,6 +282,61 @@ class YugabyteDBVectorStore:
         finally:
             if conn:
                 self._return_connection(conn)
+
+    def _delete_stale_rows(self, conn, cur, target_schema, table_name,
+                           document_id, tenant_id, written_ids, pipeline_id,
+                           lease_check):
+        """Delete this document's rows that this attempt did not write.
+
+        Chunk ids are positional (chunk_id), so when an earlier attempt chunked
+        the document differently, every row after the first chunk that
+        changed has a different id now, and ON CONFLICT DO NOTHING keeps the
+        earlier attempt's copy beside the new one. That happens when a build
+        that chunks differently retries a document an older build had started
+        (a rollout, or a failed document re-queued), and when the document's
+        content changed.
+
+        Skipped unless an earlier attempt stored rows: neither vector table
+        has an index on document_id, so the delete scans the tenant's rows,
+        or the whole table when there is no tenant. A failed delete is logged
+        rather than raised: every row of this attempt is already committed,
+        and failing the document would re-embed all of it to leave the same
+        duplicates behind.
+        """
+        if not self.pipeline_tracking.earlier_attempt_stored_rows(pipeline_id):
+            return
+        # Another worker that took the task over may be writing rows this
+        # attempt did not, so only the lease holder deletes.
+        self._check_lease(lease_check, document_id)
+        # The tenant is named so that on Meko's table, hashed on tenant_id,
+        # the delete reads one tablet.
+        tenant = sql.SQL("tenant_id IS NULL" if tenant_id is None else "tenant_id = %s")
+        params = ([] if tenant_id is None else [tenant_id]) + [document_id, written_ids]
+        delete_stmt = sql.SQL(
+            "DELETE FROM {schema}.{table} WHERE {tenant} AND document_id = %s "
+            "AND id <> ALL(%s::uuid[])"
+        ).format(
+            schema=sql.Identifier(target_schema),
+            table=sql.Identifier(table_name),
+            tenant=tenant,
+        )
+        try:
+            started = time.perf_counter()
+            cur.execute(delete_stmt, params)
+            deleted = cur.rowcount
+            conn.commit()
+            self.logger.info(
+                f"Deleted {deleted} stale rows of document {document_id} from "
+                f"{target_schema}.{table_name} that an earlier attempt stored "
+                f"({(time.perf_counter() - started) * 1000:.0f} ms)"
+            )
+        except Exception as e:
+            conn.rollback()
+            self.logger.error(
+                f"Could not delete stale rows of document {document_id} from "
+                f"{target_schema}.{table_name}; search may return duplicates "
+                f"of its chunks until it is re-ingested: {e}"
+            )
 
     @staticmethod
     def _check_lease(lease_check, document_id):
