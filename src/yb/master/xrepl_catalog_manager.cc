@@ -217,6 +217,7 @@ DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
 DECLARE_bool(ysql_yb_cdcsdk_stream_tables_without_primary_key);
 DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 DECLARE_bool(ysql_yb_enable_replication_slot_transactional_ddl);
+DECLARE_bool(ysql_yb_publish_ddl_queue);
 
 #define RETURN_ACTION_NOT_OK(expr, action) \
   RETURN_NOT_OK_PREPEND((expr), Format("An error occurred while $0", action))
@@ -3365,7 +3366,12 @@ bool CatalogManager::IsTableEligibleForCDCSDKStream(
 bool CatalogManager::IsInternalTableToBeExcludedFromCDCSDKStream(
     const TableInfo::ReadLock& lock) const {
   // xCluster DDL replication tables (yb_xcluster_ddl_replication.ddl_queue and .replicated_ddls)
-  // drive xCluster DDL replication.
+  // drive xCluster DDL replication. The queue is also what a logical replication subscriber replays
+  // DDL from, so it is streamed when asked for. Must agree with
+  // yb_is_internal_table_to_be_excluded_from_cdc() in pg_publication.c.
+  if (FLAGS_ysql_yb_publish_ddl_queue && lock->IsXClusterDDLReplicationDDLQueueTable()) {
+    return false;
+  }
   return lock->IsXClusterDDLReplicationTable();
 }
 

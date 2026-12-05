@@ -2663,6 +2663,14 @@ YbAssertSubscriptionInvalsOnly(void)
 {
 	if (!IsYugaByteEnabled() || transInvalInfo == NULL || !IsLogicalWorker())
 		return;
+
+	/*
+	 * A worker replaying DDL writes these catalogs as part of that DDL (DROP
+	 * TABLE removes the table's pg_subscription_rel row).  The transaction then
+	 * bumps the catalog version at commit, which carries every invalidation.
+	 */
+	if (YBGetDdlUseRegularTransactionBlock())
+		return;
 	ProcessInvalidationMessages(&transInvalInfo->ii.CurrentCmdInvalidMsgs,
 								YbAssertSubscriptionInvalMessage);
 }

@@ -1,0 +1,879 @@
+/*-------------------------------------------------------------------------
+ *
+ * yb_apply_ddl.c
+ *	  Replay of DDL queued by the publisher, inside the apply transaction.
+ *
+ * The publisher runs the yb_xcluster_ddl_replication extension in its source
+ * role, which inserts one row per DDL into its ddl_queue table from within the
+ * DDL's own transaction.  The table is published, so the row reaches the apply
+ * worker at the DDL's commit position, between the row changes made before
+ * and after it.  The worker applies the row to its own ddl_queue and then
+ * runs the statement in the same transaction, so the DDL, the rows around it
+ * and the apply progress commit or abort together.
+ *
+ * See architecture/design/yb-logical-replication-ddl.md.
+ *
+ * Copyright (c) YugabyteDB, Inc.
+ *
+ * IDENTIFICATION
+ *	  src/backend/replication/logical/yb_apply_ddl.c
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/xact.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_subscription_rel.h"
+#include "catalog/pg_type.h"
+#include "executor/spi.h"
+#include "miscadmin.h"
+#include "nodes/parsenodes.h"
+#include "pg_yb_utils.h"
+#include "replication/origin.h"
+#include "replication/slot.h"
+#include "replication/walreceiver.h"
+#include "replication/worker_internal.h"
+#include "replication/yb_apply_ddl.h"
+#include "replication/yb_apply_progress.h"
+#include "tcop/cmdtag.h"
+#include "tcop/dest.h"
+#include "tcop/tcopprot.h"
+#include "tcop/utility.h"
+#include "utils/acl.h"
+#include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/jsonb.h"
+#include "utils/lsyscache.h"
+#include "utils/numeric.h"
+#include "utils/rel.h"
+
+/* The only yb_data layout this code understands. */
+#define YB_DDL_QUEUE_VERSION 1
+
+struct YbReplicatedDdl
+{
+	int64		ddl_end_time;
+	int64		query_id;
+	Jsonb	   *data;
+};
+
+/* This worker is running a replicated DDL; see YbReplicatedDdlDropsSync(). */
+static bool yb_replaying_ddl = false;
+
+/* A replicated DDL added tables to a publication; see YbRestartAfterCommit(). */
+static bool yb_publication_tables_added = false;
+
+static const char *const yb_resume_by_hand_hint =
+	"Make the change on the subscriber by hand, then insert the entry's key into "
+	YB_XCLUSTER_DDL_REPLICATION_NAME "." YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME ".";
+
+/*
+ * Statements replayed.  Checked against the parsed statement, not the row's
+ * command_tag: the row is input from another system and the worker runs as a
+ * superuser.
+ */
+static const CommandTag yb_replicated_ddl_tags[] = {
+	CMDTAG_ALTER_AGGREGATE,
+	CMDTAG_ALTER_CAST,
+	CMDTAG_ALTER_COLLATION,
+	CMDTAG_ALTER_DEFAULT_PRIVILEGES,
+	CMDTAG_ALTER_DOMAIN,
+	CMDTAG_ALTER_EXTENSION,
+	CMDTAG_ALTER_FUNCTION,
+	CMDTAG_ALTER_INDEX,
+	CMDTAG_ALTER_MATERIALIZED_VIEW,
+	CMDTAG_ALTER_OPERATOR,
+	CMDTAG_ALTER_OPERATOR_CLASS,
+	CMDTAG_ALTER_OPERATOR_FAMILY,
+	CMDTAG_ALTER_POLICY,
+	CMDTAG_ALTER_PROCEDURE,
+	CMDTAG_ALTER_ROUTINE,
+	CMDTAG_ALTER_RULE,
+	CMDTAG_ALTER_SCHEMA,
+	CMDTAG_ALTER_SEQUENCE,
+	CMDTAG_ALTER_STATISTICS,
+	CMDTAG_ALTER_TABLE,
+	CMDTAG_ALTER_TEXT_SEARCH_CONFIGURATION,
+	CMDTAG_ALTER_TEXT_SEARCH_DICTIONARY,
+	CMDTAG_ALTER_TEXT_SEARCH_PARSER,
+	CMDTAG_ALTER_TEXT_SEARCH_TEMPLATE,
+	CMDTAG_ALTER_TRIGGER,
+	CMDTAG_ALTER_TYPE,
+	CMDTAG_ALTER_VIEW,
+	CMDTAG_COMMENT,
+	CMDTAG_CREATE_ACCESS_METHOD,
+	CMDTAG_CREATE_AGGREGATE,
+	CMDTAG_CREATE_CAST,
+	CMDTAG_CREATE_COLLATION,
+	CMDTAG_CREATE_DOMAIN,
+	CMDTAG_CREATE_EXTENSION,
+	CMDTAG_CREATE_FOREIGN_DATA_WRAPPER,
+	CMDTAG_CREATE_FOREIGN_TABLE,
+	CMDTAG_CREATE_FUNCTION,
+	CMDTAG_CREATE_INDEX,
+	CMDTAG_CREATE_MATERIALIZED_VIEW,
+	CMDTAG_CREATE_OPERATOR,
+	CMDTAG_CREATE_OPERATOR_CLASS,
+	CMDTAG_CREATE_OPERATOR_FAMILY,
+	CMDTAG_CREATE_POLICY,
+	CMDTAG_CREATE_PROCEDURE,
+	CMDTAG_CREATE_ROUTINE,
+	CMDTAG_CREATE_RULE,
+	CMDTAG_CREATE_SCHEMA,
+	CMDTAG_CREATE_SEQUENCE,
+	CMDTAG_CREATE_SERVER,
+	CMDTAG_CREATE_STATISTICS,
+	CMDTAG_CREATE_TABLE,
+	CMDTAG_CREATE_TABLE_AS,
+	CMDTAG_CREATE_TEXT_SEARCH_CONFIGURATION,
+	CMDTAG_CREATE_TEXT_SEARCH_DICTIONARY,
+	CMDTAG_CREATE_TEXT_SEARCH_PARSER,
+	CMDTAG_CREATE_TEXT_SEARCH_TEMPLATE,
+	CMDTAG_CREATE_TRIGGER,
+	CMDTAG_CREATE_TYPE,
+	CMDTAG_CREATE_USER_MAPPING,
+	CMDTAG_CREATE_VIEW,
+	CMDTAG_DROP_ACCESS_METHOD,
+	CMDTAG_DROP_AGGREGATE,
+	CMDTAG_DROP_CAST,
+	CMDTAG_DROP_COLLATION,
+	CMDTAG_DROP_DOMAIN,
+	CMDTAG_DROP_EXTENSION,
+	CMDTAG_DROP_FOREIGN_DATA_WRAPPER,
+	CMDTAG_DROP_FOREIGN_TABLE,
+	CMDTAG_DROP_FUNCTION,
+	CMDTAG_DROP_INDEX,
+	CMDTAG_DROP_MATERIALIZED_VIEW,
+	CMDTAG_DROP_OPERATOR,
+	CMDTAG_DROP_OPERATOR_CLASS,
+	CMDTAG_DROP_OPERATOR_FAMILY,
+	CMDTAG_DROP_OWNED,
+	CMDTAG_DROP_POLICY,
+	CMDTAG_DROP_PROCEDURE,
+	CMDTAG_DROP_ROUTINE,
+	CMDTAG_DROP_RULE,
+	CMDTAG_DROP_SCHEMA,
+	CMDTAG_DROP_SEQUENCE,
+	CMDTAG_DROP_SERVER,
+	CMDTAG_DROP_STATISTICS,
+	CMDTAG_DROP_TABLE,
+	CMDTAG_DROP_TEXT_SEARCH_CONFIGURATION,
+	CMDTAG_DROP_TEXT_SEARCH_DICTIONARY,
+	CMDTAG_DROP_TEXT_SEARCH_PARSER,
+	CMDTAG_DROP_TEXT_SEARCH_TEMPLATE,
+	CMDTAG_DROP_TRIGGER,
+	CMDTAG_DROP_TYPE,
+	CMDTAG_DROP_USER_MAPPING,
+	CMDTAG_DROP_VIEW,
+	CMDTAG_GRANT,
+	CMDTAG_IMPORT_FOREIGN_SCHEMA,
+	CMDTAG_REFRESH_MATERIALIZED_VIEW,
+	CMDTAG_REVOKE,
+	CMDTAG_SECURITY_LABEL,
+	CMDTAG_SELECT_INTO,
+	CMDTAG_TRUNCATE_TABLE,
+};
+
+/* Session settings the publisher captures with each DDL. */
+static const char *const yb_replicated_ddl_gucs[] = {
+#define X(name) name,
+#include "postgres/yb-extensions/yb_xcluster_ddl_replication/xcluster_ddl_replication_gucs.def"
+#undef X
+};
+
+static JsonbValue *
+yb_json_get(JsonbContainer *obj, const char *key, enum jbvType type)
+{
+	JsonbValue *v = getKeyJsonValueFromContainer(obj, key, strlen(key), NULL);
+
+	return (v != NULL && v->type == type) ? v : NULL;
+}
+
+static char *
+yb_json_string(JsonbContainer *obj, const char *key)
+{
+	JsonbValue *v = yb_json_get(obj, key, jbvString);
+
+	return v ? pnstrdup(v->val.string.val, v->val.string.len) : NULL;
+}
+
+static bool
+yb_json_bool(JsonbContainer *obj, const char *key)
+{
+	JsonbValue *v = yb_json_get(obj, key, jbvBool);
+
+	return v != NULL && v->val.boolean;
+}
+
+/* A nested object or array, or NULL. */
+static JsonbContainer *
+yb_json_container(JsonbContainer *obj, const char *key)
+{
+	JsonbValue *v = yb_json_get(obj, key, jbvBinary);
+
+	return v ? v->val.binary.data : NULL;
+}
+
+static bool
+yb_is_ddl_queue_name(const char *nspname, const char *relname)
+{
+	return nspname != NULL &&
+		strcmp(nspname, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0 &&
+		strcmp(relname, YB_XCLUSTER_DDL_QUEUE_TABLE_NAME) == 0;
+}
+
+/*
+ * The queue is subscribed with nothing to copy, whatever copy_data says.  Its
+ * existing rows describe DDL that the subscriber's schema already reflects,
+ * and a tablesync worker catching up on it could not run DDL in order.
+ */
+bool
+YbSubscribesDdlQueueWithoutCopy(const RangeVar *rv)
+{
+	return IsYugaByteEnabled() && yb_subscription_replicate_ddl &&
+		yb_is_ddl_queue_name(rv->schemaname, rv->relname);
+}
+
+/*
+ * Whether rows inserted into rel are the publisher's DDL.  Recognized by the
+ * publisher's name for the table, so a local table of that name that is
+ * subscribed to something else is not mistaken for it.  Only the apply worker
+ * runs them: the stream a tablesync worker catches up on is not in commit
+ * order with the apply worker's, so it stops there instead.
+ */
+bool
+YbIsReplicatedDdlQueue(LogicalRepRelMapEntry *rel)
+{
+	return yb_subscription_replicate_ddl &&
+		yb_is_ddl_queue_name(rel->remoterel.nspname, rel->remoterel.relname);
+}
+
+static Datum
+yb_queue_column(LogicalRepRelMapEntry *rel, TupleTableSlot *slot,
+				const char *name, Oid typid)
+{
+	TupleDesc	desc = RelationGetDescr(rel->localrel);
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+		Datum		value;
+		bool		isnull;
+
+		if (att->attisdropped || strcmp(NameStr(att->attname), name) != 0)
+			continue;
+		if (att->atttypid != typid)
+			break;
+		value = slot_getattr(slot, i + 1, &isnull);
+		if (isnull)
+			break;
+		return value;
+	}
+	ereport(ERROR,
+			(errcode(ERRCODE_DATATYPE_MISMATCH),
+			 errmsg("cannot read column \"%s\" of replicated DDL queue \"%s.%s\"",
+					name, rel->remoterel.nspname, rel->remoterel.relname)));
+}
+
+/*
+ * Copies the queue row out of slot, whose memory goes away with the executor
+ * state that applied it.
+ */
+YbReplicatedDdl *
+YbReadReplicatedDdl(LogicalRepRelMapEntry *rel, TupleTableSlot *slot)
+{
+	YbReplicatedDdl *ddl = palloc(sizeof(YbReplicatedDdl));
+
+	ddl->ddl_end_time = DatumGetInt64(yb_queue_column(rel, slot, "ddl_end_time",
+													  INT8OID));
+	ddl->query_id = DatumGetInt64(yb_queue_column(rel, slot, "query_id",
+												  INT8OID));
+	ddl->data = DatumGetJsonbPCopy(yb_queue_column(rel, slot, "yb_data",
+												   JSONBOID));
+	return ddl;
+}
+
+/*
+ * False for the ANALYZE entries, which are for xCluster's benefit: the
+ * subscriber keeps its own statistics.  Everything else changes the schema at
+ * this position, whether this worker runs it or the operator did.
+ */
+bool
+YbReplicatedDdlChangesSchema(YbReplicatedDdl *ddl)
+{
+	char	   *tag = yb_json_string(&ddl->data->root, "command_tag");
+
+	return tag == NULL || strcmp(tag, GetCommandTagName(CMDTAG_ANALYZE)) != 0;
+}
+
+/*
+ * replicated_ddls holds the queue entries this database has dealt with.  It is
+ * also the manual override: an operator who ran a failing DDL by hand inserts
+ * its key there and the worker moves on.
+ */
+static bool
+yb_ddl_is_recorded(YbReplicatedDdl *ddl)
+{
+	Oid			argtypes[] = {INT8OID, INT8OID};
+	Datum		values[2];
+	bool		found;
+
+	values[0] = Int64GetDatum(ddl->ddl_end_time);
+	values[1] = Int64GetDatum(ddl->query_id);
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute_with_args("SELECT 1 FROM "
+							  YB_XCLUSTER_DDL_REPLICATION_NAME "."
+							  YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME
+							  " WHERE ddl_end_time = $1 AND query_id = $2",
+							  2, argtypes, values, NULL,
+							  false /* read_only */ , 1) != SPI_OK_SELECT)
+		elog(ERROR, "could not read replicated_ddls");
+	found = SPI_processed > 0;
+	SPI_finish();
+	return found;
+}
+
+static void
+yb_record_ddl(YbReplicatedDdl *ddl, const char *query, bool manual)
+{
+	Oid			argtypes[] = {INT8OID, INT8OID, TEXTOID, BOOLOID};
+	Datum		values[4];
+
+	values[0] = Int64GetDatum(ddl->ddl_end_time);
+	values[1] = Int64GetDatum(ddl->query_id);
+	values[2] = CStringGetTextDatum(query);
+	values[3] = BoolGetDatum(manual);
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute_with_args("INSERT INTO "
+							  YB_XCLUSTER_DDL_REPLICATION_NAME "."
+							  YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME
+							  " (ddl_end_time, query_id, yb_data) VALUES ($1, $2,"
+							  " CASE WHEN $4 THEN pg_catalog.jsonb_build_object("
+							  "'query', $3, 'manual_replication', true)"
+							  " ELSE pg_catalog.jsonb_build_object('query', $3) END)",
+							  4, argtypes, values, NULL,
+							  false /* read_only */ , 0) != SPI_OK_INSERT)
+		elog(ERROR, "could not write replicated_ddls");
+	SPI_finish();
+}
+
+/* The one index a CREATE INDEX made on the publisher, or NULL. */
+static char *
+yb_new_index_name(JsonbContainer *root)
+{
+	JsonbContainer *rels = yb_json_container(root, "new_rel_map");
+	char	   *name = NULL;
+
+	if (rels == NULL || !JsonContainerIsArray(rels))
+		return NULL;
+	for (uint32 i = 0; i < JsonContainerSize(rels); i++)
+	{
+		JsonbValue *elem = getIthJsonbValueFromContainer(rels, i);
+
+		if (elem == NULL || elem->type != jbvBinary ||
+			!yb_json_bool(elem->val.binary.data, "is_index"))
+			continue;
+		if (name != NULL)
+			return NULL;
+		name = yb_json_string(elem->val.binary.data, "rel_name");
+	}
+	return name;
+}
+
+/* Where replay has to differ from what the publisher ran. */
+static void
+yb_adjust_replicated_stmt(Node *stmt, JsonbContainer *root)
+{
+	switch (nodeTag(stmt))
+	{
+		case T_IndexStmt:
+			{
+				IndexStmt  *index = (IndexStmt *) stmt;
+
+				/*
+				 * An online build commits several times, so it cannot be part
+				 * of the apply transaction.
+				 */
+				index->concurrent = YB_CONCURRENCY_DISABLED;
+
+				/*
+				 * A name the publisher derived could come out different here,
+				 * where other indexes may exist, and a later DROP INDEX by
+				 * name would then miss.
+				 */
+				if (index->idxname == NULL)
+					index->idxname = yb_new_index_name(root);
+				break;
+			}
+		case T_CreateTableAsStmt:
+			{
+				CreateTableAsStmt *ctas = (CreateTableAsStmt *) stmt;
+
+				/*
+				 * The rows of a new table arrive in the stream.  A
+				 * materialized view is not published, so it is filled here.
+				 */
+				if (ctas->objtype == OBJECT_TABLE)
+					ctas->into->skipData = true;
+				break;
+			}
+		case T_SelectStmt:
+			{
+				SelectStmt *select = (SelectStmt *) stmt;
+
+				if (select->intoClause != NULL)
+					select->intoClause->skipData = true;
+				break;
+			}
+		case T_RefreshMatViewStmt:
+			((RefreshMatViewStmt *) stmt)->concurrent = false;
+			break;
+		case T_DropStmt:
+			((DropStmt *) stmt)->concurrent = false;
+			break;
+		default:
+			break;
+	}
+}
+
+static bool
+yb_replicated_ddl_tag_supported(CommandTag tag)
+{
+	for (int i = 0; i < lengthof(yb_replicated_ddl_tags); i++)
+	{
+		if (yb_replicated_ddl_tags[i] == tag)
+			return true;
+	}
+	return false;
+}
+
+static bool
+yb_subscribes_publication(const char *pubname)
+{
+	ListCell   *lc;
+
+	foreach(lc, MySubscription->publications)
+	{
+		if (strcmp(strVal(lfirst(lc)), pubname) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void
+yb_publication_unsupported(const char *what)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("cannot follow a publication change that %s", what),
+			 errhint("%s", yb_resume_by_hand_hint)));
+}
+
+/* The local table a publication object names. */
+static Oid
+yb_publication_table(PublicationObjSpec *obj)
+{
+	Oid			relid;
+
+	if (obj->pubobjtype != PUBLICATIONOBJ_TABLE)
+		yb_publication_unsupported("names a schema");
+	if (obj->pubtable->whereClause != NULL || obj->pubtable->columns != NIL)
+		yb_publication_unsupported("has a row filter or a column list");
+	relid = RangeVarGetRelid(obj->pubtable->relation, AccessShareLock, false);
+	if (get_rel_relkind(relid) != RELKIND_RELATION)
+		yb_publication_unsupported("names a table that is not a plain table");
+	return relid;
+}
+
+static void
+yb_add_publication_table(Oid subid, Oid relid)
+{
+	XLogRecPtr	statelsn;
+
+	if (GetSubscriptionRelState(subid, relid, &statelsn) != SUBREL_STATE_UNKNOWN)
+		return;
+	AddSubscriptionRelState(subid, relid, SUBREL_STATE_INIT, InvalidXLogRecPtr,
+							true);
+	yb_publication_tables_added = true;
+}
+
+static void
+yb_remove_publication_table(Oid subid, Oid relid)
+{
+	XLogRecPtr	statelsn;
+	char		state = GetSubscriptionRelState(subid, relid, &statelsn);
+
+	if (state == SUBREL_STATE_UNKNOWN ||
+		yb_is_ddl_queue_name(get_namespace_name(get_rel_namespace(relid)),
+							 get_rel_name(relid)))
+		return;
+
+	/* YbSyncTablesBeforeDdl() left no copy in flight. */
+	if (state != SUBREL_STATE_READY &&
+		!YbReplicatedDdlDropsSync(subid, relid, state))
+		elog(ERROR, "table %u is still synchronizing", relid);
+	RemoveSubscriptionRel(subid, relid);
+}
+
+/*
+ * The subscriber does not run publication commands; it follows the table list
+ * of the publications it subscribes to, as REFRESH PUBLICATION would at this
+ * position.  With several publications it cannot tell whether a table leaves
+ * them all, so only additions are followed then.
+ */
+static void
+yb_follow_publication(AlterPublicationStmt *stmt, Oid subid)
+{
+	List	   *relids = NIL;
+	ListCell   *lc;
+
+	if (!yb_subscribes_publication(stmt->pubname) || stmt->pubobjects == NIL)
+		return;
+	foreach(lc, stmt->pubobjects)
+		relids = lappend_oid(relids, yb_publication_table(lfirst_node(PublicationObjSpec, lc)));
+
+	if (stmt->action != AP_AddObjects &&
+		list_length(MySubscription->publications) > 1)
+		yb_publication_unsupported("removes tables from one of several subscribed publications");
+
+	switch (stmt->action)
+	{
+		case AP_AddObjects:
+			foreach(lc, relids)
+				yb_add_publication_table(subid, lfirst_oid(lc));
+			break;
+		case AP_DropObjects:
+			foreach(lc, relids)
+				yb_remove_publication_table(subid, lfirst_oid(lc));
+			break;
+		case AP_SetObjects:
+			foreach(lc, GetSubscriptionRelations(subid, true, false, false))
+			{
+				SubscriptionRelState *rstate = lfirst(lc);
+
+				if (!list_member_oid(relids, rstate->relid))
+					yb_remove_publication_table(subid, rstate->relid);
+			}
+			foreach(lc, relids)
+				yb_add_publication_table(subid, lfirst_oid(lc));
+			break;
+	}
+	CommandCounterIncrement();
+}
+
+static bool
+yb_is_publication_stmt(Node *stmt)
+{
+	return IsA(stmt, CreatePublicationStmt) ||
+		IsA(stmt, AlterPublicationStmt) ||
+		(IsA(stmt, DropStmt) &&
+		 ((DropStmt *) stmt)->removeType == OBJECT_PUBLICATION);
+}
+
+/*
+ * Whether the apply worker has to restart once this transaction commits: a
+ * YugabyteDB publisher reads the publication's tables when the slot starts
+ * streaming, so it sends nothing for a table added since.
+ */
+bool
+YbRestartAfterCommit(void)
+{
+	bool		restart = yb_publication_tables_added;
+
+	yb_publication_tables_added = false;
+	return restart;
+}
+
+static void
+yb_set_for_ddl(const char *name, const char *value)
+{
+	(void) set_config_option(name, value, PGC_SUSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+}
+
+/*
+ * Runs the statement as the publisher's session would have: its schema, the
+ * settings it captured and its role, all restored afterwards.
+ */
+static void
+yb_run_replicated_ddl(JsonbContainer *root, const char *query, Oid subid)
+{
+	List	   *raw_list;
+	List	   *query_list;
+	List	   *plan_list;
+	RawStmt    *raw;
+	Query	   *analyzed;
+	CommandTag	tag;
+	JsonbContainer *variables = yb_json_container(root, "variables");
+	char	   *schema = yb_json_string(root, "schema");
+	char	   *user = yb_json_string(root, "user");
+	int			nestlevel;
+
+	raw_list = pg_parse_query(query);
+	if (list_length(raw_list) != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("replicated DDL is not a single statement")));
+	raw = linitial_node(RawStmt, raw_list);
+	yb_adjust_replicated_stmt(raw->stmt, root);
+
+	nestlevel = NewGUCNestLevel();
+	if (schema != NULL)
+		yb_set_for_ddl("search_path", quote_identifier(schema));
+	if (variables != NULL && JsonContainerIsObject(variables))
+	{
+		for (int i = 0; i < lengthof(yb_replicated_ddl_gucs); i++)
+		{
+			const char *name = yb_replicated_ddl_gucs[i];
+			char	   *value = yb_json_string(variables, name);
+
+			/* The publisher's tablespaces need not exist here. */
+			if (value != NULL && strcmp(name, "default_tablespace") != 0)
+				yb_set_for_ddl(name, value);
+		}
+	}
+	if (user != NULL)
+	{
+		/*
+		 * No fallback to the subscription owner: the object would be owned by
+		 * a superuser, and a later GRANT or ALTER ... OWNER naming the role
+		 * would fail anyway.
+		 */
+		if (!OidIsValid(get_role_oid(user, true)))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("role \"%s\" does not exist", user),
+					 errdetail("The publisher ran this statement as that role."),
+					 errhint("Create the role on the subscriber.")));
+		yb_set_for_ddl("role", user);
+	}
+
+	/* Resolved with the publisher's search_path, but not run. */
+	if (yb_is_publication_stmt(raw->stmt))
+	{
+		if (IsA(raw->stmt, AlterPublicationStmt))
+			yb_follow_publication((AlterPublicationStmt *) raw->stmt, subid);
+		AtEOXact_GUC(true, nestlevel);
+		return;
+	}
+
+	query_list = pg_analyze_and_rewrite_fixedparams(raw, query, NULL, 0, NULL);
+	if (list_length(query_list) != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("replicated DDL is not a single statement")));
+	analyzed = linitial_node(Query, query_list);
+	tag = CreateCommandTag((Node *) analyzed);
+	if (analyzed->commandType != CMD_UTILITY ||
+		!yb_replicated_ddl_tag_supported(tag))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot replay replicated statement of type %s",
+						GetCommandTagName(tag))));
+
+	plan_list = pg_plan_queries(query_list, query, 0, NULL);
+
+	/*
+	 * Not top level: the statement joins the apply transaction, and anything
+	 * that must run outside a transaction is refused.
+	 */
+	ProcessUtility(linitial_node(PlannedStmt, plan_list), query,
+				   false /* readOnlyTree */ , PROCESS_UTILITY_QUERY,
+				   NULL, NULL, None_Receiver, NULL);
+
+	AtEOXact_GUC(true, nestlevel);
+	CommandCounterIncrement();
+}
+
+/*
+ * A table the DDL created is published from its creation (the publication is
+ * FOR ALL TABLES), and all its rows follow in the stream.  Subscribe to it at
+ * this position with nothing to copy.
+ */
+static void
+yb_subscribe_new_tables(JsonbContainer *root, Oid subid)
+{
+	JsonbContainer *rels = yb_json_container(root, "new_rel_map");
+
+	if (rels == NULL || !JsonContainerIsArray(rels))
+		return;
+	for (uint32 i = 0; i < JsonContainerSize(rels); i++)
+	{
+		JsonbValue *elem = getIthJsonbValueFromContainer(rels, i);
+		JsonbContainer *entry;
+		char	   *nspname;
+		char	   *relname;
+		Oid			nspid;
+		Oid			relid;
+		XLogRecPtr	statelsn;
+
+		if (elem == NULL || elem->type != jbvBinary)
+			continue;
+		entry = elem->val.binary.data;
+		if (yb_json_bool(entry, "is_index"))
+			continue;
+		nspname = yb_json_string(entry, "rel_namespace");
+		relname = yb_json_string(entry, "rel_name");
+		if (nspname == NULL || relname == NULL)
+			continue;
+		nspid = get_namespace_oid(nspname, true);
+		if (!OidIsValid(nspid))
+			continue;
+		relid = get_relname_relid(relname, nspid);
+
+		/* The map also lists rewritten and truncated tables. */
+		if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_RELATION ||
+			GetSubscriptionRelState(subid, relid, &statelsn) != SUBREL_STATE_UNKNOWN)
+			continue;
+		AddSubscriptionRelState(subid, relid, SUBREL_STATE_READY,
+								InvalidXLogRecPtr, true);
+	}
+}
+
+typedef struct YbDdlErrorContext
+{
+	YbReplicatedDdl *ddl;
+	const char *query;
+} YbDdlErrorContext;
+
+static void
+yb_ddl_error_callback(void *arg)
+{
+	YbDdlErrorContext *ctx = (YbDdlErrorContext *) arg;
+
+	errcontext("replaying replicated DDL (ddl_end_time " INT64_FORMAT
+			   ", query_id " INT64_FORMAT "): %s",
+			   ctx->ddl->ddl_end_time, ctx->ddl->query_id,
+			   ctx->query ? ctx->query : "(unknown)");
+}
+
+/*
+ * Runs the DDL a queue row describes, unless this database already dealt with
+ * it.  Must be called in the apply transaction after the row was applied.
+ */
+void
+YbExecuteReplicatedDdl(YbReplicatedDdl *ddl, Oid subid)
+{
+	JsonbContainer *root = &ddl->data->root;
+	JsonbValue *version = yb_json_get(root, "version", jbvNumeric);
+	YbDdlErrorContext ctx = {.ddl = ddl,.query = yb_json_string(root, "query")};
+	ErrorContextCallback errcallback;
+	bool		manual;
+	char	   *unsupported;
+	bool		ran = false;
+
+	/* May not return: the worker restarts and applies the transaction again. */
+	if (YbReplicatedDdlChangesSchema(ddl))
+		YbSyncTablesBeforeDdl(YbPosBeforeRemoteXact());
+
+	errcallback.callback = yb_ddl_error_callback;
+	errcallback.arg = &ctx;
+	errcallback.previous = error_context_stack;
+	error_context_stack = &errcallback;
+
+	if (yb_ddl_is_recorded(ddl))
+	{
+		error_context_stack = errcallback.previous;
+		ereport(LOG,
+				(errmsg("logical replication skips replicated DDL already recorded in %s",
+						YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME),
+				 errdetail("%s", ctx.query ? ctx.query : "")));
+		return;
+	}
+
+	if (version == NULL ||
+		DatumGetInt32(DirectFunctionCall1(numeric_int4,
+										  NumericGetDatum(version->val.numeric))) != YB_DDL_QUEUE_VERSION)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("replicated DDL has an unsupported format version")));
+	if (ctx.query == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("replicated DDL has no query")));
+
+	/* A manual entry is run by the operator. */
+	manual = yb_json_bool(root, "manual_replication");
+
+	/* The publisher ran a statement it knew the subscriber cannot replay. */
+	unsupported = yb_json_string(root, "unsupported");
+	if (!manual && unsupported != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("replicated DDL cannot be replayed: %s", unsupported),
+				 errhint("%s", yb_resume_by_hand_hint)));
+
+	if (!manual && YbReplicatedDdlChangesSchema(ddl))
+	{
+		/*
+		 * Without transactional DDL the statement would commit on its own,
+		 * and a restart could run it twice or lose the rows around it.
+		 */
+		if (!YBIsDdlTransactionBlockEnabled())
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot replay replicated DDL without transactional DDL"),
+					 errhint("Set ysql_yb_ddl_transaction_block_enabled, or turn off yb_subscription_replicate_ddl.")));
+
+		yb_replaying_ddl = true;
+		yb_run_replicated_ddl(root, ctx.query, subid);
+		yb_replaying_ddl = false;
+		yb_subscribe_new_tables(root, subid);
+		ran = true;
+	}
+
+	yb_record_ddl(ddl, ctx.query, manual);
+
+	error_context_stack = errcallback.previous;
+
+	if (ran)
+		ereport(LOG,
+				(errmsg("logical replication replayed replicated DDL"),
+				 errdetail("%s", ctx.query)));
+}
+
+/*
+ * A replicated DDL is dropping a table that has not started its copy:
+ * YbSyncTablesBeforeDdl() left none in flight.  The table no longer exists on
+ * the publisher, so it would never synchronize.  Clean up what
+ * RemoveSubscriptionRel() refuses to leave behind and let the drop proceed.
+ */
+bool
+YbReplicatedDdlDropsSync(Oid subid, Oid relid, char state)
+{
+	char		originname[NAMEDATALEN];
+	char		slotname[NAMEDATALEN];
+	char	   *err;
+	WalReceiverConn *wrconn;
+
+	if (!yb_replaying_ddl || subid != MySubscription->oid ||
+		(state != SUBREL_STATE_INIT && state != SUBREL_STATE_DATASYNC))
+		return false;
+
+	logicalrep_worker_stop(WORKERTYPE_TABLESYNC, subid, relid);
+
+	/* The apply worker's own connection is busy streaming. */
+	wrconn = walrcv_connect(MySubscriptionConninfo, true, true,
+							MySubscription->passwordrequired &&
+							!MySubscription->ownersuperuser,
+							MySubscription->name, &err);
+	if (wrconn == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not connect to the publisher: %s", err)));
+	ReplicationSlotNameForTablesync(subid, relid, slotname, sizeof(slotname));
+	ReplicationSlotDropAtPubNode(wrconn, slotname, true);
+	walrcv_disconnect(wrconn);
+
+	ReplicationOriginNameForLogicalRep(subid, relid, originname,
+									   sizeof(originname));
+	replorigin_drop_by_name(originname, true, false);
+	YbDeleteApplyProgress(subid, relid);
+	return true;
+}

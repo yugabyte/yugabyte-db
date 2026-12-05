@@ -60,6 +60,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "replication/yb_apply_ddl.h"
 #include "replication/yb_apply_progress.h"
 #include "utils/catcache.h"
 
@@ -1008,13 +1009,19 @@ CreateSubscription(ParseState *pstate, CreateSubscriptionStmt *stmt,
 										   rv->schemaname, rv->relname);
 				has_tables |= (relkind != RELKIND_SEQUENCE);
 
-				/* YB: report it here, not from a worker that keeps failing. */
-				if (IsYugaByteEnabled() && opts.copy_data &&
-					relkind != RELKIND_SEQUENCE)
-					yb_logicalrep_check_table_is_empty(relid);
+				if (YbSubscribesDdlQueueWithoutCopy(rv))
+					AddSubscriptionRelState(subid, relid, SUBREL_STATE_READY,
+											InvalidXLogRecPtr, true);
+				else
+				{
+					/* YB: report it here, not from a worker that keeps failing. */
+					if (IsYugaByteEnabled() && opts.copy_data &&
+						relkind != RELKIND_SEQUENCE)
+						yb_logicalrep_check_table_is_empty(relid);
 
-				AddSubscriptionRelState(subid, relid, relation_state,
-										InvalidXLogRecPtr, true);
+					AddSubscriptionRelState(subid, relid, relation_state,
+											InvalidXLogRecPtr, true);
+				}
 				elog(DEBUG2, "YB_PG_SUB: [1/6 CREATE] added rel oid=%u to pg_subscription_rel with state='%c'",
 					 relid, relation_state);
 			}
@@ -1222,14 +1229,20 @@ AlterSubscription_refresh(Subscription *sub, bool copy_data,
 				!bsearch(&relid, subseq_local_oids,
 						 seq_count, sizeof(Oid), oid_cmp))
 			{
-				/* YB: report it here, not from a worker that keeps failing. */
-				if (IsYugaByteEnabled() && copy_data &&
-					relkind != RELKIND_SEQUENCE)
-					yb_logicalrep_check_table_is_empty(relid);
+				if (YbSubscribesDdlQueueWithoutCopy(rv))
+					AddSubscriptionRelState(sub->oid, relid, SUBREL_STATE_READY,
+											InvalidXLogRecPtr, true);
+				else
+				{
+					/* YB: report it here, not from a worker that keeps failing. */
+					if (IsYugaByteEnabled() && copy_data &&
+						relkind != RELKIND_SEQUENCE)
+						yb_logicalrep_check_table_is_empty(relid);
 
-				AddSubscriptionRelState(sub->oid, relid,
-										copy_data ? SUBREL_STATE_INIT : SUBREL_STATE_READY,
-										InvalidXLogRecPtr, true);
+					AddSubscriptionRelState(sub->oid, relid,
+											copy_data ? SUBREL_STATE_INIT : SUBREL_STATE_READY,
+											InvalidXLogRecPtr, true);
+				}
 				ereport(DEBUG1,
 						errmsg_internal("%s \"%s.%s\" added to subscription \"%s\"",
 										relkind == RELKIND_SEQUENCE ? "sequence" : "table",

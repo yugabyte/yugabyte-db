@@ -183,6 +183,8 @@ typedef enum YbApplyDeferredChecks
 } YbApplyDeferredChecks;
 
 extern int	yb_subscription_apply_batch_deferred_checks;
+extern bool yb_subscription_replicate_ddl;
+extern bool yb_publish_ddl_queue;
 extern bool yb_enable_spi_dist_tracing;
 
 extern bool yb_read_from_followers;

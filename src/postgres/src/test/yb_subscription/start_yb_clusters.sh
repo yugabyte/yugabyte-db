@@ -60,6 +60,11 @@ ysql_yb_enable_ddl_savepoint_support=true"
 # DROP DATABASE waits on a ProcSignalBarrier that auto-analyze backends stuck
 # connecting to that database never absorb, so the reset hangs.
 #
+# ysql_yb_publish_ddl_queue lets a slot stream yb_xcluster_ddl_replication.ddl_queue,
+# which the DDL replication tests (25x) need from a YugabyteDB publisher.  It
+# has to be on masters and tservers alike.  The table exists only where a test
+# creates the extension, and every test starts from fresh databases.
+#
 # max_logical_replication_workers must be >= 6 for 010_truncate.  wal_sender_timeout
 # is what paces wait_for_catchup, which waits on a keepalive.
 common_conf="yb_enable_pg_subscription=on,max_logical_replication_workers=6,\
@@ -89,9 +94,10 @@ start_one()
 		--advertise_address="$addr" \
 		${join:+--join="$join"} \
 		--master_flags "master_auto_run_initdb=true,TEST_dcheck_for_missing_schema_packing=false,\
-ysql_yb_enable_pg_subscription=true,$ddl_flags" \
+ysql_yb_enable_pg_subscription=true,ysql_yb_publish_ddl_queue=true,$ddl_flags" \
 		--tserver_flags "${pull_flags}ysql_yb_enable_replication_commands=true,\
 ysql_yb_enable_pg_subscription=true,\
+ysql_yb_publish_ddl_queue=true,\
 ysql_yb_use_commit_time_ht_in_replication=true,\
 ysql_yb_default_replica_identity=$ri,\
 TEST_dcheck_for_missing_schema_packing=false,\

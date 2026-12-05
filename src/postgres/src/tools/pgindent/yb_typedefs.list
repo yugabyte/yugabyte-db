@@ -81,6 +81,7 @@ YbCustomCache
 YbDatabaseAndRelfileNodeOid
 YbDatabaseConnectionWorkerInfo
 YbDatumDecodeOptions
+YbDdlErrorContext
 YbDdlMode
 YbDdlModeOptional
 YbDdlOriginalStmtState
@@ -221,6 +222,7 @@ YbRange
 YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind
+YbReplicatedDdl
 YbResetBatchFn_t
 YbRetryKind
 YbRowBounds
