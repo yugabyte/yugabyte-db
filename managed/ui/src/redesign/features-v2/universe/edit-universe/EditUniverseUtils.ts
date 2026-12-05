@@ -223,9 +223,14 @@ export const getDedicatedCountsForPlacementRegion = (
 };
 
 /** Master nodes in a single AZ from universe node details. */
-export const countNodesInAzByType = (universeData: Universe, azUuid: string | undefined, nodeType: NodeDetailsDedicatedTo) => {
+export const countNodesInAzByType = (
+  universeData: Universe,
+  azUuid: string | undefined,
+  nodeType: NodeDetailsDedicatedTo
+) => {
   if (!azUuid) return 0;
-  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid, dedicated_to: nodeType }).length;
+  return filter(universeData?.info?.node_details_set, { az_uuid: azUuid, dedicated_to: nodeType })
+    .length;
 };
 
 export const getResilientType = (
@@ -452,11 +457,15 @@ export const countMasterAndTServerNodesByPlacementRegion = (
   });
 };
 
-export const getPlacementSpecFromCluster = (cluster: ClusterSpec | ClusterPartitionSpec): ClusterPlacementSpec | null => {
-  if('partitions_spec' in cluster && cluster.partitions_spec) {
-    return cluster.partitions_spec.find((partition) => partition.default_partition)?.placement ?? null;
+export const getPlacementSpecFromCluster = (
+  cluster: ClusterSpec | ClusterPartitionSpec
+): ClusterPlacementSpec | null => {
+  if ('partitions_spec' in cluster && cluster.partitions_spec) {
+    return (
+      cluster.partitions_spec.find((partition) => partition.default_partition)?.placement ?? null
+    );
   }
-  if('placement_spec' in cluster && cluster.placement_spec) {
+  if ('placement_spec' in cluster && cluster.placement_spec) {
     return cluster.placement_spec;
   }
   if ('placement' in cluster && cluster.placement) {
@@ -555,7 +564,11 @@ export function getDedicatedClusterDisplayNodeTotal(
   } else {
     const placement = getPlacementSpecFromCluster(cluster);
     if (placement) {
-      ({ tserver, master } = getDedicatedTserverMasterDisplayCounts(universeData, cluster, placement));
+      ({ tserver, master } = getDedicatedTserverMasterDisplayCounts(
+        universeData,
+        cluster,
+        placement
+      ));
     } else {
       const fromDetails = countMasterAndTServerNodes(universeData, cluster);
       tserver = fromDetails[NodeDetailsDedicatedTo.TSERVER] ?? 0;
@@ -579,11 +592,15 @@ export function useIsUniverseReady() {
   return !universeData?.info?.update_in_progress && !universeData?.info?.universe_paused;
 }
 
-/** Disable mutate CTAs when the universe is busy/paused or owned by the K8s operator. */
+/**
+ * Disable mutate CTAs when the universe is busy/paused, owned by the K8s operator, or its provider
+ * regions are still loading for a changed provider set (forms would capture stale regions).
+ */
 export function useIsUniverseEditActionDisabled() {
   const isUniverseReady = useIsUniverseReady();
-  const { isK8OperatorEditBlocked = false } = useEditUniverseContext();
-  return !isUniverseReady || isK8OperatorEditBlocked;
+  const { isK8OperatorEditBlocked = false, isProviderRegionsStale = false } =
+    useEditUniverseContext();
+  return !isUniverseReady || isK8OperatorEditBlocked || isProviderRegionsStale;
 }
 
 export function useK8OperatorEditBlockedTooltip(): string {

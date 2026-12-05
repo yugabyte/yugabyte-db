@@ -1,4 +1,4 @@
-import { FC, useEffect, useMemo } from 'react';
+import { FC, useEffect, useMemo, useRef } from 'react';
 import { useQuery } from 'react-query';
 import { useTranslation } from 'react-i18next';
 import { browserHistory, withRouter, WithRouterProps } from 'react-router';
@@ -24,6 +24,7 @@ import {
   parseEditUniverseTabFromPath
 } from './editUniverseTabUtils';
 import { WhereThingsMovedTip } from '@app/redesign/features-v2/onboarding/universe-revamp/tips/WhereThingsMovedTip';
+import { ENABLE_MULTI_PROVIDER_EDIT } from '../create-universe/helpers/providerConfigurations';
 
 const { styled, Box } = mui;
 
@@ -78,16 +79,34 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
   const providerUUIDs = useMemo(() => getClusterProviderUuids(primaryCluster), [primaryCluster]);
   const providerUUIDsKey = providerUUIDs.join(',');
 
-  const { data: providerRegions, isLoading: isProviderLoading } = useQuery(
+  const {
+    data: providerRegionsData,
+    isLoading: isProviderLoading,
+    isPreviousData: isProviderRegionsPreviousData
+  } = useQuery(
     [universeUUID, 'providerRegions', providerUUIDsKey],
     () =>
       Promise.all(providerUUIDs.map((uuid) => api.fetchProviderRegions(uuid))).then((results) =>
         results.flat()
       ),
     {
-      enabled: isSuccess && providerUUIDs.length > 0
+      enabled: isSuccess && providerUUIDs.length > 0,
+      // Adding a provider changes the key. Only then keep the tab mounted instead of the spinner.
+      // While the new key loads, tabs get isProviderRegionsStale and block edits.
+      keepPreviousData: ENABLE_MULTI_PROVIDER_EDIT
     }
   );
+  // keepPreviousData is keyed on the query, not the universe: never show another universe's regions.
+  const regionsUniverseRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (providerRegionsData && !isProviderRegionsPreviousData) {
+      regionsUniverseRef.current = universeUUID;
+    }
+  }, [providerRegionsData, isProviderRegionsPreviousData, universeUUID]);
+  const isRegionsFromOtherUniverse =
+    isProviderRegionsPreviousData && regionsUniverseRef.current !== universeUUID;
+  const providerRegions = isRegionsFromOtherUniverse ? undefined : providerRegionsData;
+  const isProviderRegionsStale = isProviderRegionsPreviousData && !isRegionsFromOtherUniverse;
 
   const { data: runtimeConfigs } = useQuery(runtimeConfigQueryKey.globalScope(), () =>
     api.fetchRuntimeConfigs(DEFAULT_RUNTIME_GLOBAL_SCOPE)
@@ -104,9 +123,10 @@ const EditUniverseComponent: FC<EditUniverseProps & WithRouterProps> = ({
       activeTab: selectedTab,
       universeData: universeData ?? null,
       providerRegions: providerRegions ?? [],
+      isProviderRegionsStale,
       isK8OperatorEditBlocked
     }),
-    [selectedTab, universeData, providerRegions, isK8OperatorEditBlocked]
+    [selectedTab, universeData, providerRegions, isProviderRegionsStale, isK8OperatorEditBlocked]
   );
 
   if (isLoading || !universeData || isProviderLoading || !providerRegions) {
