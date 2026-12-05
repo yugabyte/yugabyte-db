@@ -249,6 +249,11 @@ class WriteQuery {
 
   bool schema_version_mismatch_ = false;
 
+  // One decision for the whole pgsql batch: true only when the batch matches this tablet's
+  // active index-backfill ordering generation. The same value both skips the uniqueness checks
+  // on each operation and marks the replicated batch for Raft-index-derived write IDs.
+  bool generation_owned_unique_index_backfill_ = false;
+
   docdb::DocOperations doc_ops_;
 
   std::function<void(const Status&)> callback_;
