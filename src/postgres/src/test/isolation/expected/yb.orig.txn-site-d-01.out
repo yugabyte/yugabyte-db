@@ -1,0 +1,362 @@
+Parsed test spec with 3 sessions
+
+starting permutation: a_begin a_prior b_begin b_upd2 a_do b_commit a_show a_commit
+step a_begin: BEGIN;
+step a_prior: INSERT INTO log (msg) VALUES ('prior');
+step b_begin: BEGIN;
+step b_upd2: UPDATE t SET v = v + 10 WHERE k = 2;
+a: NOTICE:  do run
+step a_do: DO $$BEGIN RAISE NOTICE 'do run'; UPDATE t SET v = v + 1; END$$; <waiting ...>
+step b_commit: COMMIT;
+step a_do: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because data was already transferred, consider increasing the tserver gflag ysql_output_buffer_size)
+step a_show: SELECT k, v FROM t ORDER BY k;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+step a_commit: COMMIT;
+
+starting permutation: a_begin a_prior b_begin b_upd2 a_do_q b_commit a_show a_showlog a_commit
+step a_begin: BEGIN;
+step a_prior: INSERT INTO log (msg) VALUES ('prior');
+step b_begin: BEGIN;
+step b_upd2: UPDATE t SET v = v + 10 WHERE k = 2;
+step a_do_q: DO $$BEGIN INSERT INTO log (msg) VALUES ('do run'); UPDATE t SET v = v + 1; END$$; <waiting ...>
+step b_commit: COMMIT;
+step a_do_q: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+1| 1
+2|11
+3| 1
+4| 1
+5| 1
+6| 1
+(6 rows)
+
+step a_showlog: SELECT msg FROM log ORDER BY id;
+msg   
+------
+prior 
+do run
+(2 rows)
+
+step a_commit: COMMIT;
+
+starting permutation: a_begin a_prior b_begin b_del2 a_call b_commit a_show a_commit
+step a_begin: BEGIN;
+step a_prior: INSERT INTO log (msg) VALUES ('prior');
+step b_begin: BEGIN;
+step b_del2: DELETE FROM t WHERE k = 2;
+a: NOTICE:  p_upd run
+step a_call: CALL p_upd(); <waiting ...>
+step b_commit: COMMIT;
+step a_call: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because data was already transferred, consider increasing the tserver gflag ysql_output_buffer_size)
+step a_show: SELECT k, v FROM t ORDER BY k;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+step a_commit: COMMIT;
+
+starting permutation: a_begin a_prior b_begin b_del2 a_call_q b_commit a_show a_showlog a_commit
+step a_begin: BEGIN;
+step a_prior: INSERT INTO log (msg) VALUES ('prior');
+step b_begin: BEGIN;
+step b_del2: DELETE FROM t WHERE k = 2;
+step a_call_q: CALL p_upd_q(); <waiting ...>
+step b_commit: COMMIT;
+step a_call_q: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k|v
+-+-
+1|1
+3|1
+4|1
+5|1
+6|1
+(5 rows)
+
+step a_showlog: SELECT msg FROM log ORDER BY id;
+msg        
+-----------
+prior      
+p_upd_q run
+(2 rows)
+
+step a_commit: COMMIT;
+
+starting permutation: b_begin b_upd5 a_upd_all b_commit a_show
+step b_begin: BEGIN;
+step b_upd5: UPDATE t SET v = v + 10 WHERE k = 5;
+step a_upd_all: UPDATE t SET v = v + 1; <waiting ...>
+step b_commit: COMMIT;
+step a_upd_all: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+1| 1
+2| 1
+3| 1
+4| 1
+5|11
+6| 1
+(6 rows)
+
+
+starting permutation: a_trg c_lock1 a_upd_gate b_upd2 c_unlock1 a_show a_showlog a_showaudit
+step a_trg: 
+  CREATE FUNCTION trg_log() RETURNS trigger LANGUAGE plpgsql AS
+  $$BEGIN
+    INSERT INTO log (msg) VALUES (TG_WHEN || ' ' || TG_NAME || ' k=' || NEW.k || ' v=' || NEW.v);
+    IF TG_WHEN = 'AFTER' AND TG_NAME = 'a1' THEN INSERT INTO audit VALUES (NEW.k, NEW.v); END IF;
+    RETURN NEW;
+  END$$;
+  CREATE TRIGGER b2 BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg_log();
+  CREATE TRIGGER b1 BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg_log();
+  CREATE TRIGGER a2 AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg_log();
+  CREATE TRIGGER a1 AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg_log();
+
+step c_lock1: SELECT pg_advisory_lock(1);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step a_upd_gate: UPDATE t SET v = v + 1 WHERE gate(k); <waiting ...>
+step b_upd2: UPDATE t SET v = v + 10 WHERE k = 2;
+step c_unlock1: SELECT pg_advisory_unlock(1);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step a_upd_gate: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+1| 1
+2|11
+3| 1
+4| 1
+5| 1
+6| 1
+(6 rows)
+
+step a_showlog: SELECT msg FROM log ORDER BY id;
+msg               
+------------------
+BEFORE b1 k=2 v=10
+BEFORE b2 k=2 v=10
+AFTER a1 k=2 v=10 
+AFTER a2 k=2 v=10 
+BEFORE b1 k=1 v=1 
+BEFORE b2 k=1 v=1 
+BEFORE b1 k=2 v=11
+BEFORE b2 k=2 v=11
+BEFORE b1 k=3 v=1 
+BEFORE b2 k=3 v=1 
+BEFORE b1 k=4 v=1 
+BEFORE b2 k=4 v=1 
+BEFORE b1 k=5 v=1 
+BEFORE b2 k=5 v=1 
+BEFORE b1 k=6 v=1 
+BEFORE b2 k=6 v=1 
+AFTER a1 k=1 v=1  
+AFTER a2 k=1 v=1  
+AFTER a1 k=2 v=11 
+AFTER a2 k=2 v=11 
+AFTER a1 k=3 v=1  
+AFTER a2 k=3 v=1  
+AFTER a1 k=4 v=1  
+AFTER a2 k=4 v=1  
+AFTER a1 k=5 v=1  
+AFTER a2 k=5 v=1  
+AFTER a1 k=6 v=1  
+AFTER a2 k=6 v=1  
+(28 rows)
+
+step a_showaudit: SELECT k, v FROM audit ORDER BY k, v;
+k| v
+-+--
+1| 1
+2|10
+2|11
+3| 1
+4| 1
+5| 1
+6| 1
+(7 rows)
+
+
+starting permutation: a_begin_rr b_begin b_upd5 a_upd_all b_commit a_show a_commit
+step a_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step b_begin: BEGIN;
+step b_upd5: UPDATE t SET v = v + 10 WHERE k = 5;
+step a_upd_all: UPDATE t SET v = v + 1; <waiting ...>
+step b_commit: COMMIT;
+step a_upd_all: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+1| 1
+2| 1
+3| 1
+4| 1
+5|11
+6| 1
+(6 rows)
+
+step a_commit: COMMIT;
+
+starting permutation: a_begin a_curs a_fetch1 b_upd1 a_commit a_show
+step a_begin: BEGIN;
+step a_curs: DECLARE c CURSOR FOR SELECT k, v FROM t ORDER BY k FOR UPDATE;
+step a_fetch1: FETCH 1 FROM c;
+k|v
+-+-
+1|0
+(1 row)
+
+step b_upd1: UPDATE t SET v = v + 100 WHERE k = 1; <waiting ...>
+step a_commit: COMMIT;
+step b_upd1: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k|  v
+-+---
+1|100
+2|  0
+3|  0
+4|  0
+5|  0
+6|  0
+(6 rows)
+
+
+starting permutation: a_begin a_curs a_fetch1 b_upd6 a_commit a_show
+step a_begin: BEGIN;
+step a_curs: DECLARE c CURSOR FOR SELECT k, v FROM t ORDER BY k FOR UPDATE;
+step a_fetch1: FETCH 1 FROM c;
+k|v
+-+-
+1|0
+(1 row)
+
+step b_upd6: UPDATE t SET v = v + 100 WHERE k = 6;
+step a_commit: COMMIT;
+step a_show: SELECT k, v FROM t ORDER BY k;
+k|  v
+-+---
+1|  0
+2|  0
+3|  0
+4|  0
+5|  0
+6|100
+(6 rows)
+
+
+starting permutation: a_begin_rr a_count b_begin b_upd5 a_lock_all b_commit a_rollback
+step a_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_count: SELECT count(*) FROM t;
+count
+-----
+    6
+(1 row)
+
+step b_begin: BEGIN;
+step b_upd5: UPDATE t SET v = v + 10 WHERE k = 5;
+step a_lock_all: SELECT k, v FROM t ORDER BY k FOR UPDATE; <waiting ...>
+step b_commit: COMMIT;
+step a_lock_all: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_rollback: ROLLBACK;
+
+starting permutation: a_begin a_join_lock b_upd_tb2 a_commit
+step a_begin: BEGIN;
+step a_join_lock: SELECT ta.k, tb.v FROM ta JOIN tb USING (k) WHERE ta.k <= 3 ORDER BY ta.k FOR UPDATE OF ta FOR SHARE OF tb;
+k|v
+-+-
+1|0
+2|0
+3|0
+(3 rows)
+
+step b_upd_tb2: UPDATE tb SET v = v + 1 WHERE k = 2; <waiting ...>
+step a_commit: COMMIT;
+step b_upd_tb2: <... completed>
+
+starting permutation: a_begin a_join_lock b_upd_ta2 a_commit
+step a_begin: BEGIN;
+step a_join_lock: SELECT ta.k, tb.v FROM ta JOIN tb USING (k) WHERE ta.k <= 3 ORDER BY ta.k FOR UPDATE OF ta FOR SHARE OF tb;
+k|v
+-+-
+1|0
+2|0
+3|0
+(3 rows)
+
+step b_upd_ta2: UPDATE ta SET v = v + 1 WHERE k = 2; <waiting ...>
+step a_commit: COMMIT;
+step b_upd_ta2: <... completed>
+
+starting permutation: a_begin a_join_lock b_share_tb2 a_commit
+step a_begin: BEGIN;
+step a_join_lock: SELECT ta.k, tb.v FROM ta JOIN tb USING (k) WHERE ta.k <= 3 ORDER BY ta.k FOR UPDATE OF ta FOR SHARE OF tb;
+k|v
+-+-
+1|0
+2|0
+3|0
+(3 rows)
+
+step b_share_tb2: SELECT k FROM tb WHERE k = 2 FOR SHARE;
+k
+-
+2
+(1 row)
+
+step a_commit: COMMIT;
+
+starting permutation: a_begin a_cte_lock b_upd_t2 a_commit a_show
+step a_begin: BEGIN;
+step a_cte_lock: WITH l AS (SELECT k FROM t WHERE k <= 3 FOR UPDATE) INSERT INTO log (msg) SELECT 'locked ' || k FROM l;
+step b_upd_t2: UPDATE t SET v = v + 1 WHERE k = 2; <waiting ...>
+step a_commit: COMMIT;
+step b_upd_t2: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k|v
+-+-
+1|0
+2|1
+3|0
+4|0
+5|0
+6|0
+(6 rows)
+
+
+starting permutation: a_begin_ser a_lock_all b_upd5 a_commit a_show
+step a_begin_ser: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_lock_all: SELECT k, v FROM t ORDER BY k FOR UPDATE;
+k|v
+-+-
+1|0
+2|0
+3|0
+4|0
+5|0
+6|0
+(6 rows)
+
+step b_upd5: UPDATE t SET v = v + 10 WHERE k = 5; <waiting ...>
+step a_commit: COMMIT;
+step b_upd5: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+1| 0
+2| 0
+3| 0
+4| 0
+5|10
+6| 0
+(6 rows)
+
