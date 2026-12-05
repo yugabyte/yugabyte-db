@@ -117,6 +117,15 @@ public class RollbackResizeNode extends ResizeNode {
     cloudByNode = rollbackComputer.describeCloudNodes(universe, taskParams().clusters);
     rollbackComputer.checkCooldownGate(
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
+    if (needsUniverseKeyCheck() && checksUniverseKeyOnThisTry(universe)) {
+      createCheckUniverseKeyInKmsTask(universe);
+    }
+  }
+
+  // A rollback retry that holds the placement lock has started and must be able to finish.
+  @Override
+  protected boolean finishesStartedTask() {
+    return isRetryOfPlacementLockHolder(getUniverse());
   }
 
   @Override

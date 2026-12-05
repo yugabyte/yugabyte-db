@@ -35,6 +35,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -64,6 +65,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.rollback.EditKubernetesUniverseRollbackComputer;
+import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ExposingServiceState;
@@ -2272,6 +2274,116 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     doThrow(new RuntimeException("stop after planning"))
         .when(mockKubernetesManager)
         .helmInstall(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  // A master resource change rolls every master pod, so the KMS check runs before any helm call.
+  @Test
+  public void testMasterResourceEditFailsKmsCheckBeforeHelm() {
+    UniverseDefinitionTaskParams.UserIntent newIntent = resourceEditWithKmsDown(FULL_MOVE_VERSION);
+    newIntent.masterK8SNodeResourceSpec.cpuCoreCount += 1;
+    TaskInfo taskInfo = submitEdit(newIntent, currentPlacement(), null);
+    assertKmsCheckFailed(taskInfo);
+    verify(mockKubernetesManager, never())
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  // A null master spec means the default resources, so setting one is a master resource change.
+  @Test
+  public void testMasterResourceEditFromNullSpecFailsKmsCheck() {
+    resourceEditWithKmsDown(FULL_MOVE_VERSION);
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.masterK8SNodeResourceSpec =
+                    null);
+    UniverseDefinitionTaskParams.UserIntent newIntent = currentIntent();
+    newIntent.masterK8SNodeResourceSpec = new K8SNodeResourceSpec();
+    newIntent.masterK8SNodeResourceSpec.cpuCoreCount += 1;
+    TaskInfo taskInfo = submitEdit(newIntent, currentPlacement(), null);
+    assertKmsCheckFailed(taskInfo);
+    verify(mockKubernetesManager, never())
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  // A tserver-only resource change leaves the masters running, so it needs no KMS.
+  @Test
+  public void testTserverResourceEditSkipsKmsCheck() {
+    UniverseDefinitionTaskParams.UserIntent newIntent = resourceEditWithKmsDown(FULL_MOVE_VERSION);
+    newIntent.tserverK8SNodeResourceSpec.cpuCoreCount += 1;
+    TaskInfo taskInfo = submitEdit(newIntent, currentPlacement(), null);
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  // On this version a master move rolls every pod, and only the plan knows if masters move.
+  @Test
+  public void testEditBeforeNonRestartSupportRunsKmsCheck() {
+    UniverseDefinitionTaskParams.UserIntent newIntent =
+        resourceEditWithKmsDown(PRE_NON_RESTART_VERSION);
+    newIntent.tserverK8SNodeResourceSpec.cpuCoreCount += 1;
+    TaskInfo taskInfo = submitEdit(newIntent, currentPlacement(), null);
+    assertKmsCheckFailed(taskInfo);
+    verify(mockKubernetesManager, never())
+        .helmUpgrade(any(), any(), any(), any(), any(), any(), any());
+  }
+
+  // The operator reruns a failed edit with skipMatchWithUserIntent. With the key cached it skips
+  // the check, as an upgrade retry does.
+  @Test
+  public void testOperatorEditRerunWithCachedKeySkipsKmsCheck() {
+    UniverseDefinitionTaskParams.UserIntent newIntent = resourceEditWithKmsDown(FULL_MOVE_VERSION);
+    cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    newIntent.masterK8SNodeResourceSpec.cpuCoreCount += 1;
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
+    taskParams.skipMatchWithUserIntent = true;
+    TaskInfo taskInfo = submitTask(taskParams, newIntent, currentPlacement());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  // A disk resize pushes no universe key, so it has no KMS check, even on a version where an
+  // edit checks.
+  @Test
+  public void testDiskResizeSkipsKmsCheck() throws InterruptedException {
+    UniverseDefinitionTaskParams.UserIntent newIntent =
+        resourceEditWithKmsDown(PRE_NON_RESTART_VERSION);
+    newIntent.deviceInfo.volumeSize += 10;
+    ResizeNodeParams taskParams = new ResizeNodeParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodeDetailsSet = defaultUniverse.getUniverseDetails().nodeDetailsSet;
+    taskParams.nodePrefix = NODE_PREFIX;
+    taskParams.upsertPrimaryCluster(newIntent, null, currentPlacement());
+    taskParams.getPrimaryCluster().uuid =
+        defaultUniverse.getUniverseDetails().getPrimaryCluster().uuid;
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.UpdateKubernetesDiskSize, taskParams));
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  /** Universe with custom pod resources and the KMS down; returns its intent to edit. */
+  private UniverseDefinitionTaskParams.UserIntent resourceEditWithKmsDown(String version) {
+    setupMasterMoveUniverse(version);
+    factory.globalRuntimeConf().setValue(GlobalConfKeys.usek8sCustomResources.getKey(), "true");
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams.UserIntent intent =
+                  u.getUniverseDetails().getPrimaryCluster().userIntent;
+              intent.masterK8SNodeResourceSpec = new K8SNodeResourceSpec();
+              intent.tserverK8SNodeResourceSpec = new K8SNodeResourceSpec();
+            });
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    return currentIntent();
   }
 
   private UniverseDefinitionTaskParams.UserIntent currentIntent() {

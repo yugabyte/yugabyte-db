@@ -85,6 +85,7 @@ public class DecommissionNode extends EditUniverseTaskBase {
       setToBeRemovedState(currentNode);
       configureTaskParams(universe, true /* moveMastersFirst */);
     }
+    createCheckUniverseKeyForAddedMasters(universe);
 
     // Check again after locking.
     runBasicChecks(getUniverse());
