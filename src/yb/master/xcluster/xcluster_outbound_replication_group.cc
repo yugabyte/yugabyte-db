@@ -1162,12 +1162,11 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
     }
   }
 
-  // A table stream recorded by an earlier attempt is not checkpointed again. Looked up outside
-  // mutex_, which is not held while taking stream locks.
-  const auto& table_stream_id = table_streams.front().second;
-  const auto table_stream_tablets =
-      VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(table_stream_id));
-  if (!table_stream_tablets.empty()) {
+  // A table stream recorded by an earlier attempt is not checkpointed again. Its anchor needs no
+  // checkpoint either: WriteXClusterStreamBootstrapInfo records an INITIATED anchor first.
+  const auto table_stream_id = table_streams.front().second;
+  if (!VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(table_stream_id))
+           .empty()) {
     LOG_WITH_PREFIX(INFO) << "Not checkpointing xCluster stream " << table_stream_id
                           << " of table " << table_id
                           << " again, since an earlier attempt recorded its checkpoint";
@@ -1185,12 +1184,12 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
       // still the current ones.
       table_streams.emplace_back(table_id, *anchor_stream_id);
     } else {
-      // The table stream replaces one whose DDL the target rolled back. Start it from the anchor's
-      // tablets, which may have split since, and leave the anchor's checkpoint as it is.
-      LOG_WITH_PREFIX(INFO) << "Checkpointing xCluster stream " << table_streams.front().second
-                            << " of table " << table_id << " from the tablets of WAL_ANCHOR "
-                            << "stream " << *anchor_stream_id << ": "
-                            << AsString(anchor_tablet_ids);
+      // Either the table stream replaces one whose DDL the target rolled back, or an earlier
+      // attempt recorded only the anchor. Start the table stream from the anchor's tablets, which
+      // may have split since, and leave the anchor's checkpoint as it is.
+      LOG_WITH_PREFIX(INFO) << "Checkpointing xCluster stream " << table_stream_id << " of table "
+                            << table_id << " from the tablets of WAL_ANCHOR stream "
+                            << *anchor_stream_id << ": " << AsString(anchor_tablet_ids);
     }
   }
 
