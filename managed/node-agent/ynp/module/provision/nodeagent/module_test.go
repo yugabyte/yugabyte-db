@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -408,6 +409,7 @@ func TestRenderTemplatesExistingProviderValidation(t *testing.T) {
 				"instance_type_name":         "c5.large",
 				"instance_type_mount_points": "['/mnt/d0']",
 				"tmp_directory":              tmpDir,
+				"yb_user_id":                 "1000",
 				"node_external_fqdn":         "10.0.0.1",
 				"node_name":                  "node-1",
 			}
@@ -596,6 +598,7 @@ func TestCreateInstanceIfNotExists(t *testing.T) {
 			name: "existing instance type matching mounts",
 			instanceType: &model.NodeInstanceType{
 				InstanceTypeCode: "c5.large",
+				Active:           true,
 				Details: model.NodeInstanceTypeDetails{
 					VolumeDetailsList: []model.VolumeDetails{
 						{MountPath: "/mnt/d0"},
@@ -609,6 +612,7 @@ func TestCreateInstanceIfNotExists(t *testing.T) {
 			name: "existing instance type mismatched mounts",
 			instanceType: &model.NodeInstanceType{
 				InstanceTypeCode: "c5.large",
+				Active:           true,
 				Details: model.NodeInstanceTypeDetails{
 					VolumeDetailsList: []model.VolumeDetails{
 						{MountPath: "/mnt/d0"},
@@ -622,6 +626,7 @@ func TestCreateInstanceIfNotExists(t *testing.T) {
 			name: "existing instance type mounts different order",
 			instanceType: &model.NodeInstanceType{
 				InstanceTypeCode: "c5.large",
+				Active:           true,
 				Details: model.NodeInstanceTypeDetails{
 					VolumeDetailsList: []model.VolumeDetails{
 						{MountPath: "/mnt/d0"},
@@ -631,6 +636,21 @@ func TestCreateInstanceIfNotExists(t *testing.T) {
 			},
 			mountPoints: "['/mnt/d1', '/mnt/d0']",
 			wantErr:     "mount paths",
+		},
+		{
+			// Inactive types are not listed by the installer, so they are recreated and their
+			// old mounts are not enforced.
+			name: "inactive instance type creates payload",
+			instanceType: &model.NodeInstanceType{
+				InstanceTypeCode: "c5.large",
+				Details: model.NodeInstanceTypeDetails{
+					VolumeDetailsList: []model.VolumeDetails{
+						{MountPath: "/mnt/d0"},
+					},
+				},
+			},
+			mountPoints: "['/mnt/d0', '/mnt/d1']",
+			wantCreate:  true,
 		},
 		{
 			name:        "instance type missing creates payload",
@@ -666,6 +686,7 @@ func TestCreateInstanceIfNotExists(t *testing.T) {
 				"instance_type_volume_size":  250.0,
 				"instance_type_mount_points": tt.mountPoints,
 				"tmp_directory":              tmpDir,
+				"yb_user_id":                 "1000",
 			}
 			provider := &model.Provider{BasicInfo: model.BasicInfo{Uuid: "provider-123"}}
 
@@ -683,7 +704,11 @@ func TestCreateInstanceIfNotExists(t *testing.T) {
 			if err != nil {
 				t.Fatalf("createInstanceIfNotExists() error = %v", err)
 			}
-			payloadPath := filepath.Join(tmpDir, "create_instance.json")
+			payloadPath := filepath.Join(
+				tmpDir,
+				"ynp-node-agent-"+strconv.Itoa(os.Geteuid()),
+				"create_instance.json",
+			)
 			_, statErr := os.Stat(payloadPath)
 			if tt.wantCreate {
 				if statErr != nil {
@@ -693,5 +718,37 @@ func TestCreateInstanceIfNotExists(t *testing.T) {
 				t.Fatalf("create_instance.json was created, want none")
 			}
 		})
+	}
+}
+
+func TestYbaPayloadDirUsesEffectiveUser(t *testing.T) {
+	tmpDir := t.TempDir()
+	m := &InstallNodeAgent{}
+	// yb_user_id names the yb user, which may not be the user running YNP. A root run and a
+	// --noroot run must not share the directory.
+	values := map[string]any{"tmp_directory": tmpDir, "yb_user_id": "1994"}
+	want := filepath.Join(tmpDir, "ynp-node-agent-"+strconv.Itoa(os.Geteuid()))
+	if got := m.ybaPayloadDir(values); got != want {
+		t.Fatalf("ybaPayloadDir() = %s, want %s", got, want)
+	}
+}
+
+func TestCleanupRemovesStalePayloadFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	m := &InstallNodeAgent{}
+	values := map[string]any{"tmp_directory": tmpDir}
+	dir := m.ybaPayloadDir(values)
+	if err := os.Mkdir(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(dir, "add_node_to_provider.json")
+	if err := os.WriteFile(stale, []byte("{}"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.cleanup(values); err != nil {
+		t.Fatalf("cleanup() error = %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale payload file still present, stat error = %v", err)
 	}
 }

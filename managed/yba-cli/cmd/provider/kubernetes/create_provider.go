@@ -27,8 +27,7 @@ var createK8sProviderCmd = &cobra.Command{
 	Example: `yba provider k8s create -n <provider-name> --type gke \
 	--pull-secret-file <pull-secret-file-path> \
 	--region region-name=us-west1 \
-	--zone zone-name=us-west1-b::region-name=us-west1::storage-class=<storage-class>::\
-	overrirdes-file-path=<overrirdes-file-path> \
+	--zone zone-name=us-west1-b::region-name=us-west1::storage-class=<storage-class>::overrides-file-path=<overrides-file-path> \
 	--zone zone-name=us-west1-a::region-name=us-west1::storage-class=<storage-class> \
 	--zone zone-name=us-west1-c::region-name=us-west1::storage-class=<storage-class>`,
 	PreRun: func(cmd *cobra.Command, args []string) {
@@ -40,6 +39,17 @@ var createK8sProviderCmd = &cobra.Command{
 			cmd.Help()
 			logrus.Fatalln(
 				formatter.Colorize("No provider name found to create\n", formatter.RedColor))
+		}
+		regions, err := cmd.Flags().GetStringArray("region")
+		if err != nil {
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		}
+		zones, err := cmd.Flags().GetStringArray("zone")
+		if err != nil {
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		}
+		if err := providerutil.ValidateCreateZoneRegions(regions, zones); err != nil {
+			logrus.Fatalln(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -71,21 +81,27 @@ var createK8sProviderCmd = &cobra.Command{
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		logrus.Debug("Reading Kubernetes Pull Secret\n")
-		pullSecretContent := util.YAMLtoString(pullSecretFilePath)
+		// Without a pull secret the fields stay nil: YBA tries to write a pull secret file
+		// whenever it is sent a name, even an empty one.
+		var pullSecretContent, pullSecretName, kubernetesImagePullSecretName *string
+		if !util.IsEmptyString(pullSecretFilePath) {
+			logrus.Debug("Reading Kubernetes Pull Secret\n")
+			content := util.YAMLtoString(pullSecretFilePath)
 
-		pullSecretName := filepath.Base(pullSecretFilePath)
+			var kubernetesPullSecretYAML util.KubernetesPullSecretYAML
 
-		var kubernetesPullSecretYAML util.KubernetesPullSecretYAML
+			// Unmarshal YAML string into struct
+			if err := yaml.Unmarshal([]byte(content), &kubernetesPullSecretYAML); err != nil {
+				logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+			}
 
-		// Unmarshal YAML string into struct
-		if err := yaml.Unmarshal([]byte(pullSecretContent), &kubernetesPullSecretYAML); err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
-		}
-
-		kubernetesImagePullSecretName := ""
-		if kubernetesPullSecretYAML.Metadata != nil {
-			kubernetesImagePullSecretName = kubernetesPullSecretYAML.Metadata.Name
+			imagePullSecretName := ""
+			if kubernetesPullSecretYAML.Metadata != nil {
+				imagePullSecretName = kubernetesPullSecretYAML.Metadata.Name
+			}
+			pullSecretContent = util.GetStringPointer(content)
+			pullSecretName = util.GetStringPointer(filepath.Base(pullSecretFilePath))
+			kubernetesImagePullSecretName = util.GetStringPointer(imagePullSecretName)
 		}
 
 		configFilePath, err := cmd.Flags().GetString("kubeconfig-file")
@@ -125,13 +141,11 @@ var createK8sProviderCmd = &cobra.Command{
 						KubernetesImageRegistry: util.GetStringPointer(imageRegistry),
 						KubernetesProvider: util.GetStringPointer(
 							strings.ToLower(providerType)),
-						KubernetesPullSecretContent: util.GetStringPointer(pullSecretContent),
-						KubernetesPullSecretName:    util.GetStringPointer(pullSecretName),
-						KubernetesImagePullSecretName: util.GetStringPointer(
-							kubernetesImagePullSecretName,
-						),
-						KubernetesStorageClass: util.GetStringPointer(storageClass),
-						KubeConfigContent:      util.GetStringPointer(configContent),
+						KubernetesPullSecretContent:   pullSecretContent,
+						KubernetesPullSecretName:      pullSecretName,
+						KubernetesImagePullSecretName: kubernetesImagePullSecretName,
+						KubernetesStorageClass:        util.GetStringPointer(storageClass),
+						KubeConfigContent:             util.GetStringPointer(configContent),
 					},
 				},
 			},
@@ -158,8 +172,8 @@ func init() {
 		"[Optional] Kubernetes Image Registry.")
 
 	createK8sProviderCmd.Flags().String("pull-secret-file", "",
-		"[Required] Kuberenetes Pull Secret File Path.")
-	createK8sProviderCmd.MarkFlagRequired("pull-secret-file")
+		"[Optional] Kuberenetes Pull Secret File Path. Required when the image registry "+
+			"is private, such as the default quay.io/yugabyte/yugabyte.")
 
 	createK8sProviderCmd.Flags().String("kubeconfig-file", "",
 		"[Optional] Kuberenetes Config File Path.")

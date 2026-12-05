@@ -13,7 +13,6 @@
 package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.assertEquals;
-import static org.yb.AssertionWrappers.assertTrue;
 
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -25,6 +24,7 @@ import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.client.TestUtils;
 import org.yb.minicluster.LogErrorListener;
 import org.yb.minicluster.MiniYBDaemon;
 import org.yb.minicluster.MiniYBClusterBuilder;
@@ -74,20 +74,17 @@ public class TestPgBackendMemoryContext extends BasePgSQLTest {
     // [69974] LOG:  YB TCMalloc heap size bytes: 12345
     // [69974] LOG:  YB TCMalloc total physical bytes: 12345
     // [69974] LOG:  ...
-    // [69974] LOG:  level: 0; TopMemoryContext: \
+    // [69974] LOG:  level: 1; TopMemoryContext: \
     //  389872 total in 8 blocks; 32480 free (6 chunks); 357392 used
-    // [69974] LOG:  level: 1; pgstat TabStatusArray lookup hash table:
+    // [69974] LOG:  level: 2; pgstat TabStatusArray lookup hash table:
     //  8192 total in 1 blocks; 1408 free (0 chunks); 6784 used
-    // [69974] LOG:  level: 1; TopTransactionContext: \
+    // [69974] LOG:  level: 2; TopTransactionContext: \
     //  8192 total in 1 blocks; 7720 free (0 chunks); 472 used
-    // [69974] LOG:  level: 1; RowDescriptionContext: \
+    // [69974] LOG:  level: 2; RowDescriptionContext: \
     //  8192 total in 1 blocks; 6880 free (0 chunks); 1312 used
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("SELECT pg_log_backend_memory_contexts(pg_backend_pid());");
-
-      assertTrue("pg_log_backend_memory_contexts should output logs",
-                !logBackendMemoryContextsResults.isEmpty());
 
       // With connection manager, getPgBackendPid can return the PID of any
       // backend process out of pool of physical connections it is maintaining.
@@ -98,7 +95,7 @@ public class TestPgBackendMemoryContext extends BasePgSQLTest {
       List<String> expectedMessages = new ArrayList<>();
       expectedMessages.add(String.format("logging memory contexts of PID %s",
                                          getPgBackendPid(connection)));
-      expectedMessages.add("level: 0; TopMemoryContext");
+      expectedMessages.add("level: 1; TopMemoryContext");
       expectedMessages.add("Grand total: ");
       expectedMessages.add("YB TCMalloc heap size bytes: ");
       expectedMessages.add("YB TCMalloc total physical bytes: ");
@@ -107,19 +104,24 @@ public class TestPgBackendMemoryContext extends BasePgSQLTest {
       expectedMessages.add("YB TCMalloc pageheap unmapped bytes: ");
       expectedMessages.add("YB PGGate bytes: ");
 
-      for (String result : logBackendMemoryContextsResults) {
-        if (expectedMessages.isEmpty()) {
-          // If we have already found all expected messages, we can skip further checks.
-          break;
+      // Log lines may still arrive after the query returns, and log printer threads append
+      // concurrently, so poll over a snapshot taken under the list's lock.
+      TestUtils.waitFor(() -> {
+        List<String> results;
+        synchronized (logBackendMemoryContextsResults) {
+          results = new ArrayList<>(logBackendMemoryContextsResults);
         }
-        if (result.contains(expectedMessages.get(0))) {
-          expectedMessages.remove(0);
+        int next = 0;
+        for (String result : results) {
+          if (next == expectedMessages.size()) {
+            break;
+          }
+          if (result.contains(expectedMessages.get(next))) {
+            next++;
+          }
         }
-      }
-
-      assertTrue(String.format("Expected to find all messages in pg_log_backend_memory_contexts %s",
-                               expectedMessages.toString()),
-                 expectedMessages.isEmpty());
+        return next == expectedMessages.size();
+      }, 1000 /* timeoutMs */);
     }
   }
 

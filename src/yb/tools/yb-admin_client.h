@@ -60,6 +60,8 @@
 #include "yb/consensus/consensus_types.pb.h"
 #include "yb/common/snapshot.h"
 
+#include "yb/encryption/encryption.pb.h"
+
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_cluster.pb.h"
 #include "yb/master/master_fwd.h"
@@ -88,6 +90,9 @@ namespace tools {
 // Flags for list_snapshot command.
 YB_DEFINE_ENUM(ListSnapshotsFlag, (SHOW_DETAILS)(NOT_SHOW_RESTORED)(SHOW_DELETED)(JSON));
 using ListSnapshotsFlags = EnumBitSet<ListSnapshotsFlag>;
+
+// Why ForEachLiveTabletServer did not visit a tablet server.
+YB_DEFINE_ENUM(TabletServerSkipReason, (kMarkedDead)(kNoRpcAddress));
 
 // Constants for disabling tablet splitting during PITR restores.
 static constexpr double kPitrSplitDisableDurationSecs = 600;
@@ -193,6 +198,10 @@ class ClusterAdminClient {
                      bool json,
                      bool followers);
 
+  // Tiered storage: where every replica of this table sits relative to its target tier, as the
+  // master last heard from the tablet servers.
+  Status GetTableTierInfo(const client::YBTableName& table_name);
+
   // Per Tablet list of all tablet servers
   Status ListPerTabletTabletServers(const PeerId& tablet_id);
 
@@ -230,6 +239,10 @@ class ClusterAdminClient {
 
   // List the log locations of all tablet servers, by uuid
   Status ListTabletServersLogLocations();
+
+  // Close open table readers and clear the RocksDB block cache on every tablet server in the
+  // cluster.
+  Status ClearRocksDBCache();
 
   // List all the tablets a certain tablet server is serving
   Status ListTabletsForTabletServer(const PeerId& ts_uuid);
@@ -429,6 +442,8 @@ class ClusterAdminClient {
 
   Status RotateUniverseKeyInMemory(const std::string& key_id);
 
+  Status SetEncryptionAlgorithm(encryption::EncryptionAlgorithmPB algorithm);
+
   Status DisableEncryptionInMemory();
 
   Status WriteUniverseKeyToFile(const std::string& key_id, const std::string& file_name);
@@ -454,7 +469,17 @@ class ClusterAdminClient {
 
   Status GetCDCDBStreamInfo(const std::string& db_stream_id);
 
+  Status PrepareReplicationSlotsForTransactionalDDL(const std::string& slot_name);
+
+  Status InvalidateCDCStreamMetadataCaches();
+
   Status DisableDynamicTableAdditionOnCDCSDKStream(const std::string& stream_id);
+
+  Status SetReplicationSlotCatalogBarrier(const std::string& slot_name);
+
+  Status PauseReplicationSlot(const std::string& slot_name, MonoDelta timeout);
+
+  Status ReleaseReplicationSlot(const std::string& slot_name);
 
   Status RemoveUserTableFromCDCSDKStream(const std::string& stream_id, const std::string& table_id);
 
@@ -767,6 +792,18 @@ class ClusterAdminClient {
   Status SendEncryptionRequest(const std::string& key_path, bool enable_encryption);
 
   Result<HostPort> GetFirstRpcAddressForTS();
+
+  // Calls visit for every tablet server the master lists, alive ones first. Tablet servers the
+  // master marks DEAD or that have no RPC address are not visited; on_skip gets the entry and the
+  // reason instead, so one unreachable node does not abort the rest of the cluster. Failures inside
+  // visit are the caller's to report, and the loop continues past them. Fails only if the master
+  // cannot list the tablet servers.
+  Status ForEachLiveTabletServer(
+      const std::function<void(
+          const master::ListTabletServersResponsePB_Entry& server, const HostPort& ts_addr)>& visit,
+      const std::function<void(
+          const master::ListTabletServersResponsePB_Entry& server,
+          TabletServerSkipReason reason)>& on_skip);
 
   void CleanupEnvironmentOnSetupUniverseReplicationFailure(
     const std::string& replication_group_id, const Status& failure_status);

@@ -228,8 +228,8 @@ Result<DocHybridTime> GetTableTombstoneTime(
   IntentAwareIteratorUpperboundScope bound_scope(table_id_buf.AsSlice(), iter.get());
   iter->Seek(table_id, SeekFilter::kAll);
   const auto& entry_data = VERIFY_RESULT_REF(iter->Fetch());
-  if (!entry_data || !entry_data.value.FirstByteIs(dockv::ValueEntryTypeAsChar::kTombstone) ||
-      entry_data.key != table_id) {
+  if (!entry_data || entry_data.key != table_id ||
+      !VERIFY_RESULT(dockv::Value::IsTombstoned(entry_data.value))) {
     return DocHybridTime::kInvalid;
   }
 
@@ -846,7 +846,11 @@ class GetHelperBase : public PackedRowContext {
       // In case of fast backward scan enabled, row reading happens in the reverse order,
       // from the overy oldest to very newest record, which mean it is required to scan all
       // the records to understand if the row exists.
-      if (found_ && !kFastBackward) {
+      //
+      // The packed row proving the row exists does not make it the newest row-level entry: a
+      // later partial update writes a liveness column past it. A caller that needs the CDR
+      // origin has to give up this short circuit, or it would read the superseded stamp.
+      if (found_ && !kFastBackward && !data_.collect_row_control_fields) {
         return FoundResult(/* iter_valid= */ true);
       }
       auto iter_valid = VERIFY_RESULT(Scan(&fetched_key, root_write_time));
@@ -914,8 +918,9 @@ class GetHelperBase : public PackedRowContext {
       return true; // Continue scanning.
     }
 
-    // Specific handling for deleted/tombstoned row is required.
-    if (dockv::DecodeValueEntryType(key_result.value) == ValueEntryType::kTombstone) {
+    auto value = key_result.value;
+    auto control_fields = VERIFY_RESULT(ValueControlFields::Decode(&value));
+    if (dockv::DecodeValueEntryType(value) == ValueEntryType::kTombstone) {
       // We should consider the delete only if it is more recent than any row update write time.
       auto has_row_update = data_.packed_row->HasUpdatesAfter(key_result.write_time);
       if (has_row_update.value_or(true)) {
@@ -930,17 +935,22 @@ class GetHelperBase : public PackedRowContext {
       found_ = false;
     }
 
-    RETURN_NOT_OK(DoHandleRootRecord(key_result, root_write_time));
+    RETURN_NOT_OK(DoHandleRootRecord(key_result, root_write_time, value, control_fields));
     return true; // Continue scanning.
   }
 
   Status DoHandleRootRecord(const FetchedEntry& key_result, LazyDocHybridTime* root_write_time) {
+    auto value = key_result.value;
+    auto control_fields = VERIFY_RESULT(ValueControlFields::Decode(&value));
+    return DoHandleRootRecord(key_result, root_write_time, value, control_fields);
+  }
+
+  Status DoHandleRootRecord(
+      const FetchedEntry& key_result, LazyDocHybridTime* root_write_time, Slice value,
+      const ValueControlFields& control_fields) {
     DCHECK(IsRootRecord(key_result.key));
 
     root_write_time->Assign(key_result.write_time);
-
-    auto value = key_result.value;
-    auto control_fields = VERIFY_RESULT(ValueControlFields::Decode(&value));
 
     RETURN_NOT_OK(InitRowValue(value, root_write_time, control_fields));
 
@@ -1831,6 +1841,22 @@ class FlatGetHelper : public BaseOfFlatGetHelper<ResultType, kFastBackward> {
       DocDBTableReaderData* data, KeyBuffer* root_doc_key, ResultType result)
       : Base(data, root_doc_key), result_(result) {
     root_key_entry_ = &row_key_;
+    if (data_.collect_row_control_fields) {
+      data_.row_control_fields = {};
+      data_.row_control_fields_write_time.Assign(EncodedDocHybridTime::kMin);
+    }
+  }
+
+  // Row-level entries are the packed row, the tombstone and the liveness column. The newest of
+  // them describes the current row version, so it is the one whose control fields are kept.
+  void TakeRowControlFields(
+      const ValueControlFields& control_fields, const EncodedDocHybridTime& write_time) {
+    if (!data_.collect_row_control_fields ||
+        data_.row_control_fields_write_time > write_time) {
+      return;
+    }
+    data_.row_control_fields = control_fields;
+    data_.row_control_fields_write_time = write_time;
   }
 
   Result<DocReaderResult> Run(const FetchedEntry& fetched_entry) {
@@ -1849,6 +1875,11 @@ class FlatGetHelper : public BaseOfFlatGetHelper<ResultType, kFastBackward> {
     if (row_write_time_.encoded() >= write_time) {
       DVLOG_WITH_PREFIX_AND_FUNC(4) << "Skipped, write_time: " << write_time.ToString();
       return Status::OK();
+    }
+
+    if (column_index_ == kLivenessColumnIndex) {
+      auto control_fields = VERIFY_RESULT(ValueControlFields::Decode(&value_slice));
+      TakeRowControlFields(control_fields, write_time);
     }
 
     dockv::PackedValueV1 value(value_slice);
@@ -1890,6 +1921,7 @@ class FlatGetHelper : public BaseOfFlatGetHelper<ResultType, kFastBackward> {
       Slice row_value, const LazyDocHybridTime* root_write_time,
       const ValueControlFields& control_fields) override {
     DCHECK_ONLY_NOTNULL(data_.projection);
+    TakeRowControlFields(control_fields, root_write_time->encoded());
     auto packed_row_version = dockv::GetPackedRowVersion(row_value);
     if (!packed_row_version) {
       VLOG_WITH_FUNC(4) << "Not a packed row: " << row_value.ToDebugHexString();

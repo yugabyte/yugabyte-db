@@ -17,6 +17,7 @@ import {
 import { getFaultToleranceNeeded, getEffectiveReplicationFactorForResilience } from './resilienceReplication';
 import { PlacementRegion } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 import { AZ_NOT_PREFERRED } from '../helpers/constants';
+import { getEffectiveAvailabilityZones } from '../helpers/nodesByProvider';
 
 export const getNodeCount = (availabilityZones: NodeAvailabilityProps['availabilityZones']) => {
   if (keys(availabilityZones).length === 0) {
@@ -40,16 +41,21 @@ export type DedicatedTserverMasterCounts = {
  */
 export const getDedicatedTserverMasterCounts = (
   resilienceAndRegionsSettings: ResilienceAndRegionsProps | undefined,
-  nodesAvailabilitySettings: NodeAvailabilityProps | undefined
+  nodesAvailabilitySettings: NodeAvailabilityProps | undefined,
+  nodesByProvider?: Record<string, NodeAvailabilityProps> | null
 ): DedicatedTserverMasterCounts | null => {
   if (!nodesAvailabilitySettings?.useDedicatedNodes || !resilienceAndRegionsSettings) {
     return null;
   }
 
+  const availabilityZones = getEffectiveAvailabilityZones(
+    nodesAvailabilitySettings,
+    nodesByProvider
+  );
   const tserver =
     resilienceAndRegionsSettings.resilienceType === ResilienceType.SINGLE_NODE
       ? 1
-      : getNodeCount(nodesAvailabilitySettings.availabilityZones);
+      : getNodeCount(availabilityZones);
   const master = getEffectiveReplicationFactorForResilience(
     resilienceAndRegionsSettings,
     nodesAvailabilitySettings
@@ -200,6 +206,27 @@ export const assignRegionsAZNodeByReplicationFactor = (
     }
 
     return selectedZonesByRegion;
+  }
+
+  // Region-level: exactly one AZ per region; put that region's full node share on it.
+  // (Spreading nodes across every zone in the region created multiple AZs — wrong for REGION_LEVEL.)
+  if (faultToleranceType === FaultToleranceType.REGION_LEVEL) {
+    regions.forEach((region, index) => {
+      const nodeCount = getNodeCountNeeded(faultToleranceNeeded, regions.length, index);
+      const zone = region.zones?.[0];
+      if (!zone || nodeCount <= 0) {
+        updatedRegions[region.code] = [];
+        return;
+      }
+      updatedRegions[region.code] = [
+        {
+          ...zone,
+          nodeCount,
+          preffered: AZ_NOT_PREFERRED
+        }
+      ];
+    });
+    return updatedRegions;
   }
 
   values(regions).forEach((region, index) => {
@@ -606,10 +633,26 @@ export function distributeReplicationFactorAcrossAzs(
   return replicationFactors;
 }
 
+export type ExistingAz = {
+  /** Stored values, sent back untouched when the user changes no Preferred value. */
+  leader_affinity: boolean;
+  leader_preference: number;
+  /** Rank the edit form was seeded with. */
+  rank: number;
+};
+
 export const getPlacementRegions = (
   resilienceAndRegionsSettings: ResilienceAndRegionsProps,
   availabilityZones?: NodeAvailabilityProps['availabilityZones'],
-  nodesAvailability?: Pick<NodeAvailabilityProps, typeof REPLICATION_FACTOR>
+  nodesAvailability?: Pick<NodeAvailabilityProps, typeof REPLICATION_FACTOR>,
+  /**
+   * Edit flows pass the universe's AZs. If the user changed no Preferred value (and added no
+   * ranked AZ), every AZ is sent with its stored leader_affinity / leader_preference so the
+   * edit doesn't alter leader placement. Otherwise the layout is written the way create does:
+   * leader_affinity true, leader_preference = the Preferred rank (omitted when 0).
+   * Omitted in create flows, which keep their existing behavior.
+   */
+  existingAzs?: Map<string, ExistingAz>
 ) => {
   const { resilienceType, resilienceFormMode } = resilienceAndRegionsSettings;
 
@@ -685,6 +728,15 @@ export const getPlacementRegions = (
     replicationFactorTotal
   );
 
+  const keepStoredLeaderFields =
+    !!existingAzs &&
+    !values(azsWithNodes)
+      .flat()
+      .some((az) => {
+        const existing = existingAzs.get(az.uuid);
+        return existing ? existing.rank !== az.preffered : az.preffered > AZ_NOT_PREFERRED;
+      });
+
   let flatIndex = 0;
   const regionList: PlacementRegion[] = keys(azsWithNodes).map((regionuuid) => {
     const region = find(resilienceAndRegionsSettings.regions, { code: regionuuid });
@@ -702,14 +754,21 @@ export const getPlacementRegions = (
         const azReplicationFactor = replicationFactors[flatIndex];
         flatIndex += 1;
 
+        const stored = existingAzs?.get(az.uuid);
+        const leaderPreference = keepStoredLeaderFields
+          ? stored?.leader_preference
+          : az.preffered;
         return {
           uuid: az.uuid,
           name: azFromRegion!.name,
           num_nodes_in_az: az.nodeCount,
           subnet: azFromRegion!.subnet,
-          leader_affinity: true,
+          leader_affinity: keepStoredLeaderFields ? stored?.leader_affinity ?? true : true,
           replication_factor: azReplicationFactor,
-          ...(az.preffered !== undefined ? { leader_preference: az.preffered } : {})
+          // Edit flows leave rank 0 unsent; create keeps sending it.
+          ...(leaderPreference !== undefined && (!existingAzs || leaderPreference > AZ_NOT_PREFERRED)
+            ? { leader_preference: leaderPreference }
+            : {})
         };
       })
     };

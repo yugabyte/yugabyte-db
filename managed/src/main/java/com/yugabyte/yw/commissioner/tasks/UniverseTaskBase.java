@@ -6,6 +6,7 @@ import static com.yugabyte.yw.common.Util.SYSTEM_PLATFORM_DB;
 import static com.yugabyte.yw.common.Util.WRITE_READ_TABLE;
 import static com.yugabyte.yw.common.Util.getUUIDRepresentation;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -13,6 +14,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.BooleanNode;
 import com.google.api.client.util.Throwables;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
@@ -75,6 +77,7 @@ import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.NodeUIApiHelper;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.RetryTaskUntilCondition;
 import com.yugabyte.yw.common.ScheduleUtil;
@@ -89,6 +92,7 @@ import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupNodeRetriever;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
+import com.yugabyte.yw.common.certmgmt.RpcClientCert;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
@@ -124,6 +128,7 @@ import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData;
 import com.yugabyte.yw.forms.XClusterConfigTaskParams;
 import com.yugabyte.yw.forms.YbcThrottleParameters;
+import com.yugabyte.yw.forms.backuprestore.BackupScheduleTaskParams;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Backup;
@@ -176,6 +181,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -187,6 +193,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -198,6 +205,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
+import javax.validation.constraints.NotNull;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.Setter;
@@ -309,7 +317,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.DecommissionNode,
           TaskType.ProvisionUniverseNodes);
 
-  // Tasks that are allowed to run if cluster placement modification task failed.
+  // Tasks that are allowed to run if cluster placement modification task failed. None of them may
+  // be a placement modification task: one would take over the failed task's placement lock and
+  // rollback checkpoint.
   // This mapping blocks/allows actions on the UI done by a mapping defined in
   // UNIVERSE_ACTION_TO_FROZEN_TASK_MAP in "./managed/ui/src/redesign/helpers/constants.ts".
   private static final Set<TaskType> SAFE_TO_RUN_IF_UNIVERSE_BROKEN =
@@ -336,7 +346,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.DestroyUniverse,
           TaskType.DestroyKubernetesUniverse,
           TaskType.ReinstallNodeAgent,
-          TaskType.ProvisionUniverseNodes,
           TaskType.CreateSupportBundle,
           TaskType.CreateSupportBundleV2,
           TaskType.CreateBackupSchedule,
@@ -348,16 +357,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           TaskType.EnableNodeAgentInUniverse,
           TaskType.UpdateYbcThrottleFlags,
           TaskType.UpdateK8sYbcThrottleFlags);
-
-  /**
-   * Same as {@link #SAFE_TO_RUN_IF_UNIVERSE_BROKEN} but for a universe locked by a rollback task
-   * that itself failed. Re-provisioning nodes is not offered there; destroying the universe and
-   * reinstalling the node agent stay.
-   */
-  private static final Set<TaskType> SAFE_TO_RUN_IF_ROLLBACK_FAILED =
-      Sets.difference(
-              SAFE_TO_RUN_IF_UNIVERSE_BROKEN, ImmutableSet.of(TaskType.ProvisionUniverseNodes))
-          .immutableCopy();
 
   private static final Set<TaskType> SKIP_CONSISTENCY_CHECK_TASKS =
       ImmutableSet.of(
@@ -654,10 +653,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
         AllowedTasks.builder().lockedTaskType(lockedTaskType);
     if (PLACEMENT_MODIFICATION_TASKS.contains(lockedTaskType)) {
       builder.restricted(true);
-      builder.taskTypes(
-          TaskRollbackModule.PLACEMENT_ROLLBACK_TASK_TYPES.containsValue(lockedTaskType)
-              ? SAFE_TO_RUN_IF_ROLLBACK_FAILED
-              : SAFE_TO_RUN_IF_UNIVERSE_BROKEN);
+      builder.taskTypes(SAFE_TO_RUN_IF_UNIVERSE_BROKEN);
       if (ROLLBACK_SUPPORTED_SOFTWARE_UPGRADE_TASKS.contains(lockedTaskType)) {
         builder.taskTypes(SOFTWARE_UPGRADE_ROLLBACK_TASKS);
       }
@@ -922,8 +918,179 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return curCluster.userIntent.replicationFactor > 1;
   }
 
-  protected UserIntent getUserIntent() {
-    return getUniverse().getUniverseDetails().getPrimaryCluster().userIntent;
+  /**
+   * User intent for {@code clusterUUID} from current task params (for subclasses of
+   * UniverseDefinitionTaskBase) Otherwise the intent persisted on the universe.
+   *
+   * @param clusterUUID cluster whose intent is required
+   * @return pending intent from the task params, or the persisted intent if the cluster is absent
+   *     there
+   */
+  protected UserIntent getUpdatedUserIntent(UUID clusterUUID) {
+    if (taskParams() instanceof UniverseDefinitionTaskParams) {
+      Cluster cluster = ((UniverseDefinitionTaskParams) taskParams()).getClusterByUuid(clusterUUID);
+      if (cluster != null) {
+        return cluster.userIntent;
+      }
+    }
+    return getStoredUserIntent(clusterUUID);
+  }
+
+  /**
+   * User intent persisted on the universe for the primary cluster.
+   *
+   * @return primary cluster intent as stored on the universe
+   */
+  protected UserIntent getStoredUserIntent() {
+    return getStoredUserIntent(ClusterType.PRIMARY);
+  }
+
+  /**
+   * User intent persisted on the universe for the single cluster of {@code clusterType}.
+   *
+   * @param clusterType cluster type to look up; only one cluster of each type is supported
+   * @return persisted intent for that cluster type
+   * @throws IllegalArgumentException if the universe has no cluster of {@code clusterType}
+   */
+  protected UserIntent getStoredUserIntent(@NotNull ClusterType clusterType) {
+    return getUserIntent(clusterType, getUniverse().getUniverseDetails())
+        .orElseThrow(
+            () -> new IllegalArgumentException("Cannot find cluster of type " + clusterType));
+  }
+
+  /**
+   * User intent persisted on the universe for {@code clusterUUID}.
+   *
+   * @param clusterUUID cluster whose intent is required
+   * @return persisted intent for that cluster
+   * @throws IllegalStateException if the universe has no cluster with {@code clusterUUID}
+   */
+  protected UserIntent getStoredUserIntent(@NotNull UUID clusterUUID) {
+    Cluster cluster = getUniverse().getUniverseDetails().getClusterByUuid(clusterUUID);
+    if (cluster == null) {
+      throw new IllegalStateException("Cannot find cluster " + clusterUUID);
+    }
+    return cluster.userIntent;
+  }
+
+  /**
+   * Intent to stop or destroy an existing node of {@code universe} with. The intent decides the
+   * access key, SSH user and device info, so it must know the node's provider. The stored intent
+   * does not while an edit that adds a provider has created nodes but not yet saved its intent;
+   * then the pending intent is taken from this task's params, or else from the target state that
+   * the edit recorded on the universe (e.g. when a failed edit is followed by a delete).
+   */
+  protected UserIntent getUserIntentForExistingNode(Universe universe, NodeDetails node) {
+    Cluster stored = universe.getCluster(node.placementUuid);
+    if (stored != null
+        && (node.azUuid == null || stored.searchProviderUUIDByAz(node.azUuid).isPresent())) {
+      return stored.userIntent;
+    }
+    UUID providerUuid =
+        node.azUuid == null
+            ? null
+            : AvailabilityZone.maybeGet(node.azUuid)
+                .map(az -> az.getProvider().getUuid())
+                .orElse(null);
+    UserIntent pending = null;
+    if (universe.getUniverseUUID().equals(taskParams().getUniverseUUID())
+        && taskParams() instanceof UniverseDefinitionTaskParams) {
+      Cluster cluster =
+          ((UniverseDefinitionTaskParams) taskParams()).getClusterByUuid(node.placementUuid);
+      pending = cluster == null ? null : cluster.userIntent;
+    }
+    if (pending == null
+        || (providerUuid != null && !pending.getAllProviderUUIDs().contains(providerUuid))) {
+      StateTransitionDetails transition = universe.getStateTransitionDetails();
+      if (transition != null) {
+        try {
+          Cluster cluster =
+              transition.getTargetUniverseDetails().getClusterByUuid(node.placementUuid);
+          if (cluster != null) {
+            pending = cluster.userIntent;
+          }
+        } catch (RuntimeException e) {
+          log.warn("Cannot read the target state of universe {}", universe.getUniverseUUID(), e);
+        }
+      }
+    }
+    return chooseUserIntentForProvider(
+        stored == null ? null : stored.userIntent, pending, providerUuid);
+  }
+
+  /**
+   * Picks the stored intent unless it lacks {@code providerUuid} and the pending intent has it.
+   *
+   * @throws IllegalStateException if neither intent is present
+   */
+  @VisibleForTesting
+  static UserIntent chooseUserIntentForProvider(
+      @Nullable UserIntent stored, @Nullable UserIntent pending, @Nullable UUID providerUuid) {
+    if (stored == null) {
+      if (pending == null) {
+        throw new IllegalStateException("No user intent for the node");
+      }
+      return pending;
+    }
+    if (providerUuid == null
+        || pending == null
+        || stored.getAllProviderUUIDs().contains(providerUuid)
+        || !pending.getAllProviderUUIDs().contains(providerUuid)) {
+      return stored;
+    }
+    log.info("Using the pending intent for a node of provider {}", providerUuid);
+    return pending;
+  }
+
+  /**
+   * Intent of the cluster of {@code node} in {@code universe}, which may be another universe than
+   * the one this task runs on (e.g. the other side of an xCluster config). Only this task's own
+   * universe can have a pending intent in the task params.
+   */
+  protected UserIntent getUserIntentForNodeOf(Universe universe, NodeDetails node) {
+    if (universe.getUniverseUUID().equals(taskParams().getUniverseUUID())) {
+      return getUpdatedUserIntent(node.placementUuid);
+    }
+    return universe.getCluster(node.placementUuid).userIntent;
+  }
+
+  /**
+   * Pending intents of the clusters of {@code nodes}, by cluster UUID, for subtasks that run before
+   * the intent is saved. See {@link #getUpdatedUserIntent(UUID)}.
+   *
+   * @param nodes nodes whose clusters are needed
+   * @return map from cluster UUID to its pending intent
+   */
+  protected Map<UUID, UserIntent> getUpdatedUserIntentMap(Iterable<NodeDetails> nodes) {
+    Map<UUID, UserIntent> userIntentMap = new HashMap<>();
+    nodes.forEach(
+        node -> userIntentMap.computeIfAbsent(node.placementUuid, this::getUpdatedUserIntent));
+    return userIntentMap;
+  }
+
+  /**
+   * Intents by cluster UUID that a subtask got in its params, or, when it got none (params from
+   * before the field existed), the intents of all clusters persisted on the universe.
+   *
+   * @param userIntentMap the map from the subtask params, may be null
+   * @return map from cluster UUID to intent
+   */
+  protected Map<UUID, UserIntent> getUserIntentMap(@Nullable Map<UUID, UserIntent> userIntentMap) {
+    if (userIntentMap != null) {
+      return userIntentMap;
+    }
+    return getUniverse().getUniverseDetails().clusters.stream()
+        .collect(Collectors.toMap(c -> c.uuid, c -> c.userIntent));
+  }
+
+  protected Optional<UserIntent> getUserIntent(
+      ClusterType clusterType, UniverseDefinitionTaskParams udtp) {
+    List<Cluster> clusters = udtp.getClusterByType(clusterType);
+    if (clusters.isEmpty()) {
+      return Optional.empty();
+    }
+    // Right now we can have only single cluster per type.
+    return Optional.of(clusters.iterator().next().userIntent);
   }
 
   protected void putDateIntoCache(String key) {
@@ -1041,7 +1208,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           // TODO When checkSuccess = false, lock and unlock are not reverse of each other, but this
           // existing behaviour is retained to not cause regression.
           if (clearUpdatingTask || updaterConfig.isRollbackPerformed()) {
-            universe.setStateTransitionDetails(null);
+            // A task allowed on a universe broken by another task keeps that task's checkpoint.
+            if (!isPlacementLockHeldByOtherTask(universeDetails)) {
+              universe.setStateTransitionDetails(null);
+            }
             if (PLACEMENT_MODIFICATION_TASKS.contains(universeDetails.updatingTask)) {
               boolean pausedTask =
                   getTaskExecutor()
@@ -1269,20 +1439,25 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   protected UniverseDefinitionTaskParams getTargetUniverseDetails() {
     UniverseDefinitionTaskParams target =
         Json.fromJson(Json.toJson(taskParams()), UniverseDefinitionTaskParams.class);
-    if (target.nodeDetailsSet == null) {
-      return target;
+    if (target.nodeDetailsSet != null) {
+      target.nodeDetailsSet.removeIf(node -> node.state == NodeState.ToBeRemoved);
+      for (NodeDetails node : target.nodeDetailsSet) {
+        if (node.state == NodeState.ToBeAdded) {
+          node.state = NodeState.Live;
+        }
+        if (node.masterState == MasterState.ToStart) {
+          node.isMaster = true;
+        } else if (node.masterState == MasterState.ToStop) {
+          node.isMaster = false;
+        }
+        node.masterState = null;
+      }
     }
-    target.nodeDetailsSet.removeIf(node -> node.state == NodeState.ToBeRemoved);
-    for (NodeDetails node : target.nodeDetailsSet) {
-      if (node.state == NodeState.ToBeAdded) {
-        node.state = NodeState.Live;
-      }
-      if (node.masterState == MasterState.ToStart) {
-        node.isMaster = true;
-      } else if (node.masterState == MasterState.ToStop) {
-        node.isMaster = false;
-      }
-      node.masterState = null;
+    if (target.clusters != null) {
+      // Primary cluster is moved to the front of the list. This is a fix for any regression that
+      // can happen if the primary cluster is not at index 0.
+      // TODO: Fix other places that assume the primary cluster is always at index 0.
+      target.clusters.sort(Comparator.comparing(c -> c.clusterType != ClusterType.PRIMARY));
     }
     target.updateInProgress = false;
     return target;
@@ -1291,15 +1466,38 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /**
    * Captures the delta between the clean pre-task universe definition and the intended target
    * definition. Invoked from the freeze callback wrapper in {@link #createFreezeUniverseTask} after
-   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}.
+   * the freeze callback, using the pre-lock snapshot as {@code beforeUDTP}. A rerun of an attempt
+   * that left the rollback-safe window keeps that attempt's pre-edit state as "before" instead, and
+   * stays not rollbackable.
    */
   protected void captureStateTransitionDelta(
       Universe universe,
       UniverseDefinitionTaskParams beforeUDTP,
       UniverseDefinitionTaskParams targetUDTP) {
+    // A checkpoint is still here only if an earlier attempt failed and this rerun took over its
+    // placement lock. If that attempt crossed its rollback checkpoint (left the rollback-safe
+    // window), the current universe is no longer the real pre-edit state. Keep the earlier
+    // checkpoint's "before", which still is, and stay non-rollbackable.
+    StateTransitionDetails existing = universe.getStateTransitionDetails();
+    boolean rollbackSafe = existing == null || existing.isRollbackSafe();
+    UniverseDefinitionTaskParams before = beforeUDTP;
+    if (!rollbackSafe) {
+      log.info(
+          "Universe {} keeps the pre-edit state and rollbackSafe=false of an earlier failed"
+              + " attempt",
+          universe.getUniverseUUID());
+      before = existing.getBeforeUniverseDetails();
+    }
+    // state_transition_details is saved without the redaction universe_details_json gets, so
+    // redact both sides here. Nothing reads the DB passwords back from it: CreateUniverse keeps
+    // them in memory, and a rollback restores them as REDACTED, as universe_details_json has them.
     JsonNode delta =
-        DeltaEvaluator.buildDeltaJsonTree(beforeUDTP, targetUDTP, new NodeDetailsArrayComparator());
-    universe.setStateTransitionDetails(new StateTransitionDetails(true, delta));
+        DeltaEvaluator.buildDeltaJsonTree(
+            RedactingService.filterSecretFieldsForStorage(Json.toJson(before)),
+            RedactingService.filterSecretFieldsForStorage(Json.toJson(targetUDTP)),
+            new NodeDetailsArrayComparator());
+    universe.setStateTransitionDetails(new StateTransitionDetails(rollbackSafe, delta));
+    auditService.updateTaskDiff(getTaskUUID(), DeltaEvaluator.generateOnlyDelta(delta));
   }
 
   /**
@@ -1309,6 +1507,32 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    */
   protected boolean shouldCaptureStateTransitionDelta() {
     return true;
+  }
+
+  /**
+   * Whether this run retries the task that holds the universe's placement lock, so an earlier
+   * attempt already started changing the universe.
+   */
+  protected boolean isRetryOfPlacementLockHolder(Universe universe) {
+    UUID previousTaskUuid = taskParams().getPreviousTaskUUID();
+    return previousTaskUuid != null
+        && previousTaskUuid.equals(universe.getUniverseDetails().placementModificationTaskUuid);
+  }
+
+  /**
+   * Whether another task holds the placement lock. The rollback checkpoint ({@code
+   * state_transition_details}) is then that task's, so this task must not write or clear it.
+   */
+  private boolean isPlacementLockHeldByOtherTask(UniverseDefinitionTaskParams universeDetails) {
+    return universeDetails.placementModificationTaskUuid != null
+        && !universeDetails.placementModificationTaskUuid.equals(getUserTaskUUID());
+  }
+
+  /** Whether the universe's placement lock is held by a task of the given type. */
+  protected static boolean isPlacementLockHeldBy(Universe universe, TaskType taskType) {
+    UUID taskUuid = universe.getUniverseDetails().placementModificationTaskUuid;
+    return taskUuid != null
+        && TaskInfo.maybeGet(taskUuid).map(t -> t.getTaskType() == taskType).orElse(false);
   }
 
   private void initAndAddPrecheckTasks(Universe universe) {
@@ -1427,7 +1651,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // already finalizes params in precheck; this keeps the generic path correct for other tasks.
     // Deep-copy before so a freeze callback that mutates universe details cannot alias the
     // snapshot used for the delta (otherwise new nodes look like REPLACE, not ADD).
-    if (isFirstTry() && shouldCaptureStateTransitionDelta()) {
+    // A retry after an auto-rollback starts again from the restored universe, and the unlock that
+    // performed the rollback cleared the earlier checkpoint, so capture a new one.
+    if ((isFirstTry() || universe.getUniverseDetails().autoRollbackPerformed)
+        && shouldCaptureStateTransitionDelta()) {
       UniverseDefinitionTaskParams beforeDetails =
           Json.fromJson(
               Json.toJson(universe.getUniverseDetails()), UniverseDefinitionTaskParams.class);
@@ -1438,7 +1665,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
               originalCallback.accept(univ);
             }
             UniverseDefinitionTaskParams target = getTargetUniverseDetails();
-            if (target != null) {
+            // The freeze has already taken the placement lock if this task modifies placement.
+            if (target != null && !isPlacementLockHeldByOtherTask(univ.getUniverseDetails())) {
               captureStateTransitionDelta(univ, beforeDetails, target);
             }
           };
@@ -1544,6 +1772,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     params.enableYCQL = userIntent.enableYCQL;
     params.enableYCQLAuth = userIntent.enableYCQLAuth;
     params.enableYSQLAuth = userIntent.enableYSQLAuth;
+    params.userIntent = userIntent;
 
     // Add audit log config from the primary cluster
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
@@ -1679,6 +1908,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
   }
 
+  /** Creates subtasks that must run last, just before the universe update is marked successful. */
+  protected void createFinalSubTasks() {}
+
   /** Create a task to mark the change on a universe as success. */
   public SubTaskGroup createMarkUniverseUpdateSuccessTasks() {
     return createMarkUniverseUpdateSuccessTasks(taskParams().getUniverseUUID());
@@ -1691,6 +1923,9 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    * @return the subtask group.
    */
   public SubTaskGroup createMarkUniverseUpdateSuccessTasks(UUID universeUuid) {
+    if (Objects.equals(universeUuid, taskParams().getUniverseUUID())) {
+      createFinalSubTasks();
+    }
     SubTaskGroup subTaskGroup = createSubTaskGroup("FinalizeUniverseUpdate");
     UniverseUpdateSucceeded.Params params = new UniverseUpdateSucceeded.Params();
     params.setUniverseUUID(universeUuid);
@@ -1858,12 +2093,39 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   /** Create a task to mark the final software version on a universe. */
   public SubTaskGroup createUpdateSoftwareVersionTask(
       String softwareVersion, boolean isSoftwareUpdateViaVm) {
+    return createUpdateSoftwareVersionTask(
+        softwareVersion, isSoftwareUpdateViaVm, null /* softwareUpgradeState */);
+  }
+
+  public SubTaskGroup createUpdateSoftwareVersionTask(
+      String softwareVersion,
+      boolean isSoftwareUpdateViaVm,
+      @Nullable SoftwareUpgradeState softwareUpgradeState) {
+    return createUpdateSoftwareVersionTask(
+        softwareVersion,
+        isSoftwareUpdateViaVm,
+        softwareUpgradeState,
+        null /* isSoftwareRollbackAllowed */);
+  }
+
+  /**
+   * Create a task to mark the final software version on a universe, also setting {@code
+   * softwareUpgradeState} (and {@code isSoftwareRollbackAllowed} when not null) in the same
+   * universe save when it is not null.
+   */
+  public SubTaskGroup createUpdateSoftwareVersionTask(
+      String softwareVersion,
+      boolean isSoftwareUpdateViaVm,
+      @Nullable SoftwareUpgradeState softwareUpgradeState,
+      @Nullable Boolean isSoftwareRollbackAllowed) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("FinalizeUniverseUpdate");
     UpdateSoftwareVersion.Params params = new UpdateSoftwareVersion.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.softwareVersion = softwareVersion;
     params.prevSoftwareVersion = taskParams().ybPrevSoftwareVersion;
     params.isSoftwareUpdateViaVm = isSoftwareUpdateViaVm;
+    params.softwareUpgradeState = softwareUpgradeState;
+    params.isSoftwareRollbackAllowed = isSoftwareRollbackAllowed;
     UpdateSoftwareVersion task = createTask(UpdateSoftwareVersion.class);
     task.initialize(params);
     task.setUserTaskUUID(getUserTaskUUID());
@@ -2075,7 +2337,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     ManageCatalogUpgradeSuperUser.Params params = new ManageCatalogUpgradeSuperUser.Params();
     params.setUniverseUUID(taskParams().getUniverseUUID());
     params.action = action;
-    params.password = password;
+    params.catalogUpgradePassword = password;
     task.initialize(params);
     subTaskGroup.addSubTask(task);
     getRunnableTask().addSubTaskGroup(subTaskGroup);
@@ -2168,6 +2430,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           CheckLocale.Params params = new CheckLocale.Params();
           params.setUniverseUUID(taskParams().getUniverseUUID());
           params.nodeNames = nodes.stream().map(node -> node.nodeName).collect(Collectors.toSet());
+          params.userIntentMap = getUpdatedUserIntentMap(nodes);
           task.initialize(params);
           subTaskGroup.addSubTask(task);
         });
@@ -2184,6 +2447,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           params.setUniverseUUID(taskParams().getUniverseUUID());
           params.ybSoftwareVersion = ybSoftwareVersion;
           params.nodeNames = nodes.stream().map(node -> node.nodeName).collect(Collectors.toSet());
+          params.userIntentMap = getUpdatedUserIntentMap(nodes);
           task.initialize(params);
           subTaskGroup.addSubTask(task);
         });
@@ -2367,8 +2631,33 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       boolean deleteRootVolumes,
       boolean skipDestroyPrecheck,
       boolean skipUpdateNodeState) {
+    return createDestroyServerTasks(
+        universe,
+        nodes,
+        isForceDelete,
+        deleteNode,
+        deleteRootVolumes,
+        skipDestroyPrecheck,
+        skipUpdateNodeState,
+        node -> getUserIntentForExistingNode(universe, node));
+  }
+
+  /**
+   * Like {@link #createDestroyServerTasks(Universe, Collection, Function, boolean, boolean,
+   * boolean, boolean)}, but the destroy of each node uses the intent {@code userIntentResolver}
+   * returns for it. The intent decides the access key, SSH user and device info of the destroy, so
+   * it must know the provider of the node.
+   */
+  public SubTaskGroup createDestroyServerTasks(
+      Universe universe,
+      Collection<NodeDetails> nodes,
+      Function<NodeDetails, Boolean> isForceDelete,
+      boolean deleteNode,
+      boolean deleteRootVolumes,
+      boolean skipDestroyPrecheck,
+      boolean skipUpdateNodeState,
+      Function<NodeDetails, UserIntent> userIntentResolver) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("AnsibleDestroyServers");
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
     nodes = filterUniverseNodes(universe, nodes, n -> true);
 
     // TODO: Update to use node whitelist when the db implements this.
@@ -2377,10 +2666,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
 
     for (NodeDetails node : nodes) {
-      Cluster cluster = universe.getCluster(node.placementUuid);
+      UserIntent userIntent = userIntentResolver.apply(node);
       AnsibleDestroyServer.Params params = new AnsibleDestroyServer.Params();
       // Set the device information (numVolumes, volumeSize, etc.)
-      params.deviceInfo = cluster.userIntent.evaluateDeviceInfoForNode(node);
+      params.deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
       // Set the region name to the proper provider code so we can use it in the cloud API calls.
       params.azUuid = node.azUuid;
       // Add the node name.
@@ -2400,6 +2689,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       // Assign the node IP to ensure deletion of the correct node.
       params.nodeIP = node.cloudInfo.private_ip;
       params.useSystemd = userIntent.useSystemd;
+      params.userIntent = userIntent;
       params.otelCollectorInstalled = universe.getUniverseDetails().otelCollectorEnabled;
       params.skipUpdateNodeState = skipUpdateNodeState;
       // Create the Ansible task to destroy the server.
@@ -2506,7 +2796,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
                   NodeTaskParams params = new NodeTaskParams();
                   params.setUniverseUUID(taskParams().getUniverseUUID());
                   params.nodeName = n.nodeName;
-                  params.nodeName = n.nodeName;
                   params.azUuid = n.azUuid;
                   task.initialize(params);
                   subTaskGroup.addSubTask(task);
@@ -2577,15 +2866,20 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
                     && certificateInfo.getCertType() != CertConfigType.SelfSigned) {
                   throw new PlatformServiceException(
                       BAD_REQUEST,
-                      "Only CustomCertHostPath or SelfSigned type certificate is supported for node"
-                          + " agent. Disable provider runtime config "
-                          + ProviderConfKeys.nodeAgentUseUniverseCertificatesOnInstall.getKey()
-                          + " to not use universe certificates for node agent installation and"
-                          + " retry.");
+                      String.format(
+                          "Certificate %s is of type %s, but only CustomCertHostPath or SelfSigned"
+                              + " type certificate is supported for node agent. Disable provider"
+                              + " runtime config %s to not use universe certificates for node"
+                              + " agent installation and retry.",
+                          certificateInfo.getLabel(),
+                          certificateInfo.getCertType(),
+                          ProviderConfKeys.nodeAgentUseUniverseCertificatesOnInstall.getKey()));
                 }
               }
+              params.userIntent = getUpdatedUserIntent(n.placementUuid);
               params.certificateUuid = certificateInfo == null ? null : certificateInfo.getUuid();
-              params.sshUser = imageBundleUtil.findEffectiveSshUser(provider, universe, n);
+              params.sshUser =
+                  imageBundleUtil.findEffectiveSshUser(provider, universe, params.userIntent, n);
               params.airgap = provider.getAirGapInstall();
               params.nodeName = n.nodeName;
               params.customerUuid = customer.getUuid();
@@ -2973,21 +3267,48 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Universe universe,
       @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
       NodeUIApiHelper nodeUIApiHelper) {
-    // Wait for a maximum of 10 seconds for url to succeed.
-    NodeDetails masterLeaderNode = universe.getMasterLeaderNodeOrThrow();
-    HostAndPort masterLeaderHostPort =
-        HostAndPort.fromParts(
-            masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
-    String masterLeaderUrl =
-        String.format("http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
+    return dumpDbEntities(universe, moreStopCondition, nodeUIApiHelper, 60);
+  }
 
+  @VisibleForTesting
+  static DumpEntitiesResponse dumpDbEntities(
+      Universe universe,
+      @Nullable Predicate<DumpEntitiesResponse> moreStopCondition,
+      NodeUIApiHelper nodeUIApiHelper,
+      long timeoutSecs) {
+    // The leader is looked up on every attempt: it can move while this waits, e.g. when a new
+    // placement makes the current leader step down.
+    String noLeaderError =
+        "Could not find the master leader node in universe " + universe.getUniverseUUID();
+    AtomicBoolean leaderMissing = new AtomicBoolean();
     RetryTaskUntilCondition<DumpEntitiesResponse> waitForCheck =
         new RetryTaskUntilCondition<>(
             () -> {
+              NodeDetails masterLeaderNode = universe.getMasterLeaderNode();
+              leaderMissing.set(masterLeaderNode == null);
+              if (masterLeaderNode == null) {
+                log.warn(noLeaderError);
+                return null;
+              }
+              HostAndPort masterLeaderHostPort =
+                  HostAndPort.fromParts(
+                      masterLeaderNode.cloudInfo.private_ip, masterLeaderNode.masterHttpPort);
+              String masterLeaderUrl =
+                  String.format(
+                      "http://%s%s", masterLeaderHostPort.toString(), DUMP_ENTITIES_URL_SUFFIX);
               try {
                 log.debug("Making url request to endpoint: {}", masterLeaderUrl);
                 JsonNode masterLeaderDumpJson = nodeUIApiHelper.getRequest(masterLeaderUrl);
-                return Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                DumpEntitiesResponse response =
+                    Json.fromJson(masterLeaderDumpJson, DumpEntitiesResponse.class);
+                if (response.getError() != null) {
+                  log.warn(
+                      "Url request to {} failed with error {}",
+                      masterLeaderUrl,
+                      response.getError());
+                  return null;
+                }
+                return response;
               } catch (RuntimeException e) {
                 String errMsg =
                     String.format(
@@ -2997,17 +3318,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
               }
               return null;
             },
-            d -> {
-              if (d == null) {
-                return false;
-              }
-              if (d.getError() != null) {
-                log.warn("Url request to {} failed with error {}", masterLeaderUrl, d.getError());
-                return false;
-              }
-              return moreStopCondition == null ? true : moreStopCondition.test(d);
-            });
-    return waitForCheck.retryWithBackoff(1, 2, 60);
+            d -> d != null && (moreStopCondition == null || moreStopCondition.test(d)));
+    try {
+      return waitForCheck.retryWithBackoff(1, 2, timeoutSecs);
+    } catch (RuntimeException e) {
+      if (leaderMissing.get()) {
+        throw new IllegalStateException(noLeaderError, e);
+      }
+      throw e;
+    }
   }
 
   /**
@@ -3248,7 +3567,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
               "Error while getting masters from DB. Current YBA masters %s - %s",
               masterAddresses, e.getMessage());
       log.error(msg, e);
-      throw new RuntimeException(msg);
+      throw new RuntimeException(msg, e);
     }
   }
 
@@ -3265,11 +3584,17 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       ServerType processType,
       String command,
       Consumer<AnsibleClusterServerCtl.Params> paramsCustomizer) {
-    return createServerControlTasks(getUserIntent(), nodes, processType, command, paramsCustomizer);
+    Universe universe = getUniverse();
+    return createServerControlTasks(
+        n -> getUserIntentForExistingNode(universe, n),
+        nodes,
+        processType,
+        command,
+        paramsCustomizer);
   }
 
   public SubTaskGroup createServerControlTasks(
-      UserIntent userIntent,
+      Function<NodeDetails, UserIntent> intentGetter,
       Collection<NodeDetails> nodes,
       ServerType processType,
       String command,
@@ -3277,7 +3602,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     SubTaskGroup subTaskGroup = createSubTaskGroup("AnsibleClusterServerCtl");
     for (NodeDetails node : nodes) {
       subTaskGroup.addSubTask(
-          getServerControlTask(userIntent, node, processType, command, 0, paramsCustomizer));
+          getServerControlTask(
+              intentGetter.apply(node), node, processType, command, 0, paramsCustomizer));
     }
     getRunnableTask().addSubTaskGroup(subTaskGroup);
     return subTaskGroup;
@@ -3295,7 +3621,12 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       int sleepAfterCmdMillis,
       @Nullable Consumer<AnsibleClusterServerCtl.Params> paramsCustomizer) {
     return getServerControlTask(
-        getUserIntent(), node, processType, command, sleepAfterCmdMillis, paramsCustomizer);
+        getUserIntentForExistingNode(getUniverse(), node),
+        node,
+        processType,
+        command,
+        sleepAfterCmdMillis,
+        paramsCustomizer);
   }
 
   private AnsibleClusterServerCtl getServerControlTask(
@@ -3316,6 +3647,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     params.process = processType.toString().toLowerCase();
     params.command = command;
     params.sleepAfterCmdMills = sleepAfterCmdMillis;
+    params.userIntent = userIntent;
 
     params.setEnableYbc(taskParams().isEnableYbc());
     params.setYbcSoftwareVersion(taskParams().getYbcSoftwareVersion());
@@ -3516,6 +3848,21 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       subTaskGroup.addSubTask(task);
       getRunnableTask().addSubTaskGroup(subTaskGroup);
     }
+  }
+
+  public void createWaitForRpcClientCertTask(Universe universe) {
+    if (!RpcClientCert.isClientCertRequired(universe)) {
+      return;
+    }
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup(
+            WaitForRpcClientCert.class.getSimpleName(), SubTaskGroupType.ConfigureUniverse);
+    WaitForRpcClientCert task = createTask(WaitForRpcClientCert.class);
+    WaitForRpcClientCert.Params params = new WaitForRpcClientCert.Params();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    task.initialize(params);
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
   }
 
   public SubTaskGroup createUpdateConsistencyCheckTask() {
@@ -3784,7 +4131,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       NodeDetails currentNode, String taskType, boolean isIgnoreError) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("AnsibleClusterServerCtl");
     AnsibleClusterServerCtl.Params params = new AnsibleClusterServerCtl.Params();
-    UserIntent userIntent = getUserIntent();
+    UserIntent userIntent = getUserIntentForExistingNode(getUniverse(), currentNode);
     // Add the node name.
     params.nodeName = currentNode.nodeName;
     // Add the universe uuid.
@@ -3798,6 +4145,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Set the InstanceType
     params.instanceType = currentNode.cloudInfo.instance_type;
     params.useSystemd = userIntent.useSystemd;
+    params.userIntent = userIntent;
     // Create the Ansible task to get the server info.
     AnsibleClusterServerCtl task = createTask(AnsibleClusterServerCtl.class);
     task.initialize(params);
@@ -3897,7 +4245,14 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       Collection<NodeDetails> nodes,
       ServerType serverType,
       @Nullable Consumer<AnsibleClusterServerCtl.Params> paramsCustomizer) {
-    return createServerControlTasks(nodes, serverType, "start", paramsCustomizer);
+    return createServerControlTasks(
+        // The pending intent only for nodes of a provider or cluster the stored intent lacks yet;
+        // other nodes keep the stored intent, as stop does, whatever the request carried.
+        n -> getUserIntentForExistingNode(getUniverse(), n),
+        nodes,
+        serverType,
+        "start",
+        paramsCustomizer);
   }
 
   /**
@@ -5124,7 +5479,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       log.debug("Skipping configure YBC as 'useYBDBInbuiltYbc' is enabled");
       return;
     }
-    String cert = universe.getCertificateNodetoNode();
     int ybcPort = universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort;
     Map<String, String> ybcGflags =
         universe.getUniverseDetails().getPrimaryCluster().userIntent.ybcFlags;
@@ -5149,7 +5503,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     for (Cluster cluster : universe.getUniverseDetails().clusters) {
       universe.getTserversInCluster(cluster.uuid).stream()
           .filter(NodeDetails::isQueryable)
-          .filter(node -> !ybcManager.ybcPingCheck(node.cloudInfo.private_ip, cert, ybcPort))
+          .filter(node -> !ybcManager.ybcPingCheck(node.cloudInfo.private_ip, universe, ybcPort))
           .forEach(
               node -> {
                 boolean isK8s = cluster.getProviderCloudType(node) == CloudType.kubernetes;
@@ -5516,6 +5870,13 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    */
   public void createDisableMasterOnNonMasterNodesTasks(
       List<NodeDetails> nodes, SubTaskGroupType subTaskGroupType) {
+    createDisableMasterOnNonMasterNodesTasks(nodes, subTaskGroupType, params -> {});
+  }
+
+  public void createDisableMasterOnNonMasterNodesTasks(
+      List<NodeDetails> nodes,
+      SubTaskGroupType subTaskGroupType,
+      Consumer<AnsibleClusterServerCtl.Params> paramsCustomizer) {
     Universe universe = getUniverse();
     if (!confGetter.getConfForScope(
         universe, UniverseConfKeys.allowDisableMasterOnNonMasterNodeSubtask)) {
@@ -5536,7 +5897,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       return;
     }
     log.info("Disabling master on non-master nodes: {}", nodes);
-    createServerControlTasks(nodes, ServerType.MASTER, "stop")
+    createServerControlTasks(nodes, ServerType.MASTER, "stop", paramsCustomizer)
         .setSubTaskGroupType(subTaskGroupType);
   }
 
@@ -5634,6 +5995,24 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     }
     createModifyBlackListTask(Collections.emptyList(), removedNodes, isLeaderBlacklist)
         .setSubTaskGroupType(subTaskGroupType);
+  }
+
+  /**
+   * Removes tservers that were just deleted from the server blacklist, after waiting {@code
+   * yb.edit.wait_before_blacklist_clear} (when set) so the master stops treating them as live
+   * first.
+   */
+  public void createClearTserverBlacklistTasks(
+      Universe universe, Collection<NodeDetails> tservers) {
+    Duration sleepBeforeClear =
+        confGetter.getConfForScope(
+            universe, UniverseConfKeys.ybEditWaitDurationBeforeBlacklistClear);
+    if (sleepBeforeClear.compareTo(Duration.ZERO) > 0) {
+      createWaitForDurationSubtask(universe, sleepBeforeClear)
+          .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
+    }
+    createModifyBlackListTask(null /* addNodes */, tservers, false /* isLeaderBlacklist */)
+        .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
   }
 
   /**
@@ -5763,8 +6142,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Get load balancers for each cluster
     for (Cluster cluster : clusters) {
       if (ManagedLoadBalancerUtil.isEnabled(cluster)) {
-        // Validation keeps load balancer names out of a universe with managed load balancers.
-        addManagedLoadBalancers(taskParams, cluster, loadBalancerMap, nodesToIgnore, nodesToAdd);
+        // Names from the saved state: params are the client's copy.
+        addManagedLoadBalancers(
+            taskParams,
+            cluster,
+            ManagedLoadBalancerUtil.planLoadBalancers(
+                cluster, getUniverse().getUniverseDetails().getManagedLoadBalancerState()),
+            loadBalancerMap,
+            nodesToIgnore,
+            nodesToAdd);
         continue;
       }
       Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(cluster);
@@ -5798,16 +6184,17 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
    * before the load balancer exists. A load balancer that an edit drops from the plan gets no
    * entry: the edit deletes it with the target groups, so there is nothing left to deregister from.
    */
-  private void addManagedLoadBalancers(
+  protected void addManagedLoadBalancers(
       UniverseDefinitionTaskParams taskParams,
       Cluster cluster,
+      List<ManagedLoadBalancer> lbs,
       Map<LoadBalancerPlacement, LoadBalancerConfig> loadBalancerMap,
       Set<NodeDetails> nodesToIgnore,
       Set<NodeDetails> nodesToAdd) {
     // A load balancer whose last node is being removed keeps its entry, so that the node is
     // deregistered.
     Map<UUID, LoadBalancerConfig> configByZone = new HashMap<>();
-    for (ManagedLoadBalancer lb : ManagedLoadBalancerUtil.planLoadBalancers(cluster)) {
+    for (ManagedLoadBalancer lb : lbs) {
       Region region = Region.getOrBadRequest(lb.getRegionUuid());
       LoadBalancerConfig config =
           loadBalancerMap.computeIfAbsent(
@@ -5843,12 +6230,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     saveUniverseDetails(
         u -> {
           UniverseDefinitionTaskParams details = u.getUniverseDetails();
-          ManagedLoadBalancerState state = details.getManagedLoadBalancerState();
-          if (state == null) {
-            state = new ManagedLoadBalancerState();
-          }
-          updater.accept(state);
-          details.setManagedLoadBalancerState(state.isEmpty() ? null : state);
+          details.updateManagedLoadBalancerState(updater);
           u.setUniverseDetails(details);
         });
   }
@@ -5911,13 +6293,32 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   public SubTaskGroup createUpdateMasterAddrsInMemoryTasks(
       Collection<NodeDetails> nodes, ServerType serverType) {
+    return createUpdateMasterAddrsInMemoryTasks(
+        nodes, serverType, getOrCreateExecutionContext().getMasterAddrsSupplier());
+  }
+
+  public SubTaskGroup createUpdateMasterAddrsInMemoryTasks(
+      Collection<NodeDetails> nodes, ServerType serverType, Supplier<String> masterAddresses) {
+    return createUpdateMasterAddrsInMemoryTasks(
+        nodes, serverType, masterAddresses, false /* ignoreErrors */);
+  }
+
+  /**
+   * @param ignoreErrors log a failed push instead of failing the task, for servers that may be down
+   */
+  public SubTaskGroup createUpdateMasterAddrsInMemoryTasks(
+      Collection<NodeDetails> nodes,
+      ServerType serverType,
+      Supplier<String> masterAddresses,
+      boolean ignoreErrors) {
     return createSetFlagInMemoryTasks(
         nodes,
         serverType,
         (node, params) -> {
           params.force = true;
           params.updateMasterAddrs = true;
-          params.masterAddrsOverride = getOrCreateExecutionContext().getMasterAddrsSupplier();
+          params.masterAddrsOverride = masterAddresses;
+          params.ignoreErrors = ignoreErrors;
         });
   }
 
@@ -5978,8 +6379,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     ImmutableMap.Builder<String, String> expectedTags = ImmutableMap.builder();
     Universe universe = Universe.getOrBadRequest(taskParams.getUniverseUUID());
     NodeDetails node = universe.getNodeOrBadRequest(taskParams.getNodeName());
-    Cluster cluster = universe.getCluster(node.placementUuid);
-    if (cluster.getProviderCloudType(node) != CloudType.onprem) {
+    Provider provider = Util.getProviderByAz(node.azUuid);
+    if (provider.getCloudCode() != CloudType.onprem) {
       expectedTags.put("universe_uuid", taskParams.getUniverseUUID().toString());
       if (taskParams.nodeUuid == null) {
         taskParams.nodeUuid = node.nodeUuid;
@@ -6153,8 +6554,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   protected boolean isServerAlive(
       NodeDetails node, ServerType server, String masterAddrs, long timeoutMs) {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-    String certificate = universe.getCertificateNodetoNode();
-    try (YBClientApi client = ybService.getClient(masterAddrs, certificate)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe, masterAddrs)) {
       HostAndPort hp =
           HostAndPort.fromParts(
               node.cloudInfo.private_ip,
@@ -6203,6 +6603,8 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           if (nodeStatus.getNodeState() == NodeDetails.NodeState.Decommissioned) {
             node.cloudInfo.private_ip = null;
             node.cloudInfo.public_ip = null;
+            // The node may come back on another machine, which may run on another cloud.
+            node.cloudInfo.physicalCloud = null;
           }
 
           // Update the node details.
@@ -6473,6 +6875,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       params.nodeName = node.nodeName;
       params.setUniverseUUID(taskParams().getUniverseUUID());
       params.azUuid = node.azUuid;
+      params.userIntent = getUpdatedUserIntent(node.placementUuid);
 
       NodeTaskBase task = createTask(taskClass);
       task.initialize(params);
@@ -6498,38 +6901,6 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
       return param;
     }
-  }
-
-  protected SubTaskGroup createWaitForClockSyncTasks(
-      Universe universe,
-      Collection<NodeDetails> nodes,
-      long acceptableClockSkewNs,
-      long subtaskTimeoutMs) {
-    SubTaskGroup subTaskGroup = createSubTaskGroup("WaitForClockSync");
-    for (NodeDetails node : nodes) {
-      WaitForClockSync.Params waitForClockSyncParams = new WaitForClockSync.Params();
-      waitForClockSyncParams.setUniverseUUID(universe.getUniverseUUID());
-      waitForClockSyncParams.nodeName = node.nodeName;
-      waitForClockSyncParams.acceptableClockSkewNs = acceptableClockSkewNs;
-      waitForClockSyncParams.subtaskTimeoutMs = subtaskTimeoutMs;
-
-      WaitForClockSync waitForClockSyncTask = createTask(WaitForClockSync.class);
-      waitForClockSyncTask.initialize(waitForClockSyncParams);
-      subTaskGroup.addSubTask(waitForClockSyncTask);
-    }
-    getRunnableTask().addSubTaskGroup(subTaskGroup);
-    return subTaskGroup;
-  }
-
-  protected SubTaskGroup createWaitForClockSyncTasks(
-      Universe universe, Collection<NodeDetails> nodes) {
-    return createWaitForClockSyncTasks(
-        universe,
-        nodes,
-        this.confGetter
-            .getGlobalConf(GlobalConfKeys.waitForClockSyncMaxAcceptableClockSkew)
-            .toNanos(),
-        this.confGetter.getGlobalConf(GlobalConfKeys.waitForClockSyncTimeout).toMillis());
   }
 
   protected SubTaskGroup createWaitForDurationSubtask(Universe universe, Duration waitTime) {
@@ -6803,6 +7174,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       transferParams.replicationGroupName = replicationGroupName;
       transferParams.destinationCertsDir = certificate;
       transferParams.ignoreErrors = ignoreErrors;
+      transferParams.userIntent = getUserIntentForNodeOf(universe, node);
 
       TransferXClusterCerts transferXClusterCertsTask = createTask(TransferXClusterCerts.class);
       transferXClusterCertsTask.initialize(transferParams);
@@ -7258,6 +7630,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       // sshPortOverride, in case the passed imageBundle has a different port
       // configured for the region.
       transferParams.sshPortOverride = node.sshPortOverride;
+      transferParams.userIntent = getUserIntentForNodeOf(universe, node);
 
       TransferXClusterCerts transferXClusterCertsTask = createTask(TransferXClusterCerts.class);
       transferXClusterCertsTask.initialize(transferParams);
@@ -7531,16 +7904,22 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   // Start Schedule backup methods
 
+  /**
+   * @param createTaskParams the create task's params; for the v2 create, their {@code
+   *     newScheduleUUID} is the UUID to create the schedule with
+   */
   protected void addAllCreateBackupScheduleTasks(
       Runnable backupScheduleSubTasks,
       BackupRequestParams scheduleParams,
       UUID customerUUID,
-      String stableYbcVersion) {
+      String stableYbcVersion,
+      BackupScheduleTaskParams createTaskParams) {
     addAllCreateBackupScheduleTasks(
         backupScheduleSubTasks,
         scheduleParams,
         customerUUID,
         stableYbcVersion,
+        createTaskParams,
         null /* kubernetesStatus */);
   }
 
@@ -7549,16 +7928,27 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       BackupRequestParams scheduleParams,
       UUID customerUUID,
       String stableYbcVersion,
+      BackupScheduleTaskParams createTaskParams,
       @Nullable KubernetesOperatorStatusUpdater kubernetesStatus) {
     Universe universe = getUniverse();
+    // The v2 create: the request picked the schedule's UUID; the row is created below, under the
+    // universe lock, as v1 creates it.
+    boolean v2Create = createTaskParams.newScheduleUUID != null;
     Schedule schedule = null;
-
-    // Lock universe
-    lockAndFreezeUniverseForUpdate(
-        universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    boolean locked = false;
+    // Whether the subtasks that change the universe's history retention may have run.
+    boolean retentionMayHaveChanged = false;
     try {
+      // Lock universe. This runs the prechecks; a failure there leaves no schedule for the v2
+      // create.
+      lockAndFreezeUniverseForUpdate(
+          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      locked = true;
       // Create schedule
-      schedule = Schedule.getOrCreateSchedule(customerUUID, scheduleParams);
+      schedule =
+          v2Create
+              ? createTaskParams.findOrCreateNewSchedule()
+              : Schedule.getOrCreateSchedule(customerUUID, scheduleParams);
       UUID scheduleUUID = schedule.getScheduleUUID();
       log.info(
           "Creating backup schedule for customer {}, schedule uuid = {}.",
@@ -7600,6 +7990,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.PreflightChecks);
 
       if (scheduleParams.enablePointInTimeRestore) {
+        // Run the checks above first, so that a failure in them is told apart from one after the
+        // history retention may have changed.
+        getRunnableTask().runSubTasks();
+        retentionMayHaveChanged = true;
         backupScheduleSubTasks.run();
       }
 
@@ -7617,8 +8011,16 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
     } catch (Throwable t) {
       log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
-      // Update schedule state to Error
-      if (schedule != null) {
+      if (v2Create && !retentionMayHaveChanged) {
+        // The v2 create: remove the schedule this task created, if it got that far, so that the
+        // name is free for a retry. The task fails with this error. Once the history retention
+        // may have changed, the schedule is kept in Error as in v1, so that deleting it restores
+        // the retention.
+        if (schedule != null) {
+          BackupScheduleTaskParams.removeCreatingSchedule(customerUUID, schedule.getScheduleUUID());
+        }
+      } else if (schedule != null) {
+        // Update schedule state to Error
         schedule =
             Schedule.updateStatusAndSave(
                 customerUUID, schedule.getScheduleUUID(), Schedule.State.Error);
@@ -7629,8 +8031,10 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       }
       throw t;
     } finally {
-      // Unlock the universe.
-      unlockUniverseForUpdate(universe.getUniverseUUID());
+      // Unlock the universe. A failed lock call unlocks it itself.
+      if (locked) {
+        unlockUniverseForUpdate(universe.getUniverseUUID());
+      }
     }
   }
 
@@ -7659,11 +8063,24 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Ok to fail, don't put this inside try block.
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
-
-    // Lock universe if PIT based schedule
-    if (scheduleParams.enablePointInTimeRestore) {
-      lockAndFreezeUniverseForUpdate(
-          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    try {
+      // The schedule may have changed since the request checked it, e.g. a create or delete task
+      // moved it on. Fail without touching it when it can't be edited now.
+      State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
+      if (!state.stateTransitionAllowed(State.Editing)) {
+        throw new PlatformServiceException(
+            CONFLICT, String.format("Schedule is %s, so it can't be edited now", state));
+      }
+      // Lock universe if PIT based schedule
+      if (scheduleParams.enablePointInTimeRestore) {
+        lockAndFreezeUniverseForUpdate(
+            universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      }
+    } catch (Throwable t) {
+      // Nothing changed; just release the schedule.
+      Schedule.modifyScheduleRunningAndSave(
+          customerUUID, schedule.getScheduleUUID(), false /* isRunning */);
+      throw t;
     }
     try {
       log.info(
@@ -7694,7 +8111,7 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
                 backup -> {
                   Date newExpiry =
                       new DateTime(backup.getCreateTime())
-                          .plusMillis((int) scheduleParams.timeBeforeDelete)
+                          .plus(scheduleParams.timeBeforeDelete)
                           .toDate();
                   backup.setExpiry(newExpiry);
                   backup.save();
@@ -7760,11 +8177,29 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     // Ok to fail, don't put this inside try block.
     Schedule.modifyScheduleRunningAndSave(
         customerUUID, schedule.getScheduleUUID(), true /* isRunning */);
-
-    // Lock universe if PIT based schedule
-    if (scheduleParams.enablePointInTimeRestore) {
-      lockAndFreezeUniverseForUpdate(
-          universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+    try {
+      // The schedule may have changed since the request checked it, e.g. an edit task ran while
+      // this task was queued. Fail without touching it when it can't be deleted now.
+      State state = Schedule.getOrBadRequest(customerUUID, scheduleUUID).getStatus();
+      if (!state.stateTransitionAllowed(State.Deleting)) {
+        throw new PlatformServiceException(
+            CONFLICT, String.format("Schedule is %s, so it can't be deleted now", state));
+      }
+      // Lock universe if PIT based schedule
+      if (scheduleParams.enablePointInTimeRestore) {
+        lockAndFreezeUniverseForUpdate(
+            universe.getUniverseUUID(), universe.getVersion(), null /* firstRunTxnCallback */);
+      }
+    } catch (Throwable t) {
+      // Nothing changed; just release the schedule, so that a later delete can run. The original
+      // error is the one reported.
+      try {
+        Schedule.modifyScheduleRunningAndSave(
+            customerUUID, schedule.getScheduleUUID(), false /* isRunning */);
+      } catch (Throwable releaseError) {
+        t.addSuppressed(releaseError);
+      }
+      throw t;
     }
     try {
       log.info(

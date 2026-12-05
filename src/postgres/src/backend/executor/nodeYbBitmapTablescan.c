@@ -94,7 +94,7 @@ YbBitmapTableNext(YbBitmapTableScanState *node)
 			TupleDesc	tupdesc = CreateTemplateTupleDesc(list_length(node->aggrefs));
 
 			ExecInitScanTupleSlot(node->ss.ps.state, &node->ss, tupdesc,
-								  &TTSOpsVirtual);
+								  &TTSOpsVirtual, 0 /* flags */ );
 
 			/* Refresh the local pointer. */
 			slot = node->ss.ss_ScanTupleSlot;
@@ -260,10 +260,12 @@ CreateYbBitmapTableScanDesc(YbBitmapTableScanState *scanstate)
 	if (!scanstate->recheck_local_quals)
 		plan.recheck_local_quals = NULL;
 
-	yb_pushdown = YbInstantiatePushdownExprs((scanstate->work_mem_exceeded ?
-											  &plan.fallback_pushdown :
-											  &plan.rel_pushdown),
-											 scanstate->ss.ps.state);
+	YbResetScanPushdownCxt(scanstate->pushdown_cxt);
+	yb_pushdown = YbInstantiateScanPushdownExprs(&scanstate->pushdown_cxt,
+												 scanstate->ss.ps.state,
+												 (scanstate->work_mem_exceeded ?
+												  &plan.fallback_pushdown :
+												  &plan.rel_pushdown));
 
 	{
 		YbTableScanOptions yb_options = {
@@ -274,26 +276,29 @@ CreateYbBitmapTableScanDesc(YbBitmapTableScanState *scanstate)
 			.rowmark = YBC_NO_ROW_MARK,
 		};
 
+		/*
+		 * No user flags apply to YB relations: SO_HINT_REL_READ_ONLY only
+		 * drives heap page pruning, and SO_SCAN_INSTRUMENT collects
+		 * ReadStream I/O stats that YB scans don't produce and EXPLAIN (IO)
+		 * doesn't show for YB scan nodes.
+		 */
 		tsdesc = table_beginscan_bm_yb(scanstate->ss.ss_currentRelation,
 									   scanstate->ss.ps.state->es_snapshot,
 									   0,	/* nkeys */
 									   NULL,	/* keys */
+									   SO_NONE,
 									   &yb_options);
 	}
 
-	if (yb_pushdown)
-		pfree(yb_pushdown);
-
 	if (scanstate->recheck_required && !scanstate->work_mem_exceeded)
 	{
-		YbPushdownExprs *recheck_pushdown = YbInstantiatePushdownExprs(&plan.recheck_pushdown,
-																	   scanstate->ss.ps.state);
+		YbPushdownExprs *recheck_pushdown =
+			YbInstantiateScanPushdownExprs(&scanstate->pushdown_cxt,
+										   scanstate->ss.ps.state,
+										   &plan.recheck_pushdown);
 
 		if (recheck_pushdown)
-		{
 			yb_scan_desc_apply_primary_pushdown(tsdesc, recheck_pushdown);
-			pfree(recheck_pushdown);
-		}
 	}
 
 	return tsdesc;
@@ -396,18 +401,6 @@ ExecEndYbBitmapTableScan(YbBitmapTableScanState *node)
 	tsdesc = node->ss.ss_currentScanDesc;
 
 	/*
-	 * Free the exprcontext
-	 */
-	ExecFreeExprContext(&node->ss.ps);
-
-	/*
-	 * clear out tuple table slots
-	 */
-	if (node->ss.ps.ps_ResultTupleSlot)
-		ExecClearTuple(node->ss.ps.ps_ResultTupleSlot);
-	ExecClearTuple(node->ss.ss_ScanTupleSlot);
-
-	/*
 	 * close down subplans
 	 */
 	ExecEndNode(outerPlanState(node));
@@ -493,7 +486,7 @@ ExecInitYbBitmapTableScan(YbBitmapTableScan *node, EState *estate, int eflags)
 	 */
 	ExecInitScanTupleSlot(estate, &scanstate->ss,
 						  RelationGetDescr(currentRelation),
-						  &TTSOpsVirtual);
+						  &TTSOpsVirtual, 0 /* flags */ );
 
 	/*
 	 * Initialize result type and projection.

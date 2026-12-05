@@ -31,13 +31,21 @@
 //
 #pragma once
 
-#include <unordered_map>
+#include <atomic>
+#include <optional>
+#include <map>
+#include <memory>
 #include <set>
+#include <string>
+#include <unordered_map>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "yb/ash/ash_fwd.h"
 
 #include "yb/client/async_rpc.h"
+#include "yb/client/client_utils.h"
 #include "yb/client/error_collector.h"
 #include "yb/client/request_id_allocator.h"
 #include "yb/client/transaction.h"
@@ -220,8 +228,8 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
     buffers_holder_ = std::move(holder);
   }
 
-  bool local_calls_can_time_out() const {
-    return buffers_holder_ != nullptr;
+  const std::shared_ptr<void>& buffers_holder() const {
+    return buffers_holder_;
   }
 
   CoarseTimePoint deadline() const {
@@ -329,6 +337,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
 
   void FlushFinished();
   void AllLookupsDone();
+
+  // Replaces ops whose rows span several table partitions with their single-partition parts.
+  Status SplitOpsByPartitions();
   Result<std::shared_ptr<AsyncRpc>> CreateRpc(
       const BatcherPtr& self, RemoteTablet* tablet, const InFlightOpsGroup& group,
       bool allow_local_calls_in_curr_thread, bool need_consistent_read);
@@ -441,6 +452,9 @@ class Batcher : public Runnable, public std::enable_shared_from_this<Batcher> {
   std::optional<TransactionMetadata> background_transaction_meta_ = std::nullopt;
 
   std::optional<TransactionMetadata> object_locking_txn_meta_;
+
+  bool is_interested_in_single_rpc_used_read_time_{false};
+  std::optional<TabletReadTime> used_read_time_;
 
   DISALLOW_COPY_AND_ASSIGN(Batcher);
 };

@@ -602,6 +602,25 @@ TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeSingleTable) {
   ASSERT_OK(WaitForTableReltuples(conn, table_name, 102));
 }
 
+TEST_F(PgAutoAnalyzeTest, TriggerAnalyzeQuotedIdentifiers) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_scale_factor) = 0.01;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_cooldown_per_table_scale_factor) = 1;
+  auto conn = ASSERT_RESULT(Connect());
+
+  const std::string schema_name = "s\"chema";
+  const std::string table_name = "t\"bl";
+  const auto qualified_table_name =
+      PqEscapeIdentifier(schema_name) + "." + PqEscapeIdentifier(table_name);
+
+  ASSERT_OK(conn.ExecuteFormat("CREATE SCHEMA $0", PqEscapeIdentifier(schema_name)));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (i INT)", qualified_table_name));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 SELECT generate_series(1, 10)",
+                               qualified_table_name));
+
+  ASSERT_OK(WaitForTableReltuples(conn, table_name, 10));
+}
+
 TEST_F(PgAutoAnalyzeTest, MutationCountHelperResetAndSaturatingSubtract) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 100000;
   auto conn = ASSERT_RESULT(Connect());
@@ -1460,7 +1479,8 @@ TEST_F(PgAutoAnalyzeTest, AutoAnalyzeForMappedRelations) {
 }
 
 // Test the default cooldown scale factor.
-// This test is disabled in ASAN/TSAN builds because the timing becomes difficult to predict.
+// The timing checks are skipped in ASAN/TSAN builds because the timing becomes difficult to
+// predict.
 TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
   auto conn = ASSERT_RESULT(Connect());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 1;
@@ -1482,7 +1502,25 @@ TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
         "test_tbl_" + std::to_string(static_cast<int>(scale_factor * 10));
     const std::string table_creation_stmt =
         "CREATE TABLE $0 AS SELECT s AS h1, s AS v1 FROM generate_series(1, 1000) AS s";
-    ASSERT_OK(conn.ExecuteFormat(table_creation_stmt, table_name));
+    // In legacy DDL mode (non-NDEBUG builds), an auto-ANALYZE that commits a catalog version bump
+    // while this DDL runs makes it fail with a read restart that the query layer never retries
+    // for DDLs (see https://github.com/yugabyte/yugabyte-db/issues/28391).
+    Status last_retryable_error;
+    auto create_status = WaitFor([&]() -> Result<bool> {
+      auto s = conn.ExecuteFormat(table_creation_stmt, table_name);
+      if (s.ok()) {
+        return true;
+      }
+      if (!IsRetryable(s)) {
+        return s;
+      }
+      LOG(WARNING) << "Retrying CREATE TABLE AS: " << s;
+      last_retryable_error = std::move(s);
+      return false;
+    }, 30s, "Create table");
+    ASSERT_TRUE(create_status.ok())
+        << create_status.ToString() << "; last retryable error: "
+        << last_retryable_error.ToString();
     auto start_time = std::chrono::system_clock::now();
 
     while (std::chrono::system_clock::now() - start_time < test_duration) {
@@ -1607,11 +1645,14 @@ TEST_F(PgAutoAnalyzeTest, AutoAnalyzeObservability) {
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0.$1 SELECT generate_series(1, $2)",
                                schema_name, table_name, num_rows));
   ASSERT_OK(WaitForTableReltuples(conn, table_name, 2 * num_rows));
+  // The service records analyze history only after ANALYZE has updated reltuples.
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    last_analyze_info = VERIFY_RESULT((conn.FetchRow<std::optional<std::string>>(
+        Format("SELECT last_analyze_info::TEXT FROM yb_stat_auto_analyze() "
+               "WHERE relid = '$0'", table_oid))));
+    return last_analyze_info.has_value();
+  }, 30s * kTimeMultiplier, "Wait for last_analyze_info"));
   // Parse Json and Verify
-  last_analyze_info =
-    ASSERT_RESULT((conn.FetchRow<std::optional<std::string>>(
-      Format("SELECT last_analyze_info::TEXT FROM yb_stat_auto_analyze() "
-             "WHERE relid = '$0'", table_oid))));
   common::Jsonb jsonb;
   ASSERT_OK(jsonb.FromString(*last_analyze_info));
   rapidjson::Document doc;
@@ -2030,12 +2071,17 @@ TEST_F(PgConcurrentDDLAnalyzeTest, ConcurrentDDLWithinTxnAnalyze) {
 class PgConcurrentCreateIndexTest : public PgConcurrentDDLAnalyzeTest {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    // The master leader rejects WaitForYsqlBackendsCatalogVersion until the lease TTL has passed
+    // since it became leader, which can be after CREATE INDEX starts waiting. Make the wait timeout
+    // cover that window plus the time needed for the wait itself.
+    constexpr int kLeaseTtlMs = 10000;
     options->extra_tserver_flags.emplace_back(
             Format("--ysql_yb_wait_for_backends_catalog_version_timeout=$0",
-                   5000 * kTimeMultiplier));
+                   kLeaseTtlMs + 5000 * kTimeMultiplier));
     options->extra_tserver_flags.emplace_back(
             "--wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms=1000");
-    options->extra_master_flags.emplace_back("--master_ysql_operation_lease_ttl_ms=10000");
+    options->extra_master_flags.emplace_back(
+            Format("--master_ysql_operation_lease_ttl_ms=$0", kLeaseTtlMs));
     PgConcurrentDDLAnalyzeTest::UpdateMiniClusterOptions(options);
   }
 };
@@ -2044,8 +2090,10 @@ TEST_F(PgConcurrentCreateIndexTest, ConcurrentCreateIndex) {
     auto* ts1 = cluster_->tserver_daemons()[0];
     auto* ts2 = cluster_->tserver_daemons()[1];
     // Set the read buffer memory limit so that we can successfully establish a connection, but
-    // fail ANALYZEing a table with large primary keys.
-    ts2->AddExtraFlag("read_buffer_memory_limit", "4000000");
+    // fail ANALYZEing a table with large primary keys. The value must sit between the largest
+    // single message needed to open a connection (the relcache preload, ~4.5MB) and the ~7.2MB
+    // ANALYZE payload below; a connection cannot be established at all if it is under the former.
+    ts2->AddExtraFlag("read_buffer_memory_limit", "5000000");
     // Shutdown() is needed before calling Restart().
     ts2->Shutdown();
     ASSERT_OK(ts2->Restart());
@@ -2120,9 +2168,20 @@ TEST_F(PgConcurrentDDLAnalyzeTest, ConcurrentDDLAnalyzeMultiTable) {
     }
   });
 
+  // A concurrent ANALYZE catalog version bump can legitimately cause a read restart on the DDL's
+  // catalog version read; retry only that error since query layer retries are disabled.
+  auto execute_ddl = [&conn2](const std::string& ddl) -> Status {
+    for (int attempt = 1;; ++attempt) {
+      auto s = conn2.Execute(ddl);
+      if (s.ok() || attempt >= 10 ||
+          s.message().ToBuffer().find("Restart read required") == std::string::npos) {
+        return s;
+      }
+    }
+  };
   for (int i = 1; i <= 20; i++) {
-    ASSERT_OK(conn2.Execute("ALTER TABLE test3 ADD COLUMN v1 INT"));
-    ASSERT_OK(conn2.Execute("ALTER TABLE test3 DROP COLUMN v1"));
+    ASSERT_OK(execute_ddl("ALTER TABLE test3 ADD COLUMN v1 INT"));
+    ASSERT_OK(execute_ddl("ALTER TABLE test3 DROP COLUMN v1"));
   }
 
   thread_holder.Stop();
@@ -2134,9 +2193,11 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
  protected:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     options->extra_tserver_flags.push_back("--ysql_enable_auto_analyze=false");
-    // Set the read buffer memory limit low (around 4MB), but still high enough
-    // to successfully establish a connection.
-    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=4000000");
+    // Set the read buffer memory limit low, but still high enough to successfully establish a
+    // connection. The value must sit between the largest single message needed to open a
+    // connection (the relcache preload, ~4.5MB) and the ~7.2MB ANALYZE payload each test below
+    // generates; a connection cannot be established at all if it is under the former.
+    options->extra_tserver_flags.push_back("--read_buffer_memory_limit=5000000");
   }
 };
 

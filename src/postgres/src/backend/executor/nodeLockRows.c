@@ -3,7 +3,7 @@
  * nodeLockRows.c
  *	  Routines to handle FOR UPDATE/FOR SHARE row locking
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -175,7 +175,6 @@ lnext:
 				/* this child is inactive right now */
 				erm->ermActive = false;
 				ItemPointerSetInvalid(&(erm->curCtid));
-				ExecClearTuple(markSlot);
 				continue;
 			}
 		}
@@ -334,7 +333,7 @@ lnext:
 				if (IsolationUsesXactSnapshot())
 					ereport(ERROR,
 							(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-							 errmsg("could not serialize access due to concurrent update")));
+							 errmsg("could not serialize access due to concurrent delete")));
 				/* tuple was deleted so don't return it */
 				goto lnext;
 
@@ -394,7 +393,9 @@ ExecLockRows(PlanState *pstate)
 	if (!yb_mode || !lrstate->yb_info.buffered_slots_capacity)
 		return ExecLockRowsImpl(pstate, yb_mode, NULL);
 	YbLockRowsStateInfo *yb_info = &lrstate->yb_info;
-	for (Tuplestorestate *buffered = yb_info->buffered_slots; buffered; )
+	Tuplestorestate *buffered = yb_info->buffered_slots;
+	Assert(buffered);
+	do
 	{
 		TupleTableSlot *result = NULL;
 		for (;!tuplestore_ateof(buffered);)
@@ -409,9 +410,9 @@ ExecLockRows(PlanState *pstate)
 			}
 		}
 
+		tuplestore_clear(buffered);
 		if (yb_info->end_reached)
 			break;
-		tuplestore_clear(buffered);
 		yb_info->buffered_slot_index = 0;
 		uint64_t max_read_ahead =
 			likely(lrstate->ps.state->yb_read_ahead_allowed) ? yb_info->buffered_slots_capacity : 1;
@@ -425,7 +426,8 @@ ExecLockRows(PlanState *pstate)
 			if (remain < max_read_ahead)
 				max_read_ahead = remain;
 		}
-		Instrumentation *instr = pstate->instrument;
+		NodeInstrumentation *instr = pstate->instrument;
+
 		if (instr && instr->yb_instr.max_read_ahead < max_read_ahead)
 			instr->yb_instr.max_read_ahead = max_read_ahead;
 		for (int i = 0; i < max_read_ahead; ++i)
@@ -440,10 +442,7 @@ ExecLockRows(PlanState *pstate)
 			tuplestore_puttupleslot(buffered, slot);
 			yb_info->check_handles[i] = handle;
 		}
-		if (!tuplestore_tuple_count(buffered))
-			break;
-	}
-	YbReleaseBufferedTuplestore(lrstate);
+	} while (tuplestore_tuple_count(buffered));
 	return NULL;
 }
 
@@ -521,11 +520,20 @@ ExecInitLockRows(LockRows *node, EState *estate, int eflags)
 	foreach(lc, node->rowMarks)
 	{
 		PlanRowMark *rc = lfirst_node(PlanRowMark, lc);
+		RangeTblEntry *rte = exec_rt_fetch(rc->rti, estate);
 		ExecRowMark *erm;
 		ExecAuxRowMark *aerm;
 
 		/* ignore "parent" rowmarks; they are irrelevant at runtime */
 		if (rc->isParent)
+			continue;
+
+		/*
+		 * Also ignore rowmarks belonging to child tables that have been
+		 * pruned in ExecDoInitialPruning().
+		 */
+		if (rte->rtekind == RTE_RELATION &&
+			!bms_is_member(rc->rti, estate->es_unpruned_relids))
 			continue;
 
 		/* find ExecRowMark and build ExecAuxRowMark */
@@ -565,7 +573,7 @@ ExecInitLockRows(LockRows *node, EState *estate, int eflags)
 
 	/* Now we have the info needed to set up EPQ state */
 	EvalPlanQualInit(&lrstate->lr_epqstate, estate,
-					 outerPlan, epq_arowmarks, node->epqParam);
+					 outerPlan, epq_arowmarks, node->epqParam, NIL);
 
 	YbLockRowsStateInfo *yb_info = &lrstate->yb_info;
 	*yb_info = (YbLockRowsStateInfo) {};
@@ -626,6 +634,8 @@ ExecEndLockRows(LockRowsState *node)
 void
 ExecReScanLockRows(LockRowsState *node)
 {
+	PlanState  *outerPlan = outerPlanState(node);
+
 	YbLockRowsStateInfo *yb_info = &node->yb_info;
 	if (yb_info->buffered_slots)
 	{
@@ -639,8 +649,8 @@ ExecReScanLockRows(LockRowsState *node)
 	 * if chgParam of subnode is not null then plan will be re-scanned by
 	 * first ExecProcNode.
 	 */
-	if (node->ps.lefttree->chgParam == NULL)
-		ExecReScan(node->ps.lefttree);
+	if (outerPlan->chgParam == NULL)
+		ExecReScan(outerPlan);
 }
 
 /* ----------------------------------------------------------------

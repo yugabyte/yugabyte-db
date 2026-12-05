@@ -112,10 +112,13 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -156,6 +159,8 @@ public class NodeAgentClient {
   public static final String NODE_AGENT_SERVICE_CONFIG_FILE = "node_agent/service_config.json";
   public static final int FILE_UPLOAD_CHUNK_SIZE_BYTES = 4096;
   public static final int MAX_TRANSIENT_FAILURES = 2;
+  // Passed as env to the python process so that the JWT is not visible in the process cmdline.
+  public static final String NODE_AGENT_AUTH_TOKEN_ENV = "node_agent_auth_token";
   // Cap captured node-agent output included in task failures shown in the UI.
   private static final int MAX_ERROR_OUTPUT_CHARS = 4000;
   // Node-agent can stream a single chunk up to ~1MB; cap each stored line.
@@ -316,13 +321,12 @@ public class NodeAgentClient {
         try {
           String certPath = config.getCertPath().toString();
           log.trace("Using cert path {} for node agent {}", certPath, config.nodeAgent);
-          SslContext sslcontext =
-              GrpcSslContexts.forClient()
-                  .trustManager(CertificateHelper.getCertsFromFile(certPath))
-                  .build();
-          channelBuilder = channelBuilder.sslContext(sslcontext);
+          Collection<X509Certificate> caCerts = CertificateHelper.getCertsFromFile(certPath);
+          SslContext sslContext =
+              GrpcSslContexts.forClient().trustManager(new NodeAgentTrustManager(caCerts)).build();
+          channelBuilder = channelBuilder.sslContext(sslContext);
           channelBuilder.intercept(interceptor);
-        } catch (SSLException e) {
+        } catch (GeneralSecurityException | SSLException e) {
           String errMsg =
               String.format(
                   "SSL context creation for gRPC client failed for node agent %s", nodeAgent);
@@ -714,7 +718,6 @@ public class NodeAgentClient {
     return Jwts.builder()
         .setIssuer("https://www.yugabyte.com")
         .setSubject("Platform")
-        .claim("ses", UUID.randomUUID())
         .setExpiration(Date.from(Instant.now().plusSeconds(tokenLifetime.getSeconds())))
         .signWith(privateKey, SignatureAlgorithm.RS512)
         .compact();
@@ -729,7 +732,7 @@ public class NodeAgentClient {
   }
 
   public void addNodeAgentClientParams(
-      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> redactedVals) {
+      NodeAgent nodeAgent, List<String> cmdParams, Map<String, String> envVars) {
     Duration tokenLifetime = confGetter.getGlobalConf(GlobalConfKeys.nodeAgentTokenLifetime);
     String token = getNodeAgentJWT(nodeAgent, tokenLifetime);
     cmdParams.add("--node_agent_ip");
@@ -740,9 +743,7 @@ public class NodeAgentClient {
     cmdParams.add(nodeAgent.getCaCertFilePath().toString());
     cmdParams.add("--node_agent_home");
     cmdParams.add(nodeAgent.getHome());
-    cmdParams.add("--node_agent_auth_token");
-    cmdParams.add(token);
-    redactedVals.put(token, "REDACTED");
+    envVars.put(NODE_AGENT_AUTH_TOKEN_ENV, token);
   }
 
   /**
@@ -944,6 +945,13 @@ public class NodeAgentClient {
         nodeAgent.updateServerInfo(response.getServerInfo());
         return response;
       } catch (StatusRuntimeException e) {
+        if (e.getStatus().getCode() == Code.CANCELLED
+            && (Thread.currentThread().isInterrupted()
+                || e.getCause() instanceof InterruptedException)) {
+          log.warn("Ping to node agent {} interrupted", nodeAgent);
+          Thread.currentThread().interrupt();
+          throw e;
+        }
         nodeAgent.updateLastError(new YBAError(YBAError.Code.CONNECTION_ERROR, e.getMessage()));
         if (e.getStatus().getCode() != Code.UNAVAILABLE
             && e.getStatus().getCode() != Code.DEADLINE_EXCEEDED) {
@@ -1078,6 +1086,9 @@ public class NodeAgentClient {
    * re-open-quote).
    */
   private static String shellQuote(String s) {
+    if (s == null) {
+      return "''";
+    }
     return "'" + s.replace("'", "'\\''") + "'";
   }
 

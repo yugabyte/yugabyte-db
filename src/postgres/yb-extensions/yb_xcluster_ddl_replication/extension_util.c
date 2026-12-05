@@ -28,8 +28,10 @@
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "extension_util.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "parser/parse_relation.h"
+#include "pg_yb_utils.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -71,7 +73,7 @@ XClusterExtensionOwner(void)
 	ScanKeyData entry[1];
 
 	ScanKeyInit(&entry[0], Anum_pg_extension_extname, BTEqualStrategyNumber,
-				F_NAMEEQ, CStringGetDatum(EXTENSION_NAME));
+				F_NAMEEQ, CStringGetDatum(YB_XCLUSTER_DDL_REPLICATION_NAME));
 
 	SysScanDesc scanDescriptor = systable_beginscan(extensionRelation,
 													ExtensionNameIndexId, true,
@@ -83,7 +85,8 @@ XClusterExtensionOwner(void)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("%s extension is not loaded", EXTENSION_NAME)));
+				 errmsg("%s extension is not loaded",
+						YB_XCLUSTER_DDL_REPLICATION_NAME)));
 	}
 
 	Form_pg_extension extensionForm = (Form_pg_extension) GETSTRUCT(extensionTuple);
@@ -220,7 +223,6 @@ IsTemporaryHelper(char *thing_kind, Oid thing_oid, char *thing_table,
 	 * to find that relation's temporary-ness.
 	 */
 
-	SPI_push();
 	initStringInfo(&query);
 	appendStringInfo(&query,
 					 "SELECT (c.relpersistence = 't') "
@@ -246,7 +248,6 @@ IsTemporaryHelper(char *thing_kind, Oid thing_oid, char *thing_table,
 		elog(ERROR, "relpersistence check returned null for %s %u", thing_kind,
 			 thing_oid);
 
-	SPI_pop();
 	return DatumGetBool(is_temp_datum);
 }
 
@@ -268,6 +269,39 @@ IsTemporaryRule(Oid rule_oid)
 	return IsTemporaryHelper("rule", rule_oid, "pg_rewrite", "ev_class");
 }
 
+/*
+ * Not query_uses_temp_object(): the query has been planned by now, which
+ * clears joinaliasvars but not joinmergedcols, and that walker reads both.
+ * A view expanded by the rewriter is an RTE_SUBQUERY that keeps its relid.
+ */
+static bool
+QueryUsesTempRelationWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+	{
+		Query	   *query = (Query *) node;
+		ListCell   *lc;
+
+		foreach(lc, query->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+			if ((rte->rtekind == RTE_RELATION ||
+				 (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid))) &&
+				get_rel_persistence(rte->relid) == RELPERSISTENCE_TEMP)
+				return true;
+		}
+
+		return query_tree_walker(query, QueryUsesTempRelationWalker, context,
+								 QTW_IGNORE_JOINALIASES);
+	}
+
+	return expression_tree_walker(node, QueryUsesTempRelationWalker, context);
+}
+
 bool
 CreateTableAsUsesTempRelation(CollectedCommand *cmd)
 {
@@ -278,7 +312,7 @@ CreateTableAsUsesTempRelation(CollectedCommand *cmd)
 	Node	   *query = castNode(CreateTableAsStmt, cmd->parsetree)->query;
 
 	return query != NULL && IsA(query, Query) &&
-		isQueryUsingTempRelation((Query *) query);
+		QueryUsesTempRelationWalker(query, NULL);
 }
 
 Oid
@@ -398,7 +432,7 @@ ShouldReplicateAnalyzedRelation(Oid relid)
 	 * The extension's own tables are replicated as ordinary data; there is no
 	 * point in refreshing statistics for them on the target.
 	 */
-	if (strcmp(nspname, EXTENSION_NAME) == 0)
+	if (strcmp(nspname, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0)
 		return false;
 
 	return true;

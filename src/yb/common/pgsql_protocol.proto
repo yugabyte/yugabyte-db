@@ -356,6 +356,24 @@ message PgsqlWriteRequestPB {
 
   // ON CONFLICT resolution for a PGSQL_INSERT.
   optional PgsqlOnConflictAction on_conflict_action = 33 [default = PGSQL_ON_CONFLICT_NONE];
+
+  // Set when the transaction runs with global object locking: its DDLs take global object locks.
+  // The transaction itself may hold only local locks, as a DML-only transaction does.
+  optional bool using_table_locks_globally = 34 [default = false];
+
+  // Conflict detection and resolution (CDR) for logical replication: what DocDB should do when the
+  // read-before-write finds the row was last written by an origin other than the one this apply is
+  // replaying. Whether a conflict exists is DocDB's concern; what it means and what to do about it
+  // stays in YSQL.
+  enum CdrCheck {
+    // Do not compare. No conflict facts are reported.
+    CDR_CHECK_NONE = 0;
+    // Compare, apply the write regardless, and report what was found on the response.
+    CDR_CHECK_REPORT = 1;
+    // Compare and, on a conflict, do not write - fail the operation with PGSQL_STATUS_CDR_REFUSED.
+    CDR_CHECK_REFUSE = 2;
+  }
+  optional CdrCheck cdr_check = 35 [default = CDR_CHECK_NONE];
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -413,6 +431,12 @@ message PgsqlPagingStatePB {
   // To hint PgGate about upcoming tablet switch
   // may be expected in cross tablet scan, or may indicate tablet split
   optional bytes next_tablet_bound = 9;
+
+  // Requests to fetch a batch of keys return the number of keys processed so far to quickly
+  // position in the batch to read the next page.
+  optional uint64 batch_keys_processed = 10;
+
+  repeated uint64 batch_keys_missing = 11;
 }
 
 // Given: master --chunk--> tserver --batch--> postgres --page--> tserver
@@ -658,6 +682,17 @@ message PgsqlReadRequestPB {
   // master bounds how many it serves at a time. NONE is never bounded, which keeps an older
   // client working against a newer master.
   optional YsqlCatalogPrefetchKindPB catalog_prefetch_kind = 48;
+
+  // Whether the prefetcher that issued this has already had a request served in this session. A
+  // connection start is several separately keyed requests -- the large relcache preload, then a
+  // few small tables -- and only the first of them is work the master has not already committed
+  // to. Paging state alone cannot say this: the opening request of each of those carries none,
+  // so without this the master would hold every one of them to the limit meant for prefetches it
+  // has not started, and could shed a connection that had already paid for the large read.
+  optional bool catalog_prefetch_continuation = 49;
+
+  // See PgsqlWriteRequestPB::using_table_locks_globally.
+  optional bool using_table_locks_globally = 50 [default = false];
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -709,6 +744,7 @@ message PgsqlResponsePB {
     PGSQL_STATUS_USAGE_ERROR = 3;
     PGSQL_STATUS_RESTART_REQUIRED_ERROR = 4;
     PGSQL_STATUS_DUPLICATE_KEY_ERROR = 5;
+    PGSQL_STATUS_CDR_REFUSED = 6;
   }
 
   enum PgsqlOnConflictOutcome {
@@ -802,6 +838,35 @@ message PgsqlResponsePB {
 
   // Metrics changes as a result of processing the request.
   optional PgsqlRequestMetricsPB metrics = 17;
+
+  // What the read-before-write found at the key this operation targeted. Only set for a
+  // replication apply.
+  optional PgsqlConflictFactsPB conflict_facts = 23 [(rpc.lightweight_field).pointer = true];
+}
+
+// What DocDB saw at the key a write targeted, for conflict detection and resolution in logical
+// replication.
+message PgsqlConflictFactsPB {
+  enum RowState {
+    ROW_STATE_UNKNOWN = 0;
+    ROW_STATE_PRESENT = 1;
+    ROW_STATE_MISSING = 2;
+  }
+
+  optional RowState row_state = 1;
+
+  // Replication origin of its last writer. Unset means that writer was local.
+  optional uint32 existing_origin = 2;
+
+  // Source commit time of that writer. Unset for a local write.
+  optional uint64 existing_source_write_ht = 3;
+
+  // DocDB write time of the row version.
+  optional uint64 existing_write_ht = 4;
+
+  // ybctid of the base table row that owns the conflicting index entry. Set only for an index
+  // tablet, in place of the three fields above.
+  optional bytes existing_index_base_ybctid = 5;
 }
 
 message PgsqlAdvisoryLockPB {

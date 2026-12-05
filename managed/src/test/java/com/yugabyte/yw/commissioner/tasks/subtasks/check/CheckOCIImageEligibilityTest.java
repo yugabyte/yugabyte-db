@@ -56,6 +56,8 @@ public class CheckOCIImageEligibilityTest extends FakeDBApplication {
     when(baseTaskDependencies.getConfGetter())
         .thenReturn(app.injector().instanceOf(RuntimeConfGetter.class));
     imageBundleUtil = mock(ImageBundleUtil.class);
+    when(imageBundleUtil.lookUpAndStoreImageMarketplaceBased(any(), any(), any()))
+        .thenCallRealMethod();
     task = spy(new CheckOCIImageEligibility(baseTaskDependencies, imageBundleUtil));
   }
 
@@ -77,6 +79,7 @@ public class CheckOCIImageEligibilityTest extends FakeDBApplication {
     assertTrue(
         e.getMessage(),
         e.getMessage().contains(imageId(marketplaceBased) + " in region " + REGION));
+    assertTrue(e.getMessage(), e.getMessage().contains("editing the universe"));
     assertTrue(e.getMessage(), e.getMessage().contains(ALLOW_MARKETPLACE_BASED_KEY));
   }
 

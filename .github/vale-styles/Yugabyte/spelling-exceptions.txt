@@ -687,6 +687,7 @@ starrers
 storable
 storages
 strace
+Streamable
 strikethrough
 strikethroughs
 stunnel
@@ -782,6 +783,7 @@ Truststore
 truthy
 TServer
 TServers
+Tsuga
 Twilio
 Twitter
 TypeScript

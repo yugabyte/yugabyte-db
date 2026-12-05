@@ -27,6 +27,8 @@
 #include "yb/client/transaction.h"
 #include "yb/client/yb_op.h"
 
+#include "yb/common/cdr_metadata.h"
+#include "yb/common/pgsql_utils.h"
 #include "yb/common/row_mark.h"
 #include "yb/common/schema.h"
 #include "yb/common/txn_error_injection.h"
@@ -123,6 +125,9 @@ void SetupKeyValueBatch(const tserver::WriteRequestMsg& client_request, LWWriteP
   if (client_request.has_xrepl_origin_id()) {
     out_request->set_xrepl_origin_id(client_request.xrepl_origin_id());
   }
+  if (client_request.has_xrepl_source_write_ht()) {
+    out_request->set_xrepl_source_write_ht(client_request.xrepl_source_write_ht());
+  }
   out_request->set_batch_idx(client_request.batch_idx());
   // Lift the ops' write fence into the replicated message, which is all RaftConsensus sees. The
   // earliest fence wins; the ops share a hybrid time, so they cannot be fenced apart.
@@ -146,6 +151,9 @@ void SetupKeyValueBatch(const tserver::WriteRequestMsg& client_request, LWWriteP
   }
   if (client_request.has_xcluster_target_applied()) {
     out_request->set_xcluster_target_applied(client_request.xcluster_target_applied());
+  }
+  if (client_request.has_origination_info()) {
+    *out_request->mutable_origination_info() = client_request.origination_info();
   }
 }
 
@@ -342,6 +350,8 @@ void WriteQuery::DoStartSynchronization(const Status& status) {
 
         Status status;
         if (opid.ok()) {
+          // Intents are applied, so we can release these locks now.
+          query->Release();
           query->context_->RegisterAsyncWrite(*opid);
           opid->ToPB(query->response_->mutable_async_write_op_id());
         } else {
@@ -657,6 +667,19 @@ Result<bool> WriteQuery::PgsqlPrepareExecute() {
       continue;
     }
     const TableInfoPtr table_info = VERIFY_RESULT(metadata.GetTableInfo(req.table_id()));
+    // The client routes packed rows by their keys, guard against a row outside this tablet.
+    // InternalError is not retried, unlike IllegalState.
+    const auto& packed_rows = req.packed_rows();
+    if (!packed_rows.empty()) {
+      const auto& encoded_bounds = tablet->encoded_partition_bounds();
+      const docdb::KeyBounds bounds(
+          encoded_bounds.start_key.AsSlice(), encoded_bounds.end_key.AsSlice());
+      for (const auto& [ybctid, value] : PackedRows(packed_rows)) {
+        SCHECK(bounds.IsWithinBounds(ybctid), InternalError,
+               Format("Packed row $0 is outside of tablet $1 bounds $2",
+                      ybctid.ToDebugHexString(), tablet->tablet_id(), bounds));
+      }
+    }
     docdb::AddTableSchemaVersion(
         table_info->cotable_id, table_info->schema_version, request().mutable_write_batch());
     if (doc_ops_.empty()) {
@@ -941,8 +964,7 @@ Status WriteQuery::DoExecute() {
   }
 
   // The request_id field should be populated for all write requests, but any read requests which
-  // trigger a write_query will not have it populated. In this case, we use -1 as the request_id,
-  // and conflict_resolution passes the serial_no to the wait queue as the request_id.
+  // trigger a write_query will not have it populated. In this case, we use -1 as the request_id.
   DCHECK(request().has_request_id() || request().write_batch().write_pairs_size() == 0);
   auto request_id = request().has_request_id() ? request().request_id() : -1;
 
@@ -1141,11 +1163,21 @@ Status WriteQuery::DoCompleteExecute() {
       ? docdb::InitMarkerBehavior::kRequired
       : docdb::InitMarkerBehavior::kOptional;
   auto& write_batch = *request().mutable_write_batch();
+  // Only a replication apply carries a source write time. A request can carry an origin without one
+  // (CDCSDK reports it), and is then a local write.
+  std::optional<CdrMetadata> cdr_metadata;
+  if (request().xrepl_source_write_ht()) {
+    cdr_metadata = CdrMetadata{
+        .source_origin = request().xrepl_origin_id(),
+        .source_write_ht = HybridTime::FromPB(request().xrepl_source_write_ht()),
+    };
+  }
   for (;;) {
     RETURN_NOT_OK(docdb::AssembleDocWriteBatch(
         doc_ops_, read_operation_data, tablet->doc_db(), &tablet->GetSchemaPackingProvider(),
         scoped_read_operation_, &write_batch, init_marker_behavior,
-        tablet->monotonic_counter(), &read_restart_data_, tablet->metadata()->table_name()));
+        tablet->monotonic_counter(), &read_restart_data_, tablet->metadata()->table_name(),
+        cdr_metadata));
 
     if (!read_restart_data_.is_valid() &&
         ShouldInjectReadRestart(read_operation_data.read_time)) {
