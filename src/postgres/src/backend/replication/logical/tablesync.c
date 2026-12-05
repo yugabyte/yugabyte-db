@@ -124,9 +124,15 @@
 #include "utils/usercontext.h"
 #include "utils/wait_event.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 List	   *table_states_not_ready = NIL;
 
 static StringInfo copybuf = NULL;
+
+/* YB declarations */
+static void YbExitIfNoApplyWorker(void);
 
 /*
  * Wait until the relation sync state is set in the catalog to the expected
@@ -150,6 +156,8 @@ wait_for_table_state_change(Oid relid, char expected_state)
 
 		CHECK_FOR_INTERRUPTS();
 
+		if (IsYugaByteEnabled())
+			YbResetCatalogReadState();
 		InvalidateCatalogSnapshot();
 		state = GetSubscriptionRelState(MyLogicalRepWorker->subid,
 										relid, &statelsn);
@@ -216,6 +224,8 @@ wait_for_worker_state_change(char expected_state)
 		if (worker && worker->proc)
 			logicalrep_worker_wakeup_ptr(worker);
 		LWLockRelease(LogicalRepWorkerLock);
+		if (IsYugaByteEnabled() && !worker)
+			YbExitIfNoApplyWorker();
 		if (!worker)
 			break;
 
@@ -1269,6 +1279,9 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	bool		must_use_password;
 	bool		run_as_owner;
 
+	if (IsYugaByteEnabled())
+		YbExitIfNoApplyWorker();
+
 	/* Check the state of the table synchronization. */
 	StartTransactionCommand();
 	relstate = GetSubscriptionRelState(MyLogicalRepWorker->subid,
@@ -1343,6 +1356,20 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		 * seems like a better bet.
 		 */
 		ReplicationSlotDropAtPubNode(LogRepWorkerWalRcvConn, slotname, true);
+
+		/*
+		 * YB: In legacy DDL mode the origin write is durable immediately,
+		 * so a worker failing between origin creation and FINISHEDCOPY
+		 * leaves a stale origin and the retry fails with "already exists".
+		 * Drop it (missing_ok: no-op when it rolled back, as with
+		 * yb_ddl_transaction_block_enabled).
+		 */
+		if (IsYugaByteEnabled())
+		{
+			StartTransactionCommand();
+			replorigin_drop_by_name(originname, true, false);
+			CommitTransactionCommand();
+		}
 	}
 	else if (MyLogicalRepWorker->relstate == SUBREL_STATE_FINISHEDCOPY)
 	{
@@ -1691,6 +1718,9 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 	bool		replaces[Natts_pg_subscription];
 	Datum		values[Natts_pg_subscription];
 
+	/* YB declarations */
+	bool		yb_use_regular_txn_block = YBIsDdlTransactionBlockEnabled();
+
 	Assert(new_state == LOGICALREP_TWOPHASE_STATE_DISABLED ||
 		   new_state == LOGICALREP_TWOPHASE_STATE_PENDING ||
 		   new_state == LOGICALREP_TWOPHASE_STATE_ENABLED);
@@ -1713,8 +1743,58 @@ UpdateTwoPhaseState(Oid suboid, char new_state)
 
 	tup = heap_modify_tuple(tup, RelationGetDescr(rel),
 							values, nulls, replaces);
+
+	/* YB: run as a DDL so the pending->enabled move bumps the catalog version. */
+	if (IsYugaByteEnabled())
+	{
+		if (yb_use_regular_txn_block)
+			YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+		else
+			YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
+	}
+
 	CatalogTupleUpdate(rel, &tup->t_self, tup);
+
+	if (IsYugaByteEnabled())
+	{
+		if (yb_use_regular_txn_block)
+			YBMergeDdlTxnState();
+		else
+			YBDecrementDdlNestingLevel();
+	}
 
 	heap_freetuple(tup);
 	table_close(rel, RowExclusiveLock);
+}
+
+/*
+ * YB: Exit unless this node owns the subscription.  The apply worker stops its
+ * tablesync workers when it exits (yb_apply_worker_onexit in worker.c), so
+ * another node can take the subscription over once its lock is free; this
+ * catches a tablesync worker that was still starting then.
+ */
+static void
+YbExitIfNoApplyWorker(void)
+{
+	if (yb_logicalrep_owns_subscription(MyLogicalRepWorker->subid))
+		return;
+
+	ereport(LOG,
+			(errmsg("logical replication table synchronization worker for subscription %u, table %u will stop because this node no longer runs the subscription's apply worker",
+					MyLogicalRepWorker->subid, MyLogicalRepWorker->relid)));
+	proc_exit(0);
+}
+
+/*
+ * YB: Drop the pinned catalog read time and the read points so the next
+ * pg_subscription_rel read sees the latest committed state.  Legacy catalog
+ * mode pins the transaction read point and object locking mode the catalog
+ * one, so reset both.
+ */
+void
+YbResetCatalogReadState(void)
+{
+	YbInvalidateCatalogSnapshot();
+	YbResetTransactionReadPoint(true /* is_catalog_snapshot */ );
+	YbResetTransactionReadPoint(false /* is_catalog_snapshot */ );
 }

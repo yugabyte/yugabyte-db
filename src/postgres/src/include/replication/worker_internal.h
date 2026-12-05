@@ -108,6 +108,9 @@ typedef struct LogicalRepWorker
 	TimestampTz reply_time;
 
 	TimestampTz last_seqsync_start_time;
+
+	/* YB fields */
+	bool		yb_owns_subscription;	/* apply worker holds the sub's lock */
 } LogicalRepWorker;
 
 /*
@@ -399,5 +402,9 @@ get_logical_worker_type(void)
 	Assert(MyLogicalRepWorker->in_use);
 	return MyLogicalRepWorker->type;
 }
+
+/* YB declarations */
+extern bool yb_logicalrep_owns_subscription(Oid subid);
+extern void YbResetCatalogReadState(void);
 
 #endif							/* WORKER_INTERNAL_H */
