@@ -225,7 +225,7 @@ class DBImpl : public DB {
   // All the returned filenames start with "/"
   virtual Status GetLiveFiles(
       std::vector<std::string>&, uint64_t* manifest_file_size, bool flush_memtable,
-      FlushReason flush_reason) override;
+      FlushReason flush_reason, yb::storage::UserFrontierPtr* flushed_frontier = nullptr) override;
   virtual Status GetSortedWalFiles(VectorLogPtr* files) override;
 
   virtual Status GetUpdatesSince(

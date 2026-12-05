@@ -51,7 +51,10 @@
 
 #include "yb/rpc/rpc_context.h"
 
+#include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
+#include "yb/tablet/tablet_snapshots.h"
+#include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/tablet_peer_lookup.h"
 
@@ -129,6 +132,33 @@ DEFINE_test_flag(double, fault_crash_leader_while_handling_end_rbs_request, 0.0,
 DEFINE_test_flag(double, fault_fail_rbs_fetch_data_prob, 0.0,
     "Fraction of the time when the node would fail RemoteBootstrapService::FetchData() RPC call.");
 
+DEFINE_test_flag(bool, local_catalog_ignore_copy_session, false,
+    "Serve a local catalog copy session as a plain remote bootstrap session, as a master without "
+    "copy session support does.");
+
+DEFINE_test_flag(string, local_catalog_refuse_copy_sessions_uuid, "",
+    "The server with this permanent uuid refuses every local catalog copy session.");
+
+DEFINE_test_flag(string, local_catalog_delay_copy_begin_uuid, "",
+    "The server with this permanent uuid sleeps for TEST_local_catalog_copy_begin_delay_ms after "
+    "it registers a local catalog copy session and before it creates the session's checkpoint.");
+
+DEFINE_test_flag(int32, local_catalog_copy_begin_delay_ms, 0,
+    "See TEST_local_catalog_delay_copy_begin_uuid.");
+
+DECLARE_bool(local_catalog_serve_copy_sessions);
+
+METRIC_DEFINE_counter(server, local_catalog_copy_sessions_refused,
+    "Local catalog copy sessions refused", yb::MetricUnit::kRequests,
+    "Number of remote bootstrap sessions for local catalog copies that this server refused.");
+METRIC_DEFINE_counter(server, local_catalog_copy_sessions_refused_for_snapshot,
+    "Local catalog copy sessions refused for a snapshot", yb::MetricUnit::kRequests,
+    "Number of local catalog copy sessions refused because a snapshot creation waited for the "
+    "checkpoint lock.");
+METRIC_DEFINE_counter(server, local_catalog_copy_sessions_refused_for_restore,
+    "Local catalog copy sessions refused for a restore", yb::MetricUnit::kRequests,
+    "Number of local catalog copy sessions refused because a system catalog restore was pending.");
+
 METRIC_DEFINE_gauge_int32(server, num_remote_bootstrap_sessions_serving_data,
     "Number of active Remote Bootstrap Sessions transferring data", yb::MetricUnit::kUnits,
     "Number of Remote Bootstrap Sessions served by this node that are actively transferring data.");
@@ -157,12 +187,20 @@ RemoteBootstrapServiceImpl::RemoteBootstrapServiceImpl(
     TabletPeerLookupIf* tablet_peer_lookup,
     const scoped_refptr<MetricEntity>& metric_entity,
     CloudInfoPB cloud_info,
-    rpc::ProxyCache* proxy_cache)
+    rpc::ProxyCache* proxy_cache,
+    std::function<NodeInstancePB()> instance_provider)
     : RemoteBootstrapServiceIf(metric_entity),
       fs_manager_(CHECK_NOTNULL(fs_manager)),
       tablet_peer_lookup_(CHECK_NOTNULL(tablet_peer_lookup)),
       local_cloud_info_pb_(cloud_info),
       proxy_cache_(proxy_cache),
+      instance_provider_(std::move(instance_provider)),
+      copy_sessions_refused_(
+          METRIC_local_catalog_copy_sessions_refused.Instantiate(metric_entity)),
+      copy_sessions_refused_for_snapshot_(
+          METRIC_local_catalog_copy_sessions_refused_for_snapshot.Instantiate(metric_entity)),
+      copy_sessions_refused_for_restore_(
+          METRIC_local_catalog_copy_sessions_refused_for_restore.Instantiate(metric_entity)),
       shutdown_latch_(1) {
   CHECK_OK(Thread::Create("remote-bootstrap", "rb-session-exp",
                           &RemoteBootstrapServiceImpl::EndExpiredSessions, this,
@@ -214,14 +252,35 @@ void RemoteBootstrapServiceImpl::BeginRemoteBootstrapSession(
   RemoteBootstrapErrorPB::Code error_code;
   auto tablet_leader_conn_info =
       req->has_tablet_leader_conn_info() ? &req->tablet_leader_conn_info() : nullptr;
-  auto session_result =
-      CreateRemoteSession(req, tablet_leader_conn_info, context.requestor_string(), &error_code);
+  InitBootstrapSessionOptions init_options;
+  init_options.for_local_catalog_copy =
+      req->for_local_catalog_copy() && !FLAGS_TEST_local_catalog_ignore_copy_session;
+  auto session_result = CreateRemoteSession(
+      req, tablet_leader_conn_info, context.requestor_string(), &error_code,
+      init_options.for_local_catalog_copy);
 
   RPC_RETURN_NOT_OK(session_result, error_code, session_result.status().message().ToString());
   auto session = *session_result;
 
+  if (PREDICT_FALSE(!FLAGS_TEST_local_catalog_delay_copy_begin_uuid.empty()) &&
+      req->for_local_catalog_copy() &&
+      FLAGS_TEST_local_catalog_delay_copy_begin_uuid == fs_manager_->uuid()) {
+    SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_local_catalog_copy_begin_delay_ms));
+  }
+
+  init_options.deadline = context.GetClientDeadline();
+  auto init_status = session->InitBootstrapSession(init_options);
+  if (!init_status.ok() && init_options.for_local_catalog_copy) {
+    FailLocalCatalogCopySession(session);
+    RPC_RETURN_APP_ERROR(
+        session->copy_refusal() != LocalCatalogCopyRefusal::kNone
+            ? RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY
+            : RemoteBootstrapErrorPB::UNKNOWN_ERROR,
+        Format("Error initializing local catalog copy session for tablet $0", req->tablet_id()),
+        init_status);
+  }
   RPC_RETURN_NOT_OK(
-      session->InitBootstrapSession(), RemoteBootstrapErrorPB::UNKNOWN_ERROR,
+      init_status, RemoteBootstrapErrorPB::UNKNOWN_ERROR,
       Format("Error initializing remote bootstrap session for tablet $0", req->tablet_id()));
 
   resp->set_session_id(session->session_id());
@@ -243,6 +302,92 @@ void RemoteBootstrapServiceImpl::BeginRemoteBootstrapSession(
     resp->set_first_wal_segment_seqno(first_segment->header().sequence_number());
   }
 
+  if (const auto& checkpoint = session->local_catalog_checkpoint()) {
+    checkpoint->intents_op_id.ToPB(resp->mutable_checkpoint_intents_op_id());
+    checkpoint->regular_op_id.ToPB(resp->mutable_checkpoint_regular_op_id());
+    checkpoint->settle_op_id.ToPB(resp->mutable_settle_op_id());
+    for (const auto& id : checkpoint->open_transaction_ids) {
+      resp->add_open_transaction_ids(id.data(), id.size());
+    }
+    if (instance_provider_) {
+      *resp->mutable_source_instance() = instance_provider_();
+    }
+  }
+
+  context.RespondSuccess();
+}
+
+void RemoteBootstrapServiceImpl::FailLocalCatalogCopySession(
+    const scoped_refptr<RemoteBootstrapSession>& session) {
+  switch (session->copy_refusal()) {
+    case LocalCatalogCopyRefusal::kNone:
+      break;
+    case LocalCatalogCopyRefusal::kSnapshotWaiting:
+      copy_sessions_refused_for_snapshot_->Increment();
+      copy_sessions_refused_->Increment();
+      break;
+    case LocalCatalogCopyRefusal::kRestorePending:
+      copy_sessions_refused_for_restore_->Increment();
+      copy_sessions_refused_->Increment();
+      break;
+    case LocalCatalogCopyRefusal::kRefused:
+      copy_sessions_refused_->Increment();
+      break;
+  }
+  std::lock_guard l(sessions_mutex_);
+  auto it = sessions_.find(session->session_id());
+  // A retry from the same requestor may have pruned it already.
+  if (it != sessions_.end() && it->second.session == session) {
+    if (!session->Succeeded()) {
+      num_sessions_serving_data_->Decrement();
+      LOG_IF(DFATAL, nsessions_serving_data_.fetch_sub(1, std::memory_order_acq_rel) <= 0)
+          << "found nsessions_serving_data_ <= 0 when failing rbs session "
+          << session->session_id();
+    }
+    RemoveRemoteBootstrapSession(session->session_id());
+  }
+}
+
+void RemoteBootstrapServiceImpl::GetLocalCatalogTransactionState(
+    const GetLocalCatalogTransactionStateRequestPB* req,
+    GetLocalCatalogTransactionStateResponsePB* resp,
+    rpc::RpcContext context) {
+  if (!FLAGS_local_catalog_serve_copy_sessions || FLAGS_TEST_local_catalog_ignore_copy_session) {
+    RPC_RETURN_APP_ERROR(
+        RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY, "Local catalog copies are not served",
+        STATUS(IllegalState, "Local catalog copy sessions are not served"));
+  }
+  auto tablet_peer = tablet_peer_lookup_->GetServingTablet(req->tablet_id());
+  RPC_RETURN_NOT_OK(
+      tablet_peer, RemoteBootstrapErrorPB::TABLET_NOT_FOUND,
+      Format("Unable to find specified tablet: $0", req->tablet_id()));
+  auto tablet = (*tablet_peer)->shared_tablet_maybe_null();
+  if (!tablet || !tablet->transaction_participant() ||
+      !tablet->transaction_participant()->AllTransactionsLoaded()) {
+    RPC_RETURN_APP_ERROR(
+        RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY, "Tablet is not ready",
+        STATUS_FORMAT(IllegalState, "Tablet $0 is not ready", req->tablet_id()));
+  }
+  auto consensus = (*tablet_peer)->GetRaftConsensus();
+  RPC_RETURN_NOT_OK(
+      consensus, RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY,
+      Format("Tablet $0 has no Raft consensus", req->tablet_id()));
+  std::vector<TransactionId> ids;
+  ids.reserve(req->transaction_ids_size());
+  for (const auto& id_bytes : req->transaction_ids()) {
+    auto id = FullyDecodeTransactionId(id_bytes);
+    RPC_RETURN_NOT_OK(
+        id, RemoteBootstrapErrorPB::INVALID_REMOTE_BOOTSTRAP_REQUEST, "Invalid transaction id");
+    ids.push_back(*id);
+  }
+  // R is read after the open subset, as in a copy session.
+  for (const auto& id : tablet->transaction_participant()->GetTransactionsWithoutApplyOpId(&ids)) {
+    resp->add_open_transaction_ids(id.data(), id.size());
+  }
+  (*consensus)->GetLastAppliedOpId().ToPB(resp->mutable_settle_op_id());
+  if (instance_provider_) {
+    *resp->mutable_source_instance() = instance_provider_();
+  }
   context.RespondSuccess();
 }
 
@@ -358,6 +503,23 @@ void RemoteBootstrapServiceImpl::EndRemoteBootstrapSession(
         const EndRemoteBootstrapSessionRequestPB* req,
         EndRemoteBootstrapSessionResponsePB* resp,
         rpc::RpcContext context) {
+  if (req->has_requestor_uuid() && req->has_tablet_id()) {
+    size_t num_ended = 0;
+    {
+      std::lock_guard l(sessions_mutex_);
+      if (!sessions_.contains(req->session_id())) {
+        num_ended = PruneStaleRemoteBootstrapSessionsUnlocked(
+            req->tablet_id(), req->requestor_uuid(), /* new_session_id= */ std::string());
+      }
+    }
+    if (num_ended != 0) {
+      LOG(INFO) << "Ended " << num_ended << " remote bootstrap sessions on tablet "
+                << req->tablet_id() << " of peer " << req->requestor_uuid() << " at request of "
+                << context.requestor_string();
+      context.RespondSuccess();
+      return;
+    }
+  }
   {
     std::lock_guard l(sessions_mutex_);
     RemoteBootstrapErrorPB::Code app_error;
@@ -455,7 +617,8 @@ void RemoteBootstrapServiceImpl::Shutdown() {
 template <typename Request>
 Result<scoped_refptr<RemoteBootstrapSession>> RemoteBootstrapServiceImpl::CreateRemoteSession(
     const Request* req, const ServerRegistrationPB* tablet_leader_conn_info,
-    const std::string& requestor_string, RemoteBootstrapErrorPB::Code* error_code) {
+    const std::string& requestor_string, RemoteBootstrapErrorPB::Code* error_code,
+    bool for_local_catalog_copy) {
   const string& requestor_uuid = req->requestor_uuid();
   const TabletId& tablet_id = req->tablet_id();
 
@@ -491,6 +654,31 @@ Result<scoped_refptr<RemoteBootstrapSession>> RemoteBootstrapServiceImpl::Create
     return STATUS_FORMAT(
         NotFound, "Can't get tablet $0 Raft consensus: $1", tablet_id, raft_consensus.status());
   }
+  // The readiness check below waits for a sys catalog restore or a snapshot creation that is being
+  // applied, so a copy session is refused before it.
+  if (for_local_catalog_copy) {
+    if (PREDICT_FALSE(!FLAGS_TEST_local_catalog_refuse_copy_sessions_uuid.empty()) &&
+        FLAGS_TEST_local_catalog_refuse_copy_sessions_uuid == fs_manager_->uuid()) {
+      copy_sessions_refused_->Increment();
+      *error_code = RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY;
+      return STATUS(IllegalState, "Flag TEST_local_catalog_refuse_copy_sessions_uuid set");
+    }
+    auto tablet = tablet_peer->shared_tablet_maybe_null();
+    if (tablet && tablet->snapshots().SnapshotCreationWaiting()) {
+      copy_sessions_refused_for_snapshot_->Increment();
+      copy_sessions_refused_->Increment();
+      *error_code = RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY;
+      return STATUS_FORMAT(
+          IllegalState, "A snapshot creation is waiting on tablet $0", tablet_id);
+    }
+    if (tablet && tablet->snapshots().RestoreSysCatalogPending()) {
+      copy_sessions_refused_for_restore_->Increment();
+      copy_sessions_refused_->Increment();
+      *error_code = RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY;
+      return STATUS_FORMAT(
+          IllegalState, "A system catalog restore is pending on tablet $0", tablet_id);
+    }
+  }
   s = raft_consensus.get()->CheckReadyAsRbsSource();
   if (!s.ok()) {
     *error_code = RemoteBootstrapErrorPB::NOT_READY_AS_RBS_SOURCE;
@@ -503,7 +691,9 @@ Result<scoped_refptr<RemoteBootstrapSession>> RemoteBootstrapServiceImpl::Create
     if (closing_) {
       // Report the session as gone so the destination treats this as terminal and aborts its
       // bootstrap, instead of retrying against a source that is shutting down. See issue #32211.
-      *error_code = RemoteBootstrapErrorPB::NO_SESSION;
+      // A copy has no bootstrap to abort and tries another master.
+      *error_code = for_local_catalog_copy ? RemoteBootstrapErrorPB::LOCAL_CATALOG_COPY_RETRY
+                                           : RemoteBootstrapErrorPB::NO_SESSION;
       return STATUS(ShutdownInProgress, "Remote bootstrap service is shutting down");
     }
     // Evict any prior session for the same (requestor, tablet) that the destination did not
@@ -854,7 +1044,7 @@ void RemoteBootstrapServiceImpl::PruneStaleRemoteLogAnchorsForNewSessionUnlocked
   }
 }
 
-void RemoteBootstrapServiceImpl::PruneStaleRemoteBootstrapSessionsUnlocked(
+size_t RemoteBootstrapServiceImpl::PruneStaleRemoteBootstrapSessionsUnlocked(
     const std::string& tablet_id, const std::string& requestor_uuid,
     const std::string& new_session_id) {
   std::vector<std::string> stale_session_ids;
@@ -893,6 +1083,7 @@ void RemoteBootstrapServiceImpl::PruneStaleRemoteBootstrapSessionsUnlocked(
     }
     sessions_.erase(it);
   }
+  return stale_session_ids.size();
 }
 
 void RemoteBootstrapServiceImpl::EndExpiredRemoteBootstrapSessions() {

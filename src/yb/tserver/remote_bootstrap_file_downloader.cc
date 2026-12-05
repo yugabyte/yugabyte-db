@@ -30,10 +30,12 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/crc.h"
+#include "yb/util/env.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/monotime.h"
 #include "yb/util/net/rate_limiter.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
@@ -129,18 +131,35 @@ Status RemoteBootstrapFileDownloader::DownloadFile(
     }
   }
 
-  if (env().FileExists(file_path)) {
-    LOG(INFO) << file_path << " already exists and will be replaced";
-    RETURN_NOT_OK(env().DeleteFile(file_path));
-  }
-  std::unique_ptr<WritableFile> file;
-  RETURN_NOT_OK(env().NewWritableFile(file_path, &file));
-
   data_id->set_file_name(file_pb.name());
-  RETURN_NOT_OK_PREPEND(
-      DownloadFile(*data_id, file.get(), chunk_download_cb, skip_compression),
-      Format("Unable to download $0 file $1",
-             DataIdPB::IdType_Name(data_id->type()), file_path));
+  if (download_env_) {
+    std::string temp_path;
+    std::unique_ptr<WritableFile> file;
+    RETURN_NOT_OK(download_env_->NewTempWritableFile(
+        WritableFileOptions(), file_path + ".tmp.XXXXXX", &temp_path, &file));
+    CancelableScopeExit delete_temp{[this, &temp_path] {
+      WARN_NOT_OK(download_env_->DeleteFile(temp_path), "Failed to delete temporary file");
+    }};
+    RETURN_NOT_OK_PREPEND(
+        DownloadFile(*data_id, file.get(), chunk_download_cb, skip_compression),
+        Format("Unable to download $0 file $1",
+               DataIdPB::IdType_Name(data_id->type()), file_path));
+    RETURN_NOT_OK(file->Close());
+    RETURN_NOT_OK(download_env_->RenameFile(temp_path, file_path));
+    delete_temp.Cancel();
+  } else {
+    if (env().FileExists(file_path)) {
+      LOG(INFO) << file_path << " already exists and will be replaced";
+      RETURN_NOT_OK(env().DeleteFile(file_path));
+    }
+    std::unique_ptr<WritableFile> file;
+    RETURN_NOT_OK(env().NewWritableFile(file_path, &file));
+
+    RETURN_NOT_OK_PREPEND(
+        DownloadFile(*data_id, file.get(), chunk_download_cb, skip_compression),
+        Format("Unable to download $0 file $1",
+               DataIdPB::IdType_Name(data_id->type()), file_path));
+  }
   VLOG_WITH_PREFIX(2) << "Downloaded file " << file_path;
 
   if (file_pb.inode() != 0) {

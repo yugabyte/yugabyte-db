@@ -117,6 +117,7 @@ class PgCronLeaderService;
 namespace tserver {
 
 class GetYSQLLeaseInfoResponsePB;
+class LocalCatalogCopy;
 class LocalCatalogServiceImpl;
 class PgClientServiceImpl;
 struct PgClientServiceHolder;
@@ -504,6 +505,8 @@ class TabletServer : public DbServerBase, public TabletServerIf {
     return nullptr;
   }
 
+  LocalCatalogCopy* TEST_GetLocalCatalogCopy() { return local_catalog_copy_.get(); }
+
   std::optional<uint64_t> GetCatalogVersionsFingerprint() const {
     return catalog_versions_fingerprint_.load(std::memory_order_acquire);
   }
@@ -731,6 +734,8 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   std::weak_ptr<RemoteBootstrapServiceImpl> remote_bootstrap_service_;
   std::weak_ptr<TabletServiceBackupImpl> backup_service_;
   std::weak_ptr<LocalCatalogServiceImpl> local_catalog_service_;
+  // The tserver's copy of the system catalog. Set only with enable_local_tserver_catalog.
+  std::unique_ptr<LocalCatalogCopy> local_catalog_copy_;
 
   // An instance to pg client service. This pointer is no longer valid after RpcAndWebServerBase
   // is shut down.

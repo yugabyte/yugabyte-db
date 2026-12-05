@@ -99,7 +99,7 @@ Status RemoteClientBase::EndRemoteSession() {
   EndRemoteBootstrapSessionRequestPB req;
   req.set_session_id(session_id());
   req.set_is_success(succeeded_);
-  req.set_keep_session(succeeded_);
+  req.set_keep_session(succeeded_ && keep_session_on_success_);
   EndRemoteBootstrapSessionResponsePB resp;
 
   LOG_WITH_PREFIX(INFO) << "Ending remote session " << session_id();

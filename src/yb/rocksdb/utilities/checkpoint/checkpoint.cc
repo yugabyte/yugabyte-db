@@ -58,7 +58,8 @@ namespace checkpoint {
 // (2) a copied manifest files and other files
 // The directory should not already exist and will be created by this API.
 // The directory will be an absolute path
-Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
+Status CreateCheckpoint(
+    DB* db, const std::string& checkpoint_dir, yb::storage::UserFrontierPtr* flushed_frontier) {
   SCOPED_WAIT_STATUS(RocksDB_CreateCheckpoint);
   if (!db->GetCheckpointEnv()->IsPlainText()) {
     return STATUS(InvalidArgument, "db's checkpoint env is not plaintext.");
@@ -81,7 +82,9 @@ Status CreateCheckpoint(DB* db, const std::string& checkpoint_dir) {
   s = db->DisableFileDeletions();
   if (s.ok()) {
     // this will return live_files prefixed with "/"
-    s = db->GetLiveFiles(live_files, &manifest_file_size, true, FlushReason::kCheckpointCreation);
+    s = db->GetLiveFiles(
+        live_files, &manifest_file_size, true, FlushReason::kCheckpointCreation,
+        flushed_frontier);
   }
   // if we have more than one column family, we need to also get WAL files
   if (s.ok()) {

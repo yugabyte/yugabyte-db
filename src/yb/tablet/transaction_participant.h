@@ -122,9 +122,13 @@ YB_STRONGLY_TYPED_BOOL(WaitForApply);
 // instance per tablet.
 class TransactionParticipant : public TransactionStatusManager {
  public:
+  // In private-copy mode the participant never contacts a transaction coordinator: it resolves
+  // no status, polls nothing and starts no pending apply. It only owns the intents DB, and
+  // records the transactions it loaded from it.
   TransactionParticipant(
       TransactionParticipantContext* context, TransactionIntentApplier* applier,
-      const scoped_refptr<MetricEntity>& entity, const std::shared_ptr<MemTracker>& parent);
+      const scoped_refptr<MetricEntity>& entity, const std::shared_ptr<MemTracker>& parent,
+      bool private_copy = false);
   virtual ~TransactionParticipant();
 
   void SetWaitQueue(std::unique_ptr<docdb::WaitQueue> wait_queue);
@@ -274,6 +278,20 @@ class TransactionParticipant : public TransactionStatusManager {
 
   // Whether the transactions in the intents DB were loaded after start.
   bool AllTransactionsLoaded() const;
+
+  // The transactions in the participant whose apply op id is empty. With ids set, only those
+  // among ids.
+  std::vector<TransactionId> GetTransactionsWithoutApplyOpId(
+      const std::vector<TransactionId>* ids = nullptr) const;
+
+  // Private-copy mode only: the transactions loaded from the intents DB, and whether the loader
+  // found a pending apply.
+  std::vector<TransactionId> LoadedTransactionIds() const;
+  bool LoadedPendingApply() const;
+
+  // Private-copy mode only: true once the loaded transactions and LoadedPendingApply are final,
+  // false before, and the load's error when it failed.
+  Result<bool> PrivateCopyLoadFinished() const;
 
   void SetMinReplayTxnFirstWriteTimeUpdateCallback(std::function<void(HybridTime)> callback);
 

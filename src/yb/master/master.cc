@@ -361,7 +361,7 @@ Status Master::RegisterServices() {
       FLAGS_master_remote_bootstrap_svc_queue_length,
       std::make_shared<tserver::RemoteBootstrapServiceImpl>(
           fs_manager_.get(), catalog_manager_.get(), metric_entity(), opts_.MakeCloudInfoPB(),
-          &this->proxy_cache())));
+          &this->proxy_cache(), [this] { return instance_pb(); })));
 
   RETURN_NOT_OK(RegisterService(
       FLAGS_master_svc_queue_length,

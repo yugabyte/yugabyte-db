@@ -117,6 +117,14 @@ DEFINE_RUNTIME_bool(enable_namespace_snapshot_workflow, true,
     "to the old snapshot creation workflow where client provides the set of tables to collect as "
     "part of snapshot");
 
+DEFINE_test_flag(bool, pause_sys_catalog_restore_before_shutdown_storages, false,
+    "Pause a fast PITR restore of the system catalog after it is marked pending, before it pauses "
+    "the tablet's operations.");
+
+DEFINE_test_flag(bool, pause_sys_catalog_restore_holding_checkpoint_lock, false,
+    "Pause a fast PITR restore of the system catalog after it paused the tablet's operations and "
+    "took the checkpoint lock.");
+
 DEFINE_test_flag(double, crash_during_sys_catalog_restoration, 0.0,
     "Probability of crash during the RESTORE_SYS_CATALOG phase.");
 
@@ -3294,6 +3302,12 @@ Status CatalogManager::RestoreSysCatalogSlowPitr(
 Status CatalogManager::RestoreSysCatalogFastPitr(
     SnapshotScheduleRestoration* restoration, tablet::Tablet* tablet) {
   VLOG_WITH_PREFIX_AND_FUNC(1) << restoration->restoration_id;
+  // Local catalog copy sessions are refused from here on, so the pause below waits for at most one
+  // copy checkpoint.
+  tablet->snapshots().RestoreSysCatalogPendingStarted();
+  auto restore_pending = ScopeExit([tablet] {
+    tablet->snapshots().RestoreSysCatalogPendingFinished();
+  });
   // As of 19 May 2023, rocksdb shutdown can only be issued either on a raft apply path
   // or via TabletPeer shutdown. Since this particular operation is in the raft apply path
   // we can be sure that there won't be any concurrent shutdowns issued since raft apply is
@@ -3312,10 +3326,12 @@ Status CatalogManager::RestoreSysCatalogFastPitr(
 
   if (state.IsYsqlRestoration()) {
     // Set Hybrid Time filter for pg catalog tables.
+    TEST_PAUSE_IF_FLAG_WITH_LOG_PREFIX(TEST_pause_sys_catalog_restore_before_shutdown_storages);
     tablet::TabletScopedRWOperationPauses op_pauses = tablet->StartShutdownStorages(
         tablet::DisableFlushOnShutdown::kFalse, tablet::AbortOps::kTrue);
 
     std::lock_guard<std::mutex> lock(tablet->create_checkpoint_lock_);
+    TEST_PAUSE_IF_FLAG_WITH_LOG_PREFIX(TEST_pause_sys_catalog_restore_holding_checkpoint_lock);
 
     tablet->CompleteShutdownStorages(op_pauses);
 

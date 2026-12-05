@@ -39,11 +39,16 @@
 #include <unordered_map>
 #include <vector>
 
+#include "yb/common/opid.h"
+#include "yb/common/transaction.h"
+
 #include "yb/consensus/log_anchor_registry.h"
 #include "yb/consensus/metadata.pb.h"
 
 #include "yb/gutil/macros.h"
 #include "yb/gutil/ref_counted.h"
+
+#include "yb/storage/storage_fwd.h"
 
 #include "yb/tablet/tablet_fwd.h"
 #include "yb/tserver/remote_bootstrap_anchor_client.h"
@@ -93,6 +98,26 @@ class RemoteBootstrapSource {
   virtual ~RemoteBootstrapSource() = default;
 };
 
+// Why a local catalog copy session was refused.
+YB_DEFINE_ENUM(LocalCatalogCopyRefusal, (kNone)(kRefused)(kSnapshotWaiting)(kRestorePending));
+
+// What a local catalog copy session answers besides the fields of an ordinary session.
+struct LocalCatalogCopyCheckpoint {
+  // Flushed op ids recorded in the intents and regular checkpoints.
+  OpId intents_op_id;
+  OpId regular_op_id;
+  // The committed op id, read after open_transaction_ids was collected.
+  OpId settle_op_id;
+  // Transactions in the participant with no apply op id.
+  std::vector<TransactionId> open_transaction_ids;
+};
+
+struct InitBootstrapSessionOptions {
+  bool for_local_catalog_copy = false;
+  // Deadline of the RPC that initializes the session.
+  CoarseTimePoint deadline = CoarseTimePoint::max();
+};
+
 // A potential Learner must establish a RemoteBootstrapSession with the leader in order
 // to fetch the needed superblock, blocks, and log segments.
 // This class is refcounted to make it easy to remove it from the session map
@@ -107,7 +132,19 @@ class RemoteBootstrapSession : public RefCountedThreadSafe<RemoteBootstrapSessio
 
   // Initialize the session, including anchoring files (TODO) and fetching the
   // tablet superblock and list of WAL segments.
-  Status InitBootstrapSession();
+  //
+  // A session for a local catalog copy also flushes the tablet first, records the checkpoint's
+  // frontiers and the open transactions, and registers no remote log anchor and flushes no
+  // bootstrap state. When it is refused, copy_refusal() says why.
+  Status InitBootstrapSession(const InitBootstrapSessionOptions& options = {});
+
+  bool for_local_catalog_copy() const { return for_local_catalog_copy_; }
+
+  LocalCatalogCopyRefusal copy_refusal() const { return copy_refusal_; }
+
+  const std::optional<LocalCatalogCopyCheckpoint>& local_catalog_checkpoint() const {
+    return local_catalog_checkpoint_;
+  }
 
   // Initialize the session: fetching superblock.
   Status InitSnapshotTransferSession();
@@ -227,6 +264,13 @@ class RemoteBootstrapSession : public RefCountedThreadSafe<RemoteBootstrapSessio
 
   Result<OpId> CreateSnapshot(int retry);
 
+  // Steps of a local catalog copy session. The refusals they return set copy_refusal_.
+  Status CheckLocalCatalogCopyAllowed();
+  Status PreFlushForLocalCatalogCopy();
+  Status CompleteLocalCatalogCheckpoint();
+  Status RefuseCopy(
+      Status status, LocalCatalogCopyRefusal refusal = LocalCatalogCopyRefusal::kRefused);
+
   void RemoveCheckpointDir();
 
   // When a follower peer is serving as the rbs source, try registering a log anchor
@@ -295,6 +339,14 @@ class RemoteBootstrapSession : public RefCountedThreadSafe<RemoteBootstrapSessio
 
   // Boolean that determines if we need to call KeepLogAnchorAlive on rbs_anchor_client_.
   bool rbs_anchor_session_created_ = false;
+
+  bool for_local_catalog_copy_ = false;
+  CoarseTimePoint init_deadline_ = CoarseTimePoint::max();
+  LocalCatalogCopyRefusal copy_refusal_ = LocalCatalogCopyRefusal::kNone;
+  // Set by CreateSnapshot for a copy session.
+  storage::UserFrontierPtr checkpoint_intents_frontier_;
+  storage::UserFrontierPtr checkpoint_regular_frontier_;
+  std::optional<LocalCatalogCopyCheckpoint> local_catalog_checkpoint_;
 
   DISALLOW_COPY_AND_ASSIGN(RemoteBootstrapSession);
 };
