@@ -31,9 +31,12 @@
 #include "yb/rocksdb/cache.h"
 #include "yb/rocksdb/util/coding.h"
 
+#include "yb/util/flags.h"
 #include "yb/util/format.h"
+#include "yb/util/monotime.h"
 #include "yb/util/string_util.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_thread_holder.h"
 #include "yb/rocksdb/util/testharness.h"
 #include "yb/rocksdb/util/testutil.h"
 
@@ -42,6 +45,8 @@ using std::shared_ptr;
 DECLARE_double(cache_single_touch_ratio);
 DECLARE_bool(cache_overflow_single_touch);
 DECLARE_bool(cache_overflow_multi_touch);
+DECLARE_uint32(concurrent_lru_cache_evict_max_steps);
+DECLARE_bool(TEST_lru_cache_use_concurrent_shard);
 
 namespace rocksdb {
 
@@ -888,13 +893,16 @@ TEST_F(CacheTest, MultiTouchOverShareWithoutOverflow) {
     ASSERT_EQ(h, nullptr);
   }
 
-  // Releasing the pinned entries evicts the entry that is past the multi-touch share, not them.
+  // Releasing the pinned entries evicts the oldest multi-touch entry. The LRU shard keeps pinned
+  // entries off its list and appends them on release, so that is 8. The concurrent shard keeps
+  // them in place, so that is 0.
   for (auto* h : handles) {
     cache->Release(h);
   }
   AssertCacheSizes(cache.get(), 1, 8);
   {
-    Cache::Handle* h = cache->Lookup(ToString(8), 100 /* query_id */);
+    const int evicted = FLAGS_TEST_lru_cache_use_concurrent_shard ? 0 : 8;
+    Cache::Handle* h = cache->Lookup(ToString(evicted), 100 /* query_id */);
     ASSERT_EQ(h, nullptr);
   }
 }
@@ -1215,9 +1223,336 @@ TEST_F(CacheTest, RandomOperations) {
   ASSERT_NO_FATALS(RunRandomOperations(true /* strict_capacity_limit */));
 }
 
+
+// Tests of NewConcurrentLRUCache (ConcurrentLRUCache shards).
+
+std::shared_ptr<Cache> MakeConcurrentCache(
+    size_t capacity, int num_shard_bits = 0, uint32_t evict_max_steps = 64) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_concurrent_lru_cache_evict_max_steps) = evict_max_steps;
+  return NewConcurrentLRUCache(capacity, num_shard_bits);
+}
+
+bool InCache(Cache* cache, int key) {
+  Cache::Handle* h = cache->Lookup(ToString(key), 100 /* query_id */);
+  if (h == nullptr) {
+    return false;
+  }
+  cache->Release(h);
+  return true;
+}
+
+TEST_F(CacheTest, ConcurrentErasePinned) {
+  auto cache = MakeConcurrentCache(kCacheSize, kNumShardBits);
+  ASSERT_OK(Insert(cache, 100, 101));
+  Cache::Handle* h1 = cache->Lookup(EncodeKey(100), kTestQueryId);
+  Cache::Handle* h2 = cache->Lookup(EncodeKey(100), kTestQueryId);
+  ASSERT_EQ(h1, h2);
+
+  Erase(cache, 100);
+  ASSERT_EQ(-1, Lookup(cache, 100));
+  // A pinned entry keeps counting until its last Release frees it.
+  ASSERT_EQ(1U, cache->GetUsage());
+  ASSERT_EQ(1U, cache->GetPinnedUsage());
+
+  cache->Release(h1);
+  ASSERT_EQ(0U, deleted_keys_.size());
+  ASSERT_EQ(1U, cache->GetUsage());
+
+  cache->Release(h2);
+  ASSERT_EQ(1U, deleted_keys_.size());
+  ASSERT_EQ(101, deleted_values_[0]);
+  ASSERT_EQ(0U, cache->GetUsage());
+  ASSERT_EQ(0U, cache->GetPinnedUsage());
+
+  // Erasing an unpinned entry frees it at once.
+  ASSERT_OK(Insert(cache, 200, 201));
+  Erase(cache, 200);
+  ASSERT_EQ(2U, deleted_keys_.size());
+  ASSERT_EQ(0U, cache->GetUsage());
+}
+
+TEST_F(CacheTest, ConcurrentReplacePinned) {
+  auto cache = MakeConcurrentCache(kCacheSize, kNumShardBits);
+  ASSERT_OK(Insert(cache, 100, 101));
+  Cache::Handle* h1 = cache->Lookup(EncodeKey(100), kTestQueryId);
+  ASSERT_OK(Insert(cache, 100, 102));
+  Cache::Handle* h2 = cache->Lookup(EncodeKey(100), kTestQueryId);
+  ASSERT_EQ(102, DecodeValue(cache->Value(h2)));
+  ASSERT_EQ(0U, deleted_keys_.size());
+  ASSERT_EQ(2U, cache->GetUsage());
+  ASSERT_EQ(2U, cache->GetPinnedUsage());
+
+  cache->Release(h1);
+  ASSERT_EQ(1U, deleted_keys_.size());
+  ASSERT_EQ(101, deleted_values_[0]);
+  ASSERT_EQ(1U, cache->GetUsage());
+  ASSERT_EQ(1U, cache->GetPinnedUsage());
+
+  cache->Release(h2);
+  ASSERT_EQ(1U, deleted_keys_.size());
+  ASSERT_EQ(0U, cache->GetPinnedUsage());
+  ASSERT_EQ(102, Lookup(cache, 100));
+}
+
+TEST_F(CacheTest, ConcurrentPromotePinned) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 0.2;
+  auto cache = MakeConcurrentCache(10);
+  Cache::Handle* h;
+  ASSERT_OK(InsertIntoCache(cache, 1 /* key */, 1 /* value */, 1 /* query_id */, 1, &h));
+  AssertCacheSizes(cache.get(), 1, 0);
+
+  // A hit from a second query promotes the entry while the inserting caller still holds it.
+  Cache::Handle* h2 = cache->Lookup(ToString(1), 2 /* query_id */);
+  ASSERT_EQ(h, h2);
+  ASSERT_EQ(cache->GetSubCacheType(h), MULTI_TOUCH);
+  AssertCacheSizes(cache.get(), 0, 1);
+  cache->Release(h);
+  cache->Release(h2);
+  AssertCacheSizes(cache.get(), 0, 1);
+  ASSERT_EQ(0U, cache->GetPinnedUsage());
+}
+
+TEST_F(CacheTest, ConcurrentPromoteOnce) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 0.2;
+  constexpr int kThreads = 16;
+  constexpr int kKeys = 64;
+  auto cache = MakeConcurrentCache(1000);
+  for (int key = 0; key < kKeys; ++key) {
+    ASSERT_OK(InsertIntoCache(cache, key, key, 1 /* query_id */, 2 /* charge */));
+  }
+  AssertCacheSizes(cache.get(), 2 * kKeys, 0);
+
+  // Every thread is a different query, so each key qualifies for promotion on every thread at
+  // once. Promoting a key twice would move its charge out of single touch twice.
+  yb::TestThreadHolder threads;
+  std::atomic<int> ready{0};
+  for (int t = 0; t < kThreads; ++t) {
+    threads.AddThreadFunctor([&cache, &ready, t] {
+      ++ready;
+      while (ready.load() < kThreads) {}
+      for (int key = 0; key < kKeys; ++key) {
+        Cache::Handle* h = cache->Lookup(ToString(key), 10 + t /* query_id */);
+        ASSERT_NE(h, nullptr);
+        cache->Release(h);
+      }
+    });
+  }
+  threads.JoinAll();
+  AssertCacheSizes(cache.get(), 0, 2 * kKeys);
+  ASSERT_EQ(0U, cache->GetPinnedUsage());
+}
+
+TEST_F(CacheTest, ConcurrentEvictionSkipsPinned) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 1;
+  auto cache = MakeConcurrentCache(4);
+  // Key 0 is the oldest, and pinned. (A Lookup would move it to the newest end.)
+  Cache::Handle* h0;
+  ASSERT_OK(InsertIntoCache(cache, 0, 0, CacheTest::kTestQueryId, 1, &h0));
+  for (int key = 1; key < 4; ++key) {
+    ASSERT_OK(InsertIntoCache(cache, key, key));
+  }
+  ASSERT_OK(InsertIntoCache(cache, 4, 4));
+  ASSERT_EQ(4U, cache->GetUsage());
+  ASSERT_FALSE(InCache(cache.get(), 1));
+  cache->Release(h0);
+
+  // The walk moved key 0 to the newest end when it skipped it, so it outlives keys 2 and 3.
+  ASSERT_OK(InsertIntoCache(cache, 5, 5));
+  ASSERT_OK(InsertIntoCache(cache, 6, 6));
+  ASSERT_FALSE(InCache(cache.get(), 2));
+  ASSERT_FALSE(InCache(cache.get(), 3));
+  ASSERT_TRUE(InCache(cache.get(), 0));
+}
+
+TEST_F(CacheTest, ConcurrentHotEntryIsNotEvicted) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 1;
+  auto cache = MakeConcurrentCache(8);
+  ASSERT_OK(InsertIntoCache(cache, 0, 0));
+  // A hit near the newest end does not move the entry, but it is hit again before it reaches the
+  // oldest end, by which time it has drifted past the threshold and is moved.
+  for (int key = 1; key < 1000; ++key) {
+    ASSERT_OK(InsertIntoCache(cache, key, key));
+    ASSERT_TRUE(InCache(cache.get(), 0)) << "key: " << key;
+  }
+  ASSERT_EQ(8U, cache->GetUsage());
+}
+
+TEST_F(CacheTest, ConcurrentOverCapacityCleanupOnRelease) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 1;
+  constexpr int kCapacity = 4;
+  // Each walk examines at most 2 entries, so walks that meet pinned entries stop early.
+  auto cache = MakeConcurrentCache(kCapacity, 0, 2 /* evict_max_steps */);
+  std::vector<Cache::Handle*> handles(kCapacity);
+  for (int key = 0; key < kCapacity; ++key) {
+    ASSERT_OK(InsertIntoCache(cache, key, key, CacheTest::kTestQueryId, 1, &handles[key]));
+  }
+  for (int key = kCapacity; key < kCapacity + 4; ++key) {
+    ASSERT_OK(InsertIntoCache(cache, key, key));
+  }
+  ASSERT_GT(cache->GetUsage(), kCapacity);
+  ASSERT_EQ(kCapacity, cache->GetPinnedUsage());
+
+  for (auto* h : handles) {
+    cache->Release(h);
+  }
+  // Every Release while the shard is over capacity runs one more bounded walk.
+  for (int i = 0; i < 10 && cache->GetUsage() > kCapacity; ++i) {
+    for (int key = 0; key < kCapacity + 4; ++key) {
+      InCache(cache.get(), key);
+    }
+  }
+  ASSERT_EQ(kCapacity, cache->GetUsage());
+  ASSERT_EQ(0U, cache->GetPinnedUsage());
+}
+
+TEST_F(CacheTest, ConcurrentShrinkCapacityWhilePinned) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 1;
+  auto cache = MakeConcurrentCache(10);
+  std::vector<Cache::Handle*> handles(5);
+  for (int key = 0; key < 10; ++key) {
+    ASSERT_OK(InsertIntoCache(
+        cache, key, key, CacheTest::kTestQueryId, 1, key < 5 ? &handles[key] : nullptr));
+  }
+  cache->SetCapacity(5);
+  ASSERT_EQ(5U, cache->GetUsage());
+  for (int key = 0; key < 5; ++key) {
+    ASSERT_TRUE(InCache(cache.get(), key));
+  }
+
+  // The reservation leaves room for 3, and only pinned entries are left to evict.
+  ASSERT_RESULT(cache->ConsumeSpace(2, Cache::ReservationMode::kAlways));
+  ASSERT_EQ(5U, cache->GetUsage());
+  for (auto* h : handles) {
+    cache->Release(h);
+  }
+  ASSERT_EQ(3U, cache->GetUsage());
+  cache->ReleaseSpace(2);
+}
+
+TEST_F(CacheTest, ConcurrentScanResistance) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 0.2;
+  constexpr int kHotKeys = 10;
+  auto cache = MakeConcurrentCache(100);
+  for (int key = 0; key < kHotKeys; ++key) {
+    ASSERT_OK(InsertIntoCache(cache, key, key, 1 /* query_id */));
+    ASSERT_TRUE(InCache(cache.get(), key));  // A second query: promoted to multi touch.
+  }
+  AssertCacheSizes(cache.get(), 0, kHotKeys);
+
+  // A scan reads many blocks once each, all from one query.
+  for (int key = 1000; key < 2000; ++key) {
+    ASSERT_OK(InsertIntoCache(cache, key, key, 2 /* query_id */));
+    Cache::Handle* h = cache->Lookup(ToString(key), 2 /* query_id */);
+    ASSERT_NE(h, nullptr);
+    cache->Release(h);
+  }
+  for (int key = 0; key < kHotKeys; ++key) {
+    Cache::Handle* h = cache->Lookup(ToString(key), 3 /* query_id */);
+    ASSERT_NE(h, nullptr) << "key: " << key;
+    ASSERT_EQ(cache->GetSubCacheType(h), MULTI_TOUCH);
+    cache->Release(h);
+  }
+}
+
+namespace {
+
+std::atomic<int64_t> stress_freed{0};
+
+// Values encode their key, so a handle that outlived its entry would show up as a mismatch or a
+// sanitizer error.
+void StressDeleter(const Slice& key, void* value) {
+  CHECK_EQ(DecodeKey(key), DecodeValue(value));
+  stress_freed.fetch_add(1, std::memory_order_relaxed);
+}
+
+} // namespace
+
+TEST_F(CacheTest, ConcurrentStress) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cache_single_touch_ratio) = 0.2;
+  constexpr int kThreads = 16;
+  constexpr int kKeys = 512;
+  constexpr int kShardBits = 2;
+  constexpr size_t kCapacity = 256;
+  stress_freed = 0;
+  std::atomic<int64_t> inserted{0};
+  {
+    auto cache = MakeConcurrentCache(kCapacity, kShardBits, 8 /* evict_max_steps */);
+    yb::TestThreadHolder threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.AddThreadFunctor([&cache, &inserted, &stop = threads.stop_flag(), t] {
+        Random rnd(t + 1);
+        std::vector<Cache::Handle*> held;
+        while (!stop.load(std::memory_order_acquire)) {
+          // A few hot keys take most hits, to put many threads on the same entries.
+          const int key = rnd.OneIn(2) ? rnd.Uniform(8) : rnd.Uniform(kKeys);
+          const auto op = rnd.Uniform(100);
+          if (op < 70) {
+            Cache::Handle* h = cache->Lookup(EncodeKey(key), 1 + rnd.Uniform(4) /* query_id */);
+            if (h != nullptr) {
+              ASSERT_EQ(key, DecodeValue(cache->Value(h)));
+              if (held.size() < 4 && rnd.OneIn(4)) {
+                held.push_back(h);
+              } else {
+                cache->Release(h);
+              }
+            }
+          } else if (op < 90) {
+            Cache::Handle* h = nullptr;
+            ASSERT_OK(cache->Insert(
+                EncodeKey(key), 1 + rnd.Uniform(4) /* query_id */, EncodeValue(key),
+                1 + rnd.Uniform(4) /* charge */, &StressDeleter, rnd.OneIn(4) ? &h : nullptr));
+            inserted.fetch_add(1, std::memory_order_relaxed);
+            if (h != nullptr) {
+              held.push_back(h);
+            }
+          } else if (op < 95) {
+            cache->Erase(EncodeKey(key));
+          } else if (op < 96) {
+            cache->Evict(1 + rnd.Uniform(8));
+          } else if (!held.empty()) {
+            cache->Release(held.back());
+            held.pop_back();
+          }
+        }
+        for (auto* h : held) {
+          cache->Release(h);
+        }
+      });
+    }
+    threads.WaitAndStop(std::chrono::seconds(10));
+
+    ASSERT_EQ(0U, cache->GetPinnedUsage());
+    callback_state.clear();
+    cache->ApplyToAllCacheEntries(callback, true /* thread_safe */);
+    size_t usage = 0;
+    for (const auto& entry : callback_state) {
+      usage += entry.second;
+    }
+    ASSERT_EQ(usage, cache->GetUsage());
+    // A release after the threads stop finishes any cleanup a bounded walk left over.
+    for (int key = 0; key < kKeys && cache->GetUsage() > kCapacity; ++key) {
+      Lookup(cache, key);
+    }
+    ASSERT_LE(cache->GetUsage(), kCapacity);
+  }
+  // Destroying the cache frees what is left, and every entry is freed exactly once.
+  ASSERT_EQ(inserted.load(), stress_freed.load());
+}
+
 }  // namespace rocksdb
 
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
+  // --TEST_lru_cache_use_concurrent_shard runs the whole suite against the concurrent shard.
+  GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true /* remove_flags */);
   return RUN_ALL_TESTS();
 }
