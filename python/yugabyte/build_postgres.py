@@ -444,6 +444,16 @@ class PostgresBuilder(YbBuildToolBase):
         for env_var_name, cmake_cache_var_name in env_var_to_cmake_cache_mapping.items():
             self.set_env_var(env_var_name, self.cmake_cache.get_or_raise(cmake_cache_var_name))
 
+        # On macOS, autoconf's $ac_cpp uses only $CPP $CPPFLAGS (not CFLAGS), so configure checks
+        # that preprocess headers fail without -isysroot. Propagate the sysroot from CFLAGS.
+        if sys.platform == 'darwin' and not is_make_step:
+            cflags = self.cmake_cache.get_or_raise('POSTGRES_FINAL_C_FLAGS')
+            sysroot_match = re.search(r'-isysroot\s+(\S+)', cflags)
+            if sysroot_match:
+                self.set_env_var(
+                    'CPPFLAGS',
+                    os.environ['CPPFLAGS'] + ' -isysroot ' + sysroot_match.group(1))
+
         # LDFLAGS_EX are linking arguments for executables that are used in addition to LDFLAGS.
         # Remove arguments present in LDFLAGS from LDFLAGS_EX.
         self.set_env_var(

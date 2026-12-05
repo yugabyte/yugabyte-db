@@ -88,6 +88,8 @@ class RetrySpecificTSRpcTask;
 class RetrySpecificTSRpcTaskWithTable;
 class SnapshotCoordinatorContext;
 class SnapshotState;
+class SysCatalogPusher;
+class SysCatalogPusherMetrics;
 class SysCatalogTable;
 class SysCatalogWriter;
 class SysConfigInfo;
