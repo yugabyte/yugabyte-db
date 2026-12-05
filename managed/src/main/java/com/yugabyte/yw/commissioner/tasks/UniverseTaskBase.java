@@ -8299,6 +8299,37 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
     return activeNodes;
   }
 
+  /**
+   * Throws if a master or tserver node of the universe has no cloud instance. Pausing stops
+   * processes on those nodes, which fails for a node whose instance is gone, and by then the
+   * universe is frozen, which blocks the Replace Node or Remove Node that would fix it. Other
+   * nodes, such as a removed and released one, are not stopped and may have no instance. Only
+   * existence is checked: a stopped VM must still pause.
+   */
+  protected void checkNodeInstancesExistForPause(Universe universe) {
+    if (universe.getUniverseDetails().isImportedUniverse()) {
+      return;
+    }
+    Set<String> existingNodeNames =
+        getActiveUniverseNodes(universe).stream().map(n -> n.nodeName).collect(Collectors.toSet());
+    List<String> missingNodeNames =
+        Stream.concat(universe.getMasters().stream(), universe.getTServers().stream())
+            .map(n -> n.nodeName)
+            .distinct()
+            .filter(name -> !existingNodeNames.contains(name))
+            .sorted()
+            .collect(Collectors.toList());
+    if (!missingNodeNames.isEmpty()) {
+      String msg =
+          String.format(
+              "Unable to pause universe \"%s\": no cloud instance found for nodes %s. Replace or"
+                  + " remove these nodes first.",
+              universe.getName(), missingNodeNames);
+      log.error(msg);
+      throw new RuntimeException(msg);
+    }
+  }
+
   public void createPauseUniverseTasks(Universe universe, UUID customerUUID) {
 
     preTaskActions();
