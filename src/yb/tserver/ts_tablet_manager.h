@@ -461,10 +461,8 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   // the persisted path_id, re-resolves via SelectPathIdForTier and persists the repair so this
   // does not need to happen again on the next load. If the tier has no disks on this node at
   // all, returns 0 without touching the persisted value, so the intent survives until a disk for
-  // that tier reappears. OpenTablet uses only the status of that result: the regular DB still
-  // opens with the stale path_id, so flushes, compaction output and reconciler passes keep
-  // targeting its directory until then (follow-up work); only the AlterTabletTier handler, via
-  // IsTargetTierPathIdValid, declines to trust it. With tiered storage disabled, returns 0 and
+  // that tier reappears, and marks meta (SetTargetTierHasNoDisks) so that the tablet runs on home
+  // until then; any other outcome clears the mark. With tiered storage disabled, returns 0 and
   // clears a persisted path_id, again leaving target_storage_tier alone.
   Result<uint32_t> ResolveTargetTierPathId(const tablet::RaftGroupMetadataPtr& meta)
       EXCLUDES(dir_assignment_mutex_);
