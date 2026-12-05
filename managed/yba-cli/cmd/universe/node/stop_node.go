@@ -51,4 +51,5 @@ var stopNodeCmd = &cobra.Command{
 
 func init() {
 	stopNodeCmd.Flags().SortFlags = false
+	addForceFlag(stopNodeCmd)
 }

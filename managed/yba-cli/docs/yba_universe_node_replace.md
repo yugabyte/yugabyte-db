@@ -19,7 +19,8 @@ yba universe node replace --name <universe-name> --node-name <node-name>
 ### Options
 
 ```
-  -h, --help   help for replace
+  -f, --force   [Optional] Bypass the prompt for non-interactive usage.
+  -h, --help    help for replace
 ```
 
 ### Options inherited from parent commands
