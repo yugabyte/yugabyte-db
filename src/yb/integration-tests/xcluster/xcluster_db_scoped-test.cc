@@ -1692,7 +1692,7 @@ TEST_F(XClusterDBScopedTest, ParallelQueryOnTargetWhileSourceIsDown) {
   // Bounds the wait of a read that is stuck behind the safe time, so the unfixed code fails here
   // instead of at the 600 s default.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) =
-      narrow_cast<int32_t>(ToMilliseconds(kTimeout));
+      narrow_cast<int32_t>(kTimeout.ToMilliseconds());
   ASSERT_OK(SetUpClusters());
   ASSERT_OK(CheckpointReplicationGroup());
   ASSERT_OK(CreateReplicationFromCheckpoint());
