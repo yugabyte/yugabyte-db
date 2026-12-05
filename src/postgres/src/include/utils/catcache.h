@@ -254,6 +254,8 @@ extern long *YbGetCatCacheNegMisses();
 extern long YbGetCatCacheRefreshes();
 extern long YbGetCatCacheDeltaRefreshes();
 extern void YbIncrementCatCacheDeltaRefreshes();
+extern void YbIncrementCatCacheRefreshes();
+extern long YbGetCatCacheAllRefreshes();
 extern long YbGetHintCacheRefreshes();
 extern long YbGetStaleCatalogPrefetches();
 extern void YbIncrementStaleCatalogPrefetches();
