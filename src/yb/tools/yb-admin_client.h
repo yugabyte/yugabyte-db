@@ -55,6 +55,7 @@
 #include "yb/util/net/net_util.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/status.h"
+#include "yb/util/strongly_typed_bool.h"
 #include "yb/util/type_traits.h"
 #include "yb/common/entity_ids.h"
 #include "yb/consensus/consensus_types.pb.h"
@@ -86,6 +87,9 @@ class XClusterClient;
 }
 
 namespace tools {
+
+// Whether a universe key rotation may use a key shorter than the universe's data keys.
+YB_STRONGLY_TYPED_BOOL(AllowShortUniverseKey);
 
 // Flags for list_snapshot command.
 YB_DEFINE_ENUM(ListSnapshotsFlag, (SHOW_DETAILS)(NOT_SHOW_RESTORED)(SHOW_DELETED)(JSON));
@@ -429,7 +433,7 @@ class ClusterAdminClient {
 
   Status SetPreferredZones(const std::vector<std::string>& preferred_zones);
 
-  Status RotateUniverseKey(const std::string& key_path);
+  Status RotateUniverseKey(const std::string& key_path, AllowShortUniverseKey allow_short_key);
 
   Status DisableEncryption();
 
@@ -440,7 +444,8 @@ class ClusterAdminClient {
 
   Status AllMastersHaveUniverseKeyInMemory(const std::string& key_id);
 
-  Status RotateUniverseKeyInMemory(const std::string& key_id);
+  Status RotateUniverseKeyInMemory(
+      const std::string& key_id, AllowShortUniverseKey allow_short_key);
 
   Status SetEncryptionAlgorithm(encryption::EncryptionAlgorithmPB algorithm);
 
@@ -789,7 +794,8 @@ class ClusterAdminClient {
   Result<TxnSnapshotId> SuitableSnapshotId(
       const SnapshotScheduleId& schedule_id, HybridTime restore_at, CoarseTimePoint deadline);
 
-  Status SendEncryptionRequest(const std::string& key_path, bool enable_encryption);
+  Status SendEncryptionRequest(
+      const std::string& key_path, bool enable_encryption, AllowShortUniverseKey allow_short_key);
 
   Result<HostPort> GetFirstRpcAddressForTS();
 
