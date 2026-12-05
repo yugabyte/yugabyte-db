@@ -10593,6 +10593,38 @@ class ControlScript(object):
 
         proxy_class.load_files(files_path)
 
+# Writes a file through write_fn(file) and publishes it with an atomic replace, so concurrent
+# readers never see a torn file. This does not prevent lost updates from concurrent writers.
+def atomic_write_file(path, write_fn):
+    exists = os.path.exists(path)
+    tmp_file = "{}.tmp.{}".format(path, uuid.uuid4().hex)
+    try:
+        # An existing file may hold secrets (yugabyted.conf has database_password): create the
+        # temp file as 0600, then copy the original mode and owner.
+        fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if exists else 0o666)
+    except PermissionError:
+        # The directory is not writable, but the file itself may be: write in place.
+        with open(path, "w") as f:
+            write_fn(f)
+        return
+    try:
+        with os.fdopen(fd, "w") as f:
+            write_fn(f)
+        if exists:
+            shutil.copymode(path, tmp_file)
+            try:
+                st = os.stat(path)
+                os.chown(tmp_file, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+        os.replace(tmp_file, path)
+    except BaseException:
+        try:
+            os.remove(tmp_file)
+        except OSError:
+            pass
+        raise
+
 class Configs(object):
     def __init__(self, config_file, base_dir):
         self.saved_data = {
@@ -10685,28 +10717,8 @@ class Configs(object):
     # Saves current configs to config file.
     def save_configs(self):
         if os.path.exists(self.config_file):
-            # Replace atomically so concurrent readers never see a torn file. This does not
-            # prevent lost updates from concurrent writers.
-            tmp_file = "{}.tmp.{}".format(self.config_file, uuid.uuid4().hex)
-            try:
-                # Create as 0600 since the file holds database_password, then copy the
-                # original mode and owner.
-                fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    json.dump(self.saved_data, f, indent=4)
-                shutil.copymode(self.config_file, tmp_file)
-                try:
-                    st = os.stat(self.config_file)
-                    os.chown(tmp_file, st.st_uid, st.st_gid)
-                except OSError:
-                    pass
-                os.replace(tmp_file, self.config_file)
-            except BaseException:
-                try:
-                    os.remove(tmp_file)
-                except OSError:
-                    pass
-                raise
+            atomic_write_file(
+                self.config_file, lambda f: json.dump(self.saved_data, f, indent=4))
 
     # Custom parser for reading config file.
     @staticmethod
@@ -10860,10 +10872,7 @@ class ProcessManager(object):
         # Publish atomically: truncating the pidfile in place lets a concurrent command
         # (e.g. `yugabyted status`) read an empty PID, consider the pidfile corrupt and
         # delete it, which makes the owning command see the live daemon as dead.
-        tmp_pidfile = "{}.{}.tmp".format(self.pidfile, os.getpid())
-        with open(tmp_pidfile, "w") as pid_file:
-            pid_file.write(str(pid))
-        os.rename(tmp_pidfile, self.pidfile)
+        atomic_write_file(self.pidfile, lambda f: f.write(str(pid)))
         Output.log("{} started running with PID {}.".format(self.name, pid))
 
     # Returns pid of this process if it's running.
