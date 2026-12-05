@@ -1465,7 +1465,21 @@ RecordTransactionCommit(void)
 	bool		wrote_xlog;
 
 	if (IsYugaByteEnabled() && !YbCurrentTxnUsesTempRel())
+	{
+		/*
+		 * YB: DocDB has already committed, so advance the session's origin
+		 * here, as PG does after writing the commit record.  In memory only: no
+		 * local WAL, and on YB it is never checkpointed.  Workers discard it at
+		 * start (yb_reset_origin_progress) and resume from the slot's confirmed
+		 * position.
+		 */
+		if (replorigin_xact_state.origin != InvalidReplOriginId &&
+			replorigin_xact_state.origin != DoNotReplicateId &&
+			XLogRecPtrIsValid(replorigin_xact_state.origin_lsn))
+			replorigin_session_advance(replorigin_xact_state.origin_lsn,
+									   InvalidXLogRecPtr);
 		return InvalidTransactionId;
+	}
 
 	/*
 	 * Log pending invalidations for logical decoding of in-progress
