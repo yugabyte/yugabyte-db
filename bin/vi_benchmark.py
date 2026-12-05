@@ -596,7 +596,9 @@ def convert_parquet(inputs: List[str], path: str) -> None:
         # Besides the row ids, the files have one column, of vectors or neighbor ids.
         column = [name for name in files[0].schema_arrow.names if name != 'id'][0]
         num_rows = sum(parquet_file.metadata.num_rows for parquet_file in files)
-        first = next(files[0].iter_batches(batch_size=1, columns=[column]))
+        first = next(files[0].iter_batches(batch_size=1, columns=[column]), None)
+        if first is None:
+            fail(f'{current} has no rows')
         if first.column(0).null_count:
             fail(f'{current} has nulls')
         dimensions = first.column(0).value_lengths()[0].as_py()
@@ -622,10 +624,10 @@ def convert_parquet(inputs: List[str], path: str) -> None:
                 if header:
                     output.seek(0)
                     output.write(struct.pack('<II', num_rows, dimensions))
+            rows = np.memmap(partial, dtype=np.float32 if vectors else np.int32, mode='r+',
+                             offset=header, shape=(num_rows, prefix + dimensions))
         except OSError as e:
             fail(f'cannot allocate {format_size(size)}: {e}')
-        rows = np.memmap(partial, dtype=np.float32 if vectors else np.int32, mode='r+',
-                         offset=header, shape=(num_rows, prefix + dimensions))
         rows[:, :prefix] = dimensions
         seen = np.zeros(num_rows, dtype=bool)
         progress = Progress(0, rows.nbytes)
@@ -649,11 +651,14 @@ def convert_parquet(inputs: List[str], path: str) -> None:
                 progress.add(len(ids) * rows.itemsize * rows.shape[1])
         if not seen.all():
             fail(f'not every row id in [0, {num_rows}) is in {", ".join(inputs)}')
-        rows.flush()
-        del rows
     # pyarrow raises OSError, not ArrowException, for a damaged file.
     except (pa.ArrowException, OSError) as e:
         fail(f'cannot read {current}: {e}; delete it to download it again')
+    try:
+        rows.flush()
+    except OSError as e:
+        fail(f'cannot write {partial}: {e}')
+    del rows
     os.rename(partial, path)
 
 
