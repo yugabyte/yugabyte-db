@@ -286,3 +286,28 @@ JOIN (
     ) aa ON true;
 DROP TABLE site;
 DROP TABLE address;
+
+-- #36895 pushed-down ANY/ALL over an empty array is never null
+CREATE TABLE saop_empty_test (k int PRIMARY KEY, b bool, arr int[], v int);
+INSERT INTO saop_empty_test VALUES
+  (1, NULL, '{}', 10), (2, FALSE, '{}', 20), (3, NULL, '{1}', 30), (4, TRUE, '{2}', 40);
+EXPLAIN (COSTS OFF)
+SELECT k FROM saop_empty_test WHERE b OR 1 <> ALL(arr) ORDER BY k;
+SELECT k FROM saop_empty_test WHERE b OR 1 <> ALL(arr) ORDER BY k;
+SELECT k FROM saop_empty_test WHERE NOT (b AND 1 = ANY(arr)) ORDER BY k;
+SELECT k FROM saop_empty_test WHERE (b AND 1 = ANY(arr)) IS NULL ORDER BY k;
+EXPLAIN (COSTS OFF)
+SELECT k FROM saop_empty_test WHERE (v <> ALL('{}'::int[])) IS NOT NULL ORDER BY k;
+SELECT k FROM saop_empty_test WHERE (v <> ALL('{}'::int[])) IS NOT NULL ORDER BY k;
+BEGIN;
+DELETE FROM saop_empty_test WHERE b OR 1 <> ALL(arr);
+SELECT k FROM saop_empty_test ORDER BY k;
+ROLLBACK;
+EXPLAIN (COSTS OFF)
+UPDATE saop_empty_test SET v = CASE WHEN (b OR v <> ALL('{}'::int[])) THEN 1 ELSE 0 END WHERE k = 1;
+UPDATE saop_empty_test SET v = CASE WHEN (b OR v <> ALL('{}'::int[])) THEN 1 ELSE 0 END WHERE k = 1
+RETURNING v;
+-- the index build evaluates the predicate in DocDB, so k = 1 must get an entry
+CREATE UNIQUE INDEX saop_empty_test_v ON saop_empty_test (v) WHERE b OR 1 <> ALL(arr);
+INSERT INTO saop_empty_test VALUES (5, NULL, '{}', 1);
+DROP TABLE saop_empty_test;
