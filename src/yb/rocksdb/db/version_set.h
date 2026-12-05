@@ -59,6 +59,8 @@
 #include "yb/rocksdb/env.h"
 #include "yb/rocksdb/util/instrumented_mutex.h"
 
+#include "yb/util/monotime.h"
+
 namespace rocksdb {
 
 namespace log {
@@ -547,11 +549,12 @@ class Version {
   // Returns Status(Incomplete) when no suitable key exists: there are no SST files, target_size
   // lies outside the bounds' own Cross range, the closest key the search can reach is further off
   // than that ratio allows, or no data key could be located near the one chosen. Callers that can
-  // tolerate a worse cut should fall back to GetMiddleKey on Incomplete; any other status is a
-  // real failure (NotSupported for multi-level storage, InvalidArgument for inverted bounds, or a
-  // propagated read error).
+  // tolerate a worse cut should fall back to GetMiddleKey on Incomplete. TimedOut means `deadline`
+  // passed before the search finished. Any other status is a real failure (NotSupported for
+  // multi-level storage, InvalidArgument for inverted bounds, or a propagated read error).
   Result<std::string> FindTargetKey(
-      Slice lower_bound_internal_key, Slice upper_bound_internal_key, uint64_t target_size);
+      Slice lower_bound_internal_key, Slice upper_bound_internal_key, uint64_t target_size,
+      yb::CoarseTimePoint deadline);
 
   // Returns a table reader for the largest SST file.
   Result<TableReader*> TEST_GetLargestSstTableReader();
