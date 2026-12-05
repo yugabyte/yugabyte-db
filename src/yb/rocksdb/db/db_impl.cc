@@ -162,6 +162,13 @@ DECLARE_bool(enable_automatic_tablet_splitting);
 DEFINE_UNKNOWN_bool(rocksdb_use_logging_iterator, false,
             "Wrap newly created RocksDB iterators in a logging wrapper");
 
+DEFINE_NON_RUNTIME_bool(rocksdb_table_cache_concurrent_lru, false,
+    "Build each RocksDB table cache (the cache of open SST file readers) with the LRU shard in "
+    "which hits take the shard mutex in shared mode, the one --db_block_cache_type=concurrent_lru "
+    "uses. Every read looks up its files in this cache, so a few hot files serialize readers on "
+    "their shard mutexes the same way hot blocks do.");
+TAG_FLAG(rocksdb_table_cache_concurrent_lru, advanced);
+
 DEFINE_test_flag(int32, max_write_waiters, std::numeric_limits<int32_t>::max(),
                  "Max allowed number of write waiters per RocksDB instance in tests.");
 
@@ -1046,8 +1053,9 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname)
   // Give a large number for setting of "infinite" open files.
   const int table_cache_size = (db_options_.max_open_files == -1) ?
         4194304 : db_options_.max_open_files - 10;
-  table_cache_ =
-      NewLRUCache(table_cache_size, db_options_.table_cache_numshardbits);
+  table_cache_ = FLAGS_rocksdb_table_cache_concurrent_lru
+      ? NewConcurrentLRUCache(table_cache_size, db_options_.table_cache_numshardbits)
+      : NewLRUCache(table_cache_size, db_options_.table_cache_numshardbits);
 
   versions_.reset(new VersionSet(dbname_, &db_options_, env_options_,
                                  table_cache_.get(), &write_buffer_,
