@@ -48,8 +48,10 @@ public class BlockOperatorResourceHandler extends Action<BlockOperatorResource> 
           return delegate.call(request);
         }
 
-        Universe universe = Universe.getOrBadRequest(universeUUID);
-        if (universe.getUniverseDetails().isKubernetesOperatorControlled) {
+        // A universe that doesn't exist yet, such as the target of attach, isn't operator owned.
+        // The action reports a missing universe itself.
+        Universe universe = Universe.maybeGet(universeUUID).orElse(null);
+        if (universe != null && universe.getUniverseDetails().isKubernetesOperatorControlled) {
           log.warn(
               "blocking api call {}, universe is owned by kubernetes operator", request.path());
           return CompletableFuture.completedFuture(
