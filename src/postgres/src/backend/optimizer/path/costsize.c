@@ -11954,30 +11954,22 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
 
 /*
  * yb_first_fetch_limit
- *	  The row bound the LIMIT clause puts on this scan's first fetch
+ *	  The row bound the LIMIT clause puts on this scan's fetch
  *	  (LIMIT count + OFFSET), or 0 when the executor will not apply one.
  *
  * This is not an estimate: it is derived from the query and plan shape.  A
  * non-constant LIMIT or OFFSET leaves root->yb_limit_tuples at -1, and no
  * bound is modeled at all.
  *
- * A scan running under a Limit node has its first read request trimmed to
- * LIMIT count + OFFSET (nodeLimit.c stores the sum in
- * yb_exec_params.plan_limit and pg_doc_op.cc SetRequestPrefetchLimit sizes
- * the first request from it; any later page reverts to the default fetch
- * size, see PgsqlReadOp::PrepareNextRequest), unless one of the executor's
- * cancellation rules applies.  Each rule clears plan_limit, and each check
- * below mirrors one:
+ * A scan running under a Limit node tries to read no more than
+ * LIMIT count + OFFSET rows, unless one of the executor's cancellation
+ * rules applies.  Each rule clears plan_limit, and each check below mirrors
+ * one:
  *
  * - a Limit with a known bound (root->yb_limit_tuples) and no grouping,
  *   aggregation, window function or set-returning function above the scan
  *   (nodeAgg.c clears the bound; the others consume the whole input before
- *   producing).  DISTINCT passes: a Unique over the path's own ordering
- *   keeps the bound, but only the first request is trimmed, so the trim
- *   counts only when the input's duplication (rows per distinct group over
- *   the path's rows; duplicates are adjacent in sorted input) leaves the
- *   bound's rows all distinct.  Otherwise the Unique pulls a default-sized
- *   second page and the untrimmed costing is the closer estimate.
+ *   producing).
  * - serial only: a parallel range is fetched whole, with the row and size
  *   limits lifted, regardless of any LIMIT
  *   (yb_scan_apply_next_parallel_range).
@@ -11994,13 +11986,8 @@ yb_init_bnl_workspace(JoinCostWorkspace *workspace, PlannerInfo *root,
  * - not parameterized: the inner side of a (batched) nested loop sizes its
  *   own requests; its LIMIT interaction is the join's to model.
  *
- * The bound only sizes the first response's share of the row-proportional
- * costs (yb_charge_startup_cost_by_first_batch); the scan is still
- * costed as a full pull, matching PostgreSQL's convention that the consumer
- * (cost_limit) prices an early stop.  Pricing the trim into total_cost here
- * too would double-count the savings.  Leaving the later, default-sized
- * pages in run_cost also matches the executor: only the first request
- * carries the bound.
+ * Even with bound the scan is still costed as a full pull, matching
+ * PostgreSQL's convention that the consumer (cost_limit) prices an early stop.
  */
 static Cardinality
 yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)

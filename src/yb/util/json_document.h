@@ -46,16 +46,13 @@ class JsonDocument {
 
   JsonDocument(JsonDocument&&) noexcept;
   JsonDocument& operator=(JsonDocument&&) noexcept;
-  JsonDocument(const JsonDocument&) = delete;
-  JsonDocument& operator=(const JsonDocument&) = delete;
 
   // Parse JSON text.  On failure, returns...
   // - InvalidArgument on parse error.
-  Result<JsonValue> Parse(const char* json);
-  Result<JsonValue> Parse(std::string_view sv);
+  Result<JsonValue> Parse(std::string_view json);
 
   // Root accessor for chainable reads. Always returns a JsonValue (may be invalid).
-  JsonValue Root();
+  JsonValue Root() const;
 
  private:
   struct Impl;
