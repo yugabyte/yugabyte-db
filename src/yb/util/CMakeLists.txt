@@ -381,6 +381,7 @@ ADD_YB_TEST_LIBRARY(yb_benchmark_main
 
 set(YB_TEST_LINK_LIBS yb_test_util gutil gmock gtest
     ${YB_MIN_TEST_LIBS})
+ADD_YB_TEST(absl_mutex-test)
 ADD_YB_TEST(atomic-test)
 ADD_YB_TEST(background_task-test)
 ADD_YB_TEST(backoff_waiter-test)
@@ -556,3 +557,4 @@ YB_TEST_TARGET_LINK_LIBRARIES(uint_set-test proto_container_test_proto)
 
 ADD_YB_BENCHMARK(crc-benchmark)
 ADD_YB_BENCHMARK(mutex-benchmark DEPS absl)
+ADD_YB_BENCHMARK(shared_mutex-benchmark DEPS absl)
