@@ -17,6 +17,11 @@ export type EditUniverseContextProps = {
   activeTab: EditUniverseTabs;
   universeData: Universe | null;
   providerRegions: Region[];
+  /**
+   * True while providerRegions still holds the previous provider set's regions because the
+   * universe's providers changed and the new regions are loading. Edits are blocked meanwhile.
+   */
+  isProviderRegionsStale?: boolean;
   /** True when K8s operator owns this universe and API mutations are blocked. */
   isK8OperatorEditBlocked?: boolean;
 };
@@ -25,6 +30,7 @@ export const InitialEditUniverseContextState: EditUniverseContextProps = {
   activeTab: EditUniverseTabs.GENERAL,
   universeData: null,
   providerRegions: [],
+  isProviderRegionsStale: false,
   isK8OperatorEditBlocked: false
 };
 

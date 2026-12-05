@@ -9,6 +9,13 @@ export const MAX_PROVIDER_CONFIGURATIONS = 3;
  * Flip to true in source to enable; not an ops runtime config.
  */
 export const ENABLE_MULTI_PROVIDER_CREATE = false;
+/**
+ * UI-only until the backend edit path is ready. Gates the Placement tab banner and
+ * Add New Provider button. Edit still throws "Provider specifications is null" on universes
+ * stored without provider specs; that fix is in progress. Ship this false so the UI stays
+ * hidden until then. Not a runtime config.
+ */
+export const ENABLE_MULTI_PROVIDER_EDIT = true;
 
 export function getProviderConfigurations(
   generalSettings?: Pick<GeneralSettingsProps, 'providerConfigurations'> | null
@@ -50,7 +57,9 @@ export function crossedProviderCountBoundary(previousCount: number, nextCount: n
   return providerCountBand(previousCount) !== providerCountBand(nextCount);
 }
 
-export function includesKubernetesCloud(cloud: GeneralSettingsProps['cloud'] | null | undefined): boolean {
+export function includesKubernetesCloud(
+  cloud: GeneralSettingsProps['cloud'] | null | undefined
+): boolean {
   return cloudCodes(cloud).includes(CloudType.kubernetes);
 }
 
