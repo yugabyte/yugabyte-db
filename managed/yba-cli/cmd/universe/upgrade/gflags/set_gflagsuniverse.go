@@ -104,13 +104,8 @@ var setGflagsUniverseCmd = &cobra.Command{
 			))
 		}
 
-		primaryCluster := universeutil.FindClusterByType(clusters, util.PrimaryClusterType)
-		if universeutil.IsClusterEmpty(primaryCluster) {
-			err := fmt.Errorf(
-				"No primary cluster found in universe " + universeName + " (" + universeUUID + ")\n",
-			)
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
-		}
+		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
+			clusters, universeName, universeUUID)
 
 		primaryUserIntent := primaryCluster.GetUserIntent()
 		version := primaryUserIntent.GetYbSoftwareVersion()
@@ -254,9 +249,12 @@ var setGflagsUniverseCmd = &cobra.Command{
 		req := ybaclient.GFlagsUpgradeParams{
 			Clusters:                       clusters,
 			UpgradeOption:                  upgradeOption,
-			SleepAfterTServerRestartMillis: tserverDelay,
-			SleepAfterMasterRestartMillis:  masterDelay,
-			RollMaxBatchSize:               universeutil.RollMaxBatchSizeFromFlags(cmd, upgradeOption),
+			SleepAfterTServerRestartMillis: &tserverDelay,
+			SleepAfterMasterRestartMillis:  &masterDelay,
+			RollMaxBatchSize: universeutil.RollMaxBatchSizeFromFlags(
+				cmd,
+				upgradeOption,
+			),
 		}
 
 		rUpgrade, response, err := authAPI.UpgradeGFlags(universeUUID).
@@ -302,9 +300,13 @@ func init() {
 		"[Optional] Upgrade Options, defaults to Rolling. "+
 			"Allowed values (case sensitive): Rolling, Non-Rolling (involves DB downtime), Non-Restart")
 	setGflagsUniverseCmd.Flags().Int32("delay-between-master-servers",
-		18000, "[Optional] Upgrade delay between Master servers (in miliseconds).")
+		180000, "[Optional] Upgrade delay between Master servers (in miliseconds)."+
+			" The CLI always sends this value, so the YBA runtime config"+
+			" yb.upgrade.sleep_after_master_restart_ms does not apply.")
 	setGflagsUniverseCmd.Flags().Int32("delay-between-tservers",
-		18000, "[Optional] Upgrade delay between Tservers (in miliseconds).")
+		180000, "[Optional] Upgrade delay between Tservers (in miliseconds)."+
+			" The CLI always sends this value, so the YBA runtime config"+
+			" yb.upgrade.sleep_after_tserver_restart_ms does not apply.")
 
 	universeutil.AddRollMaxBatchSizeFlags(setGflagsUniverseCmd)
 

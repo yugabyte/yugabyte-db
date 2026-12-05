@@ -20,6 +20,7 @@
 
 #include "yb/util/logging.h"
 #include "yb/util/flags.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 
 DEFINE_UNKNOWN_int64(reset_master_leader_timeout_ms, 15000,
@@ -52,9 +53,17 @@ void ClientMasterRpcBase::SendRpc() {
   mutable_retrier()->mutable_controller()->set_deadline(
       deadline != CoarseTimePoint::max() ? deadline : now + client_data_->default_rpc_timeout_);
 
+  // On retries, this runs on a reactor thread (via RpcRetrier::DoRetry) that carries no wait
+  // state. Re-adopt the wait state captured at construction, so that the wait is attributed to the
+  // originating request, and the outbound call carries its ASH metadata.
+  ADOPT_WAIT_STATE(wait_state_);
   ASH_ENABLE_CONCURRENT_UPDATES();
-  SET_WAIT_STATUS(YBClient_WaitingOnMaster);
+  SET_WAIT_STATUS_TO_CODE(wait_state_, WaitingOnMasterCode());
   CallRemoteMethod();
+}
+
+ash::WaitStateCode ClientMasterRpcBase::WaitingOnMasterCode() const {
+  return ash::WaitStateCode::kYBClient_WaitingOnMaster;
 }
 
 void ClientMasterRpcBase::ResetMasterLeader(Retry retry) {
@@ -82,6 +91,13 @@ void ClientMasterRpcBase::Finished(const Status& status) {
   ADOPT_WAIT_STATE(wait_state_);
   SET_WAIT_STATUS(OnCpu_Passive);
   SCOPED_WAIT_STATUS(OnCpu_Active);
+  // Every path below either delivers the response, or returns with a retry pending. While a retry
+  // is pending, the request is still waiting on the master. Captures by value: once the retry is
+  // scheduled, it may complete and free this object before the scope exits.
+  CancelableScopeExit set_waiting_on_retry(
+      [wait_state = wait_state_, code = WaitingOnMasterCode()] {
+    SET_WAIT_STATUS_TO_CODE(wait_state, code);
+  });
   auto resp_status = ResponseStatus();
   if (status.ok() && !resp_status.ok()) {
     YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 1) << "Failed, got resp error: " << resp_status;
@@ -97,7 +113,11 @@ void ClientMasterRpcBase::Finished(const Status& status) {
 
   if (client_data_->Closing()) {
     auto retained_self = client_data_->rpcs_.Unregister(&retained_self_);
-    ProcessResponse(new_status);
+    // Returning here skips the code further down that replaces an OK new_status with resp_status.
+    // Make the same replacement now, so ProcessResponse sees what ResponseStatus() reports
+    // instead of an OK status; a new_status that already failed is reported unchanged.
+    set_waiting_on_retry.Cancel();
+    ProcessResponse(new_status.ok() ? resp_status : new_status);
     return;
   }
 
@@ -150,14 +170,19 @@ void ClientMasterRpcBase::Finished(const Status& status) {
     // Only retry while the deadline has not passed. Otherwise an unreachable master (e.g. during
     // cluster shutdown, when the master is already down) would make us retry indefinitely,
     // ignoring the RPC deadline and hanging callers that wait for this RPC to complete.
-    if (rpc_error != rpc::ErrorStatusPB::ERROR_NO_SUCH_METHOD &&
-        rpc_error != rpc::ErrorStatusPB::FATAL_SERVER_SHUTTING_DOWN &&
-        CoarseMonoClock::Now() < retrier().deadline()) {
-      LOG(WARNING) << ToString() << ": Encountered a network error from the Master("
-                   << client_data_->leader_master_hostport().ToString()
-                   << "): " << new_status.ToString() << ", retrying...";
-      ResetMasterLeader(Retry::kTrue);
-      return;
+    if (rpc_error != rpc::ErrorStatusPB::ERROR_NO_SUCH_METHOD) {
+      auto now = CoarseMonoClock::Now();
+      if (now < retrier().deadline()) {
+        LOG(WARNING) << ToString() << ": Encountered a network error from the Master("
+                     << client_data_->leader_master_hostport().ToString()
+                     << "): " << new_status.ToString() << ", retrying...";
+        ResetMasterLeader(Retry::kTrue);
+        return;
+      }
+      // Retries stopped because of the deadline, so report it as a timeout.
+      new_status = STATUS_FORMAT(
+          TimedOut, "$0 timed out after deadline expired, passed $1 of $2, last error: $3",
+          *this, now - retrier().start(), retrier().deadline() - retrier().start(), new_status);
     }
   }
 
@@ -181,6 +206,7 @@ void ClientMasterRpcBase::Finished(const Status& status) {
 
   auto retained_self = client_data_->rpcs_.Unregister(&retained_self_);
 
+  set_waiting_on_retry.Cancel();
   ProcessResponse(new_status);
 }
 

@@ -98,11 +98,14 @@ DEFINE_test_flag(bool, fail_batcher_rpc, false, "Fail batcher RPCs for testing p
 
 DEFINE_RUNTIME_AUTO_bool(enable_write_pipelining_infra, kLocalVolatile, false, true,
     "Enable the infrastructure required for write pipelining. Pipelined writes are sent with "
-    "use_async_write set and awaited with the WaitForAsyncWrite RPC.");
+    "use_async_write set and awaited with the WaitForAsyncWrite RPC. Picked once per "
+    "transaction, so a change does not affect transactions already in progress.");
 
 DEFINE_RUNTIME_bool(ysql_enable_write_pipelining, true,
     "Enable pipelining of write statements within a transaction. When enabled, multiple read and "
-    "write statements in a transaction are executed concurrently, reducing overall latency.");
+    "write statements in a transaction are executed concurrently, reducing overall latency. "
+    "Picked once per transaction, so a change does not affect transactions already in "
+    "progress.");
 
 using std::pair;
 using std::shared_ptr;
@@ -124,10 +127,10 @@ namespace {
 
 const auto kGeneralErrorStatus = STATUS(IOError, Batcher::kErrorReachingOutToTServersMsg);
 
-bool UseAsyncWrites(YBTableType table_type, TransactionId txn_id) {
+bool UseAsyncWrites(YBTableType table_type, const YBTransaction* transaction) {
   // Use async writes for transactional writes in YSQL.
-  return FLAGS_enable_write_pipelining_infra && FLAGS_ysql_enable_write_pipelining &&
-         table_type == YBTableType::PGSQL_TABLE_TYPE && !txn_id.IsNil();
+  return table_type == YBTableType::PGSQL_TABLE_TYPE && transaction &&
+         transaction->UseAsyncWrites();
 }
 
 bool OpSkipIntents(const YBOperation& op) {
@@ -164,16 +167,21 @@ bool OpReadAtInTxnLimit(const YBOperation& op) {
   return false;
 }
 
-// Unlike skip_intents, which decides Batcher::transaction() and so must agree across every op in
-// the batcher, this only shifts the read time of one RPC, and each RPC builds its own request. A
-// group is one (tablet, op group) pair, so its ops share a table except on a colocated tablet --
-// and colocated relations never carry this flag. Checked below rather than assumed.
-Result<bool> GroupReadAtInTxnLimit(const InFlightOpsGroup& group) {
-  const auto result = OpReadAtInTxnLimit(*group.begin->yb_op);
+bool OpForceSnapshotRead(const YBOperation& op) {
+  return op.type() == YBOperation::Type::PGSQL_READ &&
+         down_cast<const YBPgsqlReadOp&>(op).force_snapshot_read();
+}
+
+// For per-RPC flags. Unlike skip_intents, which decides Batcher::transaction() and so must agree
+// across every op in the batcher, these shape the request of one RPC, which all ops of a group
+// share, so the ops must agree. Checked below rather than assumed.
+Result<bool> GroupAgreesOn(
+    const InFlightOpsGroup& group, bool (*pred)(const YBOperation&), const char* name) {
+  const auto result = pred(*group.begin->yb_op);
   for (auto it = group.begin; it != group.end; ++it) {
     RSTATUS_DCHECK_EQ(
-        OpReadAtInTxnLimit(*it->yb_op), result, IllegalState,
-        Format("Ops of one group disagree on read_at_in_txn_limit: $0", group.ToString()));
+        pred(*it->yb_op), result, IllegalState,
+        Format("Ops of one group disagree on $0: $1", name, group.ToString()));
   }
   return result;
 }
@@ -310,8 +318,7 @@ void Batcher::FlushAsync(
   CHECK_EQ(state_, BatcherState::kGatheringOps);
   state_ = BatcherState::kResolvingTablets;
 
-  const auto operations_count = ops_.size();
-  outstanding_lookups_ = operations_count;
+  const auto added_operations_count = ops_.size();
 
   flush_callback_ = std::move(callback);
   auto session = weak_session_.lock();
@@ -323,12 +330,25 @@ void Batcher::FlushAsync(
     session->FlushStarted(shared_from_this());
   }
 
+  if (auto status = SplitOpsByPartitions(); !status.ok()) {
+    combined_error_ = status;
+    FlushFinished();
+    return;
+  }
+
+  const auto operations_count = ops_.size();
+  outstanding_lookups_ = operations_count;
+
   auto transaction = this->transaction();
-  // If YBSession retries previously failed ops within the same transaction, these ops are already
-  // expected by transaction.
-  if (transaction && !is_within_transaction_retry) {
-    transaction->batcher_if().ExpectOperations(operations_count);
-    SetSubTransactionMetadataPB(transaction->GetSubTransactionMetadataPB());
+  if (transaction) {
+    if (!is_within_transaction_retry) {
+      transaction->batcher_if().ExpectOperations(operations_count);
+      SetSubTransactionMetadataPB(transaction->GetSubTransactionMetadataPB());
+    } else if (operations_count > added_operations_count) {
+      // Retried ops are already expected by the transaction, except the extra parts they were
+      // split into.
+      transaction->batcher_if().ExpectOperations(operations_count - added_operations_count);
+    }
   }
 
   ops_queue_.reserve(ops_.size());
@@ -366,6 +386,29 @@ void Batcher::FlushAsync(
       LookupTabletFor(&op);
     }
   }
+}
+
+Status Batcher::SplitOpsByPartitions() {
+  // Ops are copied, not moved, so ops_ stays intact when splitting fails.
+  std::vector<YBOperationPtr> split_ops;
+  for (auto it = ops_.begin(); it != ops_.end(); ++it) {
+    auto parts = VERIFY_RESULT((**it).SplitByPartitions());
+    if (parts.empty()) {
+      if (!split_ops.empty()) {
+        split_ops.push_back(*it);
+      }
+      continue;
+    }
+    if (split_ops.empty()) {
+      split_ops.reserve(ops_.size() + parts.size() - 1);
+      split_ops.insert(split_ops.end(), ops_.begin(), it);
+    }
+    std::move(parts.begin(), parts.end(), std::back_inserter(split_ops));
+  }
+  if (!split_ops.empty()) {
+    ops_ = std::move(split_ops);
+  }
+  return Status::OK();
 }
 
 bool Batcher::Has(const YBOperationPtr& yb_op) const {
@@ -497,6 +540,21 @@ std::pair<std::map<PartitionKey, Status>, std::map<internal::RequestIdAllocation
             op.tablet->tablet_id());
         LOG_WITH_PREFIX(DFATAL) << msg;
         op.error = STATUS(InternalError, msg);
+      } else {
+        // Ensure every packed row of the op belongs to this tablet. If the op was split earlier by
+        // stale cached partitions, then fail it and let the session retry it. The retry splits it
+        // before the lookup refreshes the partitions, so it could take one more round.
+        auto fits = op.yb_op->FitsPartition(partition);
+        if (!fits.ok()) {
+          op.error = fits.status();
+        } else if (!*fits) {
+          op.error = STATUS_EC_FORMAT(
+              TryAgain, ClientError(ClientErrorCode::kTablePartitionListIsStale),
+              "Operation on table $0 does not fit tablet $1, partition $2",
+              op.yb_op->table()->name(), op.tablet->tablet_id(),
+              op.yb_op->table()->partition_schema().PartitionDebugString(
+                  partition, GetSchema(op.yb_op->table()->schema())));
+        }
       }
     }
 
@@ -635,16 +693,24 @@ void Batcher::ExecuteOperations(Initial initial) {
         ash::WaitStateInfo::CurrentWaitState(), _1))) {
       return;
     }
-  } else if (force_consistent_read_ &&
-             ops_info_.groups.size() > 1 &&
-             read_point_ &&
-             !read_point_->GetReadTime()) {
-    // Read time is not set but consistent read from multiple tablets without
-    // transaction is required. Use current time as a read time.
-    // Note: read_point_ is null in case of initdb. Nothing to do in this case.
-    read_point_->SetCurrentReadTime();
-    VLOG_WITH_PREFIX_AND_FUNC(3) << "Set current read time as a read time: "
-                                 << read_point_->GetReadTime();
+  } else if (read_point_ && !read_point_->GetReadTime()) {
+    if (used_read_time_) {
+      SetReadPointTabletReadTime(*read_point_, *used_read_time_);
+      VLOG_WITH_PREFIX_AND_FUNC(3)
+          << "Set used read time as a read time: " << read_point_->GetReadTime();
+    } else if (force_consistent_read_) {
+      if (ops_info_.groups.size() > 1) {
+        // Read time is not set but consistent read from multiple tablets without
+        // transaction is required. Use current time as a read time.
+        // Note: read_point_ is null in case of initdb. Nothing to do in this case.
+        read_point_->SetCurrentReadTime();
+        VLOG_WITH_PREFIX_AND_FUNC(3)
+            << "Set current read time as a read time: " << read_point_->GetReadTime();
+      } else {
+        // Capture used read time in case of single tablet for further requests (if any).
+        is_interested_in_single_rpc_used_read_time_ = true;
+      }
+    }
   }
 
   if (state_ != BatcherState::kTransactionPrepare) {
@@ -759,7 +825,13 @@ Result<std::shared_ptr<AsyncRpc>> Batcher::CreateRpc(
     .allow_local_calls_in_curr_thread = allow_local_calls_in_curr_thread,
     .need_consistent_read = need_consistent_read,
     .skip_intents = SkipIntents(),
-    .read_at_in_txn_limit = VERIFY_RESULT(GroupReadAtInTxnLimit(group)),
+    // Set per relation and never on colocated ones, so the ops of a group agree.
+    .read_at_in_txn_limit =
+        VERIFY_RESULT(GroupAgreesOn(group, OpReadAtInTxnLimit, "read_at_in_txn_limit")),
+    // On the sys catalog tablet, a SERIALIZABLE transaction's forced snapshot reads and row-marked
+    // reads must come in separate flushes.
+    .force_snapshot_read =
+        VERIFY_RESULT(GroupAgreesOn(group, OpForceSnapshotRead, "force_snapshot_read")),
     .arena = arena_,
     .ops = InFlightOps(group.begin, group.end),
     .need_metadata = group.need_metadata
@@ -780,13 +852,11 @@ Result<std::shared_ptr<AsyncRpc>> Batcher::CreateRpc(
     case OpGroup::kWrite: [[fallthrough]];
     case OpGroup::kLock: [[fallthrough]];
     case OpGroup::kUnlock: {
-      data.use_async_write = UseAsyncWrites(
-          first_op->table()->table_type(), ops_info_.metadata.transaction.transaction_id);
+      data.use_async_write = UseAsyncWrites(first_op->table()->table_type(), transaction.get());
       return std::make_shared<WriteRpc>(data, pool_tag_);
     }
     case OpGroup::kLeaderRead: {
-      data.use_async_write = UseAsyncWrites(
-          first_op->table()->table_type(), ops_info_.metadata.transaction.transaction_id);
+      data.use_async_write = UseAsyncWrites(first_op->table()->table_type(), transaction.get());
       return std::make_shared<ReadRpc>(data, YBConsistencyLevel::STRONG, pool_tag_);
     }
     case OpGroup::kConsistentPrefixRead:
@@ -821,11 +891,26 @@ void Batcher::Flushed(
           ops, ops_info_.metadata.subtransaction_pb, flush_extra_result.used_read_time, status);
     }
   }
-  if (status.ok() && read_point_) {
-    read_point_->UpdateClock(flush_extra_result.propagated_hybrid_time);
+  if (status.ok()) {
+    for (auto& op : ops) {
+      if (op.error.ok()) {
+        op.yb_op->Executed();
+      }
+    }
+    if (read_point_) {
+      read_point_->UpdateClock(flush_extra_result.propagated_hybrid_time);
+    }
   }
 
   if (--outstanding_rpcs_ == 0) {
+    if (is_interested_in_single_rpc_used_read_time_ && flush_extra_result.used_read_time) {
+      LOG_IF(DFATAL, used_read_time_ || ops_info_.groups.size() != 1)
+          << "Unexpected state to receive used read time: used_read_time_ = "
+          << AsString(used_read_time_)
+          << ", groups size = " << ops_info_.groups.size();
+      used_read_time_.emplace(
+          ops_queue_.front().tablet->tablet_id(), flush_extra_result.used_read_time);
+    }
     // A failed operation aborts the transaction, so its siblings could fail with a kAborted error,
     // which outranks the original failure. Restore the original failure for such operations.
     const auto flush_abort_cause =
@@ -958,7 +1043,7 @@ void Batcher::InitFromFailedBatcher(const BatcherPtr& failed_batcher,
                                     const CollectedErrors& errors) {
   SetDeadline(failed_batcher->deadline());
   SetRpcStartTime(failed_batcher->rpcs_start_time_micros());
-  SetBuffersHolder(failed_batcher->buffers_holder_);
+  SetBuffersHolder(std::move(failed_batcher->buffers_holder_));
   for (auto& error : errors) {
     VLOG_WITH_FUNC(5) << "Retrying " << AsString(error->failed_op())
                       << " due to: " << error->status();
@@ -971,6 +1056,7 @@ void Batcher::InitFromFailedBatcher(const BatcherPtr& failed_batcher,
     Add(op);
   }
   SetSubTransactionMetadataPB(failed_batcher->GetSubTransactionMetadataPB());
+  used_read_time_ = std::move(failed_batcher->used_read_time_);
 }
 
 void Batcher::RecordAsyncWriteCompletion(

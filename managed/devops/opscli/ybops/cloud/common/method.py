@@ -209,8 +209,6 @@ class AbstractInstancesMethod(AbstractMethod):
                                  help="Node agent server port")
         self.parser.add_argument("--node_agent_cert_path", required=False,
                                  help="Node agent cert path")
-        self.parser.add_argument("--node_agent_auth_token", required=False,
-                                 help="Node agent auth token")
         self.parser.add_argument("--node_agent_home", required=False,
                                  help="Node agent home path")
         self.parser.add_argument("--imdsv2required",
@@ -273,8 +271,6 @@ class AbstractInstancesMethod(AbstractMethod):
             updated_args["node_agent_port"] = args.node_agent_port
         if args.node_agent_cert_path:
             updated_args["node_agent_cert_path"] = args.node_agent_cert_path
-        if args.node_agent_auth_token:
-            updated_args["node_agent_auth_token"] = args.node_agent_auth_token
         if args.node_agent_home:
             updated_args["node_agent_home"] = args.node_agent_home
 
@@ -961,7 +957,7 @@ class ChangeInstanceTypeMethod(AbstractInstancesMethod):
                     args.search_pattern, args.instance_type)
         except Exception as e:
             raise YBOpsRuntimeError('error executing \"instance.modify_attribute\": {}'
-                                    .format(repr(e)))
+                                    .format(self.cloud.format_sdk_error(e) or repr(e)))
         finally:
             if args.boot_script is not None:
                 self.cloud.update_user_data(args)
@@ -1004,7 +1000,7 @@ class ConfigureInstancesMethod(AbstractInstancesMethod):
     VALID_PROCESS_TYPES = ['master', 'tserver']
     CERT_ROTATE_ACTIONS = ['APPEND_NEW_ROOT_CERT', 'ROTATE_CERTS',
                            'REMOVE_OLD_ROOT_CERT', 'UPDATE_CERT_DIRS']
-    SKIP_CERT_VALIDATION_OPTIONS = ['ALL', 'HOSTNAME']
+    SKIP_CERT_VALIDATION_OPTIONS = ['ALL', 'HOSTNAME', 'REQUIRE_SAN']
     # Child files and directories for master.
     MASTER_STATE_DIRS = ['wals', 'data', 'consensus-meta', 'instance',
                          'auto_flags_config', 'tablet-meta']

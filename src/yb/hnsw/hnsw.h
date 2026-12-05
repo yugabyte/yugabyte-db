@@ -13,8 +13,10 @@
 
 #pragma once
 
+#include <optional>
 #include <queue>
 
+#include <boost/container/flat_map.hpp>
 #include <boost/range/iterator_range.hpp>
 
 #include "yb/hnsw/types.h"
@@ -22,10 +24,12 @@
 #include "yb/rocksdb/util/heap.h"
 
 #include "yb/util/misaligned_ptr.h"
+#include "yb/util/result.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/distance.h"
 #include "yb/vector_index/hnsw_util.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 #include "yb/vector_index/hnswlib_include.h"
 #include "yb/vector_index/usearch_include_wrapper_internal.h"
 
@@ -42,9 +46,16 @@ struct YbHnswVectorData;
 
 // Provides access to a raw bytes data for a single search.
 // Could be reused between searches using Bind/Release method.
+// After a block fails to load, the error is kept in status(), and no more blocks are loaded:
+// accessors return null pointers and empty ranges instead. A search stops after the neighbor list
+// it is visiting, and never passes a vector it failed to read to the filter.
 class SearchCache {
  public:
   const std::byte* Data(size_t index);
+
+  const Status& status() const {
+    return status_;
+  }
 
   void Bind(std::reference_wrapper<const Header> header, FileBlockCache& cache);
   void Release();
@@ -68,6 +79,7 @@ class SearchCache {
   FileBlockCache* file_block_cache_ = nullptr;
   std::vector<const std::byte*> blocks_;
   std::vector<size_t> used_blocks_;
+  Status status_;
 };
 
 class SearchCacheScope {
@@ -145,21 +157,25 @@ class YbHnsw {
   // Imports specified index to YbHnsw structure, also storing this structure to disk.
   // payloads provides payloads attached to vectors, stored in the aux data.
   // It is null when the chunk does not store payloads.
+  // deletions, sorted by vector id, are stored with the vectors, see Header::deletion_block.
+  // The index could be empty when there are deletions.
   Status Import(
     const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
-    const vector_index::VectorPayloadMap* payloads);
+    const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions);
   Status Import(
     const HnswlibIndex<DistanceType>& index, const std::string& path,
-    const vector_index::VectorPayloadMap* payloads);
+    const vector_index::VectorPayloadMap* payloads,
+    std::span<const vector_index::VectorLSMDeletion> deletions);
 
   // Initialize YbHnsw from specified file, using block_cache to cache blocks.
   Status Init(const std::string& path);
 
-  SearchResult Search(
+  Result<SearchResult> Search(
       const std::byte* query_vector, const vector_index::SearchOptions& options,
       YbHnswSearchContext& context) const;
 
-  SearchResult Search(
+  Result<SearchResult> Search(
       const CoordinateType* query_vector, const vector_index::SearchOptions& options,
       YbHnswSearchContext& context) const {
     return Search(
@@ -168,29 +184,64 @@ class YbHnsw {
 
   DistanceType Distance(const std::byte* lhs, const std::byte* rhs) const;
 
+  // Calls f for every deletion, in vector id order, stopping at the first error it returns.
+  Status ForEachDeletion(const vector_index::VectorLSMDeletionCallback& f) const;
+
   const Header& header() const;
 
  private:
   friend class SearchCacheScope;
+  friend class YbHnswDeletionsLookup;
+
+  // Returns the entry vector of the tenant, nullopt when the chunk has no vectors of the tenant or
+  // the directory block failed to load, see SearchCache::status().
+  std::optional<VectorNo> FindTenantEntry(Slice tenant, SearchCache& cache) const;
+
+  // Searches starting from entry at its level.
+  SearchResult SearchFrom(
+      const std::byte* query_vector, VectorNo entry, const vector_index::SearchOptions& options,
+      YbHnswSearchContext& context) const;
+
+  size_t VectorLevel(VectorNo vector) const;
 
   std::pair<VectorNo, DistanceType> SearchInNonBaseLayers(
-      const std::byte* query_vector, SearchCache& cache) const;
+      const std::byte* query_vector, VectorNo entry, SearchCache& cache) const;
   void SearchInBaseLayer(
       const std::byte* query_vector, VectorNo best_vector, DistanceType best_dist,
       const vector_index::SearchOptions& options, YbHnswSearchContext& context) const;
   SearchResult MakeResult(size_t max_results, YbHnswSearchContext& context) const;
 
   DistanceType Distance(const std::byte* lhs, size_t vector, SearchCache& cache) const;
-  boost::iterator_range<MisalignedPtr<const CoordinateType>> MakeCoordinates(
-      const std::byte* ptr) const;
-  boost::iterator_range<MisalignedPtr<const CoordinateType>> Coordinates(
-      size_t vector, SearchCache& cache) const;
 
   MetricPtr metric_;
   const BlockCachePtr block_cache_;
 
   Header header_;
   FileBlockCachePtr file_block_cache_;
+};
+
+// Looks up the deletions of a YbHnsw, see Header::deletion_block. Keeps the blocks it reads until
+// destroyed, so a search that looks up many vectors takes each block once.
+class YbHnswDeletionsLookup : public vector_index::VectorDeletionsLookupIf {
+ public:
+  explicit YbHnswDeletionsLookup(const YbHnsw& hnsw);
+  ~YbHnswDeletionsLookup();
+
+  YbHnswDeletionsLookup(const YbHnswDeletionsLookup&) = delete;
+  void operator=(const YbHnswDeletionsLookup&) = delete;
+
+  // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted.
+  Result<HybridTime> Find(const vector_index::VectorId& vector_id) override;
+
+ private:
+  Result<const std::byte*> TakeDataBlock(size_t index);
+
+  const Header& header_;
+  FileBlockCache* const file_block_cache_;
+  // The filter blocks taken, by vector id prefix: every lookup reads one.
+  std::vector<const std::byte*> filters_;
+  // The data blocks taken, by block index: read only when the filter matches.
+  boost::container::flat_map<size_t, const std::byte*> data_blocks_;
 };
 
 }  // namespace yb::hnsw

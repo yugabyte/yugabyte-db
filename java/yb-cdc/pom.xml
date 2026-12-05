@@ -5,7 +5,7 @@
   <parent>
     <groupId>org.yb</groupId>
     <artifactId>yb-parent</artifactId>
-    <version>0.8.124-SNAPSHOT</version>
+    <version>0.8.125-SNAPSHOT</version>
   </parent>
   <artifactId>yb-cdc</artifactId>
   <name>YB CDC Connector</name>
@@ -207,10 +207,6 @@
           <tagNameFormat>@{project.version}</tagNameFormat>
           <preparationGoals>clean verify</preparationGoals>
         </configuration>
-      </plugin>
-      <plugin>
-        <artifactId>maven-surefire-plugin</artifactId>
-        <version>2.22.1</version>
       </plugin>
     </plugins>
   </build>

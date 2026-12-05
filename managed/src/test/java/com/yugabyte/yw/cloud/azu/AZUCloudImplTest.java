@@ -1,6 +1,7 @@
 package com.yugabyte.yw.cloud.azu;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -13,7 +14,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.azure.core.http.rest.PagedIterable;
 import com.azure.core.management.SubResource;
+import com.azure.json.JsonProviders;
+import com.azure.json.JsonReader;
+import com.azure.resourcemanager.compute.fluent.models.ResourceSkuInner;
+import com.azure.resourcemanager.compute.fluent.models.VirtualMachineInner;
+import com.azure.resourcemanager.compute.models.HardwareProfile;
+import com.azure.resourcemanager.compute.models.StorageProfile;
+import com.azure.resourcemanager.compute.models.VirtualMachineSizeTypes;
 import com.azure.resourcemanager.network.fluent.models.BackendAddressPoolInner;
 import com.azure.resourcemanager.network.fluent.models.FrontendIpConfigurationInner;
 import com.azure.resourcemanager.network.fluent.models.LoadBalancerInner;
@@ -24,26 +33,32 @@ import com.azure.resourcemanager.network.models.LoadBalancerBackendAddress;
 import com.azure.resourcemanager.network.models.LoadBalancerSkuName;
 import com.azure.resourcemanager.network.models.ProbeProtocol;
 import com.azure.resourcemanager.network.models.TransportProtocol;
+import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.common.CloudUtil.Protocol;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.ProviderDetails.CloudInfo;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NLBHealthCheckConfiguration;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeID;
 import com.yugabyte.yw.models.helpers.provider.AzureCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.region.AzureRegionCloudInfo;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -244,5 +259,122 @@ public class AZUCloudImplTest extends FakeDBApplication {
     when(mockApiClient.getLoadBalancerIfExists(LB_NAME)).thenReturn(lb(LB_REGION, Map.of()));
     azuCloudImpl.deleteManagedLoadBalancer(azuProvider, LB_REGION, LB_NAME);
     verify(mockApiClient).deleteLoadBalancer(LB_NAME);
+  }
+
+  @Test
+  public void describeNodeDataDiskSpecIsInstanceOnlyWithoutDataDisks() {
+    doReturn(mockApiClient).when(azuCloudImpl).getApiClient(any(), any());
+    VirtualMachineInner vm =
+        new VirtualMachineInner()
+            .withStorageProfile(new StorageProfile())
+            .withHardwareProfile(
+                new HardwareProfile().withVmSize(VirtualMachineSizeTypes.STANDARD_D4S_V3));
+    when(mockApiClient.getVirtulMachineDetailsByName("n1")).thenReturn(vm);
+    NodeDetails node = new NodeDetails();
+    node.nodeName = "n1";
+    node.cloudInfo = new CloudSpecificInfo();
+    node.cloudInfo.region = "us-west1";
+
+    CloudAPI.NodeDiskSpec spec = azuCloudImpl.describeNodeDataDiskSpec(defaultProvider, node).get();
+    assertFalse(spec.hasDataDisks());
+    assertEquals(VirtualMachineSizeTypes.STANDARD_D4S_V3.toString(), spec.getInstanceType());
+    verify(mockApiClient, never()).getDiskByName(any());
+  }
+
+  private static ResourceSkuInner sku(String resourceType, String name, String... capabilities)
+      throws IOException {
+    StringBuilder caps = new StringBuilder();
+    for (int i = 0; i < capabilities.length; i += 2) {
+      if (caps.length() > 0) {
+        caps.append(',');
+      }
+      caps.append(
+          String.format(
+              "{\"name\": \"%s\", \"value\": \"%s\"}", capabilities[i], capabilities[i + 1]));
+    }
+    String json =
+        String.format(
+            "{\"resourceType\": \"%s\", \"name\": \"%s\", \"capabilities\": [%s]}",
+            resourceType, name, caps);
+    try (JsonReader reader = JsonProviders.createReader(json)) {
+      return ResourceSkuInner.fromJson(reader);
+    }
+  }
+
+  private static BaselineDiskLimit limit(Double throughputMBps, Integer iops) {
+    BaselineDiskLimit limit = new BaselineDiskLimit();
+    limit.throughputMBps = throughputMBps;
+    limit.iops = iops;
+    return limit;
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testGetInstanceTypeDiskLimitsFromSkus() throws IOException {
+    List<ResourceSkuInner> skus =
+        List.of(
+            sku(
+                "virtualMachines",
+                "Standard_D4s_v3",
+                "vCPUs",
+                "4",
+                "UncachedDiskBytesPerSecond",
+                "100663296",
+                "UncachedDiskIOPS",
+                "6400"),
+            sku("virtualMachines", "Standard_E4s_v3", "UncachedDiskIOPS", "6400"),
+            sku("virtualMachines", "Standard_F4s_v2", "vCPUs", "4"),
+            sku(
+                "virtualMachines",
+                "Standard_L8s_v3",
+                "UncachedDiskBytesPerSecond",
+                "abc",
+                "UncachedDiskIOPS",
+                "0"),
+            sku("virtualMachines", "Standard_D8s_v3", "UncachedDiskIOPS", "12800"),
+            sku("disks", "Standard_D4s_v3", "UncachedDiskIOPS", "1"));
+    doReturn(mockApiClient).when(azuCloudImpl).getApiClient(any(), any());
+    PagedIterable<ResourceSkuInner> paged = mock(PagedIterable.class);
+    when(paged.iterator()).thenReturn(skus.iterator());
+    when(mockApiClient.listResourceSkus("westus2")).thenReturn(paged);
+
+    Map<String, BaselineDiskLimit> limits =
+        azuCloudImpl.getInstanceTypeDiskLimits(
+            defaultProvider,
+            "westus2",
+            Set.of("Standard_D4s_v3", "Standard_E4s_v3", "Standard_F4s_v2", "Standard_L8s_v3"));
+
+    assertEquals(
+        Map.of(
+            "Standard_D4s_v3", limit(100.663296, 6400),
+            "Standard_E4s_v3", limit(null, 6400)),
+        limits);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testGetInstanceTypeDiskLimitsListsSkusOfRegion() throws IOException {
+    doReturn(mockApiClient).when(azuCloudImpl).getApiClient(any(), any());
+    PagedIterable<ResourceSkuInner> paged = mock(PagedIterable.class);
+    when(paged.iterator())
+        .thenReturn(
+            List.of(sku("virtualMachines", "Standard_D4s_v3", "UncachedDiskIOPS", "6400"))
+                .iterator());
+    when(mockApiClient.listResourceSkus("westus2")).thenReturn(paged);
+
+    Map<String, BaselineDiskLimit> limits =
+        azuCloudImpl.getInstanceTypeDiskLimits(
+            defaultProvider, "westus2", Set.of("Standard_D4s_v3"));
+
+    assertEquals(Map.of("Standard_D4s_v3", limit(null, 6400)), limits);
+    verify(azuCloudImpl).getApiClient(defaultProvider, "westus2");
+  }
+
+  @Test
+  public void testGetInstanceTypeDiskLimitsSkipsCallForNoTypes() {
+    assertEquals(
+        Collections.emptyMap(),
+        azuCloudImpl.getInstanceTypeDiskLimits(defaultProvider, "westus2", Set.of()));
+    verify(azuCloudImpl, never()).getApiClient(any(), any());
   }
 }

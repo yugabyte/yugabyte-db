@@ -29,11 +29,17 @@
 #include <zlib.h>
 
 #include "access/hash.h"
+#include "access/parallel.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_namespace.h"
+#include "commands/explain.h"
+#include "commands/explain_format.h"
+#include "commands/explain_state.h"
 #include "common/ip.h"
+#include "common/pg_yb_common.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -45,6 +51,7 @@
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
+#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
@@ -167,14 +174,22 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
-static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+
+/* Shared memory callbacks */
+static void YbQpmShmemRequest(void *arg);
+static void YbQpmShmemInit(void *arg);
+
+const ShmemCallbacks YbQpmShmemCallbacks = {
+	.request_fn = YbQpmShmemRequest,
+	.init_fn = YbQpmShmemInit,
+};
 
 static void YbQpmInstallHooks(void);
 
 static void yb_qpm_ExecutorStart(QueryDesc *queryDesc, int eflags);
 static void yb_qpm_ExecutorRun(QueryDesc *queryDesc,
 							   ScanDirection direction,
-							   uint64 count, bool execute_once);
+							   uint64 count);
 
 static void yb_qpm_ExecutorFinish(QueryDesc *queryDesc);
 static void yb_qpm_ExecutorEnd(QueryDesc *queryDesc);
@@ -694,52 +709,39 @@ YbQpmInstallHooks(void)
 
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = yb_qpm_ProcessUtility;
-
-	prev_shmem_startup_hook = shmem_startup_hook;
-	shmem_startup_hook = YbQpmShmemInit;
 }
 
 static void
 yb_qpm_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
+	/*
+	 * Skip queries with queryId zero as these are utility statements that will
+	 * not be tracked by QPM.
+	 *
+	 * Request the timer before ExecutorStart allocates query_instr. That is
+	 * the same timer pg_stat_statements reads, so avg_exec_time matches
+	 * mean_exec_time.
+	 */
+	if (YbQpmIsEnabled() && queryDesc->plannedstmt->queryId != UINT64CONST(0))
+		queryDesc->query_instr_options |= INSTRUMENT_TIMER;
+
 	if (prev_ExecutorStart)
 		prev_ExecutorStart(queryDesc, eflags);
 	else
 		standard_ExecutorStart(queryDesc, eflags);
-
-	/*
-	 * Skip queries with queryId zero as these are utility statements that will
-	 * not be tracked by QPM.
-	 */
-	if (YbQpmIsEnabled() && queryDesc->plannedstmt->queryId != UINT64CONST(0))
-	{
-		/*
-		 * pg_stat_statements or another execution may have already allocated
-		 * the instrumentation object. Skip in such cases.
-		 */
-		if (queryDesc->totaltime == NULL)
-		{
-			MemoryContext oldcxt;
-
-			oldcxt = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
-			queryDesc->totaltime = InstrAlloc(1, INSTRUMENT_ALL, false);
-			MemoryContextSwitchTo(oldcxt);
-		}
-	}
 }
 
 static void
-yb_qpm_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
-				   bool execute_once)
+yb_qpm_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	/* Increase the nesting level. */
 	++qpmNestedLevel;
 	PG_TRY();
 	{
 		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count, execute_once);
+			prev_ExecutorRun(queryDesc, direction, count);
 		else
-			standard_ExecutorRun(queryDesc, direction, count, execute_once);
+			standard_ExecutorRun(queryDesc, direction, count);
 	}
 	PG_FINALLY();
 	{
@@ -760,7 +762,7 @@ qpmCompress(char *srcText, Bytef * compressBuffer, uint64 bufferLen)
 
 	memset(compressBuffer, 0, bufferLen);
 
-	uint64		destLen = bufferLen - 1;
+	uLongf		destLen = bufferLen - 1;
 
 	if (yb_qpm_configuration.compress_text &&
 		compress(compressBuffer, &destLen, (const Bytef *) srcText, srcLen) == Z_OK)
@@ -783,7 +785,7 @@ qpmCompress(char *srcText, Bytef * compressBuffer, uint64 bufferLen)
 static char *
 qpmDecompress(uint64 uncompressedSize, Bytef * compressedData, uint64 compressed_size)
 {
-	uint64		uncompressBufferSize = uncompressedSize * 2;
+	uLongf		uncompressBufferSize = uncompressedSize * 2;
 	Bytef	   *decompressBuffer = (Bytef *) palloc0(uncompressBufferSize);
 
 	if (uncompress(decompressBuffer, &uncompressBufferSize, compressedData,
@@ -824,6 +826,18 @@ qpmReferencesCatalogRelation(QueryDesc *queryDesc)
 static void
 qpmProcess(QueryDesc *queryDesc)
 {
+	/* Do not track or store query plans in initdb mode */
+	if (YBIsInitDbModeEnvVarSet())
+		return;
+
+	/*
+	 * A parallel worker's plan is only the subtree below the Gather; its
+	 * PARAM_EXEC references can't be deparsed, and the leader records the
+	 * full plan anyway.
+	 */
+	if (IsParallelWorker())
+		return;
+
 	if (YbQpmIsEnabled() &&
 		!qpmUnderUtility &&
 		(qpmNestedLevel == 0 || yb_qpm_configuration.track == YB_QPM_TRACK_ALL) &&
@@ -832,18 +846,16 @@ qpmProcess(QueryDesc *queryDesc)
 		 queryDesc->plannedstmt->commandType == CMD_UPDATE ||
 		 queryDesc->plannedstmt->commandType == CMD_MERGE ||
 		 queryDesc->plannedstmt->commandType == CMD_INSERT) &&
-		queryDesc->plannedstmt->queryId > 0 &&
+		queryDesc->plannedstmt->queryId != 0 &&
 		queryDesc->sourceText != NULL &&
 		strstr(queryDesc->sourceText, QPM_SKIP_TEXT) == NULL &&
 		(yb_qpm_configuration.track_catalog_queries ||
 		 !qpmReferencesCatalogRelation(queryDesc)))
 	{
 		CHECK_GLOBALS;
-		if (queryDesc->totaltime != NULL)
-			InstrEndLoop(queryDesc->totaltime);
-
 		/*
-		 * Insert or update an entry.
+		 * Insert or update an entry. query_instr->total is already final:
+		 * ExecutorRun and ExecutorFinish start and stop the timer.
 		 */
 		qpmInsert(0, 0, queryDesc->plannedstmt->queryId, 0,
 				  NULL, NULL, NULL,
@@ -988,14 +1000,12 @@ qpmPrepareParamsForInsert(QueryDesc *queryDesc, char **paramText,
 		Assert(*planText != NULL && strlen(*planText) > 0);
 		*freePlanText = true;
 
-		if (queryDesc->totaltime != NULL)
+		if (queryDesc->query_instr != NULL)
 		{
-			Assert(queryDesc->totaltime->total > 0.0);
-
 			/*
 			 * Get the total elapsed time (in milliseconds) from the query descriptor.
 			 */
-			*totalTime = queryDesc->totaltime->total * 1000.0;
+			*totalTime = INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->total);
 			*estTotalCost = queryDesc->plannedstmt->planTree->total_cost;
 		}
 	}
@@ -1096,11 +1106,18 @@ qpmInsert(uint32 databaseId, uint32 userId, uint64 queryId, uint64 planId,
 		else
 			hashEntry->lastUsedTime = *lastUsedTime;
 
-		if (totalTime == 0.0 && queryDesc != NULL && queryDesc->totaltime != NULL)
+		if (queryDesc != NULL && queryDesc->query_instr != NULL)
+		{
 			/*
-			 * Get the total elapsed time (in milliseconds) from the query descriptor.
+			 * qpmProcess passes 0 for both. avg_est_cost is estTotalCost / cnt,
+			 * so a repeat execution must add planTree->total_cost or the
+			 * average decays toward 0.
 			 */
-			totalTime = queryDesc->totaltime->total * 1000.0;
+			if (totalTime == 0.0)
+				totalTime = INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->total);
+			if (estTotalCost == 0.0)
+				estTotalCost = queryDesc->plannedstmt->planTree->total_cost;
+		}
 
 		if (totalTime > 0.0)
 		{
@@ -1540,83 +1557,61 @@ YbQpmInit(void)
 	EnableQueryId();
 }
 
-/*
- * Compute the space needed for QPM-related shared memory.
- */
-Size
-YbQpmShmemSize(void)
+static void
+YbQpmShmemRequest(void *arg)
 {
-	Size		size = sizeof(YbQpmSharedState);
+	/* Disable QPM in initdb mode */
+	if (!YBIsEnabledInPostgresEnvVar() || YBIsInitDbModeEnvVarSet())
+		return;
 
-	size = add_size(size, qpmLruClockSize());
-	size = add_size(size, hash_estimate_size(yb_qpm_configuration.max_cache_size + 1,
-											 sizeof(YbQpmHashEntry)));
-	size = MAXALIGN(size);
+	ShmemRequestStruct(.name = "qpm",
+					   .size = sizeof(YbQpmSharedState),
+					   .ptr = (void **) &qpm);
 
-	return size;
+	/*
+	 * Allocate the LRU clock.
+	 */
+	ShmemRequestStruct(.name = "qpmLruClock",
+					   .size = qpmLruClockSize(),
+					   .ptr = (void **) &qpmLruClock);
+
+	/*
+	 * Initialize the hash table.
+	 */
+	ShmemRequestHash(.name = "qpm: hashtable",
+					 .nelems = yb_qpm_configuration.max_cache_size + 1,
+					 .ptr = &qpmHashTable,
+					 .hash_info.keysize = sizeof(YbQpmHashKey),
+					 .hash_info.entrysize = sizeof(YbQpmHashEntry),
+					 .hash_info.hash = qpmHash,
+					 .hash_info.match = qpmMatch,
+					 .hash_flags = HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
 }
 
 /*
  * Allocate and initialize QPM-related shared memory.
  */
-void
-YbQpmShmemInit(void)
+static void
+YbQpmShmemInit(void *arg)
 {
-	bool		foundSharedState = false;
+	/* Disable QPM in initdb mode */
+	if (!YBIsEnabledInPostgresEnvVar() || YBIsInitDbModeEnvVarSet())
+		return;
 
-	if (prev_shmem_startup_hook)
-		prev_shmem_startup_hook();
-
-	qpm = NULL;
-	qpmHashTable = NULL;
-	qpmLruClock = NULL;
-	qpmLock = NULL;
-
-	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
-
-	qpm = ShmemInitStruct("qpm", sizeof(YbQpmSharedState), &foundSharedState);
-
-	if (!foundSharedState)
-	{
-		/*
-		 * Initialize the QPM lock.
-		 */
-		qpmLock = &(qpm->lock);
-		int			trancheId = LWLockNewTrancheId();
-
-		LWLockInitialize(qpmLock, trancheId);
-		LWLockRegisterTranche(trancheId, "qpm");
-
-		/*
-		 * Allocate the LRU clock.
-		 */
-		bool		foundLruClock;
-
-		qpmLruClock = ShmemInitStruct("qpmLruClock", qpmLruClockSize(), &foundLruClock);
-		(void) foundLruClock;
-
-		memset(qpmLruClock, 0, qpmLruClockSize());
-	}
-
-	HASHCTL		info;
-
-	memset(&info, 0, sizeof(info));
-	info.keysize = sizeof(YbQpmHashKey);
-	info.entrysize = sizeof(YbQpmHashEntry);
-	info.hash = qpmHash;
-	info.match = qpmMatch;
+	Assert(qpm != NULL);
+	Assert(qpmHashTable != NULL);
+	Assert(qpmLruClock != NULL);
 
 	/*
-	 * Initialize the hash table.
+	 * Initialize the QPM lock.
 	 */
-	qpmHashTable = ShmemInitHash("qpm: hashtable", yb_qpm_configuration.max_cache_size + 1,
-								 yb_qpm_configuration.max_cache_size + 1, &info,
-								 HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+	qpmLock = &(qpm->lock);
+	LWLockInitialize(qpmLock, LWLockNewTrancheId("qpm"));
+
+	memset(qpmLruClock, 0, qpmLruClockSize());
 
 	qpm->totalTime = 0;
 	qpm->numCalls = 0;
-
-	LWLockRelease(AddinShmemInitLock);
 
 	/*
 	 * If we're in the postmaster (or a standalone backend...), set up a shmem
@@ -1624,12 +1619,6 @@ YbQpmShmemInit(void)
 	 */
 	if (!IsUnderPostmaster)
 		on_shmem_exit(qpm_shmem_shutdown, (Datum) 0);
-
-	/*
-	 * Done if some other process already completed our initialization.
-	 */
-	if (foundSharedState)
-		return;
 
 	/*
 	 * Read the QPM entry file (if any) and populate the QPM structures.
@@ -1650,8 +1639,8 @@ typedef struct YbPlanStatePtr
 {
 	PlanState  *ps;
 	bool processed;
-	Instrumentation *instrument;
-	WorkerInstrumentation *worker_instrument;
+	NodeInstrumentation *instrument;
+	WorkerNodeInstrumentation *worker_instrument;
 	struct SharedJitInstrumentation *worker_jit_instrument;
 } YbPlanStatePtr;
 
@@ -1965,6 +1954,7 @@ yb_pg_stat_plans_get_all_entries(PG_FUNCTION_ARGS)
 		TupleDescInitEntry(tupdesc, (AttrNumber) 12, "avg_est_cost", FLOAT8OID, -1, 0);
 		TupleDescInitEntry(tupdesc, (AttrNumber) 13, "plan", TEXTOID, -1, 0);
 
+		TupleDescFinalize(tupdesc);
 		funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
 		/* Store max calls, and the entry array as function context. */

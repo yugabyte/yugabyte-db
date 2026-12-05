@@ -40,6 +40,8 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -54,10 +56,10 @@ import javax.annotation.Nullable;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.ToString;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.util.CollectionUtils;
 import org.yaml.snakeyaml.Yaml;
 
 public abstract class KubernetesManager {
@@ -670,7 +672,7 @@ public abstract class KubernetesManager {
     }
 
     HelmUtils.mergeYaml(universeOverridesCopy, azOverridesCopy);
-    String mergedOverrides = createTempFile(universeOverridesCopy);
+    String mergedOverrides = writeTempYaml(List.of(universeOverridesCopy), "values");
 
     List<String> commandList =
         ImmutableList.of(
@@ -713,7 +715,6 @@ public abstract class KubernetesManager {
    * @param overridesFile Path to the helm overrides YAML file
    * @return Formatted labels string (key1=value1,key2=value2) or null if no labels found
    */
-  @SuppressWarnings("unchecked")
   private String extractAndFormatCommonLabels(String overridesFile) {
     if (overridesFile == null || overridesFile.isEmpty()) {
       return null;
@@ -721,25 +722,13 @@ public abstract class KubernetesManager {
     try {
       String yamlContent = Files.readString(Path.of(overridesFile));
       Map<String, Object> overrides = new Yaml().load(yamlContent);
-      if (overrides == null || !overrides.containsKey("commonLabels")) {
-        return null;
-      }
-      Object commonLabelsObj = overrides.get("commonLabels");
-      if (!(commonLabelsObj instanceof Map)) {
-        return null;
-      }
-      Map<String, Object> commonLabels = (Map<String, Object>) commonLabelsObj;
+      Map<String, String> commonLabels = KubernetesUtil.getCommonLabels(overrides);
       if (commonLabels.isEmpty()) {
         return null;
       }
       // Format as key1=value1,key2=value2
-      // Convert values to strings to handle non-string types (numbers, booleans, etc.)
       return commonLabels.entrySet().stream()
-          .map(
-              entry ->
-                  entry.getKey()
-                      + "="
-                      + (entry.getValue() != null ? entry.getValue().toString() : ""))
+          .map(entry -> entry.getKey() + "=" + entry.getValue())
           .collect(Collectors.joining(","));
     } catch (Exception e) {
       LOG.warn(
@@ -750,17 +739,17 @@ public abstract class KubernetesManager {
     }
   }
 
-  private String createTempFile(Map<String, Object> valuesMap) {
-    Path tempFile;
+  /** Writes the YAML documents to a new temp file and returns its path. */
+  protected String writeTempYaml(List<?> docs, String namePrefix) {
     try {
-      tempFile = fileHelperService.createTempFile("values", ".yml");
-      try (BufferedWriter bw = new BufferedWriter(new FileWriter(tempFile.toFile())); ) {
-        new Yaml().dump(valuesMap, bw);
-        return tempFile.toAbsolutePath().toString();
+      Path tempFile = fileHelperService.createTempFile(namePrefix, ".yml");
+      try (BufferedWriter bw = new BufferedWriter(new FileWriter(tempFile.toFile()))) {
+        new Yaml().dumpAll(docs.iterator(), bw);
       }
+      return tempFile.toAbsolutePath().toString();
     } catch (IOException e) {
       LOG.error(e.getMessage());
-      throw new RuntimeException("Error writing values map to temp file!");
+      throw new RuntimeException("Error writing " + namePrefix + " YAML file.", e);
     }
   }
 
@@ -1022,9 +1011,11 @@ public abstract class KubernetesManager {
 
   /* kubernetes interface */
 
-  public abstract void createNamespace(Map<String, String> config, String universePrefix);
+  public abstract void createNamespace(
+      Map<String, String> config, String namespace, Map<String, String> labels);
 
-  public abstract void applySecret(Map<String, String> config, String namespace, String pullSecret);
+  public abstract void applySecret(
+      Map<String, String> config, String namespace, String pullSecret, Map<String, String> labels);
 
   public abstract Pod getPodObject(Map<String, String> config, String namespace, String podName);
 
@@ -1046,7 +1037,8 @@ public abstract class KubernetesManager {
     return namespaceNames.contains(namespace);
   }
 
-  public abstract boolean dbNamespaceExists(Map<String, String> config, String namespace);
+  public abstract boolean dbNamespaceExists(
+      Map<String, String> config, String namespace, Map<String, String> labels);
 
   public abstract PodStatus getPodStatus(
       Map<String, String> config, String namespace, String podName);
@@ -1077,8 +1069,12 @@ public abstract class KubernetesManager {
   public abstract void PauseAllPodsInRelease(
       Map<String, String> config, String universePrefix, String namespace, boolean newNamingStyle);
 
+  // Deletes the StatefulSets, then the PVCs, labelled with any of the given helm release names.
   public abstract void deleteStorage(
-      Map<String, String> config, String universePrefix, String namespace);
+      UUID universeUUID,
+      Map<String, String> config,
+      Collection<String> helmReleaseNames,
+      String namespace);
 
   public abstract void deleteNamespace(Map<String, String> config, String namespace);
 
@@ -1215,7 +1211,8 @@ public abstract class KubernetesManager {
       String helmReleaseName,
       String appName,
       boolean newNamingStyle,
-      int replicaCount);
+      int replicaCount,
+      Duration readyTimeout);
 
   public abstract boolean resourceExists(
       Map<String, String> config, String resourceType, String resourceName, String namespace);

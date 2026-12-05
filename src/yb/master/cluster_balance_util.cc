@@ -38,6 +38,8 @@ DECLARE_int32(replication_factor);
 
 DECLARE_bool(allow_leader_balancing_dead_node);
 
+DECLARE_bool(enable_tiered_storage);
+
 namespace yb {
 namespace master {
 
@@ -98,7 +100,7 @@ bool CBTabletMetadata::CanAddTSToMissingPlacements(
 std::string CBTabletMetadata::ToString() const {
   return YB_STRUCT_TO_STRING(
       running, starting, is_under_replicated, under_replicated_placements,
-      is_over_replicated, over_replicated_tablet_servers, over_max_placements,
+      is_over_replicated, is_split_parent, over_replicated_tablet_servers, over_max_placements,
       wrong_placement_tablet_servers, removal_pending_tablet_servers, blacklisted_tablet_servers,
       leader_blacklisted_tablet_servers, leader_uuid, leader_stepdown_failures, size);
 }
@@ -107,7 +109,8 @@ PerRunState::PerRunState(const TabletInfoMap& tablet_map) : tablet_map_(tablet_m
 
 int GlobalLoadState::GetGlobalLoad(const TabletServerId& ts_uuid) const {
   const auto& ts_meta = per_ts_global_meta_.at(ts_uuid);
-  return ts_meta.starting_tablets_count + ts_meta.running_tablets_count;
+  return ts_meta.starting_tablets_count + ts_meta.running_tablets_count -
+         ts_meta.split_parents_count;
 }
 
 int GlobalLoadState::GetGlobalLeaderLoad(const TabletServerId& ts_uuid) const {
@@ -211,13 +214,18 @@ bool PerTableLoadState::CompareLoad(
 
 size_t PerTableLoadState::GetLoad(const TabletServerId& ts_uuid) const {
   const auto& ts_meta = per_ts_meta_.at(ts_uuid);
-  return ts_meta.starting_tablets.size() + ts_meta.running_tablets.size();
+  // split_parent_tablets is a subset of the other two sets, so this does not wrap.
+  return ts_meta.starting_tablets.size() + ts_meta.running_tablets.size() -
+         ts_meta.split_parent_tablets.size();
 }
 
 size_t PerTableLoadState::GetPossiblyTransientLoad(const TabletServerId& ts_uuid) const {
   return std::ranges::count_if(
-      per_ts_meta_.at(ts_uuid).running_tablets,
-      [this](const auto& tablet_id) { return per_tablet_meta_.at(tablet_id).is_over_replicated; });
+      per_ts_meta_.at(ts_uuid).running_tablets, [this](const auto& tablet_id) {
+        const auto& tablet_meta = per_tablet_meta_.at(tablet_id);
+        // A split parent is already left out of GetLoad, so it is not discounted again here.
+        return tablet_meta.is_over_replicated && !tablet_meta.is_split_parent;
+      });
 }
 
 size_t PerTableLoadState::GetTabletDriveLoad(
@@ -238,26 +246,7 @@ size_t PerTableLoadState::GetLeaderLoad(const TabletServerId& ts_uuid) const {
 
 bool PerTableLoadState::ShouldSkipReplica(const TabletReplica& replica) {
   auto desc = replica.ts_desc.lock();
-  if (!desc) {
-    return true;
-  }
-  bool is_replica_live = IsTsInLivePlacement(desc);
-  // Ignore read replica when balancing live nodes.
-  if (options_->type == ReplicaType::kLive && !is_replica_live) {
-    return true;
-  }
-  // Ignore live replica when balancing read replicas.
-  if (options_->type == ReplicaType::kReadOnly && is_replica_live) {
-    return true;
-  }
-  // Ignore read replicas from other clusters.
-  if (options_->type == ReplicaType::kReadOnly && !is_replica_live) {
-    const string& placement_uuid = desc->placement_uuid();
-    if (placement_uuid != options_->placement_uuid) {
-      return true;
-    }
-  }
-  return false;
+  return !desc || !IsTsInRunPlacement(desc);
 }
 
 size_t PerTableLoadState::GetReplicaCount(std::shared_ptr<const TabletReplicaMap> replica_map) {
@@ -304,6 +293,23 @@ Status PerTableLoadState::UpdateTablet(TabletInfo *tablet) {
         "list (replaced, or registered after this load-balancer run started)", ts_uuid, tablet_id);
     }
     auto& meta_ts = per_ts_meta_[ts_uuid];
+
+    // Tiered storage: a replica the tserver is moving toward its target (IN_PROGRESS) counts
+    // against the migration caps until the tserver reports it on the target tier, converged (DONE)
+    // or gave up (FAILED). NONE is a replica not open yet (still bootstrapping, or a FAILED peer)
+    // or one no pass has scanned since its tserver started, so nothing is moving it; DONE with
+    // another current tier is a replica on a tserver with no disk on its target, which runs on
+    // its home disk and never moves. Neither, like a replica on a dead tserver, may hold a slot.
+    // The Raft state is not consulted: a follower is UNKNOWN here for a heartbeat after every term
+    // or config change, and its migration does not pause for that.
+    if (!replica.target_storage_tier.empty() &&
+        replica.current_storage_tier != replica.target_storage_tier &&
+        replica.tier_migration_state == tserver::TierMigrationStatusPB::IN_PROGRESS &&
+        meta_ts.descriptor->HasStorageTier(replica.target_storage_tier) &&
+        (!check_ts_liveness_ || meta_ts.descriptor->IsLiveAndHasReported())) {
+      global_state_->AddTierMigrationInFlight(tablet_id, ts_uuid);
+      global_state_->activity_info_.has_ongoing_tier_migrations_ = true;
+    }
 
     // If the TS of this replica is deemed DEAD then perform LBing only if it is blacklisted.
     if (check_ts_liveness_ && !meta_ts.descriptor->IsLiveAndHasReported()) {
@@ -647,6 +653,21 @@ Result<bool> PerTableLoadState::CanAddTabletToTabletServer(
     return false;
   }
 
+  // A placement that names a storage tier only gets load on servers with a disk on it, while
+  // another server that could take the replica has one (IsStorageTierEnforced, per block). Two
+  // exemptions keep repair and drains unblocked: a server whose tiers are unknown (registered
+  // none: an older binary, --enable_tiered_storage off, or not re-registered yet) is accepted,
+  // and so is any server when no eligible one in its block has the tier. Create-time placement
+  // stays strict in CatalogManager::GetTsDescsFromPlacementInfo.
+  if (IsStorageTierEnforced(to_placement)) {
+    const auto tiers = ts_meta.descriptor->GetStorageTiers();
+    if (!tiers.empty() && !tiers.contains(placement_.storage_tier())) {
+      VLOG(4) << "TS " << to_ts << " has no " << placement_.storage_tier()
+              << " disk, so cannot add tablet " << tablet_id;
+      return false;
+    }
+  }
+
   if (to_placement) {
     const auto& tablet_meta = per_tablet_meta_.at(tablet_id);
     auto projected_count =
@@ -724,6 +745,42 @@ size_t PerTableLoadState::PlacementBlockMaxReplicas(const CloudInfoPB& cloud_inf
   // own cloud info): only the replication factor bounds the placement.
   return FindWithDefault(
       placement_block_max_replicas_, cloud_info, implicit_cast<size_t>(placement_.num_replicas()));
+}
+
+bool PerTableLoadState::IsStorageTierEnforced(const std::optional<CloudInfoPB>& to_block) {
+  const auto& tier = placement_.storage_tier();
+  if (!FLAGS_enable_tiered_storage || tier.empty()) {
+    return false;
+  }
+  const bool by_block = !placement_.placement_blocks().empty();
+  if (by_block) {
+    if (!to_block) {
+      return false;  // Outside every block: CanAddTabletToTabletServer refuses it anyway.
+    }
+    auto it = storage_tier_enforced_by_block_.find(*to_block);
+    if (it != storage_tier_enforced_by_block_.end()) {
+      return it->second;
+    }
+  } else if (storage_tier_enforced_.has_value()) {
+    return *storage_tier_enforced_;
+  }
+  bool enforced = false;
+  for (const auto& [ts_uuid, ts_meta] : per_ts_meta_) {
+    if (!ts_meta.descriptor || global_state_->blacklisted_servers_.count(ts_uuid) ||
+        !IsTsInRunPlacement(ts_meta.descriptor) ||
+        (by_block && !ts_meta.descriptor->MatchesCloudInfo(*to_block)) ||
+        !ts_meta.descriptor->HasStorageTier(tier)) {
+      continue;
+    }
+    enforced = true;
+    break;
+  }
+  if (by_block) {
+    storage_tier_enforced_by_block_[*to_block] = enforced;
+  } else {
+    storage_tier_enforced_ = enforced;
+  }
+  return enforced;
 }
 
 std::optional<CloudInfoPB> PerTableLoadState::GetValidPlacement(const TabletServerId& ts_uuid) {
@@ -1038,6 +1095,24 @@ int PerTableLoadState::AdjustLeaderBalanceThreshold(int zone_set_size) {
   return adjusted_leader_balance_threshold;
 }
 
+void PerTableLoadState::MarkAsSplitParent(const TabletId& tablet_id) {
+  auto& tablet_meta = per_tablet_meta_[tablet_id];
+  if (tablet_meta.is_split_parent) {
+    return;
+  }
+  tablet_meta.is_split_parent = true;
+  ++num_split_parents_;
+  for (auto& [ts_uuid, ts_meta] : per_ts_meta_) {
+    if (!ts_meta.running_tablets.contains(tablet_id) &&
+        !ts_meta.starting_tablets.contains(tablet_id)) {
+      continue;
+    }
+    if (ts_meta.split_parent_tablets.insert(tablet_id).second) {
+      ++global_state_->per_ts_global_meta_[ts_uuid].split_parents_count;
+    }
+  }
+}
+
 Status PerTableLoadState::AddRunningTablet(const TabletId& tablet_id,
                                            const TabletServerId& ts_uuid,
                                            const std::string& path) {
@@ -1081,6 +1156,9 @@ Status PerTableLoadState::RemoveRunningTablet(
   global_state_->per_ts_global_meta_[ts_uuid].running_tablets_count -= num_erased;
   total_running_ -= num_erased;
   per_tablet_meta_[tablet_id].running -= num_erased;
+  if (meta_ts.split_parent_tablets.erase(tablet_id) > 0) {
+    --global_state_->per_ts_global_meta_[ts_uuid].split_parents_count;
+  }
   bool found = false;
   for (auto &path : meta_ts.path_to_tablets) {
     if (path.second.erase(tablet_id) == 0) {
@@ -1104,6 +1182,10 @@ Status PerTableLoadState::AddStartingTablet(
     ++total_starting_;
     ++global_state_->total_starting_tablets_;
     ++per_tablet_meta_[tablet_id].starting;
+    if (per_tablet_meta_[tablet_id].is_split_parent &&
+        per_ts_meta_.at(ts_uuid).split_parent_tablets.insert(tablet_id).second) {
+      ++global_state_->per_ts_global_meta_[ts_uuid].split_parents_count;
+    }
     // If we are initializing, tablets_missing_replicas_ is not initialized yet, but
     // state_->UpdateTablet will add the tablet to the over-replicated map if required.
     // If we have already initialized and the tablet wasn't over replicated before the

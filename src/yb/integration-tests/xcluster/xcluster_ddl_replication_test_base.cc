@@ -19,6 +19,7 @@
 #include "yb/client/table.h"
 #include "yb/client/xcluster_client.h"
 #include "yb/client/yb_table_name.h"
+#include "yb/common/common_types.pb.h"
 
 #include "yb/integration-tests/xcluster/xcluster_test_base.h"
 #include "yb/integration-tests/xcluster/xcluster_test_utils.h"
@@ -28,6 +29,7 @@
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/tserver_xcluster_context_if.h"
 #include "yb/tserver/xcluster_ddl_queue_handler.h"
 #include "yb/util/backoff_waiter.h"
 
@@ -77,6 +79,32 @@ Status XClusterDDLReplicationTestBase::SetUpClusters(const SetupParams& params) 
   consumer_conn_ = std::make_unique<pgwrapper::PGConn>(
       VERIFY_RESULT(consumer_cluster_.ConnectToDB(namespace_name)));
   return Status::OK();
+}
+
+Status XClusterDDLReplicationTestBase::SetUpClustersAndCheckpointReplicationGroup(
+    const SetupParams& params) {
+  RETURN_NOT_OK(SetUpClusters(params));
+  LOG(INFO) << "SetupClusters done";
+
+  RETURN_NOT_OK(
+      CheckpointReplicationGroup(kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  LOG(INFO) << "CheckpointReplicationGroup done";
+  // Bootstrap here would have no effect because the database is empty so we skip it for the test.
+  return Status::OK();
+}
+
+Status XClusterDDLReplicationTestBase::SetUpClustersAndReplication(const SetupParams& params) {
+  RETURN_NOT_OK(SetUpClustersAndCheckpointReplicationGroup(params));
+  LOG(INFO) << "SetUpClustersAndCheckpointReplicationGroup done";
+
+  RETURN_NOT_OK(CreateReplicationFromCheckpoint());
+  LOG(INFO) << "CreateReplicationFromCheckpoint done";
+  return Status::OK();
+}
+
+Result<HybridTime> XClusterDDLReplicationTestBase::GetXClusterSafeTime() {
+  return consumer_client()->GetXClusterSafeTimeForNamespace(
+      VERIFY_RESULT(GetNamespaceId(consumer_client())), master::XClusterSafeTimeFilter::NONE);
 }
 
 Status XClusterDDLReplicationTestBase::CheckpointReplicationGroupOnNamespaces(
@@ -313,6 +341,80 @@ bool XClusterDDLReplicationTestBase::SetReplicationDirection(
   LOG(INFO) << "Switched replication direction to "
             << (replication_direction_ == ReplicationDirection::AToB ? "A -> B" : "B -> A");
   return true;
+}
+
+void XClusterDDLReplicationSwitchoverTest::SetUp() {
+  TEST_SETUP_SUPER(XClusterDDLReplicationTestBase);
+  // DDLs need to to be processed sequentially, so increase the timeout.
+  propagation_timeout_ *= 2;
+}
+
+bool XClusterDDLReplicationSwitchoverTest::SetReplicationDirection(ReplicationDirection direction) {
+  if (XClusterDDLReplicationTestBase::SetReplicationDirection(direction)) {
+    std::swap(cluster_A_, cluster_B_);
+    return true;
+  }
+  return false;
+}
+
+Status XClusterDDLReplicationSwitchoverTest::Switchover() {
+  LOG(INFO) << "===== Beginning switchover: checkpoint B";
+  SetReplicationDirection(ReplicationDirection::BToA);
+  RETURN_NOT_OK(CheckpointReplicationGroup(
+      kBackwardsReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  LOG(INFO) << "===== Switchover: set up replication from B to A";
+  SetReplicationDirection(ReplicationDirection::BToA);
+  RETURN_NOT_OK(CreateReplicationFromCheckpoint(
+      cluster_A_->mini_cluster_->GetMasterAddresses(), kBackwardsReplicationGroupId));
+  LOG(INFO) << "===== Continuing switchover: drop replication from A to B";
+  SetReplicationDirection(ReplicationDirection::AToB);
+  RETURN_NOT_OK(DeleteOutboundReplicationGroup());
+  LOG(INFO) << "===== Finishing switchover: wait for B to no longer be in readonly mode";
+  SetReplicationDirection(ReplicationDirection::BToA);
+  const auto namespace_id = VERIFY_RESULT(GetNamespaceId(producer_client()));
+  RETURN_NOT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_B_));
+  RETURN_NOT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_B_));
+  LOG(INFO) << "===== Switchover done";
+
+  return Status::OK();
+}
+
+Status XClusterDDLReplicationSwitchoverTest::SwitchoverBack() {
+  LOG(INFO) << "===== Beginning switchover back: checkpoint A";
+  SetReplicationDirection(ReplicationDirection::AToB);
+  RETURN_NOT_OK(CheckpointReplicationGroup(
+      kReplicationGroupId, /*require_no_bootstrap_needed=*/false));
+  LOG(INFO) << "===== Switchover back: set up replication from A to B";
+  SetReplicationDirection(ReplicationDirection::AToB);
+  RETURN_NOT_OK(CreateReplicationFromCheckpoint(
+      cluster_B_->mini_cluster_->GetMasterAddresses(), kReplicationGroupId));
+  LOG(INFO) << "===== Continuing switchover back: drop replication from B to A";
+  SetReplicationDirection(ReplicationDirection::BToA);
+  RETURN_NOT_OK(DeleteOutboundReplicationGroup(kBackwardsReplicationGroupId));
+  LOG(INFO) << "===== Finishing switchover back: wait for A to no longer be in readonly mode";
+  SetReplicationDirection(ReplicationDirection::AToB);
+  const auto namespace_id = VERIFY_RESULT(GetNamespaceId(producer_client()));
+  RETURN_NOT_OK(WaitForReadOnlyModeOnAllTServers(namespace_id, /*is_read_only=*/false, cluster_A_));
+  RETURN_NOT_OK(WaitForNotAutomaticTargetOnAllTServers(namespace_id, cluster_A_));
+  LOG(INFO) << "===== Switchover back done";
+
+  return Status::OK();
+}
+
+// The role arrives in a separate heartbeat field from the safe time map behind read-only mode, and
+// AUTOMATIC_TARGET/UNAVAILABLE roles refuse sequence manipulation functions and DDLs.
+Status XClusterDDLReplicationSwitchoverTest::WaitForNotAutomaticTargetOnAllTServers(
+    const NamespaceId& namespace_id, Cluster* cluster) {
+  for (auto& tserver : cluster->mini_cluster_->mini_tablet_servers()) {
+    RETURN_NOT_OK(Wait(
+        [&]() -> Result<bool> {
+          const auto role = tserver->server()->GetXClusterContext().GetXClusterRole(namespace_id);
+          return role != XClusterNamespaceInfoPB::AUTOMATIC_TARGET &&
+                 role != XClusterNamespaceInfoPB::UNAVAILABLE;
+        },
+        PropagationDeadline(), Format("Wait for namespace $0 to drop target role", namespace_id)));
+  }
+  return Status::OK();
 }
 
 }  // namespace yb

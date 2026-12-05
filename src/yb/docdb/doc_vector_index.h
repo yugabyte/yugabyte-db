@@ -68,6 +68,11 @@ struct DocVectorIndexInsertEntry {
   // the chunk when the index stores payloads, so search can resolve rows without reading the
   // reverse mapping, see DocVectorIndex::StoresPayload.
   KeyBuffer ybctid;
+
+  // Hybrid time at or after which the row is visible, and the write id that orders the writes of a
+  // batch at it. Goes into the payload with the ybctid, so a search can tell whether the vector is
+  // visible at its read time.
+  DocHybridTime write_time;
 };
 
 struct DocVectorIndexSearchResultEntry {
@@ -84,7 +89,7 @@ using DocVectorIndexSearchResultEntries = std::vector<DocVectorIndexSearchResult
 struct DocVectorIndexEntry {
   vector_index::VectorId vector_id;
 
-  // The vector in the YSQL encoding, the same as EncodedDocVectorValue::data of the row.
+  // The vector in the YSQL encoding, as stored by the index, see DocVectorIndex::VectorMatches.
   Slice vector;
 
   // Empty when the index stores no payloads, see DocVectorIndex::StoresPayload.
@@ -131,6 +136,10 @@ class DocVectorIndexReverseMappingReader {
   // Returns ybctid which corresponds to the specified vector_id. Returns empty value if
   // no ybctid is found or kTombstone corresponds to the specified vector_id.
   Result<Slice> FetchYbctid(const vector_index::VectorId& vector_id);
+
+  // Read restart data for entries the fetches observed in the uncertainty window, see
+  // IntentAwareIterator::GetReadRestartData.
+  virtual Result<ReadRestartData> GetReadRestartData() const = 0;
 };
 
 using DocVectorIndexReverseMappingReaderPtr = std::unique_ptr<DocVectorIndexReverseMappingReader>;
@@ -140,6 +149,12 @@ class DocVectorIndexContext {
   virtual ~DocVectorIndexContext() = default;
   virtual Result<DocVectorIndexReverseMappingReaderPtr> CreateReverseMappingReader(
       const ReadHybridTime& read_ht, DocDBStatistics* statistics) const = 0;
+
+  // Bounds of the keys served by the tablet. Initialized only for a tablet created by a split.
+  virtual const KeyBounds& key_bounds() const = 0;
+
+  // Blocks until the WAL entry with op_id is durable, see VectorLSMOptions::wait_frontier_durable.
+  virtual void WaitWalDurable(const OpId& op_id) const = 0;
 };
 
 using DocVectorIndexContextPtr = std::unique_ptr<DocVectorIndexContext>;
@@ -191,9 +206,15 @@ class DocVectorIndex {
   // Whether the indexed table writes the reverse mapping, see TableWritesReverseMapping.
   virtual bool HasReverseMapping() const = 0;
 
+  // Whether the vector with the specified value is eligible for the index, see
+  // DocVectorIndexInsertEntry::value. Ineligible vectors are not added to the index. E.g. a zero
+  // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
+  virtual Result<bool> IsEligibleVector(Slice value) const = 0;
+
   virtual Result<DocVectorIndexViewPtr> CreateImmutableView() = 0;
 
-  virtual Status Insert(
+  // Returns the number of inserted entries, ineligible vectors are skipped.
+  virtual Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries, const InsertOptions& options) = 0;
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
@@ -201,10 +222,21 @@ class DocVectorIndex {
   // rather than vector count.
   virtual size_t EstimateNumVectorsForBytes(size_t bytes_limit) const = 0;
 
+  // Capacity of a new mutable chunk when the insert does not specify one.
+  virtual size_t DefaultChunkCapacity() const = 0;
+
+  // options.tenant is the tenant of the query, see PgVectorReadOptionsPB::tenant. An index with
+  // tenants searches only the tenant of the query, and fails when the query has none.
+  // Also returns the vectors tied in distance with the last of options.max_num_results vectors, up
+  // to vector_index_max_extra_tied_results of them.
   virtual Result<DocVectorIndexSearchResult> Search(
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
       DocVectorIndexReverseMappingReader& reverse_mapping_reader) = 0;
   virtual Result<EncodedDistance> Distance(Slice lhs, Slice rhs) = 0;
+
+  // Whether index_vector, from DocVectorIndexEntry::vector, is what the index stores for
+  // row_vector, EncodedDocVectorValue::data of the row.
+  virtual Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const = 0;
   virtual void EnableAutoCompactions() = 0;
   virtual Status Compact() = 0;
   virtual Status WaitForCompaction() = 0;
@@ -244,8 +276,13 @@ class DocVectorIndex {
   storage::UserFrontierPtr GetInMemoryFrontier(storage::UpdateUserValueType type);
 
   virtual storage::FlushAbility GetFlushAbility() = 0;
+
+  // Returns terminal failure without waiting for in-flight saves.
+  virtual Status GetFlushStatus() const = 0;
   virtual Status CreateCheckpoint(const std::string& out) = 0;
   virtual const std::string& ToString() const = 0;
+  // See VectorLSM::StartDestroy.
+  virtual void StartDestroy() = 0;
   virtual Status Destroy() = 0;
   virtual Result<size_t> TotalEntries() const = 0;
 
@@ -281,6 +318,9 @@ class DocVectorIndex {
   // Caches the true result; ComputeParentDataCompacted() is the uncached check.
   bool ParentDataCompacted();
 
+  // Whether the row with the specified key belongs to the indexed table.
+  bool IsIndexedTableKey(Slice key) const;
+
   // Writes reverse mapping for the vector id in `value`.
   // kInvalidColumnId means legacy raw-ybctid format; otherwise V1 value format.
   static void ApplyReverseEntry(
@@ -308,6 +348,12 @@ struct DocVectorIndexThreadPools {
   PriorityThreadPoolTokenPtr compaction_token;
 };
 using DocVectorIndexThreadPoolProvider = std::function<DocVectorIndexThreadPools()>;
+
+// The counterpart of DocVectorIndex::ModifyFlushedFrontier with kForce for a vector index that is
+// not open: sets the OpId of every chunk of the index stored in storage_dir to op_id, and adds a
+// chunk without a file carrying it, see vector_index::VectorLSMMetadataModifyChunkFrontiers.
+// Does nothing if storage_dir does not exist. Returns false if its manifest could not be loaded.
+Result<bool> ForceVectorIndexStorageOpId(const std::string& storage_dir, const OpId& op_id);
 
 // Doc vector index starts with background compactions disabled, they must be enabled explicitly:
 // don't forget to call EnableAutoCompactions().
