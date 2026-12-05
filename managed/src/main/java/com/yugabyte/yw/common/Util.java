@@ -1213,6 +1213,16 @@ public class Util {
     userIntent.providerSpecifications = null;
   }
 
+  /**
+   * Like {@link #convertSingleProviderSpecToOldSchema}, without checking whether multicloud is
+   * enabled. The intent must have exactly one provider specification.
+   */
+  public static void doConvertSingleProviderSpecToOldSchema(UserIntent userIntent) {
+    fillOldSchemaFieldsFromProviderSpecification(
+        userIntent, userIntent.providerSpecifications.get(0));
+    userIntent.providerSpecifications = null;
+  }
+
   /** Applies {@link #convertSingleProviderSpecToOldSchema} to every cluster in {@code params}. */
   public static void convertSingleProviderSpecsToOldSchema(
       RuntimeConfGetter confGetter, UniverseDefinitionTaskParams params) {
@@ -1253,6 +1263,19 @@ public class Util {
     }
     if (!Util.isMulticloudEnabled(confGetter, userIntent.providerType)) {
       return;
+    }
+    doConvertOldSchemaToProviderSpecification(userIntent);
+  }
+
+  /**
+   * Moves the legacy single-provider fields of {@code userIntent} into one ProviderSpecification,
+   * without checking whether multicloud is enabled. V2 does that when a request switches a cluster
+   * to provider_specs. The intent must have a provider and no provider specifications.
+   */
+  public static void doConvertOldSchemaToProviderSpecification(UserIntent userIntent) {
+    if (userIntent.providerType == null) {
+      Provider provider = Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
+      userIntent.providerType = provider.getCloudCode();
     }
     UUID providerUUID = UUID.fromString(userIntent.provider);
     UniverseDefinitionTaskParams.ProviderSpecification spec =
@@ -1344,7 +1367,7 @@ public class Util {
     cleanOldProviderFields(userIntent);
   }
 
-  private static void cleanOldProviderFields(UserIntent userIntent) {
+  public static void cleanOldProviderFields(UserIntent userIntent) {
     userIntent.provider = null;
     userIntent.providerType = null;
     userIntent.accessKeyCode = null;
