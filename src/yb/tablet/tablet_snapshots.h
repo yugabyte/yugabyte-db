@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -30,6 +32,8 @@
 #include "yb/docdb/docdb_fwd.h"
 
 #include "yb/rpc/scheduler.h"
+
+#include "yb/storage/storage_fwd.h"
 
 #include "yb/util/monotime.h"
 #include "yb/util/status_fwd.h"
@@ -62,6 +66,29 @@ YB_DEFINE_ENUM(CreateCheckpointIn, (kSubDir)(kUseSuffix));
 // it took at least --tablet_snapshot_op_slow_log_threshold_ms, at VLOG(1) otherwise. Returns the
 // current time, to be used as the start of the next step.
 MonoTime LogSnapshotStepDone(const std::string& log_prefix, std::string_view step, MonoTime start);
+
+// Why a checkpoint for a local catalog copy session was refused.
+YB_DEFINE_ENUM(CopyCheckpointRefusal, (kNone)(kSnapshotWaiting)(kRestorePending));
+
+// Options of a checkpoint taken with UseTryLock::kTrue.
+struct TryLockCheckpointOptions {
+  // The checkpoint serves a local catalog copy session. It is refused while a snapshot creation
+  // waits for or holds the checkpoint lock, or while a sys catalog restore is pending. While it
+  // holds the lock, a checkpoint that is not for a copy waits for it instead of failing.
+  bool for_local_catalog_copy = false;
+
+  // A checkpoint not for a copy that finds the lock held by a copy checkpoint waits for it until
+  // this deadline. The default does not wait.
+  CoarseTimePoint copy_holder_wait_deadline;
+
+  // Set to the reason when a copy checkpoint is refused.
+  CopyCheckpointRefusal* refusal = nullptr;
+
+  // Set to the flushed frontiers recorded in the intents and regular checkpoints' manifests, or to
+  // null where a manifest has none.
+  storage::UserFrontierPtr* intents_frontier = nullptr;
+  storage::UserFrontierPtr* regular_frontier = nullptr;
+};
 
 struct CreateSnapshotData {
   HybridTime snapshot_hybrid_time;
@@ -117,7 +144,21 @@ class TabletSnapshots : public TabletComponent {
       const std::string& dir,
       CreateCheckpointIn create_checkpoint_in = CreateCheckpointIn::kSubDir,
       UseTryLock use_try_lock = UseTryLock::kFalse,
-      SkipVectorIndexFlush skip_vector_index_flush = SkipVectorIndexFlush::kFalse);
+      SkipVectorIndexFlush skip_vector_index_flush = SkipVectorIndexFlush::kFalse,
+      const TryLockCheckpointOptions& try_lock_options = {});
+
+  // A sys catalog restore is pending from RestoreSysCatalogPendingStarted until the matching
+  // RestoreSysCatalogPendingFinished. Copy checkpoints are refused meanwhile.
+  void RestoreSysCatalogPendingStarted();
+  void RestoreSysCatalogPendingFinished();
+  bool RestoreSysCatalogPending() const;
+
+  // Whether a snapshot creation, a snapshot deletion or a snapshot dir tombstone waits for or
+  // holds the checkpoint lock.
+  bool SnapshotCreationWaiting() const;
+
+  // Whether a copy checkpoint holds the checkpoint lock. Used for tests only.
+  bool TEST_CopyHoldsCheckpointLock();
 
   // Returns the location of the last rocksdb checkpoint. Used for tests only.
   std::string TEST_LastRocksDBCheckpointDir() { return TEST_last_rocksdb_checkpoint_dir_; }
@@ -209,7 +250,16 @@ class TabletSnapshots : public TabletComponent {
 
   Status DoCreateCheckpoint(
       const std::string& dir, CreateCheckpointIn create_checkpoint_in,
-      SkipVectorIndexFlush skip_vector_index_flush);
+      SkipVectorIndexFlush skip_vector_index_flush,
+      const TryLockCheckpointOptions& try_lock_options);
+
+  // Takes the checkpoint lock with try_lock. A checkpoint not for a copy that finds the lock held
+  // by copy checkpoints retries until options.copy_holder_wait_deadline, across any number of
+  // them, and fails after a short grace period behind any other holder.
+  bool TryLockCheckpoint(
+      std::unique_lock<std::mutex>* lock, const TryLockCheckpointOptions& options);
+
+  Status CheckCopyCheckpointAllowed(const TryLockCheckpointOptions& options) const;
 
   std::string TEST_last_rocksdb_checkpoint_dir_;
   std::unique_ptr<Metrics> metrics_;
@@ -228,6 +278,15 @@ class TabletSnapshots : public TabletComponent {
   bool shutting_down_ GUARDED_BY(cleanup_mutex_) = false;
   // Declared after all state used by the function gauge so it detaches first during destruction.
   std::shared_ptr<void> metrics_detacher_;
+
+  std::atomic<size_t> snapshot_creations_waiting_{0};
+  std::atomic<size_t> sys_catalog_restores_pending_{0};
+
+  // Set while a copy checkpoint holds the checkpoint lock. copy_holder_cond_ is notified when it
+  // is cleared.
+  std::mutex copy_holder_mutex_;
+  std::condition_variable copy_holder_cond_;
+  bool copy_holds_checkpoint_lock_ GUARDED_BY(copy_holder_mutex_) = false;
 
   std::mutex last_snapshot_ht_mutex_;
   std::unordered_map<SnapshotScheduleId, HybridTime> last_snapshot_ht_

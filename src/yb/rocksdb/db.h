@@ -870,9 +870,12 @@ class DB {
   // you still need to call GetSortedWalFiles after GetLiveFiles to compensate
   // for new data that arrived to already-flushed column families while other
   // column families were flushing
+  //
+  // If flushed_frontier is not null, it receives a copy of the flushed frontier recorded in the
+  // manifest at manifest_file_size, or null if the manifest has none.
   virtual Status GetLiveFiles(
       std::vector<std::string>&, uint64_t* manifest_file_size, bool flush_memtable,
-      FlushReason flush_reason) = 0;
+      FlushReason flush_reason, yb::storage::UserFrontierPtr* flushed_frontier = nullptr) = 0;
 
   // Retrieve the sorted list of all wal files with earliest file first
   virtual Status GetSortedWalFiles(VectorLogPtr* files) = 0;

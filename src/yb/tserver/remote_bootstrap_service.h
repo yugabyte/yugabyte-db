@@ -31,6 +31,7 @@
 //
 #pragma once
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 
@@ -61,7 +62,8 @@ class RemoteBootstrapServiceImpl : public RemoteBootstrapServiceIf {
                              TabletPeerLookupIf* tablet_peer_lookup,
                              const scoped_refptr<MetricEntity>& metric_entity,
                              CloudInfoPB cloud_info,
-                             rpc::ProxyCache* proxy_cache);
+                             rpc::ProxyCache* proxy_cache,
+                             std::function<NodeInstancePB()> instance_provider = {});
 
   ~RemoteBootstrapServiceImpl();
 
@@ -123,6 +125,11 @@ class RemoteBootstrapServiceImpl : public RemoteBootstrapServiceIf {
       ChangePeerRoleResponsePB* resp,
       rpc::RpcContext context) override;
 
+  void GetLocalCatalogTransactionState(
+      const GetLocalCatalogTransactionStateRequestPB* req,
+      GetLocalCatalogTransactionStateResponsePB* resp,
+      rpc::RpcContext context) override;
+
   void DumpStatusHtml(std::ostream& out);
 
  private:
@@ -157,7 +164,8 @@ class RemoteBootstrapServiceImpl : public RemoteBootstrapServiceIf {
   template <typename Request>
   Result<scoped_refptr<RemoteBootstrapSession>> CreateRemoteSession(
       const Request* req, const ServerRegistrationPB* tablet_leader_conn_info,
-      const std::string& requestor_string, RemoteBootstrapErrorPB::Code* error_code);
+      const std::string& requestor_string, RemoteBootstrapErrorPB::Code* error_code,
+      bool for_local_catalog_copy = false);
 
   // Validate the data identifier in a FetchData request.
   Status ValidateFetchRequestDataId(
@@ -185,13 +193,19 @@ class RemoteBootstrapServiceImpl : public RemoteBootstrapServiceIf {
       const std::string& new_session_id)
       REQUIRES(log_anchors_mutex_);
 
-  // Prune stale sessions_ for the same (requestor, tablet) on BeginRemoteBootstrapSession.
-  void PruneStaleRemoteBootstrapSessionsUnlocked(
+  // Prune stale sessions_ for the same (requestor, tablet) on BeginRemoteBootstrapSession, and on
+  // an EndRemoteBootstrapSession that names the requestor and tablet. Returns how many sessions
+  // it removed.
+  size_t PruneStaleRemoteBootstrapSessionsUnlocked(
       const std::string& tablet_id, const std::string& requestor_uuid,
       const std::string& new_session_id)
       REQUIRES(sessions_mutex_);
 
   void RemoveRemoteBootstrapSession(const std::string& session_id) REQUIRES(sessions_mutex_);
+
+  // Counts a refused local catalog copy session and erases it, so that it leaves no checkpoint dir
+  // or log anchor behind.
+  void FailLocalCatalogCopySession(const scoped_refptr<RemoteBootstrapSession>& session);
 
   void RemoveLogAnchorSession(const std::string& session_id) REQUIRES(log_anchors_mutex_);
 
@@ -208,6 +222,12 @@ class RemoteBootstrapServiceImpl : public RemoteBootstrapServiceIf {
   TabletPeerLookupIf* tablet_peer_lookup_;
   CloudInfoPB local_cloud_info_pb_;
   rpc::ProxyCache* proxy_cache_;
+  // The instance this server reports to local catalog copies. Empty when not set.
+  std::function<NodeInstancePB()> instance_provider_;
+
+  scoped_refptr<Counter> copy_sessions_refused_;
+  scoped_refptr<Counter> copy_sessions_refused_for_snapshot_;
+  scoped_refptr<Counter> copy_sessions_refused_for_restore_;
 
   // Protects sessions_ and session_expirations_ maps.
   mutable std::mutex sessions_mutex_;

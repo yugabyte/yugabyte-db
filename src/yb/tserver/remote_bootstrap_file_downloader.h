@@ -87,6 +87,13 @@ class RemoteBootstrapFileDownloader {
     return fs_manager_;
   }
 
+  // When set, files downloaded by DownloadFile(file_pb, ...) are written through this env, to a
+  // temp file in the target dir that is renamed over the target once synced. An encrypted env
+  // encrypts only files it creates this way.
+  void SetDownloadEnv(Env* download_env) {
+    download_env_ = download_env;
+  }
+
   const std::string& session_id() const {
     return session_id_;
   }
@@ -108,6 +115,7 @@ class RemoteBootstrapFileDownloader {
   std::string session_id_;
   MonoDelta session_idle_timeout_ = MonoDelta::kZero;
   std::function<bool()> is_cancelled_;
+  Env* download_env_ = nullptr;
   std::unordered_map<uint64_t, std::string> inode2file_;
 };
 

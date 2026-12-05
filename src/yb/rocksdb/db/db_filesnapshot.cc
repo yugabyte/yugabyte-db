@@ -95,8 +95,11 @@ int DBImpl::IsFileDeletionsEnabled() const {
 
 Status DBImpl::GetLiveFiles(
     std::vector<std::string>& ret, uint64_t* manifest_file_size, bool flush_memtable,
-    FlushReason flush_reason) {
+    FlushReason flush_reason, yb::storage::UserFrontierPtr* flushed_frontier) {
   *manifest_file_size = 0;
+  if (flushed_frontier) {
+    flushed_frontier->reset();
+  }
 
   mutex_.Lock();
 
@@ -159,6 +162,12 @@ Status DBImpl::GetLiveFiles(
 
   // find length of manifest file while holding the mutex lock
   *manifest_file_size = versions_->manifest_file_size();
+  if (flushed_frontier) {
+    auto* frontier = versions_->FlushedFrontier();
+    if (frontier) {
+      *flushed_frontier = frontier->Clone();
+    }
+  }
 
   mutex_.Unlock();
   return Status::OK();

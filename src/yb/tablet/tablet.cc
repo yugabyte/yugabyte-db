@@ -907,7 +907,7 @@ Tablet::Tablet(const TabletInitData& data)
       (is_sys_catalog_ || transactional)) {
     transaction_participant_ = std::make_unique<TransactionParticipant>(
         data.transaction_participant_context, this, DCHECK_NOTNULL(tablet_metrics_entity_),
-        data.parent_mem_tracker);
+        data.parent_mem_tracker, data.local_catalog_copy);
     if (data.waiting_txn_registry) {
       auto wq_token =
           DCHECK_NOTNULL(data.wait_queue_pool)->NewToken(ThreadPool::ExecutionMode::SERIAL);

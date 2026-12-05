@@ -217,6 +217,9 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
   }
   ThreadPool* waiting_txn_pool() const { return waiting_txn_pool_.get(); }
   ThreadPool* flush_bootstrap_state_pool() const { return flush_bootstrap_state_pool_.get(); }
+  ThreadPool* allocation_pool() const { return allocation_pool_.get(); }
+  const tablet::TabletOptions& tablet_options() const { return tablet_options_; }
+  MetricRegistry* metric_registry() const { return metric_registry_; }
 
   // Create a new tablet and register it with the tablet manager. The new tablet
   // is persisted on disk and opened before this method returns.

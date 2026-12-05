@@ -40,6 +40,7 @@
 #include "yb/tserver/remote_client_base.h"
 
 #include "yb/util/disk_space_checker.h"
+#include "yb/util/monotime.h"
 
 namespace yb {
 
@@ -53,13 +54,35 @@ namespace tserver {
 // TODO:
 // * Parallelize download of blocks and WAL segments.
 //
+struct RemoteBootstrapClientOptions {
+  // The tablet requested from the source. When it differs from the local tablet id, Finish
+  // rewrites the downloaded superblock's ids to the local one.
+  std::optional<TabletId> source_tablet_id;
+  // Whether a session that succeeded asks the source to keep it.
+  bool keep_session = true;
+  bool download_retryable_requests = true;
+  bool download_snapshots = true;
+  bool download_wal = true;
+  // The Begin RPC timeout. Unset: remote_bootstrap_begin_session_timeout_ms.
+  std::optional<MonoDelta> begin_session_timeout;
+  bool for_local_catalog_copy = false;
+  // When set, downloaded RocksDB files are written through this env.
+  Env* download_env = nullptr;
+  // Upper bound on the FetchData timeout and deadline, below the source's idle timeout.
+  std::optional<MonoDelta> max_session_idle_timeout;
+  // Roots for a new tablet when Start gets no TSTabletManager.
+  std::string data_root_dir;
+  std::string wal_root_dir;
+};
+
 class RemoteBootstrapClient : public RemoteClientBase {
  public:
 
   // Construct the remote bootstrap client.
   // 'fs_manager' and 'messenger' must remain valid until this object is destroyed.
   RemoteBootstrapClient(
-      const TabletId& tablet_id, FsManager* fs_manager, std::function<bool()> is_cancelled = {});
+      const TabletId& tablet_id, FsManager* fs_manager, std::function<bool()> is_cancelled = {},
+      RemoteBootstrapClientOptions options = {});
 
   // Attempt to clean up resources on the remote end by sending an
   // EndRemoteBootstrapSession() RPC
@@ -112,6 +135,12 @@ class RemoteBootstrapClient : public RemoteClientBase {
   // should treat `IsShutdownInProgress()` as an expected outcome distinct from a real timeout.
   Status VerifyChangeRoleSucceeded(
       const std::shared_ptr<consensus::Consensus>& shared_consensus);
+
+  // The local catalog copy fields of the Begin response: checkpoint frontiers, settle op id, open
+  // transactions and source instance. Valid after Start.
+  const BeginRemoteBootstrapSessionResponsePB& local_catalog_copy_begin_response() const {
+    return local_catalog_copy_begin_response_;
+  }
 
  private:
   FRIEND_TEST(RemoteBootstrapRocksDBClientTest, TestBeginEndSession);
@@ -196,6 +225,9 @@ class RemoteBootstrapClient : public RemoteClientBase {
   bool download_retryable_requests_;
 
   std::string bootstrap_source_uuid_;
+
+  const RemoteBootstrapClientOptions options_;
+  BeginRemoteBootstrapSessionResponsePB local_catalog_copy_begin_response_;
 
   // Track the free space on the data and the WAL disks. Initialized by CheckDiskSpace() once the
   // tablet's directories are known.

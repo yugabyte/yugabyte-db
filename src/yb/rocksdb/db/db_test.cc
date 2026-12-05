@@ -4721,7 +4721,7 @@ class ModelDB: public DB {
   }
   virtual Status GetLiveFiles(
       std::vector<std::string>&, uint64_t* size, bool flush_memtable,
-      FlushReason flush_reason) override {
+      FlushReason flush_reason, yb::storage::UserFrontierPtr* flushed_frontier) override {
     return Status::OK();
   }
 
