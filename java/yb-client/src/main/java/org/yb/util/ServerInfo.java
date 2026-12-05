@@ -14,6 +14,8 @@
 package org.yb.util;
 
 import java.nio.ByteOrder;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import org.yb.CommonTypes;
 
@@ -26,6 +28,9 @@ public class ServerInfo {
   private boolean isLeader;
   private String state;
   private CommonTypes.PeerRole peerRole;
+  // Every host the server registered, broadcast addresses first, then private RPC addresses. Set
+  // by ListTabletServersRequest; other callers report only host.
+  private List<String> registeredHosts;
 
   public ServerInfo(String uuid, String host, int port, boolean isLeader, String state) {
     this(uuid, host, port, isLeader, state, null);
@@ -63,6 +68,18 @@ public class ServerInfo {
 
   public CommonTypes.PeerRole getPeerRole() {
     return peerRole;
+  }
+
+  // Returns every host the server registered, or only host when the caller did not set the list.
+  public List<String> getRegisteredHosts() {
+    if (registeredHosts != null) {
+      return registeredHosts;
+    }
+    return host == null ? Collections.emptyList() : Collections.singletonList(host);
+  }
+
+  public void setRegisteredHosts(List<String> registeredHosts) {
+    this.registeredHosts = registeredHosts;
   }
 
   // Converts a UUID to string in host byte-order, which is how UUIDs are shown in web server and
