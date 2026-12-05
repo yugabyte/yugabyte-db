@@ -21,6 +21,8 @@
 #include "yb/consensus/log.h"
 #include "yb/consensus/raft_consensus.h"
 
+#include "yb/gutil/walltime.h"
+
 #include "yb/integration-tests/mini_cluster.h"
 
 #include "yb/master/master_client.pb.h"
@@ -1533,6 +1535,9 @@ TEST_F(AsyncWritesExternalTest, IntentsFrontierInflationCausesDataLoss) {
   auto result =
       ASSERT_RESULT(conn.FetchRow<int64_t>(Format("SELECT COUNT(*) FROM $0", kTableName)));
   ASSERT_EQ(result, 20);
+  // A dump without a read time reads at the leader's propagated safe time, which can trail the
+  // commit.
+  const auto read_ht = HybridTime::FromMicros(GetCurrentTimeMicros());
 
   // Now restart the old leader.
   // If the frontier was inflated, then it will report an incorrect committed index and will miss
@@ -1541,11 +1546,11 @@ TEST_F(AsyncWritesExternalTest, IntentsFrontierInflationCausesDataLoss) {
   ASSERT_OK(cluster_->tablet_server(leader_idx)->Start());
 
   // Wait for the restarted node to rejoin as a follower and fully catch up.
-  auto healthy_dump = ASSERT_RESULT(DumpTabletData(new_leader_idx, tablet_id));
+  auto healthy_dump = ASSERT_RESULT(DumpTabletData(new_leader_idx, tablet_id, read_ht));
   tserver::DumpTabletDataResponsePB restarted_dump;
   EXPECT_OK(LoggedWaitFor(
-      [this, &tablet_id, leader_idx, &healthy_dump, &restarted_dump]() -> Result<bool> {
-        auto result = DumpTabletData(leader_idx, tablet_id);
+      [this, &tablet_id, leader_idx, read_ht, &healthy_dump, &restarted_dump]() -> Result<bool> {
+        auto result = DumpTabletData(leader_idx, tablet_id, read_ht);
         if (!result.ok()) {
           return false;
         }
@@ -1667,6 +1672,9 @@ class AsyncWritesPausedLeaderTest : public AsyncWritesSingleTabletTest {
   // Resumes the old leader and checks that the new leader has `expected_rows`, and that the old
   // leader catches up with it without crashing.
   void ResumeLeaderAndCheck(uint64_t expected_rows) {
+    // Callers have ended their transaction, so this is past its commit. A dump without a read time
+    // reads at the leader's propagated safe time, which can trail the commit.
+    const auto read_ht = HybridTime::FromMicros(GetCurrentTimeMicros());
     ASSERT_OK(leader_->Resume());
     // The client connection to the old leader read nothing during the pause, so the first RPC on it
     // can fail with a connection timeout.
@@ -1704,28 +1712,15 @@ class AsyncWritesPausedLeaderTest : public AsyncWritesSingleTabletTest {
         },
         30s * kTimeMultiplier, "Wait for a leader other than the old one"));
 
-    // The first dump of the new leader after COMMIT was seen to miss the committed row. The cause
-    // is not known, so this waits out an unexplained transient miss.
-    tserver::DumpTabletDataResponsePB healthy_dump;
-    auto status = LoggedWaitFor(
-        [this, new_leader_idx, expected_rows, &healthy_dump]() -> Result<bool> {
-          auto dump = DumpTabletData(new_leader_idx, tablet_id_);
-          if (!dump.ok()) {
-            LOG(WARNING) << "Failed to dump new leader, retrying: " << dump.status();
-            return false;
-          }
-          healthy_dump = *dump;
-          return healthy_dump.row_count() == expected_rows;
-        },
-        10s * kTimeMultiplier, "Wait for new leader to have expected rows");
-    ASSERT_EQ(healthy_dump.row_count(), expected_rows) << status;
+    auto healthy_dump = ASSERT_RESULT(DumpTabletData(new_leader_idx, tablet_id_, read_ht));
+    ASSERT_EQ(healthy_dump.row_count(), expected_rows);
 
     ASSERT_OK(LoggedWaitFor(
-        [this, &healthy_dump]() -> Result<bool> {
+        [this, &healthy_dump, read_ht]() -> Result<bool> {
           if (!leader_->IsProcessAlive()) {
             return true;
           }
-          auto dump = DumpTabletData(leader_idx_, tablet_id_);
+          auto dump = DumpTabletData(leader_idx_, tablet_id_, read_ht);
           return dump.ok() && dump->row_count() == healthy_dump.row_count() &&
                  dump->xor_hash() == healthy_dump.xor_hash();
         },
