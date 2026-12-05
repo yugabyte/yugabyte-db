@@ -122,6 +122,32 @@ public abstract class KubernetesManager {
       String namespace,
       String overridesFile,
       @Nullable String postRendererPath) {
+    helmInstall(
+        universeUUID,
+        ybSoftwareVersion,
+        config,
+        providerUUID,
+        helmReleaseName,
+        namespace,
+        overridesFile,
+        postRendererPath,
+        true /* waitForReady */);
+  }
+
+  /**
+   * Installs the release. With waitForReady false, helm returns once the resources are created
+   * instead of waiting for every pod to become Ready; the caller then owns the readiness wait.
+   */
+  public void helmInstall(
+      UUID universeUUID,
+      String ybSoftwareVersion,
+      Map<String, String> config,
+      UUID providerUUID,
+      String helmReleaseName,
+      String namespace,
+      String overridesFile,
+      @Nullable String postRendererPath,
+      boolean waitForReady) {
 
     String helmPackagePath = this.getHelmPackagePath(ybSoftwareVersion);
 
@@ -144,7 +170,8 @@ public abstract class KubernetesManager {
           helmReleaseName,
           namespace,
           overridesFile,
-          postRendererPath);
+          postRendererPath,
+          waitForReady);
       return;
     }
 
@@ -213,7 +240,10 @@ public abstract class KubernetesManager {
     if (StringUtils.isNotBlank(postRendererPath)) {
       commandBuilder.add("--post-renderer", postRendererPath);
     }
-    commandBuilder.add("--timeout", getTimeout(universeUUID), "--wait");
+    commandBuilder.add("--timeout", getTimeout(universeUUID));
+    if (waitForReady) {
+      commandBuilder.add("--wait");
+    }
     List<String> commandList = commandBuilder.build();
     ShellResponse response = execCommand(config, commandList);
     processHelmResponse(config, helmReleaseName, namespace, response);
@@ -354,6 +384,26 @@ public abstract class KubernetesManager {
       String namespace,
       String overridesFile,
       @Nullable String postRendererPath) {
+    helmUpgrade(
+        universeUuid,
+        ybSoftwareVersion,
+        config,
+        helmReleaseName,
+        namespace,
+        overridesFile,
+        postRendererPath,
+        true /* waitForReady */);
+  }
+
+  public void helmUpgrade(
+      UUID universeUuid,
+      String ybSoftwareVersion,
+      Map<String, String> config,
+      String helmReleaseName,
+      String namespace,
+      String overridesFile,
+      @Nullable String postRendererPath,
+      boolean waitForReady) {
     String helmPackagePath = this.getHelmPackagePath(ybSoftwareVersion);
 
     // Capture the diff what is going to be upgraded.
@@ -384,7 +434,10 @@ public abstract class KubernetesManager {
     if (StringUtils.isNotBlank(postRendererPath)) {
       commandBuilder.add("--post-renderer", postRendererPath);
     }
-    commandBuilder.add("--timeout", getTimeout(universeUuid), "--wait");
+    commandBuilder.add("--timeout", getTimeout(universeUuid));
+    if (waitForReady) {
+      commandBuilder.add("--wait");
+    }
     List<String> commandList = commandBuilder.build();
     ShellResponse response = execCommand(config, commandList);
     processHelmResponse(config, helmReleaseName, namespace, response);
@@ -1201,6 +1254,16 @@ public abstract class KubernetesManager {
   public abstract String getKubeconfigUser(Map<String, String> config);
 
   public abstract String getKubeconfigCluster(Map<String, String> config);
+
+  // Ready means the StatefulSet has exactly replicaCount pods and all of them are ready. Missing
+  // status fields parse as -1: Kubernetes omits readyReplicas when it is 0, and older clusters do
+  // not report availableReplicas, so either ready count is accepted.
+  protected static boolean isStatefulSetReady(Map<String, Integer> status, int replicaCount) {
+    return status.get("replicas") == replicaCount
+        && (replicaCount == 0
+            || status.get("readyReplicas") == replicaCount
+            || status.get("availableReplicas") == replicaCount);
+  }
 
   public abstract boolean checkStatefulSetStatus(
       Map<String, String> config, String namespace, String labelSelector, int replicaCount);

@@ -1583,6 +1583,111 @@ public class KubernetesManagerTest extends FakeDBApplication {
         overrideFile.toString());
   }
 
+  /** The issued command that starts with the given words. */
+  private static List<String> commandStartingWith(List<List<String>> commands, String... prefix) {
+    List<String> expected = ImmutableList.copyOf(prefix);
+    return commands.stream()
+        .filter(
+            cmd ->
+                cmd.size() >= expected.size() && cmd.subList(0, expected.size()).equals(expected))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("no command starting with " + expected));
+  }
+
+  private void runHelmInstall(Path overrideFile, boolean waitForReady) {
+    kubernetesManager.helmInstall(
+        universe.getUniverseUUID(),
+        "2.7.0.0-b1",
+        configProvider,
+        defaultProvider.getUuid(),
+        "demo-universe",
+        "demo-namespace",
+        overrideFile.toString(),
+        null /* postRendererPath */,
+        waitForReady);
+  }
+
+  // The create-time install of a universe with the tserver readiness probe must not wait for Ready:
+  // the probe can't pass before YBA writes the placement, which comes after the install.
+  @Test
+  public void testHelmInstallWaitsForReadyOnlyWhenAsked() throws IOException {
+    Path overrideFile = Files.createTempFile("test-overrides", ".yml");
+    Files.write(overrideFile, "replicas: 3\n".getBytes());
+    File helmChartFile = setUpHelmInstallTest();
+    try {
+      List<List<String>> commands = stubHelmShellCommands("", null /* helm status fails */);
+      runHelmInstall(overrideFile, false /* waitForReady */);
+      List<String> noWait = commandStartingWith(commands, "helm", "install", "demo-universe");
+      assertTrue(noWait.toString(), noWait.contains("--timeout"));
+      assertFalse(noWait.toString(), noWait.contains("--wait"));
+
+      commands.clear();
+      runHelmInstall(overrideFile);
+      List<String> withWait = commandStartingWith(commands, "helm", "install", "demo-universe");
+      assertTrue(withWait.toString(), withWait.contains("--wait"));
+    } finally {
+      Files.deleteIfExists(overrideFile);
+      helmChartFile.delete();
+    }
+  }
+
+  // A retried install that finds the release deployed converges it with helm upgrade, which must
+  // skip the Ready wait too, or the retry would hang the same way.
+  @Test
+  public void testHelmInstallConvergeUpgradeKeepsNoWait() throws IOException {
+    Path overrideFile = Files.createTempFile("test-overrides", ".yml");
+    Files.write(overrideFile, "replicas: 3\n".getBytes());
+    File helmChartFile = setUpHelmInstallTest();
+    try {
+      List<List<String>> commands =
+          stubHelmShellCommands(
+              "demo-universe\n", "{\"info\": {\"status\": \"deployed\"}, \"version\": 1}");
+      runHelmInstall(overrideFile, false /* waitForReady */);
+      List<String> upgrade = commandStartingWith(commands, "helm", "upgrade", "demo-universe");
+      assertTrue(upgrade.toString(), upgrade.contains("--timeout"));
+      assertFalse(upgrade.toString(), upgrade.contains("--wait"));
+    } finally {
+      Files.deleteIfExists(overrideFile);
+      helmChartFile.delete();
+    }
+  }
+
+  @Test
+  public void testHelmUpgradeWaitsForReadyOnlyWhenAsked() throws IOException {
+    Path overrideFile = Files.createTempFile("test-overrides", ".yml");
+    Files.write(overrideFile, "replicas: 3\n".getBytes());
+    File helmChartFile = setUpHelmInstallTest();
+    try {
+      List<List<String>> commands = stubHelmShellCommands("", null);
+      kubernetesManager.helmUpgrade(
+          universe.getUniverseUUID(),
+          "2.7.0.0-b1",
+          configProvider,
+          "demo-universe",
+          "demo-namespace",
+          overrideFile.toString(),
+          null /* postRendererPath */,
+          false /* waitForReady */);
+      List<String> noWait = commandStartingWith(commands, "helm", "upgrade", "demo-universe");
+      assertTrue(noWait.toString(), noWait.contains("--timeout"));
+      assertFalse(noWait.toString(), noWait.contains("--wait"));
+
+      commands.clear();
+      kubernetesManager.helmUpgrade(
+          universe.getUniverseUUID(),
+          "2.7.0.0-b1",
+          configProvider,
+          "demo-universe",
+          "demo-namespace",
+          overrideFile.toString());
+      List<String> withWait = commandStartingWith(commands, "helm", "upgrade", "demo-universe");
+      assertTrue(withWait.toString(), withWait.contains("--wait"));
+    } finally {
+      Files.deleteIfExists(overrideFile);
+      helmChartFile.delete();
+    }
+  }
+
   @Test
   public void testHelmInstallUpgradesInPlaceWhenReleaseAlreadyDeployed() throws IOException {
     Path overrideFile = Files.createTempFile("test-overrides", ".yml");

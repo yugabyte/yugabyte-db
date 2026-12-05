@@ -265,6 +265,46 @@ public class KubernetesUtil {
     return nested instanceof Map ? ((Map<String, Object>) nested).get(subKey) : null;
   }
 
+  /**
+   * Whether a set of Helm values gives the tserver a readiness probe, decided as the chart's
+   * template does: tserver.customReadinessProbe when set, else tserver.readinessProbe.enabled, each
+   * true the way a Helm "if" sees it. A chart that predates the probe renders none, so this can say
+   * true for a probe that never appears, but never false for one that does.
+   */
+  public static boolean isTserverReadinessProbeEnabled(Map<String, Object> helmValues) {
+    return isHelmTrue(getNested(helmValues, "tserver", "customReadinessProbe"))
+        || isHelmTrue(getNested(getNestedMap(helmValues, "tserver"), "readinessProbe", "enabled"));
+  }
+
+  // Go template truth: false, 0, nil and empty strings, maps and lists are false.
+  private static boolean isHelmTrue(@Nullable Object value) {
+    if (value == null) {
+      return false;
+    }
+    if (value instanceof Boolean) {
+      return (Boolean) value;
+    }
+    if (value instanceof Number) {
+      return ((Number) value).doubleValue() != 0;
+    }
+    if (value instanceof CharSequence) {
+      return ((CharSequence) value).length() > 0;
+    }
+    if (value instanceof Map) {
+      return !((Map<?, ?>) value).isEmpty();
+    }
+    if (value instanceof Collection) {
+      return !((Collection<?>) value).isEmpty();
+    }
+    return true;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> getNestedMap(Map<String, Object> values, String key) {
+    Object nested = values.get(key);
+    return nested instanceof Map ? (Map<String, Object>) nested : Map.of();
+  }
+
   // ToDo: Old k8s provider needs to be fixed, so that we can get
   // rid of the old merging logic, & start treating them same as the
   // new providers.
