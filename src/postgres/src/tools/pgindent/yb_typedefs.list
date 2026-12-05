@@ -45,6 +45,7 @@ YbBackgroundWorkerHandle
 YbBatchedExpr
 YbBatchedNestLoop
 YbBatchedNestLoopState
+YbBindInputs
 YbBitMatrix
 YbBitmapIndexScan
 YbBitmapIndexScanState
@@ -187,6 +188,7 @@ YbPlanStatePtr
 YbPrefetcherStarterFunctor
 YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
+YbPrevBeginInfo
 YbProcState
 YbPushdownExprs
 YbQdPgssStoreKind
@@ -212,6 +214,7 @@ YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind
 YbResetBatchFn_t
+YbRetryCarryOver
 YbRetryKind
 YbRowBounds
 YbRunWithPrefetcherContext
