@@ -814,6 +814,20 @@ public class SupportBundleApiControllerTest extends FakeDBApplication {
     assertBadRequest(result, "Nothing to collect");
   }
 
+  @Test
+  public void testCreateSupportBundleWithInvalidStartDateIsRejected() {
+    for (String startDate : List.of("not-a-date", "\u2013")) {
+      ObjectNode body = Json.newObject();
+      body.set("components", Json.newArray().add("YbaMetadata"));
+      body.put("start_date", startDate);
+
+      Result result =
+          assertPlatformException(
+              () -> createSupportBundle(customer.getUuid(), universe.getUniverseUUID(), body));
+      assertBadRequest(result, "Invalid value for 'start_date'");
+    }
+  }
+
   private static boolean isEmpty(List<?> specs) {
     return specs == null || specs.isEmpty();
   }

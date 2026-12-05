@@ -2,12 +2,15 @@ package openapitools;
 
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import com.fasterxml.jackson.databind.JsonMappingException;
+import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import com.yugabyte.yw.common.PlatformServiceException;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.text.SimpleDateFormat;
+import java.time.OffsetDateTime;
 import java.util.*;
 import javax.validation.ConstraintViolation;
 import javax.validation.Validation;
@@ -38,6 +41,25 @@ public class OpenAPIUtils {
       }
       throw new PlatformServiceException(BAD_REQUEST, "Bean validation : " + errors);
     }
+  }
+
+  /** Throws a 400 naming the field when a request body date-time doesn't parse. */
+  public static void throwIfInvalidDateTime(InvalidFormatException e) {
+    if (e.getTargetType() != OffsetDateTime.class) {
+      return;
+    }
+    StringBuilder field = new StringBuilder();
+    for (JsonMappingException.Reference ref : e.getPath()) {
+      if (ref.getFieldName() == null) {
+        field.append('[').append(ref.getIndex()).append(']');
+      } else {
+        field.append(field.length() == 0 ? "" : ".").append(ref.getFieldName());
+      }
+    }
+    throw new PlatformServiceException(
+        BAD_REQUEST,
+        String.format(
+            "Invalid value for '%s': expected a date-time such as 2022-12-12T13:07:18Z", field));
   }
 
   public static List<String> parametersToList(String collectionFormat, String[] values) {
