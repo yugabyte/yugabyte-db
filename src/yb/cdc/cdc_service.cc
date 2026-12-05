@@ -1882,6 +1882,7 @@ void CDCServiceImpl::GetChanges(
         .resp = resp,
         .have_more_messages = &have_more_messages,
         .last_readable_opid_index = &last_readable_index,
+        .override_include_subtransactions = std::nullopt,
     };
     status = GetChangesForXCluster(get_changes_context);
 

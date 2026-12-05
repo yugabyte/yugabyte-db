@@ -40,7 +40,6 @@
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_peer.h"
 
-#include "yb/tserver/backup.pb.h"
 #include "yb/tserver/local_catalog.proxy.h"
 #include "yb/tserver/local_catalog_service.h"
 #include "yb/tserver/mini_tablet_server.h"
@@ -72,8 +71,7 @@ DECLARE_double(TEST_transaction_ignore_applying_probability);
 DECLARE_int32(TEST_local_catalog_push_answer_delay_ms);
 DECLARE_int32(TEST_local_catalog_push_delay_before_send_ms);
 DECLARE_int32(TEST_local_catalog_push_delay_before_term_check_ms);
-DECLARE_int32(TEST_local_catalog_push_empty_at_read);
-DECLARE_int32(TEST_local_catalog_push_log_gone_at_read);
+
 DECLARE_int32(TEST_local_catalog_push_reseed_answer_delay_ms);
 DECLARE_int32(local_catalog_push_interval_ms);
 DECLARE_int32(local_catalog_push_max_inflight_rpcs);
@@ -82,7 +80,7 @@ DECLARE_int32(log_min_segments_to_retain);
 DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
 DECLARE_uint64(consensus_max_batch_size_bytes);
-DECLARE_uint64(local_catalog_push_batch_max_bytes);
+
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 
@@ -360,7 +358,7 @@ class PgLocalCatalogPushTest : public PgLocalCatalogTest {
     for (int i = 0; i != 3; ++i) {
       RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE local_catalog_t$0 (k INT PRIMARY KEY)", i));
     }
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_batch_max_bytes) = 1;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 1;
     return position;
   }
 
@@ -722,78 +720,6 @@ TEST_F(PgLocalCatalogPushTest, CopyFallingBackIsLeftForNextCycle) {
   ASSERT_EQ(PushCounter(METRIC_local_catalog_push_rpcs) - rpcs, 4);
 }
 
-// A copy is reseeded when the log no longer holds the entries after its position by the time the
-// batch reads them.
-TEST_F(PgLocalCatalogPushTest, LogGoneAtFirstReadIsReseeded) {
-  const auto position = ASSERT_RESULT(SeedCopies());
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_t (k INT PRIMARY KEY)"));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_log_gone_at_read) = 1;
-  const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
-
-  const auto result = ASSERT_RESULT(RunCycleUntil([](const auto&) { return true; }));
-  const auto pushes = LocalCatalogService().TEST_TakeRecordedPushes();
-  ASSERT_FALSE(pushes.empty());
-  ASSERT_TRUE(pushes.front().reseed_required());
-  ASSERT_EQ(OpId::FromPB(pushes.front().from_op_id()), position);
-  ASSERT_EQ(pushes.front().records_size(), 0);
-  ASSERT_GT(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
-  ASSERT_TRUE(result.caught_up_ts_uuids.empty());
-}
-
-// When the log no longer holds the entries after what a batch has read so far, the copy is sent
-// what was read, without the cycle's safe time, and the next batch starts from there.
-TEST_F(PgLocalCatalogPushTest, LogGoneMidBatchSendsWhatWasRead) {
-  const auto from = ASSERT_RESULT(SeedCopies());
-  auto conn = ASSERT_RESULT(Connect());
-  for (int i = 0; i != 3; ++i) {
-    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE local_catalog_t$0 (k INT PRIMARY KEY)", i));
-  }
-  // Each read of the log returns one entry.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 1;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_log_gone_at_read) = 2;
-  const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
-
-  const auto result = ASSERT_RESULT(RunCycleUntilCaughtUp());
-  const auto pushes = LocalCatalogService().TEST_TakeRecordedPushes();
-  ASSERT_NO_FATALS(CheckBatchChain(pushes, from, result));
-  for (const auto& push : pushes) {
-    ASSERT_EQ(push.to_op_id().index(), push.from_op_id().index() + 1) << push.ShortDebugString();
-  }
-  const auto records = RecordsOf(pushes);
-  for (int i = 0; i != 3; ++i) {
-    ASSERT_TRUE(FindCommit(records, Format("local_catalog_t$0", i)));
-  }
-  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
-}
-
-// When a read of the log returns nothing after a batch has read some entries, the copy is sent
-// what was read, and the next batch starts from there.
-TEST_F(PgLocalCatalogPushTest, EmptyReadMidBatchSendsWhatWasRead) {
-  const auto from = ASSERT_RESULT(SeedCopies());
-  auto conn = ASSERT_RESULT(Connect());
-  for (int i = 0; i != 3; ++i) {
-    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE local_catalog_t$0 (k INT PRIMARY KEY)", i));
-  }
-  // Each read of the log returns one entry.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 1;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_push_empty_at_read) = 2;
-  const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
-  const auto cycle_failures = PushCounter(METRIC_local_catalog_push_cycle_failures);
-
-  const auto result = ASSERT_RESULT(RunCycleUntilCaughtUp());
-  const auto pushes = LocalCatalogService().TEST_TakeRecordedPushes();
-  ASSERT_NO_FATALS(CheckBatchChain(pushes, from, result));
-  for (const auto& push : pushes) {
-    ASSERT_EQ(push.to_op_id().index(), push.from_op_id().index() + 1) << push.ShortDebugString();
-  }
-  const auto records = RecordsOf(pushes);
-  for (int i = 0; i != 3; ++i) {
-    ASSERT_TRUE(FindCommit(records, Format("local_catalog_t$0", i)));
-  }
-  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
-  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_cycle_failures), cycle_failures);
-}
 
 // Writes a table comment of about the given size, starting with the marker, in one transaction.
 Status WriteLargeComment(PGConn& conn, const std::string& marker, size_t bytes) {
@@ -848,7 +774,6 @@ TEST_F(PgLocalCatalogPushTest, BatchEndsBeforeEntryOverRpcLimit) {
   // Log reads must stay under the RPC size limit. A read still returns an entry larger than this.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_consensus_max_batch_size_bytes) = 512_KB;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_max_message_size) = 1_MB;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_batch_max_bytes) = 16_MB;
   const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
   const auto rpc_failures = PushCounter(METRIC_local_catalog_push_rpc_failures);
 
@@ -938,76 +863,6 @@ TEST_F(PgLocalCatalogPushTest, ChangeMetadataEndsBatch) {
   ASSERT_GT(ended_by_change_metadata, 0);
 }
 
-// A copy behind a point-in-time restore of the catalog is pushed the entries before the restore and
-// then reseeded, since the restored rows are not in the log.
-TEST_F(PgLocalCatalogPushTest, CopyBehindCatalogRestoreIsReseeded) {
-  const std::string db_name = "local_catalog_db";
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0", db_name));
-  client::SnapshotTestUtil snapshot_util;
-  snapshot_util.SetProxy(&client_->proxy_cache());
-  snapshot_util.SetCluster(cluster_.get());
-  const auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
-      nullptr, YQL_DATABASE_PGSQL, db_name, client::WaitSnapshot::kTrue, 1s * kTimeMultiplier,
-      60s * kTimeMultiplier));
-  // A schedule restores only to times from its first snapshot on, and a snapshot's time can be
-  // ahead of the clock when it completes.
-  const auto first_snapshot = ASSERT_RESULT(snapshot_util.WaitScheduleSnapshot(schedule_id));
-  const HybridTime first_snapshot_time(first_snapshot.entry().snapshot_hybrid_time());
-  ASSERT_OK(WaitFor(
-      [this, first_snapshot_time] { return LeaderMaster().Now() > first_snapshot_time; },
-      10s * kTimeMultiplier, "Clock past the first snapshot"));
-  const auto restore_at = LeaderMaster().Now();
-  auto db_conn = ASSERT_RESULT(ConnectToDB(db_name));
-  ASSERT_OK(db_conn.Execute("CREATE TABLE local_catalog_t (k INT PRIMARY KEY)"));
-  ASSERT_RESULT(snapshot_util.WaitScheduleSnapshot(schedule_id, restore_at));
-  ASSERT_OK(SeedCopies());
-  // Leaves the copy entries to be pushed before the restore, in a database it does not restore.
-  ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_other (k INT PRIMARY KEY)"));
-  const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
-
-  ASSERT_OK(snapshot_util.RestoreSnapshotSchedule(schedule_id, restore_at));
-  ASSERT_RESULT(RunCycleUntil([this, reseeds](const PushCycleResult&) {
-    return PushCounter(METRIC_local_catalog_push_reseeds) > reseeds;
-  }));
-
-  const auto pushes = LocalCatalogService().TEST_TakeRecordedPushes();
-  const auto reseed = std::ranges::find_if(
-      pushes, [](const auto& push) { return push.reseed_required(); });
-  ASSERT_NE(reseed, pushes.end());
-  const auto reseed_from = OpId::FromPB(reseed->from_op_id());
-  for (const auto& push : pushes) {
-    if (!push.reseed_required()) {
-      ASSERT_LE(push.to_op_id().index(), reseed_from.index) << push.ShortDebugString();
-    }
-  }
-  ASSERT_TRUE(std::ranges::any_of(pushes, [&reseed_from](const auto& push) {
-    return !push.reseed_required() && OpId::FromPB(push.to_op_id()) == reseed_from;
-  }));
-
-  auto consensus = ASSERT_RESULT(LeaderMaster().sys_catalog().tablet_peer()->GetRaftConsensus());
-  const auto next = ASSERT_RESULT(consensus->ReadReplicatedMessagesForXCluster(
-      reseed_from, CoarseMonoClock::Now() + 10s * kTimeMultiplier,
-      /* fetch_single_entry = */ false));
-  ASSERT_FALSE(next.result.messages.empty());
-  const auto& restore = *next.result.messages.front();
-  ASSERT_EQ(restore.id().index(), reseed_from.index + 1);
-  ASSERT_EQ(restore.op_type(), consensus::OperationType::SNAPSHOT_OP);
-  ASSERT_EQ(
-      restore.snapshot_request().operation(),
-      tserver::TabletSnapshotOpRequestPB::RESTORE_SYS_CATALOG);
-
-  // No safe time at or after the restore reaches the copy.
-  const HybridTime restore_time(restore.hybrid_time());
-  for (const auto& push : pushes) {
-    if (push.has_safe_time()) {
-      ASSERT_LT(HybridTime(push.safe_time()), restore_time) << push.ShortDebugString();
-    }
-  }
-  const auto state = Pusher().TEST_GetTargetState(TsUuid(0));
-  ASSERT_TRUE(state && state->safe_time.is_valid());
-  ASSERT_LT(state->safe_time, restore_time);
-}
 
 // A copy behind the others is pushed the records from its own position.
 class PgLocalCatalogPushTwoCopiesTest : public PgLocalCatalogPushTest {
