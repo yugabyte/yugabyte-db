@@ -5625,6 +5625,14 @@
   boot_val => 'false',
 },
 
+{ name => 'yb_test_subscription_skip_feedback', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Testing only: logical replication workers send the publisher no feedback.',
+  long_desc => 'Keeps the publisher unaware of what was applied, so a worker restart is resent those transactions. SUSET so a test can set it with ALTER DATABASE without restarting the server.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_test_subscription_skip_feedback',
+  boot_val => 'false',
+},
+
 { name => 'yb_test_system_catalogs_creation', type => 'bool', context => 'PGC_SUSET', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Relaxes some internal sanity checks for system catalogs to allow creating them.',
   flags => 'GUC_NOT_IN_SAMPLE',
