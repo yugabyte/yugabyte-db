@@ -125,9 +125,16 @@ DEFINE_test_flag(bool, cdcsdk_skip_updating_cdc_state_entries_on_table_removal, 
 
 DEFINE_test_flag(bool, cdcsdk_add_indexes_to_stream, false, "Allows addition of index to a stream");
 
-DEFINE_test_flag(int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
-    "Delay a publication DDL's master RPC after it adds the tables to the streams, just before it "
+DEFINE_test_flag(
+    int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
+    "Delay a publication DDL's master RPC after it sets up the added tables, just before it "
     "answers OK.");
+
+DEFINE_RUNTIME_uint32(
+    cdcsdk_publication_dropped_tables_cleanup_interval_secs, 60,
+    "How often the master checks whether tables dropped from a publication can be cleaned up from "
+    "the replication slots bound to it. A later cleanup only keeps the old changes of such tables "
+    "a little longer.");
 
 DEPRECATE_FLAG(bool, cdcsdk_enable_cleanup_of_non_eligible_tables_from_stream, "09_2024");
 
@@ -810,6 +817,11 @@ bool DetectsPublicationChangesImplicitly(
          !IsNotificationSlotCreationRequest(req, namespace_name);
 }
 
+// Whether a table dropped from a publication at 'drop_time' was added back to it since.
+bool IsTableAddedBackToPublicationSinceDrop(HybridTime add_time, uint64_t drop_time) {
+  return add_time.is_valid() && add_time > HybridTime(drop_time);
+}
+
 }  // namespace
 
 Status CatalogManager::DropXClusterStreamsOfTables(const std::unordered_set<TableId>& table_ids) {
@@ -1243,10 +1255,14 @@ Status CatalogManager::CreateNewCDCStreamForNamespace(
     auto publication_id = CdcsdkPublicationDdlStateInfo::MakeId(namespace_id, publication_name);
     LockGuard lock(mutex_);
     {
-      LockGuard ddl_lock(ddl_txn_verifier_mutex_);
-      SCHECK_FORMAT(
-          !cdcsdk_publication_ddl_state_map_.contains(publication_id), TryAgain,
-          "A DDL on publication $0 is still being applied", publication_name);
+      SharedLock ddl_lock(ddl_txn_verifier_mutex_);
+      if (const auto existing = FindPtrOrNull(cdcsdk_publication_ddl_state_map_, publication_id)) {
+        SCHECK_FORMAT(
+            !existing->is_publication_dropped_tables_cleanup_record(), TryAgain,
+            "Tables dropped from publication $0 are being cleaned up", publication_name);
+        return STATUS_FORMAT(
+            TryAgain, "A DDL on publication $0 is still being applied", publication_name);
+      }
     }
     ++cdcsdk_publications_with_slot_creation_[publication_id];
     claimed_publication_id = std::move(publication_id);
@@ -2225,8 +2241,8 @@ Status CatalogManager::PopulateCDCStateTableOnNewTableCreation(
   return Status::OK();
 }
 
-Status CatalogManager::AlterPublicationAddTables(
-    const AlterPublicationAddTablesRequestPB* req, AlterPublicationAddTablesResponsePB* resp,
+Status CatalogManager::AlterPublicationModifyTables(
+    const AlterPublicationModifyTablesRequestPB* req, AlterPublicationModifyTablesResponsePB* resp,
     rpc::RpcContext* rpc, const LeaderEpoch& epoch) {
   if (!FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) {
     return Status::OK();
@@ -2238,13 +2254,20 @@ Status CatalogManager::AlterPublicationAddTables(
   SCHECK(req->has_namespace_id(), InvalidArgument, "Namespace id is required");
   SCHECK(req->has_publication_name(), InvalidArgument, "Publication name is required");
   SCHECK(req->has_transaction(), InvalidArgument, "The DDL's transaction is required");
-  SCHECK(!req->added_table_ids().empty(), InvalidArgument, "No tables to add");
+  SCHECK(
+      !req->added_table_ids().empty() || !req->dropped_table_ids().empty(), InvalidArgument,
+      "No tables to add or drop");
+  if (req->has_propagated_hybrid_time()) {
+    master_->clock()->Update(HybridTime(req->propagated_hybrid_time()));
+  }
 
   const auto& namespace_id = req->namespace_id();
   const auto& publication_name = req->publication_name();
   const auto transaction = VERIFY_RESULT(TransactionMetadata::FromPB(req->transaction()));
   const std::vector<TableId> tables_to_add(
       req->added_table_ids().begin(), req->added_table_ids().end());
+  const std::vector<TableId> tables_to_drop(
+      req->dropped_table_ids().begin(), req->dropped_table_ids().end());
 
   const auto publication_id = CdcsdkPublicationDdlStateInfo::MakeId(namespace_id, publication_name);
   std::vector<std::pair<CDCStreamInfoPtr, std::vector<TableId>>> streams_to_update;
@@ -2276,16 +2299,19 @@ Status CatalogManager::AlterPublicationAddTables(
     // We serve only one DDL per publication at a time.
     std::shared_ptr<CdcsdkPublicationDdlStateInfo> existing;
     {
-      LockGuard ddl_lock(ddl_txn_verifier_mutex_);
+      SharedLock ddl_lock(ddl_txn_verifier_mutex_);
       existing = FindPtrOrNull(cdcsdk_publication_ddl_state_map_, publication_id);
     }
     if (existing) {
+      SCHECK_FORMAT(
+          !existing->is_publication_dropped_tables_cleanup_record(), TryAgain,
+          "Tables dropped from publication $0 are being cleaned up", publication_name);
       SCHECK_FORMAT(
           existing->transaction_id() == transaction.transaction_id, TryAgain,
           "A DDL on publication $0 from another transaction is still being applied",
           publication_name);
       return CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
-          *existing, tables_to_add, publication_name);
+          *existing, tables_to_add, tables_to_drop, publication_name);
     }
 
     for (const auto& [stream_id, stream_info] : cdc_stream_map_) {
@@ -2333,11 +2359,18 @@ Status CatalogManager::AlterPublicationAddTables(
     // slot creation on this publication wait for the DDL's outcome.
     ddl_state_pb.set_namespace_id(namespace_id);
     ddl_state_pb.set_publication_name(publication_name);
-    ddl_state_pb.set_state(SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS);
+    // A DDL that only drops tables changes no stream before it commits, so it skips IN_PROGRESS.
+    ddl_state_pb.set_state(
+        tables_to_add.empty() ? SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT
+                              : SysCdcsdkPublicationDdlStateEntryPB::IN_PROGRESS);
     *ddl_state_pb.mutable_transaction() = req->transaction();
     for (const auto& table_id : tables_to_add) {
       ddl_state_pb.add_table_id_to_add(table_id);
     }
+    for (const auto& table_id : tables_to_drop) {
+      ddl_state_pb.add_table_id_to_drop(table_id);
+    }
+    ddl_state_pb.set_ddl_hybrid_time(master_->clock()->Now().ToUint64());
     for (const auto& [stream, table_ids] : streams_to_update) {
       auto* stream_tables = ddl_state_pb.add_stream_tables_to_add();
       stream_tables->set_stream_id(stream->StreamId().ToString());
@@ -2347,8 +2380,8 @@ Status CatalogManager::AlterPublicationAddTables(
     }
     ddl_state = std::make_shared<CdcsdkPublicationDdlStateInfo>(
         publication_id, transaction.transaction_id, tasks_tracker_);
-    // Still no record for this publication: only this RPC and the loader add records, both while
-    // holding mutex_.
+    // Still no record for this publication: only this RPC, the loader and the cleanup of tables
+    // dropped from a publication add records, all while holding mutex_.
     LockGuard ddl_lock(ddl_txn_verifier_mutex_);
     cdcsdk_publication_ddl_state_map_[publication_id] = ddl_state;
   }
@@ -2371,10 +2404,12 @@ Status CatalogManager::AlterPublicationAddTables(
         stream, table_ids, rpc, epoch, UseAlterTableThrottler::kFalse));
   }
 
-  TEST_SYNC_POINT("AlterPublicationAddTables::BeforeAwaitingCommit");
-  AtomicFlagSleepMs(&FLAGS_TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
-  RETURN_NOT_OK(MarkPublicationDdlStateAwaitingCommit(ddl_state, epoch));
-  TEST_SYNC_POINT("AlterPublicationAddTables::AfterAwaitingCommit");
+  if (!tables_to_add.empty()) {
+    TEST_SYNC_POINT("AlterPublicationModifyTables::BeforeAwaitingCommit");
+    AtomicFlagSleepMs(&FLAGS_TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
+    RETURN_NOT_OK(MarkPublicationDdlStateAwaitingCommit(ddl_state, epoch));
+    TEST_SYNC_POINT("AlterPublicationModifyTables::AfterAwaitingCommit");
+  }
   se_abort.Cancel();
   ScheduleVerifyPublicationDdl(ddl_state, epoch);
 
@@ -3805,50 +3840,62 @@ Status CatalogManager::CleanUpAbortedPublicationDdlStates(const LeaderEpoch& epo
     }
   }
 
+  // A record whose rollback fails stays ABORTED and is retried in the next cycle. It must not hold
+  // up the rollback of the other records.
+  Status first_error;
   for (const auto& state : aborted_states) {
-    SysCdcsdkPublicationDdlStateEntryPB pb;
-    {
-      auto l = state->LockForRead();
-      pb = l->pb;
+    auto status = RollbackForAbortedPublicationDdlState(state, epoch);
+    if (!status.ok() && first_error.ok()) {
+      first_error = std::move(status);
     }
-
-    LOG_WITH_FUNC(INFO) << "Undoing publication DDL " << state->id() << ": "
-                        << pb.table_id_to_add_size() << " table(s) added to the publication, "
-                        << pb.stream_tables_to_add_size() << " stream(s) to clean";
-
-    for (const auto& stream_tables : pb.stream_tables_to_add()) {
-      auto stream_id = xrepl::StreamId::FromString(stream_tables.stream_id());
-      if (!stream_id.ok()) {
-        LOG_WITH_FUNC(WARNING) << "Skipping an unparsable stream id in the publication DDL record: "
-                               << stream_id.status();
-        continue;
-      }
-
-      CDCStreamInfoPtr stream;
-      {
-        SharedLock lock(mutex_);
-        stream = FindPtrOrNull(cdc_stream_map_, *stream_id);
-      }
-      if (!stream) {
-        // The stream was dropped in the meantime; its own deletion removes everything we would
-        // have undone here.
-        VLOG_WITH_FUNC(1) << "Stream " << *stream_id << " no longer exists, nothing to undo";
-        continue;
-      }
-
-      std::vector<TableId> table_ids(
-          stream_tables.table_id().begin(), stream_tables.table_id().end());
-      RETURN_NOT_OK_PREPEND(
-          RollbackTablesAdditionInPublication(stream, table_ids, epoch),
-          Format("Failed to undo publication DDL $0", state->id()));
-    }
-
-    // Deleting the persisted state only once every stream is clean, so that a failure above leaves
-    // the record in place and the rollback is retried rather than forgotten.
-    RETURN_NOT_OK_PREPEND(
-        DeletePublicationDdlState(state, epoch),
-        Format("Failed to delete the undone publication DDL record $0", state->id()));
   }
+  return first_error;
+}
+
+Status CatalogManager::RollbackForAbortedPublicationDdlState(
+    const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch) {
+  SysCdcsdkPublicationDdlStateEntryPB pb;
+  {
+    auto l = state->LockForRead();
+    pb = l->pb;
+  }
+
+  LOG_WITH_FUNC(INFO) << "Rolling back publication DDL " << state->id() << ": "
+                      << pb.table_id_to_add_size() << " table(s) added to the publication, "
+                      << pb.stream_tables_to_add_size() << " stream(s) to clean";
+
+  for (const auto& stream_tables : pb.stream_tables_to_add()) {
+    auto stream_id = xrepl::StreamId::FromString(stream_tables.stream_id());
+    if (!stream_id.ok()) {
+      LOG_WITH_FUNC(WARNING) << "Skipping an unparsable stream id in the publication DDL record: "
+                             << stream_id.status();
+      continue;
+    }
+
+    CDCStreamInfoPtr stream;
+    {
+      SharedLock lock(mutex_);
+      stream = FindPtrOrNull(cdc_stream_map_, *stream_id);
+    }
+    if (!stream) {
+      // The stream was dropped in the meantime; its own deletion removes everything we would
+      // have rolled back here.
+      VLOG_WITH_FUNC(1) << "Stream " << *stream_id << " no longer exists, nothing to roll back";
+      continue;
+    }
+
+    std::vector<TableId> table_ids(
+        stream_tables.table_id().begin(), stream_tables.table_id().end());
+    RETURN_NOT_OK_PREPEND(
+        RollbackTablesAdditionInPublication(stream, table_ids, epoch),
+        Format("Failed to roll back publication DDL $0", state->id()));
+  }
+
+  // Deleting the persisted state only once every stream is clean, so that a failure above leaves
+  // the record in place and the rollback is retried rather than forgotten.
+  RETURN_NOT_OK_PREPEND(
+      DeletePublicationDdlState(state, epoch),
+      Format("Failed to delete the rolled back publication DDL record $0", state->id()));
   return Status::OK();
 }
 
@@ -3914,6 +3961,474 @@ Status CatalogManager::DeletePublicationDdlState(
   return Status::OK();
 }
 
+Status CatalogManager::SetTimeTablesLastAddedToPublication(
+    const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) {
+  NamespaceId namespace_id;
+  std::string publication_name;
+  uint64_t ddl_hybrid_time;
+  std::vector<TableId> table_ids;
+  {
+    auto l = state.LockForRead();
+    namespace_id = l->pb.namespace_id();
+    publication_name = l->pb.publication_name();
+    ddl_hybrid_time = l->pb.ddl_hybrid_time();
+    table_ids.assign(l->pb.table_id_to_add().begin(), l->pb.table_id_to_add().end());
+  }
+
+  // After an ALTER PUBLICATION ... DROP TABLE of a table from the publication, a slot bound to the
+  // publication uses this time to decide whether to clean up the resources of that table for the
+  // slot. Only such slots use it, so it is saved only if one exists.
+  bool has_bound_stream;
+  {
+    SharedLock lock(mutex_);
+    has_bound_stream = std::ranges::any_of(cdc_stream_map_, [&](const auto& id_and_stream) {
+      auto l = id_and_stream.second->LockForRead();
+      return l->namespace_id() == namespace_id && l->pb.state() == SysCDCStreamEntryPB::ACTIVE &&
+             l->pb.cdcsdk_ysql_publications_bound_stream() &&
+             l->pb.cdcsdk_ysql_bound_publication_name() == publication_name;
+    });
+  }
+  if (!has_bound_stream) {
+    return Status::OK();
+  }
+
+  std::ranges::sort(table_ids);
+  std::vector<TableInfoPtr> tables;
+  for (const auto& table_id : table_ids) {
+    if (auto table = GetTableInfo(table_id)) {
+      tables.push_back(std::move(table));
+    }
+  }
+
+  std::vector<TableInfo*> tables_to_write;
+  std::vector<TableInfo::WriteLock> locks;
+  for (const auto& table : tables) {
+    auto l = table->LockForWrite();
+    if (l->started_hiding_or_deleting()) {
+      continue;
+    }
+    // Keep the later time. A late resolution of an older add of this table, finishing after the
+    // table was dropped and added back, must not move the add time earlier.
+    auto& added_time =
+        (*l.mutable_data()
+              ->pb.mutable_cdc_last_added_to_publication_hybrid_time())[publication_name];
+    if (added_time >= ddl_hybrid_time) {
+      continue;
+    }
+    added_time = ddl_hybrid_time;
+    tables_to_write.push_back(table.get());
+    locks.push_back(std::move(l));
+  }
+  if (tables_to_write.empty()) {
+    return Status::OK();
+  }
+
+  RETURN_NOT_OK(sys_catalog_->Upsert(epoch, tables_to_write));
+  // Reverse of lock order: Commit() waits for readers, so release higher ids first (see #10304).
+  for (auto it = locks.rbegin(); it != locks.rend(); ++it) {
+    it->Commit();
+  }
+  VLOG_WITH_FUNC(1) << "Saved " << HybridTime(ddl_hybrid_time) << " as the time "
+                    << tables_to_write.size() << " table(s) were added to publication "
+                    << publication_name;
+  return Status::OK();
+}
+
+Status CatalogManager::ScheduleCleanupOfPublicationDroppedTables(
+    const CdcsdkPublicationDdlStateInfo& state, const LeaderEpoch& epoch) {
+  NamespaceId namespace_id;
+  std::string publication_name;
+  std::vector<TableId> table_ids;
+  {
+    auto l = state.LockForRead();
+    namespace_id = l->pb.namespace_id();
+    publication_name = l->pb.publication_name();
+    table_ids.assign(l->pb.table_id_to_drop().begin(), l->pb.table_id_to_drop().end());
+  }
+  if (table_ids.empty()) {
+    return Status::OK();
+  }
+
+  // A slot reads the dropped tables up to the DDL's commit, so it must not lose them before it is
+  // past the commit. The commit report and the verification task both move the clock past the
+  // commit before the outcome is applied, so now is at or after it. A retry picks a later time,
+  // which only delays the cleanup.
+  const auto drop_time = master_->clock()->Now();
+
+  std::vector<CDCStreamInfoPtr> streams;
+  {
+    SharedLock lock(mutex_);
+    for (const auto& [_, stream] : cdc_stream_map_) {
+      auto l = stream->LockForRead();
+      if (l->namespace_id() == namespace_id && l->pb.state() == SysCDCStreamEntryPB::ACTIVE &&
+          l->pb.cdcsdk_ysql_publications_bound_stream() &&
+          l->pb.cdcsdk_ysql_bound_publication_name() == publication_name) {
+        streams.push_back(stream);
+      }
+    }
+  }
+
+  // cdc_stream_map_ is ordered by stream id, so the locks are taken in that order.
+  std::vector<CDCStreamInfo*> streams_to_write;
+  std::vector<CDCStreamInfo::WriteLock> locks;
+  for (const auto& stream : streams) {
+    auto l = stream->LockForWrite();
+    bool changed = false;
+    for (const auto& table_id : table_ids) {
+      // A table only in the unqualified list is already being removed from the stream.
+      if (std::ranges::find(l->table_id(), table_id) == l->table_id().end()) {
+        continue;
+      }
+      // Keep the later time. A late resolution of an older drop of this table, finishing after the
+      // table was added back and dropped again, must not move the cleanup earlier.
+      auto& saved_drop_time =
+          (*l.mutable_data()
+                ->pb.mutable_cdcsdk_pending_cleanup_of_publication_dropped_tables())[table_id];
+      if (saved_drop_time >= drop_time.ToUint64()) {
+        continue;
+      }
+      saved_drop_time = drop_time.ToUint64();
+      changed = true;
+    }
+    if (changed) {
+      streams_to_write.push_back(stream.get());
+      locks.push_back(std::move(l));
+    }
+  }
+  if (streams_to_write.empty()) {
+    return Status::OK();
+  }
+
+  RETURN_NOT_OK(sys_catalog_->Upsert(epoch, streams_to_write));
+  // Reverse of lock order: Commit() waits for readers, so release higher ids first (see #10304).
+  for (auto it = locks.rbegin(); it != locks.rend(); ++it) {
+    it->Commit();
+  }
+  VLOG_WITH_FUNC(1) << "Saved pending cleanups at " << drop_time << " of " << table_ids.size()
+                    << " table(s) dropped from publication " << publication_name << " in "
+                    << streams_to_write.size() << " stream(s)";
+  return Status::OK();
+}
+
+Status CatalogManager::CleanUpPublicationDroppedTables(const LeaderEpoch& epoch) {
+  if (!FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) {
+    return Status::OK();
+  }
+  const auto now = CoarseMonoClock::Now();
+  const auto interval =
+      std::chrono::seconds(FLAGS_cdcsdk_publication_dropped_tables_cleanup_interval_secs);
+  if (now < publication_dropped_tables_cleanup_last_pass_time_ + interval) {
+    return Status::OK();
+  }
+  publication_dropped_tables_cleanup_last_pass_time_ = now;
+
+  struct StreamPendingCleanups {
+    CDCStreamInfoPtr stream;
+    bool detects_publication_changes_from_catalog;
+    PublicationDroppedTablesCandidates candidates;
+  };
+  struct PublicationPendingCleanups {
+    std::string publication_name;
+    std::vector<StreamPendingCleanups> streams_cleanup;
+  };
+  std::map<CdcsdkPublicationId, PublicationPendingCleanups> publications_cleanup;
+  {
+    SharedLock lock(mutex_);
+    for (const auto& [_, stream] : cdc_stream_map_) {
+      auto l = stream->LockForRead();
+      if (l->pb.state() != SysCDCStreamEntryPB::ACTIVE ||
+          !l->pb.cdcsdk_ysql_publications_bound_stream() ||
+          l->pb.cdcsdk_pending_cleanup_of_publication_dropped_tables().empty()) {
+        continue;
+      }
+      const auto& publication_name = l->pb.cdcsdk_ysql_bound_publication_name();
+      auto& publication_cleanup = publications_cleanup[CdcsdkPublicationDdlStateInfo::MakeId(
+          l->namespace_id(), publication_name)];
+      publication_cleanup.publication_name = publication_name;
+      const auto& pending = l->pb.cdcsdk_pending_cleanup_of_publication_dropped_tables();
+      publication_cleanup.streams_cleanup.push_back(
+          {stream,
+           l->pb.detect_publication_changes_implicitly(),
+           {pending.begin(), pending.end()}});
+    }
+  }
+
+  std::vector<std::pair<CDCStreamInfoPtr, PublicationDroppedTablesCandidates>>
+      streams_with_obsolete_candidates;
+  for (const auto& [publication_id, publication_cleanup] : publications_cleanup) {
+    // Table id -> last time it was added to this publication.
+    std::unordered_map<TableId, std::optional<HybridTime>> latest_time_table_added_to_pub;
+    std::vector<std::pair<CDCStreamInfoPtr, PublicationDroppedTablesCandidates>>
+        streams_with_ready_candidates_per_pub;
+    for (const auto& stream_cleanups : publication_cleanup.streams_cleanup) {
+      const auto& stream = stream_cleanups.stream;
+      // Read from the slot's cdc_state row only when a table gets to step 2.
+      std::optional<HybridTime> slot_safe_time;
+      PublicationDroppedTablesCandidates obsolete_candidates;
+      PublicationDroppedTablesCandidates ready_candidates;
+      for (const auto& candidate : stream_cleanups.candidates) {
+        const auto& [table_id, drop_time] = candidate;
+
+        // Step 1: We don't need to remove a table from stream's qualified table_id list and delete
+        // its cdc_state entries if:
+        // - a table is added back to publication after its drop, or
+        // - a table is no longer available (probably because table is deleted and so its workflow
+        // will handle it).
+        // Thus, we can remove such table's entry from stream's
+        // cdcsdk_pending_cleanup_of_publication_dropped_tables field.
+        auto [it, inserted] = latest_time_table_added_to_pub.try_emplace(table_id);
+        if (inserted) {
+          if (const auto table = GetTableInfo(table_id)) {
+            it->second = table->LockForRead()->last_added_to_publication_hybrid_time(
+                publication_cleanup.publication_name);
+          }
+        }
+        if (!it->second || IsTableAddedBackToPublicationSinceDrop(*it->second, drop_time)) {
+          obsolete_candidates.push_back(candidate);
+          continue;
+        }
+
+        // Step 2: Table candidates which are not obsolete are the ones which are dropped
+        // from publication and not added back. Now, we check if this slot is done with the
+        // consumption of such tables' changes (checked via GetTimeSlotIsPastPublicationChanges).
+        // - If yes, then such tables can be cleaned up from streams.
+        // - If not, these candidates are checked later in next iteration of this bg task.
+        if (!slot_safe_time) {
+          const auto result = GetTimeSlotIsPastPublicationChanges(
+              stream->StreamId(), stream_cleanups.detects_publication_changes_from_catalog);
+          if (!result.ok()) {
+            LOG_WITH_FUNC(WARNING) << "Skipping the pending cleanups of stream "
+                                   << stream->StreamId() << ": " << result.status();
+          }
+          slot_safe_time = result.ok() ? *result : HybridTime::kMin;
+        }
+        if (*slot_safe_time > HybridTime(drop_time)) {
+          ready_candidates.push_back(candidate);
+        }
+      }
+      if (!obsolete_candidates.empty()) {
+        streams_with_obsolete_candidates.emplace_back(stream, std::move(obsolete_candidates));
+      }
+      if (!ready_candidates.empty()) {
+        streams_with_ready_candidates_per_pub.emplace_back(stream, std::move(ready_candidates));
+      }
+    }
+    if (streams_with_ready_candidates_per_pub.empty()) {
+      continue;
+    }
+
+    // Step 3: lock the publication with an in-memory record, as a DDL does, so that no DDL changes
+    // its tables while they are cleaned up. Otherwise an ALTER PUBLICATION ... ADD TABLE that sees
+    // a table still in a slot skips its setup, and the cleanup then takes the table out of the
+    // slot.
+    auto cleanup_record = std::make_shared<CdcsdkPublicationDdlStateInfo>(
+        publication_id, TransactionId::Nil(), tasks_tracker_);
+    {
+      SharedLock lock(mutex_);
+      LockGuard ddl_lock(ddl_txn_verifier_mutex_);
+      if (!cdcsdk_publication_ddl_state_map_.try_emplace(publication_id, cleanup_record).second) {
+        VLOG_WITH_FUNC(1) << "Publication " << publication_cleanup.publication_name
+                          << " has a DDL in progress, cleaning up its dropped tables later";
+        continue;
+      }
+    }
+    auto se_unlock = ScopeExit([this, &publication_id, &cleanup_record] {
+      LockGuard ddl_lock(ddl_txn_verifier_mutex_);
+      if (const auto it = cdcsdk_publication_ddl_state_map_.find(publication_id);
+          it != cdcsdk_publication_ddl_state_map_.end() && it->second == cleanup_record) {
+        cdcsdk_publication_ddl_state_map_.erase(it);
+      }
+    });
+    WARN_NOT_OK(
+        CleanUpPublicationDroppedTablesFromStreams(
+            publication_cleanup.publication_name, std::move(streams_with_ready_candidates_per_pub),
+            epoch),
+        Format(
+            "Failed to clean up tables dropped from publication $0",
+            publication_cleanup.publication_name));
+  }
+
+  // Deleting an obsolete pending cleanup changes no slot's tables, so it needs no publication lock.
+  return DeletePendingCleanupOfPublicationDroppedTables(
+      std::move(streams_with_obsolete_candidates), epoch);
+}
+
+Result<HybridTime> CatalogManager::GetTimeSlotIsPastPublicationChanges(
+    const xrepl::StreamId& stream_id, bool detects_publication_changes_from_catalog) {
+  const auto entry = VERIFY_RESULT(cdc_state_table_->TryFetchEntry(
+      {kCDCSDKSlotEntryTabletId, stream_id},
+      cdc::CDCStateTableEntrySelector().IncludeRecordIdCommitTime().IncludeLastPubRefreshTime()));
+  SCHECK(entry, NotFound, "No slot entry in cdc_state");
+  // A slot that refreshes its publication periodically reads the publication as of its last
+  // refresh, so it keeps reading a dropped table up to its next refresh after the drop.
+  const auto& time = detects_publication_changes_from_catalog ? entry->record_id_commit_time
+                                                              : entry->last_pub_refresh_time;
+  SCHECK(time, NotFound, "No restart or publication refresh time in the slot entry");
+  return HybridTime(*time);
+}
+
+Status CatalogManager::CleanUpPublicationDroppedTablesFromStreams(
+    const std::string& publication_name,
+    std::vector<std::pair<CDCStreamInfoPtr, PublicationDroppedTablesCandidates>>
+        streams_with_ready_candidates,
+    const LeaderEpoch& epoch) {
+  // Take the locks in stream id order, as other writers of several streams do.
+  std::ranges::sort(streams_with_ready_candidates, {}, [](const auto& stream_and_candidates) {
+    return stream_and_candidates.first->StreamId();
+  });
+
+  // The tables to take out of each stream (table -> drop time), in the same order as
+  // streams_with_ready_candidates.
+  std::vector<std::vector<std::pair<TableInfoPtr, uint64_t>>> tables_to_remove;
+  tables_to_remove.reserve(streams_with_ready_candidates.size());
+  for (const auto& [_, ready_candidates] : streams_with_ready_candidates) {
+    auto& stream_tables_to_remove = tables_to_remove.emplace_back();
+    for (const auto& [table_id, drop_time] : ready_candidates) {
+      const auto table = GetTableInfo(table_id);
+      // An ALTER PUBLICATION ... ADD TABLE may have committed since step 1 of
+      // CleanUpPublicationDroppedTables.
+      if (table &&
+          !IsTableAddedBackToPublicationSinceDrop(
+              table->LockForRead()->last_added_to_publication_hybrid_time(publication_name),
+              drop_time)) {
+        stream_tables_to_remove.emplace_back(table, drop_time);
+      }
+    }
+  }
+
+  // Remove the tables from the streams' metadata first, in one sys catalog write, and delete their
+  // cdc_state entries after. If the cdc_state entries were deleted first, then a failure before the
+  // metadata write would leave a table in a stream's metadata with no cdc_state entries. An ALTER
+  // PUBLICATION ... ADD TABLE of it before the next pass of bg task would then find such table/s
+  // still in the stream, thus skip setting it up, and the slot would miss its changes.
+  // However with the current order, such a failure leaves only the table's old cdc_state entries:
+  // the next pass deletes them, or an ALTER PUBLICATION ... ADD TABLE sets the table up again,
+  // including cdc_state entries.
+  {
+    std::vector<CDCStreamInfo*> streams_to_write;
+    std::vector<CDCStreamInfo::WriteLock> locks;
+    std::vector<std::pair<TableId, xrepl::StreamId>> removed_from_table_lists;
+    for (size_t i = 0; i < streams_with_ready_candidates.size(); ++i) {
+      auto& [stream, ready_candidates] = streams_with_ready_candidates[i];
+      auto l = stream->LockForWrite();
+      if (l->pb.state() != SysCDCStreamEntryPB::ACTIVE) {
+        // Nothing to clean up in a stream being deleted: emptying its lists makes the steps below
+        // skip it.
+        ready_candidates.clear();
+        tables_to_remove[i].clear();
+        continue;
+      }
+      auto& table_ids = *l.mutable_data()->pb.mutable_table_id();
+      bool mutated = false;
+      for (const auto& [table, _] : tables_to_remove[i]) {
+        // A table already out of the list was taken out by an earlier pass that failed before
+        // deleting its rows.
+        if (const auto it = std::ranges::find(table_ids, table->id()); it != table_ids.end()) {
+          table_ids.erase(it);
+          removed_from_table_lists.emplace_back(table->id(), stream->StreamId());
+          mutated = true;
+        }
+      }
+      if (mutated) {
+        streams_to_write.push_back(stream.get());
+        locks.push_back(std::move(l));
+      }
+    }
+    if (!streams_to_write.empty()) {
+      RETURN_NOT_OK(sys_catalog_->Upsert(epoch, streams_to_write));
+      for (auto it = locks.rbegin(); it != locks.rend(); ++it) {
+        it->Commit();
+      }
+      locks.clear();
+      LockGuard lock(mutex_);
+      for (const auto& [table_id, stream_id] : removed_from_table_lists) {
+        cdcsdk_tables_to_stream_map_[table_id].erase(stream_id);
+      }
+    }
+  }
+
+  // Now remove the cdc_state rows of those tables, in one write.
+  std::vector<cdc::CDCStateTableKey> keys_to_delete;
+  for (size_t i = 0; i < streams_with_ready_candidates.size(); ++i) {
+    if (tables_to_remove[i].empty()) {
+      continue;
+    }
+    const auto& stream = streams_with_ready_candidates[i].first;
+    std::unordered_set<TableId> tables_in_stream;
+    {
+      auto l = stream->LockForRead();
+      tables_in_stream.insert(l->table_id().begin(), l->table_id().end());
+    }
+    for (const auto& [table, _] : tables_to_remove[i]) {
+      auto keys = VERIFY_RESULT(
+          GetCDCStateEntriesToDeleteForTable(stream->StreamId(), tables_in_stream, table));
+      std::ranges::move(keys, std::back_inserter(keys_to_delete));
+    }
+  }
+  if (!keys_to_delete.empty()) {
+    RETURN_NOT_OK_PREPEND(
+        cdc_state_table_->DeleteEntries(keys_to_delete),
+        "Error deleting cdc state entries from cdc_state table");
+  }
+  for (size_t i = 0; i < streams_with_ready_candidates.size(); ++i) {
+    for (const auto& [table, drop_time] : tables_to_remove[i]) {
+      LOG_WITH_FUNC(INFO) << "Cleaned up table " << table->id() << ", dropped from publication "
+                          << publication_name << " at " << HybridTime(drop_time) << ", from stream "
+                          << streams_with_ready_candidates[i].first->StreamId();
+    }
+  }
+
+  // Deleted last, so that a failure before it leaves the pending cleanups list (i.e
+  // cdcsdk_pending_cleanup_of_publication_dropped_tables) for the next pass. Each step is safe to
+  // repeat. This also deletes the pending cleanups of tables that were kept.
+  return DeletePendingCleanupOfPublicationDroppedTables(
+      std::move(streams_with_ready_candidates), epoch);
+}
+
+Status CatalogManager::DeletePendingCleanupOfPublicationDroppedTables(
+    std::vector<std::pair<CDCStreamInfoPtr, PublicationDroppedTablesCandidates>> pending_cleanups,
+    const LeaderEpoch& epoch) {
+  // Take the locks in stream id order, as other writers of several streams do.
+  std::ranges::sort(pending_cleanups, {}, [](const auto& stream_and_cleanups) {
+    return stream_and_cleanups.first->StreamId();
+  });
+  std::vector<CDCStreamInfo*> streams_to_write;
+  std::vector<CDCStreamInfo::WriteLock> locks;
+  for (const auto& [stream, stream_pending_cleanups] : pending_cleanups) {
+    if (stream_pending_cleanups.empty()) {
+      continue;
+    }
+    auto l = stream->LockForWrite();
+    auto& pending =
+        *l.mutable_data()->pb.mutable_cdcsdk_pending_cleanup_of_publication_dropped_tables();
+    bool mutated = false;
+    for (const auto& [table_id, drop_time] : stream_pending_cleanups) {
+      // If the drop_time is changed for this table in stream's
+      // cdcsdk_pending_cleanup_of_publication_dropped_tables since its last read, then it implies
+      // that some ALTER PUBLICATION ... DROP/SET TABLE may had executed. We won't mutate/erase
+      // such table' entry from cdcsdk_pending_cleanup_of_publication_dropped_tables therefore.
+      if (const auto it = pending.find(table_id); it != pending.end() && it->second == drop_time) {
+        pending.erase(it);
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      streams_to_write.push_back(stream.get());
+      locks.push_back(std::move(l));
+    }
+  }
+  if (streams_to_write.empty()) {
+    return Status::OK();
+  }
+
+  RETURN_NOT_OK(sys_catalog_->Upsert(epoch, streams_to_write));
+  // Reverse of lock order: Commit() waits for readers, so release higher ids first (see #10304).
+  for (auto it = locks.rbegin(); it != locks.rend(); ++it) {
+    it->Commit();
+  }
+  return Status::OK();
+}
+
 Status CatalogManager::MarkPublicationDdlStateAborted(
     const std::shared_ptr<CdcsdkPublicationDdlStateInfo>& state, const LeaderEpoch& epoch) {
   auto l = state->LockForWrite();
@@ -3929,7 +4444,7 @@ Status CatalogManager::MarkPublicationDdlStateAborted(
 
   LOG_WITH_FUNC(INFO) << "Marked the publication DDL record " << state->id() << " aborted"
                       << (status.ok() ? "" : ", in memory only: " + status.ToString());
-  // PG's abort waits for the undo (see IsYsqlDdlVerificationDone), so don't let it wait for the
+  // PG's abort waits for the rollback (see IsYsqlDdlVerificationDone), so don't let it wait for the
   // next cycle of the CDC background task, which runs the cleanup, as well.
   if (cdc_background_tasks_) {
     cdc_background_tasks_->Wake();
@@ -3952,7 +4467,8 @@ Status CatalogManager::MarkPublicationDdlStateAwaitingCommit(
 
 Status CatalogManager::CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
     const CdcsdkPublicationDdlStateInfo& existing_ddl_record,
-    const std::vector<TableId>& tables_to_add, const std::string& publication_name) {
+    const std::vector<TableId>& tables_to_add, const std::vector<TableId>& tables_to_drop,
+    const std::string& publication_name) {
   // The same request reaches the master again in two cases:
   // 1. The client re-sent this request after losing the answer to an earlier call.
   // 2. In a transaction block a later statement changes this publication again.
@@ -3962,15 +4478,18 @@ Status CatalogManager::CheckIfPublicationDdlRequestIsResendOfCompletedDdl(
   SCHECK_FORMAT(
       l->pb.state() == SysCdcsdkPublicationDdlStateEntryPB::AWAITING_COMMIT, TryAgain,
       "The change to publication $0 is still being applied", publication_name);
-  const auto& existing_table_ids = l->pb.table_id_to_add();
-  const bool all_tables_already_added = std::all_of(
-      tables_to_add.begin(), tables_to_add.end(), [&existing_table_ids](const TableId& table_id) {
-        return std::find(existing_table_ids.begin(), existing_table_ids.end(), table_id) !=
-               existing_table_ids.end();
-      });
+  const auto all_req_tables_in_existing_record = [](const std::vector<TableId>& req_tables_ids,
+                                                    const auto& existing_record_table_ids) {
+    return std::ranges::all_of(
+        req_tables_ids, [&existing_record_table_ids](const TableId& table_id) {
+          return std::ranges::find(existing_record_table_ids, table_id) !=
+                 existing_record_table_ids.end();
+        });
+  };
   SCHECK_FORMAT(
-      all_tables_already_added, NotSupported,
-      "Publication $0 can be changed only once per transaction", publication_name);
+      all_req_tables_in_existing_record(tables_to_add, l->pb.table_id_to_add()) &&
+          all_req_tables_in_existing_record(tables_to_drop, l->pb.table_id_to_drop()),
+      NotSupported, "Publication $0 can be changed only once per transaction", publication_name);
   return Status::OK();
 }
 
@@ -7963,13 +8482,29 @@ void CatalogManager::CDCSDKPopulateDeleteRetainerInfoForTabletDrop(
 Status CatalogManager::RemoveTabletEntriesInCDCState(
     const xrepl::StreamId& stream_id, const std::unordered_set<TableId>& tables_in_stream_metadata,
     const TableInfoPtr& table_to_be_removed) {
-  bool is_colocated_table = table_to_be_removed->IsSecondaryTable();
-  auto tablets = VERIFY_RESULT(table_to_be_removed->GetTabletsIncludeInactive());
-  if (tablets.empty()) {
-    return Status::OK();
+  const auto entries_to_delete = VERIFY_RESULT(GetCDCStateEntriesToDeleteForTable(
+      stream_id, tables_in_stream_metadata, table_to_be_removed));
+  if (!entries_to_delete.empty()) {
+    LOG_WITH_FUNC(INFO) << "Deleting " << entries_to_delete.size()
+                        << " cdc state entries for CDC stream: " << stream_id;
+    RETURN_NOT_OK_PREPEND(
+        cdc_state_table_->DeleteEntries(entries_to_delete),
+        "Error deleting cdc state entries from cdc_state table");
   }
 
+  return Status::OK();
+}
+
+Result<std::vector<cdc::CDCStateTableKey>> CatalogManager::GetCDCStateEntriesToDeleteForTable(
+    const xrepl::StreamId& stream_id, const std::unordered_set<TableId>& tables_in_stream_metadata,
+    const TableInfoPtr& table_to_be_removed) {
+  bool is_colocated_table = table_to_be_removed->IsSecondaryTable();
+  auto tablets = VERIFY_RESULT(table_to_be_removed->GetTabletsIncludeInactive());
   std::vector<cdc::CDCStateTableKey> entries_to_delete;
+  if (tablets.empty()) {
+    return entries_to_delete;
+  }
+
   if (is_colocated_table) {
     DCHECK_EQ(tablets.size(), 1);
     for (const auto& tablet : tablets) {
@@ -8008,15 +8543,7 @@ Status CatalogManager::RemoveTabletEntriesInCDCState(
     }
   }
 
-  if (!entries_to_delete.empty()) {
-    LOG_WITH_FUNC(INFO) << "Deleting " << entries_to_delete.size()
-                        << " cdc state entries for CDC stream: " << stream_id;
-    RETURN_NOT_OK_PREPEND(
-        cdc_state_table_->DeleteEntries(entries_to_delete),
-        "Error deleting cdc state entries from cdc_state table");
-  }
-
-  return Status::OK();
+  return entries_to_delete;
 }
 
 Result<std::vector<cdc::CDCStateTableKey>> CatalogManager::SyncCDCStateTableEntries(

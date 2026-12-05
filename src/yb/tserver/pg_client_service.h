@@ -51,7 +51,7 @@ class TserverXClusterContextIf;
 #define YB_PG_CLIENT_METHODS \
     (ActiveSessionHistory) \
     (AlterDatabase) \
-    (AlterPublicationAddTables) \
+    (AlterPublicationModifyTables) \
     (AlterTable) \
     (StartTableBackfill) \
     (CancelTransaction) \
