@@ -2511,6 +2511,21 @@ static struct config_bool ConfigureNamesBool[] =
 	},
 
 	{
+		{"yb_enable_legacy_transaction_restart", PGC_SUSET, COMPAT_OPTIONS_PREVIOUS,
+			gettext_noop("Retry a whole transaction with the legacy in-place restart."),
+			gettext_noop("A query layer retry that restarts the whole transaction "
+						 "normally aborts the failed attempt and replays BEGIN. "
+						 "When enabled, the retry instead replaces the DocDB "
+						 "transaction without aborting the PG transaction, which "
+						 "lets PG state from the failed attempt survive into the "
+						 "retry. Use only to go back to the old behavior."),
+		},
+		&yb_enable_legacy_transaction_restart,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"yb_debug_log_docdb_requests", PGC_USERSET, DEVELOPER_OPTIONS,
 			gettext_noop("Log the contents of all internal (protobuf) requests to DocDB."),
 			NULL,
