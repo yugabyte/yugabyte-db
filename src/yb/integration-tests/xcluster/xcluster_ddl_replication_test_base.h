@@ -91,11 +91,12 @@ class XClusterDDLReplicationTestBase : public XClusterYsqlTestBase {
   Status ValidateReplicationRole(
       Cluster& cluster, const std::string& expected_role, const NamespaceName& database = "");
 
-  // TServers refuse DDLs, and DMLs too if enforce_xcluster_guarded_lease is on, while the role is
-  // UNAVAILABLE, and both while it is AUTOMATIC_TARGET. Master updates the role and the safe time
-  // map independently, so leaving read-only mode is not enough.
+  // Waits until every TServer of cluster reports role for namespace_id. Leaving read-only mode does
+  // not mean the role has changed yet, as the old role may still refuse DMLs and DDLs.
+  // Waits up to timeout, or propagation_timeout_ if timeout is not set.
   Status WaitForXClusterRoleOnAllTServers(
-      const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster);
+      const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster,
+      MonoDelta timeout = MonoDelta());
 
   // Swaps producer_cluster_ and consumer_cluster_ if the replication_direction is different.
   // Returns if the direction was changed.

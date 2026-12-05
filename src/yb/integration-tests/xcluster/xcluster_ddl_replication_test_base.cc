@@ -383,8 +383,10 @@ Status XClusterDDLReplicationSwitchoverTest::Switchover() {
 }
 
 Status XClusterDDLReplicationTestBase::WaitForXClusterRoleOnAllTServers(
-    const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster) {
-  const auto deadline = PropagationDeadline();
+    const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster,
+    MonoDelta timeout) {
+  const auto deadline =
+      timeout.Initialized() ? CoarseMonoClock::Now() + timeout : PropagationDeadline();
   for (auto& tserver : cluster.mini_cluster_->mini_tablet_servers()) {
     RETURN_NOT_OK(Wait(
         [&]() -> Result<bool> {
