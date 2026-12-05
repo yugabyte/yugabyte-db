@@ -39,9 +39,12 @@
 #include "px.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
-#include "utils/uuid.h"
+#include "varatt.h"
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "pgcrypto",
+					.version = PG_VERSION
+);
 
 void _PG_init(void);
 
@@ -55,7 +58,8 @@ static const struct config_enum_entry builtin_crypto_options[] = {
 };
 
 typedef int (*PFN) (const char *name, void **res);
-static void *find_provider(text *name, PFN pf, const char *desc, int silent);
+static void *find_provider(text *name, PFN provider_lookup, const char *desc,
+						   int silent);
 
 int			builtin_crypto_enabled = BC_ON;
 
