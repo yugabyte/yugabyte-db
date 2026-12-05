@@ -687,6 +687,24 @@ public class PlacementInfoUtil {
     return Sets.intersection(newPi.getAllAZUUIDs(), savedPi.getAllAZUUIDs());
   }
 
+  /** AZs of the given provider in the placement; empty if the placement is null. */
+  public static Set<UUID> getAzUUIDs(PlacementInfo placementInfo, UUID providerUUID) {
+    Set<UUID> result = new HashSet<>();
+    if (placementInfo == null) {
+      return result;
+    }
+    for (PlacementInfo.PlacementCloud cloud : placementInfo.cloudList) {
+      if (providerUUID.equals(cloud.uuid)) {
+        for (PlacementInfo.PlacementRegion region : cloud.regionList) {
+          for (PlacementInfo.PlacementAZ az : region.azList) {
+            result.add(az.uuid);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
   /**
    * Modify cluster's placementInfo stsIndex perAZ for K8s full move case.
    *
