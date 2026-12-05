@@ -3,6 +3,7 @@
 package com.yugabyte.yw.controllers;
 
 import static play.mvc.Http.Status.FORBIDDEN;
+import static play.mvc.Http.Status.UNAUTHORIZED;
 
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
@@ -17,6 +18,7 @@ import com.yugabyte.yw.common.config.RuntimeConfigCache;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
 import com.yugabyte.yw.common.user.UserService;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.extended.UserWithFeatures;
 import com.yugabyte.yw.models.rbac.Role;
@@ -191,12 +193,38 @@ public class TokenAuthenticator extends Action.Simple {
       if (token == null) {
         UUID userUuid = jwtVerifier.verify(request, API_JWT_HEADER);
         if (userUuid != null) {
-          user = Users.getOrBadRequest(userUuid);
+          user = authorizeNodeAgentRequest(request, userUuid);
         }
       } else {
         user = authWithToken(token, true);
       }
     }
+    return user;
+  }
+
+  // A verified node agent token names a user, but the token is signed with a key held on the DB
+  // node. The user must be in the signing agent's customer. While
+  // yb.node_agent.restrict_jwt_routes is on, the request is also limited to that agent's own
+  // endpoints; when it is off, the token can call any API as its user.
+  private Users authorizeNodeAgentRequest(Http.Request request, UUID userUuid) {
+    UUID nodeAgentUuid = RequestContext.get(JWTVerifier.CLIENT_ID_CLAIM);
+    NodeAgent nodeAgent =
+        NodeAgent.maybeGet(nodeAgentUuid)
+            .orElseThrow(() -> new PlatformServiceException(UNAUTHORIZED, "Invalid token"));
+    if (confGetter.getGlobalConf(GlobalConfKeys.nodeAgentRestrictJwtRoutes)) {
+      NodeAgentJwtAuthorizer.authorize(request, nodeAgent);
+    }
+    Users user = Users.get(userUuid);
+    if (user == null || !nodeAgent.getCustomerUuid().equals(user.getCustomerUUID())) {
+      log.warn("Rejected node agent {} token for user {}", nodeAgentUuid, userUuid);
+      throw new PlatformServiceException(FORBIDDEN, "Forbidden");
+    }
+    log.info(
+        "Node agent {} token request {} {} as user {}",
+        nodeAgentUuid,
+        request.method(),
+        request.path(),
+        userUuid);
     return user;
   }
 
