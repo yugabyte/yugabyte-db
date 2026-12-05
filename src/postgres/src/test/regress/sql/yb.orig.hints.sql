@@ -479,9 +479,11 @@ set yb_enable_base_scans_cost_model to on;
 set yb_enable_parallel_append to on;
 set parallel_setup_cost to 0;
 set parallel_tuple_cost to 0;
+set yb_parallel_setup_cost_per_relation to 0;
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
 reset parallel_setup_cost;
 reset parallel_tuple_cost;
+reset yb_parallel_setup_cost_per_relation;
 
 -- Hard Parallel gets the parallel plan at the default parallel costs too.
 /*+ Parallel(prt1 2 hard) */ explain (costs off) select count(*) from prt1;
