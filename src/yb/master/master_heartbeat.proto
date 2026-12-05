@@ -71,9 +71,9 @@ message ReportedTabletPB {
   // tier_migration_state changes; current_storage_tier is refreshed only in those reports (and
   // in full ones), so mid-migration it can lag the SST moves until the verdict arrives.
   // The tier every live SST sits on. An empty tablet is on the tier its next flush lands on: the
-  // target's disk when a target is set, the home disk otherwise. Unset while a migration
-  // straddles two tiers, and while a replica with a target is not open yet (tier_migration_state
-  // is NONE then).
+  // target's disk when a target is set and its tier has disks on the tserver, the home disk
+  // otherwise. Unset while a migration straddles two tiers, and while a replica with a target is
+  // not open yet (tier_migration_state is NONE then).
   optional string current_storage_tier = 12;
   // The persisted placement intent (superblock target_storage_tier); unset when there is none.
   optional string target_storage_tier = 13;

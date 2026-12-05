@@ -74,6 +74,7 @@ YB_STRONGLY_TYPED_BOOL(Primary);
 YB_STRONGLY_TYPED_BOOL(OnlyIfDirty);
 YB_STRONGLY_TYPED_BOOL(LazySuperblockFlushEnabled);
 YB_STRONGLY_TYPED_BOOL(SkipTableTombstoneCheck);
+YB_STRONGLY_TYPED_BOOL(TargetTierHasNoDisks);
 
 struct TableInfo {
  private:
@@ -471,6 +472,17 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
   // Flushes the superblock before returning.
   Status SetTargetTier(const std::string& target_tier, uint32_t target_path_id)
       EXCLUDES(data_mutex_);
+
+  // The disk new SST files go to: target_tier_path_id(), or home (0) while the target tier has no
+  // disks on this node.
+  uint32_t effective_target_tier_path_id() const EXCLUDES(data_mutex_);
+
+  // Whether the target tier has no disks in this node's --fs_data_dirs, as
+  // TSTabletManager::ResolveTargetTierPathId found on the last tablet open. Not persisted, and
+  // the persisted target is left as is, so it applies again once a restart brings the tier's
+  // disks back. SetTargetTier resets it: its callers pass a disk they have just validated.
+  void SetTargetTierHasNoDisks(TargetTierHasNoDisks has_no_disks) EXCLUDES(data_mutex_);
+  bool target_tier_has_no_disks() const EXCLUDES(data_mutex_);
 
   // Clears the persisted target_tier_path_id while leaving target_storage_tier untouched. Used
   // by remote bootstrap: the source's cached path_id names a disk on the *source* node and is
@@ -997,6 +1009,8 @@ class RaftGroupMetadata : public RefCountedThreadSafe<RaftGroupMetadata>,
 
   // KV-store for this Raft group.
   KvStoreInfo kv_store_;
+
+  bool target_tier_has_no_disks_ GUARDED_BY(data_mutex_) = false;
 
   FsManager* const fs_manager_;
 

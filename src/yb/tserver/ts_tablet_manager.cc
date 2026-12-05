@@ -2676,9 +2676,10 @@ void TSTabletManager::OpenTablet(
   // the point every path that can make meta's cached target_tier_path_id stale passes
   // through before opening RocksDB, so repairing it here means every other tiered-storage code
   // path (flush, compaction, AlterTabletTier) can trust what's persisted in meta, with one
-  // exception: a target tier with no disks on this node cannot be repaired, and its stale path_id
-  // stays in use. Only the AlterTabletTier handler re-checks it (IsTargetTierPathIdValid); the
-  // DB open, compactions and reconciler passes do not (follow-up work).
+  // exception: a target tier with no disks on this node cannot be repaired. Its path_id stays
+  // persisted but meta is marked (target_tier_has_no_disks), so the DB open, compactions and the
+  // reported tier use home and reconciler passes move nothing. The AlterTabletTier handler
+  // re-checks the path_id itself (IsTargetTierPathIdValid).
   auto resolved_target_path_id = ResolveTargetTierPathId(meta);
   if (!resolved_target_path_id.ok()) {
     LOG(DFATAL) << kLogPrefix << "Failed to resolve tiered-storage target path_id: "
@@ -4014,7 +4015,7 @@ std::unordered_map<std::string, size_t> TSTabletManager::CountMigrationTargets(
     if (!meta || meta->target_storage_tier().empty()) {
       continue;
     }
-    const auto target_path_id = meta->target_tier_path_id();
+    const auto target_path_id = meta->effective_target_tier_path_id();
     if (target_path_id == 0) {
       // Home disk: table_data_assignment_map_ already counts this tablet there.
       continue;
@@ -4158,6 +4159,9 @@ bool TSTabletManager::IsTargetTierPathIdValid(
 
 Result<uint32_t> TSTabletManager::ResolveTargetTierPathId(
     const tablet::RaftGroupMetadataPtr& meta) {
+  // meta outlives an open: remote bootstrap of a tombstoned replica reuses it under a new
+  // superblock, whose target need not be the one an earlier open found without disks.
+  meta->SetTargetTierHasNoDisks(tablet::TargetTierHasNoDisks::kFalse);
   if (!FLAGS_enable_tiered_storage) {
     // Preview feature off: no tier preference is acted on. The intent (target_storage_tier) is
     // kept so it is honored again once the feature is enabled; only the cached disk is dropped,
@@ -4193,13 +4197,14 @@ Result<uint32_t> TSTabletManager::ResolveTargetTierPathId(
     if (resolved.status().IsNotFound()) {
       // Tier has no disks on this node at all. Deliberately do NOT overwrite the persisted
       // target_tier_path_id: if the tier's disks come back (e.g. --fs_data_dirs is fixed on
-      // restart), the original intent should still be honored. OpenTablet uses only the status of
-      // this result, so the regular DB still opens with the stale path_id, and flushes, compaction
-      // output and reconciler passes keep targeting its directory until then (follow-up work).
+      // restart), the original intent should still be honored. Until then the path_id is 0 (a
+      // remote bootstrapped replica) or names a disk this node no longer has in that tier, so
+      // mark meta: new files go to home and reconciler passes move nothing.
       LOG(WARNING) << "TieredStorage ResolveTargetTierPathId: tablet=" << meta->raft_group_id()
                    << " target_tier=" << target_tier << " has no disks on this node; keeping "
                    << "the persisted path_id " << cached_path_id << " until the tier becomes "
-                   << "available: " << resolved.status();
+                   << "available, new files land on home (path_id 0): " << resolved.status();
+      meta->SetTargetTierHasNoDisks(tablet::TargetTierHasNoDisks::kTrue);
       return 0;
     }
     return resolved.status();
