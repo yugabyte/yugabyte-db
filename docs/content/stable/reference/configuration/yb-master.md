@@ -1427,6 +1427,39 @@ Default: `0`
 
 Packed row size limit for YSQL. The default value is 0 (use block size as limit). For rows that are over this size limit, a greedy approach will be used to pack as many columns as possible, with the remaining columns stored as individual key-value pairs.
 
+##### --ysql_use_packed_row_v2
+
+{{% tags/wrap %}}
+
+Default: `true`
+{{% /tags/wrap %}}
+
+Whether to use the packed row V2 format for YSQL tables when packed row is enabled. V2 uses less storage per row than V1. For more information, see [Packed row formats](../../../architecture/docdb/packed-rows/#packed-row-formats).
+
+On a universe upgraded to v2026.2 or later, the V2 format takes effect after you [finalize the upgrade](../../../manage/upgrade-deployment/#a-finalize-phase).
+
+If you set this flag to false, new rows are written in the V1 format. Existing V2 rows remain readable and keep the V2 format unless a compaction repacks them (for example, to merge later column updates). This flag has no effect on YCQL tables, which always use the V1 format.
+
+##### --ysql_enable_pack_full_row_update
+
+{{% tags/wrap %}}
+
+Default: `false`
+{{% /tags/wrap %}}
+
+Whether to store a YSQL UPDATE that sets every non-key column as a single packed row. When false, updated columns are stored as individual key-value pairs and are packed later during compaction.
+
+##### --ysql_mark_update_packed_row
+
+{{% tags/wrap %}}
+
+Default: `false`
+{{% /tags/wrap %}}
+
+Whether to mark packed rows created by UPDATE statements so that [CDC](../../../additional-features/change-data-capture/) reports them as UPDATE events. Without the mark, CDC reports every packed row as an INSERT.
+
+This flag applies only when [ysql_enable_pack_full_row_update](#ysql-enable-pack-full-row-update) is true, because otherwise UPDATE statements don't create packed rows. The mark is stored only in the [packed row V2](../../../architecture/docdb/packed-rows/#packed-row-formats) format, so [ysql_use_packed_row_v2](#ysql-use-packed-row-v2) must also be true.
+
 ##### --ycql_enable_packed_row
 
 {{% tags/wrap %}}
