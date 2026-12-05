@@ -212,29 +212,72 @@ public class PACollectorSyncEmbeddedTest extends FakeDBApplication {
   @Test
   public void testTurningAdvancedMetricsOffRemovesTheOffRegistrations() throws Exception {
     Universe universe = ModelFactory.createUniverse("plain", customer.getId());
+    registerForAdvancedMetrics(universe);
+
+    enqueueOffRemoval(universe);
+    setAdvancedMetrics(false);
+
+    expectOffRemoval(universe);
+  }
+
+  @Test
+  public void testRemovingAnOffRegistrationWaitsForTheUniverseTask() throws Exception {
+    Universe universe = ModelFactory.createUniverse("plain", customer.getId());
+    registerForAdvancedMetrics(universe);
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().updateInProgress = true);
+
+    embeddedPa.enqueue(offList(universe));
+    setAdvancedMetrics(false);
+    assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS).getMethod(), equalTo("GET"));
+    // Still pending: the next sync lists again, and still leaves the busy universe alone.
+    embeddedPa.enqueue(offList(universe));
+    sync.initialize(customer);
+    assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS).getMethod(), equalTo("GET"));
+    assertThat(embeddedPa.takeRequest(1, TimeUnit.SECONDS), nullValue());
+
+    Universe.saveDetails(
+        universe.getUniverseUUID(), u -> u.getUniverseDetails().updateInProgress = false);
+    enqueueOffRemoval(universe);
+    sync.initialize(customer);
+
+    expectOffRemoval(universe);
+  }
+
+  private void registerForAdvancedMetrics(Universe universe) throws InterruptedException {
     embeddedPa.enqueue(new MockResponse().setBody("{}"));
     embeddedPa.enqueue(new MockResponse().setBody("{}"));
     enableAdvancedMetrics();
     embeddedPa.takeRequest(30, TimeUnit.SECONDS);
     embeddedPa.takeRequest(30, TimeUnit.SECONDS);
     awaitCollector(universe);
+  }
 
-    String off =
-        "{\"info\": {\"universe_uuid\": \""
-            + universe.getUniverseUUID()
-            + "\"}, \"spec\": {\"customer_uuid\": \""
-            + customer.getUuid()
-            + "\", \"collection_mode\": \"LOCAL\","
-            + " \"advanced_metrics_collection_enabled\": false}}";
+  private String offRegistration(Universe universe) {
+    return "{\"info\": {\"universe_uuid\": \""
+        + universe.getUniverseUUID()
+        + "\"}, \"spec\": {\"customer_uuid\": \""
+        + customer.getUuid()
+        + "\", \"collection_mode\": \"LOCAL\","
+        + " \"advanced_metrics_collection_enabled\": false}}";
+  }
+
+  private MockResponse offList(Universe universe) {
+    return new MockResponse()
+        .setHeader("Content-Type", "application/json")
+        .setBody("{\"entities\": [" + offRegistration(universe) + "], \"has_next\": false}");
+  }
+
+  private void enqueueOffRemoval(Universe universe) {
+    embeddedPa.enqueue(offList(universe));
     embeddedPa.enqueue(
         new MockResponse()
             .setHeader("Content-Type", "application/json")
-            .setBody("{\"entities\": [" + off + "], \"has_next\": false}"));
-    embeddedPa.enqueue(
-        new MockResponse().setHeader("Content-Type", "application/json").setBody(off));
+            .setBody(offRegistration(universe)));
     embeddedPa.enqueue(new MockResponse().setBody("{}"));
-    setAdvancedMetrics(false);
+  }
 
+  private void expectOffRemoval(Universe universe) throws InterruptedException {
     assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS).getMethod(), equalTo("GET"));
     assertThat(embeddedPa.takeRequest(30, TimeUnit.SECONDS).getMethod(), equalTo("GET"));
     RecordedRequest delete = embeddedPa.takeRequest(30, TimeUnit.SECONDS);
