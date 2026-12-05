@@ -34,6 +34,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -95,6 +96,12 @@ public class PACollectorSync {
       String paUrl, String paApiToken, PerfAdvisorClient.CustomerMetadata metadata) {}
 
   private final MetricService metricService;
+
+  /**
+   * OFF registrations still to delete since Advanced Metrics was turned off. Set at boot so a
+   * removal cut short by a restart is finished.
+   */
+  private final AtomicBoolean advancedMetricsRemovalPending = new AtomicBoolean(true);
 
   @Inject
   public PACollectorSync(
@@ -226,6 +233,11 @@ public class PACollectorSync {
     // runs while isSwitchOverInProgress=true, sees the newly-promoted instance as a leader
     // and takes the leader path.
     boolean isFollower = HighAvailabilityConfig.get().map(c -> !c.isLocalLeader()).orElse(false);
+    boolean advancedMetrics = confGetter.getGlobalConf(GlobalConfKeys.paAdvancedMetricsEnabled);
+    // Cleared up front, so a flag change during this pass isn't lost; set again if a universe was
+    // busy.
+    boolean removeAdvancedMetrics =
+        !advancedMetrics && !isFollower && advancedMetricsRemovalPending.getAndSet(false);
     for (Customer customer : customers) {
       try {
         // Ahead of the embedded lifecycle below, which has paths that skip to the next customer.
@@ -344,12 +356,17 @@ public class PACollectorSync {
             lastPushed.put(embeddedCollector.getUuid(), push);
           }
         }
-        if (!isFollower) {
+        if (advancedMetrics && !isFollower) {
           registerForAdvancedMetrics(customer);
+        } else if (removeAdvancedMetrics && !removeAdvancedMetrics(customer)) {
+          advancedMetricsRemovalPending.set(true);
         }
         metricService.setOkStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
       } catch (Exception e) {
+        if (removeAdvancedMetrics) {
+          advancedMetricsRemovalPending.set(true);
+        }
         log.error("Failed to sync PA collectors for customer {}", customer.getUuid(), e);
         metricService.setFailureStatusMetric(
             buildMetricTemplate(PlatformMetrics.PA_EMBEDDED_COLLECTOR_INIT_STATUS, customer));
@@ -359,13 +376,10 @@ public class PACollectorSync {
 
   /**
    * Registers every universe Perf Advisor doesn't know about with the embedded collector in {@link
-   * PaRegistrationMode#OFF}, so Advanced Metrics works without collection. Failures retry next
-   * tick.
+   * PaRegistrationMode#OFF}, so Advanced Metrics works without collection. Not a task: nothing
+   * about the universe changes. A universe a task holds is registered on the first tick after it.
    */
   private void registerForAdvancedMetrics(Customer customer) {
-    if (!confGetter.getGlobalConf(GlobalConfKeys.paAdvancedMetricsEnabled)) {
-      return;
-    }
     PACollector collector = embeddedCollector(customer);
     if (collector == null) {
       return;
@@ -376,11 +390,8 @@ public class PACollectorSync {
       }
       UUID universeUuid = snapshot.getUniverseUUID();
       // Held across the re-check, the PUT and the save. A task freezes the universe under this
-      // lock, so it either shows up here as busy or registers after this PUT and wins. Busy now
-      // means next tick.
-      if (!Universe.UNIVERSE_KEY_LOCK.tryLock(universeUuid)) {
-        continue;
-      }
+      // lock, so it either shows up here as busy or registers after this PUT and wins.
+      Universe.UNIVERSE_KEY_LOCK.acquireLock(universeUuid);
       try {
         Universe universe = Universe.maybeGet(universeUuid).orElse(null);
         if (universe == null || !needsAdvancedMetrics(universe)) {
@@ -421,54 +432,48 @@ public class PACollectorSync {
 
   /**
    * Deletes every {@link PaRegistrationMode#OFF} registration from the embedded collectors, on the
-   * scheduler's thread. Run when Advanced Metrics is turned off, which is also what to do before
-   * rolling YBA back to a version that would read OFF universes as BASIC.
+   * scheduler's thread, retrying each tick until no universe is left behind a task. Run when
+   * Advanced Metrics is turned off, which is also what to do before rolling YBA back to a version
+   * that would read OFF universes as BASIC.
    */
   public void removeAdvancedMetricsNow() {
-    platformScheduler.scheduleOnce(
-        getClass().getSimpleName() + "-removeAdvancedMetrics",
-        Duration.ZERO,
-        this::removeAdvancedMetrics);
+    advancedMetricsRemovalPending.set(true);
+    syncNow();
   }
 
-  private void removeAdvancedMetrics() {
-    if (HighAvailabilityConfig.get().map(c -> !c.isLocalLeader()).orElse(false)) {
-      return;
+  /** Returns false if a universe was busy and has to wait for the next tick. */
+  private boolean removeAdvancedMetrics(Customer customer) {
+    PACollector collector = embeddedCollector(customer);
+    // Every OFF registration points its universe at the embedded collector.
+    if (collector == null
+        || Universe.getAllWithoutResources(customer).stream()
+            .noneMatch(
+                u -> collector.getUuid().equals(u.getUniverseDetails().getPaCollectorUuid()))) {
+      return true;
     }
-    for (Customer customer : Customer.getAll()) {
-      PACollector collector = embeddedCollector(customer);
-      if (collector == null) {
-        continue;
-      }
-      try {
-        for (PerfAdvisorClient.UniverseMetadata metadata :
-            perfAdvisorService.listRegisteredUniverses(collector)) {
-          if (PaRegistrationMode.of(metadata) == PaRegistrationMode.OFF) {
-            removeAdvancedMetrics(collector, metadata.getId());
-          }
-        }
-      } catch (Exception e) {
-        log.warn(
-            "Failed to remove Advanced Metrics registrations for customer {}: {}",
-            customer.getUuid(),
-            e.getMessage());
+    boolean done = true;
+    for (PerfAdvisorClient.UniverseMetadata metadata :
+        perfAdvisorService.listRegisteredUniverses(collector)) {
+      if (PaRegistrationMode.of(metadata) == PaRegistrationMode.OFF) {
+        done &= removeAdvancedMetrics(collector, metadata.getId());
       }
     }
+    return done;
   }
 
-  private void removeAdvancedMetrics(PACollector collector, UUID universeUuid) {
+  private boolean removeAdvancedMetrics(PACollector collector, UUID universeUuid) {
     // Same lock as registration: a user enabling collection meanwhile must not be undone.
     Universe.UNIVERSE_KEY_LOCK.acquireLock(universeUuid);
     try {
       Universe universe = Universe.maybeGet(universeUuid).orElse(null);
       if (universe != null) {
         if (universe.getUniverseDetails().updateInProgress) {
-          return;
+          return false;
         }
         PerfAdvisorClient.UniverseMetadata current =
             perfAdvisorService.getUniverseMetadata(collector, universe);
         if (current == null || PaRegistrationMode.of(current) != PaRegistrationMode.OFF) {
-          return;
+          return true;
         }
       }
       perfAdvisorService.deleteUniverse(collector, universeUuid);
@@ -477,8 +482,10 @@ public class PACollectorSync {
             universeUuid, u -> u.getUniverseDetails().setPaCollectorUuid(null), false);
       }
       log.info("Removed universe {} from PA Collector: Advanced Metrics is off", universeUuid);
+      return true;
     } catch (Exception e) {
       log.warn("Failed to remove universe {} from PA Collector: {}", universeUuid, e.getMessage());
+      return false;
     } finally {
       Universe.UNIVERSE_KEY_LOCK.releaseLock(universeUuid);
     }
