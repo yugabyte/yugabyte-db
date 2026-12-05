@@ -13,6 +13,7 @@
 #ifndef YB_RETRY_H
 #define YB_RETRY_H
 
+#include "nodes/params.h"
 #include "nodes/pg_list.h"
 #include "tcop/cmdtag.h"
 #include "utils/elog.h"
@@ -27,8 +28,9 @@ typedef struct YBTaggedQueryString
 /*
  * Data needed to restart a query (plaintext or portal) after its execution failed.
  *
- * Note that in case of a portal query, it refers to values from portal's memory context,
- * so it's only valid as long as the portal exists.
+ * Note that in case of a portal query, the query string is in the portal's memory context,
+ * so it's only valid as long as the portal exists. A whole-transaction retry that binds the
+ * portal again points it at the new portal.
  */
 typedef struct YBQueryRetryData
 {
@@ -40,7 +42,7 @@ typedef struct YBQueryRetryData
 typedef void (*YBFunctor) (const void *);
 
 extern void yb_exec_query_wrapper(MemoryContext exec_context,
-								  const YBQueryRetryData *retry_data,
+								  YBQueryRetryData *retry_data,
 								  YBFunctor functor,
 								  const void *functor_context);
 extern YBQueryRetryData *yb_collect_portal_restart_data(const char *portal_name);
@@ -51,5 +53,7 @@ extern bool yb_is_multi_statement_query;
 /* Defined in postgres.c. */
 extern List *yb_parse_query_silently(const char *query_string);
 extern bool YBTableSchemaVersionMismatchError(ErrorData *edata, char **table_id);
+extern struct CachedPlanSource *yb_unnamed_plansource(void);
+extern void exec_bind_message(StringInfo input_message);
 
 #endif							/* YB_RETRY_H */

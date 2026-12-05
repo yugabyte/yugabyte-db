@@ -2256,6 +2256,14 @@ void PgApiImpl::ResetRetryReadLimitCaps() {
   pg_txn_manager_->ResetRetryReadLimitCaps();
 }
 
+void PgApiImpl::StashTxnStateForRetry() {
+  pg_txn_manager_->StashStateForRetry();
+}
+
+void PgApiImpl::ApplyStashedTxnStateForRetry() {
+  pg_txn_manager_->ApplyStashedStateForRetry();
+}
+
 bool PgApiImpl::IsReadRestartRetryInProgress() const {
   return pg_txn_manager_->IsReadRestartRetryInProgress();
 }

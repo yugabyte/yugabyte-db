@@ -7485,3 +7485,14 @@ YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg)
 	item->next = yb_txn_restart_callbacks;
 	yb_txn_restart_callbacks = item;
 }
+
+/*
+ * YB: a query-layer retry aborts the transaction and starts a new one; the
+ * new one keeps the aborted one's start time.
+ */
+void
+YbSetCurrentTransactionStartTimestamp(TimestampTz xact_ts)
+{
+	xactStartTimestamp = xact_ts;
+	pgstat_report_xact_timestamp(xactStartTimestamp);
+}

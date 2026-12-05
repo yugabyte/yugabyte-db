@@ -20,8 +20,10 @@
 #include "commands/portalcmds.h"
 #include "commands/prepare.h"
 #include "executor/spi.h"
+#include "libpq/pqformat.h"
 #include "libpq/yb_pqcomm_extensions.h"
 #include "miscadmin.h"
+#include "parser/analyze.h"
 #include "pg_yb_utils.h"
 #include "pgstat.h"
 #include "storage/proc.h"
@@ -30,6 +32,7 @@
 #include "tcop/yb_retry.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
 #include "utils/resowner.h"
@@ -51,6 +54,14 @@ yb_is_begin_transaction(CommandTag command_tag)
 	return (command_tag == CMDTAG_BEGIN ||
 			command_tag == CMDTAG_START_TRANSACTION);
 }
+
+/*
+ * Local id of the transaction in which a SET or RESET last finished. A
+ * whole-transaction retry aborts, which undoes the SET, and rebuilds only
+ * BEGIN, so it must not retry such a transaction: in a pipeline,
+ * BEGIN; SET x; SELECT would run the SELECT again without the SET.
+ */
+static LocalTransactionId yb_set_stmt_lxid = InvalidLocalTransactionId;
 
 static bool
 YBIsDmlCommandTag(CommandTag command_tag)
@@ -278,6 +289,19 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	 * COMMITTED applications are usually written without retry logic, and
 	 * this error reaches the user as a failure.
 	 */
+	if (!yb_enable_legacy_transaction_restart &&
+		retry_kind == YB_RETRY_TRANSACTION &&
+		yb_set_stmt_lxid == MyProc->vxid.lxid)
+	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "a SET ran earlier in the transaction");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
+		if (yb_debug_log_internal_restarts)
+			elog(LOG, "%s", retry_err);
+		return YB_RETRY_NONE;
+	}
+
 	if (yb_open_portal_at_stmt_start && retry_kind == YB_RETRY_TRANSACTION)
 	{
 		const char *retry_err = ("query layer retry isn't possible because "
@@ -624,7 +648,8 @@ yb_collect_portal_restart_data(const char *portal_name)
 
 	YBQueryRetryData *result = palloc(sizeof(YBQueryRetryData));
 
-	result->portal_name = portal->name;
+	/* The caller's copy: a whole-transaction retry drops the portal. */
+	result->portal_name = portal_name;
 	result->query.query_string = portal->sourceText;
 	result->query.command_tag = portal->commandTag;
 	return result;
@@ -775,6 +800,54 @@ yb_clear_portal_before_restart(Portal portal)
 }
 
 /*
+ * Plan a portal's statement again, as GetCachedPlan does for a Bind, after
+ * DDL made its plan invalid.
+ */
+static void
+yb_replan_portal(Portal portal)
+{
+	CachedPlanSource *psrc = NULL;
+	CachedPlan *cplan;
+	bool		snapshot_set = false;
+
+	if (portal->prepStmtName)
+	{
+		PreparedStatement *pstmt = FetchPreparedStatement(portal->prepStmtName,
+														  false);
+
+		if (pstmt)
+			psrc = pstmt->plansource;
+	}
+	else
+	{
+		psrc = yb_unnamed_plansource();
+		/* A later Parse may have replaced the unnamed statement. */
+		if (psrc && strcmp(psrc->query_string, portal->sourceText) != 0)
+			psrc = NULL;
+	}
+	if (!psrc)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("could not restart the statement: its plan was "
+						"invalidated and its prepared statement is gone")));
+
+	/* Same rule as exec_bind_message. */
+	if (!ActiveSnapshotSet() &&
+		(portal->portalParams || analyze_requires_snapshot(psrc->raw_parse_tree)))
+	{
+		PushActiveSnapshot(GetTransactionSnapshot());
+		snapshot_set = true;
+	}
+	cplan = GetCachedPlan(psrc, portal->portalParams, NULL, NULL);
+	if (snapshot_set)
+		PopActiveSnapshot();
+
+	ReleaseCachedPlan(portal->cplan, NULL);
+	portal->cplan = cplan;
+	portal->stmts = cplan->stmt_list;
+}
+
+/*
  * The yb_restart_portal_after_clear is a selective copy-paste from CreatePortal
  * routine.
  */
@@ -812,6 +885,14 @@ yb_restart_portal_after_clear(Portal portal)
 	 * But we would still need to acquire all necessary object locks again.
 	 */
 	YBAcquireExecutorLocksForRetry(portal->stmts);
+
+	/*
+	 * Taking the locks also takes in invalidations from DDL that committed
+	 * since the plan was made, such as a dropped partition or index (#40927).
+	 * Like CheckCachedPlan, plan again if the plan is no longer valid.
+	 */
+	if (portal->cplan && !portal->cplan->is_valid)
+		yb_replan_portal(portal);
 	portal->status = PORTAL_DEFINED;
 	PortalStart(portal, portal->portalParams, 0 /* eflags */ , InvalidSnapshot);
 
@@ -896,8 +977,120 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	}
 }
 
+/*
+ * What BEGIN set up in the aborted transaction, for the retry to set up
+ * again in the new one.
+ */
+typedef struct YbPrevBeginInfo
+{
+	bool		in_block;
+	char	   *isolation;
+	char	   *read_only;
+	char	   *deferrable;
+} YbPrevBeginInfo;
+
+/*
+ * What a whole-transaction retry carries from the aborted transaction into
+ * the new one.
+ */
+typedef struct YbRetryCarryOver
+{
+	YbPrevBeginInfo begin;
+	/*
+	 * now() must stay the time the client's transaction began, not the
+	 * failed statement's start, which the new transaction would take.
+	 */
+	TimestampTz xact_start_timestamp;
+} YbRetryCarryOver;
+
 static void
-yb_restart_transaction(int attempt, bool is_read_restart)
+yb_save_begin(YbPrevBeginInfo *begin)
+{
+	begin->in_block = IsTransactionBlock();
+	begin->isolation = pstrdup(GetConfigOption("transaction_isolation",
+											   false, false));
+	begin->read_only = pstrdup(GetConfigOption("transaction_read_only",
+											   false, false));
+	begin->deferrable = pstrdup(GetConfigOption("transaction_deferrable",
+												false, false));
+}
+
+static void
+yb_stash_for_retry(YbRetryCarryOver *carry, bool is_read_restart)
+{
+	/* Collect the read point's limits so the retry's reads are capped. */
+	if (is_read_restart)
+		HandleYBStatus(YBCPgRestartReadPoint());
+	YBCPgStashTxnStateForRetry();
+
+	yb_save_begin(&carry->begin);
+	carry->xact_start_timestamp = GetCurrentTransactionStartTimestamp();
+}
+
+/*
+ * BEGIN sets only the options it is given; the new transaction already has
+ * the defaults. Setting an unchanged value would still run the check hook,
+ * e.g. the READ COMMITTED warning when that isolation is disabled.
+ */
+static void
+yb_restore_begin_option(const char *name, const char *value)
+{
+	if (strcmp(GetConfigOption(name, false, false), value) == 0)
+		return;
+	(void) set_config_option(name, value,
+							 superuser() ? PGC_SUSET : PGC_USERSET,
+							 PGC_S_SESSION, GUC_ACTION_SET, true, 0, false);
+}
+
+static void
+yb_replay_begin(const YbPrevBeginInfo *begin)
+{
+	if (!begin->in_block)
+		return;
+
+	/* Same steps as BEGIN: see standard_ProcessUtility, TRANS_STMT_BEGIN. */
+	BeginTransactionBlock();
+	yb_restore_begin_option("transaction_isolation", begin->isolation);
+	yb_restore_begin_option("transaction_read_only", begin->read_only);
+	yb_restore_begin_option("transaction_deferrable", begin->deferrable);
+	CommitTransactionCommand();
+	StartTransactionCommand();
+}
+
+static void
+yb_restart_transaction_by_abort(int attempt, bool is_read_restart)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+	YbRetryCarryOver carry;
+
+	if (yb_debug_log_internal_restarts)
+		elog(LOG, "Restarting transaction by abort and replay");
+
+	yb_stash_for_retry(&carry, is_read_restart);
+
+	yb_is_retry_abort = true;
+	PG_TRY();
+	{
+		AbortOutOfAnyTransaction();
+	}
+	PG_FINALLY();
+	{
+		yb_is_retry_abort = false;
+	}
+	PG_END_TRY();
+	StartTransactionCommand();
+	yb_replay_begin(&carry.begin);
+	YBCPgApplyStashedTxnStateForRetry();
+	YbSetCurrentTransactionStartTimestamp(carry.xact_start_timestamp);
+
+	MemoryContextSwitchTo(oldcontext);
+
+	if (!is_read_restart)
+		yb_maybe_sleep_on_txn_conflict(attempt);
+}
+
+static void
+yb_restart_transaction_in_place(int attempt, bool is_read_restart)
 {
 	if (yb_debug_log_internal_restarts)
 		elog(LOG, "Restarting transaction");
@@ -948,6 +1141,15 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 }
 
 static void
+yb_restart_transaction(int attempt, bool is_read_restart)
+{
+	if (yb_enable_legacy_transaction_restart)
+		yb_restart_transaction_in_place(attempt, is_read_restart);
+	else
+		yb_restart_transaction_by_abort(attempt, is_read_restart);
+}
+
+static void
 yb_prepare_transaction_for_retry(int attempt, bool is_read_restart, YbRetryKind retry_kind)
 {
 	Assert(retry_kind != YB_RETRY_NONE);
@@ -986,10 +1188,135 @@ yb_is_retryable_error(YbTxnError kind)
 	return false;
 }
 
+/*
+ * What a Bind decoded for the failed statement's portal. A whole-transaction
+ * retry lets the abort drop the portal like any other, and binds the
+ * statement again from these in the new transaction, so the plan is taken
+ * from the prepared statement as a Bind would.
+ */
+typedef struct YbBindInputs
+{
+	char	   *stmt_name;		/* NULL for the unnamed statement */
+	char	   *query_string;
+	ParamListInfo params;
+	int			nformats;
+	int16	   *formats;
+} YbBindInputs;
+
+static void
+yb_save_bind_inputs(Portal portal, YbBindInputs *bind)
+{
+	bind->stmt_name = portal->prepStmtName ? pstrdup(portal->prepStmtName) : NULL;
+	bind->query_string = pstrdup(portal->sourceText);
+	bind->params = copyParamList(portal->portalParams);
+	bind->nformats = 0;
+	bind->formats = NULL;
+	if (portal->tupDesc && portal->formats)
+	{
+		bind->nformats = portal->tupDesc->natts;
+		bind->formats = palloc_array(int16, bind->nformats);
+		memcpy(bind->formats, portal->formats, bind->nformats * sizeof(int16));
+	}
+}
+
+static CachedPlanSource *
+yb_bind_plansource(const YbBindInputs *bind)
+{
+	CachedPlanSource *psrc;
+
+	if (bind->stmt_name)
+	{
+		PreparedStatement *pstmt = FetchPreparedStatement(bind->stmt_name, false);
+
+		return pstmt ? pstmt->plansource : NULL;
+	}
+	psrc = yb_unnamed_plansource();
+	/* A later Parse may have replaced the unnamed statement. */
+	if (psrc && strcmp(psrc->query_string, bind->query_string) != 0)
+		return NULL;
+	return psrc;
+}
+
+/*
+ * Run a Bind again from the values the first one decoded, for a retry whose
+ * abort dropped the portal. The message is rebuilt with each parameter
+ * in binary if its type has a send function, else in text, and goes through
+ * exec_bind_message unchanged. Its BindComplete is dropped with the rest of
+ * the attempt's output.
+ */
+static void
+yb_exec_bind_again(const char *portal_name, const char *stmt_name,
+				   ParamListInfo params, int nformats, const int16 *formats)
+{
+	int			nparams = params ? params->numParams : 0;
+	bool	   *binary = palloc0_array(bool, Max(nparams, 1));
+	StringInfoData msg;
+
+	initStringInfo(&msg);
+	pq_sendstring(&msg, portal_name);
+	pq_sendstring(&msg, stmt_name ? stmt_name : "");
+
+	pq_sendint16(&msg, nparams);
+	for (int i = 0; i < nparams; i++)
+	{
+		int16		typlen;
+		bool		typbyval;
+		char		typalign;
+		char		typdelim;
+		Oid			typioparam;
+		Oid			typsend;
+
+		get_type_io_data(params->params[i].ptype, IOFunc_send, &typlen,
+						 &typbyval, &typalign, &typdelim, &typioparam,
+						 &typsend);
+		binary[i] = OidIsValid(typsend);
+		pq_sendint16(&msg, binary[i] ? 1 : 0);
+	}
+
+	pq_sendint16(&msg, nparams);
+	for (int i = 0; i < nparams; i++)
+	{
+		ParamExternData *prm = &params->params[i];
+
+		if (prm->isnull)
+			pq_sendint32(&msg, -1);
+		else if (binary[i])
+		{
+			Oid			typsend;
+			bool		typisvarlena;
+			bytea	   *value;
+
+			getTypeBinaryOutputInfo(prm->ptype, &typsend, &typisvarlena);
+			value = OidSendFunctionCall(typsend, prm->value);
+			pq_sendint32(&msg, VARSIZE(value) - VARHDRSZ);
+			pq_sendbytes(&msg, VARDATA(value), VARSIZE(value) - VARHDRSZ);
+		}
+		else
+		{
+			Oid			typoutput;
+			bool		typisvarlena;
+			char	   *value;
+
+			getTypeOutputInfo(prm->ptype, &typoutput, &typisvarlena);
+			value = OidOutputFunctionCall(typoutput, prm->value);
+			pq_sendcountedtext(&msg, value, strlen(value));
+		}
+	}
+
+	pq_sendint16(&msg, nformats);
+	for (int i = 0; i < nformats; i++)
+		pq_sendint16(&msg, formats[i]);
+
+	exec_bind_message(&msg);
+	pfree(msg.data);
+}
+
 static void
 yb_perform_retry_on_error(int attempt, ErrorData *edata,
-						  const char *portal_name, YbRetryKind retry_kind)
+						  YBQueryRetryData *retry_data, YbRetryKind retry_kind)
 {
+	const char *portal_name = retry_data->portal_name;
+
 	if (yb_debug_log_internal_restarts)
 		ereport(LOG, (errmsg("performing query layer retry, attempt number %d", attempt)));
 
@@ -1002,6 +1329,33 @@ yb_perform_retry_on_error(int attempt, ErrorData *edata,
 	}
 
 	YbIncrementRetryCount(txn_error_kind);
+
+	if (retry_kind == YB_RETRY_TRANSACTION && !yb_enable_legacy_transaction_restart)
+	{
+		Portal		failed = portal_name ? GetPortalByName(portal_name) : NULL;
+		YbBindInputs bind;
+
+		if (failed)
+			yb_save_bind_inputs(failed, &bind);
+		yb_prepare_transaction_for_retry(attempt,
+										 txn_error_kind == YB_TXN_RESTART_READ,
+										 retry_kind);
+		if (failed)
+		{
+			if (!bind.stmt_name && !yb_bind_plansource(&bind))
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("could not restart the statement: a later "
+								"Parse replaced its unnamed statement")));
+			yb_exec_bind_again(portal_name, bind.stmt_name, bind.params,
+							   bind.nformats, bind.formats);
+			retry_data->query.query_string =
+				GetPortalByName(portal_name)->sourceText;
+		}
+		YBRestoreOutputBufferPosition();
+		PopAllActiveSnapshots();
+		return;
+	}
 
 	Portal		portal = portal_name ? GetPortalByName(portal_name) : NULL;
 
@@ -1055,7 +1409,7 @@ yb_perform_retry_on_error(int attempt, ErrorData *edata,
  * otherwise - rethrows the error.
  */
 static void
-yb_attempt_to_retry_on_error(int attempt, const YBQueryRetryData *retry_data,
+yb_attempt_to_retry_on_error(int attempt, YBQueryRetryData *retry_data,
 							 MemoryContext exec_context)
 {
 	/*
@@ -1076,7 +1430,7 @@ yb_attempt_to_retry_on_error(int attempt, const YBQueryRetryData *retry_data,
 		Assert(!YBTableSchemaVersionMismatchError(edata, NULL));
 
 		FlushErrorState();
-		yb_perform_retry_on_error(attempt, edata, retry_data->portal_name,
+		yb_perform_retry_on_error(attempt, edata, retry_data,
 								  retry_kind);
 	}
 	else
@@ -1090,7 +1444,7 @@ typedef void (*YBFunctor) (const void *);
 
 static void
 yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
-								  const YBQueryRetryData *retry_data,
+								  YBQueryRetryData *retry_data,
 								  YBFunctor functor,
 								  const void *functor_context,
 								  int attempt,
@@ -1103,6 +1457,9 @@ yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
 	PG_TRY();
 	{
 		(*functor) (functor_context);
+		if (retry_data->query.command_tag == CMDTAG_SET ||
+			retry_data->query.command_tag == CMDTAG_RESET)
+			yb_set_stmt_lxid = MyProc->vxid.lxid;
 		/*
 			* Stop retrying if successful. Note, break or return could not be
 			* used here, they would prevent PG_END_TRY();
@@ -1126,7 +1483,7 @@ yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
  */
 void
 yb_exec_query_wrapper(MemoryContext exec_context,
-					  const YBQueryRetryData *retry_data,
+					  YBQueryRetryData *retry_data,
 					  YBFunctor functor,
 					  const void *functor_context)
 {

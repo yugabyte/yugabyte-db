@@ -2105,7 +2105,8 @@ exec_parse_message(const char *query_string,	/* string to execute */
  *
  * Process a "Bind" message to create a portal from a prepared statement
  */
-static void
+/* YB: not static, so a query-layer retry can run a Bind again */
+void
 exec_bind_message(StringInfo input_message)
 {
 	const char *portal_name;
@@ -5481,6 +5482,12 @@ YBCheckSharedCatalogCacheVersion()
 	}
 }
 
+CachedPlanSource *
+yb_unnamed_plansource(void)
+{
+	return unnamed_stmt_psrc;
+}
+
 static void
 yb_exec_simple_query_impl(const void *query_arg)
 {
@@ -5537,7 +5544,7 @@ yb_exec_execute_message_impl(const void *raw_ctx)
  */
 static void
 yb_exec_execute_message(long max_rows,
-						const YBQueryRetryData *restart_data,
+						YBQueryRetryData *restart_data,
 						MemoryContext exec_context)
 {
 	YBExecuteMessageFunctorContext ctx = {
@@ -6682,7 +6689,7 @@ PostgresMain(const char *dbname, const char *username)
 					pq_getmsgend(&input_message);
 
 					MemoryContext oldcontext = CurrentMemoryContext;
-					const YBQueryRetryData *retry_data = yb_collect_portal_restart_data(portal_name);
+					YBQueryRetryData *retry_data = yb_collect_portal_restart_data(portal_name);
 
 					PG_TRY();
 					{
