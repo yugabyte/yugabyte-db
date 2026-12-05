@@ -10,6 +10,7 @@ import (
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/common"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/config"
 	log "github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/logging"
+	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/systemd"
 	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/ybactlstate"
 )
 
@@ -95,6 +96,14 @@ var reconfigureCmd = &cobra.Command{
 
 		if err := handleCertReconfig(state); err != nil {
 			log.Fatal("failed to handle cert reconfig: " + err.Error())
+		}
+
+		// Reconfigure restarts postgres, which recovers a postgres whose shared memory logind
+		// already removed.
+		if common.HasSudoAccess() {
+			if err := systemd.EnableLingerIfRemoveIPC(); err != nil {
+				log.Fatal(err.Error())
+			}
 		}
 
 		// Always regenerate the server.pem file
