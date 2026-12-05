@@ -133,6 +133,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -816,9 +817,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion;
     validateUniverseVersionForAttachDetach(dbVersion);
 
-    Provider provider =
-        Provider.getOrBadRequest(
-            UUID.fromString(universe.getUniverseDetails().getPrimaryCluster().userIntent.provider));
+    // The spec carries a single provider, so every cluster must use it.
+    Collection<Provider> providers = Util.getAllProviders(universe.getUniverseDetails());
+    if (providers.size() != 1) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Detach universe supports only universes with a single provider, found %d",
+              providers.size()));
+    }
+    Provider provider = providers.iterator().next();
 
     List<InstanceType> instanceTypes =
         InstanceType.findByProvider(
