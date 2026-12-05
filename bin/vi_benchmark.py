@@ -30,12 +30,20 @@ pyarrow and numpy; the script offers to install them when run in a terminal. The
 is also written to a log file in --run_log_dir, whose header gives the commands, the checkout
 revision and the modification time of hnsw_tool.
 
+With --ann_method kPgVector, hnsw_tool loads the base vectors into a YugabyteDB table, and reuses
+the table in later runs that fit it. The default --pg_table is vi_<dataset>, with an _n<N> suffix
+for the first N base vectors, so that each dataset and subset keeps its own table. Read-only runs
+(--pg_read_only, --pg_index or --pg_id_type bigint) leave out the base vectors when the ground
+truth is in a file, so that a table loaded by another tool needs no download of them.
+
 Examples:
   bin/vi_benchmark.py --list_datasets
   bin/vi_benchmark.py siftsmall
   bin/vi_benchmark.py --cache_dir ~/vi_cache sift --ann_method kHnswlib --ef_values 64,128 --k 10
   bin/vi_benchmark.py deep10m --ann_method kHnswlib --k 10,100 --num_validation_queries 1000
   bin/vi_benchmark.py --subset 100m deep1b --ann_method kHnswlib --num_validation_queries 1000
+  bin/vi_benchmark.py sift --ann_method kPgVector --pg_host 10.0.0.1 --ef 64,128 --k 10
+  bin/vi_benchmark.py cohere10m --ann_method kPgVector --pg_table cohere --pg_id_type bigint
 """
 
 import argparse
@@ -272,6 +280,18 @@ def option_value(option: str, tool_args: List[str]) -> Optional[str]:
         return None
     _, eq, value = tool_args[i].partition('=')
     return value if eq else next(iter(tool_args[i + 1:]), None)
+
+
+def is_pgvector(tool_args: List[str]) -> bool:
+    method = option_value('--ann_method', tool_args) or ''
+    # hnsw_tool takes enum values in any case, with or without the k.
+    return method.lower() in ('kpgvector', 'pgvector')
+
+
+def is_pg_read_only(tool_args: List[str]) -> bool:
+    id_type = option_value('--pg_id_type', tool_args) or ''
+    return (bool(given_options(['--pg_read_only', '--pg_index'], tool_args)) or
+            id_type.lower() in ('kbigint', 'bigint'))
 
 
 def cached_ground_truth(dataset: Dataset, dataset_dir: str, subset: Optional[int],
@@ -847,6 +867,12 @@ def main() -> int:
         # The dataset's ground truth does not fit other or fewer base vectors, other queries or
         # another distance kind, so hnsw_tool computes it, unless --ground_truth_path is given too.
         overridden.add('--ground_truth_path')
+    pgvector = is_pgvector(args.tool_args)
+    own_base = '--build_vecs_path' not in overridden
+    if pgvector and any(dataset_args[option].endswith('.bvecs')
+                        for option in ('--build_vecs_path', '--query_vecs_path')
+                        if option not in overridden):
+        parser.error(f'{args.dataset} has uint8 vectors, which kPgVector does not take')
     cmd = [tool, 'benchmark']
     for option, value in dataset_args.items():
         # hnsw_tool rejects an option given twice.
@@ -857,6 +883,26 @@ def main() -> int:
     if ('--ground_truth_path' not in dataset_files and '--ground_truth_path' not in overridden and
             not given_options(['--save_ground_truth_path'], args.tool_args)):
         cmd += cached_ground_truth(dataset, dataset_dir, subset, args.tool_args)
+    if pgvector and own_base and not given_options(['--pg_table'], args.tool_args):
+        num_vectors = subset
+        if num_vectors is None:
+            try:
+                num_vectors = int(option_value('--num_vectors_to_insert', args.tool_args) or 0)
+            except ValueError:
+                # hnsw_tool reports the bad value.
+                num_vectors = 0
+        # hnsw_tool inserts all base vectors when --num_vectors_to_insert is 0 or exceeds them.
+        suffix = f'_n{num_vectors}' if num_vectors and num_vectors < dataset.num_vectors else ''
+        cmd += ['--pg_table', f'vi_{args.dataset}{suffix}']
+    # Read-only runs need the base vectors only to compute or validate the ground truth.
+    if (pgvector and own_base and is_pg_read_only(args.tool_args) and
+            ('--ground_truth_path' in cmd or
+             given_options(['--ground_truth_path'], args.tool_args)) and
+            not given_options(['--save_ground_truth_path', '--validate_ground_truth'],
+                              args.tool_args)):
+        i = cmd.index('--build_vecs_path')
+        del cmd[i:i + 2]
+        del dataset_files['--build_vecs_path']
     cmd += args.tool_args
     print('+ ' + shlex.join(cmd), flush=True)
     if args.dry_run:
@@ -867,7 +913,7 @@ def main() -> int:
         # Checked before the download, which can take long.
         make_log_dir(log_dir)
     needed = [name for option, name in dataset_files.items() if option not in overridden]
-    if base_file != dataset.base_file:
+    if base_file in needed and base_file != dataset.base_file:
         needed.remove(base_file)
         path = os.path.join(dataset_dir, base_file)
         if not os.path.exists(path):
