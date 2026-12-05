@@ -126,6 +126,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "tcop/tcopprot.h"
 
 List	   *table_states_not_ready = NIL;
 
@@ -1390,6 +1391,10 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 		 * time this tablesync was launched.
 		 */
 		originid = replorigin_by_name(originname, false);
+
+		if (IsYugaByteEnabled())
+			yb_reset_origin_progress(originid);
+
 		replorigin_session_setup(originid, 0);
 		replorigin_xact_state.origin = originid;
 		*origin_startpos = replorigin_session_get_progress(false);
@@ -1428,7 +1433,18 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 	CommitTransactionCommand();
 	pgstat_report_stat(true);
 
+	/*
+	 * YB: copy with the current catalog, and report its version until the
+	 * copy commits; see begin_replication_step.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		YbInvalidateCatalogSnapshot();
+		YBCheckSharedCatalogCacheVersion();
+	}
 	StartTransactionCommand();
+	if (IsYugaByteEnabled())
+		yb_pgstat_set_has_catalog_version(true);
 
 	/*
 	 * Use a standard write lock here. It might be better to disallow access
@@ -1545,6 +1561,8 @@ LogicalRepSyncTableStart(XLogRecPtr *origin_startpos)
 							   false);
 
 	CommitTransactionCommand();
+	if (IsYugaByteEnabled())
+		yb_pgstat_set_has_catalog_version(false);
 
 copy_table_done:
 
