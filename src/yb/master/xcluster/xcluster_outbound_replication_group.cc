@@ -1162,8 +1162,7 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
     }
   }
 
-  // Streams recorded by an earlier attempt are not checkpointed again. Looked up outside mutex_,
-  // which is not held while taking stream locks.
+  // Streams recorded by an earlier attempt are not checkpointed again.
   const auto table_stream_id = table_streams.front().second;
   const bool table_stream_recorded =
       !VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(table_stream_id)).empty();
@@ -1171,10 +1170,10 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
     anchor_tablet_ids =
         VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(*anchor_stream_id));
   }
-  const bool anchor_unrecorded = anchor_stream_id && anchor_tablet_ids.empty();
+  const bool anchor_recorded = !anchor_tablet_ids.empty();
 
   if (table_stream_recorded) {
-    if (!anchor_unrecorded) {
+    if (!anchor_stream_id || anchor_recorded) {
       LOG_WITH_PREFIX(INFO) << "Not checkpointing xCluster stream " << table_stream_id
                             << " of table " << table_id
                             << " again, since an earlier attempt recorded its checkpoint";
@@ -1187,13 +1186,13 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
                           << " of table " << table_id << ", since an earlier attempt recorded the "
                           << "checkpoint of xCluster stream " << table_stream_id;
     table_streams.front().second = *anchor_stream_id;
-  } else if (anchor_unrecorded) {
+  } else if (anchor_stream_id && !anchor_recorded) {
     // Checkpoint the anchor together with the table stream. An unrecorded anchor may have been
     // checkpointed before (its record is skipped for an index checkpointed again after its
     // backfill, and may fail to be written), but it kept splits blocked, so its tablets are
     // still the current ones.
     table_streams.emplace_back(table_id, *anchor_stream_id);
-  } else if (anchor_stream_id) {
+  } else if (anchor_recorded) {
     // Either the table stream replaces one whose DDL the target rolled back, or an earlier attempt
     // recorded only the anchor. Start the table stream from the anchor's tablets, which may have
     // split since, and leave the anchor's checkpoint as it is.

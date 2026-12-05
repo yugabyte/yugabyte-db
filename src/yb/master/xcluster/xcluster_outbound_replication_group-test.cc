@@ -1030,7 +1030,8 @@ TEST_F(
   ASSERT_EQ(xcluster_streams.size(), streams_before + 1);
 }
 
-// An earlier attempt recorded the table stream but not its WAL anchor.
+// When an earlier attempt recorded the table stream but not its WAL anchor, CheckpointNewTable
+// checkpoints the anchor alone, and does nothing once both are recorded.
 TEST_F(XClusterOutboundReplicationGroupMockedAutomaticDDLMode, CheckpointUnrecordedAnchorAlone) {
   auto outbound_rg = CreateReplicationGroup();
   ASSERT_OK(outbound_rg->AddNamespaceSync(kEpoch, kNamespaceId, kTimeout));
@@ -1051,7 +1052,8 @@ TEST_F(XClusterOutboundReplicationGroupMockedAutomaticDDLMode, CheckpointUnrecor
   ASSERT_TRUE(calls.empty());
 }
 
-// An earlier attempt recorded the WAL anchor but not the table stream.
+// CheckpointNewTable checkpoints the table stream and its WAL anchor together when neither is
+// recorded, and the table stream alone from the anchor's tablets when only the anchor is.
 TEST_F(
     XClusterOutboundReplicationGroupMockedAutomaticDDLMode,
     CheckpointTableStreamFromRecordedAnchor) {

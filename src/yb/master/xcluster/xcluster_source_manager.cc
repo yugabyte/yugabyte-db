@@ -892,11 +892,7 @@ Status XClusterSourceManager::ValidateEndOfWalBootstrapTablets(
 
 Status XClusterSourceManager::WriteXClusterStreamBootstrapInfo(
     const XClusterStreamCheckpointedTablets& stream_tablets, const LeaderEpoch& epoch) {
-  // Look up all the streams before taking any stream lock. Hold one stream lock at a time, so that
-  // TSAN does not report an inversion against CreateStreamForNewTable, which locks a table's
-  // stream and its WAL anchor in creation order. That order cannot deadlock with StreamId order,
-  // since a new stream is locked before it is published. Each stream thus gets its own sys catalog
-  // write, and a failure can leave only some of them recorded.
+  // Look up all the streams before taking any stream lock.
   std::vector<std::pair<CDCStreamInfoPtr, const std::vector<TabletId>*>> streams;
   for (const auto& [stream_id, tablet_ids] : stream_tablets) {
     auto stream_result = catalog_manager_.GetXReplStreamInfo(stream_id);
