@@ -43,6 +43,131 @@ INSERT INTO pk_multi(h, r, v) VALUES (1, 0, '1-0'),(1, 1, '1-1'),(1, 2, '1-2'),(
 \set query ':P :Q1 SELECT * FROM pk_multi WHERE r IN (5,3,9,2);'
 \i :run_query
 
+-- GHI #18004: a disjunction on one key can use the same bounds as IN.
+\set query ':P :Q1 SELECT * FROM pk_multi WHERE r = 5 OR 3 = r OR r = 9 OR r = 2;'
+\i :run_query
+
+-- An arm on a different column must not be discarded.
+SELECT array_agg(r ORDER BY r) AS matches FROM pk_multi WHERE r = 2 OR v = '1-0';
+
+-- A disjunction on the hash key binds the hash key like IN.
+EXPLAIN (COSTS OFF) SELECT * FROM pk_multi WHERE h = 1 OR h = 2;
+SELECT * FROM pk_multi WHERE h = 1 OR h = 2 ORDER BY r;
+
+-- A cross-type constant outside the key's range matches nothing.
+\set query ':P :Q1 SELECT * FROM pk_multi WHERE h = 1 AND (r = 2::bigint OR r = 5000000000::bigint);'
+\i :run_query
+
+-- Duplicate and NULL constants return each matching row once.
+\set query ':P :Q1 SELECT * FROM pk_multi WHERE r = 2 OR r = 2 OR r = 3;'
+\i :run_query
+\set query ':P :Q1 SELECT * FROM pk_multi WHERE r = 2 OR r = NULL::int;'
+\i :run_query
+
+-- A generic plan with parameterized arms returns the requested rows.
+PREPARE or_prep(int, int) AS SELECT * FROM pk_multi WHERE r = $1 OR r = $2 ORDER BY r;
+SET plan_cache_mode = force_generic_plan;
+EXECUTE or_prep(2, 3);
+RESET plan_cache_mode;
+DEALLOCATE or_prep;
+
+-- An OR that no key matches can still match a boolean index on the OR.
+CREATE TABLE or_boolidx(k int PRIMARY KEY, a int);
+CREATE INDEX or_boolidx_idx ON or_boolidx(((a = 1 OR a = 2)) ASC);
+INSERT INTO or_boolidx VALUES (1, 1), (2, 2), (3, 3);
+\set query ':P /*+IndexScan(or_boolidx or_boolidx_idx)*/ SELECT k FROM or_boolidx WHERE a = 1 OR a = 2 ORDER BY k;'
+\i :run_query
+DROP TABLE or_boolidx;
+
+-- Enum equality has polymorphic operands, so the OR stays a filter.
+CREATE TYPE or_enum AS ENUM ('x', 'y', 'z');
+CREATE TABLE or_enum_t(k or_enum, PRIMARY KEY (k ASC));
+INSERT INTO or_enum_t VALUES ('x'), ('y'), ('z');
+\set query ':P SELECT k FROM or_enum_t WHERE k = ''x'' OR k = ''z'' ORDER BY k;'
+\i :run_query
+DROP TABLE or_enum_t;
+DROP TYPE or_enum;
+
+-- A bitmap OR arm does not also match the OR it belongs to.
+CREATE TABLE or_bitmap(k int, r int, PRIMARY KEY (k ASC));
+CREATE INDEX or_bitmap_r ON or_bitmap(r ASC);
+INSERT INTO or_bitmap SELECT i, i % 100 FROM generate_series(1, 20000) i;
+ANALYZE or_bitmap;
+SET yb_enable_bitmapscan = on;
+SET yb_enable_cbo = on;
+EXPLAIN (COSTS OFF) /*+BitmapScan(or_bitmap)*/ SELECT * FROM or_bitmap WHERE r = 5 OR r = 3;
+/*+BitmapScan(or_bitmap)*/ SELECT count(*) FROM or_bitmap WHERE r = 5 OR r = 3;
+-- The bound and a BitmapOr of its arms select the same rows, so they are not ANDed.
+CREATE TABLE or_bitmap_wide(k int PRIMARY KEY, r int, pad text);
+CREATE INDEX or_bitmap_wide_r ON or_bitmap_wide(r ASC);
+INSERT INTO or_bitmap_wide SELECT i, i % 50, repeat('x', 800) FROM generate_series(1, 5000) i;
+ANALYZE or_bitmap_wide;
+EXPLAIN (COSTS OFF) SELECT * FROM or_bitmap_wide WHERE r = 5 OR r = 3;
+-- Around the 100-clause limit of choose_bitmap_and's classification.
+SET enable_indexscan = off;
+SET enable_seqscan = off;
+DO $$
+DECLARE n int; q text; line text; band bool; saop bool;
+BEGIN
+  FOREACH n IN ARRAY ARRAY[99, 100, 101] LOOP
+    SELECT string_agg(format('r = %s', i), ' OR ') INTO q FROM generate_series(0, n - 1) i;
+    band := false; saop := false;
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) SELECT * FROM or_bitmap_wide WHERE ' || q LOOP
+      band := band OR line LIKE '%BitmapAnd%';
+      saop := saop OR line LIKE '%ANY%';
+    END LOOP;
+    RAISE NOTICE '% arms: BitmapAnd %, ANY %', n, band, saop;
+  END LOOP;
+END $$;
+RESET enable_indexscan;
+RESET enable_seqscan;
+DROP TABLE or_bitmap_wide;
+-- ORs matched whole by boolean-expression indexes still form a BitmapAnd.
+CREATE TABLE or_bitmap_bool(k int PRIMARY KEY, a bool, b bool, c bool, pad text);
+CREATE INDEX or_bitmap_bool_ab ON or_bitmap_bool(((a OR b)) ASC);
+CREATE INDEX or_bitmap_bool_ac ON or_bitmap_bool(((a OR c)) ASC);
+INSERT INTO or_bitmap_bool SELECT i, false, i % 10 = 0, i % 7 = 0, repeat('x', 800) FROM generate_series(1, 5000) i;
+ANALYZE or_bitmap_bool;
+EXPLAIN (COSTS OFF) SELECT * FROM or_bitmap_bool WHERE (a OR b) AND (a OR c);
+SELECT count(*) FROM or_bitmap_bool WHERE (a OR b) AND (a OR c);
+DROP TABLE or_bitmap_bool;
+RESET yb_enable_cbo;
+RESET yb_enable_bitmapscan;
+DROP TABLE or_bitmap;
+-- float8 constants do not bind to a float4 key, so the OR stays a filter.
+-- Other integer widths do bind.
+CREATE TABLE or_cross(k int PRIMARY KEY, f4 real, i2 int2);
+CREATE INDEX or_cross_f4 ON or_cross(f4 ASC);
+CREATE INDEX or_cross_i2 ON or_cross(i2 ASC);
+INSERT INTO or_cross SELECT i, (i % 100) / 2.0, i % 100 FROM generate_series(1, 1000) i;
+EXPLAIN (COSTS OFF) SELECT k FROM or_cross WHERE f4 = 1.5::float8 OR f4 = 2.5::float8;
+SELECT count(*) FROM or_cross WHERE f4 = 1.5::float8 OR f4 = 2.5::float8;
+EXPLAIN (COSTS OFF) SELECT k FROM or_cross WHERE f4 = 1.5::real OR f4 = 2.5::real;
+EXPLAIN (COSTS OFF) SELECT k FROM or_cross WHERE i2 = 3 OR i2 = 5;
+SELECT count(*) FROM or_cross WHERE i2 = 3 OR i2 = 5;
+DROP TABLE or_cross;
+-- A domain key does not bind an array of its base type, so the OR stays a
+-- filter and the distinct scan returns every group.
+CREATE DOMAIN or_dint AS int;
+-- A varchar key still binds text constants.
+CREATE TABLE or_domain(k int PRIMARY KEY, a int, b or_dint, v varchar);
+CREATE INDEX or_domain_ab ON or_domain(a ASC, b ASC);
+CREATE INDEX or_domain_v ON or_domain(v ASC);
+INSERT INTO or_domain SELECT i, i / 3, (i % 3) + 1, i::text FROM generate_series(0, 299) i;
+EXPLAIN (COSTS OFF) SELECT DISTINCT a FROM or_domain WHERE b = 2 OR b = 3 ORDER BY a;
+SELECT count(*) FROM (SELECT DISTINCT a FROM or_domain WHERE b = 2 OR b = 3) s;
+EXPLAIN (COSTS OFF) SELECT k FROM or_domain WHERE v = '5'::text OR v = '7'::text;
+SELECT count(*) FROM or_domain WHERE v = '5'::text OR v = '7'::text;
+DROP TABLE or_domain;
+DROP DOMAIN or_dint;
+
+-- The bound keeps the key's collation.
+CREATE TABLE or_collate(k text COLLATE "C", PRIMARY KEY (k ASC));
+INSERT INTO or_collate VALUES ('A'), ('a'), ('b');
+\set query ':P SELECT k FROM or_collate WHERE k = ''A'' OR k = ''b'' ORDER BY k;'
+\i :run_query
+DROP TABLE or_collate;
+
 \set query ':P SELECT * FROM pk_multi WHERE yb_hash_code(h) = yb_hash_code(1);'
 \i :run_query
 

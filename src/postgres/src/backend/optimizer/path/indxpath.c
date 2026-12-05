@@ -2441,6 +2441,7 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 		ListCell   *j;
 		List	   *groupedArgs;
 		List	   *inner_other_clauses = NIL;
+		List	   *yb_arm_clauses;
 
 		/* Ignore RestrictInfos that aren't ORs */
 		if (!restriction_is_or_clause(rinfo))
@@ -2473,6 +2474,10 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 			inner_other_clauses = list_delete(list_copy(all_clauses), rinfo);
 		}
 
+		/* A YB bitmap arm must not also bind its parent OR as an array. */
+		yb_arm_clauses = rel->is_yb_relation ?
+			list_delete_ptr(list_copy(all_clauses), rinfo) : all_clauses;
+
 		foreach(j, groupedArgs)
 		{
 			Node	   *orarg = (Node *) lfirst(j);
@@ -2485,13 +2490,13 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 
 				indlist = build_paths_for_OR(root, rel,
 											 andargs,
-											 all_clauses);
+											 yb_arm_clauses);
 
 				/* Recurse in case there are sub-ORs */
 				indlist = list_concat(indlist,
 									  generate_bitmap_or_paths(root, rel,
 															   andargs,
-															   all_clauses));
+															   yb_arm_clauses));
 			}
 			else if (restriction_is_or_clause(castNode(RestrictInfo, orarg)))
 			{
@@ -2525,7 +2530,7 @@ generate_bitmap_or_paths(PlannerInfo *root, RelOptInfo *rel,
 
 				indlist = build_paths_for_OR(root, rel,
 											 orargs,
-											 all_clauses);
+											 yb_arm_clauses);
 			}
 
 			/*
@@ -3006,6 +3011,20 @@ classify_index_clause_usage(Path *path, List **clauselist)
 
 
 /*
+ * YB: Is the index clause an array bound derived from an OR of equalities?
+ */
+static bool
+yb_is_or_array_bound(IndexClause *iclause)
+{
+	Expr	   *qual;
+
+	if (!restriction_is_or_clause(iclause->rinfo) || iclause->indexquals == NIL)
+		return false;
+	qual = linitial_node(RestrictInfo, iclause->indexquals)->clause;
+	return IsA(qual, ScalarArrayOpExpr);
+}
+
+/*
  * find_indexpath_quals
  *
  * Given the Path structure for a plain or bitmap indexscan, extract lists
@@ -3051,6 +3070,26 @@ find_indexpath_quals(Path *bitmapqual, List **quals, List **preds)
 		foreach(l, ipath->indexclauses)
 		{
 			IndexClause *iclause = (IndexClause *) lfirst(l);
+
+			/*
+			 * YB: Report an OR's arms in place of the OR it bounds as an
+			 * array, as a BitmapOr of the same arms does, so that
+			 * choose_bitmap_and treats the two paths as duplicates.
+			 */
+			if (ipath->indexinfo->relam == LSM_AM_OID && yb_is_or_array_bound(iclause))
+			{
+				ListCell   *lc;
+
+				foreach(lc, ((BoolExpr *) iclause->rinfo->clause)->args)
+				{
+					if (is_andclause(lfirst(lc)))
+						*quals = list_concat(*quals,
+											 ((BoolExpr *) lfirst(lc))->args);
+					else
+						*quals = lappend(*quals, lfirst(lc));
+				}
+				continue;
+			}
 
 			*quals = lappend(*quals, iclause->rinfo->clause);
 		}
@@ -4399,6 +4438,23 @@ match_orclause_to_indexcol(PlannerInfo *root,
 			if (consttype == RECORDOID || exprType(indexExpr) == RECORDOID)
 				break;
 
+			/* YB: the OR matcher builds its SAOP without calling the SAOP matcher. */
+			if (index->relam == LSM_AM_OID)
+			{
+				Oid			lefttype;
+				Oid			righttype;
+
+				op_input_types(matchOpno, &lefttype, &righttype);
+				if (IsA(indexExpr, RelabelType))
+					lefttype = exprType((Node *) ((RelabelType *) indexExpr)->arg);
+				if (!YbCanBindSearchArray(get_op_opfamily_strategy(matchOpno, index->opfamily[indexcol])) ||
+					IsPolymorphicType(righttype) || type_is_array_domain(consttype) ||
+					type_is_rowtype(consttype) || !op_strict(matchOpno) ||
+					op_volatile(matchOpno) != PROVOLATILE_IMMUTABLE ||
+					!YbIsScanCompatible(lefttype, righttype, false, (Datum) 0))
+					break;
+			}
+
 			firstTime = false;
 		}
 		else
@@ -4443,6 +4499,8 @@ match_orclause_to_indexcol(PlannerInfo *root,
 	saopexpr = make_SAOP_expr(matchOpno, indexExpr, consttype, inputcollid,
 							  inputcollid, consts, haveNonConst);
 	Assert(saopexpr != NULL);
+	if (index->relam == LSM_AM_OID && yb_hash_code_on_left(saopexpr))
+		return NULL;
 
 	/*
 	 * Finally, build an IndexClause based on the SAOP node.  It's not lossy.
