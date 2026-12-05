@@ -254,9 +254,14 @@ public class PACollectorController extends AuthenticatedController {
             : Optional.ofNullable(perfAdvisorEndpointService.get(customerUUID, endpointUuid))
                 .map(PerfAdvisorEndpoint::getName)
                 .orElse(null);
+    // OFF reports success=false: there is no collection to disable.
     return PlatformResults.withData(
         new PaRegistrationStatusResponse(
-            true, metadata.isMetricsExportToPrometheusEnabled(), mode, endpointUuid, endpointName));
+            mode.collects(),
+            metadata.isMetricsExportToPrometheusEnabled(),
+            mode,
+            endpointUuid,
+            endpointName));
   }
 
   @ApiOperation(
@@ -292,7 +297,11 @@ public class PACollectorController extends AuthenticatedController {
       perfAdvisorEndpointService.getOrBadRequest(customerUUID, paEndpointUUID);
     }
 
-    PerfAdvisorService.PaMemoryMode currentMode = currentPaMemoryMode(universe, collector);
+    PaRegistrationMode currentRegistrationMode = currentRegistrationMode(universe, collector);
+    PerfAdvisorService.PaMemoryMode currentMode =
+        currentRegistrationMode == null
+            ? PerfAdvisorService.PaMemoryMode.NONE
+            : PerfAdvisorService.toMemoryMode(currentRegistrationMode);
     PerfAdvisorService.PaMemoryMode targetMode =
         PerfAdvisorService.toMemoryMode(targetRegistrationMode);
     perfAdvisorService.validatePerfAdvisorMemory(
@@ -316,7 +325,7 @@ public class PACollectorController extends AuthenticatedController {
         CustomerTask.TargetType.Universe,
         CustomerTask.TaskType.RegisterWithPACollector,
         universe.getName(),
-        registrationTaskDescription(universe, targetRegistrationMode));
+        registrationTaskDescription(currentRegistrationMode, targetRegistrationMode));
     auditService()
         .createAuditEntryWithReqBody(
             request,
@@ -407,18 +416,14 @@ public class PACollectorController extends AuthenticatedController {
     return collectorExt;
   }
 
-  private PerfAdvisorService.PaMemoryMode currentPaMemoryMode(
-      Universe universe, PACollector collector) {
+  /** Null when the universe isn't registered with the collector. */
+  private PaRegistrationMode currentRegistrationMode(Universe universe, PACollector collector) {
     if (universe.getUniverseDetails().getPaCollectorUuid() == null) {
-      return PerfAdvisorService.PaMemoryMode.NONE;
+      return null;
     }
     var metadata = perfAdvisorService.getUniverseMetadata(collector, universe);
-    if (metadata == null) {
-      // Universe is marked as registered locally but the collector has no record.
-      // Be conservative and treat as not currently consuming any PA memory.
-      return PerfAdvisorService.PaMemoryMode.NONE;
-    }
-    return PerfAdvisorService.toMemoryMode(PaRegistrationMode.of(metadata));
+    // Marked as registered locally but the collector has no record: treat as not registered.
+    return metadata == null ? null : PaRegistrationMode.of(metadata);
   }
 
   /**
@@ -456,14 +461,16 @@ public class PACollectorController extends AuthenticatedController {
     return registrationMode;
   }
 
-  private static String registrationTaskDescription(Universe universe, PaRegistrationMode mode) {
-    if (universe.getUniverseDetails().getPaCollectorUuid() == null) {
+  private static String registrationTaskDescription(
+      PaRegistrationMode current, PaRegistrationMode mode) {
+    if ((current == null || !current.collects()) && mode.collects()) {
       return "Enable PA Collector For";
     }
     return switch (mode) {
       case ADVANCED -> "Enable Advanced Observability For";
       case BASIC -> "Disable Advanced Observability For";
       case ONLINE -> "Enable Online Perf Advisor Collection For";
+      case OFF -> "Disable PA Collector For";
     };
   }
 }
