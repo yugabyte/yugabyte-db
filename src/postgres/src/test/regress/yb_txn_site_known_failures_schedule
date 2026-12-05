@@ -1,0 +1,19 @@
+# Site-derived YSQL transaction cases that YB gets wrong today. These tests are expected to FAIL on
+# YB until the named issues are fixed: their expected output is PostgreSQL 17's correct answer.
+# When a case starts passing, move it back to its main file (yb_txn_site_schedule). Each case has a
+# 'known-failure:' line with its category, issue and family.
+
+# Reported on GitHub
+test: yb.orig.txn_site_known_gh_t
+test: yb.orig.txn_site_known_gh_l
+test: yb.orig.txn_site_known_gh_w
+test: yb.orig.txn_site_known_gh_f
+
+# Not reported yet (new)
+test: yb.orig.txn_site_known_new_t
+test: yb.orig.txn_site_known_new_l
+test: yb.orig.txn_site_known_new_f
+
+# Owner to decide
+# None on their own: the owner-to-decide cases here also have an issue, so they are under that
+# issue's category with 'owner-to-decide' in their known-failure line.

@@ -1,0 +1,127 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b_begin b_move2 a_rc a_updv b_c a_c a_tp
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_move2: UPDATE tp SET part = 2 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_updv: UPDATE tp SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_updv: <... completed>
+step a_c: COMMIT;
+step a_tp: SELECT tableoid::regclass AS rel, * FROM tp ORDER BY k, part;
+rel|k|part| v
+---+-+----+--
+tp2|1|   2|11
+tp1|2|   1|20
+tp1|3|   1|30
+tp1|4|   1|40
+tp1|5|   1|50
+tp1|6|   1|60
+(6 rows)
+
+
+starting permutation: b_begin b_del1 a_rc a_move2 b_c a_c a_tp
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_del1: DELETE FROM tp WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_move2: UPDATE tp SET part = 2 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_move2: <... completed>
+step a_c: COMMIT;
+step a_tp: SELECT tableoid::regclass AS rel, * FROM tp ORDER BY k, part;
+rel|k|part| v
+---+-+----+--
+tp1|2|   1|20
+tp1|3|   1|30
+tp1|4|   1|40
+tp1|5|   1|50
+tp1|6|   1|60
+(5 rows)
+
+
+starting permutation: b_begin b_updv a_rc a_move2 b_c a_c a_tp
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_updv: UPDATE tp SET v = v + 100 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_move2: UPDATE tp SET part = 2 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_move2: <... completed>
+step a_c: COMMIT;
+step a_tp: SELECT tableoid::regclass AS rel, * FROM tp ORDER BY k, part;
+rel|k|part|  v
+---+-+----+---
+tp2|1|   2|110
+tp1|2|   1| 20
+tp1|3|   1| 30
+tp1|4|   1| 40
+tp1|5|   1| 50
+tp1|6|   1| 60
+(6 rows)
+
+
+starting permutation: a_rr a_other b_begin b_move2 a_updv b_c a_rb a_tp
+step a_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_other: SELECT * FROM other;
+k
+-
+1
+(1 row)
+
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_move2: UPDATE tp SET part = 2 WHERE k = 1;
+step a_updv: UPDATE tp SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_updv: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_rb: ROLLBACK;
+step a_tp: SELECT tableoid::regclass AS rel, * FROM tp ORDER BY k, part;
+rel|k|part| v
+---+-+----+--
+tp2|1|   2|10
+tp1|2|   1|20
+tp1|3|   1|30
+tp1|4|   1|40
+tp1|5|   1|50
+tp1|6|   1|60
+(6 rows)
+
+
+starting permutation: b_begin b_move2 a_rc a_move3 b_c a_c a_tp
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_move2: UPDATE tp SET part = 2 WHERE k = 1;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_move3: UPDATE tp SET part = 3 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_move3: <... completed>
+step a_c: COMMIT;
+step a_tp: SELECT tableoid::regclass AS rel, * FROM tp ORDER BY k, part;
+rel|k|part| v
+---+-+----+--
+tp3|1|   3|10
+tp1|2|   1|20
+tp1|3|   1|30
+tp1|4|   1|40
+tp1|5|   1|50
+tp1|6|   1|60
+(6 rows)
+
+
+starting permutation: a_s2 b_begin b_del5 a_rc a_moveall b_c a_c a_tp
+step a_s2: DO $$ BEGIN PERFORM set_config('ysql_session_max_batch_size', '2', false); PERFORM set_config('yb_fetch_row_limit', '2', false); EXCEPTION WHEN undefined_object THEN NULL; END $$;
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_del5: DELETE FROM tp WHERE k = 5;
+step a_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
+step a_moveall: UPDATE tp SET part = 2 WHERE part = 1; <waiting ...>
+step b_c: COMMIT;
+step a_moveall: <... completed>
+step a_c: COMMIT;
+step a_tp: SELECT tableoid::regclass AS rel, * FROM tp ORDER BY k, part;
+rel|k|part| v
+---+-+----+--
+tp2|1|   2|10
+tp2|2|   2|20
+tp2|3|   2|30
+tp2|4|   2|40
+tp2|6|   2|60
+(5 rows)
+

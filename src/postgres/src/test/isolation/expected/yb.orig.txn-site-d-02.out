@@ -1,0 +1,285 @@
+Parsed test spec with 3 sessions
+
+starting permutation: a_begin a_ks1 a_commit b_delp1 a_begin a_cins2 a_commit a_showc
+step a_begin: BEGIN;
+step a_ks1: SELECT k FROM p WHERE k = 1 FOR KEY SHARE;
+k
+-
+1
+(1 row)
+
+step a_commit: COMMIT;
+step b_delp1: DELETE FROM p WHERE k = 1;
+step a_begin: BEGIN;
+step a_cins2: INSERT INTO c VALUES (1, 1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_p_fkey"
+step a_commit: COMMIT;
+step a_showc: SELECT k, p FROM c ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: a1_begin a1_ks1 a1_commit b_delp1 a1_begin a1_cins2 a1_commit a_showc
+step a1_begin: BEGIN;
+step a1_ks1: SELECT k FROM p WHERE k = 1 FOR KEY SHARE;
+k
+-
+1
+(1 row)
+
+step a1_commit: COMMIT;
+step b_delp1: DELETE FROM p WHERE k = 1;
+step a1_begin: BEGIN;
+step a1_cins2: INSERT INTO c VALUES (1, 1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_p_fkey"
+step a1_commit: COMMIT;
+step a_showc: SELECT k, p FROM c ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: a_begin a_cins a_cdel a_commit b_delp1 a_begin a_cins2 a_commit a_showc
+step a_begin: BEGIN;
+step a_cins: INSERT INTO c VALUES (10, 1);
+step a_cdel: DELETE FROM c WHERE k = 10;
+step a_commit: COMMIT;
+step b_delp1: DELETE FROM p WHERE k = 1;
+step a_begin: BEGIN;
+step a_cins2: INSERT INTO c VALUES (1, 1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_p_fkey"
+step a_commit: COMMIT;
+step a_showc: SELECT k, p FROM c ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: a_begin a_ks1 a_rollback b_delp1 a_begin a_cins2 a_commit a_showc
+step a_begin: BEGIN;
+step a_ks1: SELECT k FROM p WHERE k = 1 FOR KEY SHARE;
+k
+-
+1
+(1 row)
+
+step a_rollback: ROLLBACK;
+step b_delp1: DELETE FROM p WHERE k = 1;
+step a_begin: BEGIN;
+step a_cins2: INSERT INTO c VALUES (1, 1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_p_fkey"
+step a_commit: COMMIT;
+step a_showc: SELECT k, p FROM c ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: a1_begin a1_ks1 a1_rollback b_delp1 a1_begin a1_cins2 a1_commit a_showc
+step a1_begin: BEGIN;
+step a1_ks1: SELECT k FROM p WHERE k = 1 FOR KEY SHARE;
+k
+-
+1
+(1 row)
+
+step a1_rollback: ROLLBACK;
+step b_delp1: DELETE FROM p WHERE k = 1;
+step a1_begin: BEGIN;
+step a1_cins2: INSERT INTO c VALUES (1, 1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_p_fkey"
+step a1_commit: COMMIT;
+step a_showc: SELECT k, p FROM c ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: a_begin a_cins a_rollback b_delp1 a_begin a_cins2 a_commit a_showc
+step a_begin: BEGIN;
+step a_cins: INSERT INTO c VALUES (10, 1);
+step a_rollback: ROLLBACK;
+step b_delp1: DELETE FROM p WHERE k = 1;
+step a_begin: BEGIN;
+step a_cins2: INSERT INTO c VALUES (1, 1);
+ERROR:  insert or update on table "c" violates foreign key constraint "c_p_fkey"
+step a_commit: COMMIT;
+step a_showc: SELECT k, p FROM c ORDER BY k;
+k|p
+-+-
+(0 rows)
+
+
+starting permutation: b_begin b_ins5 a_ins6 b_commit a_show
+step b_begin: BEGIN;
+step b_ins5: INSERT INTO t VALUES (5, 50);
+step a_ins6: INSERT INTO t SELECT g, 0 FROM generate_series(1, 6) g; <waiting ...>
+step b_commit: COMMIT;
+step a_ins6: <... completed>
+ERROR:  duplicate key value violates unique constraint "t_pkey"
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+5|50
+(1 row)
+
+
+starting permutation: b_begin b_ins5 a_ins6 b_rollback a_show
+step b_begin: BEGIN;
+step b_ins5: INSERT INTO t VALUES (5, 50);
+step a_ins6: INSERT INTO t SELECT g, 0 FROM generate_series(1, 6) g; <waiting ...>
+step b_rollback: ROLLBACK;
+step a_ins6: <... completed>
+step a_show: SELECT k, v FROM t ORDER BY k;
+k|v
+-+-
+1|0
+2|0
+3|0
+4|0
+5|0
+6|0
+(6 rows)
+
+
+starting permutation: b_seed a_begin_rr a_prior b_begin b_upd5 a_upd_all b_commit a_rollback a_show
+step b_seed: INSERT INTO t SELECT g, 0 FROM generate_series(1, 6) g;
+step a_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step a_prior: SELECT count(*) FROM t;
+count
+-----
+    6
+(1 row)
+
+step b_begin: BEGIN;
+step b_upd5: UPDATE t SET v = v + 10 WHERE k = 5;
+step a_upd_all: UPDATE t SET v = v + 1; <waiting ...>
+step b_commit: COMMIT;
+step a_upd_all: <... completed>
+ERROR:  could not serialize access due to concurrent update (query layer retry isn't possible because this is not the first command in the transaction. Consider using READ COMMITTED isolation level.)
+step a_rollback: ROLLBACK;
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+1| 0
+2| 0
+3| 0
+4| 0
+5|10
+6| 0
+(6 rows)
+
+
+starting permutation: b_seed a_begin a_prior b_begin b_del1 a_del1_ret b_commit a_commit a_show
+step b_seed: INSERT INTO t SELECT g, 0 FROM generate_series(1, 6) g;
+step a_begin: BEGIN;
+step a_prior: SELECT count(*) FROM t;
+count
+-----
+    6
+(1 row)
+
+step b_begin: BEGIN;
+step b_del1: DELETE FROM t WHERE k = 1;
+step a_del1_ret: DELETE FROM t WHERE k = 1 RETURNING *; <waiting ...>
+step b_commit: COMMIT;
+step a_del1_ret: <... completed>
+k|v
+-+-
+(0 rows)
+
+step a_commit: COMMIT;
+step a_show: SELECT k, v FROM t ORDER BY k;
+k|v
+-+-
+2|0
+3|0
+4|0
+5|0
+6|0
+(5 rows)
+
+
+starting permutation: b_seed a_begin a_prior b_begin b_upd1 a_upd1 b_commit a_commit a_show
+step b_seed: INSERT INTO t SELECT g, 0 FROM generate_series(1, 6) g;
+step a_begin: BEGIN;
+step a_prior: SELECT count(*) FROM t;
+count
+-----
+    6
+(1 row)
+
+step b_begin: BEGIN;
+step b_upd1: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_upd1: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_commit: COMMIT;
+step a_upd1: <... completed>
+step a_commit: COMMIT;
+step a_show: SELECT k, v FROM t ORDER BY k;
+k| v
+-+--
+1|11
+2| 0
+3| 0
+4| 0
+5| 0
+6| 0
+(6 rows)
+
+
+starting permutation: a_begin a_prior b_begin b_deltp1 a_move b_commit a_commit a_showtp
+step a_begin: BEGIN;
+step a_prior: SELECT count(*) FROM t;
+count
+-----
+    0
+(1 row)
+
+step b_begin: BEGIN;
+step b_deltp1: DELETE FROM tp WHERE k = 1;
+step a_move: UPDATE tp SET k = 150 WHERE k = 1; <waiting ...>
+step b_commit: COMMIT;
+step a_move: <... completed>
+step a_commit: COMMIT;
+step a_showtp: SELECT tableoid::regclass AS part, k, v FROM tp ORDER BY k;
+part|k|v
+----+-+-
+tp1 |2|0
+(1 row)
+
+
+starting permutation: b_begin b_adv a_fadv b_insu b_commit a_showu
+step b_begin: BEGIN;
+step b_adv: SELECT pg_advisory_xact_lock(4242);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step a_fadv: SELECT f_adv(); <waiting ...>
+step b_insu: INSERT INTO u VALUES (1);
+step b_commit: COMMIT;
+step a_fadv: <... completed>
+ERROR:  duplicate key value violates unique constraint "u_pkey"
+step a_showu: SELECT k FROM u ORDER BY k;
+k
+-
+1
+(1 row)
+
+
+starting permutation: b_begin b_locktab a_fobj b_insu b_commit a_showu
+step b_begin: BEGIN;
+step b_locktab: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_fobj: SELECT f_obj(); <waiting ...>
+step b_insu: INSERT INTO u VALUES (1);
+step b_commit: COMMIT;
+step a_fobj: <... completed>
+ERROR:  duplicate key value violates unique constraint "u_pkey"
+step a_showu: SELECT k FROM u ORDER BY k;
+k
+-
+1
+(1 row)
+

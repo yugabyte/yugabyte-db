@@ -1,0 +1,175 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b_begin b_ins5 a_ins5 b_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ins5: INSERT INTO t VALUES (5, 55);
+step a_ins5: INSERT INTO t VALUES (5, 5); <waiting ...>
+step b_c: COMMIT;
+step a_ins5: <... completed>
+ERROR:  duplicate key value violates unique constraint "t_pkey"
+step a_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1| 1
+5|55
+(2 rows)
+
+
+starting permutation: b_ins5c a_ins5 a_sel
+step b_ins5c: INSERT INTO t VALUES (5, 55);
+step a_ins5: INSERT INTO t VALUES (5, 5);
+ERROR:  duplicate key value violates unique constraint "t_pkey"
+step a_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1| 1
+5|55
+(2 rows)
+
+
+starting permutation: a_rr b_begin b_inc a_inc b_c a_sel
+step a_rr: SET default_transaction_isolation = 'repeatable read';
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_inc: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_inc: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_inc: <... completed>
+step a_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|12
+(1 row)
+
+
+starting permutation: b_begin b_inc a_inc b_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_inc: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_inc: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_inc: <... completed>
+step a_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|12
+(1 row)
+
+
+starting permutation: a_ser b_begin b_inc a_inc b_c a_sel
+step a_ser: SET default_transaction_isolation = 'serializable';
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_inc: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_inc: UPDATE t SET v = v + 1 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_inc: <... completed>
+step a_sel: SELECT * FROM t ORDER BY k;
+k| v
+-+--
+1|12
+(1 row)
+
+
+starting permutation: b_begin b_del1 a_del1 b_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_del1: DELETE FROM t WHERE k = 1;
+step a_del1: DELETE FROM t WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_del1: <... completed>
+step a_sel: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+
+starting permutation: b_begin b_del1 a_ins1 b_rb a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_del1: DELETE FROM t WHERE k = 1;
+step a_ins1: INSERT INTO t VALUES (1, 100); <waiting ...>
+step b_rb: ROLLBACK;
+step a_ins1: <... completed>
+ERROR:  duplicate key value violates unique constraint "t_pkey"
+step a_sel: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|1
+(1 row)
+
+
+starting permutation: b_begin b_ks a_set2 b_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_ks: SELECT * FROM t WHERE k = 1 FOR KEY SHARE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_set2: UPDATE t SET v = 2 WHERE k = 1;
+step b_c: COMMIT;
+step a_sel: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|2
+(1 row)
+
+
+starting permutation: b_begin b_fu a_set2 b_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_fu: SELECT * FROM t WHERE k = 1 FOR UPDATE;
+k|v
+-+-
+1|1
+(1 row)
+
+step a_set2: UPDATE t SET v = 2 WHERE k = 1; <waiting ...>
+step b_c: COMMIT;
+step a_set2: <... completed>
+step a_sel: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|2
+(1 row)
+
+
+starting permutation: b_begin b_sp b_ins5 b_rbsp a_ins5 b_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_sp: SAVEPOINT s;
+step b_ins5: INSERT INTO t VALUES (5, 55);
+step b_rbsp: ROLLBACK TO SAVEPOINT s;
+step a_ins5: INSERT INTO t VALUES (5, 5);
+step b_c: COMMIT;
+step a_sel: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|1
+5|5
+(2 rows)
+
+
+starting permutation: b_begin b_inc a_set2 b_lock b_c a_sel
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_inc: UPDATE t SET v = v + 10 WHERE k = 1;
+step a_set2: UPDATE t SET v = 2 WHERE k = 1; <waiting ...>
+step b_lock: LOCK TABLE t IN ACCESS EXCLUSIVE MODE;
+step a_set2: <... completed>
+step b_c: COMMIT;
+ERROR:  deadlock detected (query layer retry isn't possible, READ COMMITTED transaction was aborted to break a deadlock cycle and some data was already sent to the user)
+step a_sel: SELECT * FROM t ORDER BY k;
+k|v
+-+-
+1|2
+(1 row)
+
+
+starting permutation: b_begin b_insp5 a_insp5 b_c a_selp
+step b_begin: BEGIN ISOLATION LEVEL READ COMMITTED;
+step b_insp5: INSERT INTO tp VALUES (5, 55);
+step a_insp5: INSERT INTO tp VALUES (5, 5); <waiting ...>
+step b_c: COMMIT;
+step a_insp5: <... completed>
+ERROR:  duplicate key value violates unique constraint "tp1_pkey"
+step a_selp: SELECT * FROM tp ORDER BY k;
+k| v
+-+--
+1| 1
+5|55
+(2 rows)
+
