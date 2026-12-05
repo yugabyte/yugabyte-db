@@ -22,11 +22,15 @@ logic is under test.
 """
 
 import ast
+import calendar
 import fcntl
 import hashlib
 import inspect
 import io
+import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -1978,10 +1982,51 @@ def pack_names(packs: List[List[test_descriptor.TestDescriptor]]) -> List[List[s
 
 
 def use_packing(monkeypatch: pytest.MonkeyPatch, target_sec: float, expected_sec: Any,
-                free_cores: Any) -> None:
+                other_cores: Any) -> None:
+    """Packing with the given target and run times, on a cluster where other applications hold
+    other_cores cores."""
     monkeypatch.setattr(rts, "g_pack_target_sec", target_sec)
     monkeypatch.setattr(rts, "g_expected_test_time_sec", dict(expected_sec))
-    monkeypatch.setattr(rts, "get_free_cluster_cores", lambda: free_cores)
+    monkeypatch.setattr(rts, "get_cores_of_other_apps", lambda: other_cores)
+
+
+OWN_APP_ID = "app-20260131102030-0007"
+
+
+def use_master_status(monkeypatch: pytest.MonkeyPatch, cores: int,
+                      cores_by_app: Any) -> List[str]:
+    """
+    Makes the Spark master's status page show a cluster of that many cores and the given
+    applications holding theirs, and this application be OWN_APP_ID. Returns the URLs asked.
+    """
+    asked: List[str] = []
+    status_json = json.dumps({
+        "aliveworkers": cores, "cores": cores, "coresused": sum(cores_by_app.values()),
+        "activeapps": [{"id": app_id, "cores": app_cores,
+                        "state": "RUNNING" if app_cores else "WAITING"}
+                       for app_id, app_cores in cores_by_app.items()]}).encode('utf-8')
+
+    class OwnSparkContext:
+        applicationId = OWN_APP_ID  # noqa: N815
+
+    class FakeResponse:
+        def __enter__(self) -> 'FakeResponse':
+            return self
+
+        def __exit__(self, *exc_info: Any) -> None:
+            pass
+
+        def read(self) -> bytes:
+            return status_json
+
+    def fake_urlopen(url: str, timeout: float) -> FakeResponse:
+        asked.append(url)
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(rts, "spark_context", OwnSparkContext())
+    monkeypatch.setattr(rts, "g_spark_master_ui_url", "http://spark-master.example.com:8080/")
+    return asked
 
 
 def test_load_test_durations_skips_what_it_cannot_parse(tmp_path: Any) -> None:
@@ -2053,47 +2098,121 @@ def test_packing_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_a_job_that_fits_the_cluster_is_packed(monkeypatch: pytest.MonkeyPatch) -> None:
     tests = cpp_tests(["A", "B", "C", "D"])
-    use_packing(monkeypatch, 100, {td.descriptor_str: 30.0 for td in tests}, free_cores=2)
+    use_packing(monkeypatch, 100, {td.descriptor_str: 30.0 for td in tests}, other_cores=2)
 
     packs = rts.plan_spark_tasks(tests, "a-job", False)
 
     assert sorted(len(pack) for pack in packs) == [1, 3]
 
 
-@pytest.mark.parametrize("free_cores", [None, 0, 1])
+@pytest.mark.parametrize("other_cores", [None, 0, 1])
 def test_a_job_the_cluster_cannot_hold_is_not_packed(
-        monkeypatch: pytest.MonkeyPatch, free_cores: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, other_cores: Any) -> None:
     """
-    Unknown free cores, or fewer of them than the packed job has tasks: one test per task, which
-    is what the cluster scaling daemon knows how to grow a cluster for.
+    Other applications hold an unknown number of cores, none, or fewer than the packed job has
+    tasks: one test per task, which is what the cluster scaling daemon knows how to grow a
+    cluster for.
     """
     tests = cpp_tests(["A", "B", "C", "D"])
-    use_packing(monkeypatch, 100, {td.descriptor_str: 30.0 for td in tests}, free_cores)
+    use_packing(monkeypatch, 100, {td.descriptor_str: 30.0 for td in tests}, other_cores)
 
     assert rts.plan_spark_tasks(tests, "a-job", False) == [[td] for td in tests]
 
 
-def test_a_job_beside_another_counts_half_the_free_cores(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two tasks fit three free cores, but not the half of them a shared context leaves."""
+def test_a_job_the_cluster_would_grow_for_is_not_packed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    120 one-second tests fit two tasks. With one test per task the scaling daemon would give
+    them 120 / 25 = 4 nodes, rounded down as the daemon does. So where other applications hold 3
+    cores the job is not packed, and where they hold 4 it is.
+    """
+    tests = cpp_tests(["Quick%d" % i for i in range(120)])
+    expected_sec = {td.descriptor_str: 1.0 for td in tests}
+    assert rts.SCALING_DAEMON_TASKS_PER_NODE == 25
+
+    use_packing(monkeypatch, 100, expected_sec, other_cores=3)
+    assert rts.plan_spark_tasks(tests, "a-job", False) == [[td] for td in tests]
+
+    use_packing(monkeypatch, 100, expected_sec, other_cores=4)
+    assert len(rts.plan_spark_tasks(tests, "a-job", False)) == 2
+
+
+def use_four_tests_of_two_tasks(
+        monkeypatch: pytest.MonkeyPatch) -> List[test_descriptor.TestDescriptor]:
     tests = cpp_tests(["A", "B", "C", "D"])
-    use_packing(monkeypatch, 100, {td.descriptor_str: 30.0 for td in tests}, free_cores=3)
+    monkeypatch.setattr(rts, "g_pack_target_sec", 100)
+    monkeypatch.setattr(
+        rts, "g_expected_test_time_sec", {td.descriptor_str: 30.0 for td in tests})
+    return tests
+
+
+def test_a_job_is_packed_on_a_cluster_other_applications_fill(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Other applications hold every core of the cluster, none is idle: the job is packed."""
+    tests = use_four_tests_of_two_tasks(monkeypatch)
+    use_master_status(monkeypatch, 180, {"app-of-another-run": 178, "app-of-a-third-run": 2})
+
+    packs = rts.plan_spark_tasks(tests, "a-job", False)
+
+    assert sorted(len(pack) for pack in packs) == [1, 3]
+
+
+def test_idle_cores_and_this_applications_own_do_not_count(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A cluster of 180 cores where this application holds 30 from its earlier job, another one
+    holds 1 and the rest are idle. The scaling daemon is about to remove the idle ones, and all
+    of them once nothing runs, so the two tasks have one core to count on: not packed.
+    """
+    tests = use_four_tests_of_two_tasks(monkeypatch)
+    use_master_status(monkeypatch, 180, {OWN_APP_ID: 30, "app-of-another-run": 1})
+
+    assert rts.plan_spark_tasks(tests, "a-job", False) == [[td] for td in tests]
+
+
+@pytest.mark.parametrize("cores_by_app", [{}, {OWN_APP_ID: 0}])
+def test_a_job_on_an_empty_cluster_is_not_packed(
+        monkeypatch: pytest.MonkeyPatch, cores_by_app: Any) -> None:
+    """
+    A cluster that has scaled down to no workers, and this application the first to come to it,
+    whether or not the master lists it yet. The job runs one test per task, so that the scaling
+    daemon sizes the cluster from the number of tests, as it does without packing.
+    """
+    tests = use_four_tests_of_two_tasks(monkeypatch)
+    use_master_status(monkeypatch, 0, cores_by_app)
+
+    assert rts.get_cores_of_other_apps() == 0
+    assert rts.plan_spark_tasks(tests, "a-job", False) == [[td] for td in tests]
+
+
+def test_a_job_beside_another_counts_half_the_cores(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Two tasks fit the three cores other applications hold, but not the half of them a shared
+    context leaves. The same for the nodes of one test per task: 50 tests in one task would get 2.
+    """
+    tests = cpp_tests(["A", "B", "C", "D"])
+    use_packing(monkeypatch, 100, {td.descriptor_str: 30.0 for td in tests}, other_cores=3)
 
     assert len(rts.plan_spark_tasks(tests, "a-job", False)) == 2
+    assert rts.plan_spark_tasks(tests, "a-job", True) == [[td] for td in tests]
+
+    tests = cpp_tests(["Quick%d" % i for i in range(50)])
+    use_packing(monkeypatch, 100, {td.descriptor_str: 1.0 for td in tests}, other_cores=3)
+
+    assert len(rts.plan_spark_tasks(tests, "a-job", False)) == 1
     assert rts.plan_spark_tasks(tests, "a-job", True) == [[td] for td in tests]
 
 
 def test_a_job_with_little_history_is_not_packed(monkeypatch: pytest.MonkeyPatch) -> None:
     """8 of 10 tests have an expected run time, under PACK_MIN_KNOWN_RATIO: none are packed."""
     tests = cpp_tests([str(i) for i in range(10)])
-    use_packing(monkeypatch, 100, {td.descriptor_str: 1.0 for td in tests[:8]}, free_cores=100)
+    use_packing(monkeypatch, 100, {td.descriptor_str: 1.0 for td in tests[:8]}, other_cores=100)
 
     assert rts.plan_spark_tasks(tests, "a-job", False) == [[td] for td in tests]
 
 
 def test_a_job_over_the_size_limit_is_not_packed(monkeypatch: pytest.MonkeyPatch) -> None:
     tests = cpp_tests(["A", "B", "C", "D"])
-    use_packing(monkeypatch, 100, {td.descriptor_str: 1.0 for td in tests}, free_cores=100)
+    use_packing(monkeypatch, 100, {td.descriptor_str: 1.0 for td in tests}, other_cores=100)
 
     monkeypatch.setattr(rts, "PACK_MAX_TESTS", 4)
     assert len(rts.plan_spark_tasks(tests, "a-job", False)) == 1
@@ -2103,54 +2222,39 @@ def test_a_job_over_the_size_limit_is_not_packed(monkeypatch: pytest.MonkeyPatch
 
 def test_a_long_test_costs_the_job_one_task(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    300 one-second tests and 50 tests of twice the target make 3 + 50 tasks, which 60 free cores
-    hold: a long test is alone in a task however long it is.
+    300 one-second tests and 50 tests of twice the target make 3 + 50 tasks, which the 60 cores
+    other applications hold cover: a long test is alone in a task however long it is.
     """
     quick = cpp_tests(["Quick%d" % i for i in range(300)])
     slow = cpp_tests(["Slow%d" % i for i in range(50)])
     expected_sec = {td.descriptor_str: 1.0 for td in quick}
     expected_sec.update({td.descriptor_str: 200.0 for td in slow})
-    use_packing(monkeypatch, 100, expected_sec, free_cores=60)
+    use_packing(monkeypatch, 100, expected_sec, other_cores=60)
 
     assert len(rts.plan_spark_tasks(quick + slow, "a-job", False)) == 53
 
 
-def test_free_cores_are_read_from_the_master_status_page(monkeypatch: pytest.MonkeyPatch) -> None:
-    asked: List[str] = []
+def test_cores_of_other_apps_are_read_from_the_master_status_page(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = use_master_status(
+        monkeypatch, 180, {OWN_APP_ID: 30, "app-of-another-run": 100, "app-waiting": 0})
 
-    class FakeResponse:
-        def __enter__(self) -> 'FakeResponse':
-            return self
-
-        def __exit__(self, *exc_info: Any) -> None:
-            pass
-
-        def read(self) -> bytes:
-            return b'{"aliveworkers": 180, "cores": 180, "coresused": 12}'
-
-    def fake_urlopen(url: str, timeout: float) -> FakeResponse:
-        asked.append(url)
-        return FakeResponse()
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(rts, "g_spark_master_ui_url", "http://spark-master.example.com:8080/")
-
-    # The cores other applications hold are not this job's to count on.
-    assert rts.get_free_cluster_cores() == 168
+    # Not the 50 idle cores, and not the 30 this application holds.
+    assert rts.get_cores_of_other_apps() == 100
     assert asked == ["http://spark-master.example.com:8080/json/"]
 
 
-def test_an_unreachable_master_leaves_the_free_cores_unknown(
+def test_an_unreachable_master_leaves_the_cores_of_other_apps_unknown(
         monkeypatch: pytest.MonkeyPatch) -> None:
     def failing_urlopen(url: str, timeout: float) -> Any:
         raise OSError("connection refused")
 
     monkeypatch.setattr(urllib.request, "urlopen", failing_urlopen)
     monkeypatch.setattr(rts, "g_spark_master_ui_url", "http://spark-master.example.com:8080")
-    assert rts.get_free_cluster_cores() is None
+    assert rts.get_cores_of_other_apps() is None
 
     monkeypatch.setattr(rts, "g_spark_master_ui_url", None)
-    assert rts.get_free_cluster_cores() is None
+    assert rts.get_cores_of_other_apps() is None
 
 
 class RecordingSparkContext(FakeSparkContext):
@@ -2195,7 +2299,7 @@ def test_without_packing_a_job_has_one_task_per_test(
 def test_a_packed_job_has_one_task_per_pack(
         monkeypatch: pytest.MonkeyPatch, fake_pyspark: None, fake_py4j: Any) -> None:
     tests = cpp_tests(["A", "B", "C"])
-    use_packing(monkeypatch, 100, {td.descriptor_str: 10.0 for td in tests}, free_cores=5)
+    use_packing(monkeypatch, 100, {td.descriptor_str: 10.0 for td in tests}, other_cores=5)
 
     spark_context = run_job_recording_its_tasks(monkeypatch, tests)
 
@@ -2204,7 +2308,8 @@ def test_a_packed_job_has_one_task_per_pack(
         [td.descriptor_str for td in tests]]
 
 
-# The worker archive through GCS (YB_SPARK_ARCHIVE_GCS_PREFIX).
+# The worker archive through object storage (YB_SPARK_ARCHIVE_GCS_PREFIX,
+# YB_SPARK_ARCHIVE_S3_PREFIX).
 
 ARCHIVE_SHA = 'ab' * 32
 
@@ -2223,83 +2328,125 @@ def make_archive_conf(tmp_path: Any, sha: str = ARCHIVE_SHA) -> yb_dist_tests.Te
 
 
 GCS_PREFIX = 'gs://a-bucket/spark-archives/'
+S3_PREFIX = 's3://a-bucket/spark-archives'
 
 
 @pytest.fixture
-def gcs_publish(monkeypatch: pytest.MonkeyPatch) -> List[List[str]]:
-    """Linux, no object in GCS yet; returns the gcloud copy commands run."""
+def storage_publish(monkeypatch: pytest.MonkeyPatch) -> List[List[str]]:
+    """Linux, no object in storage yet; returns the copy commands run."""
     copies: List[List[str]] = []
     monkeypatch.setattr(rts, 'is_macos', lambda: False)
-    monkeypatch.setattr(rts, 'gcs_object_age_sec', lambda url: None)
+    monkeypatch.setattr(rts, 'storage_object_age_sec', lambda url: None)
     monkeypatch.setattr(rts.subprocess, 'check_call', lambda args: copies.append(args))
     return copies
 
 
+@pytest.mark.parametrize('prefix, copy_cmd', [
+    (GCS_PREFIX, ['gcloud', 'storage', 'cp']),
+    (S3_PREFIX, ['aws', 's3', 'cp', '--only-show-errors']),
+])
 def test_the_archive_is_published_and_kept_out_of_spark(
-        gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        storage_publish: List[List[str]], tmp_path: Any, prefix: str, copy_cmd: List[str]) -> None:
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    url = 'gs://a-bucket/spark-archives/%s.tar.gz' % ARCHIVE_SHA
-    assert conf.archive_gcs_url == url
-    assert gcs_publish == [['gcloud', 'storage', 'cp', conf.archive_for_workers, url]]
+    rts.publish_archive_to_storage(conf, prefix)
+    url = '%s/%s.tar.gz' % (prefix.rstrip('/'), ARCHIVE_SHA)
+    assert conf.archive_storage_url == url
+    assert storage_publish == [copy_cmd + [conf.archive_for_workers, url]]
     assert not rts.archive_sent_through_spark(conf)
 
 
 def test_a_recent_object_is_reused(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
-    monkeypatch.setattr(rts, 'gcs_object_age_sec', lambda url: 600.0)
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
+    monkeypatch.setattr(rts, 'storage_object_age_sec', lambda url: 600.0)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert conf.archive_gcs_url is not None
-    assert gcs_publish == []
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert conf.archive_storage_url is not None
+    assert storage_publish == []
 
 
 def test_an_old_object_is_uploaded_again(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
     """A lifecycle rule could delete it during the run, so it is replaced, which resets its age."""
-    monkeypatch.setattr(rts, 'gcs_object_age_sec',
-                        lambda url: rts.ARCHIVE_GCS_MAX_REUSE_AGE_SEC + 1.0)
+    monkeypatch.setattr(rts, 'storage_object_age_sec',
+                        lambda url: rts.ARCHIVE_STORAGE_MAX_REUSE_AGE_SEC + 1.0)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert len(gcs_publish) == 1
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert len(storage_publish) == 1
 
 
 def test_a_failed_upload_falls_back_to_spark(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
     def failing_copy(args: List[str]) -> None:
         raise subprocess.CalledProcessError(1, args)
 
     monkeypatch.setattr(rts.subprocess, 'check_call', failing_copy)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert conf.archive_gcs_url is None
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert conf.archive_storage_url is None
     assert rts.archive_sent_through_spark(conf)
 
 
 @pytest.mark.parametrize(
-    'prefix', [None, '', 'a-bucket/spark-archives', 's3://a-bucket/spark-archives'])
-def test_without_a_gs_prefix_nothing_is_uploaded(
-        gcs_publish: List[List[str]], tmp_path: Any, prefix: Optional[str]) -> None:
+    'prefix', [None, '', 'a-bucket/spark-archives', 'https://a-bucket/spark-archives'])
+def test_without_a_storage_prefix_nothing_is_uploaded(
+        storage_publish: List[List[str]], tmp_path: Any, prefix: Optional[str]) -> None:
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, prefix)
-    assert conf.archive_gcs_url is None
-    assert gcs_publish == []
+    rts.publish_archive_to_storage(conf, prefix)
+    assert conf.archive_storage_url is None
+    assert storage_publish == []
 
 
 def test_macos_keeps_the_spark_path(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
     monkeypatch.setattr(rts, 'is_macos', lambda: True)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert conf.archive_gcs_url is None
-    assert gcs_publish == []
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert conf.archive_storage_url is None
+    assert storage_publish == []
 
 
-def test_parse_gcs_url() -> None:
-    assert rts.parse_gcs_url('gs://a-bucket/a/b.tar.gz') == ('a-bucket', 'a/b.tar.gz')
-    for bad in ['s3://a-bucket/b', 'gs://a-bucket', 'gs:///b', 'a-bucket/b']:
+def test_parse_storage_url() -> None:
+    assert rts.parse_storage_url('gs://a-bucket/a/b.tar.gz') == ('gs', 'a-bucket', 'a/b.tar.gz')
+    assert rts.parse_storage_url('s3://a-bucket/a/b.tar.gz') == ('s3', 'a-bucket', 'a/b.tar.gz')
+    for bad in ['https://a-bucket/b', 'gs://a-bucket', 's3:///b', 'a-bucket/b']:
         with pytest.raises(ValueError):
-            rts.parse_gcs_url(bad)
+            rts.parse_storage_url(bad)
+
+
+@pytest.mark.parametrize('url, described, expected_cmd', [
+    ('gs://a-bucket/a/b.tar.gz', '2026-12-01T17:46:34Z\n',
+     ['gcloud', 'storage', 'objects', 'describe', 'gs://a-bucket/a/b.tar.gz',
+      '--format=value(creation_time)']),
+    ('s3://a-bucket/a/b.tar.gz', '2026-12-01T17:46:34+00:00\n',
+     ['aws', 's3api', 'head-object', '--bucket', 'a-bucket', '--key', 'a/b.tar.gz',
+      '--query', 'LastModified', '--output', 'text']),
+    # What version 1 of the aws CLI prints.
+    ('s3://a-bucket/a/b.tar.gz', 'Tue, 01 Dec 2026 17:46:34 GMT\n', None),
+])
+def test_the_age_of_an_object_is_read_with_the_clouds_own_cli(
+        monkeypatch: pytest.MonkeyPatch, url: str, described: str,
+        expected_cmd: Optional[List[str]]) -> None:
+    commands: List[List[str]] = []
+
+    def fake_run(cmd: List[str], **kwargs: Any) -> Any:
+        commands.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout=described)
+
+    monkeypatch.setattr(rts.subprocess, 'run', fake_run)
+    described_time_sec = calendar.timegm((2026, 12, 1, 17, 46, 34))
+    monkeypatch.setattr(rts.time, 'time', lambda: described_time_sec + 90.0)
+    assert rts.storage_object_age_sec(url) == 90.0
+    if expected_cmd is not None:
+        assert commands == [expected_cmd]
+
+
+@pytest.mark.parametrize('returncode, described', [(254, ''), (0, ''), (0, 'not a time')])
+def test_an_object_that_cannot_be_described_has_no_age(
+        monkeypatch: pytest.MonkeyPatch, returncode: int, described: str) -> None:
+    monkeypatch.setattr(
+        rts.subprocess, 'run',
+        lambda cmd, **kwargs: types.SimpleNamespace(returncode=returncode, stdout=described))
+    assert rts.storage_object_age_sec('s3://a-bucket/a/b.tar.gz') is None
 
 
 def fake_gcs(monkeypatch: pytest.MonkeyPatch, content: bytes) -> List[str]:
@@ -2320,34 +2467,123 @@ def fake_gcs(monkeypatch: pytest.MonkeyPatch, content: bytes) -> List[str]:
     return requested
 
 
+def fake_aws_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Any, body: str) -> Any:
+    """Puts an `aws` in front of PATH: a shell script that logs its arguments, one call per line,
+    then runs body. Returns the path of that log."""
+    bin_dir = tmp_path / 'fake-bin'
+    bin_dir.mkdir()
+    calls = tmp_path / 'aws-calls.log'
+    script = bin_dir / 'aws'
+    script.write_text('#!/bin/sh\necho "$*" >> %s\n%s\n' % (shlex.quote(str(calls)), body))
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', '%s%s%s' % (bin_dir, os.pathsep, os.environ['PATH']))
+    monkeypatch.setattr(rts.time, 'sleep', lambda sec: None)
+    return calls
+
+
+def fake_storage(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, content: bytes) -> Any:
+    """Fakes the cloud that url is in, holding content. Returns a function that lists the downloads
+    asked of it so far: the URLs requested from GCS, the arguments of each call of the aws CLI."""
+    if url.startswith('gs://'):
+        requested = fake_gcs(monkeypatch, content)
+
+        def gcs_downloads() -> List[str]:
+            # Every download takes a token of its own first, also on a later attempt.
+            assert requested[0::2] == [rts.GCP_METADATA_TOKEN_URL] * (len(requested) // 2)
+            return requested[1::2]
+        return gcs_downloads
+    (tmp_path / 'content').write_bytes(content)
+    calls = fake_aws_cli(monkeypatch, tmp_path, 'cat %s' % shlex.quote(str(tmp_path / 'content')))
+    return lambda: calls.read_text().splitlines()
+
+
+def files_left_by_a_download(tmp_path: Any) -> List[str]:
+    return sorted(set(os.listdir(tmp_path)) - {'fake-bin', 'aws-calls.log', 'content'})
+
+
+# An archive's URL in each cloud, and the download a worker asks that cloud for.
+ARCHIVE_DOWNLOADS = [
+    ('gs://a-bucket/spark-archives/x.tar.gz',
+     'https://storage.googleapis.com/storage/v1/b/a-bucket/o/spark-archives%2Fx.tar.gz?alt=media'),
+    # The CLI writes to its standard output: it leaves no file of its own.
+    ('s3://a-bucket/spark-archives/x.tar.gz',
+     's3 cp --only-show-errors s3://a-bucket/spark-archives/x.tar.gz -'),
+]
+
+
+@pytest.mark.parametrize('url, download', ARCHIVE_DOWNLOADS)
 def test_the_download_is_checked_and_moved_into_place(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, download: str) -> None:
     content = b'the archive bytes' * 1000
-    requested = fake_gcs(monkeypatch, content)
+    downloads = fake_storage(monkeypatch, tmp_path, url, content)
     dest = tmp_path / 'archive.tar.gz'
-    rts.download_archive_from_gcs(
-        'gs://a-bucket/spark-archives/x.tar.gz', str(dest), hashlib.sha256(content).hexdigest())
+    rts.download_archive_from_storage(url, str(dest), hashlib.sha256(content).hexdigest())
     assert dest.read_bytes() == content
-    assert requested[-1] == ('https://storage.googleapis.com/storage/v1/b/a-bucket/o/'
-                             'spark-archives%2Fx.tar.gz?alt=media')
-    assert os.listdir(tmp_path) == ['archive.tar.gz']
+    assert downloads() == [download]
+    assert files_left_by_a_download(tmp_path) == ['archive.tar.gz']
 
 
+@pytest.mark.parametrize('url, download', ARCHIVE_DOWNLOADS)
 def test_a_corrupt_download_is_retried_then_refused(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    requested = fake_gcs(monkeypatch, b'truncated')
-    dest = tmp_path / 'archive.tar.gz'
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, download: str) -> None:
+    downloads = fake_storage(monkeypatch, tmp_path, url, b'truncated')
     with pytest.raises(IOError):
-        rts.download_archive_from_gcs('gs://a-bucket/x.tar.gz', str(dest), ARCHIVE_SHA)
-    # A token and a download per attempt, and nothing left behind.
-    assert len(requested) == 2 * rts.GCS_DOWNLOAD_ATTEMPTS
-    assert os.listdir(tmp_path) == []
+        rts.download_archive_from_storage(url, str(tmp_path / 'archive.tar.gz'), ARCHIVE_SHA)
+    assert downloads() == [download] * rts.ARCHIVE_DOWNLOAD_ATTEMPTS
+    assert files_left_by_a_download(tmp_path) == []
+
+
+def refused_s3_download(tmp_path: Any) -> str:
+    """Tries to download an archive from S3, which has to fail every attempt and leave nothing
+    behind. Returns the error's message."""
+    with pytest.raises(IOError) as error:
+        rts.download_archive_from_storage(
+            's3://a-bucket/x.tar.gz', str(tmp_path / 'archive.tar.gz'), ARCHIVE_SHA)
+    assert files_left_by_a_download(tmp_path) == []
+    return str(error.value)
+
+
+def test_a_refused_s3_download_says_what_the_cli_said(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """The worker's error is all the driver shows of a failed download."""
+    fake_aws_cli(
+        monkeypatch, tmp_path,
+        'echo "fatal error: An error occurred (403) when calling the HeadObject operation: '
+        'Forbidden" >&2\nexit 1')
+    assert re.search('aws s3 cp exited with code 1: .*Forbidden', refused_s3_download(tmp_path))
+
+
+def test_an_s3_download_that_hangs_is_killed_and_leaves_nothing(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    # exec: the kill has to reach the process that holds the pipe, as it does with the real CLI.
+    calls = fake_aws_cli(monkeypatch, tmp_path, 'printf partial\nexec sleep 60')
+    monkeypatch.setattr(rts, 'S3_DOWNLOAD_TIMEOUT_SEC', 0.3)
+    start_time_sec = time.time()
+    assert 'did not finish in 0.3 sec' in refused_s3_download(tmp_path)
+    assert time.time() - start_time_sec < 30
+    assert len(calls.read_text().splitlines()) == rts.ARCHIVE_DOWNLOAD_ATTEMPTS
+
+
+def test_a_missing_aws_cli_fails_the_download(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    monkeypatch.setenv('PATH', str(tmp_path))
+    monkeypatch.setattr(rts.time, 'sleep', lambda sec: None)
+    assert 'aws' in refused_s3_download(tmp_path)
+
+
+def test_the_s3_attempts_fit_in_the_wait_for_the_archive_lock() -> None:
+    """A task that waits for the lock must outlast the one that downloads and then extracts under
+    it: the attempts, the sleeps between them, and four minutes for the extraction."""
+    assert (rts.ARCHIVE_DOWNLOAD_ATTEMPTS * rts.S3_DOWNLOAD_TIMEOUT_SEC
+            + sum(5 * attempt for attempt in range(1, rts.ARCHIVE_DOWNLOAD_ATTEMPTS))
+            + 4 * 60 < rts.ARCHIVE_LOCK_WAIT_SEC)
 
 
 def test_an_extracted_tree_needs_no_download(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     conf = make_archive_conf(tmp_path)
-    conf.archive_gcs_url = 'gs://a-bucket/x.tar.gz'
+    conf.archive_storage_url = 'gs://a-bucket/x.tar.gz'
     os.makedirs(conf.yb_src_root)
     with open(os.path.join(conf.yb_src_root, rts.ARCHIVE_SHA_FILE_NAME), 'w') as sha_file:
         sha_file.write(ARCHIVE_SHA + '\n')
@@ -2355,21 +2591,21 @@ def test_an_extracted_tree_needs_no_download(
     def fail(*args: Any) -> None:
         raise AssertionError("must not download")
 
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', fail)
-    rts.fetch_archive_from_gcs_if_needed(conf, str(tmp_path / 'fetched.tar.gz'))
+    monkeypatch.setattr(rts, 'download_archive_from_storage', fail)
+    rts.fetch_archive_from_storage_if_needed(conf, str(tmp_path / 'fetched.tar.gz'))
 
 
 def test_a_different_tree_triggers_the_download(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     conf = make_archive_conf(tmp_path)
-    conf.archive_gcs_url = 'gs://a-bucket/x.tar.gz'
+    conf.archive_storage_url = 'gs://a-bucket/x.tar.gz'
     os.makedirs(conf.yb_src_root)
     with open(os.path.join(conf.yb_src_root, rts.ARCHIVE_SHA_FILE_NAME), 'w') as sha_file:
         sha_file.write('cd' * 32)
     downloads: List[Any] = []
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', lambda *args: downloads.append(args))
+    monkeypatch.setattr(rts, 'download_archive_from_storage', lambda *args: downloads.append(args))
     dest = str(tmp_path / 'fetched.tar.gz')
-    rts.fetch_archive_from_gcs_if_needed(conf, dest)
+    rts.fetch_archive_from_storage_if_needed(conf, dest)
     assert downloads == [('gs://a-bucket/x.tar.gz', dest, ARCHIVE_SHA)]
 
 
@@ -2468,7 +2704,7 @@ def worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[WorkerSid
 
 def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
         monkeypatch: pytest.MonkeyPatch, worker: WorkerSide) -> None:
-    worker.conf.archive_gcs_url = 'gs://a-bucket/x.tar.gz'
+    worker.conf.archive_storage_url = 'gs://a-bucket/x.tar.gz'
     downloads: List[bool] = []
 
     def download(gcs_url: str, dest_path: str, sha: str) -> None:
@@ -2477,7 +2713,7 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
         downloads.append(lock_is_held(worker.lock_path))
         shutil.copyfile(worker.driver_archive, dest_path)
 
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', download)
+    monkeypatch.setattr(rts, 'download_archive_from_storage', download)
     rts.initialize_remote_task(worker.conf, {})
 
     with open(os.path.join(worker.conf.yb_src_root, 'a-file')) as extracted_file:
@@ -2499,7 +2735,7 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
     def fail(*args: Any) -> None:
         raise AssertionError("must not download")
 
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', fail)
+    monkeypatch.setattr(rts, 'download_archive_from_storage', fail)
     os.makedirs(worker.files_dir)
     second = types.SimpleNamespace(
         get=lambda path: os.path.join(worker.files_dir, os.path.basename(path)),

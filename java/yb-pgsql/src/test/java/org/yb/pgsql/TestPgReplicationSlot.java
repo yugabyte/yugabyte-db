@@ -44,12 +44,15 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -61,6 +64,7 @@ import org.yb.client.LocatedTablet;
 import org.yb.client.TestUtils;
 import org.yb.client.YBClient;
 import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
+import org.yb.master.MasterTypes.RelationType;
 import org.yb.pgsql.PgOutputMessageDecoder.*;
 import org.yb.util.BuildTypeUtil;
 
@@ -109,6 +113,18 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     return flagMap;
   }
 
+  private static final String PUBLICATION_SCOPED_SLOTS_FLAG =
+      "TEST_cdcsdk_enable_publication_scoped_replication_slots";
+
+  // Masters check the flag when binding a slot; postgres gets it from the tserver at startup.
+  private void restartClusterWithPublicationScopedSlots() throws Exception {
+    Map<String, String> masterFlags = super.getMasterFlags();
+    masterFlags.put(PUBLICATION_SCOPED_SLOTS_FLAG, "true");
+    Map<String, String> tserverFlags = super.getTServerFlags();
+    tserverFlags.put(PUBLICATION_SCOPED_SLOTS_FLAG, "true");
+    restartClusterWithFlags(masterFlags, tserverFlags);
+  }
+
   private void assertReplicationSlotExists(String slotName, boolean expectedExists)
       throws Exception {
     try (Statement stmt = connection.createStatement()) {
@@ -120,11 +136,13 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
   }
 
+  // TODO(#38782): Remove this and the test paths for the flag off, now that it is a default-on
+  // AutoFlag.
   // With transactional DDL, catalog transactions such as DDLs also take LSNs and transaction ids.
   private boolean isTransactionalDdlEnabled() throws Exception {
     return "true".equals(miniCluster.getClient().getFlag(
         miniCluster.getTabletServers().keySet().iterator().next(),
-        "TEST_ysql_yb_enable_replication_slot_transactional_ddl"));
+        "ysql_yb_enable_replication_slot_transactional_ddl"));
   }
 
   void createSlot(PGReplicationConnection replConnection, String slotName, String pluginName)
@@ -934,7 +952,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   }
 
   void testDynamicTableAdditionForAllTablesPublication(boolean usePubRefresh) throws Exception {
+    final boolean txnDdl = isTransactionalDdlEnabled();
     String slotName = "test_dynamic_table_addition_for_all_tables_pub";
+    assumeFalse("Transactional DDL only works with implicit pub refresh streams",
+        usePubRefresh && txnDdl);
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("DROP TABLE IF EXISTS t1");
       stmt.execute("DROP TABLE IF EXISTS t2");
@@ -1010,7 +1031,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           LogSequenceNumber.valueOf("0/5"), LogSequenceNumber.valueOf("0/6")));
 
         // begin
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/B"), 3));
+        add(PgOutputBeginMessage.CreateForComparison(
+          LogSequenceNumber.valueOf(txnDdl ? "0/22" : "0/B"), txnDdl ? 5 : 3));
         // insert 1
         add(PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 2,
           Arrays.asList(
@@ -1039,7 +1061,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             new PgOutputMessageTupleColumnValue("wxyz")))));
         // commit
         add(PgOutputCommitMessage.CreateForComparison(
-          LogSequenceNumber.valueOf("0/B"), LogSequenceNumber.valueOf("0/C")));
+          LogSequenceNumber.valueOf(txnDdl ? "0/22" : "0/B"),
+          LogSequenceNumber.valueOf(txnDdl ? "0/23" : "0/C")));
       }
     };
 
@@ -1391,7 +1414,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
   @Test
   public void replicationSlotBoundToPublicationErrorCases() throws Exception {
     HostAndPort masterLeader = getMasterLeaderAddress();
-    setServerFlag(masterLeader, "cdcsdk_enable_publication_scoped_replication_slots", "false");
+    setServerFlag(masterLeader, PUBLICATION_SCOPED_SLOTS_FLAG, "false");
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("DROP TABLE IF EXISTS test1");
@@ -1403,14 +1426,12 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
     Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
 
-    // With the preview flag off, binding a slot to a publication is rejected.
+    // With the flag off, binding a slot to a publication is rejected.
     executeExpectingError(conn,
         "CREATE_REPLICATION_SLOT rs1 LOGICAL yboutput (yb_publication 'pub1')",
         "replication slot cannot be bound to a publication");
 
-    setServerFlag(masterLeader, "allowed_preview_flags_csv",
-        "cdcsdk_enable_publication_scoped_replication_slots");
-    setServerFlag(masterLeader, "cdcsdk_enable_publication_scoped_replication_slots", "true");
+    setServerFlag(masterLeader, PUBLICATION_SCOPED_SLOTS_FLAG, "true");
 
     // The yb_publication option is accepted and the slot is created.
     try (Statement stmt = conn.createStatement()) {
@@ -1484,11 +1505,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void replicationConnectionConsumptionWithPublicationBoundSlot() throws Exception {
-    Map<String, String> masterFlags = super.getMasterFlags();
-    masterFlags.put(
-        "allowed_preview_flags_csv", "cdcsdk_enable_publication_scoped_replication_slots");
-    masterFlags.put("cdcsdk_enable_publication_scoped_replication_slots", "true");
-    restartClusterWithFlags(masterFlags, Collections.emptyMap());
+    restartClusterWithPublicationScopedSlots();
 
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("DROP TABLE IF EXISTS test1");
@@ -1579,6 +1596,50 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     pub1Stream.close();
     pubAllStream.close();
     regularStream.close();
+  }
+
+  @Test
+  public void replicationConnectionConsumptionAfterAlterPublicationAddTable() throws Exception {
+    restartClusterWithPublicationScopedSlots();
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("DROP TABLE IF EXISTS test1");
+      stmt.execute("DROP TABLE IF EXISTS test2");
+      stmt.execute("CREATE TABLE test1 (a int primary key, b text)");
+      stmt.execute("CREATE TABLE test2 (a int primary key, b text)");
+      // The slot starts out covering test1 only, so test2 gets no retention barriers and no
+      // cdc_state entries until it joins the publication below.
+      stmt.execute("CREATE PUBLICATION pub1 FOR TABLE test1");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE_REPLICATION_SLOT bound_slot_pub1 LOGICAL yboutput "
+          + "(yb_publication 'pub1', SNAPSHOT 'nothing')");
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO test1 VALUES (1, 'abcd')");
+      // Adds test2 to the slot bound to pub1: the master adds it to the stream, sets the
+      // retention barriers on its tablets and writes its cdc_state entries, all before this DDL
+      // commits. Without that, the insert below would not be streamable.
+      stmt.execute("ALTER PUBLICATION pub1 ADD TABLE test2");
+      stmt.execute("INSERT INTO test2 VALUES (1, 'efgh')");
+    }
+
+    // 2 transactions * (BEGIN, INSERT, COMMIT) + 1 RELATION per table = 8 messages.
+    PGReplicationStream stream = conn.unwrap(PGConnection.class)
+                                     .getReplicationAPI()
+                                     .replicationStream()
+                                     .logical()
+                                     .withSlotName("bound_slot_pub1")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("proto_version", 1)
+                                     .withSlotOption("publication_names", "pub1")
+                                     .start();
+    assertPublicationBoundStreamMessages(stream, 8, 2 /* expectedInserts */,
+        0 /* expectedUpdates */, new HashSet<>(Arrays.asList("test1", "test2")));
+    stream.close();
   }
 
   private void assertPublicationBoundStreamMessages(PGReplicationStream stream, int totalMessages,
@@ -2007,6 +2068,61 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
 
     assertTrue("Expected an exception but wasn't thrown", exceptionThrown);
+  }
+
+  // ReplicationSlotAcquire() scans the local slot array. The tserver gflag
+  // bounds that scan. The master keeps its default, so both slots can be
+  // created. The hint names the gflag and the GUC.
+  @Test
+  public void replicationSlotAcquireFailsWhenLocalArrayIsFull() throws Exception {
+    Map<String, String> tserverFlags = super.getTServerFlags();
+    tserverFlags.put("max_replication_slots", "1");
+    restartClusterWithFlags(Collections.emptyMap(), tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t_slot_limit (a int primary key, b text)");
+      stmt.execute("SELECT pg_create_logical_replication_slot('slot_limit_1', 'test_decoding')");
+      stmt.execute("SELECT pg_create_logical_replication_slot('slot_limit_2', 'test_decoding')");
+    }
+
+    Connection conn1 = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection repl1 = conn1.unwrap(PGConnection.class).getReplicationAPI();
+    PGReplicationStream stream1 = repl1.replicationStream()
+        .logical()
+        .withSlotName("slot_limit_1")
+        .withStartPosition(LogSequenceNumber.valueOf(0L))
+        .start();
+
+    Connection conn2 = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection repl2 = conn2.unwrap(PGConnection.class).getReplicationAPI();
+
+    String expectedError = "all replication slots are in use";
+    String expectedHint = "Free one or increase gflag \"--max_replication_slots\" " +
+                          "on master and tserver.";
+
+    boolean exceptionThrown = false;
+    try {
+      repl2.replicationStream()
+          .logical()
+          .withSlotName("slot_limit_2")
+          .withStartPosition(LogSequenceNumber.valueOf(0L))
+          .start();
+    } catch (PSQLException e) {
+      exceptionThrown = true;
+      if (e.getMessage().contains(expectedError) && e.getMessage().contains(expectedHint)) {
+        LOG.info("Expected exception", e);
+      } else {
+        fail(String.format(
+            "Unexpected Error Message. Got: '%s', Expected to contain: '%s' and '%s'",
+            e.getMessage(), expectedError, expectedHint));
+      }
+    }
+
+    assertTrue("Expected an exception but wasn't thrown", exceptionThrown);
+
+    stream1.close();
+    conn1.close();
+    conn2.close();
   }
 
   @Test
@@ -2848,7 +2964,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     stream.close();
   }
 
-  // The reorder buffer spills transactions that exceed the configured memory limit.
+  // The reorder buffer spills transactions that exceed the configured memory limit. The UPDATEs
+  // omit a column under REPLICA IDENTITY CHANGE, so this also checks that the omitted-column
+  // information survives the spill to disk and the restore.
   @Test
   public void testReplicationWithSpilledTransaction() throws Exception {
     // Set the reorder buffer memory limit low enough that this transaction spills.
@@ -2880,11 +2998,16 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       createSlot(replConnection, slotName, YB_OUTPUT_PLUGIN_NAME);
       try (Statement stmt = connection.createStatement()) {
         stmt.execute("BEGIN");
-        for (int i = 0; i < numInserts; i++) {
+        for (int i = 0; i < numInserts / 2; i++) {
           stmt.execute(String.format(
               "INSERT INTO t1 VALUES(%s, '%s', true)", i, String.format("text_%d", i)));
         }
         stmt.execute("UPDATE t1 SET b = 'UPDATED_text_1' WHERE a = 1");
+        for (int i = numInserts / 2; i < numInserts; i++) {
+          stmt.execute(String.format(
+              "INSERT INTO t1 VALUES(%s, '%s', true)", i, String.format("text_%d", i)));
+        }
+        stmt.execute("UPDATE t1 SET c = false WHERE a = 2");
         stmt.execute("COMMIT");
       }
 
@@ -2897,13 +3020,13 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
                                        .start();
 
       List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
-      // 1 Relation, 1 begin, 5000 insert, 1 update, 1 commit.
-      result.addAll(receiveMessage(stream, 5004));
+      // 1 Relation, 1 begin, 5000 insert, 2 update, 1 commit.
+      result.addAll(receiveMessage(stream, 5005));
 
       List<PgOutputMessage> expectedResult = new ArrayList<PgOutputMessage>() {
         {
-          // Note: 0x138C = 5004 in decimal which is the lsn of the commit record as expected.
-          add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/138C"), 2));
+          // Note: 0x138D = 5005 in decimal which is the lsn of the commit record as expected.
+          add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/138D"), 2));
           add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c' /* replicaIdentity */,
               Arrays.asList(
                   PgOutputRelationMessageColumn.CreateForComparison("a", 23),
@@ -2911,7 +3034,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
                   PgOutputRelationMessageColumn.CreateForComparison("c", 16))));
         }
       };
-      for (int i = 0; i < numInserts; i++) {
+      for (int i = 0; i < numInserts / 2; i++) {
         expectedResult.add(
             PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 3,
                 Arrays.asList(
@@ -2926,8 +3049,23 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
                   new PgOutputMessageTupleColumnValue("1"),
                   new PgOutputMessageTupleColumnValue("UPDATED_text_1"),
                   new PgOutputMessageTupleColumnToasted()))));
+      for (int i = numInserts / 2; i < numInserts; i++) {
+        expectedResult.add(
+            PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 3,
+                Arrays.asList(
+                    new PgOutputMessageTupleColumnValue(String.format("%d", i)),
+                    new PgOutputMessageTupleColumnValue(String.format("text_%d", i)),
+                    new PgOutputMessageTupleColumnValue("t")))));
+      }
+      expectedResult.add(PgOutputUpdateMessage.CreateForComparison(
+          null,
+          new PgOutputMessageTuple((short) 3,
+              Arrays.asList(
+                  new PgOutputMessageTupleColumnValue("2"),
+                  new PgOutputMessageTupleColumnToasted(),
+                  new PgOutputMessageTupleColumnValue("f")))));
       expectedResult.add(PgOutputCommitMessage.CreateForComparison(
-          LogSequenceNumber.valueOf("0/138C"), LogSequenceNumber.valueOf("0/138D")));
+          LogSequenceNumber.valueOf("0/138D"), LogSequenceNumber.valueOf("0/138E")));
 
       assertEquals(expectedResult, result);
       try (Statement stmt = connection.createStatement();
@@ -3001,120 +3139,160 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
   }
 
+  private static long getSpillTxns(Connection conn, String slotName) throws Exception {
+    try (Statement stmt = conn.createStatement();
+         ResultSet rs = stmt.executeQuery(
+             "SELECT spill_txns FROM pg_stat_replication_slots "
+                 + "WHERE slot_name = '" + slotName + "'")) {
+      assertTrue(rs.next());
+      return rs.getLong("spill_txns");
+    }
+  }
+
   private void testReplicationWithSpilledTransactionAndRestart(boolean differentNode)
       throws Exception {
-    try (Statement stmt = connection.createStatement()) {
-      stmt.execute("DROP TABLE IF EXISTS t1");
-      stmt.execute("CREATE TABLE t1 (a int primary key, b text)");
-      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    // Set the reorder buffer memory limit low enough that Txn2 spills.
+    final String defaultMemoryLimitKb = "4096";
+    final String memoryLimitKb = "512";
+    Set<HostAndPort> tServers = miniCluster.getTabletServers().keySet();
+    for (HostAndPort tServer : tServers) {
+      setServerFlag(tServer, "ysql_yb_reorderbuffer_max_memory_kb", memoryLimitKb);
     }
-    String slotName = "test_with_spilled_txn_restart_different_node";
-    // This must be more than max_changes_in_memory defined in reorderbuffer.c
-    int numInserts = 5000;
 
-    Connection conn =
-        getConnectionBuilder().withTServer(0).replicationConnect();
-    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
-
-    createSlot(replConnection, slotName, YB_OUTPUT_PLUGIN_NAME);
-    try (Statement stmt = connection.createStatement()) {
-      stmt.execute("INSERT INTO t1 VALUES(999999, '999999')");
-
-      stmt.execute("BEGIN");
-      for (int i = 0; i < numInserts; i++) {
-        stmt.execute(
-            String.format("INSERT INTO t1 VALUES(%s, '%s')", i, String.format("text_%d", i)));
+    try {
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute("DROP TABLE IF EXISTS t1");
+        stmt.execute("CREATE TABLE t1 (a int primary key, b text, c bool)");
+        // The UPDATE below omits column c, which must survive the spill and the restore after
+        // the restart.
+        stmt.execute("ALTER TABLE t1 REPLICA IDENTITY CHANGE");
+        stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
       }
-      stmt.execute("UPDATE t1 SET b = 'UPDATED_text_1' WHERE a = 1");
-      stmt.execute("COMMIT");
-    }
+      String slotName = "test_with_spilled_txn_restart_different_node";
+      // Keep enough rows to exceed the 512 KB reorder buffer memory limit.
+      int numInserts = 5000;
 
-    PGReplicationStream stream = replConnection.replicationStream()
-                                     .logical()
-                                     .withSlotName(slotName)
-                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
-                                     .withSlotOption("proto_version", 1)
-                                     .withSlotOption("publication_names", "pub")
-                                     .start();
+      Connection conn =
+          getConnectionBuilder().withTServer(0).replicationConnect();
+      PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
 
-    List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
-    // Txn1: 1 RELATION, 1 BEGIN, 1 INSERT, 1 COMMIT
-    result.addAll(receiveMessage(stream, 4));
+      createSlot(replConnection, slotName, YB_OUTPUT_PLUGIN_NAME);
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute("INSERT INTO t1 VALUES(999999, '999999', true)");
 
-    // Txn2 (partially): 1 BEGIN, 2800 INSERT
-    receiveMessage(stream, 2801);
-
-    // Ack Txn1.
-    // Note that getLastReceiveLSN() will return the LSN of the last record we read using
-    // receiveMessage above which will be 2806.
-    stream.setFlushedLSN(stream.getLastReceiveLSN());
-    stream.forceUpdateStatus();
-    waitForRestartLSN(connection, slotName, 4L);
-    stream.close();
-    conn.close();
-
-    if (differentNode) {
-      // Connect with the other tserver.
-      conn = getConnectionBuilder().withTServer(1).replicationConnect();
-    } else {
-      conn = getConnectionBuilder().withTServer(0).replicationConnect();
-    }
-    replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
-
-    stream = replConnection.replicationStream()
-                 .logical()
-                 .withSlotName(slotName)
-                 // Streaming should begin after Txn1.
-                 .withStartPosition(LogSequenceNumber.valueOf(0L))
-                 .withSlotOption("proto_version", 1)
-                 .withSlotOption("publication_names", "pub")
-                 .start();
-
-    // Txn2: 1 BEGIN, 1 RELATION, 5000 INSERT, 1 UPDATE, 1 COMMIT
-    // The whole txn2 will be streamed again since we never received it fully.
-    result.addAll(receiveMessage(stream, 5004));
-
-    List<PgOutputMessage> expectedResult = new ArrayList<PgOutputMessage>() {
-      {
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/4"), 2));
-        add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c' /* replicaIdentity */,
-            Arrays.asList(
-                PgOutputRelationMessageColumn.CreateForComparison("a", 23),
-                PgOutputRelationMessageColumn.CreateForComparison("b", 25))));
-        add(PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 2,
-            Arrays.asList(
-                new PgOutputMessageTupleColumnValue("999999"),
-                new PgOutputMessageTupleColumnValue("999999")))));
-        add(PgOutputCommitMessage.CreateForComparison(
-            LogSequenceNumber.valueOf("0/4"), LogSequenceNumber.valueOf("0/5")));
-
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/138F"), 3));
-        // Relation message gets sent again due to the restart.
-        add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c' /* replicaIdentity */,
-            Arrays.asList(
-                PgOutputRelationMessageColumn.CreateForComparison("a", 23),
-                PgOutputRelationMessageColumn.CreateForComparison("b", 25))));
+        stmt.execute("BEGIN");
+        for (int i = 0; i < numInserts; i++) {
+          stmt.execute(String.format(
+              "INSERT INTO t1 VALUES(%s, '%s', true)", i, String.format("text_%d", i)));
+        }
+        stmt.execute("UPDATE t1 SET b = 'UPDATED_text_1' WHERE a = 1");
+        stmt.execute("COMMIT");
       }
-    };
-    for (int i = 0; i < numInserts; i++) {
-      expectedResult.add(
-          PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 2,
+
+      PGReplicationStream stream = replConnection.replicationStream()
+                                       .logical()
+                                       .withSlotName(slotName)
+                                       .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                       .withSlotOption("proto_version", 1)
+                                       .withSlotOption("publication_names", "pub")
+                                       .start();
+
+      List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
+      // Txn1: 1 RELATION, 1 BEGIN, 1 INSERT, 1 COMMIT
+      result.addAll(receiveMessage(stream, 4));
+
+      // Txn2 (partially): 1 BEGIN, 2800 INSERT
+      receiveMessage(stream, 2801);
+
+      // Txn2's commit has been decoded, so it has already spilled. Replication slot stats are
+      // local to each node; the first session ran on tserver 0, as does `connection`.
+      assertEquals(1, getSpillTxns(connection, slotName));
+
+      // Ack Txn1.
+      // Note that getLastReceiveLSN() will return the LSN of the last record we read using
+      // receiveMessage above which will be 2806.
+      stream.setFlushedLSN(stream.getLastReceiveLSN());
+      stream.forceUpdateStatus();
+      waitForRestartLSN(connection, slotName, 4L);
+      stream.close();
+      conn.close();
+
+      int secondSessionTServer = differentNode ? 1 : 0;
+      conn = getConnectionBuilder().withTServer(secondSessionTServer).replicationConnect();
+      replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+
+      stream = replConnection.replicationStream()
+                   .logical()
+                   .withSlotName(slotName)
+                   // Streaming should begin after Txn1.
+                   .withStartPosition(LogSequenceNumber.valueOf(0L))
+                   .withSlotOption("proto_version", 1)
+                   .withSlotOption("publication_names", "pub")
+                   .start();
+
+      // Txn2: 1 BEGIN, 1 RELATION, 5000 INSERT, 1 UPDATE, 1 COMMIT
+      // The whole txn2 will be streamed again since we never received it fully.
+      result.addAll(receiveMessage(stream, 5004));
+
+      // Txn2 spills again in the second session. On the same node the stats entry of the first
+      // session is reused, so the counts accumulate; a different node starts from zero.
+      try (Connection secondSessionConn =
+               getConnectionBuilder().withTServer(secondSessionTServer).connect()) {
+        assertEquals(differentNode ? 1 : 2, getSpillTxns(secondSessionConn, slotName));
+      }
+
+      List<PgOutputMessage> expectedResult = new ArrayList<PgOutputMessage>() {
+        {
+          add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/4"), 2));
+          add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c' /* replicaIdentity */,
               Arrays.asList(
-                  new PgOutputMessageTupleColumnValue(String.format("%d", i)),
-                  new PgOutputMessageTupleColumnValue(String.format("text_%d", i))))));
-    }
-    expectedResult.add(PgOutputUpdateMessage.CreateForComparison(
-        null,
-        new PgOutputMessageTuple((short) 2,
-            Arrays.asList(
-                new PgOutputMessageTupleColumnValue("1"),
-                new PgOutputMessageTupleColumnValue("UPDATED_text_1")))));
-    expectedResult.add(PgOutputCommitMessage.CreateForComparison(
-        LogSequenceNumber.valueOf("0/138F"), LogSequenceNumber.valueOf("0/1390")));
+                  PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+                  PgOutputRelationMessageColumn.CreateForComparison("b", 25),
+                  PgOutputRelationMessageColumn.CreateForComparison("c", 16))));
+          add(PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 3,
+              Arrays.asList(
+                  new PgOutputMessageTupleColumnValue("999999"),
+                  new PgOutputMessageTupleColumnValue("999999"),
+                  new PgOutputMessageTupleColumnValue("t")))));
+          add(PgOutputCommitMessage.CreateForComparison(
+              LogSequenceNumber.valueOf("0/4"), LogSequenceNumber.valueOf("0/5")));
 
-    assertEquals(expectedResult, result);
-    stream.close();
-    conn.close();
+          add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/138F"), 3));
+          // Relation message gets sent again due to the restart.
+          add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c' /* replicaIdentity */,
+              Arrays.asList(
+                  PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+                  PgOutputRelationMessageColumn.CreateForComparison("b", 25),
+                  PgOutputRelationMessageColumn.CreateForComparison("c", 16))));
+        }
+      };
+      for (int i = 0; i < numInserts; i++) {
+        expectedResult.add(
+            PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 3,
+                Arrays.asList(
+                    new PgOutputMessageTupleColumnValue(String.format("%d", i)),
+                    new PgOutputMessageTupleColumnValue(String.format("text_%d", i)),
+                    new PgOutputMessageTupleColumnValue("t")))));
+      }
+      expectedResult.add(PgOutputUpdateMessage.CreateForComparison(
+          null,
+          new PgOutputMessageTuple((short) 3,
+              Arrays.asList(
+                  new PgOutputMessageTupleColumnValue("1"),
+                  new PgOutputMessageTupleColumnValue("UPDATED_text_1"),
+                  new PgOutputMessageTupleColumnToasted()))));
+      expectedResult.add(PgOutputCommitMessage.CreateForComparison(
+          LogSequenceNumber.valueOf("0/138F"), LogSequenceNumber.valueOf("0/1390")));
+
+      assertEquals(expectedResult, result);
+      stream.close();
+      conn.close();
+    } finally {
+      for (HostAndPort tServer : tServers) {
+        setServerFlag(tServer, "ysql_yb_reorderbuffer_max_memory_kb",
+            defaultMemoryLimitKb);
+      }
+    }
   }
 
   @Test
@@ -4624,6 +4802,40 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     conn.close();
   }
 
+  // yb-master does not store failover or two_phase, so requests to set them must fail instead of
+  // reporting success, through both the walsender and the SQL function.
+  @Test
+  public void testFailoverAndAlterReplicationSlotNotSupported() throws Exception {
+    try (Connection conn = getConnectionBuilder().replicationConnect();
+         Statement stmt = conn.createStatement()) {
+      runInvalidQuery(stmt,
+          "CREATE_REPLICATION_SLOT test_slot_failover LOGICAL pgoutput "
+              + "(FAILOVER true, SNAPSHOT 'nothing')",
+          "failover is not supported");
+
+      stmt.execute("CREATE_REPLICATION_SLOT test_slot LOGICAL pgoutput (SNAPSHOT 'nothing')");
+      runInvalidQuery(stmt, "ALTER_REPLICATION_SLOT test_slot (FAILOVER true)",
+          "ALTER_REPLICATION_SLOT is not supported");
+      runInvalidQuery(stmt, "ALTER_REPLICATION_SLOT test_slot (TWO_PHASE true)",
+          "ALTER_REPLICATION_SLOT is not supported");
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      runInvalidQuery(stmt,
+          "SELECT * FROM pg_create_logical_replication_slot("
+              + "'test_slot_failover_fn', 'pgoutput', false, false, true /* failover */)",
+          "failover is not supported");
+
+      ResultSet rs = stmt.executeQuery(
+          "SELECT slot_name, failover, two_phase FROM pg_replication_slots");
+      assertTrue(rs.next());
+      assertEquals("test_slot", rs.getString("slot_name"));
+      assertFalse(rs.getBoolean("failover"));
+      assertFalse(rs.getBoolean("two_phase"));
+      assertFalse(rs.next());
+    }
+  }
+
   @Test
   public void testWalStatusLost() throws Exception {
     Map<String, String> tserverFlags = super.getTServerFlags();
@@ -4691,10 +4903,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       long total_bytes = r1.getLong("total_bytes");
 
       assertEquals(1, spill_txns);
-      assertEquals(2, spill_count); // ceil(spill_bytes / (ysql_yb_reorderbuffer_max_memory_kb KB))
-      assertEquals(8160000, spill_bytes); // 204*40000
+      assertEquals(3, spill_count); // ceil(spill_bytes / (ysql_yb_reorderbuffer_max_memory_kb KB))
+      assertEquals(8480000, spill_bytes); // 212*40000
       assertEquals(1, total_txns);
-      assertEquals(8160000, total_bytes);
+      assertEquals(8480000, total_bytes);
 
       stmt.execute("INSERT INTO xyz values (40001)");
       Thread.sleep(kPublicationRefreshIntervalSec * 2 * 1000);
@@ -4707,10 +4919,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       total_txns = r1.getLong("total_txns");
       total_bytes = r1.getLong("total_bytes");
       assertEquals(1, spill_txns);
-      assertEquals(2, spill_count);
-      assertEquals(8160000, spill_bytes);
+      assertEquals(3, spill_count);
+      assertEquals(8480000, spill_bytes);
       assertEquals(2, total_txns);
-      assertEquals(8160204, total_bytes); // 204*40000 + 204
+      assertEquals(8480212, total_bytes); // 212*40000 + 212
 
       // Reset the stat values
       stmt.executeQuery(String.format("SELECT pg_stat_reset_replication_slot(NULL)"));
@@ -4794,10 +5006,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       long total_bytes = r1.getLong("total_bytes");
 
       assertEquals(2, spill_txns);
-      assertEquals(4, spill_count);
-      assertEquals(16320000, spill_bytes); // 2 * 204*40000
+      assertEquals(6, spill_count);
+      assertEquals(16960000, spill_bytes); // 2 * 212*40000
       assertEquals(2, total_txns);
-      assertEquals(16320000, total_bytes);
+      assertEquals(16960000, total_bytes);
 
       ResultSet r2 = stmt.executeQuery(
         String.format("SELECT * FROM pg_stat_replication_slots WHERE slot_name='%s'", slotName2)
@@ -4810,10 +5022,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       total_bytes = r2.getLong("total_bytes");
 
       assertEquals(1, spill_txns);
-      assertEquals(2, spill_count);
-      assertEquals(8160000, spill_bytes); // 204*40000
+      assertEquals(3, spill_count);
+      assertEquals(8480000, spill_bytes); // 212*40000
       assertEquals(1, total_txns);
-      assertEquals(8160000, total_bytes);
+      assertEquals(8480000, total_bytes);
     }
     for (PGReplicationStream stream : streams) {
       stream.close();
@@ -6219,6 +6431,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void testWithTableRewrite() throws Exception {
+    final boolean txnDdl = isTransactionalDdlEnabled();
     setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
         false /* usePubRefresh */, false /* streamTablesWithoutPrimaryKey */);
 
@@ -6291,8 +6504,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       .start();
 
     List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
-    // 12 from first txn, 8 from DDLs, 5 from third txn.
-    result.addAll(receiveMessage(stream, 25));
+    // 12 from first txn, 8 from DDLs, 5 from third txn. With transactional DDL, the DDL of a
+    // rewrite is decoded after the rewritten row, so the third txn re-sends the RELATIONs of t1
+    // and t2.
+    result.addAll(receiveMessage(stream, txnDdl ? 27 : 25));
 
     List<PgOutputMessage> expectedResult = new ArrayList<PgOutputMessage>() {
       {
@@ -6337,7 +6552,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
           LogSequenceNumber.valueOf("0/8"), LogSequenceNumber.valueOf("0/9")));
 
         // DDL for t1 and the re-written row.
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/B"), 3));
+        add(PgOutputBeginMessage.CreateForComparison(
+            LogSequenceNumber.valueOf(txnDdl ? "0/20" : "0/B"), 3));
         add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c',
           Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
             PgOutputRelationMessageColumn.CreateForComparison("b", 20))));
@@ -6346,10 +6562,12 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             new PgOutputMessageTupleColumnValue("1"),
             new PgOutputMessageTupleColumnValue("1")))));
         add(PgOutputCommitMessage.CreateForComparison(
-          LogSequenceNumber.valueOf("0/B"), LogSequenceNumber.valueOf("0/C")));
+          LogSequenceNumber.valueOf(txnDdl ? "0/20" : "0/B"),
+          LogSequenceNumber.valueOf(txnDdl ? "0/21" : "0/C")));
 
         // DDL for t2 and the re-written row.
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/E"), 4));
+        add(PgOutputBeginMessage.CreateForComparison(
+            LogSequenceNumber.valueOf(txnDdl ? "0/3C" : "0/E"), 4));
         add(PgOutputRelationMessage.CreateForComparison("public", "t2", 'c',
           Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
             PgOutputRelationMessageColumn.CreateForComparison("b", 23),
@@ -6360,14 +6578,27 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             new PgOutputMessageTupleColumnValue("1"),
             new PgOutputMessageTupleColumnValue("1")))));
         add(PgOutputCommitMessage.CreateForComparison(
-          LogSequenceNumber.valueOf("0/E"), LogSequenceNumber.valueOf("0/F")));
+          LogSequenceNumber.valueOf(txnDdl ? "0/3C" : "0/E"),
+          LogSequenceNumber.valueOf(txnDdl ? "0/3D" : "0/F")));
 
         // Remaining txn.
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/13"), 5));
+        add(PgOutputBeginMessage.CreateForComparison(
+            LogSequenceNumber.valueOf(txnDdl ? "0/51" : "0/13"), txnDdl ? 8 : 5));
+        if (txnDdl) {
+          add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c',
+            Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+              PgOutputRelationMessageColumn.CreateForComparison("b", 20))));
+        }
         add(PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 2,
           Arrays.asList(
             new PgOutputMessageTupleColumnValue("2"),
             new PgOutputMessageTupleColumnValue("2")))));
+        if (txnDdl) {
+          add(PgOutputRelationMessage.CreateForComparison("public", "t2", 'c',
+            Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+              PgOutputRelationMessageColumn.CreateForComparison("b", 23),
+              PgOutputRelationMessageColumn.CreateForComparison("serial_num", 23))));
+        }
         add(PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 3,
           Arrays.asList(
             new PgOutputMessageTupleColumnValue("2"),
@@ -6378,7 +6609,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             new PgOutputMessageTupleColumnValue("1"),
             new PgOutputMessageTupleColumnValue("1")))));
         add(PgOutputCommitMessage.CreateForComparison(
-          LogSequenceNumber.valueOf("0/13"), LogSequenceNumber.valueOf("0/14")));
+          LogSequenceNumber.valueOf(txnDdl ? "0/51" : "0/13"),
+          LogSequenceNumber.valueOf(txnDdl ? "0/52" : "0/14")));
       }
     };
     assertEquals(expectedResult, result);
@@ -6563,6 +6795,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
   @Test
   public void testAddDropPrimaryKey() throws Exception {
+    final boolean txnDdl = isTransactionalDdlEnabled();
     setFlagsForDynamicTablesTest(super.getTServerFlags(), super.getMasterFlags(),
         false /* usePubRefresh */, true /* streamTablesWithoutPrimaryKey */);
 
@@ -6615,8 +6848,9 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
                                      .start();
 
     List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
-    // 6 from first txn, 8 from DDLs, 4 from third txn.
-    result.addAll(receiveMessage(stream, 18));
+    // 6 from first txn, 8 from DDLs, 4 from third txn. With transactional DDL, the DDL of a rewrite
+    // is decoded after the rewritten row, so the third txn re-sends the RELATIONs of t1 and t2.
+    result.addAll(receiveMessage(stream, txnDdl ? 20 : 18));
 
     List<PgOutputMessage> expectedResult = new ArrayList<PgOutputMessage>() {
       {
@@ -6638,7 +6872,8 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             LogSequenceNumber.valueOf("0/5"), LogSequenceNumber.valueOf("0/6")));
 
         // Add primary key DDL for t1 and the re-written row.
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/8"), 3));
+        add(PgOutputBeginMessage.CreateForComparison(
+            LogSequenceNumber.valueOf(txnDdl ? "0/1E" : "0/8"), 3));
         add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c',
             Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
                 PgOutputRelationMessageColumn.CreateForComparison("b", 23))));
@@ -6646,10 +6881,12 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             Arrays.asList(new PgOutputMessageTupleColumnValue("1"),
                 new PgOutputMessageTupleColumnValue("1")))));
         add(PgOutputCommitMessage.CreateForComparison(
-            LogSequenceNumber.valueOf("0/8"), LogSequenceNumber.valueOf("0/9")));
+            LogSequenceNumber.valueOf(txnDdl ? "0/1E" : "0/8"),
+            LogSequenceNumber.valueOf(txnDdl ? "0/1F" : "0/9")));
 
         // Drop primary key DDL for t2 and the re-written row.
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/B"), 4));
+        add(PgOutputBeginMessage.CreateForComparison(
+            LogSequenceNumber.valueOf(txnDdl ? "0/35" : "0/B"), 4));
         add(PgOutputRelationMessage.CreateForComparison("public", "t2", 'c',
             Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
                 PgOutputRelationMessageColumn.CreateForComparison("b", 23))));
@@ -6657,18 +6894,31 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
             Arrays.asList(new PgOutputMessageTupleColumnValue("1"),
                 new PgOutputMessageTupleColumnValue("1")))));
         add(PgOutputCommitMessage.CreateForComparison(
-            LogSequenceNumber.valueOf("0/B"), LogSequenceNumber.valueOf("0/C")));
+            LogSequenceNumber.valueOf(txnDdl ? "0/35" : "0/B"),
+            LogSequenceNumber.valueOf(txnDdl ? "0/36" : "0/C")));
 
         // Remaining txn.
-        add(PgOutputBeginMessage.CreateForComparison(LogSequenceNumber.valueOf("0/F"), 5));
+        add(PgOutputBeginMessage.CreateForComparison(
+            LogSequenceNumber.valueOf(txnDdl ? "0/39" : "0/F"), 5));
+        if (txnDdl) {
+          add(PgOutputRelationMessage.CreateForComparison("public", "t1", 'c',
+              Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+                  PgOutputRelationMessageColumn.CreateForComparison("b", 23))));
+        }
         add(PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 2,
             Arrays.asList(new PgOutputMessageTupleColumnValue("2"),
                 new PgOutputMessageTupleColumnValue("2")))));
+        if (txnDdl) {
+          add(PgOutputRelationMessage.CreateForComparison("public", "t2", 'c',
+              Arrays.asList(PgOutputRelationMessageColumn.CreateForComparison("a", 23),
+                  PgOutputRelationMessageColumn.CreateForComparison("b", 23))));
+        }
         add(PgOutputInsertMessage.CreateForComparison(new PgOutputMessageTuple((short) 2,
             Arrays.asList(new PgOutputMessageTupleColumnValue("2"),
                 new PgOutputMessageTupleColumnValue("2")))));
         add(PgOutputCommitMessage.CreateForComparison(
-            LogSequenceNumber.valueOf("0/F"), LogSequenceNumber.valueOf("0/10")));
+            LogSequenceNumber.valueOf(txnDdl ? "0/39" : "0/F"),
+            LogSequenceNumber.valueOf(txnDdl ? "0/3A" : "0/10")));
       }
     };
     assertEquals(expectedResult, result);
@@ -8099,7 +8349,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
       stmt.execute("ALTER TABLE t REPLICA IDENTITY DEFAULT");
       stmt.execute("CREATE PUBLICATION pub FOR TABLE t");
       stmt.execute("SELECT pg_create_logical_replication_slot("
-          + "'slot', 'pgoutput', false, false, 'HYBRID_TIME')");
+          + "'slot', 'pgoutput', false, false, false, 'HYBRID_TIME')");
       stmt.execute("INSERT INTO t SELECT i, i FROM generate_series(1, 10) i");
       stmt.execute("INSERT INTO t SELECT i, i FROM generate_series(100, 1299) i");
     }
@@ -8279,6 +8529,152 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }
     assertEquals("The inserted row must be streamed", 1, inserts);
 
+    stream.close();
+    conn.close();
+  }
+
+  // The master leaves the yb_xcluster_ddl_replication tables out of every CDC stream, so a slot
+  // that covers all tables streams only once its walsender leaves them out of its table list too.
+  @Test
+  public void slotSkipsXClusterDdlReplicationTablesCreatedBeforeIt() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication");
+      stmt.execute("CREATE TABLE t1 (id int primary key)");
+      stmt.execute("CREATE TABLE yb_xcluster_ddl_replication.t2 (id int primary key)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+      assertQuery(stmt, "SELECT schemaname, tablename FROM pg_publication_tables ORDER BY 1, 2",
+          new Row("public", "t1"), new Row("yb_xcluster_ddl_replication", "t2"));
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_decoding_slot", "test_decoding");
+    createSlot(replConnection, "yboutput_slot", YB_OUTPUT_PLUGIN_NAME);
+
+    // The walsender asks the master for every table in its list, so the list must equal the user
+    // tables in each slot's stream. The stream also holds the catalog tables that CDC polls.
+    Set<String> walsenderTables;
+    List<Row> slots;
+    try (Statement stmt = connection.createStatement()) {
+      walsenderTables = getRowList(stmt,
+          "SELECT schemaname || '.' || tablename FROM pg_publication_tables").stream()
+          .map(row -> row.getString(0))
+          .collect(Collectors.toSet());
+      slots = getRowList(stmt, "SELECT slot_name, yb_stream_id FROM pg_replication_slots");
+    }
+    assertEquals(2, slots.size());
+    Map<String, String> userTableNamesById = new HashMap<>();
+    for (TableInfo table :
+        miniCluster.getClient().getTablesList(null, false, null).getTableInfoList()) {
+      if (table.getRelationType() == RelationType.USER_TABLE_RELATION) {
+        userTableNamesById.put(
+            table.getId().toStringUtf8(), table.getPgschemaName() + "." + table.getName());
+      }
+    }
+    for (Row slot : slots) {
+      Set<String> streamTables = miniCluster.getClient().getDBStreamInfo(slot.getString(1))
+          .getTableInfoList().stream()
+          .map(table -> userTableNamesById.get(table.getTableId().toStringUtf8()))
+          .filter(Objects::nonNull)
+          .collect(Collectors.toSet());
+      assertEquals(slot.getString(0), walsenderTables, streamTables);
+    }
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1)");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_decoding_slot")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .start();
+    assertEquals(Arrays.asList("BEGIN", "table public.t1: INSERT: id[integer]:1", "COMMIT"),
+        receiveStringMessages(stream, 3));
+    stream.close();
+    conn.close();
+
+    conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    stream = openStream(conn, "yboutput_slot", "pub", 0);
+    /* BEGIN, RELATION, INSERT and COMMIT. */
+    assertTrue(receiveMessage(stream, 4).contains(PgOutputInsertMessage.Create("1")));
+    stream.close();
+    conn.close();
+  }
+
+  // Adding a database to xCluster creates the extension while its slots stream.
+  @Test
+  public void slotSkipsXClusterDdlReplicationTablesCreatedWhileStreaming() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (id int primary key)");
+      stmt.execute("CREATE PUBLICATION pub FOR ALL TABLES");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_decoding_slot", "test_decoding");
+    createSlot(replConnection, "yboutput_slot", YB_OUTPUT_PLUGIN_NAME);
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1)");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+                                     .logical()
+                                     .withSlotName("test_decoding_slot")
+                                     .withStartPosition(LogSequenceNumber.valueOf(0L))
+                                     .withSlotOption("include-xids", false)
+                                     .withSlotOption("skip-empty-xacts", true)
+                                     .start();
+    assertEquals(Arrays.asList("BEGIN", "table public.t1: INSERT: id[integer]:1", "COMMIT"),
+        receiveStringMessages(stream, 3));
+    Connection pubConn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationStream pubStream = openStream(pubConn, "yboutput_slot", "pub", 0);
+    /* BEGIN, RELATION, INSERT and COMMIT. */
+    assertTrue(receiveMessage(pubStream, 4).contains(PgOutputInsertMessage.Create("1")));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication");
+      stmt.execute("INSERT INTO t1 VALUES (2)");
+    }
+    assertEquals(Arrays.asList("BEGIN", "table public.t1: INSERT: id[integer]:2", "COMMIT"),
+        receiveStringMessages(stream, 3));
+    /* BEGIN, INSERT and COMMIT, as RELATION for t1 was already sent. */
+    assertTrue(receiveMessage(pubStream, 3).contains(PgOutputInsertMessage.Create("2")));
+    stream.close();
+    conn.close();
+    pubStream.close();
+    pubConn.close();
+  }
+
+  // Slots also leave these tables out when a publication lists them explicitly, whether they are
+  // listed on CREATE PUBLICATION or added with ALTER PUBLICATION while the slot streams.
+  @Test
+  public void slotSkipsXClusterDdlReplicationTablesListedInPublication() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE EXTENSION yb_xcluster_ddl_replication");
+      stmt.execute("CREATE TABLE t1 (id int primary key)");
+      stmt.execute("CREATE PUBLICATION pub FOR TABLE t1, yb_xcluster_ddl_replication.ddl_queue");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    createSlot(conn.unwrap(PGConnection.class).getReplicationAPI(), "test_slot",
+        YB_OUTPUT_PLUGIN_NAME);
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1)");
+    }
+
+    PGReplicationStream stream = openStream(conn, "test_slot", "pub", 0);
+    /* BEGIN, RELATION, INSERT and COMMIT. */
+    assertTrue(receiveMessage(stream, 4).contains(PgOutputInsertMessage.Create("1")));
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute(
+          "ALTER PUBLICATION pub ADD TABLE yb_xcluster_ddl_replication.replicated_ddls");
+      stmt.execute("INSERT INTO t1 VALUES (2)");
+    }
+    /* BEGIN, RELATION, INSERT and COMMIT, as the publication change resends RELATION. */
+    assertTrue(receiveMessage(stream, 4).contains(PgOutputInsertMessage.Create("2")));
     stream.close();
     conn.close();
   }

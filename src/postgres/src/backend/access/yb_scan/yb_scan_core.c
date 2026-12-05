@@ -51,6 +51,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/sortsupport.h"
 #include "utils/typcache.h"
 
 typedef struct YbAttnumBmsState
@@ -315,7 +316,7 @@ ybcBindTupleExprCondIn(YbOpaque ybScan,
 	/* Form the list of tuples for the RHS. */
 	for (int i = 0; i < nvalues; i++)
 	{
-		tuple.t_len = HeapTupleHeaderGetDatumLength(values[i]);
+		tuple.t_len = HeapTupleHeaderGetDatumLength(DatumGetHeapTupleHeader(values[i]));
 		tuple.t_data = DatumGetHeapTupleHeader(values[i]);
 		heap_deform_tuple(&tuple, tupdesc, datum_values, is_null);
 		for (int j = 0; j < n_attnum_values; j++)
@@ -1048,7 +1049,7 @@ YbShouldPushdownScanKey(YbScanPlan scan_plan, AttrNumber attnum,
 		 * NOT IN will generate <> which is not a supported LSM/BTREE
 		 * operator, so it should not get to this point.
 		 */
-		return key->sk_strategy == BTEqualStrategyNumber;
+		return YbCanBindSearchArray(key->sk_strategy);
 	}
 
 	if (key->sk_flags & SK_ROW_MEMBER)
@@ -1172,7 +1173,7 @@ YbIsTupleInRange(Datum value, TupleDesc bind_desc,
 
 	ItemPointerSetInvalid(&(tuple.t_self));
 	tuple.t_tableOid = InvalidOid;
-	tuple.t_len = HeapTupleHeaderGetDatumLength(value);
+	tuple.t_len = HeapTupleHeaderGetDatumLength(DatumGetHeapTupleHeader(value));
 	tuple.t_data = DatumGetHeapTupleHeader(value);
 	heap_deform_tuple(&tuple, val_tupdesc,
 					  datum_values, datum_nulls);
@@ -1904,7 +1905,8 @@ YbBindSearchArray(YbOpaque ybScan, YbScanPlan scan_plan,
 		 * All columns are bindable: mark them as bound before proceeding to
 		 * bind them.
 		 */
-		while ((bound_idx = bms_first_member(newly_bound_idxs)) >= 0)
+		bound_idx = -1;
+		while ((bound_idx = bms_next_member(newly_bound_idxs, bound_idx)) >= 0)
 		{
 			is_column_bound[bound_idx] = true;
 		}
@@ -2879,7 +2881,7 @@ ybBindOrdinaryScanKeys(YbOpaque ybScan, YbScanPlan scan_plan, Scan *scan,
 	}
 
 	/* Bind keys for BETWEEN and IS NOT NULL */
-	int			min_idx = bms_first_member(scan_plan->qualified_scan_key_cols);
+	int			min_idx = bms_next_member(scan_plan->qualified_scan_key_cols, -1);
 
 	min_idx = min_idx < 0 ? 0 : min_idx;
 	for (int idx = min_idx; idx < max_idx; idx++)
@@ -3923,7 +3925,7 @@ ybc_free_ybscan(YbOpaque ybscan)
 	 * even though it's YbOpaque was not set. We need to cleanup after the
 	 * biss_ScanDesc but not the YbOpaque.
 	 */
-	if (PointerIsValid(ybscan))
+	if (ybscan != NULL)
 	{
 		YBCPgDeleteStatement(ybscan->handle);
 		pfree(ybscan);
@@ -4054,8 +4056,11 @@ ybcBuildScanPlanForIndexBuild(Relation relation, IndexInfo *indexInfo)
 
 	ybcAttnumBmsDestroy(&required_attrs);
 
-	/* Create the Scan node */
-	scan_plan = makeNode(Scan);
+	/*
+	 * Create the Scan node.  TODO(jason): there should be a way to pass
+	 * targetlist to YbBeginScan in order to avoid forming a dummy Scan node.
+	 */
+	scan_plan = (Scan *) makeNode(SeqScan);
 	scan_plan->scanrelid = varno;
 	scan_plan->plan.targetlist = targetlist;
 	scan_plan->plan.qual = NIL;	/* No quals for backfill scan */
@@ -4151,7 +4156,7 @@ ybc_heap_getnext(TableScanDesc tsdesc)
 	YbTableScanDesc ybDesc = (YbTableScanDesc) tsdesc;
 	HeapTuple	tuple;
 
-	Assert(PointerIsValid(ybDesc->ybscan));
+	Assert(ybDesc->ybscan != NULL);
 	tuple = ybc_getnext_heaptuple(ybDesc->ybscan, ForwardScanDirection);
 
 	return tuple;
@@ -4164,7 +4169,7 @@ ybc_heap_getnextslot(TableScanDesc tsdesc, ScanDirection direction,
 	YbTableScanDesc ybDesc = (YbTableScanDesc) tsdesc;
 	YbOpaque	ybScan = ybDesc->ybscan;
 
-	Assert(PointerIsValid(ybScan));
+	Assert(ybScan != NULL);
 	if (ybScan->quit_scan)
 	{
 		ExecClearTuple(slot);

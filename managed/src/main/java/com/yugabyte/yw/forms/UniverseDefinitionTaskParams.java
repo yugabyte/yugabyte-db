@@ -621,9 +621,27 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return searchProviderUUIDByAz(azUuid).orElseGet(() -> Util.getProviderByAz(azUuid).getUuid());
     }
 
+    /**
+     * Provider of a node whose AZ is not in this cluster's placement, looked up by the AZ. A stored
+     * intent without provider specifications names one provider, but an edit that adds a provider
+     * creates nodes in that provider's AZs before the intent is saved. Empty when the AZ is in the
+     * placement, so the intent's single provider applies, or when the AZ cannot be found.
+     */
+    @JsonIgnore
+    public Optional<Provider> getProviderOfNodeOutsidePlacement(NodeDetails nodeDetails) {
+      if (nodeDetails == null
+          || nodeDetails.azUuid == null
+          || searchProviderUUIDByAz(nodeDetails.azUuid).isPresent()) {
+        return Optional.empty();
+      }
+      return AvailabilityZone.maybeGet(nodeDetails.azUuid).map(AvailabilityZone::getProvider);
+    }
+
     public CloudType getProviderCloudType(NodeDetails nodeDetails) {
       if (!userIntent.isMulticloudSupport()) {
-        return userIntent.providerType;
+        return getProviderOfNodeOutsidePlacement(nodeDetails)
+            .map(Provider::getCloudCode)
+            .orElse(userIntent.providerType);
       }
       Optional<ProviderSpecification> providerOpt =
           searchProviderUUIDByAz(nodeDetails.azUuid)
@@ -922,30 +940,25 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     @JsonIgnore
     public PlacementInfo getOverallPlacement() {
       if (!CollectionUtils.isEmpty(partitions)) {
-        PlacementInfo result = new PlacementInfo();
-        // TODO Sort?
+        Collection<PlacementInfo> allPlacements = new ArrayList<>();
+        Set<UUID> defaultPartitionAzs = new HashSet<>();
         for (PartitionInfo partition : partitions) {
-          partition
-              .getPlacement()
-              .azStream()
-              .forEach(
-                  az -> {
-                    int rf = partition.isDefaultPartition() ? az.replicationFactor : 0;
-                    PlacementInfo.PlacementAZ mergedAz =
-                        PlacementInfoUtil.addPlacementZone(
-                            az.uuid, result, rf, az.numNodesInAZ, az.isAffinitized);
-                    // AZs are disjoint across partitions, so each AZ is added exactly once
-                    // and it is safe to copy the K8s statefulset indices directly. These
-                    // indices must be preserved: master addresses and pod names computed
-                    // from the overall placement (e.g. during a K8s full move) rely on them,
-                    // and dropping them would generate stale/incorrect master addresses.
-                    mergedAz.masterStsIndex = az.masterStsIndex;
-                    mergedAz.tsStsIndex = az.tsStsIndex;
-                    // addPlacementZone does not set leaderPreference, so rankings would
-                    // otherwise reset to 0.
-                    mergedAz.leaderPreference = az.leaderPreference;
-                  });
+          allPlacements.add(partition.placement);
+          if (partition.defaultPartition && partition.placement != null) {
+            defaultPartitionAzs.addAll(partition.placement.getAllAZUUIDs());
+          }
         }
+        PlacementInfo result = PlacementInfoUtil.mergePlacements(allPlacements);
+        result
+            .azStream()
+            .forEach(
+                az -> {
+                  // AZs are disjoint across partitions.
+                  if (!defaultPartitionAzs.contains(az.uuid)) {
+                    // For non-default partition RF should be zero.
+                    az.replicationFactor = 0;
+                  }
+                });
         return result;
       }
       return placementInfo;
@@ -1658,11 +1671,23 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
                   + " Must be false.")
       private boolean enablePublic = false;
 
+      @ApiModelProperty(
+          value =
+              "DNS names that clients use to reach the load balancers, for example"
+                  + " db.example.com or *.db.example.com. YBA adds them, and the load balancer"
+                  + " address, to the server certs that its self-signed CA signs for the nodes"
+                  + " behind the load balancers. IP addresses are rejected. In an edit, leaving"
+                  + " this out keeps the current names, and an empty list clears them. To"
+                  + " change the names, the setting must also set enablePrivate to true.")
+      @Nullable
+      private List<String> dnsNames;
+
       @Override
       public ManagedLoadBalancerConfig clone() {
         ManagedLoadBalancerConfig newConfig = new ManagedLoadBalancerConfig();
         newConfig.enablePrivate = enablePrivate;
         newConfig.enablePublic = enablePublic;
+        newConfig.dnsNames = dnsNames == null ? null : new ArrayList<>(dnsNames);
         return newConfig;
       }
     }
@@ -1895,6 +1920,22 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
             return tserverSpec != null ? tserverSpec.getK8SNodeResourceSpec() : null;
           },
           u -> u.tserverK8SNodeResourceSpec);
+    }
+
+    public String getAwsInstanceProfileForProvider(UUID providerUUID) {
+      return getProviderSpecProperty(
+          providerUUID, spec -> spec.awsInstanceProfile, u -> u.awsArnString);
+    }
+
+    public K8SNodeResourceSpec getMasterK8SNodeResourceSpec(UUID providerUUID) {
+      return getProviderSpecProperty(
+          providerUUID,
+          spec -> {
+            HierarchicalNodesSpec.NodeSpec masterSpec =
+                spec.getNodesSpecs().getNodesSpec().getMasterSpecification();
+            return masterSpec != null ? masterSpec.getK8SNodeResourceSpec() : null;
+          },
+          u -> u.masterK8SNodeResourceSpec);
     }
 
     public void setProviderInstanceTags(UUID providerUUID, Map<String, String> instanceTags) {
@@ -2561,6 +2602,16 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     }
 
     clusters.remove(cluster);
+  }
+
+  /** Changes the managed load balancer state; an empty state is saved as null. */
+  public void updateManagedLoadBalancerState(Consumer<ManagedLoadBalancerState> updater) {
+    ManagedLoadBalancerState state =
+        managedLoadBalancerState == null
+            ? new ManagedLoadBalancerState()
+            : managedLoadBalancerState;
+    updater.accept(state);
+    managedLoadBalancerState = state.isEmpty() ? null : state;
   }
 
   /**

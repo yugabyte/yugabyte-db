@@ -29,11 +29,17 @@ readonly AZURE_DISK_ROOT="/dev/disk/azure"
 readonly SYS_CLASS_NVME="/sys/class/nvme"
 readonly SYS_CLASS_BLOCK="/sys/class/block"
 readonly FSTAB_PATH="/etc/fstab"
+# Where cloud-init mounts the AMI's ephemeral0 device. On Xen EC2 instances that device is the
+# first EBS data volume, so this is the one foreign mount point YBA removes for its own device.
+readonly CLOUD_INIT_EPHEMERAL_MOUNT="/mnt"
+readonly CLOUD_INIT_CONFIG_DIR="/etc/cloud"
 # Do not allow the provisioning environment to replace the trusted Azure
 # identification utility. The helper's override is only for isolated tests.
 unset AZURE_NVME_ID_COMMAND
 
 {% include "azure_disk_utils.sh.j2" %}
+
+{% include "oci_disk_utils.sh.j2" %}
 
 {% raw %}
 CLOUD_TYPE=$(printf '%s' "$CLOUD_TYPE_B64" | base64 --decode)
@@ -167,6 +173,9 @@ get_ephemeral_drives() {
   elif [[ $CLOUD_TYPE == "azu" ]]; then
     get_azu_drives
     get_ephemeral_drives_rv=$get_azu_drives_rv
+  elif [[ $CLOUD_TYPE == "oci" ]]; then
+    get_oci_drives
+    get_ephemeral_drives_rv=$get_oci_drives_rv
   else
     get_ephemeral_drives_rv=$DEFAULT_SSD_DRIVES
   fi
@@ -225,6 +234,127 @@ get_device_paths_from_uuid_mapping() {
   get_device_paths_from_uuid_mapping_rv=( "${device_paths[@]}" )
 }
 
+# Every mount point of a device and its partitions. lsblk's MOUNTPOINT column reports at most
+# one target per device, so a filesystem mounted twice would be only half visible through it.
+list_device_mount_points() {
+  local device_path=$1
+  local kname=""
+  while IFS= read -r kname; do
+    [[ -n "$kname" ]] || continue
+    findmnt -rn -o TARGET -S "$DEV_ROOT/$kname" 2>/dev/null || true
+  done < <(lsblk -nr -o KNAME "$device_path" 2>/dev/null) | sort -u
+}
+
+is_managed_mount_path() {
+  [[ " ${mounts[*]} " =~ [[:space:]]"$1"[[:space:]] ]]
+}
+
+# Mount YBA paths again from their fstab entries. With /mnt unmounted, a path under it is a
+# directory on the root filesystem, which may never have been created there.
+mount_paths_again() {
+  local path=""
+  for path in "$@"; do
+    echo "Mounting $path again"
+    mkdir -p -- "$path"
+    mount -- "$path"
+  done
+}
+
+# Unmount a YBA device from cloud-init's ephemeral mount point, where its "/dev/xvdb /mnt" line
+# mounts the same filesystem YBA mounts at /mnt/d0. That is the only foreign mount YBA removes;
+# a mount a user set up for the device elsewhere is left alone.
+#
+# When the stale entry sorts before the YBA one (/mnt before /mnt/d0), systemd mounts the YBA
+# path inside the foreign mount, so the foreign mount cannot go until its children do. YBA
+# children are unmounted first and mounted again right after, except the current mount path,
+# which mount_drives mounts from a freshly written fstab entry. A non-YBA child is not ours to
+# touch.
+#
+# A busy mount does not fail the run. Provisioning stops only the DB processes, so something
+# else, such as the OTel collector's queue under the first mount path, can hold a mount open
+# on every retry. The children are mounted again and the duplicate mount is left in place: it
+# is the same filesystem, and with its fstab entry removed it is gone after the next reboot.
+unmount_stale_cloud_init_mount() {
+  local device_path=$1
+  local current_mount_path=$2
+  local target="" child=""
+  local -a children=() unmounted=()
+
+  while IFS= read -r target; do
+    [[ -n "$target" ]] || continue
+    if is_managed_mount_path "$target"; then
+      continue
+    fi
+    if [[ "$target" != "$CLOUD_INIT_EPHEMERAL_MOUNT" ]]; then
+      echo "Leaving $device_path mounted at $target: not a YBA mount path, so not YBA's to remove"
+      continue
+    fi
+    children=()
+    while IFS= read -r child; do
+      [[ -n "$child" && "$child" != "$target" ]] || continue
+      if ! is_managed_mount_path "$child"; then
+        echo >&2 "Refusing to unmount $target: it has a non-YBA child mount at $child."
+        exit 1
+      fi
+      children+=("$child")
+    done < <(findmnt -rn -o TARGET -R "$target" 2>/dev/null | tac)
+    unmounted=()
+    for child in "${children[@]}"; do
+      echo "Unmounting $child so that $target can be unmounted"
+      if ! umount -- "$child"; then
+        mount_paths_again "${unmounted[@]}"
+        echo >&2 "Leaving $device_path mounted at $target: $child is busy. Without its fstab entry the duplicate mount is gone after the next reboot."
+        continue 2
+      fi
+      unmounted+=("$child")
+    done
+    echo "Unmounting $device_path from $target, cloud-init's ephemeral mount point"
+    if ! umount -- "$target"; then
+      mount_paths_again "${unmounted[@]}"
+      echo >&2 "Leaving $device_path mounted at $target: it is busy. Without its fstab entry the duplicate mount is gone after the next reboot."
+      continue
+    fi
+    for child in "${unmounted[@]}"; do
+      if [[ "$child" != "$current_mount_path" ]]; then
+        mount_paths_again "$child"
+      fi
+    done
+  done < <(list_device_mount_points "$device_path")
+}
+
+# Every handled mount path must be mounted from its own device once the loop is done. Freeing
+# cloud-init's /mnt for a later device can take an earlier YBA mount down with it, so each path
+# is checked here rather than trusting the per-iteration mounts.
+verify_mount_points() {
+  local -a device_paths=("$@")
+  local idx=0 device_path="" mount_path="" expected="" mounted=""
+
+  for device_path in "${device_paths[@]}"; do
+    mount_path=${mounts[$idx]}
+    if ! findmnt -rn --mountpoint "$mount_path" >/dev/null 2>&1; then
+      echo "$mount_path is not mounted after processing all devices; mounting it"
+      ( set -x; mount "$mount_path" )
+    fi
+    expected=$(readlink -e -- "$device_path" 2>/dev/null || true)
+    mounted=$(findmnt -rn -o SOURCE --mountpoint "$mount_path" 2>/dev/null || true)
+    mounted=$(readlink -e -- "$mounted" 2>/dev/null || true)
+    if [[ -z "$expected" || "$mounted" != "$expected" ]]; then
+      echo >&2 "$mount_path is mounted from '${mounted:-nothing}', expected $expected."
+      exit 1
+    fi
+    idx=$((idx+1))
+  done
+}
+
+# Give the probe loop one more iteration after it skips a device that is not YBA's.
+# Only the AWS NVMe device path follows the loop index, so only there does another
+# iteration probe another device. Elsewhere it would probe this one again, forever.
+extend_probe_loop_after_skip() {
+  if [[ $CLOUD_TYPE == "aws" && "$DRIVE_SCHEME" == "nvme" ]]; then
+    max_iterations=$((max_iterations+1))
+  fi
+}
+
 # Mount each device path onto the corresponding mount path from the mounts array (same order).
 # Pass device paths as: mount_drives "${device_paths[@]}"
 # Optional first flag --no-format skips mkfs (for remounting preserved disks after OS upgrade).
@@ -281,6 +411,9 @@ mount_drives() {
 
     mount_path=${mounts[$idx]}
 
+    # Before mkdir: while the device is still mounted at /mnt, creating /mnt/d0 would create a
+    # directory inside the data filesystem instead of on the root one.
+    unmount_stale_cloud_init_mount "$device_path" "$mount_path"
     mkdir -p "$mount_path"
     chmod 777 "$mount_path"
 
@@ -288,7 +421,14 @@ mount_drives() {
     echo "device uuid = $device_uuid"
     echo "Updating the UUID entry for $mount_path in fstab..."
     replace_fstab_mount_entry \
-      "$FSTAB_PATH" "$mount_path" "$device_uuid" "$file_system" "$fs_opts"
+      "$FSTAB_PATH" "$mount_path" "$device_uuid" "$file_system" "$fs_opts" \
+      "$device_path" "$CLOUD_INIT_EPHEMERAL_MOUNT"
+    if [[ "$replace_fstab_mount_entry_removed_cloud_init_entry" == true ]]; then
+      # Not worth failing provisioning for: fstab is already correct, and the next run tries again
+      # if cloud-init brings the entry back.
+      disable_cloud_init_ephemeral_mount "$CLOUD_INIT_CONFIG_DIR" || \
+        echo >&2 "Could not stop cloud-init from mounting ephemeral0; its fstab entry may return."
+    fi
     echo "checking actual path"
     already_mounted=false
     # Sometimes link does not exist at the time of checking
@@ -311,6 +451,8 @@ mount_drives() {
     chmod 777 $mount_path
     idx=$((idx+1))
   done
+
+  verify_mount_points "${device_paths[@]}"
 }
 
 # Starting a block whose output will be redirected to syslog.
@@ -390,7 +532,9 @@ mount_drives() {
 
   if [[ $num_devices -lt ${#mounts[@]} ]]; then
     echo >&2 "Only $num_devices volumes discovered, but ${#mounts[@]} mount points provided: $MOUNT_PATHS."
-    echo >&2 "Will mount available volumes and return an error after that."
+    if [[ $CLOUD_TYPE != "azu" && $CLOUD_TYPE != "oci" ]]; then
+      echo >&2 "Will mount available volumes and return an error after that."
+    fi
     exit_code=1
   fi
 
@@ -441,25 +585,52 @@ mount_drives() {
       exit 1
     fi
 
-    # In aws we cannot clearly identify whether disk is provided with ami or added by yba
-    # So if we see that disk is already mounted to some mount point that is not managed by yba
-    # then we skip it
+    # Active swap does not show up as a mount point below, so check for it on its own.
+    if device_has_active_swap "$device_path"; then
+      if [[ $CLOUD_TYPE == "azu" ]]; then
+        echo >&2 "$device_path is in use as swap, expected ${mounts[$eph_idx]} for Azure LUN ${AZURE_DEVICE_LUNS[$eph_idx]}."
+        exit 1
+      fi
+      echo "$device_path is in use as swap, which is not expected to be managed by yba"
+      extend_probe_loop_after_skip
+      continue
+    fi
+
+    # In aws we cannot clearly identify whether disk is provided with ami or added by yba.
+    # So if we see that disk is mounted only at mount points not managed by yba, we skip it.
+    # A disk mounted at one of yba's paths is yba's even if a stale fstab entry also mounted
+    # it elsewhere; mount_drives removes that duplicate.
     declare -g active_mount_points
-    active_mount_points=$(lsblk -o MOUNTPOINT -nr "$device_path" | grep -v '^$' || true)
+    active_mount_points=$(list_device_mount_points "$device_path")
     if ! [[ -z "$active_mount_points" ]]; then
       declare -g mount_points_arr=(${active_mount_points})
+      managed_mount_point=""
+      foreign_mount_point=""
       for value in "${mount_points_arr[@]}"
       do
         if [[ $CLOUD_TYPE == "azu" && "$value" != "${mounts[$eph_idx]}" ]]; then
           echo >&2 "$device_path is mounted at $value, expected ${mounts[$eph_idx]} for Azure LUN ${AZURE_DEVICE_LUNS[$eph_idx]}."
           exit 1
-        elif [[ $CLOUD_TYPE != "azu" ]] && \
-             ! [[ " ${mounts[*]} " =~ [[:space:]]${value}[[:space:]] ]]; then
-          echo "$device_path is mounted at $value, which is not expected to be managed by yba"
-          max_iterations=$((max_iterations+1))
-          continue 2
+        elif is_managed_mount_path "$value"; then
+          managed_mount_point=$value
+        else
+          foreign_mount_point=$value
         fi
       done
+      if [[ -n "$foreign_mount_point" && -z "$managed_mount_point" ]]; then
+        # Not mounted at any yba path, but fstab can still show it is yba's: an earlier run may
+        # have unmounted /mnt/d0 to free cloud-init's /mnt and failed before mounting it again.
+        # Skipping it here would shift the next device into its slot.
+        probe_uuid=$(/sbin/blkid -o value -s UUID -c /dev/null "$device_path" 2>/dev/null || true)
+        if fstab_yba_mount_path_for_uuid "$FSTAB_PATH" "$probe_uuid" && \
+           is_managed_mount_path "$fstab_yba_mount_path_for_uuid_rv"; then
+          echo "$device_path is mounted at $foreign_mount_point but fstab maps it to $fstab_yba_mount_path_for_uuid_rv; treating it as yba's"
+        else
+          echo "$device_path is mounted at $foreign_mount_point, which is not expected to be managed by yba"
+          extend_probe_loop_after_skip
+          continue
+        fi
+      fi
     fi
 
     # Test that the device actually exists since you can request more ephemeral drives than are
@@ -500,10 +671,11 @@ mount_drives() {
   if [[ ${#device_paths[@]} -lt ${#mounts[@]} ]]; then
     echo >&2 "Only ${#device_paths[@]} devices resolved for ${#mounts[@]} mount points: $MOUNT_PATHS."
     exit_code=1
-    if [[ $CLOUD_TYPE == "azu" ]]; then
-      # Every Azure LUN maps to exactly one mount path; mounting a partial set would shift disks
-      # onto the wrong mount points.
-      echo >&2 "Refusing to mount a partial set of Azure data disks."
+    if [[ $CLOUD_TYPE == "azu" || $CLOUD_TYPE == "oci" ]]; then
+      # On Azure, mounting a partial set would shift LUNs onto the wrong mount
+      # points. On OCI, refuse to mount or update fstab when not all expected
+      # data volumes resolved.
+      echo >&2 "Refusing to mount a partial set of data disks."
       exit 1
     fi
   fi

@@ -26,11 +26,11 @@
 #include "executor/spi.h"
 #include "extension_util.h"
 #include "json_util.h"
+#include "nodes/queryjumble.h"
 #include "pg_yb_utils.h"
 #include "source_ddl_end_handler.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
-#include "utils/queryjumble.h"
 
 PG_MODULE_MAGIC;
 
@@ -169,35 +169,6 @@ static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static YbAnalyzeRelEnd_hook_type prev_YbAnalyzeRelEnd = NULL;
 
 /*
- * The GUC variables `enable_manual_ddl_replication` and
- * `TEST_replication_role_override` cannot be supported using connection
- * manager due to how GUC variables are supported through connection manager.
- * Any modifications to these variables should cause the connection to become
- * sticky so as to not allow internal changes to the variables to occur while
- * not servicing an active client connection.
- *
- * These assign hooks have no purpose if connection manager is not being used.
- */
-
-static void
-assign_enable_manual_ddl_replication(bool newval, void *extra)
-{
-	if (!YbIsClientYsqlConnMgr())
-		return;
-	elog(LOG, "Making connection sticky for setting enable_manual_ddl_replication");
-	yb_ysql_conn_mgr_sticky_guc = true;
-}
-
-static void
-assign_TEST_replication_role_override(int newval, void *extra)
-{
-	if (!YbIsClientYsqlConnMgr())
-		return;
-	elog(LOG, "Making connection sticky for setting TEST_replication_role_override");
-	yb_ysql_conn_mgr_sticky_guc = true;
-}
-
-/*
  * _PG_init gets called when the extension is loaded.
  */
 void
@@ -214,8 +185,8 @@ _PG_init(void)
 							 &enable_manual_ddl_replication,
 							 false,
 							 PGC_USERSET,
-							 0,
-							 NULL, assign_enable_manual_ddl_replication, NULL);
+							 GUC_YB_CONN_MGR_STICKY,
+							 NULL, NULL, NULL);
 
 	DefineCustomStringVariable("yb_xcluster_ddl_replication.ddl_queue_primary_key_ddl_end_time",
 							   gettext_noop("Internal use only: Used by HandleTargetDDLEnd function."),
@@ -242,8 +213,8 @@ _PG_init(void)
 							 XCLUSTER_ROLE_UNSPECIFIED,
 							 replication_role_overrides,
 							 PGC_SUSET,
-							 0,
-							 NULL, assign_TEST_replication_role_override, NULL);
+							 GUC_YB_CONN_MGR_STICKY,
+							 NULL, NULL, NULL);
 
 	prev_YBCRecordTempRelationDDL = YBCRecordTempRelationDDL_hook;
 	YBCRecordTempRelationDDL_hook = RecordTempRelationDDL;
@@ -343,7 +314,7 @@ ValidateExtensionScriptStatement(CommandTag command_tag)
 	char	   *extension_name = get_extension_name(CurrentExtensionObject);
 
 	if (extension_name != NULL &&
-		strcmp(extension_name, EXTENSION_NAME) == 0)
+		strcmp(extension_name, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0)
 		return;
 
 	if (IsPassThroughDdlCommandSupported(command_tag))
@@ -451,7 +422,7 @@ InsertIntoTable(const char *table_name, int64 ddl_end_time, int64 query_id,
 	appendStringInfo(&query_buf,
 					 "INSERT INTO %s.%s (ddl_end_time, query_id, yb_data) values "
 					 "($1,$2,$3)",
-					 EXTENSION_NAME, table_name);
+					 YB_XCLUSTER_DDL_REPLICATION_NAME, table_name);
 
 	arg_types[0] = INT8OID;
 	arg_vals[0] = Int64GetDatum(ddl_end_time);
@@ -481,14 +452,17 @@ InsertIntoReplicatedDDLs(int64 ddl_end_time, int64 query_id)
 
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.InsertIntoReplicatedDDLs context");
 
-	JsonbParseState *state = NULL;
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
 
-	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
-	JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+	JsonbValue *jsonb_val = state->result;
 	Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
 
-	InsertIntoTable(REPLICATED_DDLS_TABLE_NAME, ddl_end_time, query_id, jsonb);
+	InsertIntoTable(YB_XCLUSTER_REPLICATED_DDLS_TABLE_NAME, ddl_end_time,
+					query_id, jsonb);
 
 	CLOSE_MEM_CONTEXT_AND_SPI;
 }
@@ -505,9 +479,10 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceDDLEnd context");
 
 	/* Begin constructing json, fill common fields first. */
-	JsonbParseState *state = NULL;
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
 
-	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNumericJsonEntry(state, "version", 1);
 	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
 	(void) AddStringJsonEntry(state, "command_tag",
@@ -537,7 +512,8 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 	if (yb_should_replicate_ddl)
 	{
 		/* Construct the jsonb and insert completed row into ddl_queue table. */
-		JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+		JsonbValue *jsonb_val = state->result;
 		Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
 
 		/*
@@ -556,7 +532,8 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 		TimestampTz epoch_time = (GetCurrentTimestamp() - SetEpochTimestamp());
 		int64		query_id = random();
 
-		InsertIntoTable(DDL_QUEUE_TABLE_NAME, epoch_time, query_id, jsonb);
+		InsertIntoTable(YB_XCLUSTER_DDL_QUEUE_TABLE_NAME, epoch_time, query_id,
+						jsonb);
 
 		/*
 		 * Also insert into the replicated_ddls table to handle switchovers.
@@ -779,7 +756,7 @@ DetectSelfExtensionDdl(CommandTag command_tag)
 	char	   *extension_name = GetExtensionName(command_tag);
 
 	if (extension_name != NULL &&
-		strcmp(extension_name, EXTENSION_NAME) == 0 &&
+		strcmp(extension_name, YB_XCLUSTER_DDL_REPLICATION_NAME) == 0 &&
 		self_extension_ddl_depth == 0)
 		self_extension_ddl_depth = current_process_utility_depth;
 }
@@ -918,9 +895,10 @@ HandleSourceAnalyzeEnd(Oid relid)
 
 	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceAnalyzeEnd context");
 
-	JsonbParseState *state = NULL;
+	JsonbInState istate = {0};
+	JsonbInState *state = &istate;
 
-	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) pushJsonbValue(state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNumericJsonEntry(state, "version", 1);
 
 	char	   *analyze_query = PushAnalyzedRelation(state, relid);
@@ -936,13 +914,15 @@ HandleSourceAnalyzeEnd(Oid relid)
 		if (current_user)
 			(void) AddStringJsonEntry(state, "user", current_user);
 
-		JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		(void) pushJsonbValue(state, WJB_END_OBJECT, NULL);
+		JsonbValue *jsonb_val = state->result;
 		Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
 
 		TimestampTz epoch_time = (GetCurrentTimestamp() - SetEpochTimestamp());
 		int64		query_id = random();
 
-		InsertIntoTable(DDL_QUEUE_TABLE_NAME, epoch_time, query_id, jsonb);
+		InsertIntoTable(YB_XCLUSTER_DDL_QUEUE_TABLE_NAME, epoch_time, query_id,
+						jsonb);
 
 		/*
 		 * Also insert into the replicated_ddls table to handle switchovers, see
@@ -978,7 +958,7 @@ XClusterAnalyzeRelEnd(Oid relid)
 						YBCGetXClusterRole(MyDatabaseId));
 
 	if (role == XCLUSTER_ROLE_UNAVAILABLE &&
-		OidIsValid(get_extension_oid(EXTENSION_NAME, true)))
+		OidIsValid(get_extension_oid(YB_XCLUSTER_DDL_REPLICATION_NAME, true)))
 		ereport(ERROR,
 				(errcode(ERRCODE_YB_ERROR),
 				 errmsg("cannot replicate this ANALYZE: xCluster DDL replication is "

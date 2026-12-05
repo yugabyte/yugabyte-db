@@ -38,6 +38,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Scanner;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.slf4j.Logger;
@@ -68,11 +69,13 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   private static final long QUEUED_CLIENT_SERVED_TIMEOUT_MS = 30000;
   protected static final String EXCLUSIONS_FLAG =
       "ysql_yb_conn_mgr_reversible_stickiness_exclusions";
-  private static final String[] STICKY_SOURCES = {"replication_origin"};
+  private static final String[] STICKY_SOURCES =
+      {"replication_origin", "prepare", "listen", "cursor", "advisory_lock"};
   private static final long WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS =
       30000 * BuildTypeUtil.nonSanitizerVsSanitizer(1, 3);
   private boolean warmup_random_mode = true;
-  private boolean ysql_conn_mgr_superuser_sticky = false;
+  private static final boolean SUPERUSER_STICKY_DEFAULT = false;
+  private static boolean ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
 
   protected static final String DISABLE_TEST_WITH_ASAN =
         "Test is not working correctly with asan build";
@@ -222,6 +225,16 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     waitForProperShutdown();
     createMiniCluster();
     waitForDatabaseToStart();
+  }
+
+  /*
+   * The restart helpers customize the cluster that the base class otherwise reuses across test
+   * methods, partly through this static. Reset it so the next method's recreated cluster gets
+   * the default; otherwise its results depend on which method ran before it.
+   */
+  @After
+  public void resetClusterCustomizations() {
+    ysql_conn_mgr_superuser_sticky = SUPERUSER_STICKY_DEFAULT;
   }
 
   protected JsonObject getConnectionStats() throws IOException {
@@ -742,11 +755,9 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     private final Thread thread;
     private volatile Exception error;
 
-    private QueuedClient() {
+    private QueuedClient(ConnectionBuilder builder) {
       thread = new Thread(() -> {
-        try (Connection conn = getConnectionBuilder()
-                .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-                .connect();
+        try (Connection conn = builder.connect();
              Statement stmt = conn.createStatement()) {
           stmt.execute("SELECT 1");
         } catch (Exception e) {
@@ -772,7 +783,12 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   }
 
   protected QueuedClient startQueuedClient() {
-    return new QueuedClient();
+    return startQueuedClient(getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR));
+  }
+
+  protected QueuedClient startQueuedClient(ConnectionBuilder builder) {
+    return new QueuedClient(builder);
   }
 
   protected void assertQueuedClientServed() throws Exception {

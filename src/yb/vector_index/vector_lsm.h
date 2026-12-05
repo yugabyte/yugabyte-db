@@ -18,6 +18,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <span>
 #include <unordered_set>
 
 #include "yb/rpc/rpc_fwd.h"
@@ -29,9 +30,11 @@
 #include "yb/util/locks.h"
 #include "yb/util/shutdown_controller.h"
 #include "yb/util/status_callback.h"
+#include "yb/util/strongly_typed_bool.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/vector_index_if.h"
+#include "yb/vector_index/vector_lsm_deletions.h"
 #include "yb/vector_index/vector_lsm_metrics.h"
 
 namespace yb {
@@ -76,6 +79,11 @@ struct VectorLSMInsertContext {
   // the caller must keep the hold until the write that carries the reverse mappings of the inserted
   // vectors is visible to readers, and should release it right after.
   VectorLSMChunkHolds* chunk_holds = nullptr;
+  // Deletions of vectors in any chunk. They take capacity of the chunk the insert goes to, which
+  // keeps them until it is saved.
+  std::span<const VectorLSMDeletion> deletions = {};
+  // The smallest hybrid time the inserted vectors were written at, invalid when unknown.
+  HybridTime min_vector_hybrid_time = HybridTime::kInvalid;
 };
 
 template<IndexableVectorType Vector,
@@ -99,6 +107,10 @@ class VectorLSMMergeFilter {
 };
 using VectorLSMMergeFilterPtr = std::unique_ptr<VectorLSMMergeFilter>;
 
+// Whether vectors were normalized to unit length before they were stored, see
+// VectorLSMChunkPB::vectors_normalized.
+YB_STRONGLY_TYPED_BOOL(VectorsNormalized);
+
 template<IndexableVectorType Vector,
          ValidDistanceResultType DistanceResult>
 struct VectorLSMOptions {
@@ -106,6 +118,8 @@ struct VectorLSMOptions {
   using MergeFilterFactory = std::function<Result<VectorLSMMergeFilterPtr>()>;
   using FrontiersFactory   = std::function<storage::UserFrontiersPtr()>;
   using FrontierDurabilityWaiter = std::function<void(const storage::UserFrontier&)>;
+  using DeletionsCutoffProvider = std::function<Result<HybridTime>()>;
+  using CompactionFrontierFactory = std::function<storage::UserFrontierPtr(HybridTime)>;
 
   std::string log_prefix;
   std::string storage_dir;
@@ -119,12 +133,29 @@ struct VectorLSMOptions {
   // WAL the ops the flushed frontier covers.
   FrontierDurabilityWaiter wait_frontier_durable;
   MergeFilterFactory vector_merge_filter_factory;
+  // Returns the hybrid time at or below which a compaction removes the deleted vectors. Every
+  // deletion at or below it, and every vector written at or below it, must be inserted already.
+  // When not set, compactions keep the deleted vectors.
+  DeletionsCutoffProvider deletions_cutoff = {};
+  // Returns the frontier merged into the largest frontier of the output chunks of a compaction
+  // with the passed cutoff, as a regular DB compaction records its history cutoff. Reads below it
+  // could miss the vectors the compaction removed.
+  CompactionFrontierFactory compaction_frontier = {};
   std::string file_extension;
   MetricEntityPtr metric_entity;
   size_t block_cache_capacity = 0;
 
   // Whether newly created chunks store payloads attached to vectors, see StoreVectorPayload.
   vector_index::StoreVectorPayload store_vector_payload = vector_index::StoreVectorPayload::kFalse;
+
+  // Set for cosine distance, whose float kernels return NaN when the squared length leaves the
+  // float range: inner product traits, equal to cosine distance for unit vectors. Chunks built
+  // from float vectors scaled to unit length use them, see VectorLSMChunkPB::vectors_normalized.
+  // Queries are then always normalized.
+  VectorIndexTraits normalized_vector_index_traits;
+
+  // Normalize inserted vectors and build new chunks with normalized_vector_index_traits, when set.
+  bool normalize_vectors = false;
 };
 
 YB_DEFINE_ENUM(CompactionType, (kBackground)(kManual));
@@ -137,6 +168,7 @@ class VectorLSM {
   using Vector = VectorType;
   using VectorWithDistance = vector_index::VectorWithDistance<DistanceResult>;
   using Options = VectorLSMOptions<Vector, DistanceResult>;
+  using VectorIndexTraits = typename Options::VectorIndexTraits;
   using VectorIndex = VectorIndexIf<Vector, DistanceResult>;
   using VectorIndexPtr = VectorIndexIfPtr<Vector, DistanceResult>;
   // Pair of the saved chunk file metadata and the (possibly reopened) index, as
@@ -150,6 +182,9 @@ class VectorLSM {
   ~VectorLSM();
 
   Status Open(Options options);
+  // Stops the LSM without waiting: its inserts skip the vectors they have not inserted yet, and it
+  // saves no more chunks. Destroy waits for the tasks still using it and deletes its storage.
+  void StartDestroy();
   Status Destroy();
   Status CreateCheckpoint(const std::string& out);
 
@@ -186,6 +221,9 @@ class VectorLSM {
   size_t DefaultChunkCapacity() const;
 
   Result<SearchResults> Search(const Vector& query_vector, const SearchOptions& options) const;
+
+  // Returns a lookup of the deletions of all chunks, for one search.
+  VectorLSMDeletionsLookup DeletionsLookup() const EXCLUDES(mutex_);
 
   Result<size_t> TotalEntries() const;
 
@@ -270,6 +308,8 @@ class VectorLSM {
 
   class  CompactionScope;
   struct CompactionContext;
+  struct CompactionChunkState;
+  class  CompactionDeletions;
   class  CompactionTask;
   using  CompactionTaskPtr = std::unique_ptr<CompactionTask>;
 
@@ -284,6 +324,32 @@ class VectorLSM {
   void WaitForUpdatesQueueEmpty() EXCLUDES(mutex_);
   bool FlushesRetiredUnlocked() const REQUIRES(mutex_);
 
+  // StartDestroy cancels the registries. A destroyed LSM saves no chunks.
+  bool IsDestroyed() const;
+
+  // Whether vectors are normalized before they are inserted, see Options::normalize_vectors.
+  VectorsNormalized NormalizesVectors() const {
+    return VectorsNormalized(options_.normalized_vector_index_traits && options_.normalize_vectors);
+  }
+
+  // Whether queries are normalized, see Options::normalized_vector_index_traits.
+  bool NormalizesQueries() const {
+    return options_.normalized_vector_index_traits != nullptr;
+  }
+
+  // The traits of the chunks this LSM creates.
+  const VectorIndexTraits& NewChunkTraits() const;
+
+  // Normalizes the vector when NormalizesVectors().
+  void PrepareVector(Vector& vector) const;
+
+  // NormalizeVector for float vectors. VectorLSM is also instantiated for uint8 vectors, which Open
+  // does not let normalize.
+  static void Normalize(Vector& vector);
+
+  // Returns vector, or its normalized copy in buffer when NormalizesQueries().
+  const Vector& PreparedVector(const Vector& vector, Vector& buffer) const;
+
   // Releases a hold added by Insert, see VectorLSMInsertContext::chunk_holds.
   void ReleaseChunkHold(MutableChunk& chunk);
 
@@ -291,6 +357,8 @@ class VectorLSM {
   void SaveChunk(const ImmutableChunkPtr& chunk) EXCLUDES(mutex_);
   void CheckFailure(const Status& status) EXCLUDES(mutex_);
   void RecordFailureUnlocked(const Status& status) REQUIRES(mutex_);
+  // Completes the flush waiters of the chunks in updates_queue_ with status.
+  void ReleaseFlushWaitersUnlocked(const Status& status) REQUIRES(mutex_);
 
   // Actual implementation for SaveChunk, to have ability simply return Status in case of failure.
   Status DoSaveChunk(const ImmutableChunkPtr& chunk) EXCLUDES(mutex_);
@@ -353,6 +421,15 @@ class VectorLSM {
   // based either on size amplification or size ratio approaches.
   CompactionScope PickChunksForCompaction(CompactionType type) const
       EXCLUDES(mutex_, pick_chunks_mutex_);
+
+  // Reads what a compaction of input_chunks needs from the chunks.
+  CompactionChunkState GetCompactionChunkState(const ImmutableChunkPtrs& input_chunks) const
+      EXCLUDES(mutex_);
+
+  // Returns the deletions a compaction of input_chunks removes vectors by, and the deletions of
+  // input_chunks its output keeps.
+  Result<CompactionDeletions> CollectCompactionDeletions(const ImmutableChunkPtrs& input_chunks)
+      EXCLUDES(mutex_);
 
   // Returns new chunk(s) produced by compacting input chunks; every chunk is saved to a disk.
   // The suspender (may be null) lets the long-running merge yield its priority thread pool worker

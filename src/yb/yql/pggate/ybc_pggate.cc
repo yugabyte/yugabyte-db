@@ -96,9 +96,6 @@ DECLARE_int32(num_connections_to_server);
 
 DECLARE_int32(delay_alter_sequence_sec);
 
-// Not read here today. The guardrail that blocks concurrent DDLs by default (#34673) will read it.
-DECLARE_bool(ysql_enable_concurrent_ddl);
-
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
 
@@ -114,7 +111,6 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_user_ddls_preempt_auto_analyze, true,
     "yb_enable_invalidation_messages is enabled.");
 
 DECLARE_bool(TEST_ash_debug_aux);
-DECLARE_bool(TEST_ysql_yb_enable_replication_slot_transactional_ddl);
 
 /* Constants for replication slot LSN types */
 const std::string YBC_LSN_TYPE_SEQUENCE = "SEQUENCE";
@@ -288,7 +284,7 @@ Status GetSplitPoints(YbcPgTableDesc table_desc,
 
 void YBCStartSysTablePrefetchingImpl(
     std::optional<PrefetcherOptions::CachingInfo> caching_info,
-    YbcPgSysTablePrefetchKind kind) {
+    YbcPgSysTablePrefetchKind kind, PartOfConnectionPrefetch part_of_connection_prefetch) {
   const auto* flags = YBCGetGFlags();
   const auto configured_size_limit = *flags->ysql_catalog_prefetch_size_limit;
   const auto max_size_limit = YBCGetMaxRpcResponseSize();
@@ -296,7 +292,8 @@ void YBCStartSysTablePrefetchingImpl(
       caching_info,
       *flags->ysql_catalog_prefetch_row_limit,
       kind,
-      configured_size_limit ? std::min(configured_size_limit, max_size_limit) : max_size_limit});
+      configured_size_limit ? std::min(configured_size_limit, max_size_limit) : max_size_limit,
+      part_of_connection_prefetch});
 }
 
 PrefetchingCacheMode YBCMapPrefetcherCacheMode(YbcPgSysTablePrefetcherCacheMode mode) {
@@ -1478,6 +1475,10 @@ YbcStatus YBCPgDmlAppendTarget(
   return ToYBCStatus(pgapi->DmlAppendTarget(handle, target, is_for_secondary_index));
 }
 
+YbcStatus YBCPgDmlAppendAggregateTarget(YbcPgStatement handle, YbcPgExpr target, int index) {
+  return ToYBCStatus(pgapi->DmlAppendAggregateTarget(handle, target, index));
+}
+
 YbcStatus YbPgDmlAppendQual(
     YbcPgStatement handle, YbcPgExpr qual, uint32_t serialization_version,
     bool is_for_secondary_index) {
@@ -1850,7 +1851,7 @@ YbcStatus YBCPgFetchRequestedYbctids(YbcPgStatement handle, const YbcPgExecParam
   return ToYBCStatus(pgapi->FetchRequestedYbctids(handle, exec_params, ybctids));
 }
 
-YbcStatus YBCPgBindYbctids(YbcPgStatement handle, int n, uintptr_t* ybctids) {
+YbcStatus YBCPgBindYbctids(YbcPgStatement handle, int n, uint64_t* ybctids) {
   return ToYBCStatus(pgapi->BindYbctids(handle, n, ybctids));
 }
 
@@ -2054,8 +2055,12 @@ YbcStatus YBCPgRestartReadPoint() {
   return ToYBCStatus(pgapi->RestartReadPoint());
 }
 
-bool YBCIsRestartReadPointRequested() {
-  return pgapi->IsRestartReadPointRequested();
+void YBCPgResetRetryReadLimitCaps() {
+  pgapi->ResetRetryReadLimitCaps();
+}
+
+bool YBCPgIsReadRestartRetryInProgress() {
+  return pgapi->IsReadRestartRetryInProgress();
 }
 
 YbcStatus YBCPgCommitPlainTransaction() {
@@ -2605,13 +2610,9 @@ void YBCPgSetThreadLocalYbExpressionVersion(int yb_expr_version) {
   PgSetThreadLocalYbExpressionVersion(yb_expr_version);
 }
 
-YbcPgThreadLocalRegexpCache* YBCPgGetThreadLocalRegexpCache() {
-  return PgGetThreadLocalRegexpCache();
-}
-
-YbcPgThreadLocalRegexpCache* YBCPgInitThreadLocalRegexpCache(
-    size_t buffer_size, YbcPgThreadLocalRegexpCacheCleanup cleanup) {
-  return PgInitThreadLocalRegexpCache(buffer_size, cleanup);
+void YBCPgRegisterThreadLocalRegexpCacheCleanup(
+    YbcPgThreadLocalRegexpCacheCleanup cleanup) {
+  PgRegisterThreadLocalRegexpCacheCleanup(cleanup);
 }
 
 void* YBCPgSetThreadLocalJumpBuffer(void* new_buffer) {
@@ -2630,8 +2631,10 @@ void* YBCPgGetThreadLocalErrStatus() {
   return PgGetThreadLocalErrStatus();
 }
 
-void YBCStartSysTablePrefetchingNoCache(YbcPgSysTablePrefetchKind kind) {
-  YBCStartSysTablePrefetchingImpl(std::nullopt, kind);
+void YBCStartSysTablePrefetchingNoCache(
+    YbcPgSysTablePrefetchKind kind, bool part_of_connection_prefetch) {
+  YBCStartSysTablePrefetchingImpl(
+      std::nullopt, kind, PartOfConnectionPrefetch(part_of_connection_prefetch));
 }
 
 void YBCStartSysTablePrefetching(
@@ -2649,8 +2652,8 @@ void YBCStartSysTablePrefetching(
               version_info.is_db_catalog_version_mode
           },
           database_oid, YBCMapPrefetcherCacheMode(cache_mode),
-          send_away_if_fill_in_flight, part_of_connection_prefetch},
-      kind);
+          send_away_if_fill_in_flight},
+      kind, PartOfConnectionPrefetch(part_of_connection_prefetch));
 }
 
 void YBCStopSysTablePrefetching() {
@@ -3046,6 +3049,19 @@ YbcStatus YBCPgUpdatePublicationTableList(
   return YBCStatusOK();
 }
 
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* relfilenodes,
+    size_t num_relations) {
+  std::vector<PgObjectId> tables;
+  tables.reserve(num_relations);
+  for (size_t i = 0; i < num_relations; i++) {
+    tables.emplace_back(database_oid, relfilenodes[i]);
+  }
+
+  return ToYBCStatus(pgapi->AlterPublicationAddTables(
+      database_oid, std::string(publication_name), tables));
+}
+
 YbcStatus YBCPgDestroyVirtualWalForCDC() {
   const auto result = pgapi->DestroyVirtualWALForCDC();
   if (!result.ok()) {
@@ -3110,7 +3126,7 @@ YbcStatus YBCPgGetCDCConsistentChanges(
 
     static constexpr size_t OMITTED_VALUE = std::numeric_limits<size_t>::max();
 
-    const bool use_attr_num = FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl;
+    const bool use_attr_num = yb_enable_replication_slot_transactional_ddl;
 
     // (attnum, column name) -> (index in old tuples, index in new tuples).
     // OMITTED_VALUE indicates omission.
@@ -3614,14 +3630,14 @@ YbcStatus YBCWaitForLockersMultiple(
 
 bool YBCPgYsqlMajorVersionUpgradeInProgress() {
   /*
-   * yb_upgrade_to_pg15_completed is only available on the newer code version.
+   * yb_upgrade_to_pg19_completed is only available on the newer code version.
    * So we use yb_major_version_upgrade_compatibility to determine if the YSQL major upgrade is in
    * progress on processes running the older version.
    * We cannot rely on yb_major_version_upgrade_compatibility only, since it will be reset in the
    * Monitoring Phase.
    * DevNote: Keep this in sync with IsYsqlMajorVersionUpgradeInProgress.
    */
-  return yb_major_version_upgrade_compatibility > 0 || !yb_upgrade_to_pg15_completed;
+  return yb_major_version_upgrade_compatibility > 0 || !yb_upgrade_to_pg19_completed;
 }
 
 bool YBCIsBinaryUpgrade() {
@@ -3641,6 +3657,9 @@ YbcStatus YBCCommitTransactionIntermediate(const YbcPgInitTransactionData *data)
 }
 
 YbcStatus YBCTriggerRelcacheInitConnection(const char* dbname) {
+  if (!dbname) {
+    return ToYBCStatus(STATUS(InvalidArgument, "Database name must not be null"));
+  }
   return ToYBCStatus(pgapi->TriggerRelcacheInitConnection(dbname));
 }
 

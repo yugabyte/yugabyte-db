@@ -27,11 +27,15 @@
 #include "yb/rocksdb/db.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/util/flags.h"
+#include "yb/util/scope_exit.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_thread_holder.h"
+#include "yb/yql/pgwrapper/logical_replication_test_utils.h"
 
 DECLARE_bool(TEST_disable_wal_retention_time);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
+DECLARE_bool(ysql_yb_enable_listen_notify);
 
 namespace yb {
 namespace cdc {
@@ -40,6 +44,9 @@ class CDCSDKConsumptionConsistentChangesTest : public CDCSDKYsqlTest {
  public:
   void SetUp() override {
     CDCSDKYsqlTest::SetUp();
+    // The VWAL streams the bootstrap's DDL from the catalog tablet if it lands after stream
+    // creation, and these tests assert exact records and transaction ids.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_listen_notify) = false;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_consumption) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_cdcsdk_setting_get_changes_response_byte_limit) = true;
@@ -62,6 +69,7 @@ class CDCSDKConsumptionConsistentChangesTest : public CDCSDKYsqlTest {
   void TestSlotRowDeletion(bool multiple_streams);
   void TestColocatedUpdateWithIndex(bool use_pk_as_index);
   void TestColocatedUpdateAffectingNoRows(bool use_multi_shard);
+  void TestDmlAndDropTableInTxnBlock(bool transactional_ddl);
 
   void TestStoppedSlotRetainsWalIntentsAndHistory(bool pub_refresh);
   void TestExplcictCheckpointMovementAfterDDL(bool no_activity_post_ddl);
@@ -69,6 +77,9 @@ class CDCSDKConsumptionConsistentChangesTest : public CDCSDKYsqlTest {
       bool use_grpc_stream, bool use_logical_replication_stream, bool add_dummy_grpc_slot_entry);
   void TestFailureOnAddingUnqualifiedTableToVWAL(bool add_expired_table, bool use_colocated);
   void TestVectorIndexAlterDoesNotLeakIndexSchema(bool colocated);
+  void TestHiddenObjectDeletionDoesNotHoldCatalogMutexOnStalledCdcStateRead(bool colocated);
+  Result<bool> ConsumeDDLTxn(const xrepl::StreamId& stream_id);
+  void TestCreatedTableDroppedBeforeCDCBgTaskProcessing(bool restart_master);
 };
 
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVirtualWAL) {
@@ -1472,7 +1483,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALConsumptionWitDDLStatemen
   // Without transactional DDL, 2 DDL / tablet. With it, the ADD and DROP ship 2 and 1 synthetic
   // DDL records.
   int expected_ddl_records =
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 3 : 2 * 3;
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 3 : 2 * 3;
   auto get_all_pending_changes_resp = ASSERT_RESULT(
       GetAllPendingTxnsFromVirtualWAL(stream_id, {table.table_id()}, expected_dml_records, true));
 
@@ -1554,7 +1565,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALConsumptionWitDDLStatemen
   // DDLs to the cdc_service. With transactional DDL support, the DDLs come in their own
   // transactions instead, checked below.
   int expected_ddl_records =
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 0 : 2 * 3;
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 0 : 2 * 3;
   auto resp_after_restart = ASSERT_RESULT(
       GetAllPendingTxnsFromVirtualWAL(stream_id, {table.table_id()}, expected_dml_records, true));
 
@@ -1573,7 +1584,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALConsumptionWitDDLStatemen
   // With transactional DDL support, like the inserts, a DDL transaction received before the restart
   // doesn't come again, so the ADD and DROP's 2 and 1 synthetic DDL records arrive once, before or
   // after the restart.
-  if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
+  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
     ASSERT_EQ(
         get_all_pending_changes_resp.record_count[0] + resp_after_restart.record_count[0], 3);
   }
@@ -1620,7 +1631,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALConsumptionWithMultipleAl
   // Without transactional DDL, 13 DDL / tablet. With it, each ADD COLUMN ships 2 synthetic DDL
   // records.
   int expected_ddl_records =
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 13 * 2 : 13 * 3;
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 13 * 2 : 13 * 3;
   expected_dml_records = 13 * 10;     /* number of add columns 'times' insert per batch */
   auto consistent_change_resp_after_alter = ASSERT_RESULT(
       GetAllPendingTxnsFromVirtualWAL(stream_id, {table.table_id()}, expected_dml_records, false));
@@ -1680,6 +1691,10 @@ void CDCSDKConsumptionConsistentChangesTest::TestVectorIndexAlterDoesNotLeakInde
   bool seen_table_ddl = false;
   for (const auto& record : resp.records) {
     const auto& row_message = record.row_message();
+    // CREATE SCHEMA gives a DDL record without a table.
+    if (row_message.op() == RowMessage::DDL && row_message.table_id().empty()) {
+      continue;
+    }
     if (row_message.op() == RowMessage::DDL && !row_message.has_schema()) {
       ASSERT_EQ(row_message.table_id(), table.table_id()) << row_message.ShortDebugString();
       seen_table_ddl = true;
@@ -2594,7 +2609,7 @@ void CDCSDKConsumptionConsistentChangesTest::TestCommitTimeTieWithPublicationRef
   // record carrying the schema of test1.
   ASSERT_EQ(
       change_resp.cdc_sdk_proto_records_size(),
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 6 : 7);
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 6 : 7);
   for (auto record : change_resp.cdc_sdk_proto_records()) {
     last_record_lsn = record.row_message().pg_lsn();
     restart_lsn = last_record_lsn + 1;
@@ -3784,7 +3799,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestCreationOfSlotOnNewDBAfterUpg
   // With transactional DDL support, the replication slot stream also ships the BEGIN and COMMIT of
   // the 2 catalog transactions before the insert, which touch no published table.
   const int num_txns_new_model =
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 3 : 1;
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 3 : 1;
   int expected_count_new_model[] = {0, 1, 0, 0, 0, 0, num_txns_new_model, num_txns_new_model};
   int actual_count_old_model[] = {0, 0, 0, 0, 0, 0, 0, 0};
   int actual_count_new_model[] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -3884,7 +3899,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestCreationOfSlotOnNewDBAfterUpg
   // 1 BEGIN + 1 INSERT + 1 COMMIT, plus 2 empty catalog transactions with transactional DDL.
   ASSERT_EQ(
       change_resp_2.records.size(),
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 3);
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 3);
   for (auto record : change_resp_2.records) {
     UpdateRecordCount(record, actual_count_new_model);
   }
@@ -5102,7 +5117,7 @@ void CDCSDKConsumptionConsistentChangesTest::TestExplcictCheckpointMovementAfter
         false /* allow_sending_feedback */));
     ASSERT_EQ(
         change_resp.records.size(),
-        FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 4);
+        FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 4);
 
     // Since we haven't acknowledged anything after getting the old_checkpoint, the checkpoints in
     // the state table should not move.
@@ -5171,7 +5186,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestExplcictCheckpointMovementAft
       false /* allow_sending_feedback */));
   ASSERT_EQ(
       change_resp.records.size(),
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 4);
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 4);
   auto record = change_resp.records.back();
   ASSERT_EQ(record.row_message().op(), RowMessage_Op_COMMIT);
   auto commit_lsn_1 = record.row_message().pg_lsn();
@@ -5187,7 +5202,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestExplcictCheckpointMovementAft
       false /* allow_sending_feedback */));
   ASSERT_EQ(
       change_resp.records.size(),
-      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 4);
+      FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 7 : 4);
   auto record_2 = change_resp.records.back();
   ASSERT_EQ(record_2.row_message().op(), RowMessage_Op_COMMIT);
   auto commit_lsn_2 = record_2.row_message().pg_lsn();
@@ -5531,6 +5546,60 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestHiddenTableDeletesAfterComple
   }
 }
 
+// DoProcessCDCSDKTabletDeletion and DoProcessCDCSDKColocatedTableDeletion read each slot's row from
+// cdc_state. A read that stalls, as when the cdc_state tserver stops answering, must not block
+// catalog operations that need CatalogManager::mutex_.
+void CDCSDKConsumptionConsistentChangesTest::
+    TestHiddenObjectDeletionDoesNotHoldCatalogMutexOnStalledCdcStateRead(bool colocated) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 1;
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, colocated, true /* populate_safepoint_record */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto table = ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, "dropped_table", 1 /* num_tablets */,
+      true /* add_primary_key */, colocated));
+  // The slot is never consumed, so the dropped table stays retained for CDC and every cleanup pass
+  // reads cdc_state.
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  std::atomic<bool> read_stalled{false};
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"CDCTest::ReleaseCdcStateRead", "GetMinRestartTimeAcrossSlots::BeforeSlotEntryRead"}});
+  SyncPoint::GetInstance()->SetCallBack(
+      "GetMinRestartTimeAcrossSlots::BeforeSlotEntryRead",
+      [&read_stalled](void*) { read_stalled = true; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto release_read = ScopeExit([] {
+    TEST_SYNC_POINT("CDCTest::ReleaseCdcStateRead");
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ASSERT_OK(conn.ExecuteFormat("DROP TABLE $0", table.table_name()));
+  ASSERT_OK(WaitFor(
+      [&read_stalled] { return read_stalled.load(); }, MonoDelta::FromSeconds(30),
+      "Timed out waiting for the cleanup task to reach its cdc_state read"));
+
+  // CreateNamespace takes CatalogManager::mutex_ exclusively, so it waits for any holder.
+  ASSERT_OK(test_client()->CreateNamespace(
+      "unrelated_namespace", YQLDatabase::YQL_DATABASE_PGSQL, "" /* creator_role_name */,
+      "" /* namespace_id */, "" /* source_namespace_id */, std::nullopt /* next_pg_oid */,
+      nullptr /* txn */, false /* colocated */,
+      CoarseMonoClock::Now() + MonoDelta::FromSeconds(10) * kTimeMultiplier /* deadline */));
+}
+
+TEST_F(
+    CDCSDKConsumptionConsistentChangesTest,
+    TestHiddenTabletDeletionDoesNotHoldCatalogMutexOnStalledCdcStateRead) {
+  TestHiddenObjectDeletionDoesNotHoldCatalogMutexOnStalledCdcStateRead(/* colocated = */ false);
+}
+
+TEST_F(
+    CDCSDKConsumptionConsistentChangesTest,
+    TestHiddenColocatedTableDeletionDoesNotHoldCatalogMutexOnStalledCdcStateRead) {
+  TestHiddenObjectDeletionDoesNotHoldCatalogMutexOnStalledCdcStateRead(/* colocated = */ true);
+}
+
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestHiddenTableDeletesOnceExpired) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
@@ -5805,6 +5874,107 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUpdatePublicationRefreshTable
   ASSERT_EQ(fresh_inserts_streamed, kNumFreshRows);
 }
 
+// The virtual WAL must detect DROP TABLE from the pg_class DELETE record and stop polling the
+// dropped table, so GetChanges does not fail once the master deletes its hidden tablet.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALStopsPollingDroppedTable) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 1;
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto dropped_table =
+      ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "dropped_table"));
+  auto live_table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "live_table"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {dropped_table.table_id(), live_table.table_id()}, kVWALSessionId1,
+      nullptr /* vslot_hash_range */, true /* include_oid_to_relfilenode */));
+
+  ASSERT_OK(WriteRowsHelper(1, 2, &test_cluster_, true, 2, dropped_table.table_name().c_str()));
+  ASSERT_OK(conn.ExecuteFormat("DROP TABLE $0", dropped_table.table_name()));
+  ASSERT_OK(WriteRowsHelper(1, 2, &test_cluster_, true, 2, live_table.table_name().c_str()));
+
+  // Streams past the drop, applying the publication refresh it triggers the way the walsender does.
+  ASSERT_OK(PollTillRestartTimeExceedsTableHideTime(stream_id, dropped_table, live_table));
+
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> dropped_tablets;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return test_client()
+            ->GetTabletsFromTableId(dropped_table.table_id(), 0, &dropped_tablets)
+            .IsNotFound();
+      },
+      MonoDelta::FromSeconds(60), "Timed out waiting for the hidden tablet to be deleted"));
+
+  ASSERT_OK(WriteRowsHelper(2, 3, &test_cluster_, true, 2, live_table.table_name().c_str()));
+  auto change_resp = ASSERT_RESULT(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {live_table.table_id()}, 1 /* expected_dml_records */,
+      false /* init_virtual_wal */));
+  ASSERT_EQ(change_resp.records.size(), 3);  // BEGIN, INSERT, COMMIT
+  ASSERT_EQ(change_resp.record_count[1], 1);  // INSERT
+}
+
+// A transaction that writes a table and then drops it must still have its COMMIT shipped after
+// the drop triggers a publication refresh that removes the table's tablet queue. Why it is:
+// - transactional_ddl off: at equal commit time, sys-catalog records sort after every COMMIT, so
+//   the table's COMMIT is shipped before the drop is detected.
+// - transactional_ddl on: the drop is detected first and removing the table discards the COMMIT
+//   in its queue, but the DROP's write to the sys-catalog tablet has its own COMMIT for the same
+//   transaction, which is shipped instead.
+void CDCSDKConsumptionConsistentChangesTest::TestDmlAndDropTableInTxnBlock(
+    bool transactional_ddl) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) =
+      transactional_ddl;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  auto dropped_table =
+      ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "dropped_table"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {dropped_table.table_id()}, kVWALSessionId1, nullptr /* vslot_hash_range */,
+      true /* include_oid_to_relfilenode */));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", dropped_table.table_name()));
+  ASSERT_OK(conn.ExecuteFormat("DROP TABLE $0", dropped_table.table_name()));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  // The drop leaves the publication empty, so apply its refresh with no tables, as the walsender
+  // does. That removes dropped_table's tablet queue.
+  bool refreshed = false;
+  int count[8] = {0};  // DDL, INSERT, UPDATE, DELETE, READ, TRUNCATE, BEGIN, COMMIT
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+        for (const auto& record : resp.cdc_sdk_proto_records()) {
+          UpdateRecordCount(record, count);
+        }
+        if (resp.needs_publication_table_list_refresh()) {
+          refreshed = true;
+          RETURN_NOT_OK(UpdatePublicationTableList(stream_id, {} /* table_ids */));
+        }
+        return count[7] > 0;
+      },
+      MonoDelta::FromSeconds(60), "Timed out waiting for the transaction's COMMIT"));
+  ASSERT_TRUE(refreshed);
+  ASSERT_EQ(count[1], 1);  // INSERT
+  ASSERT_EQ(count[6], 1);  // BEGIN
+  ASSERT_EQ(count[7], 1);  // COMMIT
+}
+
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestDmlAndDropTableInTxnBlock) {
+  TestDmlAndDropTableInTxnBlock(/* transactional_ddl = */ false);
+}
+
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestDmlAndDropTableInTxnBlockWithTransactionalDdl) {
+  TestDmlAndDropTableInTxnBlock(/* transactional_ddl = */ true);
+}
+
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestUnackRecordsPolledFromHiddenTableOnVWALRestart) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_table_rewrite_for_cdcsdk_table) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
@@ -6002,7 +6172,7 @@ TEST_F(
   // With transactional DDL support, the TRUNCATE's catalog transaction also ships, as an empty
   // transaction.
   ASSERT_EQ(
-      resp.records.size(), FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 62 : 60);
+      resp.records.size(), FLAGS_ysql_yb_enable_replication_slot_transactional_ddl ? 62 : 60);
 
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
@@ -6024,6 +6194,38 @@ TEST_F(
           "Timed out waiting for hidden table $0 to be removed from stream metadata",
           old_table.table_name()),
       std::nullopt /* expected_unqualified_table_ids*/, true /* include_catalog_tables */);
+}
+
+// With transactional DDL, a DDL comes as its own transaction of DDL records once the sys catalog
+// tablet is polled, after a varying number of empty responses, and the pub refresh signal comes
+// with its first records. Consumes responses up to the DDL's COMMIT and returns whether any of
+// them had the signal.
+Result<bool> CDCSDKConsumptionConsistentChangesTest::ConsumeDDLTxn(
+    const xrepl::StreamId& stream_id) {
+  bool seen_ddl = false;
+  bool seen_pub_refresh = false;
+  const auto deadline = CoarseMonoClock::Now() + MonoDelta::FromSeconds(30);
+  while (CoarseMonoClock::Now() < deadline) {
+    auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+    if (resp.has_needs_publication_table_list_refresh() || resp.has_publication_refresh_time()) {
+      SCHECK(
+          resp.needs_publication_table_list_refresh() && resp.publication_refresh_time() > 0,
+          IllegalState, Format("Bad publication refresh signal: $0", resp.ShortDebugString()));
+      seen_pub_refresh = true;
+    }
+    for (const auto& record : resp.cdc_sdk_proto_records()) {
+      const auto op = record.row_message().op();
+      if (op == RowMessage_Op_DDL) {
+        seen_ddl = true;
+      } else if (op == RowMessage_Op_COMMIT) {
+        SCHECK(
+            seen_ddl, IllegalState,
+            Format("COMMIT without a DDL record: $0", resp.ShortDebugString()));
+        return seen_pub_refresh;
+      }
+    }
+  }
+  return STATUS(TimedOut, "Timed out waiting for the DDL transaction");
 }
 
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestOnlyReWriteCausingDDLsTriggerPubRefresh) {
@@ -6053,19 +6255,23 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestOnlyReWriteCausingDDLsTrigger
   // Any DDL which causes table rewrite should send the pub refresh signal to the walsender.
   ASSERT_OK(conn.Execute("ALTER TABLE test_table ADD COLUMN serial_col SERIAL"));
 
-  // Consume the DDL record.
-  auto change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
-  ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 1);
-  ASSERT_EQ(change_resp.cdc_sdk_proto_records()[0].row_message().op(), RowMessage_Op_DDL);
+  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
+    ASSERT_TRUE(ASSERT_RESULT(ConsumeDDLTxn(stream_id)));
+  } else {
+    // Consume the DDL record.
+    auto change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+    ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 1);
+    ASSERT_EQ(change_resp.cdc_sdk_proto_records()[0].row_message().op(), RowMessage_Op_DDL);
 
-  // Next GetConsistentChanges will signal for pub refresh.
-  change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
-  ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 0);
-  ASSERT_TRUE(
-      change_resp.has_needs_publication_table_list_refresh() &&
-      change_resp.needs_publication_table_list_refresh() &&
-      change_resp.has_publication_refresh_time());
-  ASSERT_GT(change_resp.publication_refresh_time(), 0);
+    // Next GetConsistentChanges will signal for pub refresh.
+    change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+    ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 0);
+    ASSERT_TRUE(
+        change_resp.has_needs_publication_table_list_refresh() &&
+        change_resp.needs_publication_table_list_refresh() &&
+        change_resp.has_publication_refresh_time());
+    ASSERT_GT(change_resp.publication_refresh_time(), 0);
+  }
 
   auto new_table = ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, kTableName));
   ASSERT_OK(UpdatePublicationTableList(
@@ -6075,17 +6281,21 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestOnlyReWriteCausingDDLsTrigger
   // walsender.
   ASSERT_OK(conn.Execute("ALTER TABLE test_table ADD COLUMN text_col text"));
 
-  // No pub refresh, since no table rewrite. This empty response is due to sys catalog tablet queue
-  // becoming empty.
-  change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
-  ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 0);
-  ASSERT_FALSE(
-      change_resp.has_needs_publication_table_list_refresh() ||
-      change_resp.has_publication_refresh_time());
+  if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
+    ASSERT_FALSE(ASSERT_RESULT(ConsumeDDLTxn(stream_id)));
+  } else {
+    // No pub refresh, since no table rewrite. This empty response is due to sys catalog tablet
+    // queue becoming empty.
+    auto change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+    ASSERT_EQ(change_resp.cdc_sdk_proto_records_size(), 0);
+    ASSERT_FALSE(
+        change_resp.has_needs_publication_table_list_refresh() ||
+        change_resp.has_publication_refresh_time());
 
-  // Consume the DDL record.
-  change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
-  ASSERT_EQ(change_resp.cdc_sdk_proto_records()[0].row_message().op(), RowMessage_Op_DDL);
+    // Consume the DDL record.
+    change_resp = ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+    ASSERT_EQ(change_resp.cdc_sdk_proto_records()[0].row_message().op(), RowMessage_Op_DDL);
+  }
 }
 
 TEST_F(
@@ -6339,6 +6549,112 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestTableRewriteDisallowedOnColoc
     ASSERT_NOK(res);
     ASSERT_STR_CONTAINS(res.ToString(), errstr);
   }
+}
+
+// Verifies that a table dropped before the CDC bg thread registers it is marked HIDDEN (not
+// DELETED), which prevents VWAL from hanging on the dropped table's catalog metadata. With
+// restart_master, the master restarts while the table is still waiting; its in-memory unprocessed
+// map is then rebuilt only by the reseed done when the master loads its streams.
+void CDCSDKConsumptionConsistentChangesTest::TestCreatedTableDroppedBeforeCDCBgTaskProcessing(
+    bool restart_master) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_parent_tablet_deletion_task_retry_secs) = 1;
+
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* populate_safepoint_record */));
+
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = true;
+
+  std::atomic<int> retained_hits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DoProcessCDCSDKTabletDeletion::RetainedForUnprocessedStreams",
+      [&retained_hits](void*) { ++retained_hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto sync_point_cleanup = ScopeExit([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  auto table_before_truncate =
+      ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  auto old_table_id = table_before_truncate.table_id();
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("TRUNCATE TABLE $0", kTableName));
+
+  auto table_after_truncate =
+      ASSERT_RESULT(GetTable(&test_cluster_, test_namespace_name, kTableName));
+  auto new_table_id = table_after_truncate.table_id();
+
+  ASSERT_NE(old_table_id, new_table_id);
+
+  // The old table must be HIDDEN (not permanently DELETED) right after drop.
+  {
+    auto& cm = test_cluster_.mini_cluster_->mini_master()->catalog_manager_impl();
+    auto table_info = ASSERT_RESULT(cm.FindTableById(old_table_id));
+    ASSERT_TRUE(table_info->IsHiddenButNotDeleting()) << old_table_id << " not HIDDEN after drop";
+  }
+  auto assert_old_table_not_in_stream = [&]() {
+    auto resp = ASSERT_RESULT(GetDBStreamInfo(stream_id));
+    for (const auto& table_info : resp.table_info()) {
+      ASSERT_NE(table_info.table_id(), old_table_id) << "Old table already in stream metadata";
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(assert_old_table_not_in_stream());
+
+  if (restart_master) {
+    ASSERT_OK(test_cluster_.mini_cluster_->mini_master()->Restart());
+    ASSERT_OK(test_cluster_.mini_cluster_->WaitForAllTabletServers());
+    retained_hits = 0;
+  }
+
+  // The deletion task must not delete the hidden table (table_before_truncate) yet, because it has
+  // not been added to the stream.
+  ASSERT_OK(WaitFor(
+      [&retained_hits]() -> bool { return retained_hits.load() >= 1; },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier),
+      "Deletion task never retained the tablet of the waiting table"));
+  ASSERT_NO_FATAL_FAILURE(assert_old_table_not_in_stream());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
+
+  ASSERT_NO_FATAL_FAILURE(VerifyTablesInStreamMetadata(
+      stream_id, {old_table_id, new_table_id},
+      "Timed out waiting for old and new tables to be added to stream metadata",
+      std::nullopt /* expected_unqualified_table_ids */, true /* include_catalog_tables */));
+
+  ASSERT_OK(InitVirtualWAL(
+      stream_id, {old_table_id}, kVWALSessionId1, nullptr /* slot_hash_range */,
+      true /* include_oid_to_relfilenode */));
+
+  ASSERT_OK(WriteRows(1 /* start */, 2 /* end */, &test_cluster_));
+
+  // Polls the old table until the TRUNCATE's publication refresh arrives, then switches to the new
+  // table and acks until the restart time passes the old table's hide time.
+  ASSERT_OK(PollTillRestartTimeExceedsTableHideTime(
+      stream_id, table_before_truncate, table_after_truncate));
+
+  // Nothing holds the old table back any more, so the deletion task drops it.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+        return test_client()->GetTabletsFromTableId(old_table_id, 0, &tablets).IsNotFound();
+      },
+      MonoDelta::FromSeconds(60), "Timed out waiting for the old table to be deleted"));
+}
+
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestCreatedTableDroppedBeforeCDCBgTaskProcessing) {
+  ASSERT_NO_FATAL_FAILURE(
+      TestCreatedTableDroppedBeforeCDCBgTaskProcessing(false /* restart_master */));
+}
+
+TEST_F(
+    CDCSDKConsumptionConsistentChangesTest,
+    TestCreatedTableDroppedBeforeCDCBgTaskProcessingWithMasterRestart) {
+  ASSERT_NO_FATAL_FAILURE(
+      TestCreatedTableDroppedBeforeCDCBgTaskProcessing(true /* restart_master */));
 }
 
 // TODO(#31908): Re-enable the test once support for colocated rewrite + CDC is added.
@@ -7312,7 +7628,6 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestNoLossWithInvalidConsistentSt
 }
 
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALDetectAddDropColumnFromPgCatalog) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_vwal_getchanges_resp_max_size_bytes) = 10_KB;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
@@ -7429,11 +7744,12 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALDetectAddDropColumnFromPg
   CheckRecordCount(resp, kExpectedDmlRecords);
 }
 
-// A stream created without TEST_ysql_yb_enable_replication_slot_transactional_ddl lacks the
+// A stream created without ysql_yb_enable_replication_slot_transactional_ddl lacks the
 // catalog tables that transactional DDLs are decoded from. The master keeps serving the sys catalog
 // from the stream metadata it cached until prepare_replication_slots_for_transactional_ddl adds the
 // tables and invalidates it on every master.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPrepareSlotForTransactionalDdl) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
 
@@ -7452,7 +7768,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPrepareSlotForTransactionalDd
       stream_id, {table.table_id()}, 1 /* expected_dml_records */, true /* init_virtual_wal */));
   ASSERT_OK(DestroyVirtualWAL());
 
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ASSERT_NOK_STR_CONTAINS(
       InitVirtualWAL(
           stream_id, {table.table_id()}, kVWALSessionId2, nullptr /* slot_hash_range */,
@@ -7523,6 +7839,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPrepareSlotForTransactionalDd
 // A paused pub-refresh slot is converted to an implicit slot, which then decodes DDL committed
 // while it was paused from the sys catalog. A pub-refresh slot that wasn't paused becomes unusable.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestConvertPausedPubRefreshSlotToImplicit) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
 
@@ -7569,7 +7886,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestConvertPausedPubRefreshSlotTo
   ASSERT_OK(WriteRows(4, 4 + 1, &test_cluster_, {} /* optional_cols_name */, &conn));
   ASSERT_OK(conn.Execute("COMMIT"));
 
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ASSERT_NOK_STR_CONTAINS(
       ExecuteYBAdminCommand("set_replication_slot_catalog_barrier", {kUnpausedSlotName}),
       "transactional DDL replication is enabled");
@@ -7608,9 +7925,98 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestConvertPausedPubRefreshSlotTo
   }));
 }
 
+// On a colocated database the slot also ships the transactions of unpublished tables, which
+// pgoutput skips as empty. The walsender acknowledges them, so the pause completes once the client
+// acknowledges the last published transaction before the barrier.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestPauseColocatedSlotWithUnpublishedWrites) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_update_restart_time_interval_secs) = 0;
+
+  ASSERT_OK(SetUpWithParams(1, 1, true /* colocated */, true));
+  ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kTableName, 1 /* num_tablets */, true /* add_pk */,
+      true /* colocated */));
+  constexpr auto kUnpublishedTableName = "unpublished_table";
+  ASSERT_RESULT(CreateTable(
+      &test_cluster_, test_namespace_name, kUnpublishedTableName, 1 /* num_tablets */,
+      true /* add_pk */, true /* colocated */));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  for (const auto& table_name : {kTableName, kUnpublishedTableName}) {
+    ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", table_name));
+  }
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  constexpr auto kSlotName = "paused_slot";
+  ASSERT_RESULT(CreatePubRefreshSlot(kSlotName));
+
+  constexpr auto kPublishedValue = 987654;
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 ($1, $2) VALUES (1, $3)", kTableName, kKeyColumnName, kValueColumnName,
+      kPublishedValue));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 ($1, $2) VALUES (1, 1)", kUnpublishedTableName, kKeyColumnName,
+      kValueColumnName));
+  ASSERT_OK(ExecuteYBAdminCommand("set_replication_slot_catalog_barrier", {kSlotName}));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  TestThreadHolder consumer;
+  consumer.AddThreadFunctor([&] {
+    ASSERT_OK(pgwrapper::StreamSlotAndAcknowledge(
+        conn_str, kSlotName, kPubName, std::to_string(kPublishedValue),
+        MonoDelta::FromSeconds(60) * kTimeMultiplier, nullptr /* inserted_rows */));
+  });
+  auto pause_status = WaitFor(
+      [&] { return ExecuteYBAdminCommand("pause_replication_slot", {kSlotName, "1"}).ok(); },
+      MonoDelta::FromSeconds(30) * kTimeMultiplier, "Waiting for the slot to pause");
+  consumer.JoinAll();
+  ASSERT_OK(pause_status);
+}
+
+// With transactional DDL, the slot ships a catalog transaction that touches no published table as
+// a BEGIN and COMMIT with no changes. The client never receives it, so the walsender acknowledges
+// it.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestAckTransactionWithNoChangesToDecode) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+
+  ASSERT_OK(SetUpWithParams(1, 1, false /* colocated */, true));
+  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, 1));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 REPLICA IDENTITY DEFAULT", kTableName));
+  constexpr auto kPubName = "pub";
+  ASSERT_OK(conn.ExecuteFormat("CREATE PUBLICATION $0 FOR TABLE $1", kPubName, kTableName));
+  constexpr auto kSlotName = "test_slot";
+  ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(kSlotName));
+
+  constexpr auto kPublishedValue = 987654;
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0 ($1, $2) VALUES (1, $3)", kTableName, kKeyColumnName, kValueColumnName,
+      kPublishedValue));
+  ASSERT_OK(conn.Execute("CREATE TABLE unpublished_table (key int PRIMARY KEY)"));
+
+  const auto conn_str = Format(
+      "host=$0 port=$1 dbname=$2 user=postgres", test_cluster_.pg_host_port_.host(),
+      test_cluster_.pg_host_port_.port(), test_namespace_name);
+  uint64_t acknowledged_lsn = 0;
+  ASSERT_OK(pgwrapper::StreamSlotAndAcknowledge(
+      conn_str, kSlotName, kPubName, std::to_string(kPublishedValue),
+      MonoDelta::FromSeconds(60) * kTimeMultiplier, nullptr /* inserted_rows */,
+      &acknowledged_lsn));
+  const auto confirmed_flush_lsn = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT (confirmed_flush_lsn - '0/0')::bigint FROM pg_replication_slots "
+      "WHERE slot_name = '$0'", kSlotName)));
+  ASSERT_GT(static_cast<uint64_t>(confirmed_flush_lsn), acknowledged_lsn);
+}
+
 // Releasing a paused slot lets it stream as a pub-refresh slot again. A paused slot whose catalog
 // barrier expired becomes unusable instead of being converted.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestReleaseAndExpirePausedPubRefreshSlot) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
 
@@ -7647,7 +8053,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestReleaseAndExpirePausedPubRefr
 
   ASSERT_OK(SetBarrierAndPause(kSlotName, stream_id, table.table_id(), &conn, 3));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_intent_retention_ms) = 1;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ASSERT_STR_CONTAINS(
       ASSERT_RESULT(PrepareReplicationSlotsForTransactionalDDL(
           test_cluster()->GetMasterAddresses(), kSlotName)),
@@ -7665,6 +8071,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestReleaseAndExpirePausedPubRefr
 // A converted slot whose consumer resumes after cdc_intent_retention_ms fails VWAL init, on the
 // user tablets idle since the pause and on the sys catalog tablet idle since prepare.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestConvertedSlotExpiresIfConsumerResumesLate) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_cleanup_of_expired_table_entries) = false;
@@ -7683,7 +8090,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestConvertedSlotExpiresIfConsume
   // the stream has no catalog tables yet.
   ASSERT_OK(ExecuteYBAdminCommand(
       "validate_and_sync_cdc_state_table_entries_on_change_data_stream", {stream_id.ToString()}));
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ASSERT_STR_CONTAINS(
       ASSERT_RESULT(PrepareReplicationSlotsForTransactionalDDL(
           test_cluster()->GetMasterAddresses(), kSlotName)),
@@ -7715,6 +8122,7 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestConvertedSlotExpiresIfConsume
 // the slot was created with. The raised cdc_intent_retention_ms is what keeps the barriers alive.
 void CDCSDKConsumptionConsistentChangesTest::TestStoppedSlotRetainsWalIntentsAndHistory(
     bool pub_refresh) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = false;
   ToggleDDLMode(/* use_legacy = */ false);
   const auto initial_retention = MonoDelta::FromSeconds(10) * kTimeMultiplier;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_intent_retention_ms) = initial_retention.ToMilliseconds();
@@ -7794,7 +8202,7 @@ void CDCSDKConsumptionConsistentChangesTest::TestStoppedSlotRetainsWalIntentsAnd
   SleepFor(initial_retention + 2s * kTimeMultiplier);
   ASSERT_OK(collect_garbage());
 
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ASSERT_STR_CONTAINS(
       ASSERT_RESULT(PrepareReplicationSlotsForTransactionalDDL(
           test_cluster()->GetMasterAddresses(), kSlotName)),
@@ -7853,7 +8261,6 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestStoppedImplicitSlotRetention)
 // subtransaction rolled back to a savepoint are still in the intents DB, so the response carries
 // the aborted subtransactions of such a transaction for the walsender to skip them (#36047).
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALShipsAbortedSubtxnsOfTransactionalDdl) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_vwal_getchanges_resp_max_size_bytes) = 10_KB;
@@ -7932,7 +8339,6 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALShipsAbortedSubtxnsOfTran
 TEST_F(
     CDCSDKConsumptionConsistentChangesTest,
     TestVWALDetectColumnRenameAndTypeChangeFromPgCatalog) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_vwal_getchanges_resp_max_size_bytes) = 10_KB;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
@@ -7992,7 +8398,6 @@ TEST_F(
 TEST_F(
     CDCSDKConsumptionConsistentChangesTest,
     TestVWALDetectTableRenameAndSchemaChangeFromPgCatalog) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_vwal_getchanges_resp_max_size_bytes) = 10_KB;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
@@ -8021,6 +8426,10 @@ TEST_F(
   std::vector<uint64_t> ddl_record_times;
   for (const auto& record : resp.records) {
     const auto& row_message = record.row_message();
+    // CREATE SCHEMA gives a DDL record without a table.
+    if (row_message.op() == RowMessage_Op_DDL && row_message.table_id().empty()) {
+      continue;
+    }
     if (row_message.op() == RowMessage_Op_INSERT) {
       ASSERT_EQ(row_message.table_id(), table.table_id());
       ASSERT_TRUE(row_message.has_record_time());
@@ -8051,7 +8460,6 @@ TEST_F(
 // Verifies that an ALTER PUBLICATION ADD TABLE mid-txn ends the GetConsistentChanges response at
 // the publication refresh signal, without shipping DMLs that follow the alter in the same txn.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALPubRefreshCutsResponseOnAlterPublication) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
       true;
@@ -8157,7 +8565,6 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestVWALPubRefreshCutsResponseOnA
 // publication refresh signal, without shipping DMLs that follow the create in the same txn.
 TEST_F(
     CDCSDKConsumptionConsistentChangesTest, TestVWALPubRefreshCutsResponseOnCreateTableAllTables) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) = true;
   ToggleDDLMode(/* use_legacy = */ false);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) =
       true;

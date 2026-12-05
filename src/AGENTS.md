@@ -1,7 +1,8 @@
 ## Making changes and pushing to upstream
 Never operate on master branch directly. Always create a new local branch and work on that.
 Pushing the branch to yugabyte/yugabyte-db repository is not allowed. If you are on a personal fork, you can push to that.
-arc and phorge are used to review, run lab tests, and merge changes. This should ONLY be done by the human.
+Changes are reviewed, tested, and merged as GitHub PRs: publish with the `create-pr` skill and backport with `/backport-commit`. Merging is done by the human.
+Phorge (`arc diff` / `arc land`) is being retired: it stops accepting new diffs on 2026-11-23 and stops landing them on 2026-12-21. Use it only when the user explicitly asks for a Phorge diff. `arc land` is always done by the human.
 
 Avoid using non-ASCII characters in files and commit messages.
 There may be some exceptions where appropriate such as `collate.icu.utf8.sql` and `jsonpath_encoding.out`.
@@ -37,7 +38,7 @@ When the source material is a customer report:
 
 ### Scrub checklist before any public publish
 
-Before running `create-pr.sh`, `arc diff --create`, `gh pr comment`, `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
+Before running `create-pr.sh`, `arc diff`, `gh pr comment`, `gh issue create`, or any push of a branch that has an open PR, scan the new content (diffs, message files, comments) for:
 
 - [ ] No customer company names, account IDs, universe/cluster names or UUIDs, support case numbers, environment names, region/zone names.
 - [ ] No real email addresses, names, phone numbers, postal addresses, or IPs (public or private).
@@ -67,6 +68,13 @@ For every tier:
 - **The merged commit message stays as plain as the PR.** Fuller wording goes into the release notes and the disclosure page after fixed builds ship.
 - **Open release-branch PRs together with the master PR** so they can merge the same day. A fix that sits on master alone shows what the released branches lack.
 - **Review discussion that needs the sensitive context goes in the ticket**, with a pointer from the PR.
+
+A `public-cve` or `embargoed` fix goes to every maintained release; a dependency version bump made for a CVE counts the same as a code change. Propose these targets even when the user names fewer, and say which ones they left out:
+
+- Every series whose `endOfMaintenance` in `docs/data/currentVersions.json` is at least a month away, not only the one whose scan or report prompted the fix. For a series closer to that date or past it, ask.
+- Each point-release branch (`2025.2.10`) of such a series cut for a release that has not shipped yet: the fix on the series branch alone misses that release. One cut within the last two weeks is a target by default; for an older one, ask. `/backport-commit` shows how to find them.
+
+Leave out a branch that does not carry the affected code or dependency version, and record that in the ticket.
 
 `create-pr.sh -s <tier>` checks the title, body, commit messages and branch name against the tier before it pushes. The `/sensitive-change` skill walks through the whole flow.
 
@@ -142,14 +150,14 @@ for the block below it, not narration of the change you just made. Don't restate
 retelling of the diff. Padding costs reviewers real time and rots as the code moves. Full
 rule and reasoning:
 [`AGENTS.md` § Prose discipline](../AGENTS.md#prose-discipline--write-for-the-reader-not-for-volume);
-the `create-pr` and `create-diff` skills re-check it before publishing.
+the `create-pr` skill re-checks it before publishing.
 
 ## Commit messages
 
 - Use backticks for method, class, and other code references.
 - Prefer `DocDB` over `docdb` as a component prefix.
 - When referencing other commits (for instance as the cause of a regression), use the form
-  `<COMMIT_HASH>/<DIFF_ID>`.
+  `<COMMIT_HASH>/#<PR>`, or `<COMMIT_HASH>/D<id>` for a commit that landed via Phorge.
 - The body carries the **why** — the constraint, the failure it fixes, the decision a
   reader would otherwise have to reverse-engineer. Not a file-by-file retelling of the
   diff (`git show` does that better). A commit whose reasoning is obvious from the subject

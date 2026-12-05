@@ -1384,6 +1384,9 @@ TEST_F(CDCServiceTestMultipleServersOneTablet, TestMetricsUponRegainingLeadershi
   }
 
   // Write more data, but don't call GetChanges so that we can test lag when switching leaders.
+  // cdc_state keeps last_replication_time in milliseconds, so the lag computed from it shows only
+  // for a write in a later millisecond.
+  SleepFor(1ms);
   ASSERT_NO_FATALS(
       WriteTestRow(1, kRowCount + 1, "key0", tablet_id, tservers[0]->server()->proxy()));
   // [TIMESTAMP 1] - GetLastReplicatedTime of this tablet.
@@ -1415,6 +1418,7 @@ TEST_F(CDCServiceTestMultipleServersOneTablet, TestMetricsUponRegainingLeadershi
   // - But the last_x_physicaltime metrics were set to [TIMESTAMP 1] (< [TIMESTAMP 2]).
 
   // Write data, so that we have lag again before swapping leaders.
+  SleepFor(1ms);
   ASSERT_NO_FATALS(
       WriteTestRow(2, kRowCount + 2, "key0", tablet_id, tservers[1]->server()->proxy()));
   // [TIMESTAMP 3] - new GetLastReplicatedTime of this tablet.

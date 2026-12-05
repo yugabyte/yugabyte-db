@@ -215,6 +215,405 @@
         checkOnlyPermission: true
     x-yba-api-since: 2026.2.0.0
     x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: createBackupSchedule
+    summary: Create a backup schedule
+    description: |
+      Creates a backup schedule and returns the task that sets it up (resource_uuid is the new
+      schedule's UUID). The request checks the spec, that the universe and the storage
+      configuration exist, that the configuration is ACTIVE and that the name is free among the
+      universe's schedules. As in v1, the task creates the schedule, in state CREATING, once it
+      holds the universe lock; until then, get answers 404 for resource_uuid, so follow the task.
+      The task checks the name again, then that the configuration's storage can be used, from YBA
+      unless yb.backup.skip_config_based_preflight_validation is set for the universe, and from
+      the universe for YB-Controller backups. It upgrades YB-Controller on the universe when it is
+      older than YBA's, and for point_in_time_restore sets the history retention the backups need.
+      It then makes the schedule ACTIVE. If the task fails, no schedule is left, so the name is
+      free for a retry; the failed task's error says why. If YBA restarts while the create task
+      runs, the schedule is left in ERROR; delete it (DELETE
+      /customers/{cUUID}/backup-schedules/{bsUUID}) before creating one with the same name. A
+      point-in-time-restore schedule whose task fails after changing the universe's history
+      retention is left in ERROR; deleting it restores the retention. Only YSQL and YCQL
+      schedules can be created; each keyspaces entry needs its keyspace. Retry with the same
+      Idempotency-Key to get the task of a request whose response was lost.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupScheduleCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as an interval shorter than an hour, an invalid cron expression, an incremental interval not shorter than the full backups'' interval, a REDIS backup_type or a keyspaces entry without its keyspace'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no backup permission on the universe'
+      '404':
+        description: 'The customer has no universe with universe_uuid, or no storage configuration with storage_config_uuid'
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_NAME_CONFLICT when the universe already has a schedule with this name, with error.backup_schedule_uuid and error.backup_schedule_state naming it when it is a backup schedule (names are unique across all schedule types of the universe), and STORAGE_CONFIG_NOT_ACTIVE when the storage configuration is being validated or deleted'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: CreateBackupSchedule
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: backup_restore
+        resourceLocation:
+          path: universe_uuid
+          sourceType: request_body
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules/page':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pageListBackupSchedules
+    summary: List backup schedules (paged)
+    description: |
+      Returns the customer's backup schedules, in every state, of all its universes. Rows are
+      ordered by name (case-insensitive), then UUID.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupSchedulePagedReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/BackupSchedulePagedResp.yaml"
+      '400':
+        description: 'Invalid input, such as a limit outside 1-500'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules/{bsUUID}':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bsUUID
+      in: path
+      description: Backup schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  get:
+    operationId: getBackupSchedule
+    summary: Get a backup schedule
+    description: |
+      Returns a backup schedule: what it backs up, where, how often and for how long, with its
+      state and when its next backups are due.
+    tags:
+      - Backup Schedule
+    responses:
+      '200':
+        $ref: "../components/responses/BackupScheduleResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no read permission on the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: read
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: editBackupSchedule
+    summary: Edit a backup schedule
+    description: |
+      Edits a backup schedule and returns the task that applies the edit (resource_uuid is the
+      schedule's UUID). The spec replaces the stored one, but only the frequency (an interval or a
+      cron expression), the incremental interval and the retention can change; every other field
+      must equal the schedule's, as getBackupSchedule returns it, where an omitted option counts as
+      false and an omitted min_backups_to_retain as 3. Incremental backups can't be turned on or
+      off, and a retention can't be removed. A changed retention also changes the expiry of the
+      schedule's completed backups. Only schedules of the CreateBackup task can be edited, not
+      those of the older BackupUniverse and MultiTableBackup tasks. Only an ACTIVE or PAUSED
+      schedule can be edited; one in ERROR can only be deleted. A schedule the YBA Kubernetes
+      operator manages is edited through its custom resource, not here. The schedule keeps its state; it
+      is EDITING while the task runs. For point_in_time_restore the task also sets the history
+      retention the new frequency needs. If the task fails before the schedule moves to EDITING,
+      the schedule keeps its state; if it fails after, it is left in ERROR. Retry with the same
+      Idempotency-Key to get the task of a request whose response was lost.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupScheduleEditReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as a change to a field other than the frequency, incremental interval and retention, turning incremental backups on or off, removing the retention, an interval shorter than an hour, an invalid cron expression, or a schedule of an older backup task'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the universe or the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING, an edit or delete task of it is queued or running, or a task holds it (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR or an older YBA left it in an internal paused state (shown as PAUSED; retrying doesn''t help), BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; edit its custom resource), and UNIVERSE_LOCKED when the schedule has point_in_time_restore and a task holds its universe (error.universe_uuid).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: EditBackupSchedule
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: update
+        resourceLocation:
+          path: universe_uuid
+          sourceType: request_body
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteBackupSchedule
+    summary: Delete a backup schedule
+    description: |
+      Deletes a backup schedule and returns the task that does it (resource_uuid is the schedule's
+      UUID). The backups the schedule took are kept; they expire by their own retention. An
+      ACTIVE, PAUSED or ERROR schedule can be deleted, except one an older YBA left in an internal
+      paused state (shown as PAUSED). The schedule is DELETING while the task
+      runs and gone (404) once it succeeds; for point_in_time_restore the task first lowers the
+      universe's history retention to what its other schedules need. If the task fails before it
+      changes the schedule (for example, another task holds the universe), the schedule is left as
+      it was; if it fails later, the schedule is left in ERROR. Either can be deleted again.
+      Deleting a schedule that a delete task is already deleting, or is queued to delete, returns
+      that task. A schedule the YBA Kubernetes operator manages is deleted through its custom
+      resource, not here. A schedule whose universe no longer exists, which only an older YBA can
+      leave, can't be deleted here (404). Retry with the same Idempotency-Key to get the task of a
+      request whose response was lost.
+    tags:
+      - Backup Schedule
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the schedule''s universe or no delete permission on the customer'
+      '404':
+        description: 'The customer has no backup schedule with this UUID, or the schedule''s universe no longer exists'
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING or EDITING, DELETING with no delete task to return, an edit task of it is queued or running, or a task holds it (error.backup_schedule_state), BACKUP_SCHEDULE_BACKUP_RUNNING while a backup the schedule started runs (error.task_uuid), BACKUP_SCHEDULE_NOT_EDITABLE when an older YBA left it in an internal paused state (shown as PAUSED; retrying doesn''t help), BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; delete its custom resource), and UNIVERSE_LOCKED when the schedule has point_in_time_restore and a task holds its universe (error.universe_uuid).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: DeleteBackupSchedule
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: universe
+          action: update
+        resourceLocation:
+          path: owner_uuid
+          sourceType: db
+          dbClass: com.yugabyte.yw.models.Schedule.class
+          identifier: backup-schedules
+          columnName: schedule_uuid
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/backup-schedules/{bsUUID}/pause':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bsUUID
+      in: path
+      description: Backup schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: pauseBackupSchedule
+    summary: Pause a backup schedule
+    description: |
+      Pauses an ACTIVE backup schedule: it takes no backups until it is resumed. A backup that is
+      already running finishes. Pausing a PAUSED schedule changes nothing. Returns the schedule.
+      A schedule the YBA Kubernetes operator manages is paused through its custom resource, not
+      here.
+    tags:
+      - Backup Schedule
+    responses:
+      '200':
+        $ref: "../components/responses/BackupScheduleResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING, a delete task of it is queued or running, or a task holds it (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR, and BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; change its custom resource).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: bsUUID.toString()
+      auditActionType: StopPeriodicBackup
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+    x-yba-no-request-body: true
+'/customers/{cUUID}/backup-schedules/{bsUUID}/resume':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+    - name: bsUUID
+      in: path
+      description: Backup schedule UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: resumeBackupSchedule
+    summary: Resume a backup schedule
+    description: |
+      Resumes a PAUSED backup schedule. With run_backup_now, a full or incremental backup that came
+      due while the schedule was paused runs at the next scheduler run; otherwise the schedule waits
+      for its next due time. run_backup_now applies only to schedules of the CreateBackup task;
+      older BackupUniverse and MultiTableBackup schedules just resume. Resuming an ACTIVE schedule changes nothing, and run_backup_now is then
+      ignored. Returns the schedule. A schedule the YBA Kubernetes operator manages is resumed
+      through its custom resource, not here.
+    tags:
+      - Backup Schedule
+    requestBody:
+      $ref: "../components/requestBodies/BackupScheduleResumeReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/BackupScheduleResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the customer'
+      '404':
+        description: The customer has no backup schedule with this UUID
+      '409':
+        description: 'error.code is BACKUP_SCHEDULE_BUSY when the schedule is CREATING, EDITING or DELETING, or a delete task of it is queued or running (error.backup_schedule_state), BACKUP_SCHEDULE_NOT_EDITABLE when it is in ERROR or an older YBA left it in an internal paused state (shown as PAUSED; retrying doesn''t help), and BACKUP_SCHEDULE_OPERATOR_CONTROLLED when the YBA Kubernetes operator manages it (error.backup_schedule_uuid; change its custom resource).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: Schedule
+      auditTargetId: bsUUID.toString()
+      auditActionType: StartPeriodicBackup
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
 /ybc/gflags-metadata:
   get:
     operationId: listYbcGflagsMetadata
@@ -1898,7 +2297,11 @@
   get:
     operationId: getStorageConfig
     summary: Get a storage configuration
-    description: 'Returns a storage configuration, without its secrets, with what uses it (info.usage).'
+    description: |
+      Returns a storage configuration, without its secrets, with what uses it (info.usage). Early
+      access: when the runtime flag yb.api.conditional_get.enabled is set, the response carries an
+      ETag, to send in If-None-Match (304 Not Modified while the configuration and what uses it are
+      unchanged) or in the If-Match of editStorageConfig.
     tags:
       - Storage Config
     responses:
@@ -1923,6 +2326,136 @@
           path: customers
           sourceType: endpoint
         checkOnlyPermission: true
+    x-yba-api-conditional-get:
+      provider: api.v2.handlers.StorageConfigRevisionProvider
+      resourcePathSegment: storage-configs
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  put:
+    operationId: editStorageConfig
+    summary: Edit a storage configuration
+    description: |
+      Edits a storage configuration and returns the task that applies the edit (resource_uuid is
+      the configuration's UUID). The spec replaces the stored one, except that a secret left out
+      keeps the stored value, as long as the credential type stays the same; an Azure region's SAS
+      token is kept by region. The storage type and backup location can't change. The request runs
+      only the checks that need no storage, as createStorageConfig does. The configuration stays
+      ACTIVE, and in use with its stored settings, while the task checks the edited one: unless
+      only the name changed, or yb.storage_config.skip_validation is set, the task checks the
+      locations and that YBA can write, read, list and delete a test object at each location with
+      the edited credentials, within yb.storage_config.validation_timeout. When the check passes,
+      the task applies the edit; when it fails, nothing changes and the task fails with the same
+      error codes as the createStorageConfig task. It also fails with STORAGE_CONFIG_CHANGED when
+      the configuration was changed or deleted after the request, and with
+      STORAGE_CONFIG_NAME_CONFLICT when another configuration took the new name meanwhile. The
+      edited configuration waits for the task in memory, as its secrets aren't stored in the task:
+      a task interrupted by a YBA restart fails, and the configuration keeps its stored settings.
+      Early access: when yb.api.conditional_get.enabled is set, If-Match takes the ETag of
+      getStorageConfig, and a configuration changed since then, or whose usage changed, is answered
+      412.
+    tags:
+      - Storage Config
+    parameters:
+      - name: If-Match
+        in: header
+        description: 'ETag of getStorageConfig: edit only if the configuration is unchanged since. Honoured only when the runtime flag yb.api.conditional_get.enabled is set.'
+        schema:
+          type: string
+        required: false
+    requestBody:
+      $ref: "../components/requestBodies/StorageConfigEditReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '400':
+        description: 'Invalid input, such as a missing secret that the stored configuration can''t provide, a changed storage type or backup location, a blank name or a region listed twice. error.code is STORAGE_CONFIG_INVALID, with error.errors listing the failures by field, for a field constraint of the stored configuration.'
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no update permission on the customer'
+      '404':
+        description: The customer has no storage configuration with this UUID
+      '409':
+        description: 'error.code is STORAGE_CONFIG_NAME_CONFLICT when another configuration has the new name (error.storage_config_uuid names it), STORAGE_CONFIG_NOT_ACTIVE when the configuration is still VALIDATING or QUEUED_FOR_DELETION (error.storage_config_state), and STORAGE_CONFIG_EDIT_IN_PROGRESS while the task of an earlier edit runs (error.task_uuid).'
+      '412':
+        description: The configuration changed since the ETag in If-Match. error.code is STORAGE_CONFIG_REVISION_MISMATCH.
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: CustomerConfig
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: Update
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: update
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview
+  delete:
+    operationId: deleteStorageConfig
+    summary: Delete a storage configuration
+    description: |
+      Deletes a storage configuration and returns the task that does it (resource_uuid is the
+      configuration's UUID). The request is refused (409 STORAGE_CONFIG_IN_USE) while a backup
+      stored with the configuration runs or is being stopped, while a backup schedule, a DR configuration or YBA's
+      continuous backup uses it, and, unless delete_backups is set, while completed backups, or
+      backups whose delete failed, are stored with it; the task
+      checks again before it deletes anything, and fails with the same error code if the
+      configuration came into use meanwhile. Without delete_backups, the task removes the
+      configuration, so when it succeeds the configuration is gone (404), unless backups stored
+      with it are still being deleted: then it stays QUEUED_FOR_DELETION until they're done. Its
+      failed and stopped backups stay in YBA's list without a configuration, as with the v1
+      delete. With delete_backups, the task queues the
+      configuration's backups for deletion and the configuration as QUEUED_FOR_DELETION; YBA's
+      backup garbage collector then deletes the backups, from YBA and from the storage, and removes
+      the configuration once none of them is still being deleted, so the task's success means
+      queued, not removed. Deleting a configuration that a delete already queued, or that a delete
+      task is already deleting, returns that delete's task, whatever delete_backups is. A backup
+      that a request accepted just before the delete task ran, and whose task hasn't started
+      writing yet, isn't seen by the checks; that backup then fails, as with the v1 delete.
+    tags:
+      - Storage Config
+    parameters:
+      - name: delete_backups
+        in: query
+        description: 'Also delete the backups stored with the configuration, from YBA and from the storage. Without it, a configuration with completed backups, or backups whose delete failed, can''t be deleted.'
+        schema:
+          type: boolean
+          default: false
+        required: false
+    responses:
+      '200':
+        $ref: "../components/responses/YBATaskResp.yaml"
+      '401':
+        description: 'The request has no valid API or session token, cUUID is not the caller''s customer, or the caller''s role has no delete permission on the customer'
+      '404':
+        description: The customer has no storage configuration with this UUID
+      '409':
+        description: 'error.code is STORAGE_CONFIG_IN_USE when the configuration is in use: error.usage lists the universes, schedules and DR configurations using it (as info.usage does), and error.running_backups, error.completed_backups and error.failed_to_delete_backups count its running (or stopping) and completed backups and those whose delete failed (the last two block only without delete_backups), and error.continuous_backup is true when YBA''s continuous backup uses it. STORAGE_CONFIG_NOT_ACTIVE when the configuration is still VALIDATING, or QUEUED_FOR_DELETION with no delete task to return (the record of the delete that queued it has been cleaned up), with error.storage_config_state; and STORAGE_CONFIG_EDIT_IN_PROGRESS while the task of an edit runs (error.task_uuid).'
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+      - authTokenAuth: []
+    x-yba-api-audit:
+      auditTargetType: CustomerConfig
+      auditTargetId: obj.getResourceUuid().toString()
+      auditActionType: Delete
+      taskUuid: obj.getTaskUuid()
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: delete
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+    x-yba-api-idempotent: true
     x-yba-api-since: 2026.2.0.0
     x-yba-api-visibility: preview
 '/customers/{cUUID}/support-bundle/components':
@@ -2853,6 +3386,8 @@
         description: Invalid input
       '403':
         description: Resource is controlled by the Kubernetes operator
+      '409':
+        description: Request conflicts with the current state of the universe
       '500':
         description: Server error
     security:
@@ -3159,6 +3694,46 @@
           sourceType: endpoint
         checkOnlyPermission: false
     x-yba-api-since: 2025.2.0.0
+    x-yba-api-visibility: preview
+'/customers/{cUUID}/fetch-universe-resources-per-provider':
+  parameters:
+    - name: cUUID
+      in: path
+      description: Customer UUID
+      schema:
+        type: string
+        format: uuid
+      explode: false
+      style: simple
+      required: true
+  post:
+    operationId: getUniverseResourcesPerProvider
+    summary: Get per-provider resource utilisation of a YugabyteDB Universe
+    description: Fetches an estimate of pricing and cpu/memory/storage resource utilisation for each provider in the Universe. This is meant to be used before creating the Universe.
+    tags:
+      - Universe
+    requestBody:
+      $ref: "../components/requestBodies/UniverseCreateReq.yaml"
+    responses:
+      '200':
+        $ref: "../components/responses/UniverseResourcesPerProviderResp.yaml"
+      '400':
+        description: Invalid input
+      '500':
+        description: Server error
+    security:
+      - apiKeyAuth: []
+    x-yba-api-audit:
+      noAudit: true
+    x-yba-api-authz:
+      - requiredPermission:
+          resourceType: other
+          action: READ
+        resourceLocation:
+          path: customers
+          sourceType: endpoint
+        checkOnlyPermission: false
+    x-yba-api-since: 2026.2.0.0
     x-yba-api-visibility: preview
 '/customers/{cUUID}/universes/{uniUUID}/gflags':
   parameters:

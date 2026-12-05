@@ -39,7 +39,7 @@ Keep the tier for the rest of the session. If a change fits two tiers, use the s
 
 ## Step 3: Publish
 
-Use `/create-pr` (or `/create-diff`) and pass the tier to the script:
+Use `/create-pr` and pass the tier to the script:
 
 ```
 .agents/scripts/create-pr.sh -s <tier> -i <JIRA key> ...
@@ -53,6 +53,9 @@ too. The check is a backstop; read the text yourself first.
 When a fix goes to release branches, open those PRs together with the master PR so they can
 merge on the same day. A fix that sits on master alone tells readers what the released
 branches lack.
+
+Which branches a security fix goes to is set in `src/AGENTS.md` § Security and
+customer-sensitive changes; `/backport-commit` finds the point-release branches.
 
 ## Step 4: Review
 

@@ -91,6 +91,8 @@ For some xCluster setups, before upgrading, you should run a verification script
   - YugabyteDB bitmap scan (yb_enable_bitmapscan=true)
   - Parallel query (yb_enable_parallel_append=true)
 
+- If your database uses the [pgvector](../../additional-features/pg-extensions/extension-pgvector/) `vector` extension, follow the steps in [Upgrading](../../additional-features/pg-extensions/extension-pgvector/#upgrading) before you upgrade.
+
 ## Upgrade YugabyteDB cluster
 
 You upgrade a cluster in the following phases:
