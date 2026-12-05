@@ -18,6 +18,7 @@ OBJS = \
 	fastpath.o \
 	postgres.o \
 	pquery.o \
-	utility.o
+	utility.o \
+	yb_retry.o
 
 include $(top_srcdir)/src/backend/common.mk
