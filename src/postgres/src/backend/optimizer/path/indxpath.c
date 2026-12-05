@@ -53,6 +53,7 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/rel.h"
+#include "utils/typcache.h"
 
 
 /* XXX see PartCollMatchesExprColl */
@@ -248,6 +249,8 @@ static List *yb_useful_pathkeys_without_merge_scan(PlannerInfo *root,
 												  int *yb_distinct_nkeys);
 static bool yb_is_embedded_index(PlannerInfo *root, RelOptInfo *rel,
 								 IndexOptInfo *index);
+static void yb_add_tuple_point_path(PlannerInfo *root, RelOptInfo *rel,
+									IndexOptInfo *index);
 static IndexClause *yb_match_clause_to_index(PlannerInfo *root,
 											 RestrictInfo *rinfo,
 											 IndexOptInfo *index);
@@ -373,6 +376,8 @@ create_index_paths(PlannerInfo *root, RelOptInfo *rel)
 										&jclauseset,
 										&eclauseset,
 										&bitjoinpaths);
+
+		yb_add_tuple_point_path(root, rel, index);
 	}
 
 	/*
@@ -6017,6 +6022,232 @@ yb_hash_code_match_index(Node *expr, IndexOptInfo *index)
 		++indexcol;
 	}
 	return true;
+}
+
+/*
+ * Split a binary operator clause into a key and a Const value, commuting
+ * "Const op key".  Returns the operator for (key, value), or InvalidOid.
+ */
+static Oid
+yb_split_const_opclause(Node *clause, Node **key, Node **value)
+{
+	OpExpr	   *op = (OpExpr *) clause;
+
+	if (!is_opclause(clause) || list_length(op->args) != 2)
+		return InvalidOid;
+	*key = linitial(op->args);
+	*value = lsecond(op->args);
+	if (!IsA(*key, Const))
+		return IsA(*value, Const) ? op->opno : InvalidOid;
+	*key = lsecond(op->args);
+	*value = linitial(op->args);
+	return get_commutator(op->opno);
+}
+
+/* Match complete constant equality tuples as one correlated row-array key. */
+static IndexClause *
+yb_match_or_row_equalities_to_index(PlannerInfo *root,
+									RestrictInfo *rinfo,
+									IndexOptInfo *index)
+{
+	Node	   *indexkeys[INDEX_MAX_KEYS] = {0};
+	Oid			opnos[INDEX_MAX_KEYS] = {0};
+	Oid			collids[INDEX_MAX_KEYS] = {0};
+	List	   *rows = NIL;
+	ListCell   *lc;
+	ArrayExpr  *array;
+	RowCompareExpr *rowcompare;
+	RestrictInfo *derived;
+	IndexClause *iclause;
+
+	if (index->relam != LSM_AM_OID || index->nhashcolumns != 0 ||
+		index->nkeycolumns < 2 || index->indpred != NIL || rinfo->security_level != 0)
+		return NULL;
+
+	foreach(lc, castNode(BoolExpr, rinfo->clause)->args)
+	{
+		Node	   *arm = lfirst(lc);
+		List	   *equalities;
+		Node	   *values[INDEX_MAX_KEYS] = {0};
+		ListCell   *lc2;
+		RowExpr    *row;
+		bool		has_null = false;
+
+		if (!is_andclause(arm))
+			return NULL;
+		equalities = castNode(BoolExpr, arm)->args;
+		if (list_length(equalities) != index->nkeycolumns)
+			return NULL;
+
+		foreach(lc2, equalities)
+		{
+			Node	   *key;
+			Node	   *value;
+			Oid			armop = yb_split_const_opclause(lfirst(lc2), &key, &value);
+			OpExpr	   *op;
+			int			indexcol;
+
+			if (!OidIsValid(armop) || !IsA(key, Var))
+				return NULL;
+			op = lfirst_node(OpExpr, lc2);
+
+			for (indexcol = 0; indexcol < index->nkeycolumns; indexcol++)
+			{
+				if (index->indexkeys[indexcol] != 0 &&
+					match_index_to_operand(key, indexcol, index))
+					break;
+			}
+			if (indexcol == index->nkeycolumns || values[indexcol] != NULL ||
+				get_op_opfamily_strategy(armop, index->opfamily[indexcol]) !=
+				BTEqualStrategyNumber ||
+				!IndexCollMatchesExprColl(index->indexcollations[indexcol],
+										  op->inputcollid) ||
+				!op_strict(armop) || op_volatile(armop) != PROVOLATILE_IMMUTABLE ||
+				exprType(key) != exprType(value) ||
+				get_typtype(exprType(value)) != TYPTYPE_BASE ||
+				!OidIsValid(get_array_type(exprType(value))))
+				return NULL;
+
+			/*
+			 * The executor sorts the rows with each field type's default
+			 * comparator, which a non-default opclass may not have.
+			 */
+			if (!OidIsValid(lookup_type_cache(exprType(value),
+											  TYPECACHE_CMP_PROC)->cmp_proc))
+				return NULL;
+
+			if (indexkeys[indexcol] == NULL)
+			{
+				indexkeys[indexcol] = key;
+				opnos[indexcol] = armop;
+				collids[indexcol] = op->inputcollid;
+			}
+			else if (!equal(indexkeys[indexcol], key) ||
+					 opnos[indexcol] != armop || collids[indexcol] != op->inputcollid)
+				return NULL;
+			values[indexcol] = value;
+			has_null |= castNode(Const, value)->constisnull;
+		}
+
+		/* Strict equality cannot match a point with a NULL member. */
+		if (has_null)
+			continue;
+		row = makeNode(RowExpr);
+		for (int indexcol = 0; indexcol < index->nkeycolumns; indexcol++)
+		{
+			Const	   *field;
+
+			/* Each of the nkeycolumns equalities filled a distinct column. */
+			Assert(values[indexcol] != NULL);
+
+			/*
+			 * The executor sorts the rows by their field collations, so give
+			 * every row the comparison's collation.
+			 */
+			field = copyObject(castNode(Const, values[indexcol]));
+			field->constcollid = collids[indexcol];
+			row->args = lappend(row->args, field);
+		}
+		row->row_typeid = RECORDOID;
+		row->row_format = COERCE_EXPLICIT_CALL;
+		row->location = -1;
+		rows = list_append_unique(rows, row);
+	}
+
+	if (rows == NIL)
+		return NULL;
+	array = makeNode(ArrayExpr);
+	array->element_typeid = RECORDOID;
+	array->elements = rows;
+	array->location = -1;
+
+	rowcompare = makeNode(RowCompareExpr);
+	rowcompare->cmptype = COMPARE_EQ;
+	rowcompare->rargs = (Node *) array;
+	iclause = makeNode(IndexClause);
+	for (int indexcol = 0; indexcol < index->nkeycolumns; indexcol++)
+	{
+		rowcompare->opnos = lappend_oid(rowcompare->opnos, opnos[indexcol]);
+		rowcompare->opfamilies =
+			lappend_oid(rowcompare->opfamilies, index->opfamily[indexcol]);
+		rowcompare->inputcollids =
+			lappend_oid(rowcompare->inputcollids, collids[indexcol]);
+		rowcompare->largs = lappend(rowcompare->largs, indexkeys[indexcol]);
+		iclause->indexcols = lappend_int(iclause->indexcols, indexcol);
+	}
+
+	derived = make_restrictinfo(root, (Expr *) rowcompare, rinfo->is_pushed_down,
+								rinfo->has_clone, rinfo->is_clone, false,
+								rinfo->security_level, rinfo->required_relids,
+								rinfo->incompatible_relids, rinfo->outer_relids);
+	/* A full non-null unique key probes at most one index entry per row. */
+	if (index->unique && index->tuples > 0)
+		derived->norm_selec = Min(1.0, list_length(rows) / index->tuples);
+	iclause->rinfo = rinfo;
+	iclause->indexquals = list_make1(derived);
+	iclause->lossy = true;
+	return iclause;
+}
+
+/* Offer exact tuple probes alongside the normal scans, never as merge streams. */
+static void
+yb_add_tuple_point_path(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index)
+{
+	RestrictInfo *yb_or = NULL;
+	Bitmapset  *filter_cols = NULL;
+	IndexClause *iclause;
+	IndexPath  *path;
+	double		base_rows;
+	ListCell   *lc;
+
+	if (!rel->is_yb_relation || !index->amhasgettuple || rel->lateral_relids ||
+		root->parse->hasRowSecurity || index->relam != LSM_AM_OID ||
+		index->nhashcolumns || index->nkeycolumns < 2)
+		return;
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (rinfo->pseudoconstant || rinfo->security_level != 0)
+			return;
+		if (restriction_is_or_clause(rinfo))
+		{
+			if (yb_or)
+				return;
+			yb_or = rinfo;
+		}
+	}
+	/* Bound quadratic tuple deduplication per index; larger ORs keep their normal paths. */
+	if (!yb_or || list_length(castNode(BoolExpr, yb_or->clause)->args) > 256)
+		return;
+	/* Leave unrelated restrictions as filters; do not combine key bounds. */
+	foreach(lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (rinfo != yb_or)
+			pull_varattnos((Node *) rinfo->clause, rel->relid, &filter_cols);
+	}
+	if (filter_cols)
+	{
+		if (bms_is_member(0 - FirstLowInvalidHeapAttributeNumber, filter_cols))
+			return;
+		for (int i = 0; i < index->nkeycolumns; i++)
+			if (bms_is_member(index->indexkeys[i] - FirstLowInvalidHeapAttributeNumber,
+							  filter_cols))
+				return;
+	}
+	iclause = yb_match_or_row_equalities_to_index(root, yb_or, index);
+	if (!iclause)
+		return;
+
+	/* Legacy index costing can change the row estimate used by other paths. */
+	base_rows = rel->rows;
+	path = create_index_path(root, index, list_make1(iclause), NIL, NIL, NIL,
+							 NIL, NoMovementScanDirection, check_index_only(rel, index),
+							 NULL, 1.0, false, NULL);
+	rel->rows = base_rows;
+	add_path(rel, (Path *) path);
 }
 
 /*
