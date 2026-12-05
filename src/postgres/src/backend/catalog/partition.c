@@ -3,7 +3,7 @@
  * partition.c
  *		  Partitioning related data structures and functions.
  *
- * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
  *
@@ -25,7 +25,6 @@
 #include "catalog/pg_partitioned_table.h"
 #include "nodes/makefuncs.h"
 #include "optimizer/optimizer.h"
-#include "partitioning/partbounds.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/fmgroids.h"
 #include "utils/partcache.h"
@@ -126,7 +125,14 @@ get_partition_parent_worker(Relation inhRel, Oid relid, bool *detach_pending)
  * get_partition_ancestors
  *		Obtain ancestors of given relation
  *
- * Returns a list of ancestors of the given relation.
+ * Returns a list of ancestors of the given relation.  The list is ordered:
+ * The first element is the immediate parent and the last one is the topmost
+ * parent in the partition hierarchy.
+ *
+ * A partition pending concurrent detach is treated as having no parent. The
+ * list can therefore be empty even if the relation is still marked as a
+ * partition in pg_class. If an ancestor is pending detach, the list ends at
+ * that ancestor.
  *
  * Note: Because this function assumes that the relation whose OID is passed
  * as an argument and each ancestor will have precisely one parent, it should
@@ -231,8 +237,8 @@ map_partition_varattnos(List *expr, int fromrel_varno,
 
 		part_attmap = build_attrmap_by_name(RelationGetDescr(to_rel),
 											RelationGetDescr(from_rel),
+											false,
 											false /* yb_ignore_type_mismatch */ );
-
 		expr = (List *) map_variable_attnos((Node *) expr,
 											fromrel_varno, 0,
 											part_attmap,
@@ -329,6 +335,7 @@ yb_has_ancestor_partition_attrs(Relation partition_rel, Relation ancestor_rel,
 	AttrNumber	attr_offset = YBGetFirstLowInvalidAttributeNumber(partition_rel);
 	AttrMap    *attrmap = build_attrmap_by_name(RelationGetDescr(partition_rel),
 												RelationGetDescr(ancestor_rel),
+												false /* missing_ok */ ,
 												false /* yb_ignore_type_mismatch */ );
 	PartitionKey key = RelationGetPartitionKey(ancestor_rel);
 	int			partnatts = get_partition_natts(key);
@@ -359,12 +366,12 @@ yb_has_ancestor_partition_attrs(Relation partition_rel, Relation ancestor_rel,
 			 */
 			Node	   *expr = (Node *) lfirst(exprs_item);
 			Bitmapset  *expr_attrs = NULL;
-			int			bms_idx;
+			int			bms_idx = -1;
 
 			exprs_item = lnext(partexprs, exprs_item);
 			pull_varattnos_min_attr(expr, 1, &expr_attrs, attr_offset + 1);
 
-			while ((bms_idx = bms_first_member(expr_attrs)) >= 0)
+			while ((bms_idx = bms_next_member(expr_attrs, bms_idx)) >= 0)
 			{
 				AttrNumber	anc_attno = (AttrNumber) bms_idx + attr_offset;
 				AttrNumber	partattno = attrmap->attnums[anc_attno - 1];
