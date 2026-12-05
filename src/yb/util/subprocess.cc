@@ -558,8 +558,7 @@ Status Subprocess::DoWait(int* ret, int options) {
   } while (waitpid_ret_val == -1 && errno == EINTR);
   if (waitpid_ret_val == -1 && errno == ECHILD) {
     // The kernel auto-reaped the child while SIGCHLD was SIG_IGN (e.g. during webserver start),
-    // or a concurrent DoWait reaped it. 255 is a placeholder: in the latter case the real status
-    // is recorded below for later callers, but this caller may already have returned 255.
+    // so its exit status is lost.
     LOG(WARNING) << "Child " << child_pid << " of " << program_ << " was reaped elsewhere";
     waitpid_ret_val = child_pid;
     *ret = W_EXITCODE(255, 0);
@@ -572,14 +571,12 @@ Status Subprocess::DoWait(int* ret, int options) {
   }
 
   UniqueLock l(state_lock_);
-  // A real waitpid status always wins over the synthetic 255; a real reaper whose own status is
-  // 255 returns the same value either way.
-  if (*ret == W_EXITCODE(255, 0) && state_ == SubprocessState::kExited) {
+  if (state_ == SubprocessState::kExited) {
+    // A concurrent DoWait got here first; all callers return the status it recorded.
     *ret = cached_rc_;
     return Status::OK();
   }
-  // Local pid: an ECHILD DoWait may have cleared child_pid_ before this reaper got the lock.
-  CHECK_EQ(waitpid_ret_val, child_pid);
+  CHECK_EQ(waitpid_ret_val, child_pid_);
   child_pid_ = 0;
   cached_rc_ = *ret;
   state_ = SubprocessState::kExited;

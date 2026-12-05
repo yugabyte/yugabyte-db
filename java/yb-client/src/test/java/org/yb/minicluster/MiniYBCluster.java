@@ -140,9 +140,9 @@ public class MiniYBCluster implements AutoCloseable {
    * File locks on bind IPs this JVM has taken, so that test JVMs running in parallel on this host
    * do not start daemons on the same IP between the free port check and the bind. An IP locked by
    * another process is skipped; one whose lock file cannot be opened or locked (IOException) is
-   * used without a lock. A lock stays after its daemon is killed, so the IP can be reused here,
-   * and is released by the shutdown() of the cluster that took it. The map is JVM-wide because
-   * closing any channel to a lock file drops this process's lock on it.
+   * used without a lock. The cluster that took a lock releases it when it frees the IP in
+   * usedBindIPs or shuts down. The map is JVM-wide because closing any channel to a lock file
+   * drops this process's lock on it.
    */
   private static final Map<String, RandomAccessFile> bindIpLocks = new ConcurrentHashMap<>();
 
@@ -338,15 +338,13 @@ public class MiniYBCluster implements AutoCloseable {
     if (!bindIpLocks.containsKey(bindIP)) {
       try {
         RandomAccessFile ipLock = new RandomAccessFile("/tmp/yb_java_test_bind_ip_" + bindIP, "rw");
-        // Registered before tryLock so that shutdown() closes it even if tryLock throws.
-        lockedBindIPs.add(bindIP);
-        bindIpLocks.put(bindIP, ipLock);
         if (ipLock.getChannel().tryLock() == null) {
           // Another test process holds this IP.
-          lockedBindIPs.remove(bindIP);
-          bindIpLocks.remove(bindIP).close();
+          org.apache.commons.io.IOUtils.closeQuietly(ipLock);
           return false;
         }
+        lockedBindIPs.add(bindIP);
+        bindIpLocks.put(bindIP, ipLock);
       } catch (IOException e) {
         // E.g. another user owns the lock file.
         LOG.warn("Using bind IP " + bindIP + " without a lock", e);
@@ -1150,6 +1148,9 @@ public class MiniYBCluster implements AutoCloseable {
         pgsqlContactPoints.removeIf((InetSocketAddress addr) ->
             addr.getHostName().equals(hostPort.getHost())));
     destroyDaemonAndWait(ts);
+    if (lockedBindIPs.remove(hostPort.getHost())) {
+      org.apache.commons.io.IOUtils.closeQuietly(bindIpLocks.remove(hostPort.getHost()));
+    }
     usedBindIPs.remove(hostPort.getHost());
   }
 
