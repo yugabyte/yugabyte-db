@@ -600,24 +600,30 @@ def convert_parquet(inputs: List[str], path: str) -> None:
         if first.column(0).null_count:
             fail(f'{current} has nulls')
         dimensions = first.column(0).value_lengths()[0].as_py()
-        vectors = path.endswith('.fbin')
         # .fbin files have a header with the numbers of rows and dimensions, and .ivecs files
         # prefix each row with its dimensions.
-        header, prefix = (8, 0) if vectors else (0, 1)
-        with open(partial, 'wb') as output:
-            if header:
-                output.write(struct.pack('<II', num_rows, dimensions))
-            size = vectors_file_size(path, num_rows, dimensions)
-            # The rows go through a memory map in id order, which is random. Writes to a sparse
-            # file allocate as they go, and fail with SIGBUS once the disk is full; on XFS that
-            # happened with a fifth of the disk free, as such writes reserve more than they use.
-            if hasattr(os, 'posix_fallocate'):
-                try:
+        if path.endswith('.fbin'):
+            vectors, header, prefix = True, 8, 0
+        elif path.endswith('.ivecs'):
+            vectors, header, prefix = False, 0, 1
+        else:
+            fail('cannot convert parquet files to this format')
+        size = vectors_file_size(path, num_rows, dimensions)
+        # Allocates the whole file first: the rows are written through a memory map, and a write
+        # to a sparse file fails with SIGBUS once the disk is full.
+        try:
+            with open(partial, 'wb') as output:
+                if hasattr(os, 'posix_fallocate'):
                     os.posix_fallocate(output.fileno(), 0, size)
-                except OSError as e:
-                    fail(f'cannot allocate {format_size(size)}: {e}')
-            else:
-                output.truncate(size)
+                else:
+                    zeros = bytes(CHUNK_SIZE)
+                    for offset in range(0, size, CHUNK_SIZE):
+                        output.write(zeros[:min(CHUNK_SIZE, size - offset)])
+                if header:
+                    output.seek(0)
+                    output.write(struct.pack('<II', num_rows, dimensions))
+        except OSError as e:
+            fail(f'cannot allocate {format_size(size)}: {e}')
         rows = np.memmap(partial, dtype=np.float32 if vectors else np.int32, mode='r+',
                          offset=header, shape=(num_rows, prefix + dimensions))
         rows[:, :prefix] = dimensions
@@ -645,7 +651,8 @@ def convert_parquet(inputs: List[str], path: str) -> None:
             fail(f'not every row id in [0, {num_rows}) is in {", ".join(inputs)}')
         rows.flush()
         del rows
-    except pa.ArrowException as e:
+    # pyarrow raises OSError, not ArrowException, for a damaged file.
+    except (pa.ArrowException, OSError) as e:
         fail(f'cannot read {current}: {e}; delete it to download it again')
     os.rename(partial, path)
 
