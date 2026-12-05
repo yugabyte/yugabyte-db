@@ -13,6 +13,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include <boost/functional/hash.hpp>
 #include <boost/unordered_map.hpp>
@@ -72,6 +73,8 @@ struct XClusterGetChangesContext {
   GetChangesResponsePB* resp;
   HaveMoreMessages* have_more_messages;
   int64_t* last_readable_opid_index;
+  // When set, overrides FLAGS_xcluster_enable_subtxn_abort_propagation for include_subtransactions.
+  std::optional<bool> override_include_subtransactions;
 };
 
 Status GetChangesForCDCSDK(
