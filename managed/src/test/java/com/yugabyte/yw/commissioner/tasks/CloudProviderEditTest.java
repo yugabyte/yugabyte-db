@@ -45,6 +45,7 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.certmgmt.CertificateHelperTest;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.forms.BackupRequestParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.AvailabilityZoneDetails;
@@ -940,10 +941,9 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     Universe.saveDetails(
         universe.getUniverseUUID(),
         univ -> {
-          TestUtils.getProviderInitializerForTests(
-                  univ.getUniverseDetails().getPrimaryCluster().userIntent, providerUUID)
-              .setProviderUUID(providerUUID)
-              .setProviderType(Common.CloudType.gcp);
+          UserIntent userIntent = univ.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.provider = providerUUID.toString();
+          userIntent.providerType = Common.CloudType.gcp;
         });
     Result providerRes = getProvider(p.getUuid());
     ObjectNode bodyJson = (ObjectNode) Json.parse(contentAsString(providerRes));
