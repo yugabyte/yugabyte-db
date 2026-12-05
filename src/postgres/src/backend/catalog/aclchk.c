@@ -4560,7 +4560,7 @@ pg_tablegroup_ownercheck(Oid grp_oid, Oid roleid)
 	}
 
 	/* Superusers and yb_db_admin role bypass all permission checking. */
-	if (superuser_arg(roleid) || IsYbDbAdminUser(GetUserId()))
+	if (superuser_arg(roleid) || IsYbDbAdminUser(roleid))
 		return true;
 
 	/* Search syscache for the tablegroup */
