@@ -256,11 +256,7 @@ public class UniverseCRUDHandler {
                 != currentCluster.userIntent.enableExposingService
             || ManagedLoadBalancerUtil.isChanged(currentCluster, cluster);
 
-    boolean nodeSettingsChanges =
-        isAwsArnChanged(cluster, currentCluster)
-            || areCommunicationPortsChanged(taskParams, universe)
-            || currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP
-            || imageBundleChanged(currentCluster, cluster);
+    boolean nodeSettingsChanges = areNodeSettingsChanged(taskParams, universe, cluster);
 
     for (NodeDetails node : nodesInCluster) {
       if (node.state == NodeState.ToBeAdded || node.state == NodeState.ToBeRemoved) {
@@ -295,17 +291,77 @@ public class UniverseCRUDHandler {
     return result;
   }
 
-  private static boolean imageBundleChanged(Cluster currentCluster, Cluster cluster) {
-    return !getProviderToBundleMap(cluster.userIntent)
-        .equals(getProviderToBundleMap(currentCluster.userIntent));
+  /**
+   * Settings that can only be applied to a cluster by replacing its nodes: the cluster-wide ones,
+   * plus the per-provider ones for every provider in both the old and new cluster states.
+   */
+  public static boolean areNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams, Universe universe, Cluster cluster) {
+    Cluster currentCluster = universe.getCluster(cluster.uuid);
+    if (areClusterNodeSettingsChanged(taskParams, universe, cluster, currentCluster)) {
+      return true;
+    }
+    Set<UUID> providerUUIDs = new HashSet<>(cluster.userIntent.getAllProviderUUIDs());
+    providerUUIDs.retainAll(currentCluster.userIntent.getAllProviderUUIDs());
+    for (UUID providerUUID : providerUUIDs) {
+      if (areProviderNodeSettingsChanged(
+          cluster, currentCluster, Provider.getOrBadRequest(providerUUID))) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  private static Map<UUID, UUID> getProviderToBundleMap(UserIntent userIntent) {
-    Map<UUID, UUID> result = new HashMap<>();
-    for (UUID providerUUID : userIntent.getAllProviderUUIDs()) {
-      result.put(providerUUID, userIntent.getImageBundleUUIDForProvider(providerUUID));
+  /**
+   * Checks whether there are some changes in settings, that could be only applied by fully
+   * replacing node. This doesn't contain fields like instance type, because there is an alternative
+   * to FULL_MOVE for those fields.
+   */
+  public static boolean areNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams,
+      Universe universe,
+      Cluster cluster,
+      Cluster currentCluster,
+      Provider provider) {
+    return areClusterNodeSettingsChanged(taskParams, universe, cluster, currentCluster)
+        || areProviderNodeSettingsChanged(cluster, currentCluster, provider);
+  }
+
+  private static boolean areClusterNodeSettingsChanged(
+      UniverseDefinitionTaskParams taskParams,
+      Universe universe,
+      Cluster cluster,
+      Cluster currentCluster) {
+    if (areCommunicationPortsChanged(taskParams, universe)) {
+      LOG.debug(
+          "communicationPorts has changed from {} to {}",
+          universe.getUniverseDetails().communicationPorts,
+          taskParams.communicationPorts);
+      return true;
     }
-    return result;
+    if (currentCluster.userIntent.assignPublicIP != cluster.userIntent.assignPublicIP) {
+      LOG.debug(
+          "assignPublicIP has changed from {} to {}",
+          currentCluster.userIntent.assignPublicIP,
+          cluster.userIntent.assignPublicIP);
+      return true;
+    }
+    return false;
+  }
+
+  private static boolean areProviderNodeSettingsChanged(
+      Cluster cluster, Cluster currentCluster, Provider provider) {
+    if (isAwsArnChanged(cluster, currentCluster, provider)) {
+      return true;
+    }
+    UUID currentBundle =
+        currentCluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+    UUID newBundle = cluster.userIntent.getImageBundleUUIDForProvider(provider.getUuid());
+    if (!Objects.equals(currentBundle, newBundle)) {
+      LOG.debug("imageBundleUUID has changed from {} to {}", currentBundle, newBundle);
+      return true;
+    }
+    return false;
   }
 
   private static boolean isProviderSpecificationsChanged(Cluster cluster, Cluster currentCluster) {
@@ -400,16 +456,6 @@ public class UniverseCRUDHandler {
       }
     }
     return true;
-  }
-
-  public static boolean isAwsArnChanged(Cluster cluster, Cluster currentCluster) {
-    for (UUID providerUUID : cluster.userIntent.getAllProviderUUIDs()) {
-      Provider provider = Provider.getOrBadRequest(providerUUID);
-      if (isAwsArnChanged(cluster, currentCluster, provider)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   public static boolean isAwsArnChanged(
