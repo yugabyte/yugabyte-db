@@ -105,11 +105,12 @@ class BlockHandle {
 };
 
 // Value of an index block entry. Like upstream RocksDB's IndexValue, this keeps fields that only
-// index entries have out of BlockHandle, which the footer and metaindex also use.
+// SST index entries have out of BlockHandle, which the footer and metaindex also use.
 struct IndexValue {
   BlockHandle handle;
   // Upper-level entries of a multi-level index only, when write_cumulative_index_entry_counts is
-  // on: number of data blocks in the file up to the end of the block `handle` points to.
+  // on: number of bottom-level SST index entries in the file up to the end of the index block
+  // `handle` points to.
   std::optional<uint64_t> cumulative_entry_count;
 
   IndexValue() = default;

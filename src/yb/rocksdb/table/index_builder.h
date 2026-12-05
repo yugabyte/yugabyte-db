@@ -285,8 +285,8 @@ class MultiLevelIndexBuilder : public IndexBuilder {
   // Size of index blocks at the current level.
   size_t current_level_size_ = 0;
 
-  // Data blocks in the file through the last entry added at this level. Unused when
-  // write_cumulative_index_entry_counts is off.
+  // Bottom-level SST index entries in the file through the last entry added at this level. Unused
+  // when write_cumulative_index_entry_counts is off.
   uint64_t cumulative_entry_count_ = 0;
 
   struct IndexBlockInfo {
@@ -300,8 +300,8 @@ class MultiLevelIndexBuilder : public IndexBuilder {
     // First key for the next index block at the same level (only correct if has_next_block is
     // true).
     std::string next_block_first_key;
-    // Data blocks in the file through the end of this index block. Same caveat as
-    // cumulative_entry_count_.
+    // Bottom-level SST index entries in the file through the end of this index block. Same caveat
+    // as cumulative_entry_count_.
     uint64_t cumulative_entry_count = 0;
 
     bool IsReadyAndLast() const { return is_ready && !has_next_block; }

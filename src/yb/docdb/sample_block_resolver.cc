@@ -31,27 +31,46 @@
 
 namespace yb::docdb {
 
-// GetSampleBlocks() will put resolved blocks into its reservoir as they are.
+// GetSampleBlocks() will put resolved sample blocks into its reservoir as they are.
 static_assert(std::is_same_v<SampleBlock, YQLStorageIf::SampleBlocksReservoir::value_type>);
 
 namespace {
 
-// The sample block bound an index entry gives, as in the walk: the DocKey of its user key, or the
-// whole user key if it holds no full DocKey.
-Slice BlockBound(Slice internal_key) {
+// The sample block bound an SST index entry gives, as in the walk: the DocKey of its user key, or
+// the whole user key if it holds no full DocKey.
+Slice SampleBlockBound(Slice internal_key) {
   return TryExtractDocKey(rocksdb::ExtractUserKey(internal_key));
 }
 
-void KeepLargest(Slice bound, std::optional<KeyBuffer>* largest) {
+void MakeAtLeast(Slice bound, std::optional<KeyBuffer>* largest) {
   if (!*largest || bound.compare((*largest)->AsSlice()) > 0) {
     *largest = KeyBuffer(bound);
   }
 }
 
+// The position where a file's items end, at most last_item_end.
+Result<uint64_t> ItemsEnd(
+    rocksdb::DataBlockAwareIndexInternalIterator* iter, uint64_t last_item_end,
+    Slice upper_bound_internal_key, Slice upper_bound_key) {
+  if (upper_bound_internal_key.empty()) {
+    return last_item_end;
+  }
+  auto end = std::min(last_item_end, VERIFY_RESULT(iter->PositionOf(upper_bound_internal_key)));
+  // GetSampleBlocks() stops at the first entry whose DocKey is at or past upper_bound_key
+  // which can come after the entry PositionOf() finds.
+  while (end < last_item_end && iter->Valid() &&
+         SampleBlockBound(iter->key()).compare(upper_bound_key) < 0) {
+    ++end;
+    iter->Next();
+  }
+  RETURN_NOT_OK(iter->status());
+  return end;
+}
+
 // Init() numbers a file's items from the data block count in its table properties, so the count
 // must match the index: a wrong one would misplace the skipped last entry without an error.
 // NotSupported if the file can't be read by position.
-Status CheckNumDataBlocks(
+Status CheckSeekableByPosition(
     rocksdb::DataBlockAwareIndexInternalIterator* iter, uint64_t num_data_blocks) {
   if (num_data_blocks == 0) {
     iter->SeekToFirst();
@@ -85,27 +104,28 @@ Slice TableRowsStart(Slice lower_bound_key) {
 }
 
 SampleBlockResolver::SampleBlockResolver(
-    rocksdb::SstFileIndexIterators* sst_files, const KeyBounds& bounds)
-    : sst_files_(*sst_files), comparator_(*sst_files->comparator), bounds_(bounds) {}
+    rocksdb::SstFileIndexIterators& sst_files, const KeyBounds& bounds)
+    : sst_files_(sst_files), comparator_(*sst_files.comparator), bounds_(bounds) {}
 
 Status SampleBlockResolver::Init() {
   DCHECK(files_.empty() && !tail_lower_) << "Init() called twice";
   const auto table_rows_start = TableRowsStart(bounds_.lower.AsSlice());
   const auto upper_bound_key = bounds_.upper.AsSlice();
-  const auto lower_key =
+  const auto lower_bound_internal_key =
       rocksdb::InternalKey::MaxPossibleForUserKey(table_rows_start).Encode().ToBuffer();
-  std::string upper_key;
+  std::string upper_bound_internal_key;
   if (!upper_bound_key.empty()) {
-    upper_key = rocksdb::InternalKey::MaxPossibleForUserKey(upper_bound_key).Encode().ToBuffer();
+    upper_bound_internal_key =
+        rocksdb::InternalKey::MaxPossibleForUserKey(upper_bound_key).Encode().ToBuffer();
   }
-  std::vector<File> files;
-  // Like the walk, skip one index entry whose user key is table_rows_start, even if several files
-  // have one. Which one is skipped doesn't change the blocks.
-  std::optional<size_t> start_key_file_idx;
+  // Like the walk, skip one SST index entry whose user key is table_rows_start, even if several
+  // SST files have one. Which one is skipped doesn't change the sample blocks.
+  bool skipped_start_key = false;
   for (auto& sst_file : sst_files_.files) {
     auto* iter = sst_file.index_iter.get();
-    RETURN_NOT_OK(CheckNumDataBlocks(iter, sst_file.num_data_blocks));
-    // A file's last entry is never an item (SkipLastEntry in GetSampleBlocks()).
+    RETURN_NOT_OK(CheckSeekableByPosition(iter, sst_file.num_data_blocks));
+    // The last entry of a file is never an item (SkipLastEntry in GetSampleBlocks()), so a file
+    // with one data block has none.
     if (sst_file.num_data_blocks <= 1) {
       continue;
     }
@@ -114,68 +134,27 @@ Status SampleBlockResolver::Init() {
     file.iter = iter;
 
     // NotSupported if the file can't be read by position.
-    file.begin = VERIFY_RESULT(iter->PositionOf(lower_key));
+    file.begin = VERIFY_RESULT(iter->PositionOf(lower_bound_internal_key));
     SCHECK_LE(
         file.begin, sst_file.num_data_blocks, Corruption,
         "Index position past the number of data blocks of an SST file");
-    file.first_key.Assign(iter->Valid() ? iter->key() : Slice());
-    RETURN_NOT_OK(iter->status());
-    file.end = last_item_end;
-    if (!upper_key.empty()) {
-      file.end = std::min(file.end, VERIFY_RESULT(iter->PositionOf(upper_key)));
-      // GetSampleBlocks() stops at the first entry whose DocKey is at or past upper_bound_key
-      // which can come after the entry PositionOf() finds.
-      while (file.end < last_item_end && iter->Valid() &&
-             BlockBound(iter->key()).compare(upper_bound_key) < 0) {
-        ++file.end;
-        iter->Next();
-      }
-      RETURN_NOT_OK(iter->status());
-    }
-    if (file.begin < file.end) {
-      // The iterator is on the entry at end, unless end is the file's last entry.
-      if (file.end == last_item_end) {
-        iter->SeekToLast();
-      }
-      const auto& entry = iter->Prev();
-      if (!entry.Valid()) {
-        return EntryExpected(*iter);
-      }
-      file.last_key.Assign(entry.key);
-    }
-
-    // first_key is the entry at begin, if any.
-    if (file.begin < last_item_end && !file.first_key.empty() &&
-        rocksdb::ExtractUserKey(file.first_key.AsSlice()) == table_rows_start &&
-        (!start_key_file_idx ||
-         comparator_.Compare(
-             file.first_key.AsSlice(), files[*start_key_file_idx].first_key.AsSlice()) < 0)) {
-      start_key_file_idx = files.size();
-    }
-    files.push_back(std::move(file));
-  }
-  if (start_key_file_idx) {
-    ++files[*start_key_file_idx].begin;
-  }
-
-  for (size_t file_idx = 0; file_idx != files.size(); ++file_idx) {
-    auto& file = files[file_idx];
+    file.end = VERIFY_RESULT(
+        ItemsEnd(iter, last_item_end, upper_bound_internal_key, upper_bound_key));
     if (file.begin >= file.end) {
       continue;
     }
-    // The skip moved begin to the entry after first_key.
-    if (file_idx == start_key_file_idx) {
-      file.iter->Seek(file.first_key.AsSlice());
-      if (!file.iter->Valid()) {
-        return EntryExpected(*file.iter);
+    file.first_key.Assign(VERIFY_RESULT(KeyAt(iter, file.begin)));
+    if (!skipped_start_key &&
+        rocksdb::ExtractUserKey(file.first_key.AsSlice()) == table_rows_start) {
+      skipped_start_key = true;
+      if (++file.begin == file.end) {
+        continue;
       }
-      const auto& entry = file.iter->Next();
-      if (!entry.Valid()) {
-        return EntryExpected(*file.iter);
-      }
-      file.first_key.Assign(entry.key);
+      file.first_key.Assign(VERIFY_RESULT(KeyAt(iter, file.begin)));
     }
-    KeepLargest(BlockBound(file.last_key.AsSlice()), &tail_lower_);
+    file.last_key.Assign(VERIFY_RESULT(KeyAt(iter, file.end - 1)));
+
+    MakeAtLeast(SampleBlockBound(file.last_key.AsSlice()), &tail_lower_);
     num_boundary_items_ += file.end - file.begin;
     item_ends_.push_back(num_boundary_items_);
     files_.push_back(std::move(file));
@@ -185,7 +164,7 @@ Status SampleBlockResolver::Init() {
 
 Result<std::optional<SampleBlock>> SampleBlockResolver::Resolve(uint64_t position) {
   if (position == num_boundary_items_) {
-    return MakeBlock(tail_lower_, bounds_.upper.AsSlice());
+    return MakeSampleBlock(tail_lower_, bounds_.upper.AsSlice());
   }
   const auto [file_idx, file_position] = VERIFY_RESULT(Locate(position));
   return ResolveBoundary(file_idx, file_position);
@@ -197,15 +176,24 @@ Status SampleBlockResolver::EntryExpected(
   return STATUS(Corruption, "Missing SST index entry at a position inside the file");
 }
 
+Result<Slice> SampleBlockResolver::KeyAt(
+    rocksdb::DataBlockAwareIndexInternalIterator* iter, uint64_t position) {
+  const auto& entry = VERIFY_RESULT_REF(iter->SeekToPosition(position));
+  if (!entry.Valid()) {
+    return EntryExpected(*iter);
+  }
+  return entry.key;
+}
+
 bool SampleBlockResolver::AddPredecessor(
     Slice internal_key, Slice upper, std::optional<KeyBuffer>* lower) {
-  const auto bound = BlockBound(internal_key);
+  const auto bound = SampleBlockBound(internal_key);
   if (bound == upper) {
     return false;
   }
   DCHECK_LT(bound.compare(upper), 0) << "Block bounds out of order: " << bound.ToDebugHexString()
                                      << " >= " << upper.ToDebugHexString();
-  KeepLargest(bound, lower);
+  MakeAtLeast(bound, lower);
   return true;
 }
 
@@ -252,13 +240,13 @@ Result<bool> SampleBlockResolver::AddPredecessorInFile(
   return AddPredecessor(entry.key, upper, lower);
 }
 
-std::optional<SampleBlock> SampleBlockResolver::MakeBlock(
+std::optional<SampleBlock> SampleBlockResolver::MakeSampleBlock(
     const std::optional<KeyBuffer>& lower, Slice upper) const {
   SampleBlock block;
   block.first.Assign(lower ? lower->AsSlice() : bounds_.lower.AsSlice());
   block.second.Assign(upper);
-  // As in GetSampleBlocks(), an empty upper bound means the block runs to the end of the tablet,
-  // and a block whose bounds are equal is empty and dropped.
+  // As in GetSampleBlocks(), an empty upper bound means the sample block runs to the end of the
+  // tablet, and a sample block whose bounds are equal is empty and dropped.
   if (!block.second.empty() && block.first.AsSlice().compare(block.second.AsSlice()) >= 0) {
     return std::nullopt;
   }
@@ -269,14 +257,12 @@ Result<std::optional<SampleBlock>> SampleBlockResolver::ResolveBoundary(
     size_t file_idx, uint64_t position) {
   auto& file = files_[file_idx];
   auto* iter = file.iter;
-  // PositionOf() only checks the restart interval of the block it lands in, so a file Init()
-  // accepted can still return NotSupported here.
   const auto& entry = VERIFY_RESULT_REF(iter->SeekToPosition(position));
   if (!entry.Valid()) {
     return EntryExpected(*iter);
   }
   const KeyBuffer target(entry.key);
-  const auto upper = BlockBound(target.AsSlice());
+  const auto upper = SampleBlockBound(target.AsSlice());
   std::optional<KeyBuffer> lower;
   if (position > file.begin) {
     const auto& prev = iter->Prev();
@@ -297,7 +283,7 @@ Result<std::optional<SampleBlock>> SampleBlockResolver::ResolveBoundary(
       return std::nullopt;
     }
   }
-  return MakeBlock(lower, upper);
+  return MakeSampleBlock(lower, upper);
 }
 
 } // namespace yb::docdb

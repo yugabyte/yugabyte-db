@@ -73,8 +73,8 @@ Status BlockHandle::DecodeFrom(Slice* input) {
   }
 }
 
-// In index entry values, IndexValue::cumulative_entry_count follows the encoded handle as this tag
-// and then a varint.
+// In SST index entry values, IndexValue::cumulative_entry_count follows the encoded handle as this
+// tag and then a varint.
 constexpr uint8_t kCumulativeEntryCountTag = 1;
 
 void IndexValue::EncodeTo(std::string* dst) const {

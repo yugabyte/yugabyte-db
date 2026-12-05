@@ -845,6 +845,31 @@ void SetupIteratorFilter(MergeIteratorBuilder* builder, Args&&... args) {
   builder->SetupIteratorFilter(std::forward<Args>(args)...);
 }
 
+namespace {
+
+// Gets the table reader of each level-0 SST file that read_options.file_filter accepts, and calls
+// `func(i, file, status, &trwh)` with the file's index in the level, the file, and the result.
+// Returns the first error `func` returns.
+template <class Func>
+Status ForEachLevel0TableReader(
+    ColumnFamilyData* cfd, const LevelFilesBrief& level_files, const ReadOptions& read_options,
+    const EnvOptions& soptions, const Func& func) {
+  for (size_t i = 0; i < level_files.num_files; ++i) {
+    const auto& file = level_files.files[i];
+    if (read_options.file_filter && !read_options.file_filter->Filter(file)) {
+      continue;
+    }
+    TableCache::TableReaderWithHandle trwh;
+    const auto status = cfd->table_cache()->GetTableReaderForIterator(
+        read_options, soptions, cfd->internal_comparator(), file.fd, &trwh,
+        cfd->internal_stats()->GetFileReadHist(0), /* for_compaction = */ false);
+    RETURN_NOT_OK(func(i, file, status, &trwh));
+  }
+  return Status::OK();
+}
+
+} // namespace
+
 template <typename MergeIteratorBuilderType, typename CreateIteratorFunc>
 void Version::AddLevel0Iterators(
     const ReadOptions& read_options,
@@ -852,35 +877,30 @@ void Version::AddLevel0Iterators(
     MergeIteratorBuilderType* merge_iter_builder,
     Arena* arena,
     const CreateIteratorFunc& create_iterator_func) {
+  using IteratorType = typename MergeIteratorBuilderType::IteratorType;
   FilterKeyCache filter_key_cache(read_options.user_key_for_filter);
   auto filter_options = QueryOptions::FromReadOptions(read_options);
   bool added_iterator = false;
-  for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
-    const auto& file = storage_info_.LevelFilesBrief(0).files[i];
-    if (!read_options.file_filter || read_options.file_filter->Filter(file)) {
-      typename MergeIteratorBuilderType::IteratorType* file_iter;
-      TableCache::TableReaderWithHandle trwh;
-      Status s = cfd_->table_cache()->GetTableReaderForIterator(read_options, soptions,
-          cfd_->internal_comparator(), file.fd, &trwh, cfd_->internal_stats()->GetFileReadHist(0),
-          false);
-      if (s.ok()) {
-        if (!read_options.iterator_filter || read_options.defer_iterator_filter ||
-            read_options.iterator_filter->Filter(
-                filter_options, read_options.user_key_for_filter, &filter_key_cache,
-                /* filter_cache = */ nullptr, trwh.table_reader)) {
-          file_iter = create_iterator_func(&trwh, i);
-        } else {
-          file_iter = nullptr;
+  // Reader errors become error iterators, so the callback never fails.
+  CHECK_OK(ForEachLevel0TableReader(
+      cfd_, storage_info_.LevelFilesBrief(0), read_options, soptions,
+      [&](size_t i, const FdWithBoundaries&, const Status& s,
+          TableCache::TableReaderWithHandle* trwh) -> Status {
+        IteratorType* file_iter = nullptr;
+        if (!s.ok()) {
+          file_iter = NewErrorIterator<IteratorType>(s, arena);
+        } else if (!read_options.iterator_filter || read_options.defer_iterator_filter ||
+                   read_options.iterator_filter->Filter(
+                       filter_options, read_options.user_key_for_filter, &filter_key_cache,
+                       /* filter_cache = */ nullptr, trwh->table_reader)) {
+          file_iter = create_iterator_func(trwh, i);
         }
-      } else {
-        file_iter = NewErrorIterator<typename MergeIteratorBuilderType::IteratorType>(s, arena);
-      }
-      if (file_iter) {
-        added_iterator = true;
-        merge_iter_builder->AddIterator(file_iter);
-      }
-    }
-  }
+        if (file_iter) {
+          added_iterator = true;
+          merge_iter_builder->AddIterator(file_iter);
+        }
+        return Status::OK();
+      }));
 
   if (added_iterator && read_options.defer_iterator_filter) {
     SetupIteratorFilter(merge_iter_builder, read_options.iterator_filter, filter_options);
@@ -987,25 +1007,25 @@ yb::Result<std::vector<SstFileIndexIterators::File>> Version::NewSstFileIndexIte
         storage_info_.num_non_empty_levels());
   }
 
-  const auto& level_files = storage_info_.LevelFilesBrief(0);
-  files.reserve(level_files.num_files);
-  for (size_t i = 0; i < level_files.num_files; ++i) {
-    TableCache::TableReaderWithHandle trwh;
-    RETURN_NOT_OK(cfd_->table_cache()->GetTableReaderForIterator(
-        read_options, soptions, cfd_->internal_comparator(), level_files.files[i].fd, &trwh,
-        cfd_->internal_stats()->GetFileReadHist(0), /* for_compaction = */ false));
-    const auto properties = trwh.table_reader->GetTableProperties();
-    if (!properties) {
-      return STATUS_FORMAT(
-          NotSupported, "No table properties for file $0", level_files.files[i].fd.GetNumber());
-    }
-    SstFileIndexIterators::File file;
-    file.num_data_blocks = properties->num_data_blocks;
-    // The iterator takes over the table cache handle.
-    file.index_iter.reset(cfd_->table_cache()->NewDataBlockAwareIndexIterator(read_options, &trwh));
-    RETURN_NOT_OK(file.index_iter->status());
-    files.push_back(std::move(file));
-  }
+  RETURN_NOT_OK(ForEachLevel0TableReader(
+      cfd_, storage_info_.LevelFilesBrief(0), read_options, soptions,
+      [&](size_t, const FdWithBoundaries& level_file, const Status& s,
+          TableCache::TableReaderWithHandle* trwh) -> Status {
+        RETURN_NOT_OK(s);
+        const auto properties = trwh->table_reader->GetTableProperties();
+        if (!properties) {
+          return STATUS_FORMAT(
+              NotSupported, "No table properties for file $0", level_file.fd.GetNumber());
+        }
+        SstFileIndexIterators::File file;
+        file.num_data_blocks = properties->num_data_blocks;
+        // The iterator takes over the table cache handle.
+        file.index_iter.reset(
+            cfd_->table_cache()->NewDataBlockAwareIndexIterator(read_options, trwh));
+        RETURN_NOT_OK(file.index_iter->status());
+        files.push_back(std::move(file));
+        return Status::OK();
+      }));
   return files;
 }
 

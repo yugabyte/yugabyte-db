@@ -40,6 +40,7 @@
 
 #include "yb/util/cast.h"
 #include "yb/util/coding.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
@@ -60,17 +61,24 @@ using dockv::KeyEntryValue;
 
 namespace {
 
+YB_STRONGLY_TYPED_BOOL(ByPosition);
+
+// Logged only when GetSampleBlocks() picked sample blocks by position, rather than walking the SST
+// index.
+constexpr auto kByPositionLog = "GetSampleBlocksByPosition: state:";
+
 // Tiny blocks, so a few hundred rows give many data blocks per file and several index levels.
 constexpr int64_t kBlockSize = 256;
 constexpr int64_t kIndexBlockSize = 64;
 constexpr int kMinIndexLevels = 3;
 constexpr size_t kValueSize = 40;
-// A row with this many wide columns spans several data blocks, so consecutive index entries share
-// its DocKey.
+// A row with this many wide columns spans several data blocks, so consecutive SST index entries
+// share its DocKey.
 constexpr int kNumWideColumns = 40;
 constexpr size_t kWideValueSize = 100;
 constexpr int kFirstWideColumn = 100;
-// Above the number of blocks in any case, so GetSampleBlocks() keeps every block, in walk order.
+// Above the number of sample blocks in any case, so GetSampleBlocks() keeps every sample block, in
+// walk order.
 constexpr size_t kNumBlocksForSample = 100000;
 
 constexpr ColocationId kColocationIds[] = {16384, 20000, 30000};
@@ -221,8 +229,8 @@ class SampleBlockResolverTest : public DocDBTestBase {
     }
   }
 
-  // The user keys of the index entries the walk in GetSampleBlocks() visits, in its order: the same
-  // Seek(), step over an entry equal to the start key, and stop at the first DocKey at or past
+  // The user keys of the SST index entries the walk in GetSampleBlocks() visits, in its order: the
+  // same Seek(), step over an entry equal to the start key, and stop at the first DocKey at or past
   // `upper`.
   Result<std::vector<KeyBuffer>> WalkedEntryUserKeys(Slice lower, Slice upper) {
     auto iter = rocksdb()->NewDataBlockAwareIndexIterator(
@@ -244,9 +252,9 @@ class SampleBlockResolverTest : public DocDBTestBase {
   }
 
   // Checks every item against the SPLIT_INTERSECTING_BLOCKS_V3 walk in GetSampleBlocks(). The
-  // reservoir only holds blocks, so the walk's result per entry is rebuilt from the entries it
-  // visits, and the rebuild is checked against the reservoir first. Results are compared as sorted
-  // lists, because the resolver numbers items file by file, not in the walk's order.
+  // reservoir only holds sample blocks, so the walk's result per entry is rebuilt from the entries
+  // it visits, and the rebuild is checked against the reservoir first. Results are compared as
+  // sorted lists, because the resolver numbers items file by file, not in the walk's order.
   void CheckItems(
       const DocReadContext& doc_read_context, const EncodedPartitionBounds& partition_bounds,
       CheckStats* stats_out) {
@@ -308,7 +316,7 @@ class SampleBlockResolverTest : public DocDBTestBase {
     ASSERT_EQ(expected_blocks, reservoir_blocks);
 
     auto sst_files = ASSERT_RESULT(rocksdb()->NewSstFileIndexIterators(rocksdb::ReadOptions()));
-    SampleBlockResolver resolver(sst_files.get(), KeyBounds(lower, upper));
+    SampleBlockResolver resolver(*sst_files, KeyBounds(lower, upper));
     ASSERT_OK(resolver.Init());
     stats.num_items = resolver.num_items();
     ASSERT_EQ(resolver.num_items(), walked.size() + 1);
@@ -340,19 +348,24 @@ class SampleBlockResolverTest : public DocDBTestBase {
 
   Status InitResolver(const rocksdb::ReadOptions& read_options) {
     auto sst_files = VERIFY_RESULT(rocksdb()->NewSstFileIndexIterators(read_options));
-    SampleBlockResolver resolver(sst_files.get(), KeyBounds::kNoBounds);
+    SampleBlockResolver resolver(*sst_files, KeyBounds::kNoBounds);
     return resolver.Init();
   }
 
-  // GetSampleBlocks() for the whole tablet, with its blocks as sorted strings.
+  // GetSampleBlocks() for the whole tablet, with its sample blocks as sorted strings. Fails unless
+  // it picked sample blocks by position exactly when `by_position` is set.
   Result<std::pair<std::vector<std::string>, YQLStorageIf::BlocksSamplingState>> SampleBlocks(
-      size_t num_blocks_for_sample) {
+      size_t num_blocks_for_sample, ByPosition by_position) {
     const auto doc_read_context = DocReadContext::TEST_Create(HashSchema());
     QLRocksDBStorage storage("", doc_db(), EncodedPartitionBounds{});
     YQLStorageIf::BlocksSamplingState state{.num_blocks_processed = 0, .num_blocks_collected = 0};
+    StringWaiterLogSink by_position_log(kByPositionLog);
     auto reservoir = VERIFY_RESULT(storage.GetSampleBlocks(
         doc_read_context, DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3,
         num_blocks_for_sample, &state));
+    SCHECK_EQ(
+        by_position_log.IsEventOccurred(), by_position.get(), IllegalState,
+        "Unexpected sampling path");
     SCHECK_LE(state.num_blocks_collected, reservoir.size(), IllegalState, "Too many blocks");
     reservoir.resize(state.num_blocks_collected);
     std::vector<std::string> blocks;
@@ -419,7 +432,7 @@ TEST_F(SampleBlockResolverTest, HashPartitioned) {
       doc_read_context, EncodedPartitionBounds{.start_key = KeyBuffer(), .end_key = wide_row_key},
       /* stats_out = */ nullptr));
 
-  // Bounds with no index entry between them.
+  // Bounds with no SST index entry between them.
   const auto empty_lower = EncodedHashPartitionKey(narrow_cast<DocKeyHash>(HashOfRow(200) + 50));
   const auto empty_upper = EncodedHashPartitionKey(narrow_cast<DocKeyHash>(HashOfRow(200) + 60));
   CheckStats empty;
@@ -499,8 +512,7 @@ TEST_F(SampleBlockResolverTest, FallsBackWhenUnsupported) {
   status = InitResolver(rocksdb::ReadOptions());
   ASSERT_TRUE(status.IsNotSupported()) << status;
 
-  // Index blocks with restart interval above 1. PositionOf() lands in a block with at least two
-  // entries (db_min_keys_per_index_block = 2), so Init() returns NotSupported.
+  // Index blocks with restart interval above 1 get no counts, even with the flag on.
   ASSERT_OK(DestroyRocksDB());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_index_block_restart_interval) = 2;
@@ -520,28 +532,31 @@ TEST_F(SampleBlockResolverTest, NumDataBlocksMismatch) {
     auto sst_files = ASSERT_RESULT(rocksdb()->NewSstFileIndexIterators(rocksdb::ReadOptions()));
     ASSERT_FALSE(sst_files->files.empty());
     sst_files->files[0].num_data_blocks += delta;
-    SampleBlockResolver resolver(sst_files.get(), KeyBounds::kNoBounds);
+    SampleBlockResolver resolver(*sst_files, KeyBounds::kNoBounds);
     const auto status = resolver.Init();
     ASSERT_TRUE(status.IsCorruption()) << status;
   }
 }
 
-// Picking blocks by position gives a subset of the walk's blocks, or all of them when the sample is
-// as large as the tablet. A file without counts makes GetSampleBlocks() walk the index.
+// Picking sample blocks by position gives a subset of the walk's sample blocks, or all of them when
+// the sample is as large as the tablet. An SST file without counts makes GetSampleBlocks() walk the
+// SST index.
 TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_NO_FATALS(WriteHashFiles(4));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
-  const auto [walk, walk_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
+  const auto [walk, walk_state] =
+      ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kFalse));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
 
-  const auto [all, all_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
+  const auto [all, all_state] =
+      ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kTrue));
   ASSERT_EQ(all, walk);
   ASSERT_EQ(all_state.num_blocks_collected, walk_state.num_blocks_collected);
   ASSERT_EQ(all_state.num_blocks_processed, walk_state.num_blocks_processed);
 
   constexpr size_t kNumBlocks = 20;
   ASSERT_GT(walk.size(), kNumBlocks);
-  const auto [some, some_state] = ASSERT_RESULT(SampleBlocks(kNumBlocks));
+  const auto [some, some_state] = ASSERT_RESULT(SampleBlocks(kNumBlocks, ByPosition::kTrue));
   ASSERT_GT(some.size(), 0);
   ASSERT_LE(some.size(), kNumBlocks);
   ASSERT_EQ(std::adjacent_find(some.begin(), some.end()), some.end());
@@ -550,7 +565,7 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
   ASSERT_GE(some_state.num_blocks_processed, some.size());
 
   // Continuing pggate's reservoir after earlier tablets: free slots fill first, the rest replace
-  // earlier blocks, and the counts add to the earlier ones.
+  // earlier sample blocks, and the counts add to the earlier ones.
   for (const auto& earlier : {
            YQLStorageIf::BlocksSamplingState{.num_blocks_processed = 5, .num_blocks_collected = 5},
            YQLStorageIf::BlocksSamplingState{
@@ -559,9 +574,11 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
     const auto doc_read_context = DocReadContext::TEST_Create(HashSchema());
     QLRocksDBStorage storage("", doc_db(), EncodedPartitionBounds{});
     auto state = earlier;
+    StringWaiterLogSink by_position_log(kByPositionLog);
     const auto reservoir = ASSERT_RESULT(storage.GetSampleBlocks(
         doc_read_context, DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3, kNumBlocks,
         &state));
+    ASSERT_TRUE(by_position_log.IsEventOccurred());
     ASSERT_EQ(reservoir.size(), kNumBlocks);
     ASSERT_GE(state.num_blocks_collected, earlier.num_blocks_collected);
     ASSERT_LE(state.num_blocks_collected, kNumBlocks);
@@ -570,7 +587,7 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
       const auto& block = reservoir[slot];
       const auto is_empty = block.first.empty() && block.second.empty();
       if (slot < earlier.num_blocks_collected) {
-        // Earlier tablets' blocks, or this tablet's replacements of them.
+        // Earlier tablets' sample blocks, or this tablet's replacements of them.
         ASSERT_TRUE(is_empty || std::binary_search(walk.begin(), walk.end(), BlockToString(block)));
       } else {
         // Free slots: filled in order, up to the new count.
@@ -584,10 +601,11 @@ TEST_F(SampleBlockResolverTest, GetSampleBlocksByPosition) {
 
   ASSERT_NO_FATALS(WriteFilesWithoutCounts(1));
   ASSERT_NO_FATALS(CheckIndexLevels(5));
-  const auto [fallback, fallback_state] = ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
+  const auto [fallback, fallback_state] =
+      ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kFalse));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = false;
   const auto [walk_without_counts, walk_without_counts_state] =
-      ASSERT_RESULT(SampleBlocks(kNumBlocksForSample));
+      ASSERT_RESULT(SampleBlocks(kNumBlocksForSample, ByPosition::kFalse));
   ASSERT_EQ(fallback, walk_without_counts);
   ASSERT_EQ(fallback_state.num_blocks_processed, walk_without_counts_state.num_blocks_processed);
 }

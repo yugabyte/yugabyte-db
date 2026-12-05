@@ -4388,6 +4388,7 @@ void TestCumulativeEntryCounts(int num_keys, WriteCounts write_counts, SplitData
 
 }  // namespace
 
+// A file with index_block_restart_interval > 1 gets no counts, so it can't be read by position.
 TEST_F(GeneralTableTest, SeekToPositionRestartInterval) {
   constexpr int kRestartInterval = 2;
   // Any position inside the file.
@@ -4400,8 +4401,11 @@ TEST_F(GeneralTableTest, SeekToPositionRestartInterval) {
   const auto result = iter->SeekToPosition(kPosition);
   ASSERT_NOK(result);
   ASSERT_TRUE(result.status().IsNotSupported()) << result.status();
-  ASSERT_STR_CONTAINS(result.status().ToString(), "index_block_restart_interval");
+  ASSERT_STR_CONTAINS(result.status().ToString(), "no cumulative entry count");
   ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  const auto position = iter->PositionOf(table.kvs.begin()->first);
+  ASSERT_TRUE(!position.ok() && position.status().IsNotSupported()) << position.status();
   ASSERT_OK(iter->status());
 
   // The iterator still works for Seek after NotSupported.
@@ -4413,56 +4417,6 @@ TEST_F(GeneralTableTest, SeekToPositionRestartInterval) {
   ASSERT_OK(iter->status());
   ASSERT_TRUE(iter->Valid());
   ASSERT_EQ(iter->key().ToBuffer(), expected->key().ToBuffer());
-}
-
-// Bottom-level blocks whose entries share restart points must give NotSupported, never Corruption,
-// whatever the interval and block size.
-TEST_F(GeneralTableTest, SeekToPositionRestartIntervalShapes) {
-  // Even and odd intervals, and one larger than most bottom-level blocks, so some blocks have a
-  // short last interval and some have a single restart point.
-  constexpr int kRestartIntervals[] = {2, 3, 4, 7, 16};
-  for (int restart_interval : kRestartIntervals) {
-    SCOPED_TRACE(yb::Format("restart_interval: $0", restart_interval));
-    TestTable table;
-    ASSERT_NO_FATALS(BuildAndOpenTestTable(
-        kMultiLevelNumKeys, WriteCounts::kTrue, SplitDataFile::kTrue, restart_interval, &table));
-    std::vector<std::string> keys;
-    std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
-        table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-      keys.push_back(iter->key().ToBuffer());
-    }
-    ASSERT_OK(iter->status());
-
-    bool saw_not_supported = false;
-    bool saw_position_of_not_supported = false;
-    for (size_t position = 0; position < keys.size(); ++position) {
-      const auto result = iter->SeekToPosition(position);
-      if (result.ok()) {
-        ASSERT_TRUE(result->Valid());
-        ASSERT_EQ(result->key.ToBuffer(), keys[position]) << "position " << position;
-      } else {
-        ASSERT_TRUE(result.status().IsNotSupported())
-            << result.status() << ", position " << position;
-        ASSERT_FALSE(iter->Valid());
-        saw_not_supported = true;
-      }
-
-      const auto position_of = iter->PositionOf(keys[position]);
-      if (position_of.ok()) {
-        ASSERT_EQ(*position_of, position);
-      } else {
-        ASSERT_TRUE(position_of.status().IsNotSupported())
-            << position_of.status() << ", position " << position;
-        saw_position_of_not_supported = true;
-      }
-      ASSERT_OK(iter->status());
-      ASSERT_TRUE(iter->Valid());
-      ASSERT_EQ(iter->key().ToBuffer(), keys[position]) << "position " << position;
-    }
-    ASSERT_TRUE(saw_not_supported);
-    ASSERT_TRUE(saw_position_of_not_supported);
-  }
 }
 
 // An upper-level count that doesn't match the bottom-level block under it is Corruption from both

@@ -659,7 +659,8 @@ void PutSampleBlockToReservoir(const std::pair<Slice, Slice> sample_block, size_
   (*reservoir)[index] = std::move(adjusted_sample_block_bounds);
 }
 
-// This tablet's picks in a uniform sample over earlier tablets' blocks and this tablet's items.
+// This tablet's picks in a uniform sample over earlier tablets' sample blocks and this tablet's
+// items.
 std::vector<uint64_t> PickPositions(
     uint64_t num_blocks_processed, uint64_t num_items, size_t num_blocks_for_sample) {
   auto picks = FloydSample(num_blocks_processed + num_items, num_blocks_for_sample);
@@ -672,8 +673,8 @@ std::vector<uint64_t> PickPositions(
   return positions;
 }
 
-// Together with PickPositions(), keeps the reservoir a uniform sample of every block so far, as
-// long as no pick is dropped.
+// Together with PickPositions(), keeps the reservoir a uniform sample of every sample block so far,
+// as long as no pick is dropped.
 YQLStorageIf::SampleBlocksReservoir PlaceInReservoir(
     std::vector<SampleBlock> blocks, size_t num_blocks_for_sample,
     YQLStorageIf::BlocksSamplingState* state) {
@@ -681,25 +682,25 @@ YQLStorageIf::SampleBlocksReservoir PlaceInReservoir(
   const auto num_collected = state->num_blocks_collected;
   const auto num_free = num_blocks_for_sample - std::min(num_collected, num_blocks_for_sample);
   const auto num_filled = std::min(blocks.size(), num_free);
-  auto next_block = blocks.begin();
+  auto block_it = blocks.begin();
   for (size_t slot = num_collected; slot != num_collected + num_filled; ++slot) {
-    reservoir[slot] = std::move(*next_block++);
+    reservoir[slot] = std::move(*block_it++);
   }
-  const auto num_evicted = static_cast<uint64_t>(blocks.end() - next_block);
+  const auto num_evicted = static_cast<uint64_t>(blocks.end() - block_it);
   for (const auto slot : FloydSample(num_collected, num_evicted)) {
-    reservoir[slot] = std::move(*next_block++);
+    reservoir[slot] = std::move(*block_it++);
   }
   state->num_blocks_collected += num_filled;
   return reservoir;
 }
 
-// Picks sample blocks by position. A dropped pick isn't replaced. Leaves `state` alone on error, so
-// the caller can fall back to the walk.
-Result<YQLStorageIf::SampleBlocksReservoir> GetSampleBlocksByPosition(
-    rocksdb::DB* db, const rocksdb::ReadOptions& read_options, const KeyBounds& bounds,
-    size_t num_blocks_for_sample, YQLStorageIf::BlocksSamplingState* state) {
-  auto sst_files = VERIFY_RESULT(db->NewSstFileIndexIterators(read_options));
-  SampleBlockResolver resolver(sst_files.get(), bounds);
+} // namespace
+
+Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByPosition(
+    const rocksdb::ReadOptions& read_options, const KeyBounds& bounds,
+    size_t num_blocks_for_sample, BlocksSamplingState* state) const {
+  auto sst_files = VERIFY_RESULT(doc_db_.regular->NewSstFileIndexIterators(read_options));
+  SampleBlockResolver resolver(*sst_files, bounds);
   RETURN_NOT_OK(resolver.Init());
   const auto positions =
       PickPositions(state->num_blocks_processed, resolver.num_items(), num_blocks_for_sample);
@@ -712,17 +713,16 @@ Result<YQLStorageIf::SampleBlocksReservoir> GetSampleBlocksByPosition(
     }
   }
   // pggate scales its row estimate by num_blocks_processed / num_blocks_collected, so count the
-  // blocks the walk would have seen: the items less the share of picks dropped.
+  // sample blocks the walk would have seen: the items less the share of picks dropped.
   const auto num_blocks = positions.empty()
       ? resolver.num_items()
       : static_cast<uint64_t>(
             std::llround(1.0 * resolver.num_items() * blocks.size() / positions.size()));
   auto reservoir = PlaceInReservoir(std::move(blocks), num_blocks_for_sample, state);
   state->num_blocks_processed += num_blocks;
+  LOG_WITH_PREFIX_AND_FUNC(INFO) << "state: " << state->ToString();
   return reservoir;
 }
-
-} // namespace
 
 Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     std::reference_wrapper<const DocReadContext> doc_read_context,
@@ -792,12 +792,9 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
   if (FLAGS_analyze_sample_blocks_by_position &&
       blocks_sampling_method == DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3) {
     auto blocks = GetSampleBlocksByPosition(
-        doc_db_.regular, read_options,
-        KeyBounds(partition_lower_bound_key, partition_upper_bound_key), num_blocks_for_sample,
-        state);
+        read_options, KeyBounds(partition_lower_bound_key, partition_upper_bound_key),
+        num_blocks_for_sample, state);
     if (blocks.ok()) {
-      LOG_WITH_PREFIX_AND_FUNC(INFO) << "Picked sample blocks by position, state: "
-                                     << state->ToString();
       return blocks;
     }
     // NotSupported is expected, for example for an SST file written without counts. Other errors,
@@ -811,12 +808,12 @@ Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocks(
     }
   }
 
-  return WalkSampleBlocks(
+  return GetSampleBlocksByWalk(
       read_options, blocks_sampling_method, partition_lower_bound_key, partition_upper_bound_key,
       num_blocks_for_sample, state);
 }
 
-Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::WalkSampleBlocks(
+Result<YQLStorageIf::SampleBlocksReservoir> QLRocksDBStorage::GetSampleBlocksByWalk(
     const rocksdb::ReadOptions& read_options, DocDbBlocksSamplingMethod blocks_sampling_method,
     Slice partition_lower_bound_key, Slice partition_upper_bound_key,
     size_t num_blocks_for_sample, BlocksSamplingState* state) const {

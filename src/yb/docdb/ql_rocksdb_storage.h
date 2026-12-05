@@ -102,8 +102,14 @@ class QLRocksDBStorage : public YQLStorageIf {
     return log_prefix_;
   }
 
-  // GetSampleBlocks() by walking every index entry within the bounds.
-  Result<SampleBlocksReservoir> WalkSampleBlocks(
+  // GetSampleBlocks() by picking positions. A dropped pick isn't replaced. Leaves `state` alone on
+  // error, so the caller can fall back to the walk.
+  Result<SampleBlocksReservoir> GetSampleBlocksByPosition(
+      const rocksdb::ReadOptions& read_options, const KeyBounds& bounds,
+      size_t num_blocks_for_sample, BlocksSamplingState* state) const;
+
+  // GetSampleBlocks() by walking every SST index entry within the bounds.
+  Result<SampleBlocksReservoir> GetSampleBlocksByWalk(
       const rocksdb::ReadOptions& read_options, DocDbBlocksSamplingMethod blocks_sampling_method,
       Slice partition_lower_bound_key, Slice partition_upper_bound_key,
       size_t num_blocks_for_sample, BlocksSamplingState* state) const;
