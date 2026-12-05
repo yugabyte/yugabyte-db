@@ -14,7 +14,7 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | C | DocDB produces the deletions, after the fix of #36288 | Planned |
 | F | Search decides candidates by their write and deletion times | Planned |
 
-Until C, nothing produces deletions and no index has a deletions cutoff, so of the parts before it only E has a runtime effect: the vectors a restore rolls back are dead.
+Until C, nothing produces deletions and no index has a deletions cutoff, so of the parts before it only E has a runtime effect: in indexes that store the payload, the vectors a restore rolls back are dead.
 
 ## Motivation
 
