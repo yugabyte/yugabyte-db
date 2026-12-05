@@ -374,19 +374,24 @@ Status XClusterDDLReplicationSwitchoverTest::Switchover() {
   SetReplicationDirection(ReplicationDirection::BToA);
   RETURN_NOT_OK(WaitForReadOnlyModeOnAllTServers(
       VERIFY_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
-  // DMLs are also refused while the role is AUTOMATIC_TARGET, which master changes only after
-  // the namespace has left the safe time map.
-  const auto namespace_id = VERIFY_RESULT(GetNamespaceId(producer_client()));
-  for (auto& tserver : cluster_B_->mini_cluster_->mini_tablet_servers()) {
-    RETURN_NOT_OK(WaitFor(
-        [&]() -> Result<bool> {
-          return tserver->server()->GetXClusterContext().GetXClusterRole(namespace_id) !=
-                 XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_TARGET;
-        },
-        propagation_timeout_, "Wait for B to no longer be an automatic mode target"));
-  }
+  RETURN_NOT_OK(WaitForXClusterRoleOnAllTServers(
+      VERIFY_RESULT(GetNamespaceId(producer_client())),
+      XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_SOURCE, *cluster_B_));
   LOG(INFO) << "===== Switchover done";
 
+  return Status::OK();
+}
+
+Status XClusterDDLReplicationTestBase::WaitForXClusterRoleOnAllTServers(
+    const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster) {
+  const auto deadline = PropagationDeadline();
+  for (auto& tserver : cluster.mini_cluster_->mini_tablet_servers()) {
+    RETURN_NOT_OK(Wait(
+        [&]() -> Result<bool> {
+          return tserver->server()->GetXClusterContext().GetXClusterRole(namespace_id) == role;
+        },
+        deadline, Format("Wait for role $0", XClusterNamespaceInfoPB_XClusterRole_Name(role))));
+  }
   return Status::OK();
 }
 

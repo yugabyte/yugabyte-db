@@ -2915,6 +2915,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithWorkload) {
   SetReplicationDirection(ReplicationDirection::BToA);
   ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
       ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+  ASSERT_OK(WaitForXClusterRoleOnAllTServers(
+      ASSERT_RESULT(GetNamespaceId(producer_client())),
+      XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_SOURCE, *cluster_B_));
 
   LOG(INFO) << "===== Switchover done";
   // Roles should match the new switchover state.
@@ -2997,6 +3000,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithPendingDDL) {
     SetReplicationDirection(ReplicationDirection::BToA);
     ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
         ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+    ASSERT_OK(WaitForXClusterRoleOnAllTServers(
+        ASSERT_RESULT(GetNamespaceId(producer_client())),
+        XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_SOURCE, *cluster_B_));
 
     LOG(INFO) << "===== Switchover done";
     // Roles should match the new switchover state.
@@ -3082,6 +3088,9 @@ TEST_F(XClusterDDLReplicationSwitchoverTest, SwitchoverWithPendingSequenceBump) 
     SetReplicationDirection(ReplicationDirection::BToA);
     ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
         ASSERT_RESULT(GetNamespaceId(producer_client())), /*is_read_only=*/false, cluster_B_));
+    ASSERT_OK(WaitForXClusterRoleOnAllTServers(
+        ASSERT_RESULT(GetNamespaceId(producer_client())),
+        XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_SOURCE, *cluster_B_));
 
     LOG(INFO) << "===== Switchover done";
   }
@@ -3417,6 +3426,8 @@ TEST_F(XClusterDDLReplicationFailoverTest, ColocatedFailoverWithPendingCreate) {
   ASSERT_OK(XClusterFailover(kReplicationGroupId));
   ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
       namespace_id_B, /*is_read_only=*/false, &consumer_cluster_));
+  ASSERT_OK(WaitForXClusterRoleOnAllTServers(
+      namespace_id_B, XClusterNamespaceInfoPB_XClusterRole_NOT_AUTOMATIC_MODE, consumer_cluster_));
   ASSERT_OK(VerifyUniverseReplicationDeleted(
       consumer_cluster_.mini_cluster_.get(), consumer_client(), kReplicationGroupId,
       kRpcTimeout * 1000));

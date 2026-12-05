@@ -91,6 +91,12 @@ class XClusterDDLReplicationTestBase : public XClusterYsqlTestBase {
   Status ValidateReplicationRole(
       Cluster& cluster, const std::string& expected_role, const NamespaceName& database = "");
 
+  // TServers refuse DDLs, and DMLs too if enforce_xcluster_guarded_lease is on, while the role is
+  // UNAVAILABLE, and both while it is AUTOMATIC_TARGET. Master updates the role and the safe time
+  // map independently, so leaving read-only mode is not enough.
+  Status WaitForXClusterRoleOnAllTServers(
+      const NamespaceId& namespace_id, XClusterNamespaceInfoPB_XClusterRole role, Cluster& cluster);
+
   // Swaps producer_cluster_ and consumer_cluster_ if the replication_direction is different.
   // Returns if the direction was changed.
   // This allows us to reuse existing test functions for switchovers.
