@@ -323,6 +323,11 @@ static int	relsync_callback_count = 0;
 
 bool		yb_refresh_cache_in_progress = false;
 
+/* YB declarations */
+static bool YbCatalogCachesFrozen(void);
+static bool YbCanInvalidateSystemCachesOnResetInLegacyMode(bool yb_at_txn_start);
+static void YbInvalidateSystemCachesAtTransactionStart(void);
+
 /* ----------------------------------------------------------------
  *				Invalidation subgroup support functions
  * ----------------------------------------------------------------
@@ -1065,6 +1070,40 @@ InvalidateSystemCaches(void)
 }
 
 /*
+ * YbCatalogCachesFrozen
+ *
+ * Whether this backend must not update its catalog caches now, in any way:
+ * no delta refresh, no full refresh, no full invalidation.
+ *
+ * Frozen in initdb, and before a database is selected.  Frozen while catalog
+ * prefetching or a refresh fills the caches: dropping entries now would leave
+ * them half-loaded.  Frozen for a catalog read at a past point in time: the
+ * caches must show the catalog as of that time.
+ *
+ * When not frozen, each mode allows only some updates:
+ *   - object locking (YbMaybeRefreshCache): a delta or full refresh at any
+ *     point of a transaction.  PG does the same: each new lock reads the
+ *     queue (LockRelationOid), and a held lock keeps other backends from
+ *     changing that relation.
+ *   - legacy mode (YbCanInvalidateSystemCachesOnResetInLegacyMode): a full
+ *     invalidation on a queue reset, and only at transaction start.  In the
+ *     middle of a transaction the catalog cache must stay as the transaction
+ *     read it.
+ * The walsender is left to each mode.  YbMaybeRefreshCache applies delta
+ * refreshes there but skips a full invalidation (#31335).  Legacy mode skips
+ * it entirely.
+ */
+static bool
+YbCatalogCachesFrozen(void)
+{
+	return (YBCIsInitDbModeEnvVarSet() ||
+			!OidIsValid(MyDatabaseId) ||
+			YBCIsSysTablePrefetchingStarted() ||
+			yb_refresh_cache_in_progress ||
+			YbIsCatalogPinnedToReadTime());
+}
+
+/*
  *		CallSystemCacheCallbacks
  *
  *		Calls all syscache and relcache invalidation callbacks.
@@ -1106,9 +1145,8 @@ YbMaybeRefreshCache(void)
 	 * set yb_read_time later (SET LOCAL with yb_disable_catalog_version_check,
 	 * or the walsender) does, and its catalog stays pinned too.
 	 */
-	if (YBCIsSysTablePrefetchingStarted() || yb_refresh_cache_in_progress ||
-		local_catalog_version >= shared_catalog_version ||
-		YbIsCatalogPinnedToReadTime())
+	if (YbCatalogCachesFrozen() ||
+		local_catalog_version >= shared_catalog_version)
 	{
 		elog(DEBUG2,
 			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d pinned_to_read_time=%d",
@@ -1178,6 +1216,68 @@ YbMaybeRefreshCache(void)
 	PG_END_TRY();
 }
 
+/*
+ * YbCanInvalidateSystemCachesOnResetInLegacyMode
+ *
+ * #28008: whether a shared inval queue reset read now may invalidate the
+ * caches in place (YbInvalidateSystemCachesAtTransactionStart).  If not, the
+ * reset sets the catalog version to 0 (InvalidateSystemCaches).
+ *
+ * Version 0 waits for a refresh at the next client message.  Inside a CALL or
+ * DO block no client message comes between the internal transactions.  So
+ * every DocDB request sends version 0, and with object locking off the
+ * tserver rejects it.  A procedure's own COMMIT causes such a reset when it
+ * sends more messages than the queue holds.  The next transaction reads the
+ * reset at its start.
+ *
+ * Only at transaction start: the transaction has read nothing yet.  In the
+ * middle of a transaction the catalog cache must stay as it is.  Not with
+ * object locking: the tserver skips the version check there.  Not in the
+ * walsender (#31335), and not when YbCatalogCachesFrozen.
+ *
+ * TODO: parallel workers take no object locks even when object locking is on.
+ * So YBCIsLegacyModeForCatalogOps counts them as legacy mode here.  Revisit
+ * once parallel workers handle concurrent DDL.
+ */
+static bool
+YbCanInvalidateSystemCachesOnResetInLegacyMode(bool yb_at_txn_start)
+{
+	return (yb_at_txn_start &&
+			YBCIsLegacyModeForCatalogOps() &&
+			!am_walsender &&
+			!YbCatalogCachesFrozen());
+}
+
+/*
+ * YbInvalidateSystemCachesAtTransactionStart
+ *
+ * #28008: the reset callback in legacy mode, when
+ * YbCanInvalidateSystemCachesOnResetInLegacyMode holds.  Invalidate the
+ * caches in place, as PG does on a reset, and keep the version.  A reset
+ * means this backend lost messages, not that the catalog moved.  The DocDB
+ * table cache needs no step: every DDL invalidates the table cache entries
+ * of the tables it changes when it runs.
+ */
+static void
+YbInvalidateSystemCachesAtTransactionStart(void)
+{
+	elog(LOG,
+		 "YbInvalidateSystemCachesAtTransactionStart: full invalidation at "
+		 "version %" PRIu64
+		 ", subsequent execution may be slow until caches are re-warmed",
+		 YbGetCatalogCacheVersion());
+	yb_refresh_cache_in_progress = true;
+	PG_TRY();
+	{
+		InvalidateSystemCachesExtended(false, false);
+	}
+	PG_FINALLY();
+	{
+		yb_refresh_cache_in_progress = false;
+	}
+	PG_END_TRY();
+}
+
 /* ----------------------------------------------------------------
  *					  public functions
  * ----------------------------------------------------------------
@@ -1194,6 +1294,14 @@ YbMaybeRefreshCache(void)
 void
 AcceptInvalidationMessages(void)
 {
+	YbAcceptInvalidationMessages(false /* yb_at_txn_start */ );
+}
+
+void
+YbAcceptInvalidationMessages(bool yb_at_txn_start)
+{
+	bool		yb_invalidate_in_place;
+
 #ifdef USE_ASSERT_CHECKING
 	/* message handlers shall access catalogs only during transactions */
 	if (IsTransactionState())
@@ -1207,8 +1315,12 @@ AcceptInvalidationMessages(void)
 		YbMaybeRefreshCache();
 	}
 
+	yb_invalidate_in_place =
+		YbCanInvalidateSystemCachesOnResetInLegacyMode(yb_at_txn_start);
 	ReceiveSharedInvalidMessages(LocalExecuteInvalidationMessage,
-								 InvalidateSystemCaches);
+								 (yb_invalidate_in_place ?
+								  YbInvalidateSystemCachesAtTransactionStart :
+								  InvalidateSystemCaches));
 
 	/*----------
 	 * Test code to force cache flushes anytime a flush could happen.
