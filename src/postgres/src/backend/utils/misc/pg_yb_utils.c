@@ -1533,7 +1533,6 @@ typedef struct
 static YbDdlTransactionState ddl_transaction_state = {0};
 
 static void YBResetEnableSpecialDDLMode();
-static void YBResetDdlState();
 
 void
 YBCRecreateTransaction()
@@ -2526,6 +2525,8 @@ bool		yb_whitelist_extra_stmts_for_pl_speculative_execution = false;
 
 bool		yb_debug_log_docdb_error_backtrace = false;
 
+bool		yb_keep_docdb_error_context = false;
+
 bool		yb_debug_original_backtrace_format = false;
 
 bool		yb_debug_log_internal_restarts = false;
@@ -2798,7 +2799,11 @@ YBClearDdlTransactionState()
 	};
 }
 
-static void
+/*
+ * Exported so callers that enter DDL mode outside ProcessUtility (the logical
+ * replication apply worker) can recover the same way on error.
+ */
+void
 YBResetDdlState()
 {
 	YbcStatus	status = NULL;
@@ -11647,7 +11652,7 @@ HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const char *text_do
 		YBCFreeStatus(status);
 		yb_errapply_yb_status(&status_data, 1);
 		errcode(pg_err_code);
-		errhidecontext(true);
+		errhidecontext(!yb_keep_docdb_error_context);
 		if (yb_debug_log_docdb_error_backtrace)
 			errbacktrace();
 		errfinish(filename, lineno, funcname);
