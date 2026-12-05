@@ -10,24 +10,38 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
-import com.google.api.client.util.Throwables;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.yb.client.ListTabletServersResponse;
 import org.yb.client.YBClientApi;
 
-// Helper class to wait for a minimum number of tservers to heartbeat to the
-// master leader. Currently the minimum is the same as the replication factor,
-// so that next set of tasks like creating a table will not lack tserver resources.
+// Waits until the master leader has a registry entry for every tserver of the universe, matched by
+// the node's IPs against any address the entry registered (broadcast or private RPC), so that the
+// next tasks, like creating a table, do not lack tserver resources. With
+// yb.task.wait_for_tservers_by_address off, it waits only until the registry holds as many entries
+// as the universe has tservers, dead entries included.
+// An entry counts whether or not it is live, so a tserver that is down does not fail the wait.
+// Known limits:
+// - An earlier tserver's dead entry at the same IP satisfies the wait before the new tserver
+//   registers, for example after Remove node and Add node on the same node.
+// - A tserver none of whose registered addresses is an address YBA has for the node never matches.
+// - After a master leader change on a DB without a persisted tserver registry, a tserver that is
+//   down has an entry only if a tablet's Raft config still lists it, so the wait can fail.
 @Slf4j
 public class WaitForTServerHeartBeats extends AbstractTaskBase {
 
-  // Timeout when minimum number of tservers have not heartbeatean to master leader.
+  // Timeout when the tservers have not heartbeaten to the master leader.
   private static final long TIMEOUT_SERVER_WAIT_MS = 120000;
 
   // Time to wait (in millisec) during each iteration of check.
@@ -54,46 +68,82 @@ public class WaitForTServerHeartBeats extends AbstractTaskBase {
   @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-    int numTservers = universe.getTServers().size();
+    Set<String> missing =
+        universe.getTServers().stream().map(NodeDetails::getNodeName).collect(Collectors.toSet());
+    log.info(
+        "Running {}: masterAddresses={}, nodes={}.",
+        getName(),
+        universe.getMasterAddresses(),
+        missing);
+    if (missing.isEmpty()) {
+      return;
+    }
+    boolean byAddress =
+        confGetter.getConfForScope(universe, UniverseConfKeys.waitForTserversByAddress);
+    int numTservers = missing.size();
+    int numEntries = -1;
+    String lastError = null;
+    int numTries = 1;
+    long start = System.currentTimeMillis();
     try (YBClientApi client = ybService.getUniverseClient(universe)) {
-      log.info(
-          "Running {}: masterAddresses={}, numTservers={}.",
-          getName(),
-          universe.getMasterAddresses(),
-          numTservers);
-      int numTries = 1;
-      long start = System.currentTimeMillis();
-      boolean timedOut = false;
-      do {
+      while (true) {
         try {
-          int currentNumTservers = client.listTabletServers().getTabletServersCount();
-
-          log.info("{} tservers heartbeating to master leader.", currentNumTservers);
-
-          if (currentNumTservers >= numTservers) {
-            break;
+          ListTabletServersResponse response = client.listTabletServers();
+          if (byAddress) {
+            Set<String> registeredHosts =
+                response.getTabletServersList().stream()
+                    .flatMap(server -> server.getRegisteredHosts().stream())
+                    .collect(Collectors.toSet());
+            missing.removeIf(name -> isRegistered(universe.getNode(name), registeredHosts));
+          } else {
+            numEntries = response.getTabletServersCount();
+            if (numEntries >= numTservers) {
+              missing.clear();
+            }
           }
-
+          if (missing.isEmpty()) {
+            return;
+          }
           log.info(
-              "Waiting to make sure {} tservers are heartbeating to master leader; retrying "
-                  + "after {}ms. Tried {} times.",
-              numTservers,
+              "Waiting for {}; retrying after {}ms. Tried {} times.",
+              describeWait(byAddress, missing, numTservers, numEntries),
               WAIT_EACH_ATTEMPT_MS,
               numTries);
-          waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
-          numTries++;
         } catch (CancellationException e) {
           throw e;
         } catch (Exception e) {
+          lastError = e.getMessage();
           log.warn("{}: ignoring error '{}'.", getName(), e.getMessage());
         }
-        timedOut = System.currentTimeMillis() >= start + TIMEOUT_SERVER_WAIT_MS;
-      } while (!timedOut);
-      if (timedOut) {
-        throw new RuntimeException(getName() + " timed out.");
+        if (System.currentTimeMillis() >= start + TIMEOUT_SERVER_WAIT_MS) {
+          throw new RuntimeException(
+              getName()
+                  + " timed out waiting for "
+                  + describeWait(byAddress, missing, numTservers, numEntries)
+                  + (lastError == null ? "" : "; last error: " + lastError));
+        }
+        waitFor(Duration.ofMillis(getSleepMultiplier() * WAIT_EACH_ATTEMPT_MS));
+        numTries++;
       }
+    } catch (RuntimeException e) {
+      throw e;
     } catch (Exception e) {
-      Throwables.propagate(e);
+      throw new RuntimeException(e);
     }
+  }
+
+  private static String describeWait(
+      boolean byAddress, Set<String> missing, int numTservers, int numEntries) {
+    if (byAddress) {
+      return "the tservers on " + missing + " to register with the master leader";
+    }
+    return String.format(
+        "%d tserver registry entries on the master leader (it has %s)",
+        numTservers, numEntries < 0 ? "not answered" : String.valueOf(numEntries));
+  }
+
+  // Matches from the node's side: a host maps to every node with that IP, not only the first.
+  private static boolean isRegistered(NodeDetails node, Set<String> registeredHosts) {
+    return node != null && Util.getNodeIps(node).stream().anyMatch(registeredHosts::contains);
   }
 }
