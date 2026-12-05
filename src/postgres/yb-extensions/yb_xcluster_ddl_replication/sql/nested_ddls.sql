@@ -58,3 +58,56 @@ DROP EXTENSION pgcrypto;
 
 SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
 select * from TEST_verify_replicated_ddls();
+
+CALL TEST_reset();
+
+-- CREATE TABLE AS that references PL/pgSQL variables is rejected: the target
+-- re-parses the query text without the variable values.
+CREATE TABLE ctas_base (k INT, v TEXT);
+DO $$
+#variable_conflict use_variable
+DECLARE
+  v BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_shadow AS SELECT k, v FROM ctas_base;
+END $$;
+
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TABLE ctas_var AS SELECT k, x AS v FROM ctas_base;
+END $$;
+
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  EXECUTE 'CREATE TABLE ctas_using AS SELECT k, $1 AS v FROM ctas_base' USING x;
+END $$;
+
+-- With a temporary target table, CREATE TABLE AS with variables is allowed:
+-- temporary tables are not replicated.
+DO $$
+DECLARE
+  x INT := 1;
+BEGIN
+  CREATE TEMP TABLE ctas_temp AS SELECT k, x AS v FROM ctas_base;
+  CREATE TABLE pg_temp.ctas_pg_temp AS SELECT k, x AS v FROM ctas_base;
+  PERFORM set_config('search_path', 'pg_temp, public', true);
+  CREATE TABLE ctas_temp_path AS SELECT k, x AS v FROM ctas_base;
+END $$;
+
+-- Without parameters, CREATE TABLE AS in a DO block is still replicated, and
+-- so is one whose values are inlined with EXECUTE format().
+DO $$
+DECLARE
+  x BIGINT := 1;
+BEGIN
+  CREATE TABLE ctas_noparam AS SELECT k, v FROM ctas_base;
+  EXECUTE format('CREATE TABLE ctas_format AS SELECT k, %L::BIGINT AS v '
+                 'FROM ctas_base', x);
+END $$;
+
+SELECT yb_data FROM public.TEST_filtered_ddl_queue() ORDER BY ddl_end_time;
+select * from TEST_verify_replicated_ddls();
