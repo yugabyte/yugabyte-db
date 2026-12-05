@@ -5338,6 +5338,14 @@
   max => 'INT_MAX',
 },
 
+{ name => 'yb_subscription_use_yboutput', type => 'bool', context => 'PGC_USERSET', group => 'REPLICATION_SUBSCRIBERS',
+  short_desc => 'Create subscription slots with the yboutput plugin instead of pgoutput.',
+  long_desc => 'Only yboutput carries YugabyteDB\'s own replica identities, so a table with replica identity CHANGE can only be replicated to a subscription with this enabled. Set it in the configuration file rather than per session: tablesync workers create their own slots and do not inherit a session setting.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'yb_subscription_use_yboutput',
+  boot_val => 'false',
+},
+
 { name => 'yb_tcmalloc_drain_cpu_caches_after_statement', type => 'bool', context => 'PGC_SUSET', group => 'RESOURCES_MEM',
   short_desc => 'After each statement, return the objects cached in the TCMalloc per-CPU caches of the backend to the central free lists.',
   flags => 'GUC_NOT_IN_SAMPLE',
