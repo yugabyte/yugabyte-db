@@ -1162,43 +1162,35 @@ Status XClusterOutboundReplicationGroup::CheckpointNewTable(
     }
   }
 
-  // Streams recorded by an earlier attempt are not checkpointed again.
+  // A table stream recorded by an earlier attempt is not checkpointed again. Its anchor needs no
+  // checkpoint either: WriteXClusterStreamBootstrapInfo records an INITIATED anchor first.
   const auto table_stream_id = table_streams.front().second;
-  const bool table_stream_recorded =
-      !VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(table_stream_id)).empty();
+  if (!VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(table_stream_id))
+           .empty()) {
+    LOG_WITH_PREFIX(INFO) << "Not checkpointing xCluster stream " << table_stream_id
+                          << " of table " << table_id
+                          << " again, since an earlier attempt recorded its checkpoint";
+    completion_cb(Status::OK());
+    return Status::OK();
+  }
+
   if (anchor_stream_id) {
     anchor_tablet_ids =
         VERIFY_RESULT(helper_functions_.get_stream_bootstrap_tablets_func(*anchor_stream_id));
-  }
-  const bool anchor_recorded = !anchor_tablet_ids.empty();
-
-  if (table_stream_recorded) {
-    if (!anchor_stream_id || anchor_recorded) {
-      LOG_WITH_PREFIX(INFO) << "Not checkpointing xCluster stream " << table_stream_id
-                            << " of table " << table_id
-                            << " again, since an earlier attempt recorded its checkpoint";
-      completion_cb(Status::OK());
-      return Status::OK();
+    if (anchor_tablet_ids.empty()) {
+      // Checkpoint the anchor together with the table stream. An unrecorded anchor may have been
+      // checkpointed before (its record is skipped for an index checkpointed again after its
+      // backfill, and may fail to be written), but it kept splits blocked, so its tablets are
+      // still the current ones.
+      table_streams.emplace_back(table_id, *anchor_stream_id);
+    } else {
+      // Either the table stream replaces one whose DDL the target rolled back, or an earlier
+      // attempt recorded only the anchor. Start the table stream from the anchor's tablets, which
+      // may have split since, and leave the anchor's checkpoint as it is.
+      LOG_WITH_PREFIX(INFO) << "Checkpointing xCluster stream " << table_stream_id << " of table "
+                            << table_id << " from the tablets of WAL_ANCHOR stream "
+                            << *anchor_stream_id << ": " << AsString(anchor_tablet_ids);
     }
-    // The streams are recorded by separate sys catalog writes, and the anchor's did not land. The
-    // anchor kept splits blocked, so its tablets are still the ones the table stream recorded.
-    LOG_WITH_PREFIX(INFO) << "Checkpointing only WAL_ANCHOR stream " << *anchor_stream_id
-                          << " of table " << table_id << ", since an earlier attempt recorded the "
-                          << "checkpoint of xCluster stream " << table_stream_id;
-    table_streams.front().second = *anchor_stream_id;
-  } else if (anchor_stream_id && !anchor_recorded) {
-    // Checkpoint the anchor together with the table stream. An unrecorded anchor may have been
-    // checkpointed before (its record is skipped for an index checkpointed again after its
-    // backfill, and may fail to be written), but it kept splits blocked, so its tablets are
-    // still the current ones.
-    table_streams.emplace_back(table_id, *anchor_stream_id);
-  } else if (anchor_recorded) {
-    // Either the table stream replaces one whose DDL the target rolled back, or an earlier attempt
-    // recorded only the anchor. Start the table stream from the anchor's tablets, which may have
-    // split since, and leave the anchor's checkpoint as it is.
-    LOG_WITH_PREFIX(INFO) << "Checkpointing xCluster stream " << table_stream_id << " of table "
-                          << table_id << " from the tablets of WAL_ANCHOR stream "
-                          << *anchor_stream_id << ": " << AsString(anchor_tablet_ids);
   }
 
   RETURN_NOT_OK(helper_functions_.checkpoint_xcluster_streams_func(

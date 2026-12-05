@@ -1030,23 +1030,21 @@ TEST_F(
   ASSERT_EQ(xcluster_streams.size(), streams_before + 1);
 }
 
-// When an earlier attempt recorded the table stream but not its WAL anchor, CheckpointNewTable
-// checkpoints the anchor alone, and does nothing once both are recorded.
-TEST_F(XClusterOutboundReplicationGroupMockedAutomaticDDLMode, CheckpointUnrecordedAnchorAlone) {
+// CheckpointNewTable checkpoints nothing once the table stream is recorded, whether or not its WAL
+// anchor is.
+TEST_F(
+    XClusterOutboundReplicationGroupMockedAutomaticDDLMode,
+    RecordedTableStreamNotCheckpointedAgain) {
   auto outbound_rg = CreateReplicationGroup();
   ASSERT_OK(outbound_rg->AddNamespaceSync(kEpoch, kNamespaceId, kTimeout));
   const auto streams = ASSERT_RESULT(CreateStreamsForNewTable(*outbound_rg, kTableId1));
   const std::vector<TabletId> tablet_ids{"tablet1"};
 
+  // An index's anchor is not recorded when its table stream is recorded after the backfill.
   SetStreamBootstrapTablets(streams.stream_id, tablet_ids);
   auto calls = ASSERT_RESULT(CheckpointNewTable(*outbound_rg, kTableId1));
-  ASSERT_EQ(calls.size(), 1);
-  ASSERT_EQ(calls[0].table_streams.size(), 1);
-  ASSERT_EQ(calls[0].table_streams[0].first, kTableId1);
-  ASSERT_EQ(calls[0].table_streams[0].second, streams.anchor_stream_id);
-  ASSERT_TRUE(calls[0].op0_tablet_ids.empty());
+  ASSERT_TRUE(calls.empty());
 
-  // With both streams recorded there is nothing left to checkpoint.
   SetStreamBootstrapTablets(streams.anchor_stream_id, tablet_ids);
   calls = ASSERT_RESULT(CheckpointNewTable(*outbound_rg, kTableId1));
   ASSERT_TRUE(calls.empty());

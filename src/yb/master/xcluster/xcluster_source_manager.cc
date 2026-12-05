@@ -902,6 +902,12 @@ Status XClusterSourceManager::WriteXClusterStreamBootstrapInfo(
     }
     streams.emplace_back(VERIFY_RESULT(std::move(stream_result)), &tablet_ids);
   }
+  // Each stream is written separately. Write WAL anchors first, so that a failure between the
+  // writes cannot leave a table stream recorded without its anchor, which CheckpointNewTable does
+  // not checkpoint again.
+  std::ranges::stable_partition(streams, [](const auto& entry) {
+    return entry.first->LockForRead()->pb.xcluster_is_wal_anchor();
+  });
 
   for (auto& [stream, tablet_ids_ptr] : streams) {
     const auto& stream_id = stream->StreamId();
