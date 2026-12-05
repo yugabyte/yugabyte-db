@@ -79,6 +79,7 @@ DECLARE_bool(TEST_skip_deleting_split_tablets);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
 DECLARE_int32(cdc_state_checkpoint_update_interval_ms);
 DECLARE_bool(enable_automatic_tablet_splitting);
+DECLARE_int32(ysql_client_read_write_timeout_ms);
 DECLARE_uint64(post_split_compaction_input_size_threshold_bytes);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
@@ -1681,6 +1682,77 @@ TEST_F(XClusterDBScopedTest, VerifyXClusterSliceReportsTryAgainWhenTargetIsBehin
   ASSERT_EQ(ASSERT_RESULT(matched["target"]["row_count"].GetUint64()), kNumRows);
 
   ResumeXClusterApply();
+}
+
+// #37675: while the source is down, the target's xCluster safe time stops. A read on the target
+// must still return the rows as of that safe time. A parallel plan used to pick its read time as
+// "now", ahead of the frozen safe time, and then wait for the safe time to reach it, which never
+// happens while the source is down.
+TEST_F(XClusterDBScopedTest, ParallelQueryOnTargetWhileSourceIsDown) {
+  // Bounds the wait of a read that is stuck behind the safe time, so the unfixed code fails here
+  // instead of at the 600 s default.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) =
+      narrow_cast<int32_t>(kTimeout.ToMilliseconds());
+  ASSERT_OK(SetUpClusters());
+  ASSERT_OK(CheckpointReplicationGroup());
+  ASSERT_OK(CreateReplicationFromCheckpoint());
+
+  const int64_t kNumRows = 2000;
+  ASSERT_OK(InsertRowsInProducer(0, kNumRows, producer_table_));
+  ASSERT_OK(WaitForSafeTimeToAdvanceToNow());
+  const auto table = producer_table_->name().table_name();
+  const auto count_query = Format("SELECT count(*) FROM $0", table);
+
+  {
+    TEST_SetThreadPrefixScoped prefix_se("P");
+    producer_cluster_.pg_supervisor_->Stop();
+    producer_cluster_.mini_cluster_->Shutdown();
+  }
+
+  // The safe time has stopped once two readings, taken twice the update interval apart, agree.
+  const auto poll_interval = FLAGS_xcluster_safe_time_update_interval_secs * 2s;
+  HybridTime previous;
+  HybridTime frozen_safe_time;
+  ASSERT_OK(LoggedWaitFor(
+      [this, &previous, &frozen_safe_time]() -> Result<bool> {
+        const auto current = VERIFY_RESULT(TargetXClusterSafeTime());
+        SCHECK(current.is_valid(), IllegalState, "Target reported no xCluster safe time");
+        const bool at_rest = previous.is_valid() && current == previous;
+        previous = current;
+        frozen_safe_time = current;
+        return at_rest;
+      },
+      kTimeout, "target's xCluster safe time to stop advancing", poll_interval,
+      /* delay_multiplier = */ 1.0, poll_interval));
+
+  auto conn = ASSERT_RESULT(consumer_cluster_.ConnectToDB(namespace_name));
+  ASSERT_OK(conn.Execute("SET yb_xcluster_consistency_level = database"));
+  ASSERT_OK(conn.Execute("SET yb_enable_parallel_scan_hash_sharded = on"));
+  ASSERT_OK(conn.Execute("SET max_parallel_workers_per_gather = 2"));
+  ASSERT_OK(conn.Execute("SET parallel_setup_cost = 0"));
+  ASSERT_OK(conn.Execute("SET parallel_tuple_cost = 0"));
+  ASSERT_OK(conn.Execute("SET min_parallel_table_scan_size = 0"));
+  ASSERT_OK(conn.Execute("SET debug_parallel_query = on"));
+
+  // Autocommit, the first statement of a REPEATABLE READ block, and a READ COMMITTED block each
+  // pick a new read time for the parallel query.
+  for (const auto& begin : {"", "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                            "BEGIN ISOLATION LEVEL READ COMMITTED"}) {
+    SCOPED_TRACE(begin);
+    if (*begin) {
+      ASSERT_OK(conn.Execute(begin));
+    }
+    // Worker launch proves the query runs the parallel path.
+    const auto plan = ASSERT_RESULT(conn.FetchAllAsString(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + count_query));
+    ASSERT_STR_CONTAINS(plan, "Workers Launched: 1");
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(count_query)), kNumRows);
+    if (*begin) {
+      ASSERT_OK(conn.CommitTransaction());
+    }
+  }
+
+  ASSERT_EQ(ASSERT_RESULT(TargetXClusterSafeTime()), frozen_safe_time);
 }
 
 TEST_F(XClusterDBScopedTest, CreateTable) {
