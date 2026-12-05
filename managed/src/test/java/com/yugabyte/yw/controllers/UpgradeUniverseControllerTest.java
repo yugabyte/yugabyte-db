@@ -682,6 +682,47 @@ public class UpgradeUniverseControllerTest extends PlatformGuiceApplicationBaseT
   }
 
   @Test
+  public void testKubernetesOverridesUpgradeKeepsStoredGFlags() {
+    UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.KubernetesOverridesUpgrade);
+    when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
+    Universe universe = prepareK8sUniverseForOverridesUpgrade("Overrides GFlags Universe");
+    SpecificGFlags stored =
+        SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "2"));
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UserIntent userIntent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+              userIntent.specificGFlags = stored.clone();
+              userIntent.masterGFlags = new HashMap<>(Map.of("master-flag", "1"));
+              userIntent.tserverGFlags = new HashMap<>(Map.of("tserver-flag", "2"));
+            });
+
+    Result result =
+        runUpgrade(
+            universe,
+            p -> {
+              p.universeOverrides = "tserver:\n  podLabels:\n    env: test";
+              UserIntent userIntent = p.getPrimaryCluster().userIntent;
+              userIntent.specificGFlags =
+                  SpecificGFlags.construct(Map.of("master-flag", "1"), Map.of("tserver-flag", "3"));
+              userIntent.tserverGFlags = new HashMap<>(Map.of("tserver-flag", "3"));
+            },
+            KubernetesOverridesUpgradeParams.class,
+            "kubernetes_overrides");
+    assertOk(result);
+
+    // The Kubernetes upgrade tasks pass these clusters' gflags to Helm.
+    ArgumentCaptor<KubernetesOverridesUpgradeParams> argCaptor =
+        ArgumentCaptor.forClass(KubernetesOverridesUpgradeParams.class);
+    verify(mockCommissioner).submit(eq(TaskType.KubernetesOverridesUpgrade), argCaptor.capture());
+    UserIntent submitted = argCaptor.getValue().getPrimaryCluster().userIntent;
+    assertEquals(stored, submitted.specificGFlags);
+    assertEquals(Map.of("master-flag", "1"), submitted.masterGFlags);
+    assertEquals(Map.of("tserver-flag", "2"), submitted.tserverGFlags);
+  }
+
+  @Test
   public void testKubernetesOverridesUpgradeWithBatchSize() {
     UUID fakeTaskUUID = FakeDBApplication.buildTaskInfo(null, TaskType.KubernetesOverridesUpgrade);
     when(mockCommissioner.submit(any(), any())).thenReturn(fakeTaskUUID);
