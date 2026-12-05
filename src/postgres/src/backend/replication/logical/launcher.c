@@ -1788,7 +1788,8 @@ GetLeaderApplyWorkerPid(pid_t pid)
 Datum
 pg_stat_get_subscription(PG_FUNCTION_ARGS)
 {
-#define PG_STAT_GET_SUBSCRIPTION_COLS	10
+/* YB: 10 upstream columns plus yb_last_commit_ht. */
+#define PG_STAT_GET_SUBSCRIPTION_COLS	11
 	Oid			subid = PG_ARGISNULL(0) ? InvalidOid : PG_GETARG_OID(0);
 	int			i;
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
@@ -1867,6 +1868,15 @@ pg_stat_get_subscription(PG_FUNCTION_ARGS)
 				/* Should never happen. */
 				elog(ERROR, "unknown worker type");
 		}
+
+		/*
+		 * YB: only a YugabyteDB publisher reports hybrid times, so this stays
+		 * unset - and therefore NULL - against a PostgreSQL one.
+		 */
+		if (!XLogRecPtrIsValid(worker.yb_last_commit_ht))
+			nulls[10] = true;
+		else
+			values[10] = Int64GetDatum((int64) worker.yb_last_commit_ht);
 
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
 							 values, nulls);
