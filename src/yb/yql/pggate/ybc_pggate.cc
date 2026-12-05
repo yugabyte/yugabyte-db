@@ -675,6 +675,11 @@ YbcStatus YBCPgUpdateTableCacheMinVersion(uint64_t min_ysql_catalog_version) {
   return ToYBCStatus(pgapi->UpdateTableCacheMinVersion(min_ysql_catalog_version));
 }
 
+YbcStatus YBCPgInvalidateTableCacheForLostInvalMessages() {
+  pgapi->InvalidateTableCacheForLostInvalMessages();
+  return YBCStatusOK();
+}
+
 const YbcPgTypeEntity *YBCPgFindTypeEntity(YbcPgOid type_oid) {
   return pgapi->pg_types().Find(type_oid);
 }

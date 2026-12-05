@@ -83,11 +83,20 @@ YbcStatus YBCPgDestroyMemctx(YbcPgMemctx memctx);
 YbcStatus YBCPgResetMemctx(YbcPgMemctx memctx);
 void YBCPgDeleteStatement(YbcPgStatement handle);
 
-// Invalidate the sessions table cache.
+// Invalidate the sessions table cache. For a catalog version newer than the cache's: drops every
+// entry now, and the next open of a table tells the tserver the new version, which then drops its
+// whole table cache for the database. Does nothing if the version is not newer.
 YbcStatus YBCPgInvalidateCache(uint64_t min_ysql_catalog_version);
 
 // Update the table cache's min_ysql_catalog_version.
 YbcStatus YBCPgUpdateTableCacheMinVersion(uint64_t min_ysql_catalog_version);
+
+// For a backend that lost invalidation messages (a shared inval queue reset): it cannot tell
+// which of its cached tables those messages would have invalidated, and it keeps its catalog
+// version, so YBCPgInvalidateCache would do nothing. Invalidate every cached table the way one
+// applied relcache message invalidates one (YBCPgAlterTableInvalidateTableByOid). Nothing is
+// reloaded now: the next open of each table reloads it and asks the tserver to reload it too.
+YbcStatus YBCPgInvalidateTableCacheForLostInvalMessages();
 
 // Check if initdb has been already run.
 YbcStatus YBCPgIsInitDbDone(bool* initdb_done);

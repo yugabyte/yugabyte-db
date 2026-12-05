@@ -152,6 +152,8 @@ class PgApiImpl {
   // Update the table cache's min_ysql_catalog_version.
   Status UpdateTableCacheMinVersion(uint64_t min_ysql_catalog_version);
 
+  void InvalidateTableCacheForLostInvalMessages();
+
   // Get the gflag TEST_ysql_disable_transparent_cache_refresh_retry.
   bool GetDisableTransparentCacheRefreshRetry();
 

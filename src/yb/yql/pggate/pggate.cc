@@ -836,6 +836,10 @@ Status PgApiImpl::UpdateTableCacheMinVersion(uint64_t min_ysql_catalog_version) 
   return Status::OK();
 }
 
+void PgApiImpl::InvalidateTableCacheForLostInvalMessages() {
+  pg_session_->InvalidateTableCacheForLostInvalMessages();
+}
+
 bool PgApiImpl::GetDisableTransparentCacheRefreshRetry() {
   return FLAGS_TEST_ysql_disable_transparent_cache_refresh_retry;
 }

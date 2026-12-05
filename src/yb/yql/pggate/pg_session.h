@@ -183,6 +183,7 @@ class PgSession final : public std::enable_shared_from_this<PgSession> {
   std::string GenerateNewYbrowid();
 
   void InvalidateAllTablesCache(uint64_t min_ysql_catalog_version);
+  void InvalidateTableCacheForLostInvalMessages();
   void UpdateTableCacheMinVersion(uint64_t min_ysql_catalog_version);
 
   InsertOnConflictBuffer& GetInsertOnConflictBuffer(void* plan);
