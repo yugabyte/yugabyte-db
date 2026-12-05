@@ -306,6 +306,7 @@
 #include "catalog/yb_catalog_version.h"
 #include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
+#include "replication/yb_apply_ddl.h"
 #include "replication/yb_apply_prefetch.h"
 #include "replication/yb_apply_progress.h"
 #include "utils/builtins.h"
@@ -521,6 +522,18 @@ bool		yb_publisher_is_yb = false;
  */
 static XLogRecPtr yb_remote_commit_ht = InvalidXLogRecPtr;
 static XLogRecPtr yb_last_commit_ht = InvalidXLogRecPtr;
+
+/*
+ * YB: The tablesync position just before the remote transaction being applied:
+ * a table SYNCDONE there gets this transaction from the apply worker, and a
+ * copy whose snapshot is at or before it does not contain the transaction.
+ * See should_apply_changes_for_rel() for the two comparisons this mirrors.
+ */
+XLogRecPtr
+YbPosBeforeRemoteXact(void)
+{
+	return yb_publisher_is_yb ? yb_remote_commit_ht - 1 : remote_final_lsn;
+}
 
 /*
  * YB: the last transaction this worker applied, as recorded in the
@@ -802,6 +815,8 @@ static void yb_prefetch_run(EState *estate, LogicalRepRelMapEntry *rel,
 							Datum first_ybctid);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
+static YbReplicatedDdl *yb_read_ddl_queue_row(LogicalRepRelMapEntry *rel,
+											  LogicalRepTupleData *tup);
 static bool YbReplUpdateNeedsLocalRow(LogicalRepRelMapEntry *rel,
 									  bool has_oldtup,
 									  LogicalRepTupleData *oldtup,
@@ -1553,6 +1568,15 @@ apply_handle_commit(StringInfo s)
 								 LSN_FORMAT_ARGS(remote_final_lsn))));
 
 	apply_handle_commit_internal(&commit_data);
+
+	/* YB: see YbRestartAfterCommit(). */
+	if (yb_publisher_is_yb && YbRestartAfterCommit())
+	{
+		ereport(LOG,
+				(errmsg("logical replication apply worker for subscription \"%s\" will restart because a replicated DDL added tables to its publication",
+						MySubscription->name)));
+		proc_exit(0);
+	}
 
 	/*
 	 * Process any tables that are being synchronized in parallel, as well as
@@ -3033,6 +3057,9 @@ apply_handle_insert(StringInfo s)
 	MemoryContext oldctx;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	YbReplicatedDdl *yb_ddl = NULL;
+
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -3045,6 +3072,13 @@ apply_handle_insert(StringInfo s)
 
 	relid = logicalrep_read_insert(s, &newtup);
 	rel = logicalrep_rel_open(relid, RowExclusiveLock);
+
+	/* YB: catch-up ends before a transaction that changes the schema. */
+	if (IsYugaByteEnabled() && am_tablesync_worker() &&
+		YbIsReplicatedDdlQueue(rel) &&
+		YbReplicatedDdlChangesSchema(yb_read_ddl_queue_row(rel, &newtup)))
+		YbEndCatchupBeforeDdl(YbPosBeforeRemoteXact());
+
 	if (!should_apply_changes_for_rel(rel))
 	{
 		/*
@@ -3097,6 +3131,10 @@ apply_handle_insert(StringInfo s)
 		ExecCloseIndices(relinfo);
 	}
 
+	/* YB: the row describes a DDL the publisher ran; keep it for below. */
+	if (IsYugaByteEnabled() && YbIsReplicatedDdlQueue(rel))
+		yb_ddl = YbReadReplicatedDdl(rel, remoteslot);
+
 	finish_edata(edata);
 
 	/* Reset relation for error callback */
@@ -3106,6 +3144,10 @@ apply_handle_insert(StringInfo s)
 		RestoreUserContext(&ucxt);
 
 	logicalrep_rel_close(rel, NoLock);
+
+	/* YB: run it at this position in the transaction, once the row is in. */
+	if (yb_ddl != NULL)
+		YbExecuteReplicatedDdl(yb_ddl, MySubscription->oid);
 
 	end_replication_step();
 }
@@ -6827,6 +6869,10 @@ run_apply_worker(void)
 							 MySubscription->twophasestate == LOGICALREP_TWOPHASE_STATE_ENABLED ? "ENABLED" :
 							 "?")));
 
+	/* YB: a replicated DDL waits for the tables already past their copy. */
+	if (IsYugaByteEnabled() && yb_subscription_replicate_ddl)
+		YbLoadCopiesInFlight();
+
 	/* Run the main loop. */
 	start_apply(origin_startpos);
 }
@@ -7582,6 +7628,26 @@ yb_apply_worker_onexit(int code, Datum arg)
 				 errdetail("%s", YBCStatusMessageBegin(status))));
 		YBCFreeStatus(status);
 	}
+}
+
+/* YB: read a DDL queue row in a tablesync worker, which never applies it. */
+static YbReplicatedDdl *
+yb_read_ddl_queue_row(LogicalRepRelMapEntry *rel, LogicalRepTupleData *tup)
+{
+	ApplyExecutionData *edata = create_edata_for_relation(rel);
+	EState	   *estate = edata->estate;
+	TupleTableSlot *slot;
+	MemoryContext oldctx;
+	YbReplicatedDdl *ddl;
+
+	slot = ExecInitExtraTupleSlot(estate, RelationGetDescr(rel->localrel),
+								  &TTSOpsVirtual);
+	oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+	slot_store_data(slot, rel, tup);
+	MemoryContextSwitchTo(oldctx);
+	ddl = YbReadReplicatedDdl(rel, slot);
+	finish_edata(edata);
+	return ddl;
 }
 
 /* YB: drop this worker's subscription caches; the next lookup goes to storage. */
