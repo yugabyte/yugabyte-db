@@ -150,27 +150,23 @@ public class ApplicationLogsComponent implements SupportBundleComponent {
     // All the logs file names that we want to keep after filtering within start and end date
     List<String> filteredLogFiles = new ArrayList<>();
 
-    // "application.log" is the latest log file that is being updated at the moment. It holds the
-    // logs from the last rollover till now, so it is required whenever the requested window
-    // extends into the current day.
+    ApplicationLogFileNames logFileNames =
+        ApplicationLogFileNames.fromConfig(runtimeConfigFactory.globalRuntimeConf());
+
+    // The live log ("application.log" unless a prefix is set) is the latest log file that is being
+    // updated at the moment. It holds the logs from the last rollover till now, so it is required
+    // whenever the requested window extends into the current day.
     Date dateToday = supportBundleUtil.getTodaysDate();
-    if (logFiles.contains("application.log") && !endDate.before(dateToday)) {
-      filteredLogFiles.add("application.log");
+    String liveLogName = logFileNames.getLiveLogName();
+    if (logFiles.contains(liveLogName) && !endDate.before(dateToday)) {
+      filteredLogFiles.add(liveLogName);
     }
 
     // Filter the log files by a preliminary check of the name format
-    String applicationLogsRegexPattern =
-        runtimeConfigFactory
-            .globalRuntimeConf()
-            .getString("yb.support_bundle.application_logs_regex_pattern");
     List<String> rolledLogFiles =
-        supportBundleUtil.filterList(logFiles, Arrays.asList(applicationLogsRegexPattern));
+        supportBundleUtil.filterList(logFiles, Arrays.asList(logFileNames.getArchiveRegex()));
 
-    String applicationLogsSdfPattern =
-        runtimeConfigFactory
-            .globalRuntimeConf()
-            .getString("yb.support_bundle.application_logs_sdf_pattern");
-    SimpleDateFormat sdf = new SimpleDateFormat(applicationLogsSdfPattern);
+    SimpleDateFormat sdf = new SimpleDateFormat(logFileNames.getArchiveSdfPattern());
     Map<String, Date> logFileDates = new HashMap<>();
     Map<String, Integer> logFileIndexes = new HashMap<>();
     for (String logFile : rolledLogFiles) {

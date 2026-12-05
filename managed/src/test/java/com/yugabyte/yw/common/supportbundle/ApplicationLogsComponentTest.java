@@ -45,8 +45,6 @@ public class ApplicationLogsComponentTest extends FakeDBApplication {
 
   private final SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd");
   private final SimpleDateFormat dateTimeFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm");
-  private final String testRegexPattern = "application-log-\\d{4}-\\d{2}-\\d{2}(\\.\\d+)?(\\.gz)?";
-  private final String testSdfPattern = "'application-log-'yyyy-MM-dd";
 
   private Universe universe;
   private Customer customer;
@@ -80,10 +78,13 @@ public class ApplicationLogsComponentTest extends FakeDBApplication {
     when(mockBaseTaskDependencies.getRuntimeConfigFactory()).thenReturn(mockRuntimeConfigFactory);
     when(mockRuntimeConfigFactory.globalRuntimeConf()).thenReturn(mockGlobalRuntimeConfig);
     when(mockConfig.getString("log.override.path")).thenReturn(fakeSourceLogsPath);
-    when(mockGlobalRuntimeConfig.getString("yb.support_bundle.application_logs_regex_pattern"))
-        .thenReturn(testRegexPattern);
-    when(mockGlobalRuntimeConfig.getString("yb.support_bundle.application_logs_sdf_pattern"))
-        .thenReturn(testSdfPattern);
+    setLoggingConfig("", "yyyy-MM-dd");
+  }
+
+  private void setLoggingConfig(String fileNamePrefix, String rolloverPattern) {
+    when(mockGlobalRuntimeConfig.getString("yb.logging.fileNamePrefix")).thenReturn(fileNamePrefix);
+    when(mockGlobalRuntimeConfig.getString("yb.logging.rollover_pattern"))
+        .thenReturn(rolloverPattern);
   }
 
   @After
@@ -399,6 +400,70 @@ public class ApplicationLogsComponentTest extends FakeDBApplication {
     assertEquals(files.length, expectedFilesList.size());
     for (int i = 0; i < files.length; i++) {
       assertTrue(expectedFilesList.contains(files[i].getName()));
+    }
+  }
+
+  @Test
+  public void testDownloadComponentBetweenDatesWithFileNamePrefix() throws Exception {
+    // With a prefix set through logging_config, only the prefixed live log and archives are YBA's
+    // current logs.
+    setLoggingConfig("yb-platform-", "yyyy-MM-dd");
+    resetSourceLogs(
+        "yb-platform-application-log-2022-03-05.0.gz",
+        "yb-platform-application-log-2022-03-06.0.gz",
+        "yb-platform-application-log-2022-03-06.1.gz",
+        "yb-platform-application.log",
+        "application-log-2022-03-06.0.gz",
+        "application.log");
+    Date startDate = dateFormat.parse("2022-03-06");
+    Date endDate = mockSupportBundleUtil.getTodaysDate();
+
+    ApplicationLogsComponent applicationLogsComponent =
+        new ApplicationLogsComponent(mockBaseTaskDependencies, mockSupportBundleUtil);
+    applicationLogsComponent.downloadComponentBetweenDates(
+        null, customer, universe, Paths.get(fakeBundlePath), startDate, endDate, null);
+
+    List<String> expectedFilesList =
+        Arrays.asList(
+            "yb-platform-application-log-2022-03-05.0.gz",
+            "yb-platform-application-log-2022-03-06.0.gz",
+            "yb-platform-application-log-2022-03-06.1.gz",
+            "yb-platform-application.log");
+
+    File[] files = new File(fakeBundlePath + "/application_logs/").listFiles();
+    assertEquals(expectedFilesList.size(), files.length);
+    for (File file : files) {
+      assertTrue(file.getName(), expectedFilesList.contains(file.getName()));
+    }
+  }
+
+  @Test
+  public void testDownloadComponentBetweenDatesWithHourlyRollover() throws Exception {
+    // The rollover pattern is the date part of the archive names.
+    setLoggingConfig("", "yyyy-MM-dd-HH");
+    resetSourceLogs(
+        "application-log-2022-03-05-23.0.gz",
+        "application-log-2022-03-06-10.0.gz",
+        "application-log-2022-03-06-11.0.gz",
+        "application-log-2022-03-08-00.0.gz");
+    Date startDate = dateFormat.parse("2022-03-06");
+    Date endDate = dateFormat.parse("2022-03-07");
+
+    ApplicationLogsComponent applicationLogsComponent =
+        new ApplicationLogsComponent(mockBaseTaskDependencies, mockSupportBundleUtil);
+    applicationLogsComponent.downloadComponentBetweenDates(
+        null, customer, universe, Paths.get(fakeBundlePath), startDate, endDate, null);
+
+    List<String> expectedFilesList =
+        Arrays.asList(
+            "application-log-2022-03-05-23.0.gz",
+            "application-log-2022-03-06-10.0.gz",
+            "application-log-2022-03-06-11.0.gz");
+
+    File[] files = new File(fakeBundlePath + "/application_logs/").listFiles();
+    assertEquals(expectedFilesList.size(), files.length);
+    for (File file : files) {
+      assertTrue(file.getName(), expectedFilesList.contains(file.getName()));
     }
   }
 
