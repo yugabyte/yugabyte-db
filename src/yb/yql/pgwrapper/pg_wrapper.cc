@@ -461,6 +461,13 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_tcmalloc_drain_cpu_caches_after_statement, false
     "After each statement, return the objects cached in the TCMalloc per-CPU caches of the YSQL "
     "backend to the central free lists.");
 
+DEFINE_NON_RUNTIME_bool(ysql_tcmalloc_per_cpu_caches, false,
+    "Let YSQL processes use TCMalloc per-CPU caches when the tserver does. A backend allocates "
+    "almost entirely on one thread, so per-CPU caches leave it a separate cache on every CPU it "
+    "has run on. When false, the postmaster is started without glibc.pthread.rseq in "
+    "GLIBC_TUNABLES, so on glibc versions that register rseq, TCMalloc uses per-thread caches in "
+    "YSQL processes.");
+
 DEFINE_RUNTIME_PG_FLAG(bool, yb_enable_nop_alter_role_optimization, true,
     "Enable nop alter role statement optimization.");
 
@@ -647,6 +654,23 @@ string FormatPgGFlagValue(const string& value, const string& type) {
     return Format("'$0'", escaped_value);
   }
   return value;
+}
+
+std::string RemoveGlibcRseqTunable(std::string_view tunables) {
+  constexpr std::string_view kRseqPrefix = "glibc.pthread.rseq=";
+  std::string result;
+  for (size_t begin = 0; begin <= tunables.size();) {
+    auto end = std::min(tunables.find(':', begin), tunables.size());
+    auto tunable = tunables.substr(begin, end - begin);
+    if (!tunable.empty() && !tunable.starts_with(kRseqPrefix)) {
+      if (!result.empty()) {
+        result += ':';
+      }
+      result += tunable;
+    }
+    begin = end + 1;
+  }
+  return result;
 }
 
 namespace {
@@ -1254,6 +1278,21 @@ Status PgWrapper::Start() {
       FLAGS_enable_ysql_conn_mgr ? "1" : "0");
 
   rpc::SetOpenSSLEnv(&*proc_);
+
+  // Tserver launchers such as YBA's yb-server-exec.sh set glibc.pthread.rseq=0 so that TCMalloc
+  // gets rseq and per-CPU caches in the tserver. A backend allocates almost entirely on
+  // one thread, so per-CPU caches only leave it a separate cache on each CPU the scheduler moves
+  // it to. Without the tunable, glibc registers rseq first, and TCMalloc falls back to per-thread
+  // caches. glibc reads tunables when a process starts, so this must be set at the postmaster's
+  // exec; backends fork from the postmaster and keep its mode.
+  if (!FLAGS_ysql_tcmalloc_per_cpu_caches) {
+    if (const char* tunables = getenv("GLIBC_TUNABLES")) {
+      auto without_rseq = RemoveGlibcRseqTunable(tunables);
+      if (without_rseq != tunables) {
+        proc_->SetEnv("GLIBC_TUNABLES", without_rseq);
+      }
+    }
+  }
 
 #ifdef __linux__
   if (!FLAGS_postmaster_cgroup.empty()) {
