@@ -33,6 +33,8 @@ Database passwords can be managed using the following:
 
 The [passwordcheck extension](../../../additional-features/pg-extensions/extension-passwordcheck/) can be used to enforce strong passwords whenever they are set with `CREATE ROLE` or `ALTER ROLE`. passwordcheck only works for passwords that are provided in plain text. For more information, refer to the [PostgreSQL passwordcheck documentation](https://www.postgresql.org/docs/15/passwordcheck.html).
 
+To make passwords expire after a set time, or prevent users from reusing recent passwords, see [Password expiry and reuse](../../enable-authentication/ysql-password-policy/).
+
 ## Password authentication methods
 
 The following password authentication methods are supported by YugabyteDB.
