@@ -3191,8 +3191,11 @@ class PgClientSession::Impl {
     auto query = SharedExchangeQuery<T>::MakeShared(
         SharedSessionFromThis(), exchange, stats_exchange_response_size(),
         shared_exchange_queries_);
-    const auto status = DoHandleSharedExchangeQuery(
-        precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    auto status = CheckSessionTxnNotAborted();
+    if (status.ok()) {
+      status = DoHandleSharedExchangeQuery(
+          precondition_waiter, *query, input, size, id(), pid_, std::forward<Args>(args)...);
+    }
     if (!status.ok()) {
       query->SendErrorResponse(status);
     }
@@ -3644,6 +3647,18 @@ class PgClientSession::Impl {
       }
     }
     big_shared_mem_expiration_task_.StartShutdown();
+  }
+
+  Status CheckSessionTxnNotAborted() const {
+    if (!session_txn_aborted_->load(std::memory_order_acquire)) {
+      return Status::OK();
+    }
+    // Same error as for an unknown session, so that the pg backend terminates.
+    return STATUS(
+        InvalidArgument,
+        Format("Connection terminated as the session level transaction of session $0 was aborted",
+               id_),
+        Slice(), PgsqlError(YBPgErrorCode::YB_PG_CONNECTION_DOES_NOT_EXIST));
   }
 
   bool ReadyToShutdown() {
@@ -4298,6 +4313,23 @@ class PgClientSession::Impl {
       // Isolation level doesn't matter but we need to set it for conflict resolution to not treat
       // it as a single shard/fast-path transaction.
       RETURN_NOT_OK(txn->Init(IsolationLevel::READ_COMMITTED));
+      // The session level txn holds the session's advisory locks and session object locks. If it
+      // gets aborted in the background (missed heartbeats etc), the advisory locks are
+      // released and deadlock detection no longer accounts for the session object locks, so it
+      // isn't safe for the session to continue. Fail the session's subsequent requests, which
+      // terminates the pg backend, instead of checking the txn's status on every request. The
+      // session is then cleaned up as usual once the backend is gone.
+      txn->RemoteAbortCallback(
+          [session_txn_aborted = session_txn_aborted_, session_id = id_,
+           weak_txn = std::weak_ptr{txn}] {
+            // The txn id is assigned after the callback is registered, so look it up here. The
+            // heartbeat invoking this callback holds a reference to the txn.
+            const auto locked_txn = weak_txn.lock();
+            LOG(WARNING) << "Session level transaction "
+                         << (locked_txn ? locked_txn->id() : TransactionId::Nil())
+                         << " of session " << session_id << " was aborted, terminating the session";
+            session_txn_aborted->store(true, std::memory_order_release);
+          });
       session_data.session->SetTransaction(txn);
     }
     return session_data;
@@ -4609,13 +4641,6 @@ class PgClientSession::Impl {
       txn = nullptr;
     }
 
-    // TODO(advisory-locks): The session level transaction could get aborted in the background, for
-    // instance, it could happen if the heartbeats get delayed due to load etc. If we decide to
-    // honor the assumption that all session advisory locks taken in the past are active till the
-    // ysql session ends, then we need to explicitly check status of pg_session_transaction_, if
-    // exists, and fail all read/write ops if pg_session_transaction_ has failed.
-    //
-    // Refer https://github.com/yugabyte/yugabyte-db/issues/25566 for details.
     if (isolation == IsolationLevel::NON_TRANSACTIONAL) {
       return Status::OK();
     }
@@ -5335,6 +5360,9 @@ class PgClientSession::Impl {
   client::YBClient& client_;
   const PgClientSessionContext& context_;
   const std::weak_ptr<PgClientSession> shared_this_;
+  // Set by the session level txn's remote abort callback, which co-owns it.
+  const std::shared_ptr<std::atomic<bool>> session_txn_aborted_ =
+      std::make_shared<std::atomic<bool>>(false);
   const uint64_t id_;
   const pid_t pid_;
   const uint64_t lease_epoch_;
@@ -5460,6 +5488,10 @@ std::pair<uint64_t, std::byte*> PgClientSession::ObtainBigSharedMemorySegment(si
 
 void PgClientSession::StartShutdown(bool pg_service_shutting_down) {
   return impl_->StartShutdown(pg_service_shutting_down);
+}
+
+Status PgClientSession::CheckSessionTxnNotAborted() const {
+  return impl_->CheckSessionTxnNotAborted();
 }
 
 bool PgClientSession::ReadyToShutdown() const {
