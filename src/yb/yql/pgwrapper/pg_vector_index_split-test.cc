@@ -481,8 +481,11 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
     }
   });
   // While the parent stays in this term, its leader is the replica the master consults.
-  const auto initial_term = ASSERT_RESULT(parent_leader()).second;
-  ASSERT_GE(initial_term, 0) << "Parent tablet has no leader";
+  int64_t initial_term = -1;
+  ASSERT_OK(WaitFor([&parent_leader, &initial_term]() -> Result<bool> {
+    initial_term = VERIFY_RESULT(parent_leader()).second;
+    return initial_term >= 0;
+  }, 30s * kTimeMultiplier, "Parent tablet leader"));
   // Whether the replica has a vector index and no active backfill.
   auto backfill_done_on = [](const tablet::TabletPeerPtr& peer) {
     auto tablet = peer ? peer->shared_tablet_maybe_null() : nullptr;
@@ -497,7 +500,7 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
   // once the split is visible was backfilling when the master decided. Followers may legitimately
   // still be backfilling.
   threads.AddThreadFunctor(
-      [this, &parent_id, &parent_leader, &backfill_done_on, &num_tablets, initial_term,
+      [this, &parent_id, &parent_leader, backfill_done_on, &num_tablets, initial_term,
        &stop = threads.stop_flag()] {
     while (!stop.load(std::memory_order_acquire)) {
       if (ASSERT_RESULT(num_tablets()) <= 1) {
@@ -511,8 +514,16 @@ TEST_P(PgDistributedVectorIndexTest, AutoSplitDuringBackfill) {
             << "Tablet split started before the vector index backfill finished";
       } else {
         // The consulted leader is unknown, but it reported done, so some replica must be done.
-        LOG(WARNING) << "Parent leader term changed from " << initial_term << " to "
-                     << leader.second << ", checking that some replica finished the backfill";
+        // Weaker: misses a split started while the consulted leader was still backfilling if
+        // another replica had already finished.
+        if (leader.second < 0) {
+          LOG(WARNING) << "Parent tablet has no leader";
+        } else {
+          LOG(WARNING) << "Parent leader term changed from " << initial_term << " to "
+                       << leader.second;
+        }
+        LOG(WARNING) << "Consulted leader unknown, only checking that some parent replica "
+                     << "finished the backfill";
         bool any_done = false;
         for (const auto& peer : ASSERT_RESULT(ListTabletPeers(cluster_.get(), parent_id))) {
           any_done = any_done || backfill_done_on(peer);
