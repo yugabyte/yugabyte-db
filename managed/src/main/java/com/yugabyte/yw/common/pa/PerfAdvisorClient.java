@@ -26,6 +26,7 @@ import com.yugabyte.troubleshoot.pa.client.v2.model.SupportBundleSizeEstimate;
 import com.yugabyte.troubleshoot.pa.client.v2.model.SupportBundleSpec;
 import com.yugabyte.troubleshoot.pa.client.v2.model.TimeWindow;
 import com.yugabyte.troubleshoot.pa.client.v2.model.Universe;
+import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseFilter;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseMetricsExportSpec;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniversePagedResp;
 import com.yugabyte.troubleshoot.pa.client.v2.model.UniverseSpec;
@@ -189,8 +190,7 @@ public class PerfAdvisorClient {
               () ->
                   api.listUniverses(
                       new PageRequest().offset(offset).limit(PAGE_SIZE),
-                      collector.getCustomerUUID(),
-                      null,
+                      new UniverseFilter().customerUuid(collector.getCustomerUUID()),
                       null));
       page.getEntities().forEach(universe -> result.add(toUniverseMetadata(universe)));
     } while (Boolean.TRUE.equals(page.getHasNext()) && !page.getEntities().isEmpty());
@@ -538,7 +538,8 @@ public class PerfAdvisorClient {
                         : new ArrayList<>(universe.getExportConfigIds()))
                 .prometheusEnabled(universe.isMetricsExportToPrometheusEnabled())
                 .jsonlEnabled(universe.isMetricsExportJsonlEnabled()))
-        .activeTableMetricsEnabled(universe.isActiveTableMetricsEnabled());
+        .activeTableMetricsEnabled(universe.isActiveTableMetricsEnabled())
+        .advancedMetricsCollectionEnabled(universe.isAdvancedMetricsCollectionEnabled());
   }
 
   private static UniverseMetadata toUniverseMetadata(Universe universe) {
@@ -552,7 +553,10 @@ public class PerfAdvisorClient {
     }
     metadata
         .setCustomerId(spec.getCustomerUuid())
-        .setActiveTableMetricsEnabled(Boolean.TRUE.equals(spec.getActiveTableMetricsEnabled()));
+        .setActiveTableMetricsEnabled(Boolean.TRUE.equals(spec.getActiveTableMetricsEnabled()))
+        // Absent from a Perf Advisor that predates it, which always collects.
+        .setAdvancedMetricsCollectionEnabled(
+            !Boolean.FALSE.equals(spec.getAdvancedMetricsCollectionEnabled()));
     if (spec.getCollectionMode() != null) {
       metadata.setCollectionMode(CollectionMode.valueOf(spec.getCollectionMode().getValue()));
     }
@@ -735,6 +739,9 @@ public class PerfAdvisorClient {
      * it.
      */
     private boolean activeTableMetricsEnabled;
+
+    /** False for a universe registered only to graph its metrics; PA then collects nothing. */
+    private boolean advancedMetricsCollectionEnabled = true;
 
     /**
      * Every PUT sends the whole record, so an omitted mode would reset the universe to LOCAL on PA.
