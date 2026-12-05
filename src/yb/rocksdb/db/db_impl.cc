@@ -7118,11 +7118,13 @@ Status DB::Open(const DBOptions& db_options, const std::string& dbname,
       return s;
     }
     if (db_options.db_paths.size() > 1) {
+      // kCompactionStyleNone never compacts, so it has no file placement of its own to get wrong.
       if ((cfd.options.compaction_style != kCompactionStyleUniversal) &&
-          (cfd.options.compaction_style != kCompactionStyleLevel)) {
+          (cfd.options.compaction_style != kCompactionStyleLevel) &&
+          (cfd.options.compaction_style != kCompactionStyleNone)) {
         return STATUS(NotSupported,
             "More than one DB paths are only supported in "
-            "universal and level compaction styles. ");
+            "universal, level and none compaction styles. ");
       }
     }
   }
