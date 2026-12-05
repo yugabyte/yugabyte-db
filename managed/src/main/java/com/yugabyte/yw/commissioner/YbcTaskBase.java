@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.concurrent.CancellationException;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.yb.client.YbcClient;
 import org.yb.ybc.BackupServiceTaskProgressRequest;
 import org.yb.ybc.BackupServiceTaskProgressResponse;
@@ -37,6 +38,16 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
   @Override
   public UniverseTaskParams taskParams() {
     return (UniverseTaskParams) taskParams;
+  }
+
+  /**
+   * Whether this subtask stopped because it was aborted, by a user or by YBA shutting down, rather
+   * than because it failed. The parent interrupts a subtask still running 30s after an abort, so an
+   * RPC blocked at that point fails with a plain error, not a CancellationException.
+   */
+  protected static boolean isCancellation(Throwable t) {
+    return ExceptionUtils.hasCause(t, CancellationException.class)
+        || Thread.currentThread().isInterrupted();
   }
 
   public void pollTaskProgress(YbcClient ybcClient, String taskId, String nodeIp) {
