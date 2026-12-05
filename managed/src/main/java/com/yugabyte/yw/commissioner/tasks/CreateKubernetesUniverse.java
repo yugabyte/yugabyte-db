@@ -89,11 +89,11 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
    */
   private boolean hasTserverReadinessProbe(Cluster cluster) {
     UserIntent primaryIntent = taskParams().getPrimaryCluster().userIntent;
-    String chartValues =
-        kubernetesManagerFactory
-            .getManager()
-            .helmShowValues(primaryIntent.ybSoftwareVersion, null /* config */);
     try {
+      String chartValues =
+          kubernetesManagerFactory
+              .getManager()
+              .helmShowValues(primaryIntent.ybSoftwareVersion, null /* config */);
       return KubernetesUtil.getFinalOverrides(
               cluster, primaryIntent.universeOverrides, primaryIntent.azOverrides)
           .values()
@@ -104,8 +104,14 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
                 HelmUtils.mergeYaml(values, overrides);
                 return KubernetesUtil.isTserverReadinessProbeEnabled(values);
               });
-    } catch (IOException e) {
-      throw new RuntimeException("Failed to parse the helm overrides", e);
+    } catch (IOException | RuntimeException e) {
+      // A chart that can't be shown or overrides that don't parse count as a probe: skipping
+      // helm's wait only adds the waits create does itself, and the helm install subtask, which
+      // needs the same chart and overrides, reports the problem.
+      log.warn(
+          "Could not tell whether the tserver readiness probe is on; treating it as on: {}",
+          e.getMessage());
+      return true;
     }
   }
 
