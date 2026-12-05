@@ -3575,7 +3575,8 @@ TEST_F(TableTest, Cross) {
 // as its lower bound and aims at an absolute Cross target of total * (i + 1) / split_factor.
 // Unlike Tablet::DoGetSplitKeysCross, there are no tablet key bounds and no split key validation.
 yb::Result<std::vector<std::string>> GetSplitKeysCrossForTest(
-    PinnedVersion* pinned_version, int split_factor) {
+    PinnedVersion* pinned_version, int split_factor,
+    yb::CoarseTimePoint deadline = yb::CoarseTimePoint::max()) {
   const int num_keys = split_factor - 1;
   const uint64_t total_size = VERIFY_RESULT(pinned_version->TotalDataSize());
   std::vector<std::string> keys;
@@ -3584,7 +3585,7 @@ yb::Result<std::vector<std::string>> GetSplitKeysCrossForTest(
   const Slice upper_bound_key;
   for (int i = 0; i < num_keys; ++i) {
     auto key = VERIFY_RESULT(pinned_version->FindTargetKey(
-        last_key_buf, upper_bound_key, total_size * (i + 1) / split_factor));
+        last_key_buf, upper_bound_key, total_size * (i + 1) / split_factor, deadline));
     last_key_buf = key;
     keys.push_back(std::move(key));
   }
@@ -3638,6 +3639,47 @@ TEST_F(TableTest, GetSplitKeysCrossHalfOfUnevenSsts) {
   const uint64_t mid_cross = ASSERT_RESULT(pinned_version->Cross(mid_user));
   ASSERT_EQ(mid_user, "n")
       << "half-target key=" << mid_user << " Cross=" << mid_cross << " total/2=" << (total / 2);
+
+  pinned_version.reset();
+  delete db;
+}
+
+// Same layout as GetSplitKeysCrossHalfOfUnevenSsts, which shows the search there takes candidate
+// steps. A deadline that has already passed stops it before the first one with TimedOut, which
+// callers must not treat as Incomplete (a cue to fall back to another search).
+TEST_F(TableTest, GetSplitKeysCrossStopsAtDeadline) {
+  auto options = SingleLevelDbOptions();
+  options.compression = kNoCompression;
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 64;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  rocksdb::DB* db = nullptr;
+  ASSERT_NO_FATALS(OpenFreshDb(options, "find_target_deadline", &db));
+
+  constexpr size_t kScale = 256;
+  auto put_keys = [&](std::initializer_list<char> keys, size_t chunk) {
+    const std::string val(chunk * kScale, 'v');
+    for (char c : keys) {
+      ASSERT_OK(db->Put(rocksdb::WriteOptions(), std::string(1, c), val));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  };
+  put_keys({'c', 'h', 'm', 'p'}, 50);
+  put_keys({'e', 'k', 'q', 'v', 'y'}, 60);
+  put_keys({'a', 'b', 'd', 'f', 'g', 'i', 'k', 'l', 'n', 'p', 'r', 't', 'v', 'w', 'y', 'z'}, 31);
+
+  auto pinned_version = db->PinCurrentVersion();
+
+  const auto expired = GetSplitKeysCrossForTest(
+      pinned_version.get(), /*split_factor=*/2, yb::CoarseMonoClock::Now());
+  ASSERT_NOK(expired);
+  ASSERT_TRUE(expired.status().IsTimedOut()) << expired.status();
+
+  // The same pinned version still answers once the deadline is not in the way.
+  const auto keys =
+      ASSERT_RESULT(GetSplitKeysCrossForTest(pinned_version.get(), /*split_factor=*/2));
+  ASSERT_EQ(keys, std::vector<std::string>{"n"});
 
   pinned_version.reset();
   delete db;
@@ -3852,7 +3894,7 @@ TEST_P(MultiLevelIndexTableTest, FindTargetKeyFromKeyPrefixLowerBound) {
     const auto lower = RowPrefix(row);
     const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
     const uint64_t target = lower_cross + (total - lower_cross) / 2;
-    auto key = pinned_version->FindTargetKey(lower, Slice(), target);
+    auto key = pinned_version->FindTargetKey(lower, Slice(), target, yb::CoarseTimePoint::max());
     ASSERT_TRUE(key.ok()) << key.status() << ", lower bound: " << lower << ", target: " << target
                           << ", total: " << total;
     ASSERT_GT(*key, lower);
@@ -3882,7 +3924,7 @@ TEST_P(MultiLevelIndexTableTest, FindTargetKeyInSmallWindow) {
     const uint64_t lower_cross = ASSERT_RESULT(pinned_version->Cross(lower));
     const uint64_t upper_cross = ASSERT_RESULT(pinned_version->Cross(upper));
     const uint64_t target = lower_cross + (upper_cross - lower_cross) / 2;
-    auto key = pinned_version->FindTargetKey(lower, upper, target);
+    auto key = pinned_version->FindTargetKey(lower, upper, target, yb::CoarseTimePoint::max());
     ASSERT_TRUE(key.ok()) << key.status() << ", window: [" << lower << ", " << upper
                           << "), target: " << target;
     ASSERT_GT(*key, lower);

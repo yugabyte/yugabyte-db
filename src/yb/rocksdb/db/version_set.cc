@@ -89,6 +89,9 @@ DEFINE_RUNTIME_double(find_target_key_max_deviation_ratio, 0.3,
     "share, a key at the end of the DB becomes an acceptable answer and yields an empty child.");
 TAG_FLAG(find_target_key_max_deviation_ratio, advanced);
 
+DEFINE_test_flag(int32, find_target_key_step_delay_ms, 0,
+    "Sleep this long on each candidate step of Version::FindTargetKey.");
+
 DEFINE_RUNTIME_bool(log_version_edits, false,
     "Log RocksDB version edits as they are being written");
 
@@ -2340,7 +2343,9 @@ Result<std::string> Version::GetMiddleKey(Slice lower_bound) {
 }
 
 Result<std::string> Version::FindTargetKey(
-    Slice lower_bound_internal_key, Slice upper_bound_internal_key, uint64_t target_size) {
+    Slice lower_bound_internal_key, Slice upper_bound_internal_key, uint64_t target_size,
+    yb::CoarseTimePoint deadline) {
+  const auto start = yb::CoarseMonoClock::Now();
   // All SSTs live at the lowest level; we don't expect any level but 0.
   const auto level = storage_info_.num_levels_ - 1;
   DCHECK_EQ(level, 0) << "Multi-level storage is not supported";
@@ -2397,6 +2402,15 @@ Result<std::string> Version::FindTargetKey(
   // what decides whether the single pass got close enough.
   for (const auto& reader : table_readers) {
     for (;;) {
+      // Each step runs Cross() over every SST, which dwarfs a coarse clock read. A search that
+      // outlives its caller's deadline only holds a worker thread, and the caller retries.
+      const auto now = yb::CoarseMonoClock::Now();
+      if (now >= deadline) {
+        return STATUS_FORMAT(
+            TimedOut, "FindTargetKey passed its deadline after $0 candidates in $1",
+            candidates_examined, yb::MonoDelta(now - start));
+      }
+
       auto candidate = reader.table_reader->GetMiddleKeyWithinBounds(low_buf, high_buf);
       if (!candidate.ok()) {
         // Incomplete: this file has no key inside the window.
@@ -2410,6 +2424,9 @@ Result<std::string> Version::FindTargetKey(
 
       const uint64_t candidate_cross = VERIFY_RESULT(Cross(*candidate));
       ++candidates_examined;
+      if (PREDICT_FALSE(FLAGS_TEST_find_target_key_step_delay_ms > 0)) {
+        yb::SleepFor(yb::MonoDelta::FromMilliseconds(FLAGS_TEST_find_target_key_step_delay_ms));
+      }
       VLOG_WITH_FUNC(3) << "candidate: " << Slice(*candidate).ToDebugHexString()
                         << " cross: " << candidate_cross << " window: [" << low_cross << ", "
                         << high_cross << "] target: " << target_size;
