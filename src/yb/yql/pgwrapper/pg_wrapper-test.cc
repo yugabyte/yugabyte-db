@@ -109,6 +109,20 @@ TEST(FormatPgGFlagValueTest, QuotingBehavior) {
   ASSERT_EQ(FormatPgGFlagValue("true", "bool"), "true");
 }
 
+TEST(RemoveGlibcRseqTunableTest, Basic) {
+  ASSERT_EQ(RemoveGlibcRseqTunable("glibc.pthread.rseq=0"), "");
+  ASSERT_EQ(RemoveGlibcRseqTunable("glibc.pthread.rseq=0:glibc.malloc.arena_max=2"),
+            "glibc.malloc.arena_max=2");
+  ASSERT_EQ(RemoveGlibcRseqTunable("glibc.malloc.arena_max=2:glibc.pthread.rseq=0"),
+            "glibc.malloc.arena_max=2");
+  ASSERT_EQ(RemoveGlibcRseqTunable("a=1:glibc.pthread.rseq=0:b=2"), "a=1:b=2");
+  ASSERT_EQ(RemoveGlibcRseqTunable("a=1:b=2"), "a=1:b=2");
+  ASSERT_EQ(RemoveGlibcRseqTunable(""), "");
+  ASSERT_EQ(RemoveGlibcRseqTunable("glibc.pthread.rseq=0:glibc.pthread.rseq=1"), "");
+  // Only the exact tunable name is removed.
+  ASSERT_EQ(RemoveGlibcRseqTunable("glibc.pthread.rseq_x=0"), "glibc.pthread.rseq_x=0");
+}
+
 TEST(PgWrapperPathTest, PostgresExecutablePath) {
   const auto install_root = GetPostgresInstallRoot();
   const auto executable_path = PgWrapper::GetPostgresExecutablePath();
