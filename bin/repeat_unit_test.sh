@@ -345,6 +345,11 @@ if [[ $iteration -gt 0 ]]; then
       pass_or_fail="FAILED"
       keep_log=true
     fi
+  elif [[ $is_java_test == "false" ]] && \
+       grep -Eq 'Running 0 tests from 0 test (cases|suites)' "$test_log_path"; then
+    # did_test_succeed lets a run of no tests pass when the filter matches only disabled tests.
+    # Nothing ran, so do not report it as passed.
+    pass_or_fail="DISABLED"
   fi
   if [[ ${keep_log} == "true" ]]; then
     if [[ $skip_log_compression == "false" ]]; then
