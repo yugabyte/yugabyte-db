@@ -139,7 +139,7 @@ class SysCatalogPusher {
       REQUIRES(cycle_mutex_);
   // Runs a cycle that has not been skipped, timed from cycle_start.
   Result<std::optional<PushCycleResult>> CertifyAndPush(
-      CycleLeader leader, CoarseTimePoint cycle_start) REQUIRES(cycle_mutex_);
+      CycleLeader leader, MonoTime cycle_start) REQUIRES(cycle_mutex_);
   // Returns what a cycle runs on, or nullopt when this master is not the leader, or when the YSQL
   // lease or invalidation messages are off.
   Result<std::optional<CycleLeader>> PrepareCycle() REQUIRES(cycle_mutex_);

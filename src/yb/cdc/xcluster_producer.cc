@@ -66,6 +66,19 @@ using tablet::TransactionParticipant;
 
 namespace {
 
+struct XClusterRecordsContext {
+  const tablet::TabletPeer& tablet_peer;
+  std::optional<uint32_t> db_oid_to_get_sequences_for;
+  bool include_subtransactions = false;
+  UpdateOnSplitOpFunc update_on_split_op_func;
+};
+
+struct XClusterRecordsResult {
+  OpId last_op_id;
+  HybridTime last_hybrid_time;
+  bool stopped_at_change_metadata = false;
+};
+
 Result<bool> ShouldReplicateKey(
     const dockv::SubDocKey& decoded_key, std::optional<uint32_t> db_oid_to_get_sequences_for) {
   if (!db_oid_to_get_sequences_for) {
@@ -298,8 +311,6 @@ HybridTime GetSafeTimeForTarget(
 
   return leader_safe_time;
 }
-}  // namespace
-
 Result<XClusterRecordsResult> PopulateXClusterRecords(
     const XClusterRecordsContext& context, const consensus::ReplicateMsgs& messages,
     google::protobuf::RepeatedPtrField<CDCRecordPB>* records) {
@@ -332,6 +343,8 @@ Result<XClusterRecordsResult> PopulateXClusterRecords(
   }
   return result;
 }
+
+}  // namespace
 
 Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
   SCHECK(context.tablet_peer, NotFound, Format("Tablet id $0 not found", context.tablet_id));
@@ -440,7 +453,8 @@ Status GetChangesForXCluster(const XClusterGetChangesContext& context) {
   XClusterRecordsContext records_context = {
       .tablet_peer = *context.tablet_peer,
       .db_oid_to_get_sequences_for = context.stream_metadata->GetDbOidToGetSequencesFor(),
-      .include_subtransactions = FLAGS_xcluster_enable_subtxn_abort_propagation,
+      .include_subtransactions = context.override_include_subtransactions.value_or(
+          FLAGS_xcluster_enable_subtxn_abort_propagation),
       .update_on_split_op_func =
           [&context](const consensus::ReplicateMsg& msg) {
             auto s = context.update_on_split_op_func(msg);
