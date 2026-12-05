@@ -62,6 +62,8 @@
 #include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/math_util.h"
+#include "yb/util/monotime.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
@@ -2130,6 +2132,12 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
 
   std::vector<cdc::CDCStateTableEntry> entries;
 
+  // Rows read from cdc_state carry TIMESTAMP values with millisecond precision. Round up, so that
+  // the value read back is not below the retention barrier op of this stream, which would show as
+  // sent lag on a tablet that has no changes to send.
+  const auto last_replication_time = round_up_multiple_of<MicrosTime>(
+      proposed_snapshot_time.GetPhysicalValueMicros(), MonoTime::kMicrosecondsPerMillisecond);
+
   cdc::CDCStateTableEntry entry(tablet_id, cdc_sdk_stream_id);
   entry.checkpoint = OpId::FromPB(snapshot_safe_opid);
   entry.cdc_sdk_safe_time = proposed_snapshot_time.ToUint64();
@@ -2137,7 +2145,7 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
     entry.snapshot_key = "";
 
   entry.active_time = GetCurrentTimeMicros();
-  entry.last_replication_time = proposed_snapshot_time.GetPhysicalValueMicros();
+  entry.last_replication_time = last_replication_time;
   entries.push_back(std::move(entry));
 
   // add the colocated table snapshot row if it is a colocated table
@@ -2149,7 +2157,7 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
       col_entry.snapshot_key = "";
 
     col_entry.active_time = GetCurrentTimeMicros();
-    col_entry.last_replication_time = proposed_snapshot_time.GetPhysicalValueMicros();
+    col_entry.last_replication_time = last_replication_time;
     entries.push_back(std::move(col_entry));
   }
 
