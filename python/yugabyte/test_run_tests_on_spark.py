@@ -2635,6 +2635,75 @@ def test_the_archive_lock_excludes_and_gives_up(
         pass
 
 
+def timed_result(host: str, start: float, elapsed: float, uptime: Optional[float] = None,
+                 lock_wait: float = 0.0, download: float = 0.0,
+                 extract: float = 0.0) -> yb_dist_tests.TestResult:
+    result = make_result('tests-util/a-test:::A.B')
+    result.elapsed_time_sec = elapsed
+    result.worker_host = host
+    result.start_time_sec = start
+    result.worker_uptime_sec = uptime
+    result.setup_times = yb_dist_tests.WorkerSetupTimes(lock_wait, download, extract)
+    return result
+
+
+def test_worker_time_is_summed_per_phase_and_per_worker() -> None:
+    results = [
+        # Worker a sets the tree up in 52 sec, runs a test of 10 sec and, 5 sec later, one of 40.
+        timed_result('a', start=1052.0, elapsed=10.0, uptime=90.0,
+                     lock_wait=2.0, download=30.0, extract=20.0),
+        timed_result('a', start=1067.0, elapsed=40.0, uptime=157.0, extract=0.1),
+        # Worker b, up for a long time, finds the tree in place.
+        timed_result('b', start=2000.0, elapsed=25.0, uptime=4000.0, extract=0.1),
+        # Not built by a task: left out.
+        make_result('tests-util/c-test:::C.D'),
+    ]
+    assert rts.summarize_worker_time(results) == dict(
+        workers=2, tests=3, setups=1, lock_wait_sec=2.0, download_sec=30.0, extract_sec=20.2,
+        test_sec=75.0,
+        # a: from 1000 (its first task began 52 sec before its first test) to 1107. b: 25.1 sec.
+        worker_span_sec=132.1,
+        median_worker_uptime_at_first_task_sec=4000.0)
+
+
+def test_uptime_is_read_on_this_host() -> None:
+    """On Linux and on macOS alike: None here means the platform's way of reading it broke."""
+    uptime_sec = rts.read_uptime_sec()
+    assert uptime_sec is not None and uptime_sec > 0
+
+
+def test_uptime_on_macos_comes_from_the_boot_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: List[List[str]] = []
+
+    def check_output(cmd: List[str], **kwargs: Any) -> str:
+        commands.append(cmd)
+        return '{ sec = 1796160000, usec = 123456 } Tue Dec  1 12:00:00 2026\n'
+
+    monkeypatch.setattr(rts, 'is_macos', lambda: True)
+    monkeypatch.setattr(rts.subprocess, 'check_output', check_output)
+    monkeypatch.setattr(rts.time, 'time', lambda: 1796160090.5)
+    assert rts.read_uptime_sec() == 90.5
+    assert commands == [['sysctl', '-n', 'kern.boottime']]
+
+
+@pytest.mark.parametrize('failure', [FileNotFoundError('sysctl'), 'not a boot time'])
+def test_uptime_that_cannot_be_read_is_none(monkeypatch: pytest.MonkeyPatch, failure: Any) -> None:
+    def check_output(cmd: List[str], **kwargs: Any) -> str:
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(rts, 'is_macos', lambda: True)
+    monkeypatch.setattr(rts.subprocess, 'check_output', check_output)
+    assert rts.read_uptime_sec() is None
+
+
+def test_worker_time_of_no_results() -> None:
+    summary = rts.summarize_worker_time([])
+    assert (summary['workers'], summary['tests'], summary['worker_span_sec']) == (0, 0, 0.0)
+    assert summary['median_worker_uptime_at_first_task_sec'] is None
+
+
 class WorkerSide:
     """A Spark worker about to set up a task: its Spark files directory, the conf of a one-file
     tree, the archive of that tree (as the driver has it), and the untar scripts run."""
@@ -2711,10 +2780,14 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
         assert (gcs_url, dest_path, sha) == (
             'gs://a-bucket/x.tar.gz', worker.archive_path, worker.conf.archive_sha256sum)
         downloads.append(lock_is_held(worker.lock_path))
+        time.sleep(0.2)
         shutil.copyfile(worker.driver_archive, dest_path)
 
     monkeypatch.setattr(rts, 'download_archive_from_storage', download)
-    rts.initialize_remote_task(worker.conf, {})
+    setup_times = rts.initialize_remote_task(worker.conf, {})
+    assert setup_times.download_sec >= 0.2
+    assert setup_times.extract_sec > 0
+    assert setup_times.lock_wait_sec < 0.2
 
     with open(os.path.join(worker.conf.yb_src_root, 'a-file')) as extracted_file:
         assert extracted_file.read() == 'content'
@@ -2741,7 +2814,7 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
         get=lambda path: os.path.join(worker.files_dir, os.path.basename(path)),
         getRootDirectory=lambda: worker.files_dir)
     monkeypatch.setitem(sys.modules, 'pyspark', types.SimpleNamespace(SparkFiles=second))
-    rts.initialize_remote_task(worker.conf, {})
+    assert rts.initialize_remote_task(worker.conf, {}).download_sec < 0.2
     assert len(worker.scripts) == 2
     assert worker.tree_sha() == worker.conf.archive_sha256sum
 
