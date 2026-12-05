@@ -142,7 +142,9 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
 
       int numSelectSuccess1 = 0;
       int numSelectSuccess2 = 0;
-      final int NUM_ATTEMPTS = 100;
+      // Each iteration's winner is a coin flip on random priorities. 300 attempts put SKEW_LIMIT
+      // about 5 sigma from a fair split.
+      final int NUM_ATTEMPTS = 300;
       for (int i = 1; i <= NUM_ATTEMPTS; ++i) {
         LOG.info("Starting iteration " + i);
         ResultSet rs = statementForReading.executeQuery("SELECT name, job FROM staff");
@@ -157,8 +159,15 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
         statement2.execute("insert into staff(name, job) values('Bert', 'Admin');");
 
         final boolean useCount = i % 2 == 0;
-        numSelectSuccess1 += checkAssertion("connection 1", statement1, useCount);
-        numSelectSuccess2 += checkAssertion("connection 2", statement2, useCount);
+        // On the tablet it already wrote, each read's isolation level comes from tablet metadata
+        // (#1572). Each read conflicts with the other txn's insert, so at most one txn may get
+        // through.
+        final int success1 = checkAssertion("connection 1", statement1, useCount);
+        final int success2 = checkAssertion("connection 2", statement2, useCount);
+        assertTrue("Both SERIALIZABLE reads succeeded in iteration " + i,
+                   success1 + success2 <= 1);
+        numSelectSuccess1 += success1;
+        numSelectSuccess2 += success2;
 
         connection1.commit();
         connection2.commit();
@@ -172,7 +181,10 @@ public class TestOneOrTwoAdmins extends BasePgSQLTest {
                ", numSelectSuccess2=" + numSelectSuccess2 +
                ", skew=" + skew);
       final double SKEW_LIMIT = 0.3;
-      assertTrue("Skew must be less than " + SKEW_LIMIT + ": " + skew, skew < SKEW_LIMIT);
+      assertTrue("Skew must be less than " + SKEW_LIMIT + ": " + skew,
+                 Math.abs(skew) < SKEW_LIMIT);
+      assertGreaterThan("No SERIALIZABLE read succeeded",
+                        numSelectSuccess1 + numSelectSuccess2, 0);
     }
   }
 
