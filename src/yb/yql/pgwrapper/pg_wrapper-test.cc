@@ -34,6 +34,7 @@
 #include "yb/util/pg_util.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
+#include "yb/util/subprocess.h"
 #include "yb/util/test_util.h"
 #include "yb/util/to_stream.h"
 #include "yb/util/tsan_util.h"
@@ -572,6 +573,34 @@ TEST_F(PgWrapperOneNodeClusterTest, TestPgStatUserTablesPersistence) {
   ASSERT_EQ(
       last_analyze_time_before_restart.ToMicroseconds(),
       last_analyze_time_after_restart.ToMicroseconds());
+}
+
+class PgWrapperLocalhostTest : public PgWrapperOneNodeClusterTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgWrapperOneNodeClusterTest::UpdateMiniClusterOptions(options);
+    // Bind to 127.0.0.1, which is what "localhost" resolves to.
+    options->bind_to_unique_loopback_addresses = false;
+    options->wait_for_tservers_to_accept_ysql_connections = true;
+  }
+};
+
+// With no host given, YB's libpq must connect to localhost over TCP rather than to a Unix socket in
+// DEFAULT_PGSOCKET_DIR: the tserver puts its socket in a per-tserver directory instead.
+TEST_F(PgWrapperLocalhostTest, ConnectWithoutHost) {
+  ASSERT_EQ(pg_ts->bind_host(), "127.0.0.1");
+  // Go through env so that PGHOST and PGHOSTADDR from the test's environment can't supply a host.
+  const std::vector<std::string> argv{
+      "/usr/bin/env", "-u", "PGHOST", "-u", "PGHOSTADDR",
+      GetPostgresInstallRoot() + "/bin/ysqlsh",
+      "-p", std::to_string(pg_ts->ysql_port()),
+      "-U", "yugabyte",
+      "-X", "-A", "-t",
+      "-c", "SELECT 1"};
+  Subprocess proc(argv.front(), argv);
+  std::string out, err;
+  ASSERT_OK_PREPEND(proc.Call(&out, &err), Format("ysqlsh stderr: $0", err));
+  ASSERT_EQ(boost::trim_copy(out), "1");
 }
 
 class PgWrapperSingleNodeLongTxnTest : public PgWrapperOneNodeClusterTest {
