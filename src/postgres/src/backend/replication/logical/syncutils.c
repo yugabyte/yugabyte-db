@@ -154,6 +154,10 @@ launch_sync_worker(LogicalRepWorkerType wtype, int nsyncworkers, Oid relid,
  * Process possible state change(s) of relations that are being synchronized
  * and start new tablesync workers for the newly added tables. Also, start a
  * new sequencesync worker for the newly added sequences.
+ *
+ * YB: When the publisher is YB (yb_publisher_is_yb), current_lsn carries a
+ * hybrid time (commit_ht) instead of an LSN.  The callers in worker.c pass
+ * yb_last_commit_ht for YB publishers and last_received for PG publishers.
  */
 void
 ProcessSyncingRelations(XLogRecPtr current_lsn)

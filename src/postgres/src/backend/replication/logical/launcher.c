@@ -51,6 +51,7 @@
 #include "pg_yb_utils.h"
 #include "port/atomics.h"
 #include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 /* max sleep time between cycles (3min) */
@@ -592,6 +593,8 @@ retry:
 	bgw.bgw_notify_pid = MyProcPid;
 	bgw.bgw_main_arg = Int32GetDatum(slot);
 
+	elog(DEBUG2, "YB_PG_SUB: [3/6 LAUNCH] registering bgworker \"%s\" for sub=%u rel=%u",
+		 bgw.bgw_name, subid, relid);
 	if (!RegisterDynamicBackgroundWorker(&bgw, &bgw_handle))
 	{
 		/* Failed to start worker, so clean up the worker slot. */
@@ -1259,6 +1262,7 @@ ApplyLauncherMain(Datum main_arg)
 
 	ereport(DEBUG1,
 			(errmsg_internal("logical replication launcher started")));
+	elog(DEBUG2, "YB_PG_SUB: [2/6 LAUNCHER] logical replication launcher started, pid=%d", MyProcPid);
 
 	before_shmem_exit(logicalrep_launcher_onexit, (Datum) 0);
 
@@ -1317,7 +1321,11 @@ ApplyLauncherMain(Datum main_arg)
 
 		/*
 		 * YB: Reset the catalog read time so the scan of pg_subscription
-		 * reads fresh data from DocDB.
+		 * reads fresh data from DocDB.  The launcher has no database
+		 * (MyDatabaseId is invalid), so it cannot use
+		 * YbGetSharedCatalogVersion(), which needs a database OID in
+		 * per-database catalog version mode.  Resetting unconditionally is
+		 * cheap and always sees newly created or dropped subscriptions.
 		 *
 		 * A committed subscription DDL asks the launcher to forget its probe
 		 * times (AtEOXact_ApplyLauncher), so this cycle probes every
@@ -1348,6 +1356,9 @@ ApplyLauncherMain(Datum main_arg)
 		 * option.
 		 */
 		sublist = get_subscription_list();
+		if (list_length(sublist) > 0)
+			elog(DEBUG2, "YB_PG_SUB: [2/6 LAUNCHER] found %d subscription(s) in pg_subscription",
+				 list_length(sublist));
 		foreach(lc, sublist)
 		{
 			Subscription *sub = (Subscription *) lfirst(lc);
@@ -1355,6 +1366,9 @@ ApplyLauncherMain(Datum main_arg)
 			TimestampTz last_start;
 			TimestampTz now;
 			long		elapsed;
+
+			elog(DEBUG2, "YB_PG_SUB: [2/6 LAUNCHER] subscription \"%s\" (oid=%u, dbid=%u, enabled=%d)",
+				 sub->name, sub->oid, sub->dbid, sub->enabled);
 
 			if (sub->retaindeadtuples)
 			{
@@ -1435,7 +1449,11 @@ ApplyLauncherMain(Datum main_arg)
 			LWLockRelease(LogicalRepWorkerLock);
 
 			if (w != NULL)
+			{
+				elog(DEBUG2, "YB_PG_SUB: [2/6 LAUNCHER] worker already running for \"%s\" (oid=%u, pid=%d)",
+					 sub->name, sub->oid, w->proc ? w->proc->pid : 0);
 				continue;		/* worker is running already */
+			}
 
 			/*
 			 * YB: a subscription run by another node gets no worker here;
@@ -1468,6 +1486,8 @@ ApplyLauncherMain(Datum main_arg)
 				(elapsed = TimestampDifferenceMilliseconds(last_start, now)) >= wal_retrieve_retry_interval)
 			{
 				ApplyLauncherSetWorkerStartTime(sub->oid, now);
+				elog(DEBUG2, "YB_PG_SUB: [2/6 LAUNCHER] no worker for \"%s\" (oid=%u), launching apply worker",
+					 sub->name, sub->oid);
 				if (!logicalrep_worker_launch(WORKERTYPE_APPLY,
 											  sub->dbid, sub->oid, sub->name,
 											  sub->owner, InvalidOid,
