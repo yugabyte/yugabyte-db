@@ -10,6 +10,8 @@ import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.SignatureAlgorithm;
 import io.jsonwebtoken.SigningKeyResolver;
 import java.security.Key;
+import java.time.Duration;
+import java.util.Date;
 import java.util.EnumSet;
 import java.util.Optional;
 import java.util.UUID;
@@ -27,6 +29,11 @@ public class JWTVerifier {
   public static final TypedKey<ClientType> CLIENT_TYPE_CLAIM = TypedKey.create("clientType");
   public static final TypedKey<UUID> CLIENT_ID_CLAIM = TypedKey.create("clientId");
   public static final TypedKey<UUID> USER_ID_CLAIM = TypedKey.create("userId");
+  public static final String TOKEN_ISSUER = "https://www.yugabyte.com";
+  // Upper bound on exp - iat for tokens signed by clients. Node agents sign 10-minute tokens
+  // (node-agent util.JwtExpirationSecs). This is fixed, not yb.node_agent.client.token_lifetime,
+  // because that key sets the lifetime of the tokens YBA sends to node agents.
+  public static final Duration MAX_TOKEN_LIFETIME = Duration.ofMinutes(30);
 
   private final JWTKeyProvider keyProvider;
 
@@ -43,6 +50,20 @@ public class JWTVerifier {
   @Inject
   public JWTVerifier(JWTKeyProvider keyProvider) {
     this.keyProvider = keyProvider;
+  }
+
+  // The parser checks exp only when it is present. Node agents issue 10-minute tokens with these
+  // claims (node-agent util.GenerateJWT), within MAX_TOKEN_LIFETIME.
+  private void validateClaims(Claims claims) {
+    Date issuedAt = claims.getIssuedAt();
+    Date expiration = claims.getExpiration();
+    if (issuedAt == null
+        || expiration == null
+        || expiration.getTime() - issuedAt.getTime() > MAX_TOKEN_LIFETIME.toMillis()
+        || !TOKEN_ISSUER.equals(claims.getIssuer())) {
+      log.error("Token claims are missing or invalid");
+      throw new PlatformServiceException(Status.UNAUTHORIZED, "Invalid token");
+    }
   }
 
   private SigningKeyResolver getSigningKeyResolver(Request request, String jwt) {
@@ -95,6 +116,7 @@ public class JWTVerifier {
                 .build()
                 .parseClaimsJws(jwt)
                 .getBody();
+        validateClaims(claims);
         String userId = (String) claims.get(USER_ID_CLAIM.toString());
         if (StringUtils.isNotBlank(userId)) {
           UUID userUuid = UUID.fromString(userId);
