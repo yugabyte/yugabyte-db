@@ -80,8 +80,8 @@ METRIC_DEFINE_event_stats(table, vector_index_result_size,
     "Number of entries returned by vector index search.");
 METRIC_DEFINE_counter(table, vector_index_backfill_inserted_entries,
     "Backfilled entries of vector index", yb::MetricUnit::kEntries,
-    "Number of entries inserted into the vector index during backfill. Tracks the progress of "
-    "vector index backfill.");
+    "Number of entries inserted into the vector index during backfill, tracks its progress. "
+    "Ineligible vectors, e.g. zero vectors of a cosine index, are not counted.");
 
 DEFINE_RUNTIME_uint64(vector_index_max_extra_tied_results, 1024,
     "Max number of vectors tied in distance with the last vector of a vector index search page "
@@ -115,6 +115,7 @@ TAG_FLAG(vector_index_normalize_cosine_vectors, hidden);
 
 DECLARE_bool(vector_index_dump_stats);
 DECLARE_bool(vector_index_skip_filter_check);
+DECLARE_bool(TEST_vector_index_insert_ineligible_vectors);
 
 namespace yb::docdb {
 
@@ -245,6 +246,19 @@ void VectorToYSQL(const Vector& vector, ValueBuffer* out) {
     Store<RawCoordinate, LittleEndian>(coordinate_buffer, bit_cast<RawCoordinate>(coordinate));
     out->Append(Slice(coordinate_buffer, sizeof(coordinate_buffer)));
   }
+}
+
+// See VectorLSMInsertContext::min_vector_hybrid_time.
+HybridTime MinWriteTime(const DocVectorIndexInsertEntries& entries) {
+  HybridTime result;
+  for (const auto& entry : entries) {
+    const auto write_time = entry.write_time.hybrid_time();
+    if (!write_time) {
+      return HybridTime::kInvalid;
+    }
+    result.MakeAtMost(write_time);
+  }
+  return result;
 }
 
 template<vector_index::IndexableVectorType Vector>
@@ -437,6 +451,14 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return stores_payload_;
   }
 
+  Result<bool> IsEligibleVector(Slice value) const override {
+    if (ZeroVectorsEligible()) {
+      return true;
+    }
+    auto encoded = dockv::EncodedDocVectorValue::FromSlice(value);
+    return !vector_index::IsZeroVector(VERIFY_RESULT(VectorFromYSQL<Vector>(encoded.data)));
+  }
+
   bool HasReverseMapping() const override {
     return table_writes_reverse_mapping_;
   }
@@ -515,6 +537,11 @@ class DocVectorIndexImpl : public DocVectorIndex {
         context_->WaitWalDurable(down_cast<const ConsensusFrontier&>(frontier).op_id());
       },
       .vector_merge_filter_factory = std::move(merge_filter_factory),
+      .compaction_frontier = [](HybridTime history_cutoff) -> storage::UserFrontierPtr {
+        return std::make_unique<ConsensusFrontier>(
+            OpId(), HybridTime::kInvalid,
+            HistoryCutoff { .cotables_cutoff_ht = {}, .primary_cutoff_ht = history_cutoff });
+      },
       .file_extension = GetVectorIndexChunkFileExtension(options_),
       .metric_entity = metric_entity_,
       .block_cache_capacity = block_cache_ ? block_cache_->capacity() : 0,
@@ -537,15 +564,23 @@ class DocVectorIndexImpl : public DocVectorIndex {
     return lsm_.Destroy();
   }
 
-  Status Insert(
+  Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries,
       const InsertOptions& insert_options) override {
     typename LSM::InsertEntries lsm_entries;
     if (!FLAGS_TEST_vector_index_skip_insert) {
       lsm_entries.reserve(entries.size());
+      const bool skip_zero_vectors =
+          !ZeroVectorsEligible() && !FLAGS_TEST_vector_index_insert_ineligible_vectors;
       for (const auto& entry : entries) {
-        lsm_entries.push_back(VERIFY_RESULT(ConvertEntry<Vector>(
-            entry, StoresPayload(), options_.tenant_hash_group_and_range_components())));
+        auto lsm_entry = VERIFY_RESULT(ConvertEntry<Vector>(
+            entry, StoresPayload(), options_.tenant_hash_group_and_range_components()));
+        // Not SquaredLength(vector) != 0: it gives the same answer, but goes through all
+        // coordinates, while IsZeroVector usually stops at the first one.
+        if (skip_zero_vectors && vector_index::IsZeroVector(lsm_entry.vector)) {
+          continue;
+        }
+        lsm_entries.push_back(std::move(lsm_entry));
       }
     }
     vector_index::VectorLSMInsertContext context {
@@ -553,14 +588,16 @@ class DocVectorIndexImpl : public DocVectorIndex {
       .chunk_size = insert_options.chunk_size,
       .reservation_mode = insert_options.reservation_mode,
       .chunk_holds = insert_options.chunk_holds,
+      .min_vector_hybrid_time = MinWriteTime(entries),
     };
     RETURN_NOT_OK(lsm_.Insert(lsm_entries, context));
+    auto num_inserted = lsm_entries.size();
     if (FLAGS_TEST_vector_index_duplicate_inserted_vectors && !lsm_entries.empty()) {
       // The mutable chunk could keep only one copy.
       RETURN_NOT_OK(lsm_.Flush(/* wait= */ false));
-      return lsm_.Insert(std::move(lsm_entries), context);
+      RETURN_NOT_OK(lsm_.Insert(std::move(lsm_entries), context));
     }
-    return Status::OK();
+    return num_inserted;
   }
 
   size_t EstimateNumVectorsForBytes(size_t bytes_limit) const override {
@@ -909,6 +946,12 @@ class DocVectorIndexImpl : public DocVectorIndex {
     }
 
     return *min_serial_no >= split_min_chunk_serial_no_;
+  }
+
+  // Cosine distance to a zero vector is not defined, and the index would rank it at distance 1,
+  // ahead of farther vectors. So zero vectors are not eligible for a cosine index, as in pgvector.
+  bool ZeroVectorsEligible() const {
+    return options_.dist_type() != PgVectorDistanceType::DIST_COSINE;
   }
 
   const TableId table_id_;

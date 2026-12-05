@@ -3,7 +3,7 @@
  *
  *	dump functions
  *
- *	Copyright (c) 2010-2022, PostgreSQL Global Development Group
+ *	Copyright (c) 2010-2026, PostgreSQL Global Development Group
  *	src/bin/pg_upgrade/dump.c
  */
 
@@ -21,9 +21,10 @@ generate_old_dump(void)
 
 	/* run new pg_dumpall binary for globals */
 	exec_prog(UTILITY_LOG_FILE, NULL, true, true,
-			  "\"%s/ysql_dumpall\" %s --globals-only --quote-all-identifiers "
-			  "--binary-upgrade %s -f \"%s/%s\"",
+			  "\"%s/ysql_dumpall\" %s%s --globals-only --quote-all-identifiers "
+			  "--binary-upgrade %s --no-sync -f \"%s/%s\"",
 			  new_cluster.bindir, cluster_conn_opts(&old_cluster),
+			  protocol_negotiation_supported(&old_cluster) ? "" : " -d \"max_protocol_version=3.0\"",
 			  log_opts.verbose ? "--verbose" : "",
 			  log_opts.dumpdir,
 			  GLOBALS_DUMP_FILE);
@@ -43,6 +44,9 @@ generate_old_dump(void)
 		initPQExpBuffer(&connstr);
 		appendPQExpBufferStr(&connstr, "dbname=");
 		appendConnStrVal(&connstr, old_db->db_name);
+		if (!protocol_negotiation_supported(&old_cluster))
+			appendPQExpBufferStr(&connstr, " max_protocol_version=3.0");
+
 		initPQExpBuffer(&escaped_connstr);
 		appendShellString(&escaped_connstr, connstr.data);
 		termPQExpBuffer(&connstr);
@@ -51,12 +55,21 @@ generate_old_dump(void)
 		snprintf(sql_file_name, sizeof(sql_file_name), DB_DUMP_FILE_MASK, old_db->db_oid);
 		snprintf(log_file_name, sizeof(log_file_name), DB_DUMP_LOG_FILE_MASK, old_db->db_oid);
 
+		/*
+		 * YB: never pass --sequence-data: before, during, and after online
+		 * upgrade both versions share the same DocDB sequences_data table,
+		 * so restoring sequence state would issue DMLs against live shared
+		 * state (see #24943).
+		 */
 		parallel_exec_prog(log_file_name, NULL,
-						   "\"%s/ysql_dump\" %s --no-data %s --quote-all-identifiers "
-						   "--binary-upgrade --format=custom %s --file=\"%s/%s\" %s",
+						   "\"%s/ysql_dump\" %s --no-data %s %s --quote-all-identifiers "
+						   "--binary-upgrade --format=custom %s --no-sync --file=\"%s/%s\" %s",
 						   new_cluster.bindir, cluster_conn_opts(&old_cluster),
+						   (is_yugabyte_enabled() ||
+							user_opts.transfer_mode == TRANSFER_MODE_SWAP) ?
+						   "" : "--sequence-data",
 						   log_opts.verbose ? "--verbose" : "",
-						   user_opts.do_statistics ? "--with-statistics" : "--no-statistics",
+						   user_opts.do_statistics ? "--statistics" : "--no-statistics",
 						   log_opts.dumpdir,
 						   sql_file_name, escaped_connstr.data);
 
@@ -76,7 +89,7 @@ static void
 yb_restrict_schema_dump_file(const char *file_name)
 {
 	if (chmod(file_name, S_IRUSR | S_IWUSR) != 0)
-		pg_fatal("could not set permissions on file \"%s\": %m\n", file_name);
+		pg_fatal("could not set permissions on file \"%s\": %m", file_name);
 }
 
 /* YB: collect a plain-text schema dump of the old cluster */
@@ -94,19 +107,19 @@ yb_generate_schema_dump(void)
 	len = snprintf(dump_dir, sizeof(dump_dir), "%s/%s", log_opts.rootdir,
 				   YB_SCHEMA_DUMP_OUTPUTDIR);
 	if (len >= MAXPGPATH)
-		pg_fatal("directory path for the schema dump is too long\n");
+		pg_fatal("directory path for the schema dump is too long");
 
 	len = snprintf(staging_dir, sizeof(staging_dir), "%s%s", dump_dir,
 				   YB_SCHEMA_DUMP_STAGING_SUFFIX);
 	if (len >= MAXPGPATH)
-		pg_fatal("directory path for the schema dump is too long\n");
+		pg_fatal("directory path for the schema dump is too long");
 
 	/* Both outlive the run, so clear them before collecting a new set. */
 	(void) rmtree(dump_dir, true);
 	(void) rmtree(staging_dir, true);
 
 	if (mkdir(staging_dir, S_IRWXU) < 0)
-		pg_fatal("could not create directory \"%s\": %m\n", staging_dir);
+		pg_fatal("could not create directory \"%s\": %m", staging_dir);
 
 	/* Flags must match generate_old_dump(), or the dump stops being representative. */
 	prep_status("Collecting schema dump of global objects");
@@ -130,7 +143,7 @@ yb_generate_schema_dump(void)
 			  "\"%s/ysql_dumpall\" %s --no-data --quote-all-identifiers "
 			  "--binary-upgrade %s %s -f \"%s\"",
 			  new_cluster.bindir, cluster_conn_opts(&old_cluster),
-			  user_opts.do_statistics ? "--with-statistics" : "--no-statistics",
+			  user_opts.do_statistics ? "--statistics" : "--no-statistics",
 			  log_opts.verbose ? "--verbose" : "",
 			  file_name);
 	yb_restrict_schema_dump_file(file_name);
@@ -150,8 +163,8 @@ yb_generate_schema_dump(void)
 
 	/* One rename, so a collector sees the whole set or none of it. */
 	if (rename(staging_dir, dump_dir) != 0)
-		pg_fatal("could not rename directory \"%s\" to \"%s\": %m\n",
+		pg_fatal("could not rename directory \"%s\" to \"%s\": %m",
 				 staging_dir, dump_dir);
 
-	pg_log(PG_REPORT, "\nSchema dump collected in %s\n", dump_dir);
+	pg_log(PG_REPORT, "\nSchema dump collected in %s", dump_dir);
 }
