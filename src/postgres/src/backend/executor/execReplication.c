@@ -1537,11 +1537,9 @@ YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
 	/*
 	 * YB: a conflicting row raises DocDB's duplicate-key error, so the apply
 	 * fails and retries as on PG, but without upstream's insert_exists report
-	 * and conflict counter (#34102).  That includes a transaction resent after
-	 * a worker restart: no durable apply progress is recorded yet, so a
-	 * restarted worker starts from the slot's confirmed position (see
-	 * ApplyWorkerMain).  TODO: a follow-up diff records progress durably so
-	 * replayed transactions are skipped.
+	 * and conflict counter (#34102).  A transaction resent after a restart
+	 * never gets here: the apply worker skips it using the subscription
+	 * progress table (see yb_xact_already_applied).
 	 */
 	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
 
