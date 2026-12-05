@@ -595,7 +595,8 @@ Status RemoveNamespaceFromReplicationGroup(
 
   if (is_automatic_ddl_mode) {
     // Best effort: drop the namespace from the safe time map before its role stops being a
-    // target, or its DMLs are refused until the periodic safe time task drops it.
+    // target, or its DMLs are refused until the periodic safe time task drops it. This only
+    // narrows the window: a concurrent heartbeat can still carry the old map with the new role.
     WARN_NOT_OK(
         catalog_manager.GetXClusterManager()->RefreshXClusterSafeTimeMap(epoch),
         "Failed to refresh xCluster safe time map");
@@ -828,7 +829,8 @@ Status DeleteUniverseReplication(
   // For each namespace, also cleanup the DDL Replication extension if needed.
   if (l->IsAutomaticDdlMode()) {
     // Best effort: drop the namespaces from the safe time map before their role stops being a
-    // target, or their DMLs are refused until the periodic safe time task drops them.
+    // target, or their DMLs are refused until the periodic safe time task drops them. This only
+    // narrows the window: a concurrent heartbeat can still carry the old map with the new role.
     WARN_NOT_OK(
         xcluster_manager->RefreshXClusterSafeTimeMap(epoch),
         "Failed to refresh xCluster safe time map");
