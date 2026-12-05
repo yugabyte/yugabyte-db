@@ -40,12 +40,31 @@
 
 /* YB includes */
 #include "catalog/pg_yb_catalog_version_d.h"
+#include "executor/ybModifyTable.h"
+#include "pg_yb_utils.h"
+#include "utils/datum.h"
 
 
 static bool tuples_equal(TupleTableSlot *slot1, TupleTableSlot *slot2,
 						 TypeCacheEntry **eq, Bitmapset *columns);
 static bool repl_index_key_equal(Relation idxrel, TupleTableSlot *slot1,
 								 TupleTableSlot *slot2, ScanKey skey);
+
+/* YB declarations */
+static HeapTuple YbBuildTriggerTupleFromSlot(TupleTableSlot *searchslot,
+											 bool *shouldFree,
+											 ItemPointer *tid);
+static List *YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
+										EState *estate,
+										TupleTableSlot *slot);
+static List *YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
+										EState *estate,
+										TupleTableSlot *searchslot,
+										TupleTableSlot *slot,
+										bool *row_missing);
+static bool YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
+									   EState *estate,
+									   TupleTableSlot *searchslot);
 
 /*
  * Setup a ScanKey for a search in the relation 'rel' for a tuple 'key' that
@@ -123,6 +142,20 @@ build_replindex_scan_key(ScanKey skey, Relation rel, Relation idxrel,
 		/* Check for null value. */
 		if (searchslot->tts_isnull[table_attno - 1])
 			skey[skey_attoff].sk_flags |= (SK_ISNULL | SK_SEARCHNULL);
+
+		/*
+		 * YB: a YB scan pushes a NULL search down as IS NULL, which has no
+		 * operator, so build the key as the executor builds IS NULL.
+		 */
+		if (IsYBRelation(rel) && searchslot->tts_isnull[table_attno - 1])
+			ScanKeyEntryInitialize(&skey[skey_attoff],
+								   SK_ISNULL | SK_SEARCHNULL,
+								   index_attoff + 1,
+								   InvalidStrategy,
+								   InvalidOid,	/* subtype */
+								   idxrel->rd_indcollation[index_attoff],
+								   InvalidOid,	/* procedure */
+								   (Datum) 0);
 
 		skey_attoff++;
 	}
@@ -246,6 +279,13 @@ retry:
 
 		ExecMaterializeSlot(outslot);
 
+		/* YB: no locker to wait for; see RelationFindReplTupleSeq. */
+		if (IsYBRelation(rel))
+		{
+			found = true;
+			break;
+		}
+
 		xwait = TransactionIdIsValid(snap.xmin) ?
 			snap.xmin : snap.xmax;
 
@@ -264,8 +304,9 @@ retry:
 		break;
 	}
 
+	/* YB: no lock for a YB relation; see RelationFindReplTupleSeq. */
 	/* Found tuple, try to lock it in the lockmode. */
-	if (found)
+	if (found && !IsYBRelation(rel))
 	{
 		TM_FailureData tmfd;
 		TM_Result	res;
@@ -451,7 +492,9 @@ RelationFindReplTupleSeq(Relation rel, LockTupleMode lockmode,
 retry:
 	found = false;
 
-	table_rescan(scan, NULL);
+	/* YB: the scan was just begun and is never retried (see below). */
+	if (!IsYBRelation(rel))
+		table_rescan(scan, NULL);
 
 	/* Try to find the tuple */
 	while (table_scan_getnextslot(scan, ForwardScanDirection, scanslot))
@@ -461,6 +504,13 @@ retry:
 
 		found = true;
 		ExecCopySlot(outslot, scanslot);
+
+		/*
+		 * YB: nothing fills the dirty snapshot, so there is no locker to wait
+		 * for; same as check_exclusion_or_unique_constraint's YB branch.
+		 */
+		if (IsYBRelation(rel))
+			break;
 
 		xwait = TransactionIdIsValid(snap.xmin) ?
 			snap.xmin : snap.xmax;
@@ -479,8 +529,13 @@ retry:
 		break;
 	}
 
+	/*
+	 * YB: no lock for a YB relation.  YB slots carry the row already and
+	 * identify it by ybctid, while table_tuple_lock expects a buffer heap
+	 * tuple addressed by ctid.
+	 */
 	/* Found tuple, try to lock it in the lockmode. */
-	if (found)
+	if (found && !IsYBRelation(rel))
 	{
 		TM_FailureData tmfd;
 		TM_Result	res;
@@ -812,7 +867,8 @@ FindConflictTuple(ResultRelInfo *resultRelInfo, EState *estate,
 	/*
 	 * TODO(#34102): For a YB relation, lock and report the row returned in
 	 * yb_conflict_slot instead of locking by conflictTid.  Unreachable today:
-	 * the apply worker cannot insert into YB relations.
+	 * the YB apply path (YbExecSimpleRelationInsert/Update) passes no arbiter
+	 * indexes, so no conflict is checked for here.
 	 */
 	Assert(!IsYBRelation(rel));
 
@@ -933,47 +989,53 @@ ExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
 
 		/* Check the constraints of the tuple */
 		if (rel->rd_att->constr)
-			ExecConstraints(resultRelInfo, slot, estate, NULL /* mtstate */ );
+			ExecConstraints(resultRelInfo, slot, estate, NULL /* YB: no mtstate */ );
 		if (rel->rd_rel->relispartition)
 			ExecPartitionCheck(resultRelInfo, slot, estate, true);
 
-		/* OK, store the tuple and create index entries for it */
-		simple_table_tuple_insert(resultRelInfo->ri_RelationDesc, slot);
-
-		conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
-
-		if (resultRelInfo->ri_NumIndices > 0)
+		if (IsYBRelation(rel))	/* YB: DocDB write, not the heap AM */
+			recheckIndexes = YbExecSimpleRelationInsert(resultRelInfo, estate,
+														slot);
+		else
 		{
-			uint32		flags;
+			/* OK, store the tuple and create index entries for it */
+			simple_table_tuple_insert(resultRelInfo->ri_RelationDesc, slot);
 
-			if (conflictindexes != NIL)
-				flags = EIIT_NO_DUPE_ERROR;
-			else
-				flags = 0;
-			recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
-												   estate, flags,
-												   slot, conflictindexes,
-												   &conflict);
-		}
+			conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
 
-		/*
-		 * Checks the conflict indexes to fetch the conflicting local row and
-		 * reports the conflict. We perform this check here, instead of
-		 * performing an additional index scan before the actual insertion and
-		 * reporting the conflict if any conflicting rows are found. This is
-		 * to avoid the overhead of executing the extra scan for each INSERT
-		 * operation, even when no conflict arises, which could introduce
-		 * significant overhead to replication, particularly in cases where
-		 * conflicts are rare.
-		 *
-		 * XXX OTOH, this could lead to clean-up effort for dead tuples added
-		 * in heap and index in case of conflicts. But as conflicts shouldn't
-		 * be a frequent thing so we preferred to save the performance
-		 * overhead of extra scan before each insertion.
-		 */
-		if (conflict)
-			CheckAndReportConflict(resultRelInfo, estate, CT_INSERT_EXISTS,
-								   recheckIndexes, NULL, slot);
+			if (resultRelInfo->ri_NumIndices > 0)
+			{
+				uint32		flags;
+
+				if (conflictindexes != NIL)
+					flags = EIIT_NO_DUPE_ERROR;
+				else
+					flags = 0;
+				recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
+													   estate, flags,
+													   slot, conflictindexes,
+													   &conflict);
+			}
+
+			/*
+			 * Checks the conflict indexes to fetch the conflicting local row and
+			 * reports the conflict. We perform this check here, instead of
+			 * performing an additional index scan before the actual insertion and
+			 * reporting the conflict if any conflicting rows are found. This is
+			 * to avoid the overhead of executing the extra scan for each INSERT
+			 * operation, even when no conflict arises, which could introduce
+			 * significant overhead to replication, particularly in cases where
+			 * conflicts are rare.
+			 *
+			 * XXX OTOH, this could lead to clean-up effort for dead tuples added
+			 * in heap and index in case of conflicts. But as conflicts shouldn't
+			 * be a frequent thing so we preferred to save the performance
+			 * overhead of extra scan before each insertion.
+			 */
+			if (conflict)
+				CheckAndReportConflict(resultRelInfo, estate, CT_INSERT_EXISTS,
+									   recheckIndexes, NULL, slot);
+		}						/* YB */
 
 		/* AFTER ROW INSERT Triggers */
 		ExecARInsertTriggers(estate, resultRelInfo, slot,
@@ -998,11 +1060,16 @@ ExecSimpleRelationInsert(ResultRelInfo *resultRelInfo,
 void
 ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 						 EState *estate, EPQState *epqstate,
-						 TupleTableSlot *searchslot, TupleTableSlot *slot)
+						 TupleTableSlot *searchslot, TupleTableSlot *slot,
+						 bool *yb_row_missing)
 {
 	bool		skip_tuple = false;
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 	ItemPointer tid = &(searchslot->tts_tid);
+
+	/* YB declarations */
+	HeapTuple	yb_oldtup = NULL;
+	bool		yb_should_free = false;
 
 	/*
 	 * Relations that must not be a logical replication target are rejected
@@ -1013,12 +1080,24 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 
 	CheckCmdReplicaIdentity(rel, CMD_UPDATE);
 
+	/*
+	 * YB: triggers need an old tuple, and there is no ctid to fetch it by;
+	 * materialize it from the slot, as the normal YB executor path does via
+	 * the wholerow junk attribute.
+	 */
+	if (IsYBRelation(rel) &&
+		resultRelInfo->ri_TrigDesc &&
+		(resultRelInfo->ri_TrigDesc->trig_update_before_row ||
+		 resultRelInfo->ri_TrigDesc->trig_update_after_row))
+		yb_oldtup = YbBuildTriggerTupleFromSlot(searchslot,
+												&yb_should_free, &tid);
+
 	/* BEFORE ROW UPDATE Triggers */
 	if (resultRelInfo->ri_TrigDesc &&
 		resultRelInfo->ri_TrigDesc->trig_update_before_row)
 	{
 		if (!ExecBRUpdateTriggers(estate, epqstate, resultRelInfo,
-								  tid, NULL, slot, NULL, NULL, false))
+								  tid, yb_oldtup, slot, NULL, NULL, false))
 			skip_tuple = true;	/* "do nothing" */
 	}
 
@@ -1037,46 +1116,56 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 
 		/* Check the constraints of the tuple */
 		if (rel->rd_att->constr)
-			ExecConstraints(resultRelInfo, slot, estate, NULL /* mtstate */ );
+			ExecConstraints(resultRelInfo, slot, estate, NULL /* YB: no mtstate */ );
 		if (rel->rd_rel->relispartition)
 			ExecPartitionCheck(resultRelInfo, slot, estate, true);
 
-		simple_table_tuple_update(rel, tid, slot, estate->es_snapshot,
-								  &update_indexes);
-
-		conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
-
-		if (resultRelInfo->ri_NumIndices > 0 && (update_indexes != TU_None))
+		if (IsYBRelation(rel))	/* YB: DocDB write, not the heap AM */
+			recheckIndexes = YbExecSimpleRelationUpdate(resultRelInfo, estate,
+														searchslot, slot,
+														yb_row_missing);
+		else
 		{
-			uint32		flags = EIIT_IS_UPDATE;
+			simple_table_tuple_update(rel, tid, slot, estate->es_snapshot,
+									  &update_indexes);
 
-			if (conflictindexes != NIL)
-				flags |= EIIT_NO_DUPE_ERROR;
-			if (update_indexes == TU_Summarizing)
-				flags |= EIIT_ONLY_SUMMARIZING;
-			recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
-												   estate, flags,
-												   slot, conflictindexes,
-												   &conflict);
-		}
+			conflictindexes = resultRelInfo->ri_onConflictArbiterIndexes;
 
-		/*
-		 * Refer to the comments above the call to CheckAndReportConflict() in
-		 * ExecSimpleRelationInsert to understand why this check is done at
-		 * this point.
-		 */
-		if (conflict)
-			CheckAndReportConflict(resultRelInfo, estate, CT_UPDATE_EXISTS,
-								   recheckIndexes, searchslot, slot);
+			if (resultRelInfo->ri_NumIndices > 0 && (update_indexes != TU_None))
+			{
+				uint32		flags = EIIT_IS_UPDATE;
+
+				if (conflictindexes != NIL)
+					flags |= EIIT_NO_DUPE_ERROR;
+				if (update_indexes == TU_Summarizing)
+					flags |= EIIT_ONLY_SUMMARIZING;
+				recheckIndexes = ExecInsertIndexTuples(resultRelInfo,
+													   estate, flags,
+													   slot, conflictindexes,
+													   &conflict);
+			}
+
+			/*
+			 * Refer to the comments above the call to CheckAndReportConflict() in
+			 * ExecSimpleRelationInsert to understand why this check is done at
+			 * this point.
+			 */
+			if (conflict)
+				CheckAndReportConflict(resultRelInfo, estate, CT_UPDATE_EXISTS,
+									   recheckIndexes, searchslot, slot);
+		}						/* YB */
 
 		/* AFTER ROW UPDATE Triggers */
 		ExecARUpdateTriggers(estate, resultRelInfo,
 							 NULL, NULL,
-							 tid, NULL, slot,
+							 tid, yb_oldtup, slot,
 							 recheckIndexes, NULL, false);
 
 		list_free(recheckIndexes);
 	}
+
+	if (yb_should_free)
+		heap_freetuple(yb_oldtup);
 }
 
 /*
@@ -1088,31 +1177,61 @@ ExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo,
 void
 ExecSimpleRelationDelete(ResultRelInfo *resultRelInfo,
 						 EState *estate, EPQState *epqstate,
-						 TupleTableSlot *searchslot)
+						 TupleTableSlot *searchslot,
+						 bool *yb_row_missing)
 {
 	bool		skip_tuple = false;
 	Relation	rel = resultRelInfo->ri_RelationDesc;
 	ItemPointer tid = &searchslot->tts_tid;
 
+	/* YB declarations */
+	HeapTuple	yb_oldtup = NULL;
+	bool		yb_should_free = false;
+
 	CheckCmdReplicaIdentity(rel, CMD_DELETE);
+
+	/*
+	 * YB: triggers need an old tuple, and there is no ctid to fetch it by;
+	 * materialize it from the slot.  See ExecSimpleRelationUpdate.
+	 */
+	if (IsYBRelation(rel) &&
+		resultRelInfo->ri_TrigDesc &&
+		(resultRelInfo->ri_TrigDesc->trig_delete_before_row ||
+		 resultRelInfo->ri_TrigDesc->trig_delete_after_row))
+		yb_oldtup = YbBuildTriggerTupleFromSlot(searchslot,
+												&yb_should_free, &tid);
 
 	/* BEFORE ROW DELETE Triggers */
 	if (resultRelInfo->ri_TrigDesc &&
 		resultRelInfo->ri_TrigDesc->trig_delete_before_row)
 	{
 		skip_tuple = !ExecBRDeleteTriggers(estate, epqstate, resultRelInfo,
-										   tid, NULL, NULL, NULL, NULL, false);
+										   tid, yb_oldtup, NULL, NULL, NULL, false);
 	}
 
 	if (!skip_tuple)
 	{
-		/* OK, delete the tuple */
-		simple_table_tuple_delete(rel, tid, estate->es_snapshot);
+		if (IsYBRelation(rel))	/* YB: DocDB write, not the heap AM */
+		{
+			bool		row_deleted =
+				YbExecSimpleRelationDelete(resultRelInfo, estate, searchslot);
+
+			if (yb_row_missing)
+				*yb_row_missing = !row_deleted;
+		}
+		else
+		{
+			/* OK, delete the tuple */
+			simple_table_tuple_delete(rel, tid, estate->es_snapshot);
+		}						/* YB */
 
 		/* AFTER ROW DELETE Triggers */
 		ExecARDeleteTriggers(estate, resultRelInfo,
-							 tid, NULL, NULL, false);
+							 tid, yb_oldtup, NULL, false);
 	}
+
+	if (yb_should_free)
+		heap_freetuple(yb_oldtup);
 }
 
 /*
@@ -1314,4 +1433,289 @@ CheckSubscriptionTargetRel(Oid relid, char remoterelkind,
 					   nspname, relname,
 					   remoterelkind == RELKIND_SEQUENCE ? "sequence" : "table",
 					   localrelkind == RELKIND_SEQUENCE ? "sequence" : "table"));
+}
+
+/*
+ * YB: materialize a slot into a HeapTuple for the trigger functions.  They
+ * assert exactly one of (tupleid, fdw_trigtuple) is valid and a YB slot has no
+ * ctid, so t_self is left invalid and carries the ybctid, as in the normal YB
+ * executor path.  *tid points at that t_self; free the tuple if *shouldFree.
+ */
+static HeapTuple
+YbBuildTriggerTupleFromSlot(TupleTableSlot *searchslot,
+							bool *shouldFree,
+							ItemPointer *tid)
+{
+	HeapTuple	oldtup;
+
+	/* Materializing, so this either returns a tuple or errors out. */
+	oldtup = ExecFetchSlotHeapTuple(searchslot, true, shouldFree);
+	ItemPointerSetInvalid(&(oldtup->t_self));
+	oldtup->t_tableOid = searchslot->tts_tableOid;
+	HEAPTUPLE_YBCTID(oldtup) = TABLETUPLE_YBCTID(searchslot);
+	*tid = &(oldtup->t_self);
+	return oldtup;
+}
+
+/*
+ * YB: return true if any primary key column differs between the old and new
+ * tuples of a replicated UPDATE.  updatedCols cannot answer it: on this path it
+ * holds every column the publisher sent, which always includes the key.
+ * Compared by image, as the stored and the replicated value of a varlena differ
+ * in header size.
+ */
+static bool
+YbReplPrimaryKeyChanged(Relation rel,
+						TupleTableSlot *old_slot,
+						TupleTableSlot *new_slot)
+{
+	Bitmapset  *pkey = YBGetTablePrimaryKeyBms(rel);
+	AttrNumber	minattr = YBGetFirstLowInvalidAttributeNumber(rel);
+	int			col = -1;
+
+	while ((col = bms_next_member(pkey, col)) >= 0)
+	{
+		AttrNumber	attnum = col + minattr;
+		Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), attnum - 1);
+		Datum		old_val,
+					new_val;
+		bool		old_null,
+					new_null;
+
+		old_val = slot_getattr(old_slot, attnum, &old_null);
+		new_val = slot_getattr(new_slot, attnum, &new_null);
+
+		if (old_null != new_null ||
+			(!old_null &&
+			 !datum_image_eq(old_val, new_val, att->attbyval, att->attlen)))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * YB: remove the row's secondary index entries - a DocDB row write does not.
+ * oldYbctid must be the storage ybctid: it is a key column of every non-unique
+ * index, so a zero would write tombstones keyed on 0 and leave the real entries
+ * behind.  The delete leaf gets it as a side effect of YBCExecuteDelete, hence
+ * the assert.
+ */
+static void
+YbReplDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum oldYbctid,
+						TupleTableSlot *searchslot, EState *estate)
+{
+	HeapTuple	oldtuple;
+	bool		shouldFree;
+
+	Assert(oldYbctid != 0);
+
+	oldtuple = ExecFetchSlotHeapTuple(searchslot, false, &shouldFree);
+	ExecDeleteIndexTuples(resultRelInfo, oldYbctid, oldtuple,
+						  false /* persist_missing_row */ , estate);
+	if (shouldFree)
+		pfree(oldtuple);
+}
+
+/*
+ * YB: apply a replicated INSERT, returning the indexes needing recheck.
+ * Separate from ExecSimpleRelationInsert so that body stays a one-line branch
+ * and merges textually.  All three leaves rely on worker.c building a fresh
+ * EState per change (create_edata_for_relation / finish_edata), which makes the
+ * per-tuple allocations safe without pfrees.
+ */
+static List *
+YbExecSimpleRelationInsert(ResultRelInfo *resultRelInfo, EState *estate,
+						   TupleTableSlot *slot)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	List	   *recheckIndexes = NIL;
+	MemoryContext oldContext;
+
+	oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+	slot->tts_tableOid = RelationGetRelid(rel);
+
+	/*
+	 * YB: a conflicting row raises DocDB's duplicate-key error, so the apply
+	 * fails and retries as on PG, but without upstream's insert_exists report
+	 * and conflict counter (#34102).  That includes a transaction resent after
+	 * a worker restart: no durable apply progress is recorded yet, so a
+	 * restarted worker starts from the slot's confirmed position (see
+	 * ApplyWorkerMain).  TODO: a follow-up diff records progress durably so
+	 * replayed transactions are skipped.
+	 */
+	YBCExecuteInsert(rel, slot, ONCONFLICT_NONE);
+
+	if (YBCRelInfoHasSecondaryIndices(resultRelInfo))
+		recheckIndexes = ExecInsertIndexTuples(resultRelInfo, estate, 0, slot,
+											   NIL, NULL);
+
+	MemoryContextSwitchTo(oldContext);
+	return recheckIndexes;
+}
+
+/*
+ * YB: apply has no ModifyTable plan; an empty one makes every plan-derived
+ * step in YBCExecuteUpdate a no-op.  Read-only - unconstify at the call site
+ * rather than handing out a mutable process-wide plan.
+ */
+static const ModifyTable yb_repl_mt_plan = {
+	.plan.type = T_ModifyTable,
+	.operation = CMD_UPDATE,
+};
+
+/*
+ * YB: the columns YBCExecuteUpdate may write for a replicated UPDATE.  Key
+ * columns are excluded - bound via ybctid, and YBCExecuteUpdate asserts
+ * updatedCols names none.  whole_row is the trigger / stored-generated case;
+ * spelling the set out beats the InvalidAttrNumber sentinel, which would bind
+ * every column including the key.  updatedCols must already be in rel's
+ * attribute numbers.
+ */
+static Bitmapset *
+YbReplUpdatedCols(Relation rel, Bitmapset *updatedCols, bool whole_row)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	AttrNumber	minattr = YBGetFirstLowInvalidAttributeNumber(rel);
+	Bitmapset  *cols = NULL;
+
+	if (!whole_row)
+		cols = bms_copy(updatedCols);
+	else
+		for (int idx = 0; idx < desc->natts; idx++)
+		{
+			AttrNumber	attnum = TupleDescAttr(desc, idx)->attnum;
+
+			if (IsRealYBColumn(rel, attnum))
+				cols = bms_add_member(cols, attnum - minattr);
+		}
+
+	return bms_del_members(cols, YBGetTablePrimaryKeyBms(rel));
+}
+
+/*
+ * YB: apply a replicated UPDATE to a DocDB-backed relation, returning the
+ * indexes needing recheck.  See YbExecSimpleRelationInsert on why this is a
+ * separate function.
+ */
+static List *
+YbExecSimpleRelationUpdate(ResultRelInfo *resultRelInfo, EState *estate,
+						   TupleTableSlot *searchslot, TupleTableSlot *slot,
+						   bool *row_missing)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	List	   *recheckIndexes = NIL;
+	Bitmapset  *updatedCols;
+	Datum		oldYbctid;
+	bool		target_tuple_fetched;
+	bool		whole_row;
+	bool		row_found = true;
+	MemoryContext oldContext;
+
+	oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+
+	searchslot->tts_tableOid = RelationGetRelid(rel);
+	slot->tts_tableOid = RelationGetRelid(rel);
+	/*
+	 * YB: for a routed partition this maps the root's columns to the leaf's
+	 * attribute numbers (PG16+), which matters for a leaf that had a column
+	 * dropped.
+	 */
+	updatedCols = ExecGetUpdatedCols(resultRelInfo, estate);
+
+	/*
+	 * YB: the bitmap was fixed from the message, but a BEFORE ROW UPDATE trigger
+	 * or ExecComputeStoredGenerated can have changed the slot since.  Both run
+	 * only on the fetched-row path, so every slot value is the row's true value.
+	 */
+	whole_row = ((resultRelInfo->ri_TrigDesc &&
+				  resultRelInfo->ri_TrigDesc->trig_update_before_row) ||
+				 (rel->rd_att->constr &&
+				  rel->rd_att->constr->has_generated_stored));
+	updatedCols = YbReplUpdatedCols(rel, updatedCols, whole_row);
+
+	/*
+	 * YB: a zero ybctid encodes "nothing read this row"; derive it from the key
+	 * columns then.  The old index entries are keyed by this ybctid, so capture
+	 * it from searchslot before the write, never from the new tuple.
+	 */
+	target_tuple_fetched = (TABLETUPLE_YBCTID(searchslot) != 0);
+	if (!target_tuple_fetched)
+		TABLETUPLE_YBCTID(searchslot) =
+			YBCComputeYBTupleIdFromSlot(rel, searchslot);
+	oldYbctid = TABLETUPLE_YBCTID(searchslot);
+
+	if (YbReplPrimaryKeyChanged(rel, searchslot, slot))
+	{
+		/*
+		 * YB: the ybctid is the row's DocDB key, so a key change cannot be
+		 * applied in place - delete plus insert, as ExecUpdateAct routes it.
+		 * The row was read to detect the change, so it exists.
+		 */
+		YBCExecuteUpdateReplace(rel, searchslot, slot, estate);
+	}
+	else
+	{
+		/*
+		 * YB: an unread row may be missing, which only the write's
+		 * rows-affected count reveals; canSetTag requests that count, at the
+		 * cost of a synchronous write instead of a batched one.
+		 */
+		row_found = YBCExecuteUpdate(resultRelInfo,
+									 searchslot,
+									 slot,
+									 NULL,	/* oldtuple */
+									 estate,
+									 unconstify(ModifyTable *, &yb_repl_mt_plan),
+									 target_tuple_fetched,
+									 YB_TRANSACTIONAL,
+									 updatedCols,
+									 !target_tuple_fetched);	/* canSetTag */
+	}
+	if (row_missing)
+		*row_missing = !row_found;
+
+	if (row_found && YBCRelInfoHasSecondaryIndices(resultRelInfo))
+	{
+		YbReplDeleteIndexTuples(resultRelInfo, oldYbctid, searchslot, estate);
+		recheckIndexes = ExecInsertIndexTuples(resultRelInfo, estate,
+											   EIIT_IS_UPDATE, slot, NIL, NULL);
+	}
+
+	MemoryContextSwitchTo(oldContext);
+	return recheckIndexes;
+}
+
+/*
+ * YB: apply a replicated DELETE to a DocDB-backed relation.  See
+ * YbExecSimpleRelationInsert on why this is a separate function.
+ */
+static bool
+YbExecSimpleRelationDelete(ResultRelInfo *resultRelInfo, EState *estate,
+						   TupleTableSlot *searchslot)
+{
+	Relation	rel = resultRelInfo->ri_RelationDesc;
+	MemoryContext oldContext;
+	bool		row_deleted;
+
+	oldContext = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
+	searchslot->tts_tableOid = RelationGetRelid(rel);
+
+	/*
+	 * YB: for an unread row (zero ybctid) YBCExecuteDelete derives the ybctid
+	 * and requests the rows-affected count, which tells a missing row apart.
+	 */
+	row_deleted = YBCExecuteDelete(rel, searchslot, NIL,
+								   TABLETUPLE_YBCTID(searchslot) != 0,	/* target_tuple_fetched */
+								   YB_TRANSACTIONAL,
+								   false,	/* changingPart */
+								   false,	/* persist_missing_row */
+								   estate);
+
+	if (YBCRelInfoHasSecondaryIndices(resultRelInfo))
+		/* YB: YBCExecuteDelete stored the row's ybctid on searchslot. */
+		YbReplDeleteIndexTuples(resultRelInfo, TABLETUPLE_YBCTID(searchslot),
+								searchslot, estate);
+
+	MemoryContextSwitchTo(oldContext);
+	return row_deleted;
 }
