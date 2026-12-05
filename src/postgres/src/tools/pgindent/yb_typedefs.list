@@ -187,6 +187,7 @@ YbPlanStatePtr
 YbPrefetcherStarterFunctor
 YbPrefetcherStarterNoCache
 YbPrefetcherStarterWithCache
+YbPrevBeginInfo
 YbPushdownExprs
 YbQdPgssStoreKind
 YbQpmConfiguration
@@ -212,6 +213,7 @@ YbRegisterOuterMatchFn_t
 YbRelationAttrsProcessingState
 YbRemovedAclKind
 YbResetBatchFn_t
+YbRetryCarryOver
 YbRowBounds
 YbRunWithPrefetcherContext
 YbSample

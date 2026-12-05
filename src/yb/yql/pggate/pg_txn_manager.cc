@@ -590,6 +590,31 @@ void PgTxnManager::CapRetryReadLimits(const tserver::PgRestartTransactionForRetr
   }
 }
 
+void PgTxnManager::StashStateForRetry() {
+  retry_carry_over_ = RetryCarryOver{
+      .priority = priority_,
+      .global_limit_cap = retry_global_limit_cap_,
+      .local_limit_caps = retry_local_limit_caps_,
+      .read_restart_retry_in_progress = read_restart_retry_in_progress_,
+      .pg_txn_start_us = pg_txn_start_us_,
+      .origination_time = origination_time_,
+  };
+}
+
+void PgTxnManager::ApplyStashedStateForRetry() {
+  if (!retry_carry_over_) {
+    return;
+  }
+  priority_ = retry_carry_over_->priority;
+  retry_global_limit_cap_ = retry_carry_over_->global_limit_cap;
+  retry_local_limit_caps_ = std::move(retry_carry_over_->local_limit_caps);
+  read_restart_retry_in_progress_ = retry_carry_over_->read_restart_retry_in_progress;
+  pg_txn_start_us_ = retry_carry_over_->pg_txn_start_us;
+  origination_time_ = retry_carry_over_->origination_time;
+  client_->SetOriginationHt(GetOriginationHt());
+  retry_carry_over_.reset();
+}
+
 void PgTxnManager::ResetRetryReadLimitCaps() {
   retry_global_limit_cap_ = HybridTime::kInvalid;
   retry_local_limit_caps_.clear();

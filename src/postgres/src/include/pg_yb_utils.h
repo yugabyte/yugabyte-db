@@ -793,6 +793,14 @@ extern bool yb_debug_log_internal_restarts;
 extern bool yb_is_non_atomic_commit_done;
 
 /*
+ * Set only while a whole-transaction query-layer retry aborts the failed
+ * attempt, so the abort is not counted as a rollback the user made.
+ */
+extern bool yb_is_retry_abort;
+
+extern bool yb_enable_legacy_transaction_restart;
+
+/*
  * When true, allows the query layer to retry CALL/DO statements even after a
  * non-atomic (in-procedure) COMMIT has been executed. This can lead to
  * re-execution of already-committed work, but is provided as a safety valve

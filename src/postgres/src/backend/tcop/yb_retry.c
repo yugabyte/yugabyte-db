@@ -51,6 +51,14 @@ yb_is_begin_transaction(CommandTag command_tag)
 			command_tag == CMDTAG_START_TRANSACTION);
 }
 
+/*
+ * Local id of the transaction in which a statement other than BEGIN last
+ * finished. The whole-transaction retry aborts and replays only BEGIN, so a
+ * retry after such a statement would silently drop its effects: in a
+ * pipeline, BEGIN; SET x; INSERT would retry the INSERT without the SET.
+ */
+static LocalTransactionId yb_non_begin_stmt_lxid = InvalidLocalTransactionId;
+
 static bool
 YBIsDmlCommandTag(CommandTag command_tag)
 {
@@ -216,6 +224,20 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 		const char *retry_err = ("query layer retry isn't possible because "
 								 "data was already transferred, consider increasing "
 								 "the tserver gflag ysql_output_buffer_size");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
+		if (yb_debug_log_internal_restarts)
+			elog(LOG, "%s", retry_err);
+		return false;
+	}
+
+	if (!yb_enable_legacy_transaction_restart && !IsYBReadCommitted() &&
+		yb_non_begin_stmt_lxid == MyProc->lxid)
+	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "a statement other than BEGIN already ran in "
+								 "the transaction. Consider using READ "
+								 "COMMITTED isolation level.");
 
 		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
@@ -848,8 +870,109 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	}
 }
 
+/*
+ * What BEGIN set up in the aborted transaction, for the retry to set up
+ * again in the new one.
+ */
+typedef struct YbPrevBeginInfo
+{
+	bool		in_block;
+	char	   *isolation;
+	char	   *read_only;
+	char	   *deferrable;
+} YbPrevBeginInfo;
+
+/*
+ * What a whole-transaction retry carries from the aborted transaction into
+ * the new one.
+ */
+typedef struct YbRetryCarryOver
+{
+	YbPrevBeginInfo begin;
+} YbRetryCarryOver;
+
 static void
-yb_restart_transaction(int attempt, bool is_read_restart)
+yb_save_begin(YbPrevBeginInfo *begin)
+{
+	begin->in_block = IsTransactionBlock();
+	begin->isolation = pstrdup(GetConfigOption("transaction_isolation",
+											   false, false));
+	begin->read_only = pstrdup(GetConfigOption("transaction_read_only",
+											   false, false));
+	begin->deferrable = pstrdup(GetConfigOption("transaction_deferrable",
+												false, false));
+}
+
+static void
+yb_stash_for_retry(YbRetryCarryOver *carry, bool is_read_restart)
+{
+	/* Collect the read point's limits so the retry's reads are capped. */
+	if (is_read_restart)
+		HandleYBStatus(YBCPgRestartReadPoint());
+	YBCPgStashTxnStateForRetry();
+
+	yb_save_begin(&carry->begin);
+}
+
+static void
+yb_replay_begin(const YbPrevBeginInfo *begin)
+{
+	GucContext	context = superuser() ? PGC_SUSET : PGC_USERSET;
+
+	if (!begin->in_block)
+		return;
+
+	/* Same steps as BEGIN: see standard_ProcessUtility, TRANS_STMT_BEGIN. */
+	BeginTransactionBlock();
+	(void) set_config_option("transaction_isolation", begin->isolation,
+							 context, PGC_S_SESSION, GUC_ACTION_SET,
+							 true, 0, false);
+	(void) set_config_option("transaction_read_only", begin->read_only,
+							 context, PGC_S_SESSION, GUC_ACTION_SET,
+							 true, 0, false);
+	(void) set_config_option("transaction_deferrable", begin->deferrable,
+							 context, PGC_S_SESSION, GUC_ACTION_SET,
+							 true, 0, false);
+	CommitTransactionCommand();
+	StartTransactionCommand();
+}
+
+static void
+yb_restart_transaction_by_abort(int attempt, bool is_read_restart)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+	YbRetryCarryOver carry;
+
+	if (yb_debug_log_internal_restarts)
+		elog(LOG, "Restarting transaction by abort and replay");
+
+	yb_stash_for_retry(&carry, is_read_restart);
+
+	yb_is_retry_abort = true;
+	PG_TRY();
+	{
+		AbortOutOfAnyTransaction();
+	}
+	PG_FINALLY();
+	{
+		yb_is_retry_abort = false;
+	}
+	PG_END_TRY();
+	StartTransactionCommand();
+	yb_replay_begin(&carry.begin);
+	YBCPgApplyStashedTxnStateForRetry();
+
+	MemoryContextSwitchTo(oldcontext);
+
+	if (carry.begin.in_block && IsYBReadCommitted())
+		YbBeginInternalSubTransactionForReadCommittedStatement();
+
+	if (!is_read_restart)
+		yb_maybe_sleep_on_txn_conflict(attempt);
+}
+
+static void
+yb_restart_transaction_in_place(int attempt, bool is_read_restart)
 {
 	if (yb_debug_log_internal_restarts)
 		elog(LOG, "Restarting transaction");
@@ -897,6 +1020,15 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 
 		yb_maybe_sleep_on_txn_conflict(attempt);
 	}
+}
+
+static void
+yb_restart_transaction(int attempt, bool is_read_restart)
+{
+	if (yb_enable_legacy_transaction_restart)
+		yb_restart_transaction_in_place(attempt, is_read_restart);
+	else
+		yb_restart_transaction_by_abort(attempt, is_read_restart);
 }
 
 static void
@@ -1048,6 +1180,8 @@ yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
 	PG_TRY();
 	{
 		(*functor) (functor_context);
+		if (!yb_is_begin_transaction(retry_data->query.command_tag))
+			yb_non_begin_stmt_lxid = MyProc->lxid;
 		/*
 			* Stop retrying if successful. Note, break or return could not be
 			* used here, they would prevent PG_END_TRY();
