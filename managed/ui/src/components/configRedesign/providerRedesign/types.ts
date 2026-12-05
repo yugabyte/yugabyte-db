@@ -392,7 +392,10 @@ interface OnPremCloudInfoBase {
   ybHomeDir?: string;
 }
 type OnPremCloudInfoMutation = OnPremCloudInfoBase;
-type OnPremCloudInfo = OnPremCloudInfoBase;
+interface OnPremCloudInfo extends OnPremCloudInfoBase {
+  // Set by YNP when it creates the provider. An edit cannot change it.
+  ynpManaged?: boolean;
+}
 
 interface AWSProviderDetailsMutation extends ProviderDetailsMutation {
   cloudInfo: { [ProviderCode.AWS]: AWSCloudInfoMutation };
