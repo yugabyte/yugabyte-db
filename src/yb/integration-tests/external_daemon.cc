@@ -13,6 +13,8 @@
 
 #include "yb/integration-tests/external_daemon.h"
 
+#include <sys/wait.h>
+
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -44,6 +46,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/env.h"
+#include "yb/util/errno.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/json_document.h"
@@ -407,7 +410,17 @@ Status ExternalDaemon::Pause() {
   VLOG(1) << "Pausing " << ProcessNameAndPidStr();
   RETURN_NOT_OK(process_->Kill(SIGSTOP));
   is_paused_ = true;
-  return Status::OK();
+  // kill() returns before the group stop completes, so threads may keep running and e.g. ack
+  // Raft updates. WNOWAIT leaves the child's wait status for Subprocess.
+  return WaitFor(
+      [pid = process_->pid()]() -> Result<bool> {
+        siginfo_t info = {};
+        if (waitid(P_PID, pid, &info, WSTOPPED | WNOHANG | WNOWAIT) != 0) {
+          return STATUS_FROM_ERRNO("waitid", errno);
+        }
+        return info.si_pid != 0;
+      },
+      10s * kTimeMultiplier, Format("$0 stops", ProcessNameAndPidStr()));
 }
 
 Status ExternalDaemon::Resume() {
