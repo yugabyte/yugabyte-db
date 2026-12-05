@@ -69,6 +69,8 @@
 #include "MurmurHash3.h"
 
 /* YB includes */
+#include "utils/inval.h"
+#include "utils/syscache.h"
 #include <stddef.h>
 
 #ifdef PG_MODULE_MAGIC
@@ -128,6 +130,7 @@ enum {
 #define HLL_AGGREGATE_COUNT 6
 
 static Oid hllAggregateArray[HLL_AGGREGATE_COUNT];
+static bool aggregateValuesInitialized = false;
 
 bool ForceGroupAgg = false;
 
@@ -152,6 +155,9 @@ static bool HllAggregateOid(Oid aggregateOid);
 void _PG_init(void);
 void _PG_fini(void);
 
+/* YB declarations */
+static void yb_hll_reset_aggregate_oids(Datum arg, int cacheid, uint32 hashvalue);
+
 /* _PG_init is the shared library initialization function */
 void _PG_init(void)
 {
@@ -162,6 +168,10 @@ void _PG_init(void)
 
 	previous_upper_path_hook = create_upper_paths_hook;
 	create_upper_paths_hook = hll_aggregation_restriction_hook;
+
+	/* YB: A pooled backend can outlive an upgrade that recreates the aggregates. */
+	CacheRegisterSyscacheCallback(PROCOID, yb_hll_reset_aggregate_oids,
+								  (Datum) 0);
 }
 
 /*
@@ -203,6 +213,12 @@ hll_aggregation_restriction_hook(PlannerInfo *root, UpperRelationKind stage,
 		return;
 	}
 
+	/* If we have the extension, that means we also have aggregations */
+	if (!aggregateValuesInitialized)
+	{
+		InitializeHllAggregateOids();
+	}
+
 	/*
 	 *  If the client force the group agg, maximize the cost of the path with
 	 *  the hash agg to force planner to choose group agg instead.
@@ -212,13 +228,6 @@ hll_aggregation_restriction_hook(PlannerInfo *root, UpperRelationKind stage,
 		if (stage == UPPERREL_GROUP_AGG || stage == UPPERREL_FINAL)
 		{
 			ListCell *pathCell = list_head(output_rel->pathlist);
-			/*
-			 * YB: Look the OIDs up on every use instead of caching them per
-			 * backend: extension upgrades (2.14 -> 2.15) recreate the
-			 * aggregates, and connection manager reuses backends across
-			 * sessions, so a cached copy can be stale.
-			 */
-			InitializeHllAggregateOids();
 			foreach(pathCell, output_rel->pathlist)
 			{
 				Path *path = (Path *) lfirst(pathCell);
@@ -256,6 +265,8 @@ InitializeHllAggregateOids()
 		aggregateOid = FunctionOid(hllSchemaName, aggregateName, addAggArgumentCounter, true);
 		hllAggregateArray[addAggArgumentCounter] = aggregateOid;
 	}
+
+	aggregateValuesInitialized = true;
 }
 
 /*
@@ -422,10 +433,8 @@ RegisterConfigVariables(void)
 		false,
 		PGC_USERSET,
 		/*
-		 * YB: Only a backend that loaded hll has the planner hook, so pin a
-		 * Connection Manager session that sets this to one such backend.
-		 * Setting it as a placeholder before hll loads pins the session once
-		 * hll loads and reapplies the session value.
+		 * YB: Only a backend that has loaded hll enforces this, so a
+		 * Connection Manager session that sets it there stays on it.
 		 */
 		GUC_YB_CONN_MGR_STICKY,
 		NULL, NULL, NULL);
@@ -435,6 +444,12 @@ RegisterConfigVariables(void)
 void _PG_fini(void)
 {
 	create_upper_paths_hook = previous_upper_path_hook;
+}
+
+static void
+yb_hll_reset_aggregate_oids(Datum arg, int cacheid, uint32 hashvalue)
+{
+	aggregateValuesInitialized = false;
 }
 #endif
 
