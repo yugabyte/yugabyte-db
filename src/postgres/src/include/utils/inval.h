@@ -108,5 +108,6 @@ extern void CallSystemCacheCallbacks(void);
 extern int	YbGetNumInvalMessagesInTxn(int subgroup);
 extern void YbAddNumInvalMessagesInTxn(int subgroup, int nmsgs);
 extern void YbMaybeRefreshCache(void);
+extern void YbAcceptInvalidationMessages(bool yb_at_txn_start);
 
 #endif							/* INVAL_H */

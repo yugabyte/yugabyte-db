@@ -323,6 +323,11 @@ static int	relsync_callback_count = 0;
 
 bool		yb_refresh_cache_in_progress = false;
 
+/* YB declarations */
+static bool YbCanDropCatalogCacheEntries(void);
+static bool YbCanInvalidateSystemCachesInLegacyMode(bool yb_at_txn_start);
+static void YbInvalidateSystemCachesAtTransactionStart(void);
+
 /* ----------------------------------------------------------------
  *				Invalidation subgroup support functions
  * ----------------------------------------------------------------
@@ -1065,6 +1070,29 @@ InvalidateSystemCaches(void)
 }
 
 /*
+ * YbCanDropCatalogCacheEntries
+ *
+ * The conditions, common to both catalog modes, under which this backend must
+ * not drop catalog cache entries.  Each mode adds its own rule on top:
+ *   - object locking (YbMaybeRefreshCache): at any point of a transaction,
+ *     as in PG, where each new lock reads the queue (LockRelationOid) and a
+ *     held lock keeps other backends from changing that relation;
+ *   - legacy mode (YbCanInvalidateSystemCachesInLegacyMode): only at
+ *     transaction start, since in the middle of a transaction the catalog
+ *     cache must stay as the transaction has read it.
+ * Not while catalog prefetching or a refresh fills the caches: dropping
+ * entries would leave them half-loaded.  Not for a catalog read at a past
+ * point in time: the caches must keep showing the catalog as of then.
+ */
+static bool
+YbCanDropCatalogCacheEntries(void)
+{
+	return (!YBCIsSysTablePrefetchingStarted() &&
+			!yb_refresh_cache_in_progress &&
+			!YbIsCatalogPinnedToReadTime());
+}
+
+/*
  *		CallSystemCacheCallbacks
  *
  *		Calls all syscache and relcache invalidation callbacks.
@@ -1106,9 +1134,8 @@ YbMaybeRefreshCache(void)
 	 * set yb_read_time later (SET LOCAL with yb_disable_catalog_version_check,
 	 * or the walsender) does, and its catalog stays pinned too.
 	 */
-	if (YBCIsSysTablePrefetchingStarted() || yb_refresh_cache_in_progress ||
-		local_catalog_version >= shared_catalog_version ||
-		YbIsCatalogPinnedToReadTime())
+	if (!YbCanDropCatalogCacheEntries() ||
+		local_catalog_version >= shared_catalog_version)
 	{
 		elog(DEBUG2,
 			 "YbMaybeRefreshCache: prefetch_started=%d, shared = %" PRIu64 " local=%" PRIu64 " in_progress=%d pinned_to_read_time=%d",
@@ -1178,6 +1205,76 @@ YbMaybeRefreshCache(void)
 	PG_END_TRY();
 }
 
+/*
+ * YbCanInvalidateSystemCachesInLegacyMode
+ *
+ * #28008: whether a shared inval queue reset read now may invalidate the
+ * caches in place (YbInvalidateSystemCachesAtTransactionStart) instead of
+ * setting the catalog version to 0 (InvalidateSystemCaches).
+ *
+ * InvalidateSystemCaches leaves the refresh to the next client message.
+ * Inside a CALL or DO block no client message comes between the internal
+ * transactions, so every DocDB request sends version 0, which the tserver
+ * rejects while object locking is off.  A procedure's own COMMIT causes such a
+ * reset when it sends more messages than the queue holds, and the next
+ * transaction reads it at its start.
+ *
+ * Only at transaction start: the transaction has read nothing yet, and in the
+ * middle of one its catalog cache must stay constant.  Not with object
+ * locking: the tserver skips the version check, and the reader refreshes
+ * before it reads the queue (YbAcceptInvalidationMessages).  Not in initdb.
+ * Not in the walsender (#31335), and not when YbCanDropCatalogCacheEntries
+ * says no.
+ */
+static bool
+YbCanInvalidateSystemCachesInLegacyMode(bool yb_at_txn_start)
+{
+	return (yb_at_txn_start &&
+			!YBCIsInitDbModeEnvVarSet() &&
+			!YbUsingObjectLocksLocally() &&
+			!am_walsender &&
+			OidIsValid(MyDatabaseId) &&
+			YbCanDropCatalogCacheEntries());
+}
+
+/*
+ * YbInvalidateSystemCachesAtTransactionStart
+ *
+ * #28008: the reset callback in legacy mode (object locking off), when
+ * YbCanInvalidateSystemCachesInLegacyMode holds.
+ * Invalidate the caches in place, as PG does on a reset, and keep the version:
+ * a reset means this backend lost messages, not that the catalog version
+ * moved.
+ *
+ * Applying a relcache message also invalidates that table's DocDB descriptor
+ * (LocalExecuteInvalidationMessage, YBCPgAlterTableInvalidateTableByOid).  The
+ * lost messages include the last command's, which commit only sends, so
+ * invalidate every cached descriptor the same way
+ * (YBCPgInvalidateTableCacheForLostInvalMessages).  The refresh after
+ * InvalidateSystemCaches uses YBCPgInvalidateCache instead, which drops the
+ * descriptors only when the catalog version moves; here it does not move.
+ */
+static void
+YbInvalidateSystemCachesAtTransactionStart(void)
+{
+	elog(LOG,
+		 "YbInvalidateSystemCachesAtTransactionStart: full invalidation at "
+		 "version %" PRIu64
+		 ", subsequent execution may be slow until caches are re-warmed",
+		 YbGetCatalogCacheVersion());
+	yb_refresh_cache_in_progress = true;
+	PG_TRY();
+	{
+		InvalidateSystemCachesExtended(false, false);
+		HandleYBStatus(YBCPgInvalidateTableCacheForLostInvalMessages());
+	}
+	PG_FINALLY();
+	{
+		yb_refresh_cache_in_progress = false;
+	}
+	PG_END_TRY();
+}
+
 /* ----------------------------------------------------------------
  *					  public functions
  * ----------------------------------------------------------------
@@ -1194,6 +1291,14 @@ YbMaybeRefreshCache(void)
 void
 AcceptInvalidationMessages(void)
 {
+	YbAcceptInvalidationMessages(false /* yb_at_txn_start */ );
+}
+
+void
+YbAcceptInvalidationMessages(bool yb_at_txn_start)
+{
+	bool		yb_invalidate_in_place;
+
 #ifdef USE_ASSERT_CHECKING
 	/* message handlers shall access catalogs only during transactions */
 	if (IsTransactionState())
@@ -1207,8 +1312,12 @@ AcceptInvalidationMessages(void)
 		YbMaybeRefreshCache();
 	}
 
+	yb_invalidate_in_place =
+		YbCanInvalidateSystemCachesInLegacyMode(yb_at_txn_start);
 	ReceiveSharedInvalidMessages(LocalExecuteInvalidationMessage,
-								 InvalidateSystemCaches);
+								 (yb_invalidate_in_place ?
+								  YbInvalidateSystemCachesAtTransactionStart :
+								  InvalidateSystemCaches));
 
 	/*----------
 	 * Test code to force cache flushes anytime a flush could happen.
