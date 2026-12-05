@@ -1799,3 +1799,72 @@ Index "public.Test_"_index_WITH_""_different'_'quotes' and spaces"
  col2   | integer | yes  | col2
 lsm, for table "public.Test Table"
 
+-- Index builds with a whole-row reference in the predicate or expressions
+-- (#35808). The dropped column must not be read.
+CREATE TABLE wholerow_tbl (k int PRIMARY KEY, v text, d int);
+ALTER TABLE wholerow_tbl DROP COLUMN d;
+INSERT INTO wholerow_tbl VALUES (1, 'a'), (2, NULL);
+CREATE INDEX wholerow_pred_idx ON wholerow_tbl (k) WHERE wholerow_tbl IS NOT NULL;
+CREATE INDEX wholerow_expr_idx ON wholerow_tbl ((wholerow_tbl IS NOT NULL));
+CREATE INDEX NONCONCURRENTLY wholerow_pred_nc_idx ON wholerow_tbl (v)
+    WHERE wholerow_tbl IS NOT NULL;
+SELECT indexrelid::regclass, indisvalid FROM pg_index
+    WHERE indrelid = 'wholerow_tbl'::regclass ORDER BY 1;
+      indexrelid      | indisvalid 
+----------------------+------------
+ wholerow_tbl_pkey    | t
+ wholerow_pred_idx    | t
+ wholerow_expr_idx    | t
+ wholerow_pred_nc_idx | t
+(4 rows)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
+SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using wholerow_pred_idx on wholerow_tbl
+(3 rows)
+
+/*+ IndexScan(wholerow_tbl wholerow_pred_idx) */
+SELECT k FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY k;
+ k 
+---
+ 1
+(1 row)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_expr_idx) */
+SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Sort
+   Sort Key: k
+   ->  Index Scan using wholerow_expr_idx on wholerow_tbl
+         Index Cond: ((wholerow_tbl.* IS NOT NULL) = false)
+(4 rows)
+
+/*+ IndexScan(wholerow_tbl wholerow_expr_idx) */
+SELECT k FROM wholerow_tbl WHERE (wholerow_tbl IS NOT NULL) = false ORDER BY k;
+ k 
+---
+ 2
+(1 row)
+
+EXPLAIN (COSTS OFF) /*+ IndexScan(wholerow_tbl wholerow_pred_nc_idx) */
+SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Sort
+   Sort Key: v
+   ->  Index Scan using wholerow_pred_nc_idx on wholerow_tbl
+(3 rows)
+
+/*+ IndexScan(wholerow_tbl wholerow_pred_nc_idx) */
+SELECT k, v FROM wholerow_tbl WHERE wholerow_tbl IS NOT NULL ORDER BY v;
+ k | v 
+---+---
+ 1 | a
+(1 row)
+
+DROP TABLE wholerow_tbl;
