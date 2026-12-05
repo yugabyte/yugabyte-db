@@ -34,7 +34,8 @@ With --ann_method kPgVector, hnsw_tool loads the base vectors into a YugabyteDB 
 the table in later runs that fit it. The default --pg_table is vi_<dataset>, with an _n<N> suffix
 for the first N base vectors, so that each dataset and subset keeps its own table. Read-only runs
 (--pg_read_only, --pg_index or --pg_id_type bigint) leave out the base vectors when the ground
-truth is in a file, so that a table loaded by another tool needs no download of them.
+truth is in a file, so that a table loaded by another tool needs no download of them, unless they
+come in one archive with the queries (siftsmall, sift, gist).
 
 Examples:
   bin/vi_benchmark.py --list_datasets
