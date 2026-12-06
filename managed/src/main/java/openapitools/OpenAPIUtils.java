@@ -45,7 +45,9 @@ public class OpenAPIUtils {
 
   /** Throws a 400 naming the field when a request body date-time doesn't parse. */
   public static void throwIfInvalidDateTime(InvalidFormatException e) {
-    if (e.getTargetType() != OffsetDateTime.class) {
+    // Date: v1 classes mapped into v2 bodies, such as TaskApiFilter.
+    Class<?> type = e.getTargetType();
+    if (type != OffsetDateTime.class && type != Date.class) {
       return;
     }
     StringBuilder field = new StringBuilder();
