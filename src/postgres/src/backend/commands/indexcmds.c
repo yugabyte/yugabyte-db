@@ -1224,49 +1224,31 @@ DefineIndex(ParseState *pstate,
 					get_implicit_tablegroup_name(grp_tablespace_id);
 
 			}
-			else if (yb_binary_restore && OidIsValid(binary_upgrade_next_tablegroup_oid))
+			else if ((yb_binary_restore || IsBinaryUpgrade) &&
+					 OidIsValid(binary_upgrade_next_tablegroup_oid))
 			{
-				Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
-				bool		is_default = binary_upgrade_next_tablegroup_default;
-
-				binary_upgrade_next_tablegroup_default = false;
-
+				/* Same preserved-OID path as CREATE TABLE (yb_cmds.c). */
+				tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
+			}
+			else if (stmt->primary && OidIsValid(tablegroupId))
+			{
 				/*
-				 * In yb_binary_restore if tablespaceId is not valid but
-				 * binary_upgrade_next_tablegroup_oid is valid, that implies
-				 * either:
-				 * 1. it is a default tablespace.
-				 * 2. we are restoring without tablespace information.
-				 * In this case all tables are restored to default tablespace,
-				 * while maintaining the colocation properties, and tablegroup's
-				 * name will be colocation_restore_tablegroupId, while default
-				 * tablegroup's name would still be default.
-				 *
-				 * The implicit tablegroup may already exist from an earlier
-				 * restore step (e.g. the indexed table was restored with
-				 * --use_tablespaces using the colocation_<tablespace_oid>
-				 * name). Look up by OID before falling back to the restore
-				 * name.
+				 * PRIMARY KEY always shares the indexed table's tablegroup
+				 * (tablespace was already forced to the table's above).  Do
+				 * not fall through to default: during IsBinaryUpgrade the
+				 * default group may not exist in the restored catalog yet,
+				 * and creating it would allocate a new DocDB colocation
+				 * parent which major upgrade forbids.
 				 */
-				tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
-				if (tablegroup_name != NULL)
-				{
-					tablegroupId = preserved_tablegroup_oid;
-					binary_upgrade_next_tablegroup_oid = InvalidOid;
-				}
-				else
-				{
-					tablegroup_name = (is_default ?
-									   DEFAULT_TABLEGROUP_NAME :
-									   get_restore_tablegroup_name(preserved_tablegroup_oid));
-					tablegroupId = get_tablegroup_oid(tablegroup_name, true);
-				}
+				tablegroup_name = get_tablegroup_name(tablegroupId);
 			}
 			else if (yb_binary_restore && OidIsValid(tablegroupId))
 			{
 				/*
-				 * This case handles Primary Key's tablegroup id. The variable
-				 * tablegroupId stores the tablegroupId of the parent table.
+				 * Backup-restore fallback when no set_next_tablegroup_oid
+				 * preamble: tablegroupId is already the indexed table's
+				 * group. Keep off IsBinaryUpgrade (source indexes without a
+				 * tablespace land in default; upgrade must match that).
 				 */
 				tablegroup_name = get_tablegroup_name(tablegroupId);
 			}
