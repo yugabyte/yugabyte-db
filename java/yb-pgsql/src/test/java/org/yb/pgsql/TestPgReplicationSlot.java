@@ -1536,6 +1536,10 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     // The master adds it to their streams, and not to the one bound to pub1.
     try (Statement stmt = connection.createStatement()) {
       stmt.execute("CREATE TABLE test3 (a int primary key, b text)");
+    }
+    // Slots refresh their publication's tables periodically: wait for a refresh to pick up test3.
+    Thread.sleep(kPublicationRefreshIntervalSec * 2 * 1000);
+    try (Statement stmt = connection.createStatement()) {
       stmt.execute("INSERT INTO test3 VALUES (1, 'mnop')");
       stmt.execute("INSERT INTO test1 VALUES (3, 'qrst')");
     }
