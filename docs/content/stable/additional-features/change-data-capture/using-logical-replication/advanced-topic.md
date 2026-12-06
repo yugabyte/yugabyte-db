@@ -192,6 +192,144 @@ cdc_enable_dynamic_schema_changes | Auto flag that guards feature deployment. Th
 - When a DDL causes a table rewrite, existing data is re-written to new tablets. CDC re-sends this existing data again after the table rewrite. Tracked in {{<issue 31636>}}.
 - Streaming DDLs that cause table rewrites is not supported for _colocated_ tables when CDC is enabled. Tracked in {{<issue 31908>}}.
 
+## Transactional DDL
+
+Available in v2026.2 and later.
+
+With [transactional DDL](../../../../architecture/transactions/transactional-ddl/), DDL statements run as part of the enclosing transaction block, and are committed or rolled back with it. Logical replication streams such transactions the same way PostgreSQL does, without any manual intervention:
+
+- Each change in a transaction is streamed with the schema the table had when the change was made.
+- A table created in a transaction is streamed from that transaction onward.
+- A DDL that is rolled back, either with the transaction or to a [savepoint](../../../../architecture/transactions/transactional-ddl/#rollback-capabilities), is never seen by the client. Changes that are rolled back with it are not streamed, and later changes are streamed with the schema the table had before the rolled-back DDL.
+- Publication changes made in a transaction take effect at the point in the transaction where they are made, and only if the transaction commits.
+
+{{< warning title="Important" >}}
+Replication slots created before v2026.2 require additional steps during upgrade before they can be used with transactional DDL. If you don't perform these steps when you upgrade, the replication slots can become unusable, and you must drop them and re-snapshot. For the steps, see [Upgrade replication slots for transactional DDL](../../../../manage/upgrade-logical-replication-transactional-ddl/).
+{{< /warning >}}
+
+The following example illustrates schema changes in transaction blocks. The client used for the example is [pg_recvlogical](../../../../explore/change-data-capture/#try-it-out).
+
+1. Create a table and create the replication slot. `pg_recvlogical` uses the `test_decoding` output plugin by default.
+
+    ```sql
+    CREATE TABLE demo_table (id INT PRIMARY KEY, name TEXT);
+    ```
+
+    ```sh
+    pg_recvlogical -d yugabyte --slot=demo_slot --create-slot
+    ```
+
+1. Start streaming the changes from the replication slot.
+
+    ```sh
+    pg_recvlogical -d yugabyte --slot=demo_slot --start -f -
+    ```
+
+1. In a new shell, start ysqlsh and run a transaction that inserts a row, adds a column, inserts a row using the new column, and creates and populates a new table.
+
+    ```sh
+    bin/ysqlsh
+    ```
+
+    ```sql
+    BEGIN;
+    INSERT INTO demo_table VALUES (1, 'alice');
+    ALTER TABLE demo_table ADD COLUMN email TEXT;
+    INSERT INTO demo_table VALUES (2, 'bob', 'bob@example.com');
+    CREATE TABLE demo_audit (id INT PRIMARY KEY, note TEXT);
+    INSERT INTO demo_audit VALUES (1, 'added email column');
+    COMMIT;
+    ```
+
+    pg_recvlogical receives the whole transaction. Each row is streamed with the columns that existed when it was written, and the rows of the new table are included.
+
+    ```output
+    BEGIN 2
+    table public.demo_table: INSERT: id[integer]:1 name[text]:'alice'
+    table public.demo_table: INSERT: id[integer]:2 name[text]:'bob' email[text]:'bob@example.com'
+    table public.demo_audit: INSERT: id[integer]:1 note[text]:'added email column'
+    COMMIT 2
+    ```
+
+1. Drop a column in a transaction, and then roll the transaction back. Then insert a row.
+
+    ```sql
+    BEGIN;
+    ALTER TABLE demo_table DROP COLUMN name;
+    INSERT INTO demo_table VALUES (3, 'carol@example.com');
+    ROLLBACK;
+
+    INSERT INTO demo_table VALUES (3, 'carol', 'carol@example.com');
+    ```
+
+    Nothing from the rolled-back transaction is streamed, and the next row is streamed with the `name` column.
+
+    ```output
+    BEGIN 3
+    table public.demo_table: INSERT: id[integer]:3 name[text]:'carol' email[text]:'carol@example.com'
+    COMMIT 3
+    ```
+
+1. In a transaction, drop a column after a savepoint and roll back to the savepoint. Then add a different column, and commit.
+
+    ```sql
+    BEGIN;
+    INSERT INTO demo_table VALUES (4, 'dave', 'dave@example.com');
+    SAVEPOINT before_drop;
+    ALTER TABLE demo_table DROP COLUMN email;
+    INSERT INTO demo_table VALUES (5, 'erin');
+    ROLLBACK TO SAVEPOINT before_drop;
+    ALTER TABLE demo_table ADD COLUMN phone TEXT;
+    INSERT INTO demo_table VALUES (6, 'frank', 'frank@example.com', '555-0100');
+    COMMIT;
+    ```
+
+    The dropped column and the row written after the savepoint are rolled back, so they are not streamed. The row written after `ADD COLUMN` is streamed with both the `email` and the `phone` columns.
+
+    ```output
+    BEGIN 4
+    table public.demo_table: INSERT: id[integer]:4 name[text]:'dave' email[text]:'dave@example.com'
+    table public.demo_table: INSERT: id[integer]:6 name[text]:'frank' email[text]:'frank@example.com' phone[text]:'555-0100'
+    COMMIT 4
+    ```
+
+Publication changes in a transaction block work the same way. For example:
+
+```sql
+-- Assuming a replication slot is using the publication pub, which contains the table products
+BEGIN;
+CREATE TABLE inventory (id INT PRIMARY KEY, qty INT);
+ALTER PUBLICATION pub ADD TABLE inventory;
+INSERT INTO inventory VALUES (1, 10); -- This will be captured by CDC
+COMMIT;
+
+BEGIN;
+ALTER PUBLICATION pub DROP TABLE products;
+ROLLBACK;
+INSERT INTO products VALUES (1, 'gizmo'); -- This will be captured by CDC
+
+BEGIN;
+ALTER PUBLICATION pub DROP TABLE products;
+INSERT INTO products VALUES (2, 'sprocket'); -- This will NOT be captured by CDC
+COMMIT;
+```
+
+### Limitations
+
+- With a `FOR ALL TABLES` publication, if a transaction creates a table and later drops another table, changes made to the dropped table after the `CREATE TABLE` are not streamed. In the following example, the row `(2, 'after_create')` is not streamed:
+
+    ```sql
+    -- Assuming a replication slot is using a FOR ALL TABLES publication
+    BEGIN;
+    INSERT INTO t1 VALUES (1, 'before_create'); -- This will be captured by CDC
+    CREATE TABLE t2 (a INT PRIMARY KEY, b TEXT);
+    INSERT INTO t1 VALUES (2, 'after_create');  -- This will NOT be captured by CDC
+    DROP TABLE t1;
+    COMMIT;
+    ```
+
+    To avoid this, run `DROP TABLE` in a separate transaction from `CREATE TABLE`.
+
 ## Initial snapshot
 
 The [initial snapshot](../../../../architecture/docdb-replication/cdc-logical-replication/#initial-snapshot) data for a table is consumed by executing a snapshot query (SELECT statement). To ensure that the streaming phase continues exactly from where the snapshot left, this snapshot query is executed as of a specific database state. In YugabyteDB, this database state is represented by a value of `HybridTime`. Changes due to transactions with commit time strictly greater than this snapshot `HybridTime` will be consumed during the streaming phase.

@@ -27,7 +27,7 @@ To try rolling back a DDL statement, see [Transactional DDL](../../../explore/tr
 
 {{< warning title="Warning" >}}
 
-Do not enable transactional DDL if you are using CDC. Transactional DDL currently doesn't support CDC in both [logical replication](../../docdb-replication/cdc-logical-replication/) (PostgreSQL) and the [gRPC protocol](../../docdb-replication/change-data-capture/). See [Limitations](#limitations).
+In versions earlier than v2026.2, do not enable transactional DDL if you are using CDC. Starting in v2026.2, CDC supports transactional DDL in both [logical replication](../../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#transactional-ddl) (PostgreSQL) and the [gRPC protocol](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/). Logical replication slots created before v2026.2 require additional steps during upgrade before they can be used with transactional DDL. If you don't perform these steps when you upgrade, the replication slots can become unusable. For the steps, see [Upgrade replication slots for transactional DDL](../../../manage/upgrade-logical-replication-transactional-ddl/).
 
 {{< /warning >}}
 
@@ -37,10 +37,12 @@ All DDLs supported in YugabyteDB provide the same rollback capabilities as Postg
 
 Some DDL statements, such as DDLs on a database or tablespace, are disallowed in a transaction block in PostgreSQL, and are also disallowed in YugabyteDB.
 
+Starting in v2026.2, you can also use [savepoints](/stable/develop/learn/transactions/transactions-retries-ysql/#savepoints) in a transaction block that executes DDL statements. `ROLLBACK TO SAVEPOINT` rolls back the DDL statements executed after the savepoint, as in PostgreSQL.
+
 ## Limitations
 
 - [Concurrent DDLs](../../../best-practices-operations/administration/#concurrent-ddl-during-a-ddl-operation) on the same database are unsupported and will lead to conflict and read restart required errors. Your applications must handle these by retrying the statements.
 
-- [Savepoints](/stable/develop/learn/transactions/transactions-retries-ysql/#savepoints) are unsupported for DDL statements. As a result, you cannot create a savepoint in a transaction block that has executed a DDL statement. Similarly, you cannot execute a DDL statement in a transaction block in which a savepoint has been created.
+- In versions earlier than v2026.2, [savepoints](/stable/develop/learn/transactions/transactions-retries-ysql/#savepoints) are unsupported for DDL statements. As a result, you cannot create a savepoint in a transaction block that has executed a DDL statement. Similarly, you cannot execute a DDL statement in a transaction block in which a savepoint has been created. Starting in v2026.2, savepoints are supported for DDL statements. For details, see [Rollback capabilities](#rollback-capabilities).
 
-- Transactional DDL currently doesn't support CDC in both [logical replication](../../docdb-replication/cdc-logical-replication/) (PostgreSQL) and the [gRPC protocol](../../docdb-replication/change-data-capture/). You must not enable transactional DDL if you are using CDC.
+- In versions earlier than v2026.2, transactional DDL doesn't support CDC in both [logical replication](../../docdb-replication/cdc-logical-replication/) (PostgreSQL) and the [gRPC protocol](../../docdb-replication/change-data-capture/), and you must not enable transactional DDL if you are using CDC. For limitations of CDC with transactional DDL in v2026.2 and later, see [Transactional DDL](../../../additional-features/change-data-capture/using-logical-replication/advanced-topic/#transactional-ddl) in logical replication.

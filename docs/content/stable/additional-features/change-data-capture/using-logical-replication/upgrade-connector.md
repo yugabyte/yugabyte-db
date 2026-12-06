@@ -116,6 +116,14 @@ Upgrading YugabyteDB from a PostgreSQL 11–based version (v2024.1) to a Postgre
 
 For the full procedure, see [YSQL major upgrade - logical replication](../../../../manage/ysql-major-upgrade-logical-replication/).
 
+## Upgrade YugabyteDB to v2026.2 or later {#transactional-ddl-upgrade}
+
+Starting in v2026.2, logical replication supports [transactional DDL](../advanced-topic/#transactional-ddl). Replication slots created before v2026.2 require additional steps during upgrade before they can be used with transactional DDL.
+
+gRPC streams and slots created in v2026.2 or later don't need these steps.
+
+For the full procedure, see [Upgrade replication slots for transactional DDL](../../../../manage/upgrade-logical-replication-transactional-ddl/).
+
 ## Rollback
 
 Downgrade isn't supported. If a new version misbehaves:
