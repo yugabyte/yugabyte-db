@@ -1018,8 +1018,10 @@ class VectorIndexKeyProvider {
         continue;
       }
       auto vector_value = table_row.GetValueByIndex(indexed_column_index);
-      if (!vector_value) {
-        // A row with a NULL vector is not a search result.
+      // A row with a NULL or ineligible vector is not a search result, see
+      // DocVectorIndex::IsEligibleVector.
+      if (!vector_value ||
+          !VERIFY_RESULT(vector_index_.IsEligibleVector(vector_value->binary_value()))) {
         continue;
       }
       auto encoded_value = dockv::EncodedDocVectorValue::FromSlice(vector_value->binary_value());

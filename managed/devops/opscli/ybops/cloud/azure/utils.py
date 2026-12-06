@@ -1182,6 +1182,10 @@ class AzureCloudAdmin():
                 vm_info["memSizeGb"] = float(value or 0)
             elif name == "MaxDataDiskCount":
                 vm_info["maxDiskCount"] = int(value or 0)
+            elif name == "UncachedDiskBytesPerSecond":
+                vm_info["uncachedDiskBytesPerSecond"] = int(value or 0)
+            elif name == "UncachedDiskIOPS":
+                vm_info["uncachedDiskIops"] = int(value or 0)
         vm_info['prices'] = {}
         return vm_info
 
