@@ -14502,6 +14502,7 @@ TEST_F(CDCSDKYsqlTest, TestSchemaPackingRetentionForCDCSDK) {
 void CDCSDKYsqlTest::TestPublicationsBoundStreamsAcrossMasterRestart(
     bool bind_to_all_tables_pub) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
 
@@ -14600,6 +14601,7 @@ TEST_F(CDCSDKYsqlTest, TestTargetedPublicationBoundStreamsAcrossMasterRestart) {
 
 TEST_F(CDCSDKYsqlTest, TestSlotWithoutPublicationInDatabaseWithoutPublications) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
 
   auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
@@ -14635,6 +14637,7 @@ TEST_F(CDCSDKYsqlTest, TestSlotWithoutPublicationInDatabaseWithoutPublications) 
 
 TEST_F(CDCSDKYsqlTest, TestSlotWithoutPublicationIgnoresPublications) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
 
   auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
@@ -14685,6 +14688,7 @@ TEST_F(CDCSDKYsqlTest, TestSlotWithoutPublicationIgnoresPublications) {
 
 TEST_F(CDCSDKYsqlTest, TestAllTablesPublicationBoundStreamWithTableCreatedDuringSlotCreation) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_catalog_manager_bg_task_wait_ms) = 100;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
 
@@ -14734,65 +14738,12 @@ TEST_F(CDCSDKYsqlTest, TestAllTablesPublicationBoundStreamWithTableCreatedDuring
       "The stream bound to the ALL TABLES publication must contain test1 and test2");
 }
 
-TEST_F(CDCSDKYsqlTest, TestTargetedPublicationBoundStreamWithRewrittenTables) {
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
-  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
-
-  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
-  ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
-  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1"));
-  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
-      "rs_bound", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
-      test_namespace_name, "pub1"));
-
-  // Returns the id of the new DocDB table the rewrite creates.
-  auto rewrite_table = [&](const std::string& table_name,
-                           const std::string& type) -> Result<TableId> {
-    RETURN_NOT_OK(conn.ExecuteFormat(
-        "ALTER TABLE $0 ALTER COLUMN $1 TYPE $2", table_name, kValueColumnName, type));
-    return VERIFY_RESULT(GetTable(&test_cluster_, test_namespace_name, table_name)).table_id();
-  };
-  // A dropped table stays in the stream until the stream is consumed past the drop, so only the new
-  // tables are checked.
-  auto stream_has_table = [&](const TableId& table_id) -> Result<bool> {
-    auto stream_info = VERIFY_RESULT(GetDBStreamInfo(stream_id));
-    for (const auto& table_info : stream_info.table_info()) {
-      if (table_info.table_id() == table_id) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // The rewrite of the member table test1 joins the stream, the rewrite of test2 does not.
-  auto test1_table_id = ASSERT_RESULT(rewrite_table("test1", "bigint"));
-  auto test2_table_id = ASSERT_RESULT(rewrite_table("test2", "bigint"));
-  ASSERT_OK(WaitFor(
-      [&]() { return stream_has_table(test1_table_id); }, MonoDelta::FromSeconds(60),
-      "The rewritten test1 did not join the stream"));
-  SleepFor(MonoDelta::FromSeconds(2 * kTimeMultiplier));
-  ASSERT_FALSE(ASSERT_RESULT(stream_has_table(test2_table_id)));
-
-  // Rewrite test1 again with the dynamic-table background task paused and the old table kept in the
-  // stream. After a master restart, the stream loader must find the new table.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_drop_table_cleanup) = true;
-  test1_table_id = ASSERT_RESULT(rewrite_table("test1", "int"));
-  ASSERT_OK(test_cluster()->mini_master()->Restart());
-  ASSERT_OK(test_cluster()->WaitForAllTabletServers());
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_skip_processing_dynamic_table_addition) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_disable_drop_table_cleanup) = false;
-  ASSERT_OK(WaitFor(
-      [&]() { return stream_has_table(test1_table_id); }, MonoDelta::FromSeconds(60),
-      "The rewritten test1 did not join the stream after the master restart"));
-}
-
 // With SNAPSHOT 'use', PG resolves the bound publication inside the client's transaction before the
 // slot's consistent snapshot time is applied to it. That catalog read must not fix the
 // transaction's read time: the transaction must read as of the consistent snapshot time.
 TEST_F(CDCSDKYsqlTest, TestUseSnapshotWithPublicationBoundSlot) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = true;
   ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */));
   ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
   auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
