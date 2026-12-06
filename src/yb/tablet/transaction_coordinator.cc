@@ -168,8 +168,8 @@ struct NotifyApplyingData {
   SubtxnSetPB aborted;
   HybridTime commit_time;
   bool sealed;
-  uint32_t xrepl_origin_id = 0;
   ash::WaitStateInfoPtr wait_state;
+  uint32_t xrepl_origin_id = 0;
   // Only for external/xcluster transactions. How long to wait before retrying a failed apply
   // transaction.
   std::string ToString() const {
@@ -569,6 +569,13 @@ class TransactionState {
   void Handle(std::unique_ptr<tablet::UpdateTxnOperation> request) {
     auto& state = *request->request();
     VLOG_WITH_PREFIX(1) << "Handle: " << state.ShortDebugString();
+    if ((state.status() == TransactionStatus::COMMITTED ||
+         state.status() == TransactionStatus::SEALED) && !commit_wait_state_) {
+      // Taken here, on the committing RPC's thread: a queued commit is replicated under another
+      // request's wait state, and a replica applies it under UpdateConsensus's.
+      commit_wait_state_ =
+          ash::WaitStateInfo::CreateWithMetadataOf(ash::WaitStateInfo::CurrentWaitState());
+    }
     if (state.status() == TransactionStatus::APPLIED_IN_ONE_OF_INVOLVED_TABLETS) {
       auto status = AppliedInOneOfInvolvedTablets(state);
       context_.CompleteWithStatus(std::move(request), status);
@@ -623,8 +630,8 @@ class TransactionState {
                  .aborted = GetAbortedSubtxnInfo()->pb(),
                  .commit_time = commit_time_,
                  .sealed = status_ == TransactionStatus::SEALED,
-                 .xrepl_origin_id = xrepl_origin_id_,
-                 .wait_state = apply_wait_state_});
+                 .wait_state = commit_wait_state_,
+                 .xrepl_origin_id = xrepl_origin_id_});
           }
         }
       }
@@ -1071,11 +1078,6 @@ class TransactionState {
     resend_applying_time_ = MonoTime::Now() +
         std::chrono::microseconds(FLAGS_transaction_resend_applying_interval_usec);
     tablets_with_not_applied_intents_ = involved_tablets_.size();
-    // Poll() resends from a background thread without a wait state, so keep the one this runs
-    // under. On the leader applying the commit, that is the committing statement's; on replay
-    // (follower, local bootstrap) or the seal path, it is whatever drove that replication.
-    // Only its metadata is used: each TransactionRpc copies it.
-    apply_wait_state_ = ash::WaitStateInfo::CurrentWaitState();
     if (context_.leader()) {
       for (const auto& tablet : involved_tablets_) {
         context_.NotifyApplying({
@@ -1084,8 +1086,8 @@ class TransactionState {
             .aborted = GetAbortedSubtxnInfo()->pb(),
             .commit_time = commit_time_,
             .sealed = status_ == TransactionStatus::SEALED,
+            .wait_state = commit_wait_state_,
             .xrepl_origin_id = xrepl_origin_id_,
-            .wait_state = apply_wait_state_,
         });
       }
     }
@@ -1152,8 +1154,9 @@ class TransactionState {
   size_t tablets_with_not_applied_intents_ = 0;
   // Don't resend applying until this time.
   MonoTime resend_applying_time_;
-  // Wait state StartApply() ran under; adopted when sending APPLYING to attribute it in ASH.
-  ash::WaitStateInfoPtr apply_wait_state_;
+  // Copy of the committing RPC's ASH metadata, used for APPLYING sends. Not replicated, so unset
+  // on a leader that did not receive the commit.
+  ash::WaitStateInfoPtr commit_wait_state_;
   int64_t first_entry_raft_index_ = std::numeric_limits<int64_t>::max();
 
   // Metadata tracking aborted subtransaction IDs in this transaction.
@@ -1274,7 +1277,13 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
         log_prefix_(consensus::MakeTabletLogPrefix(context->tablet_id(), permanent_uuid)),
         deadlock_detector_(context->client_future(), this, context->tablet_id(), metrics),
         deadlock_detection_poller_(log_prefix_, std::bind(&Impl::PollDeadlockDetector, this)),
-        poller_(log_prefix_, std::bind(&Impl::Poll, this)) {
+        poller_(log_prefix_, std::bind(&Impl::Poll, this)),
+        apply_wait_state_(ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>()) {
+    if (apply_wait_state_) {
+      apply_wait_state_->set_root_request_id(Uuid::Generate());
+      apply_wait_state_->set_query_id(
+          std::to_underlying(ash::FixedQueryId::kQueryIdForTransactionApply));
+    }
   }
 
   virtual ~Impl() {
@@ -1742,7 +1751,8 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     }
     *state.mutable_aborted() = action.aborted;
 
-    ADOPT_WAIT_STATE(action.wait_state);
+    // A leader that did not receive the commit (e.g. a new one) has no copy from Handle().
+    ADOPT_WAIT_STATE(action.wait_state ? action.wait_state : apply_wait_state_);
     auto handle = rpcs_.Prepare();
     if (handle != rpcs_.InvalidHandle()) {
       *handle = UpdateTransaction(
@@ -2209,6 +2219,8 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
   rpc::Poller deadlock_detection_poller_;
 
   rpc::Poller poller_;
+  // For APPLYING sends from a leader that has no copy of the committing RPC's metadata.
+  const ash::WaitStateInfoPtr apply_wait_state_;
   rpc::Rpcs rpcs_;
 };
 
