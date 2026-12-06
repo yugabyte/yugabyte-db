@@ -5148,3 +5148,13 @@ LagTrackerRead(int head, XLogRecPtr lsn, TimestampTz now)
 	Assert(time != 0);
 	return now - time;
 }
+
+/*
+ * YB: Whether this walsender is inside START_REPLICATION, i.e. between
+ * starting to stream and the end of the stream or its error cleanup.
+ */
+bool
+YbIsWalSenderStreaming(void)
+{
+	return replication_active;
+}
