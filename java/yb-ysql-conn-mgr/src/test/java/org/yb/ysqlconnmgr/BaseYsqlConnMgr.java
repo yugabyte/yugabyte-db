@@ -68,7 +68,7 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   private static final long QUEUED_CLIENT_SERVED_TIMEOUT_MS = 30000;
   protected static final String EXCLUSIONS_FLAG =
       "ysql_yb_conn_mgr_reversible_stickiness_exclusions";
-  private static final String[] STICKY_SOURCES = {"replication_origin"};
+  private static final String[] STICKY_SOURCES = {"replication_origin", "prepare"};
   private boolean warmup_random_mode = true;
   private static boolean ysql_conn_mgr_superuser_sticky = false;
 
