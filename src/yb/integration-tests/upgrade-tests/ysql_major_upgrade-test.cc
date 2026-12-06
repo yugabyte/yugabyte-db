@@ -38,6 +38,7 @@ class YsqlMajorUpgradeTest : public YsqlMajorUpgradeTestBase {
   constexpr static auto kYugabyte = "yugabyte";
   constexpr static auto kPostgres = "postgres";
   constexpr static auto kSystemPlatform = "system_platform";
+  constexpr static auto kYbSystem = "yb_system";
 
   // Stops the tserver running on the yb-master leader node.
   // The tserver must be restarted before the test completes for it to succeed the shutdown in the
@@ -172,6 +173,27 @@ TEST_F(YsqlMajorUpgradeTest, SimpleTableRollback) {
 
   ASSERT_OK(InsertRowInSimpleTableAndValidate());
 #endif
+}
+
+// The catalog upgrade connects as yugabyte and replays each role's stored, pre-hashed password:
+// yugabyte's is its own change, app_user's is not. Binary upgrade must load both even when the
+// masters give that session a password reuse window, and both are recorded in the history.
+TEST_F(YsqlMajorUpgradeTest, PrehashedPasswordWithReuseWindow) {
+  ASSERT_OK(ExecuteStatements(
+      {"ALTER ROLE yugabyte PASSWORD 'yb_pw_one'",
+       "CREATE ROLE app_user LOGIN PASSWORD 'app_pw_one'"}));
+  for (auto* master : cluster_->master_daemons()) {
+    master->AddExtraFlag("ysql_pg_conf_csv", "yb_password_reuse_history=3");
+  }
+
+  ASSERT_OK(UpgradeClusterToMixedMode());
+  ASSERT_OK(FinalizeUpgradeFromMixedMode());
+
+  auto conn = ASSERT_RESULT(CreateConnToTs(kAnyTserver));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRows<std::string>(
+                "SELECT pwdhstrole::regrole::text FROM pg_yb_password_history "
+                "WHERE pwdhstrole IN ('yugabyte'::regrole, 'app_user'::regrole) ORDER BY 1")),
+            (std::vector<std::string>{"app_user", "yugabyte"}));
 }
 
 TEST_F(YsqlMajorUpgradeTest, BackslashD) {
@@ -517,7 +539,7 @@ TEST_F(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
                                    const std::optional<size_t> ts_id, const int count) {
     int db_number = 0;
     for (const auto& [db_name, db_info] : dbs) {
-      if (db_name.starts_with("template"))
+      if (db_name.starts_with("template") || db_name == kYbSystem)
         continue;
 
       auto conn = ASSERT_RESULT(cluster_->ConnectToDB(db_name, ts_id));
@@ -585,6 +607,9 @@ TEST_F(YsqlMajorUpgradeTest, YB_RELEASE_ONLY_TEST(MultipleDatabases)) {
   ASSERT_NO_FATALS(add_row_check_rows(db_map, kMixedModeTserverPg15, ++inserted_row_count));
 
   ASSERT_OK(FinalizeUpgradeFromMixedMode());
+
+  // The bootstrap is suppressed during the upgrade, so yb_system appears only at finalize.
+  db_map[kYbSystem] = DbInfo();
 
   ASSERT_NO_FATALS(check_dbs(kAnyTserver));
 
@@ -1105,6 +1130,183 @@ TEST_F(YsqlMajorUpgradeTest, Tablegroup) {
   }
 }
 
+namespace {
+
+Result<std::string> TablegroupNameForRel(pgwrapper::PGConn& conn, const std::string& relname) {
+  return conn.FetchRow<std::string>(Format(
+      "SELECT grpname FROM pg_yb_tablegroup WHERE oid = "
+      "(SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass))",
+      relname));
+}
+
+Result<PgOid> TablegroupOidForRel(pgwrapper::PGConn& conn, const std::string& relname) {
+  return conn.FetchRow<pgwrapper::PGOid>(
+      Format("SELECT tablegroup_oid FROM yb_table_properties('$0'::regclass)", relname));
+}
+
+}  // namespace
+
+// Colocated tables-with-tablespaces (and restore naming) need the feature on old and new binaries.
+class YsqlMajorUpgradeColocatedTablespacesTest : public YsqlMajorUpgradeTest {
+ public:
+  void SetUpOptions(ExternalMiniClusterOptions& opts) override {
+    // Old name on 2024.2; undef-ok across versions.
+    AddUnDefOkAndSetFlag(
+        opts.extra_master_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
+    AddUnDefOkAndSetFlag(
+        opts.extra_master_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
+
+    // Old name on 2024.2; undef-ok across versions.
+    AddUnDefOkAndSetFlag(
+        opts.extra_tserver_flags, "ysql_enable_colocated_tables_with_tablespaces", "true");
+    AddUnDefOkAndSetFlag(
+        opts.extra_tserver_flags, "ysql_yb_enable_colocated_tables_with_tablespaces", "true");
+    YsqlMajorUpgradeTest::SetUpOptions(opts);
+  }
+};
+
+// Colocated DB whose tables live in colocation_restore_* (as after restore without tablespaces)
+// must keep those tablegroups and OIDs across YSQL major upgrade.
+TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedRestoreTablegroups) {
+  constexpr auto kDbName = "restore_colocated_db";
+  // OIDs above FirstNormalObjectId; distinct from whatever default already has.
+  constexpr uint32_t kTgOid1 = 21001;
+  constexpr uint32_t kTgOid2 = 21002;
+  constexpr uint32_t kDefaultTgOid = 21003;
+
+  ASSERT_OK(ExecuteStatement(Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)));
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    // Emulate restore-without-tablespaces: only that path creates colocation_restore_* groups
+    // (via set_next below). The upgrade under test then must keep them.
+    ASSERT_OK(conn.Execute("SET yb_binary_restore = true"));
+
+    // Under yb_binary_restore, CREATE TABLE needs next pg_type + array OIDs.
+    uint32_t next_type_oid = 23000;
+    auto set_next_table_type_oids = [&]() -> Status {
+      RETURN_NOT_OK(conn.FetchFormat(
+          "SELECT binary_upgrade_set_next_pg_type_oid($0)", next_type_oid++));
+      RETURN_NOT_OK(conn.FetchFormat(
+          "SELECT binary_upgrade_set_next_array_pg_type_oid($0)", next_type_oid++));
+      return Status::OK();
+    };
+
+    // Non-default restore group + secondary index pinned to the same OID.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid1));
+    ASSERT_OK(set_next_table_type_oids());
+    ASSERT_OK(conn.Execute("CREATE TABLE t1 (k int PRIMARY KEY, v int)"));
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid1));
+    ASSERT_OK(conn.Execute("CREATE INDEX t1_v_idx ON t1 (v)"));
+
+    // Second restore group.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kTgOid2));
+    ASSERT_OK(set_next_table_type_oids());
+    ASSERT_OK(conn.Execute("CREATE TABLE t2 (k int PRIMARY KEY, v int)"));
+
+    // Default with preserved OID.
+    ASSERT_OK(conn.FetchFormat("SELECT binary_upgrade_set_next_tablegroup_oid($0)", kDefaultTgOid));
+    ASSERT_OK(conn.Fetch("SELECT binary_upgrade_set_next_tablegroup_default(true)"));
+    ASSERT_OK(set_next_table_type_oids());
+    ASSERT_OK(conn.Execute("CREATE TABLE t_def (k int PRIMARY KEY, v int)"));
+
+    ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (1, 10), (2, 20)"));
+  }
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
+
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+
+    // Catalog still has default + colocation_restore_* with the same OIDs.
+    auto groups = ASSERT_RESULT(conn.FetchAllAsString(
+        "SELECT oid, grpname FROM pg_yb_tablegroup ORDER BY oid"));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kTgOid1));
+    ASSERT_STR_CONTAINS(groups, Format("$0, colocation_restore_$0", kTgOid2));
+    ASSERT_STR_CONTAINS(groups, Format("$0, default", kDefaultTgOid));
+
+    // Relation -> OID mapping: default pin and secondary index.
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1")), kTgOid1);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t2")), kTgOid2);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_def")), kDefaultTgOid);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t1_v_idx")), kTgOid1);
+
+    // Read/write on colocation_restore_* tables after Finalize.
+    ASSERT_OK(conn.Execute("INSERT INTO t1 VALUES (3, 30)"));
+    auto rows = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t1 ORDER BY k"));
+    ASSERT_VECTORS_EQ(rows, (decltype(rows){1, 2, 3}));
+  }
+
+  // Subsequent ysql_dump --include-yb-metadata must resolve tablegroup OIDs.
+  {
+    const auto hostport = cluster_->ysql_hostport(0);
+    const auto dump_file = GetTestDataDirectory() + "/restore_colocated_db_post_upgrade.sql";
+    const auto cmd = Format(
+        "$0 --include-yb-metadata --schema-only --dbname=$1 --file=$2 -h $3 -p $4",
+        GetPgToolPath("ysql_dump"), kDbName, dump_file, hostport.host(), hostport.port());
+    LOG(INFO) << "Running post-upgrade dump: " << cmd;
+    // Expect ysql_dump to succeed (the post-upgrade backup failure mode).
+    ASSERT_EQ(system(cmd.c_str()), 0);
+  }
+}
+
+// Colocated DB that keeps tablespaces (never restored without them) retains colocation_<ts>
+// tablegroups across major upgrade (opposite of ColocatedRestoreTablegroups).
+// Also covers partition UNIQUE without index tablespace: source puts the index in default
+// while the partition is in colocation_<ts>; upgrade must keep that split.
+TEST_F(YsqlMajorUpgradeColocatedTablespacesTest, ColocatedTablespacesSurviveUpgrade) {
+  constexpr auto kDbName = "colocated_tablespaces_db";
+  constexpr auto kPartUniqIdx = "parent_p1_b_key";
+  ASSERT_OK(ExecuteStatements({
+      "CREATE TABLESPACE tsp_colocated LOCATION '/invalid_colocated_tablespaces'",
+      Format("CREATE DATABASE $0 WITH COLOCATION = true", kDbName)}));
+  std::string ts_grp;
+  PgOid ts_grp_oid = 0;
+  PgOid idx_tg_oid = 0;
+  PgOid idx_colo_id = 0;
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE t_tablespace (k int PRIMARY KEY, v int) TABLESPACE tsp_colocated"));
+    ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (1, 10)"));
+    ts_grp = ASSERT_RESULT(TablegroupNameForRel(conn, "t_tablespace"));
+    ts_grp_oid = ASSERT_RESULT(TablegroupOidForRel(conn, "t_tablespace"));
+
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE parent (a int, b int) PARTITION BY RANGE (a)"));
+    ASSERT_OK(conn.Execute(
+        "CREATE TABLE parent_p1 PARTITION OF parent FOR VALUES FROM (0) TO (100) "
+        "TABLESPACE tsp_colocated"));
+    ASSERT_OK(conn.Execute(
+        "ALTER TABLE ONLY parent_p1 ADD CONSTRAINT parent_p1_b_key UNIQUE (b)"));
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "parent_p1")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, kPartUniqIdx)), "default");
+    idx_tg_oid = ASSERT_RESULT(TablegroupOidForRel(conn, kPartUniqIdx));
+    idx_colo_id = ASSERT_RESULT(conn.FetchRow<pgwrapper::PGOid>(Format(
+        "SELECT colocation_id FROM yb_table_properties('$0'::regclass)", kPartUniqIdx)));
+    ASSERT_NE(idx_tg_oid, ts_grp_oid);
+  }
+
+  ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
+
+  {
+    auto conn = ASSERT_RESULT(cluster_->ConnectToDB(kDbName));
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "t_tablespace")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, "t_tablespace")), ts_grp_oid);
+
+    ASSERT_OK(conn.Execute("INSERT INTO t_tablespace VALUES (2, 20)"));
+    auto rows = ASSERT_RESULT(conn.FetchRows<int>("SELECT k FROM t_tablespace ORDER BY k"));
+    ASSERT_VECTORS_EQ(rows, (decltype(rows){1, 2}));
+
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, "parent_p1")), ts_grp);
+    ASSERT_EQ(ASSERT_RESULT(TablegroupNameForRel(conn, kPartUniqIdx)), "default");
+    ASSERT_EQ(ASSERT_RESULT(TablegroupOidForRel(conn, kPartUniqIdx)), idx_tg_oid);
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<pgwrapper::PGOid>(Format(
+                  "SELECT colocation_id FROM yb_table_properties('$0'::regclass)",
+                  kPartUniqIdx))),
+              idx_colo_id);
+  }
+}
+
 class YsqlMajorUpgradeTestWithAuth : public YsqlMajorUpgradeTest {
  public:
   YsqlMajorUpgradeTestWithAuth() = default;
@@ -1180,6 +1382,7 @@ TEST_F(YsqlMajorUpgradeTestWithAuth, UpgradeAuthEnabledUniverse) {
 TEST_F(YsqlMajorUpgradeTestWithAuth, NoYugabyteUserPassword) {
   ASSERT_OK(ExecuteStatement("ALTER USER yugabyte WITH PASSWORD NULL"));
   ASSERT_NOK_STR_CONTAINS(cluster_->ConnectToDB(), "password authentication failed");
+  wait_for_listen_notify_bootstrap_ = false;
 
   // We should still be able to upgrade the cluster.
   ASSERT_OK(UpgradeClusterToCurrentVersion(kNoDelayBetweenNodes));
@@ -1219,6 +1422,7 @@ TEST_F(YsqlMajorUpgradeTestWithAuth, YugabyteUserPasswordOwnershipAndGrants) {
       "GRANT granted_role TO member_by_admin",
       "RESET ROLE",
       Format("ALTER USER yugabyte PASSWORD $0", pgwrapper::PqEscapeLiteral(kNewPassword))}));
+  wait_for_listen_notify_bootstrap_ = false;
 
   std::string password_before;
   {

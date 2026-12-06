@@ -164,30 +164,22 @@ Create a new database user, and assign the necessary user permissions.
 
 If you want yb-voyager to connect to the source database over SSL, refer to [SSL Connectivity](../../reference/yb-voyager-cli/#ssl-connectivity).
 
+### Plan for replication slot retention
+
+yb-voyager creates a logical replication slot on the source database, and PostgreSQL keeps all WAL that the slot hasn't read yet. If `export data from source` stops, for example during a network outage or a restart of the yb-voyager machine, WAL builds up on the source until export resumes.
+
+The [max_slot_wal_keep_size](https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE) parameter (PostgreSQL 13 and later) controls how much WAL a slot can hold:
+
+- `-1` (default): No limit. The slot is never invalidated, but disk usage on the source grows for as long as export is stopped. Make sure the source has enough free disk space for the longest interruption you expect.
+- A positive value: If the WAL held by the slot exceeds this size, PostgreSQL invalidates the slot at the next checkpoint, and the migration can't continue. Set it to at least your peak WAL generation rate multiplied by the longest interruption you expect.
+
+{{< note >}}
+`wal_keep_size` doesn't protect logical replication slots. Only `max_slot_wal_keep_size` determines when a slot is invalidated.
+{{< /note >}}
+
 ## Prepare the target database
 
 Prepare your target YugabyteDB database cluster by creating a database, and a user for your cluster.
-
-{{<note title="Important">}}
-
-Add the following flags to the cluster before starting migration, and revert them after the migration is complete.
-
-For the target YugabyteDB versions `2.18.5.1` and `2.18.6.0` (or later minor versions), set the following flag:
-
-```sh
-ysql_pg_conf_csv = yb_max_query_layer_retries=0
-```
-
-For all the other target YugabyteDB versions, set the following flags:
-
-```sh
-ysql_max_read_restart_attempts = 0
-ysql_max_write_restart_attempts = 0
-```
-
-Turn off the [read-committed](../../../architecture/transactions/read-committed/) isolation level on the target YugabyteDB cluster during the migration.
-
-{{</note>}}
 
 ### Create the target database
 

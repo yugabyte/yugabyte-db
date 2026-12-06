@@ -55,6 +55,7 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_catalog_version.h"
 #include "executor/ybExpr.h"
+#include "executor/ybOptimizeModifyTable.h"
 #include "optimizer/inherit.h"
 #include "optimizer/ybplan.h"
 #include "parser/parse_coerce.h"
@@ -3439,6 +3440,35 @@ yb_single_row_key_value(Expr *expr, Oid coltype)
 }
 
 /*
+ * yb_contain_vars_returning_old_walker
+ *
+ * Helper function for yb_single_row_update_or_delete_path.  Same as
+ * contain_vars_returning_old_or_new_walker, but only for OLD.
+ */
+static bool
+yb_contain_vars_returning_old_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		if (((Var *) node)->varlevelsup == 0 &&
+			((Var *) node)->varreturningtype == VAR_RETURNING_OLD)
+			return true;
+		return false;
+	}
+	if (IsA(node, ReturningExpr))
+	{
+		if (((ReturningExpr *) node)->retlevelsup == 0 &&
+			((ReturningExpr *) node)->retold)
+			return true;
+		return false;
+	}
+	return expression_tree_walker(node, yb_contain_vars_returning_old_walker,
+								  context);
+}
+
+/*
  * yb_single_row_update_or_delete_path
  *
  * Returns whether a path can support a YB single row modify. The advantage of
@@ -3582,6 +3612,16 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	if (list_length(path->returningLists) > 1)
 		return false;
 
+	/*
+	 * Cannot support RETURNING old for single-row update, as it needs the old
+	 * row, requiring the scan.  (Single-row delete gets the deleted row back.)
+	 * TODO(#39908): allow it once DocDB can return the old row.
+	 */
+	if (path->operation == CMD_UPDATE &&
+		yb_contain_vars_returning_old_walker((Node *) path->returningLists,
+											 NULL))
+		return false;
+
 	/* Verify we're a YB relation. */
 	if (!IsYBRelationById(relid))
 		return false;
@@ -3600,8 +3640,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 
 	if (path->operation == CMD_UPDATE)
 	{
-		Bitmapset  *primary_key_attrs = bms_copy(YBGetTablePrimaryKeyBms(relation));
-
 		/*
 		 * Iterate through projection_path tlist, identify true user write columns from unspecified
 		 * columns. If true user write expression is not a supported single row write expression
@@ -3669,13 +3707,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 			 */
 			int			resno = tle->resno = list_nth_int(update_colnos,
 														  update_col_index++);
-
-			/* Updates involving primary key columns are not single-row. */
-			if (bms_is_member(resno - attr_offset, primary_key_attrs))
-			{
-				RelationClose(relation);
-				return false;
-			}
 
 			subpath_tlist = lappend(subpath_tlist, tle);
 			update_attrs = bms_add_member(update_attrs, resno - attr_offset);
@@ -3773,6 +3804,20 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	update_attrs = bms_add_members(update_attrs, affected_generated_attrs);
 	bms_free(generated_cols_source_attrs);
 	bms_free(affected_generated_attrs);
+
+	/*
+	 * Updates involving primary key columns are not single-row. This must run
+	 * after the generated columns are added: a SET on a source column of a
+	 * generated primary key column moves the DocKey too. Every secondary index
+	 * must then refresh its ybctid, so reject before has_applicable_indices to
+	 * keep the skip list empty.
+	 */
+	if (path->operation == CMD_UPDATE &&
+		YbIsPrimaryKeyUpdated(relation, update_attrs))
+	{
+		RelationClose(relation);
+		return false;
+	}
 
 	/*
 	 * In most cases, the primary key of a leaf partition is a superset of the

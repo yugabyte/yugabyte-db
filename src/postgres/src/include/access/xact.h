@@ -550,6 +550,10 @@ extern void YBCommitTransactionIntermediate(void);
 extern void YBResetTransactionReadPoint(void);
 extern void YBRestartReadPoint(void);
 extern void YBCRestartWriteTransaction(void);
+
+typedef void (*YbTxnRestartCallback) (void *arg);
+extern void YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg);
+
 extern void YbSetTxnUsesTempRel(void);
 extern void YBMarkTxnUsesTempRelAndSetTxnId();
 extern bool YbCurrentTxnUsesTempRel(void);
@@ -566,8 +570,10 @@ extern void YbBeginInternalSubTransactionForReadCommittedStatement();
  * skip_backward_compat_escape_hatch = true to opt out of it.
  */
 extern bool YBTransactionContainsNonReadCommittedSavepoint(bool skip_backward_compat_escape_hatch);
+extern SubTransactionId YbGetInnermostSavepointSubTransactionId(void);
 extern void YBStartTransactionCommandInternal(bool yb_skip_read_committed_internal_savepoint);
 extern void YbCommitTransactionCommandIntermediate(void);
+extern void YbCommitTransactionCommandIntermediateExtended(bool block_ddl_concurrency_in_db);
 extern void YBMarkDataSent(void);
 extern void YBMarkDataNotSent(void);
 extern void YBMarkDataNotSentForCurrQuery(void);

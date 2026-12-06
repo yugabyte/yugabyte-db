@@ -67,6 +67,9 @@
 #include "utils/varlena.h"
 #include "utils/wait_event.h"
 
+/* YB includes */
+#include "yb_ysql_conn_mgr_helper.h"
+
 PG_MODULE_MAGIC_EXT(
 					.name = "dblink",
 					.version = PG_VERSION
@@ -431,6 +434,10 @@ dblink_connect(PG_FUNCTION_ARGS)
 			libpqsrv_disconnect(pconn->conn);
 		pconn->conn = conn;
 	}
+
+	/* YB: the connection lives in backend memory, so make it sticky */
+	if (YbIsClientYsqlConnMgr())
+		yb_ysql_conn_mgr_sticky_nontxn_object = true;
 
 	PG_RETURN_TEXT_P(cstring_to_text("OK"));
 }

@@ -375,6 +375,7 @@ extern void vac_close_indexes(int nindexes, Relation *Irel, LOCKMODE lockmode);
 extern double vac_estimate_reltuples(Relation relation,
 									 BlockNumber total_pages,
 									 BlockNumber scanned_pages,
+									 BlockNumber scanned_new_pages,
 									 double scanned_tuples);
 extern void vac_update_relstats(Relation relation,
 								BlockNumber num_pages,
@@ -418,11 +419,11 @@ extern TidStore *parallel_vacuum_get_dead_items(ParallelVacuumState *pvs,
 												VacDeadItemsInfo **dead_items_info_p);
 extern void parallel_vacuum_reset_dead_items(ParallelVacuumState *pvs);
 extern void parallel_vacuum_bulkdel_all_indexes(ParallelVacuumState *pvs,
-												long num_table_tuples,
+												double num_table_tuples,
 												int num_index_scans,
 												PVWorkerStats *wstats);
 extern void parallel_vacuum_cleanup_all_indexes(ParallelVacuumState *pvs,
-												long num_table_tuples,
+												double num_table_tuples,
 												int num_index_scans,
 												bool estimated_count,
 												PVWorkerStats *wstats);
@@ -437,6 +438,10 @@ extern void analyze_rel(Oid relid, RangeVar *relation,
 						BufferAccessStrategy bstrategy);
 extern bool attribute_is_analyzable(Relation onerel, int attnum, Form_pg_attribute attr,
 									int *p_attstattarget);
+extern HeapTuple build_statistic_tuple(Oid relid, int attnum, bool inh,
+									   VacAttrStats *stats,
+									   TupleDesc tupdesc,
+									   HeapTuple oldtup);
 extern bool std_typanalyze(VacAttrStats *stats);
 
 /*

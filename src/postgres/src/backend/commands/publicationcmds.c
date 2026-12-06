@@ -49,7 +49,9 @@
 
 /* YB includes */
 #include "catalog/index.h"
+#include "commands/yb_cmds.h"
 #include "pg_yb_utils.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 
 
 /*
@@ -79,6 +81,11 @@ static void PublicationAddSchemas(Oid pubid, List *schemas, bool if_not_exists,
 static void PublicationDropSchemas(Oid pubid, List *schemas, bool missing_ok);
 static char defGetGeneratedColsOption(DefElem *def);
 
+/* YB declarations */
+
+static void YbAlterPublicationAddTables(const char *pubname, Oid pubid,
+										List *old_relids);
+static bool YbPublicationDDLSendsMasterRPC(void);
 
 static void
 parse_publication_options(ParseState *pstate,
@@ -1753,13 +1760,33 @@ AlterPublication(ParseState *pstate, AlterPublicationStmt *stmt)
 		AlterPublicationOptions(pstate, stmt, rel, tup);
 	else
 	{
+		List	   *yb_old_relids = NIL;
+
 		CheckAlterPublication(stmt, tup, relations, schemaidlist);
 
 		relations = list_concat(relations, exceptrelations);
+
+		if (YbPublicationDDLSendsMasterRPC() && stmt->action != AP_DropObjects)
+			yb_old_relids =
+				GetIncludedPublicationRelations(pubid, PUBLICATION_PART_ROOT);
+
 		AlterPublicationTables(stmt, tup, relations, pstate->p_sourcetext,
 							   schemaidlist != NIL);
 		AlterPublicationSchemas(stmt, tup, schemaidlist);
 		AlterPublicationAllFlags(stmt, rel, tup);
+
+		/*
+		 * YB: Add the tables this publication now covers to the replication
+		 * slots bound to it. Only the additive actions go through here: taking
+		 * a table back out of a slot is #33312's work, so dropping a table
+		 * from publication is skipped and SET passes through for its additive
+		 * half alone.
+		 */
+		if (stmt->action != AP_DropObjects)
+		{
+			YbAlterPublicationAddTables(stmt->pubname, pubid, yb_old_relids);
+			list_free(yb_old_relids);
+		}
 	}
 
 	/* Cleanup. */
@@ -2392,4 +2419,67 @@ bool
 YbIsSimpleRowFilterExpr(Node *node)
 {
 	return !check_simple_rowfilter_expr_walker(node, NULL);
+}
+
+/*
+ * YbAlterPublicationAddTables
+ *		Hand the tables this DDL adds to the publication to the master.
+ *
+ * CDC retention barriers have to reach the added tables before the
+ * membership change becomes visible, otherwise writes made in the gap can
+ * have their WAL garbage collected before a publication scoped replication
+ * slot is protected.  That is why this runs inline, inside the DDL, rather
+ * than from a post-commit hook: an error here aborts the DDL.
+ *
+ * Only the added tables are sent, i.e. the members now minus 'old_relids':
+ * the master undoes exactly those if the transaction aborts, so a DDL must
+ * never claim a table that was a member before it.
+ */
+static void
+YbAlterPublicationAddTables(const char *pubname, Oid pubid, List *old_relids)
+{
+	List	   *relids;
+	List	   *added_relids;
+	ListCell   *lc;
+	Oid		   *relations;
+	size_t		numrelations;
+	int			idx = 0;
+
+	if (!YbPublicationDDLSendsMasterRPC())
+		return;
+
+	/* Make the rows this command just wrote visible to the scan below. */
+	CommandCounterIncrement();
+
+	relids = GetIncludedPublicationRelations(pubid, PUBLICATION_PART_ROOT);
+	added_relids = list_difference_oid(relids, old_relids);
+
+	numrelations = list_length(added_relids);
+	if (numrelations > 0)
+	{
+		relations = palloc(sizeof(Oid) * numrelations);
+		foreach(lc, added_relids)
+			relations[idx++] = lfirst_oid(lc);
+
+		YBCAlterPublicationAddTables(pubname, relations, numrelations);
+		pfree(relations);
+	}
+
+	list_free(added_relids);
+	list_free(relids);
+}
+
+/*
+ * YbPublicationDDLSendsMasterRPC
+ *		Whether a publication DDL that adds tables sends them to the master.
+ *
+ * Not during a major upgrade's catalog restore: it re-adds every table of
+ * every publication, and the streams of the slots bound to them already
+ * have those tables.
+ */
+static bool
+YbPublicationDDLSendsMasterRPC(void)
+{
+	return IsYugaByteEnabled() && !IsBinaryUpgrade &&
+		*YBCGetGFlags()->TEST_cdcsdk_enable_publication_scoped_replication_slots;
 }

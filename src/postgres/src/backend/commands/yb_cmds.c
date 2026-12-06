@@ -161,6 +161,9 @@ YBCCreateDatabase(Oid dboid, const char *dbname, Oid src_dboid, Oid next_oid, bo
 
 	if (YBIsDBCatalogVersionMode())
 		YbCreateMasterDBCatalogVersionTableEntry(dboid);
+
+	if (YbNeedsLegacyPerDbLogicalClientVersionRows())
+		YbCreateMasterDBLogicalClientVersionTableEntry(dboid);
 }
 
 static void
@@ -205,6 +208,9 @@ YBCDropDatabase(Oid dboid, const char *dbname)
 
 	if (YBIsDBCatalogVersionMode())
 		YbDeleteMasterDBCatalogVersionTableEntry(dboid);
+
+	if (YbNeedsLegacyPerDbLogicalClientVersionRows())
+		YbDeleteMasterDBLogicalClientVersionTableEntry(dboid);
 }
 
 void
@@ -773,7 +779,7 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 			 * as later we might need to associate an existing implicit tablegroup to a tablespace
 			 */
 
-			shdepFindImplicitTablegroup(tablespaceId, &tablegroupId);
+			tablegroupId = YbLockImplicitTablegroup(tablespaceId);
 
 			/*
 			 * If we do not find a tablegroup corresponding to the given tablespace, we
@@ -783,47 +789,21 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 							   get_tablegroup_name(tablegroupId) :
 							   get_implicit_tablegroup_name(tablespaceId));
 		}
-		else if (yb_binary_restore &&
+		else if ((yb_binary_restore || IsBinaryUpgrade) &&
 				 is_colocated_tables_with_tablespace_enabled &&
 				 OidIsValid(binary_upgrade_next_tablegroup_oid))
 		{
-			Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
-			bool		is_default = binary_upgrade_next_tablegroup_default;
-
-			binary_upgrade_next_tablegroup_default = false;
-
 			/*
-			 * In yb_binary_restore if tablespaceId is not valid but
-			 * binary_upgrade_next_tablegroup_oid is valid, that implies either:
-			 * 1. it is a default tablespace.
-			 * 2. we are restoring without tablespace information.
-			 * In this case all tables are restored to default tablespace,
-			 * while maintaining the colocation properties, and tablegroup's name
-			 * will be colocation_restore_tablegroupId, while default tablegroup's
-			 * name would still be default.
-			 *
-			 * The implicit tablegroup may already exist from an earlier restore
-			 * step using the colocation_<tablespace_oid> name. Look up by OID
-			 * before falling back to the restore name.
+			 * tablespaceId is invalid but a preserved tablegroup OID is set:
+			 * default tablespace, or restore/upgrade without tablespace info.
+			 * Keep colocation via colocation_restore_<oid> (or default).
 			 */
-			tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
-			if (tablegroup_name != NULL)
-			{
-				tablegroupId = preserved_tablegroup_oid;
-				binary_upgrade_next_tablegroup_oid = InvalidOid;
-			}
-			else
-			{
-				tablegroup_name = (is_default ?
-								 DEFAULT_TABLEGROUP_NAME :
-								 get_restore_tablegroup_name(preserved_tablegroup_oid));
-				tablegroupId = get_tablegroup_oid(tablegroup_name, true);
-			}
+			tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
 		}
 		else
 		{
 			tablegroup_name = DEFAULT_TABLEGROUP_NAME;
-			tablegroupId = get_tablegroup_oid(tablegroup_name, true);
+			tablegroupId = YbLockImplicitTablegroup(InvalidOid);
 		}
 
 		char	   *tablespace_name = (OidIsValid(tablespaceId) ?
@@ -1354,6 +1334,32 @@ YbATAltersPartitions(List **subcmds, int subcmds_size)
 	return false;
 }
 
+/*
+ * Return whether ALTER TABLE ... ADD COLUMN gives DocDB a missing value, i.e.
+ * the value that existing rows read for the new column, for the given cooked
+ * default expression.
+ *
+ * PG decides separately whether to store the default as a missing value
+ * (attmissingval) instead of rewriting the table; see
+ * AddRelationNewConstraints.  YB rows come from DocDB and never see
+ * attmissingval, so PG's decision is safe only if DocDB got the same value.
+ * YBCPrepareAlterTableCmd uses this function to decide what to send DocDB.
+ * While yb_enable_add_column_missing_default is on, ATExecAddColumn also uses
+ * it to force a rewrite when PG chose a missing value that DocDB doesn't
+ * have; with the flag off, it does not rewrite (see the comment there and
+ * #38681).
+ *
+ * The volatility check must look at the planned expression, as PG does:
+ * planning can inline a VOLATILE SQL function such as
+ * "LANGUAGE sql AS 'SELECT 42'" into a constant.
+ */
+bool
+YbAddColumnUsesDocdbMissingValue(Expr *cooked_default)
+{
+	return (yb_enable_add_column_missing_default &&
+			!contain_volatile_functions_after_planning(cooked_default));
+}
+
 static List *
 YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 						int *col, bool *needsYBAlter,
@@ -1449,9 +1455,9 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 
 					/*
 					 * Compute the missing default value if the default expression
-					 * is non-volatile.
+					 * is non-volatile after planning.
 					 */
-					if (!contain_volatile_functions((Node *) expr))
+					if (YbAddColumnUsesDocdbMissingValue(expr))
 					{
 						expr = expression_planner(expr);
 						EState	   *estate = CreateExecutorState();
@@ -1990,6 +1996,7 @@ YBCRename(Oid relationId, ObjectType renameType, const char *relname,
 
 	}
 
+	YbTrackAlteredTableId(relationId);
 	YBCExecAlterTable(handle, relationId);
 }
 
@@ -2019,7 +2026,47 @@ YBCAlterTableNamespace(Form_pg_class classForm, Oid relationId)
 					 errmsg("schema altering for this object is not yet supported")));
 	}
 
+	YbTrackAlteredTableId(relationId);
 	YBCExecAlterTable(handle, relationId);
+}
+
+/*
+ * Create table-level tombstone for a colocated index.
+ */
+void
+YbWriteColocatedIndexTombstone(Relation index)
+{
+	/*
+	 * Copartitioned indexes (currently ybhnsw) store their rows in a
+	 * separate per-tablet LSM, not in the colocated tablet's DocDB. The
+	 * PGSQL_TRUNCATE_COLOCATED RPC is a no-op for them at the DocDB layer
+	 * (PgsqlWriteOperation::Apply early-returns), but issuing it for each
+	 * child of a partitioned vector-index drop still produces sibling
+	 * transactional writes against the same colocated tablet. The first
+	 * such write carries the txn's isolation metadata, and because the
+	 * apply emits no write_pairs, the transaction is never registered with
+	 * the participant. Subsequent sibling writes (which the YBClient
+	 * batcher strips of isolation metadata after the first request) then
+	 * fail conflict resolution with "Transaction not found" - see
+	 * GH#30640. Skipping the truncate altogether for copartitioned indexes
+	 * avoids the empty-batch + isolation race; the actual storage is
+	 * cleaned up when the master drops the index.
+	 */
+	if (index->rd_indam->yb_amiscopartitioned)
+		return;
+
+	YbcPgStatement handle = YbNewTruncateColocatedIgnoreNotFound(index, YB_TRANSACTIONAL);
+
+	if (handle)
+	{
+		bool		not_found = false;
+
+		HandleYBStatusIgnoreNotFound(YBCPgDmlBindTable(handle), &not_found);
+		int			rows_affected_count = 0;
+
+		HandleYBStatusIgnoreNotFound(YBCPgDmlExecWriteOp(handle, &rows_affected_count),
+									 &not_found);
+	}
 }
 
 void
@@ -2037,46 +2084,10 @@ YBCDropIndex(Relation index)
 	 * safeguard against NotFound errors.
 	 */
 
-	/*
-	 * Create table-level tombstone for colocated (via DB or tablegroup)
-	 * indexes
-	 */
-	bool not_found = false;
+	if (yb_props->is_colocated)
+		YbWriteColocatedIndexTombstone(index);
 
-	/*
-	 * Copartitioned indexes (currently ybhnsw) store their rows in a
-	 * separate per-tablet LSM, not in the colocated tablet's DocDB. The
-	 * PGSQL_TRUNCATE_COLOCATED RPC is a no-op for them at the DocDB layer
-	 * (PgsqlWriteOperation::Apply early-returns), but issuing it for each
-	 * child of a partitioned vector-index drop still produces sibling
-	 * transactional writes against the same colocated tablet. The first
-	 * such write carries the txn's isolation metadata, and because the
-	 * apply emits no write_pairs, the transaction is never registered with
-	 * the participant. Subsequent sibling writes (which the YBClient
-	 * batcher strips of isolation metadata after the first request) then
-	 * fail conflict resolution with "Transaction not found" — see
-	 * GH#30640. Skipping the truncate altogether for copartitioned indexes
-	 * avoids the empty-batch + isolation race; the actual storage is
-	 * cleaned up by the DROP_INDEX master RPC below.
-	 */
-	if (yb_props->is_colocated && !index->rd_indam->yb_amiscopartitioned)
-	{
-		YbcPgStatement handle = YbNewTruncateColocatedIgnoreNotFound(index, YB_TRANSACTIONAL);
-		if (handle)
-		{
-			HandleYBStatusIgnoreNotFound(YBCPgDmlBindTable(handle), &not_found);
-			int			rows_affected_count = 0;
-
-			HandleYBStatusIgnoreNotFound(YBCPgDmlExecWriteOp(handle, &rows_affected_count),
-										 &not_found);
-		}
-	}
-
-	/*
-	 * Reset not_found so that a NotFound from the colocated truncate above
-	 * does not cause us to skip the actual drop-index RPC below.
-	 */
-	not_found = false;
+	bool		not_found = false;
 
 	/* Drop the index table */
 	{
@@ -2387,8 +2398,8 @@ YBCCreateReplicationSlot(const char *slot_name,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("replication slot cannot be bound to a publication"),
 				 errdetail("Binding a replication slot to a publication requires "
-						   "the yb-master flag "
-						   "cdcsdk_enable_publication_scoped_replication_slots "
+						   "the flag "
+						   "TEST_cdcsdk_enable_publication_scoped_replication_slots "
 						   "to be enabled.")));
 	}
 
@@ -2516,6 +2527,26 @@ YBCUpdatePublicationTableList(const char *stream_id, Oid *relations,
 }
 
 void
+YBCAlterPublicationAddTables(const char *publication_name,
+							 Oid *relations,
+							 size_t numrelations)
+{
+	Assert(MyDatabaseId);
+
+	Oid		   *relfilenodes;
+
+	relfilenodes = palloc(sizeof(Oid) * numrelations);
+	YBCGetRelfileNodes(relations, numrelations, relfilenodes);
+
+	HandleYBStatus(YBCPgAlterPublicationAddTables(MyDatabaseId,
+												  publication_name,
+												  relfilenodes,
+												  numrelations));
+
+	pfree(relfilenodes);
+}
+
+void
 YBCDestroyVirtualWalForCDC()
 {
 	/*
@@ -2594,6 +2625,7 @@ YBCDropColumn(Relation rel, AttrNumber attnum)
 										  YbGetRelfileNodeId(rel),
 										  &handle));
 		HandleYBStatus(YBCPgAlterTableDropColumn(handle, attr->attname.data));
+		YbTrackAlteredTableId(RelationGetRelid(rel));
 		HandleYBStatus(YBCPgExecAlterTable(handle));
 	}
 }

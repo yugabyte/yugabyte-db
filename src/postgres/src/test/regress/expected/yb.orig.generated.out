@@ -1020,7 +1020,6 @@ HINT:  See https://github.com/yugabyte/yugabyte-db/issues/19860. Set 'ysql_suppr
 ALTER TABLE part ADD COLUMN c INT;
 ALTER TABLE part ADD COLUMN b INT;
 DROP TABLE part;
-
 -- UPDATE of a table with both stored and virtual generated columns.  Only
 -- stored generated columns that need recomputing make the YB UPDATE path add
 -- generated columns to the set of columns it writes; a virtual generated

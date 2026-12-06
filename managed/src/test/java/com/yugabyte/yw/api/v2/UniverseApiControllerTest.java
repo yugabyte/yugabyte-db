@@ -5,11 +5,13 @@ import static com.yugabyte.yw.common.AssertHelper.assertAuditEntry;
 import static com.yugabyte.yw.common.ModelFactory.createFromConfig;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
@@ -17,6 +19,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.test.Helpers.contentAsString;
@@ -34,21 +37,32 @@ import com.yugabyte.yba.v2.client.models.AvailabilityZoneNodeSpec;
 import com.yugabyte.yba.v2.client.models.CheckResizeOptionsResp;
 import com.yugabyte.yba.v2.client.models.CheckResizeOptionsSpec;
 import com.yugabyte.yba.v2.client.models.ClusterNodeSpec;
+import com.yugabyte.yba.v2.client.models.ClusterPartitionSpec;
 import com.yugabyte.yba.v2.client.models.ClusterPerProcessNodeSpec;
+import com.yugabyte.yba.v2.client.models.ClusterPerProviderSpec;
+import com.yugabyte.yba.v2.client.models.ClusterPlacementSpec;
 import com.yugabyte.yba.v2.client.models.ClusterSpec;
 import com.yugabyte.yba.v2.client.models.ClusterStorageBase;
 import com.yugabyte.yba.v2.client.models.ClusterStorageSpec;
 import com.yugabyte.yba.v2.client.models.PerProcessNodeSpec;
 import com.yugabyte.yba.v2.client.models.PerProviderResizeNodesSpec;
+import com.yugabyte.yba.v2.client.models.PlacementAZ;
+import com.yugabyte.yba.v2.client.models.PlacementCloud;
+import com.yugabyte.yba.v2.client.models.PlacementRegion;
+import com.yugabyte.yba.v2.client.models.ProviderNodeSpec;
+import com.yugabyte.yba.v2.client.models.ProviderRootNodesSpec;
 import com.yugabyte.yba.v2.client.models.ResizeUpdateOption;
 import com.yugabyte.yba.v2.client.models.UniverseCreateSpec;
 import com.yugabyte.yba.v2.client.models.UniverseDeleteSpec;
 import com.yugabyte.yba.v2.client.models.UniverseListApiFilter;
 import com.yugabyte.yba.v2.client.models.UniversePagedQuerySpec;
 import com.yugabyte.yba.v2.client.models.UniversePagedResp;
+import com.yugabyte.yba.v2.client.models.UniverseResourceDetails;
+import com.yugabyte.yba.v2.client.models.UniverseResourcesPerProvider;
 import com.yugabyte.yba.v2.client.models.UniverseSettings;
 import com.yugabyte.yba.v2.client.models.YBATask;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.DestroyUniverse;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
@@ -60,17 +74,21 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
+import com.yugabyte.yw.forms.UniverseConfigureTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.ImageBundle;
+import com.yugabyte.yw.models.ImageBundleDetails;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.ebean.DB;
 import java.io.IOException;
@@ -408,6 +426,34 @@ public class UniverseApiControllerTest extends UniverseTestBase {
   }
 
   @Test
+  public void testGetAndListUniverseV2RedactKubernetesOverrides() throws IOException {
+    when(mockRuntimeConfig.getBoolean(
+            GlobalConfKeys.enableGFlagsSensitiveDataApiRedaction.getKey()))
+        .thenReturn(true);
+    stubGFlagsValidation();
+    String overrides = "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: " + YCQL_LDAP_SECRET + "\n";
+    Universe universe = createUniverse("overrides-universe", customer.getId());
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UserIntent userIntent = u.getUniverseDetails().getPrimaryCluster().userIntent;
+          userIntent.universeOverrides = overrides;
+          userIntent.azOverrides = new HashMap<>(Map.of("az-1", overrides));
+        });
+
+    String redacted = "gflags:\n  tserver:\n    ycql_ldap_bind_passwd: REDACTED\n";
+    for (JsonNode resp :
+        List.of(
+            rawGetUniverse(universe.getUniverseUUID()),
+            rawPageListUniverses().get("entities").get(0))) {
+      assertFalse(resp.toString(), resp.toString().contains("lr23812"));
+      JsonNode providerSpec = resp.at("/spec/clusters/0/provider_spec");
+      assertEquals(redacted, providerSpec.get("helm_overrides").asText());
+      assertEquals(redacted, providerSpec.at("/az_helm_overrides/az-1").asText());
+    }
+  }
+
+  @Test
   public void testGetUniverseV2KeepsLdapGFlagsWithApiRedactionOff() throws IOException {
     // The mocked runtime config leaves enableGFlagsSensitiveDataApiRedaction off.
     stubGFlagsValidation();
@@ -429,6 +475,26 @@ public class UniverseApiControllerTest extends UniverseTestBase {
 
     // validate that the Universe create params matches properties specified in the createSpec
     validateUniverseCreateSpec(universeCreateSpec, v1CreateParams);
+  }
+
+  // Placing the universe in two providers that are copies of each other puts the same
+  // cloud:region:zone in the placement twice. The master would reject that, so YBA must answer 400
+  // and not submit the task.
+  @Test
+  public void testCreateUniverseV2MultiproviderDuplicateZones() throws ApiException, IOException {
+    setNewUIEnabled();
+    UniverseCreateSpec universeCreateSpec =
+        getUniverseCreateSpecV2DuplicateZones(createDuplicateProvider());
+    stubGFlagsValidation();
+    when(mockRuntimeConfig.getInt("yb.universe.otel_collector_metrics_port")).thenReturn(8889);
+
+    ApiException e =
+        assertThrows(
+            ApiException.class,
+            () -> universeApi().createUniverse(customer.getUuid(), universeCreateSpec));
+
+    assertDuplicateZoneRejected(e);
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   @Test
@@ -601,6 +667,115 @@ public class UniverseApiControllerTest extends UniverseTestBase {
 
     // validate that the Universe create params matches properties specified in the createSpec
     validateUniverseCreateSpec(universeCreateSpec, v1CreateParams);
+  }
+
+  @Test
+  public void testCreateUniverseV2PartitionedReadReplicaWithPlainPrimary()
+      throws ApiException, IOException {
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecWithRRV2();
+    ClusterSpec rrClusterSpec = universeCreateSpec.getSpec().getClusters().get(1);
+    List<ClusterPartitionSpec> rrPartitions = new ArrayList<>();
+    for (int i = 0; i < 2; i++) {
+      rrPartitions.add(
+          new ClusterPartitionSpec()
+              .name("rr" + i)
+              .defaultPartition(i == 0)
+              .tablespaceName("rr_tablespace" + i)
+              .replicationFactor(3)
+              .placement(
+                  new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(i, 3, 3)))));
+    }
+    rrClusterSpec.setPartitionsSpec(rrPartitions);
+    rrClusterSpec.setNumNodes(6);
+    setNewUIEnabled();
+
+    // The read replica is configured on its own partitions, not with the plain primary's path.
+    setupUniverse(universeCreateSpec, paramsRef::set);
+    UniverseDefinitionTaskParams v1CreateParams = paramsRef.get();
+    assertThat(v1CreateParams.getPrimaryCluster().isGeoPartitioned(), is(false));
+    assertThat(v1CreateParams.getReadOnlyClusters().get(0).isGeoPartitioned(), is(true));
+    assertThat(((UniverseConfigureTaskParams) v1CreateParams).newUI, is(false));
+  }
+
+  private UniverseCreateSpec getGeoPrimaryWithPlainReadReplicaCreateSpec() {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(false);
+    ClusterSpec rrClusterSpec = getUniverseCreateSpecWithRRV2().getSpec().getClusters().get(1);
+    universeCreateSpec.getSpec().addClustersItem(rrClusterSpec);
+    return universeCreateSpec;
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoPrimaryInitsReadReplicaDefaultPartition()
+      throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(1)
+        .setPlacementSpec(
+            new ClusterPlacementSpec().cloudList(List.of(placementFromProvider(0, 3, 3))));
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+
+    UniverseDefinitionTaskParams.Cluster readReplica = paramsRef.get().getReadOnlyClusters().get(0);
+    assertThat(readReplica.getPartitions(), hasSize(1));
+    UniverseDefinitionTaskParams.PartitionInfo partition = readReplica.getPartitions().get(0);
+    assertThat(partition.isDefaultPartition(), is(true));
+    assertThat(partition.getReplicationFactor(), is(3));
+  }
+
+  @Test
+  public void testCreateUniverseV2ReadReplicaDefaultPartitionDropsDefaultRegion()
+      throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    PlacementCloud rrCloud = placementFromProvider(0, 3, 3);
+    rrCloud.setDefaultRegion(rrCloud.getRegionList().get(0).getUuid());
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(1)
+        .setPlacementSpec(new ClusterPlacementSpec().cloudList(List.of(rrCloud)));
+    setNewUIEnabled();
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+
+    UniverseDefinitionTaskParams.Cluster readReplica = paramsRef.get().getReadOnlyClusters().get(0);
+    assertThat(readReplica.getPartitions(), hasSize(1));
+    PlacementInfo partitionPlacement = readReplica.getPartitions().get(0).getPlacement();
+    assertThat(partitionPlacement == readReplica.placementInfo, is(false));
+    partitionPlacement.cloudList.forEach(cloud -> assertThat(cloud.defaultRegion, nullValue()));
+  }
+
+  @Test
+  public void testCreateUniverseV2GeoPrimaryReadReplicaWithoutPlacement() {
+    UniverseCreateSpec universeCreateSpec = getGeoPrimaryWithPlainReadReplicaCreateSpec();
+    setNewUIEnabled();
+    ApiException ex =
+        assertThrows(
+            ApiException.class,
+            () -> new UniverseApi().createUniverse(customer.getUuid(), universeCreateSpec));
+    assertEquals(400, ex.getCode());
+    assertThat(ex.getResponseBody(), containsString("Placement should be provided"));
+  }
+
+  @Test
+  public void testCreateUniverseV2PartitionsWithDefaultRegion() throws ApiException, IOException {
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2Geo(false);
+    PlacementCloud placementCloud = placementFromProvider(0, 5, 3);
+    placementCloud.setDefaultRegion(placementCloud.getRegionList().get(0).getUuid());
+    universeCreateSpec
+        .getSpec()
+        .getClusters()
+        .get(0)
+        .setPlacementSpec(new ClusterPlacementSpec().cloudList(List.of(placementCloud)));
+
+    // A v2 request with partitions takes the partitions path, so the default-region guard of the
+    // v1 path does not apply.
+    AtomicReference<UniverseDefinitionTaskParams> paramsRef = new AtomicReference<>();
+    setupUniverse(universeCreateSpec, paramsRef::set);
+    assertThat(((UniverseConfigureTaskParams) paramsRef.get()).newUI, is(true));
   }
 
   @Test
@@ -821,5 +996,134 @@ public class UniverseApiControllerTest extends UniverseTestBase {
             ApiException.class, () -> api.checkResizeOptions(customer.getUuid(), uUUID, spec));
     assertEquals(400, ex.getCode());
     assertThat(ex.getResponseBody(), containsString("provider_nodes_specs"));
+  }
+
+  @Test
+  public void testGetPerProviderDetails() throws ApiException, IOException {
+    setNewUIEnabled();
+    UniverseCreateSpec universeCreateSpec = getUniverseCreateSpecV2(true);
+    ClusterSpec clusterSpec = universeCreateSpec.getSpec().getClusters().get(0);
+    ClusterPerProviderSpec primaryProviderSpec = clusterSpec.getProviderSpecs().get(0);
+    ClusterStorageSpec storageSpec =
+        primaryProviderSpec.getNodesSpecs().getTserverSpecification().getStorageSpec();
+
+    Provider secondProvider = ModelFactory.newProvider(customer, Common.CloudType.gcp, "gcp-2");
+    Region secondRegion = Region.create(secondProvider, "us-central1", "us-central1", "yb-image");
+    AvailabilityZone secondZone =
+        AvailabilityZone.createOrThrow(secondRegion, "gcp-az-1", "GCP AZ 1", "subnet-1");
+    ImageBundleDetails imageDetails = new ImageBundleDetails();
+    imageDetails.setArch(Architecture.aarch64);
+    imageDetails.setGlobalYbImage("yb-image-global");
+    ImageBundle imageBundle =
+        ImageBundle.create(secondProvider, "centos-image", imageDetails, true);
+    double coresPerNode = 4.0;
+    double memGbPerNode = 8.0;
+    InstanceType.upsert(
+        providerUuid,
+        ApiUtils.UTIL_INST_TYPE,
+        coresPerNode,
+        memGbPerNode,
+        new InstanceType.InstanceTypeDetails());
+    InstanceType.upsert(
+        secondProvider.getUuid(),
+        ApiUtils.UTIL_INST_TYPE,
+        coresPerNode,
+        memGbPerNode,
+        new InstanceType.InstanceTypeDetails());
+
+    clusterSpec.addProviderSpecsItem(
+        new ClusterPerProviderSpec()
+            .provider(secondProvider.getUuid())
+            .imageBundleUuid(imageBundle.getUuid())
+            .accessKeyCode(ApiUtils.DEFAULT_ACCESS_KEY_CODE)
+            .networkingSpec(primaryProviderSpec.getNetworkingSpec())
+            .instanceTags(Map.of("itag1", "ival1"))
+            .nodesSpecs(
+                new ProviderRootNodesSpec()
+                    .tserverSpecification(
+                        new ProviderNodeSpec()
+                            .instanceType(ApiUtils.UTIL_INST_TYPE)
+                            .storageSpec(storageSpec))));
+
+    PlacementCloud primaryCloud = clusterSpec.getPlacementSpec().getCloudList().get(0);
+    PlacementRegion primaryRegion = primaryCloud.getRegionList().get(0);
+    List<PlacementAZ> primaryAzs = new ArrayList<>(primaryRegion.getAzList());
+    PlacementAZ replacedAz = primaryAzs.remove(0);
+    primaryRegion.setAzList(primaryAzs);
+    int replacedNodes = replacedAz.getNumNodesInAz();
+    int primaryNodes = primaryAzs.stream().mapToInt(PlacementAZ::getNumNodesInAz).sum();
+    PlacementCloud secondCloud =
+        new PlacementCloud()
+            .uuid(secondProvider.getUuid())
+            .code(secondProvider.getCode())
+            .regionList(
+                List.of(
+                    new PlacementRegion()
+                        .uuid(secondRegion.getUuid())
+                        .code(secondRegion.getCode())
+                        .name(secondRegion.getName())
+                        .azList(
+                            List.of(
+                                new PlacementAZ()
+                                    .uuid(secondZone.getUuid())
+                                    .name(secondZone.getName())
+                                    .subnet(secondZone.getSubnet())
+                                    .numNodesInAz(replacedNodes)
+                                    .replicationFactor(replacedAz.getReplicationFactor())
+                                    .leaderPreference(replacedAz.getLeaderPreference())
+                                    .leaderAffinity(true)))));
+    clusterSpec.getPlacementSpec().setCloudList(List.of(primaryCloud, secondCloud));
+    // A multi-provider placement is only supported on the partitions path, so send it as the
+    // default partition, as the new UI does.
+    clusterSpec.setPartitionsSpec(
+        List.of(
+            new ClusterPartitionSpec()
+                .name("Default")
+                .defaultPartition(true)
+                .replicationFactor(clusterSpec.getReplicationFactor())
+                .placement(clusterSpec.getPlacementSpec())));
+
+    UniverseResourcesPerProvider universeResourcesPerProvider =
+        new UniverseApi().getUniverseResourcesPerProvider(customer.getUuid(), universeCreateSpec);
+    Map<String, UniverseResourceDetails> resourcesPerProvider =
+        universeResourcesPerProvider.getResourcesPerProvider();
+    assertThat(resourcesPerProvider.keySet(), hasSize(2));
+
+    UniverseResourceDetails primaryDetails = resourcesPerProvider.get(providerUuid.toString());
+    UniverseResourceDetails secondDetails =
+        resourcesPerProvider.get(secondProvider.getUuid().toString());
+    assertProviderResources(
+        primaryDetails,
+        primaryNodes,
+        primaryAzs.stream().map(PlacementAZ::getName).toArray(String[]::new),
+        storageSpec,
+        coresPerNode,
+        memGbPerNode);
+    assertProviderResources(
+        secondDetails,
+        replacedNodes,
+        new String[] {secondZone.getName()},
+        storageSpec,
+        coresPerNode,
+        memGbPerNode);
+    assertThat(
+        primaryDetails.getNumNodes() + secondDetails.getNumNodes(), is(clusterSpec.getNumNodes()));
+  }
+
+  private static void assertProviderResources(
+      UniverseResourceDetails details,
+      int numNodes,
+      String[] azNames,
+      ClusterStorageSpec storageSpec,
+      double coresPerNode,
+      double memGbPerNode) {
+    assertThat(details, notNullValue());
+    assertThat(details.getNumNodes(), is(numNodes));
+    assertThat(details.getAzList(), containsInAnyOrder(azNames));
+    int numVolumes = storageSpec.getNumVolumes();
+    assertThat(details.getVolumeCount(), is(numNodes * numVolumes));
+    assertThat(details.getVolumeSizeGb(), is(numNodes * numVolumes * storageSpec.getVolumeSize()));
+    assertThat(details.getNumCores(), is(numNodes * coresPerNode));
+    assertThat(details.getMemSizeGb(), is(numNodes * memGbPerNode));
   }
 }

@@ -1281,6 +1281,44 @@ YbForEachPortal(void (*callback) (Portal portal))
 }
 
 /*
+ * Called at every idle ReadyForQuery under Connection Manager, so it must stay
+ * cheap. Portals are destroyed when the transaction ends unless they are WITH
+ * HOLD, so usually the table is empty or its first entry is a holdable cursor.
+ */
+bool
+YbHasHoldablePortal(void)
+{
+	HASH_SEQ_STATUS status;
+	PortalHashEnt *hentry;
+
+	if (PortalHashTable == NULL || hash_get_num_entries(PortalHashTable) == 0)
+		return false;
+
+	hash_seq_init(&status, PortalHashTable);
+
+	while ((hentry = (PortalHashEnt *) hash_seq_search(&status)) != NULL)
+	{
+		if (hentry->portal->cursorOptions & CURSOR_OPT_HOLD)
+		{
+			hash_seq_term(&status);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+void
+YbConnMgrLatchIfCursorExcluded(Portal portal)
+{
+	if (!(portal->cursorOptions & CURSOR_OPT_HOLD))
+		return;
+
+	if (yb_conn_mgr_cursor_permanent_sticky)
+		yb_ysql_conn_mgr_sticky_cursor = true;
+}
+
+/*
  * Hold all pinned portals.
  *
  * When initiating a COMMIT or ROLLBACK inside a procedure, this must be
@@ -1384,4 +1422,53 @@ ForgetPortalSnapshots(void)
 	if (numPortalSnaps != numActiveSnaps)
 		elog(ERROR, "portal snapshots (%d) did not account for all active snapshots (%d)",
 			 numPortalSnaps, numActiveSnaps);
+}
+
+/*
+ * YB: Function to determine whether a portal could still be run and would
+ * be dropped by AtAbort_Portals/AtCleanup_Portals.
+ */
+bool
+YbHasOpenPortal(const char *exclude_portal)
+{
+	HASH_SEQ_STATUS status;
+	PortalHashEnt *hentry;
+
+	Assert(exclude_portal);
+	hash_seq_init(&status, PortalHashTable);
+
+	while ((hentry = (PortalHashEnt *) hash_seq_search(&status)) != NULL)
+	{
+		Portal		portal = hentry->portal;
+
+		if (strcmp(portal->name, exclude_portal) == 0)
+			continue;
+
+		/*
+		 * Skip over cursors from previous transactions or auto-held ones.
+		 * See HoldPinnedPortals() for an explanation of auto-held portals.
+		 * The rows held in such portals are already materialized and they do
+		 * not own any resources belonging to the current transaction.
+		 */
+		if (portal->createSubid == InvalidSubTransactionId || portal->autoHeld)
+			continue;
+
+		/*
+		 * Portals in a terminal state cannot be run again, so exclude them.
+		 * Clients can only close them, and closing a portal that no longer
+		 * exists is a no-op.
+		 *
+		 * A SELECT that has been read to the end is not in such a state: it
+		 * stays PORTAL_READY with atEnd set. Running it again returns no rows,
+		 * and a scrollable cursor can still fetch backward, so dropping it
+		 * would change what the client sees. It counts as open.
+		 */
+		if (portal->status == PORTAL_DONE || portal->status == PORTAL_FAILED)
+			continue;
+
+		hash_seq_term(&status);
+		return true;
+	}
+
+	return false;
 }

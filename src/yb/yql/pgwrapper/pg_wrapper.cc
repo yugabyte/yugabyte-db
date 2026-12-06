@@ -500,10 +500,10 @@ DEPRECATE_FLAG(bool, ysql_yb_conn_mgr_selective_deallocate, "07_2026");
 DEFINE_RUNTIME_string(ysql_yb_conn_mgr_reversible_stickiness_exclusions, "",
     "Comma-separated list of sticky sources that keep a Ysql Connection Manager connection "
     "sticky until disconnect instead of unsticking it once released. Valid values are "
-    "combinations of replication_origin.");
+    "combinations of replication_origin, prepare, listen, cursor and advisory_lock.");
 
 static const std::vector<std::string> kConnMgrReversibleStickinessSources = {
-    "replication_origin"};
+    "replication_origin", "prepare", "listen", "cursor", "advisory_lock"};
 
 static yb::Result<std::set<std::string>> ParseConnMgrReversibleStickinessExclusions(
     const std::string& value) {
@@ -1227,6 +1227,8 @@ Status PgWrapper::Start() {
   proc_->SetEnv("FLAGS_yb_pg_terminate_child_backend",
                 FLAGS_yb_pg_terminate_child_backend ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_backend_oom_score_adj", FLAGS_yb_backend_oom_score_adj);
+  // A promoted AutoFlag is still at its default, so SetCommonEnv does not pass it.
+  proc_->SetEnv("FLAGS_ysql_use_packed_row_v2", FLAGS_ysql_use_packed_row_v2 ? "true" : "false");
   proc_->SetEnv("FLAGS_yb_webserver_oom_score_adj", FLAGS_yb_webserver_oom_score_adj);
 
   // Pass down custom temp path through environment variable.

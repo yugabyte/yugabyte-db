@@ -705,6 +705,10 @@ SELECT k FROM soft_error_test WHERE ts < '294277-01-01'::date ORDER BY k;
 RESET yb_enable_expression_pushdown;
 DROP TABLE soft_error_test;
 
+-- Test error reporting (too long error message).
+EXPLAIN (COSTS FALSE) SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+SELECT * FROM single_row_index WHERE decode('00', repeat('x', 1000000 + k)) IS NULL;
+
 -- Test column ordering.
 CREATE TABLE single_row_col_order(a int, b int, c int, d int, e int, primary key(d, b));
 
@@ -1088,4 +1092,23 @@ EXPLAIN (ANALYZE, COSTS OFF) SELECT k FROM tz_expr_pushdown
   WHERE EXTRACT(HOUR FROM updated_at AT TIME ZONE 'UTC') >= 1;
 SELECT k FROM tz_expr_pushdown
   WHERE EXTRACT(HOUR FROM updated_at AT TIME ZONE 'America/New_York') >= 1;
+RESET yb_enable_expression_pushdown;
 DROP TABLE tz_expr_pushdown;
+
+-- age() subtracts local date and time in the session time zone. The two
+-- timestamps are 24 hours apart: 1 day in UTC. In America/New_York, daylight
+-- saving time began between them on 2024-03-10, so it is 1 day 1 hour.
+CREATE TABLE age_tz_pushdown(k int primary key, ts timestamptz);
+SET yb_enable_expression_pushdown=on;
+INSERT INTO age_tz_pushdown VALUES (1, '2024-03-11 00:00:00+00');
+EXPLAIN (COSTS OFF) SELECT k FROM age_tz_pushdown
+  WHERE age(ts, '2024-03-10 00:00:00+00') > interval '1 day';
+SET TIME ZONE 'UTC';
+SELECT k FROM age_tz_pushdown
+  WHERE age(ts, '2024-03-10 00:00:00+00') > interval '1 day';
+SET TIME ZONE 'America/New_York';
+SELECT k FROM age_tz_pushdown
+  WHERE age(ts, '2024-03-10 00:00:00+00') > interval '1 day';
+RESET TIME ZONE;
+RESET yb_enable_expression_pushdown;
+DROP TABLE age_tz_pushdown;

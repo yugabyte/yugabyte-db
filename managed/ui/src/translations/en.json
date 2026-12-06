@@ -653,14 +653,14 @@
         "disablePaUniverseFailure": "Failed to disable Performance Monitoring for the universe",
         "subText": "Are you sure you want to {{action}} Performance Monitoring for the universe <strong>{{universeName}}</strong>?",
         "enableAdvancedObservability": "Enable Advanced Observability",
-        "enableAdvancedObservabilitySubText": "Enable Advanced Observability for universe <strong>{{universeName}}</strong>? This adds Cluster Load and Metrics to the Performance tab.",
+        "enableAdvancedObservabilitySubText": "Enable Advanced Observability for universe <strong>{{universeName}}</strong>? This adds Cluster Load and Advanced Metrics to the Monitoring tab.",
         "enableAdvancedObservabilityFailure": "Failed to enable Advanced Observability for the universe",
         "disableAdvancedObservabilityTitle": "Disable Advanced Observability",
-        "disableAdvancedObservabilitySubText": "Disable Advanced Observability for universe <strong>{{universeName}}</strong>? Cluster Load and Metrics are removed from the Performance tab. Databases stays available.",
+        "disableAdvancedObservabilitySubText": "Disable Advanced Observability for universe <strong>{{universeName}}</strong>? Cluster Load and Advanced Metrics are removed from the Monitoring tab. Databases stays available.",
         "disableAdvancedObservabilityFailure": "Failed to disable Advanced Observability for the universe",
         "modeLabel": "Collection mode",
-        "modeBasic": "Basic - shows the Databases view in the Performance tab and exports performance data with Support Bundle",
-        "modeAdvanced": "Advanced observability - adds Cluster Load and Metrics to the Performance tab",
+        "modeBasic": "Basic - shows Databases in the Monitoring tab and exports performance data with Support Bundle",
+        "modeAdvanced": "Advanced observability - adds Cluster Load and Advanced Metrics to the Monitoring tab",
         "modeOnline": "Online - collect here and send everything to an external Perf Advisor",
         "onlineDestinationLabel": "Destination",
         "onlinePrerequisite": "The universe must already be registered on the destination Perf Advisor before online mode can be enabled.",
@@ -763,6 +763,198 @@
         "success": {
           "requestSuccess": "Reprovision Universe Nodes started.",
           "taskSuccess": "Reprovisioned nodes with YNP."
+        }
+      },
+      "supportBundleV2": {
+        "list": {
+          "title": "Support Bundles",
+          "bundleCount_one": "{{count}} bundle",
+          "bundleCount_other": "{{count}} bundles",
+          "createBundle": "Create Bundle",
+          "share": "Share",
+          "delete": "Delete bundle",
+          "deleteDisabledRunning": "A bundle can't be deleted while it is being created.",
+          "expiryNote": "Bundles expire after the retention period. Expired bundles are removed from the YBA filesystem automatically.",
+          "expiresInDays_one": "in {{count}} day",
+          "expiresInDays_other": "in {{count}} days",
+          "column": {
+            "name": "Name",
+            "redaction": "Redaction",
+            "size": "Size",
+            "expires": "Expires",
+            "status": "Status"
+          },
+          "redactionTooltip": "YugabyteDB Anywhere automatically removes sensitive values, such as passwords and keys, from files that support redaction in support bundles.",
+          "loadFailed": "Failed to load support bundles.",
+          "emptyTitle": "No support bundles yet",
+          "emptyBody": "A support bundle packages logs, configuration, and diagnostic data from this universe. You can analyze it locally or send it to Yugabyte Support for troubleshooting.",
+          "emptyCreate": "Create Support Bundle"
+        },
+        "status": {
+          "ready": "Ready",
+          "creating": "Creating\u2026",
+          "failed": "Failed to Create",
+          "aborted": "Aborted"
+        },
+        "deleteModal": {
+          "title": "Delete Support Bundle",
+          "body": "Delete {{bundleName}}? This can't be undone.",
+          "submit": "Delete",
+          "success": "Support bundle deleted.",
+          "failed": "Failed to delete the support bundle."
+        },
+        "create": {
+          "title": "Create Support Bundle",
+          "subtitle": "{{universeName}} \u00b7 {{regions}} \u00b7 {{nodes}}",
+          "regionCount_one": "{{count}} region",
+          "regionCount_other": "{{count}} regions",
+          "nodeCount_one": "{{count}} node",
+          "nodeCount_other": "{{count}} nodes",
+          "timeAndScope": "1. Time & Scope",
+          "whatToCollect": "2. What to collect",
+          "createBundle": "Create Bundle",
+          "createSuccess": "Support bundle creation started.",
+          "createFailed": "Failed to create the support bundle.",
+          "createForbidden": "You don't have permission to create a support bundle. If you think you should be able to, contact your administrator.",
+          "sensitive": "Sensitive",
+          "timeRange": {
+            "label": "Time Range",
+            "start": "Start",
+            "end": "End",
+            "endBeforeStart": "End must be after start.",
+            "preset": {
+              "last15Minutes": "Last 15 minutes",
+              "last30Minutes": "Last 30 minutes",
+              "last1Hour": "Last 1 hour",
+              "last2Hours": "Last 2 hours",
+              "last6Hours": "Last 6 hours",
+              "last24Hours": "Last 24 hours",
+              "last3Days": "Last 3 days",
+              "last7Days": "Last 7 days",
+              "custom": "Custom range"
+            }
+          },
+          "nodes": {
+            "label": "Nodes",
+            "allNodes": "All Nodes",
+            "selectedNodes_one": "{{count}} node",
+            "selectedNodes_other": "{{count}} nodes",
+            "nodeCount_one": "{{count}} node",
+            "nodeCount_other": "{{count}} nodes",
+            "unknownRegion": "Unknown region"
+          },
+          "recommended": {
+            "title": "Recommended bundle",
+            "description": "Everything support needs for most tickets.",
+            "includedByDefault": "Included by default",
+            "optional": "Optional"
+          },
+          "customize": {
+            "title": "Customize",
+            "description": "Choose categories, add extra collections, set advanced overrides."
+          },
+          "maySensitive": "May contain sensitive data",
+          "coreFiles": {
+            "maxCount": "Max recent core dumps",
+            "maxSizeGb": "Max core dump size (GB)"
+          },
+          "metrics": {
+            "collectionMethod": "Collection method",
+            "remoteRead": "Remote Read",
+            "promql": "PromQL",
+            "format": "Format",
+            "formatOption": {
+              "PROM_CHUNK": "Binary + compressed",
+              "PROMQL_JSON": "JSON"
+            },
+            "advanced": "Advanced collection settings",
+            "metricSources": "Metric Sources",
+            "metricSourcesHelper": "Select the universe components to collect and export metrics from.",
+            "downSample": "Downsample Metrics",
+            "downSampleHelper": "Collect metric data at the step interval instead of including every stored data point.",
+            "stepSecs": "Step Interval (sec)",
+            "batchMins": "Batch Duration (min)",
+            "batchMinsTooltip": "How much of the time range each export request covers.",
+            "serverDefault": "Default",
+            "customQueryCount_one": "{{count}} custom query",
+            "customQueryCount_other": "{{count}} custom queries",
+            "addQueries": "Add Custom Queries",
+            "editQueries": "Edit custom queries"
+          }
+        },
+        "summary": {
+          "estimatedSize": "Estimated Bundle Size",
+          "estimating": "Estimating\u2026",
+          "cannotEstimate": "Complete the time range and pick at least one node and category to estimate the size.",
+          "estimateFailed": "Couldn't estimate the bundle size.",
+          "asOf": "As of",
+          "refreshEstimate": "Refresh estimate",
+          "largeBundleWarning": "Over 20 GB. Uploads are slow and large bundles can fill the YBA file system.",
+          "scopeToFewerNodes": "Scope to fewer nodes",
+          "viewBreakdown": "View size breakdown",
+          "hideBreakdown": "Hide size breakdown",
+          "compressionNote": "Files are compressed on each node before transfer.",
+          "expiryNote": "Bundles expire after the retention period."
+        },
+        "category": {
+          "platformLogs": "Platform Logs",
+          "clusterLogs": "Cluster Logs",
+          "nodeDiagnostics": "Node Diagnostics Logs",
+          "internalMetadata": "Internal Metadata",
+          "performanceMetrics": "Performance Metrics",
+          "securityAudit": "Security & Audit",
+          "customCollection": "Custom Collection"
+        },
+        "component": {
+          "applicationLogs": "YBA platform application logs",
+          "systemLogs": "Node OS system logs",
+          "ybaMetadata": "YBA entity & configuration metadata",
+          "universeLogs": "DB node process logs (master + tserver)",
+          "tabletReport": "Cluster tablet distribution snapshot",
+          "gFlags": "GFlag Runtime Configuration",
+          "instance": "Node Instance Identity Files",
+          "ybcLogs": "YB-Controller Process Logs",
+          "clusterConfig": "Cluster config & placement",
+          "k8sInfo": "Kubernetes pod & volume info",
+          "nodeAgent": "YBA node agent logs & config",
+          "outputFiles": "Process stdout",
+          "errorFiles": "Process stderr",
+          "coreFiles": "Process core dumps",
+          "consensusMeta": "Raft consensus metadata",
+          "tabletMeta": "Tablet superblock metadata",
+          "prometheusMetrics": "Prometheus metrics",
+          "perfAdvisor": "Perf advisor metrics",
+          "pgAuditLogs": "PG audit logs",
+          "customScripts": "Custom Scripts",
+          "ysqlDiagnosticQueries": "YSQL Diagnostic Queries",
+          "ycqlDiagnosticQueries": "YCQL Diagnostic Queries",
+          "ybAdminCommands": "yb-admin Commands"
+        },
+        "sensitiveTooltip": {
+          "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nUse customize bundle if you want to exclude core dumps.",
+          "pgAuditLogs": "PG audit logs can include SQL statement text and, depending on your audit configuration, parameter values. They are collected without filtering or redaction, so they may contain sensitive application or customer data. Review them before sharing."
+        },
+        "share": {
+          "title": "Share Bundle",
+          "download": "Download",
+          "sensitiveWarningTitle": "This bundle includes unredacted components that may contain sensitive data.",
+          "sensitiveWarningBody": "Review it before sharing outside your organization.",
+          "acknowledge": "I understand and want to share this data.",
+          "timeRange": "Time range",
+          "to": "to",
+          "redaction": "Redaction",
+          "unredactedIncluded": "Unredacted components included",
+          "unredactedTooltip": "PG audit logs and process core dumps don't support automatic redaction and may contain sensitive data.",
+          "destination": "Destination"
+        },
+        "ready": {
+          "title": "Support bundle ready",
+          "body_one": "{{size}} \u00b7 collected from {{count}} node. Share it with support or download it from Support Bundles.",
+          "body_other": "{{size}} \u00b7 collected from {{count}} nodes. Share it with support or download it from Support Bundles.",
+          "share": "Share Bundle",
+          "dismiss": "Dismiss",
+          "failed": "Support bundle {{bundleName}} could not be created.",
+          "statusUnavailable": "Couldn't check on a support bundle you created. See Support Bundles for its status."
         }
       }
     },
@@ -1149,6 +1341,42 @@
       }
     },
     "clusterDetail": {
+      "monitoring": {
+        "metrics": "Metrics",
+        "queries": "Queries",
+        "clusterLoad": "Cluster Load",
+        "databases": "Databases",
+        "metricsShort": "Metrics",
+        "queriesShort": "Query",
+        "clusterLoadShort": "Load",
+        "databasesShort": "DBs",
+        "classicMetrics": "Metrics",
+        "advancedMetrics": "Advanced Metrics",
+        "new": "New",
+        "metricsHeader": {
+          "currentTimestamp": "Current Timestamp:",
+          "allRegions": "All Regions and Clusters",
+          "allZones": "All Zones and Nodes",
+          "outlierDisabled": "Clear node selection to see outliers for each cluster, region, or availability zone (AZ).",
+          "unitNodes": "nodes",
+          "unitPods": "pods",
+          "unitTables": "tables",
+          "unitDatabases": "databases",
+          "seeQueries": "See Queries",
+          "compare": "Compare",
+          "autoRefresh": "Auto Refresh: {{interval}}",
+          "refresh": "Refresh",
+          "settings": "Settings",
+          "enablePrometheusQuery": "Enable Prometheus query",
+          "disablePrometheusQuery": "Disable Prometheus query",
+          "downloadGrafanaJson": "Download Grafana JSON",
+          "exportMetrics": "Export Metrics",
+          "downloadMetrics": "Download Metrics",
+          "invalidRange": "Start must be before end",
+          "apply": "Apply",
+          "singleRegion": "This universe has a single cluster and region."
+        }
+      },
       "troubleshoot": {
         "onlineModeTitle": "This universe is collected in online mode",
         "onlineModeSubText": "Performance data for this universe is collected here and sent to an external Perf Advisor. Open that Perf Advisor to analyze it.",
@@ -1164,12 +1392,9 @@
             "SQLIssue ": "SQL ISSUE"
           }
         },
-        "perfAdvisorClusterLoadTab": "Cluster Load",
         "perfAdvisorAnomaliesTab": "Anomalies",
         "perfAdvisorInsightsTab": "Insights",
         "perfAdvisorQueriesTab": "Queries",
-        "perfAdvisorMetricsTab": "Metrics",
-        "perfAdvisorDatabasesTab": "Databases",
         "tpServiceUrlHelperText": "Please do not append '/' at the end of the URL",
         "registrationSuccess": "Registered to Perf Advisor service successfully",
         "registrationFailed": "Failed to register to Perf Advisor service",
@@ -1215,7 +1440,7 @@
         "advisor": {
           "Recommendation": "Recommendation",
           "Separator": ": ",
-          "NoPerformanceIssues": "Performance Advisor didn't find any performance issues",
+          "NoPerformanceIssues": "The Optimization scan didn't find any performance issues",
           "FailedToLoad": "Failed to load. Try again later",
           "ReviewLoadBalancing": "If you are load balancing in your application or client, review your implementation.",
           "RebalanceAndTroubleshoot": "Rebalance and troubleshoot the cluster. ",
@@ -3590,8 +3815,8 @@
           "disableSuccess": "Metrics export successfully disabled.",
           "updateSuccess": "Metrics export successfully updated.",
           "enableInProgress": "Enabling cross-cloud federated access...",
-        "disableInProgress": "Disabling cross-cloud federated access...",
-        "enableFailed": "Failed to enable metrics export.",
+          "disableInProgress": "Disabling cross-cloud federated access...",
+          "enableFailed": "Failed to enable metrics export.",
           "disableFailed": "Failed to disable metrics export.",
           "updateFailed": "Failed to update metrics export.",
           "enableRequestFailed": "Metrics export enable request failed:",
@@ -5391,6 +5616,28 @@
       "whereThingsMovedTip": {
         "label": "Can't find a setting?"
       },
+      "monitoringMovedModal": {
+        "title": "Where Things Moved",
+        "description": "Metrics, Queries and Performance are now together in the Monitoring tab. Here's where to find them.",
+        "then": "Then",
+        "now": "Now",
+        "metrics": "Metrics",
+        "queries": "Queries",
+        "performanceClusterLoad": "Performance / Cluster Load",
+        "performanceMetrics": "Performance / Metrics",
+        "performanceDatabases": "Performance / Databases",
+        "monitoring": "Monitoring",
+        "nowClassicMetrics": "Metrics / Metrics",
+        "nowQueries": "Queries",
+        "nowClusterLoad": "Cluster Load",
+        "nowAdvancedMetrics": "Metrics / Advanced Metrics",
+        "nowDatabases": "Databases",
+        "close": "Close",
+        "findOutMore": "Find Out More"
+      },
+      "monitoringMovedTip": {
+        "label": "Looking for Metrics or Queries?"
+      },
       "whatNewInPlacement": {
         "title": "What's New",
         "editPlacement": "Edit Placement",
@@ -5403,14 +5650,22 @@
         "close": "Close",
         "findOutMore": "Find Out More"
       },
-      "beforeProceedWithNewModal": {
-        "title": "“Database Audit Log ” has moved",
-        "note": "Database audit log is now available under  “<settings>Settings</settings>” tab.",
+      "sameFeaturesNewHomeModal": {
+        "title": "Same features, new home",
+        "description": "We've grouped related features together to make navigation simpler and more intuitive. Here's where to find them in the new UI.",
+        "databaseAuditLog": "Database audit log",
         "databaseAuditLogs": "Database audit logs settings",
         "databaseAuditLogExport": "Database audit log export settings",
+        "metrics": "Metrics",
+        "queries": "Queries",
+        "slowQueries": "Slow Queries",
+        "liveQueries": "Live Queries",
         "settings": "Settings",
+        "monitoring": "Monitoring",
         "nowLogs": "Logs",
         "nowTelemetryExport": "Telemetry Export",
+        "nowMetrics": "Metrics",
+        "nowQueries": "Queries",
         "close": "Close"
       },
       "unsupportedFeatureWarningModal": {

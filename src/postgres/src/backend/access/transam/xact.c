@@ -241,8 +241,7 @@ typedef struct TransactionStateData
 	int			ybUncommittedStickyObjectCount; /* Count of objects that
 												 * require stickiness within a
 												 * certain transaction (e.g.
-												 * TEMP TABLES/WITH HOLD
-												 * CURSORS) */
+												 * TEMP TABLES) */
 } TransactionStateData;
 
 typedef TransactionStateData *TransactionState;
@@ -400,6 +399,16 @@ static void ShowTransactionState(const char *str);
 static void ShowTransactionStateRec(const char *str, TransactionState s);
 static const char *BlockStateAsString(TBlockState blockState);
 static const char *TransStateAsString(TransState state);
+
+/* YB declarations */
+typedef struct YbTxnRestartCallbackItem
+{
+	struct YbTxnRestartCallbackItem *next;
+	YbTxnRestartCallback callback;
+	void	   *arg;
+} YbTxnRestartCallbackItem;
+
+static YbTxnRestartCallbackItem *yb_txn_restart_callbacks = NULL;
 
 
 /* ----------------------------------------------------------------
@@ -2523,6 +2532,8 @@ YBCRestartWriteTransaction()
 
 	/* YB: After the loop above we must be at the top transaction only. */
 	TransactionState s = CurrentTransactionState;
+	VirtualTransactionId vxid;
+	ResourceOwner new_owner;
 	Assert(s->parent == NULL);
 	Assert(s->nestingLevel == 1);
 
@@ -2533,39 +2544,83 @@ YBCRestartWriteTransaction()
 	 */
 	PopAllActiveSnapshots();
 
-	if (TopTransactionResourceOwner != NULL)
-	{
-		ResourceOwnerRelease(TopTransactionResourceOwner,
-							 RESOURCE_RELEASE_BEFORE_LOCKS,
-							 false, true);
-		ResourceOwnerRelease(TopTransactionResourceOwner,
-							 RESOURCE_RELEASE_LOCKS,
-							 false, true);
-		ResourceOwnerRelease(TopTransactionResourceOwner,
-							 RESOURCE_RELEASE_AFTER_LOCKS,
-							 false, true);
+	/*
+	 * Portals created by the failed attempt (EXECUTE, PL/pgSQL loops, cursors)
+	 * are left behind by the error, and their owners are about to be freed with
+	 * the owner tree. Abort them the same way a transaction abort does.
+	 * The portal being retried was detached by yb_clear_portal_before_restart
+	 * and is retained.
+	 */
+	AtAbort_Portals();
 
-		/*
-		 * When ResourceOwnerRelease() is invoked, a ResourceOwner is marked as
-		 * 'releasing' and further use is rejected. Vanilla postgres expects the
-		 * owners themselves to be deleted soon after. To support query layer
-		 * retries, delete (the now empty) and recreate
-		 * TopTransactionResourceOwner so that it can acquire resources during
-		 * the retry. Marking globals as NULL guards against stale pointer
-		 * accesses if resource owner recreation fails for any reason.
-		 */
-		Assert(s->curTransactionOwner == TopTransactionResourceOwner);
-		CurrentResourceOwner = NULL;
-		ResourceOwnerDelete(TopTransactionResourceOwner);
-		s->curTransactionOwner = NULL;
-		TopTransactionResourceOwner = NULL;
-		CurTransactionResourceOwner = NULL;
+	/*
+	 * On restart, the Postgres transaction is not aborted, so no xact callback
+	 * fires to tell modules that cached the owner tree freed below to update
+	 * themselves. Run the callbacks before the release, so that an error while
+	 * recreating the owner cannot leave a stale pointer behind.
+	 */
+	for (YbTxnRestartCallbackItem *item = yb_txn_restart_callbacks; item; item = item->next)
+		item->callback(item->arg);
 
-		s->curTransactionOwner = ResourceOwnerCreate(NULL, "TopTransaction");
-		TopTransactionResourceOwner = s->curTransactionOwner;
-		CurTransactionResourceOwner = s->curTransactionOwner;
-		CurrentResourceOwner = s->curTransactionOwner;
-	}
+	/*
+	 * A restart follows a statement that failed inside a started transaction,
+	 * which always has an owner. Without one, the steps below would be skipped
+	 * and the retry would run with stale state.
+	 */
+	if (TopTransactionResourceOwner == NULL)
+		elog(ERROR, "transaction restart without a resource owner");
+
+	ResourceOwnerRelease(TopTransactionResourceOwner,
+						 RESOURCE_RELEASE_BEFORE_LOCKS,
+						 false, true);
+	ResourceOwnerRelease(TopTransactionResourceOwner,
+						 RESOURCE_RELEASE_LOCKS,
+						 false, true);
+	ResourceOwnerRelease(TopTransactionResourceOwner,
+						 RESOURCE_RELEASE_AFTER_LOCKS,
+						 false, true);
+
+	/*
+	 * Drop the portals aborted above, as CleanupTransaction does after an
+	 * aborted transaction. The portals' resources were already released
+	 * with the owner tree. The portal being retried was detached by
+	 * yb_clear_portal_before_restart and is kept.
+	 */
+	AtCleanup_Portals();
+
+	/*
+	 * When ResourceOwnerRelease() is invoked, a ResourceOwner is marked as
+	 * 'releasing' and further use is rejected. Vanilla postgres expects the
+	 * owners themselves to be deleted soon after. To support query layer
+	 * retries, delete (the now empty) and recreate TopTransactionResourceOwner
+	 * so that it can acquire resources during the retry.
+	 *
+	 * Create the new owner before deleting the old one. This is to guard
+	 * against the case where owner creation fails: the globals still point at
+	 * the old owner, so the abort that follows the creation failure releases
+	 * it and runs its full cleanup. With no owner, it would skip the xact
+	 * callbacks and cleanup.
+	 */
+	new_owner = ResourceOwnerCreate(NULL, "TopTransaction");
+
+	Assert(s->curTransactionOwner == TopTransactionResourceOwner);
+	CurrentResourceOwner = new_owner;
+	ResourceOwnerDelete(TopTransactionResourceOwner);
+	s->curTransactionOwner = new_owner;
+	TopTransactionResourceOwner = new_owner;
+	CurTransactionResourceOwner = new_owner;
+
+	/*
+	 * Use a new lxid for the transaction retry. Resources acquired by
+	 * modules are typically keyed by lxid (such as PL/pgSQL's
+	 * simple-expression plan refcounts), and the release above relinquished
+	 * those resources.
+	 */
+	vxid.procNumber = MyProcNumber;
+	vxid.localTransactionId = GetNextLocalTransactionId();
+	VirtualXactLockTableInsert(vxid);
+	MyProc->vxid.lxid = vxid.localTransactionId;
+
 	AtEOXact_SPI(false /* isCommit */ );
 	AtEOXact_Snapshot(false, true); /* and release the transaction's snapshots */
 
@@ -3638,8 +3693,32 @@ YBStartTransactionCommandInternal(bool yb_skip_read_committed_internal_savepoint
 	MemoryContextSwitchTo(CurTransactionContext);
 }
 
+/*
+ * YbCommitTransactionCommandIntermediate
+ *
+ * Commits the current transaction and starts a new one in the middle of a
+ * statement that runs in several transactions, such as an ANALYZE of several
+ * tables, and carries the statement's DDL state into the new transaction. The
+ * new transaction takes the database DDL lock like any DDL transaction (see
+ * YbLockDatabaseToBlockDdlConcurrency).
+ */
 void
 YbCommitTransactionCommandIntermediate(void)
+{
+	YbCommitTransactionCommandIntermediateExtended(true /* block_ddl_concurrency_in_db */ );
+}
+
+/*
+ * YbCommitTransactionCommandIntermediateExtended
+ *
+ * With block_ddl_concurrency_in_db false, the new transaction enters DDL state
+ * without the database DDL lock. DETACH PARTITION CONCURRENTLY needs this: it
+ * waits for lockers right after the new transaction starts, and holding the
+ * lock during that wait can block a writer's DDL with no deadlock reported
+ * (see YBAddDdlTxnStateExtended). It takes the lock after the wait.
+ */
+void
+YbCommitTransactionCommandIntermediateExtended(bool block_ddl_concurrency_in_db)
 {
 	YbDdlOriginalStmtState yb_ddl_stmt_state;
 	bool		is_ddl_mode = YBCPgIsDdlMode();
@@ -3684,8 +3763,12 @@ YbCommitTransactionCommandIntermediate(void)
 
 	if (ddl_txn_block_enabled && is_ddl_mode)
 	{
-		YBAddDdlTxnState(ddl_mode);
+		/*
+		 * Restore the statement state first: entering DDL state reads it to
+		 * decide whether to take the database DDL lock (ANALYZE does not).
+		 */
 		YBSetDdlOriginalStmtState(&yb_ddl_stmt_state);
+		YBAddDdlTxnStateExtended(ddl_mode, block_ddl_concurrency_in_db);
 	}
 }
 
@@ -3954,6 +4037,14 @@ CommitTransactionCommandInternal(void)
 			if (s->blockState == TBLOCK_END)
 			{
 				Assert(s->parent == NULL);
+
+				/*
+				 * Save the characteristics again, now that the
+				 * subtransactions are committed.  A subtransaction may have
+				 * switched to read-only, which should not be inherited by the
+				 * next AND CHAIN, if any.
+				 */
+				SaveTransactionCharacteristics(&savetc);
 				CommitTransaction();
 				s->blockState = TBLOCK_DEFAULT;
 				if (s->chain)
@@ -4133,6 +4224,10 @@ static bool
 AbortCurrentTransactionInternal(void)
 {
 	TransactionState s = CurrentTransactionState;
+	SavedTransactionCharacteristics savetc;
+
+	/* Must save in case we need to restore below */
+	SaveTransactionCharacteristics(&savetc);
 
 	switch (s->blockState)
 	{
@@ -4190,6 +4285,12 @@ AbortCurrentTransactionInternal(void)
 		case TBLOCK_INPROGRESS:
 		case TBLOCK_PARALLEL_INPROGRESS:
 			AbortTransaction();
+
+			/*
+			 * AbortTransaction() has reset the transaction characteristics;
+			 * restore them for AND CHAIN.
+			 */
+			RestoreTransactionCharacteristics(&savetc);
 			s->blockState = TBLOCK_ABORT;
 			/* CleanupTransaction happens when we exit TBLOCK_ABORT_END */
 			break;
@@ -5525,6 +5626,42 @@ YBTransactionContainsNonReadCommittedSavepoint(bool skip_backward_compat_escape_
 	}
 
 	return false;
+}
+
+/*
+ * YbGetInnermostSavepointSubTransactionId
+ *		Return the id of the innermost subtransaction that a rollback can still
+ *		target, other than the internal ones created for READ COMMITTED
+ *		isolation level: a user savepoint or an anonymous internal
+ *		subtransaction such as a PL/pgSQL EXCEPTION block.  Return the top
+ *		level's id when there is none.
+ *
+ * READ COMMITTED's internal subtransaction is skipped because it is released
+ * when its statement succeeds.  The master uses this id to decide whether a
+ * dropped column can come back and must be kept until commit.
+ *
+ * The current statement's own READ COMMITTED subtransaction is skipped too.
+ * Rolling it back cannot leave a column dropped by the statement restored
+ * without its values.  A retry (yb_restart_current_stmt) re-runs the DROP, and
+ * is refused once the transaction has written past the intents db, the only
+ * way such a column's values reach the regular db, where a compaction can
+ * remove them, before commit.  An error aborts the transaction block, which
+ * then ends only with ROLLBACK or ROLLBACK TO a savepoint taken before the
+ * statement, which this function counts.  Counting the statement's own
+ * subtransaction would keep every column dropped in a later statement until
+ * commit, so that re-adding a column with the same name fails.
+ */
+SubTransactionId
+YbGetInnermostSavepointSubTransactionId(void)
+{
+	TransactionState s = CurrentTransactionState;
+
+	while (s->parent != NULL &&
+		   s->name != NULL &&
+		   strcmp(s->name, YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME) == 0)
+		s = s->parent;
+
+	return s->subTransactionId;
 }
 
 /*
@@ -7319,4 +7456,23 @@ void
 decrement_sticky_object_count()
 {
 	CurrentTransactionState->ybUncommittedStickyObjectCount--;
+}
+
+/*
+ * Register a callback invoked on transaction restarts, before the restart
+ * releases TopTransactionResourceOwner. Modules that cache that owner or its
+ * children across statements must drop their pointers here.
+ *
+ * Intended for use by dynamically loaded modules, like RegisterXactCallback.
+ */
+void
+YbRegisterTxnRestartCallback(YbTxnRestartCallback callback, void *arg)
+{
+	YbTxnRestartCallbackItem *item;
+
+	item = (YbTxnRestartCallbackItem *) MemoryContextAlloc(TopMemoryContext, sizeof(YbTxnRestartCallbackItem));
+	item->callback = callback;
+	item->arg = arg;
+	item->next = yb_txn_restart_callbacks;
+	yb_txn_restart_callbacks = item;
 }

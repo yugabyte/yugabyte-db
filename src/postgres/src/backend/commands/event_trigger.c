@@ -976,8 +976,14 @@ EventTriggerOnLogin(void)
 	 * connection error.  On a standby, we cannot (and must not) clear the
 	 * pg_database flag ourselves; it will be cleared via WAL replay once the
 	 * primary's next login event trigger run clears it on the primary.
+	 *
+	 * YB: Skip this too.  The update below is a catalog write outside DDL,
+	 * which YB rejects, so the connection would fail.  Leaving the flag set
+	 * is safe: it only lets a login skip looking up login event triggers, so
+	 * a set flag with no enabled trigger costs one lookup per login.
 	 */
-	else if (!RecoveryInProgress() &&
+	else if (!IsYugaByteEnabled() &&
+			 !RecoveryInProgress() &&
 			 ConditionalLockSharedObject(DatabaseRelationId, MyDatabaseId,
 										 0, AccessExclusiveLock))
 	{

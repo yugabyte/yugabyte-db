@@ -3514,11 +3514,20 @@ typedef struct PlaceHolderVar
  * outer relation Var and Var_i is an inner relation Var, might be turned into
  * (Var_i IN (BVar_o(0),BVar_o(1),BVar_o(0)...)) where BVar_o(i) represents the
  * ith batched variable of Var_o.
+ *
+ * share is the number of outer values the expression is estimated with when
+ * it shares a batch with other batched clauses of the same scan, and
+ * rows_scale its part of the factor that raises the estimate of those clauses
+ * to one row per probe tuple.  Both are set only on the copies
+ * yb_batched_clauses makes for estimation; 0 stands for the whole batch
+ * (yb_batch_expr_size) and for no scaling.
  */
 typedef struct YbBatchedExpr
 {
 	Expr		xpr;
 	Expr	   *orig_expr;		/* Original Var this is a batched version of. */
+	double		share;			/* outer values estimated with, or 0 */
+	double		rows_scale;		/* part of the one-row factor, or 0 */
 } YbBatchedExpr;
 
 /*
@@ -4000,6 +4009,9 @@ typedef struct SemiAntiJoinFactors
  * semifactors is as shown above (only valid for SEMI/ANTI/inner_unique joins)
  * param_source_rels are OK targets for parameterization of result paths
  * pgs_mask is a bitmask of PGS_* constants to limit the join strategy
+ * ojrelids are the outer joins computed at this join (sjinfo's own OJ, if
+ *		any, plus any pushed-down OJs completed here); input paths must not
+ *		be parameterized by any of these
  */
 typedef struct JoinPathExtraData
 {
@@ -4010,6 +4022,7 @@ typedef struct JoinPathExtraData
 	SemiAntiJoinFactors semifactors;
 	Relids		param_source_rels;
 	uint64		pgs_mask;
+	Relids		ojrelids;
 } JoinPathExtraData;
 
 /*

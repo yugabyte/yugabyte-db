@@ -108,6 +108,7 @@ ERROR:  database "postgres" already exists
                  |          |          |                 |         |             |        |           | postgres=CTc/postgres
  test_rename1    | yugabyte | UTF8     | libc            | C       | en_US.UTF-8 |        |           | 
  test_rename2    | yugabyte | UTF8     | libc            | C       | en_US.UTF-8 |        |           | 
+ yb_system       | postgres | UTF8     | libc            | C       | en_US.UTF-8 |        |           | 
  yugabyte        | postgres | UTF8     | libc            | C       | en_US.UTF-8 |        |           | 
-(7 rows)
+(8 rows)
 

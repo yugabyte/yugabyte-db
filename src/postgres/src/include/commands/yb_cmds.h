@@ -95,7 +95,11 @@ extern void YBCBindCreateIndexColumns(YbcPgStatement handle,
 
 extern void YBCDropIndex(Relation index);
 
+extern void YbWriteColocatedIndexTombstone(Relation index);
+
 extern bool YbATAltersPartitions(List **subcmds, int subcmds_size);
+
+extern bool YbAddColumnUsesDocdbMissingValue(Expr *cooked_default);
 
 extern List *YBCPrepareAlterTable(List **subcmds,
 								  int subcmds_size,
@@ -156,6 +160,10 @@ extern void
 extern void YBCUpdatePublicationTableList(const char *stream_id,
 										  Oid *relations,
 										  size_t numrelations);
+
+extern void YBCAlterPublicationAddTables(const char *publication_name,
+										 Oid *relations,
+										 size_t numrelations);
 
 extern void YBCDestroyVirtualWalForCDC();
 

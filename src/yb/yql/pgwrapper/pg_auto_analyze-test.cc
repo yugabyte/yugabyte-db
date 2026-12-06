@@ -1479,7 +1479,8 @@ TEST_F(PgAutoAnalyzeTest, AutoAnalyzeForMappedRelations) {
 }
 
 // Test the default cooldown scale factor.
-// This test is disabled in ASAN/TSAN builds because the timing becomes difficult to predict.
+// The timing checks are skipped in ASAN/TSAN builds because the timing becomes difficult to
+// predict.
 TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
   auto conn = ASSERT_RESULT(Connect());
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_auto_analyze_threshold) = 1;
@@ -1501,7 +1502,25 @@ TEST_F(PgAutoAnalyzeTest, PerTableCooldown) {
         "test_tbl_" + std::to_string(static_cast<int>(scale_factor * 10));
     const std::string table_creation_stmt =
         "CREATE TABLE $0 AS SELECT s AS h1, s AS v1 FROM generate_series(1, 1000) AS s";
-    ASSERT_OK(conn.ExecuteFormat(table_creation_stmt, table_name));
+    // In legacy DDL mode (non-NDEBUG builds), an auto-ANALYZE that commits a catalog version bump
+    // while this DDL runs makes it fail with a read restart that the query layer never retries
+    // for DDLs (see https://github.com/yugabyte/yugabyte-db/issues/28391).
+    Status last_retryable_error;
+    auto create_status = WaitFor([&]() -> Result<bool> {
+      auto s = conn.ExecuteFormat(table_creation_stmt, table_name);
+      if (s.ok()) {
+        return true;
+      }
+      if (!IsRetryable(s)) {
+        return s;
+      }
+      LOG(WARNING) << "Retrying CREATE TABLE AS: " << s;
+      last_retryable_error = std::move(s);
+      return false;
+    }, 30s, "Create table");
+    ASSERT_TRUE(create_status.ok())
+        << create_status.ToString() << "; last retryable error: "
+        << last_retryable_error.ToString();
     auto start_time = std::chrono::system_clock::now();
 
     while (std::chrono::system_clock::now() - start_time < test_duration) {

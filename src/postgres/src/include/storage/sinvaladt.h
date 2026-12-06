@@ -24,8 +24,8 @@
 
 #include "storage/sinval.h"
 
-/* YB */
-typedef struct PGPROC PGPROC;
+/* YB includes */
+#include "storage/lock.h"
 
 /*
  * prototypes for functions in sinvaladt.c

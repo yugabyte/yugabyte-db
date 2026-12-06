@@ -8427,6 +8427,11 @@ yb_exist_conditions_on_all_hash_keys(IndexOptInfo *index,
  * This logic can be reused to identify non-strictest index conditions, and use
  * them as filters instead. The decision should also be propagated forward to
  * pggate to remove duplicate logic from `YbBindScanKeys`.
+ *
+ * 'strictest_in_batch_share', when not NULL, receives the share of the batch
+ * size that the strictest condition carries when it is a batched IN list that
+ * shares its batch with the batched conditions on other columns
+ * (yb_batched_clauses), and 0 otherwise.
  */
 static void
 yb_analyze_conditions_on_current_column(PlannerInfo *root,
@@ -8435,7 +8440,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 										int index_col,
 										List *index_conditions,
 										YbIndexCondTypes *strictest_condition_type,
-										int *strictest_in_expr_array_length)
+										int *strictest_in_expr_array_length,
+										double *strictest_in_batch_share)
 {
 	/* Check if exist equality or IN conditions on the index column */
 	bool		in_expr = false;
@@ -8445,6 +8451,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 	ListCell   *lc;
 
 	*strictest_in_expr_array_length = INT_MAX;
+	if (strictest_in_batch_share)
+		*strictest_in_batch_share = 0;
 
 	foreach(lc, index_conditions)
 	{
@@ -8472,13 +8480,16 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 
 					int			in_expr_array_length;
 
-					in_expr_array_length = yb_batch_expr_size(root,
-															  baserel->relid,
-															  other_operand);
+					in_expr_array_length =
+						(int) rint(yb_batch_expr_size(root, baserel->relid,
+													  other_operand));
 
 					if (*strictest_in_expr_array_length > in_expr_array_length)
 					{
 						*strictest_in_expr_array_length = in_expr_array_length;
+						if (strictest_in_batch_share)
+							*strictest_in_batch_share =
+								castNode(YbBatchedExpr, other_operand)->share;
 					}
 				}
 				else
@@ -8524,6 +8535,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 			if (*strictest_in_expr_array_length > in_expr_array_length)
 			{
 				*strictest_in_expr_array_length = in_expr_array_length;
+				if (strictest_in_batch_share)
+					*strictest_in_batch_share = 0;
 			}
 		}
 		else if (IsA(clause, NullTest))
@@ -8541,6 +8554,8 @@ yb_analyze_conditions_on_current_column(PlannerInfo *root,
 	if (equality_expr)
 	{
 		*strictest_condition_type |= EQUALITY_EXPR;
+		if (strictest_in_batch_share)
+			*strictest_in_batch_share = 0;
 	}
 	else if (in_expr)
 	{
@@ -8637,12 +8652,25 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 	{
 		YbIndexCondTypes current_column_strictest_cond_type = 0;
 		int			strictest_in_expr_array_length;
+		double		strictest_in_batch_share;
 
 		yb_analyze_conditions_on_current_column(root, baserel, index,
 												index_col,
 												index_conditions_on_each_column[index_col],
 												&current_column_strictest_cond_type,
-												&strictest_in_expr_array_length);
+												&strictest_in_expr_array_length,
+												&strictest_in_batch_share);
+
+		/*
+		 * The IN list of this column.  A batched IN list that shares its
+		 * batch with other columns counts its share of the batch size: the
+		 * shares cross into one target per tuple of the batch
+		 * (yb_batched_clauses).
+		 */
+		Cardinality	in_list_length = strictest_in_expr_array_length;
+
+		if (strictest_in_batch_share > 0)
+			in_list_length = strictest_in_batch_share;
 
 		Selectivity selectivity_current_key_conds;
 
@@ -8684,15 +8712,19 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 				 * we cap the number of seeks by the number of unique values
 				 * of current key for each group of prefix keys. Otherwise we
 				 * may absurdbly over-estimate seeks for IN filters.
+				 *
+				 * A batched IN list that shares its batch with other columns
+				 * is not capped: the shares multiply to the tuples of the
+				 * batch, each of which is a target, and a cap on one share
+				 * would drop tuples from that count.
 				 */
-				if (index_col > 0)
+				if (index_col > 0 && strictest_in_batch_share == 0)
 				{
 					Cardinality	num_unique_values_per_prefix_group =
 						num_groups_of_index_key_prefixes[index_col] /
 						num_groups_of_index_key_prefixes[index_col - 1];
 
-					if (num_unique_values_per_prefix_group <
-						strictest_in_expr_array_length)
+					if (num_unique_values_per_prefix_group < in_list_length)
 					{
 						*num_seeks += num_unique_values_per_prefix_group;
 						*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
@@ -8700,16 +8732,14 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 					}
 					else
 					{
-						*num_seeks += strictest_in_expr_array_length;
-						*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
-							strictest_in_expr_array_length;
+						*num_seeks += in_list_length;
+						*num_nexts += MAX_NEXTS_TO_AVOID_SEEK * in_list_length;
 					}
 				}
 				else
 				{
-					*num_seeks += strictest_in_expr_array_length;
-					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
-						strictest_in_expr_array_length;
+					*num_seeks += in_list_length;
+					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK * in_list_length;
 				}
 
 				/*
@@ -8773,6 +8803,15 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 								  yb_get_attdistinctcount(baserel_oid,
 														  index->indexkeys[0]));
 			}
+
+			/*
+			 * The share of a batched IN list that shares its batch with
+			 * other columns is the number of this column's values per value
+			 * of the columns before it.
+			 */
+			if (strictest_in_batch_share > 0)
+				num_unique_values_per_prefix_key_group =
+					strictest_in_batch_share;
 
 			if ((current_column_strictest_cond_type &
 				 (LOWER_BOUND_INEQUALITY_EXPR |
@@ -8840,9 +8879,8 @@ yb_estimate_seeks_nexts_in_index_scan(PlannerInfo *root,
 				 */
 				if (current_column_strictest_cond_type & IN_EXPR)
 				{
-					*num_seeks += strictest_in_expr_array_length;
-					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK *
-						strictest_in_expr_array_length;
+					*num_seeks += in_list_length;
+					*num_nexts += MAX_NEXTS_TO_AVOID_SEEK * in_list_length;
 				}
 				else if (current_column_strictest_cond_type &
 						 (EQUALITY_EXPR |
@@ -8877,6 +8915,64 @@ yb_get_non_pushable_attnums(IndexOptInfo *index)
 	return non_pushable_attnums;
 }
 
+/*
+ * yb_remove_or_quals_implied_by_indexclauses
+ *	  Remove from an index path's non-index conditions the OR clauses that
+ *	  the path's index conditions imply.
+ *
+ * create_indexscan_plan() removes each non-index condition that
+ * predicate_implied_by() proves from the index conditions, so the plan has
+ * no filter for that condition.  extract_nonindex_conditions() leaves the
+ * proof out as not worth its planning time, because upstream uses the result
+ * only to estimate the cost of evaluating the quals.  yb_cost_index() also
+ * estimates from the result the rows that the scan's filters keep.  A
+ * BitmapOr comes from an OR clause.  Each input of the BitmapOr takes its
+ * index conditions from one arm of the clause and has the whole clause among
+ * its non-index conditions.  When the index conditions are the whole arm,
+ * they imply the clause, and counting the clause as a filter underestimates
+ * the rows of the scan.
+ *
+ * Unlike create_indexscan_plan(), this function tries the proof for OR
+ * clauses only, so that an index path without an OR clause pays no planning
+ * time for the proof.
+ *
+ * Unlike create_indexscan_plan(), this function proves from the index
+ * clauses of the path, not from the index conditions that
+ * fix_indexqual_references() builds for the plan.  The plan's list has each
+ * index clause that a batched nested loop join batches in its batched form
+ * and adds the derived stream clauses of a merge scan, so the two proofs can
+ * differ for an OR clause whose proof needs one of those clauses.
+ *
+ * qual_clauses is a list of RestrictInfos and is modified in place.
+ * indexclauses is a list of IndexClauses.
+ */
+static List *
+yb_remove_or_quals_implied_by_indexclauses(List *qual_clauses,
+										   List *indexclauses)
+{
+	List	   *indexquals = NIL;	/* not computed till needed */
+	ListCell   *lc;
+
+	foreach(lc, qual_clauses)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		/* predicate_implied_by() assumes its first input is immutable */
+		if (!restriction_is_or_clause(rinfo) ||
+			contain_mutable_functions((Node *) rinfo->clause))
+			continue;
+
+		if (indexquals == NIL)
+			indexquals =
+				get_actual_clauses(get_quals_from_indexclauses(indexclauses));
+
+		if (predicate_implied_by(list_make1(rinfo->clause), indexquals, false))
+			qual_clauses = foreach_delete_current(qual_clauses, lc);
+	}
+
+	return qual_clauses;
+}
+
 static Selectivity
 yb_bitmap_index_selectivity(IndexPath *path,
 							PlannerInfo *root,
@@ -8888,6 +8984,7 @@ yb_bitmap_index_selectivity(IndexPath *path,
 	List	   *filter_quals;
 	List	   *all_index_quals = NIL;
 	List	   *index_remote_quals = NIL;
+	List	   *selectivity_quals;
 	Selectivity	sel;
 
 	if (path->yb_bitmap_idx_pushdowns)
@@ -8907,16 +9004,16 @@ yb_bitmap_index_selectivity(IndexPath *path,
 		if (index_only && index->yb_num_decoded_pk_cols > 0)
 			non_pushable_attnums = yb_get_non_pushable_attnums(index);
 
-		yb_extract_pushdown_clauses(filter_quals,
-									index,
-									true,	/* bitmapindex */
-									&local_quals,
-									&rel_remote_quals,
-									&rel_colrefs,
-									&index_remote_quals,
-									&index_colrefs,
-									baserel_oid,
-									non_pushable_attnums);
+		yb_extract_pushdown_restrictinfos(filter_quals,
+										  index,
+										  true, /* bitmapindex */
+										  &local_quals,
+										  &rel_remote_quals,
+										  &rel_colrefs,
+										  &index_remote_quals,
+										  &index_colrefs,
+										  baserel_oid,
+										  non_pushable_attnums);
 
 		bms_free(non_pushable_attnums);
 		list_free(local_quals);
@@ -8927,9 +9024,17 @@ yb_bitmap_index_selectivity(IndexPath *path,
 
 	all_index_quals = list_concat(index_remote_quals, index_conds);
 
-	sel = clauselist_selectivity(root, all_index_quals,
+	/*
+	 * As in genericcostestimate(), a partial index's predicate counts when
+	 * the quals do not imply it: the bitmap holds rows of the index only.
+	 */
+	selectivity_quals = add_predicate_to_index_quals(index, all_index_quals);
+
+	sel = clauselist_selectivity(root, selectivity_quals,
 								 index->rel->relid, JOIN_INNER, NULL);
 
+	if (selectivity_quals != all_index_quals)
+		list_free(selectivity_quals);
 	list_free(all_index_quals);
 
 	return sel;
@@ -9885,7 +9990,7 @@ yb_estimate_distinct_index_scan(PlannerInfo *root,
 
 		yb_analyze_conditions_on_current_column(root, baserel, index, col,
 												conds, &cond_type,
-												&in_list_length);
+												&in_list_length, NULL);
 		if (conds != NIL)
 			col_selectivity = clauselist_selectivity(root, conds,
 													 baserel->relid,
@@ -10305,6 +10410,8 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 		qpquals = extract_nonindex_conditions(path->indexinfo->indrestrictinfo,
 											  path->indexclauses);
 	}
+	qpquals = yb_remove_or_quals_implied_by_indexclauses(qpquals,
+														 path->indexclauses);
 
 	/*
 	 * Sort the filters into `local_clauses`, `base_table_pushed_down_clauses`
@@ -10322,30 +10429,45 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 	if (index_only && index->yb_num_decoded_pk_cols > 0)
 		non_pushable_attnums = yb_get_non_pushable_attnums(index);
 
-	yb_extract_pushdown_clauses(qpquals,
-								need_remote_index_filters ? index : NULL,
-								false,	/* bitmapindex */
-								&local_clauses,
-								&base_table_pushed_down_filters,
-								&base_table_colrefs,
-								&index_pushed_down_filters,
-								&index_colrefs,
-								baserel_oid,
-								non_pushable_attnums);
+	yb_extract_pushdown_restrictinfos(qpquals,
+									  need_remote_index_filters ? index : NULL,
+									  false,	/* bitmapindex */
+									  &local_clauses,
+									  &base_table_pushed_down_filters,
+									  &base_table_colrefs,
+									  &index_pushed_down_filters,
+									  &index_colrefs,
+									  baserel_oid,
+									  non_pushable_attnums);
 
 	bms_free(non_pushable_attnums);
 
 	/*
-	 * Sort the index conditions into `index_conditions_on_each_column`.
+	 * The index conditions as they are estimated, a batched one in its
+	 * batched form (yb_batched_clauses), sorted into
+	 * `index_conditions_on_each_column`.  The scan's parameterized clauses
+	 * decide which index conditions share a batch, as they do for ppi_rows.
 	 */
+	index_conditions = get_quals_from_indexclauses(path->indexclauses);
+	if (YB_PATH_NEEDS_BATCHED_RELS(&path->path))
+	{
+		Relids		batchedrelids = YB_PATH_REQ_OUTER_BATCHED(&path->path);
+		List	   *groups =
+			yb_clause_batched_groups(path->path.param_info->ppi_clauses,
+									 batchedrelids, baserel->relids);
+
+		index_conditions = yb_batched_clauses(root, baserel, index_conditions,
+											  batchedrelids, groups);
+	}
+
 	index_conditions_on_each_column = palloc0(sizeof(List *) * index->nkeycolumns);
-	index_conditions = NIL;
 	index_col = 0;
+
+	ListCell   *lc_cond = list_head(index_conditions);
 
 	foreach(lc, path->indexclauses)
 	{
 		IndexClause *iclause = lfirst_node(IndexClause, lc);
-		ListCell   *lc2;
 		int			index_qual_col = iclause->indexcol;
 
 		while (index_col != index_qual_col)
@@ -10354,24 +10476,12 @@ yb_cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 			Assert(index_col < index->nkeycolumns);
 		}
 
-		foreach(lc2, iclause->indexquals)
+		for (int i = 0; i < list_length(iclause->indexquals); i++)
 		{
-			RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc2);
-
-			if (path->path.param_info)
-			{
-				Relids		batched = YB_PATH_REQ_OUTER_BATCHED(&path->path);
-				RestrictInfo *batched_rinfo;
-
-				batched_rinfo =
-					yb_get_batched_restrictinfo(rinfo, batched,
-												path->path.parent->relids);
-				if (batched_rinfo)
-					rinfo = batched_rinfo;
-			}
 			index_conditions_on_each_column[index_col] =
-				lappend(index_conditions_on_each_column[index_col], rinfo);
-			index_conditions = lappend(index_conditions, rinfo);
+				lappend(index_conditions_on_each_column[index_col],
+						lfirst(lc_cond));
+			lc_cond = lnext(index_conditions, lc_cond);
 		}
 	}
 
@@ -11504,28 +11614,54 @@ yb_cost_bitmap_table_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 	List	   *remote_table_quals = NIL;
 	List	   *table_colrefs = NIL;
 
-	yb_extract_pushdown_clauses(non_index_clauses,
-								NULL,	/* index_info */
-								false,	/* bitmapindex */
-								&local_clauses,
-								&remote_table_quals,
-								&table_colrefs,
-								NULL,	/* idx_remote_quals */
-								NULL,	/* idx_colrefs */
-								baserel_oid,
-								NULL);
+	yb_extract_pushdown_restrictinfos(non_index_clauses,
+									  NULL, /* index_info */
+									  false,	/* bitmapindex */
+									  &local_clauses,
+									  &remote_table_quals,
+									  &table_colrefs,
+									  NULL, /* idx_remote_quals */
+									  NULL, /* idx_colrefs */
+									  baserel_oid,
+									  NULL);
 
-	tuples_fetched = clamp_row_est(adjusted_baserel_tuples *
-								   clauselist_selectivity(root, indexquals,
-														  baserel->relid,
-														  JOIN_INNER, NULL));
+	/*
+	 * The scan fetches the tuples that the bitmap holds.  For a bitmap of one
+	 * index, their number follows the selectivity of the Bitmap Index Scan,
+	 * as in compute_bitmap_pages(): that selectivity is estimated from
+	 * RestrictInfos, so extended statistics apply to it.  A BitmapAnd
+	 * multiplies and a BitmapOr adds the selectivities of its inputs, which
+	 * ignores how the quals of the inputs overlap, so the quals of such a
+	 * bitmap are estimated together.
+	 */
+	if (IsA(bitmapqual, IndexPath))
+		tuples_fetched = clamp_row_est(adjusted_baserel_tuples *
+									   indexSelectivity);
+	else
+		tuples_fetched =
+			clamp_row_est(adjusted_baserel_tuples *
+						  clauselist_selectivity(root, indexquals,
+												 baserel->relid, JOIN_INNER,
+												 NULL));
 
-	result_tuples =
-		clamp_row_est(adjusted_baserel_tuples *
-					  clauselist_selectivity(root,
-											 list_union(indexquals,
-														remote_table_quals),
-											 baserel->relid, JOIN_INNER, NULL));
+	/*
+	 * DocDB returns the rows of the path before the local filters.  The
+	 * path's row estimate comes from the RestrictInfos of all the scan's
+	 * clauses, including a parameterized scan's join clauses, so extended
+	 * statistics apply to it.  They do not apply to the bare expressions
+	 * that yb_get_bitmap_index_quals() returns.
+	 */
+	result_tuples = path->rows;
+	if (local_clauses != NIL)
+	{
+		Selectivity local_selectivity =
+			clauselist_selectivity(root, local_clauses, baserel->relid,
+								   JOIN_INNER, NULL);
+
+		result_tuples = (local_selectivity > 0.0) ?
+			clamp_row_est(path->rows / local_selectivity) : tuples_fetched;
+	}
+	result_tuples = Min(result_tuples, tuples_fetched);
 
 	pages_fetched = ceil(tuples_fetched * tuple_width / YB_DEFAULT_DOCDB_BLOCK_SIZE);
 
@@ -11905,4 +12041,203 @@ yb_first_fetch_limit(PlannerInfo *root, Path *path, bool has_local_quals)
 	}
 
 	return root->yb_limit_tuples;
+}
+
+/*
+ * yb_batched_clauses
+ *	  The clauses of a parameterized scan of rel in the form the scan is
+ *	  estimated with: a clause that has a batched form over batchedrelids is
+ *	  replaced by that form, and the others are returned as they are.
+ *
+ * A batched clause probes rel with a batch of outer values per rescan, and
+ * eqsel multiplies its per-value selectivity by the number of values
+ * (yb_batch_expr_size).  The batched clauses one batch feeds are zipped into
+ * one row comparison against the batch's tuples (createplan.c), so the batch
+ * probes rel once per tuple, not once per combination of the clauses' values.
+ * Each of those clauses is given a share of the batch size on a copy of its
+ * batched form, and the shares multiply to the batch size.  A clause with a
+ * batch of its own keeps the whole batch size.
+ *
+ * One batch feeds the clauses whose batched relations one join batches:
+ * clauses with a relation in common, since one join batches a relation, and
+ * clauses linked by one of groups.  A caller that passes only some of the
+ * scan's parameterized clauses passes in groups the sets of relations that
+ * those clauses read together (yb_clause_batched_groups).  The links come from
+ * the clauses alone, not from the groups that paths accumulate on the
+ * ParamPathInfo, so the estimate does not depend on the order the paths are
+ * built in.  Clauses on disjoint relations may be fed by nested joins, each
+ * with a batch of its own.
+ *
+ * The shares are assigned in clause order, each at most the reciprocal of its
+ * clause's selectivity, where eqsel would clamp it, and the last clause takes
+ * the rest; the selectivities then multiply to the estimate for the batch in
+ * any clause order.  yb_cost_index passes the clauses in index column order,
+ * so the leading key columns take as many values as they have, and
+ * yb_estimate_seeks_nexts_in_index_scan, which crosses the columns' shares as
+ * IN lists, counts one target per tuple of the batch.
+ *
+ * As var_eq_non_const does for one value, the estimate assumes that a probe
+ * tuple has rows in rel, so it matches at least one.  When the per-value
+ * selectivities multiply to less than one row of rel, rel has fewer rows than
+ * value combinations and its columns are not independent.  The clauses then
+ * carry rows_scale factors that together raise the estimate to one row per
+ * probe tuple, each clause taking as much as keeps its selectivity within
+ * one.  eqsel applies them.  They scale the rows the clauses select and leave
+ * the shares alone, so the seek and next estimate still counts one target per
+ * tuple of the batch.
+ */
+List *
+yb_batched_clauses(PlannerInfo *root, RelOptInfo *rel, List *clauses,
+				   Relids batchedrelids, List *groups)
+{
+	int			nclauses = list_length(clauses);
+	RestrictInfo **batched = palloc0(nclauses * sizeof(RestrictInfo *));
+	Relids	   *relids = palloc0(nclauses * sizeof(Relids));
+	int		   *set = palloc(nclauses * sizeof(int));
+	Selectivity *sel = palloc0(nclauses * sizeof(Selectivity));
+	double	   *share = palloc0(nclauses * sizeof(double));
+	double	   *rows_scale = palloc0(nclauses * sizeof(double));
+	List	   *result = NIL;
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		int			i = foreach_current_index(lc);
+
+		batched[i] = yb_get_batched_restrictinfo(lfirst(lc), batchedrelids,
+												 rel->relids);
+		if (batched[i])
+			relids[i] = bms_intersect(batched[i]->right_relids,
+									  batchedrelids);
+		set[i] = i;
+	}
+
+	/* Label the clauses one batch feeds with one set number. */
+	for (int i = 0; i < nclauses; i++)
+	{
+		for (int j = i + 1; batched[i] && j < nclauses; j++)
+		{
+			bool		together = bms_overlap(relids[i], relids[j]);
+			ListCell   *lc2;
+
+			foreach(lc2, groups)
+			{
+				Relids		group = (Relids) lfirst(lc2);
+
+				if (bms_overlap(relids[i], group) &&
+					bms_overlap(relids[j], group))
+					together = true;
+			}
+
+			if (batched[j] && together && set[j] != set[i])
+			{
+				int			from = set[j];
+
+				for (int k = 0; k < nclauses; k++)
+				{
+					if (set[k] == from)
+						set[k] = set[i];
+				}
+			}
+		}
+	}
+
+	for (int s = 0; s < nclauses; s++)
+	{
+		int			last = -1;
+		int			nmembers = 0;
+		double		remaining = 0;
+		Selectivity joint_sel = 1.0;
+
+		/*
+		 * The set's batch size, the smallest of its clauses' (each capped by
+		 * its own outer rows), and the product of their per-value
+		 * selectivities, estimated as for an unbatched parameterized scan.
+		 */
+		for (int i = 0; i < nclauses; i++)
+		{
+			double		batch_size;
+
+			if (!batched[i] || set[i] != s)
+				continue;
+
+			last = i;
+			nmembers++;
+			batch_size = yb_batch_expr_size(root, rel->relid,
+											get_rightop(batched[i]->clause));
+			if (remaining == 0 || batch_size < remaining)
+				remaining = batch_size;
+			sel[i] = clause_selectivity(root, list_nth(clauses, i),
+										rel->relid, JOIN_INNER, NULL);
+			joint_sel *= sel[i];
+		}
+
+		if (nmembers < 2)
+			continue;
+
+		for (int i = 0; i < last; i++)
+		{
+			if (!batched[i] || set[i] != s)
+				continue;
+
+			share[i] = remaining;
+			if (sel[i] > 0 && 1.0 / sel[i] < share[i])
+				share[i] = 1.0 / sel[i];
+			remaining /= share[i];
+		}
+		share[last] = remaining;
+
+		double		rows_per_probe = rel->tuples * joint_sel;
+
+		if (rows_per_probe > 0 && rows_per_probe < 1.0)
+		{
+			double		scale = 1.0 / rows_per_probe;
+
+			for (int i = 0; i <= last && scale > 1.0; i++)
+			{
+				double		room;
+
+				if (!batched[i] || set[i] != s)
+					continue;
+
+				/* The factor that takes this clause's selectivity to one. */
+				room = 1.0 / (sel[i] * share[i]);
+				if (room <= 1.0)
+					continue;
+
+				rows_scale[i] = Min(scale, room);
+				scale /= rows_scale[i];
+			}
+		}
+	}
+
+	foreach(lc, clauses)
+	{
+		int			i = foreach_current_index(lc);
+		RestrictInfo *rinfo = lfirst(lc);
+
+		if (share[i] > 0)
+		{
+			YbBatchedExpr *bexpr;
+
+			rinfo = copyObject(batched[i]);
+			bexpr = castNode(YbBatchedExpr, get_rightop(rinfo->clause));
+			bexpr->share = share[i];
+			bexpr->rows_scale = rows_scale[i];
+		}
+		else if (batched[i])
+			rinfo = batched[i];
+
+		result = lappend(result, rinfo);
+		bms_free(relids[i]);
+	}
+
+	pfree(batched);
+	pfree(relids);
+	pfree(set);
+	pfree(sel);
+	pfree(share);
+	pfree(rows_scale);
+
+	return result;
 }

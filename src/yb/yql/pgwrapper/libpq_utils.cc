@@ -17,6 +17,7 @@
 #include <concepts>
 #include <span>
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/preprocessor/seq/for_each.hpp>
 
@@ -26,6 +27,8 @@
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/endian.h"
+
+#include "yb/master/master_defaults.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/dist_trace.h"
@@ -124,7 +127,7 @@ std::string BuildConnectionString(const PGConnSettings& settings, bool mask_pass
   result.reserve(512);
   result += Format("host=$0 port=$1", settings.host, settings.port);
   if (!settings.dbname.empty()) {
-    result += Format(" dbname=$0", PqEscapeStringConn(settings.dbname));
+    result += " " + PqDbNameConnStr(settings.dbname);
   }
   if (settings.connect_timeout) {
     result += Format(" connect_timeout=$0", settings.connect_timeout);
@@ -355,6 +358,41 @@ Result<PGResultPtr> CheckResult(PGResultPtr src, const std::string& command) {
       Format("Fetch '$0' failed: $1, message: $2", command, status, msg),
       Slice() /* msg2 */,
       PgsqlError(GetSqlState(result))).CloneAndAddErrorCode(AuxilaryMessage(msg));
+}
+
+constexpr std::initializer_list<std::pair<IsolationLevel, std::string_view>> kTxnIsoLevelMapping =
+    {{IsolationLevel::READ_COMMITTED, "READ COMMITTED"},
+     {IsolationLevel::SNAPSHOT_ISOLATION, "REPEATABLE READ"},
+     {IsolationLevel::SERIALIZABLE_ISOLATION, "SERIALIZABLE"}};
+
+Result<std::string_view> ToPgTxnIsolationLevel(IsolationLevel isolation_level) {
+  auto it = std::ranges::find_if(
+      kTxnIsoLevelMapping,
+      [isolation_level](const auto& item) { return item.first == isolation_level; });
+  RSTATUS_DCHECK(
+      it != kTxnIsoLevelMapping.end(), NotFound, "Unknown isolation level $0", isolation_level);
+  return it->second;
+}
+
+Result<IsolationLevel> FromPgTxnIsolationLevel(std::string_view pg_isolation_level) {
+  auto it = std::ranges::find_if(
+      kTxnIsoLevelMapping,
+      [pg_isolation_level](const auto& item) {
+        return boost::iequals(pg_isolation_level, item.second);
+      });
+  RSTATUS_DCHECK(
+      it != kTxnIsoLevelMapping.end(),
+      NotFound, "Unknown pg isolation level $0", pg_isolation_level);
+  return it->first;
+}
+
+Result<std::string> SetDefaultTransactionIsolationQuery(IsolationLevel isolation_level) {
+  RSTATUS_DCHECK(
+      isolation_level != NON_TRANSACTIONAL,
+      InvalidArgument, "default transaction_isolation non-transactional is invalid");
+  return Format(
+      "SET default_transaction_isolation = '$0'",
+      VERIFY_RESULT(ToPgTxnIsolationLevel(isolation_level)));
 }
 
 }  // namespace
@@ -793,18 +831,11 @@ Result<std::string> PGConn::FetchAllAsString(
 }
 
 Status PGConn::StartTransaction(IsolationLevel isolation_level) {
-  switch (isolation_level) {
-    case IsolationLevel::NON_TRANSACTIONAL:
-      return Status::OK();
-    case IsolationLevel::READ_COMMITTED:
-      return Execute("START TRANSACTION ISOLATION LEVEL READ COMMITTED");
-    case IsolationLevel::SNAPSHOT_ISOLATION:
-      return Execute("START TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-    case IsolationLevel::SERIALIZABLE_ISOLATION:
-      return Execute("START TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-  }
-
-  FATAL_INVALID_ENUM_VALUE(IsolationLevel, isolation_level);
+  return isolation_level == IsolationLevel::NON_TRANSACTIONAL
+      ? Status::OK() :
+      ExecuteFormat(
+          "START TRANSACTION ISOLATION LEVEL $0",
+          VERIFY_RESULT(ToPgTxnIsolationLevel(isolation_level)));
 }
 
 Status PGConn::CommitTransaction() {
@@ -946,9 +977,6 @@ std::string PqEscapeIdentifier(const std::string& input) {
 // Escape a value for use in a libpq connection string (e.g. to make a
 // libpq connection to a database named `this->'\<-this`, use
 // `dbname='this->\'\\<-this'`).
-//
-// This should behave like `PQescapeStringConn` except that it doesn't need an existing connection
-// passed in.
 std::string PqEscapeStringConn(const std::string& input) {
   std::string output = input;
   boost::algorithm::replace_all(output, "\\", "\\\\");
@@ -956,6 +984,10 @@ std::string PqEscapeStringConn(const std::string& input) {
   output.insert(0, 1, '\'');
   output.push_back('\'');
   return output;
+}
+
+std::string PqDbNameConnStr(const std::string& db_name) {
+  return "dbname=" + PqEscapeStringConn(db_name);
 }
 
 PGConnBuilder::PGConnBuilder(const PGConnSettings& settings)
@@ -1003,35 +1035,19 @@ Result<PGConn> SetLowPriTxn(Result<PGConn> connection) {
   return Execute(std::move(connection), "SET yb_transaction_priority_upper_bound=0.4");
 }
 
+Status SetDefaultTransactionIsolation(PGConn& conn, IsolationLevel isolation_level) {
+  return conn.Execute(VERIFY_RESULT(SetDefaultTransactionIsolationQuery(isolation_level)));
+}
+
 Result<PGConn> SetDefaultTransactionIsolation(
     Result<PGConn> connection, IsolationLevel isolation_level) {
-  switch (isolation_level) {
-    case IsolationLevel::NON_TRANSACTIONAL:
-      return STATUS(InvalidArgument, "default transaction_isolation non-transactional is invalid");
-    case IsolationLevel::READ_COMMITTED:
-      return Execute(std::move(connection), "SET default_transaction_isolation = 'read committed'");
-    case IsolationLevel::SNAPSHOT_ISOLATION:
-      return Execute(
-          std::move(connection), "SET default_transaction_isolation = 'repeatable read'");
-    case IsolationLevel::SERIALIZABLE_ISOLATION:
-      return Execute(std::move(connection), "SET default_transaction_isolation = 'serializable'");
-  }
-
-  FATAL_INVALID_ENUM_VALUE(IsolationLevel, isolation_level);
+  return Execute(
+      std::move(connection), VERIFY_RESULT(SetDefaultTransactionIsolationQuery(isolation_level)));
 }
 
 Result<IsolationLevel> EffectiveIsolationLevel(PGConn* conn) {
-  const std::string effective_isolation = CHECK_RESULT(
-      conn->FetchRow<std::string>("SELECT yb_get_effective_transaction_isolation_level()"));
-
-  if (effective_isolation == "read committed")
-      return IsolationLevel::READ_COMMITTED;
-  if (effective_isolation == "repeatable read")
-      return IsolationLevel::SNAPSHOT_ISOLATION;
-  if (effective_isolation == "serializable")
-      return IsolationLevel::SERIALIZABLE_ISOLATION;
-
-  return STATUS_FORMAT(NotFound, "Unknown effective isolation level: $0", effective_isolation);
+  return FromPgTxnIsolationLevel(VERIFY_RESULT(conn->FetchRow<std::string>(
+      "SELECT yb_get_effective_transaction_isolation_level()")));
 }
 
 Status SetMaxBatchSize(PGConn* conn, size_t max_batch_size) {
@@ -1083,6 +1099,22 @@ Result<bool> TryTerminateBackendWithRunningQuery(
           "SELECT COUNT(pg_terminate_backend(pid)) > 0 FROM pg_stat_activity WHERE " \
           "pid=$0 AND state='active' AND query_start < NOW() - interval '$1 msec'",
           backend_pid, min_query_running_time_msecs));
+}
+
+Status WaitForListenNotifyBootstrap(
+    const std::function<Result<PGConn>()>& connect_to_yb_system, MonoDelta timeout) {
+  const auto query = Format(
+      "SELECT EXISTS(SELECT 1 FROM pg_publication WHERE pubname = '$0')",
+      master::kPgYbNotificationsPublicationName);
+  // A failed connect or query means yb_system is not up yet.
+  return LoggedWaitFor([&connect_to_yb_system, &query]() -> Result<bool> {
+    auto conn = connect_to_yb_system();
+    if (!conn.ok()) {
+      return false;
+    }
+    auto exists = conn->FetchRow<bool>(query);
+    return exists.ok() && *exists;
+  }, timeout, "LISTEN/NOTIFY bootstrap to finish");
 }
 
 } // namespace yb::pgwrapper

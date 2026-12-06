@@ -1202,66 +1202,53 @@ DefineIndex(ParseState *pstate,
 			is_colocated_via_database && !MyColocatedDatabaseLegacy)
 		{
 			char	   *tablegroup_name = NULL;
+			Oid			grp_tablespace_id = tablespaceId;
 
-			if (OidIsValid(tablespaceId))
+			/* The database's default tablespace means no tablespace. */
+			if (grp_tablespace_id == MyDatabaseTableSpace)
+				grp_tablespace_id = InvalidOid;
+
+			if (OidIsValid(grp_tablespace_id))
 			{
 				/*
 				 * We look in pg_shdepend rather than directly use the derived name,
 				 * as later we might need to associate an existing implicit tablegroup to a tablespace
 				 */
-				shdepFindImplicitTablegroup(tablespaceId, &tablegroupId);
+				tablegroupId = YbLockImplicitTablegroup(grp_tablespace_id);
 
 				/*
 				 * If we do not find a tablegroup corresponding to the given tablespace, we
 				 * would have to create one. We derive the name from tablespace OID.
 				 */
 				tablegroup_name = OidIsValid(tablegroupId) ? get_tablegroup_name(tablegroupId) :
-					get_implicit_tablegroup_name(tablespaceId);
+					get_implicit_tablegroup_name(grp_tablespace_id);
 
 			}
-			else if (yb_binary_restore && OidIsValid(binary_upgrade_next_tablegroup_oid))
+			else if ((yb_binary_restore || IsBinaryUpgrade) &&
+					 OidIsValid(binary_upgrade_next_tablegroup_oid))
 			{
-				Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
-				bool		is_default = binary_upgrade_next_tablegroup_default;
-
-				binary_upgrade_next_tablegroup_default = false;
-
+				/* Same preserved-OID path as CREATE TABLE (yb_cmds.c). */
+				tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
+			}
+			else if (stmt->primary && OidIsValid(tablegroupId))
+			{
 				/*
-				 * In yb_binary_restore if tablespaceId is not valid but
-				 * binary_upgrade_next_tablegroup_oid is valid, that implies
-				 * either:
-				 * 1. it is a default tablespace.
-				 * 2. we are restoring without tablespace information.
-				 * In this case all tables are restored to default tablespace,
-				 * while maintaining the colocation properties, and tablegroup's
-				 * name will be colocation_restore_tablegroupId, while default
-				 * tablegroup's name would still be default.
-				 *
-				 * The implicit tablegroup may already exist from an earlier
-				 * restore step (e.g. the indexed table was restored with
-				 * --use_tablespaces using the colocation_<tablespace_oid>
-				 * name). Look up by OID before falling back to the restore
-				 * name.
+				 * PRIMARY KEY always shares the indexed table's tablegroup
+				 * (tablespace was already forced to the table's above).  Do
+				 * not fall through to default: during IsBinaryUpgrade the
+				 * default group may not exist in the restored catalog yet,
+				 * and creating it would allocate a new DocDB colocation
+				 * parent which major upgrade forbids.
 				 */
-				tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
-				if (tablegroup_name != NULL)
-				{
-					tablegroupId = preserved_tablegroup_oid;
-					binary_upgrade_next_tablegroup_oid = InvalidOid;
-				}
-				else
-				{
-					tablegroup_name = (is_default ?
-									   DEFAULT_TABLEGROUP_NAME :
-									   get_restore_tablegroup_name(preserved_tablegroup_oid));
-					tablegroupId = get_tablegroup_oid(tablegroup_name, true);
-				}
+				tablegroup_name = get_tablegroup_name(tablegroupId);
 			}
 			else if (yb_binary_restore && OidIsValid(tablegroupId))
 			{
 				/*
-				 * This case handles Primary Key's tablegroup id. The variable
-				 * tablegroupId stores the tablegroupId of the parent table.
+				 * Backup-restore fallback when no set_next_tablegroup_oid
+				 * preamble: tablegroupId is already the indexed table's
+				 * group. Keep off IsBinaryUpgrade (source indexes without a
+				 * tablespace land in default; upgrade must match that).
 				 */
 				tablegroup_name = get_tablegroup_name(tablegroupId);
 			}
@@ -1282,11 +1269,11 @@ DefineIndex(ParseState *pstate,
 			else
 			{
 				tablegroup_name = DEFAULT_TABLEGROUP_NAME;
-				tablegroupId = get_tablegroup_oid(tablegroup_name, true);
+				tablegroupId = YbLockImplicitTablegroup(InvalidOid);
 			}
 
-			char	   *tablespace_name = (OidIsValid(tablespaceId) ?
-										   get_tablespace_name(tablespaceId) :
+			char	   *tablespace_name = (OidIsValid(grp_tablespace_id) ?
+										   get_tablespace_name(grp_tablespace_id) :
 										   NULL);
 
 			/* Tablegroup doesn't exist, so create it. */
@@ -2561,13 +2548,13 @@ DefineIndex(ParseState *pstate,
 				CommitTransactionCommand();
 				StartTransactionCommand();
 
+				/* YB: Short wait for backends on older catalog versions. */
+				YbWaitForBackendsCatalogVersion(false);
+
 				if (yb_should_run_in_autonomous_transaction)
 					YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
 				else
 					YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
-
-				/* YB: Short wait for backends on older catalog versions. */
-				YbWaitForBackendsCatalogVersion(false);
 
 				/*
 				 * YB: Acquire ShareUpdateExclusiveLock on the parent table to
@@ -2669,12 +2656,12 @@ YbDefineIndexHelper(Oid relationId,
 
 	StartTransactionCommand();
 
+	YbWaitForLockersOrBackendsCatalogVersion(&heaplocktag, ShareLock);
+
 	if (yb_should_run_in_autonomous_transaction)
 		YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
 	else
 		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
-
-	YbWaitForLockersOrBackendsCatalogVersion(&heaplocktag, ShareLock);
 
 	YbTestGucFailIfStrEqual(yb_test_fail_index_state_change, "indisready");
 
@@ -2704,12 +2691,12 @@ YbDefineIndexHelper(Oid relationId,
 
 	StartTransactionCommand();
 
+	YbWaitForLockersOrBackendsCatalogVersion(&heaplocktag, ShareLock);
+
 	if (yb_should_run_in_autonomous_transaction)
 		YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
 	else
 		YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
-
-	YbWaitForLockersOrBackendsCatalogVersion(&heaplocktag, ShareLock);
 
 	pgstat_progress_update_param(PROGRESS_CREATEIDX_PHASE,
 								 YB_PROGRESS_CREATEIDX_BACKFILLING);

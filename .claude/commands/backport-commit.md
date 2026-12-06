@@ -7,7 +7,7 @@ model: sonnet
 
 Backport a merged commit to one or more YugabyteDB release branches using the bundled `backport-commit.sh` at `.agents/scripts/backport-commit.sh`. The script handles cherry-picking, message rewriting, fork detection, push, and PR creation. Wrap it with conflict-resolution logic: trivial whitespace conflicts are fixed automatically; anything more complex is escalated to the user.
 
-**This command produces GitHub PRs.** A backport should go through the same review system the original went through, so if the original landed via Phorge — the argument is a `Dxxxxx` revision ID, or `git log -n1 --format=%b <commit>` shows a `Differential Revision:` line — stop and use `/backport-diff` instead. If neither pattern matches cleanly, ask the user rather than guessing.
+**This command produces GitHub PRs, and is the default for every backport** — including commits that landed via Phorge, since Phorge is being retired (no new diffs from 2026-11-23). The script records a Phorge original as `Original commit: <sha> / D<id>`. Given a `Dxxxxx` revision ID instead of a SHA, find the landed commit with `git log origin/master -n1 --format=%H --grep='^Differential Revision: .*/Dxxxxx$'` and pass that. Use `/backport-diff` only if the user explicitly asks for a Phorge backport.
 
 **Always pass the full branch list in a single invocation.** After each successful branch, the script chains the next branch's cherry-pick from the previous branch's task branch — so a conflict you resolve on `b2` carries forward, and `b3+` typically apply cleanly without re-resolving the same conflict.
 
@@ -20,6 +20,17 @@ Parse `$ARGUMENTS` (whitespace-separated):
 If `<commit>` is missing, stop and ask the user.
 
 If no `<branches>` are provided, ask the user which release branches to target before invoking the script. Do **not** rely on the script's interactive prompt mode — Claude Code's Bash tool cannot answer interactive `read -p` prompts and the run will hang. For the candidate list, see the supported release series at <https://docs.yugabyte.com/stable/releases/ybdb-releases/> — the release branch name is the series without the leading `v` (`v2025.2` → `2025.2`). Backport to the branches that actually carry the affected code.
+
+For a security fix, including a dependency bump made for a CVE, `src/AGENTS.md` § Security and customer-sensitive changes sets the targets. Propose that list, also when the user passed a shorter one, and let the user confirm it. To find the point-release branches of a series, with `<upstream>` being the remote whose URL is `yugabyte/yugabyte-db`:
+
+```
+git ls-remote --heads <upstream> '<series>.*'          # e.g. 2025.2.10
+git ls-remote --tags <upstream> 'v<series>.<n>.0'      # empty: not shipped yet
+git fetch <upstream> <series> <series>.<n>
+git log -1 --format=%cs "$(git merge-base <upstream>/<series> <upstream>/<series>.<n>)"   # when it was cut
+```
+
+List a point-release branch right after its series branch so its cherry-pick chains from there.
 
 ```
 $ARGUMENTS
@@ -100,19 +111,15 @@ If a *later* branch in the same run also hits conflicts, repeat this step for th
 
 Extract every `https://github.com/...` URL printed by `gh pr create` from the (possibly multi-run) script output. Each successfully backported branch produces one PR.
 
-### Step 4: Annotate the PR body with its merge conflicts
+### Step 4: Comment the merge conflicts on the PR
 
-Annotate the PR of every branch where you ran `git cherry-pick --continue` (vs. it auto-applying cleanly), **regardless of whether the resolution was trivial or non-trivial**, and of every branch chained from another branch's backport. Reviewers shouldn't have to diff the backport against the original commit to discover there was a manual step. "Trivial" describes how easy the resolution was, not whether it warrants disclosure.
+Comment on **every** backport PR, including one that applied cleanly, and list every resolution, trivial or not. Without a comment, a reviewer cannot tell a clean cherry-pick from a skipped step, and has to diff the backport against the original commit to find out. "Trivial" describes how easy the resolution was, not whether it warrants disclosure.
 
-A chained branch lists every cherry-pick step, starting with the one onto this branch and ending with the one from `master`; a step that applied cleanly gets `No conflicts.` The script rebuilds each PR body from the original commit, so copy the earlier steps in yourself.
+Post the notes as a PR comment, not in the PR body: the body becomes the commit message on merge, and conflict notes are of no use to a reader of the release branch's history.
 
-For each such PR:
+Each comment lists every cherry-pick step from `master` onto its branch, starting with the one onto this branch; a step that applied cleanly gets `No conflicts.` Take the steps from wherever they are recorded: your Step 2 notes, or the comment on an earlier branch's PR when that branch was backported in another session.
 
-```
-gh pr view <pr-number> -R yugabyte/yugabyte-db --json body -q .body > /tmp/claude/pr-body-<pr-number>.md
-```
-
-Append a `## Merge conflicts` section listing those steps. For example, a 2024.2 PR chained cleanly from the 2025.2 backport, which needed resolution:
+Write the comment to `/tmp/claude/pr-conflicts-<pr-number>.md`, starting with a `## Merge conflicts` heading and ending with the agent signature from `src/AGENTS.md`. For example, a 2024.2 PR chained cleanly from the 2025.2 backport, which needed resolution:
 
 ```
 ## Merge conflicts
@@ -123,27 +130,47 @@ No conflicts.
 ### master --> 2025.2
 - `src/yb/master/catalog_manager.cc:1843` — [missing-prerequisite] dropped the `epoch` argument, which 2025.2's `AddTask` signature lacks
 - `src/yb/master/catalog_manager.h:412` — [adjacent-lines] placed the new method after 2025.2's extra private method
+
+---
+_automated · Claude Code (<model>)_
 ```
 
-Then push the new body via the REST API. **Do not use `gh pr edit --body-file`** — it errors with `GraphQL: Projects (classic) is being deprecated... (repository.pullRequest.projectCards)` on this repo:
+Then post it through the REST API:
 
 ```
-jq -Rs '{body: .}' < /tmp/claude/pr-body-<pr-number>.md |
-  gh api -X PATCH /repos/yugabyte/yugabyte-db/pulls/<pr-number> --input -
+gh api /repos/yugabyte/yugabyte-db/issues/<pr-number>/comments -F body=@/tmp/claude/pr-conflicts-<pr-number>.md
 ```
 
-### Step 5: Report back to the user
+If the resolution changes later, find the `## Merge conflicts` comment you posted on the PR and edit it (`gh api -X PATCH /repos/yugabyte/yugabyte-db/issues/comments/<comment-id> -F body=@/tmp/claude/pr-conflicts-<pr-number>.md`). If there is none, post one. If there is more than one, stop and tell the user.
+
+A PR opened before this convention may have the notes in a `## Merge conflicts` section of its body instead: remove that section from the body (commands in `.agents/docs/pr-metadata-sync.md`) and post the comment.
+
+### Step 5: Check each PR body against its branch
+
+The script copies the original's summary and test plan into every PR body verbatim, and the body becomes the commit message on the release branch. Check the body of every backport PR, conflicted or clean, and correct whatever is wrong for its branch:
+
+- **Summary:** a behavior, flag, tool or test that differs or is absent on the branch. A resolution is the most common cause, but not the only one: the summary may describe `master` state that the branch never had.
+- **Test plan:** it records what was run on `master`. Say what was run on this branch: the script lints every branch it publishes, and Jenkins runs the tests. Adjust any build command you keep to the flags the branch takes, and drop results nobody checked here, such as "fails without the fix".
+
+Each PR body is built from the original commit, so a correction made on one branch does not reach the branches chained from it: check each one. Update a body with the commands in `.agents/docs/pr-metadata-sync.md`.
+
+A security fix (`src/AGENTS.md` § Security and customer-sensitive changes) is the exception: keep the original's plain wording, and put branch differences in its JIRA ticket instead.
+
+### Step 6: Report back to the user
 
 Output a single summary listing, per branch:
 - The PR URL.
 - Whether merge conflicts were resolved on that branch (and trivial vs. non-trivial), or whether it chained cleanly from a resolved predecessor.
+- What you corrected in its body.
 - Any branch that was skipped or aborted, and why.
 
 ## Notes
 
 - The script auto-detects reviewers from the originating PR (union of pending review requests and actual reviewers, minus bots and self) — do not pass `-r` unless the user asks for a different list.
+- For a Phorge-landed original, the script maps the `Reviewers:` / `Reviewed By:` names in the commit body to GitHub logins through the internal roster (`yugabyte/eng-team`, `scripts/lib/yb-eng.json`). If it warns that it could not read the roster, or that it skipped people who are missing from it, tell the user which names were not requested and ask whether to pass `-r`.
 - The script auto-links the originating PR in the backport body via the `/repos/<repo>/commits/<sha>/pulls` API; do not duplicate that link manually.
 - `master` is silently skipped by the script if passed as a branch — that's expected.
 - If a backport PR from the fork's `backport-<id>-<branch>` branch already exists, the script logs and skips it. Treat that as a no-op success for that branch.
 - Do **not** bypass the script's dirty-workspace check by stashing or `git checkout -- .` without confirming with the user — those changes may be the user's in-progress work.
 - Do **not** pass `-n` (preview mode) unless the user explicitly asks for a dry run; the command is meant to actually publish PRs.
+- For a security fix (`src/AGENTS.md` § Security and customer-sensitive changes), run the backports as soon as the master PR is approved so every branch can merge the same day, and keep the original's plain wording: never add which releases still lack the fix.

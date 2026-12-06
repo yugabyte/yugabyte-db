@@ -1319,9 +1319,9 @@ parseCreateReplSlotOptions(CreateReplicationSlotCmd *cmd,
 			action = defGetString(defel);
 			lsn_type_given = true;
 
-			if (strcmp(action, "SEQUENCE") == 0)
+			if (pg_strcasecmp(action, "SEQUENCE") == 0)
 				*lsn_type = CRS_SEQUENCE;
-			else if (strcmp(action, "HYBRID_TIME") == 0)
+			else if (pg_strcasecmp(action, "HYBRID_TIME") == 0)
 				*lsn_type = CRS_HYBRID_TIME;
 			else
 				ereport(ERROR,
@@ -1343,9 +1343,9 @@ parseCreateReplSlotOptions(CreateReplicationSlotCmd *cmd,
 			action = defGetString(defel);
 			ordering_mode_given = true;
 
-			if (strcmp(action, "ROW") == 0)
+			if (pg_strcasecmp(action, "ROW") == 0)
 				*ordering_mode = YB_CRS_ROW;
-			else if (strcmp(action, "TRANSACTION") == 0)
+			else if (pg_strcasecmp(action, "TRANSACTION") == 0)
 				*ordering_mode = YB_CRS_TRANSACTION;
 			else
 				ereport(ERROR,
@@ -2094,6 +2094,10 @@ WalSndUpdateProgress(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId 
 	TimestampTz now = GetCurrentTimestamp();
 	bool		pending_writes = false;
 	bool		end_xact = ctx->end_xact;
+
+	/* YB: The client never receives a skipped transaction to acknowledge. */
+	if (IsYugaByteEnabled() && skipped_xact && end_xact)
+		YBCTrackSkippedTransaction(xid);
 
 	/*
 	 * Track lag no more than once per WALSND_LOGICAL_LAG_TRACK_INTERVAL_MS to

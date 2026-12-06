@@ -29,6 +29,7 @@ import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
@@ -88,6 +89,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
@@ -276,6 +278,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     public String command = null;
     public String azCode = null;
     public String pvcName = null;
+    // VOLUME_DELETE_SHELL_MODE_MASTER: pods of serverType that keep their PVCs.
     public int newPlacementAzMasterCount = 0;
     public Map<ServerType, String> previousGflagsChecksumMap = new HashMap<>();
     public boolean usePreviousGflagsChecksum = false;
@@ -286,7 +289,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // Telemetry export state to render into the otel collector overrides, populated via
     // KubernetesTaskBase.getDesiredTelemetryConfig: the persisted export_telemetry_config row for
     // regular helm flows, or the desired state while the export-telemetry configure task runs.
-    // When null (no persisted row yet), helm overrides fall back to the userIntent copies.
+    // When null (no persisted row yet), helm overrides render no telemetry export.
     public TelemetryConfig telemetryConfig = null;
     // Only set false for create universe case initially
     public boolean masterJoinExistingCluster = true;
@@ -429,14 +432,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // TODO: add checks for the shell process handler return values.
     switch (taskParams().commandType) {
       case CREATE_NAMESPACE:
-        kubernetesManagerFactory.getManager().createNamespace(config, taskParams().namespace);
+        kubernetesManagerFactory
+            .getManager()
+            .createNamespace(config, taskParams().namespace, getHelmCommonLabels());
         break;
       case APPLY_SECRET:
         String pullSecret = this.getPullSecret();
         if (pullSecret != null) {
           kubernetesManagerFactory
               .getManager()
-              .applySecret(config, taskParams().namespace, pullSecret);
+              .applySecret(config, taskParams().namespace, pullSecret, getHelmCommonLabels());
         } else {
           log.debug("Pull secret is missing, skipping the pull secret creation.");
         }
@@ -500,10 +505,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
             .helmDelete(config, taskParams().helmReleaseName, taskParams().namespace);
         break;
       case VOLUME_DELETE_SHELL_MODE_MASTER:
-        // We are deleting only master volumes for now,
-        // perhaps tserver volumes should also be deleted ?
+        // Deletes the PVCs no pod of the server type uses; master unless serverType is TSERVER.
         Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-        String appLabelValue = "yb-master";
+        String appLabelValue =
+            taskParams().serverType == ServerType.TSERVER ? "yb-tserver" : "yb-master";
         kubernetesManagerFactory
             .getManager()
             .deleteUnusedPVCs(
@@ -865,6 +870,19 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     saveUniverseDetails(updater);
   }
 
+  // The labels for the namespace and pull secret. placementInfo holds every AZ that deploys into
+  // the namespace; subtasks queued before it was set have none, and get no labels.
+  private Map<String, String> getHelmCommonLabels() {
+    if (taskParams().placementInfo == null) {
+      return Collections.emptyMap();
+    }
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    return KubernetesUtil.getHelmCommonLabels(
+        universe.getUniverseDetails().getPrimaryCluster().userIntent,
+        universe.getConfig(),
+        taskParams().placementInfo.azStream().map(az -> az.uuid).collect(Collectors.toList()));
+  }
+
   private String getPullSecret() {
     // Since the pull secret will always be the same across clusters,
     // it is always at the provider level.
@@ -1139,42 +1157,48 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         masterLimit.put("memory", "1Gi");
       }
     } else {
-      // Use defaults in case we don't find anythihng,
-      if (userIntent.masterK8SNodeResourceSpec == null) {
-        log.warn(
-            "master k8s node resources (cpu/memory) passed as null for universe: "
-                + taskUniverseDetails.getUniverseUUID()
-                + " readcluster: "
-                + taskParams().isReadOnlyCluster
-                + " Using default values.");
-        userIntent.masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+      ProviderInitializer initializer =
+          Util.providerInitializerForExistingIntent(userIntent, provider.getUuid());
+      UserIntent.K8SNodeResourceSpec tserverK8SNodeResourceSpec =
+          userIntent.getTserverK8SNodeResourceSpec(provider.getUuid());
+      // A read replica runs no masters and has no master spec; with masterResource left empty
+      // no master resource override is passed to helm.
+      if (!taskParams().isReadOnlyCluster) {
+        UserIntent.K8SNodeResourceSpec masterK8SNodeResourceSpec =
+            userIntent.getMasterK8SNodeResourceSpec(provider.getUuid());
+        // Use defaults in case we don't find anythihng,
+        if (masterK8SNodeResourceSpec == null) {
+          log.warn(
+              "master k8s node resources (cpu/memory) passed as null for universe: "
+                  + taskUniverseDetails.getUniverseUUID()
+                  + " Using default values.");
+          masterK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+          initializer.setNodeResourceSpec(masterK8SNodeResourceSpec, ServerType.MASTER);
+        }
+        masterResource.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterResource.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
+        // We are keeping requests and limits same.
+        masterLimit.put(
+            "memory", String.format("%.2f%s", masterK8SNodeResourceSpec.memoryGib, "Gi"));
+        masterLimit.put("cpu", String.format("%.2f", masterK8SNodeResourceSpec.cpuCoreCount));
       }
-      if (userIntent.tserverK8SNodeResourceSpec == null) {
+      if (tserverK8SNodeResourceSpec == null) {
         log.warn(
             "tserver k8s node resources (cpu/memory) passed as null for universe: "
                 + taskUniverseDetails.getUniverseUUID()
                 + " readcluster: "
                 + taskParams().isReadOnlyCluster
                 + " Using default values.");
-        userIntent.tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+        tserverK8SNodeResourceSpec = new UserIntent.K8SNodeResourceSpec();
+        initializer.setNodeResourceSpec(tserverK8SNodeResourceSpec, ServerType.TSERVER);
       }
-      masterResource.put(
-          "memory", String.format("%.2f%s", userIntent.masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterResource.put(
-          "cpu", String.format("%.2f", userIntent.masterK8SNodeResourceSpec.cpuCoreCount));
       tserverResource.put(
-          "memory", String.format("%.2f%s", userIntent.tserverK8SNodeResourceSpec.memoryGib, "Gi"));
-      tserverResource.put(
-          "cpu", String.format("%.2f", userIntent.tserverK8SNodeResourceSpec.cpuCoreCount));
-      // We are keeping requests and limits same.
-      masterLimit.put(
-          "memory", String.format("%.2f%s", userIntent.masterK8SNodeResourceSpec.memoryGib, "Gi"));
-      masterLimit.put(
-          "cpu", String.format("%.2f", userIntent.masterK8SNodeResourceSpec.cpuCoreCount));
+          "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
+      tserverResource.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));
       tserverLimit.put(
-          "memory", String.format("%.2f%s", userIntent.tserverK8SNodeResourceSpec.memoryGib, "Gi"));
-      tserverLimit.put(
-          "cpu", String.format("%.2f", userIntent.tserverK8SNodeResourceSpec.cpuCoreCount));
+          "memory", String.format("%.2f%s", tserverK8SNodeResourceSpec.memoryGib, "Gi"));
+      tserverLimit.put("cpu", String.format("%.2f", tserverK8SNodeResourceSpec.cpuCoreCount));
     }
 
     Map<String, Object> resourceOverrides = new HashMap();
@@ -1546,17 +1570,12 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       // Only audit/query logging contribute PostgreSQL settings; don't touch the gflag for
       // metrics-only or log-only (master/tserver glog) configs.
       if (telemetryConfig.requiresYsqlPgConfCsv()) {
-        String combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                tserverGFlags.getOrDefault(GFlagsUtil.YSQL_PG_CONF_CSV, ""),
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getAuditLogConfig()),
-                true);
-        combinedPGConfCSV =
-            GFlagsUtil.mergeCSVs(
-                combinedPGConfCSV,
-                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getQueryLogConfig()),
-                true);
-        tserverGFlags.put(GFlagsUtil.YSQL_PG_CONF_CSV, combinedPGConfCSV);
+        tserverGFlags.put(
+            GFlagsUtil.YSQL_PG_CONF_CSV,
+            GFlagsUtil.overrideWithTelemetryYsqlPgConfCsv(
+                tserverGFlags.get(GFlagsUtil.YSQL_PG_CONF_CSV),
+                GFlagsUtil.getYsqlPgConfCsv(
+                    telemetryConfig.getAuditLogConfig(), telemetryConfig.getQueryLogConfig())));
       }
       String logLinePrefix =
           GFlagsUtil.getLogLinePrefix(
@@ -1722,14 +1741,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         .universeConfig
         .getOrDefault(Universe.LABEL_K8S_RESOURCES, "false")
         .equals("true")) {
-      String sanitizedUniverseName =
-          Util.sanitizeKubernetesNamespace(
-              taskParams().universeDetails.getPrimaryCluster().userIntent.universeName, 0);
-      Map<String, String> labels = new HashMap<>();
-      labels.put("yugabyte.io/universe-name", sanitizedUniverseName);
-      labels.put("app.kubernetes.io/part-of", sanitizedUniverseName);
-      labels.put("yugabyte.io/zone", placementZone);
-      overrides.put("commonLabels", labels);
+      overrides.put(
+          "commonLabels",
+          KubernetesUtil.getUniverseResourceLabels(
+              taskParams().universeDetails.getPrimaryCluster().userIntent.universeName,
+              placementZone));
     }
 
     // Conditionally enable yugabyteDUI if running in community mode.
@@ -1787,12 +1803,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         HelmUtils.mergeYaml(overrides, azOverrides);
       }
     } catch (IOException e) {
-      log.error(
-          String.format(
-              "Error in writing overrides map to string or string to map: "
-                  + "universe overrides: %s, azOverrides: %s",
-              taskParams().universeOverrides, taskParams().azOverrides),
-          e);
+      // The overrides can hold secrets, so they are not logged.
+      log.error("Error in writing overrides map to string or string to map", e);
       throw new RuntimeException("Error in writing overrides map to string.");
     }
     // The provider, universe and AZ overrides were merged over the generated gflags, so they can
@@ -1816,10 +1828,14 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         serverGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
         serverGFlags.remove(GFlagsUtil.NODE_TO_NODE_REQUIRED_UID);
         serverGFlags.remove(GFlagsUtil.VERIFY_CLIENT_ENDPOINT);
-      } else if (overrides.get("gflags") instanceof Map<?, ?> gflags
-          && gflags.get(server) instanceof Map<?, ?> serverGFlags
-          && serverGFlags.containsKey(GFlagsUtil.USE_CLIENT_CERTIFICATES)) {
-        ((Map<String, Object>) serverGFlags).put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "false");
+      } else {
+        // No instanceof patterns: pr-lint runs google-java-format on Java 11.
+        Object gflags = overrides.get("gflags");
+        Object serverGFlags = gflags instanceof Map ? ((Map<?, ?>) gflags).get(server) : null;
+        if (serverGFlags instanceof Map
+            && ((Map<?, ?>) serverGFlags).containsKey(GFlagsUtil.USE_CLIENT_CERTIFICATES)) {
+          ((Map<String, Object>) serverGFlags).put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "false");
+        }
       }
     }
     // Done after all overrides, so none can turn the sidecar or its TLS on or off or move its port.
@@ -2174,7 +2190,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       Map<String, Object> values = defaultValuesYaml.load(defaultValuesStr);
       // apply overrides on the helm chart default values
       HelmUtils.mergeYaml(values, overrides);
-      log.trace("Running validations on merged yaml: {}", values);
+      // The values hold the gflags, overrides and TLS keys, so they are not logged.
+      log.trace("Running validations on merged yaml");
       // run any validations against the final values for helm install/upgrade
       // allow K8SCertManager cert type only with override
       allowK8SCertManagerOnlyWithOverride(values);
