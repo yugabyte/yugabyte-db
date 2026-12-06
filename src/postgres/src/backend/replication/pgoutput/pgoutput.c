@@ -105,6 +105,7 @@ static void send_repl_origin(LogicalDecodingContext *ctx,
 static bool yb_is_yboutput_mode;
 
 static void yb_support_yb_specific_replica_identity(bool support_yb_specific_replica_identity);
+static bool *yb_map_is_omitted(AttrMap *attrmap, bool *is_omitted);
 
 /*
  * Only 3 publication actions are used for row filtering ("insert", "update",
@@ -1663,7 +1664,9 @@ pgoutput_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
 									relentry->include_gencols_type,
 									NULL,
 									(IsYugaByteEnabled() && yb_is_yboutput_mode) ?
-									change->data.tp.yb_new_is_omitted : NULL);
+									yb_map_is_omitted(relentry->attrmap,
+													  change->data.tp.yb_new_is_omitted) :
+									NULL);
 			break;
 		case REORDER_BUFFER_CHANGE_DELETE:
 			logicalrep_write_delete(ctx->out, xid, targetrel, old_slot,
@@ -2589,4 +2592,28 @@ static void
 yb_support_yb_specific_replica_identity(bool support_yb_specific_replica_identity)
 {
 	yb_is_yboutput_mode = support_yb_specific_replica_identity;
+}
+
+/*
+ * An is_omitted array is indexed by the columns of the relation the change was
+ * decoded for.  When the change is published as an ancestor whose columns are
+ * laid out differently (attrmap is set), return a copy indexed by the
+ * ancestor's columns, to match the tuple that execute_attr_map_slot built.
+ */
+static bool *
+yb_map_is_omitted(AttrMap *attrmap, bool *is_omitted)
+{
+	bool	   *mapped;
+
+	if (attrmap == NULL || is_omitted == NULL)
+		return is_omitted;
+
+	mapped = palloc0(attrmap->maplen * sizeof(bool));
+	for (int i = 0; i < attrmap->maplen; i++)
+	{
+		/* 0 means the ancestor column has no counterpart, i.e. is dropped. */
+		if (attrmap->attnums[i] > 0)
+			mapped[i] = is_omitted[attrmap->attnums[i] - 1];
+	}
+	return mapped;
 }
