@@ -8189,46 +8189,6 @@ Status Tablet::GetSafeTimeReadOperationData(
 
 // ------------------------------------------------------------------------------------------------
 
-Result<ScopedReadOperation> ScopedReadOperation::Create(
-    AbstractTablet* tablet,
-    RequireLease require_lease,
-    ReadHybridTime read_time) {
-  if (!read_time) {
-    read_time = ReadHybridTime::SingleTime(VERIFY_RESULT(tablet->SafeTime(require_lease)));
-  }
-  auto* retention_policy = tablet->RetentionPolicy();
-  if (retention_policy) {
-    RETURN_NOT_OK(retention_policy->RegisterReaderTimestamp(read_time.read));
-  }
-  return ScopedReadOperation(tablet, read_time);
-}
-
-ScopedReadOperation::ScopedReadOperation(
-    AbstractTablet* tablet, const ReadHybridTime& read_time)
-    : tablet_(tablet), read_time_(read_time) {
-}
-
-ScopedReadOperation::~ScopedReadOperation() {
-  Reset();
-}
-
-void ScopedReadOperation::operator=(ScopedReadOperation&& rhs) {
-  Reset();
-  tablet_ = rhs.tablet_;
-  read_time_ = rhs.read_time_;
-  rhs.tablet_ = nullptr;
-}
-
-void ScopedReadOperation::Reset() {
-  if (tablet_) {
-    auto* retention_policy = tablet_->RetentionPolicy();
-    if (retention_policy) {
-      retention_policy->UnregisterReaderTimestamp(read_time_.read);
-    }
-    tablet_ = nullptr;
-  }
-}
-
 Result<google::protobuf::RepeatedPtrField<tablet::FilePB>> ListFiles(const std::string& dir) {
   std::vector<std::string> files;
   auto env = Env::Default();

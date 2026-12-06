@@ -119,6 +119,7 @@ set(UTIL_SRCS
   concurrent_value.cc
   condition_variable.cc
   countdown_latch.cc
+  cpu_sharded.cc
   crash_point.cc
   crc.cc
   crc32c/crc32c_abseil.cc

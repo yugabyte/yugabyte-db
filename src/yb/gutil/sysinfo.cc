@@ -51,6 +51,7 @@
 #include <stdio.h>    // for snprintf(), sscanf()
 #include <string.h>   // for memmove(), memchr(), etc.
 #include <fcntl.h>    // for open()
+#include <sched.h>    // for sched_getcpu()
 #include <errno.h>    // for errno
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>   // for read()
@@ -442,6 +443,16 @@ int RawNumCPUs(void) {
 int MaxCPUIndex(void) {
   std::call_once(init_sys_info_flag, &InitializeSystemInfo);
   return cpuinfo_max_cpu_index;
+}
+
+size_t CurrentCpuShardIndex(size_t num_shards) {
+#if !defined(__APPLE__)
+  auto cpu = sched_getcpu();
+  if (cpu >= 0) {
+    return static_cast<size_t>(cpu) % num_shards;
+  }
+#endif
+  return std::hash<std::thread::id>()(std::this_thread::get_id()) % num_shards;
 }
 
 } // namespace base

@@ -1394,7 +1394,6 @@ class Tablet : public AbstractTablet,
  private:
   friend class Iterator;
   friend class TabletPeerTest;
-  friend class ScopedReadOperation;
   friend class TabletComponent;
 
   class RocksDbListener;
@@ -1961,44 +1960,6 @@ class Tablet : public AbstractTablet,
   std::atomic<bool> TEST_disable_flush_on_shutdown_{false};
 
   DISALLOW_COPY_AND_ASSIGN(Tablet);
-};
-
-// A helper class to manage read transactions. Grabs and registers a read point with the tablet
-// when created, and deregisters the read point when this object is destructed.
-// TODO: should reference the tablet as a shared pointer (make sure there are no reference cycles.)
-class ScopedReadOperation {
- public:
-  ScopedReadOperation() : tablet_(nullptr) {}
-  ScopedReadOperation(ScopedReadOperation&& rhs)
-      : tablet_(rhs.tablet_), read_time_(rhs.read_time_) {
-    rhs.tablet_ = nullptr;
-  }
-
-  void operator=(ScopedReadOperation&& rhs);
-
-  static Result<ScopedReadOperation> Create(
-      AbstractTablet* tablet,
-      RequireLease require_lease,
-      ReadHybridTime read_time);
-
-  ScopedReadOperation(const ScopedReadOperation&) = delete;
-  void operator=(const ScopedReadOperation&) = delete;
-
-  ~ScopedReadOperation();
-
-  const ReadHybridTime& read_time() const { return read_time_; }
-
-  Status status() const { return status_; }
-
-  void Reset();
-
- private:
-  explicit ScopedReadOperation(
-      AbstractTablet* tablet, const ReadHybridTime& read_time);
-
-  AbstractTablet* tablet_;
-  ReadHybridTime read_time_;
-  Status status_;
 };
 
 bool IsSchemaVersionCompatible(
