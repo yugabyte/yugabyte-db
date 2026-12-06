@@ -2333,8 +2333,11 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 				/*
 				 * If the user sets subskiplsn, we do a sanity check to make
 				 * sure that the specified LSN is a probable value.
+				 *
+				 * YB: origin progress is node-local, and the apply worker may
+				 * have last run on another node, so it cannot bound the LSN.
 				 */
-				if (XLogRecPtrIsValid(opts.lsn))
+				if (XLogRecPtrIsValid(opts.lsn) && !IsYugaByteEnabled())
 				{
 					ReplOriginId originid;
 					char		originname[NAMEDATALEN];

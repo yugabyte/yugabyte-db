@@ -303,6 +303,7 @@
 #include "utils/wait_event.h"
 
 /* YB includes */
+#include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
 #include "utils/catcache.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -328,6 +329,9 @@ typedef struct ApplyExecutionData
 	/* These fields are used when the target relation is partitioned: */
 	ModifyTableState *mtstate;	/* dummy ModifyTable state */
 	PartitionTupleRouting *proute;	/* partition routing info */
+
+	/* YB fields */
+	bool		yb_needs_local_row; /* see YbReplUpdateNeedsLocalRow */
 } ApplyExecutionData;
 
 /* Struct for saving and restoring apply errcontext information */
@@ -613,7 +617,9 @@ static void apply_handle_delete_internal(ApplyExecutionData *edata,
 static bool FindReplTupleInLocalRel(ApplyExecutionData *edata, Relation localrel,
 									LogicalRepRelMapEntry *relmapentry,
 									TupleTableSlot *remoteslot,
-									TupleTableSlot **localslot);
+									TupleTableSlot **localslot,
+									bool yb_needs_local_row,
+									CmdType yb_operation);
 static bool FindDeletedTupleInLocalRel(Relation localrel,
 									   LogicalRepRelMapEntry *relmapentry,
 									   TupleTableSlot *remoteslot,
@@ -653,6 +659,20 @@ static void on_exit_clear_xact_state(int code, Datum arg);
 static void yb_force_subscription_reread(void);
 static void yb_apply_worker_onexit(int code, Datum arg);
 static void yb_acquire_subscription_lock(void);
+static bool YbReplUpdateNeedsLocalRow(LogicalRepRelMapEntry *rel,
+									  bool has_oldtup,
+									  LogicalRepTupleData *oldtup,
+									  LogicalRepTupleData *newtup,
+									  bool any_unsupplied,
+									  bool unsupplied_notnull);
+static bool YbReplUpdateChangesKey(LogicalRepRelMapEntry *rel,
+									   LogicalRepTupleData *oldtup,
+									   LogicalRepTupleData *newtup);
+static bool YbApplyCanSkipLocalFetch(Relation localrel, bool needs_local_row,
+									  CmdType operation);
+static void yb_report_update_missing(EState *estate, ResultRelInfo *relinfo,
+									 TupleTableSlot *searchslot,
+									 TupleTableSlot *newslot);
 
 /*
  * YB: the shared catalog version read just before this worker last read its
@@ -2898,6 +2918,11 @@ apply_handle_update(StringInfo s)
 	MemoryContext oldctx;
 	bool		run_as_owner;
 
+	/* YB declarations */
+	AttrNumber	yb_minattr;
+	bool		yb_any_unsupplied = false;
+	bool		yb_unsupplied_notnull = false;
+
 	/*
 	 * Quick return if we are skipping data modification changes or handling
 	 * streamed transactions.
@@ -2952,6 +2977,14 @@ apply_handle_update(StringInfo s)
 	 * on the subscriber, since we are not touching those.
 	 */
 	target_perminfo = list_nth(estate->es_rteperminfos, 0);
+
+	/*
+	 * YB: YB relations index updatedCols from YBFirstLowInvalidAttributeNumber,
+	 * not FirstLowInvalidHeapAttributeNumber (see analyze.c), so use the
+	 * relation's own base.
+	 */
+	yb_minattr = YBGetFirstLowInvalidAttributeNumber(rel->localrel);
+
 	for (int i = 0; i < remoteslot->tts_tupleDescriptor->natts; i++)
 	{
 		CompactAttribute *att = TupleDescCompactAttr(remoteslot->tts_tupleDescriptor, i);
@@ -2970,8 +3003,33 @@ apply_handle_update(StringInfo s)
 			if (newtup.colstatus[remoteattnum] != LOGICALREP_COLUMN_UNCHANGED)
 				target_perminfo->updatedCols =
 					bms_add_member(target_perminfo->updatedCols,
-								   i + 1 - FirstLowInvalidHeapAttributeNumber);
+								   i + 1 - yb_minattr);
 		}
+	}
+
+	/*
+	 * YB: a column is "supplied" when this change carries a value for it.  An
+	 * unsupplied column is left out of the write, so its stored value survives,
+	 * but it is NULL in the slot, which ExecConstraints validates whole.
+	 */
+	for (int i = 0; i < remoteslot->tts_tupleDescriptor->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(remoteslot->tts_tupleDescriptor, i);
+		int			remoteattnum = rel->attrmap->attnums[i];
+
+		if (att->attisdropped)
+			continue;
+
+		if (remoteattnum >= 0)
+		{
+			Assert(remoteattnum < newtup.ncols);
+			if (newtup.colstatus[remoteattnum] != LOGICALREP_COLUMN_UNCHANGED)
+				continue;
+		}
+
+		yb_any_unsupplied = true;
+		if (att->attnotnull)
+			yb_unsupplied_notnull = true;
 	}
 
 	/* Build the search tuple. */
@@ -2979,6 +3037,11 @@ apply_handle_update(StringInfo s)
 	slot_store_data(remoteslot, rel,
 					has_oldtup ? &oldtup : &newtup);
 	MemoryContextSwitchTo(oldctx);
+
+	/* YB: decided here because the local row may not be read at all. */
+	edata->yb_needs_local_row =
+		YbReplUpdateNeedsLocalRow(rel, has_oldtup, &oldtup, &newtup,
+								  yb_any_unsupplied, yb_unsupplied_notnull);
 
 	/* For a partitioned table, apply update to correct partition. */
 	if (rel->localrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
@@ -3020,6 +3083,7 @@ apply_handle_update_internal(ApplyExecutionData *edata,
 	ConflictTupleInfo conflicttuple = {0};
 	bool		found;
 	MemoryContext oldctx;
+	bool		yb_row_missing = false;
 
 	EvalPlanQualInit(&epqstate, estate, NULL, NIL, -1, NIL);
 
@@ -3028,7 +3092,9 @@ apply_handle_update_internal(ApplyExecutionData *edata,
 	ExecOpenIndices(relinfo, false);
 
 	found = FindReplTupleInLocalRel(edata, localrel, relmapentry,
-									remoteslot, &localslot);
+									remoteslot, &localslot,
+									edata->yb_needs_local_row,
+									CMD_UPDATE);
 
 	/*
 	 * Tuple found.
@@ -3070,7 +3136,9 @@ apply_handle_update_internal(ApplyExecutionData *edata,
 		/* Do the actual update. */
 		TargetPrivilegesCheck(relinfo->ri_RelationDesc, ACL_UPDATE);
 		ExecSimpleRelationUpdate(relinfo, estate, &epqstate, localslot,
-								 remoteslot);
+								 remoteslot, &yb_row_missing);
+		if (yb_row_missing)
+			yb_report_update_missing(estate, relinfo, localslot, remoteslot);
 	}
 	else
 	{
@@ -3218,6 +3286,9 @@ apply_handle_delete_internal(ApplyExecutionData *edata,
 	ConflictTupleInfo conflicttuple = {0};
 	bool		found;
 
+	/* YB declarations */
+	bool		yb_row_missing = false;
+
 	EvalPlanQualInit(&epqstate, estate, NULL, NIL, -1, NIL);
 
 	/* Caller should have opened indexes already. */
@@ -3226,7 +3297,9 @@ apply_handle_delete_internal(ApplyExecutionData *edata,
 		   RelationGetIndexList(localrel) == NIL);
 
 	found = FindReplTupleInLocalRel(edata, localrel, relmapentry,
-									remoteslot, &localslot);
+									remoteslot, &localslot,
+									false /* yb_needs_local_row */ ,
+									CMD_DELETE);
 
 	/* If found delete it. */
 	if (found)
@@ -3249,9 +3322,15 @@ apply_handle_delete_internal(ApplyExecutionData *edata,
 
 		/* Do the actual delete. */
 		TargetPrivilegesCheck(relinfo->ri_RelationDesc, ACL_DELETE);
-		ExecSimpleRelationDelete(relinfo, estate, &epqstate, localslot);
+		ExecSimpleRelationDelete(relinfo, estate, &epqstate, localslot,
+								 &yb_row_missing);
 	}
-	else
+
+	/*
+	 * YB: the write-only path never reads, so a missing row shows up only in
+	 * the delete's rows-affected count.
+	 */
+	if (!found || yb_row_missing)
 	{
 		/*
 		 * The tuple to be deleted could not be found.  Do nothing except for
@@ -3280,7 +3359,9 @@ static bool
 FindReplTupleInLocalRel(ApplyExecutionData *edata, Relation localrel,
 						LogicalRepRelMapEntry *relmapentry,
 						TupleTableSlot *remoteslot,
-						TupleTableSlot **localslot)
+						TupleTableSlot **localslot,
+						bool yb_needs_local_row,
+						CmdType yb_operation)
 {
 	EState	   *estate = edata->estate;
 	Oid			localidxoid = relmapentry->localindexoid;
@@ -3291,6 +3372,27 @@ FindReplTupleInLocalRel(ApplyExecutionData *edata, Relation localrel,
 	 * check for SELECT privileges.
 	 */
 	TargetPrivilegesCheck(localrel, ACL_SELECT);
+
+	/*
+	 * YB: write-only fast path.  With a user-visible primary key the row is
+	 * addressed by a ybctid derived from the replicated key columns, so when
+	 * nothing needs its current values it is not read at all: hand back a copy
+	 * of the remote tuple as the located row, and ExecSimpleRelation* computes
+	 * the row key from it.  Only sound when the identity in use is the primary
+	 * key, since with another unique index the key columns may not have been
+	 * sent.  Everything else takes the upstream lookups below.
+	 */
+	if (IsYBRelation(localrel) &&
+		!bms_is_empty(YBGetTablePrimaryKeyBms(localrel)) &&
+		GetRelationIdentityOrPK(localrel) ==
+		RelationGetPrimaryKeyIndex(localrel, false) &&
+		YbApplyCanSkipLocalFetch(localrel, yb_needs_local_row, yb_operation))
+	{
+		*localslot = table_slot_create(localrel, &estate->es_tupleTable);
+		ExecCopySlot(*localslot, remoteslot);
+		slot_getallattrs(*localslot);
+		return true;
+	}
 
 	*localslot = table_slot_create(localrel, &estate->es_tupleTable);
 
@@ -3586,10 +3688,13 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 				bool		found;
 				EPQState	epqstate;
 				ConflictTupleInfo conflicttuple = {0};
+				bool		yb_row_missing = false;
 
 				/* Get the matching local tuple from the partition. */
 				found = FindReplTupleInLocalRel(edata, partrel, part_entry,
-												remoteslot_part, &localslot);
+												remoteslot_part, &localslot,
+												edata->yb_needs_local_row,
+												operation);
 				if (!found)
 				{
 					ConflictType type;
@@ -3678,7 +3783,11 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 					TargetPrivilegesCheck(partrelinfo->ri_RelationDesc,
 										  ACL_UPDATE);
 					ExecSimpleRelationUpdate(partrelinfo, estate, &epqstate,
-											 localslot, remoteslot_part);
+											 localslot, remoteslot_part,
+											 &yb_row_missing);
+					if (yb_row_missing)
+						yb_report_update_missing(estate, partrelinfo,
+												 localslot, remoteslot_part);
 				}
 				else
 				{
@@ -3725,7 +3834,8 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 					/* DELETE old tuple found in the old partition. */
 					EvalPlanQualSetSlot(&epqstate, localslot);
 					TargetPrivilegesCheck(partrelinfo->ri_RelationDesc, ACL_DELETE);
-					ExecSimpleRelationDelete(partrelinfo, estate, &epqstate, localslot);
+					ExecSimpleRelationDelete(partrelinfo, estate, &epqstate, localslot,
+											 NULL /* yb_row_missing */ );
 
 					/* INSERT new tuple into the new partition. */
 
@@ -3784,6 +3894,9 @@ apply_handle_truncate(StringInfo s)
 	List	   *relids_logged = NIL;
 	ListCell   *lc;
 	LOCKMODE	lockmode = AccessExclusiveLock;
+
+	/* YB declarations */
+	bool		yb_separate_ddl_txn = false;
 
 	/*
 	 * Quick return if we are skipping data modification changes or handling
@@ -3864,22 +3977,58 @@ apply_handle_truncate(StringInfo s)
 	}
 
 	/*
-	 * Even if we used CASCADE on the upstream primary we explicitly default
-	 * to replaying changes without further cascading. This might be later
-	 * changeable with a user specified option.
-	 *
-	 * MySubscription->runasowner tells us whether we want to execute
-	 * replication actions as the subscription owner; the last argument to
-	 * TruncateGuts tells it whether we want to switch to the table owner.
-	 * Those are exactly opposite conditions.
+	 * YB: TRUNCATE is a DDL here, so join the surrounding transaction when that
+	 * is supported, otherwise run a separate DDL transaction - in which case
+	 * TRUNCATE mixed with DML no longer applies atomically.
 	 */
-	ExecuteTruncateGuts(rels,
-						relids,
-						relids_logged,
-						DROP_RESTRICT,
-						restart_seqs,
-						!MySubscription->runasowner,
-						false /* yb_is_top_level */ );
+	if (IsYugaByteEnabled())
+	{
+		yb_separate_ddl_txn = !YBIsDdlTransactionBlockEnabled();
+		if (yb_separate_ddl_txn)
+			YBIncrementDdlNestingLevel(YB_DDL_MODE_VERSION_INCREMENT);
+		else
+			YBAddDdlTxnState(YB_DDL_MODE_VERSION_INCREMENT);
+	}
+
+	PG_TRY();
+	{
+		/*
+		 * Even if we used CASCADE on the upstream primary we explicitly default
+		 * to replaying changes without further cascading. This might be later
+		 * changeable with a user specified option.
+		 *
+		 * MySubscription->runasowner tells us whether we want to execute
+		 * replication actions as the subscription owner; the last argument to
+		 * TruncateGuts tells it whether we want to switch to the table owner.
+		 * Those are exactly opposite conditions.
+		 */
+		ExecuteTruncateGuts(rels,
+							relids,
+							relids_logged,
+							DROP_RESTRICT,
+							restart_seqs,
+							!MySubscription->runasowner,
+							false /* yb_is_top_level */ );
+
+		if (IsYugaByteEnabled())
+		{
+			if (yb_separate_ddl_txn)
+				YBDecrementDdlNestingLevel();
+			else
+				YBMergeDdlTxnState();
+		}
+	}
+	PG_CATCH();
+	{
+		/*
+		 * Reset rather than decrement: the nesting level can be wrong after an
+		 * error.  Matches how ProcessUtility recovers.
+		 */
+		if (yb_separate_ddl_txn)
+			YBResetDdlState();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 	foreach(lc, remote_rels)
 	{
 		LogicalRepRelMapEntry *rel = lfirst(lc);
@@ -5860,6 +6009,10 @@ run_apply_worker(void)
 	originid = replorigin_by_name(originname, true);
 	if (!OidIsValid(originid))
 		originid = replorigin_create(originname);
+
+	if (IsYugaByteEnabled())
+		yb_reset_origin_progress(originid);
+
 	replorigin_session_setup(originid, 0);
 	replorigin_xact_state.origin = originid;
 	origin_startpos = replorigin_session_get_progress(false);
@@ -6145,6 +6298,13 @@ SetupApplyOrSyncWorker(int worker_slot)
 	logicalrep_worker_attach(worker_slot);
 
 	Assert(am_tablesync_worker() || am_sequencesync_worker() || am_leader_apply_worker());
+
+	/*
+	 * YB: the context names the failing change and carries the finish LSN that
+	 * ALTER SUBSCRIPTION ... SKIP needs.  Without it a conflict raised by
+	 * storage, such as a duplicate key, could not be skipped.
+	 */
+	yb_keep_docdb_error_context = true;
 
 	/* Setup signal handling */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
@@ -6761,4 +6921,135 @@ yb_acquire_subscription_lock(void)
 	LWLockAcquire(LogicalRepWorkerLock, LW_EXCLUSIVE);
 	MyLogicalRepWorker->yb_owns_subscription = true;
 	LWLockRelease(LogicalRepWorkerLock);
+}
+
+/*
+ * YB: discard an origin's in-memory progress before a worker resumes from it.
+ * A drop clears it only on the node that ran the drop, and origin IDs are
+ * reused, so another node may hold a dropped origin's stale progress.  With no
+ * durable progress yet, the worker starts from the slot's confirmed position.
+ */
+void
+yb_reset_origin_progress(ReplOriginId originid)
+{
+	replorigin_advance(originid, InvalidXLogRecPtr, InvalidXLogRecPtr,
+					   true /* go backward */ , false /* WAL log */ );
+}
+
+/*
+ * YB: does this UPDATE change the primary key?  Compared as replicated values,
+ * not stored ones, so it can be decided before the lookup; a spurious
+ * difference only costs a read.
+ */
+static bool
+YbReplUpdateChangesKey(LogicalRepRelMapEntry *rel,
+					   LogicalRepTupleData *oldtup,
+					   LogicalRepTupleData *newtup)
+{
+	Bitmapset  *pkey = YBGetTablePrimaryKeyBms(rel->localrel);
+	AttrNumber	minattr = YBGetFirstLowInvalidAttributeNumber(rel->localrel);
+	int			col = -1;
+
+	while ((col = bms_next_member(pkey, col)) >= 0)
+	{
+		int			remoteattnum = rel->attrmap->attnums[col + minattr - 1];
+
+		if (remoteattnum < 0 ||
+			remoteattnum >= oldtup->ncols ||
+			remoteattnum >= newtup->ncols)
+			continue;
+
+		if (oldtup->colstatus[remoteattnum] != newtup->colstatus[remoteattnum])
+			return true;
+
+		if (newtup->colstatus[remoteattnum] == LOGICALREP_COLUMN_TEXT ||
+			newtup->colstatus[remoteattnum] == LOGICALREP_COLUMN_BINARY)
+		{
+			StringInfo	oldval = &oldtup->colvalues[remoteattnum];
+			StringInfo	newval = &newtup->colvalues[remoteattnum];
+
+			if (oldval->len != newval->len ||
+				memcmp(oldval->data, newval->data, newval->len) != 0)
+				return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * YB: must this UPDATE read the local row, or can it write blind?
+ *
+ * A key change must.  It is applied as delete plus insert, which written blind
+ * would insert the new row even when the old one is missing here, where PG
+ * skips the change; it also stores the whole slot, NULLs for unsupplied columns
+ * included.
+ *
+ * Otherwise only an unsupplied column can force a read.  YBCExecuteUpdate
+ * stores only updatedCols, so such a column keeps its stored value unread, but
+ * it is NULL in the slot and ExecConstraints rejects that for a NOT NULL column
+ * (its yb_skip_unmodified narrowing needs a ModifyTableState, which apply does
+ * not have).  A partitioned target is taken conservatively, since NOT NULL is
+ * judged here from the root while a partition may be stricter; whatever else a
+ * leaf needs is retested against the leaf by YbApplyCanSkipLocalFetch.
+ */
+static bool
+YbReplUpdateNeedsLocalRow(LogicalRepRelMapEntry *rel, bool has_oldtup,
+						  LogicalRepTupleData *oldtup,
+						  LogicalRepTupleData *newtup,
+						  bool any_unsupplied, bool unsupplied_notnull)
+{
+	if (!IsYBRelation(rel->localrel))
+		return false;
+
+	if (has_oldtup && YbReplUpdateChangesKey(rel, oldtup, newtup))
+		return true;
+
+	/* The slot carries every column, so any write of it is complete. */
+	if (!any_unsupplied)
+		return false;
+
+	return unsupplied_notnull ||
+		rel->localrel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ||
+		rel->localrel->rd_rel->relispartition;
+}
+
+/*
+ * YB: can the apply of an UPDATE/DELETE skip reading the local row and just
+ * write, addressing it by the key-derived ybctid?
+ *
+ * Nothing may need the row's current values: no secondary indexes (old entries
+ * are keyed by old values), no triggers needing the old tuple for this
+ * operation, no check constraints or stored generated columns (unsent columns).
+ * Whether the change itself needs the row is YbReplUpdateNeedsLocalRow's call;
+ * DELETE passes false, having no new row to write.
+ *
+ * The write then asks DocDB how many rows it affected, which costs a
+ * synchronous write instead of a batched one but still no read; a count of 0
+ * is reported as update_missing / delete_missing, as upstream does.
+ */
+static bool
+YbApplyCanSkipLocalFetch(Relation localrel, bool needs_local_row,
+						 CmdType operation)
+{
+	return !needs_local_row &&
+		!YBRelHasSecondaryIndices(localrel) &&
+		!YBRelHasOldRowTriggers(localrel, operation) &&
+		(localrel->rd_att->constr == NULL ||
+		 (localrel->rd_att->constr->num_check == 0 &&
+		  !localrel->rd_att->constr->has_generated_stored));
+}
+
+/*
+ * YB: report an UPDATE whose write found no row, as the not-found branch of
+ * the caller does.  On YB no deleted row remains to tell update_deleted apart.
+ */
+static void
+yb_report_update_missing(EState *estate, ResultRelInfo *relinfo,
+						 TupleTableSlot *searchslot, TupleTableSlot *newslot)
+{
+	ConflictTupleInfo conflicttuple = {0};
+
+	ReportApplyConflict(estate, relinfo, LOG, CT_UPDATE_MISSING, searchslot,
+						newslot, list_make1(&conflicttuple));
 }
