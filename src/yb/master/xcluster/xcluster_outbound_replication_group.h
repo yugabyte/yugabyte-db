@@ -272,7 +272,8 @@ class XClusterOutboundReplicationGroup
       const NamespaceId& namespace_id, const TableId& table_id, const LeaderEpoch& epoch,
       StdStatusCallback completion_cb) EXCLUDES(mutex_);
 
-  Status MarkNewTablesAsCheckpointed(
+  // Returns the table's stream id if this call marked the table as checkpointed.
+  Result<std::optional<std::string>> MarkNewTablesAsCheckpointed(
       const NamespaceId& namespace_id, const TableId& table_id, const LeaderEpoch& epoch);
 
   Status CheckpointTableStreamSync(
