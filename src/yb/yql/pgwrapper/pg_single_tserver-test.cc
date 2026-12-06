@@ -20,20 +20,31 @@
 
 #include "yb/docdb/consensus_frontier.h"
 
+#include "yb/gutil/strings/escaping.h"
 #include "yb/gutil/strings/split.h"
 
 #include "yb/rocksdb/db.h"
 
+#include "yb/rpc/local_call.h"
+#include "yb/rpc/messenger.h"
+#include "yb/rpc/rpc_context.h"
+#include "yb/rpc/rpc_controller.h"
+
 #include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/transaction_participant.h"
 
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/tablet_service.h"
+#include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/errno.h"
 #include "yb/util/hdr_histogram.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/metrics_writer.h"
@@ -41,13 +52,16 @@
 #include "yb/util/random_util.h"
 #include "yb/util/range.h"
 #include "yb/util/status_format.h"
+#include "yb/util/stol_utils.h"
 #include "yb/util/stopwatch.h"
 #include "yb/util/string_case.h"
 #include "yb/util/string_util.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/to_stream.h"
 
 #include "yb/yql/pggate/pggate_flags.h"
+#include "yb/yql/pggate/util/pg_wire.h"
 
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 #include "yb/yql/pgwrapper/pg_test_utils.h"
@@ -91,6 +105,15 @@ METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Write);
 METRIC_DECLARE_entity(table);
 
 DEFINE_RUNTIME_int32(TEST_scan_reads, 3, "Number of reads in scan tests");
+DEFINE_test_flag(int32, direct_read_threads, 4, "Threads in DirectReadBenchmark.");
+DEFINE_test_flag(string, direct_read_cpus, "",
+    "CPUs for DirectReadBenchmark threads, e.g. 0-3 or 0,4,8,12. Thread i is pinned to the i-th "
+    "CPU of the list, modulo its size. Empty means no pinning. Linux only.");
+DEFINE_test_flag(int32, direct_read_seconds, 10, "Duration of DirectReadBenchmark.");
+DEFINE_test_flag(int32, direct_read_retention_pause_us, 0,
+    "If not zero, a DirectReadBenchmark thread calls GetRetentionDirective on the tablet in a "
+    "loop, pausing this long between calls, or not at all if negative.");
+DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(skip_prefix_locks);
 DECLARE_bool(docdb_ht_filter_conflict_with_committed);
 
@@ -386,6 +409,202 @@ TEST_F_EX(PgSingleTServerTest, SmallRead, PgMiniBigPrefetchTest) {
   constexpr int kReads = 1;
 
   Run(kRows, kBlockSize, kReads);
+}
+
+namespace {
+
+Result<std::vector<int>> ParseCpuList(const std::string& str) {
+  std::vector<int> result;
+  for (const auto& part : StringSplit(str, ',')) {
+    if (part.empty()) {
+      continue;
+    }
+    auto dash = part.find('-');
+    auto first = VERIFY_RESULT(CheckedStoi(part.substr(0, dash)));
+    auto last = dash == std::string::npos
+        ? first : VERIFY_RESULT(CheckedStoi(part.substr(dash + 1)));
+    for (auto cpu = first; cpu <= last; ++cpu) {
+      result.push_back(cpu);
+    }
+  }
+  return result;
+}
+
+Status PinCurrentThread(int cpu) {
+#ifdef __linux__
+  SCHECK_BOUNDS(cpu, 0, CPU_SETSIZE - 1, InvalidArgument, "CPU out of range");
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+    return STATUS_FROM_ERRNO(Format("Pin to CPU $0", cpu), errno);
+  }
+#endif
+  return Status::OK();
+}
+
+// Serves the read the way a local RPC call would, but on the calling thread.
+Status DirectRead(
+    tserver::TabletServiceImpl& service, rpc::Messenger& messenger,
+    const tserver::ReadRequestMsg& req) {
+  static const rpc::RemoteMethod kReadMethod("yb.tserver.TabletServerService", "Read");
+  ThreadSafeArena arena;
+  auto& resp = *arena.NewArenaObject<tserver::ReadResponseMsg>();
+  rpc::RpcController controller;
+  controller.set_timeout(10s);
+  std::atomic<bool> done{false};
+  auto call = std::make_shared<rpc::LocalOutboundCall>(
+      kReadMethod, /* outbound_call_metrics= */ nullptr, rpc::AnyMessagePtr(&resp), &controller,
+      messenger.rpc_metrics(), [&done] { done.store(true, std::memory_order_release); },
+      /* callback_thread_pool= */ nullptr);
+  RETURN_NOT_OK(call->SetRequestParam(
+      rpc::AnyMessageConstPtr(&req), /* sidecars= */ nullptr, /* mem_tracker= */ nullptr));
+  call->SetQueued();
+  [[maybe_unused]] auto sent = call->SetSent();
+  rpc::RpcContext context(call->CreateLocalInboundCall(
+      /* call_state_listener_factory= */ nullptr, /* buffers_holder= */ nullptr));
+  service.Read(&req, &resp, std::move(context));
+  while (!done.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  if (resp.has_error()) {
+    return STATUS_FORMAT(RuntimeError, "Read failed: $0", resp.error().ShortDebugString());
+  }
+  // An RPC-level failure responds without filling the response.
+  SCHECK_EQ(resp.pgsql_batch().size(), 1U, RuntimeError, "Read failed at RPC level");
+  return Status::OK();
+}
+
+void SetReadKey(tserver::ReadRequestMsg& req, Slice key) {
+  auto& batch = req.mutable_pgsql_batch()->front();
+  batch.mutable_ybctid_column_value()->mutable_value()->ref_binary_value(key);
+  batch.mutable_batch_arguments()->front().mutable_ybctid()->mutable_value()
+      ->ref_binary_value(key);
+}
+
+} // namespace
+
+// Point reads that call TabletServiceImpl::Read directly from the benchmark threads, without
+// Postgres, the RPC layer or thread pools, so that per-read shared state in the tserver dominates.
+TEST_F(PgSingleTServerTest, DirectReadBenchmark) {
+  constexpr int kRows = RegularBuildVsDebugVsSanitizers(100000, 10000, 1000);
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE kv (k INT, v INT, PRIMARY KEY (k HASH)) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO kv SELECT i, i FROM generate_series(1, $0) i", kRows));
+  ASSERT_OK(cluster_->FlushTablets());
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("kv"));
+
+  tserver::ReadRequestPB captured;
+  {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = true;
+    SyncPointScope sync_point;
+    sync_point->SetCallBack("TabletServiceImpl::Read", [&captured, &table_id](void* arg) {
+      auto& req = *static_cast<tserver::ReadRequestMsg*>(arg);
+      if (!req.pgsql_batch().empty() && req.pgsql_batch().front().table_id() == table_id) {
+        req.ToGoogleProtobuf(&captured);
+      }
+    });
+    sync_point->EnableProcessing();
+    ASSERT_OK(conn.Fetch("SELECT v FROM kv WHERE k = 1"));
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_enable_sync_points) = false;
+  ASSERT_EQ(captured.pgsql_batch_size(), 1) << captured.ShortDebugString();
+  // The benchmark threads replace the key in the ybctid batch argument.
+  ASSERT_EQ(captured.pgsql_batch(0).batch_arguments_size(), 1) << captured.ShortDebugString();
+  ASSERT_TRUE(captured.pgsql_batch(0).has_ybctid_column_value()) << captured.ShortDebugString();
+  LOG(INFO) << "Captured read: " << captured.ShortDebugString();
+
+  auto* server = cluster_->mini_tablet_server(0)->server();
+  auto service = server->TEST_GetTabletServerService();
+  ASSERT_NE(service, nullptr);
+  auto& messenger = *server->messenger();
+
+  std::vector<std::string> keys;
+  for (const auto& hex : ASSERT_RESULT(conn.FetchRows<std::string>(
+           "SELECT encode(ybctid, 'hex') FROM kv"))) {
+    keys.push_back(a2b_hex(hex));
+  }
+  ASSERT_EQ(keys.size(), kRows);
+
+  // A replayed read keeps the captured hash code, so check over RPC that other keys still find
+  // their rows. The row count leads the rows sidecar.
+  auto proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(0);
+  for (const auto& key : {keys.front(), keys.back()}) {
+    ThreadSafeArena arena;
+    tserver::ReadRequestMsg req(&arena, captured);
+    SetReadKey(req, key);
+    tserver::ReadRequestPB req_pb;
+    req.ToGoogleProtobuf(&req_pb);
+    tserver::ReadResponsePB resp;
+    rpc::RpcController controller;
+    controller.set_timeout(10s);
+    ASSERT_OK(proxy.Read(req_pb, &resp, &controller));
+    ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_EQ(resp.pgsql_batch_size(), 1) << resp.ShortDebugString();
+    auto rows_data = ASSERT_RESULT(
+        controller.ExtractSidecar(resp.pgsql_batch(0).rows_data_sidecar()));
+    auto cursor = rows_data.AsSlice();
+    ASSERT_EQ(ASSERT_RESULT(pggate::PgWire::CheckedReadNumber<int64_t>(&cursor)), 1);
+  }
+
+  auto cpus = ASSERT_RESULT(ParseCpuList(FLAGS_TEST_direct_read_cpus));
+  std::atomic<size_t> total_reads{0};
+  std::atomic<size_t> failed_reads{0};
+  TestThreadHolder thread_holder;
+  auto& stop = thread_holder.stop_flag();
+  for (int i = 0; i != FLAGS_TEST_direct_read_threads; ++i) {
+    thread_holder.AddThreadFunctor(
+        [i, &cpus, &captured, &keys, &stop, &total_reads, &failed_reads, &service, &messenger] {
+      if (!cpus.empty()) {
+        ASSERT_OK(PinCurrentThread(cpus[i % cpus.size()]));
+      }
+      ThreadSafeArena arena;
+      tserver::ReadRequestMsg req(&arena, captured);
+      std::minstd_rand rng(i + 1);
+      size_t reads = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        SetReadKey(req, keys[rng() % keys.size()]);
+        auto status = DirectRead(*service, messenger, req);
+        if (!status.ok()) {
+          if (failed_reads.fetch_add(1) == 0) {
+            LOG(WARNING) << "Read failed: " << status;
+          }
+        }
+        ++reads;
+      }
+      total_reads += reads;
+    });
+  }
+  std::atomic<size_t> retention_calls{0};
+  if (FLAGS_TEST_direct_read_retention_pause_us != 0) {
+    tablet::TabletPtr tablet;
+    for (const auto& peer : ListTabletPeers(cluster_.get(), ListPeersFilter::kAll)) {
+      if (peer->tablet_metadata()->table_id() == table_id) {
+        tablet = ASSERT_RESULT(peer->shared_tablet());
+      }
+    }
+    ASSERT_NE(tablet, nullptr);
+    thread_holder.AddThreadFunctor([tablet, &stop, &retention_calls] {
+      auto pause = std::chrono::microseconds(FLAGS_TEST_direct_read_retention_pause_us);
+      while (!stop.load(std::memory_order_acquire)) {
+        tablet->RetentionPolicy()->GetRetentionDirective();
+        ++retention_calls;
+        if (pause.count() > 0) {
+          std::this_thread::sleep_for(pause);
+        }
+      }
+    });
+  }
+  auto duration = MonoDelta::FromSeconds(FLAGS_TEST_direct_read_seconds);
+  thread_holder.WaitAndStop(duration.ToSteadyDuration());
+  LOG(INFO) << "Direct reads: threads=" << FLAGS_TEST_direct_read_threads
+            << " cpus=" << FLAGS_TEST_direct_read_cpus
+            << " reads/s=" << total_reads.load() / duration.ToSeconds()
+            << " retention_calls/s=" << retention_calls.load() / duration.ToSeconds()
+            << " failed=" << failed_reads.load();
+  ASSERT_EQ(failed_reads.load(), 0);
 }
 
 namespace {
