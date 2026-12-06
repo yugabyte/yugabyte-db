@@ -38,6 +38,7 @@ import io.swagger.annotations.Authorization;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.EnumUtils;
 import play.mvc.Http;
 import play.mvc.Result;
 
@@ -270,6 +272,17 @@ public class ReleasesController extends AuthenticatedController {
     Release release = Release.getOrBadRequest(releaseUUID);
     UpdateRelease reqRelease =
         formFactory.getFormDataOrBadRequest(request.body().asJson(), UpdateRelease.class);
+    Release.ReleaseState newState = null;
+    if (reqRelease.state != null) {
+      newState = EnumUtils.getEnumIgnoreCase(Release.ReleaseState.class, reqRelease.state);
+      if (newState == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "invalid state '%s', must be one of %s",
+                reqRelease.state, Arrays.toString(Release.ReleaseState.values())));
+      }
+    }
 
     // Update the release in a transaction
     try (Transaction transaction = DB.beginTransaction()) {
@@ -296,18 +309,9 @@ public class ReleasesController extends AuthenticatedController {
         log.debug("updating release notes to {}", reqRelease.release_notes);
         release.saveReleaseNotes(reqRelease.release_notes);
       }
-      if (reqRelease.state != null) {
-        Release.ReleaseState newState;
-        try {
-          newState = Release.ReleaseState.valueOf(reqRelease.state);
-        } catch (IllegalArgumentException e) {
-          throw new PlatformServiceException(
-              BAD_REQUEST, "Invalid release state: " + reqRelease.state);
-        }
-        if (!release.getState().equals(newState)) {
-          log.info("updating release state to {}", reqRelease.state);
-          release.updateState(newState);
-        }
+      if (newState != null && !release.getState().equals(newState)) {
+        log.info("updating release state to {}", newState);
+        release.updateState(newState);
       }
 
       // Now, check if any artifacts have changed, and update them as needed
