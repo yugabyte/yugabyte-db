@@ -48,6 +48,7 @@ public class TestGetChangesCheckpointTooOld extends CDCBaseClass {
     flagMap.put("enable_log_retention_by_op_idx", "false");
     flagMap.put("TEST_disable_wal_retention_time", "true");
     flagMap.put("retryable_request_timeout_secs", "10");
+    flagMap.put("cdcsdk_wal_reads_deadline_buffer_secs", "0");
     return flagMap;
   }
 
@@ -66,9 +67,8 @@ public class TestGetChangesCheckpointTooOld extends CDCBaseClass {
     }
   }
 
-  // GetChanges from a checkpoint whose WAL has been GC'd must surface CHECKPOINT_TOO_OLD right
-  // away. Before the fix the client treated it as tablet-not-found and retried until the operation
-  // timeout, then threw NonRecoverableException.
+  // GetChanges from a checkpoint whose WAL has been GC'd must throw CHECKPOINT_TOO_OLD on the first
+  // response, not retry it as tablet-not-found until the operation timeout.
   @Test
   public void testGetChangesReturnsCheckpointTooOld() throws Exception {
     CDCSubscriber subscriber = new CDCSubscriber(getMasterAddresses());
