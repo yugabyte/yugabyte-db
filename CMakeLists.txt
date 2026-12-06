@@ -303,10 +303,12 @@ else()
 endif()
 
 # DocumentDB extension is not available in aarch64 and arm64(#26954) builds.
-if(NOT APPLE AND NOT "${CMAKE_SYSTEM_PROCESSOR}" MATCHES "^(aarch64|arm64)$" )
-  set(YB_ENABLE_YSQL_DOCUMENTDB_EXT TRUE)
-  ADD_CXX_FLAGS("-DYB_ENABLE_YSQL_DOCUMENTDB_EXT")
-endif()
+# TODO(#37181): documentdb is not built on PG19 (see external_extension_subdirs in
+# build_postgres.py), so it is unavailable on every platform. Restore this with the port.
+# if(NOT APPLE AND NOT "${CMAKE_SYSTEM_PROCESSOR}" MATCHES "^(aarch64|arm64)$" )
+#   set(YB_ENABLE_YSQL_DOCUMENTDB_EXT TRUE)
+#   ADD_CXX_FLAGS("-DYB_ENABLE_YSQL_DOCUMENTDB_EXT")
+# endif()
 
 # pg_duckdb links a prebuilt DuckDB bundle from yugabyte-db-thirdparty that is currently built
 # uninstrumented-only. Linking an uninstrumented DuckDB core into a sanitizer-instrumented backend 
