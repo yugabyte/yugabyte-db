@@ -1219,8 +1219,14 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
     VLOG_WITH_FUNC(1) << "Marking table " << table_->ToString() << " as RUNNING";
     Status s = master_->catalog_manager()->PromoteTableToRunningState(table_, epoch());
     if (!s.ok()) {
-      auto started_hiding_or_deleting = table_->LockForRead()->started_hiding_or_deleting();
-      (started_hiding_or_deleting ? LOG(WARNING) : LOG(DFATAL))
+      // The sys catalog write fails when the task's epoch is stale (shutdown, leader change, PITR
+      // restore). The catalog reload resends AddTableToTablet for a PREPARING table.
+      // Release the table lock before IsEpochValid, which takes catalog manager and raft locks.
+      bool expected_failure = table_->LockForRead()->started_hiding_or_deleting();
+      if (!expected_failure) {
+        expected_failure = !master_->catalog_manager()->IsEpochValid(epoch()).ok();
+      }
+      (expected_failure ? LOG(WARNING) : LOG(DFATAL))
           << "Error updating table " << table_->ToString() << ": " << s;
       TransitionToFailedState(MonitoredTaskState::kRunning, s);
       return;

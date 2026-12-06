@@ -1179,7 +1179,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // initialized before calling this method.
   Status CheckIsLeaderAndReady() const override;
 
-  Status IsEpochValid(const LeaderEpoch& epoch) const;
+  Status IsEpochValid(const LeaderEpoch& epoch) const override;
 
   auto GetValidateEpochFunc() const {
     return std::bind(&CatalogManager::IsEpochValid, this, std::placeholders::_1);
