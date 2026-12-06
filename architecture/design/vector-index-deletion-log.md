@@ -7,14 +7,14 @@ Status: in development, #37982. The feature lands in parts; each section below n
 | M0 | `VectorLSMDeletionMap`, the in-memory map | Done |
 | M | The deletions in the indexes of the in-memory chunks, `VectorLSM::DeletionsLookup` | Done |
 | A1 | The deletion blocks of the YbHnsw file | Done |
-| S | A chunk save writes its deletions, a compaction keeps the deletions of its inputs | Planned |
-| B2 | A compaction drops the deleted vectors, and the deletions it no longer needs | Planned |
-| D | The write time of a vector in its payload | Planned |
+| S | A chunk save writes its deletions, a compaction keeps the deletions of its inputs | Done |
+| B2 | A compaction drops the deleted vectors, and the deletions it no longer needs | Done |
+| D | The write time of a vector in its payload | Done |
 | E | Restore marks for snapshots and restores to a time | Planned |
 | C | DocDB produces the deletions, after the fix of #36288 | Planned |
 | F | Search decides candidates by their write and deletion times | Planned |
 
-Until S, a chunk save drops its deletions. Until B2, a compaction keeps every vector. Nothing produces deletions until C, so neither has a runtime effect.
+Until C, nothing produces deletions and no index has a deletions cutoff, so the parts before it have no runtime effect.
 
 ## Motivation
 
@@ -56,7 +56,7 @@ The `deletions` MemTracker under the tracker of the index tracks the maps.
 
 ### On disk
 
-Part A1 for the format, done; S for the save, planned.
+Parts A1 for the format and S for the save, done.
 
 A chunk save writes the deletions of the chunk into its YbHnsw file, after the blocks of the graph. A chunk which received only deletions gets a YbHnsw file without vectors. Footer flag `0x08` marks a file with deletions. Vector ids are random UUIDs (`VectorId::GenerateRandom`), so their first bits address the blocks, and no index of the blocks is kept:
 
@@ -65,21 +65,23 @@ A chunk save writes the deletions of the chunk into its YbHnsw file, after the b
 - A lookup reads the filter block of the vector id, and only when the filter may match, its data block.
 - The blocks are read through the YbHnsw block cache, which bounds and tracks their memory. Vector ids that are not random only make blocks larger, or leave some empty.
 
+A search creates a lookup per chunk (`VectorDeletionsReaderIf::CreateDeletionsLookup`), which takes a block on its first use and releases the blocks when the search ends, so they stay evictable between searches.
+
 ### Manifest
 
-Part B2, planned.
+Part B2, done.
 
-`VectorLSMChunkPB` records three hybrid times used by compaction: `min_vector_hybrid_time`, the smallest time a vector of the chunk was written at; `deletions_applied_hybrid_time`, the cutoff at or below which the compaction that wrote the chunk removed deleted vectors from it; and `history_cutoff`, see below. 0 means unknown.
+`VectorLSMChunkPB` records two hybrid times used by compaction: `min_vector_hybrid_time`, the smallest time a vector of the chunk was written at, from the write times DocDB inserts the vectors with (`VectorLSMInsertContext::min_vector_hybrid_time`); and `deletions_applied_hybrid_time`, the time at or below which no deleted vector is left in the chunk: the higher of the cutoff of the compaction that wrote it and the lowest such time of its inputs with vectors. 0 means unknown, which counts as a chunk that could hold any vector; a chunk without vectors, also a compaction output that keeps only deletions, has the invalid hybrid time, above any deletion.
 
 ## Compaction
 
-Part S keeps every deletion of the input chunks in the output; part B2 adds the rest, planned.
+Parts S and B2, done.
 
-The deletions a compaction keeps come out of its inputs sorted by vector id, unlike the inserted ones. The output index takes them in that form, without the hash map of the inserted deletions.
+A compaction collects the deletions of its inputs that it keeps, see below, into one list sorted by vector id. Its first output index takes them in that form (`SetSortedDeletions`), without the hash map of the inserted deletions, before the merge, so its `deletions` MemTracker tracks them meanwhile. That chunk gets a file without vectors when it has none.
 
 ### The cutoff
 
-A compaction removes the vectors deleted at or below its cutoff, `IndexContext::DeletionsCutoff`: the history cutoff of the tablet, kept at or below `Tablet::SafeTimeBelowRunningTransactions`, the safe time below the start of every transaction not applied yet. So every deletion at or below the cutoff, and every vector write at or below it, is already in the index. It is `kMin`, which removes nothing:
+A compaction removes the vectors deleted at or below its cutoff, `VectorLSMOptions::deletions_cutoff`. Part C provides it from `IndexContext::DeletionsCutoff`: the history cutoff of the tablet, kept at or below `Tablet::SafeTimeBelowRunningTransactions`, the safe time below the start of every transaction not applied yet. So every deletion at or below the cutoff, and every vector write at or below it, is already in the index. It is `kMin`, which removes nothing:
 
 - until the transactions of the tablet are loaded;
 - while the index is being backfilled, since a backfill inserts the vectors of the rows it read later than their deletions.
@@ -101,11 +103,11 @@ Otherwise the deletion is dropped with its vector, or after it.
 
 ### Reads below the cutoff
 
-A search at a time below the cutoff of a past compaction would miss the vectors the compaction removed, while their rows are visible at that time. The retention policy refuses to register such reads, but it keeps the cutoff only in memory, and the regular DB frontier does not have the cutoffs of vector index compactions. So every chunk records `history_cutoff`, the highest cutoff of the compactions behind it, which a later compaction with a lower cutoff does not lower. When a vector index opens its storage, it seeds the retention policy of the tablet with it (`TabletVectorIndexes::SeedHistoryCutoff`), after releasing `vector_indexes_mutex_`, since the retention policy takes that mutex under its own.
+A search at a time below the cutoff of a past compaction would miss the vectors the compaction removed, while their rows are visible at that time. The retention policy refuses to register such reads, but it keeps the cutoff only in memory, and the regular DB frontier does not have the cutoffs of vector index compactions. So, as a regular DB compaction does, a vector index compaction merges its cutoff into the largest frontier of its output chunks (`VectorLSMOptions::compaction_frontier`), and the flushed frontier of the index keeps the highest. `Tablet::Open` seeds the retention policy once, with the highest cutoff of the regular DB and the vector indexes it opened. An index instantiated later is still to be backfilled, so it has no past compaction to seed: a new index, or one `TabletVectorIndexes::CreateSkippedIndexes` instantiates, the index a PITR restore resurrects before the schema with its column (#33276), whose cutoff stayed `kMin` while it was backfilled.
 
 ## Search
 
-Part D for the write time and F for the search, planned.
+Part D for the write time, done; F for the search, planned.
 
 The payload of every vector of such an index stores, next to the ybctid, its write time W: the hybrid time at or after which its row is visible. It is the commit time or the batch hybrid time of the write, and the backfill time for a backfilled vector.
 
@@ -126,7 +128,7 @@ Part E, planned.
 The vector index storage of a transactional snapshot, and the storage a restore to a time uses, are from a later point than the regular DB, which is cut at the snapshot or restore time. `VectorLSMRestoreToTime` brings the storage to that time, at snapshot creation and at restore, without touching the chunk files, which can be hard links: it sets `restore_hybrid_time` of every chunk with a file, in a new manifest file, as the regular DB has a hybrid time filter for its files.
 
 - Lookups ignore the deletions of the chunk above that time: the rows of the vectors they deleted are back. A compaction drops them from its output.
-- The vectors of the chunk written after it are dead, since their rows are rolled back. Search skips them and compaction removes them. This assumes that the write time of a vector is not above the hybrid time of its row.
+- The vectors of the chunk written after it are dead, since their rows are rolled back. Search skips them and compaction removes them. This assumes that the write time of a vector is not above the hybrid time of its row, which backfilled vectors break, see Known gaps.
 
 `TabletSnapshots::AllowedHistoryCutoff` keeps the history cutoff at or below the times of the scheduled snapshots, as it does for the regular DB, so no compaction removed a vector deleted after such a time.
 

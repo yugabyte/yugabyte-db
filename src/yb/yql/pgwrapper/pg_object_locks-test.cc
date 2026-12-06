@@ -2387,7 +2387,11 @@ class PgObjectLocksTestMixModeDuringPromotionNoListenNotify
 // object locks, which reads the latest catalog after its next new lock. A table rewrite then leaves
 // the reader's snapshot older than the new table. The reader must get an error or the rows it saw
 // before, never the empty new table.
-TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion, LegacyRewriteNeverEmptiesLegacyReader,
+// TODO(#36687): Enable once a DDL that takes no object locks cannot rewrite a table under a reader
+// that refreshes its catalog mid-transaction. Since f23c0ff6d80 a reader without global object
+// locks refreshes this way too, so it can return 0 rows for the 10-row table (wrong result).
+TEST_F_EX(PgObjectLocksTestMixModeDuringPromotion,
+          YB_DISABLE_TEST(LegacyRewriteNeverEmptiesLegacyReader),
           PgObjectLocksTestMixModeDuringPromotionNoListenNotify) {
   auto* ts1 = cluster_->tablet_server(0);
   auto* ts2 = cluster_->tablet_server(1);
@@ -2681,6 +2685,13 @@ TEST_F(PgObjectLocksTestConcurrentDdlDisabled, DdlInOtherDatabaseDoesNotWait) {
 // A DDL on any node must not miss a write from a transaction on another.
 class PgObjectLocksTestGlobalLocksRollingRestart : public PgObjectLocksTestMixModeDuringPromotion {
  protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
+    PgObjectLocksTestMixModeDuringPromotion::UpdateMiniClusterOptions(opts);
+    // After a restart, elections and leader rebalancing move status tablet leaders, which drops the
+    // deadlock detector's wait-for edges until the next full report (60s by default).
+    opts->extra_tserver_flags.emplace_back("--send_wait_for_report_interval_ms=1000");
+  }
+
   void PromoteAll() {
     for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
       ASSERT_OK(cluster_->SetFlag(

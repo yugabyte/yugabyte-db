@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -47,6 +48,20 @@ struct VectorLSMDeletion {
 
 using VectorLSMDeletionList = std::vector<VectorLSMDeletion>;
 
+// Finds the deletions of one chunk for one search. It can hold the blocks it read until destroyed,
+// so it is used by one thread and does not outlive the search.
+class VectorDeletionsLookupIf {
+ public:
+  virtual ~VectorDeletionsLookupIf() = default;
+
+  // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted.
+  virtual Result<HybridTime> Find(const VectorId& vector_id) = 0;
+};
+
+using VectorDeletionsLookupPtr = std::unique_ptr<VectorDeletionsLookupIf>;
+
+using VectorLSMDeletionCallback = std::function<Status(const VectorLSMDeletion&)>;
+
 // The deletions kept with a vector index chunk, see VectorIndexWriterIf::InsertDeletions.
 class VectorDeletionsReaderIf {
  public:
@@ -56,13 +71,38 @@ class VectorDeletionsReaderIf {
     return 0;
   }
 
-  // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted.
-  virtual Result<HybridTime> FindDeletion(const VectorId& vector_id) const {
-    return HybridTime::kInvalid;
+  // Returns a lookup of the deletions, which must not outlive this reader. Null when there are no
+  // deletions.
+  virtual VectorDeletionsLookupPtr CreateDeletionsLookup() const {
+    return nullptr;
+  }
+
+  // Calls f for every deletion, in vector id order, stopping at the first error it returns.
+  // Not supported while the index takes deletions.
+  virtual Status ForEachDeletion(const VectorLSMDeletionCallback& f) const {
+    return Status::OK();
   }
 };
 
 using VectorDeletionsReaderPtr = std::shared_ptr<const VectorDeletionsReaderIf>;
+
+// Finds the deletions in a list sorted by vector id.
+class VectorLSMSortedDeletionsLookup : public VectorDeletionsLookupIf {
+ public:
+  explicit VectorLSMSortedDeletionsLookup(std::span<const VectorLSMDeletion> deletions)
+      : deletions_(deletions) {}
+
+  Result<HybridTime> Find(const VectorId& vector_id) override;
+
+ private:
+  const std::span<const VectorLSMDeletion> deletions_;
+};
+
+// Appends the deletions of reader to deletions.
+Status AppendDeletions(const VectorDeletionsReaderIf& reader, VectorLSMDeletionList& deletions);
+
+// Sorts deletions by vector id.
+void SortDeletions(VectorLSMDeletionList& deletions);
 
 // Vector deletions kept in memory. The vector id picks one of kNumShards shards, each a flat hash
 // map behind its own lock, so concurrent lookups and inserts rarely contend.
@@ -86,6 +126,9 @@ class VectorLSMDeletionMap {
 
   // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted.
   HybridTime Find(const VectorId& vector_id) const;
+
+  // Returns a lookup of the map, which must not outlive it.
+  VectorDeletionsLookupPtr CreateLookup() const;
 
   // Returns the deletions sorted by vector id. Must not run concurrently with Insert.
   VectorLSMDeletionList SortedList() const;
@@ -134,23 +177,28 @@ class VectorLSMDeletionMap {
   MonotonicThreadSafeScopedTrackedConsumption consumption_;
 };
 
-// Finds the deletions of vectors in a set of chunks.
+// Finds the deletions of vectors in a set of chunks, for one search, see VectorDeletionsLookupIf.
 class VectorLSMDeletionsLookup {
  public:
   void Reserve(size_t num_chunks) {
     chunks_.reserve(num_chunks);
   }
 
-  void Add(VectorDeletionsReaderPtr chunk) {
-    chunks_.push_back(std::move(chunk));
-  }
+  // Adds the deletions of chunk, when it has any.
+  void Add(VectorDeletionsReaderPtr chunk);
 
   // Returns the hybrid time vector_id was deleted at, invalid when it was not deleted. A vector is
   // deleted only once, so at most one chunk has its deletion.
-  Result<HybridTime> Find(const VectorId& vector_id) const;
+  Result<HybridTime> Find(const VectorId& vector_id);
 
  private:
-  std::vector<VectorDeletionsReaderPtr> chunks_;
+  struct Chunk {
+    VectorDeletionsReaderPtr reader;
+    // Declared after reader, so destroyed before it.
+    VectorDeletionsLookupPtr lookup;
+  };
+
+  std::vector<Chunk> chunks_;
 };
 
 }  // namespace yb::vector_index

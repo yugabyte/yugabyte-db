@@ -17,7 +17,7 @@
 \i :filename
 \set _echo_parameterized_query :ECHO
 \set ECHO none
-\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF)'
+\set explain 'EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)'
 \set off '/*+Set(yb_max_merge_scan_streams 0)*/'
 \set on '/*+Set(yb_max_merge_scan_streams 64)*/'
 \set P1 ':explain'
@@ -57,17 +57,17 @@ ANALYZE tv_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, ((t)::character varying)
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, v, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.t = '1'::text))
                Storage Table Read Requests: 2
@@ -78,16 +78,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, ((t)::character varying)
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=50 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=50.00 loops=1)
                Output: i2, i4, n, v, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.t = ANY ('{1,1}'::text[])))
                Storage Table Read Requests: 4
@@ -98,17 +98,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 50
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, ((t)::character varying)
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, v, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.t = '1'::text))
                Storage Table Read Requests: 2
@@ -119,17 +119,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t::varchar FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, ((t)::character varying)
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, v, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.t = ANY ('{1,1}'::text[])))
                Merge Sort Key: tv_tbl.i2, tv_tbl.i4
@@ -166,17 +166,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text = '1' AND t::varchar = '1' ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text = '1' AND t::varchar = '1' ORDER BY i2, i4, n LIMIT 5;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, ((v)::text), ((t)::character varying)
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, ((v)::text), ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, (v)::text, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.t = '1'::text))
                Storage Table Read Requests: 2
@@ -187,16 +187,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text IN ('1', '1') AND t::varchar IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text IN ('1', '1') AND t::varchar IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, ((v)::text), ((t)::character varying)
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, ((v)::text), ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=50 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=50.00 loops=1)
                Output: i2, i4, n, (v)::text, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.t = ANY ('{1,1}'::text[])))
                Storage Table Read Requests: 4
@@ -207,17 +207,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 50
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text = '1' AND t::varchar = '1' ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text = '1' AND t::varchar = '1' ORDER BY i2, i4, n LIMIT 5;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, ((v)::text), ((t)::character varying)
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, ((v)::text), ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, (v)::text, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.t = '1'::text))
                Storage Table Read Requests: 2
@@ -228,17 +228,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text IN ('1', '1') AND t::varchar IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v::text, t::varchar FROM tv_tbl WHERE v::text IN ('1', '1') AND t::varchar IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, ((v)::text), ((t)::character varying)
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, ((v)::text), ((t)::character varying)
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, (v)::text, (t)::character varying
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.t = ANY ('{1,1}'::text[])))
                Merge Sort Key: tv_tbl.i2, tv_tbl.i4
@@ -285,17 +285,17 @@ ANALYZE tv_tbl;
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, t
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, t
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, v, t
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.t = '1'::text))
                Storage Table Read Requests: 2
@@ -306,16 +306,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, t
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, t
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=50 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=50.00 loops=1)
                Output: i2, i4, n, v, t
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.t = ANY ('{1,1}'::text[])))
                Storage Table Read Requests: 4
@@ -326,17 +326,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 50
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v = '1' AND t = '1' ORDER BY i2, i4, n LIMIT 5;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, t
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, t
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, v, t
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.t = '1'::text))
                Storage Table Read Requests: 2
@@ -347,17 +347,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v, t FROM tv_tbl WHERE v IN ('1', '1') AND t IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v, t
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v, t
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=6 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=6.00 loops=1)
                Output: i2, i4, n, v, t
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.t = ANY ('{1,1}'::text[])))
                Merge Sort Key: tv_tbl.i2, tv_tbl.i4
@@ -405,17 +405,17 @@ SELECT $$IN ('1'::varchar, '1'::varchar)$$ AS "R4" \gset
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1' ORDER BY i2, i4, n LIMIT 5;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1' ORDER BY i2, i4, n LIMIT 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=9 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=9.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = '1'::text)
                Storage Table Read Requests: 2
@@ -426,16 +426,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=491 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=491.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = ANY ('{1,1}'::text[]))
                Storage Table Read Requests: 31
@@ -446,17 +446,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 491
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1'::varchar ORDER BY i2, i4, n LIMIT 5;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1'::varchar ORDER BY i2, i4, n LIMIT 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=9 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=9.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = '1'::text)
                Storage Table Read Requests: 2
@@ -467,16 +467,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) ORDER BY i2, i4, n LIMIT 5;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) ORDER BY i2, i4, n LIMIT 5;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=491 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=491.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = ANY ('{1,1}'::text[]))
                Storage Table Read Requests: 31
@@ -487,17 +487,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 491
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1' ORDER BY i2, i4, n LIMIT 5;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1' ORDER BY i2, i4, n LIMIT 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=9 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=9.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = '1'::text)
                Storage Table Read Requests: 2
@@ -508,17 +508,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1', '1') ORDER BY i2, i4, n LIMIT 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=9 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=9.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = ANY ('{1,1}'::text[]))
                Merge Sort Key: tv_tbl.i2, tv_tbl.i4
@@ -533,17 +533,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (20 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1'::varchar ORDER BY i2, i4, n LIMIT 5;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v = '1'::varchar ORDER BY i2, i4, n LIMIT 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=9 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=9.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = '1'::text)
                Storage Table Read Requests: 2
@@ -554,17 +554,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 21
 (16 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) ORDER BY i2, i4, n LIMIT 5;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i2, i4, n, v FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) ORDER BY i2, i4, n LIMIT 5;
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Limit (actual rows=5.00 loops=1)
    Output: i2, i4, n, v
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i2, i4, n, v
          Sort Key: tv_tbl.i2, tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i2, tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=9 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=9.00 loops=1)
                Output: i2, i4, n, v
                Index Cond: ((tv_tbl.v)::text = ANY ('{1,1}'::text[]))
                Merge Sort Key: tv_tbl.i2, tv_tbl.i4
@@ -614,16 +614,16 @@ SPLIT AT VALUES (('0'), ('1'), ('2'), ('3'));
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -634,16 +634,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -654,16 +654,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -674,16 +674,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -694,17 +694,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
@@ -719,17 +719,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 10
 (20 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
@@ -744,17 +744,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 10
 (20 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
@@ -769,17 +769,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 10
 (20 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
@@ -827,16 +827,16 @@ CREATE INDEX NONCONCURRENTLY idx ON tv_tbl ((v::text) HASH, i2 ASC, i4 ASC);
 \i :run_query
 \set _echo_run_query :ECHO
 \set ECHO none
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -847,16 +847,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -867,16 +867,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -887,16 +887,16 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 0) IndexScan(tv_tbl idx)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Sort (actual rows=5 loops=1)
+   ->  Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Sort Method: top-N heapsort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=99 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=99.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Storage Table Read Requests: 7
@@ -907,17 +907,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 99
 (15 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1' AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
@@ -932,17 +932,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 10
 (20 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1', '1') AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
@@ -957,17 +957,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 10
 (20 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v = '1'::varchar AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                               QUERY PLAN                                               
 -------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = '1'::text) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
@@ -982,17 +982,17 @@ EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_m
                Storage Index Rows Scanned: 10
 (20 rows)
 
-EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
+EXPLAIN (ANALYZE, DIST, VERBOSE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) /*+Set(yb_max_merge_scan_streams 64)*/ SELECT i4, n, v, i2 FROM tv_tbl WHERE v IN ('1'::varchar, '1'::varchar) AND i2 IN (1, 2) ORDER BY i4, n LIMIT 5;
                                                     QUERY PLAN                                                     
 -------------------------------------------------------------------------------------------------------------------
- Limit (actual rows=5 loops=1)
+ Limit (actual rows=5.00 loops=1)
    Output: i4, n, v, i2
-   ->  Incremental Sort (actual rows=5 loops=1)
+   ->  Incremental Sort (actual rows=5.00 loops=1)
          Output: i4, n, v, i2
          Sort Key: tv_tbl.i4, tv_tbl.n
          Presorted Key: tv_tbl.i4
          Full-sort Groups: 1  Sort Method: quicksort
-         ->  Index Scan using idx on public.tv_tbl (actual rows=7 loops=1)
+         ->  Index Scan using idx on public.tv_tbl (actual rows=7.00 loops=1)
                Output: i4, n, v, i2
                Index Cond: (((tv_tbl.v)::text = ANY ('{1,1}'::text[])) AND (tv_tbl.i2 = ANY ('{1,2}'::integer[])))
                Merge Sort Key: tv_tbl.i4
