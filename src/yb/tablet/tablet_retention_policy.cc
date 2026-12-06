@@ -34,12 +34,14 @@
 
 #include "yb/server/hybrid_clock.h"
 
+#include "yb/tablet/abstract_tablet.h"
 #include "yb/tablet/tablet_fwd.h"
 #include "yb/tablet/tablet_metadata.h"
 
 #include "yb/util/enums.h"
 #include "yb/util/logging.h"
 #include "yb/util/strongly_typed_bool.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 
 using namespace std::literals;
@@ -55,6 +57,15 @@ DEFINE_UNKNOWN_bool(enable_history_cutoff_propagation, false,
 
 DEFINE_UNKNOWN_int32(history_cutoff_propagation_interval_ms, 180000,
              "History cutoff propagation interval in milliseconds.");
+
+DEFINE_NON_RUNTIME_uint32(history_retention_reader_shards, 0,
+    "Number of shards that the active read times of a tablet are split into, read when the tablet "
+    "is opened. A read registers in the shard of its CPU, so more shards mean less contention "
+    "between concurrent reads of a tablet, but more memory per tablet and slower history cutoff "
+    "computations, which lock all shards. Zero picks an eighth of the CPUs, at least 1 and at "
+    "most 64.");
+DEFINE_validator(history_retention_reader_shards, FLAG_RANGE_VALIDATOR(0, 64));
+TAG_FLAG(history_retention_reader_shards, advanced);
 
 DEFINE_test_flag(uint64, committed_history_cutoff_initial_value_usec, 0,
                  "Initial value for committed_history_cutoff_");
@@ -84,12 +95,15 @@ TabletRetentionPolicy::TabletRetentionPolicy(
       is_transactional_xcluster_target_provider_(is_transactional_xcluster_target_provider),
       metadata_(*metadata), is_sys_catalog_(metadata->IsSysCatalog()),
       log_prefix_(metadata->LogPrefix()),
-      apply_history_cutoff_floor_(!metadata->IsSysCatalog()) {
+      apply_history_cutoff_floor_(!metadata->IsSysCatalog()),
+      reader_shards_(NumCpuShards(FLAGS_history_retention_reader_shards)) {
     if (PREDICT_FALSE(FLAGS_TEST_committed_history_cutoff_initial_value_usec > 0)) {
       committed_history_cutoff_information_.primary_cutoff_ht = HybridTime::FromMicros(
           FLAGS_TEST_committed_history_cutoff_initial_value_usec);
       LOG(INFO) << "Initial value of committed_history_cutoff_ is "
                 << committed_history_cutoff_information_;
+      absl::MutexLock lock(&mutex_);
+      PublishEarliestAllowedReadHt();
     }
 }
 
@@ -97,6 +111,7 @@ HistoryCutoff TabletRetentionPolicy::UpdateCommittedHistoryCutoff(HistoryCutoff 
   absl::MutexLock lock(&mutex_);
   VLOG_WITH_PREFIX(4) << __func__ << "(" << value << ")";
   committed_history_cutoff_information_.MakeAtLeast(value);
+  PublishEarliestAllowedReadHt();
   return committed_history_cutoff_information_;
 }
 
@@ -105,22 +120,29 @@ void TabletRetentionPolicy::SeedHistoryCutoffFromFlushedFrontier(HistoryCutoff v
   VLOG_WITH_PREFIX(4) << __func__ << "(" << value << ")";
   used_history_cutoff_floor_.MakeAtLeast(value.primary_cutoff_ht);
   committed_history_cutoff_information_.MakeAtLeast(value);
+  PublishEarliestAllowedReadHt();
 }
 
 HistoryRetentionDirective TabletRetentionPolicy::GetRetentionDirective() {
   docdb::HistoryCutoff history_cutoff;
   {
     absl::MutexLock lock(&mutex_);
+    const auto provided_allowed_cutoff = ProvidedAllowedCutoff();
     if (FLAGS_enable_history_cutoff_propagation) {
-      history_cutoff = SanitizeHistoryCutoff(committed_history_cutoff_information_);
+      // The result is not above the committed cutoff, and a reader that registers during the scan
+      // passed the threshold published from that cutoff, so it is not below the result.
+      history_cutoff = SanitizeHistoryCutoff(
+          committed_history_cutoff_information_, provided_allowed_cutoff, GetActiveReaders());
       VLOG(4) << "Effective history cutoff due to propagation " << history_cutoff;
+      ApplyUsedHistoryCutoffFloor(&history_cutoff);
     } else {
-      history_cutoff = EffectiveHistoryCutoff();
+      // Held from the scan to the publish, so no reader registers below the new cutoff unseen.
+      std::lock_guard shards_lock(reader_shards_);
+      history_cutoff = EffectiveHistoryCutoff(provided_allowed_cutoff, GetActiveReadersUnlocked());
       VLOG(4) << "Effective history cutoff " << history_cutoff;
-    }
-    ApplyUsedHistoryCutoffFloor(&history_cutoff);
-    if (!FLAGS_enable_history_cutoff_propagation) {
+      ApplyUsedHistoryCutoffFloor(&history_cutoff);
       committed_history_cutoff_information_.MakeAtLeast(history_cutoff);
+      PublishEarliestAllowedReadHtUnlocked();
     }
   }
 
@@ -164,10 +186,21 @@ HybridTime TabletRetentionPolicy::ProposedHistoryCutoff() {
   return cutoff;
 }
 
-Status TabletRetentionPolicy::RegisterReaderTimestamp(HybridTime timestamp) {
+template <class CheckTooOld>
+Result<TabletRetentionPolicy::ReaderShard::Iterator> TabletRetentionPolicy::ReaderShard::Register(
+    HybridTime timestamp, const CheckTooOld& check_too_old) {
   absl::MutexLock lock(&mutex_);
-  HybridTime earliest_read_time_allowed = GetEarliestAllowedReadHt();
-  if (timestamp < earliest_read_time_allowed) {
+  if (timestamp < earliest_allowed_read_ht_) {
+    RETURN_NOT_OK(check_too_old(earliest_allowed_read_ht_));
+  }
+  return readers_.insert(timestamp);
+}
+
+Result<TabletRetentionPolicy::ReaderToken> TabletRetentionPolicy::RegisterReaderTimestamp(
+    HybridTime timestamp) {
+  const auto shard_idx = reader_shards_.CurrentShardIndex();
+  auto it = VERIFY_RESULT(reader_shards_.shard(shard_idx).Register(
+      timestamp, [this, timestamp](HybridTime earliest_read_time_allowed) -> Status {
     // When retain_delete_markers is true the tablet is an index table whose backfill is still in
     // progress.  Compaction then never drops delete markers, though it still garbage-collects
     // regular values overwritten at or below the history cutoff.  That suffices for the backfill
@@ -193,18 +226,13 @@ Status TabletRetentionPolicy::RegisterReaderTimestamp(HybridTime timestamp) {
     VLOG_WITH_PREFIX(1) << "Allowing read at " << timestamp
                         << " despite history cutoff at " << earliest_read_time_allowed
                         << " because retain_delete_markers is set (index backfill in progress)";
-  }
-  active_readers_.insert(timestamp);
-  return Status::OK();
+    return Status::OK();
+  }));
+  return ReaderToken{.shard = shard_idx, .it = it};
 }
 
-void TabletRetentionPolicy::UnregisterReaderTimestamp(HybridTime timestamp) {
-  absl::MutexLock lock(&mutex_);
-  const auto it = active_readers_.find(timestamp);
-  if (it != active_readers_.end()) {
-    // Independent readers can share a timestamp; each guard owns only one registration.
-    active_readers_.erase(it);
-  }
+void TabletRetentionPolicy::UnregisterReaderTimestamp(const ReaderToken& token) {
+  reader_shards_.shard(token.shard).Unregister(token.it);
 }
 
 bool TabletRetentionPolicy::ShouldRetainDeleteMarkersInMajorCompaction() const {
@@ -247,28 +275,36 @@ HistoryCutoff TabletRetentionPolicy::HistoryCutoffToPropagate(HybridTime last_wr
   next_history_cutoff_propagation_ =
       now + ANNOTATE_UNPROTECTED_READ(FLAGS_history_cutoff_propagation_interval_ms) * 1ms;
 
-  return EffectiveHistoryCutoff();
+  // Only a proposal: a reader that registers after the scan is checked against the committed
+  // cutoff, which changes when the proposal is applied.
+  return EffectiveHistoryCutoff(ProvidedAllowedCutoff(), GetActiveReaders());
 }
 
-docdb::HistoryCutoff TabletRetentionPolicy::EffectiveHistoryCutoff() {
+docdb::HistoryCutoff TabletRetentionPolicy::ProvidedAllowedCutoff() {
+  if (!allowed_history_cutoff_provider_) {
+    return {};
+  }
+  auto result = allowed_history_cutoff_provider_(&metadata_);
+  LOG_WITH_PREFIX_AND_FUNC(DETAIL) << ", cutoff from the provider " << result;
+  return result;
+}
+
+docdb::HistoryCutoff TabletRetentionPolicy::EffectiveHistoryCutoff(
+    const docdb::HistoryCutoff& provided_allowed_cutoff, const ActiveReaders& readers) {
   auto clock_based_cutoff = ClockBasedHistoryCutoff(clock_.get());
-  return SanitizeHistoryCutoff({ clock_based_cutoff, clock_based_cutoff });
+  return SanitizeHistoryCutoff(
+      { clock_based_cutoff, clock_based_cutoff }, provided_allowed_cutoff, readers);
 }
 
 HistoryCutoff TabletRetentionPolicy::SanitizeHistoryCutoff(
-    HistoryCutoff proposed_cutoff) {
-  docdb::HistoryCutoff provided_allowed_cutoff;
-  if (allowed_history_cutoff_provider_) {
-    provided_allowed_cutoff = allowed_history_cutoff_provider_(&metadata_);
-    LOG_WITH_PREFIX_AND_FUNC(DETAIL) << ", cutoff from the provider " << provided_allowed_cutoff;
-  }
+    HistoryCutoff proposed_cutoff, const docdb::HistoryCutoff& provided_allowed_cutoff,
+    const ActiveReaders& readers) {
   docdb::HistoryCutoff allowed_cutoff = provided_allowed_cutoff;
   allowed_cutoff = ConstructMinCutoff(allowed_cutoff, proposed_cutoff);
-  if (!active_readers_.empty()) {
+  if (readers.earliest) {
     // There are readers restricting our garbage collection of old records.
     // Cannot garbage-collect any records that are still being read.
-    allowed_cutoff = ConstructMinCutoff(
-        allowed_cutoff, { *active_readers_.begin(), *active_readers_.begin() });
+    allowed_cutoff = ConstructMinCutoff(allowed_cutoff, { readers.earliest, readers.earliest });
   }
 
   // If cotables_cutoff_ht from provider is invalid then keep it invalid.
@@ -278,7 +314,7 @@ HistoryCutoff TabletRetentionPolicy::SanitizeHistoryCutoff(
   }
 
   VLOG_WITH_PREFIX(4) << __func__ << ", result: " << allowed_cutoff
-                      << ", active readers: " << active_readers_.size()
+                      << ", active readers: " << readers.count
                       << ", provided_allowed_cutoff: " << provided_allowed_cutoff
                       << ", schedules: " << AsString(metadata_.SnapshotSchedules());
 
@@ -308,12 +344,111 @@ void TabletRetentionPolicy::ApplyUsedHistoryCutoffFloor(HistoryCutoff* history_c
   used_history_cutoff_floor_.MakeAtLeast(cutoff);
 }
 
+void TabletRetentionPolicy::ReaderShard::Unregister(Iterator it) {
+  absl::MutexLock lock(&mutex_);
+  readers_.erase(it);
+}
+
+void TabletRetentionPolicy::ReaderShard::AddTo(ActiveReaders& active_readers) const {
+  absl::MutexLock lock(&mutex_);
+  AddToUnlocked(active_readers);
+}
+
+void TabletRetentionPolicy::ReaderShard::AddToUnlocked(ActiveReaders& active_readers) const {
+  mutex_.AssertHeld();
+  if (readers_.empty()) {
+    return;
+  }
+  active_readers.count += readers_.size();
+  if (!active_readers.earliest || *readers_.begin() < active_readers.earliest) {
+    active_readers.earliest = *readers_.begin();
+  }
+}
+
+void TabletRetentionPolicy::ReaderShard::SetEarliestAllowedReadHt(HybridTime value) {
+  absl::MutexLock lock(&mutex_);
+  SetEarliestAllowedReadHtUnlocked(value);
+}
+
+void TabletRetentionPolicy::ReaderShard::SetEarliestAllowedReadHtUnlocked(HybridTime value) {
+  mutex_.AssertHeld();
+  earliest_allowed_read_ht_ = value;
+}
+
+TabletRetentionPolicy::ActiveReaders TabletRetentionPolicy::GetActiveReaders() {
+  ActiveReaders result;
+  reader_shards_.ForEach([&result](const ReaderShard& shard) {
+    shard.AddTo(result);
+  });
+  return result;
+}
+
+TabletRetentionPolicy::ActiveReaders TabletRetentionPolicy::GetActiveReadersUnlocked() {
+  ActiveReaders result;
+  reader_shards_.ForEach([&result](const ReaderShard& shard) {
+    shard.AddToUnlocked(result);
+  });
+  return result;
+}
+
+void TabletRetentionPolicy::PublishEarliestAllowedReadHt() {
+  reader_shards_.ForEach([earliest = GetEarliestAllowedReadHt()](ReaderShard& shard) {
+    shard.SetEarliestAllowedReadHt(earliest);
+  });
+}
+
+void TabletRetentionPolicy::PublishEarliestAllowedReadHtUnlocked() {
+  reader_shards_.ForEach([earliest = GetEarliestAllowedReadHt()](ReaderShard& shard) {
+    shard.SetEarliestAllowedReadHtUnlocked(earliest);
+  });
+}
+
 void TabletRetentionPolicy::EnableHistoryCutoffPropagation(bool value) {
   absl::MutexLock lock(&mutex_);
   if (value) {
     --disable_counter_;
   } else {
     ++disable_counter_;
+  }
+}
+
+Result<ScopedReadOperation> ScopedReadOperation::Create(
+    AbstractTablet* tablet,
+    RequireLease require_lease,
+    ReadHybridTime read_time) {
+  if (!read_time) {
+    read_time = ReadHybridTime::SingleTime(VERIFY_RESULT(tablet->SafeTime(require_lease)));
+  }
+  auto* policy = tablet->RetentionPolicy();
+  if (!policy) {
+    return ScopedReadOperation(nullptr, read_time, {});
+  }
+  return ScopedReadOperation(
+      policy, read_time, VERIFY_RESULT(policy->RegisterReaderTimestamp(read_time.read)));
+}
+
+ScopedReadOperation::ScopedReadOperation(
+    TabletRetentionPolicy* policy, const ReadHybridTime& read_time,
+    const TabletRetentionPolicy::ReaderToken& reader_token)
+    : policy_(policy), read_time_(read_time), reader_token_(reader_token) {
+}
+
+ScopedReadOperation::~ScopedReadOperation() {
+  Reset();
+}
+
+void ScopedReadOperation::operator=(ScopedReadOperation&& rhs) {
+  Reset();
+  policy_ = rhs.policy_;
+  read_time_ = rhs.read_time_;
+  reader_token_ = rhs.reader_token_;
+  rhs.policy_ = nullptr;
+}
+
+void ScopedReadOperation::Reset() {
+  if (policy_) {
+    policy_->UnregisterReaderTimestamp(reader_token_);
+    policy_ = nullptr;
   }
 }
 
