@@ -496,6 +496,17 @@ class TransactionParticipant::Impl
     });
   }
 
+  void FilterUncleanableTxns(TransactionIdSet& ids) {
+    std::lock_guard lock(mutex_);
+    std::erase_if(
+        ids,
+        [this](TransactionId id) REQUIRES(mutex_) {
+          auto it = transactions_.find(id);
+          return it != transactions_.end() &&
+                 (**it).last_known_status() != TransactionStatus::ABORTED;
+        });
+  }
+
   Result<TransactionParticipant::CountIntentsResult> TEST_CountIntents() {
     {
       MinRunningNotifier min_running_notifier(&applier_);
@@ -3227,6 +3238,10 @@ HybridTime TransactionParticipant::LocalCommitTime(const TransactionId& id) {
 
 std::optional<TransactionLocalState> TransactionParticipant::LocalTxnData(const TransactionId& id) {
   return impl_->LocalTxnData(id);
+}
+
+void TransactionParticipant::FilterUncleanableTxns(TransactionIdSet& ids) {
+  impl_->FilterUncleanableTxns(ids);
 }
 
 Result<TransactionParticipant::CountIntentsResult>
