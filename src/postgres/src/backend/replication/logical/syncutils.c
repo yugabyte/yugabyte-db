@@ -22,6 +22,9 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
+/* YB includes */
+#include "pg_yb_utils.h"
+
 /*
  * Enum for phases of the subscription relations state.
  *
@@ -225,6 +228,9 @@ FetchRelationStates(bool *has_pending_subtables,
 		/* Clean the old lists. */
 		list_free_deep(table_states_not_ready);
 		table_states_not_ready = NIL;
+
+		if (IsYugaByteEnabled())
+			YbResetCatalogReadState();
 
 		if (!IsTransactionState())
 		{

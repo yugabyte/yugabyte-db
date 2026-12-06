@@ -29,6 +29,7 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "replication/logicalworker.h"
 
 /*
  * Conceptually, the shared cache invalidation messages are stored in an
@@ -163,6 +164,9 @@ typedef struct ProcState
 	 * meaningless in an active ProcState entry.
 	 */
 	LocalTransactionId nextLXID;
+
+	/* YB fields */
+	bool		yb_logical_worker;	/* see SICleanupQueue */
 } ProcState;
 
 /* Shared cache invalidation memory segment */
@@ -312,6 +316,7 @@ SharedInvalBackendInit(bool sendOnly)
 	stateP->signaled = false;
 	stateP->hasMessages = false;
 	stateP->sendOnly = sendOnly;
+	stateP->yb_logical_worker = IsLogicalWorker();
 
 	LWLockRelease(SInvalWriteLock);
 
@@ -731,16 +736,22 @@ SICleanupQueue(bool callerHasWriteLock, int minFree)
 
 			/*
 			 * In YSQL, the backend of stateP only applies messages sent
-			 * by itself. Therefore we do not need to set stateP->resetState
-			 * to true if those discarded messages that have not been consumed
-			 * by the backend of stateP yet were sent by other backends.
+			 * by itself, plus YbIsCrossProcessInvalMessage ones from anyone.
+			 * Therefore we do not need to set stateP->resetState to true if
+			 * none of the discarded messages that have not been consumed by
+			 * the backend of stateP yet is one it would apply.  Only a
+			 * logical replication worker depends on the cross-process ones;
+			 * any other backend just keeps a stale subscription cache entry,
+			 * which is cheaper than the reset.
 			 */
 			for (next = stateP->nextMsgNum; next < min; next++)
 			{
 				SharedInvalidationMessage *msg = &segP->buffer[next %
 															   MAXNUMMESSAGES];
 
-				if (msg->yb_header.yb_sender_pid == procPid)
+				if (msg->yb_header.yb_sender_pid == procPid ||
+					(stateP->yb_logical_worker &&
+					 YbIsCrossProcessInvalMessage(msg)))
 				{
 					elog(LOG, "resetState of %d", procPid);
 					stateP->resetState = true;

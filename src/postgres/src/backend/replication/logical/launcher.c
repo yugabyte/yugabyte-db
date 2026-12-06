@@ -49,6 +49,8 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "utils/hsearch.h"
+#include "yb/yql/pggate/ybc_pggate.h"
 
 /* max sleep time between cycles (3min) */
 #define DEFAULT_NAPTIME_PER_CYCLE 180000L
@@ -120,6 +122,28 @@ static bool collect_min_nonremovable_xid(Subscription *sub,
 static bool acquire_conflict_slot_if_exists(void);
 static void update_conflict_slot_xmin(TransactionId new_xmin);
 static void reset_conflict_slot_xmin_to_safe_horizon(void);
+
+/* YB declarations */
+static bool YbSubscriptionOwnedElsewhere(Subscription *sub);
+static bool YbProbeSubscriptionOwnedElsewhere(Subscription *sub,
+											  TimestampTz *next_probe);
+static void YbPruneProbeTimes(void);
+
+/*
+ * YB: when this launcher next probes each subscription it last found owned by
+ * another node.  The launcher also wakes for subscription DDL, worker exits
+ * and launch retries; probing on each of those cycles would tie the probe
+ * rate to them instead of yb_subscription_takeover_probe_interval_ms.
+ */
+typedef struct YbProbeTime
+{
+	Oid			subid;			/* hash key */
+	TimestampTz next_probe;
+	uint64		cycle;			/* last launcher cycle that saw it */
+} YbProbeTime;
+
+static HTAB *yb_probe_times = NULL;
+static uint64 yb_launcher_cycle = 0;
 
 
 /*
@@ -498,6 +522,7 @@ retry:
 	worker->reply_lsn = InvalidXLogRecPtr;
 	TIMESTAMP_NOBEGIN(worker->reply_time);
 	worker->last_seqsync_start_time = 0;
+	worker->yb_owns_subscription = false;
 
 	/* Before releasing lock, remember generation for future identification. */
 	generation = worker->generation;
@@ -1257,6 +1282,10 @@ ApplyLauncherMain(Datum main_arg)
 		TransactionId xmin = InvalidTransactionId;
 		List	   *current_dbids = NIL;
 
+		/* YB declarations */
+		bool		yb_remote_owned = false;
+		TimestampTz yb_next_probe = 0;
+
 		CHECK_FOR_INTERRUPTS();
 
 		/* Use temporary context to avoid leaking memory across cycles. */
@@ -1264,6 +1293,13 @@ ApplyLauncherMain(Datum main_arg)
 									   "Logical Replication Launcher sublist",
 									   ALLOCSET_DEFAULT_SIZES);
 		oldctx = MemoryContextSwitchTo(subctx);
+
+		/*
+		 * YB: Reset the catalog read time so the scan of pg_subscription
+		 * reads fresh data from DocDB.
+		 */
+		if (IsYugaByteEnabled())
+			YbInvalidateCatalogSnapshot();
 
 		/*
 		 * Start any missing workers for enabled subscriptions.
@@ -1364,6 +1400,18 @@ ApplyLauncherMain(Datum main_arg)
 				continue;		/* worker is running already */
 
 			/*
+			 * YB: a subscription run by another node gets no worker here;
+			 * re-probing it (at most once per probe interval) is how this
+			 * node takes over if the owner dies.
+			 */
+			if (IsYugaByteEnabled() &&
+				YbProbeSubscriptionOwnedElsewhere(sub, &yb_next_probe))
+			{
+				yb_remote_owned = true;
+				continue;
+			}
+
+			/*
 			 * If the worker is eligible to start now, launch it.  Otherwise,
 			 * adjust wait_time so that we'll wake up as soon as it can be
 			 * started.
@@ -1438,6 +1486,18 @@ ApplyLauncherMain(Datum main_arg)
 
 		/* Clean the temporary memory. */
 		MemoryContextDelete(subctx);
+
+		/*
+		 * YB: while another node owns a subscription this node would
+		 * otherwise run, wake up when its next probe is due, so this node
+		 * takes over within the probe interval if the owner dies.
+		 */
+		if (IsYugaByteEnabled())
+			YbPruneProbeTimes();
+		if (yb_remote_owned)
+			wait_time = Min(wait_time,
+							TimestampDifferenceMilliseconds(GetCurrentTimestamp(),
+															yb_next_probe));
 
 		/* Wait for more work. */
 		rc = WaitLatch(MyLatch,
@@ -1802,4 +1862,141 @@ pg_stat_get_subscription(PG_FUNCTION_ARGS)
 	LWLockRelease(LogicalRepWorkerLock);
 
 	return (Datum) 0;
+}
+
+/*
+ * YB: Probe (acquire no-wait + release) whether another node's apply worker
+ * holds the subscription's advisory lock; true also if the probe itself fails.
+ */
+static bool
+YbSubscriptionOwnedElsewhere(Subscription *sub)
+{
+	YbcAdvisoryLockId lock_id = YbSubscriptionAdvisoryLockId(sub->oid);
+	YbcStatus	status;
+	static TimestampTz yb_last_probe_warning = 0;
+
+	status = YBCAcquireAdvisoryLock(lock_id, YB_ADVISORY_LOCK_EXCLUSIVE,
+									false /* wait */ , true /* session */ );
+	if (!status)
+	{
+		status = YBCReleaseAdvisoryLock(lock_id, YB_ADVISORY_LOCK_EXCLUSIVE);
+		if (status)
+		{
+			/*
+			 * The launcher's session now holds the lock, and no apply worker
+			 * anywhere can stream the subscription while it does.  Exiting
+			 * releases the session's locks, and the postmaster restarts the
+			 * launcher.
+			 */
+			ereport(LOG,
+					(errmsg("logical replication launcher could not release the advisory lock probe for subscription \"%s\", restarting",
+							sub->name),
+					 errdetail("%s", YBCStatusMessageBegin(status))));
+			YBCFreeStatus(status);
+			proc_exit(1);
+		}
+		return false;
+	}
+
+	if (YBCStatusPgsqlError(status) == ERRCODE_YB_TXN_SKIP_LOCKING)
+	{
+		YBCFreeStatus(status);
+		return true;			/* a worker on another node holds it */
+	}
+
+	if (TimestampDifferenceExceeds(yb_last_probe_warning,
+								   GetCurrentTimestamp(),
+								   300000 /* 5 min */ ))
+	{
+		ereport(WARNING,
+				(errmsg("logical replication apply workers cannot be started on this node"),
+				 errdetail("Could not probe the advisory lock of subscription \"%s\": %s",
+						   sub->name, YBCStatusMessageBegin(status)),
+				 YBCStatusIsNotSupported(status) ?
+				 errhint("Advisory locks require ysql_yb_enable_advisory_locks.") : 0));
+		yb_last_probe_warning = GetCurrentTimestamp();
+	}
+	YBCFreeStatus(status);
+	return true;
+}
+
+/*
+ * YB: Whether another node owns sub, probing its advisory lock at most once
+ * per yb_subscription_takeover_probe_interval_ms.  Only "owned elsewhere" is
+ * remembered: a new subscription, or one whose lock was free, is probed at
+ * once.  Lowers *next_probe to this subscription's next probe time.
+ */
+static bool
+YbProbeSubscriptionOwnedElsewhere(Subscription *sub, TimestampTz *next_probe)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	YbProbeTime *entry;
+
+	if (yb_probe_times == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(YbProbeTime);
+		yb_probe_times = hash_create("YB subscription probe times", 16, &ctl,
+									 HASH_ELEM | HASH_BLOBS);
+	}
+
+	entry = hash_search(yb_probe_times, &sub->oid, HASH_FIND, NULL);
+	if (entry == NULL || now >= entry->next_probe)
+	{
+		if (!YbSubscriptionOwnedElsewhere(sub))
+		{
+			if (entry)
+				hash_search(yb_probe_times, &sub->oid, HASH_REMOVE, NULL);
+			return false;
+		}
+		entry = hash_search(yb_probe_times, &sub->oid, HASH_ENTER, NULL);
+		entry->next_probe =
+			TimestampTzPlusMilliseconds(now,
+										yb_subscription_takeover_probe_interval_ms);
+	}
+	entry->cycle = yb_launcher_cycle;
+	if (*next_probe == 0 || entry->next_probe < *next_probe)
+		*next_probe = entry->next_probe;
+	return true;
+}
+
+/*
+ * YB: Forget subscriptions this cycle did not probe (dropped, disabled, or
+ * now run here), so they are probed at once if they need it again.
+ */
+static void
+YbPruneProbeTimes(void)
+{
+	HASH_SEQ_STATUS status;
+	YbProbeTime *entry;
+
+	if (yb_probe_times != NULL)
+	{
+		hash_seq_init(&status, yb_probe_times);
+		while ((entry = hash_seq_search(&status)) != NULL)
+			if (entry->cycle != yb_launcher_cycle)
+				hash_search(yb_probe_times, &entry->subid, HASH_REMOVE, NULL);
+	}
+	yb_launcher_cycle++;
+}
+
+/*
+ * YB: Whether this node owns subscription subid: its apply worker here holds
+ * the subscription's advisory lock.  A slot alone is not enough: a worker
+ * that has not reached the lock yet, or lost it and is standing down, has
+ * one too.
+ */
+bool
+yb_logicalrep_owns_subscription(Oid subid)
+{
+	LogicalRepWorker *worker;
+	bool		owns;
+
+	LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+	worker = logicalrep_worker_find(WORKERTYPE_APPLY, subid, InvalidOid, true);
+	owns = worker != NULL && worker->yb_owns_subscription;
+	LWLockRelease(LogicalRepWorkerLock);
+	return owns;
 }
