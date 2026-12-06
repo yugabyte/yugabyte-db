@@ -1,0 +1,6 @@
+# src/test/regress/yb_transaction_restart_schedule
+#
+####################################################################################################
+# Test suite for validating transaction restarts (query-layer retries)
+####################################################################################################
+test: yb.orig.transaction_restart_cleanup

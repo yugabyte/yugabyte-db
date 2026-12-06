@@ -523,6 +523,21 @@ ybcinbeginscan(Relation rel, int nkeys, int norderbys)
 }
 
 /*
+ * yb_estimate_parallel_size_am
+ *
+ * Wrapper that matches amestimateparallelscan callback signature
+ * (Relation, int, int).
+ */
+static Size
+yb_estimate_parallel_size_am(Relation indexRelation, int nkeys, int norderbys)
+{
+	(void) indexRelation;
+	(void) nkeys;
+	(void) norderbys;
+	return yb_estimate_parallel_size();
+}
+
+/*
  * ybcinparallel_partition_keys
  *
  * Get the YBParallelPartitionKeys from the parallel index scan state.
@@ -532,7 +547,7 @@ ybcinparallel_partition_keys(IndexScanDesc scan)
 {
 	Assert(scan->parallel_scan);
 	ParallelIndexScanDesc target = scan->parallel_scan;
-	return (YBParallelPartitionKeys) OffsetToPointer(target, target->ps_offset);
+	return (YBParallelPartitionKeys) OffsetToPointer(target, target->ps_offset_am);
 }
 
 /*
@@ -739,8 +754,8 @@ static void
 ybcinbindschema(YbcPgStatement handle,
 				struct IndexInfo *indexInfo,
 				TupleDesc indexTupleDesc,
-				int16 *coloptions,
-				Oid *opclassOids,
+				const int16 *coloptions,
+				const Oid *opclassOids,
 				Datum reloptions)
 {
 	YBCBindCreateIndexColumns(handle,
@@ -762,6 +777,10 @@ ybcinhandler(PG_FUNCTION_ARGS)
 	amroutine->amstrategies = BTMaxStrategyNumber;
 	amroutine->amsupport = BTNProcs;
 	amroutine->amcanorder = true;
+	amroutine->amconsistentequality = true;
+	amroutine->amconsistentordering = true;
+	amroutine->amtranslatestrategy = bttranslatestrategy;
+	amroutine->amtranslatecmptype = bttranslatecmptype;
 	amroutine->amcanorderbyop = false;
 	amroutine->amcanbackward = true;
 	amroutine->amcanunique = true;
@@ -795,7 +814,7 @@ ybcinhandler(PG_FUNCTION_ARGS)
 	amroutine->ammarkpos = NULL;	/* TODO: support mark/restore pos with
 									 * ordering */
 	amroutine->amrestrpos = NULL;
-	amroutine->amestimateparallelscan = yb_estimate_parallel_size;
+	amroutine->amestimateparallelscan = yb_estimate_parallel_size_am;
 	amroutine->aminitparallelscan = yb_init_partition_key_data;
 	amroutine->amparallelrescan = ybcinparallelrescan;
 	amroutine->yb_amisforybrelation = true;

@@ -68,6 +68,11 @@ struct DocVectorIndexInsertEntry {
   // the chunk when the index stores payloads, so search can resolve rows without reading the
   // reverse mapping, see DocVectorIndex::StoresPayload.
   KeyBuffer ybctid;
+
+  // Hybrid time at or after which the row is visible, and the write id that orders the writes of a
+  // batch at it. Goes into the payload with the ybctid, so a search can tell whether the vector is
+  // visible at its read time.
+  DocHybridTime write_time;
 };
 
 struct DocVectorIndexSearchResultEntry {
@@ -84,7 +89,7 @@ using DocVectorIndexSearchResultEntries = std::vector<DocVectorIndexSearchResult
 struct DocVectorIndexEntry {
   vector_index::VectorId vector_id;
 
-  // The vector in the YSQL encoding, the same as EncodedDocVectorValue::data of the row.
+  // The vector in the YSQL encoding, as stored by the index, see DocVectorIndex::VectorMatches.
   Slice vector;
 
   // Empty when the index stores no payloads, see DocVectorIndex::StoresPayload.
@@ -201,9 +206,15 @@ class DocVectorIndex {
   // Whether the indexed table writes the reverse mapping, see TableWritesReverseMapping.
   virtual bool HasReverseMapping() const = 0;
 
+  // Whether the vector with the specified value is eligible for the index, see
+  // DocVectorIndexInsertEntry::value. Ineligible vectors are not added to the index. E.g. a zero
+  // vector is not eligible for a cosine index, as the cosine distance to it is not defined.
+  virtual Result<bool> IsEligibleVector(Slice value) const = 0;
+
   virtual Result<DocVectorIndexViewPtr> CreateImmutableView() = 0;
 
-  virtual Status Insert(
+  // Returns the number of inserted entries, ineligible vectors are skipped.
+  virtual Result<size_t> Insert(
       const DocVectorIndexInsertEntries& entries, const InsertOptions& options) = 0;
 
   // Returns an estimate, derived from the underlying vector index implementation, of the number
@@ -222,6 +233,10 @@ class DocVectorIndex {
       Slice vector, const vector_index::SearchOptions& options, bool could_have_missing_entries,
       DocVectorIndexReverseMappingReader& reverse_mapping_reader) = 0;
   virtual Result<EncodedDistance> Distance(Slice lhs, Slice rhs) = 0;
+
+  // Whether index_vector, from DocVectorIndexEntry::vector, is what the index stores for
+  // row_vector, EncodedDocVectorValue::data of the row.
+  virtual Result<bool> VectorMatches(Slice row_vector, Slice index_vector) const = 0;
   virtual void EnableAutoCompactions() = 0;
   virtual Status Compact() = 0;
   virtual Status WaitForCompaction() = 0;

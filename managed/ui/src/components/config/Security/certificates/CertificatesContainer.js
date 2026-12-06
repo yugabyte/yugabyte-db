@@ -3,7 +3,7 @@
 import { connect } from 'react-redux';
 import Certificates from './Certificates';
 import { openDialog, closeDialog } from '../../../../actions/modal';
-import { retrieveClientCertificate, fetchRootCertificate , getTlsCertificates, getTlsCertificatesResponse } from '../../../../actions/customers';
+import { fetchRootCertificate , getTlsCertificates, getTlsCertificatesResponse } from '../../../../actions/customers';
 
 
 
@@ -17,9 +17,6 @@ const mapDispatchToProps = (dispatch) => {
     showAddCertificateModal: () => {
       dispatch(openDialog('addCertificateModal'));
     },
-    showDownloadCertificateModal: () => {
-      dispatch(openDialog('downloadCertificateModal'));
-    },
     showCertificateDetailsModal: () => {
       dispatch(openDialog('certificateDetailsModal'));
     },
@@ -28,17 +25,6 @@ const mapDispatchToProps = (dispatch) => {
     },
     closeModal: () => {
       dispatch(closeDialog());
-    },
-    fetchClientCert: (id, values) => {
-      return dispatch(retrieveClientCertificate(id, values)).then((response) => {
-        if (response.error) {
-          console.error(response.payload.response);
-          throw new Error('Error fetching client certificate.');
-        } else {
-          // Don't save the certificate in Redux store, just return directly
-          return response.payload.data;
-        }
-      });
     },
     fetchRootCert: (id) => {
       return dispatch(fetchRootCertificate(id)).then((response) => {

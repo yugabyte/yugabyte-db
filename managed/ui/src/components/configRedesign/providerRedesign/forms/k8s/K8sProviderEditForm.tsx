@@ -240,8 +240,11 @@ export const K8sProviderEditForm = ({
       regions
     } = adaptSuggestedKubernetesConfig(suggestedKubernetesConfig);
 
-    formMethods.setValue('editPullSecretContent', true);
-    formMethods.setValue('kubernetesPullSecretContent', kubernetesPullSecretContent);
+    // Without a suggested pull secret, keep the provider's current one.
+    if (kubernetesPullSecretContent) {
+      formMethods.setValue('editPullSecretContent', true);
+      formMethods.setValue('kubernetesPullSecretContent', kubernetesPullSecretContent);
+    }
     formMethods.setValue('kubernetesImageRegistry', kubernetesImageRegistry);
     formMethods.setValue('kubernetesProvider', kubernetesProvider);
     formMethods.setValue('providerName', providerName);
