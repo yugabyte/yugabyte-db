@@ -17,6 +17,7 @@
 #include "yb/common/entity_ids.h"
 #include "yb/common/wire_protocol.h"
 #include "yb/gutil/strings/util.h"
+#include "yb/master/master_defaults.h"
 #include "yb/tserver/tserver_service.proxy.h"
 #include "yb/tserver/tserver_shared_mem.h"
 #include "yb/util/backoff_waiter.h"
@@ -556,9 +557,9 @@ class PgCatalogVersionTest : public LibPqTestBase {
     for (size_t i = 0; i < indexes.size(); ++i) {
       auto result = ASSERT_RESULT(conns[i].FetchAllAsString("SELECT 1"));
       ASSERT_EQ(result, "1");
-      // i == 0 needs to be NOSUPERUSER or else it is a noop that does not increment
+      // i == 0 needs to be NOCREATEDB or else it is a noop that does not increment
       // the catalog version.
-      ASSERT_OK(BumpCatalogVersion(1, &conn_yugabyte, i % 2 == 0 ? "NOSUPERUSER" : "SUPERUSER"));
+      ASSERT_OK(BumpCatalogVersion(1, &conn_yugabyte, i % 2 == 0 ? "NOCREATEDB" : "CREATEDB"));
       WaitForCatalogVersionToPropagate();
     }
     // Use datid != 1 to exclude template1, which is the database that the tserver
@@ -589,7 +590,7 @@ class PgCatalogVersionTest : public LibPqTestBase {
     ASSERT_EQ(result, expected);
   }
 
-  static size_t CountRelCacheInitFiles(const string& dirpath) {
+  static size_t CountRelCacheInitFiles(const string& dirpath, const string& skip_prefix) {
     auto CloseDir = [](DIR* d) { closedir(d); };
     std::unique_ptr<DIR, decltype(CloseDir)> d(opendir(dirpath.c_str()),
                                                CloseDir);
@@ -599,6 +600,9 @@ class PgCatalogVersionTest : public LibPqTestBase {
     while ((entry = readdir(d.get())) != nullptr) {
       if (strstr(entry->d_name, "pg_internal.init")) {
         LOG(INFO) << "found rel cache init file " << dirpath << "/" << entry->d_name;
+        if (strncmp(entry->d_name, skip_prefix.c_str(), skip_prefix.size()) == 0) {
+          continue;
+        }
         count++;
       }
     }
@@ -609,6 +613,9 @@ class PgCatalogVersionTest : public LibPqTestBase {
     ASSERT_OK(PrepareDBCatalogVersion(&conn_yugabyte));
     RestartClusterWithDBCatalogVersionMode();
     conn_yugabyte = ASSERT_RESULT(Connect());
+    // The bootstrap backend leaves yb_system's init file after every restart; exclude it.
+    const auto yb_system_prefix = Format("$0_", ASSERT_RESULT(conn_yugabyte.FetchRow<PGOid>(
+        Format("SELECT oid FROM pg_database WHERE datname = '$0'", master::kYbSystemDbName))));
     // Under per-database catalog version mode, there is one shared rel
     // cache init file for each database. Test this by making a second
     // connection to the template1 database.
@@ -616,16 +623,16 @@ class PgCatalogVersionTest : public LibPqTestBase {
     auto data_root = cluster_->data_root();
     auto pg_data_root = JoinPathSegments(data_root, "ts-1", "pg_data");
     auto pg_data_global = JoinPathSegments(pg_data_root, "global");
-    ASSERT_EQ(CountRelCacheInitFiles(pg_data_global), 2);
-    ASSERT_EQ(CountRelCacheInitFiles(pg_data_root), 2);
+    ASSERT_EQ(CountRelCacheInitFiles(pg_data_global, yb_system_prefix), 2);
+    ASSERT_EQ(CountRelCacheInitFiles(pg_data_root, yb_system_prefix), 2);
 
     // Restart the cluster. The rel cache init files should be removed
     // during postmaster startup.
     cluster_->Shutdown();
     ASSERT_OK(cluster_->Restart());
 
-    ASSERT_EQ(CountRelCacheInitFiles(pg_data_global), 0);
-    ASSERT_EQ(CountRelCacheInitFiles(pg_data_root), 0);
+    ASSERT_EQ(CountRelCacheInitFiles(pg_data_global, yb_system_prefix), 0);
+    ASSERT_EQ(CountRelCacheInitFiles(pg_data_root, yb_system_prefix), 0);
   }
 
   void VerifyCatCacheRefreshMetricsHelper(
@@ -1264,7 +1271,7 @@ TEST_F(PgCatalogVersionTest, ResetIsGlobalDdlState) {
   ASSERT_OK(conn_yugabyte.Execute("SET yb_test_fail_next_inc_catalog_version=true"));
   // The following ALTER ROLE is a global impact DDL statement. It will
   // fail due to yb_test_fail_next_inc_catalog_version=true.
-  auto status = conn_yugabyte.Execute("ALTER ROLE yugabyte NOSUPERUSER");
+  auto status = conn_yugabyte.Execute("ALTER ROLE yugabyte NOCREATEDB");
   ASSERT_TRUE(status.IsNetworkError()) << status;
   ASSERT_STR_CONTAINS(status.ToString(), "Failed increment catalog version as requested");
 
@@ -2244,7 +2251,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeSingleTable) {
   auto result = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
-  const string expected = Format("$0, 2, 792", yugabyte_db_oid);
+  const string expected = Format("$0, 2, 816", yugabyte_db_oid);
   ASSERT_EQ(result, expected);
 }
 
@@ -2260,7 +2267,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeTwoTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   const string expected = IsTransactionalDdlEnabled()
-      ? Format("$0, 2, 792; $0, 3, 624", yugabyte_db_oid)
+      ? Format("$0, 2, 816; $0, 3, 600", yugabyte_db_oid)
       : Format("$0, 2, 1416", yugabyte_db_oid);
   ASSERT_EQ(result, expected);
 }
@@ -2274,17 +2281,17 @@ TEST_F(PgCatalogVersionTest, AnalyzeAllTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   string expected = IsTransactionalDdlEnabled()
-      ? "$0, 2, 120; $0, 3, 768; $0, 4, 624; $0, 5, 720; "
-        "$0, 6, 792; $0, 7, 504; $0, 8, 96; $0, 9, 600; $0, 10, 192; "
-        "$0, 11, 168; $0, 12, 216; $0, 13, 528; $0, 14, 96; $0, 15, 216; "
-        "$0, 16, 144; $0, 17, 144; $0, 18, 624; $0, 19, 192; $0, 20, 168; "
+      ? "$0, 2, 120; $0, 3, 768; $0, 4, 600; $0, 5, 720; "
+        "$0, 6, 816; $0, 7, 288; $0, 8, 168; $0, 9, 648; $0, 10, 192; "
+        "$0, 11, 192; $0, 12, 216; $0, 13, 528; $0, 14, 96; $0, 15, 216; "
+        "$0, 16, 144; $0, 17, 144; $0, 18, 672; $0, 19, 192; $0, 20, 168; "
         "$0, 21, 96; $0, 22, 504; $0, 23, 216; $0, 24, 96; $0, 25, 216; "
         "$0, 26, 360; $0, 27, 192; $0, 28, 120; $0, 29, 192; $0, 30, 72; "
-        "$0, 31, 120; $0, 32, 264; $0, 33, 168; $0, 34, 144; $0, 35, 192; "
+        "$0, 31, 120; $0, 32, 288; $0, 33, 288; $0, 34, 144; $0, 35, 192; "
         "$0, 36, 120; $0, 37, 96; $0, 38, 120; $0, 39, 216; $0, 40, 96; "
         "$0, 41, 48; $0, 42, 240; $0, 43, 168; $0, 44, 120; $0, 45, 120; "
         "$0, 46, 96"
-      : "$0, 2, 11064";
+      : "$0, 2, 11184";
   expected = Format(expected, yugabyte_db_oid);
   if (result != expected) {
     LOG(INFO) << ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
@@ -2514,6 +2521,9 @@ DROP TABLE tempTable2;
 
   auto ts_index = static_cast<int>(RandomUniformInt(0UL, cluster_->num_tablet_servers() - 1));
   auto hostport = cluster_->ysql_hostport(ts_index);
+  // ysqlsh does not retry its connect, so it can still see "the database system is starting up".
+  // Connect once with retries first.
+  ASSERT_RESULT(ConnectToTsForDB(*cluster_->tablet_server(ts_index), "postgres"));
   YsqlshRunner ysqlsh_runner = CHECK_RESULT(YsqlshRunner::GetYsqlshRunner(hostport));
   auto output = CHECK_RESULT(ysqlsh_runner.ExecuteSqlScript(
       sample_ddl_script, "sample_ddl" /* tmp_file_prefix */,
@@ -2528,13 +2538,14 @@ DROP TABLE tempTable2;
   LOG(INFO) << "result.size(): " << result.size();
   LOG(INFO) << "fingerprint: " << fingerprint;
   // Concurrent CREATE INDEX produces one extra invalidation message with object locking
-  // (post-backfill WaitForBackendsCatalogVersion).
+  // (post-backfill WaitForBackendsCatalogVersion). Object locking is off by default in debug
+  // builds (fastdebug, ASAN, TSAN), so they check the second pair of values.
   if (IsObjectLockingEnabled()) {
-    ASSERT_EQ(result.size(), 80746U);
-    ASSERT_EQ(fingerprint, 15353702351801463433UL);
+    ASSERT_EQ(result.size(), 84371U);
+    ASSERT_EQ(fingerprint, 2847386067960096240UL);
   } else {
-    ASSERT_EQ(result.size(), 80692U);
-    ASSERT_EQ(fingerprint, 4661495031371014786UL);
+    ASSERT_EQ(result.size(), 84317U);
+    ASSERT_EQ(fingerprint, 15160001237822712471UL);
   }
 }
 
@@ -2852,7 +2863,7 @@ COMMIT;
 
   // version 2 messages.
   auto result2 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 2)));
-  ASSERT_EQ(result2.size(), 144U);
+  ASSERT_EQ(result2.size(), 48U);
 
   // version 3 messages.
   auto result3 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 3)));
@@ -2860,7 +2871,7 @@ COMMIT;
 
   // version 4 messages.
   auto result4 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 4)));
-  ASSERT_EQ(result4.size(), 144U);
+  ASSERT_EQ(result4.size(), 48U);
 
   // version 5 messages.
   auto result5 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 5)));
@@ -3308,14 +3319,19 @@ TEST_F(PgCatalogVersionTest, TestGrantSetOnParameterHasGlobalImpact) {
 }
 
 TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
+  // Same as TestConnectionManagerRelCacheInitRpcCount: keep the restarted master's bootstrap
+  // re-run out of the RPC count windows below.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+  const std::vector<std::string> master_flags = { "--ysql_yb_enable_listen_notify=false" };
   for (int i = 0; i < 2; i++) {
     // Disable auto analyze in this test because it introduce flakiness of metrics.
     if (i == 0) {
-      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" });
+      RestartClusterWithInvalMessageEnabled({ "--ysql_enable_auto_analyze=false" }, master_flags);
     } else {
       RestartClusterWithInvalMessageEnabled(
           { "--ysql_yb_enable_invalidate_table_cache_entry=false",
-            "--ysql_enable_auto_analyze=false" });
+            "--ysql_enable_auto_analyze=false" },
+          master_flags);
     }
     auto conn = CHECK_RESULT(Connect());
     ASSERT_OK(conn.ExecuteFormat("create table test_table$0(id int)", i));
@@ -3356,11 +3372,11 @@ TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
               << ", get_schema_count_before: " << get_schema_count_before
               << ", get_schema_count_after: " << get_schema_count_after;
     if (i == 0) {
-      ASSERT_EQ(open_table_count_after - open_table_count_before, 143);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 734);
+      ASSERT_EQ(open_table_count_after - open_table_count_before, 146);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 737);
     } else {
-      ASSERT_EQ(open_table_count_after - open_table_count_before, 638);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 834);
+      ASSERT_EQ(open_table_count_after - open_table_count_before, 641);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 837);
     }
   }
 }
@@ -3419,6 +3435,8 @@ INSTANTIATE_TEST_CASE_P(, PgCatalogVersionConnManagerOnlyTest, ::testing::Values
 TEST_P(PgCatalogVersionConnManagerTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestConnectionManagerRpcCount)) {
   const bool enable_ysql_conn_mgr = GetParam();
+  // Keep the bootstrap's master reads out of the RPC-count windows below.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
   // Create the first logical connection to warm up the tserver cache
   // for later auth backends to use.
   auto conn = ASSERT_RESULT(Connect());
@@ -3479,7 +3497,11 @@ TEST_P(PgCatalogVersionConnManagerTest,
 TEST_P(PgCatalogVersionConnManagerTest,
        YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TestConnectionManagerRelCacheInitRpcCount)) {
   const bool enable_ysql_conn_mgr = GetParam();
-  RestartClusterWithInvalMessageEnabled({ "--ysql_use_relcache_file=false" });
+  // Let the first bootstrap finish, then keep the restarted master from re-running it. A wait
+  // cannot tell when a re-run ends, and its master reads would land in the windows below.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
+  RestartClusterWithInvalMessageEnabled(
+      { "--ysql_use_relcache_file=false" }, { "--ysql_yb_enable_listen_notify=false" });
   // Create the first logical connection to warm up the tserver cache
   // for later auth backends to use.
   auto conn = ASSERT_RESULT(Connect());
@@ -4384,6 +4406,14 @@ COMMIT;
 
 class PgCatalogVersionMasterCacheTest : public PgCatalogVersionTest {
  protected:
+  // The tests restart the master right away. A bootstrap that has not finished by then runs its
+  // CREATE TABLE after the restart, and that DDL's status report refreshes the catalog version
+  // cache past the failure injection the tests rely on.
+  void SetUp() override {
+    PgCatalogVersionTest::SetUp();
+    ASSERT_OK(WaitForListenNotifyBootstrap());
+  }
+
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgCatalogVersionTest::UpdateMiniClusterOptions(options);
     options->extra_master_flags.push_back("--enable_heartbeat_pg_catalog_versions_cache=true");

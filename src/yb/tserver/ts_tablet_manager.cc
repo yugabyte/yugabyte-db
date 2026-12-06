@@ -101,6 +101,7 @@
 #include "yb/tablet/tablet_options.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_snapshots.h"
+#include "yb/tablet/tablet_vector_indexes.h"
 
 #include "yb/tablet/tablet_types.pb.h"
 
@@ -120,6 +121,7 @@
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_xcluster_context_if.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
@@ -194,6 +196,9 @@ DEFINE_test_flag(double, fault_crash_after_rb_finish_before_open, 0.0,
                  "Fraction of the time when the tablet will crash immediately "
                  "after RemoteBootstrapClient::Finish() has marked the superblock "
                  "as TABLET_DATA_READY but before OpenTablet() has been called.");
+
+DEFINE_test_flag(int32, sleep_before_open_remote_bootstrapped_tablet_ms, 0,
+                 "Sleep between remote bootstrap download and OpenTablet().");
 
 DEFINE_test_flag(double, fault_crash_in_split_after_log_copied, 0.0,
                  "Fraction of the time when the tablet will crash immediately after initiating a "
@@ -1086,7 +1091,7 @@ Status TSTabletManager::Init() {
       TabletPeerPtr tablet_peer = VERIFY_RESULT(CreateAndRegisterTabletPeer(meta, NEW_PEER));
       RETURN_NOT_OK(open_tablet_pool_->SubmitFunc(
           [this, meta, deleter, mark_startup_tablet_finished] {
-            OpenTablet(meta, deleter, CopyRetryableRequestsFromParent::kFalse);
+            OpenTablet(meta, deleter, std::nullopt);
             mark_startup_tablet_finished();
           }));
     }
@@ -1510,8 +1515,7 @@ Result<TabletPeerPtr> TSTabletManager::CreateNewTablet(
 
   // We can run this synchronously since there is nothing to bootstrap.
   RETURN_NOT_OK(open_tablet_pool_->SubmitFunc(std::bind(
-      &TSTabletManager::OpenTablet, this, meta, deleter,
-      CopyRetryableRequestsFromParent::kFalse)));
+      &TSTabletManager::OpenTablet, this, meta, deleter, std::nullopt)));
 
   return new_peer;
 }
@@ -1522,6 +1526,7 @@ struct TabletCreationMetadata {
   dockv::Partition partition;
   docdb::KeyBounds key_bounds;
   RaftGroupMetadataPtr raft_group_metadata;
+  OpId retryable_requests_flushed_op_id;
 };
 
 namespace {
@@ -1623,7 +1628,7 @@ Status TSTabletManager::StartSubtabletsSplit(
 void TSTabletManager::CreatePeerAndOpenTablet(
     const tablet::RaftGroupMetadataPtr& meta,
     const scoped_refptr<TransitionInProgressDeleter>& deleter,
-    CopyRetryableRequestsFromParent copy_retryable_requests_from_parent) {
+    std::optional<OpId> split_child_flushed_op_id) {
   Status s = ResultToStatus(CreateAndRegisterTabletPeer(meta, NEW_PEER));
   if (!s.ok()) {
     s = s.CloneAndPrepend("Failed to create and register tablet peer");
@@ -1637,7 +1642,7 @@ void TSTabletManager::CreatePeerAndOpenTablet(
     return;
   }
   s = open_tablet_pool_->SubmitFunc(std::bind(
-      &TSTabletManager::OpenTablet, this, meta, deleter, copy_retryable_requests_from_parent));
+      &TSTabletManager::OpenTablet, this, meta, deleter, split_child_flushed_op_id));
   if (!s.ok()) {
     s = s.CloneAndPrepend(Format("Failed to schedule opening tablet $0", meta->raft_group_id()));
     if (s.IsShutdownInProgress()) {
@@ -1783,10 +1788,16 @@ Status TSTabletManager::ApplyTabletSplit(
     tcmeta.raft_group_metadata->set_tablet_data_state(TABLET_DATA_READY);
     RETURN_NOT_OK(tcmeta.raft_group_metadata->Flush());
 
-    // This can happen if e.g., enable_flush_retryable_requests is off, or the parent does not
-    // have a flushed bootstrap state.
-    WARN_NOT_OK(tablet_peer->CopyBootstrapStateForTabletSplit(dest_wal_dir),
-                "Failed to copy bootstrap state for tablet split");
+    auto flushed_op_id = tablet_peer->CopyBootstrapStateForTabletSplit(dest_wal_dir);
+    if (flushed_op_id.ok()) {
+      tcmeta.retryable_requests_flushed_op_id = *flushed_op_id;
+    } else {
+      // This can happen if e.g., enable_flush_retryable_requests is off, or the parent does not
+      // have a flushed bootstrap state.
+      LOG(WARNING) << TabletLogPrefix(new_tablet_id)
+                   << "Failed to copy bootstrap state for tablet split: "
+                   << flushed_op_id.status();
+    }
   }
 
   if (PREDICT_FALSE(FLAGS_TEST_crash_before_source_tablet_mark_split_done)) {
@@ -1809,7 +1820,7 @@ Status TSTabletManager::ApplyTabletSplit(
     // See https://github.com/yugabyte/yugabyte-db/issues/4312 for more details.
     RETURN_NOT_OK(apply_pool_->SubmitFunc(std::bind(
         &TSTabletManager::CreatePeerAndOpenTablet, this, tcmeta.raft_group_metadata,
-        tcmeta.transition_deleter, CopyRetryableRequestsFromParent::kTrue)));
+        tcmeta.transition_deleter, tcmeta.retryable_requests_flushed_op_id)));
   }
 
   unregister_wal_se.Cancel();
@@ -1995,7 +2006,7 @@ Status TSTabletManager::DoApplyCloneTablet(
   // See https://github.com/yugabyte/yugabyte-db/issues/4312 for more details.
   RETURN_NOT_OK(apply_pool_->SubmitFunc(std::bind(
       &TSTabletManager::CreatePeerAndOpenTablet, this, target_meta, *transition_deleter_result,
-      CopyRetryableRequestsFromParent::kFalse)));
+      std::nullopt)));
   unregister_wal_se.Cancel();
 
   return Status::OK();
@@ -2258,8 +2269,10 @@ Status TSTabletManager::StartRemoteBootstrap(const StartRemoteBootstrapRequestPB
 
   MAYBE_FAULT(FLAGS_TEST_fault_crash_after_rb_finish_before_open);
 
+  AtomicFlagSleepMs(&FLAGS_TEST_sleep_before_open_remote_bootstrapped_tablet_ms);
+
   LOG(INFO) << kLogPrefix << "Remote bootstrap: Opening tablet";
-  OpenTablet(meta, nullptr, CopyRetryableRequestsFromParent::kFalse);
+  OpenTablet(meta, nullptr, std::nullopt);
   // If OpenTablet fails, tablet_peer->error() will be set.
   RETURN_NOT_OK(ShutdownAndTombstoneTabletPeerNotOk(
       tablet_peer->error(), tablet_peer, meta, fs_manager_->uuid(),
@@ -2646,7 +2659,7 @@ Status MaybeAssignPerDbCgroups(
 void TSTabletManager::OpenTablet(
     const RaftGroupMetadataPtr& meta,
     const scoped_refptr<TransitionInProgressDeleter>& deleter,
-    CopyRetryableRequestsFromParent copy_retryable_requests_from_parent) {
+    std::optional<OpId> split_child_flushed_op_id) {
   string tablet_id = meta->raft_group_id();
   TRACE_EVENT1("tserver", "TSTabletManager::OpenTablet",
                "tablet_id", tablet_id);
@@ -2716,11 +2729,12 @@ void TSTabletManager::OpenTablet(
   // Copying is only valid before the child has replicated writes of its own. Every other open
   // rebuilds retryable requests from the child's bootstrap state and WAL, which includes the
   // parent's WAL up to the split op.
-  if (copy_retryable_requests_from_parent && FLAGS_enable_copy_retryable_requests_from_parent &&
+  if (split_child_flushed_op_id && FLAGS_enable_copy_retryable_requests_from_parent &&
       cmeta->has_split_parent_tablet_id()) {
+    TEST_SYNC_POINT("TSTabletManager::OpenTablet:CopyRetryableRequestsFromParent");
     auto parent_tablet_requests = GetTabletRetryableRequests(cmeta->split_parent_tablet_id());
     if (parent_tablet_requests.ok()) {
-      retryable_requests.CopyFrom(*parent_tablet_requests);
+      retryable_requests.CopyFrom(*parent_tablet_requests, *split_child_flushed_op_id);
       bootstrap_retryable_requests = false;
     } else {
       LOG(INFO) << kLogPrefix << "Failed to get tablet retryable requests: "
@@ -2876,6 +2890,9 @@ void TSTabletManager::OpenTablet(
     }
   }
 
+  // A removal replayed by the bootstrap destroys the storage of its index in the background, and
+  // the sweep would delete that storage under the destroy.
+  tablet->vector_indexes().WaitPendingDestroys();
   DeleteStartupUnlistedVectorIndexStorages(*meta);
 
   auto pool_tag = PoolTagForTablet(tablet);
@@ -3009,7 +3026,25 @@ Status TSTabletManager::TriggerAdminCompaction(
   };
 
   for (auto tablet : tablets) {
-    RETURN_NOT_OK(tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options));
+    // Do not return here: callbacks of already submitted compactions reference this frame.
+    // The wait is short: a tablet object exists once bootstrap is done, so it is for the rest of
+    // TabletPeer::Start, or for a truncate or restore that reopened the DB to complete.
+    auto status = tablet->WaitCompactionsEnabled(options.deadline);
+    if (status.ok()) {
+      status = tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options);
+    }
+    if (!status.ok()) {
+      LOG_WITH_PREFIX(WARNING) << "Failed to trigger admin compaction of tablet "
+                               << tablet->tablet_id() << ": " << status;
+      {
+        std::lock_guard lock(first_compaction_error_mutex);
+        if (first_compaction_error.ok()) {
+          first_compaction_error = std::move(status);
+        }
+      }
+      latch.CountDown();
+      continue;
+    }
     tablet_ids.push_back(tablet->tablet_id());
     total_size += tablet->GetCurrentVersionSstFilesSize();
   }
@@ -3032,7 +3067,8 @@ Status TSTabletManager::TriggerAdminCompaction(
     }
   }
 
-  return Status::OK();
+  // Without should_wait, only a submission failure sets it.
+  return first_compaction_error;
 }
 
 void TSTabletManager::StartShutdown() {

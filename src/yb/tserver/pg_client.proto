@@ -38,6 +38,8 @@ service PgClientService {
   }
 
   rpc AlterDatabase(PgAlterDatabaseRequestPB) returns (PgAlterDatabaseResponsePB);
+  rpc AlterPublicationAddTables(PgAlterPublicationAddTablesRequestPB)
+      returns (PgAlterPublicationAddTablesResponsePB);
   rpc AlterTable(PgAlterTableRequestPB) returns (PgAlterTableResponsePB);
   rpc BackfillIndex(PgBackfillIndexRequestPB) returns (PgBackfillIndexResponsePB);
   rpc StartTableBackfill(PgStartTableBackfillRequestPB)
@@ -353,6 +355,9 @@ message PgAlterTableRequestPB {
   // Used to setup the session in case the table is being altered in a
   // transaction block with transactional ddl enabled i.e. use_regular_transaction_block is true.
   PgPerformOptionsPB options = 12;
+  // Set when the request drops columns: innermost sub-transaction that a rollback can still
+  // target, not counting the per-statement ones of READ COMMITTED. 0 means unset.
+  uint32 innermost_savepoint_sub_transaction_id = 13;
 }
 
 message PgAlterTableResponsePB {
@@ -416,6 +421,19 @@ enum PGReplicationSlotOrderingMode {
   ReplicationSlotOrderingModePg_UNDEFINED = 0;
   ReplicationSlotOrderingModePg_ROW = 1;
   ReplicationSlotOrderingModePg_TRANSACTION = 2;
+}
+
+message PgAlterPublicationAddTablesRequestPB {
+  uint64 session_id = 1;
+  uint32 database_oid = 2;
+  string publication_name = 3;
+  repeated bytes added_table_ids = 4;
+  bool use_regular_transaction_block = 5;
+  PgPerformOptionsPB options = 6;
+}
+
+message PgAlterPublicationAddTablesResponsePB {
+  AppStatusPB status = 1;
 }
 
 message PgCreateReplicationSlotRequestPB {
@@ -595,7 +613,9 @@ message PgGetXClusterRoleRequestPB {
 
 message PgFinishTransactionRequestPB {
   message DdlModePB {
-    // This transaction contains changes to the DocDB schema protobufs.
+    // This transaction contains changes to the DocDB schema protobufs. Also set by publication DDLs
+    // that change publication bound CDCSDK streams: no DocDB schema changes there, but the master
+    // keeps state for them until it learns the transaction's outcome.
     bool has_docdb_schema_changes = 1;
     OptionalUint32PB silently_altered_db = 2;
     // Use transaction block for DDL operations instead of a separate autonomous

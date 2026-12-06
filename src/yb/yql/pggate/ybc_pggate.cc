@@ -96,9 +96,6 @@ DECLARE_int32(num_connections_to_server);
 
 DECLARE_int32(delay_alter_sequence_sec);
 
-// Not read here today. The guardrail that blocks concurrent DDLs by default (#34673) will read it.
-DECLARE_bool(ysql_enable_concurrent_ddl);
-
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
 
@@ -1478,6 +1475,10 @@ YbcStatus YBCPgDmlAppendTarget(
   return ToYBCStatus(pgapi->DmlAppendTarget(handle, target, is_for_secondary_index));
 }
 
+YbcStatus YBCPgDmlAppendAggregateTarget(YbcPgStatement handle, YbcPgExpr target, int index) {
+  return ToYBCStatus(pgapi->DmlAppendAggregateTarget(handle, target, index));
+}
+
 YbcStatus YbPgDmlAppendQual(
     YbcPgStatement handle, YbcPgExpr qual, uint32_t serialization_version,
     bool is_for_secondary_index) {
@@ -1850,7 +1851,7 @@ YbcStatus YBCPgFetchRequestedYbctids(YbcPgStatement handle, const YbcPgExecParam
   return ToYBCStatus(pgapi->FetchRequestedYbctids(handle, exec_params, ybctids));
 }
 
-YbcStatus YBCPgBindYbctids(YbcPgStatement handle, int n, uintptr_t* ybctids) {
+YbcStatus YBCPgBindYbctids(YbcPgStatement handle, int n, uint64_t* ybctids) {
   return ToYBCStatus(pgapi->BindYbctids(handle, n, ybctids));
 }
 
@@ -2609,13 +2610,9 @@ void YBCPgSetThreadLocalYbExpressionVersion(int yb_expr_version) {
   PgSetThreadLocalYbExpressionVersion(yb_expr_version);
 }
 
-YbcPgThreadLocalRegexpCache* YBCPgGetThreadLocalRegexpCache() {
-  return PgGetThreadLocalRegexpCache();
-}
-
-YbcPgThreadLocalRegexpCache* YBCPgInitThreadLocalRegexpCache(
-    size_t buffer_size, YbcPgThreadLocalRegexpCacheCleanup cleanup) {
-  return PgInitThreadLocalRegexpCache(buffer_size, cleanup);
+void YBCPgRegisterThreadLocalRegexpCacheCleanup(
+    YbcPgThreadLocalRegexpCacheCleanup cleanup) {
+  PgRegisterThreadLocalRegexpCacheCleanup(cleanup);
 }
 
 void* YBCPgSetThreadLocalJumpBuffer(void* new_buffer) {
@@ -3050,6 +3047,19 @@ YbcStatus YBCPgUpdatePublicationTableList(
   }
 
   return YBCStatusOK();
+}
+
+YbcStatus YBCPgAlterPublicationAddTables(
+    const YbcPgOid database_oid, const char* publication_name, YbcPgOid* relfilenodes,
+    size_t num_relations) {
+  std::vector<PgObjectId> tables;
+  tables.reserve(num_relations);
+  for (size_t i = 0; i < num_relations; i++) {
+    tables.emplace_back(database_oid, relfilenodes[i]);
+  }
+
+  return ToYBCStatus(pgapi->AlterPublicationAddTables(
+      database_oid, std::string(publication_name), tables));
 }
 
 YbcStatus YBCPgDestroyVirtualWalForCDC() {
@@ -3620,14 +3630,14 @@ YbcStatus YBCWaitForLockersMultiple(
 
 bool YBCPgYsqlMajorVersionUpgradeInProgress() {
   /*
-   * yb_upgrade_to_pg15_completed is only available on the newer code version.
+   * yb_upgrade_to_pg19_completed is only available on the newer code version.
    * So we use yb_major_version_upgrade_compatibility to determine if the YSQL major upgrade is in
    * progress on processes running the older version.
    * We cannot rely on yb_major_version_upgrade_compatibility only, since it will be reset in the
    * Monitoring Phase.
    * DevNote: Keep this in sync with IsYsqlMajorVersionUpgradeInProgress.
    */
-  return yb_major_version_upgrade_compatibility > 0 || !yb_upgrade_to_pg15_completed;
+  return yb_major_version_upgrade_compatibility > 0 || !yb_upgrade_to_pg19_completed;
 }
 
 bool YBCIsBinaryUpgrade() {

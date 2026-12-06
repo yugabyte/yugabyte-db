@@ -11,6 +11,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import com.google.inject.Inject;
 import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.common.CloudUtil.Protocol;
@@ -45,6 +46,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import lombok.Value;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -74,6 +76,7 @@ import software.amazon.awssdk.services.ec2.model.DescribeImagesResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypeOfferingsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypeOfferingsResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypesRequest;
+import software.amazon.awssdk.services.ec2.model.DescribeInstanceTypesResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeInstancesRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeKeyPairsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeSecurityGroupsRequest;
@@ -86,11 +89,13 @@ import software.amazon.awssdk.services.ec2.model.DescribeVolumesRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeVolumesResponse;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsRequest;
 import software.amazon.awssdk.services.ec2.model.DescribeVpcsResponse;
+import software.amazon.awssdk.services.ec2.model.EbsOptimizedInfo;
 import software.amazon.awssdk.services.ec2.model.Ec2Exception;
 import software.amazon.awssdk.services.ec2.model.Filter;
 import software.amazon.awssdk.services.ec2.model.Image;
 import software.amazon.awssdk.services.ec2.model.Instance;
 import software.amazon.awssdk.services.ec2.model.InstanceBlockDeviceMapping;
+import software.amazon.awssdk.services.ec2.model.InstanceTypeInfo;
 import software.amazon.awssdk.services.ec2.model.InstanceTypeOffering;
 import software.amazon.awssdk.services.ec2.model.LocationType;
 import software.amazon.awssdk.services.ec2.model.Reservation;
@@ -173,6 +178,8 @@ public class AWSCloudImpl implements CloudAPI {
 
   private static final long TARGET_GROUP_DELETE_RETRY_DELAY_SECS = 2;
   private static final long TARGET_GROUP_DELETE_TIMEOUT_SECS = 120;
+  private static final int DESCRIBE_INSTANCE_TYPES_BATCH_SIZE = 100;
+  private static final int DESCRIBE_INSTANCE_TYPE_OFFERINGS_PAGE_SIZE = 1000;
 
   private static final String MISSING_ELB_SERVICE_LINKED_ROLE_MSG =
       "The AWS account has no Elastic Load Balancing service-linked role"
@@ -1773,6 +1780,82 @@ public class AWSCloudImpl implements CloudAPI {
               latestModificationStart(ec2Client, volume.volumeId())));
     }
     return Optional.of(CloudAPI.NodeDiskSpec.mergeDataDisks(instanceType, perVolume));
+  }
+
+  /**
+   * EBS baseline throughput and IOPS per instance type. Only types the region offers are looked up,
+   * by name, so types it does not offer are absent. Types it offers without {@code
+   * EbsOptimizedInfo} map to empty {@link DiskLimits}.
+   */
+  public Map<String, DiskLimits> getInstanceTypeDiskLimits(
+      Provider provider, String regionCode, Set<String> instanceTypes) {
+    Map<String, DiskLimits> limits = new HashMap<>();
+    if (CollectionUtils.isEmpty(instanceTypes)) {
+      return limits;
+    }
+    Ec2Client ec2Client = getEC2Client(provider, regionCode);
+    // Naming a type the region does not offer fails the whole DescribeInstanceTypes call.
+    Set<String> offered = new HashSet<>(instanceTypes);
+    offered.retainAll(getInstanceTypesOfferedInRegion(ec2Client));
+    for (List<String> batch : Iterables.partition(offered, DESCRIBE_INSTANCE_TYPES_BATCH_SIZE)) {
+      putDiskLimits(ec2Client, batch, limits);
+    }
+    return limits;
+  }
+
+  private static Set<String> getInstanceTypesOfferedInRegion(Ec2Client ec2Client) {
+    Set<String> offered = new HashSet<>();
+    String token = null;
+    do {
+      DescribeInstanceTypeOfferingsRequest.Builder request =
+          DescribeInstanceTypeOfferingsRequest.builder()
+              .locationType(LocationType.REGION)
+              .maxResults(DESCRIBE_INSTANCE_TYPE_OFFERINGS_PAGE_SIZE);
+      if (StringUtils.isNotBlank(token)) {
+        request.nextToken(token);
+      }
+      DescribeInstanceTypeOfferingsResponse response =
+          ec2Client.describeInstanceTypeOfferings(request.build());
+      for (InstanceTypeOffering offering : response.instanceTypeOfferings()) {
+        offered.add(offering.instanceTypeAsString());
+      }
+      token = response.nextToken();
+    } while (StringUtils.isNotBlank(token));
+    return offered;
+  }
+
+  private static void putDiskLimits(
+      Ec2Client ec2Client, List<String> instanceTypes, Map<String, DiskLimits> limits) {
+    String token = null;
+    do {
+      DescribeInstanceTypesRequest.Builder request =
+          DescribeInstanceTypesRequest.builder().instanceTypesWithStrings(instanceTypes);
+      if (StringUtils.isNotBlank(token)) {
+        request.nextToken(token);
+      }
+      DescribeInstanceTypesResponse response = ec2Client.describeInstanceTypes(request.build());
+      for (InstanceTypeInfo info : response.instanceTypes()) {
+        EbsOptimizedInfo ebs = info.ebsInfo() == null ? null : info.ebsInfo().ebsOptimizedInfo();
+        limits.put(
+            info.instanceTypeAsString(),
+            ebs == null
+                ? new DiskLimits(null, null)
+                : new DiskLimits(ebs.baselineThroughputInMBps(), ebs.baselineIops()));
+      }
+      token = response.nextToken();
+    } while (StringUtils.isNotBlank(token));
+  }
+
+  /** Baseline EBS throughput and IOPS for one instance type. Empty when AWS publishes none. */
+  @Value
+  public static class DiskLimits {
+    // MB/s (decimal), as EbsOptimizedInfo publishes it.
+    Double throughputMBps;
+    Integer iops;
+
+    public boolean isEmpty() {
+      return throughputMBps == null && iops == null;
+    }
   }
 
   private String resolveInstanceId(Ec2Client ec2Client, NodeDetails node) {

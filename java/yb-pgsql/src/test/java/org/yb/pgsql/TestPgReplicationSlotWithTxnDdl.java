@@ -22,6 +22,8 @@ import com.yugabyte.PGConnection;
 import com.yugabyte.replication.LogSequenceNumber;
 import com.yugabyte.replication.PGReplicationConnection;
 import com.yugabyte.replication.PGReplicationStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -34,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -45,6 +48,7 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
       PgReplicationSlotTestUtil.YB_OUTPUT_PLUGIN_NAME;
   private static final int INT4_OID = 23;
   private static final int TEXT_OID = 25;
+  private static final String PG_OUTPUT_PLUGIN_NAME = "pgoutput";
   private static final int INT8_OID = 20;
   private static final int VARCHAR_OID = 1043;
 
@@ -70,6 +74,21 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     toggleDDLMode(flagMap, /* useLegacy */ false);
     flagMap.put("ysql_yb_enable_ddl_savepoint_support", "true");
     return flagMap;
+  }
+
+  // A fresh cluster's LISTEN/NOTIFY bootstrap DDL in yb_system must commit before a slot's
+  // consistent snapshot; otherwise its empty catalog transaction takes an xid in the stream and
+  // shifts every expected xid.
+  @Before
+  public void waitForListenNotifyBootstrapBeforeTest() throws Exception {
+    waitForListenNotifyBootstrap();
+  }
+
+  @Override
+  public void restartClusterWithFlags(Map<String, String> additionalMasterFlags,
+      Map<String, String> additionalTserverFlags) throws Exception {
+    super.restartClusterWithFlags(additionalMasterFlags, additionalTserverFlags);
+    waitForListenNotifyBootstrap();
   }
 
   private void createSlot(PGReplicationConnection replConnection, String slotName,
@@ -2213,6 +2232,100 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
     conn.close();
   }
 
+  // ALTER PUBLICATION ... RENAME invalidates only pgoutput's RelationSyncCache: the entries of the
+  // publication's tables, or the whole cache for a FOR ALL TABLES publication. The walsender must
+  // apply that invalidation, also when the rename runs on another node: once the streamed
+  // publication is renamed away, its table is no longer published. A second publication on another
+  // table shows when the walsender has moved past the change that must be skipped. Needs this
+  // class's mode, where the walsender applies catalog invalidations during streaming and reads the
+  // catalog as of each change.
+  @Test
+  public void testPublicationRenameInvalidatesRelSyncCacheOnSameNode() throws Exception {
+    testPublicationRenameInvalidatesRelSyncCache(false /* differentNode */, false /* allTables */);
+  }
+
+  @Test
+  public void testPublicationRenameInvalidatesRelSyncCacheOnDifferentNode() throws Exception {
+    testPublicationRenameInvalidatesRelSyncCache(true /* differentNode */, false /* allTables */);
+  }
+
+  @Test
+  public void testAllTablesPublicationRenameInvalidatesRelSyncCacheOnSameNode() throws Exception {
+    testPublicationRenameInvalidatesRelSyncCache(false /* differentNode */, true /* allTables */);
+  }
+
+  @Test
+  public void testAllTablesPublicationRenameInvalidatesRelSyncCacheOnDifferentNode()
+      throws Exception {
+    testPublicationRenameInvalidatesRelSyncCache(true /* differentNode */, true /* allTables */);
+  }
+
+  private void testPublicationRenameInvalidatesRelSyncCache(
+      boolean differentNode, boolean allTables) throws Exception {
+    // The walsender looks its publications up by name whenever it refreshes the publication table
+    // list, and fails if one is missing. Keep that from happening while the publication is renamed
+    // away: no implicit refresh on catalog changes, and no periodic one during the test.
+    Map<String, String> tserverFlags = getTServerFlags();
+    Map<String, String> masterFlags = getMasterFlags();
+    tserverFlags.put("ysql_yb_enable_implicit_dynamic_tables_logical_replication", "false");
+    masterFlags.put("ysql_yb_enable_implicit_dynamic_tables_logical_replication", "false");
+    tserverFlags.put("cdcsdk_publication_list_refresh_interval_secs", "10000");
+    restartClusterWithFlags(masterFlags, tserverFlags);
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE TABLE t1 (a int primary key, b int)");
+      stmt.execute("ALTER TABLE t1 REPLICA IDENTITY DEFAULT");
+      stmt.execute("CREATE TABLE t2 (a int primary key, b int)");
+      stmt.execute("ALTER TABLE t2 REPLICA IDENTITY DEFAULT");
+      stmt.execute(allTables
+          ? "CREATE PUBLICATION pub FOR ALL TABLES"
+          : "CREATE PUBLICATION pub FOR TABLE t1");
+      stmt.execute("CREATE PUBLICATION pub2 FOR TABLE t2");
+    }
+
+    String slotName = "test_pub_rename_relsync";
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection =
+        conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, slotName, PG_OUTPUT_PLUGIN_NAME);
+
+    PGReplicationStream stream = startStream(replConnection, slotName, "pub,pub2");
+
+    List<PgOutputMessage> result = new ArrayList<PgOutputMessage>();
+    try (Connection ddlConn =
+             getConnectionBuilder().withTServer(differentNode ? 1 : 0).connect();
+         Statement stmt = ddlConn.createStatement()) {
+      stmt.execute("INSERT INTO t1 VALUES (1, 1)");
+      result.addAll(receiveMessage(stream, 4));
+
+      stmt.execute("ALTER PUBLICATION pub RENAME TO pub_renamed");
+      // Let the new catalog version reach the walsender's node.
+      waitForTServerHeartbeat();
+      // Not published: "pub" no longer exists, and t1 is in no other publication.
+      stmt.execute("INSERT INTO t1 VALUES (2, 2)");
+      // Published through pub2. Arrives first only if the insert above was skipped.
+      stmt.execute("INSERT INTO t2 VALUES (3, 3)");
+      result.addAll(receiveMessage(stream, 4));
+    }
+
+    // pgoutput rejects replica identity CHANGE, so the tables use DEFAULT ('d'), unlike relation().
+    List<PgOutputRelationMessageColumn> columns =
+        Arrays.asList(column("a", INT4_OID), column("b", INT4_OID));
+    List<PgOutputMessage> expectedResult = Arrays.asList(
+        beginMessage(2),
+        PgOutputRelationMessage.CreateForComparison("public", "t1", 'd', columns),
+        insert("1", "1"),
+        commitMessage(),
+        beginMessage(4),
+        PgOutputRelationMessage.CreateForComparison("public", "t2", 'd', columns),
+        insert("3", "3"),
+        commitMessage());
+    assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
   // DROP COLUMN removes a column added in the same transaction at once. Decoding the INSERT's
   // intent reloads the schema at its time, which has d, so the producer also sends d with the
   // UPDATE.
@@ -2808,6 +2921,59 @@ public class TestPgReplicationSlotWithTxnDdl extends BasePgSQLTest {
         insert("2", "two"),
         commitMessage());
     assertMessages(expectedResult, result);
+
+    stream.close();
+    conn.close();
+  }
+
+  // ALTER TABLE ... SET SCHEMA updates the table's pg_class row. test_decoding takes the schema
+  // name from the pg_class cache, so the row written before the move must not leave a stale entry
+  // behind for the rows after it, in the same transaction and in later ones.
+  @Test
+  public void setSchemaAfterInsertInsideTransactionWithTestDecoding() throws Exception {
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE SCHEMA s2");
+      stmt.execute("CREATE TABLE t (k int primary key, v text)");
+    }
+
+    Connection conn = getConnectionBuilder().withTServer(0).replicationConnect();
+    PGReplicationConnection replConnection = conn.unwrap(PGConnection.class).getReplicationAPI();
+    createSlot(replConnection, "test_slot", "test_decoding");
+
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("BEGIN");
+      stmt.execute("INSERT INTO t VALUES (1, 'before')");
+      stmt.execute("ALTER TABLE t SET SCHEMA s2");
+      stmt.execute("ALTER TABLE s2.t RENAME TO t2");
+      stmt.execute("INSERT INTO s2.t2 VALUES (2, 'after')");
+      stmt.execute("COMMIT");
+      stmt.execute("INSERT INTO s2.t2 VALUES (3, 'next txn')");
+    }
+
+    PGReplicationStream stream = replConnection.replicationStream()
+        .logical()
+        .withSlotName("test_slot")
+        .withStartPosition(LogSequenceNumber.valueOf(0L))
+        .withSlotOption("include-xids", false)
+        .withSlotOption("skip-empty-xacts", true)
+        .start();
+
+    List<String> result = new ArrayList<>();
+    for (int i = 0; i < 7; i++) {
+      ByteBuffer buffer = stream.read();
+      result.add(new String(buffer.array(), buffer.arrayOffset(),
+          buffer.array().length - buffer.arrayOffset(), StandardCharsets.UTF_8));
+    }
+
+    List<String> expectedResult = Arrays.asList(
+        "BEGIN",
+        "table public.t: INSERT: k[integer]:1 v[text]:'before'",
+        "table s2.t2: INSERT: k[integer]:2 v[text]:'after'",
+        "COMMIT",
+        "BEGIN",
+        "table s2.t2: INSERT: k[integer]:3 v[text]:'next txn'",
+        "COMMIT");
+    assertEquals(expectedResult, result);
 
     stream.close();
     conn.close();

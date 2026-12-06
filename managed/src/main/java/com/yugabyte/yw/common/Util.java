@@ -171,6 +171,8 @@ public class Util {
   public static final String UNIVERSE_UUID = "universeUUID";
   public static final String SOURCE_UNIVERSE_UUID = "sourceUniverseUUID";
   public static final String TARGET_UNIVERSE_UUID = "targetUniverseUUID";
+  // The universe that owns a backup schedule, in the schedule row (V2 schedule delete authz).
+  public static final String OWNER_UUID = "ownerUUID";
   // Nested path into TaskInfo.taskParams used by the V2 task rollback authz to resolve the
   // universe from a failed task (mirrors the V1 rollback @Resource path).
   public static final String TASK_PARAMS_UNIVERSE_UUID = "taskParams.universeUUID";
@@ -2035,7 +2037,9 @@ public class Util {
 
   public static Provider getProviderForNode(NodeDetails nodeDetails, Cluster cluster) {
     if (!cluster.userIntent.isMulticloudSupport()) {
-      return getSingleProvider(cluster);
+      return cluster
+          .getProviderOfNodeOutsidePlacement(nodeDetails)
+          .orElseGet(() -> getSingleProvider(cluster));
     }
     return Provider.getOrBadRequest(cluster.getProviderUUIDForNode(nodeDetails));
   }
@@ -2065,17 +2069,30 @@ public class Util {
    * @return the path to "yb-data/" folder on the node
    */
   public static String getDataDirectoryPath(Universe universe, NodeDetails node, Config config) {
-    String dataDirPath = config.getString("yb.support_bundle.default_mount_point_prefix") + "0";
+    Provider provider = Util.getProviderForNode(node, universe);
     Cluster cluster = universe.getCluster(node.placementUuid);
-    Provider provider = getProviderForNode(node, cluster);
+    return getDataDirectoryPath(provider, cluster.userIntent, node, config);
+  }
 
+  /**
+   * Gets the path to "yb-data/" folder on the node (Ex: "/mnt/d0", "/mnt/disk0")
+   *
+   * @param provider
+   * @param userIntent
+   * @param node
+   * @param config
+   * @return the path to "yb-data/" folder on the node
+   */
+  public static String getDataDirectoryPath(
+      Provider provider, UserIntent userIntent, NodeDetails node, Config config) {
+    String dataDirPath = config.getString("yb.support_bundle.default_mount_point_prefix") + "0";
     if (provider.getCloudCode() == CloudType.onprem) {
       // On prem universes:
       // Onprem universes have to specify the mount points for the volumes at the time of provider
       // creation itself.
       // This is stored at universe.cluster.userIntent.deviceInfo.mountPoints
       try {
-        String mountPoints = cluster.userIntent.evaluateDeviceInfoForNode(node).mountPoints;
+        String mountPoints = userIntent.evaluateDeviceInfoForNode(node).mountPoints;
         dataDirPath = mountPoints.split(",")[0];
       } catch (Exception e) {
         log.error(String.format("On prem invalid mount points. Defaulting to %s", dataDirPath), e);
