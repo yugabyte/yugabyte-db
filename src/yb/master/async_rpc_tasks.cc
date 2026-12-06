@@ -1219,8 +1219,9 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
     VLOG_WITH_FUNC(1) << "Marking table " << table_->ToString() << " as RUNNING";
     Status s = master_->catalog_manager()->PromoteTableToRunningState(table_, epoch());
     if (!s.ok()) {
-      // The sys catalog write fails when the task's epoch is stale (shutdown, leader change, PITR
-      // restore). The catalog reload resends AddTableToTablet for a PREPARING table.
+      // The sys catalog write is expected to fail when the master is shutting down, in shell mode,
+      // no longer the ready leader, or has a new leader epoch; IsEpochValid checks all of these.
+      // The catalog reload resends AddTableToTablet for a PREPARING table.
       // Release the table lock before IsEpochValid, which takes catalog manager and raft locks.
       bool expected_failure = table_->LockForRead()->started_hiding_or_deleting();
       if (!expected_failure) {
