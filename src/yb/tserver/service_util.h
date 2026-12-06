@@ -68,8 +68,11 @@ void SetupErrorAndRespond(LWTabletServerErrorPB* error,
 
 Result<int64_t> LeaderTerm(const tablet::TabletPeer& tablet_peer);
 
-std::shared_ptr<TabletConsensusInfoPB> GetTabletConsensusInfoFromTabletPeer(
-    const tablet::TabletPeerPtr& peer);
+// Same as above, for tablet_peer's consensus already fetched by the caller.
+Result<int64_t> LeaderTerm(
+    const tablet::TabletPeer& tablet_peer, const consensus::Consensus& consensus);
+
+TabletConsensusInfoPB GetTabletConsensusInfo(const consensus::RaftConsensus& consensus);
 
 std::string CatalogInvalMessagesDataDebugString(const master::TSHeartbeatResponsePB& resp);
 std::string CatalogInvalMessagesDataDebugString(

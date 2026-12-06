@@ -310,7 +310,8 @@ Status TabletPeer::InitTabletPeer(
         raft_notifications_pool,
         retryable_requests,
         multi_raft_manager);
-    has_consensus_.store(true, std::memory_order_release);
+    consensus_weak_ = consensus_;
+    consensus_obj_state_.store(TabletObjectState::kAvailable, std::memory_order_release);
     consensus = consensus_;
 
     bootstrap_state_manager_ = bootstrap_state_manager;
@@ -648,7 +649,7 @@ void TabletPeer::CompleteShutdown() {
       bootstrap_state_flusher_.reset();
     }
     // Release mem tracker resources.
-    has_consensus_.store(false, std::memory_order_release);
+    consensus_obj_state_.store(TabletObjectState::kDestroyed, std::memory_order_release);
     // Clear the consensus and destroy it outside the lock.
     consensus_.swap(consensus);
     prepare_thread_.reset();
@@ -768,7 +769,8 @@ Status TabletPeer::WaitUntilConsensusRunning(const MonoDelta& timeout) {
           Format("The tablet is already shutting down or shutdown. State: $0",
                  RaftGroupStatePB_Name(cached_state)));
     }
-    if (cached_state == RUNNING && has_consensus_.load(std::memory_order_acquire) &&
+    if (cached_state == RUNNING &&
+        consensus_obj_state_.load(std::memory_order_acquire) == TabletObjectState::kAvailable &&
         VERIFY_RESULT(GetRaftConsensus())->IsRunning()) {
       break;
     }
@@ -1907,14 +1909,19 @@ Result<std::shared_ptr<consensus::Consensus>> TabletPeer::GetConsensus() const {
 }
 
 Result<shared_ptr<consensus::RaftConsensus>> TabletPeer::GetRaftConsensus() const {
-  std::lock_guard lock(lock_);
+  // Lock free: called several times by every read and write. Shutdown can start right after this
+  // returns anyway, so checking it under lock_ would not help the caller.
   // Cannot use NotFound status for the shutting down case as later the status may be extended with
   // TabletServerErrorPB::TABLET_NOT_RUNNING error code, and this combination of the status and
   // the code is not expected and is not considered as a retryable operation at least by yb-client.
   // Refer to https://github.com/yugabyte/yugabyte-db/issues/19033 for the details.
   SCHECK(!IsShutdownStarted(), IllegalState, "Tablet peer $0 is shutting down", LogPrefix());
-  SCHECK(consensus_, IllegalState, "Tablet peer $0 is not started yet", LogPrefix());
-  return consensus_;
+  SCHECK(
+      consensus_obj_state_.load(std::memory_order_acquire) != TabletObjectState::kUninitialized,
+      IllegalState, "Tablet peer $0 is not started yet", LogPrefix());
+  auto consensus = consensus_weak_.lock();
+  SCHECK(consensus, IllegalState, "Tablet peer $0 is shutting down", LogPrefix());
+  return consensus;
 }
 
 shared_ptr<consensus::RaftConsensus> TabletPeer::GetRaftConsensusUnsafe() const {

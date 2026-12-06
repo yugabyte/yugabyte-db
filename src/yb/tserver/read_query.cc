@@ -133,8 +133,7 @@ class ReadQuery : public std::enable_shared_from_this<ReadQuery>, public rpc::Th
         read_tablet_provider_(*read_tablet_provider),
         req_(req),
         resp_(resp),
-        context_(std::move(context)),
-        tablet_consensus_info_(nullptr) {}
+        context_(std::move(context)) {}
 
   void Perform() {
     RespondIfFailed(DoPerform());
@@ -242,7 +241,9 @@ class ReadQuery : public std::enable_shared_from_this<ReadQuery>, public rpc::Th
   bool reading_from_non_leader_ = false;
   RequestScope request_scope_;
   std::shared_ptr<ReadQuery> retained_self_;
-  std::shared_ptr<TabletConsensusInfoPB> tablet_consensus_info_;
+  // Consensus of the tablet, or of the sys catalog for a virtual tablet. Its committed config is
+  // returned to a client whose config is older.
+  std::shared_ptr<consensus::RaftConsensus> consensus_;
   // Op id of the async locking write issued by this read, applied to resp_ after the read
   // completes since Complete() clears resp_ on each attempt.
   OpId async_write_op_id_;
@@ -471,7 +472,7 @@ Status ReadQuery::DoPerform() {
   auto tablet_peer = leader_peer_.peer;
 
   if (tablet_peer) {
-    tablet_consensus_info_ = GetTabletConsensusInfoFromTabletPeer(tablet_peer);
+    consensus_ = ResultToValue(tablet_peer->GetRaftConsensus(), {});
   } else {
     if (abstract_tablet_ && abstract_tablet_->system()) {
       // Get tablet consensus info from system catalog tablet if we found a system tablet,
@@ -482,12 +483,12 @@ Status ReadQuery::DoPerform() {
       auto sys_catalog_tablet_peer =
           server_.tablet_peer_lookup()->GetServingTablet(Slice(master::kSysCatalogTabletId));
       if (sys_catalog_tablet_peer) {
-        tablet_consensus_info_ =
-            GetTabletConsensusInfoFromTabletPeer(sys_catalog_tablet_peer.get());
+        consensus_ = ResultToValue((*sys_catalog_tablet_peer)->GetRaftConsensus(), {});
       }
     }
   }
-  reading_from_non_leader_ = tablet_peer && !CheckPeerIsLeader(*tablet_peer).ok();
+  reading_from_non_leader_ =
+      tablet_peer && (!consensus_ || !LeaderTerm(*tablet_peer, *consensus_).ok());
   if (PREDICT_FALSE(FLAGS_TEST_assert_reads_served_by_follower)) {
     CHECK_NE(req_->consistency_level(), YBConsistencyLevel::STRONG)
         << "--TEST_assert_reads_served_by_follower is true but consistency level is "
@@ -741,10 +742,9 @@ Status ReadQuery::Complete() {
     LOG(INFO) << txn_id << " READ DONE: " << key << " = " << result;
   }
 #endif
-  if (tablet_consensus_info_ && req_->has_raft_config_opid_index() &&
-      req_->raft_config_opid_index() <
-          tablet_consensus_info_.get()->consensus_state().config().committed_op_index()) {
-    resp_->mutable_tablet_consensus_info()->CopyFrom(*tablet_consensus_info_.get());
+  if (consensus_ && req_->has_raft_config_opid_index() &&
+      req_->raft_config_opid_index() < consensus_->GetCachedCommittedConfigOpIndex()) {
+    resp_->mutable_tablet_consensus_info()->CopyFrom(GetTabletConsensusInfo(*consensus_));
   }
 
   MakeRpcOperationCompletionCallback(std::move(context_), resp_, server_.Clock())(Status::OK());

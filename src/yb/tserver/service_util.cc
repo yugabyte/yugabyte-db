@@ -145,13 +145,17 @@ Result<int64_t> LeaderTerm(const tablet::TabletPeer& tablet_peer) {
     }
     return STATUS(Aborted, "Tablet peer was closed");
   }
-  auto& consensus = consensus_result.get();
-  auto leader_state = consensus->GetLeaderState();
+  return LeaderTerm(tablet_peer, **consensus_result);
+}
+
+Result<int64_t> LeaderTerm(
+    const tablet::TabletPeer& tablet_peer, const consensus::Consensus& consensus) {
+  auto leader_state = consensus.GetLeaderState();
 
   VLOG(1) << Format(
       "Check for tablet $0 peer $1. Peer role is $2. Leader status is $3.",
       tablet_peer.tablet_id(), tablet_peer.permanent_uuid(),
-      consensus->role(), std::to_underlying(leader_state.status));
+      consensus.role(), std::to_underlying(leader_state.status));
 
   if (!leader_state.ok()) {
     typedef consensus::LeaderStatus LeaderStatus;
@@ -217,14 +221,21 @@ Status LeaderTabletPeer::FillTerm() {
   return Status::OK();
 }
 
-Status CheckPeerIsReady(
-    const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet) {
+namespace {
+
+Result<std::shared_ptr<consensus::Consensus>> GetConsensusIfRunning(
+    const tablet::TabletPeer& tablet_peer) {
   auto consensus_result = tablet_peer.GetConsensus();
   if (!consensus_result) {
     return consensus_result.status().CloneAndAddErrorCode(
         TabletServerError(TabletServerErrorPB::TABLET_NOT_RUNNING));
   }
+  return std::move(*consensus_result);
+}
 
+// CheckPeerIsReady without the consensus check.
+Status CheckPeerIsReadyExceptConsensus(
+    const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet) {
   Status s = tablet_peer.CheckRunning();
   if (!s.ok()) {
     return s.CloneAndAddErrorCode(TabletServerError(TabletServerErrorPB::TABLET_NOT_RUNNING));
@@ -251,6 +262,14 @@ Status CheckPeerIsReady(
   return Status::OK();
 }
 
+} // namespace
+
+Status CheckPeerIsReady(
+    const tablet::TabletPeer& tablet_peer, AllowSplitTablet allow_split_tablet) {
+  RETURN_NOT_OK(GetConsensusIfRunning(tablet_peer));
+  return CheckPeerIsReadyExceptConsensus(tablet_peer, allow_split_tablet);
+}
+
 
 Status CheckPeerIsLeader(const tablet::TabletPeer& tablet_peer) {
   return ResultToStatus(LeaderTerm(tablet_peer));
@@ -261,17 +280,11 @@ bool IsErrorCodeNotTheLeader(const Status& status) {
   return code && code.value() == TabletServerErrorPB::NOT_THE_LEADER;
 }
 
-std::shared_ptr<TabletConsensusInfoPB> GetTabletConsensusInfoFromTabletPeer(
-    const tablet::TabletPeerPtr& peer) {
-  if (auto consensus = peer->GetRaftConsensus()) {
-    std::shared_ptr<TabletConsensusInfoPB> tablet_consensus_info =
-        std::make_shared<TabletConsensusInfoPB>();
-    tablet_consensus_info->set_tablet_id(peer->tablet_id());
-    *(tablet_consensus_info->mutable_consensus_state()) =
-        consensus.get()->GetConsensusStateFromCache();
-    return tablet_consensus_info;
-  }
-  return nullptr;
+TabletConsensusInfoPB GetTabletConsensusInfo(const consensus::RaftConsensus& consensus) {
+  TabletConsensusInfoPB result;
+  result.set_tablet_id(consensus.tablet_id());
+  *result.mutable_consensus_state() = consensus.GetConsensusStateFromCache();
+  return result;
 }
 
 Result<TabletPeerTablet> LookupTabletPeer(
@@ -319,7 +332,9 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
     tablet_peer = std::move(tablet_peer_result.tablet_peer);
     tablet_ptr = std::move(tablet_peer_result.tablet);
   }
-  RETURN_NOT_OK(CheckPeerIsReady(*tablet_peer, allow_split_tablet));
+  // Fetched once for both checks: each fetch updates the consensus refcount shared by all reads.
+  auto consensus = VERIFY_RESULT(GetConsensusIfRunning(*tablet_peer));
+  RETURN_NOT_OK(CheckPeerIsReadyExceptConsensus(*tablet_peer, allow_split_tablet));
 
   // Check for leader only in strong consistency level.
   if (consistency_level == YBConsistencyLevel::STRONG) {
@@ -327,7 +342,7 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
       LOG(FATAL) << "--TEST_assert_reads_from_follower_rejected_because_of_staleness is true but "
                     "consistency level is invalid: YBConsistencyLevel::STRONG";
     }
-    auto status = CheckPeerIsLeader(*tablet_peer);
+    auto status = ResultToStatus(LeaderTerm(*tablet_peer, *consensus));
     if (!status.ok()) {
       if (IsErrorCodeNotTheLeader(status)) {
         FillTabletConsensusInfo(resp, tablet_id, tablet_peer);
@@ -335,7 +350,7 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
       return status;
     }
   } else {
-    auto s = CheckPeerIsLeader(*tablet_peer.get());
+    auto s = ResultToStatus(LeaderTerm(*tablet_peer, *consensus));
     // Peer is not the leader, so check that the time since it last heard from the leader is less
     // than FLAGS_max_stale_read_bound_time_ms.
     if (PREDICT_FALSE(!s.ok())) {
