@@ -566,6 +566,47 @@ public class TestYsqlDump extends BasePgSQLTest {
     assertTrue(alterAppAdmin.contains(" CONNECTION LIMIT 5"));
   }
 
+  // The binary-upgrade dump writes every boolean attribute of a built-in role, changed or not.
+  // Replaying that ALTER puts these values back, so a later pg_authid.dat default (for example
+  // yb_extension NOINHERIT) would be lost on upgrade. These lines are the current defaults;
+  // updating them means deciding what the dump should do with that change.
+  @Test
+  public void ysqlDumpAllBinaryUpgradeBuiltinYbRoleDefaults() throws Exception {
+    restartCluster();
+
+    File ysqlDumpAllExec = new File(PgRegressBuilder.getPgBinDir(), "ysql_dumpall");
+    File dumpFile = new File(TestUtils.getClassResourceDir(getClass()),
+        "results/yb.orig.ysql_dumpall_binary_upgrade_role_defaults.out");
+    dumpFile.getParentFile().mkdirs();
+    ProcessUtil.executeSimple(Arrays.asList(
+        ysqlDumpAllExec.toString(),
+        "-h", getPgHost(0),
+        "-p", Integer.toString(getPgPort(0)),
+        "-U", DEFAULT_PG_USER,
+        "--globals-only",
+        "--quote-all-identifiers",
+        "--binary-upgrade",
+        "-f", dumpFile.toString()
+    ), "ysql_dumpall");
+
+    String dump = FileUtils.readFileToString(dumpFile, StandardCharsets.UTF_8);
+
+    // pg_authid.dat: yb_db_admin is NOINHERIT, NOLOGIN, and has no password or limit.
+    assertEquals(
+        "ALTER ROLE \"yb_db_admin\" WITH NOSUPERUSER NOINHERIT NOCREATEROLE NOCREATEDB "
+            + "NOLOGIN NOREPLICATION NOBYPASSRLS;",
+        roleStmt(dump, "ALTER ROLE", "yb_db_admin"));
+    // pg_authid.dat: yb_extension and yb_fdw are INHERIT, NOLOGIN.
+    assertEquals(
+        "ALTER ROLE \"yb_extension\" WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB "
+            + "NOLOGIN NOREPLICATION NOBYPASSRLS;",
+        roleStmt(dump, "ALTER ROLE", "yb_extension"));
+    assertEquals(
+        "ALTER ROLE \"yb_fdw\" WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB "
+            + "NOLOGIN NOREPLICATION NOBYPASSRLS;",
+        roleStmt(dump, "ALTER ROLE", "yb_fdw"));
+  }
+
   @Test
   public void ysqlDumpColocatedDB() throws Exception {
     ysqlDumpTester(
