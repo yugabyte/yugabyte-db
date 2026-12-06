@@ -1949,6 +1949,13 @@ yb_batch_fetch_conflicting_rows(int idx, ResultRelInfo *resultRelInfo,
 	TupleTableSlot **slots = yb_ioc_state->slots;
 	int			num_slots = yb_ioc_state->num_slots;
 
+	/*
+	 * Constraints such as WITHOUT OVERLAPS requires GiST indexes, which YB does
+	 * not support. The code below lacks support to find overlap conflicts.
+	 * Re-evaluate when temporal constraints are supported in YB.
+	 */
+	Assert(!indexInfo->ii_WithoutOverlaps);
+
 	if (indexInfo->ii_ExclusionOps)
 	{
 		constr_procs = indexInfo->ii_ExclusionProcs;
