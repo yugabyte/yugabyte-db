@@ -58,6 +58,8 @@ void PgLocksTestBase::SetUp() {
   InitTransactionManagerAndPool();
   // Wait for system.transactions to be created.
   WaitForStatusTabletsVersionForCreate(0);
+  // Its transactions would show up on the status tablet the tests inspect.
+  ASSERT_OK(WaitForListenNotifyBootstrap());
 
   InitTSProxies();
   InitPgClientProxies();
