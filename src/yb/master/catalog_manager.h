@@ -1207,6 +1207,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // on the server, the change will fail and the client will have to retry the get, as someone
   // must have updated the config in the meantime.
   Result<SysClusterConfigEntryPB> GetClusterConfig() override;
+  struct ClusterConfigUuids {
+    std::string cluster_uuid;
+    std::string universe_uuid;
+  };
+  Result<ClusterConfigUuids> GetClusterConfigUuids();
   Result<int32_t> GetClusterConfigVersion();
   Result<uint32_t> GetOidCacheInvalidationsCount();
 
@@ -1804,6 +1809,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   using TableStreamIdsMap = std::unordered_map<TableId, std::list<CDCStreamInfoPtr>>;
 
+  // Returns true if the CDC bg thread would add 'table' to 'stream_info'. For a stream bound to a
+  // publication with a table list, a caller that tests many tables against it passes
+  // 'stream_pg_table_oids' so it is built once; otherwise it is null.
+  bool CanUnprocessedTableBePartOfCDCSDKStream(
+      const CDCStreamInfoPtr& stream_info, const TableInfoPtr& table,
+      const std::unordered_set<uint32_t>* stream_pg_table_oids) const
+      REQUIRES_SHARED(mutex_);
+
   // Find all CDCSDK streams which do not have metadata for the newly added tables.
   Status FindCDCSDKStreamsForAddedTables(TableStreamIdsMap* table_to_unprocessed_streams_map);
 
@@ -1859,7 +1872,11 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Whether 'table', created after the CDCSDK stream, can be added to the stream: a regular stream
   // and one bound to a FOR ALL TABLES publication take every new table, while a stream bound to a
   // publication with a table list takes it only if it is a rewrite of one of its tables.
-  bool CDCSDKStreamTakesNewTable(const CDCStreamInfo& stream, const TableInfo& table) const
+  // 'stream_pg_table_oids', if given, is GetPgTableOidsOfCDCSDKStreamTables of the stream's tables,
+  // so a caller testing many tables builds it once; otherwise it is computed here when needed.
+  bool CDCSDKStreamTakesNewTable(
+      const CDCStreamInfo& stream, const TableInfo& table,
+      const std::unordered_set<uint32_t>* stream_pg_table_oids = nullptr) const
       REQUIRES_SHARED(mutex_);
 
   // Whether 'table' is a rewrite of one of the tables of a CDCSDK stream, whose tables have the PG
@@ -2694,6 +2711,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // Is this table part of xCluster or CDCSDK?
   bool IsTablePartOfXRepl(const TableId& table_id) const REQUIRES_SHARED(mutex_);
 
+  // Returns true if the table is in a CDCSDK stream, or is waiting in the unprocessed map and a
+  // stream would accept it once the CDC bg thread runs.
   bool IsTablePartOfCDCSDK(const TableId& table_id, bool require_logical_replication = false) const
       REQUIRES_SHARED(mutex_);
 
@@ -3511,10 +3530,14 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   void GetAllCDCStreams(std::vector<CDCStreamInfoPtr>* streams);
 
   // This method returns all tables in the namespace based on the criteria specified by
-  // 'allows_tables_without_primary_key'.
+  // 'allows_tables_without_primary_key'. With 'include_hidden_tables', it also returns eligible
+  // tables that are hiding, or that were hidden at or after 'min_hide_time', and are not being
+  // deleted.
   std::vector<TableInfoPtr> FindAllTablesForCDCSDK(
       const NamespaceId& ns_id, const bool allow_tables_without_primary_key,
-      const bool include_catalog_tables = false) REQUIRES_SHARED(mutex_);
+      const bool include_catalog_tables = false,
+      IncludeHiddenTables include_hidden_tables = IncludeHiddenTables::kFalse,
+      HybridTime min_hide_time = HybridTime::kMin) REQUIRES_SHARED(mutex_);
 
   // Find CDC streams for a table.
   std::vector<CDCStreamInfoPtr> GetXReplStreamsForTable(
@@ -3531,18 +3554,17 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   Result<std::optional<CDCStreamInfoPtr>> GetReplicationSlotStreamForDelete(
       const ReplicationSlotName& slot_name, bool force_delete) REQUIRES_SHARED(mutex_);
 
-  Status FillHeartbeatResponseEncryption(
-      const SysClusterConfigEntryPB& cluster_config,
-      const TSHeartbeatRequestPB& req,
-      TSHeartbeatResponsePB* resp);
-
   void FillHeartbeatResponseClusterConfig(
       const SysClusterConfigEntryPB& cluster_config,
       const TSHeartbeatRequestPB& req,
       TSHeartbeatResponsePB* resp);
 
-  Status FillHeartbeatResponseCDC(
+  void FillHeartbeatResponseCDCClusterConfig(
       const SysClusterConfigEntryPB& cluster_config,
+      const TSHeartbeatRequestPB& req,
+      TSHeartbeatResponsePB* resp);
+
+  Status FillHeartbeatResponseCDC(
       const TSHeartbeatRequestPB& req,
       TSHeartbeatResponsePB* resp);
 
@@ -3564,6 +3586,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
 
   std::unordered_set<xrepl::StreamId> GetCDCSDKStreamsForTable(const TableId& table_id) const
       REQUIRES_SHARED(mutex_);
+
+  bool IsCDCSDKUnprocessedTable(const TableId& table_id) const REQUIRES_SHARED(mutex_);
 
   std::unordered_set<xrepl::StreamId> GetAllCDCSDKStreamsForNamespace(
       const NamespaceId& ns_id) const REQUIRES_SHARED(mutex_);

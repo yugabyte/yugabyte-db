@@ -53,8 +53,6 @@ def add_rpc_subparser(subparsers, command, parent):
                             required=True)
     rpc_parser.add_argument('--node_agent_cert_path', type=str, help='Path to self-signed cert',
                             required=True)
-    rpc_parser.add_argument('--node_agent_auth_token', type=str, help='Auth token for rpc',
-                            required=True)
     rpc_parser.add_argument('--node_agent_home', type=str, help='Node agent home path',
                             required=False)
     return rpc_parser
@@ -443,8 +441,7 @@ def main():
             "node_agent_user":  YB_USERNAME if args.user is None else args.user,
             "node_agent_ip": args.node_agent_ip,
             "node_agent_port": args.node_agent_port,
-            "node_agent_cert_path": args.node_agent_cert_path,
-            "node_agent_auth_token": args.node_agent_auth_token
+            "node_agent_cert_path": args.node_agent_cert_path
         }
         logging.info("Using RPC connection to {}:{}"
                      .format(args.node_agent_ip, args.node_agent_port))

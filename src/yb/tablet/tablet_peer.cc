@@ -128,8 +128,7 @@ DEFINE_RUNTIME_uint32(log_retention_diagnostics_min_age_secs, 0,
     "the first retained segment is at least this old in seconds. 0 disables.");
 TAG_FLAG(log_retention_diagnostics_min_age_secs, advanced);
 
-// TODO: Restore the default to 600 when enabling quiescent tablets by default.
-DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 0,
+DEFINE_RUNTIME_int32(quiescent_tablet_idle_sec, 24 * 60 * 60,
     "A tablet enters the quiescent mode after nothing was appended to its log for this many "
     "seconds. 0 disables entering the mode.");
 
@@ -442,7 +441,10 @@ void TabletPeer::BecomeReplica() {
 }
 
 void TabletPeer::ChangeConfigReplicated(const RaftConfigPB& config) {
-  tablet_->mvcc_manager()->SetLeaderOnlyMode(config.peers_size() == 1);
+  // A replica remote bootstrapped before its ADD_SERVER committed gets the leader's single-peer
+  // config without itself; it is a follower, so it must not hand out Now as safe time.
+  tablet_->mvcc_manager()->SetLeaderOnlyMode(
+      config.peers_size() == 1 && config.peers(0).permanent_uuid() == permanent_uuid());
 }
 
 uint64_t TabletPeer::NumSSTFiles() {

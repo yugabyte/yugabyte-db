@@ -541,7 +541,7 @@ static inline int od_auth_frontend_scram_sha_256(od_client_t *client)
 
 	char *final_nonce;
 	size_t final_nonce_size;
-	char *client_proof;
+	uint8_t *client_proof;
 	rc = od_scram_read_client_final_message(&scram_state, auth_data,
 						auth_data_size, &final_nonce,
 						&final_nonce_size,
@@ -1047,24 +1047,22 @@ static inline int yb_od_relay_client_to_auth_server(od_server_t *server,
 	kiwi_fe_type_t type;
 	machine_msg_t *msg = NULL;
 
-	const int login_timeout_ms = client->config_listen->client_login_timeout;
-
-	uint64_t start_ts = machine_time_us();
 	while (true) {
-		msg = yb_od_read_auth(&client->io, login_timeout_ms);
+		msg = yb_od_read_auth(&client->io,
+				      yb_od_client_login_time_left_ms(client));
 
 		/*
 		 * YB: Unconditionally exit if the client has not given a relevant
-		 * (KIWI_FE_PASSWORD_MESSAGE) response within the timeout. This avoids a
-		 * malicious client keeping the connection open by sending irrelevant
-		 * packets.
+		 * (KIWI_FE_PASSWORD_MESSAGE) response within the login timeout. This
+		 * avoids a malicious client keeping the connection open by sending
+		 * irrelevant packets.
 		 */
-		uint64_t now_ts = machine_time_us();
-		if (now_ts - start_ts > login_timeout_ms * ((uint64_t)1000)) {
+		if (yb_od_client_login_timed_out(client, msg)) {
 			od_error(
 				&instance->logger, context, client, server,
-				"Timeout during auth packet read from client (%"PRIu64" ms). Closing connection",
-				(now_ts - start_ts) / 1000);
+				"Timeout during auth packet read from client (login time %"PRIu64" ms, limit %"PRIu32" ms). Closing connection",
+				yb_od_client_login_elapsed_ms(client),
+				client->config_listen->client_login_timeout);
 
 			if (msg != NULL)
 				machine_msg_free(msg);

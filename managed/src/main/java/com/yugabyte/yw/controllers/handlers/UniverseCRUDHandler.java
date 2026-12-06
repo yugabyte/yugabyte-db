@@ -358,13 +358,24 @@ public class UniverseCRUDHandler {
   }
 
   public static boolean isKubernetesNodeSpecUpdate(Cluster cluster, Cluster currentCluster) {
-    return currentCluster.userIntent.getAllCloudTypes().contains(Common.CloudType.kubernetes)
-        && (!(Objects.equals(
-                currentCluster.userIntent.tserverK8SNodeResourceSpec,
-                cluster.userIntent.tserverK8SNodeResourceSpec)
-            && Objects.equals(
-                currentCluster.userIntent.masterK8SNodeResourceSpec,
-                cluster.userIntent.masterK8SNodeResourceSpec)));
+    if (!Util.isKubernetesBased(currentCluster)) {
+      return false;
+    }
+    UUID providerUUID = Util.getSingleProviderUUID(currentCluster);
+    if (!cluster.userIntent.getAllProviderUUIDs().contains(providerUUID)) {
+      // Provider change is not supported for k8s and will raise an exception later.
+      return false;
+    }
+    if (!Objects.equals(
+        currentCluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID),
+        cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID))) {
+      return true;
+    }
+    // Masters run only in the primary cluster.
+    return currentCluster.clusterType == ClusterType.PRIMARY
+        && !Objects.equals(
+            currentCluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID),
+            cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID));
   }
 
   private static boolean isSameInstanceTypes(
@@ -615,8 +626,43 @@ public class UniverseCRUDHandler {
         : (tserverDeviceInfo == null ? null : tserverDeviceInfo.clone());
   }
 
+  // On the default-region (v1) path a default region marks the cluster as old geo-partitioned,
+  // which cannot coexist with partitions. The v2 partitions path drops the default region instead.
+  // Checks the partition placements too, since only the cluster placement is read elsewhere.
+  private static void checkNoDefaultRegionWithPartitions(
+      UniverseDefinitionTaskParams taskParams, ClusterType clusterType) {
+    for (Cluster cluster : taskParams.clusters) {
+      if (cluster.clusterType != clusterType || CollectionUtils.isEmpty(cluster.getPartitions())) {
+        continue;
+      }
+      if (hasDefaultRegion(cluster.placementInfo)
+          || cluster.getPartitions().stream().anyMatch(p -> hasDefaultRegion(p.getPlacement()))) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "Default region cannot be set for a "
+                + (clusterType == ClusterType.PRIMARY ? "primary" : "read replica")
+                + " cluster with partitions");
+      }
+    }
+  }
+
+  private static boolean hasDefaultRegion(@Nullable PlacementInfo placementInfo) {
+    return placementInfo != null
+        && placementInfo.cloudList != null
+        && placementInfo.cloudList.stream().anyMatch(c -> c.defaultRegion != null);
+  }
+
   public void checkGeoPartitioningParameters(
       Customer customer, UniverseDefinitionTaskParams taskParams, OpType op) {
+    // configure() handles one cluster at a time; create and update submit every cluster in the
+    // params, even when they arrive as UniverseConfigureTaskParams (PUT .../clusters/primary).
+    if (op == OpType.CONFIGURE) {
+      checkNoDefaultRegionWithPartitions(taskParams, taskParams.getCurrentClusterType());
+    } else {
+      for (ClusterType clusterType : Arrays.asList(ClusterType.PRIMARY, ClusterType.ASYNC)) {
+        checkNoDefaultRegionWithPartitions(taskParams, clusterType);
+      }
+    }
 
     UUID defaultRegionUUID = PlacementInfoUtil.getDefaultRegion(taskParams);
     if (defaultRegionUUID != null) {
@@ -1691,6 +1737,7 @@ public class UniverseCRUDHandler {
 
   private UUID updateCluster(
       Customer customer, Universe u, UniverseDefinitionTaskParams taskParams) {
+    checkNoDefaultRegionWithPartitions(taskParams, ClusterType.ASYNC);
     Cluster cluster = getOnlyReadReplicaOrBadRequest(taskParams.getReadOnlyClusters());
     validateConsistency(u.getUniverseDetails().getPrimaryCluster(), cluster);
     PlacementInfoUtil.updatePlacementInfo(taskParams.getNodesInCluster(cluster.uuid), cluster);
@@ -1938,6 +1985,7 @@ public class UniverseCRUDHandler {
       validateUserTags(customer, cluster.userIntent);
     }
     validateOciInstanceTags(taskParams);
+    checkNoDefaultRegionWithPartitions(taskParams, ClusterType.ASYNC);
 
     if (universe.isYbcEnabled()) {
       taskParams.installYbc = true;
@@ -2106,6 +2154,10 @@ public class UniverseCRUDHandler {
     // TODO fix all other places where cluster at index 0 is assumed to be the primary cluster.
     taskParams.clusters.add(0, primaryCluster);
     validateConsistency(primaryCluster, readOnlyCluster);
+    // The new nodes join a universe already running the primary's version, so any other version,
+    // including a disabled release, can't be installed on them.
+    checkEquals(
+        c -> c.userIntent.ybSoftwareVersion, primaryCluster, readOnlyCluster, "Software version");
 
     if (readOnlyCluster.userIntent.provider != null) {
       // Oldstyle universe.
