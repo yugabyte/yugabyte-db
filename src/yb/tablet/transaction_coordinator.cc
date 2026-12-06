@@ -25,6 +25,8 @@
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index_container.hpp>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/client/client.h"
 #include "yb/client/transaction_rpc.h"
 
@@ -167,6 +169,7 @@ struct NotifyApplyingData {
   HybridTime commit_time;
   bool sealed;
   uint32_t xrepl_origin_id = 0;
+  ash::WaitStateInfoPtr wait_state;
   // Only for external/xcluster transactions. How long to wait before retrying a failed apply
   // transaction.
   std::string ToString() const {
@@ -620,7 +623,8 @@ class TransactionState {
                  .aborted = GetAbortedSubtxnInfo()->pb(),
                  .commit_time = commit_time_,
                  .sealed = status_ == TransactionStatus::SEALED,
-                 .xrepl_origin_id = xrepl_origin_id_});
+                 .xrepl_origin_id = xrepl_origin_id_,
+                 .wait_state = apply_wait_state_});
           }
         }
       }
@@ -1067,6 +1071,11 @@ class TransactionState {
     resend_applying_time_ = MonoTime::Now() +
         std::chrono::microseconds(FLAGS_transaction_resend_applying_interval_usec);
     tablets_with_not_applied_intents_ = involved_tablets_.size();
+    // Poll() resends from a background thread without a wait state, so keep the one this runs
+    // under. On the leader applying the commit, that is the committing statement's; on replay
+    // (follower, local bootstrap) or the seal path, it is whatever drove that replication.
+    // Only its metadata is used: each TransactionRpc copies it.
+    apply_wait_state_ = ash::WaitStateInfo::CurrentWaitState();
     if (context_.leader()) {
       for (const auto& tablet : involved_tablets_) {
         context_.NotifyApplying({
@@ -1076,6 +1085,7 @@ class TransactionState {
             .commit_time = commit_time_,
             .sealed = status_ == TransactionStatus::SEALED,
             .xrepl_origin_id = xrepl_origin_id_,
+            .wait_state = apply_wait_state_,
         });
       }
     }
@@ -1142,6 +1152,8 @@ class TransactionState {
   size_t tablets_with_not_applied_intents_ = 0;
   // Don't resend applying until this time.
   MonoTime resend_applying_time_;
+  // Wait state StartApply() ran under; adopted when sending APPLYING to attribute it in ASH.
+  ash::WaitStateInfoPtr apply_wait_state_;
   int64_t first_entry_raft_index_ = std::numeric_limits<int64_t>::max();
 
   // Metadata tracking aborted subtransaction IDs in this transaction.
@@ -1730,6 +1742,7 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     }
     *state.mutable_aborted() = action.aborted;
 
+    ADOPT_WAIT_STATE(action.wait_state);
     auto handle = rpcs_.Prepare();
     if (handle != rpcs_.InvalidHandle()) {
       *handle = UpdateTransaction(

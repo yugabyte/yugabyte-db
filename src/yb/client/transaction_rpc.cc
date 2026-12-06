@@ -39,6 +39,18 @@ namespace client {
 
 namespace {
 
+// A new wait state with a copy of the current one's metadata, so that an RPC which may outlive
+// its issuer never holds or updates the issuer's wait state.
+ash::WaitStateInfoPtr CopyCurrentAshMetadata() {
+  auto result = ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>();
+  if (result) {
+    if (const auto& current = ash::WaitStateInfo::CurrentWaitState()) {
+      result->UpdateMetadata(current->metadata());
+    }
+  }
+  return result;
+}
+
 class TransactionRpcBase : public rpc::Rpc, public internal::TabletRpc {
  public:
   TransactionRpcBase(CoarseTimePoint deadline,
@@ -59,6 +71,9 @@ class TransactionRpcBase : public rpc::Rpc, public internal::TabletRpc {
   virtual ~TransactionRpcBase() {}
 
   void SendRpc() override {
+    // Retries run on threads that carry no wait state. Tablet lookups and sends, on every attempt,
+    // use this RPC's copy of the issuer's ASH metadata, never the issuer's own wait state.
+    ADOPT_WAIT_STATE(wait_state_);
     invoker_.Execute(tablet_id());
   }
 
@@ -95,6 +110,7 @@ class TransactionRpcBase : public rpc::Rpc, public internal::TabletRpc {
                            rpc::ResponseCallback callback) = 0;
 
   internal::TabletInvoker invoker_;
+  const ash::WaitStateInfoPtr wait_state_ = CopyCurrentAshMetadata();
 };
 
 // UpdateTransactionRpc is used to call UpdateTransaction remote method of appropriate tablet.

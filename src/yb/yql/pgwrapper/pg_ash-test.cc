@@ -183,6 +183,10 @@ class PgAshWritePipeliningTest : public PgAshTest {
     // usually replicated before it even arrives.
     options->extra_tserver_flags.push_back(Format(
         "--TEST_delay_update_consensus_requests_ms=$0", 2 * kTimeMultiplier * kSamplingIntervalMs));
+    // Apply confirmations take longer than this under the delay above, so the coordinator's
+    // background Poll() resends APPLYING for each transaction; the check covers those resends.
+    options->extra_tserver_flags.push_back("--transaction_check_interval_usec=100000");
+    options->extra_tserver_flags.push_back("--transaction_resend_applying_interval_usec=100000");
   }
 };
 
