@@ -470,6 +470,57 @@ public class RollbackUpgradeTest extends UpgradeTaskTest {
     assertFalse(defaultUniverse.getUniverseDetails().isSoftwareRollbackAllowed);
   }
 
+  // A rollback of a failed upgrade recovers a started task. With the key cached its key pushes
+  // need no KMS, so even the first try skips the check during a KMS outage.
+  @Test
+  public void testRollbackOfFailedUpgradeWithCachedKeySkipsKmsCheck() {
+    TaskInfo taskInfo =
+        submitRollbackWithKmsDown(true /* keyCached */, SoftwareUpgradeState.UpgradeFailed);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
+  @Test
+  public void testRollbackOfFailedUpgradeWithEmptyKeyCacheRunsKmsCheck() {
+    TaskInfo taskInfo =
+        submitRollbackWithKmsDown(false /* keyCached */, SoftwareUpgradeState.UpgradeFailed);
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+  }
+
+  // A rollback of a finished upgrade is a new operation, so it checks even with the key cached.
+  @Test
+  public void testRollbackOfFinishedUpgradeWithCachedKeyRunsKmsCheck() {
+    TaskInfo taskInfo =
+        submitRollbackWithKmsDown(true /* keyCached */, SoftwareUpgradeState.PreFinalize);
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+  }
+
+  private TaskInfo submitRollbackWithKmsDown(boolean keyCached, SoftwareUpgradeState state) {
+    updateDefaultUniverseTo5Nodes(true);
+    updatePrevYbSoftwareConfig("2.21.0.0-b1", "2.21.0.0-b2");
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    if (keyCached) {
+      cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    }
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> u.getUniverseDetails().softwareUpgradeState = state);
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    RollbackUpgradeParams taskParams = new RollbackUpgradeParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.upgradeOption = UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE;
+    mockDBServerVersion(
+        "2.21.0.0-b2",
+        "2.21.0.0-b1",
+        defaultUniverse.getMasters().size() + defaultUniverse.getTServers().size());
+    return submitTask(taskParams, defaultUniverse.getVersion());
+  }
+
   @Test
   public void testRollbackUpgradeInRollingManner() {
     updateDefaultUniverseTo5Nodes(true);
