@@ -67,7 +67,7 @@ public class GCPInitializerTest extends FakeDBApplication {
 
     InstanceTypeDetails n2 =
         InstanceType.get(provider.getUuid(), "n2-standard-8").getInstanceTypeDetails();
-    assertEquals(GCPDiskLimits.forAllStorageTypes("n2-standard-8", 8), n2.baselineDiskLimits);
+    assertEquals(GCPDiskLimits.getBaselineDiskLimits("n2-standard-8", 8), n2.baselineDiskLimits);
     assertEquals(Tenancy.Dedicated, n2.tenancy);
 
     InstanceTypeDetails c4 =

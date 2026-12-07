@@ -20,6 +20,7 @@ import com.yugabyte.yw.cloud.azu.AZUCloudImpl;
 import com.yugabyte.yw.cloud.gcp.GCPDiskLimits;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
@@ -145,6 +146,31 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   }
 
   @Test
+  public void testBackfillWithNothingMissingCountsAsFinished() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, details(50.0, 3600));
+
+    updater.backfillMissing(provider);
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    updater.backfillMissing(provider);
+
+    verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
+    assertNull(load(provider, "c5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testBackfillWithNoInstanceTypesCountsAsFinished() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+
+    updater.backfillMissing(provider);
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    updater.backfillMissing(provider);
+
+    verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
+    assertNull(load(provider, "c5.large").baselineDiskLimits);
+  }
+
+  @Test
   public void testBackfillGcpUsesTable() {
     Provider provider = ModelFactory.gcpProvider(customer);
     InstanceType.upsert(provider.getUuid(), "n2-standard-8", 8, 32.0, details(null, null));
@@ -153,10 +179,10 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     updater.backfillMissing(provider);
 
     assertEquals(
-        GCPDiskLimits.forAllStorageTypes("n2-standard-8", 8),
+        GCPDiskLimits.getBaselineDiskLimits("n2-standard-8", 8),
         load(provider, "n2-standard-8").baselineDiskLimits);
     assertEquals(
-        GCPDiskLimits.forAllStorageTypes("c4-standard-8", 8),
+        GCPDiskLimits.getBaselineDiskLimits("c4-standard-8", 8),
         load(provider, "c4-standard-8").baselineDiskLimits);
     verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
   }
@@ -177,7 +203,10 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
 
   private InstanceTypeDiskLimitsUpdater newUpdater(AZUCloudImpl azuCloudImpl) {
     return new InstanceTypeDiskLimitsUpdater(
-        app.injector().instanceOf(RuntimeConfGetter.class), azuCloudImpl, mockAWSCloudImpl);
+        app.injector().instanceOf(RuntimeConfGetter.class),
+        azuCloudImpl,
+        mockAWSCloudImpl,
+        app.injector().instanceOf(PlatformExecutorFactory.class));
   }
 
   private Provider azuProviderWithRegions(String... regionCodes) {
@@ -287,9 +316,55 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   }
 
   @Test
-  public void testUpdateAwsEmptyTypesSkipsCloudCall() {
+  public void testUpdateAwsEmptyTypesSkipsCloudCall() throws Exception {
     Provider provider = awsProviderWithRegions("us-west-2");
-    updater.updateAws(provider, Collections.emptySet());
+    updater.updateAwsInBackground(provider, Collections.emptySet());
+    updater.awaitBackgroundUpdates();
     verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
+  }
+
+  @Test
+  public void testUpdateAwsInBackgroundFailureIsSwallowed() throws Exception {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), any(), any()))
+        .thenThrow(new RuntimeException("UnauthorizedOperation"));
+
+    updater.updateAwsInBackground(provider, ImmutableSet.of("c5.large"));
+    updater.awaitBackgroundUpdates();
+
+    assertNull(load(provider, "c5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testBackfillInBackground() throws Exception {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    updater.backfillMissingInBackground(provider);
+    updater.backfillMissingInBackground(provider);
+    updater.awaitBackgroundUpdates();
+
+    verify(mockAWSCloudImpl, times(1)).getInstanceTypeDiskLimits(any(), any(), any());
+    assertEquals(
+        Collections.singletonList(limits(null, 81.25, 4000)),
+        load(provider, "c5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testUpdateAwsInBackground() throws Exception {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
+        .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
+
+    updater.updateAwsInBackground(provider, ImmutableSet.of("c5.large"));
+    updater.awaitBackgroundUpdates();
+
+    assertEquals(
+        Collections.singletonList(limits(null, 81.25, 4000)),
+        load(provider, "c5.large").baselineDiskLimits);
   }
 }
