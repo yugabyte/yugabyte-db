@@ -22,34 +22,38 @@ step s1_lock_status:
         relation::regclass::text, granted, hash_cols NULLS FIRST, range_cols NULLS FIRST,
         is_explicit NULLS FIRST, column_id NULLS FIRST;
 
-locktype|relation    |mode                      |granted|fastpath|is_explicit|hash_cols|range_cols|attnum|column_id|multiple_rows_locked
---------+------------+--------------------------+-------+--------+-----------+---------+----------+------+---------+--------------------
-relation|foo         |{WEAK_READ,WEAK_WRITE}    |f      |f       |f          |         |          |      |         |t                   
-row     |foo         |{STRONG_READ,STRONG_WRITE}|f      |f       |f          |{2}      |          |      |         |f                   
-relation|foo         |{RowExclusiveLock}        |t      |f       |           |         |          |      |         |                    
-relation|foo         |{RowExclusiveLock}        |t      |f       |           |         |          |      |         |                    
-relation|foo         |{WEAK_READ,WEAK_WRITE}    |t      |f       |f          |         |          |      |         |t                   
-row     |foo         |{STRONG_READ,STRONG_WRITE}|t      |f       |f          |{2}      |          |      |         |f                   
-relation|pg_am       |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_am       |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_amop     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_amproc   |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_amproc   |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_attribute|{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_attribute|{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_cast     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_class    |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_class    |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_index    |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_index    |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_namespace|{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_namespace|{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_opclass  |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_opclass  |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_proc     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_type     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-relation|pg_type     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
-(25 rows)
+locktype|relation     |mode                      |granted|fastpath|is_explicit|hash_cols|range_cols|attnum|column_id|multiple_rows_locked
+--------+-------------+--------------------------+-------+--------+-----------+---------+----------+------+---------+--------------------
+relation|foo          |{WEAK_READ,WEAK_WRITE}    |f      |f       |f          |         |          |      |         |t                   
+row     |foo          |{STRONG_READ,STRONG_WRITE}|f      |f       |f          |{2}      |          |      |         |f                   
+relation|foo          |{RowExclusiveLock}        |t      |f       |           |         |          |      |         |                    
+relation|foo          |{RowExclusiveLock}        |t      |f       |           |         |          |      |         |                    
+relation|foo          |{WEAK_READ,WEAK_WRITE}    |t      |f       |f          |         |          |      |         |t                   
+row     |foo          |{STRONG_READ,STRONG_WRITE}|t      |f       |f          |{2}      |          |      |         |f                   
+relation|pg_am        |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_am        |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_amop      |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_amproc    |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_amproc    |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_attribute |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_attribute |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_cast      |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_class     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_class     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_constraint|{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_constraint|{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_index     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_index     |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_language  |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_namespace |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_namespace |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_opclass   |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_opclass   |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_opfamily  |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_proc      |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_type      |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+relation|pg_type      |{AccessShareLock}         |t      |f       |           |         |          |      |         |                    
+(29 rows)
 
 step s1_commit: COMMIT;
 step s2_insert: <... completed>
