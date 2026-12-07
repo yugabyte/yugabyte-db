@@ -114,8 +114,59 @@ VectorLSMDeletionList VectorLSMDeletionMap::SortedList() const {
   // Inserts while listing would leave deletions out of the list.
   DCHECK_EQ(result.size(), size);
   DCHECK_EQ(this->size(), size);
-  std::ranges::sort(result, VectorIdBytesLess, &VectorLSMDeletion::vector_id);
+  SortDeletions(result);
   return result;
+}
+
+VectorDeletionsLookupPtr VectorLSMDeletionMap::CreateLookup() const {
+  class Lookup : public VectorDeletionsLookupIf {
+   public:
+    explicit Lookup(const VectorLSMDeletionMap& map) : map_(map) {}
+
+    Result<HybridTime> Find(const VectorId& vector_id) override {
+      return map_.Find(vector_id);
+    }
+
+   private:
+    const VectorLSMDeletionMap& map_;
+  };
+
+  return std::make_unique<Lookup>(*this);
+}
+
+Result<HybridTime> VectorLSMSortedDeletionsLookup::Find(const VectorId& vector_id) {
+  auto it = std::ranges::lower_bound(
+      deletions_, vector_id, VectorIdBytesLess, &VectorLSMDeletion::vector_id);
+  return it != deletions_.end() && it->vector_id == vector_id ? it->hybrid_time
+                                                               : HybridTime::kInvalid;
+}
+
+Status AppendDeletions(const VectorDeletionsReaderIf& reader, VectorLSMDeletionList& deletions) {
+  return reader.ForEachDeletion([&deletions](const VectorLSMDeletion& deletion) {
+    deletions.push_back(deletion);
+    return Status::OK();
+  });
+}
+
+void SortDeletions(VectorLSMDeletionList& deletions) {
+  std::ranges::sort(deletions, VectorIdBytesLess, &VectorLSMDeletion::vector_id);
+}
+
+void VectorLSMDeletionsLookup::Add(VectorDeletionsReaderPtr chunk) {
+  auto lookup = chunk->CreateDeletionsLookup();
+  if (lookup) {
+    chunks_.push_back({.reader = std::move(chunk), .lookup = std::move(lookup)});
+  }
+}
+
+Result<HybridTime> VectorLSMDeletionsLookup::Find(const VectorId& vector_id) {
+  for (auto& chunk : chunks_) {
+    auto result = VERIFY_RESULT(chunk.lookup->Find(vector_id));
+    if (result) {
+      return result;
+    }
+  }
+  return HybridTime::kInvalid;
 }
 
 }  // namespace yb::vector_index

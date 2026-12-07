@@ -19,6 +19,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static play.test.Helpers.contentAsString;
@@ -45,6 +46,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Collections;
 import java.util.HashMap;
@@ -186,6 +188,87 @@ public class UniverseClustersControllerTest extends UniverseCreateControllerTest
     assertBadRequest(
         result,
         "Ysql auth setting should be the same for primary and readonly replica true vs false");
+  }
+
+  // The primary update submits the read replica it carries, so the read replica is checked too.
+  @Test
+  public void updatePrimaryRejectsReadReplicaPartitionsWithDefaultRegion() {
+    Universe universe =
+        ModelFactory.createFromConfig(
+            ModelFactory.awsProvider(customer), "rr-default-region", "r1-az1-1-1");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              TestUtils.existingProviderInitializer(
+                      u.getUniverseDetails().getPrimaryCluster().userIntent)
+                  .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 1));
+            });
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            ApiUtils.mockUniverseUpdaterWithReadReplica(
+                universe.getUniverseDetails().getPrimaryCluster().userIntent,
+                universe.getUniverseDetails().getPrimaryCluster().placementInfo));
+
+    UniverseDefinitionTaskParams.Cluster primaryCluster =
+        universe.getUniverseDetails().getPrimaryCluster();
+    // A primary change, so the update gets past the no-op check.
+    primaryCluster.userIntent.numNodes++;
+    UniverseDefinitionTaskParams.Cluster readReplica =
+        universe.getUniverseDetails().getReadOnlyClusters().get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(readReplica.placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion =
+        partitionPlacement.cloudList.get(0).regionList.get(0).uuid;
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(readReplica.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    readReplica.setPartitions(Collections.singletonList(partition));
+
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.set(
+        "clusters", Json.newArray().add(Json.toJson(primaryCluster)).add(Json.toJson(readReplica)));
+    bodyJson.put("universeUUID", universe.getUniverseUUID().toString());
+    bodyJson.set("nodeDetailsSet", Json.toJson(universe.getUniverseDetails().nodeDetailsSet));
+    Result result = assertPlatformException(() -> sendPrimaryEditConfigureRequest(bodyJson));
+    assertBadRequest(
+        result, "Default region cannot be set for a read replica cluster with partitions");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
+  public void updatePrimaryEnablingYbdbInbuiltYbcOnVmFailTest() {
+    Universe universe =
+        ModelFactory.createFromConfig(ModelFactory.awsProvider(customer), "ahaha", "r1-az1-1-1");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              TestUtils.existingProviderInitializer(
+                      u.getUniverseDetails().getPrimaryCluster().userIntent)
+                  .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 1));
+            });
+    UniverseDefinitionTaskParams.Cluster primaryCluster =
+        universe.getUniverseDetails().getPrimaryCluster();
+    primaryCluster.userIntent.setUseYbdbInbuiltYbc(true);
+    // The device change makes configure replace every node, and the per-node check that keeps an
+    // existing node's YBC setting skips nodes being replaced.
+    TestUtils.existingProviderInitializer(primaryCluster.userIntent)
+        .updateDeviceInfo(deviceInfo -> deviceInfo.volumeSize += 50);
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.set("clusters", Json.newArray().add(Json.toJson(primaryCluster)));
+    bodyJson.put("universeUUID", universe.getUniverseUUID().toString());
+    bodyJson.set("nodeDetailsSet", Json.toJson(universe.getUniverseDetails().nodeDetailsSet));
+
+    Result result = assertPlatformException(() -> sendPrimaryEditConfigureRequest(bodyJson));
+
+    assertBadRequest(result, "useYbdbInbuiltYbc is supported only for Kubernetes universes.");
+    verify(mockCommissioner, never())
+        .submit(any(TaskType.class), any(UniverseDefinitionTaskParams.class));
   }
 
   @Test

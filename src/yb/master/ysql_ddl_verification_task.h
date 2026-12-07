@@ -212,6 +212,52 @@ class TableSchemaVerificationTask : public MultiStepTableTaskBase,
   std::optional<bool> is_committed_{std::nullopt};
 };
 
+// Polls the transaction of a publication DDL whose master RPC has answered OK, or was lost with an
+// earlier leader, and once the transaction has finished, reads pg_publication / pg_publication_rel
+// to tell whether it committed. Usually the tserver's commit/abort report resolves the record
+// first, and the task then stops.
+class PublicationVerificationTask : public MultiStepCatalogEntityTask,
+                                    public PollTransactionStatusBase {
+ public:
+  static void CreateAndStartTask(
+      CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+      const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+      SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+      rpc::Messenger& messenger, const LeaderEpoch& epoch);
+
+  server::MonitoredTaskType type() const override {
+    return server::MonitoredTaskType::kPublicationVerification;
+  }
+
+  std::string type_name() const override { return "Publication verification"; }
+
+  std::string description() const override {
+    return Format("PublicationVerificationTask for $0", ddl_state_->id());
+  }
+
+  ~PublicationVerificationTask() = default;
+
+  PublicationVerificationTask(
+      CatalogManager& catalog_manager, std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state,
+      const TransactionMetadata& transaction, std::function<void(Result<bool>)> complete_callback,
+      SysCatalogTable* sys_catalog, std::shared_future<client::YBClient*> client_future,
+      rpc::Messenger& messenger, const LeaderEpoch& epoch);
+
+ private:
+  Status FirstStep() override;
+  void TransactionPending() override;
+  Status ValidateRunnable() override;
+  void FinishPollTransaction(bool aborted) override;
+  Status CheckPublication();
+  void TaskCompleted(const Status& status) override;
+  void PerformAbort() override;
+
+  CatalogManager& catalog_manager_;
+  const std::shared_ptr<CdcsdkPublicationDdlStateInfo> ddl_state_;
+  SysCatalogTable& sys_catalog_;
+  bool committed_ = false;
+};
+
 // Periodically polls a DDL backend's transaction and calls BackgroundDdlCallbacks::abort
 // when the transaction is detected as ABORTED (e.g. pg_terminate_backend killed the session).
 // Can be attached to any long-running background DDL operation.

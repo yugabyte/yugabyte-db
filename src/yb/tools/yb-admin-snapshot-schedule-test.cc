@@ -47,6 +47,7 @@
 #include "yb/master/master_backup.proxy.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.proxy.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_util.h"
 
 #include "yb/rpc/rpc_controller.h"
@@ -3824,6 +3825,10 @@ using YbAdminSnapshotScheduleUpgradeTestWithYsqlPg11 =
 
 TEST_F(YbAdminSnapshotScheduleUpgradeTestWithYsql,
        PgsqlTestOldSysCatalogSnapshot) {
+  ASSERT_OK(PrepareCommon());
+  // The old snapshot has no yb_system; let the bootstrap's CREATE DATABASE finish first.
+  ASSERT_OK(pgwrapper::WaitForListenNotifyBootstrap(
+      [this] { return PgConnect(master::kYbSystemDbName); }));
   auto schedule_id = ASSERT_RESULT(PreparePg());
   auto conn = ASSERT_RESULT(PgConnect(client::kTableName.namespace_name()));
 
@@ -5179,6 +5184,19 @@ class YbAdminSnapshotScheduleAutoSplitting : public YbAdminSnapshotScheduleTestW
 
     return true;
   }
+
+  // Until the catalog version bumped by the restore reaches the tserver, reads can still go to
+  // split children that the restore removed but that are not deleted yet.
+  Status WaitForRestoredData(pgwrapper::PGConn* conn, size_t prev_tablets_count) {
+    return LoggedWaitFor([this, conn, prev_tablets_count]() -> Result<bool> {
+      auto res = VerifyData(conn, prev_tablets_count);
+      if (!res.ok()) {
+        LOG(INFO) << "Verify data failed: " << res.status();
+        return false;
+      }
+      return *res;
+    }, 10s * kTimeMultiplier, "Wait for restored data");
+  }
 };
 
 TEST_F_EX(
@@ -5210,7 +5228,7 @@ TEST_F_EX(
   ASSERT_OK(RestoreSnapshotSchedule(schedule_id, time));
 
   LOG(INFO) << "Reading rows after restoration";
-  ASSERT_TRUE(ASSERT_RESULT(VerifyData(&conn, prev_tablets_count)));
+  ASSERT_OK(WaitForRestoredData(&conn, prev_tablets_count));
 
   // Note down the time and perform a restore again.
   Timestamp time2(ASSERT_RESULT(WallClock()->Now()).time_point);
@@ -5223,7 +5241,7 @@ TEST_F_EX(
   ASSERT_OK(RestoreSnapshotSchedule(schedule_id, time2));
 
   LOG(INFO) << "Reading rows after restoration the second time";
-  ASSERT_TRUE(ASSERT_RESULT(VerifyData(&conn, prev_tablets_count)));
+  ASSERT_OK(WaitForRestoredData(&conn, prev_tablets_count));
 }
 
 TEST_F_EX(
