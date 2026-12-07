@@ -1667,6 +1667,26 @@ is_running_on_gcp() {
   return "$is_running_on_gcp_exit_code"
 }
 
+# Detect if we're running on AWS EC2, lazily like detect_gcp: EC2's instance metadata service hands
+# out a session token at this link-local address.
+detect_aws() {
+  if [[ -n ${YB_PRETEND_WE_ARE_ON_AWS:-} ]] || \
+     curl http://169.254.169.254/latest/api/token --request PUT \
+       --header "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+       --silent --fail --output /dev/null --connect-timeout 1 --max-time 3; then
+    readonly is_running_on_aws_exit_code=0  # "true" exit code
+  else
+    readonly is_running_on_aws_exit_code=1  # "false" exit code
+  fi
+}
+
+is_running_on_aws() {
+  if [[ -z ${is_running_on_aws_exit_code:-} ]]; then
+    detect_aws
+  fi
+  return "$is_running_on_aws_exit_code"
+}
+
 is_jenkins_user() {
   [[ $USER == "jenkins" ]]
 }
@@ -1733,23 +1753,10 @@ debugging_remote_compilation() {
   [[ ${YB_DEBUG_REMOTE_COMPILATION:-undefined} == "1" ]]
 }
 
-cmd_line_to_env_vars_for_remote_cmd() {
-  YB_ENCODED_REMOTE_CMD_LINE=""
-  # This must match the separator in remote_cmd.sh.
-  declare -r ARG_SEPARATOR=$'=:\t:='
-  for arg in "$@"; do
-    # The separator used here must match the separator used in remote_cmd.sh.
-    YB_ENCODED_REMOTE_CMD_LINE+=$arg$ARG_SEPARATOR
-  done
-  # This variable must be accessible to remote_cmd.sh on the other side of ssh.
-  export YB_ENCODED_REMOTE_CMD_LINE
-}
-
 run_remote_cmd() {
   local build_host=$1
   local executable=$2
   shift 2
-  cmd_line_to_env_vars_for_remote_cmd "$@"
   local ssh_args=(
     "$build_host"
     "$YB_BUILD_SUPPORT_DIR/remote_cmd.sh"
@@ -1757,11 +1764,14 @@ run_remote_cmd() {
     "$PATH"
     "$executable"
   )
-  if debugging_remote_compilation; then
-    ( set -x; ssh "${ssh_args[@]}" ) 2>&1
-  else
-    ssh "${ssh_args[@]}"
-  fi
+  # remote_cmd.sh reads the argument count and the arguments from stdin, each followed by NUL.
+  printf '%s\0' "$#" "$@" 2>/dev/null | (
+    if debugging_remote_compilation; then
+      exec 2>&1
+      set -x
+    fi
+    ssh -T "${ssh_args[@]}"
+  )
 }
 
 # Switches YB_SRC_ROOT and the build parent directories to the /net/<host>/... name of the source

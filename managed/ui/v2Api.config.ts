@@ -54,7 +54,7 @@ export default defineConfig({
         },
         input: {
             override: {
-                transformer: 'src/v2/helpers/transformers/makeCUUIDOptional.js',
+                transformer: 'src/v2/helpers/transformers/index.js',
             },
             target: inputYamlFile,
             converterOptions: true

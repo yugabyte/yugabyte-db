@@ -49,6 +49,6 @@ CATALOG(pg_yb_password_history,8118,YbPasswordHistoryRelationId) BKI_SHARED_RELA
  */
 typedef FormData_pg_yb_password_history *Form_pg_yb_password_history;
 
-DECLARE_UNIQUE_INDEX_PKEY(pg_yb_password_history_pwdhstrole_pwdhstchangetime_index, 8120, YbPasswordHistoryPwdhstrolePwdhstchangetimeIndexId, on pg_yb_password_history using btree(pwdhstrole oid_ops, pwdhstchangetime timestamptz_ops));
+DECLARE_UNIQUE_INDEX_PKEY(pg_yb_password_history_pwdhstrole_pwdhstchangetime_index, 8120, YbPasswordHistoryPwdhstrolePwdhstchangetimeIndexId, pg_yb_password_history, btree(pwdhstrole oid_ops, pwdhstchangetime timestamptz_ops));
 
 #endif							/* PG_YB_PASSWORD_HISTORY_H */

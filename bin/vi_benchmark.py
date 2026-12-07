@@ -21,9 +21,14 @@ of them overridden, or --num_vectors_to_insert given, hnsw_tool computes the gro
 --ground_truth_path is given. For a dataset without ground truth, hnsw_tool computes it, and the
 script keeps it in the dataset's cache directory for later runs. --subset runs on the first base
 vectors of a dataset, and the script keeps the ground truth of each subset size the same way. For a
-subset of an .fbin base file that is not in the cache, only those vectors are downloaded. The output
-of hnsw_tool is also written to a log file in --run_log_dir, whose header gives the commands, the
-checkout revision and the modification time of hnsw_tool.
+subset of an .fbin base file that is not in the cache, only those vectors are downloaded. sift1b
+comes with the ground truth of some subset sizes, which hnsw_tool then does not compute. Its gzipped
+base file is downloaded whole, also for --subset, and decompressed into the cache, which takes
+230 GB until the 98 GB archive is deleted. cohere10m is converted from parquet files, which are
+downloaded whole, also for --subset, and take 78 GB until they are deleted. The conversion needs
+pyarrow and numpy; the script offers to install them when run in a terminal. The output of hnsw_tool
+is also written to a log file in --run_log_dir, whose header gives the commands, the checkout
+revision and the modification time of hnsw_tool.
 
 Examples:
   bin/vi_benchmark.py --list_datasets
@@ -39,10 +44,12 @@ import ftplib
 import glob
 import gzip
 import http.client
+import importlib
 import os
 import re
 import shlex
 import shutil
+import site
 import struct
 import subprocess
 import sys
@@ -52,7 +59,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import ModuleType
 from typing import BinaryIO, Dict, Iterable, List, NoReturn, Optional, Set, Tuple
 
 
@@ -67,6 +75,8 @@ GROUND_TRUTH_CACHE_RE = re.compile(r'gt(?:\.n(\d+))?\.q(\d+)\.k(\d+)\.ivecs')
 # The bytes per item of the files that bin_size describes.
 BIN_ITEM_SIZES = {'.fbin': 4, '.ibin': 8}
 SUBSET_RE = re.compile(r'(\d+)([kmb]?)', re.IGNORECASE)
+# Rows of parquet files converted at a time.
+PARQUET_BATCH_ROWS = 8192
 # hnsw_tool's default --k.
 DEFAULT_K = '10'
 
@@ -84,11 +94,22 @@ class Dataset:
     # A .tar.gz archive with the files above, or else the URL of their directory.
     archive_url: Optional[str] = None
     files_url: Optional[str] = None
-    # Where the ground truth file is when it is not with the other files.
+    # Whether the files in files_url are gzipped, with a .gz suffix.
+    gzipped: bool = False
+    # Where the ground truth file is when it is not with the other files, or a .tar.gz archive
+    # with it and the subset ground truth files.
     ground_truth_url: Optional[str] = None
+    # The ground truth files of the first N base vectors by N.
+    subset_ground_truth: Dict[int, str] = field(default_factory=dict)
+    # The parquet files in files_url that each of the files above is converted from.
+    parquet: Dict[str, List[str]] = field(default_factory=dict)
 
     def files(self) -> List[str]:
         return [name for name in (self.base_file, self.query_file, self.ground_truth_file) if name]
+
+    def ground_truth_files(self) -> List[str]:
+        return [name for name in (self.ground_truth_file, *self.subset_ground_truth.values())
+                if name]
 
 
 def texmex(name: str, num_vectors: int, dimensions: int, num_queries: int) -> Dataset:
@@ -131,14 +152,50 @@ def big_ann(directory: str, size: str, dimensions: int, num_queries: int,
         distance_kind=distance_kind)
 
 
+def bigann() -> Dataset:
+    url = 'ftp://ftp.irisa.fr/local/texmex/corpus/'
+    return Dataset(
+        files_url=url,
+        gzipped=True,
+        base_file='bigann_base.bvecs',
+        query_file='bigann_query.bvecs',
+        num_vectors=10**9,
+        dimensions=128,
+        num_queries=10_000,
+        source='TEXMEX (Inria) BIGANN',
+        ground_truth_file='idx_1000M.ivecs',
+        ground_truth_url=f'{url}bigann_gnd.tar.gz',
+        subset_ground_truth={n * 10**6: f'idx_{n}M.ivecs'
+                             for n in (1, 2, 5, 10, 20, 50, 100, 200, 500)})
+
+
+def cohere() -> Dataset:
+    return Dataset(
+        files_url='https://assets.zilliz.com/benchmark/cohere_large_10m/',
+        base_file='base.fbin',
+        query_file='query.fbin',
+        num_vectors=10_000_000,
+        dimensions=768,
+        num_queries=1_000,
+        source='VectorDBBench Cohere (Zilliz)',
+        ground_truth_file='groundtruth.ivecs',
+        # The embeddings are not normalized.
+        distance_kind='kCosine',
+        parquet={'base.fbin': [f'shuffle_train-{i:02d}-of-10.parquet' for i in range(10)],
+                 'query.fbin': ['test.parquet'],
+                 'groundtruth.ivecs': ['neighbors.parquet']})
+
+
 DATASETS = {
     'siftsmall': texmex('siftsmall', 10_000, 128, 100),
     'sift': texmex('sift', 1_000_000, 128, 10_000),
     'gist': texmex('gist', 1_000_000, 960, 1_000),
+    'sift1b': bigann(),
     'deep10m': big_ann('DEEP', '10M', 96, 10_000, 'kL2Squared'),
     't2i10m': big_ann('T2I', '10M', 200, 100_000, 'kInnerProduct'),
     'deep1b': big_ann('DEEP', '1B', 96, 10_000, 'kL2Squared'),
     't2i1b': big_ann('T2I', '1B', 200, 100_000, 'kInnerProduct'),
+    'cohere10m': cohere(),
 }
 
 
@@ -153,13 +210,21 @@ def fbin_size(num_vectors: int, dimensions: int) -> int:
     return bin_size(num_vectors, dimensions, BIN_ITEM_SIZES['.fbin'])
 
 
+def vectors_file_size(name: str, num_vectors: int, dimensions: int) -> int:
+    if name.endswith(('.fvecs', '.ivecs')):
+        # Each vector is its number of dimensions as int32, then that many float32 (.fvecs) or
+        # int32 (.ivecs) values.
+        return num_vectors * (4 + 4 * dimensions)
+    if name.endswith('.bvecs'):
+        # Each vector is its number of dimensions as int32, then that many uint8 coordinates.
+        return num_vectors * (4 + dimensions)
+    if name.endswith('.fbin'):
+        return fbin_size(num_vectors, dimensions)
+    raise ValueError(f'Unknown format of {name}')
+
+
 def base_file_size(dataset: Dataset) -> int:
-    if dataset.base_file.endswith('.fvecs'):
-        # .fvecs prefixes each vector with its dimensions as int32.
-        return dataset.num_vectors * 4 * (1 + dataset.dimensions)
-    if dataset.base_file.endswith('.fbin'):
-        return fbin_size(dataset.num_vectors, dataset.dimensions)
-    raise ValueError(f'Unknown format of {dataset.base_file}')
+    return vectors_file_size(dataset.base_file, dataset.num_vectors, dataset.dimensions)
 
 
 def format_size(size: int) -> str:
@@ -392,7 +457,8 @@ def subset_base_file(dataset: Dataset, dataset_dir: str, subset: int) -> Tuple[s
     if os.path.exists(os.path.join(dataset_dir, dataset.base_file)):
         return dataset.base_file, True
     stem, extension = os.path.splitext(dataset.base_file)
-    if extension != '.fbin' or dataset.files_url is None:
+    # Each parquet file of a converted base file holds vectors from the whole range of ids.
+    if extension != '.fbin' or dataset.files_url is None or dataset.parquet:
         return dataset.base_file, True
     # The smallest downloaded prefix with enough vectors, or else a new one.
     prefix_re = re.compile(re.escape(stem) + r'\.n(\d+)\.fbin')
@@ -441,27 +507,198 @@ def extract(archive: str, dataset_dir: str, names: List[str]) -> None:
         os.replace(part, os.path.join(dataset_dir, name))
 
 
+def gunzip(archive: str, path: str, size: int) -> None:
+    print(f'Decompressing {archive}', flush=True)
+    partial = path + '.part'
+    progress = Progress(0, size)
+    try:
+        with gzip.open(archive) as stream, open(partial, 'wb') as output:
+            while chunk := stream.read(CHUNK_SIZE):
+                output.write(chunk)
+                progress.add(len(chunk))
+    except (EOFError, zlib.error, gzip.BadGzipFile) as e:
+        os.remove(partial)
+        os.remove(archive)
+        sys.exit(f'Failed to read {archive}, deleted it, rerun to download it again: {e}')
+    except OSError as e:
+        # Most likely a full disk: the archive and the decompressed file are both there.
+        if os.path.exists(partial):
+            os.remove(partial)
+        sys.exit(f'Failed to decompress {archive} to {path}, which takes {format_size(size)}: '
+                 f'{e}; kept the archive, rerun to decompress it')
+    os.rename(partial, path)
+
+
+def download_archive(url: str, dataset_dir: str, names: List[str]) -> None:
+    # All missing files are extracted, so a run with other arguments does not download again.
+    missing = [name for name in names if not os.path.exists(os.path.join(dataset_dir, name))]
+    archive = os.path.join(dataset_dir, os.path.basename(url))
+    if not os.path.exists(archive):
+        download(url, archive)
+    extract(archive, dataset_dir, missing)
+    os.remove(archive)
+
+
+def parquet_modules() -> Tuple[ModuleType, ModuleType]:
+    importlib.import_module('pyarrow.parquet')
+    return importlib.import_module('pyarrow'), importlib.import_module('numpy')
+
+
+def import_parquet() -> None:
+    """Imports the modules that convert parquet files, offering to install them in a terminal."""
+    try:
+        parquet_modules()
+        return
+    except ImportError:
+        pass
+    # pip rejects --user in a virtualenv.
+    user = ['--user'] if sys.prefix == sys.base_prefix else []
+    cmd = [sys.executable, '-m', 'pip', 'install', *user, 'pyarrow', 'numpy']
+    message = ('Converting parquet files needs pyarrow and numpy; install them with '
+               f'{shlex.join(cmd)}')
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit(message)
+    try:
+        answer = input(f'{message}? [y/N] ')
+    except EOFError:
+        answer = ''
+    if answer.strip().lower() not in ('y', 'yes'):
+        sys.exit('Not installed')
+    if subprocess.call(cmd) != 0:
+        sys.exit('Failed to install pyarrow and numpy; install them into a virtualenv and run this '
+                 'script with its python')
+    if user:
+        # The user site directory is on sys.path only if it existed when Python started.
+        site.addsitedir(site.getusersitepackages())
+    importlib.invalidate_caches()
+    parquet_modules()
+
+
+def convert_parquet(inputs: List[str], path: str) -> None:
+    """Writes the vectors, or neighbor ids, of the parquet files to path, each at its row id."""
+    print(f'Converting {len(inputs)} parquet files to {path}', flush=True)
+    pa, np = parquet_modules()
+    partial = path + '.part'
+
+    def fail(reason: str) -> NoReturn:
+        if os.path.exists(partial):
+            os.remove(partial)
+        sys.exit(f'Failed to convert to {path}: {reason}')
+
+    current = inputs[0]
+    try:
+        files = []
+        for current in inputs:
+            # Reads column chunks in parts: a base file of cohere10m holds 4.7 GB in one.
+            files.append(pa.parquet.ParquetFile(current, pre_buffer=False,
+                                                buffer_size=CHUNK_SIZE))
+        current = inputs[0]
+        # Besides the row ids, the files have one column, of vectors or neighbor ids.
+        column = [name for name in files[0].schema_arrow.names if name != 'id'][0]
+        num_rows = sum(parquet_file.metadata.num_rows for parquet_file in files)
+        first = next(files[0].iter_batches(batch_size=1, columns=[column]), None)
+        if first is None:
+            fail(f'{current} has no rows')
+        if first.column(0).null_count:
+            fail(f'{current} has nulls')
+        dimensions = first.column(0).value_lengths()[0].as_py()
+        # .fbin files have a header with the numbers of rows and dimensions, and .ivecs files
+        # prefix each row with its dimensions.
+        if path.endswith('.fbin'):
+            vectors, header, prefix = True, 8, 0
+        elif path.endswith('.ivecs'):
+            vectors, header, prefix = False, 0, 1
+        else:
+            fail('cannot convert parquet files to this format')
+        size = vectors_file_size(path, num_rows, dimensions)
+        # Allocates the whole file first: the rows are written through a memory map, and a write
+        # to a sparse file fails with SIGBUS once the disk is full.
+        try:
+            with open(partial, 'wb') as output:
+                if hasattr(os, 'posix_fallocate'):
+                    os.posix_fallocate(output.fileno(), 0, size)
+                else:
+                    zeros = bytes(CHUNK_SIZE)
+                    for offset in range(0, size, CHUNK_SIZE):
+                        output.write(zeros[:min(CHUNK_SIZE, size - offset)])
+                if header:
+                    output.seek(0)
+                    output.write(struct.pack('<II', num_rows, dimensions))
+            rows = np.memmap(partial, dtype=np.float32 if vectors else np.int32, mode='r+',
+                             offset=header, shape=(num_rows, prefix + dimensions))
+        except OSError as e:
+            fail(f'cannot allocate {format_size(size)}: {e}')
+        rows[:, :prefix] = dimensions
+        seen = np.zeros(num_rows, dtype=bool)
+        progress = Progress(0, rows.nbytes)
+        for current, parquet_file in zip(inputs, files):
+            for batch in parquet_file.iter_batches(batch_size=PARQUET_BATCH_ROWS,
+                                                   columns=['id', column]):
+                ids, values = batch.column(0), batch.column(1)
+                flat = values.flatten()
+                if ids.null_count or values.null_count or flat.null_count:
+                    fail(f'{current} has nulls')
+                ids = ids.to_numpy()
+                if ids.min() < 0 or ids.max() >= num_rows:
+                    fail(f'{current} has row ids outside [0, {num_rows})')
+                if (values.value_lengths().to_numpy() != dimensions).any():
+                    fail(f'{current} has rows without {dimensions} values')
+                values = flat.to_numpy().reshape(-1, dimensions)
+                if not vectors and (values.min() < 0 or values.max() >= 2**31):
+                    fail(f'{current} has neighbor ids outside int32')
+                rows[ids, prefix:] = values
+                seen[ids] = True
+                progress.add(len(ids) * rows.itemsize * rows.shape[1])
+        if not seen.all():
+            fail(f'not every row id in [0, {num_rows}) is in {", ".join(inputs)}')
+    # pyarrow raises OSError, not ArrowException, for a damaged file.
+    except (pa.ArrowException, OSError) as e:
+        fail(f'cannot read {current}: {e}; delete it to download it again')
+    try:
+        rows.flush()
+    except OSError as e:
+        fail(f'cannot write {partial}: {e}')
+    del rows
+    os.rename(partial, path)
+
+
 def prepare(dataset: Dataset, dataset_dir: str, needed: List[str]) -> None:
     if all(os.path.exists(os.path.join(dataset_dir, name)) for name in needed):
         return
     os.makedirs(dataset_dir, exist_ok=True)
-    if dataset.archive_url is None:
-        for name in needed:
-            path = os.path.join(dataset_dir, name)
-            if not os.path.exists(path):
-                url = dataset.files_url + name
-                if name == dataset.ground_truth_file and dataset.ground_truth_url:
-                    url = dataset.ground_truth_url
-                download(url, path)
+    if dataset.archive_url is not None:
+        download_archive(dataset.archive_url, dataset_dir, dataset.files())
         return
-    # All missing files are extracted, so a run with other arguments does not download again.
-    missing = [name for name in dataset.files()
-               if not os.path.exists(os.path.join(dataset_dir, name))]
-    archive = os.path.join(dataset_dir, os.path.basename(dataset.archive_url))
-    if not os.path.exists(archive):
-        download(dataset.archive_url, archive)
-    extract(archive, dataset_dir, missing)
-    os.remove(archive)
+    for name in needed:
+        path = os.path.join(dataset_dir, name)
+        if os.path.exists(path):
+            continue
+        if name in dataset.ground_truth_files() and dataset.ground_truth_url:
+            if dataset.ground_truth_url.endswith('.tar.gz'):
+                download_archive(dataset.ground_truth_url, dataset_dir,
+                                 dataset.ground_truth_files())
+            else:
+                download(dataset.ground_truth_url, path)
+        elif name in dataset.parquet:
+            # Before the downloads, which convert_parquet needs these modules for.
+            import_parquet()
+            inputs = [os.path.join(dataset_dir, input_name)
+                      for input_name in dataset.parquet[name]]
+            for input_name, input_path in zip(dataset.parquet[name], inputs):
+                if not os.path.exists(input_path):
+                    download(dataset.files_url + input_name, input_path)
+            convert_parquet(inputs, path)
+            for input_path in inputs:
+                os.remove(input_path)
+        elif dataset.gzipped:
+            archive = path + '.gz'
+            if not os.path.exists(archive):
+                download(dataset.files_url + name + '.gz', archive)
+            num_vectors = dataset.num_vectors if name == dataset.base_file else dataset.num_queries
+            gunzip(archive, path, vectors_file_size(name, num_vectors, dataset.dimensions))
+            os.remove(archive)
+        else:
+            download(dataset.files_url + name, path)
 
 
 def git_revision() -> str:
@@ -599,9 +836,9 @@ def main() -> int:
         '--build_vecs_path': base_file,
         '--query_vecs_path': dataset.query_file,
     }
-    # The dataset's ground truth is for all its base vectors.
-    if dataset.ground_truth_file and not subset:
-        dataset_files['--ground_truth_path'] = dataset.ground_truth_file
+    ground_truth = dataset.subset_ground_truth.get(subset) if subset else dataset.ground_truth_file
+    if ground_truth:
+        dataset_files['--ground_truth_path'] = ground_truth
     dataset_args = {option: os.path.join(dataset_dir, name)
                     for option, name in dataset_files.items()}
     dataset_args['--distance_kind'] = dataset.distance_kind

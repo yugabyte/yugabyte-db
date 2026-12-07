@@ -29,7 +29,7 @@ Load monitoring is currently in Tech Preview. To try the feature, contact {{% su
 
 {{< /note >}}
 
-To view cluster load, navigate to the cluster **Performance** tab and choose **Cluster Load**. You can choose between **Overall Load** and **Load by Database**.
+To view cluster load, navigate to the cluster **Monitoring** tab and choose **Cluster Load**. You can choose between **Overall Load** and **Load by Database**.
 
 ![Cluster Load](/images/yb-cloud/monitor-load.png)
 

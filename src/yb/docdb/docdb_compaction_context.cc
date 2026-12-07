@@ -416,20 +416,9 @@ class PackedRowData {
       new_packing_.packed_row_version = old_packing_.packed_row_version;
     }
     RETURN_NOT_OK(InitPacker());
-    switch (*old_packing_.packed_row_version) {
-      case dockv::PackedRowVersion::kV1:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV1>();
-        return Status::OK();
-      case dockv::PackedRowVersion::kV2:
-        CreateOldRowDecoderHelper<dockv::PackedRowDecoderV2>();
-        return Status::OK();
-    }
-    return dockv::UnexpectedPackedRowVersionStatus(*old_packing_.packed_row_version);
-  }
-
-  template <class Decoder>
-  void CreateOldRowDecoderHelper() {
-    old_row_decoder_.emplace<Decoder>(*old_packing_.schema_packing, old_value_slice_.data());
+    old_row_decoder_ = dockv::MakePackedRowDecoder(
+        *old_packing_.packed_row_version, *old_packing_.schema_packing, old_value_slice_.data());
+    return Status::OK();
   }
 
   Status InitPacker() {

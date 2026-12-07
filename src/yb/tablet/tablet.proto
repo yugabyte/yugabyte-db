@@ -173,4 +173,8 @@ message VectorIndexCheckResultPB {
   repeated VectorIndexInconsistencyPB inconsistencies = 5;
   // Whether inconsistencies beyond the requested limit were found and left out.
   optional bool truncated = 6;
+  // Vectors in the index that it would not add now, e.g. zero vectors in a cosine index. They are
+  // counted here rather than reported as inconsistencies, as rows reference them, but searches
+  // still return them, so the index has to be recreated to drop them.
+  optional uint64 num_ineligible_vectors = 7;
 }

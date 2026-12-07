@@ -49,9 +49,9 @@ ALTER ROLE regress_priv_user7 SET log_min_messages TO 'LOG';
 -- Role memberships
 --
 
-GRANT pg_read_all_settings TO regress_priv_user8 WITH ADMIN OPTION GRANTED BY yugabyte_test;
-GRANT pg_read_all_stats TO yb_global_views_user GRANTED BY postgres;
-GRANT pg_write_all_data TO regress_priv_user7 GRANTED BY yugabyte_test;
+GRANT pg_read_all_settings TO regress_priv_user8 WITH ADMIN OPTION, INHERIT TRUE GRANTED BY postgres;
+GRANT pg_read_all_stats TO yb_global_views_user WITH INHERIT TRUE GRANTED BY postgres;
+GRANT pg_write_all_data TO regress_priv_user7 WITH INHERIT TRUE GRANTED BY postgres;
 
 
 
@@ -102,12 +102,13 @@ CREATE TABLESPACE tsp_unused OWNER yugabyte_test LOCATION '' WITH (replica_place
 
 \restrict test
 
--- Dumped from database version 15.2-YB-2.23.0.1500-b0
--- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
+-- Dumped from database version 19devel-YB-2.31.0.1900-b0
+-- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -134,12 +135,13 @@ SET row_security = off;
 
 \restrict test
 
--- Dumped from database version 15.2-YB-2.23.0.1500-b0
--- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
+-- Dumped from database version 19devel-YB-2.31.0.1900-b0
+-- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -164,12 +166,13 @@ SET row_security = off;
 
 \restrict test
 
--- Dumped from database version 15.2-YB-2.23.0.1500-b0
--- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
+-- Dumped from database version 19devel-YB-2.31.0.1900-b0
+-- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -194,6 +197,7 @@ ALTER DATABASE system_platform OWNER TO postgres;
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -225,12 +229,13 @@ COMMENT ON DATABASE system_platform IS 'system database for YugaByte platform';
 
 \restrict test
 
--- Dumped from database version 15.2-YB-2.23.0.1500-b0
--- Dumped by ysql_dump version 15.2-YB-2.23.0.1500-b0
+-- Dumped from database version 19devel-YB-2.31.0.1900-b0
+-- Dumped by ysql_dump version 19devel-YB-2.31.0.1900-b0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -255,6 +260,7 @@ ALTER DATABASE yugabyte OWNER TO postgres;
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -284,6 +290,7 @@ ALTER ROLE regress_priv_user8 IN DATABASE yugabyte SET log_min_messages TO 'LOG'
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -363,12 +370,13 @@ COPY public.tbl_with_grp_with_spc (a) FROM stdin;
 --
 
 SELECT * FROM pg_catalog.pg_restore_relation_stats(
-	'version', '150012'::integer,
+	'version', '190000'::integer,
 	'schemaname', 'public',
 	'relname', 'table1',
 	'relpages', '0'::integer,
 	'reltuples', '-1'::real,
-	'relallvisible', '0'::integer
+	'relallvisible', '0'::integer,
+	'relallfrozen', '0'::integer
 );
 
 
@@ -377,12 +385,13 @@ SELECT * FROM pg_catalog.pg_restore_relation_stats(
 --
 
 SELECT * FROM pg_catalog.pg_restore_relation_stats(
-	'version', '150012'::integer,
+	'version', '190000'::integer,
 	'schemaname', 'public',
 	'relname', 'table2',
 	'relpages', '0'::integer,
 	'reltuples', '-1'::real,
-	'relallvisible', '0'::integer
+	'relallvisible', '0'::integer,
+	'relallfrozen', '0'::integer
 );
 
 
@@ -391,12 +400,13 @@ SELECT * FROM pg_catalog.pg_restore_relation_stats(
 --
 
 SELECT * FROM pg_catalog.pg_restore_relation_stats(
-	'version', '150012'::integer,
+	'version', '190000'::integer,
 	'schemaname', 'public',
 	'relname', 'tbl_with_grp_with_spc',
 	'relpages', '0'::integer,
 	'reltuples', '-1'::real,
-	'relallvisible', '0'::integer
+	'relallvisible', '0'::integer,
+	'relallfrozen', '0'::integer
 );
 
 
@@ -431,12 +441,13 @@ GRANT ALL ON SCHEMA public TO PUBLIC;
 --
 
 SELECT * FROM pg_catalog.pg_restore_relation_stats(
-	'version', '150012'::integer,
+	'version', '190000'::integer,
 	'schemaname', 'public',
 	'relname', 'idx1',
 	'relpages', '0'::integer,
 	'reltuples', '0'::real,
-	'relallvisible', '0'::integer
+	'relallvisible', '0'::integer,
+	'relallfrozen', '0'::integer
 );
 
 
@@ -445,12 +456,13 @@ SELECT * FROM pg_catalog.pg_restore_relation_stats(
 --
 
 SELECT * FROM pg_catalog.pg_restore_relation_stats(
-	'version', '150012'::integer,
+	'version', '190000'::integer,
 	'schemaname', 'public',
 	'relname', 'idx2',
 	'relpages', '0'::integer,
 	'reltuples', '0'::real,
-	'relallvisible', '0'::integer
+	'relallvisible', '0'::integer,
+	'relallfrozen', '0'::integer
 );
 
 

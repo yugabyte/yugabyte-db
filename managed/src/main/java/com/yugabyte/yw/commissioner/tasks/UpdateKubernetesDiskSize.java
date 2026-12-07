@@ -93,7 +93,7 @@ public class UpdateKubernetesDiskSize extends EditKubernetesUniverse {
                 provider,
                 universe.getUniverseDetails().communicationPorts.masterRpcPort,
                 taskParams().useNewHelmNamingStyle);
-        UserIntent newIntent = taskParams().getPrimaryCluster().userIntent;
+        UserIntent newIntent = cluster.userIntent;
         UserIntent curIntent =
             universe.getUniverseDetails().getClusterByUuid(cluster.uuid).userIntent;
         // Update disk size if there is a change

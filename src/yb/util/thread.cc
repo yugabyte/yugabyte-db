@@ -70,6 +70,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/threadlocal.h"
 #include "yb/util/types.h"
 #include "yb/util/url-coding.h"
 #include "yb/util/web_callback_registry.h"

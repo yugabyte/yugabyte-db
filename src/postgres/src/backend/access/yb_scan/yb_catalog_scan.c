@@ -273,7 +273,7 @@ ybc_systable_getnext(YbSysScanBase default_scan)
 {
 	YbDefaultSysScan scan = (void *) default_scan;
 
-	Assert(PointerIsValid(scan->ybscan));
+	Assert(scan->ybscan != NULL);
 
 	HeapTuple	tuple = ybc_getnext_heaptuple(scan->ybscan,
 											  ForwardScanDirection);

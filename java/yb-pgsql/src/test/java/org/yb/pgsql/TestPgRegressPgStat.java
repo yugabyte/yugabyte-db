@@ -32,6 +32,9 @@ public class TestPgRegressPgStat extends BasePgRegressTest {
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
+    // The io worker pool resizes with load, so its rows in pg_stat_activity
+    // would make the expected output nondeterministic.
+    appendToYsqlPgConf(flagMap, "io_method=sync");
     // yb.orig.pg_stat_backend_1.out lists idle pooled backends left by
     // yb.orig.pg_stat, so conn mgr must not expire them during the schedule.
     flagMap.put("ysql_conn_mgr_idle_time", "3600");

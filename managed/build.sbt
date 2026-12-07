@@ -162,6 +162,14 @@ lazy val root = (project in file("."))
 
 javacOptions ++= Seq("-source", "17", "-target", "17")
 
+// The packages whose classes the Ebean agent enhances after compiling, ebean.default from the
+// config by default. api.v2 has no entities, only @Transactional methods; it isn't added to
+// ebean.default, from which Play loads every class at startup. The agent then enhances
+// @Transactional only in the transactional-packages of src/main/resources/ebean.mf.
+// Prepended: enhancement silently stops at the first package that has no directory under
+// classDirectory, such as org.yb.perf_advisor, which comes from a jar.
+Compile / playEbeanModels := "api.v2.*" +: (Compile / playEbeanModels).value
+
 // This is for dev-mode server. In dev-mode, the play server is started before the files are compiled.
 // Hence, the application files are not available in the path. For prod, It is in reference.conf file.
 PlayKeys.devSettings += "play.pekko.dev-mode.pekko.coordinated-shutdown.phases.before-service-unbind.timeout" -> "150s"
@@ -322,7 +330,7 @@ libraryDependencies ++= Seq(
   // aarch64 binaries (same PG 14.5) so the embedded server starts natively there.
   "io.zonky.test.postgres" % "embedded-postgres-binaries-darwin-arm64v8" % "14.5.0" % Test,
   "org.springframework" % "spring-test" % "5.3.9" % Test,
-  "com.yugabyte" % "yba-client-v2" % "1.8.22" % Test,
+  "com.yugabyte" % "yba-client-v2" % "1.8.24" % Test,
   // yba-client-v2's ApiClient registers MultiPartFeature. The POM it installs is the shade
   // plugin's dependency-reduced one, which drops all compile deps, so declare this one here.
   "org.glassfish.jersey.media" % "jersey-media-multipart" % "2.41" % Test,
@@ -793,7 +801,7 @@ lazy val javaGenV2Client = project.in(file("client/java"))
     openApiConfigFile := "client/java/openapi-java-config-v2.json",
     openApiGlobalProperties += ("skipFormModel" -> "false"),
     openApiTemplateDir := (baseDirectory.value / resDir / "openapi_templates/clients/v2").absolutePath,
-    version := "1.8.22",
+    version := "1.8.24",
     openApiHttpUserAgent := s"yba-java-client/${version.value}",
     target := file("client/java/target/v2"),
   )

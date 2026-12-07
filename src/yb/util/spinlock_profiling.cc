@@ -65,7 +65,7 @@ namespace yb {
 
 static const double kMicrosPerSecond = 1000000.0;
 
-static LongAdder* g_contended_cycles = nullptr;
+static Striped64* g_contended_cycles = nullptr;
 
 namespace {
 
@@ -251,7 +251,7 @@ void SubmitSpinLockProfileData(const void *contendedlock, int64 wait_cycles) {
     }
   }
 
-  LongAdder* la = reinterpret_cast<LongAdder*>(
+  Striped64* la = reinterpret_cast<Striped64*>(
       base::subtle::Acquire_Load(reinterpret_cast<AtomicWord*>(&g_contended_cycles)));
   if (la) {
     la->IncrementBy(wait_cycles);
@@ -264,7 +264,7 @@ void DoInit() {
   base::subtle::Release_Store(reinterpret_cast<AtomicWord*>(&g_contention_stacks),
                               reinterpret_cast<uintptr_t>(new ContentionStacks()));
   base::subtle::Release_Store(reinterpret_cast<AtomicWord*>(&g_contended_cycles),
-                              reinterpret_cast<uintptr_t>(new LongAdder()));
+                              reinterpret_cast<uintptr_t>(new Striped64()));
 }
 
 } // anonymous namespace

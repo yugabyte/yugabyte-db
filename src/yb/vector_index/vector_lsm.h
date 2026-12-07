@@ -82,6 +82,8 @@ struct VectorLSMInsertContext {
   // Deletions of vectors in any chunk. They take capacity of the chunk the insert goes to, which
   // keeps them until it is saved.
   std::span<const VectorLSMDeletion> deletions = {};
+  // The smallest hybrid time the inserted vectors were written at, invalid when unknown.
+  HybridTime min_vector_hybrid_time = HybridTime::kInvalid;
 };
 
 template<IndexableVectorType Vector,
@@ -116,6 +118,8 @@ struct VectorLSMOptions {
   using MergeFilterFactory = std::function<Result<VectorLSMMergeFilterPtr>()>;
   using FrontiersFactory   = std::function<storage::UserFrontiersPtr()>;
   using FrontierDurabilityWaiter = std::function<void(const storage::UserFrontier&)>;
+  using DeletionsCutoffProvider = std::function<Result<HybridTime>()>;
+  using CompactionFrontierFactory = std::function<storage::UserFrontierPtr(HybridTime)>;
 
   std::string log_prefix;
   std::string storage_dir;
@@ -129,6 +133,14 @@ struct VectorLSMOptions {
   // WAL the ops the flushed frontier covers.
   FrontierDurabilityWaiter wait_frontier_durable;
   MergeFilterFactory vector_merge_filter_factory;
+  // Returns the hybrid time at or below which a compaction removes the deleted vectors. Every
+  // deletion at or below it, and every vector written at or below it, must be inserted already.
+  // When not set, compactions keep the deleted vectors.
+  DeletionsCutoffProvider deletions_cutoff = {};
+  // Returns the frontier merged into the largest frontier of the output chunks of a compaction
+  // with the passed cutoff, as a regular DB compaction records its history cutoff. Reads below it
+  // could miss the vectors the compaction removed.
+  CompactionFrontierFactory compaction_frontier = {};
   std::string file_extension;
   MetricEntityPtr metric_entity;
   size_t block_cache_capacity = 0;
@@ -296,6 +308,8 @@ class VectorLSM {
 
   class  CompactionScope;
   struct CompactionContext;
+  struct CompactionChunkState;
+  class  CompactionDeletions;
   class  CompactionTask;
   using  CompactionTaskPtr = std::unique_ptr<CompactionTask>;
 
@@ -407,6 +421,15 @@ class VectorLSM {
   // based either on size amplification or size ratio approaches.
   CompactionScope PickChunksForCompaction(CompactionType type) const
       EXCLUDES(mutex_, pick_chunks_mutex_);
+
+  // Reads what a compaction of input_chunks needs from the chunks.
+  CompactionChunkState GetCompactionChunkState(const ImmutableChunkPtrs& input_chunks) const
+      EXCLUDES(mutex_);
+
+  // Returns the deletions a compaction of input_chunks removes vectors by, and the deletions of
+  // input_chunks its output keeps.
+  Result<CompactionDeletions> CollectCompactionDeletions(const ImmutableChunkPtrs& input_chunks)
+      EXCLUDES(mutex_);
 
   // Returns new chunk(s) produced by compacting input chunks; every chunk is saved to a disk.
   // The suspender (may be null) lets the long-running merge yield its priority thread pool worker

@@ -39,6 +39,7 @@
 #include "storage/procarray.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/guc_hooks.h"
 #include "utils/tuplestore.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -122,9 +123,6 @@ yb_backend_heap_snapshot_internal(bool peak_heap, FunctionCallInfo fcinfo)
 	}
 
 	pfree(snapshot);
-
-	/* clean up and return the tuplestore */
-	tuplestore_donestoring(tupstore);
 }
 
 Datum
@@ -221,7 +219,7 @@ yb_log_backend_heap_snapshot_internal(int pid, bool peak_heap)
 
 	ProcSignalReason reason = peak_heap ? PROCSIG_LOG_HEAP_SNAPSHOT_PEAK : PROCSIG_LOG_HEAP_SNAPSHOT;
 
-	if (SendProcSignal(pid, reason, proc->backendId) < 0)
+	if (SendProcSignal(pid, reason, GetNumberFromPGProc(proc)) < 0)
 	{
 		ereport(WARNING, (errmsg("could not send signal to process %d: %m", pid)));
 		return false;
@@ -359,6 +357,21 @@ YbReleaseFreeMemoryAfterStartup(void)
 	if (stats.pageheap_free_bytes >=
 		(int64) yb_startup_free_memory_release_threshold * 1024)
 		YBCTCMallocReleaseFreeMemory(PG_INT64_MAX);
+}
+
+const char *
+show_tcmalloc_sample_period(void)
+{
+	static char nbuf[32];
+
+	snprintf(nbuf, sizeof(nbuf), "%" PRId64, YBCGetTCMallocSamplingPeriod());
+	return nbuf;
+}
+
+void
+assign_tcmalloc_sample_period(int newval, void *extra)
+{
+	YBCSetTCMallocSamplingPeriod(newval);
 }
 
 /*

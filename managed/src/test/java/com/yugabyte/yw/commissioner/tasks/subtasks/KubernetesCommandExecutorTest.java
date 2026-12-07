@@ -538,7 +538,7 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
   public void testNoPullSecretIsNotAppliedOrPassedToHelm() throws IOException {
     createExecutor(KubernetesCommandExecutor.CommandType.APPLY_SECRET, /* set namespace */ true)
         .run();
-    verify(kubernetesManager, never()).applySecret(any(), any(), any());
+    verify(kubernetesManager, never()).applySecret(any(), any(), any(), any());
     assertFalse(imageOverrides(runHelmInstallAndReadOverrides(null)).containsKey("pullSecretName"));
   }
 
@@ -551,7 +551,8 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
 
     createExecutor(KubernetesCommandExecutor.CommandType.APPLY_SECRET, /* set namespace */ true)
         .run();
-    verify(kubernetesManager, times(1)).applySecret(any(), eq(namespace), eq("/keys/pull-sec"));
+    verify(kubernetesManager, times(1))
+        .applySecret(any(), eq(namespace), eq("/keys/pull-sec"), any());
     assertEquals(
         "pull-sec", imageOverrides(runHelmInstallAndReadOverrides(null)).get("pullSecretName"));
   }

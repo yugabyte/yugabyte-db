@@ -216,7 +216,10 @@ public class ReleaseController extends AuthenticatedController {
 
     auditService()
         .createAuditEntryWithReqBody(
-            request, Audit.TargetType.Release, versionDataList.toString(), Audit.ActionType.Create);
+            request,
+            Audit.TargetType.Release,
+            versionDataList.stream().map(data -> data.version).collect(Collectors.joining(",")),
+            Audit.ActionType.Create);
     return YBPSuccess.empty();
   }
 

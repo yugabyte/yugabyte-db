@@ -12,7 +12,7 @@
 
 -- Always choose index scan.
 SET enable_seqscan = off;
-SET yb_test_ybgin_disable_cost_factor = 0.5;
+SET yb_test_ybgin_unsupported_disabled_nodes = 0;
 
 -- Set jsonbs to have jsonb_ops index, not jsonb_path_ops index.
 DROP INDEX jsonbs_j_idx;
@@ -287,3 +287,25 @@ EXPLAIN (COSTS OFF) /*+ Leading((p c)) YbBatchedNL(p c) */ SELECT p.k, c.k FROM 
 /*+ Leading((p c)) YbBatchedNL(p c) */ SELECT p.k, c.k FROM ybgin_selfjoin p JOIN ybgin_selfjoin c ON c.v = p.v ORDER BY p.k, c.k;
 RESET enable_memoize;
 DROP TABLE ybgin_selfjoin;
+
+--
+-- Prefix match on a non-C collation
+--
+
+-- Setup
+CREATE DATABASE ybgin_en_us_db LOCALE "en_US.UTF-8" TEMPLATE template0;
+\c ybgin_en_us_db
+CREATE TABLE vectors (i serial PRIMARY KEY, v tsvector);
+CREATE INDEX ON vectors USING ybgin (v);
+INSERT INTO vectors (v) VALUES
+    ('c-c'),
+    ('c-d'),
+    ('c-zz');
+-- Test the scan fails because yb_make_greater_string does not give a reliable
+-- upper bound in a non-C collation.  Otherwise, it would miss 'c-zz': en_US
+-- ignores "-" at the first comparison level, so 'c-zz' sorts after the greater
+-- string for 'c-'.
+SELECT $$
+:P /*+IndexScan(vectors)*/ SELECT v FROM vectors WHERE v @@ '''c-'':*' ORDER BY i;
+$$ AS query \gset
+\i :run_query

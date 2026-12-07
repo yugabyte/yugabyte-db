@@ -33,16 +33,16 @@ drop extension fuzzystrmatch;
 select public.levenshtein('YugaByte', 'yugabyte');
 
 -- Testing pg_stat_statements;
-select pg_stat_statements_reset();
-select pg_get_userbyid(userid),datname,query,calls,rows,shared_blks_hit,shared_blks_read,shared_blks_dirtied,shared_blks_written,local_blks_hit,local_blks_read,local_blks_dirtied,local_blks_written,temp_blks_read,temp_blks_written,blk_read_time
+select pg_stat_statements_reset() is not null as t;
+select pg_get_userbyid(userid),datname,query,calls,rows,shared_blks_hit,shared_blks_read,shared_blks_dirtied,shared_blks_written,local_blks_hit,local_blks_read,local_blks_dirtied,local_blks_written,temp_blks_read,temp_blks_written,shared_blk_read_time
     from pg_stat_statements join pg_database on dbid = oid order by query;
 
 create table test(a int, b float);
 insert into test(a,b) values (5,10);
-select pg_get_userbyid(userid),datname,query,calls,rows,shared_blks_hit,shared_blks_read,shared_blks_dirtied,shared_blks_written,local_blks_hit,local_blks_read,local_blks_dirtied,local_blks_written,temp_blks_read,temp_blks_written,blk_read_time
+select pg_get_userbyid(userid),datname,query,calls,rows,shared_blks_hit,shared_blks_read,shared_blks_dirtied,shared_blks_written,local_blks_hit,local_blks_read,local_blks_dirtied,local_blks_written,temp_blks_read,temp_blks_written,shared_blk_read_time
     from pg_stat_statements join pg_database on dbid = oid order by query;
 insert into test(a,b) values (15,20);
-select pg_get_userbyid(userid),datname,query,calls,rows,shared_blks_hit,shared_blks_read,shared_blks_dirtied,shared_blks_written,local_blks_hit,local_blks_read,local_blks_dirtied,local_blks_written,temp_blks_read,temp_blks_written,blk_read_time
+select pg_get_userbyid(userid),datname,query,calls,rows,shared_blks_hit,shared_blks_read,shared_blks_dirtied,shared_blks_written,local_blks_hit,local_blks_read,local_blks_dirtied,local_blks_written,temp_blks_read,temp_blks_written,shared_blk_read_time
     from pg_stat_statements join pg_database on dbid = oid order by query;
 -- SeqScan forces YbSeqScan node with NodeTag near the end of the list in nodes.h
 explain (analyze, costs off, summary off, timing off) /*+SeqScan(test)*/ select a, b from test;
@@ -158,3 +158,16 @@ DROP FUNCTION IF EXISTS get_extension_deps(text);
 
 DROP EXTENSION vector CASCADE;
 \c yugabyte
+
+-- PG15 backups name pg_stat_statements_reset(oid, oid, bigint); a restore maps it to the 4-argument function.
+\c yugabyte yugabyte
+CREATE ROLE pgss_reset_role;
+SET yb_binary_restore = true;
+REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint) FROM PUBLIC;
+GRANT ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(userid oid, dbid oid, queryid bigint) TO pgss_reset_role;
+RESET yb_binary_restore;
+SELECT has_function_privilege('pgss_reset_role', 'pg_catalog.pg_stat_statements_reset(oid, oid, bigint, boolean)', 'EXECUTE');
+-- Outside a restore, the 3-argument name does not exist.
+REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(oid, oid, bigint) FROM pgss_reset_role;
+REVOKE ALL ON FUNCTION pg_catalog.pg_stat_statements_reset(oid, oid, bigint, boolean) FROM pgss_reset_role;
+DROP ROLE pgss_reset_role;

@@ -42,19 +42,20 @@ final class YbaComponentParamsResolver {
       Date endDate,
       Config config,
       RuntimeConfGetter confGetter) {
+    // Appended when missing: the script requires all three, and a caller's spec may omit them.
     List<String> resolved = params;
     if (startDate != null) {
       resolved =
-          replaceFlagValue(
+          ensureFlagValue(
               resolved, "--start_date", formatUniverseLogsInstant(truncateToDay(startDate)));
     }
     if (endDate != null) {
-      resolved = replaceFlagValue(resolved, "--end_date", formatUniverseLogsInstant(endDate));
+      resolved = ensureFlagValue(resolved, "--end_date", formatUniverseLogsInstant(endDate));
     }
     if (config != null) {
       String logDir =
           Paths.get(config.getString("log.override.path")).toAbsolutePath().normalize().toString();
-      resolved = replaceFlagValue(resolved, "--log_dir", logDir);
+      resolved = ensureFlagValue(resolved, "--log_dir", logDir);
     }
     if (confGetter != null) {
       resolved =

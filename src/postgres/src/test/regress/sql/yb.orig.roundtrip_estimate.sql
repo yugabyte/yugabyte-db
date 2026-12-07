@@ -286,19 +286,17 @@ set yb_fetch_row_limit = 128;
 
 update explain_query_options set with_analyze = false;
 
-(table baseline_scan_nodes
- except all
- select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
-        "Index Name", "Index Cond", "Storage Index Filter",
-        "Storage Filter", "Filter"
- from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+-- re-derive the plans into a table first: the EXCEPT ALL over the view
+-- itself is planned as a hash set op sized from the CTE estimates.
+create temp table current_scan_nodes as
+select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+       "Index Name", "Index Cond", "Storage Index Filter",
+       "Storage Filter", "Filter"
+from queries q full join check_roundtrip_estimates x on x.qid = q.qid;
+(table baseline_scan_nodes except all table current_scan_nodes)
 union all
-(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
-        "Index Name", "Index Cond", "Storage Index Filter",
-        "Storage Filter", "Filter"
- from queries q full join check_roundtrip_estimates x on x.qid = q.qid
- except all
- table baseline_scan_nodes);
+(table current_scan_nodes except all table baseline_scan_nodes);
+drop table current_scan_nodes;
 
 update explain_query_options set with_analyze = true;
 
@@ -320,19 +318,17 @@ set yb_fetch_row_limit = 0;
 
 update explain_query_options set with_analyze = false;
 
-(table baseline_scan_nodes
- except all
- select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
-        "Index Name", "Index Cond", "Storage Index Filter",
-        "Storage Filter", "Filter"
- from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+-- re-derive the plans into a table first: the EXCEPT ALL over the view
+-- itself is planned as a hash set op sized from the CTE estimates.
+create temp table current_scan_nodes as
+select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+       "Index Name", "Index Cond", "Storage Index Filter",
+       "Storage Filter", "Filter"
+from queries q full join check_roundtrip_estimates x on x.qid = q.qid;
+(table baseline_scan_nodes except all table current_scan_nodes)
 union all
-(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
-        "Index Name", "Index Cond", "Storage Index Filter",
-        "Storage Filter", "Filter"
- from queries q full join check_roundtrip_estimates x on x.qid = q.qid
- except all
- table baseline_scan_nodes);
+(table current_scan_nodes except all table baseline_scan_nodes);
+drop table current_scan_nodes;
 
 update explain_query_options set with_analyze = true;
 
@@ -354,19 +350,17 @@ set yb_fetch_row_limit = 0;
 
 update explain_query_options set with_analyze = false;
 
-(table baseline_scan_nodes
- except all
- select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
-        "Index Name", "Index Cond", "Storage Index Filter",
-        "Storage Filter", "Filter"
- from queries q full join check_roundtrip_estimates x on x.qid = q.qid)
+-- re-derive the plans into a table first: the EXCEPT ALL over the view
+-- itself is planned as a hash set op sized from the CTE estimates.
+create temp table current_scan_nodes as
+select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
+       "Index Name", "Index Cond", "Storage Index Filter",
+       "Storage Filter", "Filter"
+from queries q full join check_roundtrip_estimates x on x.qid = q.qid;
+(table baseline_scan_nodes except all table current_scan_nodes)
 union all
-(select coalesce(q.qid, x.qid) qid, x.nid, "Node Type",
-        "Index Name", "Index Cond", "Storage Index Filter",
-        "Storage Filter", "Filter"
- from queries q full join check_roundtrip_estimates x on x.qid = q.qid
- except all
- table baseline_scan_nodes);
+(table current_scan_nodes except all table baseline_scan_nodes);
+drop table current_scan_nodes;
 
 update explain_query_options set with_analyze = true;
 

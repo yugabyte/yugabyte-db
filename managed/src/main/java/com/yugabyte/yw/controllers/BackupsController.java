@@ -363,6 +363,8 @@ public class BackupsController extends AuthenticatedController {
     BackupScheduleTaskParams taskParams =
         UniverseControllerRequestBinder.bindFormDataToUpgradeTaskParams(
             request, BackupScheduleTaskParams.class, universe.getUniverseUUID(), runtimeConfGetter);
+    // Only the v2 create sets these; a v1 body must not.
+    taskParams.clearV2CreateParams();
     taskParams.setCustomerUUID(customer.getUuid());
     // Later steps of the task read the customer from the schedule params; take it from the URL.
     requestParams.customerUUID = customer.getUuid();

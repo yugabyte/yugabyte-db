@@ -6,10 +6,16 @@ import { useWatch, useFormContext } from 'react-hook-form';
 import { toast } from 'react-toastify';
 import { api, QUERY_KEY } from '../../../utils/api';
 import { UniverseFormContext } from '../../../UniverseFormContainer';
-import { createErrorMessage, getAsyncCluster, getUserIntent } from '../../../utils/helpers';
+import {
+  createErrorMessage,
+  getAsyncCluster,
+  getUserIntent,
+  withPrimaryTlsSettings
+} from '../../../utils/helpers';
 import {
   Placement,
   Cluster,
+  ClusterModes,
   ClusterType,
   UniverseFormData,
   PlacementRegion,
@@ -198,10 +204,25 @@ export const useNodePlacements = (featureFlags: Record<string, any>) => {
   });
 
   let payload: any = {};
-  const userIntent = {
+  const formUserIntent = {
     ...cluster?.userIntent,
-    ...getUserIntent({ formData: getValues() }, clusterType, featureFlags)
+    ...getUserIntent(
+      { formData: getValues() },
+      clusterType,
+      featureFlags,
+      // Only a new primary derives TLS from its form; edits send the loaded values.
+      mode === ClusterModes.CREATE && clusterType === ClusterType.PRIMARY
+    )
   };
+  // An RR always takes the primary's TLS flags, as the create submit does: the configured primary
+  // on a fresh Create Universe + RR, the stored one when adding or editing an RR.
+  const userIntent =
+    clusterType === ClusterType.ASYNC
+      ? withPrimaryTlsSettings(
+          formUserIntent,
+          getPrimaryCluster(universeConfigureTemplate)?.userIntent
+        )
+      : formUserIntent;
 
   if (universeConfigureTemplate) {
     payload = { ...universeConfigureTemplate };

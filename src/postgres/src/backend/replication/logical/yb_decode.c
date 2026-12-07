@@ -187,7 +187,7 @@ static void
 YBDecodeDDL(LogicalDecodingContext *ctx, XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferGetChange(ctx->reorder);
+	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
 
 	Assert(yb_enable_replication_slot_transactional_ddl);
 	Assert(ctx->reader->ReadRecPtr == yb_record->lsn);
@@ -218,7 +218,7 @@ YBDecodePublicationRefresh(LogicalDecodingContext *ctx,
 						   XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferGetChange(ctx->reorder);
+	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
 
 	Assert(yb_enable_replication_slot_transactional_ddl);
 
@@ -241,9 +241,9 @@ static void
 YBDecodeInsert(LogicalDecodingContext *ctx, XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferGetChange(ctx->reorder);
+	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
 	HeapTuple	tuple;
-	ReorderBufferTupleBuf *tuple_buf;
+	HeapTuple	tuple_buf;
 
 	Assert(ctx->reader->ReadRecPtr == yb_record->lsn);
 
@@ -266,9 +266,9 @@ YBDecodeInsert(LogicalDecodingContext *ctx, XLogReaderState *record)
 	 * created.
 	 */
 	tuple = YBGetHeapTuplesForRecord(yb_record);
-	tuple_buf =
-		ReorderBufferGetTupleBuf(ctx->reorder, tuple->t_len + HEAPTUPLESIZE);
-	yb_heap_copytuple_with_tuple(tuple, &tuple_buf->tuple);
+	tuple_buf = ReorderBufferAllocTupleBuf(ctx->reorder,
+										   tuple->t_len - SizeofHeapTupleHeader);
+	yb_heap_copytuple_with_tuple(tuple, tuple_buf);
 	pfree(tuple);
 
 	change->data.tp.newtuple = tuple_buf;
@@ -295,15 +295,14 @@ static void
 YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferGetChange(ctx->reorder);
+	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
 	Relation	relation;
 	TupleDesc	tupdesc;
 	int			nattrs;
 	HeapTuple	after_op_tuple;
 	HeapTuple	before_op_tuple;
-	ReorderBufferTupleBuf *after_op_tuple_buf;
-	ReorderBufferTupleBuf *before_op_tuple_buf;
-	bool	   *before_op_is_omitted = NULL;
+	HeapTuple	after_op_tuple_buf;
+	HeapTuple	before_op_tuple_buf;
 	bool	   *after_op_is_omitted = NULL;
 	bool		should_handle_omitted_case;
 	bool		needs_before_op;
@@ -321,7 +320,7 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 	YBLogTupleDescIfRequested(yb_record, tupdesc);
 
 	/*
-	 * Allocate is_omitted arrays before so that we can directly write to it
+	 * Allocate the is_omitted array before so that we can directly write to it
 	 * instead of creating a temporary array and doing a memcpy.
 	 * We assume that columns are omitted by default.
 	 *
@@ -334,10 +333,8 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 		YB_REPLICA_IDENTITY_CHANGE;
 	if (should_handle_omitted_case)
 	{
-		before_op_is_omitted = YBAllocateIsOmittedArray(ctx->reorder, nattrs);
 		after_op_is_omitted = YBAllocateIsOmittedArray(ctx->reorder, nattrs);
 		memset(after_op_is_omitted, 1, sizeof(bool) * nattrs);
-		memset(before_op_is_omitted, 1, sizeof(bool) * nattrs);
 	}
 
 	Datum		after_op_datums[nattrs];
@@ -360,10 +357,7 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 			continue;
 
 		if (should_handle_omitted_case)
-		{
 			after_op_is_omitted[attr_idx] = col->after_op_is_omitted;
-			before_op_is_omitted[attr_idx] = col->before_op_is_omitted;
-		}
 
 		if (!should_handle_omitted_case || !col->after_op_is_omitted)
 			YbQlValueToDatum(col, true /* after_op */ , tupdesc, attr_idx,
@@ -381,13 +375,10 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 	after_op_tuple =
 		heap_form_tuple(tupdesc, after_op_datums, after_op_is_nulls);
 	after_op_tuple_buf =
-		ReorderBufferGetTupleBuf(ctx->reorder,
-								 after_op_tuple->t_len + HEAPTUPLESIZE);
-	yb_heap_copytuple_with_tuple(after_op_tuple, &after_op_tuple_buf->tuple);
+		ReorderBufferAllocTupleBuf(ctx->reorder,
+								   after_op_tuple->t_len - SizeofHeapTupleHeader);
+	yb_heap_copytuple_with_tuple(after_op_tuple, after_op_tuple_buf);
 	pfree(after_op_tuple);
-	after_op_tuple_buf->yb_is_omitted = after_op_is_omitted;
-	after_op_tuple_buf->yb_is_omitted_size =
-		(should_handle_omitted_case) ? nattrs : 0;
 
 	/*
 	 * In YB, the primary key updates are sent as DELETE + INSERT. So the only
@@ -400,31 +391,26 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 		before_op_tuple =
 			heap_form_tuple(tupdesc, before_op_datums, before_op_is_nulls);
 		before_op_tuple_buf =
-			ReorderBufferGetTupleBuf(ctx->reorder,
-									 before_op_tuple->t_len + HEAPTUPLESIZE);
-		yb_heap_copytuple_with_tuple(before_op_tuple,
-									 &before_op_tuple_buf->tuple);
+			ReorderBufferAllocTupleBuf(ctx->reorder,
+									   before_op_tuple->t_len - SizeofHeapTupleHeader);
+		yb_heap_copytuple_with_tuple(before_op_tuple, before_op_tuple_buf);
 		pfree(before_op_tuple);
-		before_op_tuple_buf->yb_is_omitted = before_op_is_omitted;
-		before_op_tuple_buf->yb_is_omitted_size =
-			(should_handle_omitted_case) ? nattrs : 0;
 	}
 	else
-	{
 		before_op_tuple_buf = NULL;
-		if (should_handle_omitted_case && before_op_is_omitted)
-			pfree(before_op_is_omitted);
-	}
+
+	/* See yb_new_is_omitted in reorderbuffer.h. */
+	Assert(!(before_op_tuple_buf && should_handle_omitted_case));
 
 	/* The tuples hold copies of the converted datums. */
 	MemoryContextReset(YBCGetDecodeRecordContext());
 
-	if (log_min_messages <= DEBUG2)
+	if (log_min_messages[MyBackendType] <= DEBUG2)
 	{
 		const char *new_tuple_string;
 
 		new_tuple_string =
-			YbHeapTupleToStringWithIsOmitted(&after_op_tuple_buf->tuple,
+			YbHeapTupleToStringWithIsOmitted(after_op_tuple_buf,
 											 tupdesc,
 											 after_op_is_omitted);
 
@@ -433,9 +419,9 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 			const char *old_tuple_string;
 
 			old_tuple_string =
-				YbHeapTupleToStringWithIsOmitted(&before_op_tuple_buf->tuple,
+				YbHeapTupleToStringWithIsOmitted(before_op_tuple_buf,
 												 tupdesc,
-												 before_op_is_omitted);
+												 NULL /* is_omitted */ );
 			elog(DEBUG2,
 				 "yb_decode: before_op heap tuple: %s, after_op heap tuple: %s",
 				 old_tuple_string, new_tuple_string);
@@ -453,6 +439,9 @@ YBDecodeUpdate(LogicalDecodingContext *ctx, XLogReaderState *record)
 	change->data.tp.oldtuple = before_op_tuple_buf;
 	change->data.tp.yb_table_oid = yb_record->table_oid;
 	YbStoreDmlHistoricalReadContext(change, yb_record);
+	change->data.tp.yb_new_is_omitted = after_op_is_omitted;
+	change->data.tp.yb_new_is_omitted_natts =
+		should_handle_omitted_case ? nattrs : 0;
 
 	change->data.tp.clear_toast_afterwards = true;
 	Assert(CurrentMemoryContext != YBCGetDecodeRecordContext());
@@ -469,9 +458,9 @@ static void
 YBDecodeDelete(LogicalDecodingContext *ctx, XLogReaderState *record)
 {
 	const YbVirtualWalRecord *yb_record = record->yb_virtual_wal_record;
-	ReorderBufferChange *change = ReorderBufferGetChange(ctx->reorder);
+	ReorderBufferChange *change = ReorderBufferAllocChange(ctx->reorder);
 	HeapTuple	tuple;
-	ReorderBufferTupleBuf *tuple_buf;
+	HeapTuple	tuple_buf;
 
 	Assert(ctx->reader->ReadRecPtr == yb_record->lsn);
 
@@ -483,9 +472,9 @@ YBDecodeDelete(LogicalDecodingContext *ctx, XLogReaderState *record)
 
 	/* See the comment in YBDecodeInsert on why we create tuples twice. */
 	tuple = YBGetHeapTuplesForRecord(yb_record);
-	tuple_buf =
-		ReorderBufferGetTupleBuf(ctx->reorder, tuple->t_len + HEAPTUPLESIZE);
-	yb_heap_copytuple_with_tuple(tuple, &tuple_buf->tuple);
+	tuple_buf = ReorderBufferAllocTupleBuf(ctx->reorder,
+										   tuple->t_len - SizeofHeapTupleHeader);
+	yb_heap_copytuple_with_tuple(tuple, tuple_buf);
 	pfree(tuple);
 
 	change->data.tp.newtuple = NULL;
@@ -522,8 +511,8 @@ YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record)
 		 * subtransactions.
 		 */
 		elog(DEBUG1,
-			 "YBDecodeCommit: Ignoring txn %d with commit_lsn = %lu as "
-			 "yb_start_decoding_at = %lu.",
+			 "YBDecodeCommit: Ignoring txn %d with commit_lsn = " UINT64_FORMAT " as "
+			 "yb_start_decoding_at = " UINT64_FORMAT ".",
 			 yb_record->xid, commit_lsn, ctx->yb_start_decoding_at);
 		ReorderBufferForget(ctx->reorder, yb_record->xid, commit_lsn);
 
@@ -538,8 +527,8 @@ YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record)
 	}
 
 	elog(DEBUG1,
-		 "Going to stream transaction: %d with commit_lsn: %lu and "
-		 "end_lsn: %lu",
+		 "Going to stream transaction: %d with commit_lsn: " UINT64_FORMAT " and "
+		 "end_lsn: " UINT64_FORMAT "",
 		 yb_record->xid, commit_lsn, end_lsn);
 
 	/*
@@ -571,8 +560,8 @@ YBDecodeCommit(LogicalDecodingContext *ctx, XLogReaderState *record)
 	ctx->yb_inval_catalog_on_decode_commit = false;
 
 	elog(DEBUG1,
-		 "Successfully streamed transaction: %d with commit_lsn: %lu and "
-		 "end_lsn: %lu",
+		 "Successfully streamed transaction: %d with commit_lsn: " UINT64_FORMAT " and "
+		 "end_lsn: " UINT64_FORMAT "",
 		 yb_record->xid, commit_lsn, end_lsn);
 }
 
@@ -625,7 +614,7 @@ YBGetHeapTuplesForRecord(const YbVirtualWalRecord *yb_record)
 
 	tuple = heap_form_tuple(tupdesc, datums, is_nulls);
 	MemoryContextReset(YBCGetDecodeRecordContext());
-	if (log_min_messages <= DEBUG2)
+	if (log_min_messages[MyBackendType] <= DEBUG2)
 	{
 		const char *tuple_string = YbHeapTupleToStringWithIsOmitted(tuple,
 																	tupdesc,
@@ -691,10 +680,10 @@ YBFindAttributeIndexInDescriptor(Relation relation, TupleDesc tupdesc,
 
 	for (attr_idx = 0; attr_idx < tupdesc->natts; attr_idx++)
 	{
-		if (tupdesc->attrs[attr_idx].attisdropped)
+		if (TupleDescAttr(tupdesc, attr_idx)->attisdropped)
 			continue;
 
-		if (!strcmp(tupdesc->attrs[attr_idx].attname.data, column_name))
+		if (!strcmp(TupleDescAttr(tupdesc, attr_idx)->attname.data, column_name))
 			return attr_idx;
 	}
 
@@ -878,16 +867,16 @@ YBLogTupleDescIfRequested(const YbVirtualWalRecord *yb_record,
 						  TupleDesc tupdesc)
 {
 	/* Log tuple descriptor for DEBUG2 onwards. */
-	if (log_min_messages <= DEBUG2)
+	if (log_min_messages[MyBackendType] <= DEBUG2)
 	{
 		elog(DEBUG2, "Printing tuple descriptor for relation %d\n",
 			 yb_record->table_oid);
 		for (int attr_idx = 0; attr_idx < tupdesc->natts; attr_idx++)
 		{
 			elog(DEBUG2, "Col %d: name = %s, dropped = %d, type = %d\n",
-				 attr_idx, tupdesc->attrs[attr_idx].attname.data,
-				 tupdesc->attrs[attr_idx].attisdropped,
-				 tupdesc->attrs[attr_idx].atttypid);
+				 attr_idx, TupleDescAttr(tupdesc, attr_idx)->attname.data,
+				 TupleDescAttr(tupdesc, attr_idx)->attisdropped,
+				 TupleDescAttr(tupdesc, attr_idx)->atttypid);
 		}
 	}
 }

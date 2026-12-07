@@ -1451,6 +1451,16 @@ public class SupportBundleScriptParamResolverTest extends FakeDBApplication {
     }
   }
 
+  @Test
+  public void testOtherYbaComponentsGetNoDateFlagsAdded() {
+    // Only ApplicationLogs' script is known to take the date flags, so others keep their params.
+    List<String> params = List.of("collect_instance_info", "--remote_tar_path", "/tmp/i.tar.gz");
+    List<String> resolved =
+        SupportBundleScriptParamResolver.resolveYbaParams(
+            params, "Instance", universe, null, new Date(0L), new Date(), null, null);
+    assertEquals(params, resolved);
+  }
+
   private static String flagValue(List<String> params, String flag) {
     for (int i = 0; i < params.size() - 1; i++) {
       if (flag.equals(params.get(i))) {

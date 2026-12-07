@@ -573,16 +573,20 @@ grep -nEB1 '}\s+else(.*[^\])?$' "$1" \
   | sed 's/^/error:bad_closing_brace:'\
 'Brace should not be on the same line as else:/'
 if ! [[ "$1" == src/postgres/contrib/bloom/bloom.h ||
+        "$1" == src/postgres/src/backend/replication/logical/logicalctl.c ||
         "$1" == src/postgres/src/include/replication/reorderbuffer.h ||
         "$1" == src/postgres/src/timezone/zic.c ]]; then
   # - Exclude cases where ( is followed by a line starting with '#' (for #ifdef,
   #   #ifndef, etc.)
   # - Exclude comments
+  # - Exclude PG_MODULE_MAGIC_EXT, which is conventionally written with each
+  #   designated initializer on its own line after the open paren
   grep -nA1 '($' "$1" \
     | vi -ens +'g/^\d\+-#/.-1,.d' +'%write! /dev/stdout' +'q' /dev/stdin \
     | grep '($' \
     | grep -Ev '^[0-9]+:\s*\*\s' \
     | grep -Ev '__asm__\s__volatile__\(' \
+    | grep -Ev 'PG_MODULE_MAGIC_EXT\($' \
     | sed 's/^/error:bad_opening_paren:There should be no linebreak after (:/'
 fi
 grep -nE '^extern "C" {' "$1" \

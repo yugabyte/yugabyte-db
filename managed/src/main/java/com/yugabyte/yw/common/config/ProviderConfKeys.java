@@ -666,4 +666,15 @@ public class ProviderConfKeys extends RuntimeConfigKeysModule {
               + " reinstalled during tasks like OS Image Upgrade, Reprovisioning node etc",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> storeInstanceTypeDiskLimits =
+      new ConfKeyInfo<>(
+          "yb.provider.store_instance_type_disk_limits",
+          ScopeType.PROVIDER,
+          "Store Disk Limits of Instance Types",
+          "Store the baseline disk IOPS and throughput of each instance type. They are looked up"
+              + " when instance types are refreshed, and again on universe creation for types that"
+              + " have none. On AWS and Azure this makes extra cloud API calls, which can slow down"
+              + " refresh and universe creation. GCP makes no API calls.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
 }

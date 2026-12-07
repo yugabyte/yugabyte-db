@@ -11,10 +11,15 @@
 package com.yugabyte.yw.cloud.azu;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.cloud.AbstractInitializer;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
+import com.yugabyte.yw.models.InstanceType.BaselineDiskLimit;
 import com.yugabyte.yw.models.InstanceType.InstanceTypeDetails;
 import com.yugabyte.yw.models.PriceComponent;
 import com.yugabyte.yw.models.PriceComponent.PriceDetails;
@@ -22,6 +27,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
@@ -29,6 +35,8 @@ import play.libs.Json;
 
 @Singleton
 public class AZUInitializer extends AbstractInitializer {
+
+  @Inject RuntimeConfGetter runtimeConfGetter;
 
   private void storeInstancePriceComponents(
       InitializationContext context, String instanceTypeCode, JsonNode instanceTypeToDetailsMap) {
@@ -53,6 +61,28 @@ public class AZUInitializer extends AbstractInitializer {
   }
 
   /**
+   * Sets the baseline disk limits from the SKU capabilities UncachedDiskBytesPerSecond and
+   * UncachedDiskIOPS. A value that is missing or invalid stays null.
+   */
+  @VisibleForTesting
+  static void setDiskLimits(
+      String instanceTypeCode, JsonNode instanceTypeToDetailsMap, InstanceTypeDetails details) {
+    try {
+      JsonNode bytesPerSecond = instanceTypeToDetailsMap.get("uncachedDiskBytesPerSecond");
+      JsonNode iops = instanceTypeToDetailsMap.get("uncachedDiskIops");
+      BaselineDiskLimit limits =
+          AZUCloudImpl.toBaselineDiskLimit(
+              bytesPerSecond == null ? null : bytesPerSecond.asLong(),
+              iops == null ? null : iops.asInt());
+      if (limits != null) {
+        details.baselineDiskLimits = Collections.singletonList(limits);
+      }
+    } catch (Exception e) {
+      LOG.warn("Failed to read disk limits of instance type {}", instanceTypeCode, e);
+    }
+  }
+
+  /**
    * Entry point to initialize AZU. This will create the various InstanceTypes and their
    * corresponding PriceComponents per Region for AZU.
    *
@@ -71,6 +101,8 @@ public class AZUInitializer extends AbstractInitializer {
     JsonNode instanceTypes =
         getCloudQueryHelper()
             .getInstanceTypes(regionList, Json.stringify(Json.toJson(provider.getCloudParams())));
+    boolean storeDiskLimits =
+        runtimeConfGetter.getConfForScope(provider, ProviderConfKeys.storeInstanceTypeDiskLimits);
 
     Iterator<String> itr = instanceTypes.fieldNames();
 
@@ -80,6 +112,9 @@ public class AZUInitializer extends AbstractInitializer {
       JsonNode instanceTypeToDetailsMap = instanceTypes.get(instanceTypeCode);
 
       InstanceTypeDetails instanceTypeDetails = InstanceTypeDetails.createAZUDefault();
+      if (storeDiskLimits) {
+        setDiskLimits(instanceTypeCode, instanceTypeToDetailsMap, instanceTypeDetails);
+      }
 
       InstanceType.upsert(
           provider.getUuid(),

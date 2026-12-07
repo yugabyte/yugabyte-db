@@ -3243,22 +3243,6 @@ TEST_F(PgThinClientExternalTlsTest, UpsertAndReadOverTls) {
 class PgThinClientExternalFailoverTest : public PgThinClientExternalTest {
  protected:
   PgThinClientExternalFailoverTest() : PgThinClientExternalTest(/* encrypted= */ false) {}
-
-  // SIGSTOP lands asynchronously, so a tserver just paused may still answer the next RPC. Waits
-  // until all its threads have stopped.
-  static Status Freeze(ExternalDaemon* daemon) {
-    RETURN_NOT_OK(daemon->Pause());
-    return WaitFor(
-        [daemon]() -> Result<bool> {
-          siginfo_t info = {};
-          // WNOWAIT leaves the stop unreaped.
-          if (waitid(P_PID, daemon->pid(), &info, WSTOPPED | WNOHANG | WNOWAIT) != 0) {
-            return STATUS_FROM_ERRNO("waitid", errno);
-          }
-          return info.si_pid != 0;
-        },
-        10s * kTimeMultiplier, "tserver stops");
-  }
 };
 
 // A frozen tserver, like a partitioned pod, accepts connections but never answers, so every RPC to
@@ -3285,7 +3269,7 @@ TEST_F(PgThinClientExternalFailoverTest, WritesMoveOffAFrozenTserver) {
   }
 
   ScopedResumeExternalDaemon resume_frozen_ts(frozen_ts);
-  ASSERT_OK(Freeze(frozen_ts));
+  ASSERT_OK(frozen_ts->Pause());
   const auto frozen_at = CoarseMonoClock::Now();
 
   ASSERT_OK(UpsertKeysWithRetries(
@@ -3329,7 +3313,7 @@ TEST_F(PgThinClientExternalFailoverTest, PagedScanAcrossAFrozenTserver) {
   ASSERT_FALSE(first_page.paging_state.empty());
 
   ScopedResumeExternalDaemon resume_frozen_ts(frozen_ts);
-  ASSERT_OK(Freeze(frozen_ts));
+  ASSERT_OK(frozen_ts->Pause());
 
   {
     auto out = ReadKeys(
@@ -3380,7 +3364,7 @@ TEST_F(PgThinClientExternalFailoverTest, PageInFlightWhenItsTserverDies) {
   // Frozen, the tserver holds the page unanswered until it is killed. The guard resumes it if the
   // test fails first, so teardown can stop it.
   ScopedResumeExternalDaemon resume_dying_ts(dying_ts);
-  ASSERT_OK(Freeze(dying_ts));
+  ASSERT_OK(dying_ts->Pause());
   auto in_flight = StartReadKeys(
       client.get(), table.get(), kHashKey, v_id, kPageLimit, first_page.paging_state,
       /* options= */ nullptr);

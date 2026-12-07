@@ -755,16 +755,16 @@ public class TestYbQpm extends BasePgSQLTest {
       ObjectMapper mapper = new ObjectMapper();
       JsonNode root = mapper.readTree(planText);
 
-      // Plan contains SubPlan 1.
+      // Plan contains SubPlan expr_1.
       List<JsonNode> subplanNames = root.findValues("Subplan Name");
       boolean hasSubPlan1 = subplanNames.stream()
-          .anyMatch(n -> "SubPlan 1".equals(n.asText()));
+          .anyMatch(n -> "SubPlan expr_1".equals(n.asText()));
       assertTrue(hasSubPlan1);
 
-      // SubPlan 1 is referenced in the Hash Join condition.
+      // SubPlan expr_1 is referenced in the Hash Join condition.
       List<JsonNode> hashConds = root.findValues("Hash Cond");
       boolean subPlanInHashCond = hashConds.stream()
-          .anyMatch(n -> n.asText().contains("SubPlan 1"));
+          .anyMatch(n -> n.asText().contains("SubPlan expr_1"));
       assertTrue(subPlanInHashCond);
 
       // Aggregate parent relationship is "SubPlan".

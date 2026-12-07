@@ -20,7 +20,6 @@ import javax.inject.Inject;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -34,7 +33,6 @@ import org.apache.commons.lang3.StringUtils;
  * Marketplace-based images change images through a full move instead: editing the universe's image
  * bundle replaces every node.
  */
-@Slf4j
 public class CheckOCIImageEligibility extends UniverseTaskBase {
 
   private final ImageBundleUtil imageBundleUtil;
@@ -86,7 +84,8 @@ public class CheckOCIImageEligibility extends UniverseTaskBase {
     String imageId = info == null ? null : info.getYbImage();
     Boolean marketplaceBased = info == null ? null : info.getIsImageMarketplaceBased();
     if (info != null && marketplaceBased == null) {
-      marketplaceBased = lookUpAndStore(bundle, regionCode, imageId);
+      marketplaceBased =
+          imageBundleUtil.lookUpAndStoreImageMarketplaceBased(bundle, regionCode, imageId);
     }
     if (marketplaceBased == null) {
       throw new PlatformServiceException(
@@ -111,36 +110,6 @@ public class CheckOCIImageEligibility extends UniverseTaskBase {
                   + " true if this is wrong.",
               kind, imageId, regionCode, configKey));
     }
-  }
-
-  @Nullable
-  private Boolean lookUpAndStore(ImageBundle bundle, String regionCode, String imageId) {
-    Boolean marketplaceBased;
-    try {
-      marketplaceBased =
-          imageBundleUtil.lookUpImageMarketplaceBased(bundle.getProvider(), regionCode, imageId);
-    } catch (RuntimeException e) {
-      log.warn(
-          "Could not look up whether OCI image {} in region {} is Marketplace-based",
-          imageId,
-          regionCode,
-          e);
-      return null;
-    }
-    if (marketplaceBased == null) {
-      return null;
-    }
-    // Re-read so that a bundle edit made since the first read is not overwritten.
-    ImageBundle latest = ImageBundle.get(bundle.getUuid());
-    BundleInfo info = getRegionInfo(latest, regionCode);
-    if (info != null
-        && imageId.equals(info.getYbImage())
-        && info.getIsImageMarketplaceBased() == null) {
-      info.setIsImageMarketplaceBased(marketplaceBased);
-      latest.setDetails(latest.getDetails());
-      latest.update();
-    }
-    return marketplaceBased;
   }
 
   @Nullable

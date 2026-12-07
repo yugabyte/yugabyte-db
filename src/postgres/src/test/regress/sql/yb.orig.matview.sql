@@ -514,7 +514,7 @@ COMMIT;
 -- DDL run by an event trigger that the refresh fires is not part of the refresh.
 CREATE FUNCTION cv_evt_create_index() RETURNS event_trigger LANGUAGE plpgsql AS $$
 BEGIN
-  CREATE INDEX NONCONCURRENTLY cv_t_v ON cv_t (v);
+  CREATE INDEX NONCONCURRENTLY cv_t_v ON public.cv_t (v);
 END $$;
 CREATE EVENT TRIGGER cv_evt ON ddl_command_end
   WHEN TAG IN ('REFRESH MATERIALIZED VIEW') EXECUTE FUNCTION cv_evt_create_index();

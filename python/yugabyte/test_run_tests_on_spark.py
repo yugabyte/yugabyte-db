@@ -22,12 +22,15 @@ logic is under test.
 """
 
 import ast
+import calendar
 import fcntl
 import hashlib
 import inspect
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -2305,7 +2308,8 @@ def test_a_packed_job_has_one_task_per_pack(
         [td.descriptor_str for td in tests]]
 
 
-# The worker archive through GCS (YB_SPARK_ARCHIVE_GCS_PREFIX).
+# The worker archive through object storage (YB_SPARK_ARCHIVE_GCS_PREFIX,
+# YB_SPARK_ARCHIVE_S3_PREFIX).
 
 ARCHIVE_SHA = 'ab' * 32
 
@@ -2324,83 +2328,125 @@ def make_archive_conf(tmp_path: Any, sha: str = ARCHIVE_SHA) -> yb_dist_tests.Te
 
 
 GCS_PREFIX = 'gs://a-bucket/spark-archives/'
+S3_PREFIX = 's3://a-bucket/spark-archives'
 
 
 @pytest.fixture
-def gcs_publish(monkeypatch: pytest.MonkeyPatch) -> List[List[str]]:
-    """Linux, no object in GCS yet; returns the gcloud copy commands run."""
+def storage_publish(monkeypatch: pytest.MonkeyPatch) -> List[List[str]]:
+    """Linux, no object in storage yet; returns the copy commands run."""
     copies: List[List[str]] = []
     monkeypatch.setattr(rts, 'is_macos', lambda: False)
-    monkeypatch.setattr(rts, 'gcs_object_age_sec', lambda url: None)
+    monkeypatch.setattr(rts, 'storage_object_age_sec', lambda url: None)
     monkeypatch.setattr(rts.subprocess, 'check_call', lambda args: copies.append(args))
     return copies
 
 
+@pytest.mark.parametrize('prefix, copy_cmd', [
+    (GCS_PREFIX, ['gcloud', 'storage', 'cp']),
+    (S3_PREFIX, ['aws', 's3', 'cp', '--only-show-errors']),
+])
 def test_the_archive_is_published_and_kept_out_of_spark(
-        gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        storage_publish: List[List[str]], tmp_path: Any, prefix: str, copy_cmd: List[str]) -> None:
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    url = 'gs://a-bucket/spark-archives/%s.tar.gz' % ARCHIVE_SHA
-    assert conf.archive_gcs_url == url
-    assert gcs_publish == [['gcloud', 'storage', 'cp', conf.archive_for_workers, url]]
+    rts.publish_archive_to_storage(conf, prefix)
+    url = '%s/%s.tar.gz' % (prefix.rstrip('/'), ARCHIVE_SHA)
+    assert conf.archive_storage_url == url
+    assert storage_publish == [copy_cmd + [conf.archive_for_workers, url]]
     assert not rts.archive_sent_through_spark(conf)
 
 
 def test_a_recent_object_is_reused(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
-    monkeypatch.setattr(rts, 'gcs_object_age_sec', lambda url: 600.0)
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
+    monkeypatch.setattr(rts, 'storage_object_age_sec', lambda url: 600.0)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert conf.archive_gcs_url is not None
-    assert gcs_publish == []
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert conf.archive_storage_url is not None
+    assert storage_publish == []
 
 
 def test_an_old_object_is_uploaded_again(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
     """A lifecycle rule could delete it during the run, so it is replaced, which resets its age."""
-    monkeypatch.setattr(rts, 'gcs_object_age_sec',
-                        lambda url: rts.ARCHIVE_GCS_MAX_REUSE_AGE_SEC + 1.0)
+    monkeypatch.setattr(rts, 'storage_object_age_sec',
+                        lambda url: rts.ARCHIVE_STORAGE_MAX_REUSE_AGE_SEC + 1.0)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert len(gcs_publish) == 1
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert len(storage_publish) == 1
 
 
 def test_a_failed_upload_falls_back_to_spark(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
     def failing_copy(args: List[str]) -> None:
         raise subprocess.CalledProcessError(1, args)
 
     monkeypatch.setattr(rts.subprocess, 'check_call', failing_copy)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert conf.archive_gcs_url is None
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert conf.archive_storage_url is None
     assert rts.archive_sent_through_spark(conf)
 
 
 @pytest.mark.parametrize(
-    'prefix', [None, '', 'a-bucket/spark-archives', 's3://a-bucket/spark-archives'])
-def test_without_a_gs_prefix_nothing_is_uploaded(
-        gcs_publish: List[List[str]], tmp_path: Any, prefix: Optional[str]) -> None:
+    'prefix', [None, '', 'a-bucket/spark-archives', 'https://a-bucket/spark-archives'])
+def test_without_a_storage_prefix_nothing_is_uploaded(
+        storage_publish: List[List[str]], tmp_path: Any, prefix: Optional[str]) -> None:
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, prefix)
-    assert conf.archive_gcs_url is None
-    assert gcs_publish == []
+    rts.publish_archive_to_storage(conf, prefix)
+    assert conf.archive_storage_url is None
+    assert storage_publish == []
 
 
 def test_macos_keeps_the_spark_path(
-        monkeypatch: pytest.MonkeyPatch, gcs_publish: List[List[str]], tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, storage_publish: List[List[str]], tmp_path: Any) -> None:
     monkeypatch.setattr(rts, 'is_macos', lambda: True)
     conf = make_archive_conf(tmp_path)
-    rts.publish_archive_to_gcs(conf, GCS_PREFIX)
-    assert conf.archive_gcs_url is None
-    assert gcs_publish == []
+    rts.publish_archive_to_storage(conf, GCS_PREFIX)
+    assert conf.archive_storage_url is None
+    assert storage_publish == []
 
 
-def test_parse_gcs_url() -> None:
-    assert rts.parse_gcs_url('gs://a-bucket/a/b.tar.gz') == ('a-bucket', 'a/b.tar.gz')
-    for bad in ['s3://a-bucket/b', 'gs://a-bucket', 'gs:///b', 'a-bucket/b']:
+def test_parse_storage_url() -> None:
+    assert rts.parse_storage_url('gs://a-bucket/a/b.tar.gz') == ('gs', 'a-bucket', 'a/b.tar.gz')
+    assert rts.parse_storage_url('s3://a-bucket/a/b.tar.gz') == ('s3', 'a-bucket', 'a/b.tar.gz')
+    for bad in ['https://a-bucket/b', 'gs://a-bucket', 's3:///b', 'a-bucket/b']:
         with pytest.raises(ValueError):
-            rts.parse_gcs_url(bad)
+            rts.parse_storage_url(bad)
+
+
+@pytest.mark.parametrize('url, described, expected_cmd', [
+    ('gs://a-bucket/a/b.tar.gz', '2026-12-01T17:46:34Z\n',
+     ['gcloud', 'storage', 'objects', 'describe', 'gs://a-bucket/a/b.tar.gz',
+      '--format=value(creation_time)']),
+    ('s3://a-bucket/a/b.tar.gz', '2026-12-01T17:46:34+00:00\n',
+     ['aws', 's3api', 'head-object', '--bucket', 'a-bucket', '--key', 'a/b.tar.gz',
+      '--query', 'LastModified', '--output', 'text']),
+    # What version 1 of the aws CLI prints.
+    ('s3://a-bucket/a/b.tar.gz', 'Tue, 01 Dec 2026 17:46:34 GMT\n', None),
+])
+def test_the_age_of_an_object_is_read_with_the_clouds_own_cli(
+        monkeypatch: pytest.MonkeyPatch, url: str, described: str,
+        expected_cmd: Optional[List[str]]) -> None:
+    commands: List[List[str]] = []
+
+    def fake_run(cmd: List[str], **kwargs: Any) -> Any:
+        commands.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout=described)
+
+    monkeypatch.setattr(rts.subprocess, 'run', fake_run)
+    described_time_sec = calendar.timegm((2026, 12, 1, 17, 46, 34))
+    monkeypatch.setattr(rts.time, 'time', lambda: described_time_sec + 90.0)
+    assert rts.storage_object_age_sec(url) == 90.0
+    if expected_cmd is not None:
+        assert commands == [expected_cmd]
+
+
+@pytest.mark.parametrize('returncode, described', [(254, ''), (0, ''), (0, 'not a time')])
+def test_an_object_that_cannot_be_described_has_no_age(
+        monkeypatch: pytest.MonkeyPatch, returncode: int, described: str) -> None:
+    monkeypatch.setattr(
+        rts.subprocess, 'run',
+        lambda cmd, **kwargs: types.SimpleNamespace(returncode=returncode, stdout=described))
+    assert rts.storage_object_age_sec('s3://a-bucket/a/b.tar.gz') is None
 
 
 def fake_gcs(monkeypatch: pytest.MonkeyPatch, content: bytes) -> List[str]:
@@ -2421,34 +2467,123 @@ def fake_gcs(monkeypatch: pytest.MonkeyPatch, content: bytes) -> List[str]:
     return requested
 
 
+def fake_aws_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Any, body: str) -> Any:
+    """Puts an `aws` in front of PATH: a shell script that logs its arguments, one call per line,
+    then runs body. Returns the path of that log."""
+    bin_dir = tmp_path / 'fake-bin'
+    bin_dir.mkdir()
+    calls = tmp_path / 'aws-calls.log'
+    script = bin_dir / 'aws'
+    script.write_text('#!/bin/sh\necho "$*" >> %s\n%s\n' % (shlex.quote(str(calls)), body))
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', '%s%s%s' % (bin_dir, os.pathsep, os.environ['PATH']))
+    monkeypatch.setattr(rts.time, 'sleep', lambda sec: None)
+    return calls
+
+
+def fake_storage(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, content: bytes) -> Any:
+    """Fakes the cloud that url is in, holding content. Returns a function that lists the downloads
+    asked of it so far: the URLs requested from GCS, the arguments of each call of the aws CLI."""
+    if url.startswith('gs://'):
+        requested = fake_gcs(monkeypatch, content)
+
+        def gcs_downloads() -> List[str]:
+            # Every download takes a token of its own first, also on a later attempt.
+            assert requested[0::2] == [rts.GCP_METADATA_TOKEN_URL] * (len(requested) // 2)
+            return requested[1::2]
+        return gcs_downloads
+    (tmp_path / 'content').write_bytes(content)
+    calls = fake_aws_cli(monkeypatch, tmp_path, 'cat %s' % shlex.quote(str(tmp_path / 'content')))
+    return lambda: calls.read_text().splitlines()
+
+
+def files_left_by_a_download(tmp_path: Any) -> List[str]:
+    return sorted(set(os.listdir(tmp_path)) - {'fake-bin', 'aws-calls.log', 'content'})
+
+
+# An archive's URL in each cloud, and the download a worker asks that cloud for.
+ARCHIVE_DOWNLOADS = [
+    ('gs://a-bucket/spark-archives/x.tar.gz',
+     'https://storage.googleapis.com/storage/v1/b/a-bucket/o/spark-archives%2Fx.tar.gz?alt=media'),
+    # The CLI writes to its standard output: it leaves no file of its own.
+    ('s3://a-bucket/spark-archives/x.tar.gz',
+     's3 cp --only-show-errors s3://a-bucket/spark-archives/x.tar.gz -'),
+]
+
+
+@pytest.mark.parametrize('url, download', ARCHIVE_DOWNLOADS)
 def test_the_download_is_checked_and_moved_into_place(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, download: str) -> None:
     content = b'the archive bytes' * 1000
-    requested = fake_gcs(monkeypatch, content)
+    downloads = fake_storage(monkeypatch, tmp_path, url, content)
     dest = tmp_path / 'archive.tar.gz'
-    rts.download_archive_from_gcs(
-        'gs://a-bucket/spark-archives/x.tar.gz', str(dest), hashlib.sha256(content).hexdigest())
+    rts.download_archive_from_storage(url, str(dest), hashlib.sha256(content).hexdigest())
     assert dest.read_bytes() == content
-    assert requested[-1] == ('https://storage.googleapis.com/storage/v1/b/a-bucket/o/'
-                             'spark-archives%2Fx.tar.gz?alt=media')
-    assert os.listdir(tmp_path) == ['archive.tar.gz']
+    assert downloads() == [download]
+    assert files_left_by_a_download(tmp_path) == ['archive.tar.gz']
 
 
+@pytest.mark.parametrize('url, download', ARCHIVE_DOWNLOADS)
 def test_a_corrupt_download_is_retried_then_refused(
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    requested = fake_gcs(monkeypatch, b'truncated')
-    dest = tmp_path / 'archive.tar.gz'
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any, url: str, download: str) -> None:
+    downloads = fake_storage(monkeypatch, tmp_path, url, b'truncated')
     with pytest.raises(IOError):
-        rts.download_archive_from_gcs('gs://a-bucket/x.tar.gz', str(dest), ARCHIVE_SHA)
-    # A token and a download per attempt, and nothing left behind.
-    assert len(requested) == 2 * rts.GCS_DOWNLOAD_ATTEMPTS
-    assert os.listdir(tmp_path) == []
+        rts.download_archive_from_storage(url, str(tmp_path / 'archive.tar.gz'), ARCHIVE_SHA)
+    assert downloads() == [download] * rts.ARCHIVE_DOWNLOAD_ATTEMPTS
+    assert files_left_by_a_download(tmp_path) == []
+
+
+def refused_s3_download(tmp_path: Any) -> str:
+    """Tries to download an archive from S3, which has to fail every attempt and leave nothing
+    behind. Returns the error's message."""
+    with pytest.raises(IOError) as error:
+        rts.download_archive_from_storage(
+            's3://a-bucket/x.tar.gz', str(tmp_path / 'archive.tar.gz'), ARCHIVE_SHA)
+    assert files_left_by_a_download(tmp_path) == []
+    return str(error.value)
+
+
+def test_a_refused_s3_download_says_what_the_cli_said(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """The worker's error is all the driver shows of a failed download."""
+    fake_aws_cli(
+        monkeypatch, tmp_path,
+        'echo "fatal error: An error occurred (403) when calling the HeadObject operation: '
+        'Forbidden" >&2\nexit 1')
+    assert re.search('aws s3 cp exited with code 1: .*Forbidden', refused_s3_download(tmp_path))
+
+
+def test_an_s3_download_that_hangs_is_killed_and_leaves_nothing(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    # exec: the kill has to reach the process that holds the pipe, as it does with the real CLI.
+    calls = fake_aws_cli(monkeypatch, tmp_path, 'printf partial\nexec sleep 60')
+    monkeypatch.setattr(rts, 'S3_DOWNLOAD_TIMEOUT_SEC', 0.3)
+    start_time_sec = time.time()
+    assert 'did not finish in 0.3 sec' in refused_s3_download(tmp_path)
+    assert time.time() - start_time_sec < 30
+    assert len(calls.read_text().splitlines()) == rts.ARCHIVE_DOWNLOAD_ATTEMPTS
+
+
+def test_a_missing_aws_cli_fails_the_download(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    monkeypatch.setenv('PATH', str(tmp_path))
+    monkeypatch.setattr(rts.time, 'sleep', lambda sec: None)
+    assert 'aws' in refused_s3_download(tmp_path)
+
+
+def test_the_s3_attempts_fit_in_the_wait_for_the_archive_lock() -> None:
+    """A task that waits for the lock must outlast the one that downloads and then extracts under
+    it: the attempts, the sleeps between them, and four minutes for the extraction."""
+    assert (rts.ARCHIVE_DOWNLOAD_ATTEMPTS * rts.S3_DOWNLOAD_TIMEOUT_SEC
+            + sum(5 * attempt for attempt in range(1, rts.ARCHIVE_DOWNLOAD_ATTEMPTS))
+            + 4 * 60 < rts.ARCHIVE_LOCK_WAIT_SEC)
 
 
 def test_an_extracted_tree_needs_no_download(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     conf = make_archive_conf(tmp_path)
-    conf.archive_gcs_url = 'gs://a-bucket/x.tar.gz'
+    conf.archive_storage_url = 'gs://a-bucket/x.tar.gz'
     os.makedirs(conf.yb_src_root)
     with open(os.path.join(conf.yb_src_root, rts.ARCHIVE_SHA_FILE_NAME), 'w') as sha_file:
         sha_file.write(ARCHIVE_SHA + '\n')
@@ -2456,21 +2591,21 @@ def test_an_extracted_tree_needs_no_download(
     def fail(*args: Any) -> None:
         raise AssertionError("must not download")
 
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', fail)
-    rts.fetch_archive_from_gcs_if_needed(conf, str(tmp_path / 'fetched.tar.gz'))
+    monkeypatch.setattr(rts, 'download_archive_from_storage', fail)
+    rts.fetch_archive_from_storage_if_needed(conf, str(tmp_path / 'fetched.tar.gz'))
 
 
 def test_a_different_tree_triggers_the_download(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
     conf = make_archive_conf(tmp_path)
-    conf.archive_gcs_url = 'gs://a-bucket/x.tar.gz'
+    conf.archive_storage_url = 'gs://a-bucket/x.tar.gz'
     os.makedirs(conf.yb_src_root)
     with open(os.path.join(conf.yb_src_root, rts.ARCHIVE_SHA_FILE_NAME), 'w') as sha_file:
         sha_file.write('cd' * 32)
     downloads: List[Any] = []
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', lambda *args: downloads.append(args))
+    monkeypatch.setattr(rts, 'download_archive_from_storage', lambda *args: downloads.append(args))
     dest = str(tmp_path / 'fetched.tar.gz')
-    rts.fetch_archive_from_gcs_if_needed(conf, dest)
+    rts.fetch_archive_from_storage_if_needed(conf, dest)
     assert downloads == [('gs://a-bucket/x.tar.gz', dest, ARCHIVE_SHA)]
 
 
@@ -2569,7 +2704,7 @@ def worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Iterator[WorkerSid
 
 def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
         monkeypatch: pytest.MonkeyPatch, worker: WorkerSide) -> None:
-    worker.conf.archive_gcs_url = 'gs://a-bucket/x.tar.gz'
+    worker.conf.archive_storage_url = 'gs://a-bucket/x.tar.gz'
     downloads: List[bool] = []
 
     def download(gcs_url: str, dest_path: str, sha: str) -> None:
@@ -2578,7 +2713,7 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
         downloads.append(lock_is_held(worker.lock_path))
         shutil.copyfile(worker.driver_archive, dest_path)
 
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', download)
+    monkeypatch.setattr(rts, 'download_archive_from_storage', download)
     rts.initialize_remote_task(worker.conf, {})
 
     with open(os.path.join(worker.conf.yb_src_root, 'a-file')) as extracted_file:
@@ -2600,7 +2735,7 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
     def fail(*args: Any) -> None:
         raise AssertionError("must not download")
 
-    monkeypatch.setattr(rts, 'download_archive_from_gcs', fail)
+    monkeypatch.setattr(rts, 'download_archive_from_storage', fail)
     os.makedirs(worker.files_dir)
     second = types.SimpleNamespace(
         get=lambda path: os.path.join(worker.files_dir, os.path.basename(path)),

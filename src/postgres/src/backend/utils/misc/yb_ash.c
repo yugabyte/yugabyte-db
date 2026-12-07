@@ -29,7 +29,9 @@
 #include <arpa/inet.h>
 
 #include "access/hash.h"
+#include "access/htup_details.h"
 #include "common/ip.h"
+#include "common/pg_yb_common.h"
 #include "executor/executor.h"
 #include "funcapi.h"
 #include "libpq/libpq-be.h"
@@ -53,6 +55,7 @@
 #include "utils/guc.h"
 #include "utils/timestamp.h"
 #include "utils/uuid.h"
+#include "utils/wait_event.h"
 #include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 #include "yb/yql/pggate/ybc_pggate.h"
@@ -169,6 +172,16 @@ ShouldResolvePlanId(void)
 		(yb_qpm_configuration.track == YB_QPM_TRACK_TOP && nested_level == 0);
 }
 
+/* Shared memory callbacks */
+static void YbAshShmemRequest(void *arg);
+static void YbAshShmemInit(void *arg);
+static Size YbAshShmemSize(void);
+
+const ShmemCallbacks YbAshShmemCallbacks = {
+	.request_fn = YbAshShmemRequest,
+	.init_fn = YbAshShmemInit,
+};
+
 static void YbAshInstallHooks(void);
 static int	yb_ash_cb_max_entries(void);
 static void YbAshSetQueryPlanPair(YbcAshQueryPlanPair qp_pair);
@@ -185,7 +198,7 @@ static YbcAshQueryPlanPair YbAshQueryPlanPairStackPop(YbcAshQueryPlanPair expect
 static void yb_ash_ExecutorStart(QueryDesc *queryDesc, int eflags);
 static void yb_ash_ExecutorRun(QueryDesc *queryDesc,
 							   ScanDirection direction,
-							   uint64 count, bool execute_once);
+							   uint64 count);
 static void yb_ash_ExecutorFinish(QueryDesc *queryDesc);
 static void yb_ash_ExecutorEnd(QueryDesc *queryDesc);
 static void yb_ash_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
@@ -194,7 +207,7 @@ static void yb_ash_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 								  QueryEnvironment *queryEnv, DestReceiver *dest,
 								  QueryCompletion *qc);
 static void yb_ash_post_parse_analyze(ParseState *pstate, Query *query,
-									  JumbleState *jstate);
+									  const JumbleState *jstate);
 
 static void YbAshMaybeReplaceSample(PGPROC *proc, const YbcWaitEventInfo *info, TimestampTz sample_time,
 									int samples_considered);
@@ -358,7 +371,7 @@ YbAshQueryPlanPairStackPop(YbcAshQueryPlanPair expected_qp_pair)
  * YbAshShmemSize
  *		Compute space needed for ASH-related shared memory
  */
-Size
+static Size
 YbAshShmemSize(void)
 {
 	Size		size;
@@ -371,24 +384,35 @@ YbAshShmemSize(void)
 }
 
 /*
- * YbAshShmemInit
- *		Allocate and initialize ASH-related shared memory
+ * YbAshShmemRequest
+ *		Request ASH-related shared memory
  */
-void
-YbAshShmemInit(void)
+static void
+YbAshShmemRequest(void *arg)
 {
-	bool		found = false;
+	if (!YBIsEnabledInPostgresEnvVar() || !yb_enable_ash)
+		return;
 
-	yb_ash = ShmemInitStruct("yb_ash_circular_buffer",
-							 YbAshShmemSize(),
-							 &found);
+	ShmemRequestStruct(.name = "yb_ash_circular_buffer",
+					   .size = YbAshShmemSize(),
+					   .ptr = (void **) &yb_ash);
+}
 
-	if (!found)
-	{
-		LWLockInitialize(&yb_ash->lock, LWTRANCHE_YB_ASH_CIRCULAR_BUFFER);
-		yb_ash->index = 0;
-		yb_ash->max_entries = yb_ash_cb_max_entries();
-	}
+/*
+ * YbAshShmemInit
+ *		Initialize ASH-related shared memory
+ */
+static void
+YbAshShmemInit(void *arg)
+{
+	if (!YBIsEnabledInPostgresEnvVar() || !yb_enable_ash)
+		return;
+
+	Assert(yb_ash != NULL);
+
+	LWLockInitialize(&yb_ash->lock, LWTRANCHE_YB_ASH_CIRCULAR_BUFFER);
+	yb_ash->index = 0;
+	yb_ash->max_entries = yb_ash_cb_max_entries();
 }
 
 static YbcAshQueryPlanPair
@@ -422,7 +446,8 @@ ybAshGetQpPair(QueryDesc *queryDesc)
  * catalog reads are correctly attributed in all code paths.
  */
 static void
-yb_ash_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
+yb_ash_post_parse_analyze(ParseState *pstate, Query *query,
+						  const JumbleState *jstate)
 {
 	if (prev_post_parse_analyze_hook)
 		prev_post_parse_analyze_hook(pstate, query, jstate);
@@ -474,8 +499,7 @@ yb_ash_ExecutorStart(QueryDesc *queryDesc, int eflags)
 }
 
 static void
-yb_ash_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
-				   bool execute_once)
+yb_ash_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
 {
 	YbcAshQueryPlanPair qp_pair = {YB_ASH_INVALID_QUERY_ID, YB_ASH_DEFAULT_PLAN_ID};
 
@@ -486,9 +510,9 @@ yb_ash_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
 	PG_TRY();
 	{
 		if (prev_ExecutorRun)
-			prev_ExecutorRun(queryDesc, direction, count, execute_once);
+			prev_ExecutorRun(queryDesc, direction, count);
 		else
-			standard_ExecutorRun(queryDesc, direction, count, execute_once);
+			standard_ExecutorRun(queryDesc, direction, count);
 		--nested_level;
 	}
 	PG_CATCH();
@@ -638,7 +662,7 @@ YbAshGetConstQueryId()
 
 	if (am_walsender)
 		type = QUERY_ID_TYPE_WALSENDER;
-	else if (IsBackgroundWorker)
+	else if (AmBackgroundWorkerProcess())
 		type = QUERY_ID_TYPE_BACKGROUND_WORKER;
 
 	return YBCGetConstQueryId(type);
@@ -846,12 +870,9 @@ YbAshSetOneTimeMetadata()
 	MemSet(MyProc->yb_ash_metadata.client_addr, 0, 16);
 	MyProc->yb_ash_metadata.client_port = 0;
 
-	/* Background workers and bootstrap processing may have null MyProcPort */
+	/* Non-client backends have NULL MyProcPort */
 	if (MyProcPort == NULL)
-	{
-		Assert(MyProc->isBackgroundWorker == true);
 		return;
-	}
 
 	MyProc->yb_ash_metadata.addr_family = MyProcPort->raddr.addr.ss_family;
 
@@ -1004,7 +1025,7 @@ YbAshMain(Datum main_arg)
 		if (rc & WL_POSTMASTER_DEATH)
 			proc_exit(1);
 
-		HandleMainLoopInterrupts();
+		ProcessMainLoopInterrupts();
 
 		if (yb_enable_ash && yb_ash_sample_size > 0)
 		{

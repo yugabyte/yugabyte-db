@@ -190,6 +190,14 @@ class VectorIndexChecker {
     return false;
   }
 
+  // Whether the vector of the fetched row is eligible for the index, see
+  // DocVectorIndex::IsEligibleVector. A row vector that fails to decode counts as eligible, so
+  // CheckVector reports it as a mismatch and the bucket sums stay in step.
+  bool IsRowVectorEligible() const {
+    auto eligible = vector_index_.IsEligibleVector(row_vector_);
+    return !eligible.ok() || *eligible;
+  }
+
   Result<vector_index::VectorId> RowVectorId() const {
     return dockv::EncodedDocVectorValue::FromSlice(row_vector_).DecodeId();
   }
@@ -238,9 +246,16 @@ class VectorIndexChecker {
               : Format("row references vector $0", row_value.id.ToDebugHexString()));
       return Status::OK();
     }
-    buckets_[BucketIndex(entry.vector_id)].live_vectors_sum += ToInt(entry.vector_id);
+    // E.g. a zero vector inserted into a cosine index before GH#37194. Counted instead of reported,
+    // so such vectors don't push real inconsistencies over max_inconsistencies. Left out of the
+    // bucket sums as CheckRows leaves out its row, so a copy of it is not a DUPLICATE_VECTOR.
     // A row vector that fails to decode is a mismatch of that row, not a failure of the check.
     auto matches = vector_index_.VectorMatches(row_value.data, entry.vector);
+    if (matches.ok() && *matches && !IsRowVectorEligible()) {
+      result_.set_num_ineligible_vectors(result_.num_ineligible_vectors() + 1);
+      return Status::OK();
+    }
+    buckets_[BucketIndex(entry.vector_id)].live_vectors_sum += ToInt(entry.vector_id);
     if (!matches.ok() || !*matches) {
       Add(VectorIndexInconsistencyKind::VECTOR_MISMATCH, entry.vector_id, ybctid, ybctid,
           matches.ok() ? std::string() : matches.status().ToString());
@@ -248,15 +263,17 @@ class VectorIndexChecker {
     return Status::OK();
   }
 
-  // Adds the vector id of every row with a vector to its bucket, see FindMissingVectors. When the
-  // table writes the reverse mapping, also checks that the vector has a live entry pointing back
-  // to the row.
+  // Adds the vector id of every row with an eligible vector to its bucket, see
+  // FindMissingVectors. When the table writes the reverse mapping, also checks that the vector has
+  // a live entry pointing back to the row.
   Status CheckRows() {
     SeekRow(Slice());
     while (VERIFY_RESULT(FetchNextRowWithVector())) {
       result_.set_num_rows(result_.num_rows() + 1);
       auto vector_id = VERIFY_RESULT(RowVectorId());
-      buckets_[BucketIndex(vector_id)].rows_sum += ToInt(vector_id);
+      if (IsRowVectorEligible()) {
+        buckets_[BucketIndex(vector_id)].rows_sum += ToInt(vector_id);
+      }
       if (!has_reverse_mapping_) {
         continue;
       }
@@ -298,7 +315,7 @@ class VectorIndexChecker {
     SeekRow(Slice());
     while (VERIFY_RESULT(FetchNextRowWithVector())) {
       auto vector_id = VERIFY_RESULT(RowVectorId());
-      if (BucketIndex(vector_id) != bucket) {
+      if (BucketIndex(vector_id) != bucket || !IsRowVectorEligible()) {
         continue;
       }
       auto ybctid = row_iter_->GetTupleId();

@@ -1,4 +1,4 @@
--- Update pg_stat_statements to version 1.10-yb-2.2
+-- Update pg_stat_statements to version 1.13-yb-1.0
 DO $$
 BEGIN
     -- The extension is absent in this database (a user may have dropped it);
@@ -24,7 +24,7 @@ BEGIN
     DROP FOREIGN TABLE IF EXISTS pg_catalog."gv$pg_stat_statements";
     DROP VIEW IF EXISTS pg_catalog.pg_stat_statements_with_server_uuid;
 
-    ALTER EXTENSION pg_stat_statements UPDATE TO '1.10-yb-2.2';
+    ALTER EXTENSION pg_stat_statements UPDATE TO '1.13-yb-1.0';
 
     IF EXISTS (
         SELECT 1 FROM pg_proc

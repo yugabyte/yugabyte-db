@@ -220,3 +220,14 @@ submitted lets the retry run again.
 Do not mark an operation whose response carries a secret (a generated API token, a private key):
 the response is stored as is for the retention period (yb.api.idempotency.retention), and a stored
 secret would defeat YBA's hash-only storage of credentials.
+
+13. x-yba-no-request-body
+Optional, boolean, on an operation. When true, it exempts a POST operation from the openapi_lint.yaml
+rule that requires a requestBody, for an action that takes no input (such as pausing a backup
+schedule), instead of a body schema with no properties. It has no other effect:
+openapi_process_vendor_ext.py and the templates ignore it, and it is copied into
+openapi_public.yaml as is.
+
+Example:
+
+x-yba-no-request-body: true

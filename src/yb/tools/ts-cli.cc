@@ -811,7 +811,12 @@ Status TsAdminClient::VerifyVectorIndexes(
     const auto& result = check.result();
     num_inconsistencies += result.inconsistencies_size();
     std::cout << result.num_vectors() << " vectors, " << result.num_invisible_vectors()
-              << " invisible vectors, " << result.num_rows() << " rows, "
+              << " invisible vectors, ";
+    if (result.num_ineligible_vectors()) {
+      std::cout << result.num_ineligible_vectors()
+                << " ineligible vectors (zero vectors in a cosine index, recreate the index), ";
+    }
+    std::cout << result.num_rows() << " rows, "
               << result.inconsistencies_size() << " inconsistencies"
               << (result.truncated() ? " (truncated)" : "") << std::endl;
     for (const auto& inconsistency : result.inconsistencies()) {

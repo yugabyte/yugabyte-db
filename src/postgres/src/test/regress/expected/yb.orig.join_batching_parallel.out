@@ -167,32 +167,32 @@ $q$);
  Gather
    Workers Planned: 2
    ->  YB Batched Nested Loop Join
-         Join Filter: ((r.a = u.a) AND (t.b = s.b))
+         Join Filter: ((r.a = u.a) AND (s.b = t.b))
          ->  YB Batched Nested Loop Join
-               Join Filter: (r.a = t.a)
+               Join Filter: (t.a = r.a)
                Sort Keys: r.a
                ->  Parallel Index Scan using r_pkey on r
                      Storage Filter: (x ~~ '%0%'::text)
                ->  Index Scan using t_pkey on t
                      Index Cond: (a = ANY (ARRAY[r.a, $1, $2]))
          ->  YB Batched Nested Loop Join
-               Join Filter: (s.b = u.b)
+               Join Filter: (u.b = s.b)
                Sort Keys: s.b
                ->  Index Scan using s_pkey on s
                ->  Index Scan using u_pkey on u
                      Index Cond: ((b = ANY (ARRAY[s.b, $4, $5])) AND (a = ANY (ARRAY[r.a, $7, $8])))
  -- serial
  YB Batched Nested Loop Join
-   Join Filter: ((r.a = u.a) AND (t.b = s.b))
+   Join Filter: ((r.a = u.a) AND (s.b = t.b))
    ->  YB Batched Nested Loop Join
-         Join Filter: (r.a = t.a)
+         Join Filter: (t.a = r.a)
          Sort Keys: r.a
          ->  Index Scan using r_pkey on r
                Storage Filter: (x ~~ '%0%'::text)
          ->  Index Scan using t_pkey on t
                Index Cond: (a = ANY (ARRAY[r.a, $1, $2]))
    ->  YB Batched Nested Loop Join
-         Join Filter: (s.b = u.b)
+         Join Filter: (u.b = s.b)
          Sort Keys: s.b
          ->  Index Scan using s_pkey on s
          ->  Index Scan using u_pkey on u
@@ -276,12 +276,14 @@ $q$);
 ---------------------------------------------------------------------------------------------------------------
  -- parallel
  Nested Loop
-   Join Filter: ((t1b.b + t1a.b) = t2a.b)
+   Disabled: true
+   Join Filter: (t2a.b = (t1b.b + t1a.b))
    ->  Seq Scan on t1 t1b
+         Disabled: true
    ->  Gather
          Workers Planned: 2
          ->  YB Batched Nested Loop Join
-               Join Filter: (t1a.a = t2a.a)
+               Join Filter: (t2a.a = t1a.a)
                ->  Parallel Index Scan using t1_pkey on t1 t1a
                ->  YB Batched Nested Loop Join
                      Join Filter: (t2b.a = t2a.b)
@@ -292,10 +294,10 @@ $q$);
                            Index Cond: ((b = ANY (ARRAY[t2b.a, $1, $2])) AND (a = ANY (ARRAY[t1a.a, $4, $5])))
  -- serial
  Nested Loop
-   Join Filter: ((t1b.b + t1a.b) = t2a.b)
-   ->  Seq Scan on t1 t1b
+   Disabled: true
+   Join Filter: (t2a.b = (t1b.b + t1a.b))
    ->  YB Batched Nested Loop Join
-         Join Filter: (t1a.a = t2a.a)
+         Join Filter: (t2a.a = t1a.a)
          ->  Index Scan using t1_pkey on t1 t1a
          ->  YB Batched Nested Loop Join
                Join Filter: (t2b.a = t2a.b)
@@ -304,9 +306,12 @@ $q$);
                      Index Cond: (b <= 3)
                ->  Index Scan using t2_pkey on t2 t2a
                      Index Cond: ((b = ANY (ARRAY[t2b.a, $1, $2])) AND (a = ANY (ARRAY[t1a.a, $4, $5])))
+   ->  Seq Scan on t1 t1b
+         Disabled: true
  -- unbatched
  Nested Loop
    ->  Seq Scan on t1 t1b
+         Disabled: true
    ->  Nested Loop
          ->  Index Scan using t1_pkey on t1 t1a
          ->  Nested Loop

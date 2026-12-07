@@ -143,9 +143,9 @@ CREATE UNIQUE INDEX unique_IDX ON mtest_yb(id);
 CREATE ROLE test_mv_user;
 SET ROLE test_mv_user;
 REFRESH MATERIALIZED VIEW mtest_yb; -- error
-ERROR:  must be owner of materialized view mtest_yb
+ERROR:  permission denied for materialized view mtest_yb
 REFRESH MATERIALIZED VIEW CONCURRENTLY mtest_yb; -- error
-ERROR:  must be owner of materialized view mtest_yb
+ERROR:  permission denied for materialized view mtest_yb
 SET ROLE yugabyte;
 ALTER MATERIALIZED VIEW mtest_yb OWNER TO test_mv_user;
 REFRESH MATERIALIZED VIEW mtest_yb; -- error
@@ -846,7 +846,7 @@ COMMIT;
 -- DDL run by an event trigger that the refresh fires is not part of the refresh.
 CREATE FUNCTION cv_evt_create_index() RETURNS event_trigger LANGUAGE plpgsql AS $$
 BEGIN
-  CREATE INDEX NONCONCURRENTLY cv_t_v ON cv_t (v);
+  CREATE INDEX NONCONCURRENTLY cv_t_v ON public.cv_t (v);
 END $$;
 CREATE EVENT TRIGGER cv_evt ON ddl_command_end
   WHEN TAG IN ('REFRESH MATERIALIZED VIEW') EXECUTE FUNCTION cv_evt_create_index();
@@ -996,7 +996,7 @@ GRANT SELECT ON cv_perm TO cv_role;
 BEGIN;
 SET ROLE cv_role;
 ANALYZE cv_perm;
-WARNING:  skipping "cv_perm" --- only table or database owner can analyze it
+WARNING:  permission denied to analyze "cv_perm", skipping it
 ROLLBACK;
 SELECT current_user = session_user AS user_restored, current_setting('role') AS role;
  user_restored | role 

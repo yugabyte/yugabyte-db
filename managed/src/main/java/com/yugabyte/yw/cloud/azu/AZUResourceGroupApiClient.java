@@ -17,6 +17,7 @@ import com.azure.resourcemanager.compute.fluent.ComputeManagementClient;
 import com.azure.resourcemanager.compute.fluent.models.CapacityReservationGroupInner;
 import com.azure.resourcemanager.compute.fluent.models.CapacityReservationInner;
 import com.azure.resourcemanager.compute.fluent.models.DiskInner;
+import com.azure.resourcemanager.compute.fluent.models.ResourceSkuInner;
 import com.azure.resourcemanager.compute.fluent.models.VirtualMachineInner;
 import com.azure.resourcemanager.compute.models.ApiErrorException;
 import com.azure.resourcemanager.compute.models.CapacityReservationInstanceViewTypes;
@@ -430,6 +431,12 @@ public class AZUResourceGroupApiClient {
     }
     int slash = resourceId.lastIndexOf('/');
     return slash < 0 ? resourceId : resourceId.substring(slash + 1);
+  }
+
+  /** Lists the compute SKUs (VM sizes, disks and others) offered in the region. */
+  public PagedIterable<ResourceSkuInner> listResourceSkus(String regionCode) {
+    ComputeManagementClient client = azureResourceManager.computeSkus().manager().serviceClient();
+    return client.getResourceSkus().list("location eq '" + regionCode + "'", null, Context.NONE);
   }
 
   public VirtualMachineInner getVirtulMachineDetailsByName(String vmName) {

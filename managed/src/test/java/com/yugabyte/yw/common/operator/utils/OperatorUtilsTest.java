@@ -36,6 +36,7 @@ import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.export.TelemetryConfig;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.kms.util.AwsEARServiceUtil.AwsKmsAuthConfigField;
 import com.yugabyte.yw.common.kms.util.AzuEARServiceUtil.AzuKmsAuthConfigField;
 import com.yugabyte.yw.common.kms.util.CiphertrustEARServiceUtil.CipherTrustKmsAuthConfigField;
@@ -67,6 +68,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricCollectionLevel;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.TimeUnit;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
@@ -2797,5 +2799,101 @@ public class OperatorUtilsTest extends FakeDBApplication {
     assertFalse(
         operatorUtils.checkIfDeviceInfoChanged(
             readReplica, readReplica.userIntent.clone(), ybUniverse));
+  }
+
+  /*--- per-AZ gflags: import round trip ---*/
+
+  // Puts the primary cluster's nodes in az1 and az2, with a per-AZ tserver gflag on az1 and on an
+  // AZ that has since been deleted.
+  private Universe universeWithPerAZGFlags(AvailabilityZone az1, AvailabilityZone az2) {
+    ModelFactory.addNodesToUniverse(testUniverse.getUniverseUUID(), 2);
+    return Universe.saveDetails(
+        testUniverse.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.getPrimaryCluster().userIntent.provider = az1.getProvider().getUuid().toString();
+          int i = 0;
+          for (NodeDetails node : details.nodeDetailsSet) {
+            if (!node.isInPlacement(details.getPrimaryCluster().uuid)) {
+              continue;
+            }
+            AvailabilityZone az = i++ % 2 == 0 ? az1 : az2;
+            node.azUuid = az.getUuid();
+            node.cloudInfo.az = az.getCode();
+          }
+          SpecificGFlags gflags =
+              SpecificGFlags.construct(
+                  new HashMap<>(), new HashMap<>(Map.of("ysql_enable_packed_row", "true")));
+          SpecificGFlags.PerProcessFlags az1Flags = new SpecificGFlags.PerProcessFlags();
+          az1Flags.value.put(
+              ServerType.TSERVER, new HashMap<>(Map.of("log_min_seconds_to_retain", "1000")));
+          gflags.getPerAZ().put(az1.getUuid(), az1Flags);
+          SpecificGFlags.PerProcessFlags deletedAzFlags = new SpecificGFlags.PerProcessFlags();
+          deletedAzFlags.value.put(ServerType.TSERVER, new HashMap<>(Map.of("v", "2")));
+          gflags.getPerAZ().put(UUID.randomUUID(), deletedAzFlags);
+          details.getPrimaryCluster().userIntent.specificGFlags = gflags;
+          u.setUniverseDetails(details);
+        },
+        false);
+  }
+
+  private YBUniverse ybUniverseWithEmptySpec() {
+    YBUniverse ybUniverse = new YBUniverse();
+    ybUniverse.setMetadata(
+        new ObjectMetaBuilder().withName("operator-universe").withNamespace("test-ns").build());
+    ybUniverse.setSpec(new YBUniverseSpec());
+    return ybUniverse;
+  }
+
+  @Test
+  public void testImportedPerAZGFlagsMatchUniverse() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    AvailabilityZone az2 = AvailabilityZone.createOrThrow(region, "az-2", "AZ 2", "subnet-2");
+    Universe universe = universeWithPerAZGFlags(az1, az2);
+    YBUniverse ybUniverse = ybUniverseWithEmptySpec();
+
+    new UniverseImporter(mockYbcManager).setGflagsSpecFromUniverse(ybUniverse.getSpec(), universe);
+
+    assertEquals(Set.of("az-1"), ybUniverse.getSpec().getGFlags().getPerAZ().keySet());
+    SpecificGFlags fromSpec = operatorUtils.getGFlagsFromSpec(ybUniverse, provider);
+    assertEquals(
+        "1000",
+        fromSpec.getGFlags(az1.getUuid(), ServerType.TSERVER).get("log_min_seconds_to_retain"));
+    // A difference here makes the operator's first sync after the import run a gflags upgrade.
+    assertFalse(
+        operatorUtils.checkIfGFlagsChanged(
+            universe,
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags,
+            fromSpec));
+  }
+
+  @Test
+  public void testPerAZGFlagsKeyedByAzUuidAreIgnored() {
+    Provider provider = ModelFactory.kubernetesProvider(testCustomer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(region, "az-1", "AZ 1", "subnet-1");
+    AvailabilityZone az2 = AvailabilityZone.createOrThrow(region, "az-2", "AZ 2", "subnet-2");
+    Universe universe = universeWithPerAZGFlags(az1, az2);
+    YBUniverse ybUniverse = ybUniverseWithEmptySpec();
+    new UniverseImporter(mockYbcManager).setGflagsSpecFromUniverse(ybUniverse.getSpec(), universe);
+    // Older imports keyed perAZ by AZ UUID; the operator reads only AZ codes.
+    ybUniverse
+        .getSpec()
+        .getGFlags()
+        .setPerAZ(
+            Map.of(
+                az1.getUuid().toString(),
+                ybUniverse.getSpec().getGFlags().getPerAZ().get(az1.getCode())));
+
+    SpecificGFlags fromSpec = operatorUtils.getGFlagsFromSpec(ybUniverse, provider);
+
+    assertTrue(fromSpec.getPerAZ().isEmpty());
+    assertTrue(
+        operatorUtils.checkIfGFlagsChanged(
+            universe,
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags,
+            fromSpec));
   }
 }

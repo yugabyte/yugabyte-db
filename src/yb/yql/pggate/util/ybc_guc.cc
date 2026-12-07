@@ -55,7 +55,7 @@ bool yb_enable_replication_slot_query_api = false;
 
 bool yb_allow_replication_slot_lsn_types = true;
 
-bool yb_allow_replication_slot_ordering_modes = true;
+bool yb_allow_replication_slot_ordering_modes = false;
 
 bool yb_enable_alter_table_rewrite = true;
 
@@ -99,7 +99,7 @@ int yb_reorderbuffer_max_memory_kb = 4096;
 
 int yb_reorderbuffer_max_changes_in_memory = 4096;
 
-int yb_explicit_row_locking_batch_size = 1;
+int yb_explicit_row_locking_batch_size = 1024;
 
 int yb_explicit_row_lock_skip_locked_max_read_ahead = 1;
 
@@ -135,6 +135,11 @@ int yb_major_version_upgrade_compatibility = 0;
 // Use YBCPgYsqlMajorVersionUpgradeInProgress in order to know if the YSQL major upgrade is in
 // progress.
 bool yb_upgrade_to_pg15_completed = true;
+
+// Indicates that the upgrade to the PostgreSQL version 19 has been completed.
+// Use YBCPgYsqlMajorVersionUpgradeInProgress in order to know if the YSQL major upgrade is in
+// progress.
+bool yb_upgrade_to_pg19_completed = true;
 
 bool yb_disable_auto_analyze = false;
 

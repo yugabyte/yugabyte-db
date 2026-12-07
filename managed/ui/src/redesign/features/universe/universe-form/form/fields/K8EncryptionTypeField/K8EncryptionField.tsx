@@ -1,5 +1,4 @@
-import { ReactElement } from 'react';
-import { useUpdateEffect } from 'react-use';
+import { ReactElement, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useFormContext } from 'react-hook-form';
 import { Box } from '@material-ui/core';
@@ -67,18 +66,17 @@ export const K8EncryptionTypeField = ({ disabled }: K8EncryptionTypeProps): Reac
     }
   };
 
-  useUpdateEffect(() => {
-    if (k8sEncryption) updateStates(k8sEncryption);
-  }, [k8sEncryption]);
-
-  useUpdateEffect(() => {
+  // Runs on mount too, so create mode applies the defaults. A disabled (edit mode) field never
+  // writes: the loaded universe's encryption flags and CAs must reach the form unchanged.
+  useEffect(() => {
+    if (disabled) return;
     if (!enableTLSVal) {
       setValue(NODE_TO_NODE_ENCRYPT_FIELD, false);
       setValue(CLIENT_TO_NODE_ENCRYPT_FIELD, false);
       setValue(CLIENT_CERT_FIELD, '');
       setValue(ROOT_CERT_FIELD, '');
-    } else updateStates(k8sEncryption ? k8sEncryption : K8sEncryptionOption.EnableBoth);
-  }, [enableTLSVal]);
+    } else updateStates(k8sEncryption ?? K8sEncryptionOption.EnableBoth);
+  }, [k8sEncryption, enableTLSVal, disabled]);
 
   return (
     <Box

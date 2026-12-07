@@ -17,7 +17,8 @@ import {
   getDevUserTags,
   getPrimaryCluster,
   getPrimaryInheritedValues,
-  getUserIntent
+  getUserIntent,
+  withPrimaryTlsSettings
 } from './utils/helpers';
 import {
   Cluster,
@@ -110,7 +111,7 @@ export const CreateUniverse: FC = () => {
     const primaryCluster = getPrimaryCluster(universeConfigureTemplate);
     const primaryUserIntent = {
       ...primaryCluster?.userIntent,
-      ...getUserIntent({ formData: primaryData }, ClusterType.PRIMARY, featureFlags)
+      ...getUserIntent({ formData: primaryData }, ClusterType.PRIMARY, featureFlags, true)
     };
 
     const isK8sUniverse = get(primaryData, PROVIDER_FIELD).code === CloudType.kubernetes;
@@ -153,16 +154,19 @@ export const CreateUniverse: FC = () => {
     };
     if (asyncData) {
       const asyncCluster = getAsyncCluster(universeConfigureTemplate);
-      const asyncUserIntent = {
-        ...asyncCluster?.userIntent,
-        ...getUserIntent(
-          {
-            formData: { ...asyncData, ...getPrimaryInheritedValues(primaryData) } //copy primary field values (inherited fields) to RR during fresh Universe+RR creation
-          },
-          ClusterType.ASYNC,
-          featureFlags
-        )
-      };
+      const asyncUserIntent = withPrimaryTlsSettings(
+        {
+          ...asyncCluster?.userIntent,
+          ...getUserIntent(
+            {
+              formData: { ...asyncData, ...getPrimaryInheritedValues(primaryData) } //copy primary field values (inherited fields) to RR during fresh Universe+RR creation
+            },
+            ClusterType.ASYNC,
+            featureFlags
+          )
+        },
+        primaryUserIntent
+      );
       configurePayload.clusters?.push({
         clusterType: ClusterType.ASYNC,
         userIntent: asyncUserIntent,

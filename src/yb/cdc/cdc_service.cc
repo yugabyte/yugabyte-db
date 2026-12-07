@@ -2229,7 +2229,13 @@ void ComputeLagMetric(
     } else {
       // In the case where no GetChanges request propagates while the producer keeps taking writes,
       // the lag metric will eventually grow large as an indicator of problems.
-      int64_t lag_metric = last_replicated_micros - cdc_state_last_replication_time_micros;
+      // cdc_state returns last_replication_time truncated to milliseconds, so compare at that
+      // precision. Otherwise an op in the same millisecond, e.g. the stream's own retention
+      // barrier, shows as lag that never clears on a tablet that is not polled.
+      int64_t lag_metric =
+          last_replicated_micros / MonoTime::kMicrosecondsPerMillisecond *
+              MonoTime::kMicrosecondsPerMillisecond -
+          cdc_state_last_replication_time_micros;
       metric->set_value(lag_metric > 0 ? lag_metric : 0);
     }
   } else {

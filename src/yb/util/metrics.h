@@ -1004,7 +1004,7 @@ class Counter : public Metric {
   // every time a tablet goes away (e.g. split/move) and rate() would read that dip as a spike.
   ~Counter() = default;
 
-  LongAdder value_;
+  Striped64 value_;
 
   std::shared_ptr<AtomicInt<int64_t>> aggregated_prometheus_value_holder_;
 

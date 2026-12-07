@@ -12,7 +12,7 @@ menu:
 type: docs
 ---
 
-Detailed performance metrics for your cluster are available on the cluster **Performance>Metrics** tab. **Metrics** displays a comprehensive array of performance metrics, including for YSQL and YCQL API performance.
+Detailed performance metrics for your cluster are available on the cluster **Monitoring>Metrics** tab. **Metrics** displays a comprehensive array of performance metrics, including for YSQL and YCQL API performance.
 
 {{< youtube id="Xv4y6wWSHJ8" title="Monitor cluster performance in YugabyteDB Aeon" >}}
 
@@ -30,7 +30,7 @@ To [export metrics](../metrics-export/) to third-party tools, click **Export**. 
 
 ## Performance metrics
 
-The **Performance** tab provides the following metrics in addition to the [Overview metrics](../monitor-performance/#overview).
+The **Metrics** tab provides the following metrics in addition to the [Overview metrics](../monitor-performance/#overview).
 
 ### YSQL Ops
 

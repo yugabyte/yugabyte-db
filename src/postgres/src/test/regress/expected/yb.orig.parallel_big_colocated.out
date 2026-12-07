@@ -224,12 +224,12 @@ set yb_parallel_range_size to '4MB';
 /*+ Parallel(pcustomer 2 hard) */
 EXPLAIN (ANALYZE, DIST, COSTS OFF, SUMMARY OFF, TIMING OFF)
 SELECT * FROM pcustomer;
-                            QUERY PLAN                             
--------------------------------------------------------------------
- Gather (actual rows=500000 loops=1)
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Gather (actual rows=500000.00 loops=1)
    Workers Planned: 2
    Workers Launched: 2
-   ->  Parallel Seq Scan on pcustomer (actual rows=166667 loops=3)
+   ->  Parallel Seq Scan on pcustomer (actual rows=166666.67 loops=3)
          Storage Table Read Requests: 6
          Storage Table Read Ops: 6
          Storage Table Rows Scanned: 166667
