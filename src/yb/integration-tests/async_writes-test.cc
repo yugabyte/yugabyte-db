@@ -1518,13 +1518,13 @@ TEST_F(AsyncWritesExternalTest, IntentsFrontierInflationCausesDataLoss) {
 
   auto tablet_id = ASSERT_RESULT(GetSingleTabletId(kTableName));
   LOG(INFO) << "Tablet: " << tablet_id;
-  // Keep the leader while the followers are delayed. Raised only after tablets have leaders, so a
-  // failed first election is not delayed by 100 heartbeat periods.
-  ASSERT_OK(cluster_->SetFlagOnTServers("leader_failure_max_missed_heartbeat_periods", "100"));
 
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO $0 SELECT g, 'v' || g FROM generate_series(0, 9) g", kTableName));
   auto leader_idx = ASSERT_RESULT(cluster_->GetTabletLeaderIndex(tablet_id));
+  // Keep the leader while the followers are delayed. Raised only once the tablet has a leader, so a
+  // failed first election is not delayed by 100 heartbeat periods.
+  ASSERT_OK(cluster_->SetFlagOnTServers("leader_failure_max_missed_heartbeat_periods", "100"));
   ASSERT_OK(cluster_->FlushTabletsOnSingleTServer(leader_idx, {tablet_id}));
 
   auto follower_indexes = ASSERT_RESULT(cluster_->GetTabletFollowerIndexes(tablet_id));
