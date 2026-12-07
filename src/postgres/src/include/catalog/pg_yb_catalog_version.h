@@ -48,7 +48,7 @@ CATALOG(pg_yb_catalog_version,8010,YBCatalogVersionRelationId) BKI_SHARED_RELATI
  */
 typedef FormData_yb_pg_catalog_version *Form_yb_pg_catalog_version;
 
-DECLARE_UNIQUE_INDEX_PKEY(pg_yb_catalog_version_db_oid_index, 8012, YBCatalogVersionDbOidIndexId, on pg_yb_catalog_version using btree(db_oid oid_ops));
+DECLARE_UNIQUE_INDEX_PKEY(pg_yb_catalog_version_db_oid_index, 8012, YBCatalogVersionDbOidIndexId, pg_yb_catalog_version, btree(db_oid oid_ops));
 
 DECLARE_OID_DEFINING_MACRO(YbDdlConcurrencyLockOid, 8129);
 

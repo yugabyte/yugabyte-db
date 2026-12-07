@@ -779,6 +779,22 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testFederatedFullMoveConfiguresOnlyTheNodesItKeeps() {
+    Universe universe = enableFederatedIam(defaultUniverse);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.targetNodeDiskUsagePercentage.getKey(), "0");
+    UniverseDefinitionTaskParams taskParams = performFullMove(universe);
+    taskParams.expectedUniverseVersion = -1;
+    setDumpEntitiesMock(universe, "", false);
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    // The removed nodes are gone from the universe, so only the new ones are configured.
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertEquals(sortedNodeNames(universe.getNodes()), federatedNodeNames(taskInfo));
+  }
+
+  @Test
   public void testEditReplacesSingleAzWithNewProvider() {
     ImageBundleDetails originalDetails = new ImageBundleDetails();
     originalDetails.setGlobalYbImage("original-ami");

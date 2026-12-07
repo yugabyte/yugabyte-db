@@ -286,18 +286,18 @@ set
 t  
 (1 row)
 
-step tt_parallel: SET force_parallel_mode = on;
+step tt_parallel: SET debug_parallel_query = on;
 tt: NOTICE:  yb_read_time should only be set for read-only queries. Write-DML or DDL queries are not allowed when yb_read_time is set.
 step tt_explain_analyze: 
   EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM t;
 
-QUERY PLAN                                 
--------------------------------------------
-Gather (actual rows=2 loops=1)             
-  Workers Planned: 1                       
-  Workers Launched: 1                      
-  Single Copy: true                        
-  ->  Seq Scan on t (actual rows=2 loops=1)
+QUERY PLAN                                    
+----------------------------------------------
+Gather (actual rows=2.00 loops=1)             
+  Workers Planned: 1                          
+  Workers Launched: 1                         
+  Single Copy: true                           
+  ->  Seq Scan on t (actual rows=2.00 loops=1)
 (5 rows)
 
 tt: NOTICE:  yb_read_time should only be set for read-only queries. Write-DML or DDL queries are not allowed when yb_read_time is set.
@@ -332,7 +332,7 @@ set
 t  
 (1 row)
 
-step tt_parallel: SET force_parallel_mode = on;
+step tt_parallel: SET debug_parallel_query = on;
 step tt_explain: EXPLAIN (COSTS OFF) SELECT * FROM t;
 QUERY PLAN          
 --------------------

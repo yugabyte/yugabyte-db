@@ -224,6 +224,24 @@ public class CertificateApiTest extends FakeDBApplication {
   }
 
   @Test
+  public void invalidLabelIsBadRequest() {
+    // '#', ';', quotes and newlines break YNP's INI config; '~' is reserved for YBA's ~N suffix.
+    for (String label :
+        List.of("na#b", "na;b", "na'b", "na\"b", "na\nb", "na b", "na$(id)", "na~1", "-na")) {
+      Result uploaded =
+          assertPlatformException(
+              () -> create(customerUuid, apiToken, spec(label, certPem, keyPem)));
+      Result generated =
+          assertPlatformException(() -> create(customerUuid, apiToken, spec(label, null, null)));
+
+      // The generated controller enforces the spec's pattern before the handler runs.
+      assertBadRequest(uploaded, "CertificateSpec.label must match");
+      assertBadRequest(generated, "CertificateSpec.label must match");
+    }
+    assertTrue(CertificateInfo.getAll(customerUuid).isEmpty());
+  }
+
+  @Test
   public void generatesRootCAWhenContentIsOmitted() throws Exception {
     JsonNode cert = createOk(spec("generated-root", null, null));
 

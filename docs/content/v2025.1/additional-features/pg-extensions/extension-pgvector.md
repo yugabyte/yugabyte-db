@@ -203,7 +203,7 @@ To improve query performance, you can use approximate nearest neighbor (ANN) sea
 YugabyteDB currently supports the [HNSW (Hierarchical Navigable Small World)](https://github.com/pgvector/pgvector?tab=readme-ov-file#hnsw) index type.
 
 {{< note title="Vector indexes and upgrades" >}}
-An upgrade from v2025.1 fails if a vector index exists. Dropping the indexes and recreating them after the upgrade is not enough. Follow the steps in [Upgrading](#upgrading).
+An upgrade to v2025.2.8.0 or later, or to v2026.1.3.0 or later, fails if a vector index created on v2025.1 still exists. Dropping the indexes and recreating them after the upgrade is not enough to move the table to the new layout. Follow the steps in [Upgrading](#upgrading).
 {{< /note >}}
 
 ### HNSW
@@ -266,14 +266,14 @@ A higher `ef_construction` value provides faster recall at the cost of index bui
 
 ## Upgrading
 
-An upgrade from v2025.1 fails if a vector index exists. Dropping the indexes and recreating them after the upgrade is not enough. Export the data, drop the indexes and the tables, and recreate the tables on v2025.2.6.0 or later, or on v2026.1.2.0 or later.
+An upgrade to v2025.2.8.0 or later, or to v2026.1.3.0 or later, fails if a vector index created on v2025.1 still exists. Those releases can't open it, and a rolling upgrade stops on the first node. v2025.2.6.0, v2025.2.7.0, and v2026.1.2.0 can open the index. Dropping the indexes and recreating them after the upgrade is not enough to move the table to the new layout. Export the data, drop the indexes and the tables, and recreate the tables on v2025.2.6.0 or later, or on v2026.1.2.0 or later.
 
 1. Before upgrading, save the DDL of each vector table and its indexes, and export the table data.
 1. Drop the vector indexes, then drop the tables.
 1. Upgrade to v2025.2.6.0 or later, or to v2026.1.2.0 or later, and finalize the upgrade.
 1. Recreate each table from its DDL, create the vector indexes, and then load the exported data.
 
-The reverse-mapping format is fixed when the table is created. Recreating the tables on v2025.2.0 through v2025.2.5, or on v2026.1.0, leaves them on the old format, and that storage is not reclaimed. If you upgrade to v2025.2.6.0, go next to v2026.1.2.0 or later. Upgrading from v2025.2.6.0 to v2026.1.0.x or v2026.1.1.x is not supported.
+The reverse-mapping format is fixed when the table is created. Recreating the tables on v2025.2.0 through v2025.2.5, or on v2026.1.0, leaves them on the old format, and that storage is not reclaimed. When upgrading from v2025.2.6.0 or later to v2026.1, upgrade to a v2026.1 release that was released after your v2025.2 release, and no earlier than v2026.1.2.0. v2026.1.0.x and v2026.1.1.x are not supported upgrade targets.
 
 ### Upgrading from v2024.2
 

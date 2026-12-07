@@ -1825,6 +1825,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " operations",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> k8sWaitForPodTimeout =
+      new ConfKeyInfo<>(
+          "yb.kubernetes.wait_for_pod_timeout",
+          ScopeType.UNIVERSE,
+          "Kubernetes pod ready timeout",
+          "How long a Kubernetes upgrade or edit waits for a restarted pod to become ready"
+              + " before failing the task",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> revertToPreRolesBehaviour =
       new ConfKeyInfo<>(
           "ybc.revert_to_pre_roles_behaviour",
@@ -2083,6 +2092,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Run a node_exporter sidecar in every Kubernetes pod for disk and network metrics."
               + " Pods change at their next Helm operation, for example a Kubernetes overrides"
               + " edit",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowOldGeoPartitionedConversion =
+      new ConfKeyInfo<>(
+          "yb.universe.allow_old_geo_partitioned_conversion",
+          ScopeType.UNIVERSE,
+          "Allow converting old geo-partitioned universes to plain universes",
+          "When true, the v2 edit universe API accepts a single partition for the primary cluster"
+              + " of a universe that is geo-partitioned through a default region, converting it to"
+              + " a plain universe. Edits with two or more partitions are always allowed.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }

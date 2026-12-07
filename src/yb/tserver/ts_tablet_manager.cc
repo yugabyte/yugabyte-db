@@ -121,6 +121,7 @@
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_xcluster_context_if.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
@@ -195,6 +196,9 @@ DEFINE_test_flag(double, fault_crash_after_rb_finish_before_open, 0.0,
                  "Fraction of the time when the tablet will crash immediately "
                  "after RemoteBootstrapClient::Finish() has marked the superblock "
                  "as TABLET_DATA_READY but before OpenTablet() has been called.");
+
+DEFINE_test_flag(int32, sleep_before_open_remote_bootstrapped_tablet_ms, 0,
+                 "Sleep between remote bootstrap download and OpenTablet().");
 
 DEFINE_test_flag(double, fault_crash_in_split_after_log_copied, 0.0,
                  "Fraction of the time when the tablet will crash immediately after initiating a "
@@ -2265,6 +2269,8 @@ Status TSTabletManager::StartRemoteBootstrap(const StartRemoteBootstrapRequestPB
 
   MAYBE_FAULT(FLAGS_TEST_fault_crash_after_rb_finish_before_open);
 
+  AtomicFlagSleepMs(&FLAGS_TEST_sleep_before_open_remote_bootstrapped_tablet_ms);
+
   LOG(INFO) << kLogPrefix << "Remote bootstrap: Opening tablet";
   OpenTablet(meta, nullptr, std::nullopt);
   // If OpenTablet fails, tablet_peer->error() will be set.
@@ -3020,7 +3026,25 @@ Status TSTabletManager::TriggerAdminCompaction(
   };
 
   for (auto tablet : tablets) {
-    RETURN_NOT_OK(tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options));
+    // Do not return here: callbacks of already submitted compactions reference this frame.
+    // The wait is short: a tablet object exists once bootstrap is done, so it is for the rest of
+    // TabletPeer::Start, or for a truncate or restore that reopened the DB to complete.
+    auto status = tablet->WaitCompactionsEnabled(options.deadline);
+    if (status.ok()) {
+      status = tablet->TriggerAdminFullCompactionIfNeeded(tablet_compaction_options);
+    }
+    if (!status.ok()) {
+      LOG_WITH_PREFIX(WARNING) << "Failed to trigger admin compaction of tablet "
+                               << tablet->tablet_id() << ": " << status;
+      {
+        std::lock_guard lock(first_compaction_error_mutex);
+        if (first_compaction_error.ok()) {
+          first_compaction_error = std::move(status);
+        }
+      }
+      latch.CountDown();
+      continue;
+    }
     tablet_ids.push_back(tablet->tablet_id());
     total_size += tablet->GetCurrentVersionSstFilesSize();
   }
@@ -3043,7 +3067,8 @@ Status TSTabletManager::TriggerAdminCompaction(
     }
   }
 
-  return Status::OK();
+  // Without should_wait, only a submission failure sets it.
+  return first_compaction_error;
 }
 
 void TSTabletManager::StartShutdown() {
