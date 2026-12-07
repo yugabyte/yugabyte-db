@@ -14,6 +14,8 @@ import {
 } from '../../../../../../components';
 import { api, QUERY_KEY } from '../../../utils/api';
 import {
+  BaselineDiskLimitExceeded,
+  getBaselineDiskLimitWarnings,
   getDeviceInfoFromInstance,
   getIopsByStorageType,
   getMaxDiskIops,
@@ -258,6 +260,8 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
 
   //render
   if (!instance) return null;
+
+  const limitWarnings = getBaselineDiskLimitWarnings(instance, fieldValue);
 
   const { volumeDetailsList } = instance?.instanceTypeDetails;
   const { volumeType } = volumeDetailsList[0];
@@ -515,6 +519,27 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
     );
   };
 
+  const renderBaselineLimitWarning = (
+    exceeded: BaselineDiskLimitExceeded | undefined,
+    messageKey: string
+  ) => {
+    if (!exceeded) return null;
+    return (
+      <Grid container spacing={2}>
+        <Grid item lg={6}>
+          <Box mt={1}>
+            <YBHelper variant={YBHelperVariants.warning}>
+              {t(messageKey, {
+                requested: exceeded.requested,
+                baseline: Math.floor(exceeded.baseline)
+              })}
+            </YBHelper>
+          </Box>
+        </Grid>
+      </Grid>
+    );
+  };
+
   const isGcpDedicatedUniverse =
     provider?.code === CloudType.gcp && masterPlacement === MasterPlacementMode.DEDICATED;
   return (
@@ -535,7 +560,15 @@ export const VolumeInfoField: FC<VolumeInfoFieldProps> = ({
                   {!isGcpDedicatedUniverse && (
                     <>
                       {renderDiskIops()}
+                      {renderBaselineLimitWarning(
+                        limitWarnings.iops,
+                        'universeForm.instanceConfig.baselineIopsExceeded'
+                      )}
                       {renderThroughput()}
+                      {renderBaselineLimitWarning(
+                        limitWarnings.throughput,
+                        'universeForm.instanceConfig.baselineThroughputExceeded'
+                      )}
                     </>
                   )}
                 </Box>

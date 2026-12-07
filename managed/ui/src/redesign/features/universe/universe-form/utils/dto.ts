@@ -890,10 +890,31 @@ interface VolumeDetails {
   mountPath: string;
 }
 
+// Baseline limits across all attached disks; throughput in MB/s (10^6 bytes).
+export interface BaselineDiskLimits {
+  // Null when the limits apply to every storage type of the instance.
+  storageType?: StorageType | null;
+  throughputMBps?: number | null;
+  iops?: number | null;
+}
 interface InstanceTypeDetails {
   tenancy: 'Shared' | 'Dedicated' | 'Host' | null;
   volumeDetailsList: VolumeDetails[];
+  // Absent when unknown. AWS and Azure send one entry with no storage type; GCP sends one entry
+  // per storage type that has published limits.
+  baselineDiskLimits?: BaselineDiskLimits[] | null;
 }
+
+export const getBaselineDiskLimits = (
+  details: InstanceTypeDetails | undefined,
+  storageType: StorageType
+): BaselineDiskLimits | undefined => {
+  const limits = details?.baselineDiskLimits;
+  return (
+    limits?.find((entry) => entry.storageType === storageType) ??
+    limits?.find((entry) => !entry.storageType)
+  );
+};
 export interface InstanceType {
   active: boolean;
   providerCode: CloudType;
