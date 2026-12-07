@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"node-agent/model"
 	"node-agent/util"
 	"node-agent/ynp/config"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -456,17 +458,15 @@ func (m *InstallNodeAgent) verifyInstanceTypeMountPaths(
 	return nil
 }
 
-// ybaPayloadDir returns the staging directory for the YBA payload files read by run.j2.
+// ybaPayloadDir returns the staging directory for the YBA payload files read by run.j2. It is
+// named after the effective user running YNP, not yb_user_id, so that a directory left behind by
+// a root run can't block a later --noroot run as the yb user.
 func (m *InstallNodeAgent) ybaPayloadDir(values map[string]any) string {
 	tmpDir, ok := values["tmp_directory"].(string)
 	if !ok {
 		tmpDir = "/tmp"
 	}
-	userID, ok := values["yb_user_id"].(string)
-	if !ok {
-		userID = "none"
-	}
-	return filepath.Join(tmpDir, "ynp-node-agent-"+userID)
+	return filepath.Join(tmpDir, "ynp-node-agent-"+strconv.Itoa(os.Geteuid()))
 }
 
 // ybaPayloadPath returns the path of a payload file in the staging directory read by run.j2.
@@ -481,7 +481,9 @@ func (m *InstallNodeAgent) ybaPayloadPath(
 	return filepath.Join(stagingPath, fileName), nil
 }
 
-func (m *InstallNodeAgent) cleanup(ctx context.Context, values map[string]any) {
+// cleanup removes payload files left by an earlier run of the same user that failed before
+// run.j2 could remove them.
+func (m *InstallNodeAgent) cleanup(values map[string]any) error {
 	filesToRemove := []string{
 		"create_provider.json",
 		"update_provider.json",
@@ -489,16 +491,15 @@ func (m *InstallNodeAgent) cleanup(ctx context.Context, values map[string]any) {
 		"add_node_to_provider.json",
 	}
 	for _, fileName := range filesToRemove {
-		if filePath, err := m.ybaPayloadPath(values, fileName); err == nil {
-			if _, err := os.Stat(filePath); err == nil {
-				os.Remove(filePath)
-			}
-		} else {
-			util.ConsoleLogger().Errorf(ctx,
-				"Failed to clean up previous payload file %s: %v", fileName, err)
-			return
+		filePath, err := m.ybaPayloadPath(values, fileName)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(filePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("Previous payload file %s cannot be removed: %w", filePath, err)
 		}
 	}
+	return nil
 }
 
 func (m *InstallNodeAgent) RenderTemplates(
@@ -510,7 +511,9 @@ func (m *InstallNodeAgent) RenderTemplates(
 		return nil, nil
 	}
 	values[ybaPayloadDirKey] = m.ybaPayloadDir(values)
-	m.cleanup(ctx, values)
+	if err := m.cleanup(values); err != nil {
+		return nil, err
+	}
 	provider, err := m.getProvider(ctx, values)
 	if err != nil && err != util.ErrNotExist {
 		return nil, err

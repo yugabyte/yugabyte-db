@@ -1497,6 +1497,8 @@ Status RaftConsensus::DoAppendNewRoundsToQueueUnlocked(
     // TODO: we could allocate multiple HybridTimes in batch, only reading system clock once.
     AtomicFlagSleepMs(&FLAGS_TEST_delay_before_added_to_leader_ms);
     RETURN_NOT_OK(round->NotifyAddedToLeader(op_id, committed_op_id));
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "RaftConsensus::DoAppendNewRoundsToQueueUnlocked:AddedToLeader", round.get());
 
     // After NotifyAddedToLeader, so the op is judged by its assigned hybrid time.
     // After RegisterRetryableRequest, so a resend of an already-replicated id answers
@@ -3618,11 +3620,11 @@ const std::optional<CloneSourceInfo>& RaftConsensus::clone_source_info() const {
 
 OpId RaftConsensus::GetPendingConfigOpId() const {
   auto lock = state_->LockForRead();
-  auto result = state_->GetPendingConfigOpIdUnlocked();
-  if (result.is_valid_not_empty()) {
-    return result;
-  }
-  return state_->GetPendingConfigOpIdFromRbsUnlocked();
+  // The log's pending config op can be older than the RBS one, when the RBS source is a follower
+  // that doesn't know its op is committed. A leader doesn't append a config op while another config
+  // op is pending, so the larger op is pending if either is.
+  return std::max(
+      state_->GetPendingConfigOpIdUnlocked(), state_->GetPendingConfigOpIdFromRbsUnlocked());
 }
 
 LeaderLeaseStatus RaftConsensus::GetLeaderLeaseStatusIfLeader(MicrosTime* ht_lease_exp) const {

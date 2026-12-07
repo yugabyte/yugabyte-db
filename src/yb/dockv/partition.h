@@ -283,6 +283,9 @@ class PartitionSchema {
   // Encodes the given uint16 value into a 2 byte string.
   static std::string EncodeMultiColumnHashValue(uint16_t hash_value);
 
+  // Returns the partition key of the row with the given ybctid.
+  static Result<std::string> PartitionKeyFromYbctid(const Schema& schema, Slice ybctid);
+
   // Decode the given partition_key to a 2-byte integer.
   static uint16_t DecodeMultiColumnHashValue(Slice partition_key);
 

@@ -1182,8 +1182,8 @@ TEST_F_EX(YBBackupTest,
 TEST_F(
     YBBackupTestColocatedTablesWithTablespaces,
     YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedTablesWithTablespaces)) {
-  const string& backup_db_name = "backup_db";
-  const string& restore_db_name = "restore_db";
+  const string backup_db_name = "backup_db";
+  const string restore_db_name = "restore_db";
 
   const std::string placement_info_1 = R"#(
     '{
@@ -1262,8 +1262,8 @@ TEST_F(
 TEST_F(
     YBBackupTestColocatedTablesWithTablespaces,
     YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedTablesWithoutTablespaces)) {
-  const string& backup_db_name = "backup_db";
-  const string& restore_db_name = "restore_db";
+  const string backup_db_name = "backup_db";
+  const string restore_db_name = "restore_db";
 
   SetupTablespaces();
 
@@ -1358,11 +1358,71 @@ TEST_F(
   --------------------------+-------------+------+-------+----------
    colocation_restore_16387 | postgres    | t1   | table | yugabyte
    colocation_restore_16387 | postgres    | t5   | table | yugabyte
-   colocation_restore_16393 | postgres    | t2   | table | yugabyte
-   colocation_restore_16399 | postgres    | t3   | table | yugabyte
+   colocation_restore_16394 | postgres    | t2   | table | yugabyte
+   colocation_restore_16401 | postgres    | t3   | table | yugabyte
    default                  | postgres    | t4   | table | yugabyte
   (5 rows)
   )#");
+}
+
+// Backup/restore without --use_tablespaces: preserved default OID and secondary index in
+// colocation_restore_*.
+TEST_F(YBBackupTestColocatedTablesWithTablespaces,
+       YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedRestoreOidsAndIndexes)) {
+  const string backup_db_name = "backup_oids_db";
+  const string restore_db_name = "restore_oids_db";
+
+  SetupTablespaces();
+
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      Format("CREATE DATABASE $0 WITH COLOCATION=TRUE", backup_db_name), "CREATE DATABASE"));
+  SetDbName(backup_db_name);
+
+  ASSERT_NO_FATALS(CreateTable("CREATE TABLE t1 (a INT PRIMARY KEY, b INT) TABLESPACE tsp1"));
+  ASSERT_NO_FATALS(CreateTable("CREATE TABLE t_default (a INT PRIMARY KEY)"));
+  // Same tablespace as t1 so the index shares t1's implicit tablegroup on the source.
+  ASSERT_NO_FATALS(CreateIndex("CREATE INDEX t1_b_idx ON t1 (b) TABLESPACE tsp1"));
+
+  // TuplesOnly: compare OID values without headers.
+  const auto src_default_oid = ASSERT_RESULT(RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't_default';",
+      TuplesOnly::kTrue));
+  const auto src_t1_tg_oid = ASSERT_RESULT(RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't1';",
+      TuplesOnly::kTrue));
+
+  const string backup_dir = GetTempDir("backup_oids");
+  ASSERT_OK(RunBackupCommand({"--backup_location", backup_dir,
+      "--keyspace", Format("ysql.$0", backup_db_name), "create"}));
+  ASSERT_OK(RunBackupCommand({"--backup_location", backup_dir,
+      "--keyspace", Format("ysql.$0", restore_db_name), "restore"}));
+
+  SetDbName(restore_db_name);
+
+  // t_default keeps the source default tablegroup OID.
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't_default';",
+      src_default_oid, /* tuples_only */ true));
+
+  // Parent table lands in colocation_restore_<source TG OID>.
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't1';",
+      src_t1_tg_oid, /* tuples_only */ true));
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      "SELECT count(*) FROM pg_yb_tablegroup WHERE oid = ("
+      "  SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "  WHERE c.relname = 't1') AND grpname LIKE 'colocation_restore_%';",
+      "1", /* tuples_only */ true));
+
+  // Secondary index shares the restored tablegroup.
+  ASSERT_NO_FATALS(RunPsqlCommand(
+      "SELECT props.tablegroup_oid FROM pg_class c, yb_table_properties(c.oid) props "
+      "WHERE c.relname = 't1_b_idx';",
+      src_t1_tg_oid, /* tuples_only */ true));
 }
 
 // Test backup/restore on a colocated database with tables having unique constraints.
@@ -1370,8 +1430,8 @@ TEST_F(
 TEST_F(
     YBBackupTestColocatedTablesWithTablespaces,
     YB_DISABLE_TEST_IN_SANITIZERS(TestBackupColocatedTablesWithUniqueConstraints)) {
-  const string& backup_db_name = "backup_db_unique";
-  const string& restore_db_name = "restore_db_unique";
+  const string backup_db_name = "backup_db_unique";
+  const string restore_db_name = "restore_db_unique";
 
   SetupTablespaces();
 
@@ -1903,12 +1963,12 @@ TEST_F(
                              List of tablegroup tables
             Group Name        | Group Owner |    Name    | Type  |  Owner
     --------------------------+-------------+------------+-------+----------
-     colocation_restore_16393 | postgres    | t1_1       | table | yugabyte
-     colocation_restore_16393 | postgres    | t2_1       | table | yugabyte
-     colocation_restore_16399 | postgres    | t2_2       | table | yugabyte
-     colocation_restore_16399 | postgres    | t1_2       | table | yugabyte
-     colocation_restore_16405 | postgres    | t2_3       | table | yugabyte
-     colocation_restore_16405 | postgres    | t1_3       | table | yugabyte
+     colocation_restore_16395 | postgres    | t1_1       | table | yugabyte
+     colocation_restore_16395 | postgres    | t2_1       | table | yugabyte
+     colocation_restore_16403 | postgres    | t2_2       | table | yugabyte
+     colocation_restore_16403 | postgres    | t1_2       | table | yugabyte
+     colocation_restore_16411 | postgres    | t2_3       | table | yugabyte
+     colocation_restore_16411 | postgres    | t1_3       | table | yugabyte
      default                  | postgres    | t2         | table | yugabyte
      default                  | postgres    | t1_default | table | yugabyte
      default                  | postgres    | t1         | table | yugabyte
@@ -1923,9 +1983,9 @@ TEST_F(
         oid  |         grpname          | grpowner | grptablespace | grpacl | grpoptions
       -------+--------------------------+----------+---------------+--------+------------
        16387 | default                  |       10 |             0 |        |
-       16393 | colocation_restore_16393 |       10 |             0 |        |
-       16399 | colocation_restore_16399 |       10 |             0 |        |
-       16405 | colocation_restore_16405 |       10 |             0 |        |
+       16395 | colocation_restore_16395 |       10 |             0 |        |
+       16403 | colocation_restore_16403 |       10 |             0 |        |
+       16411 | colocation_restore_16411 |       10 |             0 |        |
       (4 rows)
     )#");
 }
@@ -2212,8 +2272,8 @@ TEST_F(
                              List of tablegroup tables
             Group Name        | Group Owner | Name | Type  |  Owner
     --------------------------+-------------+------+-------+----------
-     colocation_restore_16398 | postgres    | t1_2 | table | yugabyte
-     colocation_restore_16404 | postgres    | t1_3 | table | yugabyte
+     colocation_restore_16402 | postgres    | t1_2 | table | yugabyte
+     colocation_restore_16410 | postgres    | t1_3 | table | yugabyte
      default                  | postgres    | t1   | table | yugabyte
      default                  | postgres    | t2   | table | yugabyte
     (4 rows)
@@ -2226,8 +2286,8 @@ TEST_F(
         oid  |         grpname          | grpowner | grptablespace | grpacl | grpoptions
       -------+--------------------------+----------+---------------+--------+------------
        16387 | default                  |       10 |             0 |        |
-       16398 | colocation_restore_16398 |       10 |             0 |        |
-       16404 | colocation_restore_16404 |       10 |             0 |        |
+       16402 | colocation_restore_16402 |       10 |             0 |        |
+       16410 | colocation_restore_16410 |       10 |             0 |        |
       (3 rows)
     )#");
 }

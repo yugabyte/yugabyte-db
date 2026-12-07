@@ -103,7 +103,11 @@ DECLARE_int32(backfill_index_client_rpc_timeout_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_margin_ms);
 DECLARE_uint32(wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms);
 DECLARE_bool(use_node_hostname_for_local_tserver);
+DECLARE_int32(ysql_ddl_rpc_timeout_sec);
 
+// TODO(#20713): Turn into an AutoFlag before enabling it by default. Packed rows go to the tablet
+// leaders, and in a cluster being upgraded an old leader may not accept the format a new pggate
+// packs, e.g. packed row V2 when it writes the row column by column.
 DEFINE_RUNTIME_PREVIEW_bool(ysql_pack_inserted_value, false,
      "Enabled packing inserted columns into a single packed value in postgres layer.");
 
@@ -1866,7 +1870,7 @@ Status PgApiImpl::FetchRequestedYbctids(
   return select.Exec(exec_params);
 }
 
-Status PgApiImpl::BindYbctids(PgStatement* handle, int n, uintptr_t* ybctids) {
+Status PgApiImpl::BindYbctids(PgStatement* handle, int n, uint64_t* ybctids) {
   const auto sz = yb::make_unsigned(n);
   const auto ybctids_span = std::span{ybctids, sz};
   VERIFY_RESULT_REF(GetStatementAs<PgSelect>(handle)).SetRequestedYbctids(
@@ -2698,6 +2702,25 @@ Result<cdc::InitVirtualWALForCDCResponsePB> PgApiImpl::InitVirtualWALForCDC(
 Result<cdc::GetLagMetricsResponsePB> PgApiImpl::GetLagMetrics(
     const std::string& stream_id, int64_t* lag_metric) {
   return pg_client_.GetLagMetrics(stream_id, lag_metric);
+}
+
+Status PgApiImpl::AlterPublicationAddTables(
+    PgOid database_oid, const std::string& publication_name,
+    const std::vector<PgObjectId>& tables_to_add) {
+  SCHECK(pg_txn_manager_->IsDdlMode(), IllegalState,
+         "Publication bound CDCSDK streams are being updated outside of DDL mode");
+  tserver::PgAlterPublicationAddTablesRequestPB req;
+  req.set_database_oid(database_oid);
+  req.set_publication_name(publication_name);
+  for (const auto& table_id : tables_to_add) {
+    *req.add_added_table_ids() = table_id.GetYbTableId();
+  }
+  req.set_use_regular_transaction_block(pg_txn_manager_->IsDdlModeWithRegularTransactionBlock());
+  RETURN_NOT_OK(SetupPerformOptionsForDdlIfNeeded(*pg_session_, req));
+  // Before sending: if this call times out, the abort still has to reach the master.
+  pg_txn_manager_->SetDdlHasSyscatalogChanges();
+  return pg_client_.AlterPublicationAddTables(
+      &req, CoarseMonoClock::now() + (FLAGS_ysql_ddl_rpc_timeout_sec * 1s));
 }
 
 Result<cdc::UpdatePublicationTableListResponsePB> PgApiImpl::UpdatePublicationTableList(

@@ -1,12 +1,23 @@
 --
 -- Batched nested loop joins that must be built and must run correctly
 --
--- The prelude forces the batched join the pre-hint way: every other join
--- method off, yb_prefer_bnl on; the tests at the end of the file switch to
--- the cost model and the YbBatchedNL hints.  The tables shared with
--- yb.orig.join_batching_negative come from yb.orig.join_batching_setup; a
--- test whose data carries a key type, a physical layout or a property of
--- its own creates a table of its own, and no table is dropped.
+-- The prelude turns sequential scans and materialization off and leaves the
+-- batched join the one join method enabled.  Hints do not repeat these
+-- settings: a test that needs a sequential scan or another join method names
+-- it with SeqScan or the method's hint.  The tests force the batched join with
+-- its own hint, YbBatchedNL, and a plain nested loop with NestLoop;
+-- yb_enable_batchednl stays at its default, on.  yb_prefer_bnl is off so that
+-- NestLoop means a plain nested loop: since
+-- 49725c1bbeeca09e87d4eba296a6b1800382d357, yb_prefer_bnl on keeps the batched
+-- join enabled wherever nested loops are enabled, whatever yb_enable_batchednl
+-- says, as before the batched join had controls of its own.  The #25078 test
+-- turns yb_prefer_bnl and nested loops back on, to force the batched join as a
+-- variant of the nested loop.  The tests at the end of the file switch to the
+-- cost model.
+-- The tables shared with yb.orig.join_batching_negative come from
+-- yb.orig.join_batching_setup; a test whose data carries a key type, a
+-- physical layout or a property of its own creates a table of its own, and no
+-- table is dropped.
 --
 
 -- Force BNL
@@ -14,7 +25,7 @@ SET enable_hashjoin = off;
 SET enable_mergejoin = off;
 SET enable_seqscan = off;
 SET enable_material = off;
-SET yb_prefer_bnl = on;
+SET yb_prefer_bnl = off;
 SET enable_nestloop = off;
 
 SET yb_bnl_batch_size = 3;
@@ -60,9 +71,9 @@ INSERT INTO t11 VALUES (1,2,0), (1,3,0), (5,2,0), (5,3,0), (5,4,0);
 CREATE TABLE t12 (c4 int, c2 int, y int);
 INSERT INTO t12 VALUES (3,7,0),(6,9,0),(9,7,0),(4,9,0);
 
-EXPLAIN (COSTS OFF) /*+ Leading((t12 (t11 t10))) Set(enable_seqscan true) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
+EXPLAIN (COSTS OFF) /*+ Leading((t12 (t11 t10))) SeqScan(t11) SeqScan(t12) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
 
-/*+ Leading((t12 (t11 t10))) Set(enable_seqscan true) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
+/*+ Leading((t12 (t11 t10))) SeqScan(t11) SeqScan(t12) */ SELECT t10.* FROM t12, t11, t10 WHERE x = y AND c1 = r1 AND c2 = r2 AND c3 = r3 AND c4 = r4 order by c1, c2, c3, c4;
 
 CREATE TABLE strtable(a varchar(26), b varchar(23), primary key(a, b));
 CREATE TABLE strtable2(a varchar(26), b varchar(23), primary key(a, b));
@@ -74,6 +85,13 @@ SELECT * FROM strtable, strtable2 WHERE strtable.a = strtable2.a;
 
 EXPLAIN (COSTS OFF) SELECT * FROM strtable, strtable2 WHERE strtable.a = strtable2.a AND strtable.b = strtable2.b;
 SELECT * FROM strtable, strtable2 WHERE strtable.a = strtable2.a AND strtable.b = strtable2.b;
+
+-- The same two joins with the outer keys cast through xml.  Same rows as the
+-- two joins above.
+EXPLAIN (COSTS OFF) SELECT * FROM strtable, strtable2 WHERE strtable.a::xml::text = strtable2.a ORDER BY 1, 2, 3, 4;
+SELECT * FROM strtable, strtable2 WHERE strtable.a::xml::text = strtable2.a ORDER BY 1, 2, 3, 4;
+EXPLAIN (COSTS OFF) SELECT * FROM strtable, strtable2 WHERE strtable.a::xml::text = strtable2.a AND strtable.b::xml::text = strtable2.b ORDER BY 1, 2, 3, 4;
+SELECT * FROM strtable, strtable2 WHERE strtable.a::xml::text = strtable2.a AND strtable.b::xml::text = strtable2.b ORDER BY 1, 2, 3, 4;
 
 create table dp_key (a double precision, b double precision, primary key (a, b));
 insert into dp_key values (12.34, 99.99), (12.345, 99.99);
@@ -99,8 +117,8 @@ explain (costs off) select * from char_key, vchar_key where char_key.a = vchar_k
 select * from char_key, vchar_key where char_key.a = vchar_key.a::text and char_key.b = vchar_key.b::text;
 
 -- Expected: the varchar keys of vchar_key are batched into char_key's bpchar key.
-explain (costs off) /*+ Leading((vchar_key char_key)) YbBatchedNL(char_key vchar_key) IndexScan(char_key) Set(yb_prefer_bnl off) */select * from char_key, vchar_key where char_key.a = vchar_key.a and char_key.b = vchar_key.b;
-/*+ Leading((vchar_key char_key)) YbBatchedNL(char_key vchar_key) IndexScan(char_key) Set(yb_prefer_bnl off) */select * from char_key, vchar_key where char_key.a = vchar_key.a and char_key.b = vchar_key.b;
+explain (costs off) /*+ Leading((vchar_key char_key)) YbBatchedNL(char_key vchar_key) IndexScan(char_key) */select * from char_key, vchar_key where char_key.a = vchar_key.a and char_key.b = vchar_key.b;
+/*+ Leading((vchar_key char_key)) YbBatchedNL(char_key vchar_key) IndexScan(char_key) */select * from char_key, vchar_key where char_key.a = vchar_key.a and char_key.b = vchar_key.b;
 
 explain (costs off) /*+ Leading((char_key vchar_key)) IndexScan(vchar_key) */select * from char_key, vchar_key where char_key.a::text = vchar_key.a and char_key.b::text = vchar_key.b;
 /*+ Leading((char_key vchar_key)) IndexScan(vchar_key) */select * from char_key, vchar_key where char_key.a::text = vchar_key.a and char_key.b::text = vchar_key.b;
@@ -230,12 +248,7 @@ SELECT * FROM p1 JOIN p2 ON p1.a = p2.b + 123 and p1.b >= 22;
 -- baseline from rescanning 300x300 outer pairs.
 -------------------------------------------------------------------------
 /*+
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
   Leading((t1b (t1a (t2b t2a))))
   SeqScan(t1a)
@@ -251,12 +264,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
  WHERE t2a.a = t1a.a AND t2b.a = t2a.b AND t2a.b = t1b.b + t1a.b
    AND t1a.a < 60 AND t1b.a < 60;
 /*+
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
   Leading((t1b (t1a (t2b t2a))))
   SeqScan(t1a)
@@ -273,36 +281,30 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
 
 -- Baseline: same join order with batching disabled.
 /*+
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
-  Set(yb_bnl_batch_size 1)
   Leading((t1b (t1a (t2b t2a))))
   SeqScan(t1a)
   SeqScan(t1b)
   IndexScan(t2a p5_pkey)
   IndexScan(t2b p5_pkey)
+  NestLoop(t1a t1b t2a t2b)
+  NestLoop(t1a t2a t2b)
+  NestLoop(t2a t2b)
 */
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
  WHERE t2a.a = t1a.a AND t2b.a = t2a.b AND t2a.b = t1b.b + t1a.b
    AND t1a.a < 60 AND t1b.a < 60;
 /*+
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
-  Set(yb_bnl_batch_size 1)
   Leading((t1b (t1a (t2b t2a))))
   SeqScan(t1a)
   SeqScan(t1b)
   IndexScan(t2a p5_pkey)
   IndexScan(t2b p5_pkey)
+  NestLoop(t1a t1b t2a t2b)
+  NestLoop(t1a t2a t2b)
+  NestLoop(t2a t2b)
 */
 SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
  WHERE t2a.a = t1a.a AND t2b.a = t2a.b AND t2a.b = t1b.b + t1a.b
@@ -326,12 +328,7 @@ INSERT INTO p5_part SELECT * FROM p5;
 ANALYZE p5_part;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
   Leading((t1b (t1a t2b)))
   SeqScan(t1a)
@@ -346,12 +343,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2b
    AND t1a.a < 60 AND t1b.a < 60;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
   Leading((t1b (t1a t2b)))
   SeqScan(t1a)
@@ -365,12 +357,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2b
    AND t1a.a < 60 AND t1b.a < 60;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
   Leading((t1b (t1a t2b)))
   SeqScan(t1a)
@@ -385,12 +372,7 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5_part t2b
    AND t1a.a < 60 AND t1b.a < 60;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
   Leading((t1b (t1a t2b)))
   SeqScan(t1a)
@@ -406,17 +388,13 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5_part t2b
 -- Baseline: same join order with batching disabled.
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(enable_memoize off)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
-  Set(yb_bnl_batch_size 1)
   Leading((t1b (t1a t2b)))
   SeqScan(t1a)
   SeqScan(t1b)
   IndexScan(t2b p5_pkey)
+  NestLoop(t1a t1b t2b)
+  NestLoop(t1a t2b)
 */
 SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2b
  WHERE t2b.a = t1b.b + t1a.b AND t2b.a = t1a.a AND t2b.b = t1b.b
@@ -428,8 +406,9 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2b
 -- joins, and the count matches that query's unbatched baseline.
 /*+
   Set(geqo_threshold 2)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
+  SeqScan(t1a)
+  SeqScan(t1b)
 */
 EXPLAIN (COSTS OFF)
 SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
@@ -437,8 +416,9 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
    AND t1a.a < 60 AND t1b.a < 60;
 /*+
   Set(geqo_threshold 2)
-  Set(enable_seqscan on)
   Set(yb_bnl_batch_size 3)
+  SeqScan(t1a)
+  SeqScan(t1b)
 */
 SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
  WHERE t2a.a = t1a.a AND t2b.a = t2a.b AND t2a.b = t1b.b + t1a.b
@@ -447,9 +427,9 @@ SELECT COUNT(*) FROM p1 t1a, p1 t1b, p5 t2a, p5 t2b
 -- Under a nested loop with s2 outer, the batched join of s1 and s3 takes a
 -- batch of s1.a and the plain parameter s2.b in the same index condition:
 -- s2's rows are not batched into a join whose outer, s1, cannot pass a batch
--- on (#15156).
-/*+Set(enable_nestloop true) Set(enable_seqscan true) Set(yb_bnl_batch_size 3) Leading((s2 (s1 s3))) YbBatchedNL(s1 s3)*/ explain (costs off) select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
-/*+Set(enable_nestloop true) Set(enable_seqscan true) Set(yb_bnl_batch_size 3) Leading((s2 (s1 s3))) YbBatchedNL(s1 s3)*/ select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
+-- on, though YbBatchedNL asks for a batched top join (#15156).
+/*+Set(yb_bnl_batch_size 3) Leading((s2 (s1 s3))) SeqScan(s1) SeqScan(s2) YbBatchedNL(s1 s2 s3) YbBatchedNL(s1 s3)*/ explain (costs off) select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
+/*+Set(yb_bnl_batch_size 3) Leading((s2 (s1 s3))) SeqScan(s1) SeqScan(s2) YbBatchedNL(s1 s2 s3) YbBatchedNL(s1 s3)*/ select s3.* from p1 s1, p2 s2, p5 s3 where s3.a = s1.a and s3.b = s2.b and s1.c = s2.c order by s3.a, s3.b;
 
 -- The batched key is a placeholder value, the NULL constant the subquery
 -- supplies: the batched index condition is built from it as from a column,
@@ -466,6 +446,7 @@ RIGHT OUTER JOIN (
      LIMIT 1)) AS r2
 ON (r1.a = r2.nullcol);
 
+/*+Leading(r2 r1)*/
 SELECT *
 FROM rk1 r1
 RIGHT OUTER JOIN (
@@ -484,6 +465,30 @@ on s1.a = s2.a left outer join rk1 s3 on s2.a = s3.a where s1.a > 35;
 
 /*+set(yb_bnl_batch_size 3) Leading(( ( s1 s2 ) s3 )) MergeJoin(s1 s2)*/ select * from rk1 s1 left outer join rk1 s2
 on s1.a = s2.a left outer join rk1 s3 on s2.a = s3.a where s1.a > 35;
+
+-- Quals referencing a left join's null-producing side change across the join
+-- boundary: PG19 marks their Vars (varnullingrels) above it. The batched copy
+-- in the inner scan is unmarked; both must count as one re-applied qual.
+SET yb_bnl_batch_size = 3;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+SET join_collapse_limit = 1;
+
+explain (costs off) select s1.a, s2.a, s3.a from rk1 s1 left outer join rk1 s2
+on s2.a = s1.a + 1 left outer join rk1 s3 on s3.a = s2.a order by 1, 2, 3;
+
+select s1.a, s2.a, s3.a from rk1 s1 left outer join rk1 s2
+on s2.a = s1.a + 1 left outer join rk1 s3 on s3.a = s2.a order by 1, 2, 3;
+
+SET yb_bnl_enable_hashing = off;
+
+select s1.a, s2.a, s3.a from rk1 s1 left outer join rk1 s2
+on s2.a = s1.a + 1 left outer join rk1 s3 on s3.a = s2.a order by 1, 2, 3;
+
+RESET yb_bnl_enable_hashing;
+RESET join_collapse_limit;
+RESET yb_bnl_batch_size;
 
 SET yb_bnl_batch_size = 3;
 
@@ -577,22 +582,14 @@ insert into q3 values
 analyze q3;
 
 /*+
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan off)
-  Set(enable_material off)
 */
 explain (costs off)
 select * from q1 p1 left join (select p2.c1 as a1, p3.a as a2 from q2 p2 join q3 p3 on true) j1
   on j1.a1 = p1.c1 and j1.a1 + j1.a2 = p1.c1 + p1.c2
 order by p1.c1, p1.c2;
 /*+
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan off)
-  Set(enable_material off)
 */
 select * from q1 p1 left join (select p2.c1 as a1, p3.a as a2 from q2 p2 join q3 p3 on true) j1
   on j1.a1 = p1.c1 and j1.a1 + j1.a2 = p1.c1 + p1.c2
@@ -606,12 +603,7 @@ order by p1.c1, p1.c2;
 -- plan stability.
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_nestloop off)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan off)
-  Set(enable_material off)
 */
 explain (costs off)
 select * from
@@ -622,12 +614,7 @@ select * from
 order by p1.c1, p1.c2;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_nestloop off)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan off)
-  Set(enable_material off)
 */
 select * from
     q1 p1 left join
@@ -648,12 +635,7 @@ order by p1.c1, p1.c2;
 -- made by the actual UPDATE are rolled back.
 BEGIN;
 /*+
-  Set(enable_nestloop off)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan off)
-  Set(enable_material off)
   Set(yb_enable_cbo on)
   Leading((q2 q1))
 */
@@ -663,12 +645,7 @@ update q1
   from q2
  where q1.c1 = q2.c1 and q1.c2 < q2.c2;
 /*+
-  Set(enable_nestloop off)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan off)
-  Set(enable_material off)
   Set(yb_enable_cbo on)
   Leading((q2 q1))
 */
@@ -679,24 +656,18 @@ update q1
 ROLLBACK;
 
 /*+
-  Set(enable_nestloop off)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan on)
-  Set(enable_material off)
   Leading((q3 (q2 q1)))
+  SeqScan(q2)
+  SeqScan(q3)
 */
 explain (costs off)
 select * from q1, q2, q3 where q1.c1 = q2.c1 and q3.a = q1.c2;
 /*+
-  Set(enable_nestloop off)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_seqscan on)
-  Set(enable_material off)
   Leading((q3 (q2 q1)))
+  SeqScan(q2)
+  SeqScan(q3)
 */
 select * from q1, q2, q3 where q1.c1 = q2.c1 and q3.a = q1.c2
 order by q1.c1, q2.c1, q3.a;
@@ -725,8 +696,8 @@ WHERE n.namespace_id = r.namespace_id AND n.name_id = r.ref_names[pos.i];
 -- The LIMIT equals the rows the two outer rows produce, so the first batch
 -- is sized to exactly the outer's rows and the outer is exhausted while the
 -- batch is built; every row must still be returned (#20707).
-/*+Set(enable_seqscan off) Set(yb_bnl_batch_size 1024) Leading((ss1 ss2))*/ explain (costs off) select * from rk1 ss1, rk2 ss2 where ss1.a = ss2.a and ss1.a <= 2 order by ss1.a limit 10;
-/*+Set(enable_seqscan off) Set(yb_bnl_batch_size 1024) Leading((ss1 ss2))*/ select * from rk1 ss1, rk2 ss2 where ss1.a = ss2.a and ss1.a <= 2 order by ss1.a limit 10;
+/*+Set(yb_bnl_batch_size 1024) Leading((ss1 ss2))*/ explain (costs off) select * from rk1 ss1, rk2 ss2 where ss1.a = ss2.a and ss1.a <= 2 order by ss1.a limit 10;
+/*+Set(yb_bnl_batch_size 1024) Leading((ss1 ss2))*/ select * from rk1 ss1, rk2 ss2 where ss1.a = ss2.a and ss1.a <= 2 order by ss1.a limit 10;
 
 -- The inner index orders its columns (b, a) against join clauses on (a, b):
 -- the batched index condition is built in index column order (#17115).
@@ -740,17 +711,17 @@ insert into main select i/1000, (i/100) % 10, (i/10) % 10, i % 10 from generate_
 insert into g1 values (1,3), (5,7);
 insert into g2 values (2,4), (6,8);
 
-/*+Leading((g1 (g2 main))) Set(enable_hashjoin off) Set(enable_mergejoin off) Set(yb_bnl_batch_size 3) Set(enable_material off) Set(enable_seqscan on)*/ explain (costs off) select main.* from g1,g2,main where main.h1 = g1.h and main.h2 = g2.h and main.r2 = g1.r and main.r1 = g2.r;
+/*+Leading((g1 (g2 main))) SeqScan(g1) SeqScan(g2) Set(yb_bnl_batch_size 3)*/ explain (costs off) select main.* from g1,g2,main where main.h1 = g1.h and main.h2 = g2.h and main.r2 = g1.r and main.r1 = g2.r;
 
-/*+Leading((g1 (g2 main))) Set(enable_hashjoin off) Set(enable_mergejoin off) Set(yb_bnl_batch_size 3) Set(enable_material off) Set(enable_seqscan on)*/ select main.* from g1,g2,main where main.h1 = g1.h and main.h2 = g2.h and main.r2 = g1.r and main.r1 = g2.r;
+/*+Leading((g1 (g2 main))) SeqScan(g1) SeqScan(g2) Set(yb_bnl_batch_size 3)*/ select main.* from g1,g2,main where main.h1 = g1.h and main.h2 = g2.h and main.r2 = g1.r and main.r1 = g2.r;
 
 create table oidtable(a oid, primary key(a asc));
 create table int4table(a int4, primary key(a asc));
 insert into oidtable select i from generate_series(1,20) i where i % 2 = 0;
 insert into int4table select i from generate_series(1,20) i where i % 3 = 0;
 -- Expected: the int4 keys of int4table are batched into oidtable's oid key.
-/*+ Set(yb_bnl_batch_size 3) Set(yb_prefer_bnl off) Leading((int4table oidtable)) YbBatchedNL(int4table oidtable) SeqScan(int4table) IndexScan(oidtable oidtable_pkey) */explain (costs off) select * from oidtable, int4table where oidtable.a = int4table.a;
-/*+ Set(yb_bnl_batch_size 3) Set(yb_prefer_bnl off) Leading((int4table oidtable)) YbBatchedNL(int4table oidtable) SeqScan(int4table) IndexScan(oidtable oidtable_pkey) */ select * from oidtable, int4table where oidtable.a = int4table.a;
+/*+ Set(yb_bnl_batch_size 3) Leading((int4table oidtable)) YbBatchedNL(int4table oidtable) SeqScan(int4table) IndexScan(oidtable oidtable_pkey) */explain (costs off) select * from oidtable, int4table where oidtable.a = int4table.a;
+/*+ Set(yb_bnl_batch_size 3) Leading((int4table oidtable)) YbBatchedNL(int4table oidtable) SeqScan(int4table) IndexScan(oidtable oidtable_pkey) */ select * from oidtable, int4table where oidtable.a = int4table.a;
 
 CREATE TABLE p_inner(a int, b text, PRIMARY KEY(b asc, a asc));
 CREATE TABLE p_outer(a bigint, b text);
@@ -829,12 +800,12 @@ explain (costs off) select * from wide_vc1 t1, wide_vc2 t2 where t1.a = t2.a and
 -- index scan on ss3, where ss2's value would be missing: it stays in the
 -- filter of the join above, and the join of ss1 and ss3 is still batched
 -- (#21878).
-/*+Set(enable_hashjoin OFF) Set(enable_mergejoin OFF) Set(enable_material OFF) Leading((ss2 (ss1 ss3)))
+/*+Leading((ss2 (ss1 ss3)))
 */EXPLAIN (COSTS OFF) SELECT *
 FROM h ss1, h ss2, rk2 ss3
 WHERE ss1.a = ss3.a and ss3.v <= (SELECT a FROM rk2 ss3s where a < ss2.a + ss1.a limit 1) and ss3.b <= ss2.a;
 
-/*+Set(enable_hashjoin OFF) Set(enable_mergejoin OFF) Set(enable_material OFF) Leading((ss2 (ss1 ss3)))
+/*+Leading((ss2 (ss1 ss3)))
 */SELECT *
 FROM h ss1, h ss2, rk2 ss3
 WHERE ss1.a = ss3.a and ss3.v <= (SELECT a FROM rk2 ss3s where a < ss2.a + ss1.a limit 1) and ss3.b <= ss2.a;
@@ -843,7 +814,7 @@ WHERE ss1.a = ss3.a and ss3.v <= (SELECT a FROM rk2 ss3s where a < ss2.a + ss1.a
 -- an expression context of its own, as a hash join does, so running the
 -- subplan for a key does not disturb the per-tuple context, and every outer
 -- row finds its inner rows (#21266).
-/*+Set(enable_hashjoin OFF) Set(enable_mergejoin OFF) Set(enable_material OFF) */EXPLAIN (COSTS OFF)
+EXPLAIN (COSTS OFF)
 SELECT *
 FROM (
     SELECT ss1.a as a, other.a as othera
@@ -857,7 +828,6 @@ LEFT OUTER JOIN rk2 ss2 ON ss2.a = (
     WHERE other.a = ss1.a + cross_join.a limit 1
 );
 
-/*+Set(enable_hashjoin OFF) Set(enable_mergejoin OFF) Set(enable_material OFF) */
 SELECT *
 FROM (
     SELECT ss1.a as a, other.a as othera
@@ -880,12 +850,12 @@ IMMUTABLE PARALLEL SAFE STRICT
 AS 'SELECT 1, 1';
 EXPLAIN (COSTS OFF) SELECT 1 FROM pg_type t, (SELECT dummy() as x) AS ss WHERE t.oid = (ss.x).a;
 
-/*+Set(enable_hashjoin off) Set(enable_mergejoin off) Set(yb_bnl_batch_size 3) Set(enable_material off)*/ EXPLAIN (COSTS OFF) SELECT 1 FROM rk2 tbl, (SELECT dummy() as x) AS ss, (SELECT dummy() as x2) AS ss2 WHERE tbl.a = (ss.x).a AND tbl.b = (ss2.x2).a;
+/*+Set(yb_bnl_batch_size 3)*/ EXPLAIN (COSTS OFF) SELECT 1 FROM rk2 tbl, (SELECT dummy() as x) AS ss, (SELECT dummy() as x2) AS ss2 WHERE tbl.a = (ss.x).a AND tbl.b = (ss2.x2).a;
 
-/*+Set(enable_hashjoin off) Set(enable_mergejoin off) Set(yb_bnl_batch_size 3) Set(enable_material off) NestLoop(tbl tbl2) YbBatchedNL(ss tbl tbl2) IndexScan(tbl) SeqScan(tbl2)*/
+/*+Set(yb_bnl_batch_size 3) NestLoop(tbl tbl2) YbBatchedNL(ss tbl tbl2) IndexScan(tbl) SeqScan(tbl2)*/
 EXPLAIN (COSTS OFF) SELECT 1 FROM (SELECT dummy() as x) AS ss LEFT JOIN (SELECT tbl.a AS c1 FROM rk2 tbl, rk2 tbl2) j1 ON j1.c1 = (ss.x).a;
 
-/*+Set(enable_mergejoin off) Set(enable_hashjoin off) Set(yb_bnl_batch_size 3) Set(enable_material off) YbBatchedNL(tbl2 ss tbl) NestLoop(ss tbl) IndexScan(tbl)*/
+/*+Set(yb_bnl_batch_size 3) YbBatchedNL(tbl2 ss tbl) NestLoop(ss tbl) IndexScan(tbl)*/
 EXPLAIN (COSTS OFF) SELECT 1 FROM (SELECT dummy() as x) AS ss, rk2 tbl, rk2 tbl2 WHERE tbl2.a = (ss.x).a AND (ss.x).a < 40 AND tbl.a = ANY(ARRAY[(ss.x).a, (ss.x).a]);
 
 -- The batch holds the same key, a = 1, twice with different b, and the
@@ -901,15 +871,11 @@ insert into lk_outer1 values (1,1), (1,2);
 insert into lk_outer2 values (1,1), (1,2);
 insert into lk_inner values (1,1), (1,3);
 
-explain (costs off) /*+Set(enable_hashjoin off)
-Set(enable_material off)
-Set(enable_mergejoin off)
+explain (costs off) /*+
 Set(yb_bnl_batch_size 1024)
 NestLoop(ss1 ss2) Rows(ss1 ss2 #1024)*/select ss1.*, p.* from lk_outer1 ss1, lk_outer2 ss2, lk_inner p where ss1.a = ss2.a and ss1.b = ss2.b and p.b <= ss2.b + 1 and p.a = ss1.a order by 1,2,3,4;
 
-/*+Set(enable_hashjoin off)
-Set(enable_material off)
-Set(enable_mergejoin off)
+/*+
 Set(yb_bnl_batch_size 1024)
 NestLoop(ss1 ss2) Rows(ss1 ss2 #1024)*/select ss1.*, p.* from lk_outer1 ss1, lk_outer2 ss2, lk_inner p where ss1.a = ss2.a and ss1.b = ss2.b and p.b <= ss2.b + 1 and p.a = ss1.a order by 1,2,3,4;
 
@@ -1081,6 +1047,72 @@ SELECT t.* FROM generate_series(1, 1000) i, t_multi_tablet t WHERE h1 = 1 AND h2
 EXPLAIN (ANALYZE, DIST, COSTS OFF, TIMING OFF, SUMMARY OFF)
 SELECT t.* FROM generate_series(1, 100) i, generate_series(1, 100) j, t_multi_tablet t WHERE h1 = i AND h2 = j;
 
+
+-------------------------------------------------------------------------
+-- BNL over join shapes from upstream commit
+-- 2489d76c4906f4461a364ca8ad7e0751ead8aa0d ("Make Vars be
+-- outer-join-aware", PG16): join-alias Vars, coerced join-alias Vars, and
+-- full-join strength reduction, with the join clauses batched.  See the
+-- "Vars and PlaceHolderVars" section of src/backend/optimizer/README.
+-------------------------------------------------------------------------
+create table ja0 (f1 int, primary key (f1 asc));
+create table ja1 (f1 int, x int, primary key (f1 asc));
+create index on ja1 (x asc);
+create table ja2 (x int, y int, primary key (x asc));
+insert into ja0 select i from generate_series(1, 20) i;
+insert into ja1 select i, i % 10 from generate_series(1, 15) i;
+insert into ja2 select i, i * 100 from generate_series(0, 6) i;
+create table ag1 (f1 int, f2 int, primary key (f1 asc));
+create index on ag1 (f2 asc);
+insert into ag1 select i, i + 10 from generate_series(1, 8) i;
+create table ag2 (f1 bigint, f2 oid, primary key (f1 asc));
+create index on ag2 (f2 asc);
+insert into ag2 select i, i + 10 from generate_series(1, 5) i;
+
+SET yb_bnl_batch_size = 3;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+SET yb_prefer_bnl = on;
+SET join_collapse_limit = 1;
+
+-- USING join alias referenced across nested left joins.
+explain (costs off) select * from ja0 left join (ja1 left join ja2 using (x)) ss
+  on ja0.f1 = ss.f1 order by ja0.f1, x;
+select * from ja0 left join (ja1 left join ja2 using (x)) ss
+  on ja0.f1 = ss.f1 order by ja0.f1, x;
+
+-- Full-join strength reduction: a strict WHERE on one side turns the full
+-- join into a left join (on both sides: an inner join), which BNL batches.
+explain (costs off) select a.f1, b.y from ja1 a full join ja2 b
+  on a.x = b.x where a.f1 <= 12;
+select a.f1, b.y from ja1 a full join ja2 b
+  on a.x = b.x where a.f1 <= 12 order by a.f1, b.y;
+explain (costs off) select a.f1, b.y from ja1 a full join ja2 b
+  on a.x = b.x where a.f1 <= 12 and b.y >= 0;
+select a.f1, b.y from ja1 a full join ja2 b
+  on a.x = b.x where a.f1 <= 12 and b.y >= 0 order by a.f1, b.y;
+
+-- Coerced join-alias Vars as the grouping key above a left join whose ON
+-- references only the row-preserving side; the alias coercion also runs
+-- through the batched lookup (int to bigint, and RelabelType for oid).
+explain (costs off) select f1, count(ag2.f2) from
+  ag1 x(x0,x1) left join (ag1 left join ag2 using (f1)) on (x0 = 1)
+  group by f1 order by f1;
+select f1, count(ag2.f2) from
+  ag1 x(x0,x1) left join (ag1 left join ag2 using (f1)) on (x0 = 1)
+  group by f1 order by f1;
+explain (costs off) select f2, count(ag2.f1) from
+  ag1 x(x0,x1) left join (ag1 left join ag2 using (f2)) on (x0 = 1)
+  group by f2 order by f2;
+select f2, count(ag2.f1) from
+  ag1 x(x0,x1) left join (ag1 left join ag2 using (f2)) on (x0 = 1)
+  group by f2 order by f2;
+
+RESET join_collapse_limit;
+SET yb_prefer_bnl = off;
+RESET yb_bnl_batch_size;
+
 -- First batch sizing under a pushed-down LIMIT.  EXPLAIN DEBUG shows the
 -- outer rows the planner sized the first batch to (First Batch Size) and the
 -- size the executor used (Actual First Batch Size); they differ only when the
@@ -1177,14 +1209,12 @@ ANALYZE w1, w2, w3, w4;
 -- join.
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w1 w3)))
+  SeqScan(w1)
+  SeqScan(w2)
   IndexScan(w3)
+  NestLoop(w1 w2 w3)
   YbBatchedNL(w1 w3)
 */
 EXPLAIN (COSTS OFF)
@@ -1193,14 +1223,12 @@ SELECT w1.a, w2.j FROM w1, w2, w3
  ORDER BY 1, 2;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w1 w3)))
+  SeqScan(w1)
+  SeqScan(w2)
   IndexScan(w3)
+  NestLoop(w1 w2 w3)
   YbBatchedNL(w1 w3)
 */
 SELECT w1.a, w2.j FROM w1, w2, w3
@@ -1210,14 +1238,12 @@ SELECT w1.a, w2.j FROM w1, w2, w3
 -- Baseline: same join order with batching disabled.
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
-  Set(yb_bnl_batch_size 1)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w1 w3)))
+  SeqScan(w1)
+  SeqScan(w2)
   IndexScan(w3)
+  NestLoop(w1 w2 w3)
+  NestLoop(w1 w3)
 */
 EXPLAIN (COSTS OFF)
 SELECT w1.a, w2.j FROM w1, w2, w3
@@ -1225,14 +1251,12 @@ SELECT w1.a, w2.j FROM w1, w2, w3
  ORDER BY 1, 2;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
-  Set(yb_bnl_batch_size 1)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w1 w3)))
+  SeqScan(w1)
+  SeqScan(w2)
   IndexScan(w3)
+  NestLoop(w1 w2 w3)
+  NestLoop(w1 w3)
 */
 SELECT w1.a, w2.j FROM w1, w2, w3
  WHERE w3.k = w1.a AND w3.j <= w2.j AND w3.v < w1.b + w2.c
@@ -1242,13 +1266,11 @@ SELECT w1.a, w2.j FROM w1, w2, w3
 -- which has no equality condition to hash on.
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin on)
-  Set(enable_mergejoin off)
-  Set(enable_nestloop off)
-  Set(enable_material off)
-  Set(enable_seqscan on)
-  Set(yb_bnl_batch_size 1)
   Leading((w2 (w1 w3)))
+  SeqScan(w1)
+  SeqScan(w2)
+  NestLoop(w1 w2 w3)
+  HashJoin(w1 w3)
 */
 EXPLAIN (COSTS OFF)
 SELECT w1.a, w2.j FROM w1, w2, w3
@@ -1256,13 +1278,11 @@ SELECT w1.a, w2.j FROM w1, w2, w3
  ORDER BY 1, 2;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin on)
-  Set(enable_mergejoin off)
-  Set(enable_nestloop off)
-  Set(enable_material off)
-  Set(enable_seqscan on)
-  Set(yb_bnl_batch_size 1)
   Leading((w2 (w1 w3)))
+  SeqScan(w1)
+  SeqScan(w2)
+  NestLoop(w1 w2 w3)
+  HashJoin(w1 w3)
 */
 SELECT w1.a, w2.j FROM w1, w2, w3
  WHERE w3.k = w1.a AND w3.j <= w2.j AND w3.v < w1.b + w2.c
@@ -1272,14 +1292,13 @@ SELECT w1.a, w2.j FROM w1, w2, w3
 -- withheld clause passes through the intermediate batched join on w4.
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w4 (w1 w3))))
+  SeqScan(w2)
+  SeqScan(w4)
   IndexScan(w3)
+  NestLoop(w1 w2 w3 w4)
+  YbBatchedNL(w1 w3 w4)
   YbBatchedNL(w1 w3)
 */
 EXPLAIN (COSTS OFF)
@@ -1287,14 +1306,13 @@ SELECT COUNT(*) FROM w1, w2, w3, w4
  WHERE w3.k = w1.a AND w3.j <= w2.j AND w4.j = w1.a AND w3.v < w1.b + w2.c;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w4 (w1 w3))))
+  SeqScan(w2)
+  SeqScan(w4)
   IndexScan(w3)
+  NestLoop(w1 w2 w3 w4)
+  YbBatchedNL(w1 w3 w4)
   YbBatchedNL(w1 w3)
 */
 SELECT COUNT(*) FROM w1, w2, w3, w4
@@ -1303,14 +1321,14 @@ SELECT COUNT(*) FROM w1, w2, w3, w4
 -- The scalar parameter comes from the intermediate relation (w4) itself.
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w4 (w1 w3))))
+  SeqScan(w1)
+  SeqScan(w2)
+  SeqScan(w4)
   IndexScan(w3)
+  NestLoop(w1 w2 w3 w4)
+  NestLoop(w1 w3 w4)
   YbBatchedNL(w1 w3)
 */
 EXPLAIN (COSTS OFF)
@@ -1318,27 +1336,25 @@ SELECT COUNT(*) FROM w1, w2, w3, w4
  WHERE w3.k = w1.a AND w3.j <= w4.j AND w4.j = w2.j AND w3.v < w1.b + w4.c;
 /*+
   Set(yb_enable_cbo on)
-  Set(enable_hashjoin off)
-  Set(enable_mergejoin off)
-  Set(enable_material off)
   Set(yb_bnl_batch_size 3)
-  Set(enable_nestloop on)
-  Set(enable_seqscan on)
   Leading((w2 (w4 (w1 w3))))
+  SeqScan(w1)
+  SeqScan(w2)
+  SeqScan(w4)
   IndexScan(w3)
+  NestLoop(w1 w2 w3 w4)
+  NestLoop(w1 w3 w4)
   YbBatchedNL(w1 w3)
 */
 SELECT COUNT(*) FROM w1, w2, w3, w4
  WHERE w3.k = w1.a AND w3.j <= w4.j AND w4.j = w2.j AND w3.v < w1.b + w4.c;
 
--- Nested loops over a partitioned inner relation, forced with the BNL hint and
--- GUC (yb_prefer_bnl off, yb_enable_batchednl on, nested loops off from the
--- top of the file, YbBatchedNL or NestLoop) rather than the pre-hint way.
--- Under the cost-based optimizer the partitioned table needs two
--- parameterized Appends for the same outer relation: one whose children all
--- take the batch, for the batched nested loop, and one whose children take
--- one outer row, for the classic one.  Without the first, YbBatchedNL is not
--- followed; the NestLoop statements check that the second is still built.
+-- Nested loops over a partitioned inner relation.  Under the cost-based
+-- optimizer the partitioned table needs two parameterized Appends for the
+-- same outer relation: one whose children all take the batch, for the batched
+-- nested loop, and one whose children take one outer row, for the classic
+-- one.  Without the first, YbBatchedNL is not followed; the NestLoop
+-- statements check that the second is still built.
 -- Legacy costing builds the batched one only, so the batched join is checked
 -- there too.  In p5_subparts one partition is itself partitioned: that
 -- partition builds its own Appends, which the top-level Appends take and
@@ -1346,8 +1362,6 @@ SELECT COUNT(*) FROM w1, w2, w3, w4
 -- Expected: a YB Batched Nested Loop over an Append of batched index scans in
 -- both cost modes, a Nested Loop over an Append of parameterized index scans
 -- for the NestLoop hint, and 300 rows each.
-SET yb_prefer_bnl = off;
-SET yb_enable_batchednl = on;
 CREATE TABLE p5_parts (a int, b int, c varchar, primary key(a asc, b asc))
   PARTITION BY RANGE (a);
 CREATE TABLE p5_parts_lo PARTITION OF p5_parts FOR VALUES FROM (MINVALUE) TO (30);
@@ -1384,14 +1398,12 @@ EXPLAIN (COSTS OFF)
 SELECT * FROM p1 t1a, p5_subparts t2b WHERE t2b.a = t1a.a AND t1a.a < 60;
 /*+ Set(yb_enable_cbo on) Leading((t1a t2b)) SeqScan(t1a) IndexScan(t2b) NestLoop(t1a t2b) */
 SELECT COUNT(*) FROM p1 t1a, p5_subparts t2b WHERE t2b.a = t1a.a AND t1a.a < 60;
-RESET yb_enable_batchednl;
-SET yb_prefer_bnl = on;
 
 -- Batched nested loop over a partitioned inner relation under the cost
--- model, forced the pre-hint way (#25078): each scanned partition takes the
--- batch, the partitions outside p.i <= 201 are pruned, and no Memoize sits
--- under the batched join (#25251).  It keeps yb_prefer_bnl on with nested
--- loops enabled.
+-- model, forced as a variant of the nested loop (#25078): each scanned
+-- partition takes the batch, the partitions outside p.i <= 201 are pruned,
+-- and no Memoize sits under the batched join (#25251).  Its hint turns
+-- yb_prefer_bnl and nested loops on.
 CREATE TABLE t_part (i int, a int, b int) PARTITION BY RANGE (i);
 CREATE TABLE t_part1 PARTITION OF t_part FOR VALUES FROM (1) TO (200);
 CREATE TABLE t_part2 PARTITION OF t_part FOR VALUES FROM (200) TO (400);
@@ -1416,16 +1428,14 @@ ANALYZE t_nopart;
   SeqScan(np)
   IndexScan(p)
   Set(enable_nestloop on)
+  Set(yb_prefer_bnl on)
   Set(yb_bnl_batch_size 1024)
   Set(yb_enable_cbo on)
 */
 EXPLAIN (COSTS OFF)SELECT * FROM t_nopart np JOIN t_part p ON np.a = p.b and np.b < 1000 and p.i <= 201;
 
--- The tests from here to the end of the file run under the cost model and
--- force the batched join with YbBatchedNL hints, which are ignored while
--- yb_prefer_bnl is on.
+-- The tests from here to the end of the file run under the cost model.
 SET yb_enable_cbo = on;
-SET yb_prefer_bnl = off;
 
 -- #35565: a Unique outer child of BNL must not return a key twice. Unique
 -- remembers its last returned tuple in its result slot, and BNL must not

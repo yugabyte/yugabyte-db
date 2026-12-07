@@ -178,6 +178,19 @@ Create a new database user, and assign the necessary user permissions.
 
 If you want yb-voyager to connect to the source database over SSL, refer to [SSL Connectivity](../../reference/yb-voyager-cli/#ssl-connectivity).
 
+### Plan for replication slot retention
+
+yb-voyager creates a logical replication slot on the source database, and PostgreSQL keeps all WAL that the slot hasn't read yet. If `export data from source` stops, for example during a network outage or a restart of the yb-voyager machine, WAL builds up on the source until export resumes.
+
+The [max_slot_wal_keep_size](https://www.postgresql.org/docs/current/runtime-config-replication.html#GUC-MAX-SLOT-WAL-KEEP-SIZE) parameter (PostgreSQL 13 and later) controls how much WAL a slot can hold:
+
+- `-1` (default): No limit. The slot is never invalidated, but disk usage on the source grows for as long as export is stopped. Make sure the source has enough free disk space for the longest interruption you expect.
+- A positive value: If the WAL held by the slot exceeds this size, PostgreSQL invalidates the slot at the next checkpoint, and the migration can't continue. Set it to at least your peak WAL generation rate multiplied by the longest interruption you expect.
+
+{{< note >}}
+`wal_keep_size` doesn't protect logical replication slots. Only `max_slot_wal_keep_size` determines when a slot is invalidated.
+{{< /note >}}
+
 ## Prepare the target database
 
 If you plan to use the [YugabyteDB gRPC Connector](../../../additional-features/change-data-capture/using-yugabytedb-grpc-replication/debezium-connector-yugabytedb/), ensure that the TServer (9100) and Master (7100) ports are open on the target YugabyteDB cluster. These ports are required during the `export data from target` phase (after the `cutover to target` step) to initiate Change Data Capture (CDC) from the target and stream ongoing changes.
@@ -185,27 +198,6 @@ If you plan to use the [YugabyteDB gRPC Connector](../../../additional-features/
 However, if you are using the [YugabyteDB Connector](../../../additional-features/change-data-capture/using-logical-replication/yugabytedb-connector/), no additional port configuration or setup is required.
 
 Prepare your target YugabyteDB database cluster by creating a database, and a user for your cluster.
-
-{{<note title="Important">}}
-
-Add the following flags to the cluster before starting migration, and revert them after the migration is complete.
-
-For the target YugabyteDB versions `2.18.5.1` and `2.18.6.0` (or later minor versions), set the following flag:
-
-```sh
-ysql_pg_conf_csv = yb_max_query_layer_retries=0
-```
-
-For all the other target YugabyteDB versions, set the following flags:
-
-```sh
-ysql_max_read_restart_attempts = 0
-ysql_max_write_restart_attempts = 0
-```
-
-Turn off the [read-committed](../../../architecture/transactions/read-committed/) isolation level on the target YugabyteDB cluster during the migration.
-
-{{</note>}}
 
 ### Create the target database
 
@@ -244,6 +236,38 @@ Create a user with [`SUPERUSER`](../../../api/ysql/the-sql-language/statements/d
 If you want yb-voyager to connect to the target YugabyteDB database over SSL, refer to [SSL Connectivity](../../reference/yb-voyager-cli/#ssl-connectivity).
 
 Alternatively, if you want to proceed with migration without a superuser, refer to [Import data without a superuser](../../reference/non-superuser/).
+
+### Set CDC retention for export data from target
+
+After cutover, yb-voyager reads changes from YugabyteDB through a replication slot (`export data from target`). YugabyteDB retains the changes that the slot hasn't read only for a limited time. If `export data from target` is stopped for longer than that, the slot expires and you can no longer fall forward to the source-replica database.
+
+Before you start the migration, set the following flags on every node:
+
+| Flag | Default | Recommended value |
+| :--- | :------ | :---------------- |
+| [cdc_intent_retention_ms](../../../reference/configuration/yb-tserver/#cdc-intent-retention-ms) (YB-TServer) | 28800000 (8 hours) | Longer than the longest interruption of `export data from target` you expect, plus a margin. This flag determines when the slot expires. |
+| [cdc_wal_retention_time_secs](../../../reference/configuration/yb-tserver/#cdc-wal-retention-time-secs) (YB-TServer) | 28800 (8 hours) | At least the same duration as `cdc_intent_retention_ms`. |
+| [timestamp_syscatalog_history_retention_interval_sec](../../../reference/configuration/yb-tserver/#timestamp-syscatalog-history-retention-interval-sec) (YB-Master) | 14400 (4 hours) | Only for YugabyteDB versions earlier than v2026.1: the same duration as `cdc_intent_retention_ms`. Not needed for v2026.1 and later. |
+
+To set the flags, do the following:
+
+- YugabyteDB Anywhere: Edit the universe configuration flags, and add `cdc_intent_retention_ms` and `cdc_wal_retention_time_secs` as T-Server flags. For versions earlier than v2026.1, also add `timestamp_syscatalog_history_retention_interval_sec` as a Master flag. Refer to [Edit configuration flags](../../../yugabyte-platform/scale-deployments/edit-config-flags/).
+- yugabyted (local or test clusters): For example, to allow interruptions of up to 24 hours, start the cluster as follows:
+
+    ```sh
+    ./bin/yugabyted start \
+      --tserver_flags="cdc_intent_retention_ms=86400000,cdc_wal_retention_time_secs=86400"
+    ```
+
+    For versions earlier than v2026.1, also add `--master_flags="timestamp_syscatalog_history_retention_interval_sec=86400"`.
+
+{{< note >}}
+
+- The retention period counts from the slot's last checkpoint, not from when export stopped. The checkpoint can be a few minutes earlier, so leave a margin.
+- If `cdc_wal_retention_time_secs` is shorter than `cdc_intent_retention_ms`, YB-TServer doesn't start.
+- Longer retention keeps more data on the YB-TServers while export is stopped, so plan disk space accordingly. Refer to [Retention of resources](../../../additional-features/change-data-capture/using-logical-replication/advanced-configuration/#retention-of-resources).
+
+{{< /note >}}
 
 ## Create an export directory
 
