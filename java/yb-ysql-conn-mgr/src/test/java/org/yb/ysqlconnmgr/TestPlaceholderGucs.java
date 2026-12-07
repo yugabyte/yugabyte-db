@@ -61,6 +61,7 @@ public class TestPlaceholderGucs extends BaseYsqlConnMgr {
 
   @Before
   public void createFunction() throws Exception {
+    // LANGUAGE sql, so that no test but the plpgsql one loads plpgsql on the backend.
     try (Connection conn = getConnectionBuilder()
              .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
          Statement stmt = conn.createStatement()) {
@@ -177,6 +178,29 @@ public class TestPlaceholderGucs extends BaseYsqlConnMgr {
       assertUnrecognized(b, "app.startup");
 
       assertEquals("startup_val", currentSetting(a, "app.startup"));
+    }
+  }
+
+  @Test
+  public void testStartupOptionNotLeakedAfterExtensionLoad() throws Exception {
+    // A sets an extension's GUC as a startup option before the extension is loaded, so it starts
+    // as a placeholder and becomes a real GUC, keeping A's value, when A loads the extension.
+    try (Connection connA = cmConn("-c plpgsql.check_asserts=off");
+         Statement a = connA.createStatement();
+         Connection connB = cmConn();
+         Statement b = connB.createStatement()) {
+      // pg_settings hides placeholders, so this checks that plpgsql isn't loaded yet.
+      assertEquals(0, intResult(a,
+          "SELECT count(*) FROM pg_settings WHERE name = 'plpgsql.check_asserts'"));
+      a.execute("DO $$ BEGIN ASSERT false; END $$");
+      assertEquals("off", currentSetting(a, "plpgsql.check_asserts"));
+      int pid = backendPid(a);
+
+      // B must get the built-in default, not A's startup value.
+      assertEquals(pid, backendPid(b));
+      assertEquals("on", currentSetting(b, "plpgsql.check_asserts"));
+
+      assertEquals("off", currentSetting(a, "plpgsql.check_asserts"));
     }
   }
 
