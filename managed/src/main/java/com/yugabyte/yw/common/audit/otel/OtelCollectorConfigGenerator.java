@@ -911,8 +911,9 @@ public class OtelCollectorConfigGenerator {
   /**
    * Builds the complete OpenTelemetry collector config for a K8s universe and returns it as a YAML
    * string (for the chart's spec.config passthrough) plus the secret env entries the chart wires
-   * into the sidecar. It renders no node_exporter scrape job; a helm render that knows whether the
-   * release's pods run the node_exporter sidecar uses the overload below.
+   * into the sidecar. It assumes the pods run no node_exporter sidecar, so it renders a
+   * node_exporter scrape job only when NODE_EXPORT is the only target, and that job's target is
+   * down; a helm render that knows the release's sidecar uses the overload below.
    */
   public K8sOtelConfig getOtelColConfigK8s(
       Provider provider,
