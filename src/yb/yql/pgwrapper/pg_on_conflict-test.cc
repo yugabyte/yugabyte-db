@@ -556,5 +556,31 @@ TEST_F(PgOnConflictTest, InconsistentFastPathUpdate) {
   thread_holder.WaitAndStop(kTimeout);
 }
 
+// A function in DO UPDATE SET that catches an exception rolls back a subtransaction while the
+// INSERT is still running (#34969).
+TEST_F(PgOnConflictTest, SubtxnRollbackInDoUpdate) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 0), (2, 0)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE plpgsql AS $$ BEGIN "
+      "  BEGIN RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN RETURN x; END; "
+      "END $$"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30) "
+      "ON CONFLICT (k) DO UPDATE SET v = f(EXCLUDED.v)"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchAllAsString("SELECT * FROM t ORDER BY k")),
+            "1, 10; 2, 20; 3, 30");
+
+  // A statement that fails inside the subtransaction still loses its batch state: COMMIT checks.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("SAVEPOINT s"));
+  ASSERT_NOK(conn.Execute(
+      "INSERT INTO t VALUES (1, 1), (2, 2) "
+      "ON CONFLICT (k) DO UPDATE SET v = 1 / (EXCLUDED.v - 1)"));
+  ASSERT_OK(conn.Execute("ROLLBACK TO s"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+}
+
 } // namespace pgwrapper
 } // namespace yb

@@ -830,10 +830,10 @@ Result<SetupPerformOptionsAccessorTag> PgSession::FlushBufferedEntities(
   return SetupPerformOptionsAccessorTag{};
 }
 
-SetupPerformOptionsAccessorTag PgSession::ClearState() {
+SetupPerformOptionsAccessorTag PgSession::ClearState(SubTransactionId rolled_back_sub_txn_id) {
   buffer_.Clear();
   explicit_row_lock_buffer_.Clear();
-  ClearAllInsertOnConflictBuffers();
+  ClearAllInsertOnConflictBuffers(rolled_back_sub_txn_id);
   return {};
 }
 
@@ -1115,44 +1115,49 @@ InsertOnConflictBuffer& PgSession::GetInsertOnConflictBuffer(void* plan) {
   auto iter = std::find_if(
       insert_on_conflict_buffers_.begin(), insert_on_conflict_buffers_.end(),
       [&plan](const InsertOnConflictPlanBuffer& buffer) {
-        return buffer.first == plan;
+        return buffer.plan == plan;
       });
 
   if (iter == insert_on_conflict_buffers_.end()) {
-    insert_on_conflict_buffers_.emplace_back(std::make_pair(plan, InsertOnConflictBuffer()));
-    return insert_on_conflict_buffers_.back().second;
+    insert_on_conflict_buffers_.push_back(
+        {plan, pg_txn_manager_->GetActiveSubTransactionId(), InsertOnConflictBuffer()});
+    return insert_on_conflict_buffers_.back().buffer;
   }
 
-  return iter->second;
+  return iter->buffer;
 }
 
 InsertOnConflictBuffer& PgSession::GetInsertOnConflictBuffer() {
   CHECK_EQ(insert_on_conflict_buffers_.empty(), false);
-  return insert_on_conflict_buffers_.front().second;
+  return insert_on_conflict_buffers_.front().buffer;
 }
 
-void PgSession::ClearAllInsertOnConflictBuffers() {
-  for (auto& buffer : insert_on_conflict_buffers_) {
-    // Since we will end up clearing all intents, might as well simply pass true for all the calls.
-    buffer.second.Clear(true /* clear_intents */);
+void PgSession::ClearAllInsertOnConflictBuffers(SubTransactionId min_sub_txn_id) {
+  for (auto iter = insert_on_conflict_buffers_.begin();
+       iter != insert_on_conflict_buffers_.end();) {
+    if (iter->sub_txn_id < min_sub_txn_id) {
+      ++iter;
+      continue;
+    }
+    // Only clear the global intents cache if this is the final buffer.
+    iter->buffer.Clear(insert_on_conflict_buffers_.size() == 1 /* clear_intents */);
+    iter = insert_on_conflict_buffers_.erase(iter);
   }
-
-  insert_on_conflict_buffers_.clear();
 }
 
 void PgSession::ClearInsertOnConflictBuffer(void* plan) {
   auto iter = std::find_if(
       insert_on_conflict_buffers_.begin(), insert_on_conflict_buffers_.end(),
       [&plan](const InsertOnConflictPlanBuffer& buffer) {
-        return buffer.first == plan;
+        return buffer.plan == plan;
       });
 
   DCHECK(iter != insert_on_conflict_buffers_.end());
   // This should only be called in case the keys_ map was manually cleared beforehand.  Otherwise,
   // we could run into memory leaks of the slots in that map.
-  DCHECK_EQ(iter->second.GetNumIndexKeys(), 0);
+  DCHECK_EQ(iter->buffer.GetNumIndexKeys(), 0);
   // Only clear the global intents cache if this is the final buffer.
-  iter->second.Clear(insert_on_conflict_buffers_.size() == 1 /* clear_intents */);
+  iter->buffer.Clear(insert_on_conflict_buffers_.size() == 1 /* clear_intents */);
   insert_on_conflict_buffers_.erase(iter);
 }
 

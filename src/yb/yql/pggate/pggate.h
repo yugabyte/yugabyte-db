@@ -572,7 +572,8 @@ class PgApiImpl {
   Status StartOperationsBuffering();
   Status StopOperationsBuffering();
   void ResetOperationsBuffering();
-  SetupPerformOptionsAccessorTag ClearSessionState();
+  SetupPerformOptionsAccessorTag ClearSessionState(
+      SubTransactionId rolled_back_sub_txn_id = kMinSubTransactionId);
   Status FlushBufferedOperations(const PgFlushDebugContext& dbg_ctx);
   Status AdjustOperationsBuffering(int multiple = 1);
 
