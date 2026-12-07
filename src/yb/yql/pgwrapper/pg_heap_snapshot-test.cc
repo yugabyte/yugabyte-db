@@ -137,10 +137,10 @@ TEST_F(PgHeapSnapshotTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(TCMallocReleaseA
             << " without the release, " << free_with_lookback << " with the lookbacks, "
             << free_with_defaults << " with the defaults";
   ASSERT_GT(free_without_release, 2_MB);
-  ASSERT_LT(free_with_defaults, 512_KB);
+  // Only the pages of the measuring statement stay free (0 to 16 KB seen).
+  ASSERT_LT(free_with_defaults, 32_KB);
   // The lookbacks keep only the free pages of partially used hugepages, whose amount depends on
-  // TCMalloc's placement (96 KB to 4 MB seen). Require more than the at most 16 KB that the
-  // measuring statement leaves free.
+  // TCMalloc's placement (96 KB to 4 MB seen).
   ASSERT_GT(free_with_lookback, free_with_defaults + 32_KB);
 }
 
