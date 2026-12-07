@@ -36,6 +36,7 @@ const (
 	nodeAgentProvisionScript = "/pkg/scripts/node-agent-provision.sh"
 	nodeAgentProvisionYaml   = "/pkg/scripts/node-agent-provision.yaml"
 	scriptsDir               = "/pkg/scripts"
+	ynpManifestFile          = "/pkg/scripts/ynp/manifest.yml"
 	templatesDir             = "/pkg/templates"
 	upgradeScript            = "/pkg/bin/node-agent-installer.sh"
 	versionMetadataFile      = "/pkg/version_metadata.json"
@@ -374,6 +375,11 @@ func TemplateDir() string {
 
 func ScriptsDir() string {
 	return MustGetHomeDirectory() + scriptsDir
+}
+
+// YnpManifestFile returns the path to the YNP manifest of the active release.
+func YnpManifestFile() string {
+	return MustGetHomeDirectory() + ynpManifestFile
 }
 
 func NodeAgentProvisioner() string {
