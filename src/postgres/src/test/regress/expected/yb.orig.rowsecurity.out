@@ -189,13 +189,13 @@ SELECT k FROM rls_pushdown_big WHERE v > 0 AND 1 / (v - 7) >= 0 AND k < 10
 NOTICE:  exceeded work_mem, switching to full table scan
                                              QUERY PLAN                                             
 ----------------------------------------------------------------------------------------------------
- Sort (actual rows=3 loops=1)
+ Sort (actual rows=3.00 loops=1)
    Sort Key: k
    Sort Method: quicksort
-   ->  YB Bitmap Table Scan on rls_pushdown_big (actual rows=3 loops=1)
+   ->  YB Bitmap Table Scan on rls_pushdown_big (actual rows=3.00 loops=1)
          Storage Filter: ((v > 0) AND (k < 10) AND (owner = CURRENT_USER) AND ((1 / (v - 7)) >= 0))
          Exceeded work_mem: true
-         ->  Bitmap Index Scan on rls_pushdown_big_v (actual rows=0 loops=1)
+         ->  Bitmap Index Scan on rls_pushdown_big_v (actual rows=0.00 loops=1)
                Index Cond: (v > 0)
 (8 rows)
 
