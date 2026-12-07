@@ -2636,22 +2636,24 @@ def test_the_archive_lock_excludes_and_gives_up(
 
 
 def timed_result(host: str, start: float, elapsed: float, uptime: Optional[float] = None,
-                 lock_wait: float = 0.0, download: float = 0.0,
-                 extract: float = 0.0) -> yb_dist_tests.TestResult:
+                 lock_wait: float = 0.0, download: float = 0.0, extract: float = 0.0,
+                 downloaded: bool = False, extracted: bool = False) -> yb_dist_tests.TestResult:
     result = make_result('tests-util/a-test:::A.B')
     result.elapsed_time_sec = elapsed
     result.worker_host = host
     result.start_time_sec = start
     result.worker_uptime_sec = uptime
-    result.setup_times = yb_dist_tests.WorkerSetupTimes(lock_wait, download, extract)
+    result.setup_times = yb_dist_tests.WorkerSetupTimes(
+        lock_wait_sec=lock_wait, download_sec=download, downloaded=downloaded,
+        extract_sec=extract, extracted=extracted)
     return result
 
 
 def test_worker_time_is_summed_per_phase_and_per_worker() -> None:
     results = [
         # Worker a sets the tree up in 52 sec, runs a test of 10 sec and, 5 sec later, one of 40.
-        timed_result('a', start=1052.0, elapsed=10.0, uptime=90.0,
-                     lock_wait=2.0, download=30.0, extract=20.0),
+        timed_result('a', start=1052.0, elapsed=10.0, uptime=90.0, lock_wait=2.0,
+                     download=30.0, downloaded=True, extract=20.0, extracted=True),
         timed_result('a', start=1067.0, elapsed=40.0, uptime=157.0, extract=0.1),
         # Worker b, up for a long time, finds the tree in place.
         timed_result('b', start=2000.0, elapsed=25.0, uptime=4000.0, extract=0.1),
@@ -2663,7 +2665,33 @@ def test_worker_time_is_summed_per_phase_and_per_worker() -> None:
         test_sec=75.0,
         # a: from 1000 (its first task began 52 sec before its first test) to 1107. b: 25.1 sec.
         worker_span_sec=132.1,
+        # a: all of that but the 4.9 sec between its two tests.
+        worker_busy_sec=127.2,
         median_worker_uptime_at_first_task_sec=4000.0)
+
+
+def test_tasks_at_the_same_time_on_one_worker_are_busy_time_once() -> None:
+    results = [
+        # Two tasks reach the worker together. One extracts for 30 sec and runs a test of 10.
+        timed_result('m', start=1030.0, elapsed=10.0, uptime=500.0, extract=30.0, extracted=True),
+        # The other waits those 30 sec for the lock, finds the tree in place and runs one of 20.
+        timed_result('m', start=1030.5, elapsed=20.0, uptime=500.0, lock_wait=30.0, extract=0.5),
+    ]
+    summary = rts.summarize_worker_time(results)
+    assert (summary['setups'], summary['lock_wait_sec'], summary['extract_sec']) == (1, 30.0, 30.5)
+    # The phases add up to 90.5 sec of the tasks' time, in 50.5 sec of the worker's.
+    assert summary['test_sec'] == 30.0
+    assert (summary['worker_span_sec'], summary['worker_busy_sec']) == (50.5, 50.5)
+
+
+@pytest.mark.parametrize('intervals, expected_sec', [
+    ([], 0.0),
+    ([(10.0, 20.0), (30.0, 35.0)], 15.0),
+    ([(10.0, 20.0), (15.0, 30.0)], 20.0),
+    ([(10.0, 40.0), (15.0, 20.0), (40.0, 41.0)], 31.0),
+])
+def test_covered_time_counts_an_overlap_once(intervals: Any, expected_sec: float) -> None:
+    assert rts.covered_sec(intervals) == expected_sec
 
 
 def test_uptime_is_read_on_this_host() -> None:
@@ -2788,6 +2816,7 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
     assert setup_times.download_sec >= 0.2
     assert setup_times.extract_sec > 0
     assert setup_times.lock_wait_sec < 0.2
+    assert setup_times.downloaded and setup_times.extracted
 
     with open(os.path.join(worker.conf.yb_src_root, 'a-file')) as extracted_file:
         assert extracted_file.read() == 'content'
@@ -2814,7 +2843,9 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
         get=lambda path: os.path.join(worker.files_dir, os.path.basename(path)),
         getRootDirectory=lambda: worker.files_dir)
     monkeypatch.setitem(sys.modules, 'pyspark', types.SimpleNamespace(SparkFiles=second))
-    assert rts.initialize_remote_task(worker.conf, {}).download_sec < 0.2
+    second_times = rts.initialize_remote_task(worker.conf, {})
+    assert second_times.download_sec < 0.2
+    assert not second_times.downloaded and not second_times.extracted
     assert len(worker.scripts) == 2
     assert worker.tree_sha() == worker.conf.archive_sha256sum
 
@@ -2823,12 +2854,45 @@ def test_a_worker_downloads_and_extracts_under_one_hold_of_the_lock(
 def test_an_archive_sent_through_spark_is_extracted_under_the_scripts_own_lock(
         worker: WorkerSide) -> None:
     shutil.copyfile(worker.driver_archive, worker.archive_path)
-    rts.initialize_remote_task(worker.conf, {})
+    setup_times = rts.initialize_remote_task(worker.conf, {})
     assert worker.tree_sha() == worker.conf.archive_sha256sum
     [(script, lock_held, passed_fds)] = worker.scripts
     assert not lock_held
     assert passed_fds == ()
     assert rts.UNTAR_SCRIPT_TAKE_LOCK_CMD in script
+    assert setup_times.extracted and not setup_times.downloaded
+    assert setup_times.lock_wait_sec < 0.2
+    assert setup_times.extract_sec > 0
+    # The task's own copy of the script and the script's two marker files are gone.
+    assert sorted(os.listdir(worker.files_dir)) == sorted([
+        os.path.basename(worker.archive_path), 'untar_archive_once.sh'])
+
+
+@pytest.mark.skipif(shutil.which('flock') is None, reason="the untar script needs flock")
+def test_a_wait_for_another_tasks_extraction_is_lock_wait_not_extraction(
+        worker: WorkerSide) -> None:
+    shutil.copyfile(worker.driver_archive, worker.archive_path)
+    rts.initialize_remote_task(worker.conf, {})
+
+    # Another task holds the lock for a while, as one that extracts would. Long enough to show
+    # on a file system that keeps modification times to the second.
+    lock_taken = threading.Event()
+
+    def hold_the_lock() -> None:
+        with rts.hold_archive_lock(worker.lock_path):
+            lock_taken.set()
+            time.sleep(1.6)
+
+    other_task = threading.Thread(target=hold_the_lock)
+    other_task.start()
+    try:
+        assert lock_taken.wait(10)
+        setup_times = rts.initialize_remote_task(worker.conf, {})
+    finally:
+        other_task.join()
+    assert setup_times.lock_wait_sec >= 0.5
+    assert setup_times.lock_wait_sec + setup_times.extract_sec >= 1.5
+    assert not setup_times.extracted
 
 
 def test_an_archive_missing_on_the_spark_path_fails_the_task(worker: WorkerSide) -> None:

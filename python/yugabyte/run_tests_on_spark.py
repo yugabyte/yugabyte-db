@@ -259,12 +259,18 @@ UNTAR_SCRIPT_LOCK_HELD_CMD = ': # the caller holds the lock'
 # untar script's own wait only has an extraction to sit out.
 ARCHIVE_LOCK_WAIT_SEC = 20 * 60
 ARCHIVE_LOCK_POLL_SEC = 0.2
+# Files the untar script leaves next to itself for its caller (initialize_remote_task), named by
+# these suffixes on the script's path: the first one's modification time is when the script held
+# the lock, and the second exists if the script extracted the archive.
+UNTAR_SCRIPT_LOCK_HELD_SUFFIX = '.lock_held'
+UNTAR_SCRIPT_EXTRACTED_SUFFIX = '.extracted'
 
 UNTAR_SCRIPT_TEMPLATE = """#!{bash_shebang}
 set -euo pipefail
 (
     PATH=/usr/local/bin:$PATH
     {take_lock}
+    : >'{untar_script_path}{lock_held_suffix}'
     # Check existing workspace.
     if [[ -d '{remote_yb_src_root}' ]]; then
         previous_sha256_file_path='{remote_yb_src_root}/{archive_sha_file_name}'
@@ -285,6 +291,7 @@ set -euo pipefail
         fi
     fi
     if [[ ! -d '{remote_yb_src_root}' ]]; then
+        : >'{untar_script_path}{extracted_suffix}'
         if [[ ! -f '{untar_script_path_for_reference}' ]]; then
             cp '{untar_script_path}' '{untar_script_path_for_reference}'
         fi
@@ -654,18 +661,19 @@ def hold_archive_lock(lock_path: str) -> Iterator[int]:
 # hold_archive_lock), so no other task can change the tree or download in between. Downloads conf's
 # archive from object storage to archive_path, unless the tree extracted from it is already in
 # place (the untar script then skips extraction and never reads the archive) or the archive is
-# already there.
+# already there. Returns whether it downloaded.
 def fetch_archive_from_storage_if_needed(
-        conf: yb_dist_tests.TestConfig, archive_path: str) -> None:
+        conf: yb_dist_tests.TestConfig, archive_path: str) -> bool:
     assert conf.archive_storage_url is not None and conf.archive_sha256sum is not None
     sha_file_path = os.path.join(conf.yb_src_root, ARCHIVE_SHA_FILE_NAME)
     if os.path.isfile(sha_file_path):
         with open(sha_file_path) as sha_file:
             if sha_file.read().strip() == conf.archive_sha256sum:
-                return
+                return False
     if os.path.exists(archive_path):
-        return
+        return False
     download_archive_from_storage(conf.archive_storage_url, archive_path, conf.archive_sha256sum)
+    return True
 
 
 # Distributes every remembered archive to the current context. Called on each context creation, so a
@@ -1109,14 +1117,14 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
     remote_yb_src_root = conf.yb_src_root
     remote_yb_src_job_dir = os.path.dirname(remote_yb_src_root)
 
+    untar_script_path = os.path.join(
+            worker_tmp_dir, 'untar_archive_once_%d.sh' % random.randint(0, 2**64))
     try:
         subprocess.check_call([
             'mkdir',
             '-p',
             remote_yb_src_job_dir])
 
-        untar_script_path = os.path.join(
-                worker_tmp_dir, 'untar_archive_once_%d.sh' % random.randint(0, 2**64))
         # We also copy the temporary script here for later reference.
         untar_script_path_for_reference = os.path.join(
                 worker_tmp_dir, 'untar_archive_once.sh')
@@ -1130,6 +1138,8 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
                 archive_sha_file_name=ARCHIVE_SHA_FILE_NAME,
                 bash_shebang=bash_shebang,
                 expected_archive_sha256sum=expected_archive_sha256sum,
+                extracted_suffix=UNTAR_SCRIPT_EXTRACTED_SUFFIX,
+                lock_held_suffix=UNTAR_SCRIPT_LOCK_HELD_SUFFIX,
                 lock_path=lock_path,
                 remote_yb_src_job_dir=remote_yb_src_job_dir,
                 remote_yb_src_root=remote_yb_src_root,
@@ -1147,15 +1157,22 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
             with hold_archive_lock(lock_path) as lock_fd:
                 download_start_sec = time.time()
                 setup_times.lock_wait_sec = download_start_sec - lock_wait_start_sec
-                fetch_archive_from_storage_if_needed(conf, archive_path)
+                setup_times.downloaded = fetch_archive_from_storage_if_needed(conf, archive_path)
                 extract_start_sec = time.time()
                 setup_times.download_sec = extract_start_sec - download_start_sec
                 subprocess.check_call(untar_script_path, pass_fds=(lock_fd,))
                 setup_times.extract_sec = time.time() - extract_start_sec
         else:
-            extract_start_sec = time.time()
+            # The script waits for the lock itself, behind another task's extraction if one is
+            # running, and says when it got it.
+            script_start_sec = time.time()
             subprocess.check_call(untar_script_path)
-            setup_times.extract_sec = time.time() - extract_start_sec
+            script_end_sec = time.time()
+            lock_held_sec = min(script_end_sec, max(script_start_sec, os.path.getmtime(
+                untar_script_path + UNTAR_SCRIPT_LOCK_HELD_SUFFIX)))
+            setup_times.lock_wait_sec = lock_held_sec - script_start_sec
+            setup_times.extract_sec = script_end_sec - lock_held_sec
+        setup_times.extracted = os.path.exists(untar_script_path + UNTAR_SCRIPT_EXTRACTED_SUFFIX)
 
     except subprocess.CalledProcessError as e:
         logging.exception(f"Error initializing the remote task:\n"
@@ -1164,8 +1181,11 @@ def initialize_remote_task(conf: yb_dist_tests.TestConfig,
         raise e
 
     finally:
-        if os.path.exists(untar_script_path):
-            os.remove(untar_script_path)
+        for left_over_path in (untar_script_path,
+                               untar_script_path + UNTAR_SCRIPT_LOCK_HELD_SUFFIX,
+                               untar_script_path + UNTAR_SCRIPT_EXTRACTED_SUFFIX):
+            if os.path.exists(left_over_path):
+                os.remove(left_over_path)
     return setup_times
 
 
@@ -1317,19 +1337,34 @@ def save_json_to_paths(
                 output_file_gzip.write(json_data_str)
 
 
-# A task's setup counts as one the job paid for when it took at least this long: the untar script
-# of a task that finds the tree in place returns in well under a second.
-WORKER_SETUP_MIN_SEC = 1.0
+def covered_sec(intervals: List[Tuple[float, float]]) -> float:
+    """The length of time the (start, end) intervals cover, an overlap counted once."""
+    total_sec = 0.0
+    covered_until_sec = float('-inf')
+    for start_sec, end_sec in sorted(intervals):
+        if end_sec > covered_until_sec:
+            total_sec += end_sec - max(start_sec, covered_until_sec)
+            covered_until_sec = end_sec
+    return total_sec
 
 
 def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, Any]:
     """
-    What a job's workers spent their time on, from the results of its tests: how many workers ran
-    them, how many times a worker had to set the tree up and how long each phase of that took in
-    total, the tests' own time, and each worker's span from the start of its first task to the end
-    of its last test, summed. The span minus the setup and the tests is time a worker of this job
-    spent on neither (waiting for its next task, or running another job's). Leaves out results
+    What a job's workers spent their time on, from the results of its tests. Leaves out results
     that carry no worker (a result not built by a task).
+
+    - workers, tests: how many workers ran the tests, and how many tests.
+    - setups: how many times a task downloaded or extracted the archive.
+    - lock_wait_sec, download_sec, extract_sec, test_sec: each phase summed over the tests. Tasks
+      that run at the same time on one worker each add their own, so a sum can exceed the span.
+    - worker_span_sec: each worker's time from the start of its first setup to the end of its last
+      test, summed.
+    - worker_busy_sec: the part of that in which a setup or a test of the job was running on the
+      worker, counted once where several ran at the same time. The rest of the span is what the
+      tasks did after their tests (copying logs and artifacts, closing the test in CSI), the
+      worker's waits for its next task, and other jobs' tasks.
+    - median_worker_uptime_at_first_task_sec: how long the workers had been up when the job's
+      first task reached them.
     """
     by_host: Dict[str, List[yb_dist_tests.TestResult]] = defaultdict(list)
     for result in results:
@@ -1340,18 +1375,21 @@ def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, 
     def setup_of(result: yb_dist_tests.TestResult) -> yb_dist_tests.WorkerSetupTimes:
         return result.setup_times or yb_dist_tests.WorkerSetupTimes()
 
-    def setup_sec(result: yb_dist_tests.TestResult) -> float:
+    def setup_and_test(result: yb_dist_tests.TestResult) -> Tuple[float, float]:
         times = setup_of(result)
-        return times.lock_wait_sec + times.download_sec + times.extract_sec
+        start_sec = cast(float, result.start_time_sec)
+        return (start_sec - times.lock_wait_sec - times.download_sec - times.extract_sec,
+                start_sec + result.elapsed_time_sec)
 
     span_sec = 0.0
+    busy_sec = 0.0
     first_task_uptimes_sec = []
     for host_results in by_host.values():
+        intervals = [setup_and_test(result) for result in host_results]
+        span_sec += max(end_sec for _, end_sec in intervals) - min(
+            start_sec for start_sec, _ in intervals)
+        busy_sec += covered_sec(intervals)
         first = min(host_results, key=lambda result: cast(float, result.start_time_sec))
-        span_sec += (
-            max(cast(float, result.start_time_sec) + result.elapsed_time_sec
-                for result in host_results) -
-            (cast(float, first.start_time_sec) - setup_sec(first)))
         if first.worker_uptime_sec is not None:
             first_task_uptimes_sec.append(first.worker_uptime_sec)
     first_task_uptimes_sec.sort()
@@ -1359,14 +1397,13 @@ def summarize_worker_time(results: List[yb_dist_tests.TestResult]) -> Dict[str, 
         workers=len(by_host),
         tests=len(timed),
         setups=sum(1 for result in timed
-                   if setup_of(result).download_sec + setup_of(result).extract_sec >=
-                   WORKER_SETUP_MIN_SEC),
+                   if setup_of(result).downloaded or setup_of(result).extracted),
         lock_wait_sec=round(sum(setup_of(result).lock_wait_sec for result in timed), 1),
         download_sec=round(sum(setup_of(result).download_sec for result in timed), 1),
         extract_sec=round(sum(setup_of(result).extract_sec for result in timed), 1),
         test_sec=round(sum(result.elapsed_time_sec for result in timed), 1),
         worker_span_sec=round(span_sec, 1),
-        # How long the workers had been up when this job's first task reached them.
+        worker_busy_sec=round(busy_sec, 1),
         median_worker_uptime_at_first_task_sec=(
             round(first_task_uptimes_sec[len(first_task_uptimes_sec) // 2], 1)
             if first_task_uptimes_sec else None))

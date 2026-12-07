@@ -102,14 +102,17 @@ class TestConfig:
 
 @dataclasses.dataclass
 class WorkerSetupTimes:
-    """Seconds a Spark task spent on its worker before its test could start."""
-    # Waiting for the lock that keeps other tasks off the tree. Only measured when the archive
-    # comes from object storage; otherwise the untar script waits for the lock itself.
+    """What a Spark task did on its worker before its test could start, and for how long."""
+    # Seconds waiting for the lock that keeps other tasks off the tree.
     lock_wait_sec: float = 0.0
-    # Downloading the archive from object storage: 0 when it was not needed.
+    # Seconds in the step that downloads the archive from object storage, and whether it
+    # downloaded: with the tree or the archive already in place it only finds that out.
     download_sec: float = 0.0
-    # Running the untar script, which only checks the tree when it is already in place.
+    downloaded: bool = False
+    # Seconds in the untar script once the lock was held, and whether it extracted the archive:
+    # with the tree already in place it only checks it.
     extract_sec: float = 0.0
+    extracted: bool = False
 
 
 @dataclasses.dataclass
@@ -134,9 +137,10 @@ class TestResult:
     # execution's exit code is, the test has failed in this build.
     failed_in_earlier_task_attempt: bool = False
 
-    # Where and when the test ran and what its Spark task spent on the worker before it, for
+    # Where and when the test ran and what its Spark task did on the worker before it, for
     # run_tests_on_spark.summarize_worker_time. worker_uptime_sec is how long the worker had been
-    # up when the task began, where that can be read. None on a result not built by a task.
+    # up when the task turned to this test, before that setup, where it can be read. None on a
+    # result not built by a task.
     worker_host: Optional[str] = None
     start_time_sec: Optional[float] = None
     worker_uptime_sec: Optional[float] = None
