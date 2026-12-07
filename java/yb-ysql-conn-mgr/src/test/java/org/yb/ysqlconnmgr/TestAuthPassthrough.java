@@ -845,9 +845,9 @@ public class TestAuthPassthrough extends BaseYsqlConnMgr {
     }
   }
 
-  // An invalid startup option fails only that logical connection: the client gets the same FATAL
-  // as on a direct connection, and the same control backend serves the next login and applies its
-  // options.
+  // An invalid startup option fails only that logical connection: the client gets a FATAL with the
+  // same SQLSTATE and message as on a direct connection (conn mgr does not forward the DETAIL or
+  // HINT), and the same control backend serves the next login and applies its options.
   @Test
   public void testInvalidStartupOptionKeepsControlBackend() throws Exception {
     // {options, expected message}
