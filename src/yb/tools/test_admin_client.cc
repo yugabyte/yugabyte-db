@@ -30,14 +30,33 @@ namespace yb {
 
 using namespace std::chrono_literals;
 
+// Resends req while the master answers NOT_THE_LEADER, e.g. after the leader lost its lease or
+// stepped down. For the RPCs sent here, only the leader check, which runs before the request is
+// processed, sets that code.
+template <class Proxy, class Req, class Resp>
+static Status SendToLeader(ExternalMiniCluster& cluster,
+    Status (Proxy::*method)(const Req&, Resp*, rpc::RpcController*) const,
+    const Req& req, Resp* resp,
+    CoarseTimePoint deadline = CoarseMonoClock::now() + kTimeMultiplier * 30s) {
+  return Wait(
+      [&]() -> Result<bool> {
+        rpc::RpcController rpc;
+        rpc.set_deadline(deadline);
+        RETURN_NOT_OK((cluster.GetLeaderMasterProxy<Proxy>().*method)(req, resp, &rpc));
+        if (resp->has_error() && resp->error().code() == master::MasterErrorPB::NOT_THE_LEADER) {
+          LOG(INFO) << "Retrying on the leader master: " << StatusFromPB(resp->error().status());
+          return false;
+        }
+        return true;
+      },
+      deadline, "Waiting for the leader master to serve the request");
+}
+
 Status TestAdminClient::SplitTablet(const TabletId& tablet_id) {
   master::SplitTabletRequestPB req;
   req.set_tablet_id(tablet_id);
   master::SplitTabletResponsePB resp;
-  rpc::RpcController rpc;
-  rpc.set_timeout(30s * kTimeMultiplier);
-  auto proxy = cluster_->GetLeaderMasterProxy<master::MasterAdminProxy>();
-  RETURN_NOT_OK(proxy.SplitTablet(req, &resp, &rpc));
+  RETURN_NOT_OK(SendToLeader(*cluster_, &master::MasterAdminProxy::SplitTablet, req, &resp));
   if (resp.has_error()) {
     return StatusFromPB(resp.error().status());
   }
@@ -93,11 +112,9 @@ Result<client::YBTableName> TestAdminClient::GetTableName(
 Result<bool> TestAdminClient::IsTabletSplittingComplete(bool wait_for_parent_deletion) {
   master::IsTabletSplittingCompleteRequestPB req;
   master::IsTabletSplittingCompleteResponsePB resp;
-  rpc::RpcController rpc;
   req.set_wait_for_parent_deletion(wait_for_parent_deletion);
-  rpc.set_timeout(30s * kTimeMultiplier);
-  auto proxy = cluster_->GetLeaderMasterProxy<master::MasterAdminProxy>();
-  RETURN_NOT_OK(proxy.IsTabletSplittingComplete(req, &resp, &rpc));
+  RETURN_NOT_OK(SendToLeader(
+      *cluster_, &master::MasterAdminProxy::IsTabletSplittingComplete, req, &resp));
   if (resp.has_error()) {
     return StatusFromPB(resp.error().status());
   }
@@ -145,10 +162,7 @@ Status TestAdminClient::DeleteSnapshotAndWait(const TxnSnapshotId& snapshot_id) 
   master::DeleteSnapshotRequestPB req;
   req.mutable_snapshot_id()->assign(snapshot_id.AsSlice().cdata(), snapshot_id.size());
   master::DeleteSnapshotResponsePB resp;
-  rpc::RpcController rpc;
-  rpc.set_timeout(30s * kTimeMultiplier);
-  auto proxy = cluster_->GetLeaderMasterProxy<master::MasterBackupProxy>();
-  RETURN_NOT_OK(proxy.DeleteSnapshot(req, &resp, &rpc));
+  RETURN_NOT_OK(SendToLeader(*cluster_, &master::MasterBackupProxy::DeleteSnapshot, req, &resp));
   if (resp.has_error()) {
     return StatusFromPB(resp.error().status());
   }
@@ -170,8 +184,6 @@ Result<TxnSnapshotId> TestAdminClient::CreateSnapshot(
     const std::optional<int32_t> retention_duration_hours) {
   master::CreateSnapshotRequestPB req;
   master::CreateSnapshotResponsePB resp;
-  rpc::RpcController rpc;
-  rpc.set_timeout(30s * kTimeMultiplier);
   if (schedule_id) {
     req.set_schedule_id(schedule_id.data(), schedule_id.size());
   } else {
@@ -180,8 +192,7 @@ Result<TxnSnapshotId> TestAdminClient::CreateSnapshot(
       req.set_retention_duration_hours(*retention_duration_hours);
     }
   }
-  auto proxy = cluster_->GetLeaderMasterProxy<master::MasterBackupProxy>();
-  RETURN_NOT_OK(proxy.CreateSnapshot(req, &resp, &rpc));
+  RETURN_NOT_OK(SendToLeader(*cluster_, &master::MasterBackupProxy::CreateSnapshot, req, &resp));
   if (resp.has_error()) {
     return StatusFromPB(resp.error().status());
   }
@@ -190,29 +201,24 @@ Result<TxnSnapshotId> TestAdminClient::CreateSnapshot(
 
 Status TestAdminClient::WaitForSnapshotComplete(
     const TxnSnapshotId& snapshot_id, bool check_deleted) {
-  return WaitFor(
+  const auto deadline = CoarseMonoClock::now() + 30s * kTimeMultiplier;
+  return Wait(
       [&]() -> Result<bool> {
         master::ListSnapshotsRequestPB req;
         master::ListSnapshotsResponsePB resp;
-        rpc::RpcController rpc;
-        rpc.set_timeout(30s * kTimeMultiplier);
         req.set_snapshot_id(snapshot_id.data(), snapshot_id.size());
-        auto proxy = cluster_->GetLeaderMasterProxy<master::MasterBackupProxy>();
-        Status s = proxy.ListSnapshots(req, &resp, &rpc);
+        Status s = SendToLeader(
+            *cluster_, &master::MasterBackupProxy::ListSnapshots, req, &resp, deadline);
         // If snapshot is cleaned up and we are waiting for a delete
         // then succeed this call.
-        if (check_deleted && !s.ok() && s.IsNotFound()) {
+        if (check_deleted && s.IsNotFound()) {
           return true;
         }
+        RETURN_NOT_OK(s);
         if (resp.has_error()) {
           Status s = StatusFromPB(resp.error().status());
           if (check_deleted && s.IsNotFound()) {
             return true;
-          }
-          // E.g. the leader briefly lost its lease; the next iteration finds the current leader.
-          if (resp.error().code() == master::MasterErrorPB::NOT_THE_LEADER) {
-            LOG(INFO) << "Retrying ListSnapshots: " << s;
-            return false;
           }
           return s;
         }
@@ -225,7 +231,7 @@ Status TestAdminClient::WaitForSnapshotComplete(
         }
         return resp.snapshots(0).entry().state() == master::SysSnapshotEntryPB::COMPLETE;
       },
-      30s * kTimeMultiplier, "Waiting for snapshot to complete");
+      deadline, "Waiting for snapshot to complete");
 }
 
 }  // namespace yb
