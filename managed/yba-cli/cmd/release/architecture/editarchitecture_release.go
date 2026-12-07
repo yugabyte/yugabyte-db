@@ -115,18 +115,17 @@ var editArchitectureReleaseCmd = &cobra.Command{
 			releaseExistingArch[requestedArchitectureIndex] = requestedArchitecture
 		}
 
-		req := ybaclient.UpdateRelease{
+		req := util.UpdateReleaseArtifactsRequest{
 			State:        requestedRelease.GetState(),
 			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  requestedRelease.GetReleaseDateMsecs() / 1000,
+			ReleaseDate:  util.ReleaseDateSecs(requestedRelease.GetReleaseDateMsecs()),
 			ReleaseNotes: requestedRelease.GetReleaseNotes(),
 			Artifacts:    releaseExistingArch,
 		}
 
-		rUpdate, response, err := authAPI.UpdateNewRelease(
-			requestedRelease.GetReleaseUuid()).Release(req).Execute()
+		rUpdate, err := authAPI.UpdateReleaseArtifactsRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {
-			util.FatalHTTPError(response, err, "Release Architecture", "Edit - Update Release")
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
 		if !rUpdate.GetSuccess() {

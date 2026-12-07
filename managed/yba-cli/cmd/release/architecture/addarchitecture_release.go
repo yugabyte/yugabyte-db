@@ -109,28 +109,20 @@ var addArchitectureReleaseCmd = &cobra.Command{
 		addArtifact = append(addArtifact, artifact)
 		requestedRelease.SetArtifacts(addArtifact)
 
-		req := ybaclient.UpdateRelease{
+		req := util.UpdateReleaseArtifactsRequest{
 			State:        requestedRelease.GetState(),
 			ReleaseTag:   requestedRelease.GetReleaseTag(),
-			ReleaseDate:  requestedRelease.GetReleaseDateMsecs() / 1000,
+			ReleaseDate:  util.ReleaseDateSecs(requestedRelease.GetReleaseDateMsecs()),
 			ReleaseNotes: requestedRelease.GetReleaseNotes(),
 			Artifacts:    addArtifact,
 		}
 
-		rUpdate, response, err := authAPI.UpdateNewRelease(
-			requestedRelease.GetReleaseUuid()).Release(req).Execute()
+		rUpdate, err := authAPI.UpdateReleaseArtifactsRest(requestedRelease.GetReleaseUuid(), req)
 		if err != nil {
-			util.FatalHTTPError(response, err, "Release Architecture", "Add - Update Release")
+			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
 
-		updateResult := util.CheckAndDereference(
-			rUpdate,
-			fmt.Sprintf("An error occurred while updating YugabyteDB version %s (%s)",
-				version,
-				requestedRelease.GetReleaseUuid()),
-		)
-
-		if !updateResult.GetSuccess() {
+		if !rUpdate.GetSuccess() {
 			logrus.Errorf(
 				formatter.Colorize(
 					fmt.Sprintf(
