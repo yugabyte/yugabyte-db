@@ -5154,7 +5154,7 @@ LagTrackerRead(int head, XLogRecPtr lsn, TimestampTz now)
  * starting to stream and the end of the stream or its error cleanup.
  */
 bool
-YbIsWalSenderStreaming(void)
+YbIsWalsenderReplicationActive(void)
 {
 	return replication_active;
 }

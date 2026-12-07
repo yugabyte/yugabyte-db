@@ -2280,7 +2280,7 @@ YBGetEffectivePggateIsolationLevel()
 	 * consistent, so run them as REPEATABLE READ.
 	 */
 	if (mapped_pg_isolation_level == XACT_SERIALIZABLE &&
-		YbIsWalSenderStreaming())
+		YbIsWalsenderReplicationActive())
 		mapped_pg_isolation_level = XACT_REPEATABLE_READ;
 
 	return mapped_pg_isolation_level;
