@@ -82,7 +82,7 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
 
   // Set while planning: the helm install and upgrade this task plans skip helm's Ready wait, and
   // the
-  // task waits for the pods itself (createWaitForSkippedHelmReadyWaitTask).
+  // task waits for the release itself (createWaitForSkippedHelmReadyWaitTask).
   private boolean skipHelmReadyWait = false;
 
   @Inject
