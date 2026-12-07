@@ -85,3 +85,7 @@ To view metrics, use Prometheus queries. For sample queries, refer to [Analyze k
   {{% /tab %}}
 
 {{< /tabpane >}}
+
+## Node exporter
+
+On YugabyteDB Anywhere v2026.2.0.0 and later, node_exporter (port 9300 unless the provider sets another port) serves HTTPS when the universe uses node-to-node encryption. The server certificate is the node certificate, TLS 1.2 or later is required, and no client certificate is required. Switch a scraper to HTTPS before you move an existing universe to the user-level node_exporter unit. A scraper that still uses HTTP fails when the universe switches. YB-Master port 7000 and YB-TServer port 9000 are unchanged. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).

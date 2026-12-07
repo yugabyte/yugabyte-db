@@ -83,6 +83,35 @@ As the `ssl_protocols` setting does not propagate to PostgreSQL, if you specify 
 --ysql_pg_conf_csv="ssl_min_protocol_version='TLSv1.3'"
 ```
 
+## Node exporter
+
+Starting in YugabyteDB Anywhere v2026.2.0.0, node_exporter serves its metrics over HTTPS when the universe uses node-to-node encryption. It uses the node's server certificate and key, requires TLS 1.2 or later, and keeps its port (9300 unless the provider sets another node exporter port). Earlier releases served node_exporter over HTTP on every universe.
+
+The exporter runs as a user-level systemd unit of the `yugabyte` user. The unit file is `~/.config/systemd/user/node_exporter.service`, and the install directory is `<yb_home>/node_exporter`. Earlier releases ran a root-level unit as the `prometheus` user from `/opt/prometheus`.
+
+A universe serves HTTPS when all of the following are true:
+
+- Node-to-node encryption is on.
+- The universe runtime configuration `yb.node_exporter.tls.enabled` is `true` (the default). Set it to `false` on one universe, or at global scope, to keep node_exporter on HTTP. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+- Every node runs the user-level unit.
+
+YugabyteDB Anywhere checks these conditions when it provisions or reprovisions nodes, turns node-to-node encryption on or off, or replaces nodes, and switches every node at once. If a node fails to switch, it switches the others back and the task fails. Prometheus scrape targets follow the switch, as does the OpenTelemetry collector when metrics export is configured.
+
+Nodes that YugabyteDB Anywhere v2026.2.0.0 provisions (public cloud, and on-premises with passwordless sudo) and nodes prepared with its [`node-agent-provision.sh`](../../prepare/server-nodes-software/software-on-prem/) get the user-level unit. A universe created on them with node-to-node encryption serves HTTPS from the start. Kubernetes universes get the same behavior through the node_exporter sidecar.
+
+Upgrading YugabyteDB Anywhere leaves existing nodes on the root-level unit, serving HTTP. Move every node in one operation, during a low-traffic period. Before you do, point any tool that scrapes node_exporter directly at HTTPS. Refer to [Scrape metrics from universe nodes](../../alerts-monitoring/prometheus-custom/prometheus-scrape/).
+
+- **Reprovision Universe Nodes**, for public cloud universes and on-premises universes with passwordless sudo. Reprovisioning one node leaves the universe on HTTP until the last root-level node is moved. Refer to [Reprovision universe nodes](../../manage-deployments/reprovision-nodes/).
+- **VM image upgrade** on public cloud. The universe switches after every node has been re-provisioned. Refer to [Upgrade Linux version](../../manage-deployments/upgrade-nodes-csp/).
+- An edit that replaces every node. The universe switches to HTTPS after the old nodes are removed.
+- **Manually provisioned on-premises nodes.** Re-run `node-agent-provision.sh` from the v2026.2.0.0 node agent package with root. Refer to [Automatically provision database nodes](../../prepare/server-nodes-software/software-on-prem/).
+
+Turning node-to-node encryption on switches node_exporter to HTTPS when the other conditions hold. Turning it off switches node_exporter back to HTTP. [Certificate rotation](rotate-certificates/) doesn't restart node_exporter; it reads the new certificate on the next TLS connection.
+
+A node added to a universe that serves HTTPS is configured with HTTPS. Releasing an on-premises node returns node_exporter to HTTP. On nodes that YugabyteDB Anywhere provisioned, the node_exporter directory and unit are removed. On manually provisioned nodes, the TLS configuration is cleared and node_exporter restarts, so the node can join any universe.
+
+YugabyteDB Anywhere raises an alert while any node that should be on HTTPS is still on the root-level unit, and another alert for free on-premises nodes that still have that unit. Refer to [Alert policy templates](../../alerts-monitoring/alert-policy-templates/).
+
 ## Trust store
 
 Add certificates to the YugabyteDB Anywhere Trust Store to validate connections from other services.

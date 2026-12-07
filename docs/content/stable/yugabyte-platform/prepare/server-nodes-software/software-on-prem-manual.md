@@ -286,6 +286,10 @@ Finally, when creating universes using the provider, set YB-Master and YB-TServe
 
 ## Install Prometheus Node Exporter
 
+{{<note title="v2026.2.0.0 and later">}}
+The steps below install the root-level node_exporter unit that earlier releases use. On YugabyteDB Anywhere v2026.2.0.0 and later, a universe with node-to-node encryption serves node_exporter over HTTPS only after that unit is replaced by the user-level unit. Re-run [`node-agent-provision.sh`](../software-on-prem/#move-an-existing-node-exporter) from the v2026.2.0.0 package with root to migrate it. A run without root stops while the root-level unit is installed. Fully manual provisioning remains deprecated; use the script for new nodes. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
+{{</note>}}
+
 Download the Prometheus Node Exporter, as follows:
 
 ```sh
