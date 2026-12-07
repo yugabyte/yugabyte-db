@@ -416,7 +416,6 @@ public class UniverseTestBase extends UniverseControllerTestBase {
         .provider(provider.getUuid())
         .imageBundleUuid(ImageBundle.getAll(provider.getUuid()).get(0).getUuid())
         .accessKeyCode(template.getAccessKeyCode())
-        .networkingSpec(template.getNetworkingSpec())
         .instanceTags(template.getInstanceTags())
         .nodesSpecs(template.getNodesSpecs());
   }
@@ -590,9 +589,10 @@ public class UniverseTestBase extends UniverseControllerTestBase {
           .provider(providerUuid)
           .imageBundleUuid(ImageBundle.getAll(providerUuid).get(0).getUuid())
           .accessKeyCode(ApiUtils.DEFAULT_ACCESS_KEY_CODE)
-          .networkingSpec(clusterNetworkingSpec)
           .instanceTags(Map.of("itag1", "ival1", "itag2", "ival2"));
       primaryClusterSpec.addProviderSpecsItem(perProviderSpec);
+      // The proxy of a multicloud cluster comes from the per-provider node specs.
+      primaryClusterSpec.setNetworkingSpec(clusterNetworkingSpec);
     } else {
       ClusterProviderSpec providerSpec = new ClusterProviderSpec();
       providerSpec.setProvider(providerUuid);
@@ -995,6 +995,8 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     if (!CollectionUtils.isEmpty(v2Cluster.getProviderSpecs())) {
       validateProviderSpecs(
           v2Cluster.getProviderSpecs(), dbCluster.userIntent.providerSpecifications);
+      validateLoadBalancerSettings(
+          v2Cluster.getNetworkingSpec(), dbCluster, v2PrimaryCluster.getNetworkingSpec());
     } else {
       validateClusterNodeSpec(
           v2Cluster.getNodeSpec(), dbCluster.userIntent, v2PrimaryCluster.getNodeSpec());
@@ -1277,12 +1279,22 @@ public class UniverseTestBase extends UniverseControllerTestBase {
     if (v2NetworkingSpec == null) {
       v2NetworkingSpec = v2PrimaryNetworkingSpec;
     }
+    validateLoadBalancerSettings(v2NetworkingSpec, dbCluster, v2PrimaryNetworkingSpec);
+    validateProxyConfig(v2NetworkingSpec.getProxyConfig(), dbCluster.userIntent.getProxyConfig());
+    // TODO: validate tserver/master and az level properties when user intent overrides are used
+  }
+
+  private void validateLoadBalancerSettings(
+      ClusterNetworkingSpec v2NetworkingSpec,
+      Cluster dbCluster,
+      ClusterNetworkingSpec v2PrimaryNetworkingSpec) {
+    if (v2NetworkingSpec == null) {
+      v2NetworkingSpec = v2PrimaryNetworkingSpec;
+    }
     assertThat(
         v2NetworkingSpec.getEnableExposingService().getValue(),
         is(dbCluster.userIntent.enableExposingService.name()));
     assertThat(v2NetworkingSpec.getEnableLb(), is(dbCluster.userIntent.enableLB));
-    validateProxyConfig(v2NetworkingSpec.getProxyConfig(), dbCluster.userIntent.getProxyConfig());
-    // TODO: validate tserver/master and az level properties when user intent overrides are used
   }
 
   private void validateProxyConfig(NodeProxyConfig v2ProxyConfig, ProxyConfig dbProxyConfig) {
