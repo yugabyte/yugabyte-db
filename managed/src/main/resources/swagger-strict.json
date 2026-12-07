@@ -16856,17 +16856,6 @@
           },
           "type" : "object"
         },
-        "enableLoadBalancer" : {
-          "type" : "boolean"
-        },
-        "exposingServiceState" : {
-          "enum" : [
-            "NONE",
-            "EXPOSED",
-            "UNEXPOSED"
-          ],
-          "type" : "string"
-        },
         "helmOverrides" : {
           "type" : "string"
         },
