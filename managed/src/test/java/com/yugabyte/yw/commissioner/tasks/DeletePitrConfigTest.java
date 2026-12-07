@@ -207,8 +207,14 @@ public class DeletePitrConfigTest extends CommissionerBaseTest {
     task.run();
 
     assertFalse(PitrConfig.maybeGet(pitrConfig.getUuid()).isPresent());
-    return XClusterConfig.getOrBadRequest(xClusterConfig.getUuid())
-        .isPitrConfigExternallyOwned(defaultUniverse.getUniverseUUID(), "test-keyspace");
+    XClusterConfig found = XClusterConfig.getOrBadRequest(xClusterConfig.getUuid());
+    boolean externallyOwned =
+        found.isPitrConfigExternallyOwned(defaultUniverse.getUniverseUUID(), "test-keyspace");
+    // Its name is recorded with it, for the PITR config that replaces it to have the same name.
+    assertEquals(
+        externallyOwned ? "test-pitr" : null,
+        found.getExternallyOwnedPitrConfigName(defaultUniverse.getUniverseUUID(), "test-keyspace"));
+    return externallyOwned;
   }
 
   // After the deletion, nothing else says that the database had a PITR config that was not

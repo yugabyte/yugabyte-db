@@ -727,6 +727,7 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
     userPitrParams.retentionPeriodInSeconds = 1;
     userPitrParams.intervalInSeconds = 1;
     userPitrParams.createdForDr = false;
+    userPitrParams.name = "user-pitr";
     UUID userPitrUuid = PitrConfig.create(UUID.randomUUID(), userPitrParams).getUuid();
 
     runDbScopedTaskFailingPitrCreationAndRetry(xClusterConfig);
@@ -737,6 +738,9 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         Set.of(sourceUniverse.getUniverseUUID(), targetUniverseUUID), pitrConfigs.keySet());
     assertTrue(pitrConfigs.get(sourceUniverse.getUniverseUUID()).isCreatedForDr());
     assertFalse(pitrConfigs.get(targetUniverseUUID).isCreatedForDr());
+    // It is the PITR config of the user under another UUID, so it is found by the same name.
+    assertEquals("user-pitr", pitrConfigs.get(targetUniverseUUID).getName());
+    assertNull(pitrConfigs.get(sourceUniverse.getUniverseUUID()).getName());
     // The ownership is recorded on the PITR config again, so the record that carried it across
     // the attempts must be gone; it would wrongly apply to a PITR config created later.
     assertFalse(xClusterConfig.isPitrConfigExternallyOwned(targetUniverseUUID, namespace1Name));

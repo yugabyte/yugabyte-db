@@ -919,7 +919,7 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
           if (pitrConfigOnTargetOptional.isPresent()) {
             PitrConfig pitrConfig = pitrConfigOnTargetOptional.get();
             // Create the PITR config on the target if the predicate is true which means the
-            // previously existed PITR is deleted.
+            // previously existed PITR is deleted. It replaces that one, so it keeps its name.
             createCreatePitrConfigTask(
                     targetUniverse,
                     namespaceName,
@@ -927,7 +927,8 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
                     retentionPeriodSeconds,
                     snapshotIntervalSeconds,
                     xClusterConfig,
-                    oldPitrCreatedForDr /* createdForDr */)
+                    oldPitrCreatedForDr /* createdForDr */,
+                    pitrConfig.getName())
                 .setShouldRunPredicate(
                     bootstrapRequiredPredicate.or(
                         task ->
@@ -942,7 +943,9 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
                 snapshotIntervalSeconds,
                 xClusterConfig,
                 !xClusterConfig.isPitrConfigExternallyOwned(
-                    targetUniverse.getUniverseUUID(), namespaceName) /* createdForDr */);
+                    targetUniverse.getUniverseUUID(), namespaceName) /* createdForDr */,
+                xClusterConfig.getExternallyOwnedPitrConfigName(
+                    targetUniverse.getUniverseUUID(), namespaceName));
           }
           createPitrConfigIfRequired(
               xClusterConfig, sourceUniverse, tableType, namespaceName, pitrParams);

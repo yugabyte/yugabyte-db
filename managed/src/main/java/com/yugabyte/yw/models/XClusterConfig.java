@@ -57,6 +57,7 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.yb.CommonTypes;
 import org.yb.master.MasterDdlOuterClass;
 
@@ -242,11 +243,14 @@ public class XClusterConfig extends Model {
   @JsonIgnore private boolean skipSnapshotSchedules;
 
   /**
-   * Universe UUID to the names of the databases whose PITR config on that universe was not created
-   * for DR and was deleted by this config in order to recreate it, e.g., to drop the database
-   * before bootstrapping. The PITR config row, which is where the ownership is normally recorded,
-   * does not exist between the deletion and the recreation, so it is kept here for a later attempt
-   * to recreate the PITR config with the same ownership.
+   * What must be kept of the PITR configs that were not created for DR and that this config has
+   * deleted in order to recreate them, e.g., to drop the database before bootstrapping. The PITR
+   * config row, which is where this is normally recorded, does not exist between the deletion and
+   * the recreation, so it is kept here for a later attempt to recreate the PITR config as the same
+   * one: not owned by DR, and with the same name, by which its owner refers to it.
+   *
+   * <p>It maps the universe UUID to the names of the databases that had such a PITR config, and
+   * each of those to the name of that PITR config, which is empty if it had none.
    *
    * <p>An entry only lives for that gap: it is added when the PITR config is deleted, and removed
    * when a PITR config for the database is attached to this config again or the database stops
@@ -256,7 +260,7 @@ public class XClusterConfig extends Model {
   @Column(columnDefinition = "TEXT")
   @DbJson
   @JsonIgnore
-  private Map<UUID, Set<String>> externallyOwnedPitrDbs;
+  private Map<UUID, Map<String, String>> externallyOwnedPitrDbs;
 
   @ApiModelProperty(value = "Whether the config is basic, txn, or db scoped xCluster")
   private ConfigType type;
@@ -305,11 +309,16 @@ public class XClusterConfig extends Model {
   /**
    * Records that the PITR config of the database on the universe, which this config is about to
    * delete in order to recreate it, is not owned by DR, so that the PITR config that replaces it
-   * will not be deleted with this config.
+   * will not be deleted with this config and will have the same name.
+   *
+   * @param pitrConfigName The name of the PITR config that is about to be deleted, if it has one
    */
-  public void markPitrConfigExternallyOwned(UUID universeUuid, String dbName) {
+  public void markPitrConfigExternallyOwned(
+      UUID universeUuid, String dbName, @Nullable String pitrConfigName) {
     if (updateExternallyOwnedPitrDbs(
-        dbs -> dbs.computeIfAbsent(universeUuid, uuid -> new HashSet<>()).add(dbName))) {
+        dbs ->
+            dbs.computeIfAbsent(universeUuid, uuid -> new HashMap<>())
+                .put(dbName, StringUtils.defaultString(pitrConfigName)))) {
       this.update();
     }
   }
@@ -323,19 +332,34 @@ public class XClusterConfig extends Model {
   public boolean isPitrConfigExternallyOwned(UUID universeUuid, String dbName) {
     return this.externallyOwnedPitrDbs != null
         && this.externallyOwnedPitrDbs
-            .getOrDefault(universeUuid, Collections.emptySet())
-            .contains(dbName);
+            .getOrDefault(universeUuid, Collections.emptyMap())
+            .containsKey(dbName);
   }
 
   /**
-   * Forgets the recorded PITR config ownership of the databases on both universes. It must be
-   * called when the databases stop being part of this config, because a PITR config that this
-   * config deleted for them will not be recreated; if they are added to this config again later,
-   * their PITR configs are created for DR.
+   * The name of the PITR config that was not created for DR and that this config has deleted from
+   * the database on the universe, which the PITR config that replaces it must have. It is null if
+   * there is no such PITR config or it had no name.
+   */
+  @JsonIgnore
+  @Nullable
+  public String getExternallyOwnedPitrConfigName(UUID universeUuid, String dbName) {
+    if (this.externallyOwnedPitrDbs == null) {
+      return null;
+    }
+    return StringUtils.trimToNull(
+        this.externallyOwnedPitrDbs.getOrDefault(universeUuid, Collections.emptyMap()).get(dbName));
+  }
+
+  /**
+   * Forgets what is recorded of the deleted PITR configs of the databases on both universes. It
+   * must be called when the databases stop being part of this config, because a PITR config that
+   * this config deleted for them will not be recreated; if they are added to this config again
+   * later, their PITR configs are created for DR.
    */
   public void clearExternallyOwnedPitrConfigs(Collection<String> dbNames) {
     if (updateExternallyOwnedPitrDbs(
-        dbs -> dbs.values().forEach(recordedDbNames -> recordedDbNames.removeAll(dbNames)))) {
+        dbs -> dbs.values().forEach(recorded -> recorded.keySet().removeAll(dbNames)))) {
       this.update();
     }
   }
@@ -346,14 +370,14 @@ public class XClusterConfig extends Model {
    *
    * @return Whether the content has changed and this config needs to be saved
    */
-  private boolean updateExternallyOwnedPitrDbs(Consumer<Map<UUID, Set<String>>> change) {
-    Map<UUID, Set<String>> current =
+  private boolean updateExternallyOwnedPitrDbs(Consumer<Map<UUID, Map<String, String>>> change) {
+    Map<UUID, Map<String, String>> current =
         this.externallyOwnedPitrDbs == null ? Collections.emptyMap() : this.externallyOwnedPitrDbs;
     // Always assign a new map so that the change to the json column is detected.
-    Map<UUID, Set<String>> updated = new HashMap<>();
-    current.forEach((uuid, dbNames) -> updated.put(uuid, new HashSet<>(dbNames)));
+    Map<UUID, Map<String, String>> updated = new HashMap<>();
+    current.forEach((uuid, recorded) -> updated.put(uuid, new HashMap<>(recorded)));
     change.accept(updated);
-    updated.values().removeIf(Set::isEmpty);
+    updated.values().removeIf(Map::isEmpty);
     if (updated.equals(current)) {
       return false;
     }
@@ -367,12 +391,12 @@ public class XClusterConfig extends Model {
       this.pitrConfigs.add(pitrConfig);
       changed = true;
     }
-    // From now on the ownership of the PITR config of this database is recorded on the PITR
-    // config itself.
+    // From now on the ownership and the name of the PITR config of this database are recorded on
+    // the PITR config itself.
     changed |=
         updateExternallyOwnedPitrDbs(
             dbs ->
-                dbs.getOrDefault(pitrConfig.getUniverse().getUniverseUUID(), new HashSet<>())
+                dbs.getOrDefault(pitrConfig.getUniverse().getUniverseUUID(), new HashMap<>())
                     .remove(pitrConfig.getDbName()));
     if (changed) {
       this.update();

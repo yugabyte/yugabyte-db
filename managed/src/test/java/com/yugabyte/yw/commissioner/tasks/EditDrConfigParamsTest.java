@@ -69,6 +69,7 @@ import play.libs.Json;
 public class EditDrConfigParamsTest extends CommissionerBaseTest {
 
   private static final String DB_NAME = "db1";
+  private static final String USER_PITR_NAME = "user-pitr";
   private static final long OLD_RETENTION_SEC = 3600L;
   private static final long OLD_INTERVAL_SEC = 600L;
   private static final long NEW_RETENTION_SEC = 7200L;
@@ -204,6 +205,8 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     params.retentionPeriodInSeconds = OLD_RETENTION_SEC;
     params.intervalInSeconds = OLD_INTERVAL_SEC;
     params.createdForDr = createdForDr;
+    // A PITR config that the user creates has a name, by which the user refers to it.
+    params.name = createdForDr ? null : USER_PITR_NAME;
     PitrConfig pitrConfig = PitrConfig.create(UUID.randomUUID(), params);
     xClusterConfig.addPitrConfig(pitrConfig);
     return pitrConfig;
@@ -251,6 +254,8 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertEquals(NEW_RETENTION_SEC, pitrConfig.getRetentionPeriod());
     assertEquals(NEW_INTERVAL_SEC, pitrConfig.getScheduleInterval());
     assertEquals(createdForDr, pitrConfig.isCreatedForDr());
+    // A PITR config that replaces one that was not created for DR must be found by the same name.
+    assertEquals(createdForDr ? null : USER_PITR_NAME, pitrConfig.getName());
   }
 
   private void assertDrConfigPitrParams(long retentionPeriodSec, long snapshotIntervalSec) {

@@ -4933,11 +4933,35 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
       long snapshotIntervalSeconds,
       @Nullable XClusterConfig xClusterConfig,
       boolean createdForDr) {
+    return createCreatePitrConfigTask(
+        universe,
+        keyspaceName,
+        tableType,
+        retentionPeriodSeconds,
+        snapshotIntervalSeconds,
+        xClusterConfig,
+        createdForDr,
+        null /* name */);
+  }
+
+  /**
+   * @param name The name of the PITR config; when it replaces a PITR config that had a name, it
+   *     must be that name, because that is how the owner of that PITR config refers to it
+   */
+  protected SubTaskGroup createCreatePitrConfigTask(
+      Universe universe,
+      String keyspaceName,
+      TableType tableType,
+      long retentionPeriodSeconds,
+      long snapshotIntervalSeconds,
+      @Nullable XClusterConfig xClusterConfig,
+      boolean createdForDr,
+      @Nullable String name) {
     SubTaskGroup subTaskGroup = createSubTaskGroup("CreatePitrConfig");
     CreatePitrConfigParams createPitrConfigParams = new CreatePitrConfigParams();
     createPitrConfigParams.setUniverseUUID(universe.getUniverseUUID());
     createPitrConfigParams.customerUUID = Customer.get(universe.getCustomerId()).getUuid();
-    createPitrConfigParams.name = null;
+    createPitrConfigParams.name = name;
     createPitrConfigParams.keyspaceName = keyspaceName;
     createPitrConfigParams.tableType = tableType;
     createPitrConfigParams.retentionPeriodInSeconds = retentionPeriodSeconds;

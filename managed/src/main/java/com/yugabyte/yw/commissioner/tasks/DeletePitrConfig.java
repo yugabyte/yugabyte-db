@@ -37,8 +37,9 @@ public class DeletePitrConfig extends UniverseTaskBase {
     public boolean ignoreErrors;
 
     // The xCluster config that deletes the PITR config in order to recreate it, if any. If the
-    // PITR config was not created for DR, that is recorded on this xCluster config so that the
-    // PITR config that replaces it, possibly in a later attempt, is not owned by DR either.
+    // PITR config was not created for DR, that and its name are recorded on this xCluster config
+    // so that the PITR config that replaces it, possibly in a later attempt, is not owned by DR
+    // either and has the same name.
     @JsonIgnore public XClusterConfig recreatingXClusterConfig;
   }
 
@@ -64,10 +65,11 @@ public class DeletePitrConfig extends UniverseTaskBase {
       try (YBClientApi client = ybService.getUniverseClient(universe)) {
         if (taskParams().recreatingXClusterConfig != null && !pitrConfig.isCreatedForDr()) {
           // Record it before the deletion: after it, nothing else says that the database had a
-          // PITR config which was not created for DR.
+          // PITR config which was not created for DR, or what its name was.
           taskParams()
               .recreatingXClusterConfig
-              .markPitrConfigExternallyOwned(universe.getUniverseUUID(), pitrConfig.getDbName());
+              .markPitrConfigExternallyOwned(
+                  universe.getUniverseUUID(), pitrConfig.getDbName(), pitrConfig.getName());
         }
         ListSnapshotSchedulesResponse scheduleListResp = client.listSnapshotSchedules(null);
         for (SnapshotScheduleInfo scheduleInfo : scheduleListResp.getSnapshotScheduleInfoList()) {

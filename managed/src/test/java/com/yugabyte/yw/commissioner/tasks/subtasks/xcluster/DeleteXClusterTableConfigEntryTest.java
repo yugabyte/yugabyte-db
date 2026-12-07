@@ -40,8 +40,8 @@ public class DeleteXClusterTableConfigEntryTest extends FakeDBApplication {
             Set.of("table1", "table2", "table3"),
             null /* tableIdsToBootstrap */,
             false /* imported */);
-    xClusterConfig.markPitrConfigExternallyOwned(targetUniverseUuid, "db1");
-    xClusterConfig.markPitrConfigExternallyOwned(targetUniverseUuid, "db2");
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverseUuid, "db1", null);
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverseUuid, "db2", null);
     // Use the config as a task does, loaded from the database.
     xClusterConfig = XClusterConfig.getOrBadRequest(xClusterConfig.getUuid());
   }

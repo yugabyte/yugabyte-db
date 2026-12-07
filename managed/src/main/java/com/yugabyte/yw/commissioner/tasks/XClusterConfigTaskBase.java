@@ -3573,7 +3573,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
    * that the xCluster config requires, and that attach it to the xCluster config. It is safe to
    * call again after a failed attempt: a PITR config that already has the right parameters is
    * reused, one with other parameters is replaced, and a missing one is created. The ownership
-   * ({@code createdForDr}) of a replaced PITR config is preserved.
+   * ({@code createdForDr}) and the name of a replaced PITR config are preserved.
    *
    * @param pitrParams The PITR parameters to use for a DR config; if null, or the xCluster config
    *     is not used for DR, the defaults from the runtime config are used
@@ -3612,11 +3612,12 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         log.info(
             "Deleting the existing PITR config and creating a new one with the new"
                 + " parameters");
-        // The new PITR config keeps the ownership of the one it replaces: one that was not
-        // created for DR must not be deleted with the DR config. In Future, we will set the PITR
-        // config with old params if it not required by DR. The delete subtask records the
-        // ownership on the xCluster config so that an attempt after a failure between the
-        // following two subtasks recreates the PITR config with the same ownership.
+        // The new PITR config keeps the ownership and the name of the one it replaces: one that
+        // was not created for DR must not be deleted with the DR config, and its owner refers to
+        // it by its name. In Future, we will set the PITR config with old params if it not
+        // required by DR. The delete subtask records both on the xCluster config so that an
+        // attempt after a failure between the following two subtasks recreates the PITR config
+        // the same way.
         boolean createdForDr = pitrConfigOptional.get().isCreatedForDr();
         createDeletePitrConfigTask(
             pitrConfigOptional.get().getUuid(),
@@ -3630,14 +3631,15 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             retentionPeriodSeconds,
             snapshotIntervalSeconds,
             xClusterConfig,
-            createdForDr);
+            createdForDr,
+            pitrConfigOptional.get().getName());
       } else {
         // Reusing the existing PITR config.
         createAddExistingPitrToXClusterConfig(xClusterConfig, pitrConfigOptional.get());
       }
     } else {
       // It is created for DR unless it replaces a PITR config that was not, which a previous
-      // attempt has deleted.
+      // attempt has deleted; then it also takes the name of that one.
       boolean createdForDr =
           !xClusterConfig.isPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
       log.info("Creating a new PITR config with createdForDr={}", createdForDr);
@@ -3648,7 +3650,8 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
           retentionPeriodSeconds,
           snapshotIntervalSeconds,
           xClusterConfig,
-          createdForDr);
+          createdForDr,
+          xClusterConfig.getExternallyOwnedPitrConfigName(universe.getUniverseUUID(), dbName));
     }
   }
 
