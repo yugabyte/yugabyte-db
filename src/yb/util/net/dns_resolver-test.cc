@@ -32,7 +32,7 @@
 
 #include "yb/util/net/dns_resolver.h"
 
-#include <fstream>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -41,12 +41,15 @@
 #include "yb/gutil/strings/util.h"
 
 #include "yb/util/countdown_latch.h"
+#include "yb/util/debug-util.h"
 #include "yb/util/env.h"
+#include "yb/util/faststring.h"
 #include "yb/util/metrics.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/signal_util.h"
 #include "yb/util/status_log.h"
+#include "yb/util/stol_utils.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
 #include "yb/util/thread.h"
@@ -57,22 +60,24 @@ namespace yb {
 
 namespace {
 
-constexpr auto kTaskDir = "/proc/self/task";
-
-Result<std::unordered_set<std::string>> ListThreads() {
-  auto tids = VERIFY_RESULT(Env::Default()->GetChildren(kTaskDir, ExcludeDots::kTrue));
-  return std::unordered_set<std::string>(tids.begin(), tids.end());
+Result<std::unordered_set<pid_t>> ThreadIds() {
+  std::vector<pid_t> tids;
+  RETURN_NOT_OK(ListThreads(&tids));
+  return std::unordered_set<pid_t>(tids.begin(), tids.end());
 }
 
-Result<uint64_t> BlockedSignals(const std::string& tid) {
-  std::ifstream status(Format("$0/$1/status", kTaskDir, tid));
-  std::string line;
-  while (std::getline(status, line)) {
-    if (line.starts_with("SigBlk:")) {
-      return std::stoull(line.substr(line.find_first_not_of(" \t", 7)), nullptr, 16);
-    }
-  }
-  return STATUS_FORMAT(NotFound, "No SigBlk for thread $0", tid);
+Result<uint64_t> BlockedSignals(pid_t tid) {
+  faststring contents;
+  RETURN_NOT_OK(ReadFileToString(
+      Env::Default(), Format("/proc/self/task/$0/status", tid), &contents));
+  std::string_view status(contents.char_data(), contents.size());
+  constexpr std::string_view kKey = "\nSigBlk:";
+  auto pos = status.find(kKey);
+  SCHECK_NE(pos, std::string_view::npos, NotFound, Format("No SigBlk for thread $0", tid));
+  auto value = status.substr(pos + kKey.size());
+  value = value.substr(0, value.find('\n'));
+  value.remove_prefix(std::min(value.find_first_not_of(" \t"), value.size()));
+  return CheckedStoull(value, 16);
 }
 
 } // namespace
@@ -125,17 +130,18 @@ TEST_F(DnsResolverTest, TestResolution) {
   }
 }
 
-TEST_F(DnsResolverTest, ResolverThreadBlocksYsqlSignals) {
+// Linux-only: reads per-thread signal masks from /proc.
+TEST_F(DnsResolverTest, YB_DISABLE_TEST_ON_MACOS(ResolverThreadBlocksYsqlSignals)) {
   auto old_mask = ASSERT_RESULT(ThreadSignalMaskUnblock(kYsqlHandledSignals));
   auto se = ScopeExit([&old_mask] { CHECK_OK(ThreadSignalMaskRestore(old_mask)); });
-  auto threads_before = ASSERT_RESULT(ListThreads());
+  auto threads_before = ASSERT_RESULT(ThreadIds());
 
   auto future = resolver_.ResolveFuture("localhost");
   ASSERT_EQ(future.wait_for(1s), std::future_status::ready);
   ASSERT_RESULT(Copy(future.get()));
 
   size_t new_threads = 0;
-  for (const auto& tid : ASSERT_RESULT(ListThreads())) {
+  for (auto tid : ASSERT_RESULT(ThreadIds())) {
     if (threads_before.contains(tid)) {
       continue;
     }
