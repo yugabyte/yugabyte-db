@@ -941,11 +941,18 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
     public Set<UUID> getAllRegionUUIDs() {
       PlacementInfo overallPlacement = getOverallPlacement();
       if (overallPlacement != null) {
-        return overallPlacement.azInfoStream()
+        return overallPlacement
+            .azInfoStream()
             .map(azInfo -> azInfo.region.uuid)
-            .collect(Collectors.toSet());
+            .collect(Collectors.toCollection(LinkedHashSet::new)); // keep the order.
       }
       return Collections.emptySet();
+    }
+
+    /** First region in placement order; throws NoSuchElementException if there is no placement. */
+    @JsonIgnore
+    public UUID getFirstRegionUUID() {
+      return getAllRegionUUIDs().iterator().next();
     }
 
     @JsonIgnore
