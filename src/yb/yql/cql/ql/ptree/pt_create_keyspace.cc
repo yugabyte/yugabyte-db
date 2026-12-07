@@ -52,6 +52,14 @@ Status PTCreateKeyspace::Analyze(SemContext *sem_context) {
                               ErrorCode::INVALID_ARGUMENTS);
   }
 
+  // Same rule and error text as Cassandra, which does not allow '/' in keyspace names.
+  if (name_->find('/') != MCString::npos) {
+    return sem_context->Error(loc(),
+                              Format("\"$0\" is not a valid keyspace name",
+                                     name_->c_str()).c_str(),
+                              ErrorCode::INVALID_ARGUMENTS);
+  }
+
   if (FLAGS_use_cassandra_authentication) {
     RETURN_NOT_OK(sem_context->CheckHasAllKeyspacesPermission(loc(),
         PermissionType::CREATE_PERMISSION));

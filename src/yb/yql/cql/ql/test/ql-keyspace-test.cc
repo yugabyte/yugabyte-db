@@ -133,6 +133,27 @@ TEST_F(TestQLKeyspace, TestQLCreateKeyspaceSimple) {
       "Feature Not Supported");
 }
 
+TEST_F(TestQLKeyspace, TestQLCreateKeyspaceNameWithSlash) {
+  // Init the simulated cluster.
+  ASSERT_NO_FATALS(CreateSimulatedCluster());
+
+  // Get an available processor.
+  TestQLProcessor *processor = GetQLProcessor();
+
+  const string slash_name = "\"a/b\"";
+  const string error = "\"a/b\" is not a valid keyspace name";
+
+  EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceStmt(slash_name), error);
+  EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceIfNotExistsStmt(slash_name), error);
+  EXEC_INVALID_STMT_WITH_ERROR(CreateSchemaStmt(slash_name), error);
+  EXEC_INVALID_STMT_WITH_ERROR(CreateSchemaIfNotExistsStmt(slash_name), error);
+
+  // Other quoted names are still accepted.
+  const string quoted_name = "\"a.b-C\"";
+  EXEC_VALID_STMT(CreateKeyspaceStmt(quoted_name));
+  EXEC_VALID_STMT(DropKeyspaceStmt(quoted_name));
+}
+
 TEST_F(TestQLKeyspace, TestQLCreateKeyspaceIfNotExists) {
   // Init the simulated cluster.
   ASSERT_NO_FATALS(CreateSimulatedCluster());
