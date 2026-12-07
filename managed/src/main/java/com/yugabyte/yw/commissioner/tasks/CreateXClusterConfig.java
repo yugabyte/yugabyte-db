@@ -804,12 +804,6 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
           if (pitrConfigOnTargetOptional.isPresent()) {
             PitrConfig pitrConfig = pitrConfigOnTargetOptional.get();
             oldPitrCreatedForDr = pitrConfig.isCreatedForDr();
-            if (!oldPitrCreatedForDr) {
-              // The PITR config is deleted long before it is recreated; record its ownership so
-              // that an attempt after a failure in between recreates it with the same ownership.
-              xClusterConfig.markPitrConfigExternallyOwned(
-                  targetUniverse.getUniverseUUID(), namespaceName);
-            }
             // if new PITR will not be created, need to add pitr config to existing xcluster config.
             // If PITR is dropped, this will dropped from cascade.
             if (pitrConfig.getRetentionPeriod() == retentionPeriodSeconds
@@ -819,11 +813,14 @@ public class CreateXClusterConfig extends XClusterConfigTaskBase {
 
             // Delete the PITR config if the the bootstrap required predicate is true (db cannot
             // be dropped if there is a PITR config associated to it) or the PITR config has
-            // different parameters.
+            // different parameters. It is recreated long after this, so the delete subtask
+            // records its ownership on the xCluster config for an attempt after a failure in
+            // between to recreate it with the same ownership.
             createDeletePitrConfigTask(
                     pitrConfig.getUuid(),
                     targetUniverse.getUniverseUUID(),
-                    false /* ignoreErrors */)
+                    false /* ignoreErrors */,
+                    xClusterConfig /* recreatingXClusterConfig */)
                 .setShouldRunPredicate(
                     bootstrapRequiredPredicate.or(
                         task ->

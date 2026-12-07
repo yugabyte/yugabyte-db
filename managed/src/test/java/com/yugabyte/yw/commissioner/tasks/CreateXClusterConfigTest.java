@@ -737,6 +737,9 @@ public class CreateXClusterConfigTest extends CommissionerBaseTest {
         Set.of(sourceUniverse.getUniverseUUID(), targetUniverseUUID), pitrConfigs.keySet());
     assertTrue(pitrConfigs.get(sourceUniverse.getUniverseUUID()).isCreatedForDr());
     assertFalse(pitrConfigs.get(targetUniverseUUID).isCreatedForDr());
+    // The ownership is recorded on the PITR config again, so the record that carried it across
+    // the attempts must be gone; it would wrongly apply to a PITR config created later.
+    assertFalse(xClusterConfig.isPitrConfigExternallyOwned(targetUniverseUUID, namespace1Name));
 
     xClusterConfig.delete();
   }

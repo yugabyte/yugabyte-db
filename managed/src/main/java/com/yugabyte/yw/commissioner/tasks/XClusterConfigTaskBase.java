@@ -3614,17 +3614,15 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                 + " parameters");
         // The new PITR config keeps the ownership of the one it replaces: one that was not
         // created for DR must not be deleted with the DR config. In Future, we will set the PITR
-        // config with old params if it not required by DR.
+        // config with old params if it not required by DR. The delete subtask records the
+        // ownership on the xCluster config so that an attempt after a failure between the
+        // following two subtasks recreates the PITR config with the same ownership.
         boolean createdForDr = pitrConfigOptional.get().isCreatedForDr();
-        if (!createdForDr) {
-          // Record the ownership so that an attempt after a failure between the following two
-          // subtasks recreates the PITR config with the same ownership.
-          xClusterConfig.markPitrConfigExternallyOwned(universe.getUniverseUUID(), dbName);
-        }
         createDeletePitrConfigTask(
             pitrConfigOptional.get().getUuid(),
             universe.getUniverseUUID(),
-            false /* ignoreErrors */);
+            false /* ignoreErrors */,
+            xClusterConfig /* recreatingXClusterConfig */);
         createCreatePitrConfigTask(
             universe,
             dbName,
@@ -3873,13 +3871,14 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
    * @return The created subtask group
    */
   protected SubTaskGroup createXClusterRemoveNamespaceFromOutboundReplicationGroupTask(
-      XClusterConfig xClusterConfig, String dbId, boolean keepEntry) {
+      XClusterConfig xClusterConfig, String dbId, @Nullable String dbName, boolean keepEntry) {
     SubTaskGroup subTaskGroup =
         createSubTaskGroup("XClusterRemoveNamespaceFromOutboundReplication");
     XClusterRemoveNamespaceFromOutboundReplicationGroup.Params taskParams =
         new XClusterRemoveNamespaceFromOutboundReplicationGroup.Params();
     taskParams.xClusterConfig = xClusterConfig;
     taskParams.dbToRemove = dbId;
+    taskParams.dbNameToRemove = dbName;
     taskParams.keepEntry = keepEntry;
     XClusterRemoveNamespaceFromOutboundReplicationGroup task =
         createTask(XClusterRemoveNamespaceFromOutboundReplicationGroup.class);

@@ -49,6 +49,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
@@ -243,9 +244,14 @@ public class XClusterConfig extends Model {
   /**
    * Universe UUID to the names of the databases whose PITR config on that universe was not created
    * for DR and was deleted by this config in order to recreate it, e.g., to drop the database
-   * before bootstrapping. The PITR config row, which is where this is normally recorded, does not
-   * exist between the deletion and the recreation, so it is kept here for a later attempt to
-   * recreate the PITR config with the same ownership.
+   * before bootstrapping. The PITR config row, which is where the ownership is normally recorded,
+   * does not exist between the deletion and the recreation, so it is kept here for a later attempt
+   * to recreate the PITR config with the same ownership.
+   *
+   * <p>An entry only lives for that gap: it is added when the PITR config is deleted, and removed
+   * when a PITR config for the database is attached to this config again or the database stops
+   * being part of this config. Otherwise it would make a PITR config that DR creates later for that
+   * database look like it is not owned by DR, and it would not be deleted with the DR config.
    */
   @Column(columnDefinition = "TEXT")
   @DbJson
@@ -297,27 +303,21 @@ public class XClusterConfig extends Model {
   }
 
   /**
-   * Records that the PITR config of the database on the universe is not owned by DR, so it will not
-   * be deleted with this config even if this config has to delete and recreate it.
+   * Records that the PITR config of the database on the universe, which this config is about to
+   * delete in order to recreate it, is not owned by DR, so that the PITR config that replaces it
+   * will not be deleted with this config.
    */
   public void markPitrConfigExternallyOwned(UUID universeUuid, String dbName) {
-    if (isPitrConfigExternallyOwned(universeUuid, dbName)) {
-      return;
+    if (updateExternallyOwnedPitrDbs(
+        dbs -> dbs.computeIfAbsent(universeUuid, uuid -> new HashSet<>()).add(dbName))) {
+      this.update();
     }
-    // Assign a new map so that the change to the json column is detected.
-    Map<UUID, Set<String>> updated = new HashMap<>();
-    if (this.externallyOwnedPitrDbs != null) {
-      this.externallyOwnedPitrDbs.forEach(
-          (uuid, dbNames) -> updated.put(uuid, new HashSet<>(dbNames)));
-    }
-    updated.computeIfAbsent(universeUuid, uuid -> new HashSet<>()).add(dbName);
-    this.externallyOwnedPitrDbs = updated;
-    this.update();
   }
 
   /**
-   * Whether a PITR config that this config creates for the database on the universe replaces one
-   * that was not created for DR.
+   * Whether the database on the universe has no PITR config because this config has deleted one
+   * that was not created for DR, in which case the PITR config that this config creates for the
+   * database replaces that one and must not be owned by DR either.
    */
   @JsonIgnore
   public boolean isPitrConfigExternallyOwned(UUID universeUuid, String dbName) {
@@ -327,9 +327,54 @@ public class XClusterConfig extends Model {
             .contains(dbName);
   }
 
+  /**
+   * Forgets the recorded PITR config ownership of the databases on both universes. It must be
+   * called when the databases stop being part of this config, because a PITR config that this
+   * config deleted for them will not be recreated; if they are added to this config again later,
+   * their PITR configs are created for DR.
+   */
+  public void clearExternallyOwnedPitrConfigs(Collection<String> dbNames) {
+    if (updateExternallyOwnedPitrDbs(
+        dbs -> dbs.values().forEach(recordedDbNames -> recordedDbNames.removeAll(dbNames)))) {
+      this.update();
+    }
+  }
+
+  /**
+   * Applies the change to a copy of {@link #externallyOwnedPitrDbs} and, if that changes its
+   * content, sets it without saving.
+   *
+   * @return Whether the content has changed and this config needs to be saved
+   */
+  private boolean updateExternallyOwnedPitrDbs(Consumer<Map<UUID, Set<String>>> change) {
+    Map<UUID, Set<String>> current =
+        this.externallyOwnedPitrDbs == null ? Collections.emptyMap() : this.externallyOwnedPitrDbs;
+    // Always assign a new map so that the change to the json column is detected.
+    Map<UUID, Set<String>> updated = new HashMap<>();
+    current.forEach((uuid, dbNames) -> updated.put(uuid, new HashSet<>(dbNames)));
+    change.accept(updated);
+    updated.values().removeIf(Set::isEmpty);
+    if (updated.equals(current)) {
+      return false;
+    }
+    this.externallyOwnedPitrDbs = updated.isEmpty() ? null : updated;
+    return true;
+  }
+
   public void addPitrConfig(PitrConfig pitrConfig) {
+    boolean changed = false;
     if (this.pitrConfigs.stream().noneMatch(p -> p.getUuid().equals(pitrConfig.getUuid()))) {
       this.pitrConfigs.add(pitrConfig);
+      changed = true;
+    }
+    // From now on the ownership of the PITR config of this database is recorded on the PITR
+    // config itself.
+    changed |=
+        updateExternallyOwnedPitrDbs(
+            dbs ->
+                dbs.getOrDefault(pitrConfig.getUniverse().getUniverseUUID(), new HashSet<>())
+                    .remove(pitrConfig.getDbName()));
+    if (changed) {
       this.update();
     }
   }

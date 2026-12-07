@@ -241,6 +241,11 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
                 pitrConfig -> pitrConfig));
   }
 
+  private boolean isPitrConfigExternallyOwned(Universe universe) {
+    return XClusterConfig.getOrBadRequest(xClusterConfig.getUuid())
+        .isPitrConfigExternallyOwned(universe.getUniverseUUID(), DB_NAME);
+  }
+
   private void assertPitrConfig(PitrConfig pitrConfig, boolean createdForDr) {
     assertNotNull(pitrConfig);
     assertEquals(NEW_RETENTION_SEC, pitrConfig.getRetentionPeriod());
@@ -275,6 +280,32 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertEquals(
         XClusterConfigStatusType.Running,
         XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).getStatus());
+    assertFalse(isPitrConfigExternallyOwned(sourceUniverse));
+    assertFalse(isPitrConfigExternallyOwned(targetUniverse));
+  }
+
+  // The record that carries the ownership of a PITR config from its deletion to its recreation
+  // must not outlive the recreation: when that PITR config is gone later and DR has to create one
+  // for the database, it is created for DR and must be deleted with the DR config.
+  @Test
+  public void testPitrCreatedAfterRecreatedPitrIsGoneIsOwnedByDr() {
+    addPitrConfig(sourceUniverse, true /* createdForDr */);
+    addPitrConfig(targetUniverse, false /* createdForDr */);
+
+    TaskInfo taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+    PitrConfig recreatedTargetPitr =
+        getPitrConfigByUniverseUuid().get(targetUniverse.getUniverseUUID());
+    assertPitrConfig(recreatedTargetPitr, false /* createdForDr */);
+
+    recreatedTargetPitr.delete();
+    taskInfo = editPitrParams();
+    assertNotNull(taskInfo);
+    assertEquals(Success, taskInfo.getTaskState());
+    Map<UUID, PitrConfig> pitrConfigs = getPitrConfigByUniverseUuid();
+    assertEquals(2, pitrConfigs.size());
+    assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), true /* createdForDr */);
   }
 
   // When the edit fails after deleting a PITR config and before recreating it, running the edit
@@ -296,6 +327,9 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertEquals(
         XClusterConfigStatusType.Failed,
         XClusterConfig.getOrBadRequest(xClusterConfig.getUuid()).getStatus());
+    // Only the ownership of the deleted PITR config that was not created for DR is recorded.
+    assertTrue(isPitrConfigExternallyOwned(targetUniverse));
+    assertFalse(isPitrConfigExternallyOwned(sourceUniverse));
 
     taskInfo = editPitrParams();
     assertNotNull(taskInfo);
@@ -305,6 +339,7 @@ public class EditDrConfigParamsTest extends CommissionerBaseTest {
     assertPitrConfig(pitrConfigs.get(sourceUniverse.getUniverseUUID()), true /* createdForDr */);
     assertPitrConfig(pitrConfigs.get(targetUniverse.getUniverseUUID()), false /* createdForDr */);
     assertDrConfigPitrParams(NEW_RETENTION_SEC, NEW_INTERVAL_SEC);
+    assertFalse(isPitrConfigExternallyOwned(targetUniverse));
   }
 
   // A DR config that has lost a PITR config is repaired by editing its PITR parameters.

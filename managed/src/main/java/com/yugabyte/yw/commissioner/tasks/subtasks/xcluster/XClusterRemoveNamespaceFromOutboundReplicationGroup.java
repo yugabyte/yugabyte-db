@@ -34,6 +34,9 @@ public class XClusterRemoveNamespaceFromOutboundReplicationGroup extends XCluste
     // The db to be removed from the xcluster replication must be stored in the dbToRemove field.
     public String dbToRemove;
 
+    // The name of the db to be removed, if it is known.
+    public String dbNameToRemove;
+
     public boolean keepEntry;
   }
 
@@ -85,6 +88,9 @@ public class XClusterRemoveNamespaceFromOutboundReplicationGroup extends XCluste
         log.info(
             "Removing db id: {} from xClusterConfig Object {}", dbId, xClusterConfig.getUuid());
         xClusterConfig.removeNamespaces(Set.of(dbId));
+        if (taskParams().dbNameToRemove != null) {
+          xClusterConfig.clearExternallyOwnedPitrConfigs(Set.of(taskParams().dbNameToRemove));
+        }
       }
 
       log.debug(

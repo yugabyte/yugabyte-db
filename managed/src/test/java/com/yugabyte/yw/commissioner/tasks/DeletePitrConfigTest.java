@@ -13,6 +13,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.models.CustomerTask;
@@ -20,6 +21,7 @@ import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.XClusterConfig;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Collections;
 import java.util.UUID;
@@ -177,5 +179,48 @@ public class DeletePitrConfigTest extends CommissionerBaseTest {
 
     // Verify pitr config still exists in DB when error is ignored
     assertTrue(PitrConfig.maybeGet(pitrConfig.getUuid()).isPresent());
+  }
+
+  /**
+   * Runs the task as a subtask of an xCluster task that deletes the PITR config in order to
+   * recreate it.
+   *
+   * @return Whether the xCluster config has recorded that the PITR config is not owned by DR
+   */
+  private boolean deleteToRecreateAndGetOwnershipRecord(boolean createdForDr) throws Exception {
+    pitrConfig.setCreatedForDr(createdForDr);
+    pitrConfig.update();
+    Universe otherUniverse = ModelFactory.createUniverse("other-universe", defaultCustomer.getId());
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(
+            "test-config", otherUniverse.getUniverseUUID(), defaultUniverse.getUniverseUUID());
+
+    ListSnapshotSchedulesResponse listResponse = mock(ListSnapshotSchedulesResponse.class);
+    when(listResponse.getSnapshotScheduleInfoList()).thenReturn(Collections.emptyList());
+    when(mockClient.listSnapshotSchedules(isNull())).thenReturn(listResponse);
+    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+
+    DeletePitrConfig.Params params = createParams();
+    params.recreatingXClusterConfig = xClusterConfig;
+    DeletePitrConfig task = AbstractTaskBase.createTask(DeletePitrConfig.class);
+    task.initialize(params);
+    task.run();
+
+    assertFalse(PitrConfig.maybeGet(pitrConfig.getUuid()).isPresent());
+    return XClusterConfig.getOrBadRequest(xClusterConfig.getUuid())
+        .isPitrConfigExternallyOwned(defaultUniverse.getUniverseUUID(), "test-keyspace");
+  }
+
+  // After the deletion, nothing else says that the database had a PITR config that was not
+  // created for DR, so it must be recorded for the PITR config that replaces it.
+  @Test
+  public void testDeleteToRecreateRecordsOwnershipOfPitrConfigNotCreatedForDr() throws Exception {
+    assertTrue(deleteToRecreateAndGetOwnershipRecord(false /* createdForDr */));
+  }
+
+  @Test
+  public void testDeleteToRecreateDoesNotRecordOwnershipOfPitrConfigCreatedForDr()
+      throws Exception {
+    assertFalse(deleteToRecreateAndGetOwnershipRecord(true /* createdForDr */));
   }
 }

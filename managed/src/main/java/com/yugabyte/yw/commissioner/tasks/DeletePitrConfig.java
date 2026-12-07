@@ -1,12 +1,14 @@
 // Copyright (c) YugabyteDB, Inc.
 package com.yugabyte.yw.commissioner.tasks;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.XClusterConfig;
 import java.util.Optional;
 import java.util.UUID;
 import javax.inject.Inject;
@@ -33,6 +35,11 @@ public class DeletePitrConfig extends UniverseTaskBase {
     public UUID pitrConfigUuid;
 
     public boolean ignoreErrors;
+
+    // The xCluster config that deletes the PITR config in order to recreate it, if any. If the
+    // PITR config was not created for DR, that is recorded on this xCluster config so that the
+    // PITR config that replaces it, possibly in a later attempt, is not owned by DR either.
+    @JsonIgnore public XClusterConfig recreatingXClusterConfig;
   }
 
   @Override
@@ -55,6 +62,13 @@ public class DeletePitrConfig extends UniverseTaskBase {
       PitrConfig pitrConfig = optionalPitrConfig.get();
       Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
       try (YBClientApi client = ybService.getUniverseClient(universe)) {
+        if (taskParams().recreatingXClusterConfig != null && !pitrConfig.isCreatedForDr()) {
+          // Record it before the deletion: after it, nothing else says that the database had a
+          // PITR config which was not created for DR.
+          taskParams()
+              .recreatingXClusterConfig
+              .markPitrConfigExternallyOwned(universe.getUniverseUUID(), pitrConfig.getDbName());
+        }
         ListSnapshotSchedulesResponse scheduleListResp = client.listSnapshotSchedules(null);
         for (SnapshotScheduleInfo scheduleInfo : scheduleListResp.getSnapshotScheduleInfoList()) {
           if (scheduleInfo.getSnapshotScheduleUUID().equals(pitrConfig.getUuid())) {

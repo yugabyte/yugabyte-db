@@ -9,6 +9,7 @@ import static org.junit.Assert.assertTrue;
 
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.models.XClusterConfig.ConfigType;
 import com.yugabyte.yw.models.XClusterConfig.TableType;
 import com.yugabyte.yw.models.XClusterConfig.XClusterConfigStatusType;
@@ -18,8 +19,10 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.UUID;
 import org.junit.Before;
 import org.junit.Test;
+import org.yb.CommonTypes;
 
 public class XClusterConfigTest extends FakeDBApplication {
   private Universe sourceUniverse;
@@ -58,6 +61,76 @@ public class XClusterConfigTest extends FakeDBApplication {
     assertTrue(found.isPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db1"));
     assertFalse(found.isPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db2"));
     assertFalse(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db3"));
+  }
+
+  private PitrConfig createPitrConfig(Universe universe, String dbName) {
+    CreatePitrConfigParams params = new CreatePitrConfigParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.customerUUID = defaultCustomer.getUuid();
+    params.keyspaceName = dbName;
+    params.tableType = CommonTypes.TableType.PGSQL_TABLE_TYPE;
+    params.retentionPeriodInSeconds = 3600L;
+    params.intervalInSeconds = 600L;
+    return PitrConfig.create(UUID.randomUUID(), params);
+  }
+
+  // Once a PITR config is attached for the database, its ownership is recorded on the PITR config
+  // itself; a leftover record would apply to a PITR config created for the database later.
+  @Test
+  public void testAddPitrConfigClearsExternallyOwnedRecord() {
+    UUID xClusterConfigUuid =
+        XClusterConfig.create(
+                "xcluster config",
+                sourceUniverse.getUniverseUUID(),
+                targetUniverse.getUniverseUUID(),
+                XClusterConfigStatusType.Initialized,
+                false /* imported */)
+            .getUuid();
+    XClusterConfig xClusterConfig = XClusterConfig.getOrBadRequest(xClusterConfigUuid);
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1");
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db2");
+    xClusterConfig.markPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db1");
+
+    PitrConfig pitrConfig = createPitrConfig(targetUniverse, "db1");
+    xClusterConfig.addPitrConfig(pitrConfig);
+
+    XClusterConfig found = XClusterConfig.getOrBadRequest(xClusterConfigUuid);
+    assertEquals(1, found.getPitrConfigs().size());
+    assertFalse(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1"));
+    assertTrue(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db2"));
+    assertTrue(found.isPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db1"));
+
+    // Attaching a PITR config that is already attached still clears the record.
+    found.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1");
+    found.addPitrConfig(pitrConfig);
+    found = XClusterConfig.getOrBadRequest(xClusterConfigUuid);
+    assertEquals(1, found.getPitrConfigs().size());
+    assertFalse(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1"));
+  }
+
+  @Test
+  public void testClearExternallyOwnedPitrConfigs() {
+    XClusterConfig xClusterConfig =
+        XClusterConfig.create(
+            "xcluster config",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            XClusterConfigStatusType.Initialized,
+            false /* imported */);
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1");
+    xClusterConfig.markPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db2");
+    xClusterConfig.markPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db1");
+
+    xClusterConfig.clearExternallyOwnedPitrConfigs(Set.of("db1", "db3"));
+
+    XClusterConfig found = XClusterConfig.getOrBadRequest(xClusterConfig.getUuid());
+    assertFalse(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db1"));
+    assertFalse(found.isPitrConfigExternallyOwned(sourceUniverse.getUniverseUUID(), "db1"));
+    assertTrue(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db2"));
+
+    found.clearExternallyOwnedPitrConfigs(Set.of("db2"));
+    found = XClusterConfig.getOrBadRequest(xClusterConfig.getUuid());
+    assertFalse(found.isPitrConfigExternallyOwned(targetUniverse.getUniverseUUID(), "db2"));
   }
 
   @Test
