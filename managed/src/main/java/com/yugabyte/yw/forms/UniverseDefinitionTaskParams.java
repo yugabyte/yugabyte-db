@@ -1263,12 +1263,8 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
   }
 
   @Data
+  @JsonIgnoreProperties({"enableLoadBalancer", "exposingServiceState"})
   public static class K8sProviderSpecification {
-    @ApiModelProperty protected boolean enableLoadBalancer;
-
-    @ApiModelProperty
-    protected ExposingServiceState exposingServiceState = ExposingServiceState.UNEXPOSED;
-
     @ApiModelProperty protected String helmOverrides;
     @ApiModelProperty protected Map<String, String> azHelmOverrides;
   }

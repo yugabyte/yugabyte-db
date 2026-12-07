@@ -23,7 +23,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Sets;
 import com.google.common.net.HostAndPort;
@@ -308,6 +311,63 @@ public class UniverseTest extends FakeDBApplication {
         GFlagsUtil.getGFlagsForNode(
             null, UniverseTaskBase.ServerType.TSERVER, primary, stored.clusters);
     tserverGFlags.forEach((name, value) -> assertEquals(value, nodeGFlags.get(name)));
+  }
+
+  @Test
+  public void testRemovedProviderSpecLoadBalancerFieldsIgnoredOnLoad() throws Exception {
+    Universe universe = createUniverse(defaultCustomer.getId());
+    UUID providerUUID = UUID.randomUUID();
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams.ProviderSpecification providerSpec =
+              new UniverseDefinitionTaskParams.ProviderSpecification();
+          providerSpec.setProviderUUID(providerUUID);
+          providerSpec.setProviderType(CloudType.kubernetes);
+          providerSpec.setHelmOverrides("foo: bar");
+          u.getUniverseDetails().getPrimaryCluster().userIntent.providerSpecifications =
+              new ArrayList<>(List.of(providerSpec));
+        });
+    // Details stored before enableLoadBalancer and exposingServiceState were removed.
+    ObjectNode details = (ObjectNode) Json.parse(getStoredDetailsJson(universe.getUniverseUUID()));
+    ObjectNode storedProviderSpec =
+        (ObjectNode) details.at("/clusters/0/userIntent/providerSpecifications/0");
+    storedProviderSpec.put("enableLoadBalancer", true);
+    storedProviderSpec.put("exposingServiceState", "EXPOSED");
+    // The shared mapper skips unknown fields anyway; a strict one relies on @JsonIgnoreProperties.
+    ObjectMapper strictMapper =
+        Json.mapper().copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+    UniverseDefinitionTaskParams.ProviderSpecification strictlyRead =
+        strictMapper.treeToValue(
+            storedProviderSpec, UniverseDefinitionTaskParams.ProviderSpecification.class);
+    assertEquals("foo: bar", strictlyRead.getHelmOverrides());
+    DB.sqlUpdate("UPDATE universe SET universe_details_json = :json WHERE universe_uuid = :uuid")
+        .setParameter("json", details.toString())
+        .setParameter("uuid", universe.getUniverseUUID())
+        .execute();
+
+    Universe loaded = Universe.getOrBadRequest(universe.getUniverseUUID());
+    List<UniverseDefinitionTaskParams.ProviderSpecification> providerSpecs =
+        loaded.getUniverseDetails().getPrimaryCluster().userIntent.providerSpecifications;
+    assertEquals(1, providerSpecs.size());
+    assertEquals(providerUUID, providerSpecs.get(0).getProviderUUID());
+    assertEquals("foo: bar", providerSpecs.get(0).getHelmOverrides());
+
+    // The next save drops them from the stored details.
+    Universe.saveDetails(universe.getUniverseUUID(), u -> {});
+    JsonNode resaved =
+        Json.parse(getStoredDetailsJson(universe.getUniverseUUID()))
+            .at("/clusters/0/userIntent/providerSpecifications/0");
+    assertFalse(resaved.has("enableLoadBalancer"));
+    assertFalse(resaved.has("exposingServiceState"));
+    assertEquals("foo: bar", resaved.get("helmOverrides").asText());
+  }
+
+  private static String getStoredDetailsJson(UUID universeUUID) {
+    return DB.sqlQuery("SELECT universe_details_json FROM universe WHERE universe_uuid = :uuid")
+        .setParameter("uuid", universeUUID)
+        .findOne()
+        .getString("universe_details_json");
   }
 
   @Test
