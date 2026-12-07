@@ -1299,6 +1299,44 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
   }
 
   @Test
+  public void testTurningOffPrimaryLoadBalancerNextToReadReplicaDeletesAfterCheckpoint() {
+    allowManagedLoadBalancer();
+    Universe universe = createUniverseForProviderWithReadReplica("rr-lb-off", defaultProvider);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    UUID primaryUUID = universe.getUniverseDetails().getPrimaryCluster().uuid;
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.setManagedLoadBalancer(privateLb());
+              ManagedLoadBalancerState state = new ManagedLoadBalancerState();
+              state.put(
+                  new ManagedLoadBalancer(
+                      primaryUUID,
+                      Region.getByCode(defaultProvider, "region-1").getUuid(),
+                      ManagedLoadBalancer.Scheme.PRIVATE,
+                      ImmutableList.of(),
+                      ManagedLoadBalancerUtil.getPrivateName(primaryUUID),
+                      "lbi-0123.elb.us-west-2.amazonaws.com"));
+              details.setManagedLoadBalancerState(state);
+            });
+    // The request carries the unchanged read replica after the primary.
+    TaskInfo taskInfo = submitTask(flipManagedLoadBalancer(universe, false));
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    List<TaskType> subTasks = subTaskTypes(taskInfo);
+    // Rollback can't recreate a deleted load balancer.
+    assertTrue(
+        subTasks.toString(),
+        subTasks.indexOf(TaskType.MarkRollbackUnsafe) >= 0
+            && subTasks.indexOf(TaskType.MarkRollbackUnsafe)
+                < subTasks.indexOf(TaskType.DeleteManagedLoadBalancer));
+  }
+
+  @Test
   public void testStateTransitionDeltaCapturedOnFailedShrink() {
     doAnswer(
             invocation -> {

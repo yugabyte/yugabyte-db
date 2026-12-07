@@ -32,6 +32,7 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.ManagedLoadBalancer;
+import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.MasterState;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
@@ -405,8 +406,20 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     // Placement change remains a checkpoint for edits with no tserver add/remove (idempotent).
     // A cluster this edit leaves alone hands it to the next cluster: the push carries every
     // cluster's new placement, so the primary of a read replica edit would otherwise end the
-    // rollback-safe window before the read replica creates its VMs. The managed load balancer
-    // counts as a change whenever it is on, because freeze has already saved its new settings.
+    // rollback-safe window before the read replica creates its VMs. Freeze has already saved the
+    // new load balancer settings, so they can't show a change: a cluster whose load balancer is on
+    // never defers, nor does one that will delete a load balancer (a turn-off or a leftover), since
+    // rollback can't bring a deleted one back.
+    ManagedLoadBalancerState lbState = universe.getUniverseDetails().getManagedLoadBalancerState();
+    List<ManagedLoadBalancer> plannedLbs =
+        ManagedLoadBalancerUtil.planLoadBalancers(cluster, lbState);
+    boolean deletesLoadBalancers =
+        lbState != null
+            && lbState.getLoadBalancers().stream()
+                .anyMatch(
+                    lb ->
+                        lb.getClusterUuid().equals(cluster.uuid)
+                            && plannedLbs.stream().noneMatch(lb::matches));
     boolean deferToNextCluster =
         !cluster.uuid.equals(clusters.get(clusters.size() - 1).uuid)
             && nodesToProvision.isEmpty()
@@ -415,8 +428,8 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
             && removeMasters.isEmpty()
             && newTservers.isEmpty()
             && tserversToBeRemoved.isEmpty()
-            && !ManagedLoadBalancerUtil.isEnabled(existingCluster)
             && !ManagedLoadBalancerUtil.isEnabled(cluster)
+            && !deletesLoadBalancers
             && isPushedPlacementSame(existingCluster, cluster);
     if (!deferToNextCluster) {
       createMarkRollbackUnsafeTaskOnce();
@@ -537,9 +550,6 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     // Delete the load balancers of the cluster that the new placement does not call for, after
     // their nodes are gone. This also cleans up a load balancer left by an edit that was rolled
     // back.
-    List<ManagedLoadBalancer> plannedLbs =
-        ManagedLoadBalancerUtil.planLoadBalancers(
-            cluster, universe.getUniverseDetails().getManagedLoadBalancerState());
     createDeleteManagedLoadBalancerTasks(
         lb ->
             lb.getClusterUuid().equals(cluster.uuid) && plannedLbs.stream().noneMatch(lb::matches),
