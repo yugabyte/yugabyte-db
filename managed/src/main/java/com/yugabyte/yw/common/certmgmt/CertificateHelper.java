@@ -5,7 +5,6 @@ package com.yugabyte.yw.common.certmgmt;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
-import com.cronutils.utils.StringUtils;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -34,8 +33,6 @@ import java.io.StringReader;
 import java.io.StringWriter;
 import java.math.BigInteger;
 import java.security.*;
-import java.security.MessageDigest;
-import java.security.PublicKey;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -101,7 +98,17 @@ import play.libs.Json;
 @Slf4j
 /* Helper class for Certificates */
 public class CertificateHelper {
+  // Finds the "~N" suffix YBA appends to make a generated label unique. It runs on stored labels
+  // (user, operator, generated and pre-validation ones), so a match does not mean the label
+  // passed CERT_LABEL_REGEX.
   public static final Pattern CERT_LABEL_PATTERN = Pattern.compile("(.*)~([0-9]+)(.*)");
+
+  // Allowed characters for a certificate label given by a user. '~' is left out because YBA
+  // appends "~N" to make labels unique. The length leaves room for that suffix in the
+  // varchar(255) label column.
+  public static final int CERT_LABEL_MAX_LENGTH = 200;
+  public static final Pattern CERT_LABEL_REGEX =
+      Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0," + (CERT_LABEL_MAX_LENGTH - 1) + "}$");
 
   public static final String CERT_PATH = "%s/certs/%s/%s";
 
@@ -189,6 +196,18 @@ public class CertificateHelper {
 
   public static String getCADirPath(String storagePath, UUID customerUUID, UUID caCertUUID) {
     return String.format(CERT_PATH, storagePath, customerUUID.toString(), caCertUUID.toString());
+  }
+
+  /** Refuses a certificate label given by a user unless it matches {@link #CERT_LABEL_REGEX}. */
+  public static void validateCertLabel(String label) {
+    if (Strings.isNullOrEmpty(label) || !CERT_LABEL_REGEX.matcher(label).matches()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Invalid certificate label '%s'. It must be 1 to %d characters long, start with a"
+                  + " letter or digit, and contain only letters, digits, '.', '_' and '-'.",
+              label, CERT_LABEL_MAX_LENGTH));
+    }
   }
 
   private static String generateUniqueRootCALabel(String nodePrefix, CertConfigType certType) {
@@ -907,7 +926,7 @@ public class CertificateHelper {
 
       // Set runtime config to customize.
       String orgName = runtimeConfGetter.getGlobalConf(GlobalConfKeys.orgNameSelfSignedCert);
-      if (StringUtils.isEmpty(orgName)) {
+      if (Strings.isNullOrEmpty(orgName)) {
         orgName = "example.com";
       }
 

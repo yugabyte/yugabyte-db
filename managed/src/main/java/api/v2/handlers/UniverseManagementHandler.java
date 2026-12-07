@@ -4,6 +4,7 @@ package api.v2.handlers;
 
 import static api.v2.handlers.HandlerPagingSupport.normalize;
 import static play.mvc.Http.Status.BAD_REQUEST;
+import static play.mvc.Http.Status.CONFLICT;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import static play.mvc.Http.Status.METHOD_NOT_ALLOWED;
 
@@ -17,6 +18,7 @@ import api.v2.models.CheckResizeOptionsResp;
 import api.v2.models.CheckResizeOptionsSpec;
 import api.v2.models.ClusterAddSpec;
 import api.v2.models.ClusterEditSpec;
+import api.v2.models.ClusterNodeSpec;
 import api.v2.models.ClusterSpec;
 import api.v2.models.ClusterSpec.ClusterTypeEnum;
 import api.v2.models.CollectFilesRequest;
@@ -54,15 +56,18 @@ import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.ManageCrossCloudFederationUniverse;
 import com.yugabyte.yw.commissioner.tasks.OperatorImportUniverse;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.AppConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.CustomerTaskManager;
 import com.yugabyte.yw.common.FileCollectionDownloader;
+import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.LocalhostAccessChecker;
 import com.yugabyte.yw.common.NodeFileCollector;
 import com.yugabyte.yw.common.NodeScriptRunner;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.ReleaseContainer;
 import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.SwamperHelper;
@@ -73,10 +78,13 @@ import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.common.operator.utils.KubernetesEnvironmentVariables;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
+import com.yugabyte.yw.common.operator.utils.UniverseImporter;
 import com.yugabyte.yw.common.rbac.PermissionInfo.Action;
 import com.yugabyte.yw.common.rbac.PermissionInfo.ResourceType;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
@@ -131,6 +139,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -159,6 +168,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   private final RoleBindingUtil roleBindingUtil;
   private final KubernetesOverridesHandler kubernetesOverridesHandler;
   private final MetricService metricService;
+  private final GFlagsValidation gFlagsValidation;
 
   @Inject
   public UniverseManagementHandler(
@@ -177,9 +187,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       LocalhostAccessChecker localhostChecker,
       RoleBindingUtil roleBindingUtil,
       KubernetesOverridesHandler kubernetesOverridesHandler,
-      MetricService metricService) {
+      MetricService metricService,
+      GFlagsValidation gFlagsValidation) {
     super(auditService);
     this.metricService = metricService;
+    this.gFlagsValidation = gFlagsValidation;
     this.confGetter = confGetter;
     this.releaseManager = releaseManager;
     this.swamperHelper = swamperHelper;
@@ -205,11 +217,20 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   public api.v2.models.Universe getUniverse(UUID cUUID, UUID uniUUID)
       throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     // When new UI is turned on, initializing single partition if needed.
     if (isNewUI()) {
+      boolean oldGeoPartitioned = isOldGeoPartitioned(universe.getUniverseDetails());
       for (Cluster cluster : universe.getUniverseDetails().clusters) {
+        // Converting an old geo-partitioned primary to a single partition needs the runtime
+        // config, so it is never done implicitly. Read replicas can always be converted.
+        if (oldGeoPartitioned && cluster.clusterType == ClusterType.PRIMARY) {
+          log.debug(
+              "Universe {} is old geo-partitioned, cannot convert primary cluster automatically",
+              universe.getUniverseUUID());
+          continue;
+        }
         initPartitions(cluster);
       }
     }
@@ -219,6 +240,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     log.info("Getting Universe with UUID: {}", uniUUID);
     api.v2.models.Universe v2Response =
         UniverseRespMapper.INSTANCE.toV2Universe(v1Response, universe);
+    setXClusterConfigUuids(
+        v2Response,
+        uniUUID,
+        XClusterConfig.findConfigUuidsByUniverseUuids(Collections.singleton(uniUUID)));
     if (log.isTraceEnabled()) {
       log.trace("Got Universe {}", prettyPrint(v2Response));
     }
@@ -260,23 +285,46 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Universe.loadUniverseDetails(pagedList.getList());
     List<UniverseResp> page = UniverseResp.create(customer, pagedList.getList(), confGetter);
 
+    List<UUID> universeUuids = new ArrayList<>(pagedList.getList().size());
+    for (Universe u : pagedList.getList()) {
+      universeUuids.add(u.getUniverseUUID());
+    }
+    XClusterConfig.ConfigUuidsByUniverse configUuids =
+        XClusterConfig.findConfigUuidsByUniverseUuids(universeUuids);
     List<api.v2.models.Universe> v2Universes = new ArrayList<>(page.size());
     for (int i = 0; i < page.size(); i++) {
       UniverseResp r = page.get(i);
       Universe u = pagedList.getList().get(i);
-      v2Universes.add(UniverseRespMapper.INSTANCE.toV2Universe(r, u));
+      api.v2.models.Universe v2Universe = UniverseRespMapper.INSTANCE.toV2Universe(r, u);
+      setXClusterConfigUuids(v2Universe, u.getUniverseUUID(), configUuids);
+      v2Universes.add(v2Universe);
     }
 
     return new UniversePagedResp(pagedList).setEntities(v2Universes);
   }
 
+  private static void setXClusterConfigUuids(
+      api.v2.models.Universe v2Universe,
+      UUID universeUuid,
+      XClusterConfig.ConfigUuidsByUniverse configUuids) {
+    if (v2Universe.getInfo() == null || v2Universe.getInfo().getxClusterInfo() == null) {
+      return;
+    }
+    v2Universe
+        .getInfo()
+        .getxClusterInfo()
+        .sourceXClusterConfigs(new ArrayList<>(configUuids.sourceConfigUuids(universeUuid)))
+        .targetXClusterConfigs(new ArrayList<>(configUuids.targetConfigUuids(universeUuid)));
+  }
+
   public YBATask createUniverse(Request request, UUID cUUID, UniverseCreateSpec universeSpec) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     log.info("Create Universe with v2 spec: {}", prettyPrint(universeSpec));
     // map universeSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
             universeSpec);
+    v1DefnParams.clusters.forEach(this::fillAndVerifyK8sResourceSpecs);
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
@@ -284,74 +332,69 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // create universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    v1Params.newUI =
-        !CollectionUtils.isEmpty(v1Params.getPrimaryCluster().getPartitions()) && isNewUI();
+    boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    v1Params.newUI = primaryUsesPartitions;
+    if (primaryUsesPartitions) {
+      dropDefaultRegion(v1Params, ClusterType.PRIMARY);
+    }
 
     universeCRUDHandler.configure(customer, v1Params);
 
     if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
       v1Params.currentClusterType = ClusterType.ASYNC;
+      prepareReadReplicas(v1Params, primaryUsesPartitions);
+
       universeCRUDHandler.configure(customer, v1Params);
+      v1Params.newUI = primaryUsesPartitions;
     }
     com.yugabyte.yw.forms.UniverseResp universeResp =
         universeCRUDHandler.createUniverse(customer, v1Params);
     return new YBATask().resourceUuid(universeResp.universeUUID).taskUuid(universeResp.taskUUID);
   }
 
-  private UniverseEditSpec inheritFromPrimaryBeforeMapping(
-      UniverseEditSpec universeEditSpec, ClusterSpec primaryCluster) {
-    if (primaryCluster == null) {
-      return universeEditSpec;
-    }
-
-    List<ClusterEditSpec> clusters = new ArrayList<>();
-    for (ClusterEditSpec cluster : universeEditSpec.getClusters()) {
-      if (cluster.getUuid().equals(primaryCluster.getUuid())) {
-        clusters.add(cluster);
-        continue;
-      }
-      ClusterEditSpec merged = new ClusterEditSpec();
-      ClusterMapper.INSTANCE.deepCopyInheritableClusterEditSpec(primaryCluster, merged);
-      ClusterMapper.INSTANCE.deepCopyClusterEditSpec(cluster, merged);
-      clusters.add(merged);
-    }
-    universeEditSpec.clusters(clusters);
-    return universeEditSpec;
-  }
-
   public YBATask editUniverse(
       Request request, UUID cUUID, UUID uniUUID, UniverseEditSpec universeEditSpec) {
-    boolean isNewUI = isNewUI();
-    Customer customer = Customer.getOrBadRequest(cUUID);
-    Universe dbUniverse = Universe.getOrBadRequest(uniUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
+    Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
     JsonNode dbUniverseDetailsJson = Json.toJson(dbUniverse.getUniverseDetails());
     // Must be captured here, before the edit spec is mapped below: that mapping uses
     // dbUniverse.getUniverseDetails() as its @MappingTarget, i.e. it overwrites the in-memory
     // persisted placement with the requested one. Anything read from dbUniverse after that point
     // reflects the request, not what is deployed.
     Map<UUID, Map<UUID, K8sStsIndices>> savedK8sStsIndices = captureK8sStsIndices(dbUniverse);
+    Map<UUID, String> savedInstanceTypes = new HashMap<>();
+    if (Util.isKubernetesBasedUniverse(dbUniverse)) {
+      for (Cluster cluster : dbUniverse.getUniverseDetails().clusters) {
+        UUID providerUUID = Util.getSingleProviderUUID(cluster);
+        savedInstanceTypes.put(cluster.uuid, cluster.userIntent.getBaseInstanceType(providerUUID));
+      }
+    }
+    boolean oldGeoPartitioned = isOldGeoPartitioned(dbUniverse.getUniverseDetails());
     UniverseCRUDHandler.checkInstanceTypeConsistency(dbUniverse);
     log.info("Edit Universe with v2 spec: {}", prettyPrint(universeEditSpec));
-    // Inherit unset RR properties from primary (excludes placement, partitions, nodeSpec).
     UniverseSpec v2Universe =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV2UniverseSpec(
             dbUniverse.getUniverseDetails());
-    if (isNewUI) {
-      // For V2 users which are still editing placement instead of partitions
-      // we need to update partitions (otherwise this will be noOp)
-      verifyPartitionsEdit(universeEditSpec, v2Universe, dbUniverse);
-    }
+    // A placement-only edit of a cluster with stored partitions would otherwise be a no-op: the
+    // stored partitions win. Clusters without stored partitions (e.g. an old geo-partitioned
+    // primary) are skipped, so this runs for every edit.
+    verifyPartitionsEdit(universeEditSpec, v2Universe, dbUniverse);
     ClusterSpec primaryV2Cluster =
         v2Universe.getClusters().stream()
-            .filter(c -> c.getClusterType().equals(ClusterTypeEnum.PRIMARY))
+            .filter(c -> ClusterTypeEnum.PRIMARY.equals(c.getClusterType()))
             .findAny()
-            .orElse(null);
-    universeEditSpec = inheritFromPrimaryBeforeMapping(universeEditSpec, primaryV2Cluster);
+            .orElseThrow(
+                () ->
+                    new PlatformServiceException(
+                        INTERNAL_SERVER_ERROR, "Cannot find primary cluster in db"));
     boolean isRREdited =
         universeEditSpec.getClusters().stream()
             .filter(c -> !c.getUuid().equals(primaryV2Cluster.getUuid()))
             .findAny()
             .isPresent();
+    boolean isPrimaryEdited =
+        universeEditSpec.getClusters().stream()
+            .anyMatch(c -> c.getUuid().equals(primaryV2Cluster.getUuid()));
     // map universeEditSpec to v1 universe details
     UniverseDefinitionTaskParams v1DefnParams =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromEditSpec(
@@ -359,31 +402,91 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     UniverseConfigureTaskParams v1Params =
         UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
             v1DefnParams, request);
+
+    Map<UUID, ClusterEditSpec> editedNodesClusters =
+        universeEditSpec.getClusters().stream()
+            .filter(c -> c.getNodeSpec() != null)
+            .collect(
+                Collectors.toMap(
+                    c -> c.getUuid(),
+                    c -> c,
+                    (spec1, spec2) -> {
+                      throw new PlatformServiceException(
+                          BAD_REQUEST,
+                          "Found duplicate ClusterEditSpec with UUID: " + spec1.getUuid());
+                    }));
+
     for (Cluster cluster : v1Params.clusters) {
       // Since in V2 API is based on partial updates,
       // we cannot detect the case when these fields are removed (during dedicated mode switch)
       // Keeping these fields will lead to error in validation.
       clearNonDedicatedFields(cluster.userIntent);
+
+      // The mapper keeps k8s resource specs that node_spec omits. They stay valid only while the
+      // instance type is unchanged. On an instance type change, omitted specs are derived from the
+      // new instance type with custom resources, and dropped otherwise so stale specs don't hide
+      // the instance type change.
+      ClusterEditSpec clusterEditSpec = editedNodesClusters.get(cluster.uuid);
+      if (clusterEditSpec != null && Util.isKubernetesBased(cluster)) {
+        ClusterNodeSpec nodeSpec = clusterEditSpec.getNodeSpec();
+        UUID providerUUID = Util.getSingleProviderUUID(cluster);
+        String instanceType = cluster.userIntent.getBaseInstanceType(providerUUID);
+        if (!Objects.equals(instanceType, savedInstanceTypes.get(cluster.uuid))) {
+          if (nodeSpec.getK8sTserverResourceSpec() == null) {
+            KubernetesUtil.clearK8sNodeResourceSpec(cluster.userIntent, ServerType.TSERVER);
+          }
+          if (nodeSpec.getK8sMasterResourceSpec() == null) {
+            KubernetesUtil.clearK8sNodeResourceSpec(cluster.userIntent, ServerType.MASTER);
+          }
+          fillAndVerifyK8sResourceSpecs(cluster);
+        }
+      }
     }
     log.debug("Edit Universe translated to v1 spec: {}", prettyPrint(v1Params));
+    if (oldGeoPartitioned) {
+      checkOldGeoPartitionedConversionAllowed(dbUniverse, v1Params);
+    }
 
     // edit universe with v1 spec
     v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.EDIT;
     v1Params.currentClusterType = ClusterType.PRIMARY;
-    v1Params.newUI =
-        (hasPartitions(dbUniverse.getUniverseDetails()) || hasPartitions(v1Params)) && isNewUI;
+    // configure() reads newUI for the current cluster only, so decide it per cluster: an old
+    // geo-partitioned primary must stay on the default-region path even if its read replica has
+    // partitions.
+    boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    v1Params.newUI = primaryUsesPartitions;
+    if (primaryUsesPartitions) {
+      dropDefaultRegion(v1Params, ClusterType.PRIMARY);
+    }
 
     universeCRUDHandler.configure(customer, v1Params);
     // Handle ASYNC cluster edit
     if (isRREdited) {
       v1Params.currentClusterType = ClusterType.ASYNC;
+      prepareReadReplicas(v1Params, primaryUsesPartitions);
       universeCRUDHandler.configure(customer, v1Params);
+      // The submitted task params and the audit entry should show the primary's path.
+      v1Params.newUI = primaryUsesPartitions;
     }
 
     Cluster primaryCluster = v1Params.getPrimaryCluster();
     for (Cluster readOnlyCluster : dbUniverse.getUniverseDetails().getReadOnlyClusters()) {
       UniverseCRUDHandler.validateConsistency(primaryCluster, readOnlyCluster);
     }
+    // Since we are starting edit task directly instead of calling UniverseCRUDHandler,
+    // have to validate it here.
+    if (isPrimaryEdited) {
+      PlacementInfoUtil.validateNoZoneDuplicates(primaryCluster.getOverallPlacement());
+    }
+    if (isRREdited && !v1Params.getReadOnlyClusters().isEmpty()) {
+      PlacementInfoUtil.validateNoZoneDuplicates(
+          v1Params.getReadOnlyClusters().get(0).getOverallPlacement());
+    }
+    // dbUniverse.getUniverseDetails() was the MapStruct @MappingTarget above, so it already holds
+    // the request. Validate against the snapshot taken before that mapping.
+    Universe storedUniverse = Universe.getOrBadRequest(dbUniverse.getUniverseUUID());
+    universeCRUDHandler.checkCanEdit(customer, storedUniverse);
+    universeCRUDHandler.checkTaskParamsForUpdate(storedUniverse, customer, v1Params, false);
 
     TaskType taskType = TaskType.EditUniverse;
     if (Util.isKubernetesBasedUniverse(dbUniverse)) {
@@ -563,8 +666,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   public YBATask addCluster(
       Request request, UUID cUUID, UUID uniUUID, ClusterAddSpec clusterAddSpec) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
-    Universe dbUniverse = Universe.getOrBadRequest(uniUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
+    Universe dbUniverse = Universe.getOrBadRequest(uniUUID, customer);
+    boolean primaryUsesPartitions =
+        usePartitionsPath(ClusterType.PRIMARY, dbUniverse.getUniverseDetails());
     log.info("Add cluster to Universe with v2 spec: {}", prettyPrint(clusterAddSpec));
 
     UniverseConfigureTaskParams v1Params =
@@ -577,7 +682,46 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     Cluster newReadReplica = new Cluster(ClusterType.ASYNC, primaryCluster.userIntent.clone());
     // overwrite the copy of primary cluster with user provided spec for read replica
     newReadReplica.setUuid(UUID.randomUUID());
+    boolean k8sCustomResources =
+        Util.isKubernetesBased(newReadReplica)
+            && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources);
+    if (Util.isKubernetesBased(newReadReplica)) {
+      if (!k8sCustomResources) {
+        // Pods are sized from the instance type; the primary's spec is not inherited.
+        KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.TSERVER);
+      }
+    }
     newReadReplica = ClusterMapper.INSTANCE.overwriteClusterAddSpec(clusterAddSpec, newReadReplica);
+    if (Util.isKubernetesBased(newReadReplica)) {
+      // A read replica has no masters.
+      KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.MASTER);
+    }
+    if (k8sCustomResources
+        && (clusterAddSpec.getNodeSpec() == null
+            || clusterAddSpec.getNodeSpec().getK8sTserverResourceSpec() == null)) {
+      // The mapper keeps the tserver spec cloned from the primary when node_spec omits it. It is
+      // valid only for the primary's instance type; for another one it is derived below.
+      String primaryInstanceType =
+          primaryCluster.userIntent.getBaseInstanceType(Util.getSingleProviderUUID(primaryCluster));
+      String replicaInstanceType =
+          newReadReplica.userIntent.getBaseInstanceType(Util.getSingleProviderUUID(newReadReplica));
+      if (!Objects.equals(primaryInstanceType, replicaInstanceType)) {
+        KubernetesUtil.clearK8sNodeResourceSpec(newReadReplica.userIntent, ServerType.TSERVER);
+      }
+    }
+    // The UI fills the read replica's gflags from the primary's GET response, which redacts the
+    // sensitive ones, so restore them from the primary the way a gflags upgrade does.
+    if (RedactingService.isGFlagsSensitiveDataApiRedactionEnabled()) {
+      newReadReplica.userIntent.specificGFlags =
+          GFlagsUtil.mergeSensitiveSpecificGFlags(
+              primaryCluster.userIntent.specificGFlags,
+              newReadReplica.userIntent.specificGFlags,
+              gFlagsValidation,
+              primaryCluster.userIntent.ybSoftwareVersion);
+      // The primary may store the restored values untrimmed, and the line break check rejects a
+      // trailing newline.
+      GFlagsUtil.trimFlags(newReadReplica.userIntent.specificGFlags);
+    }
     // Intent is cloned from primary. Omitted dedicated_nodes must default to false (schema),
     // not inherit dedicated mode from the primary cluster.
     if (clusterAddSpec.getDedicatedNodes() == null
@@ -590,16 +734,12 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     // prepare the v1Params with only the read replica cluster in the payload
     v1Params.clusters.clear();
     v1Params.clusters.add(newReadReplica);
-    v1Params.newUI =
-        (hasPartitions(dbUniverse.getUniverseDetails()) || hasPartitions(v1Params)) && isNewUI();
-    if (v1Params.newUI) {
-      if (newReadReplica.getOverallPlacement() == null) {
-        throw new PlatformServiceException(BAD_REQUEST, "Placement should be provided");
-      }
-      initPartitions(newReadReplica);
-    }
+
+    prepareReadReplicas(v1Params, primaryUsesPartitions);
+    fillAndVerifyK8sResourceSpecs(newReadReplica);
 
     universeCRUDHandler.configure(customer, v1Params);
+
     // start the add cluster task
     UUID taskUUID = universeCRUDHandler.createCluster(customer, dbUniverse, v1Params);
     return new YBATask().resourceUuid(newReadReplica.uuid).taskUuid(taskUUID);
@@ -632,7 +772,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   public YBATask deleteReadReplicaCluster(
       UUID cUUID, UUID uniUUID, UUID clsUUID, Boolean forceDelete) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     UUID taskUUID = universeCRUDHandler.clusterDelete(customer, universe, clsUUID, forceDelete);
@@ -648,7 +788,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     boolean isDeleteAssociatedCerts =
         universeDeleteSpec != null ? universeDeleteSpec.getIsDeleteAssociatedCerts() : false;
     log.info("Starting v2 delete universe with UUID: {}", uniUUID);
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     UUID taskUuid =
         universeCRUDHandler.destroy(
@@ -667,7 +807,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     log.debug(
         "Attach Detach Universe spec will include releases: {}",
         !detachUniverseSpec.getSkipReleases());
-    Customer customer = Customer.getOrBadRequest(customerUUID);
+    Customer customer = Customer.getOrNotFound(customerUUID);
     Universe universe = Universe.getOrBadRequest(universeUUID, customer);
     Util.validateUniverseOwnershipAndNotDetached(
         universe, configHelper, ysqlQueryExecutor, confGetter);
@@ -818,7 +958,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       Request request, UUID customerUUID, UUID universeUUID, AttachUniverseSpec attachUniverseSpec)
       throws IOException {
     checkAttachDetachEnabled();
-    Customer customer = Customer.getOrBadRequest(customerUUID);
+    Customer customer = Customer.getOrNotFound(customerUUID);
 
     if (attachUniverseSpec == null || attachUniverseSpec.getDownloadedSpecFile() == null) {
       throw new PlatformServiceException(BAD_REQUEST, "Failed to get downloaded spec file");
@@ -877,11 +1017,10 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         platformPaths, releaseManager, swamperHelper, configHelper, ysqlQueryExecutor, confGetter);
   }
 
-  @Transactional
   public void deleteAttachDetachMetadata(Request request, UUID customerUUID, UUID universeUUID)
       throws IOException {
     checkAttachDetachEnabled();
-    Customer customer = Customer.getOrBadRequest(customerUUID);
+    Customer customer = Customer.getOrNotFound(customerUUID);
     Universe universe = Universe.getOrBadRequest(universeUUID, customer);
 
     // Validate DB version supports attach/detach
@@ -890,25 +1029,11 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     validateUniverseVersionForAttachDetach(dbVersion);
 
     // Delete metadata is allowed if universe is detached, or if this YBA instance is not the
-    // universe owner (i.e. universe is attached elsewhere)
+    // universe owner (i.e. universe is attached elsewhere). The ownership check queries the
+    // universe over YSQL, so it runs before the transaction.
     if (universe.getUniverseDetails().universeDetached
         || !Util.isUniverseOwner(universe, configHelper, ysqlQueryExecutor, confGetter)) {
-      List<Schedule> schedules =
-          Schedule.getAllSchedulesByOwnerUUIDAndType(
-              universe.getUniverseUUID(), TaskType.CreateBackup);
-
-      for (Schedule schedule : schedules) {
-        log.info("Deleting schedule: {}... of universe: {}", schedule, universeUUID);
-        schedule.delete();
-      }
-
-      List<NodeInstance> nodeInstances = NodeInstance.listByUniverse(universe.getUniverseUUID());
-      for (NodeInstance nodeInstance : nodeInstances) {
-        log.info("Deleting node instance: {}", nodeInstance);
-        nodeInstance.delete();
-      }
-      Universe.delete(universe.getUniverseUUID());
-      metricService.markSourceRemoved(customer.getUuid(), universe.getUniverseUUID());
+      deleteUniverseMetadata(customer, universe);
     } else {
       throw new PlatformServiceException(
           BAD_REQUEST,
@@ -918,12 +1043,34 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     }
   }
 
+  /** Deletes the universe with its backup schedules and node instances, all or nothing. */
   @Transactional
+  private void deleteUniverseMetadata(Customer customer, Universe universe) {
+    UUID universeUUID = universe.getUniverseUUID();
+    List<Schedule> schedules =
+        Schedule.getAllSchedulesByOwnerUUIDAndType(universeUUID, TaskType.CreateBackup);
+    for (Schedule schedule : schedules) {
+      log.info("Deleting schedule: {}... of universe: {}", schedule, universeUUID);
+      schedule.delete();
+    }
+
+    List<NodeInstance> nodeInstances = NodeInstance.listByUniverse(universeUUID);
+    for (NodeInstance nodeInstance : nodeInstances) {
+      log.info("Deleting node instance: {}", nodeInstance);
+      nodeInstance.delete();
+    }
+    Universe.delete(universeUUID);
+    metricService.markSourceRemoved(customer.getUuid(), universeUUID);
+  }
+
+  // Not @Transactional: the owner check and the owner update are YSQL calls to the universe, which
+  // must not run while a YBA DB transaction is open, and a YBA DB rollback can't undo them anyway.
+  // Each Universe.saveDetails below commits on its own.
   public void rollbackDetachUniverse(
       Request request, UUID customerUUID, UUID universeUUID, Boolean isForceRollback)
       throws IOException {
     checkAttachDetachEnabled();
-    Customer customer = Customer.getOrBadRequest(customerUUID);
+    Customer customer = Customer.getOrNotFound(customerUUID);
     Universe universe = Universe.getOrBadRequest(universeUUID, customer);
 
     String dbVersion =
@@ -1123,30 +1270,8 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   public api.v2.models.UniverseResourceDetails getUniverseResources(
       Request request, UUID cUUID, UniverseCreateSpec universeSpec) throws JsonProcessingException {
-    Customer customer = Customer.getOrBadRequest(cUUID);
-    log.info("Get Universe resource details with v2 spec: {}", prettyPrint(universeSpec));
-    // map universeSpec to v1 universe details
-    UniverseDefinitionTaskParams v1DefnParams =
-        UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
-            universeSpec);
-    log.debug("Get Universe resource details translated to v1 spec: {}", prettyPrint(v1DefnParams));
-    UniverseConfigureTaskParams v1Params =
-        UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
-            v1DefnParams, request);
-
-    v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
-    v1Params.currentClusterType = ClusterType.PRIMARY;
-    v1Params.newUI = isNewUI();
-
-    universeCRUDHandler.configure(customer, v1Params);
-
-    if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
-      v1Params.currentClusterType = ClusterType.ASYNC;
-      universeCRUDHandler.configure(customer, v1Params);
-    }
-
-    v1DefnParams.nodeDetailsSet = v1Params.nodeDetailsSet;
-
+    Customer customer = Customer.getOrNotFound(cUUID);
+    UniverseDefinitionTaskParams v1DefnParams = configureUniverse(request, customer, universeSpec);
     UniverseResourceDetails v1UniverseResourceDetails =
         universeInfoHandler.getUniverseResources(customer, v1DefnParams);
     // map to v2 UniverseResourceDetails
@@ -1159,9 +1284,59 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     return v2Response;
   }
 
+  public api.v2.models.UniverseResourcesPerProvider getUniverseResourcesPerProvider(
+      Request request, UUID cUUID, UniverseCreateSpec universeSpec) throws JsonProcessingException {
+    Customer customer = Customer.getOrNotFound(cUUID);
+    UniverseDefinitionTaskParams v1DefnParams = configureUniverse(request, customer, universeSpec);
+    Map<UUID, UniverseResourceDetails> perProvider =
+        universeInfoHandler.getUniverseResourcesPerProvider(customer, v1DefnParams, null);
+    api.v2.models.UniverseResourcesPerProvider response =
+        new api.v2.models.UniverseResourcesPerProvider();
+    perProvider.forEach(
+        (providerUUID, details) ->
+            response.putResourcesPerProviderItem(
+                providerUUID.toString(),
+                UniverseResourceDetailsMapper.INSTANCE.toV2UniverseResourceDetails(details)));
+    if (log.isTraceEnabled()) {
+      log.trace("Got per-provider Universe resource details {}", prettyPrint(response));
+    }
+    return response;
+  }
+
+  private UniverseDefinitionTaskParams configureUniverse(
+      Request request, Customer customer, UniverseCreateSpec universeSpec) {
+    log.info("Get Universe resource details with v2 spec: {}", prettyPrint(universeSpec));
+    // map universeSpec to v1 universe details
+    UniverseDefinitionTaskParams v1DefnParams =
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toV1UniverseDefinitionTaskParamsFromCreateSpec(
+            universeSpec);
+    log.debug("Get Universe resource details translated to v1 spec: {}", prettyPrint(v1DefnParams));
+    UniverseConfigureTaskParams v1Params =
+        UniverseDefinitionTaskParamsMapper.INSTANCE.toUniverseConfigureTaskParams(
+            v1DefnParams, request);
+
+    v1Params.clusterOperation = UniverseConfigureTaskParams.ClusterOperationType.CREATE;
+    v1Params.currentClusterType = ClusterType.PRIMARY;
+    boolean primaryUsesPartitions = usePartitionsPath(ClusterType.PRIMARY, v1Params);
+    v1Params.newUI = primaryUsesPartitions;
+    if (primaryUsesPartitions) {
+      dropDefaultRegion(v1Params, ClusterType.PRIMARY);
+    }
+
+    universeCRUDHandler.configure(customer, v1Params);
+
+    if (v1Params.clusters.stream().anyMatch(cluster -> cluster.clusterType == ClusterType.ASYNC)) {
+      v1Params.currentClusterType = ClusterType.ASYNC;
+      prepareReadReplicas(v1Params, primaryUsesPartitions);
+
+      universeCRUDHandler.configure(customer, v1Params);
+    }
+    return v1Params;
+  }
+
   public void precheckOperatorImportUniverse(
       Request request, UUID cUUID, UUID uniUUID, UniverseOperatorImportReq req) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     // validate the universe is kubernetes
@@ -1230,12 +1405,16 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                   + " operator.",
               kmsConfig.getKeyProvider()));
     }
+
+    // Throws for a per-AZ gflags entry the operator can't resolve by AZ code. Checking here keeps
+    // it from failing the import halfway through.
+    UniverseImporter.getPerAZGFlagsByAzCode(universe);
     log.info("Universe {} precheck for operator import success", universe.getName());
   }
 
   public YBATask operatorImportUniverse(
       Request request, UUID cUUID, UUID uniUUID, UniverseOperatorImportReq req) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     precheckOperatorImportUniverse(request, cUUID, uniUUID, req);
     OperatorImportUniverse.Params params = new OperatorImportUniverse.Params();
@@ -1260,7 +1439,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
    */
   public YBATask manageCrossCloudFederation(
       Request request, UUID cUUID, UUID uniUUID, UniverseCrossCloudFederationSpec spec) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
     boolean enabled = spec != null && Boolean.TRUE.equals(spec.getEnabled());
     if (enabled) {
@@ -1309,7 +1488,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   public RunScriptResponse runScript(
       Request request, UUID cUUID, UUID uniUUID, RunScriptRequest runScriptRequest) {
     localhostChecker.checkLocalhost(request);
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     // Check if the feature is enabled
@@ -1452,7 +1631,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
   public CollectFilesResponse createFileCollection(
       Request request, UUID cUUID, UUID uniUUID, CollectFilesRequest collectFilesRequest) {
     localhostChecker.checkLocalhost(request);
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     // Check if node script feature is enabled for this universe
@@ -1576,7 +1755,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
    */
   public InputStream downloadFileCollection(
       Request request, UUID cUUID, UUID uniUUID, UUID collectionUuid, Boolean cleanupDbNodesAfter) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     // If cleanup is requested, enforce localhost restriction
@@ -1628,7 +1807,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       UUID collectionUuid,
       boolean deleteFromDbNodes,
       boolean deleteFromYba) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     Universe universe = Universe.getOrBadRequest(uniUUID, customer);
 
     // Localhost restriction - same as collect-files
@@ -1723,13 +1902,81 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     return confGetter.getGlobalConf(GlobalConfKeys.editUniverseV2UiEnabled);
   }
 
+  private boolean isOldGeoPartitioned(UniverseDefinitionTaskParams universe) {
+    Cluster primaryCluster = universe.getPrimaryCluster();
+    return CollectionUtils.isEmpty(primaryCluster.getPartitions())
+        && PlacementInfoUtil.getDefaultRegion(primaryCluster) != null;
+  }
+
+  // Rejects converting the primary to a single partition (a plain universe) unless allowed by
+  // runtime config.
+  // Converting to new geo-partitioned is allowed.
+  private void checkOldGeoPartitionedConversionAllowed(
+      Universe universe, UniverseDefinitionTaskParams v1Params) {
+    Cluster primary = v1Params.getPrimaryCluster();
+    if (primary == null || primary.getPartitions() == null || primary.getPartitions().size() != 1) {
+      return;
+    }
+    if (!confGetter.getConfForScope(universe, UniverseConfKeys.allowOldGeoPartitionedConversion)) {
+      throw new PlatformServiceException(
+          CONFLICT,
+          "Universe is geo-partitioned using a default region and cannot be converted to"
+              + " plain universe. To allow the conversion, enable the runtime config "
+              + UniverseConfKeys.allowOldGeoPartitionedConversion.getKey()
+              + " and retry this operation.");
+    }
+  }
+
+  // A read replica of a partitioned primary gets a default partition if it has none, and the read
+  // replicas are configured on the partitions path if they or the primary have partitions.
+  private void prepareReadReplicas(
+      UniverseConfigureTaskParams v1Params, boolean primaryUsesPartitions) {
+    if (primaryUsesPartitions) {
+      v1Params.getReadOnlyClusters().forEach(this::initReadReplicaPartitions);
+    }
+    v1Params.newUI = usePartitionsPath(ClusterType.ASYNC, v1Params);
+    if (v1Params.newUI) {
+      dropDefaultRegion(v1Params, ClusterType.ASYNC);
+    }
+  }
+
+  // The partitions path drops the default region. configure() rejects a default region with
+  // partitions before it rebuilds the cluster placement from the partitions, so clear it first.
+  private static void dropDefaultRegion(UniverseDefinitionTaskParams params, ClusterType type) {
+    for (Cluster cluster : params.clusters) {
+      if (cluster.clusterType != type) {
+        continue;
+      }
+      PlacementInfoUtil.clearDefaultRegion(cluster.placementInfo);
+      if (cluster.getPartitions() != null) {
+        cluster
+            .getPartitions()
+            .forEach(p -> PlacementInfoUtil.clearDefaultRegion(p.getPlacement()));
+      }
+    }
+  }
+
+  private void initReadReplicaPartitions(Cluster readReplica) {
+    if (readReplica.getOverallPlacement() == null) {
+      throw new PlatformServiceException(BAD_REQUEST, "Placement should be provided");
+    }
+    initPartitions(readReplica);
+  }
+
   private void initPartitions(Cluster cluster) {
     if (CollectionUtils.isEmpty(cluster.getPartitions())) {
       // Setting default partition.
       UniverseDefinitionTaskParams.PartitionInfo partitionInfo =
           new UniverseDefinitionTaskParams.PartitionInfo();
       partitionInfo.setDefaultPartition(true);
-      partitionInfo.setPlacement(cluster.getOverallPlacement());
+      // A copy, so the partition does not share the cluster placement. Partitions never carry a
+      // default region.
+      PlacementInfo placement = cluster.getOverallPlacement();
+      if (placement != null) {
+        placement = Json.fromJson(Json.toJson(placement), PlacementInfo.class);
+        PlacementInfoUtil.clearDefaultRegion(placement);
+      }
+      partitionInfo.setPlacement(placement);
       partitionInfo.setUuid(UUID.randomUUID());
       partitionInfo.setReplicationFactor(cluster.userIntent.replicationFactor);
       partitionInfo.setName("Default");
@@ -1737,10 +1984,22 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     }
   }
 
-  private boolean hasPartitions(UniverseDefinitionTaskParams params) {
-    for (Cluster cluster : params.clusters) {
-      if (!CollectionUtils.isEmpty(cluster.getPartitions())) {
-        return true;
+  // A read replica follows a partitioned primary even without partitions of its own. An old
+  // geo-partitioned primary has no partitions, so it never moves its read replica to this path.
+  private boolean usePartitionsPath(
+      ClusterType clusterType, UniverseDefinitionTaskParams... paramsList) {
+    return hasPartitions(clusterType, paramsList)
+        || (clusterType == ClusterType.ASYNC && hasPartitions(ClusterType.PRIMARY, paramsList));
+  }
+
+  private boolean hasPartitions(
+      ClusterType clusterType, UniverseDefinitionTaskParams... paramsList) {
+    for (UniverseDefinitionTaskParams params : paramsList) {
+      for (Cluster cluster : params.clusters) {
+        if (cluster.clusterType == clusterType
+            && !CollectionUtils.isEmpty(cluster.getPartitions())) {
+          return true;
+        }
       }
     }
     return false;
@@ -1799,7 +2058,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
 
   public CheckResizeOptionsResp checkResizeOptions(
       UUID cUUID, UUID uniUUID, CheckResizeOptionsSpec spec) {
-    Customer customer = Customer.getOrBadRequest(cUUID);
+    Customer customer = Customer.getOrNotFound(cUUID);
     UniverseDefinitionTaskParams taskParams =
         Universe.getOrBadRequest(uniUUID, customer).getUniverseDetails();
 
@@ -1854,5 +2113,26 @@ public class UniverseManagementHandler extends ApiControllerUtils {
       res.add(ResizeUpdateOption.FULL_MOVE);
     }
     return new CheckResizeOptionsResp().options(res);
+  }
+
+  // Before we completely replace instance type with resourceSpec for k8s,
+  // initializing missing tserver/master resource specs from instanceType.
+  // Explicitly requested resource specs are kept as is.
+  private void fillAndVerifyK8sResourceSpecs(Cluster cluster) {
+    if (Util.isKubernetesBased(cluster)
+        && confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
+      KubernetesUtil.fillMissingK8sNodeResourceSpecsFromInstanceType(
+          cluster.clusterType, cluster.userIntent, confGetter);
+      UUID providerUUID = Util.getSingleProviderUUID(cluster);
+      if (cluster.userIntent.getTserverK8SNodeResourceSpec(providerUUID) == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "instance_type or k8s_tserver_resource_spec is required");
+      }
+      if (cluster.clusterType == ClusterType.PRIMARY
+          && cluster.userIntent.getMasterK8SNodeResourceSpec(providerUUID) == null) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "instance_type or k8s_master_resource_spec is required");
+      }
+    }
   }
 }

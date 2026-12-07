@@ -19,6 +19,8 @@
 #include <boost/preprocessor/cat.hpp>
 #include <boost/preprocessor/stringize.hpp>
 
+#include "yb/gutil/sysinfo.h"
+
 #include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
@@ -220,26 +222,44 @@ void TCMallocReleaseMemoryToSystem(int64_t bytes) {
 namespace {
 
 // Serializes changes to TCMalloc's skip-subrelease intervals, so that restoring them after a
-// release that ignores recent demand does not overwrite a concurrent tcmalloc_skip_subrelease_*
+// release with its own lookbacks does not overwrite a concurrent tcmalloc_skip_subrelease_*
 // flag update. The background thread reads the intervals without it, so a background pass that
-// runs during such a release also ignores recent demand.
+// runs during such a release uses its lookbacks.
 std::mutex skip_subrelease_mutex;
 
 }  // namespace
 #endif  // YB_GOOGLE_TCMALLOC
 
-void TCMallocReleaseMemoryToSystemIgnoringRecentDemand(int64_t bytes) {
+void TCMallocReleaseMemoryToSystemWithLookbacks(
+    int64_t bytes, int64_t short_interval_ms, int64_t long_interval_ms) {
 #if YB_GOOGLE_TCMALLOC
   std::lock_guard lock(skip_subrelease_mutex);
   const auto short_interval = tcmalloc::MallocExtension::GetSkipSubreleaseShortInterval();
   const auto long_interval = tcmalloc::MallocExtension::GetSkipSubreleaseLongInterval();
-  tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(absl::ZeroDuration());
-  tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(absl::ZeroDuration());
+  tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(
+      absl::Milliseconds(short_interval_ms));
+  tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(absl::Milliseconds(long_interval_ms));
   TCMallocReleaseMemoryToSystem(bytes);
   tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(short_interval);
   tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(long_interval);
 #else
   TCMallocReleaseMemoryToSystem(bytes);
+#endif
+}
+
+void TCMallocReleaseMemoryToSystemIgnoringRecentDemand(int64_t bytes) {
+  TCMallocReleaseMemoryToSystemWithLookbacks(bytes, 0, 0);
+}
+
+void TCMallocDrainCpuCaches() {
+#if YB_GOOGLE_TCMALLOC
+  if (!tcmalloc::MallocExtension::PerCpuCachesActive()) {
+    return;
+  }
+  static const int num_cpus = base::MaxCPUIndex() + 1;
+  for (int cpu = 0; cpu < num_cpus; ++cpu) {
+    tcmalloc::MallocExtension::ReleaseCpuMemory(cpu);
+  }
 #endif
 }
 

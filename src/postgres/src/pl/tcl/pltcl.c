@@ -25,22 +25,26 @@
 #include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
-#include "nodes/makefuncs.h"
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
 #include "pgstat.h"
-#include "tcop/tcopprot.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/regproc.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
 #include "utils/typcache.h"
 
 
-PG_MODULE_MAGIC;
+PG_MODULE_MAGIC_EXT(
+					.name = "pltcl",
+					.version = PG_VERSION
+);
 
 #define HAVE_TCL_VERSION(maj,min) \
 	((TCL_MAJOR_VERSION > maj) || \
@@ -103,6 +107,17 @@ utf_e2u(const char *src)
 #define UTF_E2U(x) \
 	(_pltcl_utf_dst = utf_e2u(_pltcl_utf_src = (x)))
 
+/* This variant always makes a pstrdup'd copy */
+static inline char *
+utf_u2e_copy(const char *src)
+{
+	char	   *dst = pg_any_to_server(src, strlen(src), PG_UTF8);
+
+	if ((const char *) dst == src)
+		dst = pstrdup(dst);
+	return dst;
+}
+
 
 /**********************************************************************
  * Information associated with a Tcl interpreter.  We have one interpreter
@@ -128,19 +143,21 @@ typedef struct pltcl_interp_desc
  * The pltcl_proc_desc struct itself, as well as all subsidiary data,
  * is stored in the memory context identified by the fn_cxt field.
  * We can reclaim all the data by deleting that context, and should do so
- * when the fn_refcount goes to zero.  (But note that we do not bother
- * trying to clean up Tcl's copy of the procedure definition: it's Tcl's
- * problem to manage its memory when we replace a proc definition.  We do
- * not clean up pltcl_proc_descs when a pg_proc row is deleted, only when
- * it is updated, and the same policy applies to Tcl's copy as well.)
+ * when the fn_refcount goes to zero.  That will happen if we build a new
+ * pltcl_proc_desc following an update of the pg_proc row.  If that happens
+ * while the old proc is being executed, we mustn't remove the struct until
+ * execution finishes.  When building a new pltcl_proc_desc, we unlink
+ * Tcl's copy of the old procedure definition, similarly relying on Tcl's
+ * internal reference counting to prevent that structure from disappearing
+ * while it's in use.
  *
  * Note that the data in this struct is shared across all active calls;
  * nothing except the fn_refcount should be changed by a call instance.
  **********************************************************************/
 typedef struct pltcl_proc_desc
 {
-	char	   *user_proname;	/* user's name (from pg_proc.proname) */
-	char	   *internal_proname;	/* Tcl name (based on function OID) */
+	char	   *user_proname;	/* user's name (from format_procedure) */
+	char	   *internal_proname;	/* Tcl proc name (NULL if deleted) */
 	MemoryContext fn_cxt;		/* memory context for this procedure */
 	unsigned long fn_refcount;	/* number of active references */
 	TransactionId fn_xmin;		/* xmin of pg_proc row */
@@ -258,14 +275,13 @@ typedef struct
 } TclExceptionNameMap;
 
 static const TclExceptionNameMap exception_name_map[] = {
-#include "pltclerrcodes.h"		/* pgrminclude ignore */
+#include "pltclerrcodes.h"
 	{NULL, 0}
 };
 
 /**********************************************************************
  * Forward declarations
  **********************************************************************/
-void		_PG_init(void);
 
 static void pltcl_init_interp(pltcl_interp_desc *interp_desc,
 							  Oid prolang, bool pltrusted);
@@ -339,7 +355,7 @@ static void pltcl_init_tuple_store(pltcl_call_state *call_state);
 /*
  * Hack to override Tcl's builtin Notifier subsystem.  This prevents the
  * backend from becoming multithreaded, which breaks all sorts of things.
- * That happens in the default version of Tcl_InitNotifier if the TCL library
+ * That happens in the default version of Tcl_InitNotifier if the Tcl library
  * has been compiled with multithreading support (i.e. when TCL_THREADS is
  * defined under Unix, and in all cases under Windows).
  * It's okay to disable the notifier because we never enter the Tcl event loop
@@ -620,11 +636,11 @@ call_pltcl_start_proc(Oid prolang, bool pltrusted)
 	error_context_stack = &errcallback;
 
 	/* Parse possibly-qualified identifier and look up the function */
-	namelist = stringToQualifiedNameList(start_proc);
+	namelist = stringToQualifiedNameList(start_proc, NULL);
 	procOid = LookupFuncName(namelist, 0, NULL, false);
 
 	/* Current user must have permission to call function */
-	aclresult = pg_proc_aclcheck(procOid, GetUserId(), ACL_EXECUTE);
+	aclresult = object_aclcheck(ProcedureRelationId, procOid, GetUserId(), ACL_EXECUTE);
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error(aclresult, OBJECT_FUNCTION, start_proc);
 
@@ -811,8 +827,7 @@ pltcl_func_handler(PG_FUNCTION_ARGS, pltcl_call_state *call_state,
 		!castNode(CallContext, fcinfo->context)->atomic;
 
 	/* Connect to SPI manager */
-	if (SPI_connect_ext(nonatomic ? SPI_OPT_NONATOMIC : 0) != SPI_OK_CONNECT)
-		elog(ERROR, "could not connect to SPI manager");
+	SPI_connect_ext(nonatomic ? SPI_OPT_NONATOMIC : 0);
 
 	/* Find or compile the function */
 	prodesc = compile_pltcl_function(fcinfo->flinfo->fn_oid, InvalidOid,
@@ -1041,10 +1056,20 @@ pltcl_func_handler(PG_FUNCTION_ARGS, pltcl_call_state *call_state,
 		retval = HeapTupleGetDatum(tup);
 	}
 	else
+	{
+		/*
+		 * Notice that we forcibly copy the result of Tcl_GetStringResult, so
+		 * that the result_in_func is applied to data that doesn't belong to
+		 * the Tcl interpreter.  This avoids use-after-free problems if the
+		 * result_in_func calls another pltcl function.  No need to worry
+		 * about leaking the string, since this happens just once per pltcl
+		 * function call.
+		 */
 		retval = InputFunctionCall(&prodesc->result_in_func,
-								   utf_u2e(Tcl_GetStringResult(interp)),
+								   utf_u2e_copy(Tcl_GetStringResult(interp)),
 								   prodesc->result_typioparam,
 								   -1);
+	}
 
 	return retval;
 }
@@ -1075,8 +1100,7 @@ pltcl_trigger_handler(PG_FUNCTION_ARGS, pltcl_call_state *call_state,
 	call_state->trigdata = trigdata;
 
 	/* Connect to SPI manager */
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "could not connect to SPI manager");
+	SPI_connect();
 
 	/* Make transition tables visible to this SPI connection */
 	rc = SPI_register_trigger_data(trigdata);
@@ -1324,8 +1348,7 @@ pltcl_event_trigger_handler(PG_FUNCTION_ARGS, pltcl_call_state *call_state,
 	int			tcl_rc;
 
 	/* Connect to SPI manager */
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "could not connect to SPI manager");
+	SPI_connect();
 
 	/* Find or compile the function */
 	prodesc = compile_pltcl_function(fcinfo->flinfo->fn_oid,
@@ -1380,13 +1403,29 @@ throw_tcl_error(Tcl_Interp *interp, const char *proname)
 	 */
 	char	   *emsg;
 	char	   *econtext;
+	int			emsglen;
 
-	emsg = pstrdup(utf_u2e(Tcl_GetStringResult(interp)));
+	emsg = utf_u2e_copy(Tcl_GetStringResult(interp));
 	econtext = utf_u2e(Tcl_GetVar(interp, "errorInfo", TCL_GLOBAL_ONLY));
+
+	/*
+	 * Typically, the first line of errorInfo matches the primary error
+	 * message (the interpreter result); don't print that twice if so.
+	 */
+	emsglen = strlen(emsg);
+	if (strncmp(emsg, econtext, emsglen) == 0 &&
+		econtext[emsglen] == '\n')
+		econtext += emsglen + 1;
+
+	/* Tcl likes to prefix the next line with some spaces, too */
+	while (*econtext == ' ')
+		econtext++;
+
+	/* Note: proname will already contain quoting if any is needed */
 	ereport(ERROR,
 			(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
 			 errmsg("%s", emsg),
-			 errcontext("%s\nin PL/Tcl function \"%s\"",
+			 errcontext("%s\nin PL/Tcl function %s",
 						econtext, proname)));
 }
 
@@ -1410,6 +1449,7 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 	pltcl_proc_desc *old_prodesc;
 	volatile MemoryContext proc_cxt = NULL;
 	Tcl_DString proc_internal_def;
+	Tcl_DString proc_internal_name;
 	Tcl_DString proc_internal_body;
 	Tcl_DString proc_internal_args;
 
@@ -1441,6 +1481,7 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 	 * function's pg_proc entry without changing its OID.
 	 ************************************************************/
 	if (prodesc != NULL &&
+		prodesc->internal_proname != NULL &&
 		prodesc->fn_xmin == HeapTupleHeaderGetRawXmin(procTup->t_data) &&
 		ItemPointerEquals(&prodesc->fn_tid, &procTup->t_self))
 	{
@@ -1458,37 +1499,104 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 	 * Then we load the procedure into the Tcl interpreter.
 	 ************************************************************/
 	Tcl_DStringInit(&proc_internal_def);
+	Tcl_DStringInit(&proc_internal_name);
 	Tcl_DStringInit(&proc_internal_body);
 	Tcl_DStringInit(&proc_internal_args);
 	PG_TRY();
 	{
 		bool		is_trigger = OidIsValid(tgreloid);
-		char		internal_proname[128];
+		Tcl_CmdInfo cmdinfo;
+		const char *user_proname;
+		const char *internal_proname;
+		bool		need_underscore;
 		HeapTuple	typeTup;
 		Form_pg_type typeStruct;
 		Datum		prosrcdatum;
-		bool		isnull;
 		char	   *proc_source;
 		char		buf[64];
+		pltcl_interp_desc *interp_desc;
 		Tcl_Interp *interp;
 		int			i;
 		int			tcl_rc;
 		MemoryContext oldcontext;
 
 		/************************************************************
-		 * Build our internal proc name from the function's Oid.  Append
-		 * "_trigger" when appropriate to ensure the normal and trigger
-		 * cases are kept separate.  Note name must be all-ASCII.
+		 * Identify the interpreter to use for the function
 		 ************************************************************/
+		interp_desc = pltcl_fetch_interp(procStruct->prolang, pltrusted);
+		interp = interp_desc->interp;
+
+		/************************************************************
+		 * If redefining the function, try to remove the old internal
+		 * procedure from Tcl's namespace.  The point of this is partly to
+		 * allow re-use of the same internal proc name, and partly to avoid
+		 * leaking the Tcl procedure object if we end up not choosing the same
+		 * name.  We assume that Tcl is smart enough to not physically delete
+		 * the procedure object if it's currently being executed.
+		 ************************************************************/
+		if (prodesc != NULL &&
+			prodesc->internal_proname != NULL)
+		{
+			/* We simply ignore any error */
+			(void) Tcl_DeleteCommand(interp, prodesc->internal_proname);
+			/* Don't do this more than once */
+			prodesc->internal_proname = NULL;
+		}
+
+		/************************************************************
+		 * Build the proc name we'll use in error messages.
+		 ************************************************************/
+		user_proname = format_procedure(fn_oid);
+
+		/************************************************************
+		 * Build the internal proc name from the user_proname and/or OID.
+		 * The internal name must be all-ASCII since we don't want to deal
+		 * with encoding conversions.  We don't want to worry about Tcl
+		 * quoting rules either, so use only the characters of the function
+		 * name that are ASCII alphanumerics, plus underscores to separate
+		 * function name and arguments.  If what we end up with isn't
+		 * unique (that is, it matches some existing Tcl command name),
+		 * append the function OID (perhaps repeatedly) so that it is unique.
+		 ************************************************************/
+
+		/* For historical reasons, use a function-type-specific prefix */
 		if (is_event_trigger)
-			snprintf(internal_proname, sizeof(internal_proname),
-					 "__PLTcl_proc_%u_evttrigger", fn_oid);
+			Tcl_DStringAppend(&proc_internal_name,
+							  "__PLTcl_evttrigger_", -1);
 		else if (is_trigger)
-			snprintf(internal_proname, sizeof(internal_proname),
-					 "__PLTcl_proc_%u_trigger", fn_oid);
+			Tcl_DStringAppend(&proc_internal_name,
+							  "__PLTcl_trigger_", -1);
 		else
-			snprintf(internal_proname, sizeof(internal_proname),
-					 "__PLTcl_proc_%u", fn_oid);
+			Tcl_DStringAppend(&proc_internal_name,
+							  "__PLTcl_proc_", -1);
+		/* Now add what we can from the user_proname */
+		need_underscore = false;
+		for (const char *ptr = user_proname; *ptr; ptr++)
+		{
+			if (strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+					   "abcdefghijklmnopqrstuvwxyz"
+					   "0123456789_", *ptr) != NULL)
+			{
+				/* Done this way to avoid adding a trailing underscore */
+				if (need_underscore)
+				{
+					Tcl_DStringAppend(&proc_internal_name, "_", 1);
+					need_underscore = false;
+				}
+				Tcl_DStringAppend(&proc_internal_name, ptr, 1);
+			}
+			else if (strchr("(, ", *ptr) != NULL)
+				need_underscore = true;
+		}
+		/* If this name already exists, append fn_oid; repeat as needed */
+		while (Tcl_GetCommandInfo(interp,
+								  Tcl_DStringValue(&proc_internal_name),
+								  &cmdinfo))
+		{
+			snprintf(buf, sizeof(buf), "_%u", fn_oid);
+			Tcl_DStringAppend(&proc_internal_name, buf, -1);
+		}
+		internal_proname = Tcl_DStringValue(&proc_internal_name);
 
 		/************************************************************
 		 * Allocate a context that will hold all PG data for the procedure.
@@ -1503,7 +1611,7 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 		 ************************************************************/
 		oldcontext = MemoryContextSwitchTo(proc_cxt);
 		prodesc = palloc0_object(pltcl_proc_desc);
-		prodesc->user_proname = pstrdup(NameStr(procStruct->proname));
+		prodesc->user_proname = pstrdup(user_proname);
 		MemoryContextSetIdentifier(proc_cxt, prodesc->user_proname);
 		prodesc->internal_proname = pstrdup(internal_proname);
 		prodesc->fn_cxt = proc_cxt;
@@ -1520,13 +1628,8 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 			(procStruct->provolatile != PROVOLATILE_VOLATILE);
 		/* And whether it is trusted */
 		prodesc->lanpltrusted = pltrusted;
-
-		/************************************************************
-		 * Identify the interpreter to use for the function
-		 ************************************************************/
-		prodesc->interp_desc = pltcl_fetch_interp(procStruct->prolang,
-												  prodesc->lanpltrusted);
-		interp = prodesc->interp_desc->interp;
+		/* Save the associated interpreter, too */
+		prodesc->interp_desc = interp_desc;
 
 		/************************************************************
 		 * Get the required information for input conversion of the
@@ -1687,10 +1790,8 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 		/************************************************************
 		 * Add user's function definition to proc body
 		 ************************************************************/
-		prosrcdatum = SysCacheGetAttr(PROCOID, procTup,
-									  Anum_pg_proc_prosrc, &isnull);
-		if (isnull)
-			elog(ERROR, "null prosrc");
+		prosrcdatum = SysCacheGetAttrNotNull(PROCOID, procTup,
+											 Anum_pg_proc_prosrc);
 		proc_source = TextDatumGetCString(prosrcdatum);
 		UTF_BEGIN;
 		Tcl_DStringAppend(&proc_internal_body, UTF_E2U(proc_source), -1);
@@ -1722,6 +1823,7 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 		if (proc_cxt)
 			MemoryContextDelete(proc_cxt);
 		Tcl_DStringFree(&proc_internal_def);
+		Tcl_DStringFree(&proc_internal_name);
 		Tcl_DStringFree(&proc_internal_body);
 		Tcl_DStringFree(&proc_internal_args);
 		PG_RE_THROW();
@@ -1751,6 +1853,7 @@ compile_pltcl_function(Oid fn_oid, Oid tgreloid,
 	}
 
 	Tcl_DStringFree(&proc_internal_def);
+	Tcl_DStringFree(&proc_internal_name);
 	Tcl_DStringFree(&proc_internal_body);
 	Tcl_DStringFree(&proc_internal_args);
 
@@ -2237,8 +2340,9 @@ pltcl_returnnext(ClientData cdata, Tcl_Interp *interp,
 			if (call_state->ret_tupdesc->natts != 1)
 				elog(ERROR, "wrong result type supplied in return_next");
 
+			/* as in pltcl_func_handler, copy the string out of Tcl */
 			retval = InputFunctionCall(&prodesc->result_in_func,
-									   utf_u2e((char *) Tcl_GetString(objv[1])),
+									   utf_u2e_copy(Tcl_GetString(objv[1])),
 									   prodesc->result_typioparam,
 									   -1);
 			tuplestore_putvalues(call_state->tuple_store, call_state->ret_tupdesc,
@@ -2469,13 +2573,13 @@ pltcl_process_SPI_result(Tcl_Interp *interp,
 				break;
 			}
 			/* fall through for utility returning tuples */
-			/* FALLTHROUGH */
-			yb_switch_fallthrough();
+			pg_fallthrough;
 
 		case SPI_OK_SELECT:
 		case SPI_OK_INSERT_RETURNING:
 		case SPI_OK_DELETE_RETURNING:
 		case SPI_OK_UPDATE_RETURNING:
+		case SPI_OK_MERGE_RETURNING:
 
 			/*
 			 * Process the tuples we got
@@ -2621,7 +2725,8 @@ pltcl_SPI_prepare(ClientData cdata, Tcl_Interp *interp,
 						typIOParam;
 			int32		typmod;
 
-			parseTypeString(Tcl_GetString(argsObj[i]), &typId, &typmod, false);
+			(void) parseTypeString(Tcl_GetString(argsObj[i]),
+								   &typId, &typmod, NULL);
 
 			getTypeInputInfo(typId, &typInput, &typIOParam);
 
@@ -2695,6 +2800,7 @@ pltcl_SPI_execute_plan(ClientData cdata, Tcl_Interp *interp,
 	int			count = 0;
 	Tcl_Size	callObjc;
 	Tcl_Obj   **callObjv = NULL;
+	char	  **argstrings;
 	Datum	   *argvalues;
 	MemoryContext oldcontext = CurrentMemoryContext;
 	ResourceOwner oldowner = CurrentResourceOwner;
@@ -2836,6 +2942,23 @@ pltcl_SPI_execute_plan(ClientData cdata, Tcl_Interp *interp,
 	PG_TRY();
 	{
 		/************************************************************
+		 * As in pltcl_func_handler, copy all the argument strings out
+		 * of Tcl before calling any input function.  An input
+		 * function can re-enter the Tcl interpreter, which might free
+		 * not only the strings but also the callObjv array itself, if
+		 * the argument list object gets converted to some other type.
+		 ************************************************************/
+		argstrings = palloc_array(char *, callObjc);
+
+		for (j = 0; j < callObjc; j++)
+		{
+			if (nulls && nulls[j] == 'n')
+				argstrings[j] = NULL;
+			else
+				argstrings[j] = utf_u2e_copy(Tcl_GetString(callObjv[j]));
+		}
+
+		/************************************************************
 		 * Setup the value array for SPI_execute_plan() using
 		 * the type specific input functions
 		 ************************************************************/
@@ -2843,22 +2966,10 @@ pltcl_SPI_execute_plan(ClientData cdata, Tcl_Interp *interp,
 
 		for (j = 0; j < callObjc; j++)
 		{
-			if (nulls && nulls[j] == 'n')
-			{
-				argvalues[j] = InputFunctionCall(&qdesc->arginfuncs[j],
-												 NULL,
-												 qdesc->argtypioparams[j],
-												 -1);
-			}
-			else
-			{
-				UTF_BEGIN;
-				argvalues[j] = InputFunctionCall(&qdesc->arginfuncs[j],
-												 UTF_U2E(Tcl_GetString(callObjv[j])),
-												 qdesc->argtypioparams[j],
-												 -1);
-				UTF_END;
-			}
+			argvalues[j] = InputFunctionCall(&qdesc->arginfuncs[j],
+											 argstrings[j],
+											 qdesc->argtypioparams[j],
+											 -1);
 		}
 
 		/************************************************************
@@ -3132,6 +3243,9 @@ pltcl_build_tuple_argument(HeapTuple tuple, TupleDesc tupdesc, bool include_gene
 			/* don't include unless requested */
 			if (!include_generated)
 				continue;
+			/* never include virtual columns */
+			if (att->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+				continue;
 		}
 
 		/************************************************************
@@ -3249,7 +3363,12 @@ pltcl_build_tuple_result(Tcl_Interp *interp, Tcl_Obj **kvObjv, int kvObjc,
 					 errmsg("cannot set generated column \"%s\"",
 							fieldName)));
 
-		values[attn - 1] = utf_u2e(Tcl_GetString(kvObjv[i + 1]));
+		/*
+		 * As in pltcl_func_handler, copy each string out of the Tcl
+		 * interpreter before proceeding, to ensure it can't get freed or
+		 * overwritten by re-entrant use of the Tcl interpreter.
+		 */
+		values[attn - 1] = utf_u2e_copy(Tcl_GetString(kvObjv[i + 1]));
 	}
 
 	tuple = BuildTupleFromCStrings(attinmeta, values);

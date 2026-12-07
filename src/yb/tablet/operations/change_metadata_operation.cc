@@ -52,6 +52,11 @@
 #include "yb/util/status_format.h"
 #include "yb/util/trace.h"
 
+DEFINE_RUNTIME_bool(change_metadata_use_mvcc, true,
+    "Whether a tablet leader marks the change metadata operations it creates for MVCC tracking. "
+    "A replica that gets the mark keeps its safe time and history cutoff below such an operation "
+    "until it applies it.");
+
 DEFINE_test_flag(bool, ignore_apply_change_metadata_on_followers, false,
                  "Used in tests to ignore applying change metadata operation"
                  " on followers.");
@@ -93,6 +98,14 @@ ChangeMetadataOperation::~ChangeMetadataOperation() = default;
 
 void ChangeMetadataOperation::SetIndexes(const RepeatedPtrField<IndexInfoPB>& indexes) {
   index_map_.FromPB(indexes);
+}
+
+LWChangeMetadataRequestPB* ChangeMetadataOperation::AllocateRequest(
+    const ChangeMetadataRequestPB& source) {
+  auto* request = ExclusiveSchemaOperation::AllocateRequest();
+  request->CopyFrom(source);
+  request->set_use_mvcc(FLAGS_change_metadata_use_mvcc);
+  return request;
 }
 
 std::string ChangeMetadataOperation::ToString() const {
@@ -161,6 +174,7 @@ Status ChangeMetadataOperation::Apply(int64_t leader_term, Status* complete_stat
     REMOVE_TABLE,
     BACKFILL_DONE,
     ADD_MULTIPLE_TABLES,
+    NON_CONCURRENT_INDEX_DONE,
   };
 
   MetadataChange metadata_change = MetadataChange::NONE;
@@ -226,6 +240,13 @@ Status ChangeMetadataOperation::Apply(int64_t leader_term, Status* complete_stat
     }
   }
 
+  if (request()->has_mark_non_concurrent_index_done()) {
+    metadata_change = MetadataChange::NONE;
+    if (++num_operations == 1) {
+      metadata_change = MetadataChange::NON_CONCURRENT_INDEX_DONE;
+    }
+  }
+
   if (!request()->add_multiple_tables().empty()) {
     metadata_change = MetadataChange::NONE;
     if (++num_operations == 1) {
@@ -263,13 +284,34 @@ Status ChangeMetadataOperation::Apply(int64_t leader_term, Status* complete_stat
                                    << num_operations;
       RETURN_NOT_OK(tablet->RemoveTable(request()->remove_table_id().ToBuffer(), id));
       break;
-    case MetadataChange::BACKFILL_DONE:
+    // For BACKFILL_DONE and NON_CONCURRENT_INDEX_DONE, the index table could have been removed by
+    // an earlier op, e.g. a DROP INDEX on a colocated table racing with the master's RPC. Nothing
+    // is left to update then, and failing a replicated op is fatal, so skip it.
+    case MetadataChange::BACKFILL_DONE: {
       DCHECK_EQ(1, num_operations) << "Invalid number of change metadata operations: "
                                    << num_operations;
-      RETURN_NOT_OK(tablet->MarkBackfillDone(
-          id, request()->backfill_done_table_id().ToBuffer(),
-          request()->birth_time()));
+      auto status = tablet->MarkBackfillDone(
+          id, request()->backfill_done_table_id().ToBuffer(), request()->birth_time());
+      if (status.IsNotFound()) {
+        LOG_WITH_PREFIX(WARNING) << "Skipping backfill done of removed table: " << status;
+        break;
+      }
+      RETURN_NOT_OK(status);
       break;
+    }
+    case MetadataChange::NON_CONCURRENT_INDEX_DONE: {
+      DCHECK_EQ(1, num_operations) << "Invalid number of change metadata operations: "
+                                   << num_operations;
+      auto status = tablet->MarkNonConcurrentIndexDone(
+          id, request()->backfill_done_table_id().ToBuffer(), request()->birth_time());
+      if (status.IsNotFound()) {
+        LOG_WITH_PREFIX(WARNING) << "Skipping non-concurrent index done of removed table: "
+                                 << status;
+        break;
+      }
+      RETURN_NOT_OK(status);
+      break;
+    }
     case MetadataChange::ADD_MULTIPLE_TABLES:
       DCHECK_EQ(1, num_operations) << "Invalid number of change metadata operations: "
                                    << num_operations;
@@ -340,7 +382,7 @@ Status SyncReplicateChangeMetadataOperation(
     int64_t term) {
   auto operation = std::make_unique<ChangeMetadataOperation>(
       VERIFY_RESULT(tablet_peer->shared_tablet()), tablet_peer->log());
-  operation->AllocateRequest()->CopyFrom(*req);
+  operation->AllocateRequest(*req);
 
   Synchronizer synchronizer;
 

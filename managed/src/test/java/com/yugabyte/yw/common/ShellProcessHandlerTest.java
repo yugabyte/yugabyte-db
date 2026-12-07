@@ -12,6 +12,10 @@ import static org.junit.Assert.assertThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -23,8 +27,11 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import junit.framework.TestCase;
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
@@ -33,6 +40,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.slf4j.LoggerFactory;
 
 @RunWith(MockitoJUnitRunner.class)
 public class ShellProcessHandlerTest extends TestCase {
@@ -51,6 +59,8 @@ public class ShellProcessHandlerTest extends TestCase {
 
   @Before
   public void beforeTest() {
+    // No DB here, so redaction must not load telemetry providers.
+    RedactingService.setTelemetrySecretsForTesting(Collections.emptyList());
     new File(TMP_STORAGE_PATH).mkdirs();
     when(mockConfig.getString("yb.devops.home")).thenReturn(TMP_STORAGE_PATH);
     when(mockRuntimeConfigFactory.globalRuntimeConf()).thenReturn(mockConfig);
@@ -72,6 +82,7 @@ public class ShellProcessHandlerTest extends TestCase {
 
   @After
   public void tearDown() throws IOException {
+    RedactingService.setTelemetrySecretsForTesting(null);
     FileUtils.deleteDirectory(new File(TMP_STORAGE_PATH));
   }
 
@@ -179,6 +190,52 @@ public class ShellProcessHandlerTest extends TestCase {
   }
 
   @Test
+  public void testLoggedOutputRedactsYamlValuesBelowTheirKey() throws IOException {
+    String yaml =
+        "gflags:\n"
+            + "  tserver:\n"
+            + "    ycql_ldap_bind_passwd: plainSecret\n"
+            + "      foldedSecret\n"
+            + "    ldapServiceAccountPassword: |\n"
+            + "      blockSecret\n"
+            + "  - ycql_ldap_bind_passwd:\n"
+            + "      nextLineSecret\n"
+            + "    ysql_hba_conf_csv: host all all 0.0.0.0/0 ldap ldapbindpasswd=\"hbaSecret\n"
+            + "      hbaFoldedSecret\"\n"
+            + "    webserver_port: 9100\n";
+    Path yamlFile = Files.write(Paths.get(TMP_STORAGE_PATH, "values.yaml"), yaml.getBytes());
+    Logger logger = (Logger) LoggerFactory.getLogger(ShellProcessHandler.class);
+    Level level = logger.getLevel();
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    logger.addAppender(appender);
+    logger.setLevel(Level.DEBUG);
+    try {
+      shellProcessHandler.run(
+          List.of("cat", yamlFile.toString()),
+          ShellProcessContext.builder().logCmdOutput(true).build());
+    } finally {
+      logger.detachAppender(appender);
+      logger.setLevel(level);
+    }
+    String logged =
+        appender.list.stream()
+            .map(ILoggingEvent::getFormattedMessage)
+            .collect(Collectors.joining("\n"));
+    assertThat(logged, containsString("    webserver_port: 9100"));
+    for (String secret :
+        List.of(
+            "plainSecret",
+            "foldedSecret",
+            "blockSecret",
+            "nextLineSecret",
+            "hbaSecret",
+            "hbaFoldedSecret")) {
+      assertFalse(logged, logged.contains(secret));
+    }
+  }
+
+  @Test
   public void testGetPythonErrMsg() {
     String errMsg =
         "<yb-python-error>{\"type\": \"YBOpsRuntimeError\","
@@ -191,5 +248,25 @@ public class ShellProcessHandlerTest extends TestCase {
     assertEquals("YBOpsRuntimeError: Runtime error: Instance: i does not exist", out);
     out = ShellProcessHandler.getPythonErrMsg(2, "{}");
     assertNull(out);
+  }
+
+  @Test
+  public void testRedactEnvVars() {
+    Map<String, String> envVars = new HashMap<>();
+    envVars.put(NodeAgentClient.NODE_AGENT_AUTH_TOKEN_ENV, "jwt");
+    envVars.put("AWS_SECRET_ACCESS_KEY", "aws-secret");
+    envVars.put("AZURE_CLIENT_SECRET", "azure-secret");
+    envVars.put("OCI_PRIVATE_KEY_CONTENT", "oci-key");
+    envVars.put("AZURE_RG", "my-rg");
+    Map<String, String> redacted = ShellProcessHandler.redactEnvVars(envVars);
+    assertEquals(
+        RedactingService.SECRET_REPLACEMENT,
+        redacted.get(NodeAgentClient.NODE_AGENT_AUTH_TOKEN_ENV));
+    assertEquals(RedactingService.SECRET_REPLACEMENT, redacted.get("AWS_SECRET_ACCESS_KEY"));
+    assertEquals(RedactingService.SECRET_REPLACEMENT, redacted.get("AZURE_CLIENT_SECRET"));
+    assertEquals(RedactingService.SECRET_REPLACEMENT, redacted.get("OCI_PRIVATE_KEY_CONTENT"));
+    assertEquals("my-rg", redacted.get("AZURE_RG"));
+    // The original map passed to the process is not modified.
+    assertEquals("jwt", envVars.get(NodeAgentClient.NODE_AGENT_AUTH_TOKEN_ENV));
   }
 }

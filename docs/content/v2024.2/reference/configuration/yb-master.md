@@ -203,6 +203,14 @@ Enables the YSQL API when value is `true`.
 
 Default: `true`
 
+##### --ysql_enable_profile
+
+Enables YSQL [login profiles](../../../secure/enable-authentication/ysql-login-profiles/).
+
+When YSQL login profiles are enabled, you can set limits on the number of failed login attempts made by users. Set the flag to `true` on every YB-Master and every YB-TServer. The YB-Master setting is required before a YSQL major upgrade from PostgreSQL 11 to PostgreSQL 15 if login profiles are in use. This flag requires a restart or rolling restart.
+
+Default: `false`
+
 ##### --enable_pg_cron
 
 Set this flag to true on all YB-Masters and YB-TServers to add the [pg_cron extension](../../../additional-features/pg-extensions/extension-pgcron/).
@@ -938,13 +946,13 @@ Default: `0` (Use the same default number of tablets as for regular tables.)
 
 ##### --cdc_wal_retention_time_secs
 
-WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK.
+WAL retention time, in seconds, to be used for tables for which a CDC stream was created. Used in both xCluster and CDCSDK. `cdc_wal_retention_time_secs * 1000` must be at least `cdc_intent_retention_ms`. Equal values are valid, and the defaults are equal. If WAL retention is shorter, the process doesn't start and logs `Must be greater than cdc_intent_retention_ms (in seconds)`. An equal value is accepted.
 
 Default: `28800` (8 hours)
 
 ##### --cdc_intent_retention_ms
 
-The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records.
+The time period, in milliseconds, after which the intents will be cleaned up if there is no client polling for the change records. The value must be no larger than `cdc_wal_retention_time_secs * 1000`. Equal values are valid, and the defaults are equal. If the value is larger, the process doesn't start and logs `Must be less than cdc_wal_retention_time_secs * 1000`. An equal value is accepted.
 
 Default: `28800000` (8 hours)
 

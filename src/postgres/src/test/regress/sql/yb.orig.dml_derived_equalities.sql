@@ -56,7 +56,34 @@ PREPARE order_query AS SELECT * FROM orders WHERE user_id = $1 AND order_id = $2
 \set query ':P EXECUTE order_query(100, 2);'
 \i :run_query
 
-DROP TABLE orders;
+-- An equality the query already has on the bucket key is not derived again
+SELECT $$
+:P SELECT * FROM orders WHERE bucket_id = yb_hash_code('1001'::text) % 5 AND user_id = 100 AND order_id = 1;
+$$ AS query \gset
+\i :run_query
+
+SELECT $$
+:P :hint SELECT * FROM orders WHERE yb_hash_code(created_at) % 3 = yb_hash_code('2024-01-02'::timestamptz) % 3 AND created_at = '2024-01-02'::timestamptz;
+$$ AS query \gset
+\i :run_query
+
+-- An equality condition on yb_hash_code(bucket_id) is pushed down as
+-- YB_SK_SEARCHHASHCODE.  It is kept with the index clauses on bucket_id, but
+-- it is not an equality on the column.  An equality on bucket_id is still
+-- derived in this case.
+CREATE TABLE orders_hash (
+    order_id int,
+    user_id int,
+    bucket_id int GENERATED ALWAYS AS (yb_hash_code(user_id) % 5) STORED,
+    PRIMARY KEY (bucket_id HASH, user_id ASC, order_id ASC)
+);
+INSERT INTO orders_hash SELECT i, 100 + i % 10 FROM generate_series(1, 20) i;
+ANALYZE orders_hash;
+
+\set query ':P SELECT * FROM orders_hash WHERE yb_hash_code(bucket_id) = yb_hash_code(2) AND user_id = 105 ORDER BY order_id;'
+\i :run_query
+
+DROP TABLE orders, orders_hash;
 
 -- Tests for joins
 CREATE TABLE users (
@@ -115,6 +142,13 @@ ANALYZE users, orders_no_bucket, orders_gen, orders_expr;
 \set query ':explain :hint SELECT * FROM users u JOIN orders_gen o ON o.user_id = u.id AND :R;'
 \i :run_query
 
+-- A join equality on the bucket key.  The equality that the join clause on
+-- user_id would derive is not added to the batch.
+:explain /*+ YbBatchedNL(u o) IndexScan(o) */ SELECT * FROM users u JOIN orders_gen o ON o.user_id = u.id AND o.bucket_id = yb_hash_code(u.id) % 5;
+
+-- The join equality does not suppress the equality derived from a constant
+:explain /*+ YbBatchedNL(u o) IndexScan(o) */ SELECT * FROM users u JOIN orders_gen o ON o.bucket_id = yb_hash_code(u.id) % 5 WHERE o.user_id = 50;
+
 -- Equality conditions in outer joins
 
 -- Left join with WHERE on non-nullable side
@@ -153,6 +187,11 @@ ANALYZE users, orders_no_bucket, orders_gen, orders_expr;
 -- derived equality must be inferred independently inside each arm; then an arm
 -- that constrains user_id can still drive an index whose leading column is the
 -- generated/expression bucket computed from user_id.
+-- An OR whose arms are all "column = constant" on the same index column is
+-- merged into one "column = ANY (...)" condition before any per-arm index path
+-- is built, so those arms never reach the per-arm derivation.  The ORs below
+-- therefore have at most one bare equality arm; each other arm also constrains
+-- a second column.
 -- TODO(#31354 or #31355): Recheck Cond should be removed.
 SET yb_enable_bitmapscan = true;
 SET enable_bitmapscan = true;
@@ -164,7 +203,7 @@ SET enable_bitmapscan = true;
 \set R3 'orders_expr'
 
 -- Three-way OR
-\set query ':P :hint SELECT * FROM :R WHERE user_id = 50 OR user_id = 60 OR user_id = 70 ORDER BY user_id, order_id;'
+\set query ':P :hint SELECT * FROM :R WHERE user_id = 50 OR (user_id = 60 AND order_id = 3) OR (user_id = 70 AND order_id = 4) ORDER BY user_id, order_id;'
 \i :run_query
 
 -- OR with AND
@@ -177,7 +216,7 @@ SET enable_bitmapscan = true;
 -- still apply within each arm so the bitmap scan on orders_gen uses the bucket.
 \set hint '/*+ NestLoop(u o) BitmapScan(o) */'
 SELECT $$
-:P :hint SELECT * FROM users u JOIN orders_gen o ON o.user_id = u.id WHERE o.user_id = 50 OR o.user_id = 60 ORDER BY u.id, o.order_id;
+:P :hint SELECT * FROM users u JOIN orders_gen o ON o.user_id = u.id WHERE o.user_id = 50 OR (o.user_id = 60 AND o.order_id = 3) ORDER BY u.id, o.order_id;
 $$ AS query \gset
 \i :run_query
 
@@ -185,6 +224,11 @@ $$ AS query \gset
 -- from a "user_id = NULL" arm (the arm is also a constant the planner drops).
 \set hint '/*+ BitmapScan(orders_gen) */'
 \set query ':P :hint SELECT * FROM orders_gen WHERE user_id = 50 OR user_id = NULL ORDER BY user_id, order_id;'
+\i :run_query
+
+-- An OR arm that already has an equality on the bucket key does not get a
+-- derived one.  The other arm still does.
+\set query ':P :hint SELECT * FROM orders_gen WHERE (bucket_id = yb_hash_code(50) % 5 AND user_id = 50) OR user_id = 60 ORDER BY user_id, order_id;'
 \i :run_query
 
 -- TODO(#31672): within an OR arm an equality is only followed one step.
@@ -248,21 +292,22 @@ DROP TABLE guard_type_gen, guard_type_expr;
 -- substituting the constant is safe and the derivation SHOULD still happen --
 -- confirming the type requirement above does not over-reject compatible types.
 CREATE TABLE guard_coerce_gen (
+    id int,
     c varchar,
     bucket_id int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED,
     PRIMARY KEY (bucket_id ASC, c ASC)
 );
-CREATE TABLE guard_coerce_expr (c varchar);
+CREATE TABLE guard_coerce_expr (id int, c varchar);
 CREATE INDEX NONCONCURRENTLY ON guard_coerce_expr ((yb_hash_code(c) % 5) ASC, c ASC);
 \set R1 'guard_coerce_gen'
 \set R2 'guard_coerce_expr'
 SELECT $$
-INSERT INTO :R(c) VALUES ('a'), ('b'), ('c');
+INSERT INTO :R(id, c) VALUES (1, 'a'), (2, 'b'), (3, 'c');
 $$ AS query \gset
 \i :run_query
 \set Rnext :abs_srcdir '/yb_commands/bitmap_hint_from_R.sql'
 SELECT $$
-:P :hint SELECT c FROM :R WHERE c = 'a'::text OR c = 'b' ORDER BY c;
+:P :hint SELECT c FROM :R WHERE c = 'a'::text OR (c = 'b' AND id = 2) ORDER BY c;
 $$ AS query \gset
 \i :run_query
 DROP TABLE guard_coerce_gen, guard_coerce_expr;
@@ -363,6 +408,14 @@ INSERT INTO t_mixed_expr VALUES (1, 9), (2, 4);
 ANALYZE t_mixed_expr;
 \set hint '/*+ IndexScan(t_mixed_expr t_mixed_expr_idx) */'
 \set query ':P :hint SELECT * FROM t_mixed_expr WHERE b = 4 ORDER BY a;'
+\i :run_query
+
+-- An equality the query already has on the first expression column does not
+-- stop the derivation for the second one.
+CREATE INDEX NONCONCURRENTLY t_mixed_expr_idx2
+    ON t_mixed_expr ((b + 1), (b * 2)) INCLUDE (a);
+\set hint '/*+ IndexScan(t_mixed_expr t_mixed_expr_idx2) */'
+\set query ':P :hint SELECT * FROM t_mixed_expr WHERE b + 1 = 5 AND b = 4 ORDER BY a;'
 \i :run_query
 
 DROP TABLE t_const_expr;
