@@ -24,10 +24,12 @@ public class ApplicationLogFileNames {
   private static final String ROLLOVER_PATTERN_KEY = "yb.logging.rollover_pattern";
   // logback.xml's default when no rollover pattern is set.
   private static final String DEFAULT_ROLLOVER_PATTERN = "yyyy-MM-dd";
-  // The date fields yba_utils.sh can convert to strptime, so that v1 and v2 read the same names.
+  // Names are built only from what yba_utils.sh can convert to strptime, so that v1 and v2 read
+  // the same names: these date fields and separators, and a prefix without ' or %.
   private static final Pattern DATE_FIELD = Pattern.compile("yyyy|MM|dd|HH|mm|ss");
   private static final Pattern SUPPORTED_ROLLOVER_PATTERN =
       Pattern.compile("(?:yyyy|MM|dd|HH|mm|ss|[^A-Za-z'])+");
+  private static final String UNSUPPORTED_PREFIX_CHARS = "'%";
 
   String liveLogName;
   // Matches the archive names, which archiveSdfPattern then dates.
@@ -37,7 +39,8 @@ public class ApplicationLogFileNames {
   /**
    * Reads the names from the global runtime config. The support bundle regex and SDF keys predate
    * the prefix and rollover pattern settings, so each still wins when overridden, in a config file
-   * or through the runtime config API. They are also used for a rollover pattern with other fields.
+   * or through the runtime config API. They are also used when the prefix or rollover pattern can't
+   * be converted.
    */
   public static ApplicationLogFileNames fromConfig(Config globalConf) {
     String prefix = StringUtils.defaultString(globalConf.getString(FILE_NAME_PREFIX_KEY));
@@ -45,11 +48,13 @@ public class ApplicationLogFileNames {
         StringUtils.defaultIfBlank(
             globalConf.getString(ROLLOVER_PATTERN_KEY), DEFAULT_ROLLOVER_PATTERN);
     String liveLogName = prefix + "application.log";
-    if (!SUPPORTED_ROLLOVER_PATTERN.matcher(rolloverPattern).matches()) {
+    if (!SUPPORTED_ROLLOVER_PATTERN.matcher(rolloverPattern).matches()
+        || StringUtils.containsAny(prefix, UNSUPPORTED_PREFIX_CHARS)) {
       log.warn(
-          "Rollover pattern '{}' uses date fields other than {}; matching archives with {}",
+          "Can't build archive names from file name prefix '{}' and rollover pattern '{}';"
+              + " matching archives with {}",
+          prefix,
           rolloverPattern,
-          DATE_FIELD.pattern(),
           REGEX_PATTERN_KEY);
       return new ApplicationLogFileNames(
           liveLogName,
@@ -64,7 +69,7 @@ public class ApplicationLogFileNames {
     String archiveSdfPattern =
         isOverridden(globalConf, SDF_PATTERN_KEY)
             ? globalConf.getString(SDF_PATTERN_KEY)
-            : "'" + archiveStem.replace("'", "''") + "'" + rolloverPattern;
+            : "'" + archiveStem + "'" + rolloverPattern;
     return new ApplicationLogFileNames(liveLogName, archiveRegex, archiveSdfPattern);
   }
 

@@ -99,6 +99,26 @@ public class ApplicationLogFileNamesTest extends FakeDBApplication {
   }
 
   @Test
+  public void testRolloverPatternWithQuotedTextUsesTheSupportBundleKeys() {
+    ApplicationLogFileNames names = ApplicationLogFileNames.fromConfig(conf("", "yyyy-MM-dd'T'HH"));
+
+    assertEquals(DEFAULT_REGEX, names.getArchiveRegex());
+    assertEquals(DEFAULT_SDF, names.getArchiveSdfPattern());
+  }
+
+  @Test
+  public void testPrefixYbaUtilsCannotConvertUsesTheSupportBundleKeys() {
+    for (String prefix : new String[] {"yb's-", "yb%d-"}) {
+      ApplicationLogFileNames names =
+          ApplicationLogFileNames.fromConfig(conf(prefix, "yyyy-MM-dd"));
+
+      assertEquals(prefix + "application.log", names.getLiveLogName());
+      assertEquals(DEFAULT_REGEX, names.getArchiveRegex());
+      assertEquals(DEFAULT_SDF, names.getArchiveSdfPattern());
+    }
+  }
+
+  @Test
   public void testGlobalRuntimeConfigDefaultsBuildTheNames() {
     // The support bundle code passes globalRuntimeConf(); untouched, it builds the names.
     ApplicationLogFileNames names =
