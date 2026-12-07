@@ -216,8 +216,21 @@ void TCMallocReleaseMemoryToSystem(int64_t bytes) {
 #endif
 }
 
+#if YB_GOOGLE_TCMALLOC
+namespace {
+
+// Serializes changes to TCMalloc's skip-subrelease intervals, so that restoring them after a
+// release that ignores recent demand does not overwrite a concurrent tcmalloc_skip_subrelease_*
+// flag update. The background thread reads the intervals without it, so a background pass that
+// runs during such a release also ignores recent demand.
+std::mutex skip_subrelease_mutex;
+
+}  // namespace
+#endif  // YB_GOOGLE_TCMALLOC
+
 void TCMallocReleaseMemoryToSystemIgnoringRecentDemand(int64_t bytes) {
 #if YB_GOOGLE_TCMALLOC
+  std::lock_guard lock(skip_subrelease_mutex);
   const auto short_interval = tcmalloc::MallocExtension::GetSkipSubreleaseShortInterval();
   const auto long_interval = tcmalloc::MallocExtension::GetSkipSubreleaseLongInterval();
   tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(absl::ZeroDuration());
@@ -369,6 +382,7 @@ void UpdateBackgroundReleaseRate() {
 void UpdateSkipSubreleaseIntervals() {
 #if YB_GOOGLE_TCMALLOC
   if (background_thread_running.load(std::memory_order_acquire)) {
+    std::lock_guard lock(skip_subrelease_mutex);
     tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(
         absl::Seconds(FLAGS_tcmalloc_skip_subrelease_short_interval_secs));
     tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(

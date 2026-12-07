@@ -815,7 +815,8 @@ bool MemTracker::GcTcmallocIfNeeded() {
   released_memory_since_gc = 0;
   // A burst release holds the page heap lock throughout and stalls every thread that allocates
   // from the page heap, so leave the release to the background thread unless memory is short.
-  if (TCMallocBackgroundReleaseEnabled() && !TCMallocHeapAboveSoftLimit()) {
+  const bool background_release = TCMallocBackgroundReleaseEnabled();
+  if (background_release && !TCMallocHeapAboveSoftLimit()) {
     return false;
   }
   TRACE_EVENT0("process", "MemTracker::GcTcmallocIfNeeded");
@@ -835,7 +836,14 @@ bool MemTracker::GcTcmallocIfNeeded() {
   // heap lock is not fair: this thread usually takes it back before a waiting thread wakes up.
   // When TCMalloc's skip-subrelease check holds the free memory back, each step would also repeat
   // that check under the lock, once per MiB of extra, while releasing nothing.
-  TCMallocReleaseMemoryToSystem(extra);
+  if (background_release) {
+    // The heap is above the soft limit. TCMalloc keeps free pages that its demand over the last
+    // tcmalloc_skip_subrelease_*_interval_secs says may be reused soon, and those are often the
+    // recently freed pages that pushed the heap over the limit, so release them too.
+    TCMallocReleaseMemoryToSystemIgnoringRecentDemand(extra);
+  } else {
+    TCMallocReleaseMemoryToSystem(extra);
+  }
   return true;
 #else
   return false;
