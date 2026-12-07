@@ -3440,10 +3440,11 @@ yb_single_row_key_value(Expr *expr, Oid coltype)
 }
 
 /*
- * yb_single_row_wco_in_slot
+ * yb_single_row_slot_has_with_check_cols
  *
  * Helper function for yb_single_row_update_or_delete_path.  WITH CHECK
- * options (RLS policies, view CHECK OPTION) are evaluated on the new-row slot.
+ * options (RLS policies, also when the table is updated through a view) are
+ * evaluated on the new-row slot.
  * On the single-row path that slot is the Result node's output: primary key
  * values are the WHERE literals, SET values evaluated by the Result node carry
  * the column type, and every other column is an int4 dummy, zero for a SET
@@ -3459,16 +3460,17 @@ yb_single_row_key_value(Expr *expr, Oid coltype)
  * type check; its expression cases are tracked separately (#37734).
  */
 static bool
-yb_single_row_wco_in_slot(ModifyTablePath *path,
-						  TargetEntry **indexquals,
-						  TupleDesc tupDesc,
-						  AttrNumber attr_offset,
-						  Bitmapset *primary_key_attrs,
-						  Bitmapset *update_attrs,
-						  Bitmapset *pushdown_update_attrs)
+yb_single_row_slot_has_with_check_cols(ModifyTablePath *path,
+									   TargetEntry **indexquals,
+									   TupleDesc tupDesc,
+									   AttrNumber attr_offset,
+									   Bitmapset *primary_key_attrs,
+									   Bitmapset *update_attrs,
+									   Bitmapset *pushdown_update_attrs)
 {
 	ListCell   *lc;
 
+	/* DELETE has no new row, so no WITH CHECK runs and the fast path stays. */
 	if (path->operation != CMD_UPDATE || path->withCheckOptionLists == NIL)
 		return true;
 
@@ -3489,7 +3491,7 @@ yb_single_row_wco_in_slot(ModifyTablePath *path,
 										   PVC_RECURSE_WINDOWFUNCS |
 										   PVC_RECURSE_PLACEHOLDERS);
 		ListCell   *lcv;
-		bool		slot_has_cols = true;
+		bool		slot_has_all_cols = true;
 
 		foreach(lcv, vars)
 		{
@@ -3503,7 +3505,7 @@ yb_single_row_wco_in_slot(ModifyTablePath *path,
 			if (!AttrNumberIsForUserDefinedAttr(attno) ||
 				TupleDescAttr(tupDesc, attno - 1)->attgenerated)
 			{
-				slot_has_cols = false;
+				slot_has_all_cols = false;
 				break;
 			}
 
@@ -3520,20 +3522,20 @@ yb_single_row_wco_in_slot(ModifyTablePath *path,
 				if (exprType(key) != att->atttypid ||
 					exprTypmod(key) != att->atttypmod)
 				{
-					slot_has_cols = false;
+					slot_has_all_cols = false;
 					break;
 				}
 			}
 			else if (!bms_is_member(attno - attr_offset, update_attrs) ||
 					 bms_is_member(attno - attr_offset, pushdown_update_attrs))
 			{
-				slot_has_cols = false;
+				slot_has_all_cols = false;
 				break;
 			}
 		}
 		list_free(vars);
 
-		if (!slot_has_cols)
+		if (!slot_has_all_cols)
 			return false;
 	}
 
@@ -4124,9 +4126,11 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	}
 
 	/* WITH CHECK quals must not read dummy targets in the Result slot. */
-	if (!yb_single_row_wco_in_slot(path, indexquals, tupDesc, attr_offset,
-								   primary_key_attrs, update_attrs,
-								   pushdown_update_attrs))
+	if (!yb_single_row_slot_has_with_check_cols(path, indexquals, tupDesc,
+													attr_offset,
+													primary_key_attrs,
+													update_attrs,
+													pushdown_update_attrs))
 	{
 		RelationClose(relation);
 		return false;

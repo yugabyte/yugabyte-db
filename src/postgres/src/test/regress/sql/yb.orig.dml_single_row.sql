@@ -1466,6 +1466,11 @@ GRANT ALL ON single_row_rls_key, single_row_rls_set_col, single_row_rls_other_co
 	single_row_rls_int8, single_row_rls_row, single_row_rls_restr, single_row_rls_text,
 	single_row_rls_bpchar, single_row_rls_gen, single_row_rls_part,
 	single_row_rls_part_lo, single_row_rls_part_hi TO single_row_rls_user;
+-- RLS on the base table also applies to an update that comes through a view.
+CREATE VIEW single_row_rls_view_key AS SELECT * FROM single_row_rls_key;
+CREATE VIEW single_row_rls_view_other AS SELECT * FROM single_row_rls_other_col;
+ALTER VIEW single_row_rls_view_key OWNER TO single_row_rls_user;
+ALTER VIEW single_row_rls_view_other OWNER TO single_row_rls_user;
 
 -- The owner bypasses RLS, so there is nothing to check.
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_other_col SET v1 = 2 WHERE k = 1;
@@ -1475,6 +1480,7 @@ SET ROLE single_row_rls_user;
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_key SET v1 = 2 WHERE k = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_key SET v1 = 2 WHERE k = 0;
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_set_col SET v1 = 2 WHERE k = 1;
+EXPLAIN (COSTS FALSE) UPDATE single_row_rls_view_key SET v1 = 2 WHERE k = 1;
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_int8 SET v1 = 2 WHERE k = 1::bigint;
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_int8 SET v1 = 2 WHERE k = 0::bigint;
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_text SET v2 = 'b' WHERE k = 1;
@@ -1490,6 +1496,7 @@ SET yb_enable_expression_pushdown TO off;
 
 -- Below statements should all NOT USE single-row.
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_other_col SET v1 = 2 WHERE k = 1;
+EXPLAIN (COSTS FALSE) UPDATE single_row_rls_view_other SET v1 = 2 WHERE k = 1;
 -- The WHERE literal is int, the key the policy reads is bigint.
 EXPLAIN (COSTS FALSE) UPDATE single_row_rls_int8 SET v1 = 2 WHERE k = 1;
 -- The WHERE literal 'a' equals the stored 'a  ' but is not it.
@@ -1520,6 +1527,7 @@ UPDATE single_row_rls_set_col SET v1 = v1 + 1 WHERE k = 1;
 UPDATE single_row_rls_set_col SET v1 = 5, v2 = v2 + 1 WHERE k = 1;
 UPDATE single_row_rls_set_col SET v1 = 500, v2 = v2 + 1 WHERE k = 1;
 SET yb_enable_expression_pushdown TO off;
+UPDATE single_row_rls_view_other SET v1 = 4 WHERE k = 1;
 UPDATE single_row_rls_other_col SET v1 = 5 WHERE k = 1;
 UPDATE single_row_rls_int8 SET v1 = 2 WHERE k = 1;
 UPDATE single_row_rls_int8 SET v1 = 3 WHERE k = 1::bigint;
@@ -1563,6 +1571,8 @@ SELECT * FROM single_row_rls_restr;
 SELECT * FROM single_row_rls_text;
 SELECT * FROM single_row_rls_gen;
 SELECT * FROM single_row_rls_part ORDER BY k;
+DROP VIEW single_row_rls_view_key;
+DROP VIEW single_row_rls_view_other;
 DROP TABLE single_row_rls_key, single_row_rls_set_col, single_row_rls_other_col,
 	single_row_rls_int8, single_row_rls_row, single_row_rls_restr, single_row_rls_text,
 	single_row_rls_bpchar, single_row_rls_gen, single_row_rls_part;
