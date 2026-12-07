@@ -3862,7 +3862,7 @@ yb_expr_as_var_type(Expr *expr, Var *var)
 								 COERCE_IMPLICIT_CAST, -1);
 	Assert(cast != NULL);
 
-	if (IsA(expr, Const) || !YbShouldRecheckEquality(var->vartype, exprtype))
+	if (IsA(expr, Const) || get_typlen(var->vartype) > get_typlen(exprtype))
 		return (Expr *) cast;
 
 	min = var->vartype == INT2OID ? SHRT_MIN : INT_MIN;
