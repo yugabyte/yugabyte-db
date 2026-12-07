@@ -16,6 +16,7 @@ import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -840,17 +841,53 @@ public class UniverseDefinitionTaskParamsTest extends FakeDBApplication {
 
     // Several AZs per region must still yield each region once.
     assertEquals(expected, new ArrayList<>(cluster.getAllRegionUUIDs()));
-    assertEquals(expected.get(0), cluster.getFirstRegionUUID());
+  }
+
+  private static UUID addPlacementRegion(PlacementCloud cloud, String code) {
+    UUID uuid = addPlacementRegion(cloud, 1 /* numAzs */);
+    cloud.regionList.get(cloud.regionList.size() - 1).code = code;
+    return uuid;
+  }
+
+  private static PlacementCloud addPlacementCloud(PlacementInfo placementInfo, UUID providerUUID) {
+    PlacementCloud cloud = addPlacementCloud(placementInfo);
+    cloud.uuid = providerUUID;
+    return cloud;
+  }
+
+  @Test
+  public void getFirstRegionUUIDPicksLowestCodeOfDefaultProvider() {
+    List<UUID> providers = new ArrayList<>(List.of(UUID.randomUUID(), UUID.randomUUID()));
+    Collections.sort(providers);
+    UUID defaultProvider = providers.get(0);
+    UUID otherProvider = providers.get(1);
+
+    PlacementInfo placementInfo = new PlacementInfo();
+    // The other provider's region comes first and has the lowest code overall.
+    addPlacementRegion(addPlacementCloud(placementInfo, otherProvider), "a-region");
+    PlacementCloud defaultCloud = addPlacementCloud(placementInfo, defaultProvider);
+    addPlacementRegion(defaultCloud, "z-region");
+    UUID expected = addPlacementRegion(defaultCloud, "m-region");
+
+    Cluster cluster = clusterWithPlacement(placementInfo);
+    cluster.userIntent.getOrCreateProviderSpecification(defaultProvider);
+    cluster.userIntent.getOrCreateProviderSpecification(otherProvider);
+
+    assertEquals(expected, Util.getFirstRegionUUID(cluster));
   }
 
   @Test
   public void getFirstRegionUUIDUsesPartitionsWhenPresent() {
+    UUID provider = UUID.randomUUID();
+
     PlacementInfo ignored = new PlacementInfo();
-    addPlacementRegion(addPlacementCloud(ignored), 1);
+    addPlacementRegion(addPlacementCloud(ignored, provider), "a-region");
     Cluster cluster = clusterWithPlacement(ignored);
+    cluster.userIntent.provider = provider.toString();
 
     PlacementInfo partitionPlacement = new PlacementInfo();
-    UUID partitionRegion = addPlacementRegion(addPlacementCloud(partitionPlacement), 1);
+    UUID partitionRegion =
+        addPlacementRegion(addPlacementCloud(partitionPlacement, provider), "b-region");
     PartitionInfo partition = new PartitionInfo();
     partition.setName("p1");
     partition.setDefaultPartition(true);
@@ -858,17 +895,28 @@ public class UniverseDefinitionTaskParamsTest extends FakeDBApplication {
     cluster.setPartitions(List.of(partition));
 
     assertEquals(Set.of(partitionRegion), cluster.getAllRegionUUIDs());
-    assertEquals(partitionRegion, cluster.getFirstRegionUUID());
+    assertEquals(partitionRegion, Util.getFirstRegionUUID(cluster));
   }
 
   @Test
   public void getFirstRegionUUIDThrowsWithoutPlacement() {
+    // A provider is required: without one getDefaultProviderUUID throws before the placement
+    // is looked at.
+    UUID provider = UUID.randomUUID();
+
     Cluster noPlacement = clusterWithPlacement(null);
+    noPlacement.userIntent.provider = provider.toString();
     assertTrue(noPlacement.getAllRegionUUIDs().isEmpty());
-    assertThrows(NoSuchElementException.class, noPlacement::getFirstRegionUUID);
+    NoSuchElementException e =
+        assertThrows(NoSuchElementException.class, () -> Util.getFirstRegionUUID(noPlacement));
+    assertEquals("No placement for cluster " + noPlacement.uuid, e.getMessage());
 
     Cluster emptyPlacement = clusterWithPlacement(new PlacementInfo());
+    emptyPlacement.userIntent.provider = provider.toString();
     assertTrue(emptyPlacement.getAllRegionUUIDs().isEmpty());
-    assertThrows(NoSuchElementException.class, emptyPlacement::getFirstRegionUUID);
+    e = assertThrows(NoSuchElementException.class, () -> Util.getFirstRegionUUID(emptyPlacement));
+    assertEquals(
+        "No regions of provider " + provider + " in placement for cluster " + emptyPlacement.uuid,
+        e.getMessage());
   }
 }
