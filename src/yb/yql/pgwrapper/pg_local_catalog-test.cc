@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <future>
+#include <mutex>
 #include <unordered_set>
 
 #include "yb/cdc/cdc_service.pb.h"
@@ -21,11 +22,14 @@
 #include "yb/client/snapshot_test_util.h"
 
 #include "yb/common/ddl_mode-test-util.h"
+#include "yb/common/doc_hybrid_time.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/opid.h"
 
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/raft_consensus.h"
+
+#include "yb/fs/fs_manager.h"
 
 #include "yb/integration-tests/mini_cluster.h"
 
@@ -34,20 +38,32 @@
 #include "yb/master/mini_master.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/sys_catalog_pusher.h"
+#include "yb/master/ts_descriptor.h"
+#include "yb/master/ts_manager.h"
+
+#include "yb/rocksdb/db.h"
 
 #include "yb/rpc/rpc_controller.h"
 
 #include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
+#include "yb/tserver/heartbeater.h"
 #include "yb/tserver/local_catalog.proxy.h"
+#include "yb/tserver/local_catalog_copy.h"
 #include "yb/tserver/local_catalog_service.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
+#include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/env.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
+#include "yb/util/path_util.h"
+#include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/test_macros.h"
@@ -61,8 +77,13 @@ DECLARE_bool(TEST_check_broadcast_address);
 DECLARE_bool(TEST_local_catalog_answer_gap);
 DECLARE_bool(TEST_local_catalog_answer_gap_behind);
 DECLARE_bool(TEST_local_catalog_fail_pushes);
+DECLARE_bool(TEST_local_catalog_pause_before_download);
+DECLARE_bool(TEST_local_catalog_pause_before_leader);
 DECLARE_bool(TEST_local_catalog_push_fail_batch_build);
 DECLARE_bool(TEST_local_catalog_record_pushes);
+DECLARE_bool(TEST_local_catalog_skip_copy);
+DECLARE_bool(TEST_pause_update_majority_replicated);
+DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_bool(enable_local_tserver_catalog);
 DECLARE_bool(enable_ysql_operation_lease);
 DECLARE_bool(ysql_enable_auto_analyze);
@@ -79,11 +100,13 @@ DECLARE_int32(log_min_seconds_to_retain);
 DECLARE_int32(log_min_segments_to_retain);
 DECLARE_int32(master_ts_rpc_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
+DECLARE_uint32(local_catalog_bootstrap_retry_max_backoff_ms);
 DECLARE_uint64(consensus_max_batch_size_bytes);
 
 DECLARE_uint64(rpc_max_message_size);
 DECLARE_uint64(transaction_resend_applying_interval_usec);
 
+METRIC_DECLARE_counter(local_catalog_bootstraps);
 METRIC_DECLARE_counter(local_catalog_push_bytes);
 METRIC_DECLARE_counter(local_catalog_push_cycle_failures);
 METRIC_DECLARE_counter(local_catalog_push_cycles);
@@ -99,6 +122,7 @@ METRIC_DECLARE_event_stats(local_catalog_push_resolve_intents_wait);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_max_target_lag_ops);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_safe_time_lag_ms);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_targets);
+METRIC_DECLARE_gauge_uint64(local_catalog_push_targets_bootstrapping);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_targets_caught_up);
 METRIC_DECLARE_gauge_uint64(local_catalog_push_targets_without_copy);
 
@@ -110,12 +134,16 @@ class PgLocalCatalogTest : public PgMiniTestBase {
  protected:
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_local_tserver_catalog) = LocalCatalogEnabled();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_skip_copy) = !CopyEnabled();
     // No timer cycle pushes during a test unless the test sets a shorter interval.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_push_interval_ms) = PushIntervalMs();
     PgMiniTestBase::SetUp();
   }
 
   virtual bool LocalCatalogEnabled() { return true; }
+  // Tests that set the service's position themselves run without the tserver's copy, which would
+  // answer pushes on its own.
+  virtual bool CopyEnabled() { return false; }
   virtual int32_t PushIntervalMs() { return 3600 * 1000; }
 
   size_t NumTabletServers() override { return 1; }
@@ -1606,6 +1634,378 @@ TEST_F(PgLocalCatalogMasterOffTest, MasterWithoutLocalCatalogPushesNothing) {
   ASSERT_OK(conn.Execute("CREATE TABLE local_catalog_t (k INT PRIMARY KEY)"));
   SleepFor(10 * PushIntervalMs() * 1ms * kTimeMultiplier);
   ASSERT_TRUE(LocalCatalogService(ts_idx).TEST_TakeRecordedPushes().empty());
+}
+
+// Keeps the log lines that contain a pattern.
+class MatchingLogSink : public google::LogSink {
+ public:
+  explicit MatchingLogSink(std::string pattern) : pattern_(std::move(pattern)) {
+    google::AddLogSink(this);
+  }
+
+  ~MatchingLogSink() override { google::RemoveLogSink(this); }
+
+  void send(
+      google::LogSeverity severity, const char* full_filename, const char* base_filename, int line,
+      const struct ::tm* tm_time, const char* message, size_t message_len) override {
+    std::string_view text(message, message_len);
+    if (text.find(pattern_) == std::string_view::npos) {
+      return;
+    }
+    std::lock_guard lock(mutex_);
+    lines_.emplace_back(text);
+  }
+
+  std::vector<std::string> lines() const {
+    std::lock_guard lock(mutex_);
+    return lines_;
+  }
+
+  size_t size() const {
+    std::lock_guard lock(mutex_);
+    return lines_.size();
+  }
+
+ private:
+  const std::string pattern_;
+  mutable std::mutex mutex_;
+  std::vector<std::string> lines_ GUARDED_BY(mutex_);
+};
+
+// Tservers that keep a copy of the catalog. Tablet server kCopyTsIndex runs no postgres, so tests
+// restart it to bootstrap its copy again.
+class PgLocalCatalogCopyTest : public PgLocalCatalogPushTest {
+ protected:
+  static constexpr size_t kCopyTsIndex = kPgTsIndex == 0 ? 1 : 0;
+  using CopyState = tserver::LocalCatalogCopyState;
+
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_local_catalog_bootstrap_retry_max_backoff_ms) = 1000;
+    PgLocalCatalogPushTest::SetUp();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_record_pushes) = false;
+    for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
+      ASSERT_OK(WaitForCopyState(CopyState::kOpen, i));
+    }
+  }
+
+  bool CopyEnabled() override { return true; }
+  size_t NumTabletServers() override { return 2; }
+
+  tserver::MiniTabletServer& CopyTs(size_t ts_idx = kCopyTsIndex) {
+    return *cluster_->mini_tablet_server(ts_idx);
+  }
+
+  tserver::LocalCatalogCopy& Copy(size_t ts_idx = kCopyTsIndex) {
+    auto* copy = CopyTs(ts_idx).server()->TEST_GetLocalCatalogCopy();
+    CHECK(copy);
+    return *copy;
+  }
+
+  Status WaitForCopyState(
+      CopyState state, size_t ts_idx = kCopyTsIndex,
+      MonoDelta timeout = MonoDelta::FromSeconds(120) * kTimeMultiplier) {
+    return WaitFor(
+        [this, state, ts_idx] { return Copy(ts_idx).state() == state; }, timeout,
+        Format("Copy on tserver $0 in state $1", ts_idx, state));
+  }
+
+  int64_t CopyCounter(const CounterPrototype& prototype, size_t ts_idx = kCopyTsIndex) {
+    auto counter = CopyTs(ts_idx).server()->metric_entity()->FindOrNull<Counter>(prototype);
+    CHECK(counter) << prototype.name();
+    return counter->value();
+  }
+
+  // Restarts the tserver, which deletes its copy and bootstraps it again.
+  Status RestartCopyTs() {
+    RETURN_NOT_OK(CopyTs().Restart());
+    return CopyTs().WaitStarted();
+  }
+
+  // Sets the pause flag and waits until the copy pauses at it.
+  Status WaitForPause(bool* flag, const std::string& name, const std::function<Status()>& action) {
+    MatchingLogSink sink("Pausing at " + name);
+    ANNOTATE_UNPROTECTED_WRITE(*flag) = true;
+    RETURN_NOT_OK(action());
+    return WaitFor(
+        [&sink] { return sink.size() > 0; }, 60s * kTimeMultiplier, "Copy paused at " + name);
+  }
+};
+
+// Compactions change the raw key-value pairs without changing what they hold.
+class PgLocalCatalogCopyNoCompactionsTest : public PgLocalCatalogCopyTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+    PgLocalCatalogCopyTest::SetUp();
+  }
+};
+
+class PgLocalCatalogCopyFailoverTest : public PgLocalCatalogCopyTest {
+ protected:
+  size_t NumMasters() override { return 3; }
+};
+
+// The copy is a tablet the tserver neither lists nor reports.
+TEST_F(PgLocalCatalogCopyTest, CopyIsInvisible) {
+  auto& ts = CopyTs();
+  for (const auto& peer : ts.server()->tablet_manager()->GetTabletPeers()) {
+    ASSERT_NE(peer->tablet_id(), kLocalCatalogTabletId);
+  }
+  ASSERT_NOK(ts.server()->tablet_manager()->GetTablet(kLocalCatalogTabletId));
+
+  auto proxy = cluster_->GetTServerProxy<tserver::TabletServerServiceProxy>(kCopyTsIndex);
+  tserver::ListTabletsRequestPB req;
+  tserver::ListTabletsResponsePB resp;
+  rpc::RpcController controller;
+  controller.set_timeout(10s * kTimeMultiplier);
+  ASSERT_OK(proxy.ListTablets(req, &resp, &controller));
+  ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+  for (const auto& entry : resp.status_and_schema()) {
+    ASSERT_NE(entry.tablet_status().tablet_id(), kLocalCatalogTabletId);
+  }
+
+  // Heartbeats carry full and incremental tablet reports; let the master process a few of them.
+  auto ts_desc = ASSERT_RESULT(LeaderMaster().master()->ts_manager()->LookupTSByUUID(
+      ts.server()->permanent_uuid()));
+  for (int i = 0; i != 3; ++i) {
+    const auto previous = ts_desc->LastHeartbeatTime();
+    ts.server()->heartbeater()->TriggerASAP();
+    ASSERT_OK(WaitFor(
+        [&ts_desc, previous] { return ts_desc->LastHeartbeatTime() > previous; },
+        30s * kTimeMultiplier, "Heartbeat processed"));
+  }
+  ASSERT_NOK(LeaderMaster().catalog_manager().GetTabletInfo(kLocalCatalogTabletId));
+}
+
+// A tserver restarted without the copy keeps the copy's data on disk and does not open it.
+TEST_F(PgLocalCatalogCopyTest, CopyIsNotOpenedWithFlagOff) {
+  auto& ts = CopyTs();
+  const auto meta_path =
+      ASSERT_RESULT(ts.server()->fs_manager()->GetRaftGroupMetadataPath(kLocalCatalogTabletId));
+  ASSERT_TRUE(Env::Default()->FileExists(meta_path));
+
+  ts.Shutdown();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_local_tserver_catalog) = false;
+  ASSERT_OK(ts.Start());
+  ASSERT_OK(ts.WaitStarted());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_local_tserver_catalog) = true;
+
+  ASSERT_EQ(ts.server()->TEST_GetLocalCatalogCopy(), nullptr);
+  for (const auto& peer : ts.server()->tablet_manager()->GetTabletPeers()) {
+    ASSERT_NE(peer->tablet_id(), kLocalCatalogTabletId);
+  }
+  ASSERT_NOK(ts.server()->tablet_manager()->GetTablet(kLocalCatalogTabletId));
+
+  auto ts_desc = ASSERT_RESULT(LeaderMaster().master()->ts_manager()->LookupTSByUUID(
+      ts.server()->permanent_uuid()));
+  for (int i = 0; i != 3; ++i) {
+    const auto previous = ts_desc->LastHeartbeatTime();
+    ts.server()->heartbeater()->TriggerASAP();
+    ASSERT_OK(WaitFor(
+        [&ts_desc, previous] { return ts_desc->LastHeartbeatTime() > previous; },
+        30s * kTimeMultiplier, "Heartbeat processed"));
+  }
+  ASSERT_TRUE(Env::Default()->FileExists(meta_path));
+}
+
+// The fields a master sets only for a restore, CDC, xCluster or stateful services are not checked:
+// none can be set on the system catalog tablet here, so their checks could not fail.
+TEST_F(PgLocalCatalogCopyTest, BootstrapResetsMasterState) {
+  const std::string db_name = "local_catalog_db";
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0", db_name));
+  client::SnapshotTestUtil snapshot_util;
+  snapshot_util.SetProxy(&client_->proxy_cache());
+  snapshot_util.SetCluster(cluster_.get());
+  const auto schedule_id = ASSERT_RESULT(snapshot_util.CreateSchedule(
+      nullptr, YQL_DATABASE_PGSQL, db_name, client::WaitSnapshot::kTrue, 1s * kTimeMultiplier,
+      60s * kTimeMultiplier));
+  const auto first_snap = ASSERT_RESULT(snapshot_util.WaitScheduleSnapshot(schedule_id));
+  // Wait for a second snapshot. CreateReplicated adds the entry to snapshots_ before writing the
+  // superblock; waiting for the next entry ensures the first entry's superblock flush is done.
+  ASSERT_RESULT(snapshot_util.WaitScheduleSnapshot(
+      schedule_id, HybridTime(first_snap.entry().snapshot_hybrid_time()).Incremented()));
+  tablet::RaftGroupReplicaSuperBlockPB master_superblock;
+  LeaderMaster().sys_catalog().tablet_peer()->tablet_metadata()->ToSuperBlock(&master_superblock);
+  ASSERT_GT(master_superblock.kv_store().snapshot_schedules_size(), 0)
+      << "The master's superblock has no schedule to reset";
+
+  ASSERT_OK(RestartCopyTs());
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+  auto peer = Copy().TEST_tablet_peer();
+  ASSERT_TRUE(peer);
+  tablet::RaftGroupReplicaSuperBlockPB superblock;
+  peer->tablet_metadata()->ToSuperBlock(&superblock);
+  SCOPED_TRACE(superblock.ShortDebugString());
+  ASSERT_EQ(superblock.raft_group_id(), kLocalCatalogTabletId);
+  ASSERT_EQ(superblock.kv_store().kv_store_id(), kLocalCatalogTabletId);
+  ASSERT_EQ(superblock.primary_table_id(), master::kSysCatalogTableId);
+  ASSERT_EQ(superblock.kv_store().snapshot_schedules_size(), 0);
+  ASSERT_GT(superblock.kv_store().tables_size(), 0);
+
+  auto consensus = ASSERT_RESULT(peer->GetRaftConsensus());
+  const auto config = consensus->CommittedConfig();
+  ASSERT_EQ(config.peers_size(), 1) << config.ShortDebugString();
+  ASSERT_EQ(config.peers(0).permanent_uuid(), CopyTs().server()->permanent_uuid());
+  ASSERT_EQ(CopyCounter(METRIC_local_catalog_bootstraps), 1);
+}
+
+namespace {
+
+// Collects all key-value pairs from a tablet's regular RocksDB into a map.
+Result<std::map<std::string, std::string>> RegularDbKvs(tablet::Tablet& tablet) {
+  rocksdb::ReadOptions read_opts;
+  read_opts.fill_cache = false;
+  std::unique_ptr<rocksdb::Iterator> iter(tablet.regular_db()->NewIterator(read_opts));
+  std::map<std::string, std::string> result;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    result.emplace(iter->key().ToBuffer(), iter->value().ToBuffer());
+  }
+  RETURN_NOT_OK(iter->status());
+  return result;
+}
+
+} // namespace
+
+// After re-bootstrap the copy's regular RocksDB holds exactly the key-value pairs of the master's.
+TEST_F(PgLocalCatalogCopyNoCompactionsTest, BootstrappedCopyMatchesMasterCatalog) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE DATABASE local_catalog_copy_check_db"));
+  {
+    auto db_conn = ASSERT_RESULT(ConnectToDB("local_catalog_copy_check_db"));
+    ASSERT_OK(db_conn.Execute("CREATE SCHEMA copy_check_schema"));
+    ASSERT_OK(db_conn.Execute(
+        "CREATE TABLE copy_check_schema.t1 (k INT PRIMARY KEY, v TEXT)"));
+    ASSERT_OK(db_conn.Execute(
+        "CREATE TABLE copy_check_schema.t2 (k INT PRIMARY KEY, ts TIMESTAMPTZ)"));
+    ASSERT_OK(db_conn.Execute(
+        "CREATE TABLE copy_check_schema.t3 (k INT, v INT, PRIMARY KEY (k, v))"));
+  }
+
+  auto& master = LeaderMaster();
+  auto master_tablet = ASSERT_RESULT(master.sys_catalog().tablet_peer()->shared_tablet());
+  auto master_consensus = ASSERT_RESULT(master.sys_catalog().tablet_peer()->GetRaftConsensus());
+
+  ASSERT_OK(RestartCopyTs());
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+
+  auto copy_peer = Copy().TEST_tablet_peer();
+  ASSERT_TRUE(copy_peer);
+  auto copy_tablet = ASSERT_RESULT(copy_peer->shared_tablet());
+  const auto applied_op_id = Copy().applied_op_id();
+  ASSERT_TRUE(applied_op_id.valid());
+  ASSERT_LE(applied_op_id, master_consensus->GetLastCommittedOpId());
+
+  const auto copy_kvs = ASSERT_RESULT(RegularDbKvs(*copy_tablet));
+  ASSERT_FALSE(copy_kvs.empty());
+
+  // Master keeps writing its catalog after the copy was taken. Compare only master's entries
+  // written no later than the copy's newest entry.
+  DocHybridTime copy_max_ht = DocHybridTime::kMin;
+  for (const auto& [key, value] : copy_kvs) {
+    copy_max_ht = std::max(copy_max_ht, ASSERT_RESULT(DocHybridTime::DecodeFromEnd(key)));
+  }
+  auto all_master_kvs = ASSERT_RESULT(RegularDbKvs(*master_tablet));
+  std::map<std::string, std::string> master_kvs;
+  for (auto& [key, value] : all_master_kvs) {
+    if (ASSERT_RESULT(DocHybridTime::DecodeFromEnd(key)) <= copy_max_ht) {
+      master_kvs.emplace(key, std::move(value));
+    }
+  }
+
+  ASSERT_EQ(copy_kvs, master_kvs);
+}
+
+TEST_F(PgLocalCatalogCopyFailoverTest, BootstrapUsesLeader) {
+  MatchingLogSink sink("Copying the system catalog tablet from master ");
+  ASSERT_OK(RestartCopyTs());
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+  const auto lines = sink.lines();
+  ASSERT_EQ(lines.size(), 1) << AsString(lines);
+  ASSERT_NE(lines.front().find(LeaderMaster().permanent_uuid()), std::string::npos)
+      << lines.front();
+}
+
+// A copy answers BOOTSTRAPPING until it opens, and the pusher does not reseed it for that. An open
+// copy answers that it keeps no copy, since it applies no pushes yet.
+TEST_F(PgLocalCatalogCopyTest, BootstrappingAnswersDoNotReseed) {
+  ASSERT_OK(WaitForPause(&FLAGS_TEST_local_catalog_pause_before_leader, "before leader", [this] {
+    RETURN_NOT_OK(RestartCopyTs());
+    return CopyTs().server()->StartYSQLLeaseRefresher();
+  }));
+  const auto reseeds = PushCounter(METRIC_local_catalog_push_reseeds);
+  ASSERT_RESULT(RunCycleUntil([this](const PushCycleResult&) {
+    return PushGauge(METRIC_local_catalog_push_targets_bootstrapping) == 1;
+  }));
+  for (int i = 0; i != 3; ++i) {
+    ASSERT_RESULT(Pusher().TEST_RunCycle());
+    ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_bootstrapping), 1);
+    ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_without_copy), 1);
+  }
+  ASSERT_EQ(Copy().state(), CopyState::kBootstrapping);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_before_leader) = false;
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+  ASSERT_RESULT(RunCycleUntil([this](const PushCycleResult&) {
+    return PushGauge(METRIC_local_catalog_push_targets_bootstrapping) == 0;
+  }));
+  ASSERT_EQ(PushGauge(METRIC_local_catalog_push_targets_without_copy), 2);
+  ASSERT_EQ(PushCounter(METRIC_local_catalog_push_reseeds), reseeds);
+}
+
+// The master leader's log can end with entries it has not committed. The copy starts from the last
+// committed entry, and its own first entry takes the place of that tail.
+TEST_F(PgLocalCatalogCopyFailoverTest, UncommittedTailIsNotApplied) {
+  ASSERT_OK(WaitForPause(
+      &FLAGS_TEST_local_catalog_pause_before_download, "before download",
+      [this] { return RestartCopyTs(); }));
+  auto& leader = LeaderMaster();
+  auto leader_consensus = ASSERT_RESULT(leader.sys_catalog().tablet_peer()->GetRaftConsensus());
+
+  // The leader replicates its entries but does not mark them committed.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_update_majority_replicated) = true;
+  auto resume_commits = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_update_majority_replicated) = false;
+  });
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this] {
+    WARN_NOT_OK(
+        client_->CreateNamespace("local_catalog_tail_ns", YQLDatabase::YQL_DATABASE_CQL),
+        "Create namespace");
+  });
+  ASSERT_OK(WaitFor(
+      [&leader_consensus] {
+        return leader_consensus->GetLastReceivedOpId().index >
+               leader_consensus->GetLastCommittedOpIdLockFree().index;
+      },
+      30s * kTimeMultiplier, "Uncommitted entries on the master leader"));
+  const auto leader_committed = leader_consensus->GetLastCommittedOpIdLockFree();
+
+  MatchingLogSink dropped("uncommitted entries of the copied log");
+  ASSERT_OK(WaitForPause(&FLAGS_TEST_local_catalog_pause_before_leader, "before leader", [] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_before_download) = false;
+    return Status::OK();
+  }));
+  ASSERT_EQ(dropped.size(), 1);
+  auto peer = Copy().TEST_tablet_peer();
+  ASSERT_TRUE(peer);
+  auto consensus = ASSERT_RESULT(peer->GetRaftConsensus());
+  const auto applied_op_id = Copy().applied_op_id();
+  ASSERT_TRUE(applied_op_id.valid());
+  ASSERT_LE(applied_op_id, leader_committed);
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_update_majority_replicated) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_local_catalog_pause_before_leader) = false;
+  ASSERT_OK(WaitForCopyState(CopyState::kOpen));
+  ASSERT_OK(WaitFor(
+      [&consensus, &applied_op_id] {
+        return consensus->GetLastCommittedOpIdLockFree().index > applied_op_id.index;
+      },
+      30s * kTimeMultiplier, "Copy's own entry committed"));
+  const auto committed = consensus->GetLastCommittedOpIdLockFree();
+  ASSERT_EQ(committed.index, applied_op_id.index + 1);
+  ASSERT_GT(committed.term, applied_op_id.term);
+  thread_holder.JoinAll();
 }
 
 }  // namespace yb::pgwrapper

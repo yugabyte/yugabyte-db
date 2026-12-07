@@ -278,6 +278,7 @@ set(TSERVER_SRCS
   full_compaction_manager.cc
   heartbeater.cc
   heartbeater_factory.cc
+  local_catalog_copy.cc
   local_catalog_service.cc
   master_leader_poller.cc
   metrics_snapshotter.cc
