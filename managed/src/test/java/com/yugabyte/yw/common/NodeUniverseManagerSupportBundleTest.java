@@ -12,6 +12,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.common.NodeUniverseManager.RemoteBashRunSpec;
 import com.yugabyte.yw.common.RemoteTransportSimulator.Transport;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -167,6 +168,8 @@ public class NodeUniverseManagerSupportBundleTest extends FakeDBApplication {
     assertTrue(bashCommand.contains("2>&1"));
     assertTrue(bashCommand.contains("(exit code $_ec)"));
     assertTrue(bashCommand.endsWith("exit 0"));
+    assertFalse(bashCommand.contains("SSL_CERTFILE"));
+    assertFalse(bashCommand.contains("--ssl"));
     assertEquals(300L, spec.context.getTimeoutSecs());
   }
 
@@ -257,22 +260,47 @@ public class NodeUniverseManagerSupportBundleTest extends FakeDBApplication {
     assertFalse(script.contains("-e \"SELECT `id`"));
   }
 
-  @Test
-  public void testBuildYcqlSupportBundleBatchRunSpecClientToNodeEncryption() {
+  private void enableClientToNodeEncrypt(CloudType providerType) {
     universe =
         Universe.saveDetails(
             universe.getUniverseUUID(),
             u -> {
               UniverseDefinitionTaskParams details = u.getUniverseDetails();
               details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+              details.getPrimaryCluster().userIntent.providerType = providerType;
               u.setUniverseDetails(details);
             });
+  }
+
+  @Test
+  public void testBuildYcqlSupportBundleBatchRunSpecClientToNodeEncryption() {
+    enableClientToNodeEncrypt(CloudType.aws);
 
     RemoteBashRunSpec spec =
         nodeUniverseManager.buildYcqlSupportBundleBatchRunSpec(
             node, universe, null, List.of("SELECT * FROM system.local;"), 300L);
 
-    assertTrue(spec.command.get(2).contains("--ssl"));
+    // The client CA, not yugabyte-tls-config: that one is absent without node-to-node TLS.
+    String bashCommand = spec.command.get(2);
+    assertTrue(
+        bashCommand.startsWith(
+            "export SSL_CERTFILE='/home/yugabyte/yugabyte-client-tls-config/ca.crt'; "));
+    assertTrue(bashCommand.contains("/home/yugabyte/tserver/bin/ycqlsh --ssl 10.0.0.1 9042"));
+    assertSurvivesAllTransports(spec.command, false);
+  }
+
+  @Test
+  public void testBuildYcqlSupportBundleBatchRunSpecClientToNodeEncryptionKubernetes() {
+    enableClientToNodeEncrypt(CloudType.kubernetes);
+
+    RemoteBashRunSpec spec =
+        nodeUniverseManager.buildYcqlSupportBundleBatchRunSpec(
+            node, universe, null, List.of("SELECT * FROM system.local;"), 300L);
+
+    String bashCommand = spec.command.get(2);
+    assertTrue(bashCommand.startsWith("export SSL_CERTFILE='/opt/certs/yugabyte/ca.crt'; "));
+    assertTrue(bashCommand.contains("--ssl"));
+    assertSurvivesAllTransports(spec.command, false);
   }
 
   @Test

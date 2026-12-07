@@ -9,6 +9,7 @@ import com.google.inject.Singleton;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.NodeAgentPoller;
+import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.concurrent.KeyLock;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -896,6 +897,13 @@ public class NodeUniverseManager extends DevopsBase {
       NodeDetails node, Universe universe, String keyspace, List<String> ycqlCommands) {
     String ycqlshPrefix = String.join(" ", buildYcqlshBaseArgs(node, universe, keyspace));
     StringBuilder script = new StringBuilder();
+    // ycqlsh --ssl verifies the server cert and refuses to start without a CA file.
+    if (universe.getUniverseDetails().getPrimaryCluster().userIntent.enableClientToNodeEncrypt) {
+      script
+          .append("export SSL_CERTFILE=")
+          .append(shellQuote(getClientToNodeCaCertPath(node, universe)))
+          .append("; ");
+    }
     for (String ycqlCommand : ycqlCommands) {
       String escapedQuery = escapeYcqlQueryForShell(ensureYcqlSemicolon(ycqlCommand));
       script
@@ -927,6 +935,18 @@ public class NodeUniverseManager extends DevopsBase {
       bashCommand.add(shellQuote(keyspace));
     }
     return bashCommand;
+  }
+
+  /**
+   * CA of the node's client-facing cert. VMs keep it in certs_for_client_dir whenever client TLS is
+   * on; Kubernetes pods get a single CA for both node-to-node and client TLS.
+   */
+  String getClientToNodeCaCertPath(NodeDetails node, Universe universe) {
+    String certsDir =
+        universe.getNodeDeploymentMode(node) == CloudType.kubernetes
+            ? K8S_CERTS_DIR
+            : CertificateHelper.getCertsForClientDir(getYbHomeDir(node, universe));
+    return certsDir + "/ca.crt";
   }
 
   private static String ensureYcqlSemicolon(String ycqlCommand) {

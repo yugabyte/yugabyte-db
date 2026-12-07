@@ -875,6 +875,23 @@ public class SupportBundleCgroupExecutorTest extends FakeDBApplication {
   }
 
   @Test
+  public void testYcqlCommandWithClientTlsSurvivesEveryTransport() {
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+              u.setUniverseDetails(details);
+            });
+    RemoteBashRunSpec spec =
+        nodeUniverseManager.buildYcqlSupportBundleBatchRunSpec(
+            node, universe, "", List.of("SELECT * FROM system.local WHERE key = 'local';"), 300L);
+    assertTrue(spec.command.get(2).startsWith("export SSL_CERTFILE="));
+    assertSurvivesEveryTransport(spec.command, CpuFallback.NONE);
+  }
+
+  @Test
   public void testYbAdminCommandSurvivesEveryTransport() {
     RemoteBashRunSpec spec =
         SupportBundleRemoteCommandBuilder.buildYbAdminSupportBundleBatchRunSpec(
