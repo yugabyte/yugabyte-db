@@ -21,13 +21,13 @@ import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.UniverseLogsExporterConfig;
 import com.yugabyte.yw.models.helpers.exporters.audit.YCQLAuditConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
-import com.yugabyte.yw.models.helpers.exporters.metrics.ScrapeConfigTargetType;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.YSQLQueryLogConfig;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -81,7 +81,7 @@ public class TaskMapperTest {
     assertEquals("Success", info.getStatus());
     assertEquals(100, info.getPercentComplete().intValue());
     assertFalse(info.getAbortable());
-    assertEquals(true, info.getRetryable());
+    assertTrue(info.getRetryable());
     assertFalse(info.getCanRollback());
     assertEquals(
         UUID.fromString("046b6c7f-0b8a-43b9-b35d-6489e6daee91"), info.getOriginalTaskUuid());
@@ -227,33 +227,44 @@ public class TaskMapperTest {
     ysqlQuery.setEnabled(true);
     QueryLogConfig query = new QueryLogConfig();
     query.setYsqlQueryLogConfig(ysqlQuery);
-    MetricsExportConfig metrics = new MetricsExportConfig();
-    metrics.setScrapeConfigTargets(
-        Set.of(ScrapeConfigTargetType.NODE_EXPORT, ScrapeConfigTargetType.MASTER_EXPORT));
+    // Stored out of enum order, with a value this YBA does not know.
+    ObjectNode metrics = Json.newObject();
+    metrics
+        .putArray("scrapeConfigTargets")
+        .add("NODE_EXPORT")
+        .add("NOT_A_TARGET")
+        .add("MASTER_EXPORT");
 
     TaskDetails out =
         mapDetails(
             Json.newObject()
                 .<ObjectNode>set("auditLogConfig", Json.toJson(audit))
                 .<ObjectNode>set("queryLogConfig", Json.toJson(query))
-                .set("metricsExportConfig", Json.toJson(metrics)));
+                .set("metricsExportConfig", metrics));
 
-    assertEquals(true, out.getAuditLogConfig().getExportActive());
-    assertEquals(true, out.getAuditLogConfig().getYcqlAuditConfig().getEnabled());
+    assertTrue(out.getAuditLogConfig().getExportActive());
+    assertTrue(out.getAuditLogConfig().getYcqlAuditConfig().getEnabled());
     assertEquals("WARNING", out.getAuditLogConfig().getYcqlAuditConfig().getLogLevel().toString());
     assertEquals(
         exporterUuid,
         out.getAuditLogConfig().getUniverseLogsExporterConfig().get(0).getExporterUuid());
-    assertEquals(true, out.getQueryLogConfig().getYsqlQueryLogConfig().getEnabled());
-    // Only the 2 stored targets, not the 7 defaults on top.
-    List<api.v2.models.ScrapeConfigTargetType> targets =
-        out.getMetricsExportConfig().getScrapeConfigTargets();
-    assertEquals(2, targets.size());
+    assertTrue(out.getQueryLogConfig().getYsqlQueryLogConfig().getEnabled());
+    // Only the 2 known stored targets, not the 7 defaults on top, in enum order.
     assertEquals(
-        Set.of(
+        List.of(
             api.v2.models.ScrapeConfigTargetType.MASTER_EXPORT,
             api.v2.models.ScrapeConfigTargetType.NODE_EXPORT),
-        Set.copyOf(targets));
+        out.getMetricsExportConfig().getScrapeConfigTargets());
+  }
+
+  @Test
+  public void serverMetricsExportConfig_readsScrapeTargetsAsEnumSet() {
+    ObjectNode metrics = Json.newObject();
+    metrics.putArray("scrapeConfigTargets").add("OTEL_EXPORT").add("MASTER_EXPORT");
+    // A HashSet order changes between JVMs. An EnumSet is always in enum order.
+    assertTrue(
+        Json.fromJson(metrics, MetricsExportConfig.class).getScrapeConfigTargets()
+            instanceof EnumSet);
   }
 
   @Test
@@ -271,7 +282,7 @@ public class TaskMapperTest {
             .getAuditLogConfig()
             .getYcqlAuditConfig();
 
-    assertEquals(true, out.getEnabled());
+    assertTrue(out.getEnabled());
     assertNull(out.getLogLevel());
     assertEquals(1, out.getIncludedCategories().size());
     assertEquals("DDL", out.getIncludedCategories().iterator().next().toString());

@@ -15,8 +15,8 @@ import com.yugabyte.yw.forms.CustomerTaskFormData;
 import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.exporters.metrics.MetricsExportConfig;
 import com.yugabyte.yw.models.helpers.exporters.query.QueryLogConfig;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import org.mapstruct.AfterMapping;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
@@ -95,23 +95,17 @@ public interface TaskMapper {
     }
 
     if (hasRawJson(node, "modifiedExportTypes")) {
-      details.setModifiedExportTypes(publicExportTypes(node.get("modifiedExportTypes")));
+      details.setModifiedExportTypes(publicExportTypes(mapper, node.get("modifiedExportTypes")));
     }
 
     return details;
   }
 
-  // The v2 enum has only the public export types. Internal log types are left out, so that
-  // clients generated from the public spec can parse the response.
-  private static List<ExportType> publicExportTypes(JsonNode node) {
-    List<ExportType> types = new ArrayList<>();
-    for (JsonNode value : node) {
-      for (ExportType type : ExportType.values()) {
-        if (type.toString().equals(value.asText())) {
-          types.add(type);
-        }
-      }
-    }
+  // The v2 enum has only the public export types. Drop the internal ones, which the lenient
+  // mapper reads as null, so that clients generated from the public spec can parse the response.
+  private static List<ExportType> publicExportTypes(ObjectMapper mapper, JsonNode node) {
+    List<ExportType> types = mapper.convertValue(node, new TypeReference<List<ExportType>>() {});
+    types.removeIf(Objects::isNull);
     return types;
   }
 }

@@ -91,8 +91,12 @@ public class {{classname}} {{#parent}}extends {{{.}}}{{/parent}} {{#vendorExtens
 
   public {{classname}} add{{nameInPascalCase}}Item({{{items.datatypeWithEnum}}} {{name}}Item) {
     if (this.{{name}} == null) {
-      {{#uniqueItems}}this.{{name}} = new LinkedHashSet<>();{{/uniqueItems}}
-      {{^uniqueItems}}this.{{name}} = new ArrayList<>();{{/uniqueItems}}
+      {{#uniqueItems}}
+      this.{{name}} = new LinkedHashSet<>();
+      {{/uniqueItems}}
+      {{^uniqueItems}}
+      this.{{name}} = new ArrayList<>();
+      {{/uniqueItems}}
     }
     {{name}}.add({{name}}Item);
     return this;
@@ -102,7 +106,7 @@ public class {{classname}} {{#parent}}extends {{{.}}}{{/parent}} {{#vendorExtens
 
   public {{classname}} put{{nameInPascalCase}}Item(String key, {{{items.datatypeWithEnum}}} {{name}}Item) {
     if (this.{{name}} == null) {
-      this.{{name}} = {{{defaultValue}}}{{^defaultValue}}new HashMap<>(){{/defaultValue}};
+      this.{{name}} = new HashMap<>();
     }
     this.{{name}}.put(key, {{name}}Item);
     return this;

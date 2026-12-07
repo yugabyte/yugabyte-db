@@ -10,8 +10,8 @@ import java.util.Set;
 import play.libs.Json;
 
 /**
- * A copy of Json.mapper() that reads an unknown enum value as null and drops it from a Set. Used to
- * read stored task details, so one bad value cannot fail the task list.
+ * A copy of Json.mapper() that reads an unknown enum value as null. A Set drops the null; a List
+ * keeps it. Used to read stored task details, so one bad value cannot fail the task list.
  */
 final class LenientEnumMapper {
   private record Copy(ObjectMapper base, ObjectMapper lenient) {}
