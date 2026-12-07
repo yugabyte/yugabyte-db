@@ -111,7 +111,8 @@ public class RollbackResizeNode extends ResizeNode {
    * {@code addBasicPrecheckTasks()} which assumes a healthy universe and would block rollback
    * exactly when it is needed (leaderless tablets after a partial resize, etc.). Still refuses to
    * run with an unknown master or tserver in the cluster, like the edit and add node rollbacks. The
-   * check is not strict, so a server the failed resize left stopped doesn't fail it.
+   * check is not strict, so a server the failed resize left stopped doesn't fail it, but it does
+   * fail with no master leader. See {@link #mastersMayHaveLeader}.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -119,7 +120,20 @@ public class RollbackResizeNode extends ResizeNode {
     cloudByNode = rollbackComputer.describeCloudNodes(universe, taskParams().clusters);
     rollbackComputer.checkCooldownGate(
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
-    verifyClustersConsistency();
+    if (mastersMayHaveLeader(universe)) {
+      verifyClustersConsistency();
+    }
+  }
+
+  /**
+   * False when the masters this rollback may have to start again are not outnumbered by the rest,
+   * for example the only master on RF1. The consistency check would then fail for lack of a master
+   * leader, blocking the rollback that brings the masters back.
+   */
+  private boolean mastersMayHaveLeader(Universe universe) {
+    List<NodeDetails> masters = universe.getMasters();
+    long mayBeStopped = masters.stream().filter(this::mayBeLeftStopped).count();
+    return (masters.size() - mayBeStopped) * 2 > masters.size();
   }
 
   @Override

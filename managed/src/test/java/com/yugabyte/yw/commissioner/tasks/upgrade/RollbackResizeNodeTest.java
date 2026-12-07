@@ -1239,10 +1239,17 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
 
   @Test
   public void testRollbackConsistencyCheckAllowsStoppedTserver() {
+    // One of three masters left stopped: the others still elect a leader, so the check runs.
     seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    String stoppedNode = firstNodeName();
+    markLeftStopped(Set.of(stoppedNode));
     enableClusterConsistencyCheck();
     List<String> liveIps = tserverIps();
-    liveIps.remove(0);
+    liveIps.remove(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getNode(stoppedNode)
+            .cloudInfo
+            .private_ip);
     stubLiveTabletServers(liveIps);
 
     TaskInfo taskInfo = submitRollback(createRollbackParams());
@@ -1250,6 +1257,44 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     assertTrue(
         taskInfo.getSubTasks().stream()
             .anyMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+    assertTrue(startsServer(taskInfo, stoppedNode));
+  }
+
+  @Test
+  public void testRollbackSkipsConsistencyCheckWhenStoppedMastersHaveNoMajority() throws Exception {
+    // As on RF1, where the only master is left stopped: there is no master leader, which the
+    // consistency check would fail on before this rollback starts the masters again.
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    Set<String> stoppedMasters =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getMasters().stream()
+            .limit(2)
+            .map(n -> n.nodeName)
+            .collect(Collectors.toSet());
+    markLeftStopped(stoppedMasters);
+    enableClusterConsistencyCheck();
+    when(mockClient.getLeaderMasterHostAndPort()).thenReturn(null);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  /** The failed resize stopped these nodes, then failed back on the before type. */
+  private void markLeftStopped(Set<String> nodeNames) {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u ->
+                nodeNames.forEach(
+                    name -> {
+                      NodeDetails node = u.getNode(name);
+                      node.cloudInfo.instance_type = DEFAULT_INSTANCE_TYPE;
+                      node.state = NodeDetails.NodeState.Resizing;
+                    }));
   }
 
   private void enableClusterConsistencyCheck() {
