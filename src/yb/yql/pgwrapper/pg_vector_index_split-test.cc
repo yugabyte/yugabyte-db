@@ -51,6 +51,7 @@ DECLARE_int32(tasks_tracker_keep_time_multiplier);
 DECLARE_bool(enable_table_owned_vector_reverse_mapping);
 DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
 DECLARE_bool(vector_index_require_parent_data_compacted_before_split);
+DECLARE_bool(vector_index_store_payload);
 DECLARE_int32(cleanup_split_tablets_interval_sec);
 DECLARE_int32(TEST_sleep_after_vector_index_backfill_chunk_ms);
 DECLARE_int64(db_block_size_bytes);
@@ -798,6 +799,72 @@ TEST_P(PgDistributedVectorIndexTest, SplitBlockedWithOrphanedPostSplitData) {
   }
 
   ASSERT_EQ(new_tablet_peers, 2 * cluster_->num_tablet_servers());
+}
+
+// Split children of an index with payloads filter vector searches by their key bounds only until
+// the vector index post-split compaction removes the inherited parent data.
+TEST_P(PgDistributedVectorIndexTest, KeyBoundsFilterDroppedAfterPostSplitCompaction) {
+  constexpr size_t kNumRows = 80;
+
+  auto flags_restorer = ScopeExit([
+      require = FLAGS_vector_index_require_parent_data_compacted_before_split,
+      skip = tablet::TEST_skip_vector_index_post_split_compaction] {
+    ANNOTATE_UNPROTECTED_WRITE(
+        FLAGS_vector_index_require_parent_data_compacted_before_split) = require;
+    ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_skip_vector_index_post_split_compaction) = skip;
+  });
+  // Without payloads, searches resolve rows through the reverse mapping and use no key bounds.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_store_payload) = true;
+  // Keep the inherited vector index data, and do not wait for it to be compacted after the split.
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_skip_vector_index_post_split_compaction) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_require_parent_data_compacted_before_split) = false;
+
+  std::atomic<size_t> num_filtered_searches{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DocVectorIndexImpl::SearchWithinKeyBounds:KeyBoundsFilter",
+      [&num_filtered_searches](void*) { ++num_filtered_searches; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto sync_point_restorer = ScopeExit([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  num_pre_split_tablets_ = 1;
+  auto conn = ASSERT_RESULT(MakeIndex());
+  ASSERT_OK(InsertRows(conn, /* start_row = */ 0, kNumRows - 1, /* keep_vectors = */ true));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto peers = ASSERT_RESULT(
+      ListTabletPeersForTableName(cluster_.get(), "test", ListPeersFilter::kLeaders));
+  ASSERT_EQ(peers.size(), 1);
+  const auto parent_id = peers.front()->tablet_id();
+  ASSERT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(cluster_.get(), parent_id));
+
+  auto query_vector = Vector(RandomUniformInt(0UL, kNumRows - 1));
+  ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
+  ASSERT_GT(num_filtered_searches.load(), 0);
+
+  ANNOTATE_UNPROTECTED_WRITE(tablet::TEST_skip_vector_index_post_split_compaction) = false;
+  // The parent is destroyed in background, so only the children are checked.
+  peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  std::erase_if(peers, [&parent_id](const auto& peer) { return peer->tablet_id() == parent_id; });
+  ASSERT_EQ(peers.size(), 2 * cluster_->num_tablet_servers());
+  for (const auto& peer : peers) {
+    ASSERT_RESULT(peer->shared_tablet())->TriggerPostSplitCompactionIfNeeded();
+  }
+  ASSERT_OK(WaitFor([&peers]() -> Result<bool> {
+    for (const auto& peer : peers) {
+      if (!VERIFY_RESULT(peer->shared_tablet())->vector_indexes().ParentDataCompacted()) {
+        return false;
+      }
+    }
+    return true;
+  }, 30s * kTimeMultiplier, "Vector index post-split compaction"));
+
+  num_filtered_searches = 0;
+  ASSERT_RESULT(FetchAndVerifyOrder(conn, query_vector, kNumRows));
+  ASSERT_EQ(num_filtered_searches.load(), 0);
 }
 
 // Simulates a binary rollback that dropped KvStoreInfo.split_generation (superblock 0) while the
