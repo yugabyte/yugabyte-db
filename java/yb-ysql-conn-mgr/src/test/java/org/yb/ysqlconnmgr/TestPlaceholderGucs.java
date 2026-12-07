@@ -21,11 +21,15 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
+import org.yb.minicluster.LogErrorListener;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.minicluster.MiniYBDaemon;
 import org.yb.pgsql.ConnectionEndpoint;
 import org.yb.util.RequiresLinux;
 
@@ -40,12 +44,19 @@ import org.yb.util.RequiresLinux;
 public class TestPlaceholderGucs extends BaseYsqlConnMgr {
   private static final String FUNCTION = "placeholder_set_clause_fn";
 
+  private static final int CONTROL_LOGINS = 200;
+  // A kept placeholder takes over 256 bytes of GUCMemoryContext, so 200 of them take over 50 KB.
+  private static final long MAX_GUC_CONTEXT_GROWTH = 16 * 1024;
+  private static final long LOG_WAIT_MS = 30_000;
+
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
     super.customizeMiniClusterBuilder(builder);
     disableWarmupRandomMode(builder);
     builder.addCommonTServerFlags(SINGLE_BACKEND_FLAGS);
     builder.addCommonTServerFlag("ysql_pg_conf_csv", "myconf.from_file='file_val'");
+    // A single auth passthrough control backend, so it authenticates every login.
+    builder.addCommonTServerFlag("ysql_conn_mgr_control_connection_pool_size", "1");
   }
 
   @Before
@@ -192,6 +203,77 @@ public class TestPlaceholderGucs extends BaseYsqlConnMgr {
       stmt.execute("SET app.same_session = 'v'");
       stmt.execute("RESET ALL");
       assertEquals("", currentSetting(stmt, "app.same_session"));
+    }
+  }
+
+  @Test
+  public void testControlBackendKeepsNoPlaceholders() throws Exception {
+    GucContextUsageCollector collector = new GucContextUsageCollector();
+    for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
+      tserver.getLogPrinter().addErrorListener(collector);
+    }
+
+    try (Connection direct = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
+         Statement stmt = direct.createStatement()) {
+      cmConn("-c app.warmup=v").close();
+      int pid = controlBackendPid(stmt);
+      long before = collector.measure(stmt, pid);
+
+      // The control backend applies each login's startup options while authenticating it, so
+      // each login creates a placeholder of a new name there.
+      for (int i = 0; i < CONTROL_LOGINS; i++) {
+        cmConn("-c app.login_" + i + "=v").close();
+      }
+
+      assertEquals(pid, controlBackendPid(stmt));
+      long growth = collector.measure(stmt, pid) - before;
+      assertTrue("Control backend's GUCMemoryContext grew by " + growth + " bytes over "
+          + CONTROL_LOGINS + " logins", growth < MAX_GUC_CONTEXT_GROWTH);
+    }
+  }
+
+  private static int controlBackendPid(Statement stmt) throws Exception {
+    return intResult(stmt, "SELECT pid FROM pg_stat_activity "
+        + "WHERE backend_type = 'yb-conn-mgr control connection'");
+  }
+
+  // Collects the bytes used by GUCMemoryContext from pg_log_backend_memory_contexts() output.
+  private static class GucContextUsageCollector implements LogErrorListener {
+    // log_line_prefix is "%m [%p] ".
+    private static final Pattern USED =
+        Pattern.compile("\\[(\\d+)\\] LOG: +level: \\d+; GUCMemoryContext: .*; (\\d+) used");
+
+    private int pid;
+    private Long used;
+
+    @Override
+    public synchronized void handleLine(String line) {
+      Matcher m = USED.matcher(line);
+      if (m.find() && Integer.parseInt(m.group(1)) == pid) {
+        used = Long.parseLong(m.group(2));
+        notifyAll();
+      }
+    }
+
+    @Override
+    public void reportErrorsAtEnd() {}
+
+    long measure(Statement stmt, int pid) throws Exception {
+      synchronized (this) {
+        this.pid = pid;
+        used = null;
+      }
+      stmt.execute("SELECT pg_log_backend_memory_contexts(" + pid + ")");
+      synchronized (this) {
+        long deadline = System.currentTimeMillis() + LOG_WAIT_MS;
+        while (used == null) {
+          long waitMs = deadline - System.currentTimeMillis();
+          assertTrue("No GUCMemoryContext line logged for pid " + pid, waitMs > 0);
+          wait(waitMs);
+        }
+        return used;
+      }
     }
   }
 }

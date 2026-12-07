@@ -8538,6 +8538,11 @@ PostgresMain(const char *dbname, const char *username)
 
 					MyClientConnectionInfo.authn_id = authn_id;
 
+					/*
+					 * The abort rolled back the client's settings, but not the
+					 * placeholders they created on this long-lived backend.
+					 */
+					YbRemoveUnsetGucPlaceholders();
 					send_ready_for_query = true;
 				}
 				else

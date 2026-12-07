@@ -2407,6 +2407,7 @@ YbResetYsqlConnMgrGucDefaults(void)
 /*
  * YB: Remove the placeholder variables that are back in their initial,
  * never-set state, i.e. the ones a freshly started backend would not have.
+ * Must be called outside a transaction.
  */
 void
 YbRemoveUnsetGucPlaceholders(void)
@@ -2429,7 +2430,7 @@ YbRemoveUnsetGucPlaceholders(void)
 			gconf->reset_source != PGC_S_DEFAULT)
 			continue;
 
-		/* The reset has committed, and its reports have been sent */
+		/* No transaction can restore a value on it, and its reports are sent */
 		Assert(gconf->source == PGC_S_DEFAULT);
 		Assert(gconf->stack == NULL);
 		Assert(gconf->ysql_conn_mgr_saved_default == NULL);
