@@ -67,7 +67,7 @@ EncryptionKeyReportFileType FileType(const std::string& basename) {
 Status AddFile(
     const std::string& path, EncryptionKeyReportFileCategory category, Env* raw_env,
     HeaderManager* header_manager, UniverseKeyManager* universe_key_manager,
-    size_t max_aes128_paths, EncryptionKeyReport* report) {
+    size_t max_aes128_paths, EncryptionKeyReport& report) {
   const auto bytes = VERIFY_RESULT(raw_env->GetFileSize(path));
   std::unique_ptr<yb::RandomAccessFile> file;
   RETURN_NOT_OK(raw_env->NewRandomAccessFile(path, &file));
@@ -99,7 +99,7 @@ Status AddFile(
     }
   }
   if (undecodable) {
-    ++report->undecodable_files;
+    ++report.undecodable_files;
   } else if (key.encrypted) {
     key.data_key_bytes = stream->key_size();
     auto universe_params = universe_key_manager->GetUniverseParamsWithVersion(key.universe_key_id);
@@ -109,13 +109,13 @@ Status AddFile(
   }
 
   if (key.encrypted && (key.data_key_bytes == 16 || key.universe_key_bytes == 16)) {
-    ++report->aes128_files;
-    if (report->aes128_paths.size() < max_aes128_paths) {
-      report->aes128_paths.push_back(path);
+    ++report.aes128_files;
+    if (report.aes128_paths.size() < max_aes128_paths) {
+      report.aes128_paths.push_back(path);
     }
   }
 
-  auto& totals = report->groups[key];
+  auto& totals = report.groups[key];
   ++totals.files;
   totals.bytes += bytes;
   return Status::OK();
@@ -161,10 +161,10 @@ namespace {
 // Errors are counted rather than returned: files and tablet directories are routinely deleted by
 // compaction, log GC and tablet deletion while the walk is in progress, and need no key once gone.
 void CountUnreadable(
-    const std::string& path, const Status& status, Env* raw_env, EncryptionKeyReport* report) {
+    const std::string& path, const Status& status, Env* raw_env, EncryptionKeyReport& report) {
   VLOG(1) << "Skipping " << path << ": " << status;
   if (raw_env->FileExists(path)) {
-    ++report->unreadable_files;
+    ++report.unreadable_files;
   }
 }
 
@@ -175,7 +175,7 @@ void CountUnreadable(
 void AddDirectory(
     const std::string& dir, Env* raw_env, HeaderManager* header_manager,
     UniverseKeyManager* universe_key_manager, size_t max_aes128_paths,
-    EncryptionKeyReport* report) {
+    EncryptionKeyReport& report) {
   auto children = raw_env->GetChildren(dir, ExcludeDots::kTrue);
   if (!children.ok()) {
     CountUnreadable(dir, children.status(), raw_env, report);
@@ -215,7 +215,7 @@ Result<EncryptionKeyReport> CollectEncryptionKeyReport(
     UniverseKeyManager* universe_key_manager, size_t max_aes128_paths) {
   EncryptionKeyReport report;
   for (const auto& root : root_dirs) {
-    AddDirectory(root, raw_env, header_manager, universe_key_manager, max_aes128_paths, &report);
+    AddDirectory(root, raw_env, header_manager, universe_key_manager, max_aes128_paths, report);
   }
   return report;
 }

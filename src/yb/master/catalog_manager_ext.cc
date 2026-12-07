@@ -1789,6 +1789,20 @@ void AddPruneBlocker(
   blocker.set_reason(reason);
 }
 
+// End the tasks before the client's deadline, so that a tserver that is live but not answering
+// becomes a blocker in a response the client still receives. A request without a deadline gets
+// master_ts_rpc_timeout_ms, so that such a tserver cannot hold the request forever.
+CoarseTimePoint CalcTaskDeadline(CoarseTimePoint deadline) {
+  const auto now = CoarseMonoClock::Now();
+  if (deadline == CoarseTimePoint::max()) {
+    return now + MonoDelta::FromMilliseconds(FLAGS_master_ts_rpc_timeout_ms);
+  }
+  if (deadline > now) {
+    return now + (deadline - now) / 5 * 4;
+  }
+  return deadline;
+}
+
 // Adds each tablet server's report to resp->keys_in_use, and a blocker for each tablet server whose
 // report is missing or incomplete.
 void AddUniverseKeyUsage(
@@ -1958,18 +1972,7 @@ void CatalogManager::CollectUniverseKeyUsage(
   for (const auto& server : servers) {
     uuids.push_back(server->permanent_uuid());
   }
-  // End the tasks before the client's deadline, so that a tserver that is live but not answering
-  // becomes a blocker in a response the client still receives. A request without a deadline gets
-  // master_ts_rpc_timeout_ms, so that such a tserver cannot hold the request forever.
-  const auto now = CoarseMonoClock::Now();
-  CoarseTimePoint task_deadline;
-  if (deadline == CoarseTimePoint::max()) {
-    task_deadline = now + MonoDelta::FromMilliseconds(FLAGS_master_ts_rpc_timeout_ms);
-  } else if (deadline > now) {
-    task_deadline = now + (deadline - now) / 5 * 4;
-  } else {
-    task_deadline = deadline;
-  }
+  const auto task_deadline = CalcTaskDeadline(deadline);
   // Read by done only after every task has finished, so after every task has been added.
   auto tasks = std::make_shared<std::vector<std::shared_ptr<AsyncGetUniverseKeyUsage>>>();
   tasks->reserve(uuids.size());

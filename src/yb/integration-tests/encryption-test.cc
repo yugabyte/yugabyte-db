@@ -12,6 +12,7 @@
 //
 
 #include <future>
+#include <map>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -40,6 +41,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/curl_util.h"
+#include "yb/util/path_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stol_utils.h"
@@ -637,6 +639,26 @@ class EncryptionKeyRetirementTest : public EncryptionTest {
     }, 120s, Format("Wait for no file to need universe key $0", old_key_id));
   }
 
+  // Inode of each tablet's RocksDB IDENTITY file, by path. A rewrite renames a new file over the
+  // old one, which changes the inode.
+  Result<std::map<std::string, uint64_t>> IdentityINodes() {
+    std::map<std::string, uint64_t> result;
+    for (auto* ts : external_mini_cluster()->tserver_daemons()) {
+      RETURN_NOT_OK(Env::Default()->Walk(
+          ts->GetRootDir(), Env::PRE_ORDER,
+          [&result](Env::FileType type, const std::string& dir, const std::string& name) -> Status {
+            const auto path = JoinPathSegments(dir, name);
+            if (type == Env::FILE_TYPE && name == "IDENTITY" &&
+                path.find("/data/rocksdb/") != std::string::npos &&
+                path.find(".snapshots") == std::string::npos) {
+              result[path] = VERIFY_RESULT(Env::Default()->GetFileINode(path));
+            }
+            return Status::OK();
+          }));
+    }
+    return result;
+  }
+
   // Restarted tservers fetch the pruned registry, so this checks that no file needs a pruned key.
   void VerifyAfterRestart() {
     ASSERT_OK(RollingRestartTServers());
@@ -697,7 +719,20 @@ TEST_F_EX(EncryptionTest, RetireKeyAfterRotation, EncryptionKeyRetirementTest) {
   ASSERT_EQ(PrunedKeyIds(resp), std::vector<std::string>());
   ASSERT_TRUE(InUse(resp, current_key_id_)) << resp.ShortDebugString();
 
+  // With no stale key left, opening a tablet does not rewrite IDENTITY. Tablets that moved during
+  // the restarts are not compared.
+  const auto identity_before = ASSERT_RESULT(IdentityINodes());
   ASSERT_NO_FATALS(VerifyAfterRestart());
+  const auto identity_after = ASSERT_RESULT(IdentityINodes());
+  size_t compared = 0;
+  for (const auto& [path, inode] : identity_before) {
+    auto it = identity_after.find(path);
+    if (it != identity_after.end()) {
+      EXPECT_EQ(it->second, inode) << path;
+      ++compared;
+    }
+  }
+  ASSERT_GT(compared, 0);
 }
 
 // A tablet server that registers while the master collects key usage was not asked, so the prune

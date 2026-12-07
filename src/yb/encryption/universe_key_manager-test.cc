@@ -144,4 +144,24 @@ TEST_F(UniverseKeyManagerTest, NoKeysForNewFilesWhenDisabled) {
   ASSERT_TRUE(ASSERT_RESULT(KeysForNewFilesNow()).empty());
 }
 
+TEST_F(UniverseKeyManagerTest, HasStaleUniverseKeys) {
+  // Tablet open reads no file headers unless this is true.
+  ASSERT_NOK(manager_.HasStaleUniverseKeys());
+  manager_.SetUniverseKeyRegistry(registry_);
+  ASSERT_FALSE(ASSERT_RESULT(manager_.HasStaleUniverseKeys()));
+
+  ASSERT_NO_FATALS(AddKey("key1"));
+  ASSERT_FALSE(ASSERT_RESULT(manager_.HasStaleUniverseKeys()));
+  ASSERT_NO_FATALS(AddKey("key2"));
+  ASSERT_TRUE(ASSERT_RESULT(manager_.HasStaleUniverseKeys()));
+
+  // A prune that leaves only the latest key.
+  registry_.mutable_universe_keys()->erase("key1");
+  manager_.SetUniverseKeyRegistry(registry_);
+  ASSERT_FALSE(ASSERT_RESULT(manager_.HasStaleUniverseKeys()));
+
+  ASSERT_NO_FATALS(SetEncryptionEnabled(false));
+  ASSERT_TRUE(ASSERT_RESULT(manager_.HasStaleUniverseKeys()));
+}
+
 }  // namespace yb::encryption

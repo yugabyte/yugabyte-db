@@ -15,8 +15,8 @@
 
 #include <memory>
 
-#include "yb/encryption/encryption.pb.h"
 #include "yb/encryption/encryption_fwd.h"
+#include "yb/encryption/encryption.pb.h"
 
 #include "yb/util/status_fwd.h"
 

@@ -632,10 +632,10 @@ class TSTabletManager : public tserver::TabletPeerLookupIf, public tablet::Table
                   const scoped_refptr<TransitionInProgressDeleter>& deleter,
                   std::optional<OpId> split_child_flushed_op_id);
 
-  // Rewrites the superblock and consensus metadata of a tablet being opened, or of a tombstone at
-  // startup, if they are encrypted under a universe key other than the latest one. cmeta is null
-  // for a tombstone, and is then loaded only if it needs rewriting.
-  Status RewriteMetadataUnderStaleUniverseKey(
+  // Rewrites the superblock, consensus metadata and RocksDB IDENTITY files of a tablet being
+  // opened, or of a tombstone at startup, if they are encrypted under a stale universe key. cmeta
+  // is null for a tombstone, and is then loaded only if it needs rewriting.
+  Status RewriteFilesUnderStaleUniverseKey(
       tablet::RaftGroupMetadata* meta, consensus::ConsensusMetadata* cmeta);
 
   // Open a tablet whose metadata has already been loaded.

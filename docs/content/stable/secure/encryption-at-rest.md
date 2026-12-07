@@ -140,7 +140,7 @@ Clusters that enabled encryption at rest before AES-256 became the default, or w
 
 1. Perform a rolling restart of the YB-TServers, one node at a time.
 
-    The restart is not needed for the new key size: after the previous step, new data files, including those written by compaction, already use 256-bit keys. It is needed for the small files that a tablet otherwise writes once: each tablet's RocksDB `MANIFEST` and `IDENTITY` files, and its tablet and consensus metadata. A tablet keeps appending to the same `MANIFEST`, under the key it was created with, until the tablet is reopened, so without a restart the `MANIFEST` stays on its 128-bit key after every data file has been rewritten. Reopening a tablet rewrites its `IDENTITY` file and any metadata file that is not under the latest universe key.
+    The restart is not needed for the new key size: after the previous step, new data files, including those written by compaction, already use 256-bit keys. It is needed for the small files that a tablet otherwise writes once: each tablet's RocksDB `MANIFEST` and `IDENTITY` files, and its tablet and consensus metadata. A tablet keeps appending to the same `MANIFEST`, under the key it was created with, until the tablet is reopened, so without a restart the `MANIFEST` stays on its 128-bit key after every data file has been rewritten. Reopening a tablet rewrites its `IDENTITY` and metadata files that are under an older universe key.
 
 1. Rewrite existing data by running a full compaction of every table, including indexes. For example:
 

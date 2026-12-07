@@ -255,8 +255,8 @@ Status CreateWritableFile(WritablePtr* result,
     underlying.reset();
     return status;
   }
-  result->reset(new EncryptedFile(
-      std::move(underlying), std::move(stream), header_size, std::move(pin)));
+  *result = std::make_unique<EncryptedFile>(
+      std::move(underlying), std::move(stream), header_size, std::move(pin));
   return Status::OK();
 }
 

@@ -21,8 +21,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/threadpool.h"
 
-namespace yb {
-namespace master {
+namespace yb::master {
 
 namespace {
 
@@ -85,5 +84,4 @@ void LaunchTServerFanout(
   }
 }
 
-} // namespace master
-} // namespace yb
+} // namespace yb::master

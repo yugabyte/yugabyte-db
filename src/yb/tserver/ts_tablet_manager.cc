@@ -89,6 +89,7 @@
 
 #include "yb/qlexpr/index.h"
 
+#include "yb/rocksdb/db/filename.h"
 #include "yb/rocksdb/util/task_metrics.h"
 
 #include "yb/rpc/messenger.h"
@@ -2660,14 +2661,17 @@ Status MaybeAssignPerDbCgroups(
 } // namespace
 #endif
 
-// The superblock and consensus metadata are rewritten only when they change, so on a tablet that
-// sees no schema or Raft config changes they would keep the universe key they were first written
-// under in use, and that key could never be pruned from the registry.
-Status TSTabletManager::RewriteMetadataUnderStaleUniverseKey(
+// The superblock and consensus metadata are rewritten only when they change, and RocksDB IDENTITY
+// files never are, so they would keep the universe key they were first written under in use, and
+// that key could never be pruned from the registry. RocksDB rewrites every other file it keeps:
+// compaction rewrites SST files, and the first MANIFEST update after each open starts a new
+// MANIFEST and CURRENT.
+Status TSTabletManager::RewriteFilesUnderStaleUniverseKey(
     tablet::RaftGroupMetadata* meta, consensus::ConsensusMetadata* cmeta) {
   auto* universe_key_manager = server_->GetUniverseKeyManager();
-  // Skips reading the files' headers on a universe that never enabled encryption at rest.
-  if (!universe_key_manager || !VERIFY_RESULT(universe_key_manager->HasUniverseKeys())) {
+  // Without a stale key no file can be under one, so tablet open reads no headers in the usual
+  // case: encryption disabled and never enabled, or enabled with no key rotated out and unpruned.
+  if (!universe_key_manager || !VERIFY_RESULT(universe_key_manager->HasStaleUniverseKeys())) {
     return Status::OK();
   }
   auto header_manager = encryption::DefaultHeaderManager(universe_key_manager);
@@ -2688,6 +2692,13 @@ Status TSTabletManager::RewriteMetadataUnderStaleUniverseKey(
       cmeta = loaded_cmeta.get();
     }
     RETURN_NOT_OK(cmeta->Flush());
+  }
+  // The tablet's RocksDB instances are not open yet.
+  for (const auto& db_dir : {meta->rocksdb_dir(), meta->intents_rocksdb_dir()}) {
+    const auto identity_path = rocksdb::IdentityFileName(db_dir);
+    if (fs_manager_->env()->FileExists(identity_path) && VERIFY_RESULT(is_stale(identity_path))) {
+      RETURN_NOT_OK(rocksdb::RewriteIdentityFile(server_->GetRocksDBEnv(), db_dir));
+    }
   }
   return Status::OK();
 }
@@ -2735,7 +2746,7 @@ void TSTabletManager::OpenTablet(
     return;
   }
 
-  WARN_NOT_OK(RewriteMetadataUnderStaleUniverseKey(meta.get(), cmeta.get()),
+  WARN_NOT_OK(RewriteFilesUnderStaleUniverseKey(meta.get(), cmeta.get()),
               kLogPrefix + "Failed to rewrite tablet metadata under the current universe key");
 
   consensus::ConsensusBootstrapInfo bootstrap_info;
@@ -3932,7 +3943,7 @@ Status TSTabletManager::DoHandleNonReadyTabletOnStartup(
   if (data_state == TABLET_DATA_TOMBSTONED) {
     // A tombstone is never opened, so this is the only point where its metadata moves off an old
     // universe key.
-    WARN_NOT_OK(RewriteMetadataUnderStaleUniverseKey(meta.get(), /* cmeta= */ nullptr),
+    WARN_NOT_OK(RewriteFilesUnderStaleUniverseKey(meta.get(), /* cmeta= */ nullptr),
                 kLogPrefix + "Failed to rewrite tablet metadata under the current universe key");
     RETURN_NOT_OK(CreateAndRegisterTabletPeer(meta, NEW_PEER,
         MarkDirtyAfterRegister::kTrue));

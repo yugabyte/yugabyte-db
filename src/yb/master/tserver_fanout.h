@@ -20,8 +20,7 @@
 
 #include "yb/util/status_callback.h"
 
-namespace yb {
-namespace master {
+namespace yb::master {
 
 using TServerTaskFactory =
     std::function<std::shared_ptr<RetrySpecificTSRpcTask>(size_t i, StdStatusCallback callback)>;
@@ -37,5 +36,4 @@ void LaunchTServerFanout(
     CatalogManager& catalog_manager, size_t num_tasks, const TServerTaskFactory& make_task,
     TServerFanoutCallback done);
 
-} // namespace master
-} // namespace yb
+} // namespace yb::master

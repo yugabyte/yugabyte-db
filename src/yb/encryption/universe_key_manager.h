@@ -32,9 +32,15 @@ namespace encryption {
 // writing pins its key. A new file exists before its key is chosen and before its header reaches
 // disk, which with buffered writes can be as late as close, so a key usage walk that reads it in
 // between sees no key, and by then the key may no longer be the latest.
-struct UniverseKeyPins {
-  std::mutex mutex;
-  std::unordered_map<UniverseKeyId, size_t> counts GUARDED_BY(mutex);
+class UniverseKeyPins {
+ public:
+  void Acquire(const UniverseKeyId& key_id) EXCLUDES(mutex_);
+  void Release(const UniverseKeyId& key_id) EXCLUDES(mutex_);
+  void AddPinnedKeysTo(std::set<UniverseKeyId>* keys) const EXCLUDES(mutex_);
+
+ private:
+  mutable std::mutex mutex_;
+  std::unordered_map<UniverseKeyId, size_t> counts_ GUARDED_BY(mutex_);
 };
 
 // Class is responsible for saving the universe key registry from master on heartbeat for use
@@ -59,8 +65,10 @@ class UniverseKeyManager {
   Status StartRecordingKeysForNewFiles();
   std::vector<UniverseKeyId> StopRecordingKeysForNewFiles();
   Result<bool> IsEncryptionEnabled();
-  // Whether the registry holds any universe key. Without one, no file can be encrypted.
-  Result<bool> HasUniverseKeys();
+  // Whether the registry holds a key that new files don't get: any key while encryption is
+  // disabled, otherwise a key other than the latest. Only a file under such a key can keep a key in
+  // use that a prune could otherwise remove.
+  Result<bool> HasStaleUniverseKeys();
   // Algorithm for new files: encryption_algorithm_override if set, otherwise the algorithm recorded
   // in the registry. The algorithm comes from the master, so one this release does not support
   // fails the file write in NewEncryptionParams.
@@ -71,7 +79,7 @@ class UniverseKeyManager {
   // Registry from master.
   encryption::UniverseKeyRegistryPB universe_key_registry_ GUARDED_BY(mutex_);
   bool received_universe_key_registry_ GUARDED_BY(mutex_) = false;
-  // Pins are taken and read under mutex_, then pins_->mutex.
+  // Pins are taken and read under mutex_. UniverseKeyPins locks its own mutex after it.
   const std::shared_ptr<UniverseKeyPins> pins_ = std::make_shared<UniverseKeyPins>();
   std::optional<std::set<UniverseKeyId>> recorded_keys_for_new_files_ GUARDED_BY(mutex_);
   mutable std::mutex mutex_;

@@ -185,6 +185,10 @@ extern Status SetCurrentFile(Env* env, const std::string& dbname,
 extern Status SetIdentityFile(
     Env* env, const std::string& dbname, const std::string& id = {}, bool sync = true);
 
+// Rewrites the IDENTITY file of a db that is not open, keeping its id, so that it is written under
+// env's current encryption settings.
+extern Status RewriteIdentityFile(Env* env, const std::string& dbname);
+
 // Sync manifest file `file`.
 extern Status SyncManifest(Env* env, const DBOptions* db_options,
                            WritableFileWriter* file);

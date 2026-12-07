@@ -34,6 +34,7 @@
 #include "yb/rocksdb/util/file_reader_writer.h"
 #include "yb/rocksdb/util/logging.h"
 
+#include "yb/util/logging.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_kill.h"
 
@@ -406,6 +407,18 @@ Status SetIdentityFile(
     env->CleanupFile(tmp);
   }
   return s;
+}
+
+Status RewriteIdentityFile(Env* env, const std::string& dbname) {
+  // Nothing reads the id, so an IDENTITY that can't be read gets a new one. The rewrite skips
+  // fsync: after a crash, the next open rewrites it again.
+  std::string id;
+  auto read_status = ReadFileToString(env, IdentityFileName(dbname), &id);
+  if (!read_status.ok()) {
+    LOG(WARNING) << "Replacing unreadable " << IdentityFileName(dbname) << ": " << read_status;
+    id.clear();
+  }
+  return SetIdentityFile(env, dbname, id, /* sync= */ false);
 }
 
 Status SyncManifest(Env* env, const DBOptions* db_options,

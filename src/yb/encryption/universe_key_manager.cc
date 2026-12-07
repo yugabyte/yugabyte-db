@@ -64,15 +64,30 @@ Result<EncryptionParamsPtr> UniverseKeyManager::GetUniverseParamsWithVersion(
   return EncryptionParams::FromEncryptionParamsPB(it->second);
 }
 
-UniverseKeyPin::~UniverseKeyPin() {
-  if (!pins_) {
-    return;
-  }
-  std::lock_guard l(pins_->mutex);
-  auto it = pins_->counts.find(key_id_);
-  CHECK(it != pins_->counts.end()) << key_id_;
+void UniverseKeyPins::Acquire(const UniverseKeyId& key_id) {
+  std::lock_guard l(mutex_);
+  ++counts_[key_id];
+}
+
+void UniverseKeyPins::Release(const UniverseKeyId& key_id) {
+  std::lock_guard l(mutex_);
+  auto it = counts_.find(key_id);
+  CHECK(it != counts_.end()) << key_id;
   if (--it->second == 0) {
-    pins_->counts.erase(it);
+    counts_.erase(it);
+  }
+}
+
+void UniverseKeyPins::AddPinnedKeysTo(std::set<UniverseKeyId>* keys) const {
+  std::lock_guard l(mutex_);
+  for (const auto& [key_id, _] : counts_) {
+    keys->insert(key_id);
+  }
+}
+
+UniverseKeyPin::~UniverseKeyPin() {
+  if (pins_) {
+    pins_->Release(key_id_);
   }
 }
 
@@ -90,10 +105,7 @@ Result<UniverseKeyParams> UniverseKeyManager::GetLatestUniverseParams(UniverseKe
   universe_key_params.params = VERIFY_RESULT(EncryptionParams::FromEncryptionParamsPB(it->second));
   if (pin) {
     DCHECK(!pin->pins_);
-    {
-      std::lock_guard pins_lock(pins_->mutex);
-      ++pins_->counts[it->first];
-    }
+    pins_->Acquire(it->first);
     pin->pins_ = pins_;
     pin->key_id_ = it->first;
     // CreateWritableFile checks that encryption is enabled before this, so the key may not have
@@ -111,10 +123,7 @@ Status UniverseKeyManager::StartRecordingKeysForNewFiles() {
   SCHECK(!recorded_keys_for_new_files_, IllegalState, "Already recording keys for new files");
   recorded_keys_for_new_files_.emplace();
   RecordLatestKeyForNewFiles();
-  std::lock_guard pins_lock(pins_->mutex);
-  for (const auto& [key_id, _] : pins_->counts) {
-    recorded_keys_for_new_files_->insert(key_id);
-  }
+  pins_->AddPinnedKeysTo(&*recorded_keys_for_new_files_);
   return Status::OK();
 }
 
@@ -145,10 +154,11 @@ Result<bool> UniverseKeyManager::IsEncryptionEnabled() {
   return universe_key_registry_.encryption_enabled();
 }
 
-Result<bool> UniverseKeyManager::HasUniverseKeys() {
+Result<bool> UniverseKeyManager::HasStaleUniverseKeys() {
   std::lock_guard l(mutex_);
   SCHECK(received_universe_key_registry_, IllegalState, "Universe key registry not received");
-  return !universe_key_registry_.universe_keys().empty();
+  const auto num_keys = universe_key_registry_.universe_keys().size();
+  return universe_key_registry_.encryption_enabled() ? num_keys > 1 : num_keys > 0;
 }
 
 } // namespace encryption

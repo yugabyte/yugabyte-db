@@ -1742,25 +1742,7 @@ Status DBImpl::Recover(
       if (!s.ok()) {
         return s;
       }
-    } else if (s.ok()) {
-      // Rewrite IDENTITY so that it is encrypted under the current universe key, or written in
-      // plaintext if encryption at rest is now disabled. Every other RocksDB file is rewritten by
-      // compaction; without this, IDENTITY would keep the universe key it was first written under
-      // in use, and that key could never be pruned from the registry. Nothing reads the id, so an
-      // IDENTITY that can't be read gets a new one, and the rewrite skips fsync: after a crash,
-      // the next open repairs it.
-      std::string id;
-      auto read_status = ReadFileToString(env_, IdentityFileName(dbname_), &id);
-      if (!read_status.ok()) {
-        LOG(WARNING) << "Replacing unreadable " << IdentityFileName(dbname_) << ": "
-                     << read_status;
-        id.clear();
-      }
-      s = SetIdentityFile(env_, dbname_, id, /* sync= */ false);
-      if (!s.ok()) {
-        return s;
-      }
-    } else {
+    } else if (!s.ok()) {
       assert(s.IsIOError());
       return s;
     }
