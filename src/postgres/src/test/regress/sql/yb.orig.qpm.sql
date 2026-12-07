@@ -284,7 +284,7 @@ SELECT * FROM yb_pg_stat_plans /* __YB_STAT_PLANS_SKIP */;
 SET yb_pg_stat_plans_track = 'all';
 SET pg_stat_statements.track = 'all';
 DO $$ BEGIN PERFORM yb_pg_stat_plans_reset(NULL, NULL, NULL, NULL); END $$;
-SELECT pg_stat_statements_reset();
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
 
 CREATE TABLE qpm_fn_t (k INT PRIMARY KEY, v INT);
 INSERT INTO qpm_fn_t SELECT i, i FROM generate_series(1, 10) AS i;
@@ -327,12 +327,14 @@ FROM (SELECT i, qpm_hintable_fn(i) AS r,
       FROM generate_series(1, 5000) AS i OFFSET 0) s;
 
 -- QPM tracks the hintable statement once per call and never tracks the
--- unhintable one.
-SELECT pgss.query, pgss.calls AS pgss_calls, qpm.calls AS qpm_calls
+-- unhintable one.  The function's custom and generic plans are separate
+-- QPM entries, so sum them.
+SELECT pgss.query, pgss.calls AS pgss_calls, sum(qpm.calls) AS qpm_calls
 FROM pg_stat_statements pgss
 LEFT JOIN yb_pg_stat_plans qpm USING (queryid)
 WHERE pgss.query LIKE 'SELECT count(*) FROM qpm_fn_t WHERE v = %'
    OR pgss.query LIKE 'SELECT $1 + %'
+GROUP BY pgss.query, pgss.calls
 ORDER BY pgss.query
 /* __YB_STAT_PLANS_SKIP */;
 
