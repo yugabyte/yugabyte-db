@@ -132,7 +132,7 @@ The following table describes options that are changed for a typical installatio
 | `tmp_directory` | The directory on the node to use for storing temporary files during provisioning. |
 | `is_configure_clockbound` | [ClockBound](https://github.com/aws/clock-bound) improves clock accuracy and reduces read-restart errors in YSQL. ClockBound requires [chrony](https://chrony-project.org/) to be configured. <br/>The provisioning script installs ClockBound as a systemd unit and configures it to communicate with chronyd. <br/>The script also configures the on-premises provider configuration (see the following options) so that universes created using the provider automatically have the [time_source](../../../../reference/configuration/yb-master/#time-source) flag set to `clockbound`. |
 
-Set the following options to have node agent create (or update) the [on-premises provider configuration](../../../configure-yugabyte-platform/on-premises-provider/) where you want to add the node. (YugabyteDB Anywhere must be installed and running.)
+Set the following options so the script can create the [on-premises provider configuration](../../../configure-yugabyte-platform/on-premises-provider/) with **Manually Provision Nodes** on, or add the node when that option is already on. If the option is off, the script stops and leaves the provider unchanged. (YugabyteDB Anywhere must be installed and running.)
 
 | Option | Value |
 | :--- | :--- |
@@ -142,11 +142,11 @@ Set the following options to have node agent create (or update) the [on-premises
 | `node_name` | A name for the node. |
 | `node_external_fqdn` | The fully qualified domain name (FQDN) or IP address of the node, must be accessible from the YugabyteDB Anywhere server. |
 
-Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it; otherwise, it adds the node instance to the existing provider.
+Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it with **Manually Provision Nodes** on. If the provider exists and that option is on, node agent adds the node. If the option is off, the script stops.
 
 | Option | Value |
 | :--- | :--- |
-| `provider name` | Name for the provider configuration (if new) or of the existing provider where you want to add the node. |
+| `provider name` | Name for the provider configuration (if new), or of the existing provider that already has **Manually Provision Nodes** on. |
 | `region name` | Name of the region where the node is located. For example, `us-west-1`. |
 | `zone name` | Name of the zone where the node is located. For example, `us-west-1a`. |
 | `instance_type name` | Name of the instance type to use. If you are creating a new instance type, provide a name to be used internally to identify the type of VM. For example, for cloud provider VMs, you might name the instance type 'c5.large' for AWS, or 'n1-standard-4' for GCP. |

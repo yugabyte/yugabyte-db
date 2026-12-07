@@ -97,7 +97,7 @@ Controls whether YugabyteDB Anywhere provisions the VMs:
 - Leave this _off_ for [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/). You set [SSH Key Pairs](#ssh-key-pairs), and YugabyteDB Anywhere provisions each VM when you add it. This is the default.
 - Turn this _on_ for [non-privileged access](../../prepare/server-nodes-software/software-on-prem/). Leave **SSH Key Pairs** empty. Prepare the node with `node-agent-provision.sh`, or [prepare it yourself](../../prepare/server-nodes-software/software-on-prem-manual/).
 
-A provider created by `node-agent-provision.sh` has this option on. If the provider already exists and this option is off, the script leaves the provider unchanged, and stops.
+A provider created by `node-agent-provision.sh` has this option on.
 
 #### YB Nodes Home Directory
 

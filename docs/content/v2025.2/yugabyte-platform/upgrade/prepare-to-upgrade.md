@@ -64,7 +64,7 @@ Nodes you prepared by hand, with no SSH access for YugabyteDB Anywhere and witho
 
 To move a hand-prepared universe onto the provisioning script, re-run [node-agent-provision.sh](../../prepare/server-nodes-software/software-on-prem/#run-the-provisioning-script) on each node. Moving is optional. A privileged universe stays on privileged access.
 
-Assisted manual provisioning (`provision_instance.py`) is deprecated. It was removed from the YugabyteDB Anywhere UI in v2025.2.2.0. v2025.2.0 and v2025.2.1 still show the command on the **Instances** page. See [Assisted manual provisioning](../../configure-yugabyte-platform/on-premises-script/).
+Assisted manual provisioning (`provision_instance.py`) is deprecated. It was removed from the YugabyteDB Anywhere UI in v2025.2.2.0. v2025.2.0 and v2025.2.1 still show the command on the **Instances** page.
 
 For more information, refer to [On-premises provisioning](../../prepare/server-nodes-software/software-on-prem-legacy/).
 

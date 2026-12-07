@@ -1,6 +1,6 @@
 ---
-title: Assisted manual provisioning
-headerTitle: Legacy assisted manual provisioning
+title: Provision nodes using assisted manual provisioning
+headerTitle: Provision nodes using assisted manual provisioning
 linkTitle: Legacy Assisted
 description: Deprecated. provision_instance.py is still available in v2024.2.
 headContent: Deprecated. Run provision_instance.py only for an existing assisted manual provider
