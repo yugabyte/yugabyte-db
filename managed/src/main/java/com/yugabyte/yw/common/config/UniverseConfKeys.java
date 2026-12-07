@@ -2094,4 +2094,14 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " edit",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowOldGeoPartitionedConversion =
+      new ConfKeyInfo<>(
+          "yb.universe.allow_old_geo_partitioned_conversion",
+          ScopeType.UNIVERSE,
+          "Allow converting old geo-partitioned universes to plain universes",
+          "When true, the v2 edit universe API accepts a single partition for the primary cluster"
+              + " of a universe that is geo-partitioned through a default region, converting it to"
+              + " a plain universe. Edits with two or more partitions are always allowed.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
 }

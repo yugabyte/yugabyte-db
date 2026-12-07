@@ -156,6 +156,9 @@ DEFINE_test_flag(bool, vector_index_exact, false,
 DEFINE_test_flag(bool, vector_index_skip_manifest_update_during_shutdown, false,
     "Whether VectorLSM manifest update should be skipped after shutdown has been initiated");
 
+DEFINE_test_flag(bool, vector_index_insert_ineligible_vectors, false,
+    "Insert ineligible vectors into vector indexes.");
+
 DEFINE_test_flag(uint64, vector_index_delay_saving_first_chunk_ms, 0,
     "Delay saving the first chunk in VectorLSM for specified amount of milliseconds");
 
@@ -274,23 +277,38 @@ auto MarkChunkFilesObsoleteOnExit(ChunkPtrs& chunks) {
   });
 }
 
-// Returns the deletions of the chunks sorted by vector id.
-template <class ChunkPtrs>
-Result<VectorLSMDeletionList> SortedDeletions(const ChunkPtrs& chunks) {
-  size_t num_deletions = 0;
-  for (const auto& chunk : chunks) {
-    num_deletions += chunk->index ? chunk->index->NumDeletions() : 0;
+// Returns the earliest hybrid time of deletions, kMax when empty.
+HybridTime MinDeletionHybridTime(std::span<const VectorLSMDeletion> deletions) {
+  auto result = HybridTime::kMax;
+  for (const auto& deletion : deletions) {
+    result.MakeAtMost(deletion.hybrid_time);
   }
-  VectorLSMDeletionList result;
-  result.reserve(num_deletions);
-  for (const auto& chunk : chunks) {
-    if (chunk->index && chunk->index->NumDeletions()) {
-      RETURN_NOT_OK(AppendDeletions(*chunk->index, result));
-    }
-  }
-  SortDeletions(result);
   return result;
 }
+
+// See VectorLSMChunkPB.
+struct VectorLSMChunkHybridTimes {
+  // Invalid without vectors, so above any time a deletion is at.
+  HybridTime min_vector;
+  HybridTime deletions_applied = HybridTime::kMin;
+
+  // 0, when unknown, is kMin: the chunk could have any vector, and has every deletion.
+  static VectorLSMChunkHybridTimes FromPB(const VectorLSMChunkPB& pb) {
+    return VectorLSMChunkHybridTimes {
+      .min_vector = HybridTime(pb.min_vector_hybrid_time()),
+      .deletions_applied = HybridTime(pb.deletions_applied_hybrid_time()),
+    };
+  }
+
+  void ToPB(VectorLSMChunkPB& pb) const {
+    pb.set_min_vector_hybrid_time(min_vector.ToUint64());
+    pb.set_deletions_applied_hybrid_time(deletions_applied.ToUint64());
+  }
+
+  std::string ToString() const {
+    return YB_STRUCT_TO_STRING(min_vector, deletions_applied);
+  }
+};
 
 size_t SizeRatioCompactionMinMergeWidth() {
   const auto width = make_unsigned(FLAGS_vector_index_compaction_size_ratio_min_merge_width);
@@ -882,6 +900,11 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
   size_t vector_bytes = 1;
   size_t num_deletions = 0;
 
+  // See VectorLSMChunkHybridTimes::min_vector. The earliest deletion time, kMax without deletions.
+  // Must be accessed under VectorLSM::mutex_.
+  HybridTime min_vector_hybrid_time;
+  HybridTime min_deletion_hybrid_time = HybridTime::kMax;
+
   void InitVectorBytes() {
     // The memory of a vector in the index, averaged over the vectors of a large enough budget.
     constexpr size_t kBytes = 1_MB;
@@ -904,7 +927,7 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
   // Invoked when owning VectorLSM holds the mutex.
   bool RegisterInsert(
       const std::vector<InsertEntry>& entries, const Options& options, size_t new_tasks,
-      const VectorLSMInsertContext& context) {
+      const VectorLSMInsertContext& context, HybridTime min_deletion_hybrid_time_of_insert) {
     // An empty chunk is not always sized for the batch: empty inserts could have created it.
     if (!entries.empty() && num_entries + entries.size() > index->Capacity()) {
       return false;
@@ -917,6 +940,11 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
     num_entries += entries.size();
     num_deletions += context.deletions.size();
     num_tasks += new_tasks;
+    if (!entries.empty()) {
+      min_vector_hybrid_time.MakeAtMost(
+          context.min_vector_hybrid_time.GetValueOr(HybridTime::kMin));
+    }
+    min_deletion_hybrid_time.MakeAtMost(min_deletion_hybrid_time_of_insert);
     const auto* frontiers = context.frontiers;
     if (!frontiers) {
       return true;
@@ -948,7 +976,8 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
   }
 
   // Must be triggered under VectorLSM::mutex_.
-  ImmutableChunkPtr Immutate(size_t order_no, std::promise<Status>* flush_promise) {
+  ImmutableChunkPtr Immutate(
+      size_t order_no, VectorsNormalized vectors_normalized, std::promise<Status>* flush_promise) {
     // Move should not be used for index as the mutable chunk could still be used by other
     // entities, for example by VectorLSMInsertTask.
     // Clone so later successful Insert()s can still ApplyFrontiers on this MutableChunk;
@@ -956,14 +985,17 @@ struct VectorLSM<Vector, DistanceResult>::MutableChunk {
     // No insert registers on this chunk any more, so registered_frontiers are moved.
     // The index also keeps the deletions, so a chunk without vectors hands it over too.
     return std::make_shared<ImmutableChunk>(
-        order_no, HasNewData() ? index : VectorIndexPtr{},
+        order_no, vectors_normalized, HasNewData() ? index : VectorIndexPtr{},
         applied_frontiers ? applied_frontiers->Clone() : storage::UserFrontiersPtr{},
-        std::move(registered_frontiers), flush_promise);
+        std::move(registered_frontiers), flush_promise,
+        VectorLSMChunkHybridTimes { .min_vector = min_vector_hybrid_time },
+        min_deletion_hybrid_time);
   }
 
   std::string ToString() const {
     return YB_STRUCT_TO_STRING(
-        num_entries, num_tasks, applied_frontiers, registered_frontiers, num_deletions);
+        num_entries, num_tasks, applied_frontiers, registered_frontiers, num_deletions,
+        min_vector_hybrid_time, min_deletion_hybrid_time);
   }
 };
 
@@ -976,6 +1008,8 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
   // Flush assigns latest order_no + 1; compaction assigns per-output latest input order_no.
   const size_t order_no = 0;
 
+  const VectorsNormalized vectors_normalized = VectorsNormalized::kFalse;
+
   // Must be accessed under LSM::mutex_ lock to guarantee thread-safety.
   ImmutableChunkState state = ImmutableChunkState::kInMemory;
 
@@ -987,6 +1021,11 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
   // See MutableChunk::registered_frontiers. Must be accessed under LSM::mutex_ lock.
   storage::UserFrontiersPtr registered_frontiers;
 
+  const VectorLSMChunkHybridTimes hybrid_times;
+
+  // See MutableChunk::min_deletion_hybrid_time. Used only until the chunk is saved.
+  const HybridTime min_deletion_hybrid_time;
+
  private:
   // Must be accessed under LSM::mutex_ lock to guarantee thread-safety.
   std::promise<Status>* flush_promise = nullptr;
@@ -996,28 +1035,39 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
  public:
   ImmutableChunk(
       size_t order_no_,
+      VectorsNormalized vectors_normalized_,
       VectorLSMFileMetaDataPtr&& file_,
       VectorIndexPtr&& index_,
       storage::UserFrontiersPtr&& applied_frontiers_,
-      ImmutableChunkState state_)
+      ImmutableChunkState state_,
+      const VectorLSMChunkHybridTimes& hybrid_times_)
       : file(std::move(file_)),
         order_no(order_no_),
+        vectors_normalized(vectors_normalized_),
         state(state_),
         index(std::move(index_)),
-        applied_frontiers(std::move(applied_frontiers_))
+        applied_frontiers(std::move(applied_frontiers_)),
+        hybrid_times(hybrid_times_),
+        min_deletion_hybrid_time(HybridTime::kMax)
   {}
 
   ImmutableChunk(
       size_t order_no_,
+      VectorsNormalized vectors_normalized_,
       VectorIndexPtr&& index_,
       storage::UserFrontiersPtr&& applied_frontiers_,
       storage::UserFrontiersPtr&& registered_frontiers_,
-      std::promise<Status>* flush_promise_)
+      std::promise<Status>* flush_promise_,
+      const VectorLSMChunkHybridTimes& hybrid_times_,
+      HybridTime min_deletion_hybrid_time_)
       : order_no(order_no_),
+        vectors_normalized(vectors_normalized_),
         state(ImmutableChunkState::kInMemory),
         index(std::move(index_)),
         applied_frontiers(std::move(applied_frontiers_)),
         registered_frontiers(std::move(registered_frontiers_)),
+        hybrid_times(hybrid_times_),
+        min_deletion_hybrid_time(min_deletion_hybrid_time_),
         flush_promise(flush_promise_)
   {}
 
@@ -1051,6 +1101,10 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
     auto& added_chunk = *update.mutable_add_chunks()->Add();
     added_chunk.set_serial_no(serial_no());
     added_chunk.set_order_no(order_no);
+    if (vectors_normalized) {
+      added_chunk.set_vectors_normalized(true);
+    }
+    hybrid_times.ToPB(added_chunk);
     if (applied_frontiers) {
       applied_frontiers->Smallest().ToPB(added_chunk.mutable_smallest()->mutable_user_frontier());
       applied_frontiers->Largest().ToPB(added_chunk.mutable_largest()->mutable_user_frontier());
@@ -1113,7 +1167,7 @@ struct VectorLSM<Vector, DistanceResult>::ImmutableChunk {
     return YB_STRUCT_TO_STRING(
         order_no, state, file, applied_frontiers,
         (index, AsString(static_cast<void*>(index.get()))),
-        compaction_state);
+        hybrid_times, compaction_state);
   }
 
   std::string ToShortString() const {
@@ -1228,6 +1282,34 @@ struct VectorLSM<Vector, DistanceResult>::CompactionContext {
   bool ForceManifestRoll() const {
     return type == CompactionType::kManual;
   }
+};
+
+// The deletions a compaction removes vectors by, and the hybrid times of its output chunks.
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+class VectorLSM<Vector, DistanceResult>::CompactionDeletions {
+ public:
+  // Returns true when vector_id was deleted at or below the cutoff.
+  Result<bool> IsDeleted(const VectorId& vector_id) {
+    if (cutoff == HybridTime::kMin) {
+      return false;
+    }
+    // Find returns kInvalid for a vector that was not deleted, which is above any cutoff.
+    return VERIFY_RESULT(lookup.Find(vector_id)) <= cutoff;
+  }
+
+  HybridTime cutoff = HybridTime::kMin;
+
+  // The saved deletions of all chunks.
+  VectorLSMDeletionsLookup lookup;
+
+  // The deletions of the input chunks the output keeps, sorted by vector id.
+  VectorLSMDeletionList kept;
+
+  // The hybrid times of the output chunks.
+  VectorLSMChunkHybridTimes output_times;
+
+  // See VectorLSMOptions::compaction_frontier, null when the cutoff is kMin.
+  storage::UserFrontierPtr output_frontier;
 };
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -1542,6 +1624,10 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
 
   // A VectorLSM object is opened only once, see CreateDocVectorIndex().
   RSTATUS_DCHECK(!insert_registry_, IllegalState, "Vector LSM is already opened");
+  SCHECK(
+      (!options.normalized_vector_index_traits ||
+       std::is_same_v<typename Vector::value_type, float>),
+      InvalidArgument, "Only float vectors could be normalized");
 
   options_ = std::move(options);
   if (options_.metric_entity) {
@@ -1567,8 +1653,10 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
     VectorLSMFileMetaDataPtr file;
     VectorIndexPtr index;
     if (chunk_pb.serial_no()) {
-      index = options_.vector_index_traits->Create(
-          FactoryMode::kLoad, options_.store_vector_payload);
+      const auto& traits =
+          chunk_pb.vectors_normalized() && options_.normalized_vector_index_traits
+              ? options_.normalized_vector_index_traits : options_.vector_index_traits;
+      index = traits->Create(FactoryMode::kLoad, options_.store_vector_payload);
 
       const auto file_sizes = VERIFY_RESULT(GetChunkFileSize(chunk_pb.serial_no()));
       file = CreateVectorLSMFileMetaData(*index, chunk_pb.serial_no(), file_sizes);
@@ -1582,10 +1670,16 @@ Status VectorLSM<Vector, DistanceResult>::Open(Options options) {
       storage::UpdateFrontiers(user_frontiers, *immutable_chunks_.back()->applied_frontiers);
       immutable_chunks_.pop_back();
     }
+    auto hybrid_times = VectorLSMChunkHybridTimes::FromPB(chunk_pb);
+    // A chunk without a file holds no vectors, also when its entry has no hybrid times, e.g. one
+    // added by an older release or by VectorLSMMetadataModifyChunkFrontiers.
+    if (!file) {
+      hybrid_times.min_vector = HybridTime::kInvalid;
+    }
     immutable_chunks_.push_back(std::make_shared<ImmutableChunk>(
-        chunk_pb.order_no(), std::move(file), std::move(index),
-        std::move(user_frontiers), ImmutableChunkState::kInManifest
-    ));
+        chunk_pb.order_no(), VectorsNormalized(chunk_pb.vectors_normalized()), std::move(file),
+        std::move(index), std::move(user_frontiers), ImmutableChunkState::kInManifest,
+        hybrid_times));
 
     last_serial_no_ = std::max<uint64_t>(last_serial_no_, chunk_pb.serial_no());
   }
@@ -1699,8 +1793,21 @@ Status VectorLSM<Vector, DistanceResult>::CreateCheckpoint(const std::string& ou
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::Insert(
     std::vector<InsertEntry> entries, const VectorLSMInsertContext& context) {
+  // normalized_vector_index_traits is set only for a cosine index, and a cosine index must not get
+  // zero vectors: the cosine distance to a zero vector is not defined, and the index would rank it
+  // at distance 1, ahead of farther vectors. DocVectorIndex leaves them out before they get here,
+  // see DocVectorIndex::IsEligibleVector.
+  DCHECK(!options_.normalized_vector_index_traits ||
+         FLAGS_TEST_vector_index_insert_ineligible_vectors ||
+         std::ranges::none_of(entries, IsZeroVector<Vector>, &InsertEntry::vector));
   VLOG_WITH_PREFIX_AND_FUNC(5)
       << "entries: " << entries.size() << ", frontier: " << AsString(context.frontiers);
+
+  if (NormalizesVectors()) {
+    for (auto& entry : entries) {
+      Normalize(entry.vector);
+    }
+  }
 
   size_t num_tasks = ceil_div<size_t>(entries.size(), FLAGS_vector_index_task_size);
 
@@ -1717,6 +1824,7 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
   auto release_tasks = CancelableScopeExit([this, &tasks] {
     insert_registry_->ReleaseTasks(tasks);
   });
+  const auto min_deletion_hybrid_time = MinDeletionHybridTime(context.deletions);
 
   MutableChunkPtr chunk;
   {
@@ -1728,10 +1836,12 @@ Status VectorLSM<Vector, DistanceResult>::Insert(
     if (!mutable_chunk_) {
       RETURN_NOT_OK(CreateNewMutableChunk(entries.size(), context));
     }
-    if (!mutable_chunk_->RegisterInsert(entries, options_, num_tasks, context)) {
+    if (!mutable_chunk_->RegisterInsert(
+            entries, options_, num_tasks, context, min_deletion_hybrid_time)) {
       RETURN_NOT_OK(RollChunk(entries.size(), context));
       RSTATUS_DCHECK(
-          mutable_chunk_->RegisterInsert(entries, options_, num_tasks, context),
+          mutable_chunk_->RegisterInsert(
+              entries, options_, num_tasks, context, min_deletion_hybrid_time),
           RuntimeError, "Failed to register insert into a new mutable chunk");
     }
     chunk = mutable_chunk_;
@@ -1930,19 +2040,22 @@ auto VectorLSM<Vector, DistanceResult>::Search(
 
   SCOPED_WAIT_STATUS(VectorIndex_Search);
 
+  Vector query_vector_buffer;
+  const auto& prepared_query_vector = PreparedVector(query_vector, query_vector_buffer);
+
   auto indexes = VERIFY_RESULT(AllIndexes());
   bool dump_stats = FLAGS_vector_index_dump_stats;
 
   auto start_registry_search = MonoTime::Now();
   auto intermediate_results = VERIFY_RESULT(insert_registry_->Search(
-      query_vector, options, tenant_extractor));
+      prepared_query_vector, options, tenant_extractor));
   VLOG_WITH_PREFIX_AND_FUNC(4) << "Results from registry: " << AsString(intermediate_results);
   size_t num_results_from_insert_registry = intermediate_results.size();
 
   size_t sum_num_found_entries = 0;
   auto start_chunks_search = MonoTime::Now();
   for (const auto& index : indexes) {
-    auto chunk_results = VERIFY_RESULT(index->Search(query_vector, options));
+    auto chunk_results = VERIFY_RESULT(index->Search(prepared_query_vector, options));
     VLOG_WITH_PREFIX_AND_FUNC(4)
         << "Chunk " << index->IndexStatsStr() << " results: " << AsString(chunk_results);
     sum_num_found_entries += chunk_results.size();
@@ -2324,7 +2437,8 @@ void VectorLSM<Vector, DistanceResult>::SaveChunk(const ImmutableChunkPtr& chunk
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Status VectorLSM<Vector, DistanceResult>::DoFlush(std::promise<Status>* promise) {
   size_t order_no = immutable_chunks_.empty() ? 0 : immutable_chunks_.back()->order_no + 1;
-  immutable_chunks_.push_back(mutable_chunk_->Immutate(order_no, promise));
+  immutable_chunks_.push_back(
+      mutable_chunk_->Immutate(order_no, NormalizesVectors(), promise));
   auto chunk = immutable_chunks_.back();
   updates_queue_.emplace(chunk->order_no, chunk);
 
@@ -2407,7 +2521,7 @@ size_t VectorLSM<Vector, DistanceResult>::EstimateNumVectorsForBytes(size_t byte
   if (bytes_limit == 0) {
     return 0;
   }
-  return options_.vector_index_traits->EstimateNumVectorsForBytes(bytes_limit);
+  return NewChunkTraits()->EstimateNumVectorsForBytes(bytes_limit);
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -2426,8 +2540,7 @@ VectorLSM<Vector, DistanceResult>::CreateVectorIndex(
     size_t capacity, rocksdb::Cache::ReservationMode reservation_mode) const {
   VLOG_WITH_PREFIX_AND_FUNC(1) << "requested capacity: " << capacity;
 
-  auto index = options_.vector_index_traits->Create(
-      FactoryMode::kCreate, options_.store_vector_payload);
+  auto index = NewChunkTraits()->Create(FactoryMode::kCreate, options_.store_vector_payload);
   RETURN_NOT_OK(index->Reserve(
       capacity, options_.insert_thread_pool->options().max_workers, MaxConcurrentReads(),
       reservation_mode));
@@ -2599,8 +2712,9 @@ Result<bool> VectorLSM<Vector, DistanceResult>::AdvanceFlushedFrontier(
     }
 
     chunk = std::make_shared<ImmutableChunk>(
-        order_no, VectorIndexPtr{}, std::move(user_frontiers),
-        /* registered_frontiers= */ storage::UserFrontiersPtr{}, /* flush_promise= */ nullptr);
+        order_no, NormalizesVectors(), VectorIndexPtr{}, std::move(user_frontiers),
+        /* registered_frontiers= */ storage::UserFrontiersPtr{}, /* flush_promise= */ nullptr,
+        VectorLSMChunkHybridTimes {}, /* min_deletion_hybrid_time= */ HybridTime::kMax);
     immutable_chunks_.push_back(chunk);
     updates_queue_.emplace(order_no, chunk);
     // SaveChunk retires one counted task; this is the third producer besides DoFlush and
@@ -2788,7 +2902,47 @@ VectorLSMChunkFileSizes VectorLSM<Vector, DistanceResult>::TEST_LatestChunkFileS
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 DistanceResult VectorLSM<Vector, DistanceResult>::Distance(
     const Vector& lhs, const Vector& rhs) const {
-  return options_.vector_index_traits->Distance(lhs, rhs);
+  if (!NormalizesQueries()) {
+    return options_.vector_index_traits->Distance(lhs, rhs);
+  }
+  // The vectors are not normalized, e.g. the query and an uncommitted row. Cosine kernels would
+  // return NaN for extreme ones, so normalize them for the inner product traits.
+  auto normalized_lhs = lhs;
+  Normalize(normalized_lhs);
+  auto normalized_rhs = rhs;
+  Normalize(normalized_rhs);
+  return options_.normalized_vector_index_traits->Distance(normalized_lhs, normalized_rhs);
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+auto VectorLSM<Vector, DistanceResult>::NewChunkTraits() const -> const VectorIndexTraits& {
+  return NormalizesVectors() ? options_.normalized_vector_index_traits
+                             : options_.vector_index_traits;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+const Vector& VectorLSM<Vector, DistanceResult>::PreparedVector(
+    const Vector& vector, Vector& buffer) const {
+  if (!NormalizesQueries()) {
+    return vector;
+  }
+  buffer = vector;
+  Normalize(buffer);
+  return buffer;
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::PrepareVector(Vector& vector) const {
+  if (NormalizesVectors()) {
+    Normalize(vector);
+  }
+}
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+void VectorLSM<Vector, DistanceResult>::Normalize(Vector& vector) {
+  if constexpr (std::is_same_v<typename Vector::value_type, float>) {
+    NormalizeVector(vector);
+  }
 }
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -3096,8 +3250,11 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
   using Iterator = typename ImmutableChunkPtrs::const_iterator;
   using ValueType = typename VectorIndex::IteratorValue;
 
-  MergingIterator(const ImmutableChunkPtrs& chunks, VectorLSMMergeFilter& filter)
-      : chunks_(chunks), filter_(filter), outer_it_(chunks_.begin()) {
+  MergingIterator(
+      const LSM& lsm, const ImmutableChunkPtrs& chunks, VectorLSMMergeFilter& filter,
+      CompactionDeletions& deletions)
+      : lsm_(lsm), chunks_(chunks), filter_(filter), deletions_(deletions),
+        outer_it_(chunks_.begin()) {
     // Seed frontiers from the first chunk so the first Merger::ResetFrontiers() call
     // returns them as part of the first output chunk's frontiers.
     ResetFrontiers();
@@ -3111,6 +3268,11 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
   // Whether reading one of the input chunks failed.
   bool input_failed() const {
     return input_failed_;
+  }
+
+  // The number of vectors skipped as deleted.
+  size_t num_deleted() const {
+    return num_deleted_;
   }
 
   ValueType& operator*() {
@@ -3199,9 +3361,22 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     ValueType current_value;
     while (inner_it_->Valid()) {
       current_value = inner_it_->Entry();
+      auto deleted = deletions_.IsDeleted(current_value.vector_id);
+      if (!deleted.ok()) {
+        input_failed_ = true;
+        return deleted.status();
+      }
+      if (*deleted) {
+        ++num_deleted_;
+        inner_it_->Next();
+        continue;
+      }
       auto decision = filter_.Filter(current_value.vector_id, current_value.payload);
       if (decision == storage::FilterDecision::kKeep) {
         value_ = std::move(current_value);
+        if (!(*outer_it_)->vectors_normalized) {
+          lsm_.PrepareVector(value_->vector);
+        }
         return true;
       }
       inner_it_->Next();
@@ -3228,8 +3403,10 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
     frontiers_updated_ = true;
   }
 
+  const LSM& lsm_;
   const ImmutableChunkPtrs& chunks_;
   VectorLSMMergeFilter& filter_;
+  CompactionDeletions& deletions_;
   Iterator outer_it_;
   std::unique_ptr<InnerIterator> inner_it_;
   std::optional<ValueType> value_ { std::nullopt };
@@ -3237,6 +3414,7 @@ class VectorLSM<Vector, DistanceResult>::MergingIterator {
   bool frontiers_updated_ = false;
   mutable std::optional<size_t> cached_num_vectors_ { std::nullopt };
   bool input_failed_ = false;
+  size_t num_deleted_ = 0;
 };
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
@@ -3251,10 +3429,11 @@ class VectorLSM<Vector, DistanceResult>::Merger {
       : lsm_(lsm), merge_registry_(merge_registry), suspender_(suspender) {
   }
 
-  // deletions, sorted by vector id, go to the first output chunk.
+  // The kept deletions go to the first output chunk.
   Result<ImmutableChunkPtrs> Merge(
-      Iterator& input_it, size_t max_vectors_per_output_chunk, VectorLSMDeletionList deletions) {
+      Iterator& input_it, size_t max_vectors_per_output_chunk, CompactionDeletions& deletions) {
     ImmutableChunkPtrs merged_chunks;
+    auto kept_deletions = std::move(deletions.kept);
 
     // When the merge fails, the output chunks saved so far never reach the manifest.
     auto delete_saved_files = MarkChunkFilesObsoleteOnExit(merged_chunks);
@@ -3278,12 +3457,12 @@ class VectorLSM<Vector, DistanceResult>::Merger {
 
       // The first output chunk keeps the deletions, also when it has no vectors. Its index takes
       // them before the merge, so they are tracked meanwhile.
-      if (!deletions.empty()) {
+      if (!kept_deletions.empty()) {
         if (!merged_index) {
           merged_index = VERIFY_RESULT(lsm_.CreateVectorIndex(
               /* capacity= */ 1, rocksdb::Cache::ReservationMode::kAlways));
         }
-        RETURN_NOT_OK(merged_index->SetSortedDeletions(std::exchange(deletions, {})));
+        RETURN_NOT_OK(merged_index->SetSortedDeletions(std::exchange(kept_deletions, {})));
       }
 
       if (num_vectors_per_chunk == 0) {
@@ -3334,16 +3513,26 @@ class VectorLSM<Vector, DistanceResult>::Merger {
         // Get current merged frontiers and make sure they are not empty.
         auto merged_frontiers = input_it.ResetFrontiers();
         DCHECK_ONLY_NOTNULL(merged_frontiers.get());
+        if (deletions.output_frontier) {
+          merged_frontiers->Largest().Update(
+              *deletions.output_frontier, storage::UpdateUserValueType::kLargest);
+        }
 
+        auto output_times = deletions.output_times;
+        if (!merged_index || !merged_index->Size()) {
+          output_times.min_vector = HybridTime::kInvalid;
+        }
         // Create new immutable chunk and add it to the list of new chunks.
         merged_chunks.push_back(std::make_shared<ImmutableChunk>(
-            input_it.GetOrderNo(), std::move(merged_index_file), std::move(merged_index),
-            std::move(merged_frontiers), ImmutableChunkState::kOnDisk));
+            input_it.GetOrderNo(), lsm_.NormalizesVectors(), std::move(merged_index_file),
+            std::move(merged_index), std::move(merged_frontiers), ImmutableChunkState::kOnDisk,
+            output_times));
       }
     }
 
     RSTATUS_DCHECK(
-        deletions.empty(), IllegalState, "Merge input ended before the deletions were written");
+        kept_deletions.empty(), IllegalState,
+        "Merge input ended before the deletions were written");
 
     delete_saved_files.Cancel();
     return merged_chunks;
@@ -3479,6 +3668,131 @@ class VectorLSM<Vector, DistanceResult>::Merger {
   PriorityThreadPoolSuspender* suspender_;
 };
 
+// What a compaction needs to know about the chunks, read under VectorLSM::mutex_.
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+struct VectorLSM<Vector, DistanceResult>::CompactionChunkState {
+  // The cutoff stays at or below it, see GetCompactionChunkState.
+  HybridTime max_cutoff = HybridTime::kMax;
+
+  // The saved deletions of all chunks, and the deletions of the input chunks.
+  std::vector<VectorDeletionsReaderPtr> saved_deletions;
+  std::vector<VectorDeletionsReaderPtr> input_deletions;
+
+  // The hybrid times of the other chunks with vectors.
+  std::vector<VectorLSMChunkHybridTimes> other_chunks;
+
+  // The lowest min_vector and deletions_applied of the inputs with vectors.
+  HybridTime inputs_min_vector;
+  HybridTime inputs_deletions_applied = HybridTime::kMax;
+};
+
+template <IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+auto VectorLSM<Vector, DistanceResult>::GetCompactionChunkState(
+    const ImmutableChunkPtrs& input_chunks) const -> CompactionChunkState {
+  std::unordered_set<const ImmutableChunk*> inputs;
+  for (const auto& chunk : input_chunks) {
+    inputs.insert(chunk.get());
+  }
+  CompactionChunkState result;
+  auto keep_below = [&result](HybridTime min_deletion_hybrid_time) {
+    if (min_deletion_hybrid_time != HybridTime::kMax) {
+      result.max_cutoff.MakeAtMost(min_deletion_hybrid_time.Decremented());
+    }
+  };
+  SharedLock lock(mutex_);
+  result.saved_deletions.reserve(immutable_chunks_.size());
+  result.other_chunks.reserve(immutable_chunks_.size() + 1);
+  for (const auto& chunk : immutable_chunks_) {
+    // A chunk is saved after the WAL is durable, see DoSaveChunk. The deletions not saved yet
+    // could still be lost from it, then a chunk could keep the vector of a deletion it claims
+    // applied. So the cutoff stays below them.
+    const bool saved = chunk->state != ImmutableChunkState::kInMemory;
+    const auto& times = chunk->hybrid_times;
+    if (!saved) {
+      keep_below(chunk->min_deletion_hybrid_time);
+    } else if (chunk->index && chunk->index->NumDeletions()) {
+      result.saved_deletions.push_back(chunk->index);
+    }
+    if (!inputs.contains(chunk.get())) {
+      if (times.min_vector) {
+        result.other_chunks.push_back(times);
+      }
+      continue;
+    }
+    if (times.min_vector) {
+      result.inputs_min_vector.MakeAtMost(times.min_vector);
+      result.inputs_deletions_applied.MakeAtMost(times.deletions_applied);
+    }
+    if (chunk->index && chunk->index->NumDeletions()) {
+      result.input_deletions.push_back(chunk->index);
+    }
+  }
+  if (mutable_chunk_) {
+    keep_below(mutable_chunk_->min_deletion_hybrid_time);
+    if (mutable_chunk_->min_vector_hybrid_time) {
+      result.other_chunks.push_back({
+        .min_vector = mutable_chunk_->min_vector_hybrid_time,
+        .deletions_applied = HybridTime::kMin,
+      });
+    }
+  }
+  return result;
+}
+
+template <IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+auto VectorLSM<Vector, DistanceResult>::CollectCompactionDeletions(
+    const ImmutableChunkPtrs& input_chunks) -> Result<CompactionDeletions> {
+  CompactionDeletions result;
+  // Before reading the chunks: every deletion at or below the cutoff is registered already.
+  if (options_.deletions_cutoff) {
+    auto cutoff = options_.deletions_cutoff();
+    if (!cutoff.ok()) {
+      LOG_WITH_PREFIX(WARNING) << "Compaction keeps the deleted vectors: " << cutoff.status();
+    } else if (*cutoff >= HybridTime::kInvalid) {
+      LOG_WITH_PREFIX(DFATAL) << "Deletions cutoff is not a regular time: " << *cutoff;
+    } else {
+      result.cutoff = *cutoff;
+    }
+  }
+
+  auto chunks = GetCompactionChunkState(input_chunks);
+  result.cutoff.MakeAtMost(chunks.max_cutoff);
+  auto& output_times = result.output_times;
+  output_times.min_vector = chunks.inputs_min_vector;
+  if (result.cutoff != HybridTime::kMin) {
+    result.lookup.Reserve(chunks.saved_deletions.size());
+    for (auto& reader : chunks.saved_deletions) {
+      result.lookup.Add(std::move(reader));
+    }
+    if (options_.compaction_frontier) {
+      result.output_frontier = options_.compaction_frontier(result.cutoff);
+    }
+  }
+  // Each input removed the vectors deleted at or below its own time already.
+  output_times.deletions_applied = chunks.inputs_deletions_applied == HybridTime::kMax
+      ? result.cutoff : std::max(result.cutoff, chunks.inputs_deletions_applied);
+
+  // A deletion above the cutoff is of a vector this compaction keeps. A deletion at or below it
+  // is still needed while another chunk could hold its vector: a chunk with a vector written at or
+  // below the deletion, which no compaction removed the vectors deleted at that time from.
+  const auto& other_chunks = chunks.other_chunks;
+  for (const auto& reader : chunks.input_deletions) {
+    RETURN_NOT_OK(reader->ForEachDeletion(
+        [&result, &other_chunks](const VectorLSMDeletion& deletion) -> Status {
+      const auto hybrid_time = deletion.hybrid_time;
+      if (hybrid_time > result.cutoff ||
+          std::ranges::any_of(other_chunks, [hybrid_time](const auto& chunk) {
+            return chunk.min_vector <= hybrid_time && chunk.deletions_applied < hybrid_time;
+          })) {
+        result.kept.push_back(deletion);
+      }
+      return Status::OK();
+    }));
+  }
+  SortDeletions(result.kept);
+  return result;
+}
+
 template <IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 Result<typename VectorLSM<Vector, DistanceResult>::ImmutableChunkPtrs>
 VectorLSM<Vector, DistanceResult>::DoCompactChunks(
@@ -3508,25 +3822,28 @@ VectorLSM<Vector, DistanceResult>::DoCompactChunks(
       IllegalState, "Vector merge filter factory must be specified");
   auto merge_filter = VERIFY_RESULT(options_.vector_merge_filter_factory());
 
-  // Until compaction applies the deletions, it keeps every vector, so every deletion too.
-  auto deletions = SortedDeletions(input_chunks);
-  if (!deletions.ok()) {
-    context.damaged_input = deletions.status().IsCorruption();
-    return deletions.status();
+  auto deletions_result = CollectCompactionDeletions(input_chunks);
+  if (!deletions_result.ok()) {
+    context.damaged_input = deletions_result.status().IsCorruption();
+    return deletions_result.status();
   }
+  auto& deletions = *deletions_result;
+  const auto num_kept_deletions = deletions.kept.size();
 
-  MergingIterator merge_iterator(input_chunks, *merge_filter);
+  MergingIterator merge_iterator(*this, input_chunks, *merge_filter, deletions);
 
   Merger merger(*this, *this->merge_registry_, suspender);
-  auto merge_result = merger.Merge(
-      merge_iterator, max_vectors_per_output_chunk, std::move(*deletions));
+  auto merge_result = merger.Merge(merge_iterator, max_vectors_per_output_chunk, deletions);
   if (!merge_result.ok()) {
     context.damaged_input = merge_iterator.input_failed() && merge_result.status().IsCorruption();
     return merge_result.status();
   }
   auto merged_chunks = std::move(*merge_result);
 
-  LOG_WITH_PREFIX(INFO) << "Compacted into " << merged_chunks.size() << " chunks";
+  LOG_WITH_PREFIX(INFO)
+      << "Compacted into " << merged_chunks.size() << " chunks, removed "
+      << merge_iterator.num_deleted() << " vectors deleted at or below " << deletions.cutoff
+      << ", kept " << num_kept_deletions << " deletions";
 
   return merged_chunks;
 }

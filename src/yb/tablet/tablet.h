@@ -920,6 +920,10 @@ class Tablet : public AbstractTablet,
     return key_bounds_;
   }
 
+  const docdb::EncodedPartitionBounds& encoded_partition_bounds() const {
+    return encoded_partition_bounds_;
+  }
+
   docdb::DocDB doc_db(TabletMetrics* metrics = nullptr) const {
     return {
         .regular = regular_db_.get(),

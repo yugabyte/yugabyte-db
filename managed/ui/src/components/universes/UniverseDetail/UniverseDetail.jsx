@@ -84,6 +84,10 @@ import {
   VM_PATCHING_RUNTIME_CONFIG,
   isImgBundleSupportedByProvider
 } from '../../configRedesign/providerRedesign/components/linuxVersionCatalog/LinuxVersionUtils';
+import {
+  hasUpgradableProvider,
+  isMultiProviderUniverse
+} from '../../configRedesign/providerRedesign/components/linuxVersionCatalog/multiProviderUpgrade';
 import { DrConfigList } from '../../xcluster/disasterRecovery/DrConfigList';
 import { InstallNodeAgentModal } from '../../../redesign/features/universe/universe-actions/install-node-agent/InstallNodeAgentModal';
 import { UpdateNodeAgentModal } from '../../../redesign/features/universe/universe-actions/update-node-agent/UpdateNodeAgentModal';
@@ -103,7 +107,7 @@ import {
   isUniverseRevampExperienceEnabled
 } from '@app/redesign/features-v2/onboarding/universe-revamp/helper-methods';
 import { SettingsTabTitleWithPopover } from '@app/redesign/features-v2/onboarding/universe-revamp/popovers/DetailSettingsPopover';
-import { BeforeProceedWithNewModal } from '@app/redesign/features-v2/onboarding/universe-revamp/modals/BeforeProceedWithNewModal';
+import { SameFeaturesNewHomeModal } from '@app/redesign/features-v2/onboarding/universe-revamp/modals/SameFeaturesNewHomeModal';
 import {
   TourStep,
   dismissTourStep,
@@ -199,7 +203,7 @@ class UniverseDetail extends Component {
       showAlert: false,
       actionsDropdownOpen: false,
       refetchedUniverseDetails: false,
-      showBeforeProceedModal: true,
+      showSameFeaturesModal: true,
       isOnboardingExperienceEnabled: isOnboardingNewExperienceEnabled()
     };
   }
@@ -531,9 +535,8 @@ class UniverseDetail extends Component {
     //universe state to determine upgrade state of universe
     const upgradeState = universe?.currentUniverse?.data?.universeDetails?.softwareUpgradeState;
 
-    const primaryCluster = getPrimaryCluster(
-      universe?.currentUniverse?.data?.universeDetails?.clusters
-    );
+    const universeClusters = universe?.currentUniverse?.data?.universeDetails?.clusters;
+    const primaryCluster = getPrimaryCluster(universeClusters);
     const useSystemd = primaryCluster?.userIntent?.useSystemd;
     const isYSQLEnabledInUniverse = primaryCluster?.userIntent?.enableYSQL;
     const isYCQLEnabledInUniverse = primaryCluster?.userIntent?.enableYCQL;
@@ -550,6 +553,15 @@ class UniverseDetail extends Component {
 
     const providerUUID = primaryCluster?.userIntent?.provider;
     const provider = providers.data.find((provider) => provider.uuid === providerUUID);
+    // A multi-provider universe has no single provider: offer the action when any of its providers
+    // is one the modal can upgrade.
+    const isLinuxUpgradeSupportedByProvider = isMultiProviderUniverse(universeClusters)
+      ? hasUpgradableProvider(
+          universeClusters,
+          providers.data,
+          universe?.currentUniverse?.data?.universeDetails?.nodeDetailsSet
+        )
+      : isImgBundleSupportedByProvider(provider);
     const isProviderNodeAgentEnabled = provider?.details?.enableNodeAgent;
     // Shown even when the provider has federation off: the modal then explains that the provider
     // must be configured first, and a configured universe can still be disabled.
@@ -684,6 +696,9 @@ class UniverseDetail extends Component {
       runtimeConfigs?.data,
       currentUser?.data?.role
     );
+    // The audit-log section is for a user's first visit with the new UI on.
+    const showAuditLogSection =
+      isV2EditUniverseUIEnabled === true && !isTourStepDismissed(TourStep.BeforeProceed);
 
     if (
       getPromiseState(currentUniverse).isLoading() ||
@@ -1253,7 +1268,7 @@ class UniverseDetail extends Component {
                   )}
                   {!universePaused &&
                     isOsPatchingEnabled &&
-                    isImgBundleSupportedByProvider(provider) && (
+                    isLinuxUpgradeSupportedByProvider && (
                       <RbacValidator
                         isControl
                         accessRequiredOn={{
@@ -2443,19 +2458,27 @@ class UniverseDetail extends Component {
             {[...tabElements, <div title={actionMenuButtons} />]}
           </YBTabsWithLinksPanel>
         </Measure>
-        {isV2EditUniverseUIEnabled && (
-          <BeforeProceedWithNewModal
-            open={
-              isTourProgressReady() &&
-              this.state.showBeforeProceedModal &&
-              !isTourStepDismissed(TourStep.BeforeProceed)
-            }
-            onClose={() => {
+        <SameFeaturesNewHomeModal
+          open={
+            isTourProgressReady() &&
+            // Wait for the flag so the modal does not open as one variant and switch to the other.
+            isV2EditUniverseUIEnabled !== undefined &&
+            this.state.showSameFeaturesModal &&
+            (showAuditLogSection ||
+              ((showClassicMetrics || showQueries) &&
+                !isTourStepDismissed(TourStep.MonitoringMoved)))
+          }
+          showAuditLogSection={showAuditLogSection}
+          showMetrics={showClassicMetrics}
+          showQueries={showQueries}
+          onClose={() => {
+            if (showAuditLogSection) {
               dismissTourStep(TourStep.BeforeProceed);
-              this.setState({ showBeforeProceedModal: false });
-            }}
-          />
-        )}
+            }
+            dismissTourStep(TourStep.MonitoringMoved);
+            this.setState({ showSameFeaturesModal: false });
+          }}
+        />
       </Grid>
     );
   }

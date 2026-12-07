@@ -46,6 +46,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.Collections;
 import java.util.HashMap;
@@ -187,6 +188,56 @@ public class UniverseClustersControllerTest extends UniverseCreateControllerTest
     assertBadRequest(
         result,
         "Ysql auth setting should be the same for primary and readonly replica true vs false");
+  }
+
+  // The primary update submits the read replica it carries, so the read replica is checked too.
+  @Test
+  public void updatePrimaryRejectsReadReplicaPartitionsWithDefaultRegion() {
+    Universe universe =
+        ModelFactory.createFromConfig(
+            ModelFactory.awsProvider(customer), "rr-default-region", "r1-az1-1-1");
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              TestUtils.existingProviderInitializer(
+                      u.getUniverseDetails().getPrimaryCluster().userIntent)
+                  .setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 1));
+            });
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            ApiUtils.mockUniverseUpdaterWithReadReplica(
+                universe.getUniverseDetails().getPrimaryCluster().userIntent,
+                universe.getUniverseDetails().getPrimaryCluster().placementInfo));
+
+    UniverseDefinitionTaskParams.Cluster primaryCluster =
+        universe.getUniverseDetails().getPrimaryCluster();
+    // A primary change, so the update gets past the no-op check.
+    primaryCluster.userIntent.numNodes++;
+    UniverseDefinitionTaskParams.Cluster readReplica =
+        universe.getUniverseDetails().getReadOnlyClusters().get(0);
+    PlacementInfo partitionPlacement =
+        Json.fromJson(Json.toJson(readReplica.placementInfo), PlacementInfo.class);
+    partitionPlacement.cloudList.get(0).defaultRegion =
+        partitionPlacement.cloudList.get(0).regionList.get(0).uuid;
+    UniverseDefinitionTaskParams.PartitionInfo partition =
+        new UniverseDefinitionTaskParams.PartitionInfo();
+    partition.setName("Default");
+    partition.setDefaultPartition(true);
+    partition.setReplicationFactor(readReplica.userIntent.replicationFactor);
+    partition.setPlacement(partitionPlacement);
+    readReplica.setPartitions(Collections.singletonList(partition));
+
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.set(
+        "clusters", Json.newArray().add(Json.toJson(primaryCluster)).add(Json.toJson(readReplica)));
+    bodyJson.put("universeUUID", universe.getUniverseUUID().toString());
+    bodyJson.set("nodeDetailsSet", Json.toJson(universe.getUniverseDetails().nodeDetailsSet));
+    Result result = assertPlatformException(() -> sendPrimaryEditConfigureRequest(bodyJson));
+    assertBadRequest(
+        result, "Default region cannot be set for a read replica cluster with partitions");
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
   }
 
   @Test
