@@ -106,6 +106,7 @@ DECLARE_bool(TEST_enable_pg_client_mock);
 DECLARE_bool(TEST_fail_batcher_rpc);
 DECLARE_bool(TEST_force_master_leader_resolution);
 DECLARE_bool(TEST_no_schedule_remove_intents);
+DECLARE_bool(TEST_pause_before_removing_deleted_tables_from_map);
 DECLARE_bool(TEST_pause_catalog_manager_bg_loop_end);
 DECLARE_bool(TEST_request_unknown_tables_during_perform);
 DECLARE_bool(TEST_skip_process_apply);
@@ -5232,6 +5233,63 @@ TEST_F(PgMiniTest, TabletMetadataStateColumn) {
   ASSERT_OK(cluster_->mini_tablet_server(1)->RestartStoppedServer());
   ASSERT_OK(cluster_->mini_tablet_server(2)->RestartStoppedServer());
   cluster_->Shutdown();
+}
+
+// CleanUpDeletedTables must keep a table that took over the id of a DELETED table it is about to
+// remove from the table map. pg_upgrade does this when it drops and recreates template1 (#32021).
+TEST_F(PgMiniTest, CleanUpDeletedTablesKeepsRecreatedTable) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT)"));
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+  const auto [rel_oid, relfilenode, type_oid, array_type_oid] =
+      ASSERT_RESULT((conn.FetchRow<PGOid, PGOid, PGOid, PGOid>(
+          "SELECT c.oid, c.relfilenode, c.reltype, ty.typarray "
+          "FROM pg_class c JOIN pg_type ty ON ty.oid = c.reltype WHERE c.relname = 't'")));
+  auto* catalog_manager = ASSERT_RESULT(catalog_manager_impl());
+
+  TestThreadHolder thread_holder;
+  StringWaiterLogSink cleanup_paused(
+      "Pausing due to flag TEST_pause_before_removing_deleted_tables_from_map");
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_removing_deleted_tables_from_map) = true;
+  // Unpause on any exit, as a paused bg loop would hang master shutdown.
+  auto unpause_cleanup = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_removing_deleted_tables_from_map) = false;
+  });
+
+  // The dropped table is the only DELETED table, so cleanup pauses with it in its batch.
+  ASSERT_OK(conn.Execute("DROP TABLE t"));
+  ASSERT_OK(cleanup_paused.WaitFor(30s * kTimeMultiplier));
+  const auto deleted_table = catalog_manager->GetTableInfo(table_id);
+  ASSERT_TRUE(deleted_table && deleted_table->is_deleted());
+
+  // Recreate the table with the same OIDs, so it gets the same table id. CREATE TABLE waits for
+  // tablets, which the paused bg loop assigns, so run it in a thread.
+  thread_holder.AddThreadFunctor([this, rel_oid, relfilenode, type_oid, array_type_oid] {
+    auto create_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(create_conn.Execute("SET yb_binary_restore = true"));
+    ASSERT_OK(create_conn.Execute("SET yb_ignore_pg_class_oids = false"));
+    ASSERT_OK(create_conn.Execute("SET yb_ignore_relfilenode_ids = false"));
+    ASSERT_OK(create_conn.FetchFormat(
+        "SELECT binary_upgrade_set_next_heap_pg_class_oid($0), "
+        "binary_upgrade_set_next_heap_relfilenode($1), "
+        "binary_upgrade_set_next_pg_type_oid($2), "
+        "binary_upgrade_set_next_array_pg_type_oid($3)",
+        rel_oid, relfilenode, type_oid, array_type_oid));
+    ASSERT_OK(create_conn.Execute("CREATE TABLE t (k INT)"));
+  });
+  ASSERT_OK(WaitFor(
+      [catalog_manager, &table_id, &deleted_table] {
+        auto table = catalog_manager->GetTableInfo(table_id);
+        return table && table != deleted_table;
+      },
+      30s * kTimeMultiplier, "Wait for the new table to replace the DELETED one"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_removing_deleted_tables_from_map) = false;
+  thread_holder.JoinAll();
+
+  ASSERT_EQ(ASSERT_RESULT(GetTableIDFromTableName("t")), table_id);
+  ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1)"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT k FROM t")), 1);
 }
 
 TEST_F(PgMiniTest, TestYbGetLocalTserverUuid) {
