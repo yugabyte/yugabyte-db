@@ -540,10 +540,14 @@ public class TabletClient extends ReplayingDecoder<Void> {
                                                      CdcService.CDCErrorPB error) {
     WireProtocol.AppStatusPB.ErrorCode code = error.getStatus().getCode();
     CDCErrorException ex = new CDCErrorException(uuid, error);
-    // The tserver sends CHECKPOINT_TOO_OLD with AppStatus NOT_FOUND when the WAL at the requested
-    // index has been GC'd. That is permanent, so return it before the NOT_FOUND branch below
-    // treats it as a moved tablet and retries until the RPC deadline.
+    // The WAL at the requested index was GC'd, so fail now instead of the NOT_FOUND retry below.
+    // GetChangesRequest.takeCheckpointTooOldRetry allows one retry for a request from 0.0.
     if (error.getCode() == CdcService.CDCErrorPB.Code.CHECKPOINT_TOO_OLD) {
+      if (rpc instanceof GetChangesRequest
+          && ((GetChangesRequest) rpc).takeCheckpointTooOldRetry()) {
+        ybClient.handleRetryableError(rpc, ex, this);
+        return null;
+      }
       return ex;
     }
     if (error.getCode() == CdcService.CDCErrorPB.Code.TABLET_NOT_RUNNING ||

@@ -100,5 +100,21 @@ public class TestGetChangesCheckpointTooOld extends CDCBaseClass {
         return true;
       }
     }, 120000);
+
+    // Without a from-checkpoint the stored checkpoint (0.0) applies, so the tserver starts at its
+    // oldest remaining WAL op and the read still works after GC.
+    GetChangesResponse fromOldest =
+        client.getChangesCDCSDK(table, streamId, tabletId, 0, 0, new byte[]{}, 0, 0L, false);
+    assertGreaterThan(fromOldest.getIndex(), index);
+
+    // With the GC'd checkpoint stored, the same request must fail after its one retry instead of
+    // retrying until the operation timeout.
+    client.commitCheckpoint(table, streamId, tabletId, term, index, false);
+    try {
+      client.getChangesCDCSDK(table, streamId, tabletId, 0, 0, new byte[]{}, 0, 0L, false);
+      fail("GetChanges from a GC'd stored checkpoint should fail");
+    } catch (CDCErrorException e) {
+      assertEquals(CdcService.CDCErrorPB.Code.CHECKPOINT_TOO_OLD, e.getCDCError().getCode());
+    }
   }
 }
