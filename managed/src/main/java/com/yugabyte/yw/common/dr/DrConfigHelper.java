@@ -305,6 +305,10 @@ public class DrConfigHelper {
     // Parse and validate request.
     Customer customer = Customer.getOrBadRequest(customerUUID);
     DrConfig drConfig = DrConfig.getValidConfigOrBadRequest(customer, drConfigUuid);
+    // The edit task ends by marking the DR config as replicating and takes over the universe
+    // locks, so on a DR config whose setup, switchover or failover is not complete it would hide
+    // that and make the incomplete task impossible to retry.
+    verifyTaskAllowed(drConfig, TaskType.EditDrConfigParams);
 
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
     Universe sourceUniverse =
@@ -1221,6 +1225,9 @@ public class DrConfigHelper {
     }
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
     if (xClusterConfig.getStatus() == XClusterConfigStatusType.Failed) {
+      // A failed create, replace replica or restart also leaves this status, but with a DR config
+      // state in which the edit is not allowed. So this is expected to be a failed parameters
+      // edit, and running it again also brings the xCluster config back to running.
       return false;
     }
     if (xClusterConfig.isSkipSnapshotSchedules()) {

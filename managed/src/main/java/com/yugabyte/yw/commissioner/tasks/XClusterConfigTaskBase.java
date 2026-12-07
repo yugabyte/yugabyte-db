@@ -231,10 +231,15 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Initializing, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
+    // The DR config is in this state while its create task runs, and stays in it when that task
+    // dies without running its failure handler.
+    DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
+        State.Updating, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Replicating,
         ImmutableList.of(
             TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams,
             TaskType.SwitchoverDrConfig,
             TaskType.FailoverDrConfig,
             TaskType.EditXClusterConfig,
@@ -251,7 +256,11 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Halted,
-        ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig, TaskType.EditDrConfig));
+        ImmutableList.of(
+            TaskType.RestartDrConfig,
+            TaskType.DeleteDrConfig,
+            TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Failed, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
@@ -260,6 +269,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             TaskType.RestartDrConfig,
             TaskType.DeleteDrConfig,
             TaskType.EditDrConfig,
+            TaskType.EditDrConfigParams,
             TaskType.FailoverDrConfig,
             TaskType.EditXClusterConfig));
   }

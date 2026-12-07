@@ -1756,4 +1756,89 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
 
     assertUnchangedPitrParamsEditIsSubmitted(drConfig);
   }
+
+  @Test
+  // A failed parameters edit leaves the xCluster config failed and the DR config state as it was;
+  // the same edit can be requested again even when the PITR configs already have the parameters.
+  public void testEditUnchangedPitrParamsAfterFailedEdit() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+    attachPitrConfig(drConfig, targetUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Failed);
+
+    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
+  }
+
+  @Test
+  // A failed create leaves both the xCluster config and the DR config failed. The edit would mark
+  // the DR config as replicating although replication was never set up.
+  public void testEditUnchangedPitrParamsAfterFailedCreate() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    drConfig.getActiveXClusterConfig().updateStatus(XClusterConfigStatusType.Failed);
+    drConfig.setState(State.Failed);
+    drConfig.update();
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "EditDrConfigParams task is not allowed; with state `Failed`");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  public void testEditIsRejectedWhenDrConfigStateDoesNotAllowIt() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    DrConfigEditForm form = new DrConfigEditForm();
+    form.webhookUrls = List.of("https://example.com/hook");
+
+    for (State state :
+        List.of(
+            State.Initializing,
+            State.Updating,
+            State.SwitchoverInProgress,
+            State.FailoverInProgress,
+            State.Failed)) {
+      drConfig.setState(state);
+      drConfig.update();
+
+      Result result =
+          assertPlatformException(
+              () ->
+                  doRequestWithAuthTokenAndBody(
+                      "POST",
+                      String.format(
+                          "/api/customers/%s/dr_configs/%s/edit",
+                          defaultCustomer.getUuid(), drConfig.getUuid()),
+                      authToken,
+                      Json.toJson(form)));
+
+      assertBadRequest(
+          result, String.format("EditDrConfigParams task is not allowed; with state `%s`", state));
+    }
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  public void testEditIsSubmittedWhenDrConfigStateAllowsIt() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    DrConfigEditForm form = new DrConfigEditForm();
+    form.webhookUrls = List.of("https://example.com/hook");
+    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfigParams);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+
+    List<State> states = List.of(State.Replicating, State.Paused, State.Halted);
+    for (State state : states) {
+      drConfig.setState(state);
+      drConfig.update();
+
+      assertOk(
+          doRequestWithAuthTokenAndBody(
+              "POST",
+              String.format(
+                  "/api/customers/%s/dr_configs/%s/edit",
+                  defaultCustomer.getUuid(), drConfig.getUuid()),
+              authToken,
+              Json.toJson(form)));
+    }
+    verify(mockCommissioner, times(states.size())).submit(eq(TaskType.EditDrConfigParams), any());
+  }
 }
