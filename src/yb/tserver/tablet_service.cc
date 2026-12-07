@@ -3060,6 +3060,7 @@ void TabletServiceImpl::Read(const ReadRequestMsg* req,
   }
 
   VLOG(5) << "Read req: " << req->ShortDebugString();
+  TEST_SYNC_POINT_CALLBACK("TabletServiceImpl::Read", const_cast<ReadRequestMsg*>(req));
   PerformRead(server_, this, req, resp, std::move(context));
 }
 
