@@ -1868,10 +1868,9 @@ TEST_P(PgWaitQueueRF1Test, YB_DISABLE_TEST_IN_TSAN(TestDetectorPreservesBlockerS
                conn2.CommitTransaction().ok());
 }
 
-// When a blocker transaction is aborted by a conflicting DDL or a high pri DML with NOWAIT set,
-// the waiters blocked on this now aborted blocker can be resumed once the participant realizes
-// the abort and signals the wait-queue. The below test asserts that the participant signals the
-// wait-queue once it realizes the abort of a transaction.
+// When a blocker transaction is aborted, the waiters blocked on it can be resumed once the
+// participant realizes the abort and signals the wait-queue. The below test asserts that the
+// participant signals the wait-queue once it realizes the abort of a transaction.
 TEST_P(PgWaitQueueRF1Test, TestAbortSignalDeliveredOnTxnAbort) {
   // Tune the flags so as to prevent other ways of the waiter being resumed from the wait-queue.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_refresh_waiter_timeout_ms) = 600000;
@@ -1881,10 +1880,9 @@ TEST_P(PgWaitQueueRF1Test, TestAbortSignalDeliveredOnTxnAbort) {
   ASSERT_OK(setup_conn.Execute("CREATE TABLE foo (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(setup_conn.Execute("INSERT INTO foo SELECT generate_series(0, 10), 0"));
 
-  auto low_pri_blocker_conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(low_pri_blocker_conn.Execute("SET yb_transaction_priority_upper_bound=0.5"));
-  ASSERT_OK(low_pri_blocker_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-  ASSERT_OK(low_pri_blocker_conn.Execute("UPDATE foo SET v=v+1 WHERE k=1"));
+  auto blocker_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(blocker_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(blocker_conn.Execute("UPDATE foo SET v=v+1 WHERE k=1"));
 
   yb::SyncPoint::GetInstance()->LoadDependency({
     {"WaitQueue::Impl::SetupWaiterUnlocked:1", "TestAbortSignalDeliveredOnTxnAbort"}});
@@ -1900,25 +1898,18 @@ TEST_P(PgWaitQueueRF1Test, TestAbortSignalDeliveredOnTxnAbort) {
   });
   // Wait for the blocked request to enter the wait-queue.
   TEST_SYNC_POINT("TestAbortSignalDeliveredOnTxnAbort");
-  auto high_pri_conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(high_pri_conn.Execute("SET yb_transaction_priority_lower_bound=0.6"));
-  ASSERT_OK(high_pri_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
-  // This would abort the low_pri_blocker. If NOWAIT is ever re-worked to error out instead of
-  // aborting conflciting low priority txns, the below assert would fail. Re-work the test then.
-  ASSERT_OK(high_pri_conn.Fetch("SELECT * FROM foo WHERE k=1 FOR UPDATE NOWAIT"));
-  ASSERT_OK(high_pri_conn.CommitTransaction());
+  ASSERT_OK(blocker_conn.RollbackTransaction());
+  // With the flags above, the participant doesn't learn of the abort on its own. It does when the
+  // conflict resolution of the NOWAIT statement looks up the status of the blocker. Whether the
+  // statement itself gets the lock doesn't matter.
+  auto probe_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(probe_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  WARN_NOT_OK(
+      probe_conn.Fetch("SELECT * FROM foo WHERE k=1 FOR UPDATE NOWAIT"), "NOWAIT probe failed");
+  ASSERT_OK(probe_conn.RollbackTransaction());
 
   ASSERT_EQ(status_future.wait_for(5s * kTimeMultiplier), std::future_status::ready)
       << "Expected waiter to have been resolved by now.";
-  // Note: The waiter would always go through because of the explicit synchronization in the test
-  // - low pri update goes through
-  // - another update enters the wait-queue blocked on the prior
-  // - a high pri NOWAIT comes in aborts the first update (note that at this point, the high pri
-  //   txn holds the shared in-memory locks. So even if the waiter above is in the process of being
-  //   resumed, it will block re-acquiring the shared in-memory locks).
-  // - high pri txn replicates its op, releases the shared in-memory locks.
-  // - the waiter now re-does conflict resolution, re-enters the wait-queue, and is resumed only
-  //   after the high pri txn commits.
   ASSERT_OK(status_future.get());
 }
 

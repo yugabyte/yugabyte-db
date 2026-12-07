@@ -569,15 +569,15 @@ SELECT atttypmod FROM pg_attribute
        104
 (1 row)
 
--- #28502: After a DDL in a SERIALIZABLE transaction, DML with NO WAIT / SKIP
--- LOCKED must still warn that those clauses are unsupported.
+-- #28502: After a DDL in a SERIALIZABLE transaction, DML with SKIP LOCKED must
+-- still warn that the clause is unsupported. NO WAIT is supported and must not
+-- warn.
 CREATE TABLE test_nowait (id int PRIMARY KEY);
 CREATE INDEX NONCONCURRENTLY test_nowait_id_idx ON test_nowait (id);
 INSERT INTO test_nowait VALUES (1);
 BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 CREATE TABLE dummy_nowait (id int);
 SELECT * FROM test_nowait FOR UPDATE NOWAIT;
-WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
  id 
 ----
   1
@@ -603,8 +603,6 @@ EXPLAIN (COSTS OFF) SELECT * FROM test_nowait WHERE id = 1 FOR UPDATE NOWAIT;
 (3 rows)
 
 SELECT * FROM test_nowait WHERE id = 1 FOR UPDATE NOWAIT;
-WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
-WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
  id 
 ----
   1
@@ -635,8 +633,6 @@ EXPLAIN (COSTS OFF) /*+ IndexOnlyScan(test_nowait test_nowait_id_idx) */ SELECT 
 (3 rows)
 
 /*+ IndexOnlyScan(test_nowait test_nowait_id_idx) */ SELECT id FROM test_nowait WHERE id = 1 FOR UPDATE NOWAIT;
-WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
-WARNING:  NO WAIT clause is not supported yet for SERIALIZABLE isolation (GH issue #11761)
  id 
 ----
   1

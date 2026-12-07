@@ -466,7 +466,16 @@ ybcFetchNextHeapTuple(YbOpaque ybScan, ScanDirection dir)
 										   &syscols,
 										   &has_data);
 
-		if (status && !IsolationIsSerializable())
+		/*
+		 * In serializable isolation, the scan itself takes the locks, so any
+		 * scan can hit a conflict. Only a NOWAIT conflict needs translating
+		 * here.
+		 */
+		if (status &&
+			(!IsolationIsSerializable() ||
+			 (ybScan->exec_params != NULL &&
+			  ybScan->exec_params->rowmark != YBC_NO_ROW_MARK &&
+			  ybScan->exec_params->pg_wait_policy == LockWaitError)))
 		{
 			const uint32_t err_code = YBCStatusPgsqlError(status);
 

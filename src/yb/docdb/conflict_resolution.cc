@@ -1124,11 +1124,12 @@ class ConflictResolverContextBase : public ConflictResolverContext {
     for (const auto& transaction : transactions) {
       auto their_priority = transaction.priority;
 
-      // READ COMMITTED txns require a guarantee that no txn abort it. They can handle facing a
-      // kConflict due to another txn's conflicting intent, but can't handle aborts. To ensure
-      // these guarantees -
-      //   1. all READ COMMITTED txns are given kHighestPriority and
-      //   2. a kConflict is raised even if their_priority equals our_priority.
+      // A kConflict is raised even if their_priority equals our_priority. YSQL relies on this:
+      // all its transactions have the same priority (see
+      // PgTxnManager::GetTxnPriorityRequirement), so that
+      //   1. a NOWAIT statement fails instead of aborting the transactions holding the lock, and
+      //   2. READ COMMITTED txns, which can handle a kConflict but not an abort, are never aborted
+      //      by another txn.
       if (our_priority <= their_priority) {
         return MakeConflictStatus(
             our_transaction_id, transaction.id,

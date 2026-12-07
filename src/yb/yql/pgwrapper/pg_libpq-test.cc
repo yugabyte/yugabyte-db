@@ -651,25 +651,15 @@ void PgLibPqTest::TestMultiBankAccount(IsolationLevel isolation, const bool colo
     });
   }
 
-  thread_holder.AddThreadFunctor([this, &counter, &reads, &writes, isolation,
+  thread_holder.AddThreadFunctor([this, &counter, &reads, isolation,
                                   &stop_flag = thread_holder.stop_flag(), &db_name]() {
     SetFlagOnExit set_flag_on_exit(&stop_flag);
     auto connection = ASSERT_RESULT(ConnectToDB(db_name));
-    auto failures_in_row = 0;
     while (!stop_flag.load(std::memory_order_acquire)) {
-      if (isolation == IsolationLevel::SERIALIZABLE_ISOLATION) {
-        auto lower_bound = reads.load() * kRequiredWrites < writes.load() * kRequiredReads
-            ? 1.0 - 1.0 / (1ULL << failures_in_row) : 0.0;
-        ASSERT_OK(connection.ExecuteFormat(
-            "SET yb_transaction_priority_lower_bound = $0", lower_bound));
-      }
       auto sum = ReadSumBalance(&connection, kAccounts, isolation, &counter);
       if (!sum.ok()) {
-        // Do not overflow long when doing bitshift above.
-        failures_in_row = std::min(failures_in_row + 1, 63);
         ASSERT_TRUE(TransactionalFailure(sum.status())) << sum.status();
       } else {
-        failures_in_row = 0;
         ASSERT_EQ(*sum, kAccounts * kInitialBalance);
         ++reads;
       }
@@ -1664,8 +1654,8 @@ TEST_F_EX(
 void PgLibPqTest::PerformSimultaneousTxnsAndVerifyConflicts(
     const string database_name, bool colocated, const string tablegroup_name,
     const string query_statement) {
-  auto conn1 = ASSERT_RESULT(SetHighPriTxn(ConnectToDB(database_name)));
-  auto conn2 = ASSERT_RESULT(SetLowPriTxn(ConnectToDB(database_name)));
+  auto conn1 = ASSERT_RESULT(ConnectToDB(database_name));
+  auto conn2 = ASSERT_RESULT(ConnectToDB(database_name));
 
   if (colocated) {
     ASSERT_OK(conn1.ExecuteFormat("CREATE TABLE t (a INT, PRIMARY KEY (a ASC))"));
@@ -1685,7 +1675,7 @@ void PgLibPqTest::PerformSimultaneousTxnsAndVerifyConflicts(
   ASSERT_OK(conn2.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   auto status = conn2.Execute("DELETE FROM t WHERE a = 1");
   ASSERT_TRUE(IsSerializeAccessError(status)) <<  status;
-  ASSERT_STR_CONTAINS(status.ToString(), "conflicts with higher priority transaction");
+  ASSERT_STR_CONTAINS(status.ToString(), "conflicts with same priority transaction");
 
   ASSERT_OK(conn1.CommitTransaction());
   ASSERT_OK(conn2.CommitTransaction());

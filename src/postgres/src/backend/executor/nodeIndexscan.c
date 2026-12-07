@@ -166,6 +166,7 @@ IndexNext(IndexScanState *node)
 	if (IsYugaByteEnabled())
 	{
 		IndexScan  *plan;
+		LockWaitPolicy wait_policy = LockWaitBlock;
 
 		scandesc->yb_exec_params = &estate->yb_exec_params;
 		scandesc->yb_exec_params->rowmark = YBC_NO_ROW_MARK;
@@ -201,10 +202,23 @@ IndexNext(IndexScanState *node)
 				if (erm->markType != ROW_MARK_REFERENCE && erm->markType != ROW_MARK_COPY)
 				{
 					scandesc->yb_exec_params->rowmark = erm->markType;
-					scandesc->yb_exec_params->pg_wait_policy = erm->waitPolicy;
-					scandesc->yb_exec_params->docdb_wait_policy =
-						YBGetDocDBWaitPolicy(erm->waitPolicy);
+
+					/*
+					 * In SERIALIZABLE the row mark goes on the scans of all
+					 * relations in the statement (#20704), but NOWAIT must not
+					 * make the scan of a relation it wasn't asked for fail
+					 * instead of wait.
+					 */
+					if (!IsolationIsSerializable() ||
+						erm->rti == plan->scan.scanrelid)
+						wait_policy = erm->waitPolicy;
 				}
+			}
+			if (scandesc->yb_exec_params->rowmark != YBC_NO_ROW_MARK)
+			{
+				scandesc->yb_exec_params->pg_wait_policy = wait_policy;
+				scandesc->yb_exec_params->docdb_wait_policy =
+					YBGetDocDBWaitPolicy(wait_policy);
 			}
 		}
 

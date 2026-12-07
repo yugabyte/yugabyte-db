@@ -1,45 +1,8 @@
--- Check transaction priority bounds.
 set log_error_verbosity = default;
--- Values should be in interval [0,1] (inclusive).
--- Invalid values.
-set yb_transaction_priority_upper_bound = 2;
-ERROR:  2 is outside the valid range for parameter "yb_transaction_priority_upper_bound" (0 .. 1)
-set yb_transaction_priority_lower_bound = -1;
-ERROR:  -1 is outside the valid range for parameter "yb_transaction_priority_lower_bound" (0 .. 1)
--- Valid values.
-set yb_transaction_priority_upper_bound = 1;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_lower_bound = 0;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
+-- The transaction priority bounds are deprecated.
 set yb_transaction_priority_lower_bound = 0.3;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_upper_bound = 0.7;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
--- Lower bound should be less or equal to upper bound.
--- Invalid values.
-set yb_transaction_priority_upper_bound = 0.2;
-ERROR:  invalid value for parameter "yb_transaction_priority_upper_bound": 0.2
-DETAIL:  must be greater than or equal to yb_transaction_priority_lower_bound (0.300000).
-set yb_transaction_priority_lower_bound = 0.8;
-ERROR:  invalid value for parameter "yb_transaction_priority_lower_bound": 0.8
-DETAIL:  must be less than or equal to yb_transaction_priority_upper_bound (0.700000).
--- Valid values.
-set yb_transaction_priority_upper_bound = 0.3;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_upper_bound = 0.6;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_lower_bound = 0.4;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_lower_bound = 0.6;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
+WARNING:  the parameters "yb_transaction_priority_lower_bound" and "yb_transaction_priority_upper_bound" are deprecated and have no effect
+reset yb_transaction_priority_lower_bound;
 -- Test yb_fetch_row_limit
 set yb_fetch_row_limit = 100;
 show yb_fetch_row_limit;
@@ -290,63 +253,9 @@ reset enable_memoize;
 reset yb_enable_batchednl;
 reset yb_prefer_bnl;
 DROP FUNCTION get_plan_details;
--- Show transaction priority. As it is not possible to have a deterministic
--- yb_transaction_priority, we set yb_transaction_priority_lower_bound and
--- yb_transaction_priority_upper_bound to be the same, which forces
--- yb_transaction_priority to be equal to those two.
-set yb_transaction_priority_lower_bound = 0.4;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_upper_bound = 0.4;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
+-- Show transaction priority.
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 INSERT INTO test_scan (i, j) values (1, 1), (2, 2), (3, 3);
-show yb_transaction_priority;
-          yb_transaction_priority          
--------------------------------------------
- 0.400000000 (Normal priority transaction)
-(1 row)
-
-COMMIT;
--- Trying to set yb_transaction_priority will be an error
-set yb_transaction_priority = 0.3; -- ERROR
-ERROR:  parameter "yb_transaction_priority" cannot be changed
--- High priority transaction
-set yb_transaction_priority_lower_bound = 0.4;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_upper_bound = 0.4;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
-SELECT i, j FROM test_scan WHERE i = 1 FOR UPDATE;
- i | j 
----+---
- 1 | 1
-(1 row)
-
-show yb_transaction_priority;
-         yb_transaction_priority         
------------------------------------------
- 0.400000000 (High priority transaction)
-(1 row)
-
-COMMIT;
--- Highest priority transaction
-set yb_transaction_priority_upper_bound = 1;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-set yb_transaction_priority_lower_bound = 1;
-NOTICE:  priorities don't exist for read committed isolation transations, the transaction will wait for conflicting transactions to commit before proceeding
-DETAIL:  This also applies to other isolation levels if using Wait-on-Conflict concurrency control.
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
-SELECT i, j FROM test_scan WHERE i = 1 FOR UPDATE;
- i | j 
----+---
- 1 | 1
-(1 row)
-
 show yb_transaction_priority;
    yb_transaction_priority    
 ------------------------------
@@ -354,6 +263,9 @@ show yb_transaction_priority;
 (1 row)
 
 COMMIT;
+-- Trying to set yb_transaction_priority will be an error
+set yb_transaction_priority = 0.3; -- ERROR
+ERROR:  parameter "yb_transaction_priority" cannot be changed
 -- Showing yb_transaction_priority outside a transaction block
 show yb_transaction_priority;
           yb_transaction_priority          

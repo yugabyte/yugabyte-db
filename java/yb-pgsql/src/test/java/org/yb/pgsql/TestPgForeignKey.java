@@ -263,8 +263,6 @@ public class TestPgForeignKey extends BasePgSQLTest {
          Statement extraStmt = extraConnection.createStatement()) {
       connection.setTransactionIsolation(pgIsolationLevel);
       extraConnection.setTransactionIsolation(pgIsolationLevel);
-      stmt.execute("SET yb_transaction_priority_upper_bound = 0.4");
-      extraStmt.execute("SET yb_transaction_priority_lower_bound = 0.5");
       stmt.execute("CREATE TABLE parent(k INT PRIMARY KEY)");
       stmt.execute(
         "CREATE TABLE child(k INT PRIMARY KEY, v INT REFERENCES parent(k) ON DELETE SET NULL)");
@@ -280,11 +278,10 @@ public class TestPgForeignKey extends BasePgSQLTest {
 
       stmt.execute("BEGIN");
       stmt.execute("INSERT INTO child VALUES(1, 1)");
-      extraStmt.execute("DELETE FROM parent WHERE k = 1");
-      runInvalidQuery(stmt,
-        "COMMIT",
-        "expired or aborted by a conflict");
-      assertNoRows(stmt, "SELECT * FROM child");
+      runInvalidQuery(extraStmt, "DELETE FROM parent WHERE k = 1", false,
+        "could not serialize access due to concurrent update");
+      stmt.execute("COMMIT");
+      assertOneRow(stmt, "SELECT * FROM child", 1, 1);
     }
   }
 
@@ -306,8 +303,6 @@ public class TestPgForeignKey extends BasePgSQLTest {
     try (Statement stmt = connection.createStatement();
          Connection extraConnection = getConnectionBuilder().connect();
          Statement extraStmt = extraConnection.createStatement()) {
-      stmt.execute("SET yb_transaction_priority_lower_bound = 0.5");
-      extraStmt.execute("SET yb_transaction_priority_upper_bound = 0.4");
 
       stmt.execute("CREATE TABLE parent(k int PRIMARY KEY) SPLIT INTO 1 TABLETS");
       stmt.execute("CREATE TABLE child(pk int PRIMARY KEY," +

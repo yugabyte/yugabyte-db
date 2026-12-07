@@ -386,8 +386,9 @@ ROLLBACK;
 SELECT atttypmod FROM pg_attribute
     WHERE attrelid = 'idx_rollback'::regclass AND attnum = 1;
 
--- #28502: After a DDL in a SERIALIZABLE transaction, DML with NO WAIT / SKIP
--- LOCKED must still warn that those clauses are unsupported.
+-- #28502: After a DDL in a SERIALIZABLE transaction, DML with SKIP LOCKED must
+-- still warn that the clause is unsupported. NO WAIT is supported and must not
+-- warn.
 CREATE TABLE test_nowait (id int PRIMARY KEY);
 CREATE INDEX NONCONCURRENTLY test_nowait_id_idx ON test_nowait (id);
 INSERT INTO test_nowait VALUES (1);

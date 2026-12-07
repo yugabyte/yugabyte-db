@@ -17,14 +17,10 @@ teardown
 }
 
 session s1
-# The sys catalog tablet resolves these conflicts by priority. The NOTICE that priorities don't
-# apply with wait queues is about user tables, so it is silenced.
+# The sys catalog tablet has no wait queues: of two conflicting writers, the first one wins.
 setup
 {
   SET yb_non_ddl_txn_for_sys_tables_allowed = on;
-  SET client_min_messages = warning;
-  SET yb_transaction_priority_lower_bound = 0.9;
-  RESET client_min_messages;
 }
 step s1_begin_rr { BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step s1_begin_sr { BEGIN ISOLATION LEVEL SERIALIZABLE; }
@@ -42,9 +38,6 @@ session s2
 setup
 {
   SET yb_non_ddl_txn_for_sys_tables_allowed = on;
-  SET client_min_messages = warning;
-  SET yb_transaction_priority_upper_bound = 0.1;
-  RESET client_min_messages;
   -- Fail the conflicting first statement at once instead of retrying it.
   SET yb_max_query_layer_retries = 0;
 }
@@ -61,7 +54,7 @@ step s2_set_b_if_sum_zero
 step s2_commit { COMMIT; }
 step s2_select_relpages { SELECT relname, relpages FROM pg_class WHERE relname IN ('a', 'b') ORDER BY relname; }
 
-# Write-write conflict: the lower priority writer fails at once with "could not serialize access".
+# Write-write conflict: the second writer fails at once with "could not serialize access".
 # PG blocks the second writer until the first commits, then fails it the same way.
 permutation s1_begin_rr s2_begin_rr s1_increment_a s2_increment_a s1_commit s2_commit s2_select_relpages
 permutation s1_begin_sr s2_begin_sr s1_increment_a s2_increment_a s1_commit s2_commit s2_select_relpages

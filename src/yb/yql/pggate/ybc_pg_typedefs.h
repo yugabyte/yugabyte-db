@@ -211,10 +211,8 @@ typedef enum {
 } YbcPgDatumKind;
 
 typedef enum {
-  kLowerPriorityRange,
-  kHigherPriorityRange,
   kHighestPriority,
-  // Pre-empted by any conflicting transaction, whichever priority range it belongs to.
+  // Pre-empted by any conflicting transaction.
   kLowestPriority
 } YbcTxnPriorityRequirement;
 

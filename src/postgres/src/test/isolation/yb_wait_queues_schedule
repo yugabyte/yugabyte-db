@@ -12,6 +12,7 @@ test: yb.orig.unblock-waiter-after-subtxn-rollsback
 test: yb.orig.user-managed-constraint
 test: yb.orig.fk-relationship
 test: yb.orig.check-constraint-locking
+test: yb.orig.nowait-across-isolation-levels
 test: yb.port.insert-conflict-do-nothing-2
 test: yb.orig.deadlock
 test: yb.orig.modify-transaction-characteristics

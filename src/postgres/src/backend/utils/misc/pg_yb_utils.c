@@ -6654,9 +6654,6 @@ yb_fetch_current_transaction_priority(void)
 
 	if (txn_priority_type == kHighestPriority)
 		snprintf(buf, sizeof(buf), "Highest priority transaction");
-	else if (txn_priority_type == kHigherPriorityRange)
-		snprintf(buf, sizeof(buf),
-				 "%.9lf (High priority transaction)", txn_priority);
 	else
 		snprintf(buf, sizeof(buf),
 				 "%.9lf (Normal priority transaction)", txn_priority);
@@ -8505,22 +8502,15 @@ YBGetDocDBWaitPolicy(LockWaitPolicy pg_wait_policy)
 {
 	LockWaitPolicy result = pg_wait_policy;
 
-	if (!YBIsCurrentStmtDdl() && IsolationIsSerializable())
+	if (pg_wait_policy == LockWaitSkip && IsolationIsSerializable())
 	{
 		/*
-		 * TODO(concurrency-control): We don't honour SKIP LOCKED/ NO WAIT yet in serializable
-		 * isolation level.
-		 *
-		 * The !YBIsCurrentStmtDdl() check is to avoid the warning for DDLs because they try to
-		 * acquire a row lock on the catalog version with LockWaitError for Fail-on-Conflict
-		 * semantics.
+		 * TODO(concurrency-control): We don't honour SKIP LOCKED yet in serializable isolation
+		 * level.
 		 */
-		if (pg_wait_policy == LockWaitSkip || pg_wait_policy == LockWaitError)
-			elog(WARNING,
-				 "%s clause is not supported yet for SERIALIZABLE isolation "
-				 "(GH issue #11761)",
-				 pg_wait_policy == LockWaitSkip ? "SKIP LOCKED" : "NO WAIT");
-
+		elog(WARNING,
+			 "SKIP LOCKED clause is not supported yet for SERIALIZABLE isolation "
+			 "(GH issue #11761)");
 		result = LockWaitBlock;
 	}
 
