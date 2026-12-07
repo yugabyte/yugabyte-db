@@ -195,6 +195,17 @@ void CleanupLastSnapshotHybridTime(
   }
 }
 
+// Filters the vector index storage in dir, which is from a later point, at hybrid_time.
+// TODO(vector_index): on an xCluster target the deletions are at local hybrid times, while the
+// rows keep the hybrid times of the source.
+Status SetVectorIndexHybridTimeFilter(const std::string& dir, HybridTime hybrid_time) {
+  // The same env VectorLSM loads its manifest with.
+  SCHECK(VERIFY_RESULT(
+             vector_index::VectorLSMSetHybridTimeFilter(Env::Default(), dir, hybrid_time)),
+         IllegalState, Format("Failed to load the vector index manifest in $0", dir));
+  return Status::OK();
+}
+
 }  // namespace
 
 struct TabletSnapshots::RestoreMetadata {
@@ -524,19 +535,15 @@ Status TabletSnapshots::Create(const CreateSnapshotData& data) {
 
     RETURN_NOT_OK(patcher.Load());
     RETURN_NOT_OK(patcher.SetHybridTimeFilter(std::nullopt, snapshot_hybrid_time));
+
     // The vector index storages have the writes after snapshot_hybrid_time too.
-    // TODO(vector_index): on an xCluster target the deletions are at local hybrid times, while the
-    // rows keep the hybrid times of the source.
     for (const auto& child : VERIFY_RESULT(env.GetChildren(tmp_snapshot_dir, ExcludeDots::kTrue))) {
-      if (!child.starts_with(docdb::kVectorIndexDirPrefix)) {
-        continue;
+      if (child.starts_with(docdb::kVectorIndexDirPrefix)) {
+        RETURN_NOT_OK(SetVectorIndexHybridTimeFilter(
+            docdb::GetStorageCheckpointDir(tmp_snapshot_dir, child), snapshot_hybrid_time));
       }
-      // The same env VectorLSM loads its manifest with.
-      const auto dir = docdb::GetStorageCheckpointDir(tmp_snapshot_dir, child);
-      SCHECK(VERIFY_RESULT(vector_index::VectorLSMRestoreToTime(
-                 Env::Default(), dir, snapshot_hybrid_time)),
-             IllegalState, Format("Failed to load the vector index manifest in $0", dir));
     }
+
     step_start = LogSnapshotStepDone(LogPrefix(), "Snapshot hybrid time filter", step_start);
   }
 
@@ -852,12 +859,9 @@ Status TabletSnapshots::RestoreCheckpoint(
     for (const auto& dir : vector_index_dirs) {
       const auto stamped = VERIFY_RESULT(docdb::ForceVectorIndexStorageOpId(dir, frontier.op_id()));
       // The storages are from a later point than restore_at, which the regular DB is cut at.
-      // TODO(vector_index): on an xCluster target the deletions are at local hybrid times, while
-      // restore_at is compared with the hybrid times of the source that the rows keep.
       // The stamp has just loaded the manifest, so failing to load it again is unexpected.
       if (stamped && restore_at) {
-        SCHECK(VERIFY_RESULT(vector_index::VectorLSMRestoreToTime(Env::Default(), dir, restore_at)),
-               IllegalState, Format("Failed to load the vector index manifest in $0", dir));
+        RETURN_NOT_OK(SetVectorIndexHybridTimeFilter(dir, restore_at));
       }
     }
   }

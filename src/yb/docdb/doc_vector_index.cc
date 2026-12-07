@@ -546,7 +546,7 @@ class DocVectorIndexImpl : public DocVectorIndex {
             OpId(), HybridTime::kInvalid,
             HistoryCutoff { .cotables_cutoff_ht = {}, .primary_cutoff_ht = history_cutoff });
       },
-      .payload_write_time = StoresPayload() ? &PayloadWriteTime : nullptr,
+      .write_time_extractor = StoresPayload() ? &PayloadWriteTime : nullptr,
       .file_extension = GetVectorIndexChunkFileExtension(options_),
       .metric_entity = metric_entity_,
       .block_cache_capacity = block_cache_ ? block_cache_->capacity() : 0,

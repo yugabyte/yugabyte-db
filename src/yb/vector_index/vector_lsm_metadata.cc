@@ -264,6 +264,40 @@ Status WriteManifestFile(
   return env->SyncDir(dir);
 }
 
+// Loads the manifest of the vector LSM in dir, which is not open, lets modify change its chunks,
+// and writes them as a single reset update to a new manifest file. The existing manifest files are
+// left as they are, so they can be hard links, e.g. to the files of a snapshot. Does nothing if dir
+// does not exist. Returns false, after logging why, if the manifest could not be loaded or modify
+// failed: nothing is written then.
+Result<bool> ModifyManifestChunks(
+    Env* env, const std::string& dir, const std::string& what,
+    const std::function<Status(std::vector<VectorLSMChunkPB>&)>& modify) {
+  if (!env->DirExists(dir)) {
+    return true;
+  }
+  // Only reads, so a failure leaves the storage as it is.
+  auto load = [&]() -> Result<VectorLSMMetadataLoadResult> {
+    auto metadata = VERIFY_RESULT(VectorLSMMetadataLoad(env, dir));
+    RETURN_NOT_OK(modify(metadata.chunks));
+    return metadata;
+  };
+  auto metadata = load();
+  if (!metadata.ok()) {
+    LOG(WARNING) << "Not applying " << what << " in " << dir << ": " << metadata.status();
+    return false;
+  }
+
+  VectorLSMUpdatePB update;
+  update.set_reset(true);
+  for (auto& chunk : metadata->chunks) {
+    *update.add_add_chunks() = std::move(chunk);
+  }
+  RETURN_NOT_OK(WriteManifestFile(env, dir, metadata->next_free_file_no, update));
+  LOG(INFO) << "Applied " << what << " in " << dir << ", wrote " << update.add_chunks_size()
+            << " chunks to manifest file no " << metadata->next_free_file_no;
+  return true;
+}
+
 } // namespace
 
 Result<bool> VectorLSMMetadataModifyChunkFrontiers(
@@ -271,17 +305,10 @@ Result<bool> VectorLSMMetadataModifyChunkFrontiers(
     const std::function<storage::UserFrontiersPtr()>& frontiers_factory,
     const std::function<void(storage::UserFrontiers&)>& modify,
     const storage::UserFrontiers& added_chunk_frontiers) {
-  if (!env->DirExists(dir)) {
-    return true;
-  }
-
-  VectorLSMUpdatePB update;
-  update.set_reset(true);
-  // Only reads, so a failure leaves the storage as it is.
-  auto load = [&]() -> Result<size_t> {
-    auto load_result = VERIFY_RESULT(VectorLSMMetadataLoad(env, dir));
+  return ModifyManifestChunks(
+      env, dir, "chunk frontiers", [&](std::vector<VectorLSMChunkPB>& chunks) -> Status {
     uint64_t next_order_no = 0;
-    for (auto& chunk : load_result.chunks) {
+    for (auto& chunk : chunks) {
       // Decoded the same way as VectorLSM::Open does.
       auto frontiers = frontiers_factory();
       RETURN_NOT_OK(frontiers->Smallest().FromPB(chunk.smallest().user_frontier()));
@@ -290,56 +317,33 @@ Result<bool> VectorLSMMetadataModifyChunkFrontiers(
       frontiers->Smallest().ToPB(chunk.mutable_smallest()->mutable_user_frontier());
       frontiers->Largest().ToPB(chunk.mutable_largest()->mutable_user_frontier());
       next_order_no = std::max(next_order_no, chunk.order_no() + 1);
-      *update.add_add_chunks() = std::move(chunk);
     }
-    auto& added_chunk = *update.add_add_chunks();
+    auto& added_chunk = chunks.emplace_back();
     added_chunk.set_order_no(next_order_no);
     added_chunk_frontiers.Smallest().ToPB(added_chunk.mutable_smallest()->mutable_user_frontier());
     added_chunk_frontiers.Largest().ToPB(added_chunk.mutable_largest()->mutable_user_frontier());
-    return load_result.next_free_file_no;
-  };
-  auto next_free_file_no = load();
-  if (!next_free_file_no.ok()) {
-    LOG(WARNING) << "Not modifying chunk frontiers in " << dir << ", failed to load its manifest: "
-                 << next_free_file_no.status();
-    return false;
-  }
-
-  RETURN_NOT_OK(WriteManifestFile(env, dir, *next_free_file_no, update));
-  LOG(INFO) << "Modified frontiers of " << update.add_chunks_size() - 1 << " chunks in " << dir
-            << ", manifest file no: " << *next_free_file_no;
-  return true;
+    return Status::OK();
+  });
 }
 
-Result<bool> VectorLSMRestoreToTime(Env* env, const std::string& dir, HybridTime hybrid_time) {
-  if (!env->DirExists(dir)) {
-    return true;
-  }
-  // Only reads, so a failure leaves the storage as it is.
-  auto metadata = VectorLSMMetadataLoad(env, dir);
-  if (!metadata.ok()) {
-    LOG(WARNING) << "Not restoring vector index storage " << dir << " to " << hybrid_time
-                 << ", failed to load its manifest: " << metadata.status();
-    return false;
-  }
-
-  VectorLSMUpdatePB update;
-  update.set_reset(true);
-  for (auto& chunk : metadata->chunks) {
-    // A chunk without a file has no vectors and no deletions.
-    if (chunk.serial_no()) {
-      // An earlier restore to a lower time rolled back more.
-      const auto existing = chunk.restore_hybrid_time();
-      if (!existing || hybrid_time.ToUint64() < existing) {
-        chunk.set_restore_hybrid_time(hybrid_time.ToUint64());
+Result<bool> VectorLSMSetHybridTimeFilter(
+    Env* env, const std::string& dir, HybridTime hybrid_time_filter) {
+  return ModifyManifestChunks(
+      env, dir, Format("hybrid time filter to $0", hybrid_time_filter),
+      [hybrid_time_filter](std::vector<VectorLSMChunkPB>& chunks) -> Status {
+    for (auto& chunk : chunks) {
+      // A chunk without a file has no vectors and no deletions.
+      if (!chunk.serial_no()) {
+        continue;
+      }
+      // A lower filter, e.g. of an earlier restore to a lower time, filters out more.
+      const auto existing = chunk.hybrid_time_filter();
+      if (!existing || hybrid_time_filter.ToUint64() < existing) {
+        chunk.set_hybrid_time_filter(hybrid_time_filter.ToUint64());
       }
     }
-    *update.add_add_chunks() = std::move(chunk);
-  }
-  RETURN_NOT_OK(WriteManifestFile(env, dir, metadata->next_free_file_no, update));
-  LOG(INFO) << "Restored vector index storage " << dir << " to " << hybrid_time
-            << ", manifest file no: " << metadata->next_free_file_no;
-  return true;
+    return Status::OK();
+  });
 }
 
 }  // namespace yb::vector_index
