@@ -1261,7 +1261,7 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
   }
 
   @Test
-  public void testRollbackSkipsConsistencyCheckWhenStoppedMastersHaveNoMajority() throws Exception {
+  public void testRollbackSkipsConsistencyCheckWithNoMasterLeader() throws Exception {
     // As on RF1, where the only master is left stopped: there is no master leader, which the
     // consistency check would fail on before this rollback starts the masters again.
     seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
@@ -1284,9 +1284,9 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
   }
 
   @Test
-  public void testRollbackSkipsConsistencyCheckWhenGFlagsRestartLeftMastersStopped() {
-    // A gflags-only resize's rolling restart stopped the masters and left them Resizing. The
-    // instance type didn't change, but this rollback's gflags restart starts them again.
+  public void testRollbackRunsConsistencyCheckAfterIopsAndGFlagsResizeFailedInDiskUpdate() {
+    // Disk_Update set every node Resizing with its processes up and failed before the gflags
+    // restart. The rollback restarts every master to revert the gflags, but they have a leader.
     SpecificGFlags beforeFlags =
         SpecificGFlags.construct(Map.of("master-before", "1"), Map.of("tserver-before", "2"));
     defaultUniverse =
@@ -1294,46 +1294,9 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
             defaultUniverse.getUniverseUUID(),
             u ->
                 u.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags = beforeFlags);
-    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ false);
+    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ true);
     seedFailedResizeTargetGFlags(
         SpecificGFlags.construct(Map.of("master-before", "5"), Map.of("added-tserver", "y")));
-    Set<String> stoppedMasters =
-        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getMasters().stream()
-            .limit(2)
-            .map(n -> n.nodeName)
-            .collect(Collectors.toSet());
-    defaultUniverse =
-        Universe.saveDetails(
-            defaultUniverse.getUniverseUUID(),
-            u ->
-                stoppedMasters.forEach(
-                    name -> u.getNode(name).state = NodeDetails.NodeState.Resizing));
-    stubCloudState(
-        DEFAULT_INSTANCE_TYPE,
-        DEFAULT_DISK_IOPS,
-        DEFAULT_DISK_THROUGHPUT,
-        DEFAULT_VOLUME_SIZE,
-        Instant.now().minus(Duration.ofHours(48)));
-    enableClusterConsistencyCheck();
-    when(mockClient.getLeaderMasterHostAndPort()).thenReturn(null);
-
-    ResizeNodeParams rollbackParams = createRollbackParams();
-    rollbackParams.getPrimaryCluster().userIntent.specificGFlags = beforeFlags;
-    rollbackParams.masterGFlags = new HashMap<>();
-    rollbackParams.tserverGFlags = new HashMap<>();
-    rollbackParams.setRunOnlyPrechecks(true);
-    TaskInfo taskInfo = submitRollback(rollbackParams);
-    assertEquals(Success, taskInfo.getTaskState());
-    assertTrue(
-        taskInfo.getSubTasks().stream()
-            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
-  }
-
-  @Test
-  public void testRollbackRunsConsistencyCheckAfterDiskOnlyResize() {
-    // A disk-only resize sets every node Resizing but keeps its processes up, and its rollback
-    // restarts no master, so the check still runs.
-    seedFailedResize(/* changeInstance */ false, /* growVolume */ false, /* changeIops */ true);
     defaultUniverse =
         Universe.saveDetails(
             defaultUniverse.getUniverseUUID(),
@@ -1348,6 +1311,9 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     stubLiveTabletServers(tserverIps());
 
     ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.getPrimaryCluster().userIntent.specificGFlags = beforeFlags;
+    rollbackParams.masterGFlags = new HashMap<>();
+    rollbackParams.tserverGFlags = new HashMap<>();
     rollbackParams.getPrimaryCluster().userIntent.deviceInfo.diskIops = DEFAULT_DISK_IOPS;
     rollbackParams.getPrimaryCluster().userIntent.deviceInfo.throughput = DEFAULT_DISK_THROUGHPUT;
     rollbackParams.setRunOnlyPrechecks(true);
@@ -1356,6 +1322,24 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     assertTrue(
         taskInfo.getSubTasks().stream()
             .anyMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  @Test
+  public void testRollbackSkipNodeChecksSkipsConsistencyCheck() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    rollbackParams.skipNodeChecks = true;
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
   }
 
   /** The failed resize stopped these nodes, then failed back on the before type. */
