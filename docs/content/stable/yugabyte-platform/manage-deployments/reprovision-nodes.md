@@ -59,7 +59,7 @@ For universes with nodes configured using [fully manual legacy provisioning](../
 
 A node prepared with `node-agent-provision.sh` runs a user-level node agent. When that node belongs to an on-premises provider where YugabyteDB Anywhere has passwordless sudo, the UI still shows the action and the API accepts the request. The task then fails its precheck, because the node is running a user-level node agent, which YugabyteDB Anywhere provisioning does not manage. Re-apply OS settings by running `node-agent-provision.sh` on the node.
 
-Reprovisioning leaves the universe on the provisioning method used to create it. It does not move a manually provisioned node onto YugabyteDB Anywhere-managed provisioning, and it does not switch a node to user-level systemd. That limit is the provisioning method and node agent. Starting in v2026.2.0.0, reprovisioning does move node_exporter to a user-level unit; see [Node exporter](#node-exporter). Moving from legacy provisioning to the node agent provisioning script is optional. See [Node provisioning](../../upgrade/prepare-to-upgrade/#node-provisioning).
+Reprovisioning leaves the universe on the provisioning method used to create it. It does not move a manually provisioned node onto YugabyteDB Anywhere-managed provisioning, and it does not move node agent between the system systemd and the `yugabyte` user's systemd. Starting in v2026.2.0.0, it does move `node_exporter` to a user-level unit. See [Node exporter](#node-exporter). Moving from legacy provisioning to the node agent provisioning script is optional. See [Node provisioning](../../upgrade/prepare-to-upgrade/#node-provisioning).
 
 This action does not replace [patching the Linux OS](../upgrade-nodes/) or replacing a boot disk. After a boot disk replacement, continue to follow that procedure, which reinstalls YugabyteDB software on the node.
 
@@ -89,7 +89,7 @@ The task is rolling, [abortable, and retryable](../retry-failed-task/).
 
 ## Node exporter
 
-Starting in v2026.2.0.0, reprovisioning moves node_exporter from the root-level systemd unit to a user-level unit of the `yugabyte` user. When node-to-node encryption is on, the universe serves node_exporter over HTTPS after every node has been reprovisioned. Reprovisioning a single node leaves the universe on HTTP until the rest are moved.
+Starting in v2026.2.0.0, reprovisioning moves node_exporter from the root-level systemd unit to a user-level unit of the `yugabyte` user. When node-to-node encryption is on, the universe serves node_exporter over HTTPS after every node has been reprovisioned. Reprovisioning a single node leaves the universe on HTTP until the rest are moved. This action fails its precheck on a node that runs a user-level node agent. Re-run [`node-agent-provision.sh`](../../prepare/server-nodes-software/software-on-prem/#move-an-existing-node-exporter) on that node instead.
 
 The task still stops YB-Master, YB-TServer, and YB Controller on each node, including when you run it to move node_exporter. For a replication factor less than 3, the universe is unavailable for reads and writes while a node restarts. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
 

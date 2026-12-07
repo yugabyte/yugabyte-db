@@ -107,7 +107,7 @@ YB Nodes Home Directory
 
 Install Node Exporter
 : Enable this option if you want the Prometheus Node Exporter installed. You can skip this step if you have Node Exporter already installed on the nodes. Ensure you have provided the correct port number for skipping the installation.
-: The **Node Exporter User** field allows you to override the default `prometheus` user. This is helpful when the user is pre-provisioned on nodes (when the user creation is disabled). If overridden, the installer checks whether or not the user exists and creates the user if it does not exist.
+: On YugabyteDB Anywhere versions before v2026.2.0.0, the **Node Exporter User** field overrides the default `prometheus` user. This is helpful when the user is pre-provisioned on nodes (when the user creation is disabled). If overridden, the installer checks whether or not the user exists and creates the user if it does not exist. Starting in v2026.2.0.0, node_exporter runs as the `yugabyte` user. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
 : Use the **Node Exporter Port** field to specify the port number for the Prometheus Node Exporter. The default value is 9300.
 
 NTP Setup

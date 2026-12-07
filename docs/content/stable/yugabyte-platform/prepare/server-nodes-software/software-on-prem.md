@@ -167,7 +167,7 @@ sudo ./node-agent-provision.sh
 
 The script provisions the node and installs node agent, and runs preflight checks to ensure the node is ready for provisioning.
 
-Starting in YugabyteDB Anywhere v2026.2.0.0, a root run also installs node_exporter as a user-level systemd unit of the `yugabyte` user. A universe created on the node with node-to-node encryption serves node_exporter over HTTPS. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
+Starting in YugabyteDB Anywhere v2026.2.0.0, a full run of the script also installs node_exporter as a user-level systemd unit of the `yugabyte` user. A universe you create from that node, with node-to-node encryption on, serves node_exporter over HTTPS. Refer to [Node exporter](../../../security/enable-encryption-in-transit/#node-exporter).
 
 If specified, node agent also creates the on-premises provider configuration; or, if the provider configuration already exists, adds the instance to the provider.
 
@@ -202,19 +202,23 @@ Both teams download the node agent package from the running YugabyteDB Anywhere 
     ./node-agent-provision.sh --noroot
     ```
 
-On v2026.2.0.0 and later, the root run removes a root-level `node_exporter.service` and installs the user-level unit. A `--noroot` run stops while that root-level unit is installed, and tells you to run root provisioning first.
+On v2026.2.0.0 and later, `--root` removes a root-level `node_exporter.service`. `--noroot` installs the user-level unit. A `--noroot` run stops while that root-level unit is still installed, and tells you to run root provisioning first. On a node that is in a universe, run the two steps back to back. Between them the node has no node_exporter, and YugabyteDB Anywhere reports the node unreachable.
 
 ### Move an existing node exporter
 
-Nodes prepared by an earlier release keep the root-level node_exporter unit until you re-run this script from the v2026.2.0.0 package with root:
+Nodes prepared by an earlier release keep the root-level node_exporter unit until you re-run this script from the v2026.2.0.0 package.
+
+On a node that is not in a universe:
 
 ```sh
 sudo ./node-agent-provision.sh
 ```
 
-Where provisioning is split between teams, run `sudo ./node-agent-provision.sh --root`, then `./node-agent-provision.sh --noroot`.
+Where provisioning is split between teams, run `sudo ./node-agent-provision.sh --root`, then `./node-agent-provision.sh --noroot`, back to back.
 
-YugabyteDB Anywhere notices the new unit the next time it chooses the universe's scheme. For these nodes, that's an edit that replaces every node, or a change to node-to-node encryption. You can re-provision free nodes in the provider pool the same way before you add them to a universe.
+On a node that is in a universe, follow [node patching](../../../manage-deployments/upgrade-nodes/) and do one node at a time: put the node in maintenance mode, run the script, reboot, and exit maintenance mode. A root run stops root-level YB-Master, YB-TServer, and YB Controller units and does not start them again. Maintenance mode takes those processes down first.
+
+Re-running the script does not switch the universe to HTTPS. YugabyteDB Anywhere notices the user-level unit the next time it sets the scheme: turn node-to-node encryption off and on, or make an edit that replaces every node. You can re-provision free nodes in the provider pool before you add them to a universe.
 
 ### Per-node overrides
 

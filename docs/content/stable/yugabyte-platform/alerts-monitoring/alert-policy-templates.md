@@ -677,7 +677,7 @@ last_over_time(ybp_ssh_key_rotation_status{universe_uuid = "__universeUuid__"}[1
 
 #### Node exporter TLS off due to root-level nodes
 
-Node-to-node encryption is on for universe `'$universe_name'`, but node_exporter serves plain HTTP because `$value` nodes still run it from the root-level systemd unit. Reprovision those nodes, or re-run `node-agent-provision.sh` with root on manually provisioned nodes. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
+Node-to-node encryption is on for universe `'$universe_name'`, but node_exporter serves plain HTTP because `$value` nodes still run it from the root-level systemd unit. Reprovision nodes that YugabyteDB Anywhere provisioned. For a manually provisioned node, or a node with a user-level node agent, move the unit with `node-agent-provision.sh` while the node is in maintenance mode. That run does not switch the universe to HTTPS. The universe stays on HTTP until YugabyteDB Anywhere next sets the scheme. Refer to [Node exporter](../../security/enable-encryption-in-transit/#node-exporter).
 
 ```promql
 (count(label_replace(max_over_time(ybp_nodeagent_root_node_exporter{customer_uuid="__customerUuid__"}[1m]), "node_address", "$1", "node_address", "(.+):([0-9]+)") == 1
