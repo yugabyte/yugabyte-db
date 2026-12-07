@@ -525,7 +525,7 @@ char *yb_encode_client_cert(od_client_t *client, int *arg_len)
 		return NULL;
 	}
 
-	int encoded_len = pg_b64_encode((char *)client->yb_client_cert_der,
+	int encoded_len = pg_b64_encode((const uint8_t *)client->yb_client_cert_der,
 					client->yb_client_cert_der_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
@@ -577,7 +577,7 @@ char *yb_encode_server_cert_hash(od_client_t *client, int *encoded_cert_len)
 	if (encoded == NULL)
 		return NULL;
 
-	int encoded_len = pg_b64_encode((char *)hash, hash_len, encoded,
+	int encoded_len = pg_b64_encode(hash, hash_len, encoded,
 					dst_len);
 	if (encoded_len < 0) {
 		free(encoded);
