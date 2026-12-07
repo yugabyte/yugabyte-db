@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
@@ -7287,14 +7288,24 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }, 120000 * kMultiplier);
   }
 
-  private void waitForActivePid(String slotName, int pid) throws Exception {
+  // Waits until the slot's active_pid is set to a pid other than previousPid, and returns it.
+  // Tests read the walsender pid this way because, under the connection manager, the client's
+  // getBackendPID() is not the walsender pid.
+  private int waitForNewActivePid(String slotName, int previousPid) throws Exception {
+    AtomicInteger activePid = new AtomicInteger();
     TestUtils.waitFor(() -> {
       try (Statement stmt = connection.createStatement()) {
         ResultSet res = stmt.executeQuery(String.format(
             "SELECT active_pid FROM pg_replication_slots WHERE slot_name = '%s'", slotName));
-        return res.next() && res.getInt("active_pid") == pid;
+        if (!res.next()) {
+          return false;
+        }
+        int pid = res.getInt("active_pid");
+        activePid.set(pid);
+        return !res.wasNull() && pid != previousPid;
       }
     }, 10000 * kMultiplier);
+    return activePid.get();
   }
 
   @Test
@@ -7317,8 +7328,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     createSlot(oldConsumer.unwrap(PGConnection.class).getReplicationAPI(), slotName,
         YB_OUTPUT_PLUGIN_NAME);
     openStream(oldConsumer, slotName, "pub", 0);
-    int oldPid = oldConsumer.unwrap(PGConnection.class).getBackendPID();
-    waitForActivePid(slotName, oldPid);
+    int oldPid = waitForNewActivePid(slotName, 0);
 
     // The consumer drops its connection mid-stream, as a crashed client would.
     oldConsumer.close();
@@ -7333,8 +7343,7 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
 
     Connection newConsumer = getConnectionBuilder().withTServer(0).replicationConnect();
     openStream(newConsumer, slotName, "pub", 0);
-    int newPid = newConsumer.unwrap(PGConnection.class).getBackendPID();
-    waitForActivePid(slotName, newPid);
+    int newPid = waitForNewActivePid(slotName, oldPid);
 
     // Outlive the cleanup of the old consumer's session.
     Thread.sleep(2 * sessionCleanupDelayMs);
