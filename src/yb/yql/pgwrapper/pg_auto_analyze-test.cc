@@ -2198,6 +2198,9 @@ class PgAnalyzeReadBufferLimitTest : public LibPqTestBase {
     // connection (the relcache preload, ~4.5MB) and the ~7.2MB ANALYZE payload each test below
     // generates; a connection cannot be established at all if it is under the former.
     options->extra_tserver_flags.push_back("--read_buffer_memory_limit=5000000");
+    // The LISTEN/NOTIFY bootstrap's yb_system relcache preload (~4.4MB) can run concurrently with
+    // the test's connect or ANALYZE, and together they exceed the limit, so one call is dropped.
+    options->extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
   }
 };
 
@@ -2229,8 +2232,12 @@ TEST_F(PgAnalyzeReadBufferLimitTest, AnalyzeWithBigRequest) {
       .port = ts1->ysql_port(),
     }).Connect());
     ASSERT_OK(conn1.Execute("CREATE TABLE test (k TEXT PRIMARY KEY)"));
+    // Default-sized ~2.5MB write batches can together exceed the read buffer limit; see
+    // AnalyzeWithBigResponse.
+    ASSERT_OK(conn1.Execute("SET ysql_session_max_batch_size = 512"));
     ASSERT_OK(conn1.Execute("INSERT INTO test SELECT repeat('abcdefg', 100) || '-' || s::TEXT "
                             "FROM generate_series(1, 10000) AS s"));
+    ASSERT_OK(conn1.Execute("RESET ysql_session_max_batch_size"));
     ASSERT_OK(conn1.Execute("ANALYZE test"));
 }
 
