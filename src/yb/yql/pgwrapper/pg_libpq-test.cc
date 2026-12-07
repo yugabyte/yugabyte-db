@@ -1113,7 +1113,7 @@ class PgLibPqReadFromSysCatalogTest : public PgLibPqTest {
         break;
       }
       LOG(INFO) << "ITERATION " << i;
-      RETURN_NOT_OK(BumpCatalogVersion(1, &conn, i % 2 == 1 ? "NOSUPERUSER" : "SUPERUSER"));
+      RETURN_NOT_OK(BumpCatalogVersion(1, &conn, i % 2 == 1 ? "NOCREATEDB" : "CREATEDB"));
       LOG(INFO) << "Fetching CatalogVersion. Expecting " << i + ver_orig;
       uint64_t ver = 0;
       RETURN_NOT_OK(client->GetYsqlDBCatalogMasterVersion("postgres", &ver));
@@ -3457,6 +3457,84 @@ TEST_F_EX(PgLibPqTest,
   ASSERT_EQ(row, (decltype(row){"SELECT pg_stat_statements_reset()", "Terminated by SIGKILL"}));
 }
 
+// The postmaster does not release AIO state, so a backend killed while holding any must restart
+// every child. test_aio leaves that state outside a critical section and without locks, so the AIO
+// check can validate that the postmaster refuses the cleanup.
+namespace {
+
+constexpr auto kAioStateWarning = "cannot cleanup after a process that left AIO state behind";
+
+Status WaitForPgSleep(PGConn* conn, int32_t pid) {
+  return WaitFor([conn, pid]() -> Result<bool> {
+    auto wait_event = VERIFY_RESULT(conn->FetchRow<std::string>(Format(
+        "SELECT COALESCE(wait_event, '') FROM pg_stat_activity WHERE pid = $0", pid)));
+    return wait_event == "PgSleep";
+  }, 30s * kTimeMultiplier, Format("Backend $0 to sleep", pid));
+}
+
+Status WaitForRestart(PGConn* conn) {
+  return WaitFor([conn]() -> Result<bool> {
+    return !conn->Fetch("SELECT 1").ok();
+  }, 30s * kTimeMultiplier, "Postmaster to restart all children");
+}
+
+} // namespace
+
+TEST_F(PgLibPqTest, TestPgBackendKillWithAioHandle) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([&conn] {
+    // handle_get() keeps its handle until the statement ends.
+    ASSERT_NOK(conn.Fetch("SELECT handle_get(), pg_sleep(600)"));
+  });
+  ASSERT_OK(WaitForPgSleep(&other_conn, pid));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+  ASSERT_OK(log_waiter.WaitFor(30s * kTimeMultiplier));
+  thread_holder.JoinAll();
+  ASSERT_OK(WaitForRestart(&other_conn));
+}
+
+TEST_F(PgLibPqTest, TestPgBackendKillInAioBatchMode) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+
+  // Batch mode stays on until the transaction ends.
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Fetch("SELECT batch_start()"));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+  ASSERT_OK(log_waiter.WaitFor(30s * kTimeMultiplier));
+  ASSERT_OK(WaitForRestart(&other_conn));
+}
+
+TEST_F(PgLibPqTest, TestPgBackendKillAfterAioHandleReleased) {
+  auto conn = ASSERT_RESULT(Connect());
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE EXTENSION test_aio"));
+  const auto pid = ASSERT_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
+  ASSERT_OK(conn.Fetch("SELECT handle_get_release()"));
+
+  LogWaiter log_waiter(cluster_->tablet_server(0), kAioStateWarning);
+  ASSERT_EQ(kill(pid, SIGKILL), 0);
+
+  // The dead backend leaves pg_stat_activity only if the postmaster cleaned up after it; a restart
+  // would instead break other_conn and fail the wait.
+  ASSERT_OK(WaitFor([&other_conn, pid]() -> Result<bool> {
+    return VERIFY_RESULT(other_conn.FetchRow<int64_t>(Format(
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = $0", pid))) == 0;
+  }, 30s * kTimeMultiplier, Format("Backend $0 to be cleaned up", pid)));
+  ASSERT_FALSE(log_waiter.IsEventOccurred());
+}
+
 TEST_F_EX(PgLibPqTest,
           YB_DISABLE_TEST_IN_TSAN(TestWebserverKill),
           PgLibPqYSQLBackendCrash) {
@@ -4312,7 +4390,12 @@ TEST_F(PgLibPqTest, CatalogCacheMemoryLeak) {
   const string& index_name
 ) {
   static const std::regex table_name_regex(
-    "(pg_publication_namespace|"
+    "(pg_propgraph_label_property|"
+    "pg_propgraph_element_label|"
+    "pg_propgraph_element|"
+    "pg_propgraph_property|"
+    "pg_propgraph_label|"
+    "pg_publication_namespace|"
     "pg_foreign_data_wrapper|"
     "pg_largeobject_metadata|"
     "pg_replication_origin|"
@@ -5998,25 +6081,37 @@ class PgLibPqBlockDangerousRolesTest : public PgLibPqTest {
 };
 
 TEST_F_EX(PgLibPqTest, BlockDangerousRoles, PgLibPqBlockDangerousRolesTest) {
+  // Without ADMIN OPTION on a role, admin's grant of it fails PG's own check, whose error has the
+  // same error code as the dangerous-role check's, so match the messages.
+  constexpr auto kNoAdminOptionError = "permission denied to grant role";
+  constexpr auto kDangerousRoleError = "read/write data/files roles are disabled";
   PGConn conn_yugabyte = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn_yugabyte.Execute("CREATE USER admin WITH CREATEROLE ROLE yb_db_admin"));
+  // Create admin as a member of yb_db_admin. "IN ROLE yb_db_admin" adds admin to
+  // yb_db_admin; the similar-looking "ROLE yb_db_admin" would do the opposite and add
+  // yb_db_admin to admin.
+  ASSERT_OK(conn_yugabyte.Execute("CREATE USER admin WITH CREATEROLE IN ROLE yb_db_admin"));
   PGConn conn_admin = ASSERT_RESULT(ConnectToDBAsUser("" /* db_name */, "admin"));
   ASSERT_OK(conn_admin.Execute("CREATE ROLE r"));
 
   for (const auto& granted_role : {"pg_read_all_data", "pg_write_all_data", "pg_read_server_files",
                                    "pg_write_server_files", "pg_execute_server_program"}) {
     LOG(INFO) << "granted_role: " << granted_role;
-    ASSERT_NOK_PG_ERROR_CODE(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
-                             YBPgErrorCode::YB_PG_INSUFFICIENT_PRIVILEGE);
-    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 to r", granted_role));
+    // Without ADMIN OPTION, the grant fails before reaching the dangerous-role check.
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kNoAdminOptionError);
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 TO admin WITH ADMIN OPTION", granted_role));
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kDangerousRoleError);
+    // GRANTED BY admin, because a non-superuser can only revoke grants made by itself.
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 to r GRANTED BY admin", granted_role));
     ASSERT_OK(conn_admin.ExecuteFormat("REVOKE $0 FROM r", granted_role));
     // Avoid catalog version mismatch by refreshing session.
     conn_yugabyte.Reset();
     for (const auto& option : {"IN ROLE", "IN GROUP"}) {
       LOG(INFO) << "option: " << option;
-      ASSERT_NOK_PG_ERROR_CODE(conn_admin.ExecuteFormat("CREATE ROLE invalid WITH $0 $1",
-                                                        option, granted_role),
-                               YBPgErrorCode::YB_PG_INSUFFICIENT_PRIVILEGE);
+      ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("CREATE ROLE invalid WITH $0 $1",
+                                                       option, granted_role),
+                              kDangerousRoleError);
       ASSERT_OK(conn_yugabyte.ExecuteFormat("CREATE ROLE \"invalid$0$1\" WITH $0 $1",
                                             option, granted_role));
     }
@@ -6027,10 +6122,18 @@ TEST_F_EX(PgLibPqTest, BlockDangerousRoles, PgLibPqBlockDangerousRolesTest) {
     }
   }
 
-  for (const auto& granted_role : {"pg_checkpoint", "pg_read_all_stats", "yb_db_admin", "admin"}) {
+  // The flag blocks only the five roles above: admin can still grant other predefined roles,
+  // yb_db_admin, and an ordinary role.
+  for (const auto& granted_role : {"pg_checkpoint", "pg_read_all_stats", "yb_db_admin"}) {
     LOG(INFO) << "granted_role: " << granted_role;
+    ASSERT_NOK_STR_CONTAINS(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role),
+                            kNoAdminOptionError);
+    ASSERT_OK(conn_yugabyte.ExecuteFormat("GRANT $0 TO admin WITH ADMIN OPTION", granted_role));
     ASSERT_OK(conn_admin.ExecuteFormat("GRANT $0 TO r", granted_role));
   }
+  // admin created u, so it already has ADMIN OPTION on it.
+  ASSERT_OK(conn_admin.Execute("CREATE ROLE u"));
+  ASSERT_OK(conn_admin.Execute("GRANT u TO r"));
 
   // Avoid catalog version mismatch by refreshing session.
   conn_admin.Reset();
@@ -6401,17 +6504,6 @@ TEST_F(PgLibPqTest, InconsistentIndexRead) {
   thread_holder.WaitAndStop(std::chrono::seconds(30));
 }
 
-class PgLibPqTestTableLocksDisabled : public PgLibPqTest {
- protected:
-  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
-    // TODO(#28742): Fix interaction with ysql_yb_ddl_transaction_block_enabled here.
-    // Enabling table locks+concurrent DDLs causes the ConcurrentAnalyzeWithDDL fail.
-    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
-    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
-    PgLibPqTest::UpdateMiniClusterOptions(options);
-  }
-};
-
 // Widens the read-restart uncertainty window and warms PG catalog caches at connect time so
 // the InconsistentUpdateReadNonPrefixKey test is not derailed by sanitizer-amplified per-backend
 // catalog warm-up: under SAN the first DML on a fresh connection pays 100s of ms loading
@@ -6494,7 +6586,7 @@ TEST_F_EX(PgLibPqTest, InconsistentUpdateReadNonPrefixKey, PgLibPqInconsistentRe
 // An unclean retry of ANALYZE having set SecurityRestrictionContext, in_progress_list_len, or
 // other variables causes assertion failure in StartTransactionCommand, making
 // its connection FATAL. So, retries on `ANALYZE` are disabled.
-TEST_F_EX(PgLibPqTest, ConcurrentAnalyzeWithDDL, PgLibPqTestTableLocksDisabled) {
+TEST_F(PgLibPqTest, ConcurrentAnalyzeWithDDL) {
   auto conn = ASSERT_RESULT(Connect());
   auto conn2 = ASSERT_RESULT(Connect());
 

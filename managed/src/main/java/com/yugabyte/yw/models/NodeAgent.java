@@ -26,6 +26,7 @@ import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Model;
 import io.ebean.PersistenceContextScope;
+import io.ebean.SqlQuery;
 import io.ebean.annotation.DbJson;
 import io.ebean.annotation.WhenModified;
 import io.swagger.annotations.ApiModel;
@@ -51,6 +52,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -190,13 +192,35 @@ public class NodeAgent extends Model {
   @Setter
   public static class Config {
     private String certPath;
-    @Nullable private String serverCert;
-    @Nullable private String serverKey;
-    @Nullable private String serverCertLocalPath;
-    @Nullable private String serverKeyLocalPath;
-    @Nullable private String signerPublicKey;
-    @Nullable private String signerPrivateKey;
-    @Nullable private String compressor;
+
+    @ApiModelProperty(required = false)
+    @Nullable
+    private String serverCert;
+
+    @ApiModelProperty(required = false)
+    @Nullable
+    private String serverKey;
+
+    @ApiModelProperty(required = false)
+    @Nullable
+    private String serverCertLocalPath;
+
+    @ApiModelProperty(required = false)
+    @Nullable
+    private String serverKeyLocalPath;
+
+    @ApiModelProperty(required = false)
+    @Nullable
+    private String signerPublicKey;
+
+    @ApiModelProperty(required = false)
+    @Nullable
+    private String signerPrivateKey;
+
+    @ApiModelProperty(required = false)
+    @Nullable
+    private String compressor;
+
     private long serverCertExpirySecs;
   }
 
@@ -716,31 +740,38 @@ public class NodeAgent extends Model {
     sb.append(" on node_instance_ip = universe_node_private_ip) as node_instances");
     sb.append(" on az_uuid = universe_az_uuid or az_uuid = zone_uuid");
     sb.append(" on node_agents.ip = universe_node_private_ip or node_agents.ip = node_instance_ip");
-    sb.append(" where node_agents.customer_uuid = '").append(customerUuid.toString()).append("'");
+    Map<String, Object> params = new HashMap<>();
+    sb.append(" where node_agents.customer_uuid = :customerUuid");
+    params.put("customerUuid", customerUuid);
     if (CollectionUtils.isNotEmpty(filter.getNodeIps())) {
-      sb.append(" and node_agents.ip in ('").append(StringUtils.join(filter.getNodeIps(), "','"));
-      sb.append("')");
+      sb.append(" and node_agents.ip in (:nodeIps)");
+      params.put("nodeIps", filter.getNodeIps());
     }
     if (filter.getCloudType() != null) {
-      sb.append(" and provider_code = '").append(filter.getCloudType().name()).append("'");
+      sb.append(" and provider_code = :cloudType");
+      params.put("cloudType", filter.getCloudType().name());
     }
     if (filter.getProviderUuid() != null) {
-      sb.append(" and provider_uuid = '").append(filter.getProviderUuid().toString()).append("'");
+      sb.append(" and provider_uuid = :providerUuid");
+      params.put("providerUuid", filter.getProviderUuid());
     }
-
     if (filter.getRegionUuid() != null) {
-      sb.append(" and region_uuid = '").append(filter.getRegionUuid().toString()).append("'");
+      sb.append(" and region_uuid = :regionUuid");
+      params.put("regionUuid", filter.getRegionUuid());
     }
-
     if (filter.getZoneUuid() != null) {
-      sb.append(" and az_uuid = '").append(filter.getZoneUuid().toString()).append("'");
+      sb.append(" and az_uuid = :zoneUuid");
+      params.put("zoneUuid", filter.getZoneUuid());
     }
     if (filter.getUniverseUuid() != null) {
-      sb.append(" and universe_uuid = '").append(filter.getUniverseUuid().toString()).append("'");
+      sb.append(" and universe_uuid = :universeUuid");
+      params.put("universeUuid", filter.getUniverseUuid());
     }
     String nodeAgentQuery = sb.toString();
-    log.trace("Running SQL query: {}", nodeAgentQuery);
-    return DB.sqlQuery(nodeAgentQuery).findList().stream()
+    log.trace("Running SQL query: {} with params: {}", nodeAgentQuery, params);
+    SqlQuery sqlQuery = DB.sqlQuery(nodeAgentQuery);
+    params.forEach(sqlQuery::setParameter);
+    return sqlQuery.findList().stream()
         .map(
             rs ->
                 rs.entrySet().stream()

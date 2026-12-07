@@ -527,6 +527,11 @@
             "description": "Universe does not meet database upgrade requirements.",
             "descriptionPg15": "Universe does not meet PG15 upgrade requirements."
           },
+          "linuxPrecheckPassed": {
+            "title": "Pre-check passed.",
+            "description": "Universe is ready for Linux version upgrade.",
+            "action": "Upgrade Linux Version"
+          },
           "precheckPassed": {
             "title": "Pre-check passed · <dateLabel>{{date}}</dateLabel>.",
             "descriptionPg15": "Universe is ready for PG15 upgrade.",
@@ -802,6 +807,159 @@
           "submit": "Delete",
           "success": "Support bundle deleted.",
           "failed": "Failed to delete the support bundle."
+        },
+        "create": {
+          "title": "Create Support Bundle",
+          "subtitle": "{{universeName}} \u00b7 {{regions}} \u00b7 {{nodes}}",
+          "regionCount_one": "{{count}} region",
+          "regionCount_other": "{{count}} regions",
+          "nodeCount_one": "{{count}} node",
+          "nodeCount_other": "{{count}} nodes",
+          "timeAndScope": "1. Time & Scope",
+          "whatToCollect": "2. What to collect",
+          "createBundle": "Create Bundle",
+          "createSuccess": "Support bundle creation started.",
+          "createFailed": "Failed to create the support bundle.",
+          "createForbidden": "You don't have permission to create a support bundle. If you think you should be able to, contact your administrator.",
+          "sensitive": "Sensitive",
+          "timeRange": {
+            "label": "Time Range",
+            "start": "Start",
+            "end": "End",
+            "endBeforeStart": "End must be after start.",
+            "preset": {
+              "last15Minutes": "Last 15 minutes",
+              "last30Minutes": "Last 30 minutes",
+              "last1Hour": "Last 1 hour",
+              "last2Hours": "Last 2 hours",
+              "last6Hours": "Last 6 hours",
+              "last24Hours": "Last 24 hours",
+              "last3Days": "Last 3 days",
+              "last7Days": "Last 7 days",
+              "custom": "Custom range"
+            }
+          },
+          "nodes": {
+            "label": "Nodes",
+            "allNodes": "All Nodes",
+            "selectedNodes_one": "{{count}} node",
+            "selectedNodes_other": "{{count}} nodes",
+            "nodeCount_one": "{{count}} node",
+            "nodeCount_other": "{{count}} nodes",
+            "unknownRegion": "Unknown region"
+          },
+          "recommended": {
+            "title": "Recommended bundle",
+            "description": "Everything support needs for most tickets.",
+            "includedByDefault": "Included by default",
+            "optional": "Optional"
+          },
+          "customize": {
+            "title": "Customize",
+            "description": "Choose categories, add extra collections, set advanced overrides."
+          },
+          "maySensitive": "May contain sensitive data",
+          "coreFiles": {
+            "maxCount": "Max recent core dumps",
+            "maxSizeGb": "Max core dump size (GB)"
+          },
+          "metrics": {
+            "collectionMethod": "Collection method",
+            "remoteRead": "Remote Read",
+            "promql": "PromQL",
+            "format": "Format",
+            "formatOption": {
+              "PROM_CHUNK": "Binary + compressed",
+              "PROMQL_JSON": "JSON"
+            },
+            "advanced": "Advanced collection settings",
+            "metricSources": "Metric Sources",
+            "metricSourcesHelper": "Select the universe components to collect and export metrics from.",
+            "downSample": "Downsample Metrics",
+            "downSampleHelper": "Collect metric data at the step interval instead of including every stored data point.",
+            "stepSecs": "Step Interval (sec)",
+            "batchMins": "Batch Duration (min)",
+            "batchMinsTooltip": "How much of the time range each export request covers.",
+            "serverDefault": "Default",
+            "customQueryCount_one": "{{count}} custom query",
+            "customQueryCount_other": "{{count}} custom queries",
+            "addQueries": "Add Custom Queries",
+            "editQueries": "Edit custom queries"
+          }
+        },
+        "summary": {
+          "estimatedSize": "Estimated Bundle Size",
+          "estimating": "Estimating\u2026",
+          "cannotEstimate": "Complete the time range and pick at least one node and category to estimate the size.",
+          "estimateFailed": "Couldn't estimate the bundle size.",
+          "asOf": "As of",
+          "refreshEstimate": "Refresh estimate",
+          "largeBundleWarning": "Over 20 GB. Uploads are slow and large bundles can fill the YBA file system.",
+          "scopeToFewerNodes": "Scope to fewer nodes",
+          "viewBreakdown": "View size breakdown",
+          "hideBreakdown": "Hide size breakdown",
+          "compressionNote": "Files are compressed on each node before transfer.",
+          "expiryNote": "Bundles expire after the retention period."
+        },
+        "category": {
+          "platformLogs": "Platform Logs",
+          "clusterLogs": "Cluster Logs",
+          "nodeDiagnostics": "Node Diagnostics Logs",
+          "internalMetadata": "Internal Metadata",
+          "performanceMetrics": "Performance Metrics",
+          "securityAudit": "Security & Audit",
+          "customCollection": "Custom Collection"
+        },
+        "component": {
+          "applicationLogs": "YBA platform application logs",
+          "systemLogs": "Node OS system logs",
+          "ybaMetadata": "YBA entity & configuration metadata",
+          "universeLogs": "DB node process logs (master + tserver)",
+          "tabletReport": "Cluster tablet distribution snapshot",
+          "gFlags": "GFlag Runtime Configuration",
+          "instance": "Node Instance Identity Files",
+          "ybcLogs": "YB-Controller Process Logs",
+          "clusterConfig": "Cluster config & placement",
+          "k8sInfo": "Kubernetes pod & volume info",
+          "nodeAgent": "YBA node agent logs & config",
+          "outputFiles": "Process stdout",
+          "errorFiles": "Process stderr",
+          "coreFiles": "Process core dumps",
+          "consensusMeta": "Raft consensus metadata",
+          "tabletMeta": "Tablet superblock metadata",
+          "prometheusMetrics": "Prometheus metrics",
+          "perfAdvisor": "Perf advisor metrics",
+          "pgAuditLogs": "PG audit logs",
+          "customScripts": "Custom Scripts",
+          "ysqlDiagnosticQueries": "YSQL Diagnostic Queries",
+          "ycqlDiagnosticQueries": "YCQL Diagnostic Queries",
+          "ybAdminCommands": "yb-admin Commands"
+        },
+        "sensitiveTooltip": {
+          "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nUse customize bundle if you want to exclude core dumps.",
+          "pgAuditLogs": "PG audit logs can include SQL statement text and, depending on your audit configuration, parameter values. They are collected without filtering or redaction, so they may contain sensitive application or customer data. Review them before sharing."
+        },
+        "share": {
+          "title": "Share Bundle",
+          "download": "Download",
+          "sensitiveWarningTitle": "This bundle includes unredacted components that may contain sensitive data.",
+          "sensitiveWarningBody": "Review it before sharing outside your organization.",
+          "acknowledge": "I understand and want to share this data.",
+          "timeRange": "Time range",
+          "to": "to",
+          "redaction": "Redaction",
+          "unredactedIncluded": "Unredacted components included",
+          "unredactedTooltip": "PG audit logs and process core dumps don't support automatic redaction and may contain sensitive data.",
+          "destination": "Destination"
+        },
+        "ready": {
+          "title": "Support bundle ready",
+          "body_one": "{{size}} \u00b7 collected from {{count}} node. Share it with support or download it from Support Bundles.",
+          "body_other": "{{size}} \u00b7 collected from {{count}} nodes. Share it with support or download it from Support Bundles.",
+          "share": "Share Bundle",
+          "dismiss": "Dismiss",
+          "failed": "Support bundle {{bundleName}} could not be created.",
+          "statusUnavailable": "Couldn't check on a support bundle you created. See Support Bundles for its status."
         }
       }
     },
@@ -2988,12 +3146,46 @@
         "submitLabel": "Upgrade",
         "restartAfterInSecond": "Rolling Restart Delay Between Servers (secs)",
         "successMsg": "Success. Click <0>here</0> for task details",
+        "upgradeInitiatedMsg": "Linux version upgrade initiated",
         "sameVersionErrMsg": "Universe is already using the imageBundle \"{{image_name}}\". Performing OS patching using it will result in no operation.",
         "verifyImageText": "It is recommended to <b>verify that the selected image can boot successfully</b> on a standalone VM with the same instance type as the universe before initiating the upgrade.",
         "runPrecheckOnlyButton": "Run Pre-check Only",
         "marketplaceBasedWarning": "This upgrade replaces every node with a new instance, which gets a new IP and name, and moves the data onto it. If you have verified that the current and target images are eligible for an in-place upgrade, set the runtime configuration {{configKey}} to allow an in-place image upgrade instead.",
         "fullMoveInfoContent": "<b>Note!</b><br/><br/>A full move is <b>time-consuming</b>. YBA creates a new node from the target image for each existing node, moves the data onto the new nodes, and then removes the old ones. The new nodes get new IP addresses and names.<br/><br/>Throughout this entire process, no other Universe operations can take place, but your application will remain intact. It is advisable to <b>upgrade during off-peak hours.</b>",
-        "unknownMarketplaceFlagWarning": "Whether this image bundle is based on an OCI Marketplace image is unknown. An in-place upgrade will try to determine that and will fail if the image is Marketplace-based or if the lookup fails."
+        "unknownMarketplaceFlagWarning": "Whether this image bundle is based on an OCI Marketplace image is unknown. An in-place upgrade will try to determine that and will fail if the image is Marketplace-based or if the lookup fails.",
+        "continueWithout": "Continue without {{providers}}",
+        "and": "and",
+        "noTargetMicrocopy": "{{cloud}} has no target version selected and will not be upgraded.",
+        "noteLabel": "Note!",
+        "sameVersionRecommendation": "We recommend upgrading all universe nodes to the same Linux version. Different versions can complicate operations and troubleshooting.",
+        "viewPatchingGuide": "View patching guide",
+        "next": "Next",
+        "back": "Back",
+        "summary": "Summary",
+        "stepLinuxVersion": "Linux Version",
+        "stepUpgradePace": "Upgrade pace",
+        "beforeYouUpgradeIcon": "\ud83d\udc4b",
+        "beforeYouUpgradeTitle": "Before you upgrade ...",
+        "beforeYouUpgradeText": "Make sure that each selected image can boot on a standalone VM using the same instance type as its target nodes.",
+        "linuxVersionHeading": "Linux Version",
+        "linuxVersionQuestion": "What Linux version do you want to upgrade to?",
+        "selectTargetVersion": "Select a target version",
+        "manualUpgradeRequired": "Manual patching required",
+        "upgradePace": "Upgrade Pace",
+        "rollingUpgrade": "Rolling upgrade",
+        "maxNodesPerBatch": "Max nodes per batch:",
+        "waitBetweenBatches": "Wait between batches:",
+        "seconds": "seconds",
+        "temporaryRestrictions": "Temporary Restrictions",
+        "restrictionOperationsBlocked": "Some operations are blocked and will remain unavailable until the upgrade is completed.",
+        "restrictionSlowerPerformance": "Performance may be affected.",
+        "batch": "Batch",
+        "maxBatchSize": "Max size",
+        "maxBatchSizeValue": "{{count}} Node",
+        "waitTime": "Wait time",
+        "waitTimeValue": "{{seconds}}s",
+        "maxNodePerBatchTooltip": "Number of nodes upgraded in parallel.",
+        "waitBetweenBatchesTooltip": "Time YugabyteDB Anywhere waits after a batch rejoins the universe before starting the next batch."
       },
       "deleteModal": {
         "title": "Delete Linux Version",
@@ -5497,14 +5689,22 @@
         "close": "Close",
         "findOutMore": "Find Out More"
       },
-      "beforeProceedWithNewModal": {
-        "title": "“Database Audit Log ” has moved",
-        "note": "Database audit log is now available under  “<settings>Settings</settings>” tab.",
+      "sameFeaturesNewHomeModal": {
+        "title": "Same features, new home",
+        "description": "We've grouped related features together to make navigation simpler and more intuitive. Here's where to find them in the new UI.",
+        "databaseAuditLog": "Database audit log",
         "databaseAuditLogs": "Database audit logs settings",
         "databaseAuditLogExport": "Database audit log export settings",
+        "metrics": "Metrics",
+        "queries": "Queries",
+        "slowQueries": "Slow Queries",
+        "liveQueries": "Live Queries",
         "settings": "Settings",
+        "monitoring": "Monitoring",
         "nowLogs": "Logs",
         "nowTelemetryExport": "Telemetry Export",
+        "nowMetrics": "Metrics",
+        "nowQueries": "Queries",
         "close": "Close"
       },
       "unsupportedFeatureWarningModal": {

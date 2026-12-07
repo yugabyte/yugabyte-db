@@ -15,9 +15,11 @@ include $(top_builddir)/src/Makefile.global
 # be-fsstubs is here for historical reasons, probably belongs elsewhere
 
 OBJS = \
+	auth-oauth.o \
 	auth-sasl.o \
 	auth-scram.o \
 	auth.o \
+	be-fe-helpers.o \
 	be-fsstubs.o \
 	be-secure-common.o \
 	be-secure.o \
