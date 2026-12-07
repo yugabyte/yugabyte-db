@@ -169,6 +169,8 @@ class RetryingRpcTask : public server::RunnableMonitoredTask {
 
   virtual int max_delay_ms();
 
+  virtual int num_max_retries();
+
   // Callback meant to be invoked from asynchronous RPC service proxy calls.
   void RpcCallback();
 
@@ -245,8 +247,6 @@ class RetryingRpcTask : public server::RunnableMonitoredTask {
   void AbortIfScheduled();
 
   void SaveFinalStatusAndCallFinished(const Status& status);
-
-  virtual int num_max_retries();
 
   // Trace context active when this task was created, re-activated at the top of Run() so the task's
   // RPCs nest under it.

@@ -630,6 +630,8 @@ class UpdateTServer : public RetrySpecificTSRpcTask {
   }
 
  private:
+  static constexpr int64_t kMinDelayToLeaseLossMs = 1000;
+
   TabletId tablet_id() const override { return TabletId(); }
 
   void HandleResponse(int attempt) override;
@@ -643,7 +645,11 @@ class UpdateTServer : public RetrySpecificTSRpcTask {
   // The lease is checked only when an attempt starts or finishes, never when the cleanup poll marks
   // it lost. Without a cap, the task can sleep through the loss for up to
   // retrying_ts_rpc_max_delay_ms, so wake by the first cleanup poll after the lease deadline.
+  int64_t max_delay_ms_cap();
+
   int max_delay_ms() override;
+
+  int num_max_retries() override;
 
   StdStatusCallback callback_;
   Resp resp_;
@@ -2557,10 +2563,7 @@ bool UpdateTServer<Req, Resp>::SkipRequestIfLeaseExpired() {
 }
 
 template <class Req, class Resp>
-int UpdateTServer<Req, Resp>::max_delay_ms() {
-  // Keeps a delay past the lease deadline from failing the task as timed out, and from a burst of
-  // retries while the cleanup poll catches up.
-  constexpr int64_t kMinDelayToLeaseLossMs = 1000;
+int64_t UpdateTServer<Req, Resp>::max_delay_ms_cap() {
   // Without a live lease, the next SendRequest drops the tserver, so retry soon. The lease can be
   // lost after HandleResponse checked it, or the attempt can fail before reaching SendRequest.
   int64_t delay_ms = kMinDelayToLeaseLossMs;
@@ -2570,7 +2573,24 @@ int UpdateTServer<Req, Resp>::max_delay_ms() {
     delay_ms = std::max(
         lease_lost_by.GetDeltaSince(MonoTime::Now()).ToMilliseconds(), kMinDelayToLeaseLossMs);
   }
-  return narrow_cast<int>(std::min<int64_t>(RetrySpecificTSRpcTask::max_delay_ms(), delay_ms));
+  return delay_ms;
+}
+
+template <class Req, class Resp>
+int UpdateTServer<Req, Resp>::max_delay_ms() {
+  return narrow_cast<int>(std::min<int64_t>(
+      RetrySpecificTSRpcTask::max_delay_ms(), max_delay_ms_cap()));
+}
+
+template <class Req, class Resp>
+int UpdateTServer<Req, Resp>::num_max_retries() {
+  // Once we no longer have a live lease, we retry soon and frequently (see max_delay_ms()). Remove
+  // cap on retries since this will eventually go through once the tserver's lease is marked lost,
+  // and the frequent retries can otherwise cause the request to fail unnecessarily.
+  if (max_delay_ms_cap() == kMinDelayToLeaseLossMs) {
+    return std::numeric_limits<int>::max();
+  }
+  return RetrySpecificTSRpcTask::num_max_retries();
 }
 
 template <class Req, class Resp>
