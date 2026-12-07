@@ -25,8 +25,8 @@
 namespace yb {
 
 // Number of shards for state that threads on all CPUs update: flag_value if it is not zero, else an
-// eighth of the effective CPUs, at least 1 and at most 64. Up to 8 CPUs share a shard, which keeps
-// contention low while the per object cost of the shards stays bounded.
+// eighth of the CPUs, at least 1 and at most 64. About 8 CPUs share a shard, which keeps contention
+// low while the per object cost of the shards stays bounded.
 size_t NumCpuShards(size_t flag_value);
 
 // Base of a CpuSharded shard: cache line aligned, with its own mutex that the shard's methods use.

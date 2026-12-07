@@ -15,7 +15,7 @@
 
 #include <algorithm>
 
-#include "yb/util/cgroups.h"
+#include "yb/gutil/sysinfo.h"
 
 namespace yb {
 
@@ -23,7 +23,9 @@ size_t NumCpuShards(size_t flag_value) {
   if (flag_value) {
     return flag_value;
   }
-  static const size_t result = std::clamp<size_t>(NumEffectiveCPUs() / 8, 1, 64);
+  // A cgroup CPU quota limits CPU time, not how many CPUs run the process threads at once, so the
+  // shard count follows the CPU count rather than NumEffectiveCPUs().
+  static const size_t result = std::clamp<size_t>(base::NumCPUs() / 8, 1, 64);
   return result;
 }
 

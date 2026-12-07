@@ -437,12 +437,12 @@ ScopedReadOperation::~ScopedReadOperation() {
   Reset();
 }
 
-void ScopedReadOperation::operator=(ScopedReadOperation&& rhs) {
+ScopedReadOperation& ScopedReadOperation::operator=(ScopedReadOperation&& rhs) {
   Reset();
-  policy_ = rhs.policy_;
+  policy_ = std::exchange(rhs.policy_, nullptr);
   read_time_ = rhs.read_time_;
   reader_token_ = rhs.reader_token_;
-  rhs.policy_ = nullptr;
+  return *this;
 }
 
 void ScopedReadOperation::Reset() {

@@ -16,6 +16,7 @@
 #include <absl/synchronization/mutex.h>
 
 #include <set>
+#include <utility>
 
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/read_hybrid_time.h"
@@ -165,11 +166,11 @@ class ScopedReadOperation {
   ScopedReadOperation() = default;
 
   ScopedReadOperation(ScopedReadOperation&& rhs)
-      : policy_(rhs.policy_), read_time_(rhs.read_time_), reader_token_(rhs.reader_token_) {
-    rhs.policy_ = nullptr;
+      : policy_(std::exchange(rhs.policy_, nullptr)), read_time_(rhs.read_time_),
+        reader_token_(rhs.reader_token_) {
   }
 
-  void operator=(ScopedReadOperation&& rhs);
+  ScopedReadOperation& operator=(ScopedReadOperation&& rhs);
 
   static Result<ScopedReadOperation> Create(
       AbstractTablet* tablet,
