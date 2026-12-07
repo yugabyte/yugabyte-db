@@ -96,10 +96,13 @@ public class UniverseControllerRequestBinder {
   }
 
   /**
-   * Provider specifications are created and changed only through the v2 API. A v1 request may send
-   * a cluster's providerSpecifications only as they are stored, which is what a client sends back
-   * after reading a universe with several providers. A cluster that is not stored yet, such as a
-   * read replica a client builds from a copy of the primary's userIntent, may send the primary's.
+   * Checks the v1 create, configure and edit requests bound by {@link #bindFormDataToTaskParams}:
+   * they may not create or change provider specifications, which is left to the v2 API. Such a
+   * request may send a cluster's providerSpecifications only as they are stored, which is what a
+   * client sends back after reading a universe with several providers. A cluster that is not stored
+   * yet, such as a read replica a client builds from a copy of the primary's userIntent, may send
+   * the primary's. {@link #bindFormDataToUpgradeTaskParams} does not check this: it deep-merges the
+   * request's clusters, providerSpecifications included, over the stored ones.
    */
   static void rejectProviderSpecificationChanges(
       UniverseDefinitionTaskParams taskParams, @Nullable Universe universe) {
