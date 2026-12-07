@@ -49,6 +49,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.inject.Inject;
@@ -413,13 +414,12 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     ManagedLoadBalancerState lbState = universe.getUniverseDetails().getManagedLoadBalancerState();
     List<ManagedLoadBalancer> plannedLbs =
         ManagedLoadBalancerUtil.planLoadBalancers(cluster, lbState);
+    // Also the delete filter below, so the deferral can't miss a load balancer it deletes.
+    Predicate<ManagedLoadBalancer> isUnplannedLb =
+        lb ->
+            lb.getClusterUuid().equals(cluster.uuid) && plannedLbs.stream().noneMatch(lb::matches);
     boolean deletesLoadBalancers =
-        lbState != null
-            && lbState.getLoadBalancers().stream()
-                .anyMatch(
-                    lb ->
-                        lb.getClusterUuid().equals(cluster.uuid)
-                            && plannedLbs.stream().noneMatch(lb::matches));
+        lbState != null && lbState.getLoadBalancers().stream().anyMatch(isUnplannedLb);
     boolean deferToNextCluster =
         !cluster.uuid.equals(clusters.get(clusters.size() - 1).uuid)
             && nodesToProvision.isEmpty()
@@ -550,10 +550,7 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     // Delete the load balancers of the cluster that the new placement does not call for, after
     // their nodes are gone. This also cleans up a load balancer left by an edit that was rolled
     // back.
-    createDeleteManagedLoadBalancerTasks(
-        lb ->
-            lb.getClusterUuid().equals(cluster.uuid) && plannedLbs.stream().noneMatch(lb::matches),
-        false /* ignoreErrors */);
+    createDeleteManagedLoadBalancerTasks(isUnplannedLb, false /* ignoreErrors */);
 
     // Stop scrapping metrics from TServers that is set to be removed
     if (!newTservers.isEmpty()
