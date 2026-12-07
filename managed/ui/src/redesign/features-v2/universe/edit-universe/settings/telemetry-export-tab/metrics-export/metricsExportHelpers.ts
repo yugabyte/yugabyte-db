@@ -148,6 +148,8 @@ export const buildTelemetryConfig = (
       scrape_timeout_seconds: values.scrapeTimeoutSeconds,
       collection_level: values.collectionLevel,
       scrape_config_targets: values.scrapeConfigTargets,
+      // Not on the form; keep the value set through the API or Terraform.
+      show_help: currentTelemetryConfig?.metrics?.show_help,
       exporters: [buildMetricsExporter(values.telemetryConfigUuid, existingExporter)]
     }
   };

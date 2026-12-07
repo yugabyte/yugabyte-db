@@ -59,3 +59,11 @@ properties:
       - NODE_EXPORT
       - NODE_AGENT_EXPORT
       - OTEL_EXPORT
+  show_help:
+    description: |
+      Scrape YB master, tserver, YSQL and YCQL metrics with show_help. With true, YB sends metric type information, so the collector exports counters as monotonic sums. Set false to keep YB's metric names on OTLP exports to Prometheus, which otherwise add a _total suffix to counters. Applies to every exporter on the universe; false is rejected while a Dynatrace exporter is configured.
+    type: boolean
+    example: true
+    default: true
+    x-yba-api-since: 2026.2.0.0
+    x-yba-api-visibility: preview

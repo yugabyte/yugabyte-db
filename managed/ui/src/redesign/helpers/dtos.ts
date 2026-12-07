@@ -162,6 +162,7 @@ export interface UserIntent {
     scrapeIntervalSeconds: number;
     scrapeTimeoutSeconds: number;
     collectionLevel: string;
+    showHelp?: boolean;
     universeMetricsExporterConfig?: {
       exporterUuid: string;
       additionalTags: Record<string, string>;

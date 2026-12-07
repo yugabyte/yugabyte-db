@@ -13420,6 +13420,11 @@
           "format" : "int32",
           "type" : "integer"
         },
+        "showHelp" : {
+          "description" : "Scrape YB master, tserver, YSQL and YCQL metrics with show_help. With true, YB sends metric type information, so the collector exports counters as monotonic sums. Set false to keep YB's metric names on OTLP exports to Prometheus, which otherwise add a _total suffix to counters. Applies to every exporter on the universe; false is rejected while a Dynatrace exporter is configured. Null means true.",
+          "example" : true,
+          "type" : "boolean"
+        },
         "universeMetricsExporterConfig" : {
           "description" : "List of universe metrics exporter configurations. If empty, no metrics will be sent anywhere.",
           "items" : {
