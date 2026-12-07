@@ -23,10 +23,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -56,6 +58,7 @@ import org.apache.commons.lang3.StringUtils;
  * com.yugabyte.yw.commissioner.tasks.UniverseTaskBase#unlockUniverseForUpdate(java.util.UUID,
  * String)}.
  */
+@Slf4j
 @Abortable
 @Retryable
 @CanRollback(enabled = false)
@@ -107,12 +110,14 @@ public class RollbackResizeNode extends ResizeNode {
   /**
    * Re-runs eligibility and the shared disk-modify cooldown gate after lock/freeze. A retry can
    * still land inside the cloud window, and this is the last chance to fail before the rolling
-   * instance-change subtasks fire. Skips {@code super.createPrecheckTasks} because that calls
-   * {@code addBasicPrecheckTasks()} which assumes a healthy universe and would block rollback
-   * exactly when it is needed (leaderless tablets after a partial resize, etc.). Still refuses to
-   * run with an unknown master or tserver in the cluster, like the edit and add node rollbacks. The
-   * check is not strict, so a server the failed resize left stopped doesn't fail it, but it does
-   * fail with no master leader. See {@link #mastersMayHaveLeader}.
+   * instance-change subtasks fire. Skips {@code super.createPrecheckTasks}: the forward resize's
+   * node safety and comprehensive prechecks expect a healthy universe, and its OCI volume check is
+   * for the forward type change.
+   *
+   * <p>Runs the cluster consistency check on every attempt, like the edit and add node rollbacks,
+   * so an unknown master or tserver refuses the rollback. The check is not strict, so a server the
+   * failed resize left stopped doesn't fail it, but it does fail with no master leader. It is
+   * skipped when {@link #mastersMayHaveLeader} is false, and unknown servers are then not refused.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -122,17 +127,32 @@ public class RollbackResizeNode extends ResizeNode {
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
     if (mastersMayHaveLeader(universe)) {
       verifyClustersConsistency();
+    } else {
+      log.info(
+          "Skipping the cluster consistency check: the masters this rollback restarts may be"
+              + " stopped and leave no master leader");
     }
   }
 
   /**
    * False when the masters this rollback may have to start again are not outnumbered by the rest,
    * for example the only master on RF1. The consistency check would then fail for lack of a master
-   * leader, blocking the rollback that brings the masters back.
+   * leader, blocking the rollback that brings the masters back. A master may be stopped if it is
+   * still Resizing and this rollback restarts it: a batch of the failed resize, through its
+   * instance flow or its gflags restart, or of an earlier attempt of this rollback, stopped it and
+   * failed before setting it Live. Disk-only nodes are also Resizing but are not restarted.
    */
   private boolean mastersMayHaveLeader(Universe universe) {
+    Set<String> restartedMasters =
+        getNodesToBeRestarted().mastersList.stream()
+            .map(n -> n.nodeName)
+            .collect(Collectors.toSet());
     List<NodeDetails> masters = universe.getMasters();
-    long mayBeStopped = masters.stream().filter(this::mayBeLeftStopped).count();
+    long mayBeStopped =
+        masters.stream()
+            .filter(n -> n.state == NodeDetails.NodeState.Resizing)
+            .filter(n -> restartedMasters.contains(n.nodeName))
+            .count();
     return (masters.size() - mayBeStopped) * 2 > masters.size();
   }
 
