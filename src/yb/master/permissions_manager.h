@@ -146,8 +146,7 @@ class PermissionsManager final {
   void SetSecurityConfigOnLoadUnlocked(SysConfigInfo* security_config)
       REQUIRES(mutex_);
 
-  // Same lock type as CatalogManager::MutexType; see the comment there.
-  using MutexType = AbslMutex;
+  using MutexType = CatalogManagerMutexType;
   MutexType& mutex() RETURN_CAPABILITY(mutex_) {
     return mutex_;
   }

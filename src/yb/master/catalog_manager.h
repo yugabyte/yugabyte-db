@@ -2755,11 +2755,7 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
   // easy to make a "gettable set".
 
   // Lock protecting the various in memory storage structures.
-  //
-  // A blocking lock, not rw_spinlock: rw_spinlock waiters poll every microsecond (nanosleep) and
-  // never block. When thousands of RPC threads queue behind a long shared holder, such as a backup
-  // repack, the polling uses most of the CPU, which slows the holder and lengthens the stall.
-  using MutexType = AbslMutex;
+  using MutexType = CatalogManagerMutexType;
   using SharedLock = NonRecursiveSharedLock<MutexType>;
   using UniqueLock = yb::UniqueLock<MutexType>;
   using LockGuard = std::lock_guard<MutexType>;

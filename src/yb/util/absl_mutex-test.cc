@@ -29,8 +29,8 @@ namespace yb {
 
 class AbslMutexTest : public YBTest {};
 
-// CatalogManager relies on this: once a writer waits, new readers queue behind it instead of
-// joining a long shared holder and starving the writer. Timings are in shared_mutex-benchmark.
+// Once a writer waits, new readers queue behind it instead of joining a long shared holder and
+// starving the writer. Timings are in shared_mutex-benchmark.
 TEST_F(AbslMutexTest, ReadersQueueBehindWaitingWriter) {
   constexpr int kReaders = 20;
   AbslMutex mutex;

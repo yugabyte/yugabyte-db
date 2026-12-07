@@ -11,7 +11,7 @@
 // under the License.
 //
 
-// Reader/writer lock behavior under the contention CatalogManager::mutex_ sees, for the three
+// Reader/writer lock behavior when many readers and a writer contend for one lock, for the three
 // shared locks in the tree: rw_spinlock, RWMutex (writer-preferring, as leader_mutex_ uses it) and
 // AbslMutex. Each case is one scenario run once per repetition; the reported time is the interval
 // named in the case's comment, and the counters hold the rest of the measurements.
