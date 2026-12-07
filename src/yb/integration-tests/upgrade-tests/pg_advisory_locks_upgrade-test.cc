@@ -139,7 +139,9 @@ INSTANTIATE_TEST_CASE_P(NumAdvisoryLockTablets, PgAdvisoryLocksUpgradeTest, test
 
 // yb_silence_advisory_locks_not_supported_error only applies while advisory locks are unavailable.
 // The source version already has them, so the GUC must not turn locks into no-ops at any point of
-// the upgrade, including before finalize.
+// the upgrade, including before finalize. With this source the AutoFlag is already promoted, so
+// this doesn't reach the table check: it pins the pre-finalize behavior against a change that would
+// key the no-op off the upgrade not being finalized, which would silence locks on every upgrade.
 class PgAdvisoryLocksSilenceGucUpgradeTest : public PgAdvisoryLocksUpgradeTest {
  public:
   PgAdvisoryLocksSilenceGucUpgradeTest() : PgAdvisoryLocksUpgradeTest(kBuild_2026_1_2_0) {}

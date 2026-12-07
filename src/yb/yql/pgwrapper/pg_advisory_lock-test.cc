@@ -427,30 +427,16 @@ TEST_F(PgAdvisoryLockTest, ToggleAdvisoryLockFlag) {
   auto s = conn.Fetch("SELECT pg_advisory_lock(10);");
   ASSERT_NOK(s);
   ASSERT_STR_CONTAINS(s.status().message().ToBuffer(), "ERROR:  advisory locks are disabled");
+  // The silence GUC doesn't apply once the advisory locks table exists.
+  ASSERT_OK(conn.Execute("SET yb_silence_advisory_locks_not_supported_error = on"));
+  s = conn.Fetch("SELECT pg_try_advisory_lock(10);");
+  ASSERT_NOK(s);
+  ASSERT_STR_CONTAINS(s.status().message().ToBuffer(), "ERROR:  advisory locks are disabled");
   // Unlock should succeed, this because it ensures that any acquired advisory locks can
   // still be released even if user disables the ysql_yb_enable_advisory_locks flag at runtime
   ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>("SELECT pg_advisory_unlock(10);")));
   // Verify that unlock attempt return false because the lock is already released.
   ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>("SELECT pg_advisory_unlock(10);")));
-}
-
-// Once the advisory locks table exists, the silence GUC must not turn locks into no-ops, even with
-// ysql_yb_enable_advisory_locks turned off: acquires fail, and a lock taken before the flag was
-// turned off is still released through DocDB.
-TEST_F(PgAdvisoryLockTest, SilenceGucIgnoredWhileAdvisoryLocksDisabled) {
-  auto conn = ASSERT_RESULT(Connect());
-  ASSERT_OK(conn.Fetch("SELECT pg_advisory_lock(10)"));
-
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_advisory_locks) = false;
-  ASSERT_OK(conn.Execute("SET yb_silence_advisory_locks_not_supported_error = on"));
-  for (const auto* query : {
-           "SELECT pg_advisory_lock(11)", "SELECT pg_try_advisory_lock(11)"}) {
-    auto s = conn.Fetch(query);
-    ASSERT_NOK(s);
-    ASSERT_STR_CONTAINS(s.status().message().ToBuffer(), "advisory locks are disabled");
-  }
-  ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>("SELECT pg_advisory_unlock(10)")));
-  ASSERT_FALSE(ASSERT_RESULT(conn.FetchRow<bool>("SELECT pg_advisory_unlock(10)")));
 }
 
 class PgAdvisoryLockTestMultipleTablets : public PgAdvisoryLockTest {
