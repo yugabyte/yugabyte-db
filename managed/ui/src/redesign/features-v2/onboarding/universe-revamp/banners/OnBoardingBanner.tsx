@@ -28,7 +28,7 @@ import {
   useOnboardingNewExperienceEnabled
 } from '../helper-methods';
 import { TourStep, dismissTourStep, isTourProgressReady, isTourStepDismissed } from '../tour-progress';
-import { DEFAULT_RELEASE_NOTES_URL } from '../modals/HelperComponent';
+import { ENABLE_NEW_EXPERIENCE_DOCS_URL } from '../modals/HelperComponent';
 import { UnsupportedFeatureWarningModal } from '../modals/UnsupportedFeatureWarningModal';
 import { WhatChangedModal } from '../modals/WhatChangedModal';
 import {
@@ -553,7 +553,7 @@ export const OnBoardingBanner: FC = () => {
                         </TooltipBody>
                       </Box>
                       <TooltipLink
-                        href={DEFAULT_RELEASE_NOTES_URL}
+                        href={ENABLE_NEW_EXPERIENCE_DOCS_URL}
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={(event) => event.stopPropagation()}
