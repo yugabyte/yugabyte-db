@@ -99,7 +99,10 @@ typedef struct PgBackendGSSStatus
  * middle of a query or transaction uses a consistent snapshot of the system
  * catalog (technically, only the cache does, not direct reads/writes to/from
  * system catalog).  The catalog version indicates that snapshot.  has_version
- * is false for backends that are idle (and not in txn) or non-client backends.
+ * is false for client backends that are idle (and not in txn).  A
+ * database-connected background worker other than a parallel worker sets it
+ * only while it reports a query or an open transaction through
+ * pgstat_report_activity; other non-client processes never set it.
  * catalog_pinned_to_historical_read_time is true while the backend's catalog
  * is pinned to yb_read_time (YbIsCatalogPinnedToReadTime). Such a backend is
  * reported as having no version, so DDLs don't wait for it to catch up and the

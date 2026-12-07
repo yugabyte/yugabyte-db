@@ -27,6 +27,7 @@
 
 /* YB includes */
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "catalog/pg_database.h"
 #include "pg_yb_utils.h"
 #include "utils/syscache.h"
@@ -92,6 +93,9 @@ const ShmemCallbacks BackendStatusShmemCallbacks = {
 	.init_fn = BackendStatusShmemInit,
 	.attach_fn = BackendStatusShmemAttach,
 };
+
+/* YB declarations */
+static void yb_pgstat_report_bgworker_catalog_version(BackendState state);
 
 static char *DatabaseNameBuffer = NULL;
 
@@ -319,6 +323,16 @@ pgstat_bestart_initial(void)
 	/* YB: don't report the slot's previous occupant's memory usage */
 	if (YBIsEnabledInPostgresEnvVar())
 		lbeentry.yb_st_allocated_mem_bytes = PgMemTracker.backend_cur_allocated_mem_bytes;
+
+	/*
+	 * YB: The slot still holds the previous process's catalog version status.
+	 * No process holds a catalog snapshot yet: a client backend publishes one
+	 * per message in PostgresMain, and a background worker while it reports a
+	 * query or an open transaction (see
+	 * yb_pgstat_report_bgworker_catalog_version).
+	 */
+	if (YBIsEnabledInPostgresEnvVar())
+		lbeentry.yb_st_catalog_version.has_version = false;
 
 	/*
 	 * We may not have a MyProcPort (eg, if this is the autovacuum process).
@@ -642,6 +656,10 @@ pgstat_report_activity(BackendState state, const char *cmd_str)
 
 	if (!beentry)
 		return;
+
+	/* YB: done regardless of track_activities */
+	if (IsYugaByteEnabled())
+		yb_pgstat_report_bgworker_catalog_version(state);
 
 	if (!pgstat_track_activities)
 	{
@@ -1525,6 +1543,40 @@ yb_pgstat_set_has_catalog_version(bool has_version)
 	vbeentry->yb_st_catalog_version.has_version = has_version;
 
 	PGSTAT_END_WRITE_ACTIVITY(vbeentry);
+}
+
+/* ----------
+ * yb_pgstat_report_bgworker_catalog_version() -
+ *
+ *		A background worker that runs queries reports them through
+ *		pgstat_report_activity, as PostgresMain does for a client.  While such
+ *		a worker reports a query or an open transaction, publish its catalog
+ *		version so that the wait for backends' catalog versions covers it.  The
+ *		version is published when the worker leaves the idle state and stays
+ *		fixed until it reports idle again, as a client's stays fixed for a
+ *		message.  A parallel worker runs inside its leader's query, which the
+ *		leader publishes.
+ * ----------
+ */
+static void
+yb_pgstat_report_bgworker_catalog_version(BackendState state)
+{
+	bool		has_version;
+
+	if (MyBEEntry == NULL || MyBackendType != B_BG_WORKER ||
+		IsParallelWorker() || !OidIsValid(MyDatabaseId))
+		return;
+
+	has_version = (state == STATE_RUNNING ||
+				   state == STATE_FASTPATH ||
+				   state == STATE_IDLEINTRANSACTION ||
+				   state == STATE_IDLEINTRANSACTION_ABORTED);
+	if (has_version == MyBEEntry->yb_st_catalog_version.has_version)
+		return;
+
+	if (has_version)
+		yb_pgstat_set_catalog_version(YbGetCatalogCacheVersion());
+	yb_pgstat_set_has_catalog_version(has_version);
 }
 
 void
