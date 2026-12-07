@@ -77,10 +77,7 @@ public class TableManagerYb extends DevopsBase {
     Architecture arch = universe.getUniverseDetails().arch;
     Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
 
-    Region region =
-        Region.get(
-            primaryCluster
-                .getAllRegionUUIDs().iterator().next());
+    Region region = Region.get(primaryCluster.getFirstRegionUUID());
     UniverseDefinitionTaskParams.UserIntent userIntent = primaryCluster.userIntent;
     Provider provider = Provider.get(region.getProvider().getUuid());
 

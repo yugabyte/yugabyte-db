@@ -174,9 +174,7 @@ public class BackupPreflightValidate extends AbstractTaskBase {
         tserverSpaceCheck(tserver, spaceNeeded, configData.backupLocation, universe);
       } else {
         UserIntent intent = primaryCluster.userIntent;
-        int numRegions =
-            primaryCluster
-                .getAllRegionUUIDs().size();
+        int numRegions = primaryCluster.getAllRegionUUIDs().size();
         String preferredRegion =
             intent.preferredRegion != null
                 ? Region.getOrBadRequest(intent.preferredRegion).getCode()
