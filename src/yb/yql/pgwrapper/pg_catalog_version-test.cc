@@ -557,9 +557,9 @@ class PgCatalogVersionTest : public LibPqTestBase {
     for (size_t i = 0; i < indexes.size(); ++i) {
       auto result = ASSERT_RESULT(conns[i].FetchAllAsString("SELECT 1"));
       ASSERT_EQ(result, "1");
-      // i == 0 needs to be NOSUPERUSER or else it is a noop that does not increment
+      // i == 0 needs to be NOCREATEDB or else it is a noop that does not increment
       // the catalog version.
-      ASSERT_OK(BumpCatalogVersion(1, &conn_yugabyte, i % 2 == 0 ? "NOSUPERUSER" : "SUPERUSER"));
+      ASSERT_OK(BumpCatalogVersion(1, &conn_yugabyte, i % 2 == 0 ? "NOCREATEDB" : "CREATEDB"));
       WaitForCatalogVersionToPropagate();
     }
     // Use datid != 1 to exclude template1, which is the database that the tserver
@@ -1271,7 +1271,7 @@ TEST_F(PgCatalogVersionTest, ResetIsGlobalDdlState) {
   ASSERT_OK(conn_yugabyte.Execute("SET yb_test_fail_next_inc_catalog_version=true"));
   // The following ALTER ROLE is a global impact DDL statement. It will
   // fail due to yb_test_fail_next_inc_catalog_version=true.
-  auto status = conn_yugabyte.Execute("ALTER ROLE yugabyte NOSUPERUSER");
+  auto status = conn_yugabyte.Execute("ALTER ROLE yugabyte NOCREATEDB");
   ASSERT_TRUE(status.IsNetworkError()) << status;
   ASSERT_STR_CONTAINS(status.ToString(), "Failed increment catalog version as requested");
 
@@ -2251,7 +2251,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeSingleTable) {
   auto result = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
-  const string expected = Format("$0, 2, 792", yugabyte_db_oid);
+  const string expected = Format("$0, 2, 816", yugabyte_db_oid);
   ASSERT_EQ(result, expected);
 }
 
@@ -2267,7 +2267,7 @@ TEST_F(PgCatalogVersionTest, AnalyzeTwoTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   const string expected = IsTransactionalDdlEnabled()
-      ? Format("$0, 2, 792; $0, 3, 624", yugabyte_db_oid)
+      ? Format("$0, 2, 816; $0, 3, 600", yugabyte_db_oid)
       : Format("$0, 2, 1416", yugabyte_db_oid);
   ASSERT_EQ(result, expected);
 }
@@ -2281,17 +2281,17 @@ TEST_F(PgCatalogVersionTest, AnalyzeAllTables) {
       "SELECT db_oid, current_version, length(messages) FROM pg_yb_invalidation_messages"));
   LOG(INFO) << "result:\n" << result;
   string expected = IsTransactionalDdlEnabled()
-      ? "$0, 2, 120; $0, 3, 768; $0, 4, 624; $0, 5, 720; "
-        "$0, 6, 792; $0, 7, 504; $0, 8, 96; $0, 9, 600; $0, 10, 192; "
-        "$0, 11, 168; $0, 12, 216; $0, 13, 528; $0, 14, 96; $0, 15, 216; "
-        "$0, 16, 144; $0, 17, 144; $0, 18, 624; $0, 19, 192; $0, 20, 168; "
+      ? "$0, 2, 120; $0, 3, 768; $0, 4, 600; $0, 5, 720; "
+        "$0, 6, 816; $0, 7, 288; $0, 8, 168; $0, 9, 648; $0, 10, 192; "
+        "$0, 11, 192; $0, 12, 216; $0, 13, 528; $0, 14, 96; $0, 15, 216; "
+        "$0, 16, 144; $0, 17, 144; $0, 18, 672; $0, 19, 192; $0, 20, 168; "
         "$0, 21, 96; $0, 22, 504; $0, 23, 216; $0, 24, 96; $0, 25, 216; "
         "$0, 26, 360; $0, 27, 192; $0, 28, 120; $0, 29, 192; $0, 30, 72; "
-        "$0, 31, 120; $0, 32, 264; $0, 33, 168; $0, 34, 144; $0, 35, 192; "
+        "$0, 31, 120; $0, 32, 288; $0, 33, 288; $0, 34, 144; $0, 35, 192; "
         "$0, 36, 120; $0, 37, 96; $0, 38, 120; $0, 39, 216; $0, 40, 96; "
         "$0, 41, 48; $0, 42, 240; $0, 43, 168; $0, 44, 120; $0, 45, 120; "
         "$0, 46, 96"
-      : "$0, 2, 11064";
+      : "$0, 2, 11184";
   expected = Format(expected, yugabyte_db_oid);
   if (result != expected) {
     LOG(INFO) << ASSERT_RESULT(conn_yugabyte.FetchAllAsString(
@@ -2538,13 +2538,14 @@ DROP TABLE tempTable2;
   LOG(INFO) << "result.size(): " << result.size();
   LOG(INFO) << "fingerprint: " << fingerprint;
   // Concurrent CREATE INDEX produces one extra invalidation message with object locking
-  // (post-backfill WaitForBackendsCatalogVersion).
+  // (post-backfill WaitForBackendsCatalogVersion). Object locking is off by default in debug
+  // builds (fastdebug, ASAN, TSAN), so they check the second pair of values.
   if (IsObjectLockingEnabled()) {
-    ASSERT_EQ(result.size(), 81203U);
-    ASSERT_EQ(fingerprint, 12064643112462199543UL);
+    ASSERT_EQ(result.size(), 84371U);
+    ASSERT_EQ(fingerprint, 2847386067960096240UL);
   } else {
-    ASSERT_EQ(result.size(), 81149U);
-    ASSERT_EQ(fingerprint, 16593107344753565685UL);
+    ASSERT_EQ(result.size(), 84317U);
+    ASSERT_EQ(fingerprint, 15160001237822712471UL);
   }
 }
 
@@ -2862,7 +2863,7 @@ COMMIT;
 
   // version 2 messages.
   auto result2 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 2)));
-  ASSERT_EQ(result2.size(), 144U);
+  ASSERT_EQ(result2.size(), 48U);
 
   // version 3 messages.
   auto result3 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 3)));
@@ -2870,7 +2871,7 @@ COMMIT;
 
   // version 4 messages.
   auto result4 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 4)));
-  ASSERT_EQ(result4.size(), 144U);
+  ASSERT_EQ(result4.size(), 48U);
 
   // version 5 messages.
   auto result5 = ASSERT_RESULT(conn_yugabyte.FetchAllAsString(Format(query, 5)));
@@ -3371,11 +3372,11 @@ TEST_F(PgCatalogVersionTest, InvalMessageDeltaTableLoad) {
               << ", get_schema_count_before: " << get_schema_count_before
               << ", get_schema_count_after: " << get_schema_count_after;
     if (i == 0) {
-      ASSERT_EQ(open_table_count_after - open_table_count_before, 143);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 734);
+      ASSERT_EQ(open_table_count_after - open_table_count_before, 146);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 737);
     } else {
-      ASSERT_EQ(open_table_count_after - open_table_count_before, 638);
-      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 834);
+      ASSERT_EQ(open_table_count_after - open_table_count_before, 641);
+      ASSERT_EQ(get_schema_count_after - get_schema_count_before, 837);
     }
   }
 }

@@ -728,27 +728,46 @@ $$ AS query \gset
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT MIN(created_at) AS earliest, MAX(created_at) AS latest
 FROM "gv$node_metrics";
-                                                   QUERY PLAN                                                   
-----------------------------------------------------------------------------------------------------------------
- Finalize Aggregate
-   Output: min("gv$node_metrics_1".created_at), max("gv$node_metrics_1".created_at)
-   ->  Append
-         ->  Partial Aggregate
-               Output: PARTIAL min("gv$node_metrics_1".created_at), PARTIAL max("gv$node_metrics_1".created_at)
-               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-                     Output: "gv$node_metrics_1".created_at
-                     Remote SQL: SELECT created_at FROM public.local_node_metrics
-         ->  Partial Aggregate
-               Output: PARTIAL min("gv$node_metrics_2".created_at), PARTIAL max("gv$node_metrics_2".created_at)
-               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-                     Output: "gv$node_metrics_2".created_at
-                     Remote SQL: SELECT created_at FROM public.local_node_metrics
-         ->  Partial Aggregate
-               Output: PARTIAL min("gv$node_metrics_3".created_at), PARTIAL max("gv$node_metrics_3".created_at)
-               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-                     Output: "gv$node_metrics_3".created_at
-                     Remote SQL: SELECT created_at FROM public.local_node_metrics
-(18 rows)
+                                                                        QUERY PLAN                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+ Result
+   Output: (InitPlan minmax_1).col1, (InitPlan minmax_2).col1
+   Replaces: MinMaxAggregate
+   InitPlan minmax_1
+     ->  Limit
+           Output: "gv$node_metrics".created_at
+           ->  Merge Append
+                 Sort Key: "gv$node_metrics".created_at
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                       Output: "gv$node_metrics_1".created_at
+                       Remote Filter: ("gv$node_metrics_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at ASC NULLS LAST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                       Output: "gv$node_metrics_2".created_at
+                       Remote Filter: ("gv$node_metrics_2".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at ASC NULLS LAST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                       Output: "gv$node_metrics_3".created_at
+                       Remote Filter: ("gv$node_metrics_3".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at ASC NULLS LAST
+   InitPlan minmax_2
+     ->  Limit
+           Output: "gv$node_metrics_4".created_at
+           ->  Merge Append
+                 Sort Key: "gv$node_metrics_4".created_at DESC
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1_1"
+                       Output: "gv$node_metrics_1_1".created_at
+                       Remote Filter: ("gv$node_metrics_1_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at DESC NULLS FIRST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2_1"
+                       Output: "gv$node_metrics_2_1".created_at
+                       Remote Filter: ("gv$node_metrics_2_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at DESC NULLS FIRST
+                 ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3_1"
+                       Output: "gv$node_metrics_3_1".created_at
+                       Remote Filter: ("gv$node_metrics_3_1".created_at IS NOT NULL)
+                       Remote SQL: SELECT created_at FROM public.local_node_metrics WHERE ((created_at IS NOT NULL)) ORDER BY created_at DESC NULLS FIRST
+(37 rows)
 
 SELECT MIN(created_at) AS earliest, MAX(created_at) AS latest
 FROM "gv$node_metrics";
@@ -869,34 +888,32 @@ EXPLAIN (VERBOSE, COSTS OFF)
 SELECT node_id, COUNT(*) FROM "gv$node_metrics"
 GROUP BY node_id
 ORDER BY node_id;
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
- Sort
-   Output: "gv$node_metrics_1".node_id, (count(*))
-   Sort Key: "gv$node_metrics_1".node_id
-   ->  Finalize HashAggregate
-         Output: "gv$node_metrics_1".node_id, count(*)
-         Group Key: "gv$node_metrics_1".node_id
-         ->  Append
-               ->  Partial HashAggregate
-                     Output: "gv$node_metrics_1".node_id, PARTIAL count(*)
-                     Group Key: "gv$node_metrics_1".node_id
-                     ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-                           Output: "gv$node_metrics_1".node_id
-                           Remote SQL: SELECT node_id FROM public.local_node_metrics
-               ->  Partial HashAggregate
-                     Output: "gv$node_metrics_2".node_id, PARTIAL count(*)
-                     Group Key: "gv$node_metrics_2".node_id
-                     ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-                           Output: "gv$node_metrics_2".node_id
-                           Remote SQL: SELECT node_id FROM public.local_node_metrics
-               ->  Partial HashAggregate
-                     Output: "gv$node_metrics_3".node_id, PARTIAL count(*)
-                     Group Key: "gv$node_metrics_3".node_id
-                     ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-                           Output: "gv$node_metrics_3".node_id
-                           Remote SQL: SELECT node_id FROM public.local_node_metrics
-(25 rows)
+                                                  QUERY PLAN                                                   
+---------------------------------------------------------------------------------------------------------------
+ Finalize GroupAggregate
+   Output: "gv$node_metrics_1".node_id, count(*)
+   Group Key: "gv$node_metrics_1".node_id
+   ->  Merge Append
+         Sort Key: "gv$node_metrics_1".node_id
+         ->  Partial GroupAggregate
+               Output: "gv$node_metrics_1".node_id, PARTIAL count(*)
+               Group Key: "gv$node_metrics_1".node_id
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                     Output: "gv$node_metrics_1".node_id
+                     Remote SQL: SELECT node_id FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST
+         ->  Partial GroupAggregate
+               Output: "gv$node_metrics_2".node_id, PARTIAL count(*)
+               Group Key: "gv$node_metrics_2".node_id
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                     Output: "gv$node_metrics_2".node_id
+                     Remote SQL: SELECT node_id FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST
+         ->  Partial GroupAggregate
+               Output: "gv$node_metrics_3".node_id, PARTIAL count(*)
+               Group Key: "gv$node_metrics_3".node_id
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                     Output: "gv$node_metrics_3".node_id
+                     Remote SQL: SELECT node_id FROM public.local_node_metrics ORDER BY node_id ASC NULLS LAST
+(23 rows)
 
 SELECT node_id, COUNT(*) FROM "gv$node_metrics"
 GROUP BY node_id
@@ -1453,7 +1470,7 @@ ORDER BY node_id, metric_name;
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge Append
    Sort Key: "gv$node_metrics_4".node_id, "gv$node_metrics_4".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1474,15 +1491,15 @@ ORDER BY node_id, metric_name;
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_5"
          Output: "gv$node_metrics_5".node_id, "gv$node_metrics_5".metric_name, "gv$node_metrics_5".metric_value
-         Remote Filter: ("gv$node_metrics_5".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_5".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_6"
          Output: "gv$node_metrics_6".node_id, "gv$node_metrics_6".metric_name, "gv$node_metrics_6".metric_value
-         Remote Filter: ("gv$node_metrics_6".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_6".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_7"
          Output: "gv$node_metrics_7".node_id, "gv$node_metrics_7".metric_name, "gv$node_metrics_7".metric_value
-         Remote Filter: ("gv$node_metrics_7".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_7".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
 (33 rows)
 
@@ -1491,12 +1508,11 @@ SELECT node_id, metric_name, metric_value
 FROM "gv$node_metrics"
 WHERE metric_value > (SELECT AVG(metric_value) FROM "gv$node_metrics") AND event_count > (SELECT MIN(event_count) FROM "gv$node_metrics")
 ORDER BY node_id, metric_name;
-                                                                                     QUERY PLAN                                                                                     
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Output: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name, "gv$node_metrics_8".metric_value
+                                                                                                                QUERY PLAN                                                                                                                
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Append
    Sort Key: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1515,10 +1531,11 @@ ORDER BY node_id, metric_name;
                        ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                              Output: "gv$node_metrics_3".metric_value
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics
-   InitPlan 3 (returns $2)
+   InitPlan expr_2
      ->  Result
-           Output: $1
-           InitPlan 2 (returns $1)
+           Output: (InitPlan minmax_1).col1
+           Replaces: MinMaxAggregate
+           InitPlan minmax_1
              ->  Limit
                    Output: "gv$node_metrics".event_count
                    ->  Merge Append
@@ -1535,20 +1552,19 @@ ORDER BY node_id, metric_name;
                                Output: "gv$node_metrics_3_1".event_count
                                Remote Filter: ("gv$node_metrics_3_1".event_count IS NOT NULL)
                                Remote SQL: SELECT event_count FROM public.local_node_metrics WHERE ((event_count IS NOT NULL)) ORDER BY event_count ASC NULLS LAST
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
-               Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
-               Remote Filter: (("gv$node_metrics_9".metric_value > $0) AND ("gv$node_metrics_9".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
-               Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
-               Remote Filter: (("gv$node_metrics_10".metric_value > $0) AND ("gv$node_metrics_10".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
-               Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
-               Remote Filter: (("gv$node_metrics_11".metric_value > $0) AND ("gv$node_metrics_11".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-(55 rows)
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
+         Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
+         Remote Filter: (("gv$node_metrics_9".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_9".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
+         Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
+         Remote Filter: (("gv$node_metrics_10".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_10".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
+         Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
+         Remote Filter: (("gv$node_metrics_11".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_11".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+(54 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT node_id, metric_name, metric_value
@@ -1559,7 +1575,7 @@ ORDER BY node_id, metric_name;
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge Append
    Sort Key: "gv$node_metrics_4".node_id, "gv$node_metrics_4".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1583,15 +1599,15 @@ ORDER BY node_id, metric_name;
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics WHERE ((node_id = 999))
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_5"
          Output: "gv$node_metrics_5".node_id, "gv$node_metrics_5".metric_name, "gv$node_metrics_5".metric_value
-         Remote Filter: ("gv$node_metrics_5".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_5".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_6"
          Output: "gv$node_metrics_6".node_id, "gv$node_metrics_6".metric_name, "gv$node_metrics_6".metric_value
-         Remote Filter: ("gv$node_metrics_6".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_6".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
    ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_7"
          Output: "gv$node_metrics_7".node_id, "gv$node_metrics_7".metric_name, "gv$node_metrics_7".metric_value
-         Remote Filter: ("gv$node_metrics_7".metric_value > $0)
+         Remote Filter: ("gv$node_metrics_7".metric_value > (InitPlan expr_1).col1)
          Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
 (36 rows)
 
@@ -1600,12 +1616,11 @@ SELECT node_id, metric_name, metric_value
 FROM "gv$node_metrics"
 WHERE metric_value > (SELECT AVG(metric_value) FROM "gv$node_metrics") AND event_count > (SELECT MIN(event_count) FROM "gv$node_metrics" WHERE node_id = 999)
 ORDER BY node_id, metric_name;
-                                                                                       QUERY PLAN                                                                                        
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Output: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name, "gv$node_metrics_8".metric_value
+                                                                                                                QUERY PLAN                                                                                                                
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Merge Append
    Sort Key: "gv$node_metrics_8".node_id, "gv$node_metrics_8".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Finalize Aggregate
            Output: avg("gv$node_metrics_1".metric_value)
            ->  Append
@@ -1624,10 +1639,11 @@ ORDER BY node_id, metric_name;
                        ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                              Output: "gv$node_metrics_3".metric_value
                              Remote SQL: SELECT metric_value FROM public.local_node_metrics
-   InitPlan 3 (returns $2)
+   InitPlan expr_2
      ->  Result
-           Output: $1
-           InitPlan 2 (returns $1)
+           Output: (InitPlan minmax_1).col1
+           Replaces: MinMaxAggregate
+           InitPlan minmax_1
              ->  Limit
                    Output: "gv$node_metrics".event_count
                    ->  Merge Append
@@ -1644,20 +1660,19 @@ ORDER BY node_id, metric_name;
                                Output: "gv$node_metrics_3_1".event_count
                                Remote Filter: (("gv$node_metrics_3_1".event_count IS NOT NULL) AND ("gv$node_metrics_3_1".node_id = 999))
                                Remote SQL: SELECT event_count FROM public.local_node_metrics WHERE ((event_count IS NOT NULL)) AND ((node_id = 999)) ORDER BY event_count ASC NULLS LAST
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
-               Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
-               Remote Filter: (("gv$node_metrics_9".metric_value > $0) AND ("gv$node_metrics_9".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
-               Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
-               Remote Filter: (("gv$node_metrics_10".metric_value > $0) AND ("gv$node_metrics_10".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
-               Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
-               Remote Filter: (("gv$node_metrics_11".metric_value > $0) AND ("gv$node_metrics_11".event_count > $2))
-               Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer))
-(55 rows)
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_9"
+         Output: "gv$node_metrics_9".node_id, "gv$node_metrics_9".metric_name, "gv$node_metrics_9".metric_value
+         Remote Filter: (("gv$node_metrics_9".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_9".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_10"
+         Output: "gv$node_metrics_10".node_id, "gv$node_metrics_10".metric_name, "gv$node_metrics_10".metric_value
+         Remote Filter: (("gv$node_metrics_10".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_10".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+   ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_11"
+         Output: "gv$node_metrics_11".node_id, "gv$node_metrics_11".metric_name, "gv$node_metrics_11".metric_value
+         Remote Filter: (("gv$node_metrics_11".metric_value > (InitPlan expr_1).col1) AND ("gv$node_metrics_11".event_count > (InitPlan expr_2).col1))
+         Remote SQL: SELECT node_id, metric_name, metric_value FROM public.local_node_metrics WHERE ((metric_value > $1::double precision)) AND ((event_count > $2::integer)) ORDER BY node_id ASC NULLS LAST, metric_name ASC NULLS LAST
+(54 rows)
 
 SELECT node_id, metric_name, metric_value
 FROM "gv$node_metrics"
@@ -1789,21 +1804,21 @@ ORDER BY node_id, metric_name;
  Sort
    Output: "gv$node_metrics".node_id, "gv$node_metrics".metric_name, "gv$node_metrics".tag
    Sort Key: "gv$node_metrics".node_id
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Result *RESULT*
            Output: ''::character varying
    ->  Append
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
                Output: "gv$node_metrics_1".node_id, "gv$node_metrics_1".metric_name, "gv$node_metrics_1".tag
-               Remote Filter: (("gv$node_metrics_1".metric_name)::text = ($0)::text)
+               Remote Filter: (("gv$node_metrics_1".metric_name)::text = ((InitPlan expr_1).col1)::text)
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((metric_name = $1::character varying))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
                Output: "gv$node_metrics_2".node_id, "gv$node_metrics_2".metric_name, "gv$node_metrics_2".tag
-               Remote Filter: (("gv$node_metrics_2".metric_name)::text = ($0)::text)
+               Remote Filter: (("gv$node_metrics_2".metric_name)::text = ((InitPlan expr_1).col1)::text)
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((metric_name = $1::character varying))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                Output: "gv$node_metrics_3".node_id, "gv$node_metrics_3".metric_name, "gv$node_metrics_3".tag
-               Remote Filter: (("gv$node_metrics_3".metric_name)::text = ($0)::text)
+               Remote Filter: (("gv$node_metrics_3".metric_name)::text = ((InitPlan expr_1).col1)::text)
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((metric_name = $1::character varying))
 (19 rows)
 
@@ -1817,21 +1832,21 @@ ORDER BY node_id, metric_name;
  Sort
    Output: "gv$node_metrics".node_id, "gv$node_metrics".metric_name, "gv$node_metrics".tag
    Sort Key: "gv$node_metrics".node_id, "gv$node_metrics".metric_name
-   InitPlan 1 (returns $0)
+   InitPlan expr_1
      ->  Result *RESULT*
            Output: NULL::character(5)
    ->  Append
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
                Output: "gv$node_metrics_1".node_id, "gv$node_metrics_1".metric_name, "gv$node_metrics_1".tag
-               Remote Filter: (NOT ("gv$node_metrics_1".tag IS DISTINCT FROM $0))
+               Remote Filter: (NOT ("gv$node_metrics_1".tag IS DISTINCT FROM (InitPlan expr_1).col1))
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((NOT (tag IS DISTINCT FROM $1::character(5))))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
                Output: "gv$node_metrics_2".node_id, "gv$node_metrics_2".metric_name, "gv$node_metrics_2".tag
-               Remote Filter: (NOT ("gv$node_metrics_2".tag IS DISTINCT FROM $0))
+               Remote Filter: (NOT ("gv$node_metrics_2".tag IS DISTINCT FROM (InitPlan expr_1).col1))
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((NOT (tag IS DISTINCT FROM $1::character(5))))
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                Output: "gv$node_metrics_3".node_id, "gv$node_metrics_3".metric_name, "gv$node_metrics_3".tag
-               Remote Filter: (NOT ("gv$node_metrics_3".tag IS DISTINCT FROM $0))
+               Remote Filter: (NOT ("gv$node_metrics_3".tag IS DISTINCT FROM (InitPlan expr_1).col1))
                Remote SQL: SELECT node_id, metric_name, tag FROM public.local_node_metrics WHERE ((NOT (tag IS DISTINCT FROM $1::character(5))))
 (19 rows)
 
@@ -3894,62 +3909,69 @@ WHERE node_id = 1;
 ------------------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: string_agg(("gv$node_metrics".metric_name)::text, ', '::text ORDER BY ("gv$node_metrics".metric_name)::text)
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-               Output: "gv$node_metrics_1".metric_name
-               Remote Filter: ("gv$node_metrics_1".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-               Output: "gv$node_metrics_2".metric_name
-               Remote Filter: ("gv$node_metrics_2".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-               Output: "gv$node_metrics_3".metric_name
-               Remote Filter: ("gv$node_metrics_3".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-(15 rows)
+   ->  Sort
+         Output: "gv$node_metrics".metric_name
+         Sort Key: "gv$node_metrics".metric_name
+         ->  Append
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                     Output: "gv$node_metrics_1".metric_name
+                     Remote Filter: ("gv$node_metrics_1".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                     Output: "gv$node_metrics_2".metric_name
+                     Remote Filter: ("gv$node_metrics_2".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                     Output: "gv$node_metrics_3".metric_name
+                     Remote Filter: ("gv$node_metrics_3".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+(18 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT array_agg(DISTINCT metric_name ORDER BY metric_name)
 FROM "gv$node_metrics"
 WHERE node_id = 1;
-                                             QUERY PLAN                                             
-----------------------------------------------------------------------------------------------------
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
  Aggregate
    Output: array_agg(DISTINCT "gv$node_metrics".metric_name ORDER BY "gv$node_metrics".metric_name)
-   ->  Append
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
-               Output: "gv$node_metrics_1".metric_name
-               Remote Filter: ("gv$node_metrics_1".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
-               Output: "gv$node_metrics_2".metric_name
-               Remote Filter: ("gv$node_metrics_2".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-         ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
-               Output: "gv$node_metrics_3".metric_name
-               Remote Filter: ("gv$node_metrics_3".node_id = 1)
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
-(15 rows)
+   ->  Sort
+         Output: "gv$node_metrics".metric_name
+         Sort Key: "gv$node_metrics".metric_name
+         ->  Append
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
+                     Output: "gv$node_metrics_1".metric_name
+                     Remote Filter: ("gv$node_metrics_1".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
+                     Output: "gv$node_metrics_2".metric_name
+                     Remote Filter: ("gv$node_metrics_2".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+               ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
+                     Output: "gv$node_metrics_3".metric_name
+                     Remote Filter: ("gv$node_metrics_3".node_id = 1)
+                     Remote SQL: SELECT metric_name FROM public.local_node_metrics WHERE ((node_id = 1))
+(18 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT COUNT(DISTINCT metric_name)
 FROM "gv$node_metrics";
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: count(DISTINCT "gv$node_metrics".metric_name)
-   ->  Append
+   ->  Merge Append
+         Sort Key: "gv$node_metrics".metric_name
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_1"
                Output: "gv$node_metrics_1".metric_name
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics
+               Remote SQL: SELECT metric_name FROM public.local_node_metrics ORDER BY metric_name ASC NULLS LAST
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_2"
                Output: "gv$node_metrics_2".metric_name
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics
+               Remote SQL: SELECT metric_name FROM public.local_node_metrics ORDER BY metric_name ASC NULLS LAST
          ->  Foreign Scan on public."gv$node_metrics" "gv$node_metrics_3"
                Output: "gv$node_metrics_3".metric_name
-               Remote SQL: SELECT metric_name FROM public.local_node_metrics
-(12 rows)
+               Remote SQL: SELECT metric_name FROM public.local_node_metrics ORDER BY metric_name ASC NULLS LAST
+(13 rows)
 
 --
 -- Cleanup

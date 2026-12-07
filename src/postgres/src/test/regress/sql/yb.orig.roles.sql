@@ -54,8 +54,9 @@ DROP SERVER s1;
 DROP EXTENSION file_fdw;
 
 \c -
-DROP USER regress_priv_user1;
+-- regress_priv_user1 granted yb_fdw to regress_priv_user2, so drop user2 first.
 DROP USER regress_priv_user2;
+DROP USER regress_priv_user1;
 
 -- test password change with BYPASSRLS attribute
 CREATE ROLE user1 BYPASSRLS;
@@ -77,6 +78,43 @@ SET SESSION ROLE yugabyte;
 DROP ROLE regress_test_user1;
 DROP ROLE regress_test_user2;
 
+-- verify a member of yb_db_admin without CREATEROLE can change bypassrls
+-- attribute. Unlike the test above, it runs as a member, not as yb_db_admin
+-- itself. The superuser creates regress_test_user3, so the member has no
+-- ADMIN OPTION on it.
+CREATE ROLE regress_test_user3;
+CREATE ROLE regress_test_admin IN ROLE yb_db_admin;
+SET SESSION AUTHORIZATION regress_test_admin;
+CREATE ROLE regress_test_user4 WITH BYPASSRLS;
+ALTER ROLE regress_test_user3 WITH BYPASSRLS;
+ALTER ROLE regress_test_user3 WITH NOBYPASSRLS;
+
+-- clean up
+RESET SESSION AUTHORIZATION;
+DROP ROLE regress_test_user3;
+DROP ROLE regress_test_user4;
+DROP ROLE regress_test_admin;
+
+-- verify upstream's rules apply to members of yb_db_admin. regress_test_admin
+-- has CREATEROLE but not CREATEDB, and ADMIN OPTION on regress_test_user6 but
+-- not on regress_test_user5. The superuser creates both.
+CREATE ROLE regress_test_user5;
+CREATE ROLE regress_test_user6;
+CREATE ROLE regress_test_admin CREATEROLE IN ROLE yb_db_admin;
+GRANT regress_test_user6 TO regress_test_admin WITH ADMIN OPTION;
+SET SESSION AUTHORIZATION regress_test_admin;
+-- giving CREATEDB needs CREATEDB, even with ADMIN OPTION on the role
+CREATE ROLE regress_test_user7 WITH CREATEDB; -- should fail
+ALTER ROLE regress_test_user6 WITH CREATEDB; -- should fail
+-- altering another role needs ADMIN OPTION on it
+ALTER ROLE regress_test_user5 WITH PASSWORD 'password'; -- should fail
+
+-- clean up
+RESET SESSION AUTHORIZATION;
+DROP ROLE regress_test_user5;
+DROP ROLE regress_test_user6;
+DROP ROLE regress_test_admin;
+
 --
 -- Test YB Managed admin role
 --
@@ -87,12 +125,80 @@ GRANT yb_fdw TO regress_priv_user;
 GRANT yb_db_admin TO regress_priv_user WITH ADMIN OPTION;
 SET SESSION AUTHORIZATION regress_priv_user;
 CREATE EXTENSION PGAudit;
-ALTER EXTENSION PGAudit UPDATE TO '1.7.1';
+ALTER EXTENSION PGAudit UPDATE TO '19.0';
 DROP EXTENSION PGAudit;
 CREATE EXTENSION orafce;
-ALTER EXTENSION orafce UPDATE TO '4.9';
+ALTER EXTENSION orafce UPDATE TO '4.16';
 DROP EXTENSION orafce;
 -- removing yb_db_admin role should result in error
 REVOKE yb_db_admin FROM regress_priv_user;
+-- Since PG 16 the REVOKE above only removes grants that regress_priv_user made,
+-- and a superuser made this one, so the superuser revokes it.
+RESET SESSION AUTHORIZATION;
+REVOKE yb_db_admin FROM regress_priv_user;
+SET SESSION AUTHORIZATION regress_priv_user;
 CREATE EXTENSION PGAudit;
 DROP EXTENSION PGAudit;
+
+--
+-- Test yugabyte as a bootstrap superuser, like postgres
+--
+RESET SESSION AUTHORIZATION;
+SELECT current_user;
+-- yugabyte has its fixed OID and the attributes initdb used to give it
+SELECT oid, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin,
+       rolreplication, rolbypassrls
+  FROM pg_authid WHERE rolname = 'yugabyte';
+CREATE ROLE regress_yb_role;
+CREATE ROLE regress_yb_member;
+CREATE ROLE regress_yb_admin;
+GRANT regress_yb_role TO regress_yb_admin WITH ADMIN OPTION;
+-- yugabyte can name itself as the grantor; the grant is recorded under postgres
+GRANT regress_yb_role TO regress_yb_member WITH ADMIN OPTION GRANTED BY CURRENT_ROLE;
+GRANT regress_yb_role TO regress_yb_member GRANTED BY yugabyte;
+SELECT member::regrole, grantor::regrole, admin_option FROM pg_auth_members
+  WHERE roleid = 'regress_yb_role'::regrole ORDER BY member::regrole::text;
+-- a plain REVOKE removes that grant
+REVOKE regress_yb_role FROM regress_yb_member;
+SELECT pg_has_role('regress_yb_member', 'regress_yb_role', 'MEMBER');
+-- a non-superuser cannot give ADMIN OPTION to a bootstrap superuser
+SET ROLE regress_yb_admin;
+GRANT regress_yb_role TO yugabyte WITH ADMIN OPTION; -- error
+GRANT regress_yb_role TO postgres WITH ADMIN OPTION; -- error
+RESET ROLE;
+-- REVOKE ... GRANTED BY yugabyte removes a grant recorded under postgres
+GRANT regress_yb_role TO regress_yb_member GRANTED BY yugabyte;
+REVOKE regress_yb_role FROM regress_yb_member GRANTED BY yugabyte;
+SELECT pg_has_role('regress_yb_member', 'regress_yb_role', 'MEMBER');
+-- a non-superuser that grants through ADMIN inherited from yugabyte records
+-- the grant under postgres, as through ADMIN inherited from postgres
+CREATE ROLE regress_yb_inheritor;
+GRANT regress_yb_role TO yugabyte WITH ADMIN OPTION;
+GRANT yugabyte TO regress_yb_inheritor;
+SET ROLE regress_yb_inheritor;
+GRANT regress_yb_role TO regress_yb_member;
+RESET ROLE;
+-- so a superuser's GRANT with new options changes that same grant
+GRANT regress_yb_role TO regress_yb_member WITH INHERIT FALSE, SET FALSE;
+SELECT member::regrole, grantor::regrole, inherit_option, set_option
+  FROM pg_auth_members
+  WHERE roleid = 'regress_yb_role'::regrole
+    AND member = 'regress_yb_member'::regrole;
+-- and a superuser's REVOKE removes it
+REVOKE regress_yb_role FROM regress_yb_member;
+SELECT pg_has_role('regress_yb_member', 'regress_yb_role', 'MEMBER');
+SET ROLE regress_yb_inheritor;
+GRANT regress_yb_role TO regress_yb_member;
+RESET ROLE;
+REVOKE regress_yb_role FROM regress_yb_member GRANTED BY yugabyte;
+SELECT pg_has_role('regress_yb_member', 'regress_yb_role', 'MEMBER');
+-- yugabyte cannot lose SUPERUSER, be renamed or dropped, or give up what it owns
+SET SESSION AUTHORIZATION postgres;
+ALTER ROLE yugabyte NOSUPERUSER; -- error
+ALTER ROLE yugabyte RENAME TO regress_yb_renamed; -- error
+DROP ROLE yugabyte; -- error
+REASSIGN OWNED BY yugabyte TO regress_yb_member; -- error
+DROP OWNED BY yugabyte; -- error
+RESET SESSION AUTHORIZATION;
+DROP ROLE regress_yb_role, regress_yb_member, regress_yb_admin,
+  regress_yb_inheritor;

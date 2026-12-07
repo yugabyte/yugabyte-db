@@ -23,6 +23,7 @@
 
 #include "postgres.h"
 
+#include "access/attmap.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/nbtree.h"
@@ -683,6 +684,7 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 			Oid			constraintOid;
 
 			attmap = build_attrmap_by_name(RelationGetDescr(rel), RelationGetDescr(parentRel),
+										   false /* missing_ok */ ,
 										   false /* yb_ignore_type_mismatch */ );
 			idxstmt = generateClonedIndexStmt(NULL, idxRel, attmap, &constraintOid);
 
@@ -787,42 +789,16 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 							   get_tablegroup_name(tablegroupId) :
 							   get_implicit_tablegroup_name(tablespaceId));
 		}
-		else if (yb_binary_restore &&
+		else if ((yb_binary_restore || IsBinaryUpgrade) &&
 				 is_colocated_tables_with_tablespace_enabled &&
 				 OidIsValid(binary_upgrade_next_tablegroup_oid))
 		{
-			Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
-			bool		is_default = binary_upgrade_next_tablegroup_default;
-
-			binary_upgrade_next_tablegroup_default = false;
-
 			/*
-			 * In yb_binary_restore if tablespaceId is not valid but
-			 * binary_upgrade_next_tablegroup_oid is valid, that implies either:
-			 * 1. it is a default tablespace.
-			 * 2. we are restoring without tablespace information.
-			 * In this case all tables are restored to default tablespace,
-			 * while maintaining the colocation properties, and tablegroup's name
-			 * will be colocation_restore_tablegroupId, while default tablegroup's
-			 * name would still be default.
-			 *
-			 * The implicit tablegroup may already exist from an earlier restore
-			 * step using the colocation_<tablespace_oid> name. Look up by OID
-			 * before falling back to the restore name.
+			 * tablespaceId is invalid but a preserved tablegroup OID is set:
+			 * default tablespace, or restore/upgrade without tablespace info.
+			 * Keep colocation via colocation_restore_<oid> (or default).
 			 */
-			tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
-			if (tablegroup_name != NULL)
-			{
-				tablegroupId = preserved_tablegroup_oid;
-				binary_upgrade_next_tablegroup_oid = InvalidOid;
-			}
-			else
-			{
-				tablegroup_name = (is_default ?
-								 DEFAULT_TABLEGROUP_NAME :
-								 get_restore_tablegroup_name(preserved_tablegroup_oid));
-				tablegroupId = get_tablegroup_oid(tablegroup_name, true);
-			}
+			tablegroupId = YbResolveNextTablegroup(&tablegroup_name);
 		}
 		else
 		{
@@ -1152,7 +1128,7 @@ static void
 CreateIndexHandleSplitOptions(YbcPgStatement handle,
 							  TupleDesc desc,
 							  YbOptSplit *split_options,
-							  int16 *coloptions,
+							  const int16 *coloptions,
 							  int numIndexKeyAttrs)
 {
 	/* Address both types of split options */
@@ -1194,7 +1170,7 @@ void
 YBCBindCreateIndexColumns(YbcPgStatement handle,
 						  IndexInfo *indexInfo,
 						  TupleDesc indexTupleDesc,
-						  int16 *coloptions,
+						  const int16 *coloptions,
 						  int numIndexKeyAttrs)
 {
 	for (int i = 0; i < indexTupleDesc->natts; i++)
@@ -1246,7 +1222,7 @@ void
 YBCCreateIndex(const char *indexName,
 			   IndexInfo *indexInfo,
 			   TupleDesc indexTupleDesc,
-			   int16 *coloptions,
+			   const int16 *coloptions,
 			   Datum reloptions,
 			   Oid indexId,
 			   Relation rel,
@@ -1258,7 +1234,7 @@ YBCCreateIndex(const char *indexName,
 			   Oid tablespaceId,
 			   Oid indexRelfileNodeId,
 			   Oid oldRelfileNodeId,
-			   Oid *opclassOids)
+			   const Oid *opclassOids)
 {
 	Oid			namespaceId = RelationGetNamespace(rel);
 	char	   *db_name = get_database_name(YBCGetDatabaseOid(rel));
@@ -1294,8 +1270,8 @@ YBCCreateIndex(const char *indexName,
 									   oldRelfileNodeId,
 									   &handle));
 
-	IndexAmRoutine *amroutine = GetIndexAmRoutineByAmId(indexInfo->ii_Am,
-														true);
+	const IndexAmRoutine *amroutine = GetIndexAmRoutineByAmId(indexInfo->ii_Am,
+															  true);
 
 	Assert(amroutine != NULL && amroutine->yb_ambindschema != NULL);
 	amroutine->yb_ambindschema(handle, indexInfo, indexTupleDesc, coloptions,
@@ -1341,18 +1317,13 @@ ybFetchDefaultConstraintExpr(const ColumnDef *column, Relation rel)
 static bool
 YbATCmdAltersPartitions(AlterTableCmd *cmd)
 {
-	switch (cmd->subtype)
-	{
-		case AT_AddColumnRecurse:
-		case AT_DropColumnRecurse:
-		case AT_AddConstraintRecurse:
-		case AT_DropConstraintRecurse:
-		case AT_ValidateConstraintRecurse:
-		case AT_DropExpression:
-			return true;
-		default:
-			return false;
-	}
+	return (cmd->subtype == AT_DropExpression ||
+			(cmd->recurse &&
+			 (cmd->subtype == AT_AddColumn ||
+			  cmd->subtype == AT_DropColumn ||
+			  cmd->subtype == AT_AddConstraint ||
+			  cmd->subtype == AT_DropConstraint ||
+			  cmd->subtype == AT_ValidateConstraint)));
 }
 
 bool
@@ -1419,7 +1390,6 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 	{
 		case AT_AddColumn:
 		case AT_AddColumnToView:
-		case AT_AddColumnRecurse:
 			{
 				ColumnDef  *colDef = (ColumnDef *) cmd->def;
 				Oid			typeOid;
@@ -1538,7 +1508,6 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 			}
 
 		case AT_DropColumn:
-		case AT_DropColumnRecurse:
 			{
 				HeapTuple	tuple = SearchSysCacheAttName(relationId, cmd->name);
 
@@ -1585,10 +1554,8 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 
 		case AT_AddIndex:
 		case AT_AddConstraint:
-		case AT_AddConstraintRecurse:
 		case AT_AlterColumnType:
 		case AT_DropConstraint:
-		case AT_DropConstraintRecurse:
 		case AT_DropOids:
 		case AT_EnableTrig:
 		case AT_EnableAlwaysTrig:
@@ -1615,10 +1582,8 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 		case AT_DetachPartition:
 		case AT_SetTableSpace:
 		case AT_ValidateConstraint:
-		case AT_ValidateConstraintRecurse:
 		case AT_DropExpression:
 			{
-				Assert(cmd->subtype != AT_DropConstraint);
 				if (cmd->subtype == AT_AlterColumnType)
 				{
 					HeapTuple	typeTuple;
@@ -1644,7 +1609,6 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 				 */
 				if (YBCUsingObjectLocksGloballyForCurrentTxn() &&
 					(cmd->subtype == AT_ValidateConstraint ||
-					 cmd->subtype == AT_ValidateConstraintRecurse ||
 					 cmd->subtype == AT_SetStatistics))
 					break;
 
@@ -1732,7 +1696,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 				 * For add foreign key case, assigning the primary key table
 				 * as dependent relation.
 				 */
-				else if (cmd->subtype == AT_AddConstraintRecurse &&
+				else if (cmd->subtype == AT_AddConstraint && cmd->recurse &&
 						 ((Constraint *) cmd->def)->contype == CONSTR_FOREIGN)
 				{
 					dependent_rels = lappend(dependent_rels,
@@ -1747,7 +1711,8 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 				 * dependent relation is the same as the parent. For inheritance, foreign key
 				 * constraints do not recurse down to children.
 				 */
-				else if (cmd->subtype == AT_DropConstraintRecurse && !isPartitionOfAlteredTable)
+				else if (cmd->subtype == AT_DropConstraint && cmd->recurse &&
+						 !isPartitionOfAlteredTable)
 				{
 					Oid			constraint_oid = get_relation_constraint_oid(relationId,
 																			 cmd->name,
@@ -1821,7 +1786,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 				 * ADD PRIMARY KEY/UNIQUE USING INDEX.
 				 */
 				if (YBCIsInitDbModeEnvVarSet() &&
-					cmd->subtype == AT_AddConstraintRecurse &&
+					cmd->subtype == AT_AddConstraint && cmd->recurse &&
 					(((Constraint *) cmd->def)->contype == CONSTR_UNIQUE ||
 					 ((Constraint *) cmd->def)->contype ==
 					 CONSTR_PRIMARY) &&
@@ -2282,6 +2247,7 @@ YbBackfillIndexResultDesc(YbBackfillIndexStmt *stmt)
 					   FLOAT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "ROWS SCANNED",
 					   FLOAT8OID, -1, 0);
+	TupleDescFinalize(tupdesc);
 	return tupdesc;
 }
 

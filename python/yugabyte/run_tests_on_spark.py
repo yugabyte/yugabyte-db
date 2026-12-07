@@ -132,6 +132,7 @@ from yugabyte.common_util import (  # noqa
     is_macos,
 )
 from yugabyte import artifact_upload  # noqa
+from yugabyte import worker_shape  # noqa
 
 REPEAT_FAILURE_LIMIT = 50
 
@@ -851,6 +852,8 @@ def parallel_run_test(test_descriptor_str: str, fail_count: Any, test_results: A
     os.environ['build_type'] = conf.build_type
     os.environ['YB_RUNNING_TEST_ON_SPARK'] = '1'
     os.environ['BUILD_ROOT'] = conf.build_root
+    # run-test.sh prints it in the test's log, under the line that names this host.
+    os.environ['YB_TEST_WORKER_SHAPE'] = worker_shape.get_worker_shape()
 
     test_started_running_flag_file = yb_dist_tests.get_tmp_filename(
             prefix='yb_test_started_running_flag_file')
