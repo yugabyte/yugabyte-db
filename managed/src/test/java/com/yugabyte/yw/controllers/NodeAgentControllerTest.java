@@ -11,6 +11,7 @@ import static com.yugabyte.yw.common.AssertHelper.assertUnauthorizedNoException;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -83,6 +84,7 @@ import org.junit.runner.RunWith;
 import org.mockito.internal.util.collections.Sets;
 import org.mockito.junit.MockitoJUnitRunner;
 import play.libs.Json;
+import play.mvc.Http;
 import play.mvc.Result;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -472,6 +474,27 @@ public class NodeAgentControllerTest extends FakeDBApplication {
         .setValue("yb.node_agent.server.max_token_lifetime", "5 minutes");
     Result result = assertPlatformException(() -> doRequestWithJWT("GET", uri, jwt));
     assertUnauthorized(result, "Invalid token");
+  }
+
+  @Test
+  public void testStaleNodeAgentClaimsDroppedOnAuthentication() {
+    // A caller not wrapped in TokenAuthenticator (for example /register) can leave node agent
+    // claims on the worker thread. The next authentication must not inherit them.
+    RequestContext.put(JWTVerifier.CLIENT_TYPE_CLAIM, JWTVerifier.ClientType.NODE_AGENT);
+    RequestContext.put(JWTVerifier.CLIENT_ID_CLAIM, UUID.randomUUID());
+    try {
+      TokenAuthenticator tokenAuthenticator = app.injector().instanceOf(TokenAuthenticator.class);
+      Http.Request request =
+          new Http.RequestBuilder()
+              .header(TokenAuthenticator.AUTH_TOKEN_HEADER, user.createAuthToken())
+              .build();
+      assertEquals(
+          user.getUuid(), tokenAuthenticator.getCurrentAuthenticatedUser(request).getUuid());
+      assertNull(RequestContext.getIfPresent(JWTVerifier.CLIENT_TYPE_CLAIM));
+      assertNull(RequestContext.getIfPresent(JWTVerifier.CLIENT_ID_CLAIM));
+    } finally {
+      RequestContext.clean(TokenAuthenticator.AUTH_KEYS);
+    }
   }
 
   @Test

@@ -93,9 +93,7 @@ public class JWTVerifier {
           log.error("Error in getting for claims");
           throw new PlatformServiceException(Status.UNAUTHORIZED, "Invalid token");
         }
-        // Store the client details.
-        RequestContext.put(CLIENT_TYPE_CLAIM, clientTypeOp.get());
-        RequestContext.put(CLIENT_ID_CLAIM, clientUuid);
+        // The signature is not verified yet, so the client details are stored only by verify.
         return key;
       }
 
@@ -119,6 +117,12 @@ public class JWTVerifier {
                 .parseClaimsJws(jwt)
                 .getBody();
         validateClaims(claims);
+        // Store the client details only for a verified token. The signing key resolver checked
+        // that both are present and valid.
+        RequestContext.put(
+            CLIENT_TYPE_CLAIM, ClientType.maybeResolve(claims.getSubject()).orElseThrow());
+        RequestContext.put(
+            CLIENT_ID_CLAIM, UUID.fromString((String) claims.get(CLIENT_ID_CLAIM.toString())));
         String userId = (String) claims.get(USER_ID_CLAIM.toString());
         if (StringUtils.isNotBlank(userId)) {
           UUID userUuid = UUID.fromString(userId);

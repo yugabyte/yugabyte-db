@@ -4,6 +4,7 @@ package com.yugabyte.yw.controllers;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -59,6 +60,7 @@ public class JWTVerifierTest {
         .when(confGetter.getGlobalConf(GlobalConfKeys.nodeAgentServerMaxTokenLifetime))
         .thenReturn(MAX_TOKEN_LIFETIME);
     verfier = new JWTVerifier(keyProvider, confGetter);
+    RequestContext.clean(TokenAuthenticator.AUTH_KEYS);
     keyPair = CertificateHelper.getKeyPairObject();
   }
 
@@ -169,5 +171,8 @@ public class JWTVerifierTest {
     assertThat(exception.getMessage(), containsString("Invalid token"));
     verify(keyProvider, times(1))
         .getKey(any(), eq(ClientType.NODE_AGENT), eq(nodeAgentUuid), any());
+    // A token whose signature fails must not leave client details on the thread.
+    assertNull(RequestContext.getIfPresent(JWTVerifier.CLIENT_TYPE_CLAIM));
+    assertNull(RequestContext.getIfPresent(JWTVerifier.CLIENT_ID_CLAIM));
   }
 }

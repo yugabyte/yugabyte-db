@@ -82,13 +82,18 @@ public class TokenAuthenticator extends Action.Simple {
 
   public static final TypedKey<UserWithFeatures> USER = TypedKey.create("user");
 
-  private static final Set<TypedKey<?>> AUTH_KEYS =
+  // Removed after every request. RequestContext is a ThreadLocal on a reused worker thread.
+  static final Set<TypedKey<?>> AUTH_KEYS =
       ImmutableSet.of(
           CUSTOMER,
           USER,
           JWTVerifier.CLIENT_ID_CLAIM,
           JWTVerifier.USER_ID_CLAIM,
           JWTVerifier.CLIENT_TYPE_CLAIM);
+
+  private static final Set<TypedKey<?>> JWT_KEYS =
+      ImmutableSet.of(
+          JWTVerifier.CLIENT_ID_CLAIM, JWTVerifier.USER_ID_CLAIM, JWTVerifier.CLIENT_TYPE_CLAIM);
 
   private final Config config;
 
@@ -147,6 +152,10 @@ public class TokenAuthenticator extends Action.Simple {
   }
 
   public Users getCurrentAuthenticatedUser(Http.Request request) {
+    // Drop node agent claims that a caller not wrapped in this authenticator (for example
+    // /register) may have left on this worker thread, so that they are not attributed to this
+    // request. verify sets them again for a verified node agent token.
+    RequestContext.clean(JWT_KEYS);
     String token;
     Users user = null;
     boolean useOAuth = confGetter.getGlobalConf(GlobalConfKeys.useOauth);

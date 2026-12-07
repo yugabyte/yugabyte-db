@@ -86,7 +86,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.regex.Matcher;
@@ -679,7 +678,8 @@ public class SessionController extends AbstractPlatformController {
       }
       return registerCustomer(data, customerCount == 0, generateApiToken, request);
     } finally {
-      RequestContext.clean(Set.of(TokenAuthenticator.USER));
+      // checkAllowed can also set the customer and node agent token claims.
+      RequestContext.clean(TokenAuthenticator.AUTH_KEYS);
     }
   }
 
