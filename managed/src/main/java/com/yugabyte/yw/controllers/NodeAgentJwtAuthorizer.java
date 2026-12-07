@@ -58,10 +58,7 @@ public final class NodeAgentJwtAuthorizer {
       for (Route route : ALLOWED_ROUTES) {
         Matcher matcher = route.matchRoute(request, rest);
         if (matcher == null) {
-          // Not a targeted route.
-          continue;
-        }
-        if (!route.method.equals(method) || !matcher.matches()) {
+          // The method or the path does not match this route.
           continue;
         }
         if (route.isAllowed(matcher, request, nodeAgent)) {

@@ -341,15 +341,6 @@ public class NodeInstanceController extends AuthenticatedController {
     return PlatformResults.withData(regionList);
   }
 
-  // The zone UUID comes from the path, so check that it belongs to the customer in the path.
-  private static AvailabilityZone getZoneOrBadRequest(UUID customerUuid, UUID zoneUuid) {
-    AvailabilityZone az = AvailabilityZone.getOrBadRequest(zoneUuid);
-    if (!customerUuid.equals(az.getProvider().getCustomerUUID())) {
-      throw new PlatformServiceException(BAD_REQUEST, "Invalid AvailabilityZone UUID: " + zoneUuid);
-    }
-    return az;
-  }
-
   // A request with a node agent token may only add or validate the agent's own node.
   private void checkNodeAgentOwnsNodeIps(UUID customerUuid, List<String> nodeIps) {
     Optional<ClientType> clientTypeOp = maybeGetJWTClientType();
@@ -390,7 +381,7 @@ public class NodeInstanceController extends AuthenticatedController {
   public Result validate(UUID customerUuid, UUID zoneUuid, Http.Request request) {
     NodeInstanceData nodeData = parseJsonAndValidate(request, NodeInstanceData.class);
     Customer.getOrBadRequest(customerUuid);
-    AvailabilityZone az = getZoneOrBadRequest(customerUuid, zoneUuid);
+    AvailabilityZone az = AvailabilityZone.getOrBadRequest(customerUuid, zoneUuid);
     checkNodeAgentOwnsNodeIps(customerUuid, Collections.singletonList(nodeData.ip));
     return PlatformResults.withData(
         nodeConfigValidator.validateNodeConfigs(az.getProvider(), nodeData, true));
@@ -424,7 +415,7 @@ public class NodeInstanceController extends AuthenticatedController {
   })
   public Result create(UUID customerUuid, UUID zoneUuid, Http.Request request) {
     Customer.getOrBadRequest(customerUuid);
-    AvailabilityZone az = getZoneOrBadRequest(customerUuid, zoneUuid);
+    AvailabilityZone az = AvailabilityZone.getOrBadRequest(customerUuid, zoneUuid);
     NodeInstanceFormData nodeInstanceFormData =
         parseJsonAndValidate(request, NodeInstanceFormData.class);
     List<NodeInstanceData> nodeDataList = nodeInstanceFormData.nodes;
