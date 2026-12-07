@@ -356,7 +356,7 @@ as $body$
 $body$;
 select f('dog');
 ERROR:  duplicate key value violates unique constraint "t_v_key"
-CONTEXT:  SQL function "f"
+CONTEXT:  SQL function "f" statement 1
 execute dummy_query; -- this should find the prepared statement and run fine
  k |                                                                         v                                                                         
 ---+---------------------------------------------------------------------------------------------------------------------------------------------------
@@ -440,10 +440,10 @@ CREATE TRIGGER trigger_bi BEFORE INSERT ON t_test FOR EACH ROW EXECUTE FUNCTION 
 BEGIN ISOLATION LEVEL READ COMMITTED;
 -- The query below must be executed in a single flush.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (11, 11), (12, 12);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 4
  Trigger trigger_bi: calls=2
  Storage Read Requests: 0
@@ -457,10 +457,10 @@ COMMIT;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 -- The query below must be executed in a single flush.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (1, 1), (2, 2);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 4
  Trigger trigger_bi: calls=2
  Storage Read Requests: 0
@@ -474,10 +474,10 @@ COMMIT;
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 -- The query below must be executed in a single flush.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (3, 3), (4, 4);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 4
  Trigger trigger_bi: calls=2
  Storage Read Requests: 0
@@ -493,10 +493,10 @@ CREATE TRIGGER trigger_ai AFTER INSERT ON t_test FOR EACH ROW EXECUTE FUNCTION s
 BEGIN ISOLATION LEVEL READ COMMITTED;
 -- The query below must be executed in a single flush.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (13, 13), (14, 14);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -510,10 +510,10 @@ COMMIT;
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 -- The query below must be executed in a single flush.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (5, 5), (6, 6);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -527,10 +527,10 @@ COMMIT;
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 -- The query below must be executed in a single flush.
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (7, 7), (8, 8);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -577,10 +577,10 @@ END; $$;
 -- Write to the table once to get any catalog lookups out of the way.
 INSERT INTO t_test VALUES (100, 100);
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (21, 21), (22, 22);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -606,10 +606,10 @@ BEGIN
 END; $$;
 INSERT INTO t_test VALUES (101, 101);
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (23, 23), (24, 24);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -642,10 +642,10 @@ INSERT INTO t_test VALUES (102, 102);
 -- 3. t_temp: (26, 26)
 --    t_other: (26, 26)
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (25, 25), (26, 26);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -676,10 +676,10 @@ INSERT INTO t_test VALUES (103, 103);
 --    t_temp: (28, 28)
 --    t_other: (28, 28)
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (27, 27), (28, 28);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -718,10 +718,10 @@ INSERT INTO t_test VALUES (104, 104);
 --    t_other: (30, 30)
 --    t_temp: (130, 130)
 EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_test VALUES (29, 29), (30, 30);
-                       QUERY PLAN                        
----------------------------------------------------------
- Insert on t_test (actual rows=0 loops=1)
-   ->  Values Scan on "*VALUES*" (actual rows=2 loops=1)
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_test (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
          Storage Table Write Requests: 2
  Trigger trigger_ai: calls=2
  Storage Read Requests: 0
@@ -822,6 +822,126 @@ SELECT * FROM t_audit ORDER BY k;
  202
  204
 (27 rows)
+
+-- A "SELECT expr INTO var" must not flush in Read Committed even if a replan
+-- changes the expression from immutable to stable, or makes it non-simple
+-- (here, a set-returning function).
+CREATE SCHEMA s_imm;
+CREATE SCHEMA s_stb;
+CREATE SCHEMA s_srf;
+CREATE FUNCTION s_imm.enc() RETURNS text LANGUAGE sql IMMUTABLE
+	AS $$ SELECT 'UTF8'::text $$;
+CREATE FUNCTION s_stb.enc() RETURNS text LANGUAGE sql STABLE
+	AS $$ SELECT current_setting('client_encoding') $$;
+CREATE FUNCTION s_srf.enc() RETURNS SETOF text LANGUAGE internal IMMUTABLE
+	AS 'pg_listening_channels';
+CREATE TABLE t_replan (k INT PRIMARY KEY);
+CREATE TABLE t_replan_audit (k INT);
+CREATE FUNCTION replan_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+	vtext TEXT;
+BEGIN
+	SELECT enc() INTO vtext;
+	INSERT INTO public.t_replan_audit VALUES (NEW.k);
+	RETURN NEW;
+END; $$;
+CREATE TRIGGER replan_ai AFTER INSERT ON t_replan
+	FOR EACH ROW EXECUTE FUNCTION replan_trigger();
+SET search_path TO s_imm, public;
+INSERT INTO t_replan VALUES (0);
+BEGIN ISOLATION LEVEL READ COMMITTED;
+-- The query below must be executed in a single flush.
+EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_replan VALUES (1), (2);
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_replan (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
+         Storage Table Write Requests: 2
+ Trigger replan_ai: calls=2
+ Storage Read Requests: 0
+ Storage Read Ops: 0
+ Storage Rows Scanned: 0
+ Storage Write Requests: 4
+ Storage Flush Requests: 1
+(9 rows)
+
+COMMIT;
+SET search_path TO s_stb, public;
+SELECT enc() IS NOT NULL AS stable_enc;
+ stable_enc 
+------------
+ t
+(1 row)
+
+BEGIN ISOLATION LEVEL READ COMMITTED;
+-- The query below must be executed in a single flush.
+EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_replan VALUES (3), (4);
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_replan (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
+         Storage Table Write Requests: 2
+ Trigger replan_ai: calls=2
+ Storage Read Requests: 0
+ Storage Read Ops: 0
+ Storage Rows Scanned: 0
+ Storage Write Requests: 4
+ Storage Flush Requests: 1
+(9 rows)
+
+COMMIT;
+-- Start over from an immutable simple expression, then make it non-simple.
+CREATE OR REPLACE FUNCTION public.replan_trigger() RETURNS trigger
+	LANGUAGE plpgsql AS $$
+DECLARE
+	vtext TEXT;
+BEGIN
+	SELECT enc() INTO vtext;
+	INSERT INTO public.t_replan_audit VALUES (NEW.k);
+	RETURN NEW;
+END; $$;
+SET search_path TO s_imm, public;
+INSERT INTO t_replan VALUES (10);
+SET search_path TO s_srf, public;
+SELECT count(*) FROM enc();
+ count 
+-------
+     0
+(1 row)
+
+-- enc() returns no rows, so SELECT INTO assigns a NULL of type unknown.  Look
+-- up the cast it needs beforehand, so that the catalog read does not flush.
+DO $$ DECLARE v text; BEGIN SELECT 'x' INTO v WHERE false; END $$;
+BEGIN ISOLATION LEVEL READ COMMITTED;
+-- The query below must be executed in a single flush.
+EXPLAIN (ANALYZE, DIST, COSTS OFF) INSERT INTO t_replan VALUES (5), (6);
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on t_replan (actual rows=0.00 loops=1)
+   ->  Values Scan on "*VALUES*" (actual rows=2.00 loops=1)
+         Storage Table Write Requests: 2
+ Trigger replan_ai: calls=2
+ Storage Read Requests: 0
+ Storage Read Ops: 0
+ Storage Rows Scanned: 0
+ Storage Write Requests: 4
+ Storage Flush Requests: 1
+(9 rows)
+
+COMMIT;
+RESET search_path;
+SELECT * FROM t_replan_audit ORDER BY k;
+ k  
+----
+  0
+  1
+  2
+  3
+  4
+  5
+  6
+ 10
+(8 rows)
 
 RESET yb_speculatively_execute_pl_statements;
 -- GH-28101: Test that a user of yb_db_admin role can set the speculative execution flags

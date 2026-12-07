@@ -1326,6 +1326,7 @@ std::string Tablet::LogPrefix(docdb::StorageDbType db_type) const {
 }
 
 Status Tablet::OpenKeyValueTablet() {
+  compactions_enabled_ = false;
   auto common_options = VERIFY_RESULT(CommonRocksDBOptions());
 
   key_bounds_ = metadata()->MakeKeyBounds();
@@ -1347,16 +1348,26 @@ Status Tablet::OpenKeyValueTablet() {
     db->SetAllowCompactionFailures(allow_compaction_failures);
   }
 
-  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction.
   auto regular_flushed_frontier = regular_db_->GetFlushedFrontier();
   const docdb::ConsensusFrontier* consensus_frontier = nullptr;
+  docdb::HistoryCutoff history_cutoff;
   if (regular_flushed_frontier) {
     consensus_frontier = down_cast<const docdb::ConsensusFrontier*>(regular_flushed_frontier.get());
-    retention_policy_->SeedHistoryCutoffFromFlushedFrontier(
-        consensus_frontier->history_cutoff());
+    history_cutoff = consensus_frontier->history_cutoff();
   }
 
   RETURN_NOT_OK(vector_indexes_->Open(consensus_frontier));
+
+  // Don't allow reads at timestamps lower than the highest history cutoff of a past compaction,
+  // of the regular DB or of a vector index.
+  if (auto vector_indexes = vector_indexes_->List()) {
+    for (const auto& vector_index : *vector_indexes) {
+      if (auto frontier = vector_index->GetFlushedFrontier()) {
+        history_cutoff.MakeAtLeast(frontier->history_cutoff());
+      }
+    }
+  }
+  retention_policy_->SeedHistoryCutoffFromFlushedFrontier(history_cutoff);
 
   LOG_WITH_PREFIX(INFO)
       << "Successfully opened a RocksDB database at " << metadata()->rocksdb_dir();
@@ -1885,6 +1896,8 @@ Status Tablet::EnableCompactions(
 }
 
 Status Tablet::DoEnableCompactions() {
+  // Set even if enabling auto compactions fails below, since manual compactions do not need them.
+  compactions_enabled_ = true;
   vector_indexes().List().EnableAutoCompactions();
 
   Status regular_db_status;
@@ -5583,6 +5596,7 @@ Status Tablet::ForceRocksDBCompact(
     const rocksdb::CompactRangeOptions& intents_options) {
   auto scoped_operation = CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
   RETURN_NOT_OK(scoped_operation);
+  RETURN_NOT_OK(CheckCompactionsEnabled());
   if (regular_db_) {
     RETURN_NOT_OK(docdb::ForceRocksDBCompact(regular_db_.get(), regular_options));
   }
@@ -6996,6 +7010,7 @@ Status Tablet::TriggerManualCompactionIfNeeded(
   if (!full_compaction_pool_ || state_ != State::kOpen) {
     return STATUS(ServiceUnavailable, "Full compaction thread pool unavailable.");
   }
+  RETURN_NOT_OK(CheckCompactionsEnabled());
 
   std::lock_guard lock(full_compaction_token_mutex_);
   if (HasActiveFullCompactionUnlocked()) {
@@ -7049,6 +7064,7 @@ Status Tablet::TriggerAdminFullCompactionIfNeeded(const ManualCompactionOptions&
   if (!admin_triggered_compaction_pool_ || state_ != State::kOpen) {
     return STATUS(ServiceUnavailable, "Admin triggered compaction thread pool unavailable.");
   }
+  RETURN_NOT_OK(CheckCompactionsEnabled());
 
   std::lock_guard lock(full_compaction_token_mutex_);
   if (!admin_full_compaction_task_pool_token_) {
@@ -7129,8 +7145,31 @@ bool Tablet::HasActiveTTLFileExpiration() {
             dockv::ValueControlFields::kMaxTtl;
 }
 
+Status Tablet::WaitCompactionsEnabled(CoarseTimePoint deadline) const {
+  if (compactions_enabled_) {
+    return Status::OK();
+  }
+  TEST_SYNC_POINT("Tablet::WaitCompactionsEnabled");
+  return Wait(
+      [this]() -> Result<bool> {
+        if (compactions_enabled_) {
+          return true;
+        }
+        SCHECK(!IsShutdownRequested(), ShutdownInProgress, "Tablet is shutting down");
+        SCHECK(!tablet_context_->Failed(), IllegalState, "Tablet peer failed");
+        return false;
+      },
+      deadline, Format("$0Compactions enabled", LogPrefix()));
+}
+
+Status Tablet::CheckCompactionsEnabled() const {
+  SCHECK(compactions_enabled_, ServiceUnavailable, "Compactions are not enabled yet");
+  return Status::OK();
+}
+
 bool Tablet::IsEligibleForFullCompaction() {
-  return !HasActiveFullCompaction()
+  return compactions_enabled_
+      && !HasActiveFullCompaction()
       && !HasActiveTTLFileExpiration()
       && GetCurrentVersionNumSSTFiles() != 0;
 }
