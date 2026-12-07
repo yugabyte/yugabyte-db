@@ -10,8 +10,8 @@ import com.yugabyte.yw.common.kms.EncryptionAtRestManager;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.KmsConfig;
 import com.yugabyte.yw.models.KmsHistory;
+import com.yugabyte.yw.models.KmsHistoryId;
 import java.util.Base64;
-import java.util.List;
 import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -44,13 +44,13 @@ public class CheckUniverseKeyInKms extends AbstractTaskBase {
   public void run() {
     UUID universeUUID = taskParams().getUniverseUUID();
     // The same rows the precheck gate counts.
-    List<KmsHistory> keys = KmsHistory.getAllUniverseKeysWithActiveMasterKey(universeUUID);
-    if (keys.isEmpty()) {
+    if (KmsHistory.countUniverseKeysWithActiveMasterKey(universeUUID) == 0) {
       log.info("No universe key for universe {}, skipping KMS check", universeUUID);
       return;
     }
-    // YBA pushes only the active key to restarted masters. With none, it pushes nothing.
-    KmsHistory key = keys.stream().filter(KmsHistory::isActive).findFirst().orElse(null);
+    // The key the push fetches from KMS: the active row at any re-encryption count.
+    KmsHistory key =
+        KmsHistory.getActiveHistory(universeUUID, KmsHistoryId.TargetType.UNIVERSE_KEY);
     // SetUniverseKey treats an active key with no keyRef as no key.
     if (key == null || StringUtils.isEmpty(key.getUuid().keyRef)) {
       log.info("No active universe key for universe {}, skipping KMS check", universeUUID);

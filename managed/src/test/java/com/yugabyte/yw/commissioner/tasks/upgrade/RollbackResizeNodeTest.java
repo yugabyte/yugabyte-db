@@ -859,6 +859,20 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
             .anyMatch(t -> t.getTaskType() == TaskType.ChangeInstanceType));
   }
 
+  // A rollback recovers a started resize. With the key cached its pushes need no KMS, so even the
+  // first try skips the check during a KMS outage.
+  @Test
+  public void testRollbackFirstTryWithCachedKeySkipsKmsCheck() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
+    cacheUniverseKey(defaultUniverse.getUniverseUUID());
+    TaskInfo taskInfo = submitRollback(createRollbackParams());
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    assertFalse(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+  }
+
   @Test
   public void testRollbackRetrySkipsKmsCheck() throws InterruptedException {
     // A started rollback must finish, so a KMS outage with the key in the cache must not block it.

@@ -13,9 +13,12 @@ import com.yugabyte.yw.commissioner.MockUpgrade;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.kms.services.EncryptionAtRestService;
+import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.forms.RestartTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.KmsHistory;
+import com.yugabyte.yw.models.KmsHistoryId;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -173,6 +176,28 @@ public class RestartUniverseTest extends UpgradeTaskTest {
     TaskInfo taskInfo = submitTask(taskParams);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
     verify(keyService, never()).retrieveKeyFromKms(any(), any(), any(), any());
+  }
+
+  // A re-encryption that saved its new rows but not the activation leaves the active key at the
+  // old count. The push still fetches that key from KMS, so the check must ask KMS for it.
+  @Test
+  public void testRestartChecksActiveKeyFromEarlierReEncryption() {
+    UUID universeUUID = defaultUniverse.getUniverseUUID();
+    setUpUniverseKeyInKms(universeUUID, false /* kmsWorks */);
+    KmsHistory.createKmsHistory(
+        EncryptionAtRestUtil.getActiveKey(universeUUID).getConfigUuid(),
+        universeUUID,
+        KmsHistoryId.TargetType.UNIVERSE_KEY,
+        "new_key_ref",
+        1 /* reEncryptionCount */,
+        "",
+        Json.newObject(),
+        true /* saveToDb */);
+    RestartTaskParams taskParams = new RestartTaskParams();
+    taskParams.upgradeOption = UpgradeTaskParams.UpgradeOption.NON_ROLLING_UPGRADE;
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
   }
 
   // A retry finishes a started restart, so with the key in the YBA cache it skips the check.

@@ -122,10 +122,11 @@ public class RollbackResizeNode extends ResizeNode {
     }
   }
 
-  // A rollback retry that holds the placement lock has started and must be able to finish.
+  // A rollback recovers a started resize, like a master failover. With the key cached, its key
+  // pushes need no KMS call, so a KMS outage must not block it.
   @Override
   protected boolean finishesStartedTask() {
-    return isRetryOfPlacementLockHolder(getUniverse());
+    return true;
   }
 
   @Override

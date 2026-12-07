@@ -58,14 +58,39 @@ public class RestartUniverseKubernetesUpgradeTest extends KubernetesUpgradeTaskT
     assertKmsCheckFailed(taskInfo);
   }
 
+  // The cert rotation and TLS toggle reruns set only skipMatchWithUserIntent, and must also skip.
+  @Test
+  public void testOperatorRerunWithSkipMatchAndCachedKeySkipsKmsCheck() {
+    TaskInfo taskInfo = submitOperatorRerunWithKmsDown(true /* keyCached */, true /* skipMatch */);
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.CheckUniverseKeyInKms));
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor));
+  }
+
+  @Test
+  public void testOperatorRerunWithSkipMatchAndEmptyKeyCacheRunsKmsCheck() {
+    TaskInfo taskInfo = submitOperatorRerunWithKmsDown(false /* keyCached */, true /* skipMatch */);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertKmsCheckFailed(taskInfo);
+  }
+
   private TaskInfo submitOperatorRerunWithKmsDown(boolean keyCached) {
+    return submitOperatorRerunWithKmsDown(keyCached, false /* skipMatch */);
+  }
+
+  /** An operator rerun, marked by skipMatchWithUserIntent or by skipNodeChecks. */
+  private TaskInfo submitOperatorRerunWithKmsDown(boolean keyCached, boolean skipMatch) {
     setupUniverseSingleAZ(true /* setMasters */, false);
     setUpUniverseKeyInKms(defaultUniverse.getUniverseUUID(), false /* kmsWorks */);
     if (keyCached) {
       cacheUniverseKey(defaultUniverse.getUniverseUUID());
     }
     RestartTaskParams params = new RestartTaskParams();
-    params.skipNodeChecks = true;
+    params.skipMatchWithUserIntent = skipMatch;
+    params.skipNodeChecks = !skipMatch;
     return submitTask(params, TaskType.RestartUniverseKubernetesUpgrade, commissioner);
   }
 
