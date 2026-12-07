@@ -593,7 +593,6 @@ Status SysCatalogTable::GoIntoShellMode() {
                                           tablet::TABLET_DATA_DELETED,
                                           master_->fs_manager()->uuid(),
                                           yb::OpId()));
-  RETURN_NOT_OK(tablet_peer()->tablet_metadata()->DeleteSuperBlock());
   RETURN_NOT_OK(master_->fs_manager()->DeleteFileSystemLayout());
   std::shared_ptr<tablet::TabletPeer> null_tablet_peer(nullptr);
   std::atomic_store(&tablet_peer_, null_tablet_peer);
