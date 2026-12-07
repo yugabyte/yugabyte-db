@@ -42,8 +42,10 @@ public abstract class YbcTaskBase extends AbstractTaskBase {
 
   /**
    * Whether this subtask stopped because it was aborted, by a user or by YBA shutting down, rather
-   * than because it failed. The parent interrupts a subtask still running 30s after an abort, so an
-   * RPC blocked at that point fails with a plain error, not a CancellationException.
+   * than because it failed. The parent interrupts a subtask still running when its abort time is
+   * reached: 30s after a user abort, or yb.task_executor.shutdown_max_wait_time after YBA starts
+   * shutting down. An RPC blocked at that point fails with a plain error, not a
+   * CancellationException.
    */
   protected static boolean isCancellation(Throwable t) {
     return ExceptionUtils.hasCause(t, CancellationException.class)

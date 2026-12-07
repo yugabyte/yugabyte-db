@@ -130,7 +130,7 @@ public class RestoreBackupYbcTest extends FakeDBApplication {
   }
 
   private void progressRpcInterrupted() {
-    // The parent interrupts a subtask still running 30s after an abort. gRPC cancels the RPC the
+    // The parent interrupts a subtask still running at its abort time. gRPC cancels the RPC the
     // subtask is blocked in and leaves the interrupt flag set, and YbcClient returns null.
     when(mockYbcClient.backupServiceTaskProgress(any()))
         .thenAnswer(
