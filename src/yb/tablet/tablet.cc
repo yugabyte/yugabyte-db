@@ -859,6 +859,7 @@ Tablet::Tablet(const TabletInitData& data)
       tablet_context_(DCHECK_NOTNULL(data.tablet_context)),
       is_sys_catalog_(data.is_sys_catalog),
       txns_enabled_(data.txns_enabled),
+      is_transactional_table_(data.metadata->schema()->table_properties().is_transactional()),
       allowed_history_cutoff_provider_(data.allowed_history_cutoff_provider),
       retention_policy_(std::make_shared<TabletRetentionPolicy>(
           clock_, [this](const auto&) { return AllowedHistoryCutoff(); }, metadata_.get(),
@@ -898,13 +899,12 @@ Tablet::Tablet(const TabletInitData& data)
 
   auto table_info = metadata_->primary_table_info();
   bool has_index = !table_info->index_map->empty();
-  bool transactional = data.metadata->schema()->table_properties().is_transactional();
-  if (transactional) {
+  if (is_transactional_table_) {
     server::HybridClock::EnableClockSkewControl();
   }
   if (txns_enabled_ &&
       data.transaction_participant_context &&
-      (is_sys_catalog_ || transactional)) {
+      (is_sys_catalog_ || is_transactional_table_)) {
     transaction_participant_ = std::make_unique<TransactionParticipant>(
         data.transaction_participant_context, this, DCHECK_NOTNULL(tablet_metrics_entity_),
         data.parent_mem_tracker);
@@ -2664,6 +2664,7 @@ Status Tablet::CreatePagingStateForRead(const QLReadRequestMsg& ql_read_request,
 Status Tablet::HandlePgsqlReadRequest(
     const docdb::ReadOperationData& read_operation_data,
     bool is_explicit_request_read_time,
+    const TableInfoPtr& table_info,
     const PgsqlReadRequestMsg& pgsql_read_request,
     const TransactionMetadataMsg& transaction_metadata,
     const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -2681,7 +2682,7 @@ Status Tablet::HandlePgsqlReadRequest(
   return DoHandlePgsqlReadRequest(
       &scoped_read_operation, metrics_scope.metrics(),
       read_operation_data.WithStatistics(metrics_scope.statistics()),
-      is_explicit_request_read_time, pgsql_read_request, transaction_metadata,
+      is_explicit_request_read_time, *table_info, pgsql_read_request, transaction_metadata,
       subtransaction_metadata, result);
 }
 
@@ -2690,6 +2691,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
     TabletMetrics* metrics,
     const docdb::ReadOperationData& read_operation_data,
     bool is_explicit_request_read_time,
+    const TableInfo& table_info,
     const PgsqlReadRequestMsg& pgsql_read_request,
     const TransactionMetadataMsg& transaction_metadata,
     const SubTransactionMetadataMsg& subtransaction_metadata,
@@ -2698,8 +2700,6 @@ Status Tablet::DoHandlePgsqlReadRequest(
       metrics, TabletEventStats::kQlReadLatency);
 
   docdb::QLRocksDBStorage storage{LogPrefix(), doc_db(metrics), encoded_partition_bounds_};
-
-  const auto table_info = VERIFY_RESULT(metadata_->GetTableInfo(pgsql_read_request.table_id()));
 
   if (pgsql_read_request.is_aggregate()) {
     TEST_SYNC_POINT("Tablet::DoHandlePgsqlReadRequest::Aggregate");
@@ -2711,7 +2711,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
   } else {
     auto txn_op_ctx = VERIFY_RESULT(CreateTransactionOperationContext(
         transaction_metadata,
-        table_info->schema().table_properties().is_ysql_catalog_table(),
+        table_info.schema().table_properties().is_ysql_catalog_table(),
         &subtransaction_metadata));
 
     docdb::DocVectorIndexPtr vector_index;
@@ -2734,7 +2734,7 @@ Status Tablet::DoHandlePgsqlReadRequest(
       .read_operation_data = read_operation_data,
       .is_explicit_request_read_time = is_explicit_request_read_time,
       .request = pgsql_read_request,
-      .doc_read_context = *table_info->doc_read_context,
+      .doc_read_context = *table_info.doc_read_context,
       .index_doc_read_context = index_doc_read_context.get(),
       .txn_op_context = txn_op_ctx,
       .ql_storage = storage,
@@ -2747,14 +2747,14 @@ Status Tablet::DoHandlePgsqlReadRequest(
   }
 
   // Assert the table is a Postgres table.
-  DCHECK_EQ(table_info->table_type, TableType::PGSQL_TABLE_TYPE);
-  if (table_info->schema_version != pgsql_read_request.schema_version()) {
+  DCHECK_EQ(table_info.table_type, TableType::PGSQL_TABLE_TYPE);
+  if (table_info.schema_version != pgsql_read_request.schema_version()) {
     result->response->Clear();
     result->response->set_status(PgsqlResponsePB::PGSQL_STATUS_SCHEMA_VERSION_MISMATCH);
     result->response->dup_error_message(
         Format("schema version mismatch for table $0: expected $1, got $2",
-               table_info->table_id,
-               table_info->schema_version,
+               table_info.table_id,
+               table_info.schema_version,
                pgsql_read_request.schema_version()));
     return Status::OK();
   }
@@ -5321,9 +5321,7 @@ Status Tablet::MayModifyIntentsDbFlushedOpId() {
 
 bool Tablet::IsTransactionalRequest(bool is_ysql_request) const {
   // We consider all YSQL tables within the sys catalog transactional.
-  return txns_enabled_ && (
-      schema()->table_properties().is_transactional() ||
-          (is_sys_catalog_ && is_ysql_request));
+  return txns_enabled_ && (is_transactional_table_ || (is_sys_catalog_ && is_ysql_request));
 }
 
 Result<HybridTime> Tablet::MaxPersistentHybridTime() const {
@@ -6396,7 +6394,7 @@ Result<TransactionOperationContext> Tablet::DoCreateTransactionOperationContext(
 
   if (transaction_id.has_value()) {
     txn_id = &transaction_id.value();
-  } else if (metadata_->schema()->table_properties().is_transactional() || is_ysql_catalog_table) {
+  } else if (is_transactional_table_ || is_ysql_catalog_table) {
     // deadbeef-dead-beef-dead-beef00000075
     static const TransactionId kArbitraryTxnIdForNonTxnReads(
         17275436393656397278ULL, 8430738506459819486ULL);
