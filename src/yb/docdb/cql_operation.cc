@@ -831,16 +831,20 @@ Status QLWriteOperation::ApplyForJsonOperators(
             << "add member: " << common::WriteRapidJsonToString(v) << " => "
             << common::WriteRapidJsonToString(rhs_doc);
         node->AddMember(v, rhs_doc, document.GetAllocator());
-        if (FLAGS_ycql_jsonb_use_member_cache) {
-          member_cache[MemberCacheValueHash(node)][std::string(val)] = node->MemberCount() - 1;
-        }
+        // The member cache is keyed by node address. AddMember can reallocate the member array and
+        // change node's member set, so drop every cached entry.
+        member_cache.clear();
       } else {
         RETURN_NOT_OK(status);
       }
     } else if (last_elem_object) {
       memberit->value = rhs_doc.Move();
+      // Replacing a value in place keeps its address, so cached member maps for it and its
+      // descendants are stale. Drop them.
+      member_cache.clear();
     } else {
       *valueit = rhs_doc.Move();
+      member_cache.clear();
     }
   } // end of column processing
   // Now write the new json value back.

@@ -66,6 +66,41 @@ TEST_F(TestQLUpdateTable, TestQLUpdateToJson) {
   EXPECT_EQ("{\"a\":{\"b\":6}}", to_json_str(row_block->row(0).column(1)));
 }
 
+TEST_F(TestQLUpdateTable, TestQLUpdateToJsonMultipleAssignments) {
+  ASSERT_NO_FATALS(CreateSimulatedCluster());
+
+  TestQLProcessor *processor = GetQLProcessor();
+  std::shared_ptr<qlexpr::QLRowBlock> row_block;
+
+  auto to_json_str = [](const QLValue& value) -> string {
+    common::Jsonb jsonb(value.jsonb_value());
+    string str;
+    CHECK_OK(jsonb.ToJsonString(&str));
+    return str;
+  };
+
+  CHECK_VALID_STMT("CREATE TABLE test_json_multi (h int PRIMARY KEY, j jsonb)");
+
+  // Each statement must match the same assignments applied one statement at a time.
+  CHECK_VALID_STMT("INSERT INTO test_json_multi (h, j) values (1, '{\"a\":{\"x\":0,\"z\":9}}')");
+  CHECK_VALID_STMT(
+      "UPDATE test_json_multi SET j->'a'->'x' = '1', j->'a' = '{\"b\":1,\"x\":7}', "
+      "j->'a'->'x' = '3' WHERE h = 1");
+  CHECK_VALID_STMT("SELECT j FROM test_json_multi WHERE h = 1");
+  row_block = processor->row_block();
+  CHECK_EQ(row_block->row_count(), 1);
+  EXPECT_EQ("{\"a\":{\"b\":1,\"x\":3}}", to_json_str(row_block->row(0).column(0)));
+
+  CHECK_VALID_STMT("INSERT INTO test_json_multi (h, j) values (2, '{\"a\":{\"x\":0,\"z\":9}}')");
+  CHECK_VALID_STMT(
+      "UPDATE test_json_multi SET j->'a'->'x' = '1', j->'a' = '{\"b\":1}', "
+      "j->'a'->'b' = '9' WHERE h = 2");
+  CHECK_VALID_STMT("SELECT j FROM test_json_multi WHERE h = 2");
+  row_block = processor->row_block();
+  CHECK_EQ(row_block->row_count(), 1);
+  EXPECT_EQ("{\"a\":{\"b\":9}}", to_json_str(row_block->row(0).column(0)));
+}
+
 TEST_F(TestQLUpdateTable, TestQLUpdateTableSimple) {
   // Init the simulated cluster.
   ASSERT_NO_FATALS(CreateSimulatedCluster());
