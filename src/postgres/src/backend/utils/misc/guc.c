@@ -3915,11 +3915,27 @@ yb_conn_mgr_save_default_value(struct config_generic *gconf)
 	gconf->ysql_conn_mgr_saved_default = stack;
 }
 
+/* Free the default saved by connection manager's 'G' without restoring it */
+static void
+yb_conn_mgr_discard_saved_default(struct config_generic *gconf)
+{
+	GucStack   *saved = gconf->ysql_conn_mgr_saved_default;
+
+	if (!saved)
+		return;
+
+	discard_stack_value(gconf, &saved->prior);
+	pfree(saved);
+	gconf->ysql_conn_mgr_saved_default = NULL;
+}
+
 /*
  * Move the default saved by connection manager's 'G' from a placeholder to the
  * real variable that is replacing it, converted to the variable's type.  Must
  * run once the variable has replaced the placeholder in guc_hashtab, and before
  * the placeholder's own reset value is applied to the variable.
+ * define_custom_variable() discards it again if the variable rejects that
+ * value.
  *
  * Otherwise, when a logical client sets an extension's variable as a startup
  * option before the extension is loaded, the saved default is lost with the
@@ -3962,9 +3978,7 @@ yb_conn_mgr_move_saved_default(struct config_generic *variable,
 		yb_conn_mgr_save_default_value(variable);
 	}
 
-	discard_stack_value(pHolder, &saved->prior);
-	pfree(saved);
-	pHolder->ysql_conn_mgr_saved_default = NULL;
+	yb_conn_mgr_discard_saved_default(pHolder);
 }
 
 /*
@@ -5917,12 +5931,24 @@ define_custom_variable(struct config_generic *variable)
 	 */
 
 	/* First, apply the reset value if any */
-	if (pHolder->_string.reset_val)
-		(void) set_config_option_ext(name, pHolder->_string.reset_val,
-									 pHolder->reset_scontext,
-									 pHolder->reset_source,
-									 pHolder->reset_srole,
-									 GUC_ACTION_SET, true, WARNING, false);
+	if (pHolder->_string.reset_val &&
+		set_config_option_ext(name, pHolder->_string.reset_val,
+							  pHolder->reset_scontext,
+							  pHolder->reset_source,
+							  pHolder->reset_srole,
+							  GUC_ACTION_SET, true, WARNING, false) == 0)
+	{
+		/*
+		 * YB: If the placeholder has a saved default, its reset value is the
+		 * one 'G' set.  The variable rejected it, so its reset value is still
+		 * the saved default and 'g' has nothing to restore.  Kept, the saved
+		 * default could sit on a variable at PGC_S_DEFAULT, which 'g' never
+		 * visits (ResetAllOptions() walks only guc_nondef_list): the next 'G'
+		 * of the variable would find it already set, and after a config
+		 * reload 'g' would restore it as a stale reset value.
+		 */
+		yb_conn_mgr_discard_saved_default(variable);
+	}
 	/* That should not have resulted in stacking anything */
 	Assert(variable->stack == NULL);
 

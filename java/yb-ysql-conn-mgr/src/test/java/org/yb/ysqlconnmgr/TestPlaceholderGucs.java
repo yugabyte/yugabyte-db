@@ -21,8 +21,12 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -48,6 +52,8 @@ public class TestPlaceholderGucs extends BaseYsqlConnMgr {
   // A kept placeholder takes over 256 bytes of GUCMemoryContext, so 200 of them take over 50 KB.
   private static final long MAX_GUC_CONTEXT_GROWTH = 16 * 1024;
   private static final long LOG_WAIT_MS = 30_000;
+  private static final String SAVED_DEFAULT_WARNING = "ysql_conn_mgr_saved_default already set";
+  private static final String LOG_MARKER = "TestPlaceholderGucs log marker";
 
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
@@ -61,7 +67,7 @@ public class TestPlaceholderGucs extends BaseYsqlConnMgr {
 
   @Before
   public void createFunction() throws Exception {
-    // LANGUAGE sql, so that no test but the plpgsql one loads plpgsql on the backend.
+    // LANGUAGE sql, so that only the plpgsql tests load plpgsql, each in a different database.
     try (Connection conn = getConnectionBuilder()
              .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
          Statement stmt = conn.createStatement()) {
@@ -205,6 +211,47 @@ public class TestPlaceholderGucs extends BaseYsqlConnMgr {
   }
 
   @Test
+  public void testStartupOptionRejectedAtExtensionLoad() throws Exception {
+    // A database of its own, so that its backend loads plpgsql here and nowhere else.
+    final String db = "reject_at_load_db";
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE DATABASE " + db);
+    }
+    LogLineCollector pgLog = new LogLineCollector(SAVED_DEFAULT_WARNING, LOG_MARKER);
+    for (MiniYBDaemon tserver : miniCluster.getTabletServers().values()) {
+      tserver.getLogPrinter().addErrorListener(pgLog);
+    }
+
+    try (Connection connA = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR).withDatabase(db)
+             .withOptions("-c plpgsql.check_asserts=maybe").connect();
+         Statement a = connA.createStatement();
+         Connection connB = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR).withDatabase(db)
+             .withOptions("-c plpgsql.check_asserts=off").connect();
+         Statement b = connB.createStatement()) {
+      assertEquals(0, intResult(a,
+          "SELECT count(*) FROM pg_settings WHERE name = 'plpgsql.check_asserts'"));
+      // plpgsql rejects A's value when A loads it, so the GUC stays at its built-in default.
+      a.execute("DO $$ BEGIN NULL; END $$");
+      assertEquals("on", currentSetting(a, "plpgsql.check_asserts"));
+      int pid = backendPid(a);
+
+      // B's 'G' saves the GUC's default again, which must not find one left over from A.
+      assertEquals(pid, backendPid(b));
+      assertEquals("off", currentSetting(b, "plpgsql.check_asserts"));
+
+      // Postgres logs in order, so once the marker is seen any warning from B's 'G' is too.
+      b.execute("DO $$ BEGIN RAISE WARNING '" + LOG_MARKER + "'; END $$");
+      pgLog.waitFor(LOG_MARKER);
+      assertEquals("unexpected postgres log lines",
+          Collections.emptyList(), pgLog.linesWith(SAVED_DEFAULT_WARNING));
+    }
+  }
+
+  @Test
   public void testConfigFilePlaceholderKept() throws Exception {
     try (Connection connA = cmConn();
          Statement a = connA.createStatement();
@@ -254,6 +301,43 @@ public class TestPlaceholderGucs extends BaseYsqlConnMgr {
       long growth = collector.measure(stmt, pid) - before;
       assertTrue("Control backend's GUCMemoryContext grew by " + growth + " bytes over "
           + CONTROL_LOGINS + " logins", growth < MAX_GUC_CONTEXT_GROWTH);
+    }
+  }
+
+  // Keeps the tserver log lines that contain any of the given texts.
+  private static class LogLineCollector implements LogErrorListener {
+    private final String[] texts;
+    private final List<String> lines = new ArrayList<>();
+
+    LogLineCollector(String... texts) {
+      this.texts = texts;
+    }
+
+    @Override
+    public synchronized void handleLine(String line) {
+      for (String text : texts) {
+        if (line.contains(text)) {
+          lines.add(line);
+          notifyAll();
+          return;
+        }
+      }
+    }
+
+    @Override
+    public void reportErrorsAtEnd() {}
+
+    synchronized List<String> linesWith(String text) {
+      return lines.stream().filter(l -> l.contains(text)).collect(Collectors.toList());
+    }
+
+    synchronized void waitFor(String text) throws InterruptedException {
+      long deadline = System.currentTimeMillis() + LOG_WAIT_MS;
+      while (linesWith(text).isEmpty()) {
+        long waitMs = deadline - System.currentTimeMillis();
+        assertTrue("No log line with \"" + text + "\"", waitMs > 0);
+        wait(waitMs);
+      }
     }
   }
 
