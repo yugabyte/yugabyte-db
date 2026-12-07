@@ -109,7 +109,9 @@ public class RollbackResizeNode extends ResizeNode {
    * still land inside the cloud window, and this is the last chance to fail before the rolling
    * instance-change subtasks fire. Skips {@code super.createPrecheckTasks} because that calls
    * {@code addBasicPrecheckTasks()} which assumes a healthy universe and would block rollback
-   * exactly when it is needed (leaderless tablets after a partial resize, etc.).
+   * exactly when it is needed (leaderless tablets after a partial resize, etc.). Still refuses to
+   * run with an unknown master or tserver in the cluster, like the edit and add node rollbacks. The
+   * check is not strict, so a server the failed resize left stopped doesn't fail it.
    */
   @Override
   protected void createPrecheckTasks(Universe universe) {
@@ -117,6 +119,7 @@ public class RollbackResizeNode extends ResizeNode {
     cloudByNode = rollbackComputer.describeCloudNodes(universe, taskParams().clusters);
     rollbackComputer.checkCooldownGate(
         taskParams(), universe, taskParams().getFailedTaskCreateTime(), cloudByNode);
+    verifyClustersConsistency();
   }
 
   @Override

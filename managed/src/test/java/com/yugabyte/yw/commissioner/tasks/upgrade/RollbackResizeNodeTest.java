@@ -38,6 +38,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.ResizeNodeParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -53,6 +54,7 @@ import com.yugabyte.yw.models.helpers.StateTransitionDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -67,7 +69,9 @@ import javax.annotation.Nullable;
 import org.apache.commons.lang3.time.DateUtils;
 import org.junit.Before;
 import org.junit.Test;
+import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.ListMasterRaftPeersResponse;
+import org.yb.util.TabletServerInfo;
 import play.libs.Json;
 
 /**
@@ -1208,6 +1212,73 @@ public class RollbackResizeNodeTest extends UpgradeTaskTest {
     for (NodeDetails node :
         Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes()) {
       assertEquals(node.nodeName, NodeDetails.NodeState.Live, node.state);
+    }
+  }
+
+  @Test
+  public void testRollbackRefusesUnknownTserver() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.add("10.9.9.9");
+    stubLiveTabletServers(liveIps);
+
+    ResizeNodeParams rollbackParams = createRollbackParams();
+    // Precheck-only, so the failing check doesn't retry for its full two minutes.
+    rollbackParams.setRunOnlyPrechecks(true);
+    TaskInfo taskInfo = submitRollback(rollbackParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    TaskInfo check =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.CheckForClusterServers)
+            .findFirst()
+            .orElseThrow();
+    assertEquals(Failure, check.getTaskState());
+    assertThat(check.getErrorMessage(), containsString("Unexpected TSERVER: 10.9.9.9"));
+  }
+
+  @Test
+  public void testRollbackConsistencyCheckAllowsStoppedTserver() {
+    seedFailedResize(/* changeInstance */ true, /* growVolume */ false, /* changeIops */ false);
+    enableClusterConsistencyCheck();
+    List<String> liveIps = tserverIps();
+    liveIps.remove(0);
+    stubLiveTabletServers(liveIps);
+
+    TaskInfo taskInfo = submitRollback(createRollbackParams());
+    assertEquals(Success, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckForClusterServers));
+  }
+
+  private void enableClusterConsistencyCheck() {
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.verifyClusterStateBeforeTask.getKey(), "true");
+  }
+
+  private List<String> tserverIps() {
+    return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes().stream()
+        .filter(n -> n.isTserver)
+        .map(n -> n.cloudInfo.private_ip)
+        .sorted()
+        .collect(Collectors.toCollection(ArrayList::new));
+  }
+
+  private void stubLiveTabletServers(List<String> ips) {
+    List<TabletServerInfo> servers = new ArrayList<>();
+    for (String ip : ips) {
+      TabletServerInfo info = new TabletServerInfo();
+      info.setPrivateRpcAddress(HostAndPort.fromParts(ip, 9100));
+      servers.add(info);
+    }
+    ListLiveTabletServersResponse response = mock(ListLiveTabletServersResponse.class);
+    when(response.getTabletServers()).thenReturn(servers);
+    try {
+      when(mockClient.listLiveTabletServers()).thenReturn(response);
+    } catch (Exception e) {
+      throw new RuntimeException(e);
     }
   }
 
