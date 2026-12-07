@@ -2405,6 +2405,44 @@ YbResetYsqlConnMgrGucDefaults(void)
 }
 
 /*
+ * YB: Remove the placeholder variables that are back in their initial,
+ * never-set state, i.e. the ones a freshly started backend would not have.
+ */
+void
+YbRemoveUnsetGucPlaceholders(void)
+{
+	HASH_SEQ_STATUS status;
+	GUCHashEntry *hentry;
+
+	ReportChangedGUCOptions();
+
+	hash_seq_init(&status, guc_hashtab);
+	while ((hentry = (GUCHashEntry *) hash_seq_search(&status)) != NULL)
+	{
+		struct config_generic *gconf = hentry->gucvar;
+
+		/*
+		 * A fresh backend has a placeholder only when postgresql.conf or
+		 * ALTER ROLE/DATABASE ... SET gives it a value.
+		 */
+		if (!(gconf->flags & GUC_CUSTOM_PLACEHOLDER) ||
+			gconf->reset_source != PGC_S_DEFAULT)
+			continue;
+
+		/* The reset has committed, and its reports have been sent */
+		Assert(gconf->source == PGC_S_DEFAULT);
+		Assert(gconf->stack == NULL);
+		Assert(gconf->ysql_conn_mgr_saved_default == NULL);
+		Assert(!(gconf->status & GUC_NEEDS_REPORT));
+
+		hash_search(guc_hashtab, &gconf->name, HASH_REMOVE, NULL);
+		guc_free(gconf->last_reported);
+		guc_free(gconf->sourcefile);
+		free_placeholder(gconf);
+	}
+}
+
+/*
  * Apply a change to a GUC variable's "source" field.
  *
  * Use this rather than just assigning, to ensure that the variable's
