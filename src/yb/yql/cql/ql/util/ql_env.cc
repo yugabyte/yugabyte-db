@@ -19,6 +19,7 @@
 
 #include "yb/client/client.h"
 #include "yb/client/meta_data_cache.h"
+#include "yb/client/namespace_info.h"
 #include "yb/client/permissions.h"
 #include "yb/client/schema.h"
 #include "yb/client/session.h"
@@ -206,11 +207,16 @@ Status QLEnv::GrantRevokePermission(client::GrantRevokeStatementType statement_t
 
 //------------------------------------------------------------------------------------------------
 Status QLEnv::CreateKeyspace(const std::string& keyspace_name) {
-  // A new keyspace name cannot contain '/', as in Cassandra. One that already exists still reports
-  // AlreadyPresent, so CREATE KEYSPACE IF NOT EXISTS keeps working for it.
+  // A new keyspace name cannot contain '/'. One that already exists still reports AlreadyPresent,
+  // so CREATE KEYSPACE IF NOT EXISTS keeps working for it.
   if (keyspace_name.find('/') != std::string::npos) {
-    if (VERIFY_RESULT(client_->NamespaceExists(keyspace_name, YQLDatabase::YQL_DATABASE_CQL))) {
-      return STATUS_FORMAT(AlreadyPresent, "Keyspace '$0' already exists", keyspace_name);
+    // The master reports AlreadyPresent for a keyspace in any state, so list non-running ones too.
+    const auto keyspaces = VERIFY_RESULT(client_->ListNamespaces(
+        client::IncludeNonrunningNamespaces::kTrue, YQLDatabase::YQL_DATABASE_CQL));
+    for (const auto& keyspace : keyspaces) {
+      if (keyspace.id.name() == keyspace_name) {
+        return STATUS_FORMAT(AlreadyPresent, "Keyspace '$0' already exists", keyspace_name);
+      }
     }
     return STATUS_FORMAT(InvalidArgument, "\"$0\" is not a valid keyspace name", keyspace_name);
   }

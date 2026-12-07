@@ -143,7 +143,7 @@ TEST_F(TestQLKeyspace, TestQLCreateKeyspaceNameWithSlash) {
   TestQLProcessor *processor = GetQLProcessor();
 
   const string slash_name = "\"a/b\"";
-  const string error = "\"a/b\" is not a valid keyspace name";
+  const string error = "Invalid Request. \"a/b\" is not a valid keyspace name";
 
   EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceStmt(slash_name), error);
   EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceIfNotExistsStmt(slash_name), error);
