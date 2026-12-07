@@ -121,6 +121,7 @@
 #include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_xcluster_context_if.h"
 
+#include "yb/util/atomic.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
@@ -195,6 +196,9 @@ DEFINE_test_flag(double, fault_crash_after_rb_finish_before_open, 0.0,
                  "Fraction of the time when the tablet will crash immediately "
                  "after RemoteBootstrapClient::Finish() has marked the superblock "
                  "as TABLET_DATA_READY but before OpenTablet() has been called.");
+
+DEFINE_test_flag(int32, sleep_before_open_remote_bootstrapped_tablet_ms, 0,
+                 "Sleep between remote bootstrap download and OpenTablet().");
 
 DEFINE_test_flag(double, fault_crash_in_split_after_log_copied, 0.0,
                  "Fraction of the time when the tablet will crash immediately after initiating a "
@@ -2264,6 +2268,8 @@ Status TSTabletManager::StartRemoteBootstrap(const StartRemoteBootstrapRequestPB
                    this);
 
   MAYBE_FAULT(FLAGS_TEST_fault_crash_after_rb_finish_before_open);
+
+  AtomicFlagSleepMs(&FLAGS_TEST_sleep_before_open_remote_bootstrapped_tablet_ms);
 
   LOG(INFO) << kLogPrefix << "Remote bootstrap: Opening tablet";
   OpenTablet(meta, nullptr, std::nullopt);

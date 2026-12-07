@@ -6,6 +6,9 @@ import {
 } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
 
 import {
+  CUSTOM_COLLECTION_FLAGS,
+  CustomCollectionComponent,
+  CustomCollectionFlags,
   getAvailableCategories,
   getCategoryComponents,
   PG_AUDIT_LOGS,
@@ -49,6 +52,13 @@ export const getSelectedComponents = (
 
 const DEFAULT_SETTINGS = getDefaultFormValues([]);
 
+export type SupportBundleV2CreateSpec = SupportBundleCreateSpec & CustomCollectionFlags;
+
+const isComponentType = (
+  component: SupportBundleSelectableComponent
+): component is SupportBundleComponentType =>
+  Object.values<string>(SupportBundleComponentType).includes(component);
+
 /** Kubernetes metrics only exist on Kubernetes universes. */
 export const getApplicableMetricsTypes = (
   types: PrometheusMetricsType[],
@@ -66,7 +76,7 @@ export const toCreateSpec = (
   values: SupportBundleFormValues,
   context: SupportBundleUniverseContext,
   now: Date
-): SupportBundleCreateSpec | null => {
+): SupportBundleV2CreateSpec | null => {
   const range = resolveTimeRange(values.timeRange, now);
   // An empty node_names means every node to the server, not none.
   if (!range || (!values.nodeScope.allNodes && values.nodeScope.nodeNames.length === 0)) {
@@ -85,18 +95,19 @@ export const toCreateSpec = (
 
   const selected = getSelectedComponents(values, context);
   const includePgAuditLogs = selected.includes(PG_AUDIT_LOGS);
-  const components = selected.filter(
-    (component): component is SupportBundleComponentType => component !== PG_AUDIT_LOGS
-  );
+  const components = selected.filter(isComponentType);
   if (includePgAuditLogs && !components.includes(SupportBundleComponentType.UniverseLogs)) {
     components.push(SupportBundleComponentType.UniverseLogs);
   }
 
-  const spec: SupportBundleCreateSpec = {
+  const spec: SupportBundleV2CreateSpec = {
     components,
     start_date: range.start.toISOString(),
     end_date: range.end.toISOString()
   };
+  (Object.keys(CUSTOM_COLLECTION_FLAGS) as CustomCollectionComponent[]).forEach((component) => {
+    spec[CUSTOM_COLLECTION_FLAGS[component]] = selected.includes(component);
+  });
 
   if (!values.nodeScope.allNodes) {
     spec.node_names = [...values.nodeScope.nodeNames];
