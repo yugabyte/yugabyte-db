@@ -462,6 +462,29 @@ public class UniverseCRUDHandlerTest extends FakeDBApplication {
   }
 
   @Test
+  public void createReadReplicaRejectsVersionDifferentFromPrimary() {
+    Universe universe =
+        ModelFactory.createFromConfig(provider, "rr-version", "r1-az1-3-3;r1-az2-0-0");
+    UniverseDefinitionTaskParams taskParams = readReplicaOnly(configureReadReplica(universe));
+    String primaryVersion =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion;
+    taskParams.getReadOnlyClusters().get(0).userIntent.ybSoftwareVersion = "2.20.0.0-b1";
+
+    PlatformServiceException ex =
+        assertThrows(
+            PlatformServiceException.class,
+            () -> universeCRUDHandler.createCluster(customer, universe, taskParams));
+
+    assertEquals(BAD_REQUEST, ex.getHttpStatus());
+    assertEquals(
+        "Software version should be the same for primary and readonly replica "
+            + primaryVersion
+            + " vs 2.20.0.0-b1",
+        ex.getUserVisibleMessage());
+    verify(mockCommissioner, never()).submit(any(TaskType.class), any());
+  }
+
+  @Test
   public void updateReadReplicaRejectsDuplicateZoneCodes() {
     Universe universe =
         ModelFactory.createFromConfig(provider, "dup-zone-rr-edit", "r1-az1-3-3;r1-az2-0-0");

@@ -38,6 +38,7 @@ export const TaskType = {
   ROLLBACK_UPGRADE: 'RollbackUpgrade',
   FINALIZE_UPGRADE: 'FinalizeUpgrade',
   RESIZE_NODE: 'ResizeNode',
+  VM_IMAGE_UPGRADE: 'VMImageUpgrade',
   RESTORE_YBA_BACKUP: 'RestoreYbaBackup',
   MANAGE_CROSS_CLOUD_FEDERATION: 'ManageCrossCloudFederation'
 };

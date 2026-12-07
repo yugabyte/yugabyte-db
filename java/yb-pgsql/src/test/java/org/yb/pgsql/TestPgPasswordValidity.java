@@ -58,6 +58,7 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
       stmt.execute("CREATE ROLE pv_admin LOGIN CREATEROLE");
       stmt.execute("ALTER ROLE pv_admin SET yb_password_validity = 0");
       stmt.execute("CREATE ROLE pv_target LOGIN");
+      stmt.execute("GRANT pv_target TO pv_admin WITH ADMIN OPTION");
       stmt.execute("CREATE ROLE pv_exempt LOGIN VALID UNTIL 'infinity'");
       stmt.execute("ALTER ROLE pv_exempt SET yb_password_validity = 0");
 
@@ -108,10 +109,14 @@ public class TestPgPasswordValidity extends BasePgSQLTest {
       stmt.execute("CREATE ROLE pv_reload_admin LOGIN CREATEROLE");
       stmt.execute("ALTER ROLE pv_reload_admin SET yb_password_validity = 0");
       stmt.execute("CREATE ROLE pv_reload_target LOGIN");
+      stmt.execute("GRANT pv_reload_target TO pv_reload_admin WITH ADMIN OPTION");
     }
 
     Map<Path, byte[]> saved = rewriteConfigFiles(text -> text + "yb_password_validity = '20d'\n");
-    try (Connection admin = getConnectionBuilder().withUser("pv_reload_admin").connect();
+    // Bypass the connection manager: the session must stay on one backend across the reloads, or a
+    // pooled backend that missed the first reload never sees its value.
+    try (Connection admin = getConnectionBuilder().withUser("pv_reload_admin")
+             .withConnectionEndpoint(ConnectionEndpoint.POSTGRES).connect();
          Statement adminStmt = admin.createStatement();
          Statement stmt = connection.createStatement()) {
       reloadConfigFiles();

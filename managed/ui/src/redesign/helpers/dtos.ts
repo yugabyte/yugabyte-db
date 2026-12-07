@@ -153,6 +153,9 @@ export interface UserIntent {
   tserverGFlags: FlagsObject | FlagsArray;
   instanceTags: FlagsObject | FlagsArray;
   imageBundleUUID: string;
+  // May hold a single entry for a single-provider universe; count distinct providers to detect
+  // a multi-provider universe.
+  providerSpecifications?: { providerUUID: string; imageBundleUUID?: string | null }[] | null;
   auditLogConfig?: AuditLogConfig;
   queryLogConfig?: QueryLogConfig;
   metricsExportConfig?: {
@@ -247,6 +250,7 @@ export interface NodeDetails {
   nodeName: string | null;
   nodeUuid: string | null;
   placementUuid: string;
+  azUuid?: string;
   state: NodeState;
   cloudInfo?: CloudInfo;
 }
