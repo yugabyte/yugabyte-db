@@ -11,15 +11,9 @@ import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.models.DrConfig;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
-import com.yugabyte.yw.models.XClusterConfig.ConfigType;
 import com.yugabyte.yw.models.XClusterConfig.XClusterConfigStatusType;
-import java.util.Collections;
 import java.util.List;
-import java.util.Set;
-import java.util.TreeSet;
-import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
-import org.yb.master.MasterTypes;
 
 @Slf4j
 public class EditDrConfigParams extends XClusterConfigTaskBase {
@@ -42,26 +36,6 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
         this.getClass().getSimpleName(),
         taskParams().getDrConfig().getUuid(),
         taskParams().getUniverseUUID());
-  }
-
-  /** Returns the names of the databases that the xCluster config replicates. */
-  private Set<String> getReplicatedDbNames(XClusterConfig xClusterConfig, Universe sourceUniverse) {
-    Set<MasterTypes.NamespaceIdentifierPB> namespaces;
-    if (xClusterConfig.getType() == ConfigType.Db) {
-      Set<String> dbIds = xClusterConfig.getDbIds();
-      // An empty filter would return all the databases of the universe.
-      namespaces =
-          dbIds.isEmpty()
-              ? Collections.emptySet()
-              : getNamespaces(ybService, sourceUniverse, dbIds);
-    } else {
-      namespaces =
-          getNamespaces(getTableInfoList(ybService, sourceUniverse, xClusterConfig.getTableIds()));
-    }
-    // Sort the names to add the subtasks in a deterministic order.
-    return namespaces.stream()
-        .map(MasterTypes.NamespaceIdentifierPB::getName)
-        .collect(Collectors.toCollection(TreeSet::new));
   }
 
   @Override
@@ -92,7 +66,8 @@ public class EditDrConfigParams extends XClusterConfigTaskBase {
               // than the PITR configs that currently exist, so that running the edit again after
               // it failed between deleting and recreating a PITR config recreates that one too.
               if (!xClusterConfig.isSkipSnapshotSchedules()) {
-                for (String dbName : getReplicatedDbNames(xClusterConfig, sourceUniverse)) {
+                for (String dbName :
+                    getReplicatedDbNames(ybService, xClusterConfig, sourceUniverse)) {
                   for (Universe universe : List.of(targetUniverse, sourceUniverse)) {
                     createPitrConfigIfRequired(
                         xClusterConfig,

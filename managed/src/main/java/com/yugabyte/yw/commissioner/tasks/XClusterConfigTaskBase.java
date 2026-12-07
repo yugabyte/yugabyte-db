@@ -92,6 +92,7 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -3433,6 +3434,30 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     } catch (Exception e) {
       throw new PlatformServiceException(INTERNAL_SERVER_ERROR, e.getMessage());
     }
+  }
+
+  /**
+   * Returns the names of the databases that the xCluster config replicates, sorted. These are the
+   * databases that need a PITR config on both universes unless the config was created without
+   * snapshot schedules.
+   */
+  public static Set<String> getReplicatedDbNames(
+      YBClientService ybService, XClusterConfig xClusterConfig, Universe sourceUniverse) {
+    Set<MasterTypes.NamespaceIdentifierPB> namespaces;
+    if (xClusterConfig.getType() == ConfigType.Db) {
+      Set<String> dbIds = xClusterConfig.getDbIds();
+      // An empty filter would return all the databases of the universe.
+      namespaces =
+          dbIds.isEmpty()
+              ? Collections.emptySet()
+              : getNamespaces(ybService, sourceUniverse, dbIds);
+    } else {
+      namespaces =
+          getNamespaces(getTableInfoList(ybService, sourceUniverse, xClusterConfig.getTableIds()));
+    }
+    return namespaces.stream()
+        .map(MasterTypes.NamespaceIdentifierPB::getName)
+        .collect(Collectors.toCollection(TreeSet::new));
   }
 
   public static List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> filterIndexTableInfoList(

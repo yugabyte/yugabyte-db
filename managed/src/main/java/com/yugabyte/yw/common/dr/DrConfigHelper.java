@@ -70,6 +70,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
@@ -1208,21 +1209,58 @@ public class DrConfigHelper {
   }
 
   /**
-   * Whether the PITR configs of the DR config are known to have the PITR parameters. They can be
-   * out of sync with the parameters on the DR config when a previous edit failed midway, in which
-   * case applying parameters that are already on the DR config is not a no-op.
+   * Whether every database in replication has, on both universes, a PITR config with the PITR
+   * parameters attached to the DR config. That is what a PITR parameters edit establishes, so when
+   * it does not hold, applying parameters that are already on the DR config is not a no-op: a PITR
+   * config can be missing or have other parameters when the DR config was set up without it or a
+   * previous edit failed midway.
    */
   private boolean arePitrConfigsInSync(DrConfig drConfig, PitrParams pitrParams) {
     if (!drConfig.hasActiveXClusterConfig()) {
       return true;
     }
     XClusterConfig xClusterConfig = drConfig.getActiveXClusterConfig();
-    return xClusterConfig.getStatus() != XClusterConfigStatusType.Failed
-        && xClusterConfig.getPitrConfigs().stream()
-            .allMatch(
-                pitrConfig ->
-                    pitrConfig.getRetentionPeriod() == pitrParams.retentionPeriodSec
-                        && pitrConfig.getScheduleInterval() == pitrParams.snapshotIntervalSec);
+    if (xClusterConfig.getStatus() == XClusterConfigStatusType.Failed) {
+      return false;
+    }
+    if (xClusterConfig.isSkipSnapshotSchedules()) {
+      // No PITR config is expected.
+      return true;
+    }
+    TableType tableType = xClusterConfig.getTableTypeAsCommonType();
+    Set<String> dbNames =
+        XClusterConfigTaskBase.getReplicatedDbNames(
+            ybService,
+            xClusterConfig,
+            Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID()));
+    return Stream.of(xClusterConfig.getSourceUniverseUUID(), xClusterConfig.getTargetUniverseUUID())
+        .allMatch(
+            universeUuid ->
+                dbNames.stream()
+                    .allMatch(
+                        dbName ->
+                            hasPitrConfig(
+                                xClusterConfig, universeUuid, tableType, dbName, pitrParams)));
+  }
+
+  /**
+   * Whether a PITR config with the PITR parameters is attached to the xCluster config for the
+   * database on the universe.
+   */
+  private static boolean hasPitrConfig(
+      XClusterConfig xClusterConfig,
+      UUID universeUuid,
+      TableType tableType,
+      String dbName,
+      PitrParams pitrParams) {
+    return xClusterConfig.getPitrConfigs().stream()
+        .anyMatch(
+            pitrConfig ->
+                pitrConfig.getUniverse().getUniverseUUID().equals(universeUuid)
+                    && pitrConfig.getTableType() == tableType
+                    && pitrConfig.getDbName().equals(dbName)
+                    && pitrConfig.getRetentionPeriod() == pitrParams.retentionPeriodSec
+                    && pitrConfig.getScheduleInterval() == pitrParams.snapshotIntervalSec);
   }
 
   public void validateBackupRequestParamsForBootstrapping(

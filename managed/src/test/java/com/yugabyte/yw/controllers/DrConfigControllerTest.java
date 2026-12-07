@@ -44,8 +44,10 @@ import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.dr.DrConfigHelper;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.services.YBClientService;
+import com.yugabyte.yw.forms.CreatePitrConfigParams;
 import com.yugabyte.yw.forms.DrConfigCreateForm;
 import com.yugabyte.yw.forms.DrConfigCreateForm.PitrParams;
+import com.yugabyte.yw.forms.DrConfigEditForm;
 import com.yugabyte.yw.forms.DrConfigFailoverForm;
 import com.yugabyte.yw.forms.DrConfigReplaceReplicaForm;
 import com.yugabyte.yw.forms.DrConfigRestartForm;
@@ -62,6 +64,7 @@ import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.Audit;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.DrConfig;
+import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.XClusterConfig;
@@ -90,6 +93,7 @@ import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.GetTableSchemaResponse;
 import org.yb.client.GetUniverseReplicationInfoResponse;
 import org.yb.client.GetXClusterOutboundReplicationGroupInfoResponse;
+import org.yb.client.ListNamespacesResponse;
 import org.yb.client.ListTablesResponse;
 import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
@@ -1521,5 +1525,121 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
             + matviewTableId(namespaceIds.get(0))
             + "]",
         exception.getMessage());
+  }
+
+  private static final String PITR_EDIT_DB_NAME = "db1";
+  private static final long PITR_EDIT_RETENTION_PERIOD_SEC = 3600L;
+  private static final long PITR_EDIT_SNAPSHOT_INTERVAL_SEC = 600L;
+
+  /** Creates a replicating db-scoped DR config for one database, with no PITR config. */
+  private DrConfig createDrConfigForPitrParamsEdit() throws Exception {
+    PitrParams pitrParams = new PitrParams();
+    pitrParams.retentionPeriodSec = PITR_EDIT_RETENTION_PERIOD_SEC;
+    pitrParams.snapshotIntervalSec = PITR_EDIT_SNAPSHOT_INTERVAL_SEC;
+    DrConfig drConfig =
+        DrConfig.create(
+            "test",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            backupRequestParams,
+            pitrParams,
+            Set.of(namespaceIds.get(0)),
+            false /* isAutomaticDdlMode */);
+    drConfig.setState(State.Replicating);
+    drConfig.getActiveXClusterConfig().setStatus(XClusterConfigStatusType.Running);
+    drConfig.update();
+
+    ListNamespacesResponse mockListNamespacesResponse = mock(ListNamespacesResponse.class);
+    when(mockListNamespacesResponse.getNamespacesList())
+        .thenReturn(
+            List.of(
+                MasterTypes.NamespaceIdentifierPB.newBuilder()
+                    .setId(ByteString.copyFromUtf8(namespaceIds.get(0)))
+                    .setName(PITR_EDIT_DB_NAME)
+                    .build()));
+    when(mockYBClient.getNamespacesList()).thenReturn(mockListNamespacesResponse);
+    return drConfig;
+  }
+
+  private void attachPitrConfig(DrConfig drConfig, Universe universe, long retentionPeriodSec) {
+    CreatePitrConfigParams params = new CreatePitrConfigParams();
+    params.setUniverseUUID(universe.getUniverseUUID());
+    params.customerUUID = defaultCustomer.getUuid();
+    params.name = "pitr";
+    params.keyspaceName = PITR_EDIT_DB_NAME;
+    params.tableType = TableType.PGSQL_TABLE_TYPE;
+    params.retentionPeriodInSeconds = retentionPeriodSec;
+    params.intervalInSeconds = PITR_EDIT_SNAPSHOT_INTERVAL_SEC;
+    params.createdForDr = true;
+    drConfig.getActiveXClusterConfig().addPitrConfig(PitrConfig.create(UUID.randomUUID(), params));
+  }
+
+  /** Requests an edit to the PITR parameters that the DR config already has. */
+  private Result editWithUnchangedPitrParams(DrConfig drConfig) {
+    DrConfigEditForm form = new DrConfigEditForm();
+    form.pitrParams = new PitrParams();
+    form.pitrParams.retentionPeriodSec = PITR_EDIT_RETENTION_PERIOD_SEC;
+    form.pitrParams.snapshotIntervalSec = PITR_EDIT_SNAPSHOT_INTERVAL_SEC;
+    return doRequestWithAuthTokenAndBody(
+        "POST",
+        String.format(
+            "/api/customers/%s/dr_configs/%s/edit", defaultCustomer.getUuid(), drConfig.getUuid()),
+        authToken,
+        Json.toJson(form));
+  }
+
+  private void assertUnchangedPitrParamsEditIsSubmitted(DrConfig drConfig) {
+    UUID taskUUID = buildTaskInfo(null, TaskType.EditDrConfigParams);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+
+    assertOk(editWithUnchangedPitrParams(drConfig));
+
+    ArgumentCaptor<DrConfigTaskParams> paramsArgumentCaptor =
+        ArgumentCaptor.forClass(DrConfigTaskParams.class);
+    verify(mockCommissioner)
+        .submit(eq(TaskType.EditDrConfigParams), paramsArgumentCaptor.capture());
+    assertEquals(
+        PITR_EDIT_RETENTION_PERIOD_SEC,
+        paramsArgumentCaptor.getValue().getPitrParams().retentionPeriodSec);
+  }
+
+  @Test
+  // Every replicated database has a PITR config with the requested parameters on both universes,
+  // so there is nothing to do.
+  public void testEditUnchangedPitrParamsWithPitrConfigsInSync() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+    attachPitrConfig(drConfig, targetUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+
+    Result result = assertPlatformException(() -> editWithUnchangedPitrParams(drConfig));
+
+    assertBadRequest(result, "No changes were made to drConfig");
+    verify(mockCommissioner, never()).submit(any(), any());
+  }
+
+  @Test
+  // A DR config that was left without PITR configs is repaired by applying the parameters it
+  // already has.
+  public void testEditUnchangedPitrParamsWithNoPitrConfig() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+
+    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
+  }
+
+  @Test
+  public void testEditUnchangedPitrParamsWithPitrConfigMissingOnOneUniverse() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+
+    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
+  }
+
+  @Test
+  public void testEditUnchangedPitrParamsWithPitrConfigHavingOtherParams() throws Exception {
+    DrConfig drConfig = createDrConfigForPitrParamsEdit();
+    attachPitrConfig(drConfig, sourceUniverse, PITR_EDIT_RETENTION_PERIOD_SEC);
+    attachPitrConfig(drConfig, targetUniverse, PITR_EDIT_RETENTION_PERIOD_SEC * 2);
+
+    assertUnchangedPitrParamsEditIsSubmitted(drConfig);
   }
 }
