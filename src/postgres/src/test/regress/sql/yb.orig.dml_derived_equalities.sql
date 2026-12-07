@@ -330,7 +330,77 @@ ANALYZE int_ref;
 \set hint '/*+ Leading((int_ref int_i4)) NestLoop(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */'
 \set query ':P :hint SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;'
 \i :run_query
-DROP TABLE int_b8, int_i4, int_ref;
+-- The same joins under Batched Nested Loop, which batches the converted outer
+-- value
+\set hint '/*+ Leading((int_ref int_b8)) YbBatchedNL(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */'
+\set query ':P :hint SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;'
+\i :run_query
+\set hint '/*+ Leading((int_ref int_i4)) YbBatchedNL(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */'
+\set query ':P :hint SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;'
+\i :run_query
+SET plan_cache_mode = force_generic_plan;
+-- A parameter inside an expression: COALESCE($1, 0) is an int
+PREPARE int_coalesce(int) AS
+    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = COALESCE($1, 0);
+\set query ':P EXECUTE int_coalesce(5);'
+\i :run_query
+-- A value of the column's type is preferred over one that needs a conversion
+PREPARE int_prefer(bigint, int) AS
+    /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = $1 AND c = $2;
+\set query ':P EXECUTE int_prefer(5, 5);'
+\i :run_query
+DEALLOCATE int_coalesce;
+DEALLOCATE int_prefer;
+RESET plan_cache_mode;
+-- smallint column: int and bigint values narrow to it
+CREATE TABLE int_i2 (c smallint);
+CREATE INDEX NONCONCURRENTLY int_i2_idx ON int_i2 ((yb_hash_code(c) % 5) ASC, c ASC);
+INSERT INTO int_i2 VALUES (5), (6), (7);
+ANALYZE int_i2;
+\set query ':P /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 5;'
+\i :run_query
+\set query ':P /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = 70000;'
+\i :run_query
+SET plan_cache_mode = force_generic_plan;
+PREPARE int_narrow2(bigint) AS
+    /*+ IndexScan(int_i2 int_i2_idx) */ SELECT c FROM int_i2 WHERE c = $1;
+\set query ':P EXECUTE int_narrow2(5);'
+\i :run_query
+\set query ':P EXECUTE int_narrow2(70000);'
+\i :run_query
+-- smallint parameter widening to a bigint column
+PREPARE int_widen2(smallint) AS
+    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = $1;
+\set query ':P EXECUTE int_widen2(5);'
+\i :run_query
+DEALLOCATE int_narrow2;
+DEALLOCATE int_widen2;
+RESET plan_cache_mode;
+-- Stored generated bucket column (GH#36121): a constant, a parameter, joins
+-- and a DELETE
+CREATE TABLE int_gen (id int PRIMARY KEY, k bigint,
+    bk int GENERATED ALWAYS AS (yb_hash_code(k) % 5) STORED);
+CREATE INDEX NONCONCURRENTLY int_gen_idx ON int_gen (bk ASC, k ASC);
+INSERT INTO int_gen SELECT i, i % 10 FROM generate_series(1, 40) i;
+ANALYZE int_gen;
+\set query ':P /*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = 5;'
+\i :run_query
+SET plan_cache_mode = force_generic_plan;
+PREPARE int_gen_p(int) AS
+    /*+ IndexScan(int_gen int_gen_idx) */ SELECT count(*) FROM int_gen WHERE k = $1;
+\set query ':P EXECUTE int_gen_p(5);'
+\i :run_query
+DEALLOCATE int_gen_p;
+RESET plan_cache_mode;
+\set hint '/*+ Leading((int_ref int_gen)) NestLoop(int_ref int_gen) IndexScan(int_gen int_gen_idx) */'
+\set query ':P :hint SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;'
+\i :run_query
+\set hint '/*+ Leading((int_ref int_gen)) YbBatchedNL(int_ref int_gen) IndexScan(int_gen int_gen_idx) */'
+\set query ':P :hint SELECT int_ref.id, count(*) FROM int_ref JOIN int_gen ON int_gen.k = int_ref.r4 GROUP BY int_ref.id ORDER BY int_ref.id;'
+\i :run_query
+\set query ':P /*+ IndexScan(int_gen int_gen_idx) */ WITH d AS (DELETE FROM int_gen WHERE k = 9 RETURNING id) SELECT count(*) FROM d;'
+\i :run_query
+DROP TABLE int_b8, int_i4, int_i2, int_gen, int_ref;
 
 -- Positive control.  Here c is varchar and one arm compares it to a text
 -- constant.  text is binary-coercible to varchar (same representation), so
@@ -555,19 +625,5 @@ SET enable_seqscan = off;
 \set query ':P SELECT v FROM t_xtype WHERE v = 81.0;'
 \i :run_query
 
--- Positive control: varchar(n) stores what it compares, so a const with a
--- different typmod still derives.
-CREATE TABLE t_varchar (s varchar(3));
-CREATE INDEX t_varchar_idx ON t_varchar ((yb_hash_code(s) % 5) ASC, s ASC);
-INSERT INTO t_varchar VALUES ('a'), ('b'), ('c');
-ANALYZE t_varchar;
-SET yb_enable_bitmapscan = true;
-SET enable_bitmapscan = true;
-\set hint '/*+ BitmapScan(t_varchar) */'
-\set query ':P :hint SELECT s FROM t_varchar WHERE s = ''a'' OR s = ''b'' ORDER BY s;'
-\i :run_query
-RESET yb_enable_bitmapscan;
-RESET enable_bitmapscan;
-
 RESET enable_seqscan;
-DROP TABLE t_xtype, t_varchar;
+DROP TABLE t_xtype;

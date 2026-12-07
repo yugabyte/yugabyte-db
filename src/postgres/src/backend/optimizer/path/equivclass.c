@@ -4208,6 +4208,8 @@ yb_safe_to_substitute_for_var(Expr *expr, Var *var)
  *   Find an EC member that can substitute for the given Var.
  *   When target_rti == 0: looks for a constant in the same EC as var
  *   When target_rti != 0: looks for a var from target_rti in the same EC as var
+ *   Prefers a member of var's type over an integer of another width, which
+ *   yb_expr_as_var_type has to convert (and guard, when narrowing).
  *   Returns NULL if no suitable substitution is found.
  */
 EquivalenceMember *
@@ -4218,8 +4220,9 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 	foreach(lc, root->eq_classes)
 	{
 		EquivalenceClass *ec = (EquivalenceClass *) lfirst(lc);
-		EquivalenceMember *var_member = NULL;
-		EquivalenceMember *other_member = NULL;
+		bool		found_var = false;
+		EquivalenceMember *same_type_member = NULL;
+		EquivalenceMember *other_width_member = NULL;
 		ListCell   *mem_lc;
 
 		/* skip volatile ECs - we can't use them for substitution */
@@ -4229,6 +4232,7 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 		foreach(mem_lc, ec->ec_members)
 		{
 			EquivalenceMember *em = (EquivalenceMember *) lfirst(mem_lc);
+			bool		candidate;
 
 			/* skip child members */
 			if (em->em_is_child)
@@ -4237,34 +4241,30 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			if (IsA(em->em_expr, Var) &&
 				((Var *) em->em_expr)->varno == rti &&
 				((Var *) em->em_expr)->varattno == var->varattno)
-			{
-				if (other_member)
-					return other_member;
-				var_member = em;
-			}
+				found_var = true;
 
 			if (target_rti != 0)
-			{
-				if (IsA(em->em_expr, Var) &&
-					((Var *) em->em_expr)->varno == target_rti &&
-					yb_safe_to_substitute_for_var(em->em_expr, var))
-				{
-					if (var_member)
-						return em;
-					other_member = em;
-				}
-			}
+				candidate = (IsA(em->em_expr, Var) &&
+							 ((Var *) em->em_expr)->varno == target_rti);
 			else
+				candidate = em->em_is_const;
+
+			if (!candidate || !yb_safe_to_substitute_for_var(em->em_expr, var))
+				continue;
+
+			if (IsBinaryCoercible(exprType((Node *) em->em_expr), var->vartype))
 			{
-				if (em->em_is_const &&
-					yb_safe_to_substitute_for_var(em->em_expr, var))
-				{
-					if (var_member)
-						return em;
-					other_member = em;
-				}
+				if (same_type_member == NULL)
+					same_type_member = em;
 			}
+			else if (other_width_member == NULL)
+				other_width_member = em;
 		}
+
+		if (found_var && same_type_member)
+			return same_type_member;
+		if (found_var && other_width_member)
+			return other_width_member;
 	}
 
 	return NULL;
