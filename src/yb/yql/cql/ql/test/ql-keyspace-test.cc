@@ -13,6 +13,8 @@
 //
 //--------------------------------------------------------------------------------------------------
 
+#include "yb/client/client.h"
+
 #include "yb/common/ql_value.h"
 
 #include "yb/gutil/dynamic_annotations.h"
@@ -152,6 +154,14 @@ TEST_F(TestQLKeyspace, TestQLCreateKeyspaceNameWithSlash) {
   const string quoted_name = "\"a.b-C\"";
   EXEC_VALID_STMT(CreateKeyspaceStmt(quoted_name));
   EXEC_VALID_STMT(DropKeyspaceStmt(quoted_name));
+
+  // A keyspace that already has such a name keeps the usual already-exists handling.
+  ASSERT_OK(client_->CreateNamespace("a/b", YQLDatabase::YQL_DATABASE_CQL));
+  EXEC_VALID_STMT(CreateKeyspaceIfNotExistsStmt(slash_name));
+  EXEC_VALID_STMT(CreateSchemaIfNotExistsStmt(slash_name));
+  EXEC_INVALID_STMT_WITH_ERROR(CreateKeyspaceStmt(slash_name),
+      "Keyspace Already Exists. Keyspace 'a/b' already exists");
+  EXEC_VALID_STMT(DropKeyspaceStmt(slash_name));
 }
 
 TEST_F(TestQLKeyspace, TestQLCreateKeyspaceIfNotExists) {

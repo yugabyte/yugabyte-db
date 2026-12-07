@@ -1548,6 +1548,8 @@ Status Executor::ExecPTNode(const PTCreateKeyspace *tnode) {
       }
 
       error_code = ErrorCode::KEYSPACE_ALREADY_EXISTS;
+    } else if (s.IsInvalidArgument()) {
+      error_code = ErrorCode::INVALID_ARGUMENTS;
     }
 
     return exec_context_->Error(tnode, s, error_code);
