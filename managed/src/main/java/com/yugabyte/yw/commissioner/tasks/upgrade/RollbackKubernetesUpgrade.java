@@ -40,7 +40,8 @@ public class RollbackKubernetesUpgrade extends KubernetesUpgradeTaskBase {
 
   // A rollback of a failed or paused upgrade recovers a started task, like a master failover.
   // With the key cached its key pushes need no KMS call, so a KMS outage must not block it. A
-  // rollback of a finished upgrade is a new operation, and checks unless it is an operator rerun.
+  // rollback of a finished upgrade is a new operation, and checks unless the request sets
+  // skipMatchWithUserIntent or skipNodeChecks.
   @Override
   protected boolean finishesStartedTask() {
     return super.finishesStartedTask()
