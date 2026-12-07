@@ -91,10 +91,8 @@ TAG_FLAG(tcmalloc_background_thread, advanced);
 
 DEFINE_RUNTIME_int64(tcmalloc_background_release_rate_bytes_per_sec, 16_MB,
     "Rate at which the TCMalloc background thread releases free page heap memory to the OS. "
-    "The thread releases memory only while free page heap memory exceeds "
-    "tcmalloc_max_free_bytes_percentage of allocated memory. While the thread runs and this is "
-    "positive, free memory is released in a burst only when the TCMalloc heap, free pages "
-    "included, is above the root soft memory limit. Set to 0 to "
+    "While the thread runs and this is positive, free memory is released in a burst only when "
+    "the TCMalloc heap, free pages included, is above the root soft memory limit. Set to 0 to "
     "release it in bursts instead, from the thread that frees memory or serves a webserver "
     "request, and to restore TCMalloc's default release of free pages on partially released "
     "hugepages; the thread keeps reclaiming idle per-CPU and transfer caches. A burst holds the "
@@ -338,16 +336,6 @@ YB_STRONGLY_TYPED_BOOL(ReleasePartialAllocPages);
 
 std::atomic<bool> background_thread_running{false};
 
-// Serializes changes to the release rate TCMalloc uses, so that it always matches the latest
-// background_release_active and flag value.
-std::mutex background_release_mutex;
-
-// Whether free page heap memory exceeded tcmalloc_max_free_bytes_percentage at the last
-// GcTcmallocIfNeeded check. The background thread releases memory only while this is set: if it
-// always released, it would take the page heap lock about once a second even in workloads whose
-// free memory never reaches the threshold, and those short stalls cost throughput.
-bool background_release_active = false;
-
 void SetBackgroundReleaseRate(int64_t bytes_per_sec) {
 #if YB_GOOGLE_TCMALLOC
   tcmalloc::MallocExtension::SetBackgroundReleaseRate(tcmalloc::MallocExtension::BytesPerSecond{
@@ -366,18 +354,13 @@ void SetReleasePartialAllocPages(ReleasePartialAllocPages enabled) {
 #endif
 }
 
-void ApplyBackgroundReleaseRate() {
-  const auto rate = FLAGS_tcmalloc_background_release_rate_bytes_per_sec;
-  SetBackgroundReleaseRate(background_release_active ? rate : 0);
-  // Releasing extra pages from partially released hugepages makes a background pass much
-  // larger than the rate. Without background release, keep TCMalloc's default.
-  SetReleasePartialAllocPages(ReleasePartialAllocPages(rate <= 0));
-}
-
 void UpdateBackgroundReleaseRate() {
   if (background_thread_running.load(std::memory_order_acquire)) {
-    std::lock_guard lock(background_release_mutex);
-    ApplyBackgroundReleaseRate();
+    const auto rate = FLAGS_tcmalloc_background_release_rate_bytes_per_sec;
+    SetBackgroundReleaseRate(rate);
+    // Releasing extra pages from partially released hugepages makes a background pass much
+    // larger than the rate. Without background release, keep TCMalloc's default.
+    SetReleasePartialAllocPages(ReleasePartialAllocPages(rate <= 0));
   }
 }
 
@@ -436,14 +419,6 @@ Status StartTCMallocBackgroundThread() {
 bool TCMallocBackgroundReleaseEnabled() {
   return background_thread_running.load(std::memory_order_acquire) &&
          FLAGS_tcmalloc_background_release_rate_bytes_per_sec > 0;
-}
-
-void SetTCMallocBackgroundReleaseActive(bool active) {
-  std::lock_guard lock(background_release_mutex);
-  if (background_release_active != active) {
-    background_release_active = active;
-    ApplyBackgroundReleaseRate();
-  }
 }
 
 }  // namespace yb

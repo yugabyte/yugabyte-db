@@ -66,16 +66,13 @@ void SetTCMallocSamplingPeriod(int64_t sample_period_bytes);
 // If tcmalloc_background_thread is set, starts a thread that runs Google TCMalloc's
 // ProcessBackgroundActions loop for the rest of the process lifetime, and applies the
 // tcmalloc_background_release_rate_bytes_per_sec and tcmalloc_skip_subrelease_*_interval_secs
-// flags. The thread reclaims idle per-CPU and transfer caches, and releases page heap memory while
-// SetTCMallocBackgroundReleaseActive(true) is in effect. Does nothing without Google TCMalloc, if
-// it does not support background actions on this platform, or if the thread was already started.
+// flags. The thread reclaims idle per-CPU and transfer caches and releases page heap memory at the
+// background release rate. Does nothing without Google TCMalloc, if it does not support background
+// actions on this platform, or if the thread was already started.
 Status StartTCMallocBackgroundThread();
 
 // Whether free page heap memory is released by the background thread instead of in bursts: the
 // thread runs and tcmalloc_background_release_rate_bytes_per_sec is positive.
 bool TCMallocBackgroundReleaseEnabled();
-
-// Turns the background thread's release on or off.
-void SetTCMallocBackgroundReleaseActive(bool active);
 
 }  // namespace yb

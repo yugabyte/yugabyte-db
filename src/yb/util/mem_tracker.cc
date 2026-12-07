@@ -813,6 +813,11 @@ bool MemTracker::GcMemory(int64_t max_consumption) {
 bool MemTracker::GcTcmallocIfNeeded() {
 #ifdef YB_TCMALLOC_ENABLED
   released_memory_since_gc = 0;
+  // A burst release holds the page heap lock throughout and stalls every thread that allocates
+  // from the page heap, so leave the release to the background thread unless memory is short.
+  if (TCMallocBackgroundReleaseEnabled() && !TCMallocHeapAboveSoftLimit()) {
+    return false;
+  }
   TRACE_EVENT0("process", "MemTracker::GcTcmallocIfNeeded");
 
   // Number of bytes in the 'NORMAL' free list (i.e reserved by tcmalloc but
@@ -823,15 +828,6 @@ bool MemTracker::GcTcmallocIfNeeded() {
 
   int64_t max_overhead = bytes_used * FLAGS_tcmalloc_max_free_bytes_percentage / 100.0;
   int64_t extra = bytes_overhead - max_overhead;
-  if (TCMallocBackgroundReleaseEnabled()) {
-    // A burst release holds the page heap lock throughout and stalls every thread that allocates
-    // from the page heap, so leave the release to the background thread unless memory is short.
-    if (extra <= 0 || !TCMallocHeapAboveSoftLimit()) {
-      SetTCMallocBackgroundReleaseActive(extra > 0);
-      return false;
-    }
-    SetTCMallocBackgroundReleaseActive(false);
-  }
   if (extra <= 0) {
     return false;
   }
