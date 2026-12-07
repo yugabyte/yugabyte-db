@@ -23,8 +23,10 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -34,7 +36,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.KubernetesUtil;
+import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.RegexMatcher;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestHelper;
@@ -46,6 +51,9 @@ import com.yugabyte.yw.common.certmgmt.RpcClientCert.CertAndKey;
 import com.yugabyte.yw.common.certmgmt.RpcClientCertTest;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.InstanceType;
@@ -53,11 +61,13 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
 import io.fabric8.kubernetes.api.model.ContainerStatusBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
-import io.fabric8.kubernetes.api.model.PodConditionBuilder;
 import io.fabric8.kubernetes.api.model.PodList;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -799,29 +809,7 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
             false);
     when(mockKubernetesManager.helmShowValues(any(), any()))
         .thenReturn("tserver:\n  readinessProbe:\n    enabled: false\n");
-    // The install skips helm's wait, so the task itself waits for the pods' containers to run.
-    when(mockKubernetesManager.getTimeoutSecs(any())).thenReturn(0L);
-    when(mockKubernetesManager.checkStatefulSetStatus(any(), any(), any(), anyInt()))
-        .thenReturn(true);
-    mockKubernetesManager
-        .getPodInfos(config, NODE_PREFIX, ns)
-        .forEach(
-            pod -> {
-              pod.getStatus()
-                  .setContainerStatuses(
-                      List.of(
-                          new ContainerStatusBuilder()
-                              .withName("yb-tserver")
-                              .withNewState()
-                              .withNewRunning()
-                              .endRunning()
-                              .endState()
-                              .build()));
-              pod.getStatus()
-                  .setConditions(
-                      List.of(
-                          new PodConditionBuilder().withType("Ready").withStatus("True").build()));
-            });
+    mockReleasesComeUp();
 
     TaskInfo taskInfo = submitTask(new UniverseDefinitionTaskParams());
 
@@ -852,6 +840,151 @@ public class CreateKubernetesUniverseTest extends CommissionerBaseTest {
     assertTrue(taskTypes.indexOf(TaskType.KubernetesCheckNumPod) < placement);
     assertTrue(taskTypes.lastIndexOf(TaskType.KubernetesCheckNumPod) > placement);
     verify(mockKubernetesManager, times(1)).getServices(any(), eq(NODE_PREFIX), eq(ns));
+  }
+
+  // The install skips helm's wait, so the task itself waits for the pods' containers to run and
+  // then for the StatefulSets to be ready: make both true at once.
+  private void mockReleasesComeUp() {
+    when(mockKubernetesManager.getTimeoutSecs(any())).thenReturn(0L);
+    when(mockKubernetesManager.checkStatefulSetStatus(any(), any(), any(), anyInt()))
+        .thenReturn(true);
+    mockKubernetesManager.getPodInfos(config, NODE_PREFIX, ns).forEach(this::markRunning);
+  }
+
+  private void markRunning(Pod pod) {
+    pod.getStatus()
+        .setContainerStatuses(
+            List.of(
+                new ContainerStatusBuilder()
+                    .withName("yb-tserver")
+                    .withNewState()
+                    .withNewRunning()
+                    .endRunning()
+                    .endState()
+                    .build()));
+  }
+
+  private List<TaskType> taskTypesInOrder(TaskInfo taskInfo) {
+    return taskInfo.getSubTasks().stream()
+        .collect(Collectors.groupingBy(TaskInfo::getPosition))
+        .entrySet()
+        .stream()
+        .sorted(Map.Entry.comparingByKey())
+        .map(e -> e.getValue().get(0).getTaskType())
+        .collect(Collectors.toList());
+  }
+
+  // A chart create can't read counts as having the probe: the create still finishes, with the
+  // install skipping helm's wait and both of the task's own waits planned around the placement.
+  @Test
+  public void testCreateKubernetesUniverseUnreadableChartCountsAsProbe() {
+    setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
+    setupCommon();
+    // Planning's read fails; the helm install subtask's own read of the chart then works.
+    when(mockKubernetesManager.helmShowValues(any(), any()))
+        .thenThrow(new RuntimeException("helm show values failed"))
+        .thenReturn("tserver:\n  readinessProbe:\n    enabled: false\n");
+    mockReleasesComeUp();
+
+    TaskInfo taskInfo = submitTask(new UniverseDefinitionTaskParams());
+
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    verify(mockKubernetesManager, times(1))
+        .helmInstall(
+            any(), any(), any(), any(), eq(NODE_PREFIX), any(), any(), isNull(), eq(false));
+    List<TaskType> taskTypes = taskTypesInOrder(taskInfo);
+    int placement = taskTypes.indexOf(TaskType.UpdatePlacementInfo);
+    assertTrue(taskTypes.indexOf(TaskType.KubernetesCheckNumPod) < placement);
+    assertTrue(taskTypes.lastIndexOf(TaskType.KubernetesCheckNumPod) > placement);
+  }
+
+  // A read replica created with the universe gets the same treatment: its own install without
+  // helm's wait, its own running-pods wait, and a ready-release wait on its own release, which has
+  // a tserver StatefulSet and no master one.
+  @Test
+  public void testCreateKubernetesUniverseReadReplicaWithReadinessProbe() {
+    setupUniverse(/* Create Masters */ false, /* YEDIS/REDIS enabled */ true, false);
+    setupCommon();
+    // The master hears from the 3 primary tservers and the read replica's one.
+    ListTabletServersResponse fourTservers = mock(ListTabletServersResponse.class);
+    when(fourTservers.getTabletServersCount()).thenReturn(4);
+    try {
+      when(mockClient.listTabletServers()).thenReturn(fourTservers);
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+    Cluster primary = defaultUniverse.getUniverseDetails().getPrimaryCluster();
+    UserIntent rrIntent = primary.userIntent.clone();
+    rrIntent.numNodes = 1;
+    rrIntent.replicationFactor = 1;
+    PlacementInfo rrPlacement = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(
+        primary.placementInfo.cloudList.get(0).regionList.get(0).azList.get(0).uuid,
+        rrPlacement,
+        1,
+        1,
+        false);
+    Cluster readReplica = new Cluster(ClusterType.ASYNC, rrIntent);
+    readReplica.placementInfo = rrPlacement;
+    // POD_INFO builds the read replica's nodes from one it already has, as in
+    // KubernetesUpgradeTaskTest.addReadReplicaCluster.
+    AvailabilityZone zone =
+        AvailabilityZone.getOrBadRequest(
+            primary.placementInfo.cloudList.get(0).regionList.get(0).azList.get(0).uuid);
+    NodeDetails rrNode =
+        KubernetesUtil.getKubernetesNodeName(
+            0, zone.getCode(), ServerType.TSERVER, false, true /* isReadCluster */, 0);
+    rrNode.nodeUuid = UUID.randomUUID();
+    rrNode.placementUuid = readReplica.uuid;
+    rrNode.azUuid = zone.getUuid();
+    rrNode.cloudInfo = new CloudSpecificInfo();
+    rrNode.cloudInfo.cloud = zone.getProviderCloudCode().name();
+    rrNode.cloudInfo.region = zone.getRegion().getCode();
+    rrNode.cloudInfo.az = zone.getCode();
+    rrNode.cloudInfo.private_ip = rrNode.nodeName + ".svc.cluster.local";
+    rrNode.isTserver = true;
+    rrNode.isMaster = false;
+    rrNode.isYsqlServer = true;
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.universeOverrides =
+                  "tserver:\n  readinessProbe:\n    enabled: true\n";
+              details.clusters.add(readReplica);
+              details.nodeDetailsSet.add(rrNode);
+              u.setUniverseDetails(details);
+            },
+            false);
+    when(mockKubernetesManager.helmShowValues(any(), any()))
+        .thenReturn("tserver:\n  readinessProbe:\n    enabled: false\n");
+    mockReleasesComeUp();
+    String rrRelease =
+        KubernetesUtil.getHelmReleaseName(
+            "demo-universe", "demo-universe", null, true /* isReadOnlyCluster */, false);
+    List<Pod> primaryPods = mockKubernetesManager.getPodInfos(config, NODE_PREFIX, ns);
+    Pod rrPod =
+        TestUtils.deserialize(
+            "{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", \"podIP\":"
+                + " \"1.2.3.7\"}, \"spec\": {\"hostname\": \"yb-tserver-0\"}, \"metadata\":"
+                + " {\"namespace\": \""
+                + rrRelease
+                + "\"}}",
+            Pod.class);
+    markRunning(rrPod);
+    when(mockKubernetesManager.getPodInfos(any(), any(), any()))
+        .thenAnswer(inv -> rrRelease.equals(inv.getArgument(1)) ? List.of(rrPod) : primaryPods);
+
+    TaskInfo taskInfo = submitTask(new UniverseDefinitionTaskParams());
+
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    verify(mockKubernetesManager, times(1))
+        .helmInstall(any(), any(), any(), any(), eq(rrRelease), any(), any(), isNull(), eq(false));
+    verify(mockKubernetesManager, atLeastOnce())
+        .checkStatefulSetStatus(any(), any(), eq("app=yb-tserver,release=" + rrRelease), eq(1));
+    verify(mockKubernetesManager, never())
+        .checkStatefulSetStatus(any(), any(), eq("app=yb-master,release=" + rrRelease), anyInt());
   }
 
   // A three-AZ universe with the new naming style and the AZs' overrides giving them different

@@ -105,10 +105,11 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
                 return KubernetesUtil.isTserverReadinessProbeEnabled(values);
               });
     } catch (IOException | RuntimeException e) {
-      // A chart that can't be shown or overrides that don't parse count as a probe: skipping
-      // helm's wait only adds the waits create does itself, and the helm install subtask, which
-      // needs the same chart and overrides, reports the problem. The overrides can hold secrets,
-      // and a parse error quotes them, so only the exception's class is logged.
+      // A chart that can't be shown counts as a probe: skipping helm's wait only adds the waits
+      // create does itself, and the helm install subtask, which needs the same chart, reports the
+      // problem. Universe or AZ overrides that don't parse fail planning later, as they did
+      // before. The overrides can hold secrets, and a parse error quotes them, so only the
+      // exception's class is logged.
       log.warn(
           "Could not tell whether the tserver readiness probe is on ({}); treating it as on",
           e.getClass().getSimpleName());
