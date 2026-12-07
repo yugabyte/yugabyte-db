@@ -55,7 +55,6 @@ DECLARE_bool(TEST_skip_election_when_fail_detected);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(flush_rocksdb_on_shutdown);
-DECLARE_bool(quick_leader_election_on_create);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(use_create_table_leader_hint);
 DECLARE_bool(yb_enable_read_committed_isolation);
@@ -117,15 +116,17 @@ class YSqlAsyncWriteTest : public pgwrapper::PgMiniTestBase {
 
   Result<TabletId> GetTabletId(const std::string& table_name = kTableName) {
     // Right after CREATE TABLE the tablet's leader may not be elected yet, so the leader-peer list
-    // can briefly be empty. Wait for the single leader to settle.
+    // can briefly be empty. Wait for the single leader to settle. A leader that replaced another
+    // is not ready (as GetLeaderIdx requires) until the old leader's lease expires.
     std::vector<tablet::TabletPeerPtr> tablets;
     RETURN_NOT_OK(LoggedWaitFor(
         [this, &table_name, &tablets]() -> Result<bool> {
           tablets = VERIFY_RESULT(
               ListTabletPeersForTableName(cluster_.get(), table_name, ListPeersFilter::kLeaders));
-          return tablets.size() == 1;
+          return tablets.size() == 1 && tablets[0]->IsLeaderAndReady();
         },
-        30s, Format("Wait for a single leader for table $0", table_name)));
+        MonoDelta(30s) * kTimeMultiplier + FLAGS_leader_lease_duration_ms * 1ms,
+        Format("Wait for a single ready leader for table $0", table_name)));
     return tablets.front()->tablet_id();
   }
 
@@ -1368,12 +1369,14 @@ TEST_F(YSqlAsyncWriteTest, ForeignKeyAsyncWrite) {
 // This test validates this scenario and ensures that write_ids continue advancing on the replay.
 TEST_F(YSqlAsyncWriteTest, RestartAfterFlushInMiddleOfTransaction) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_flush_rocksdb_on_shutdown) = false;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
   google::SetVLOGLevel("running_transaction", 4);
 
   ASSERT_OK(conn_->ExecuteFormat(
       "CREATE TABLE $0 (key INT PRIMARY KEY, value TEXT) SPLIT INTO 1 TABLETS", kTableName));
   auto tablet_id = ASSERT_RESULT(GetTabletId());
+  // Raise only once the leader exists; earlier it would delay a failed first election by 100
+  // heartbeat periods.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
   const size_t leader_idx = ASSERT_RESULT(PrepareToBreakConnectivity(tablet_id));
 
   // Delay followers so that we delay the Raft commit of the async writes.
@@ -1461,7 +1464,6 @@ class AsyncWritesExternalTest : public pgwrapper::LibPqTestBase {
         "--allowed_preview_flags_csv=ysql_enable_write_pipelining");
     options->extra_tserver_flags.push_back("--ysql_enable_write_pipelining=true");
     options->extra_tserver_flags.push_back("--flush_rocksdb_on_shutdown=false");
-    options->extra_tserver_flags.push_back("--leader_failure_max_missed_heartbeat_periods=100");
     options->extra_master_flags.push_back("--use_create_table_leader_hint=false");
   }
 
@@ -1516,6 +1518,9 @@ TEST_F(AsyncWritesExternalTest, IntentsFrontierInflationCausesDataLoss) {
 
   auto tablet_id = ASSERT_RESULT(GetSingleTabletId(kTableName));
   LOG(INFO) << "Tablet: " << tablet_id;
+  // Keep the leader while the followers are delayed. Raised only after tablets have leaders, so a
+  // failed first election is not delayed by 100 heartbeat periods.
+  ASSERT_OK(cluster_->SetFlagOnTServers("leader_failure_max_missed_heartbeat_periods", "100"));
 
   ASSERT_OK(conn.ExecuteFormat(
       "INSERT INTO $0 SELECT g, 'v' || g FROM generate_series(0, 9) g", kTableName));
@@ -2322,9 +2327,6 @@ class YSqlAsyncWriteLongLeaseTest : public YSqlAsyncWriteTest {
     // Bump up leader leases so we can pause followers for an extended period of time.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_lease_duration_ms) = 30000;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ht_lease_duration_ms) = 30000;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
-    // Speed up test start up.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_quick_leader_election_on_create) = true;
   }
 };
 
@@ -2345,6 +2347,11 @@ TEST_F(YSqlAsyncWriteLongLeaseTest, GracefulStepDownWithExtendedProtegeSyncWait)
   const size_t protege_idx = (leader_idx + 1) % NumTabletServers();
   const auto& protege_uuid = cluster_->mini_tablet_server(protege_idx)->server()->permanent_uuid();
 
+  // Keep the paused followers from electing; a protege that lost an election rejects the stepdown.
+  // This skips failure-driven elections cluster-wide until the stepdown completes. Set only now:
+  // a raised leader_failure_max_missed_heartbeat_periods would also stall elections that fail
+  // while tablets are created. The stepdown elects the protege directly.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = true;
   ASSERT_OK(PauseFollowers(kTableName));
 
   ASSERT_OK(conn_->Execute("BEGIN"));
@@ -2383,6 +2390,8 @@ TEST_F(YSqlAsyncWriteLongLeaseTest, GracefulStepDownWithExtendedProtegeSyncWait)
         return current_leader_idx.ok() && *current_leader_idx != leader_idx;
       },
       10s, "Wait for stepdown to complete"));
+  // The flag is process-wide; restore failure-driven elections for the rest of the test.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_election_when_fail_detected) = false;
 
   // Validate that the second write completed.
   extra_write.join();
@@ -2416,7 +2425,13 @@ class YSqlAsyncWriteSplitTest : public YSqlAsyncWriteTest {
   void SetTestFlags() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_write_pipelining) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_create_table_leader_hint) = true;
-    // Bump the heartbeat threshold so terms stay stable.
+  }
+
+  void SetUp() override {
+    TEST_SETUP_SUPER(YSqlAsyncWriteTest);
+    // Bump the heartbeat threshold so terms stay stable. Raised only after the masters and system
+    // tablets have leaders; the leader hint gives the test's new tablets, split children included,
+    // a single election candidate.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_failure_max_missed_heartbeat_periods) = 100;
   }
 
