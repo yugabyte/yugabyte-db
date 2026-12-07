@@ -2229,7 +2229,13 @@ void ComputeLagMetric(
     } else {
       // In the case where no GetChanges request propagates while the producer keeps taking writes,
       // the lag metric will eventually grow large as an indicator of problems.
-      int64_t lag_metric = last_replicated_micros - cdc_state_last_replication_time_micros;
+      // cdc_state returns last_replication_time truncated to milliseconds, so compare at that
+      // precision. Otherwise an op in the same millisecond, e.g. the stream's own retention
+      // barrier, shows as lag that never clears on a tablet that is not polled.
+      int64_t lag_metric =
+          last_replicated_micros / MonoTime::kMicrosecondsPerMillisecond *
+              MonoTime::kMicrosecondsPerMillisecond -
+          cdc_state_last_replication_time_micros;
       metric->set_value(lag_metric > 0 ? lag_metric : 0);
     }
   } else {
@@ -2880,9 +2886,9 @@ Result<bool> CDCServiceImpl::CheckBeforeImageActive(
     // are present in the stream metadata's replica identity map.
     // - If the tablet is sys catalog, we check the replica identities of only tables
     // 'pg_publication_rel', 'pg_class', 'pg_replication_origin', 'pg_publication' and, when
-    // ysql_yb_enable_replication_slot_transactional_ddl is enabled, 'pg_attribute' and
-    // 'pg_publication_rel_prpubid_index' residing in it. If before image is active for any such
-    // tables then we should return true.
+    // ysql_yb_enable_replication_slot_transactional_ddl is enabled, 'pg_attribute', 'pg_namespace'
+    // and 'pg_publication_rel_prpubid_index' residing in it. If before image is active for any
+    // such tables then we should return true.
     if (is_colocated_tablet || is_sys_catalog_tablet) {
       auto table_ids = tablet_peer->tablet_metadata()->GetAllColocatedTables();
       bool replica_identity_found_for_any_table = false;
@@ -4961,8 +4967,9 @@ Result<std::vector<TableId>> CDCServiceImpl::GetStreamableCatalogTables(
   auto pg_database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgClassTableOid));
   if (FLAGS_ysql_yb_enable_replication_slot_transactional_ddl) {
-    table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgAttributeTableOid));
-    table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelPrpubidIndexOid));
+    for (const auto table_oid : kTxnDdlCatalogTableOids) {
+      table_ids.push_back(GetPgsqlTableId(pg_database_oid, table_oid));
+    }
   }
   table_ids.push_back(GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid));
   table_ids.push_back(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));

@@ -28,6 +28,7 @@
 #include "yb/client/yb_op.h"
 
 #include "yb/common/cdr_metadata.h"
+#include "yb/common/pgsql_utils.h"
 #include "yb/common/row_mark.h"
 #include "yb/common/schema.h"
 #include "yb/common/txn_error_injection.h"
@@ -349,6 +350,8 @@ void WriteQuery::DoStartSynchronization(const Status& status) {
 
         Status status;
         if (opid.ok()) {
+          // Intents are applied, so we can release these locks now.
+          query->Release();
           query->context_->RegisterAsyncWrite(*opid);
           opid->ToPB(query->response_->mutable_async_write_op_id());
         } else {
@@ -664,6 +667,19 @@ Result<bool> WriteQuery::PgsqlPrepareExecute() {
       continue;
     }
     const TableInfoPtr table_info = VERIFY_RESULT(metadata.GetTableInfo(req.table_id()));
+    // The client routes packed rows by their keys, guard against a row outside this tablet.
+    // InternalError is not retried, unlike IllegalState.
+    const auto& packed_rows = req.packed_rows();
+    if (!packed_rows.empty()) {
+      const auto& encoded_bounds = tablet->encoded_partition_bounds();
+      const docdb::KeyBounds bounds(
+          encoded_bounds.start_key.AsSlice(), encoded_bounds.end_key.AsSlice());
+      for (const auto& [ybctid, value] : PackedRows(packed_rows)) {
+        SCHECK(bounds.IsWithinBounds(ybctid), InternalError,
+               Format("Packed row $0 is outside of tablet $1 bounds $2",
+                      ybctid.ToDebugHexString(), tablet->tablet_id(), bounds));
+      }
+    }
     docdb::AddTableSchemaVersion(
         table_info->cotable_id, table_info->schema_version, request().mutable_write_batch());
     if (doc_ops_.empty()) {

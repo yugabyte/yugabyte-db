@@ -249,6 +249,8 @@ extern bool IsYBRelation(Relation relation);
  */
 extern bool IsYBBackedRelation(Relation relation);
 
+extern void YbRejectPageAccess(Relation relation);
+
 /*
  * Returns whether a relation is TEMP table
  */
@@ -492,6 +494,15 @@ bool		YBShouldRestartAllChildrenIfOneCrashes();
  */
 void		YbSetConnectedToTemplateDb();
 bool		YbIsConnectedToTemplateDb();
+
+/*
+ * errhint() for an unsupported-feature error, for use inside ereport().
+ *
+ *     issue > 0:   GitHub issue # issue tracks the feature.
+ *     issue == -1: No GitHub issue has been assigned yet.
+ *     issue == -2: Use extra_hint (e.g. the feature is turned off by a flag).
+ */
+extern int	YbErrhintForNotSupported(int issue, const char *extra_hint);
 
 /*
  * Get the database name for a relation id (accounts for system databases and
@@ -862,10 +873,13 @@ extern bool yb_test_invalidate_relcache_in_planner;
 extern bool yb_test_fail_next_inc_catalog_version;
 
 /*
- * This number times disable_cost is added to the cost for some unsupported
- * ybgin index scans.
+ * Number of disabled nodes that a ybgin index scan adds to its path when cost
+ * estimation finds that ybgin cannot execute the scan (#7850).  The default of
+ * 2 ranks such a path below any path with only one disabled node, such as a
+ * seq scan with enable_seqscan off, whatever the costs.  Tests set 0 to force
+ * such scans.
  */
-extern double yb_test_ybgin_disable_cost_factor;
+extern int	yb_test_ybgin_unsupported_disabled_nodes;
 
 /*
  * Block the given index creation phase.
@@ -964,6 +978,8 @@ extern bool yb_test_walsender_keepalive_after_each_record;
  * for the gflag --ysql_enable_ddl_atomicity_infra in common_flags.cc.
 */
 extern bool yb_enable_ddl_atomicity_infra;
+
+extern bool yb_enable_alter_table_rewrite;
 
 /* Enable shared replication origin write tagging. */
 extern bool yb_enable_replication_origin_shared;
@@ -1202,6 +1218,8 @@ void		YBIncrementDdlNestingLevel(YbDdlMode mode);
 void		YBDecrementDdlNestingLevel();
 
 extern void YBAddDdlTxnState(YbDdlMode mode);
+extern void YBAddDdlTxnStateExtended(YbDdlMode mode, bool block_ddl_concurrency_in_db);
+extern void YbLockDatabaseToBlockDdlConcurrency(YbDdlMode mode);
 extern void YBMergeDdlTxnState();
 extern void YBCommitTransactionContainingDDL();
 
@@ -1339,6 +1357,12 @@ extern bool YBIsCollationValidNonC(Oid collation_id);
  */
 extern bool YBIsDbLocaleDefault();
 
+/*
+ * OID of the "POSIX" collation in pg_collation.dat, which has no oid_symbol.
+ * It behaves exactly like C, so DocDB can evaluate it without the catalog.
+ */
+#define YB_POSIX_COLLATION_OID 951
+
 extern bool YBRequiresCacheToCheckLocale(Oid collation_id);
 
 /*
@@ -1369,9 +1393,10 @@ bool		IsYbFdwUser(Oid member);
 extern const uint32 yb_funcs_safe_for_pushdown[];
 
 /*
- * These functions are unsafe to run in a multi-threaded environment. There is
- * no specific attribute that identifies them as such, so we have to manually
- * identify them.
+ * These functions are unsafe to evaluate in DocDB: they are not thread-safe,
+ * need a resource owner, or depend on session state DocDB doesn't have. There
+ * is no specific attribute that identifies them as such, so we have to
+ * manually identify them.
  */
 extern const uint32 yb_funcs_unsafe_for_pushdown[];
 
@@ -1656,7 +1681,7 @@ extern void HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const c
 		AssertMacro(!IsMultiThreadedMode()); \
 		YbcStatus _status = (status); \
 		if (_status) \
-			HandleYBStatusAtErrorLevelImpl(_status, elevel, TEXTDOMAIN, __FILE__, __LINE__, PG_FUNCNAME_MACRO); \
+			HandleYBStatusAtErrorLevelImpl(_status, elevel, TEXTDOMAIN, __FILE__, __LINE__, __func__); \
 	} while (0)
 
 /*
@@ -1701,9 +1726,9 @@ extern void YbATCopyPrimaryKeyToCreateStmt(Relation rel,
 										   Relation pg_constraint,
 										   CreateStmt *create_stmt);
 
-extern void YbIndexSetNewRelfileNode(Relation indexRel, Oid relfileNodeId,
-									 bool yb_copy_split_options,
-									 YbOptSplit *preserved_index_split_options);
+extern void YbIndexSetNewRelfileNumber(Relation indexRel, Oid newRelfileNumber,
+									   bool yb_copy_split_options,
+									   YbOptSplit *preserved_index_split_options);
 
 /*
  * Returns the ordering type for a primary key. By default, the first element of
@@ -1719,9 +1744,9 @@ extern bool YbIsUpdateOptimizationEnabled();
 
 extern bool YbIsIocPushdownEnabled(OnConflictAction action);
 
-extern void YbRelationSetNewRelfileNode(Relation rel, Oid relfileNodeId,
-										bool yb_copy_split_options,
-										bool is_truncate);
+extern void YbRelationSetNewRelfileNumber(Relation rel, Oid newRelfileNumber,
+										  bool yb_copy_split_options,
+										  bool is_truncate);
 
 extern Relation YbGetRelationWithOverwrittenReplicaIdentity(Oid relid,
 															char replident);

@@ -461,7 +461,8 @@ void RunningTransaction::DoStatusReceived(const TabletId& status_tablet,
     if (did_abort_txn) {
       metric_aborted_transactions_pending_cleanup_->Increment();
       context_.EnqueueRemoveUnlocked(
-          id(), RemoveReason::kStatusReceived, &min_running_notifier, expected_deadlock_status);
+          id(), status_tablet, RemoveReason::kStatusReceived, &min_running_notifier,
+          expected_deadlock_status);
     }
 
     time_of_status = last_known_status_hybrid_time_;
@@ -601,7 +602,7 @@ void RunningTransaction::AbortReceived(const TabletId& status_tablet,
       if (did_abort_txn) {
         metric_aborted_transactions_pending_cleanup_->Increment();
         context_.EnqueueRemoveUnlocked(
-            id(), RemoveReason::kAbortReceived, &min_running_notifier,
+            id(), status_tablet, RemoveReason::kAbortReceived, &min_running_notifier,
             result->expected_deadlock_status);
       }
     }
@@ -678,8 +679,9 @@ void RunningTransaction::SetApplyData(const docdb::ApplyTransactionState& apply_
   }
 }
 
-void RunningTransaction::SetApplyOpId(const OpId& op_id) {
+void RunningTransaction::SetApplyInfo(const OpId& op_id, HybridTime log_ht) {
   apply_record_op_id_ = op_id;
+  apply_record_log_ht_ = log_ht;
 }
 
 bool RunningTransaction::ProcessingApply() const {
@@ -694,10 +696,16 @@ const TabletId& RunningTransaction::status_tablet() const {
   return metadata_.status_tablet;
 }
 
-void RunningTransaction::UpdateTransactionPromoting(const TabletId& new_status_tablet) {
+void RunningTransaction::UpdateTransactionPromoting(
+    const TabletId& new_status_tablet, HybridTime hybrid_time) {
   metadata_.old_status_tablet = std::move(metadata_.status_tablet);
   metadata_.status_tablet = new_status_tablet;
   metadata_.locality = TransactionFullLocality::Global();
+  if (last_known_status_ == TransactionStatus::ABORTED) {
+    last_known_status_ = TransactionStatus::PENDING;
+    metric_aborted_transactions_pending_cleanup_->Decrement();
+  }
+  last_known_status_hybrid_time_.MakeAtMost(hybrid_time);
 }
 
 void RunningTransaction::UpdateAbortCheckHT(HybridTime now, UpdateAbortCheckHTMode mode) {
