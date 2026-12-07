@@ -1,20 +1,19 @@
 ---
-title: Manually provision on-premises nodes using a script
+title: Assisted manual provisioning
 headerTitle: Legacy assisted manual provisioning
-linkTitle: Legacy assisted manual
-description: Provision the on-premises nodes manually using a script.
-headContent: Manually provision on-premises nodes using the legacy assisted manual provisioning script
+linkTitle: Legacy Assisted
+description: Deprecated. provision_instance.py is still shown on the Instances page in v2025.1.
+headContent: Deprecated. Run provision_instance.py only for an existing assisted manual provider
 menu:
   v2025.1_yugabyte-platform:
     identifier: on-premises-script
-    weight: 20
+    parent: on-premises-nodes
+    weight: 40
 type: docs
 ---
 
-{{< warning title="Deprecated workflow" >}}
-The assisted manual provisioning script (provision_instance.py) shown on the **Instances** page is strictly for legacy manual provisioning. Use of this script is deprecated.
-
-Instead, provision your nodes automatically using the [node agent script](../../prepare/server-nodes-software/software-on-prem/) (node-agent-provision.sh).
+{{< warning title="Deprecated" >}}
+Assisted manual provisioning is deprecated. The **Instances** page in v2025.1 still shows `provision_instance.py`. It was removed from the YugabyteDB Anywhere UI in v2025.2.2.0. For a new provider where YugabyteDB Anywhere must not have SSH access, use the [provisioning script](../../prepare/server-nodes-software/software-on-prem/).
 {{< /warning >}}
 
 If the SSH user configured in the on-premises provider has sudo privileges that require a password, you can provision your nodes by running the pre-provisioning script (`provision_instance.py`).
@@ -22,7 +21,7 @@ If the SSH user configured in the on-premises provider has sudo privileges that 
 The script is displayed under **Instances** on the **Instances** tab of the on-prem configuration you created.
 
 {{< note title="Note" >}}
-If the SSH user does not have any sudo privileges at all, you can't use the assisted manual script and need to manually provision nodes. Refer to [Legacy fully manual](../../prepare/server-nodes-software/software-on-prem-manual/).
+If the SSH user does not have any sudo privileges at all, you can't use the assisted manual script and need to manually provision nodes. Refer to [Prepare nodes yourself](../../prepare/server-nodes-software/software-on-prem-manual/).
 {{< /note >}}
 
 ## Manually provision nodes using the script

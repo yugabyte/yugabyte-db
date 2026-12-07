@@ -1,49 +1,20 @@
 ---
-title: Legacy assisted manual on-premises node provisioning
-headerTitle: Legacy provisioning
-linkTitle: Legacy provisioning
-description: How to provision on-premises provider nodes using legacy assisted manual method.
-headContent: Prepare a VM for deploying universes on-premises
+title: Assisted manual provisioning
+headerTitle: Assisted manual provisioning
+linkTitle: Legacy Assisted
+description: Deprecated. provision_instance.py is still available in v2024.2.
+headContent: Deprecated. Run provision_instance.py only for an existing assisted manual provider
 menu:
   v2024.2_yugabyte-platform:
     identifier: software-on-prem-3-assist
     parent: software-on-prem
-    weight: 10
+    weight: 40
 type: docs
 ---
 
-{{< warning title="Legacy provisioning deprecated" >}}
-Assisted manual provisioning is deprecated, and it is removed in v2025.1 and later. For new nodes, use the [node agent script](../software-on-prem/#run-the-provisioning-script). For more information, refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
-{{< /warning >}}
-
-<ul class="nav nav-tabs-alt nav-tabs-yb">
-  <li>
-    <a href="../software-on-prem-legacy/" class="nav-link">
-      How to Choose
-    </a>
-  </li>
-
-  <li>
-    <a href="../software-on-prem-auto/" class="nav-link">
-      <i class="fa-regular fa-wand-magic-sparkles"></i>
-      Automatic
-    </a>
-  </li>
-
-  <li>
-    <a href="../software-on-prem-assist/" class="nav-link active">
-      <i class="fa-regular fa-scroll"></i>
-      Assisted
-    </a>
-  </li>
-
-  <li>
-    <a href="../software-on-prem-manual/" class="nav-link">
-      <i class="icon-shell" aria-hidden="true"></i>
-      Fully manual
-    </a>
-  </li>
-</ul>
+{{< note title="Deprecated" >}}
+Assisted manual provisioning is deprecated, including in v2024.2. It is still available in this series, and it was removed from the YugabyteDB Anywhere UI in v2025.2.2.0. For a new provider where YugabyteDB Anywhere must not have SSH access, use the [provisioning script](../software-on-prem/).
+{{< /note >}}
 
 Use Assisted Manual Provisioning in the following case:
 

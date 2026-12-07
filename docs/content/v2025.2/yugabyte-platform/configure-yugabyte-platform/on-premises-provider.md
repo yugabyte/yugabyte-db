@@ -14,15 +14,15 @@ type: docs
 
 Navigate to **Integrations > Infrastructure > On-Premises Datacenters** to see a list of all currently configured on-premises providers.
 
-If you are using automatic provisioning, on-premises providers are created automatically when provisioning nodes. Refer to [Automatically provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem/).
+Before you can deploy universes to private clouds using YugabyteDB Anywhere, you must have an on-premises provider configuration. YugabyteDB Anywhere does not create the VMs. You create the provider, create the VMs, and add them to the provider's free pool of nodes.
 
-Before you can deploy universes to private clouds using YugabyteDB Anywhere, you must have an on-premises provider configuration. With on-premises providers, VMs are _not_ auto-created by YugabyteDB Anywhere; you must create a provider, manually create your VMs, and then add them to the provider's free pool of nodes.
+With [non-privileged access](../../prepare/server-nodes-software/software-on-prem/), the provisioning script can create the provider when it prepares a node. With [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/), you create the provider and supply SSH credentials so YugabyteDB Anywhere can provision the VMs.
 
 ## Create a provider
 
-{{< tip title="Automatic provisioning" >}}
+{{< tip title="Non-privileged access" >}}
 
-If you are using automatic provisioning, on-premises providers are created automatically when provisioning nodes. Refer to [Automatically provision on-premises nodes](../../prepare/server-nodes-software/software-on-prem/).
+The provisioning script can create the provider when it prepares a node. Refer to [Automatic provisioning without privileged access](../../prepare/server-nodes-software/software-on-prem/).
 
 {{< /tip >}}
 
@@ -74,11 +74,11 @@ For on-premises deployments, consider racks as zones to treat them as fault doma
 
 ### SSH Key Pairs
 
-Required for [legacy automatic provisioning](../../prepare/server-nodes-software/software-on-prem-auto/), to provide sudo access to VMs.
+Set these fields for [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/). YugabyteDB Anywhere uses them to sign in and provision the VMs. Leave them empty for [non-privileged access](../../prepare/server-nodes-software/software-on-prem/).
 
-In the **SSH User** field, enter the name of the user that has SSH privileges on your instances. This SSH user cannot be named `yugabyte`.
+In the **SSH User** field, enter the name of a user with passwordless sudo on your instances. This SSH user cannot be named `yugabyte`. YugabyteDB Anywhere signs in as the user you enter here, then creates a `yugabyte` user to run the database processes.
 
-YugabyteDB Anywhere will use this user for SSH access to the nodes in order to provision them. In addition, deselect the **Manually Provision Nodes** option (under **Advanced**) (the default).
+Leave **Manually Provision Nodes** off (under **Advanced**). (Off is the default.)
 
 In the **SSH Port** field, provide the port number of SSH client connections.
 
@@ -87,7 +87,7 @@ In the **SSH Keypair Name** field, provide the name of the key pair.
 Use the **SSH Private Key Content** field to upload the private key PEM file available to the SSH user for gaining access via SSH into your instances.
 
 {{< tip title="SSH access" >}}
-sudo privileges are only required for legacy automatic provisioning. Leave these fields empty if you are using the [YugabyteDB Anywhere node agent package](../../prepare/server-nodes-software/software-on-prem/) to provision your nodes (recommended).
+Passwordless sudo is required for privileged access. Leave these fields empty when you use the [provisioning script](../../prepare/server-nodes-software/software-on-prem/).
 {{< /tip >}}
 
 ### Advanced
@@ -96,11 +96,10 @@ DB Nodes have public internet access
 : Disable this option if you want the installation to run in an airgapped mode without expecting any internet access.
 
 Manually Provision Nodes
-: Indicates whether you are providing [SSH Key Pairs](#ssh-key-pairs) (sudo privileges) to YugabyteDB Anywhere for it to automatically manage VM provisioning.
-: If you _are not_ providing SSH Key Pairs to YugabyteDB Anywhere, select this option.
-: If you _are_ providing SSH Key Pairs so that YugabyteDB Anywhere can perform [legacy automatic provisioning](../../prepare/server-nodes-software/software-on-prem-auto/), _deselect_ this option.
-: This option is automatically selected when you provision nodes using the [YugabyteDB Anywhere node agent package](../../prepare/server-nodes-software/software-on-prem/).
-: Select this option if you are using [legacy fully manual](../../prepare/server-nodes-software/software-on-prem-manual/) provisioning to provision your nodes.
+: Controls whether YugabyteDB Anywhere provisions the VMs.
+: Leave this off for [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/). You set [SSH Key Pairs](#ssh-key-pairs), and YugabyteDB Anywhere provisions each VM when you add it. This is the default.
+: Turn this on for [non-privileged access](../../prepare/server-nodes-software/software-on-prem/). Leave **SSH Key Pairs** empty. Prepare the node with `node-agent-provision.sh`, or [prepare it yourself](../../prepare/server-nodes-software/software-on-prem-manual/).
+: A provider created by `node-agent-provision.sh` has this option on. If the provider already exists and this option is off, the script leaves the provider unchanged, and stops.
 
 YB Nodes Home Directory
 : Optionally, use the **YB Nodes Home Directory** field to specify the home directory of the `yugabyte` user. The default value is `/home/yugabyte`.

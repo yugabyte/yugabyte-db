@@ -1,18 +1,26 @@
 ---
-title: Requirements for servers for database nodes using on-premises providers
-headerTitle: Automatically provision database nodes for on-premises providers
-linkTitle: On-premises provider
-description: Prepare a VM for deploying universes on-premises.
-headContent: Prepare a VM for deploying universes on-premises
+title: Automatic provisioning without privileged access
+headerTitle: Automatic provisioning without privileged access
+linkTitle: Non-privileged
+description: Prepare on-premises database nodes when YugabyteDB Anywhere has no SSH access.
+headContent: Prepare a VM when YugabyteDB Anywhere has no SSH access to it
 menu:
   v2024.2_yugabyte-platform:
     identifier: software-on-prem
-    parent: server-nodes-software
-    weight: 20
+    parent: on-prem-provisioning
+    weight: 10
 type: docs
 rightNav:
   hideH4: true
 ---
+
+{{< note title="Non-privileged access" >}}
+Use these instructions when YugabyteDB Anywhere has no SSH access to the provider VMs. You don't provide SSH Key Pairs in the provider configuration, and **Manually Provision Nodes** is on.
+
+(This provisioning method was formerly called automatic provisioning with the node agent script.)
+
+When YugabyteDB Anywhere has SSH access, it provisions the nodes itself. See [Automatic provisioning with privileged access](../software-on-prem-auto/).
+{{< /note >}}
 
 When deploying universes using an on-premises provider, YugabyteDB Anywhere relies on you to manually create the VMs for the database nodes and provide these pre-created VMs to YugabyteDB Anywhere.
 

@@ -1,62 +1,34 @@
 ---
-title: YugabyteDB Anywhere legacy on-premises node provisioning
-headerTitle: Legacy provisioning
-linkTitle: Legacy provisioning
-description: Software requirements for on-premises provider legacy provisioning.
-headContent: Prepare a VM for deploying universes on-premises
+title: On-premises provisioning
+headerTitle: On-premises provisioning
+linkTitle: On-premises provisioning
+description: Choose privileged or non-privileged access before preparing on-premises database nodes.
+headContent: Choose how YugabyteDB Anywhere accesses on-premises nodes
 menu:
   v2024.2_yugabyte-platform:
-    identifier: software-on-prem-1-intro
-    parent: software-on-prem
-    weight: 10
+    identifier: on-prem-provisioning
+    parent: server-nodes-software
+    weight: 20
 type: docs
 ---
 
-{{< warning title="Legacy provisioning deprecated" >}}
-Legacy automatic and fully manual provisioning are deprecated. For new nodes, use the [node agent script](../software-on-prem/#run-the-provisioning-script). Existing universes provisioned with these methods continue to work, and you can upgrade YugabyteDB Anywhere to v2025.2 and later without moving them. Assisted manual provisioning is removed in v2025.1 and later. For more information, refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
-{{< /warning >}}
+## Choose access
 
-<ul class="nav nav-tabs-alt nav-tabs-yb">
-  <li>
-    <a href="../software-on-prem-legacy/" class="nav-link active">
-      How to Choose
-    </a>
-  </li>
+YugabyteDB Anywhere does not create the VMs for an on-premises provider. You create them, then prepare them for YugabyteDB. What you do next depends on whether you give YugabyteDB Anywhere SSH access to those VMs.
 
-  <li>
-    <a href="../software-on-prem-auto/" class="nav-link">
-      <i class="fa-regular fa-wand-magic-sparkles"></i>
-      Automatic
-    </a>
-  </li>
+| Access | Who prepares the node | [Provider settings](../../../configure-yugabyte-platform/on-premises/) |
+| :--- | :--- | :--- |
+| [Non-privileged](../software-on-prem/) | You run `node-agent-provision.sh` on each VM. The script can create the on-premises provider configuration and add the node. | **SSH Key Pairs** empty. **Manually Provision Nodes** on. |
+| [Privileged](../software-on-prem-auto/) | You create the on-premises provider configuration. YugabyteDB Anywhere signs in and provisions the VMs when you add them. | SSH user and private key set. **Manually Provision Nodes** off. |
 
-  <li>
-    <a href="../software-on-prem-assist/" class="nav-link">
-      <i class="fa-regular fa-scroll"></i>
-      Assisted
-    </a>
-  </li>
+Give YugabyteDB Anywhere SSH access when you want it to provision and manage the nodes. When you can't grant YugabyteDB Anywhere SSH permissions for the VMs, use the provisioning script.
 
-  <li>
-    <a href="../software-on-prem-manual/" class="nav-link">
-      <i class="icon-shell" aria-hidden="true"></i>
-      Fully manual
-    </a>
-  </li>
-</ul>
+An on-premises provider created by the script has **Manually Provision Nodes** on.
 
-For legacy provisioning, how you provision nodes for use with an on-premises provider depends on the SSH access that you can grant YugabyteDB Anywhere to provision nodes.
+To prepare a node yourself, without using the script and without giving YugabyteDB Anywhere SSH access, follow [Prepare nodes yourself](../software-on-prem-manual/). Use that path when you have your own automation for managing your nodes. Otherwise, for a provider with no SSH access, use the provisioning script.
 
-| SSH mode | Description | Notes | For more details |
-| :--- | :--- | :--- | :--- |
-| Permissive | You can allow SSH to a root-privileged user, AND<br>You can provide YugabyteDB Anywhere with SSH login credentials for that user. | For example, the ec2-user for AWS EC2 instances meets this requirement. In this mode, YugabyteDB Anywhere will sign in to the VM and automatically provision the nodes. | See [Automatic Provisioning](../software-on-prem-auto/). |
-| Medium | You can allow SSH to a root-privileged user, AND<br>You can't provide YugabyteDB Anywhere with SSH login credentials for that user; however you can enter the password interactively. | In this mode, you run a script on the VM, and are prompted for a password for each sudo action to install the required software. | See [Assisted Manual Provisioning](../software-on-prem-assist/). |
-| Restrictive | All other cases (you disallow SSH login to a root-privileged user at setup time). | In this mode, you'll manually install each prerequisite software component. | See [Fully Manual Provisioning](../software-on-prem-manual/). |
-
-Note that, for Permissive and Medium modes, the root-privileged SSH user can have any username except `yugabyte`. When YugabyteDB Anywhere later uses the provided SSH user to sign in and prepare the node, it will automatically create and configure a second user named `yugabyte`, which will be largely de-privileged, and will have very limited sudo commands available to it. YugabyteDB Anywhere uses the `yugabyte` user to run the various YugabyteDB software processes.
-
-SSH access is required for initial setup of a new database cluster (and when adding new nodes to the cluster). After setup is completed, SSH can be disabled, at your option. Leaving SSH enabled, however, is still recommended to provide access to nodes for troubleshooting.
+You can upgrade YugabyteDB Anywhere without changing your provisioning method. Universes already using privileged access, the provisioning script, or hand preparation keep working. Refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
 
 ## Best practices
 
-When creating your VMs, create at least two virtual disks: one as the boot disk, and another for data and logs.
+When you create the VMs, create at least two virtual disks: one as the boot disk, and another for data and logs.

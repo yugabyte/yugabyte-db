@@ -1,49 +1,24 @@
 ---
-title: Legacy automatic on-premises node provisioning
-headerTitle: Legacy provisioning
-linkTitle: Legacy provisioning
-description: How to provision on-premises provider nodes using legacy automatic method.
-headContent: Prepare a VM for deploying universes on-premises
+title: Automatic provisioning with privileged access
+headerTitle: Automatic provisioning with privileged access
+linkTitle: Privileged
+description: Prepare on-premises database nodes when YugabyteDB Anywhere has SSH access.
+headContent: Prepare a VM when YugabyteDB Anywhere has SSH access to it
 menu:
   v2024.2_yugabyte-platform:
     identifier: software-on-prem-2-auto
-    parent: software-on-prem
-    weight: 10
+    parent: on-prem-provisioning
+    weight: 20
 type: docs
 ---
 
-{{< warning title="Legacy provisioning deprecated" >}}
-Legacy automatic provisioning is deprecated. For new nodes, use the [node agent script](../software-on-prem/#run-the-provisioning-script). Existing universes provisioned this way continue to work, and you can upgrade YugabyteDB Anywhere to v2025.2 and later without moving them. For more information, refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
-{{< /warning >}}
+{{< note title="Privileged access" >}}
+Use these instructions when you give YugabyteDB Anywhere SSH access to the provider VMs. In the provider configuration, set the SSH user and private key, and leave **Manually Provision Nodes** off.
 
-<ul class="nav nav-tabs-alt nav-tabs-yb">
-  <li>
-    <a href="../software-on-prem-legacy/" class="nav-link">
-      How to Choose
-    </a>
-  </li>
+(This provisioning method was formerly called legacy automatic provisioning.)
 
-  <li>
-    <a href="../software-on-prem-auto/" class="nav-link active">
-      <i class="fa-regular fa-wand-magic-sparkles"></i>
-      Automatic
-    </a>
-  </li>
-
-  <li>
-    <a href="../software-on-prem-assist/" class="nav-link">
-      <i class="fa-regular fa-scroll"></i>
-      Assisted
-    </a>
-  </li>
-
-  <li>
-    <a href="../software-on-prem-manual/" class="nav-link">
-      <i class="icon-shell" aria-hidden="true"></i>
-      Fully manual
-    </a>
-  </li>
-</ul>
+When YugabyteDB Anywhere must not have SSH access, prepare the node using the provisioning script. See [Automatic provisioning without privileged access](../software-on-prem/).
+{{< /note >}}
 
 When YugabyteDB Anywhere (YBA) has access to an SSH user with passwordless sudo privileges (for example, the `ec2-user` on AWS EC2 instances), then YBA can provision the VMs automatically.
 
