@@ -82,18 +82,15 @@ public class TokenAuthenticator extends Action.Simple {
 
   public static final TypedKey<UserWithFeatures> USER = TypedKey.create("user");
 
-  // Removed after every request. RequestContext is a ThreadLocal on a reused worker thread.
-  static final Set<TypedKey<?>> AUTH_KEYS =
-      ImmutableSet.of(
-          CUSTOMER,
-          USER,
-          JWTVerifier.CLIENT_ID_CLAIM,
-          JWTVerifier.USER_ID_CLAIM,
-          JWTVerifier.CLIENT_TYPE_CLAIM);
-
+  // Node agent token claims. Removed before authenticating a request, since a caller that this
+  // authenticator does not wrap (for example /register) can leave them on the worker thread.
   private static final Set<TypedKey<?>> JWT_KEYS =
       ImmutableSet.of(
           JWTVerifier.CLIENT_ID_CLAIM, JWTVerifier.USER_ID_CLAIM, JWTVerifier.CLIENT_TYPE_CLAIM);
+
+  // Removed after every request. RequestContext is a ThreadLocal on a reused worker thread.
+  static final Set<TypedKey<?>> AUTH_KEYS =
+      ImmutableSet.<TypedKey<?>>builder().add(CUSTOMER, USER).addAll(JWT_KEYS).build();
 
   private final Config config;
 

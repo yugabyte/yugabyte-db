@@ -134,6 +134,12 @@ public class JWTVerifierTest {
                 NodeAgentClient.YBA_TOKEN_ISSUER,
                 issuedAt,
                 Date.from(now.plus(MAX_TOKEN_LIFETIME).plusSeconds(1))),
+            // Within the cap from iat, but iat is in the future, so exp - now is over it.
+            createToken(
+                nodeAgentUuid,
+                NodeAgentClient.YBA_TOKEN_ISSUER,
+                Date.from(now.plus(Duration.ofHours(1))),
+                Date.from(now.plus(Duration.ofHours(1)).plusSeconds(600))),
             createToken(nodeAgentUuid, "https://example.com", issuedAt, expiration),
             createToken(nodeAgentUuid, null, issuedAt, expiration))) {
       Request request = new RequestBuilder().header(TokenAuthenticator.API_JWT_HEADER, jwt).build();
