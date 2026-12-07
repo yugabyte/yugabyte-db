@@ -30,6 +30,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -907,7 +908,8 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
         .helmUpgrade(any(), any(), any(), any(), any(), any(), any(), eq(true));
   }
 
-  // Params saved by a YBA without this field must keep helm's wait.
+  // Params saved by a YBA without this field must keep helm's wait: read stored task JSON that has
+  // no waitForReady key, as a retry after an upgrade does.
   @Test
   public void testHelmUpgradeWaitsForReadyByDefault() {
     KubernetesCommandExecutor executor =
@@ -915,6 +917,10 @@ public class KubernetesCommandExecutorTest extends SubTaskBaseTest {
             KubernetesCommandExecutor.CommandType.HELM_UPGRADE,
             defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
     executor.taskParams().namespace = namespace;
+    ObjectNode storedParams = (ObjectNode) Json.toJson(executor.taskParams());
+    storedParams.remove("waitForReady");
+    executor.initialize(Json.fromJson(storedParams, KubernetesCommandExecutor.Params.class));
+    assertTrue(executor.taskParams().waitForReady);
     executor.run();
     verify(kubernetesManager, times(1))
         .helmUpgrade(any(), any(), any(), any(), any(), any(), isNull(), eq(true));
