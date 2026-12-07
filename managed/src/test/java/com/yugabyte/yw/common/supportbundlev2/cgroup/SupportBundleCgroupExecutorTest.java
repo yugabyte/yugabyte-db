@@ -887,8 +887,53 @@ public class SupportBundleCgroupExecutorTest extends FakeDBApplication {
     RemoteBashRunSpec spec =
         nodeUniverseManager.buildYcqlSupportBundleBatchRunSpec(
             node, universe, "", List.of("SELECT * FROM system.local WHERE key = 'local';"), 300L);
-    assertTrue(spec.command.get(2).startsWith("export SSL_CERTFILE="));
+    assertTrue(spec.command.get(2).startsWith("export SSL_VERSION="));
     assertSurvivesEveryTransport(spec.command, CpuFallback.NONE);
+  }
+
+  /** ycqlsh gets the client CA, or the node-to-node CA on a VM that never got a client CA. */
+  @Test
+  public void testYcqlClientTlsCaFallsBackToNodeToNodeCa() throws Exception {
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.enableClientToNodeEncrypt = true;
+              u.setUniverseDetails(details);
+            });
+    Path ybHome = Files.createTempDirectory("yb-home");
+    try {
+      Path ycqlsh = Files.createDirectories(ybHome.resolve("tserver/bin")).resolve("ycqlsh");
+      Files.writeString(ycqlsh, "#!/bin/bash\necho \"$SSL_VERSION $SSL_CERTFILE\"\n");
+      assertTrue(ycqlsh.toFile().setExecutable(true));
+      Path nodeCa =
+          Files.createDirectories(ybHome.resolve("yugabyte-tls-config")).resolve("ca.crt");
+      Files.writeString(nodeCa, "");
+      RemoteBashRunSpec spec =
+          TestNodeUniverseManagers.spyWith(
+                  app.injector().instanceOf(RuntimeConfGetter.class), ybHome.toString())
+              .buildYcqlSupportBundleBatchRunSpec(
+                  node, universe, "", List.of("SELECT * FROM system.local;"), 300L);
+
+      assertEquals(
+          "-- query: SELECT * FROM system.local;\nTLSv1_2 " + nodeCa + "\n\n", runBash(spec));
+
+      Path clientCa =
+          Files.createDirectories(ybHome.resolve("yugabyte-client-tls-config")).resolve("ca.crt");
+      Files.writeString(clientCa, "");
+      assertEquals(
+          "-- query: SELECT * FROM system.local;\nTLSv1_2 " + clientCa + "\n\n", runBash(spec));
+    } finally {
+      FileUtils.deleteDirectory(ybHome.toFile());
+    }
+  }
+
+  private static String runBash(RemoteBashRunSpec spec) throws Exception {
+    Process process = new ProcessBuilder(spec.command).redirectErrorStream(true).start();
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertEquals(0, process.waitFor());
+    return output;
   }
 
   @Test
