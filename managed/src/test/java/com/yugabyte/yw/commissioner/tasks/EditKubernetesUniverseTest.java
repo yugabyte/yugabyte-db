@@ -4486,7 +4486,12 @@ public class EditKubernetesUniverseTest extends CommissionerBaseTest {
     doAnswer(
             inv -> {
               String ns = inv.getArgument(4);
-              if (events.stream().anyMatch(e -> e.startsWith("REMOVE")) && ns.endsWith("az-4")) {
+              boolean masterRemoved;
+              // Helm upgrades run in parallel; a synchronized list must be locked to stream it.
+              synchronized (events) {
+                masterRemoved = events.stream().anyMatch(e -> e.startsWith("REMOVE"));
+              }
+              if (masterRemoved && ns.endsWith("az-4")) {
                 throw new RuntimeException("stop after the master move");
               }
               events.add("HELM " + ns.substring(ns.length() - 4));
