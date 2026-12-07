@@ -7288,9 +7288,6 @@ public class TestPgReplicationSlot extends BasePgSQLTest {
     }, 120000 * kMultiplier);
   }
 
-  // Waits until the slot's active_pid is set to a pid other than previousPid, and returns it.
-  // Tests read the walsender pid this way because, under the connection manager, the client's
-  // getBackendPID() is not the walsender pid.
   private int waitForNewActivePid(String slotName, int previousPid) throws Exception {
     AtomicInteger activePid = new AtomicInteger();
     TestUtils.waitFor(() -> {
