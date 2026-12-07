@@ -567,6 +567,36 @@ class TestDeleteStaleRows:
         mock_conn.rollback.assert_called_once()
         assert "Could not delete stale rows of document doc-1" in caplog.text
 
+    def test_a_failed_lookup_does_not_fail_the_document(self, mock_pool_cls, mock_pt_cls,
+                                                        caplog):
+        # Every batch is committed by then; failing would re-embed the document.
+        store, _, mock_pt, mock_conn, mock_cur = _create_store(mock_pool_cls, mock_pt_cls)
+        mock_pt.earlier_attempt_stored_rows.side_effect = RuntimeError("pool exhausted")
+        store._ensure_table_exists = Mock(return_value=True)
+        store.insert_embeddings(
+            document_id="doc-1", table_name="kb", embedding_iterator=iter(self.ROWS),
+            pipeline_id=PIPELINE_ID, batch_size=2)
+        assert self._deletes(mock_cur) == []
+        mock_conn.rollback.assert_not_called()
+        assert "Could not tell whether an earlier attempt stored rows of document doc-1" \
+            in caplog.text
+
+    def test_a_failed_rollback_does_not_fail_the_document(self, mock_pool_cls, mock_pt_cls,
+                                                          caplog):
+        store, _, mock_pt, mock_conn, mock_cur = _create_store(mock_pool_cls, mock_pt_cls)
+        mock_pt.earlier_attempt_stored_rows.return_value = True
+        store._ensure_table_exists = Mock(return_value=True)
+
+        def execute(statement, params=None):
+            if "DELETE" in _sql_text(statement):
+                raise RuntimeError("connection dropped")
+        mock_cur.execute.side_effect = execute
+        mock_conn.rollback.side_effect = RuntimeError("connection already closed")
+        store.insert_embeddings(
+            document_id="doc-1", table_name="kb", embedding_iterator=iter(self.ROWS),
+            pipeline_id=PIPELINE_ID, batch_size=2)
+        assert "Could not delete stale rows of document doc-1" in caplog.text
+
     def test_a_document_with_no_rows_is_not_looked_up(self, mock_pool_cls, mock_pt_cls):
         _, mock_pt, _, mock_cur = self._insert(mock_pool_cls, mock_pt_cls, rows=[])
         mock_pt.earlier_attempt_stored_rows.assert_not_called()

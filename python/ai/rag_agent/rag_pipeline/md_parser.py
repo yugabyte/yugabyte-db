@@ -1081,7 +1081,9 @@ def _hard_split(para: str, max_tokens: float, max_chars: int,
     start, tokens, last_space = 0, 0.0, -1
     for i, ch in enumerate(para):
         cost = _char_tokens(ch)
-        if i > start and (tokens + cost > max_tokens or i - start >= max_chars):
+        # A while, not an if: a cut back at whitespace can leave the piece
+        # still at the budget, and then it has to be cut again at i.
+        while i > start and (tokens + cost > max_tokens or i - start >= max_chars):
             cut = last_space + 1 if last_space > start else i
             pieces.append(para[start:cut])
             start, last_space = cut, -1
@@ -1118,20 +1120,27 @@ def split_embed_text(text: str, max_tokens: Optional[float] = MAX_EMBED_TOKENS,
     at_whitespace = max_tokens is not None
     if max_tokens is None:
         max_tokens = float("inf")
-    if len(text) <= max_chars and estimate_tokens(text) <= max_tokens:
+    # Without a token budget there is nothing to estimate.
+    tokens_of = estimate_tokens if max_tokens != float("inf") else (lambda _: 0.0)
+    if len(text) <= max_chars and tokens_of(text) <= max_tokens:
         return [EmbedText(text, header)]
 
+    header_tokens = tokens_of(header + "\n\n") if header else 0.0
+    # A header that leaves the body less than half of either budget would
+    # repeat on a great many tiny parts, so the text is split without it.
+    # Not without a token budget: the parts there stay as they were.
+    if header and at_whitespace and (header_tokens > max_tokens / 2
+                                     or len(header) + 2 > max_chars / 2):
+        header, header_tokens = "", 0.0
     body = text[len(header) + 2:] if header else text
-    token_budget = max_tokens
-    if header:
-        token_budget = max(1.0, max_tokens - estimate_tokens(header + "\n\n"))
+    token_budget = max(1.0, max_tokens - header_tokens)
     char_budget = max(1, max_chars - len(header) - 2)
     parts: list[str] = []
     current, current_tokens = "", 0.0
     for para in re.split(r"\n{2,}", body):
         if not para.strip():
             continue
-        para_tokens = estimate_tokens(para)
+        para_tokens = tokens_of(para)
         if current and (current_tokens + 2 + para_tokens <= token_budget
                         and len(current) + 2 + len(para) <= char_budget):
             current += "\n\n" + para

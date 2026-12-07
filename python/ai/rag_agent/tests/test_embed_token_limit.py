@@ -221,6 +221,50 @@ class TestSplitEmbedText:
         text = "\n\n".join(["a " * 2000] * 20)
         assert all(len(p) <= MAX_EMBED_CHARS for p in split_embed_text(text))
 
+    @pytest.mark.parametrize("para", [
+        "  " + "1" * 7001,
+        "a " + "b" * 17499 + "1",
+        "  " + "1" * 20000,
+    ], ids=["leading-spaces", "short-prefix", "several-pieces"])
+    def test_a_cut_back_at_whitespace_still_fits(self, para):
+        # Cutting at the last space can free fewer tokens than the next
+        # character costs; that piece is cut again rather than sent over.
+        parts = split_embed_text(para)
+        assert all(estimate_tokens(p) <= MAX_EMBED_TOKENS for p in parts)
+        assert "".join(parts).strip() == para.strip()
+
+    def test_a_header_that_fills_the_character_budget_is_dropped(self):
+        # Titan's re-split can shrink max_chars below a long heading path.
+        header = "Section: " + "word " * 500
+        text = f"{header}\n\n" + "x " * 3000
+        parts = split_embed_text(text, max_tokens=float("inf"), header=header,
+                                 max_chars=2500)
+        assert len(parts) <= 5  # 8,509 characters, the header a paragraph of its own
+        assert all(len(p) <= 2500 and p.header == "" for p in parts)
+        assert "".join(parts).replace(" ", "").replace("\n", "") == \
+            text.replace(" ", "").replace("\n", "")
+
+    def test_a_header_over_half_the_token_budget_is_dropped(self):
+        header = "Section: " + "1" * 4000
+        text = f"{header}\n\n" + "word " * 2000
+        parts = split_embed_text(text, header=header)
+        assert len(parts) == 2
+        assert all(estimate_tokens(p) <= MAX_EMBED_TOKENS for p in parts)
+
+    def test_a_long_header_is_kept_without_a_token_budget(self):
+        # OpenAI and Cohere get the parts they did before MEKO-1392.
+        header = "Section: " + "word " * 2500
+        text = f"{header}\n\n" + "\n\n".join(["x" * 9000] * 3)
+        assert split_embed_text(text, max_tokens=None, header=header) == \
+            split_before_meko_1392(text, header=header)
+
+    @pytest.mark.parametrize("max_tokens", [None, float("inf")])
+    def test_no_token_budget_estimates_nothing(self, max_tokens):
+        text = "\n\n".join(["word " * 2000] * 10)
+        with patch("rag_pipeline.md_parser.estimate_tokens",
+                   side_effect=AssertionError("estimated")):
+            assert len(split_embed_text(text, max_tokens=max_tokens)) > 1
+
 
 class TestTokenLimitOverrun:
 

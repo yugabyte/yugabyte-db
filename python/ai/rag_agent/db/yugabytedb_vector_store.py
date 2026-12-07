@@ -298,12 +298,20 @@ class YugabyteDBVectorStore:
 
         Skipped unless an earlier attempt stored rows: neither vector table
         has an index on document_id, so the delete scans the tenant's rows,
-        or the whole table when there is no tenant. A failed delete is logged
-        rather than raised: every row of this attempt is already committed,
-        and failing the document would re-embed all of it to leave the same
-        duplicates behind.
+        or the whole table when there is no tenant. A failed lookup or delete
+        is logged rather than raised (a lost lease still raises): every row of
+        this attempt is already committed, and failing the document would
+        re-embed all of it to leave the same duplicates behind.
         """
-        if not self.pipeline_tracking.earlier_attempt_stored_rows(pipeline_id):
+        try:
+            earlier = self.pipeline_tracking.earlier_attempt_stored_rows(pipeline_id)
+        except Exception as e:
+            self.logger.error(
+                f"Could not tell whether an earlier attempt stored rows of "
+                f"document {document_id}, so its stale rows, if any, stay: {e}"
+            )
+            return
+        if not earlier:
             return
         # Another worker that took the task over may be writing rows this
         # attempt did not, so only the lease holder deletes.
@@ -331,7 +339,10 @@ class YugabyteDBVectorStore:
                 f"({(time.perf_counter() - started) * 1000:.0f} ms)"
             )
         except Exception as e:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             self.logger.error(
                 f"Could not delete stale rows of document {document_id} from "
                 f"{target_schema}.{table_name}; search may return duplicates "
