@@ -1392,12 +1392,26 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadWriteTime) {
     ASSERT_OK(index->Flush());
     ASSERT_OK(index->WaitForFlush());
     auto view = ASSERT_RESULT(index->CreateImmutableView());
+    auto min_write_time = HybridTime::kMax;
     ASSERT_OK(view->ForEachVector(make_lw_function(
-        [&vector_times](const docdb::DocVectorIndexEntry& entry) -> Status {
+        [&vector_times, &min_write_time](const docdb::DocVectorIndexEntry& entry) -> Status {
       auto payload = VERIFY_RESULT(dockv::DecodeDocVectorIndexPayload(entry.payload));
       vector_times[payload.ybctid.ToBuffer()].push_back(payload.write_time);
+      min_write_time.MakeAtMost(payload.write_time.hybrid_time());
       return Status::OK();
     })));
+
+    // Every chunk with vectors records the earliest of their write times in the manifest.
+    auto metadata = ASSERT_RESULT(
+        vector_index::VectorLSMMetadataLoad(Env::Default(), index->path()));
+    auto min_vector = HybridTime::kMax;
+    for (const auto& chunk : metadata.chunks) {
+      if (chunk.serial_no()) {
+        ASSERT_NE(chunk.min_vector_hybrid_time(), 0) << chunk.ShortDebugString();
+        min_vector.MakeAtMost(HybridTime(chunk.min_vector_hybrid_time()));
+      }
+    }
+    ASSERT_EQ(min_vector, min_write_time);
   }
 
   // Times of the packed rows and of the updates of the vector column.
