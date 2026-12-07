@@ -445,7 +445,11 @@ class PgRequestSequencer::Impl {
 PgRequestSequencer::PgRequestSequencer(CoarseDuration wait_duration, LogPrefix log_prefix)
     : impl_(new Impl(wait_duration, log_prefix)) {}
 
-PgRequestSequencer::~PgRequestSequencer() = default;
+PgRequestSequencer::~PgRequestSequencer() {
+  // Dropping a parked executor would destroy its RPC context without a response, and the
+  // unanswered call keeps the connection busy, so the reactor never stops.
+  impl_->Shutdown();
+}
 
 void PgRequestSequencer::ProcessPending(PgClientSession& session) {
   impl_->ProcessPending(session);
