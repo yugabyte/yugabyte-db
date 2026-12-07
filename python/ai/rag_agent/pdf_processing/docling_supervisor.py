@@ -55,6 +55,7 @@ from pdf_processing.errors import (
     PdfConversionMemoryError,
     PdfConversionTimeoutError,
     PdfRejectedError,
+    PdfWorkerUnavailableError,
 )
 
 logger = logging.getLogger(__name__)
@@ -120,7 +121,6 @@ class DoclingSupervisor:
             try:
                 return self._convert(pdf_path, label, may_replace=True)
             except _NeedsFreshChild:
-                self._stop(kill=True)
                 return self._convert(pdf_path, label, may_replace=False)
 
     def stop(self) -> None:
@@ -191,6 +191,9 @@ class DoclingSupervisor:
                 "Replacing Docling child pid=%d before file=%s: %s in use and "
                 "%s expected for its largest range of pages is over %s",
                 self._proc.pid, label, _gib(used), _gib(needed), _gib(budget))
+            # Stopped here, before _convert removes the output file: the child
+            # is converting meanwhile, and would otherwise write it again.
+            self._stop(kill=True)
             raise _NeedsFreshChild()
 
     def _ensure_warm(self) -> None:
@@ -207,12 +210,22 @@ class DoclingSupervisor:
             self._request({"op": "warmup"}, timeout=_WARMUP_TIMEOUT_SECONDS,
                           label="model warmup")
         except PdfConversionTimeoutError:
-            # Not the document's fault, so not a ValueError: the task is retried.
-            raise PdfConversionError(
-                f"Loading the PDF models took longer than "
-                f"{_WARMUP_TIMEOUT_SECONDS} seconds, and was stopped."
-            ) from None
-        self._warm = True
+            reason = f"took longer than {_WARMUP_TIMEOUT_SECONDS} seconds"
+        except PdfConversionMemoryError:
+            # The messages _request raises here blame the PDF, which is not
+            # open yet.
+            reason = "ran out of memory"
+        except PdfConversionError as e:
+            reason = f"failed ({e})"
+        else:
+            self._warm = True
+            return
+        # A child whose models failed to load is not reused. Not the
+        # document's fault: the preprocessor retries the task.
+        self._stop(kill=True)
+        raise PdfWorkerUnavailableError(
+            f"Loading the PDF models {reason}, before the PDF was opened."
+        )
 
     def _ensure_started(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -229,6 +242,8 @@ class DoclingSupervisor:
                 pass_fds=(write_fd,),
                 env=env,
                 cwd=_PACKAGE_ROOT,
+                # Its own process group, so _stop can kill anything it started.
+                start_new_session=True,
             )
         except BaseException:
             os.close(read_fd)
@@ -251,9 +266,14 @@ class DoclingSupervisor:
                     proc.wait(timeout=_STOP_GRACE_SECONDS)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+        if proc is not None:
+            # The group, not only the child: a process Docling started would
+            # otherwise outlive it and keep its memory in the container.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait()
         if proc is not None and proc.stdin is not None:
             try:
                 proc.stdin.close()
@@ -446,13 +466,16 @@ def get_supervisor() -> DoclingSupervisor:
                 settings = DoclingSettings.from_env()
                 logger.info(
                     "Docling runs in a child process: max_memory=%s, "
-                    "seconds_per_page=%d, timeout=%s, single_pass_max_pages=%d, "
-                    "page_range=%d, queue_max_size=%s",
+                    "seconds_per_page=%d, timeout=%s, page_ranges=%s, "
+                    "single_pass_max_pages=%d, page_range=%d, "
+                    "range_max_image_mb=%d, queue_max_size=%s",
                     _gib(settings.max_memory_bytes) if settings.max_memory_bytes else "unlimited",
                     settings.seconds_per_page,
                     f"{settings.conversion_timeout_seconds}s"
                     if settings.conversion_timeout_seconds else "none",
+                    settings.page_ranges,
                     settings.single_pass_max_pages, settings.page_range_size,
+                    settings.range_max_image_bytes // 1_000_000,
                     settings.queue_max_size or "docling default",
                 )
                 _supervisor = DoclingSupervisor(settings)

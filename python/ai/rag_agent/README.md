@@ -85,8 +85,8 @@ the budget left unset is a share of the container's memory limit.
 | `PDF_LIMITS_ENFORCE` | false | false logs `PDF over limit, not enforced` and converts the file; true rejects it |
 | `DOCLING_ISOLATION` | true | false converts in the worker, with no budget or timeout |
 
-The child also gets `MALLOC_ARENA_MAX=2`, and `DOCLING_NUM_THREADS` set to the container's CPU
-limit, unless either is already set.
+The child also gets `MALLOC_ARENA_MAX=2` unless it is already set, and `DOCLING_NUM_THREADS` and
+`OMP_NUM_THREADS` set to the container's CPU limit unless either of those is already set.
 
 ### 3. Run the Server
 

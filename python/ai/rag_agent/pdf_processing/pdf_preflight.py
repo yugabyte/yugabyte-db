@@ -59,6 +59,8 @@ def preflight_pdf(path: str, limits: PdfLimits) -> PreflightResult:
                 f"The PDF has {page_count} pages; at most {limits.max_pages} "
                 f"can be processed. Split it into smaller files."
             )
+            if limits.enforce:
+                raise PdfRejectedError(over[0])
         for index in range(page_count):
             page = doc[index]
             try:

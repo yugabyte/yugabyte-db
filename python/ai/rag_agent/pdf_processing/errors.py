@@ -5,7 +5,8 @@ are written for the person who uploaded the file.
 
 Errors that retrying the same file cannot fix subclass ValueError, which the
 preprocessor treats as a validation failure, the same as the size cap in
-partition_chunk_pipeline.enforce_size_limit.
+partition_chunk_pipeline.enforce_size_limit. PdfWorkerUnavailableError is the
+one the preprocessor retries; any other error fails the document.
 """
 
 
@@ -23,3 +24,7 @@ class PdfConversionTimeoutError(ValueError):
 
 class PdfConversionError(RuntimeError):
     """Docling failed, or its process stopped, for a reason other than the above."""
+
+
+class PdfWorkerUnavailableError(RuntimeError):
+    """The worker could not load the PDF models, before the PDF was opened."""

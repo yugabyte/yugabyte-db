@@ -12,12 +12,17 @@ import psutil
 import pytest
 
 from pdf_processing.docling_settings import DoclingSettings
-from pdf_processing.docling_supervisor import DoclingSupervisor, parse_status_memory
+from pdf_processing.docling_supervisor import (
+    DoclingSupervisor,
+    parse_status_memory,
+    process_memory,
+)
 from pdf_processing.errors import (
     PdfConversionError,
     PdfConversionMemoryError,
     PdfConversionTimeoutError,
     PdfRejectedError,
+    PdfWorkerUnavailableError,
 )
 
 FAKE_CHILD = os.path.join(os.path.dirname(__file__), "fake_docling_child.py")
@@ -142,7 +147,9 @@ class TestContainment:
 
     def test_falls_back_to_the_processes_when_the_cgroup_cannot_be_read(
             self, make_supervisor, command):
-        own = psutil.Process().memory_info().rss
+        # As the watchdog counts it: on Linux, RSS also counts mapped files,
+        # which an earlier test that loaded torch adds ~600 MiB of.
+        own = process_memory(psutil.Process())
         sup = make_supervisor(max_memory_bytes=own + 300 * MiB,
                               container_memory=lambda: None)
         with pytest.raises(PdfConversionMemoryError):
@@ -236,11 +243,30 @@ class TestWarmup:
         monkeypatch.setattr(supervisor, "_WARMUP_TIMEOUT_SECONDS", 1)
         monkeypatch.setenv("FAKE_WARMUP_SECONDS", "3")
         sup = make_supervisor()
-        with pytest.raises(PdfConversionError,
-                           match="Loading the PDF models took longer") as raised:
+        with pytest.raises(PdfWorkerUnavailableError,
+                           match="Loading the PDF models took longer"):
             sup.convert(command("ok a"), "a.pdf")
-        # A ValueError would fail the document for good.
-        assert not isinstance(raised.value, ValueError)
+
+    @pytest.mark.parametrize("fail, overrides, message", [
+        ("hold 600", "budget", "Loading the PDF models ran out of memory"),
+        ("sigkill", None, "Loading the PDF models ran out of memory"),
+        ("raise no model files", None, "Loading the PDF models failed .*no model files"),
+    ], ids=["watchdog", "killed", "error"])
+    def test_a_failed_load_is_not_blamed_on_the_pdf(
+            self, make_supervisor, command, monkeypatch, fail, overrides, message):
+        # The preprocessor retries PdfWorkerUnavailableError; a memory error
+        # would fail the document for good, telling the user to split it.
+        monkeypatch.setenv("FAKE_WARMUP_FAIL", fail)
+        kwargs = {}
+        if overrides == "budget":
+            kwargs = dict(max_memory_bytes=process_memory(psutil.Process()) + 300 * MiB,
+                          container_memory=lambda: None)
+        sup = make_supervisor(**kwargs)
+        with pytest.raises(PdfWorkerUnavailableError, match=message) as raised:
+            sup.convert(command("ok a"), "a.pdf")
+        assert "Split" not in str(raised.value)
+        monkeypatch.delenv("FAKE_WARMUP_FAIL")
+        assert sup.convert(command("ok b"), "b.pdf") == "b"
 
 
 class TestFreshChild:
@@ -285,12 +311,43 @@ class TestFreshChild:
         assert sup.convert(command("heavy 2000 b"), "b.pdf") == "b"
         assert child_pid(sup) != pid
 
+    def test_the_old_child_is_gone_before_its_output_file_is_removed(
+            self, make_supervisor, command, monkeypatch):
+        # Otherwise it can finish and write the file again after the removal.
+        sup = self.used(make_supervisor)
+        sup.convert(command("ok a"), "a.pdf")
+        old = sup._proc
+        alive_at_removal = []
+        remove = os.remove
+
+        def recording_remove(path):
+            if path.endswith(".md"):
+                alive_at_removal.append(old.poll() is None)
+            remove(path)
+        monkeypatch.setattr(os, "remove", recording_remove)
+        assert sup.convert(command("heavy 800 b"), "b.pdf") == "b"
+        assert alive_at_removal and not alive_at_removal[0]
+
     def test_never_replaced_without_a_budget(self, make_supervisor, command):
         sup = self.used(make_supervisor, budget=0)
         sup.convert(command("ok a"), "a.pdf")
         pid = child_pid(sup)
         sup.convert(command("heavy 5000 b"), "b.pdf")
         assert child_pid(sup) == pid
+
+
+def test_a_kill_ends_what_the_child_started(make_supervisor, command, tmp_path,
+                                            monkeypatch):
+    log = tmp_path / "grandchild"
+    monkeypatch.setenv("FAKE_SPAWN_LOG", str(log))
+    sup = make_supervisor(conversion_timeout_seconds=2)
+    with pytest.raises(PdfConversionTimeoutError):
+        sup.convert(command("spawn"), "a.pdf")
+    grandchild = int(log.read_text())
+    try:
+        assert psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        pass
 
 
 def test_stop_ends_the_child(make_supervisor, command):

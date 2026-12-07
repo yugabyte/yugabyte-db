@@ -78,6 +78,16 @@ def test_too_many_pages(tmp_path):
         preflight_pdf(path, LIMITS)
 
 
+def test_too_many_pages_is_rejected_without_opening_a_page(tmp_path, monkeypatch):
+    # A PDF of tens of thousands of pages would otherwise be read to the end.
+    import pdf_processing.pdf_preflight as preflight
+    monkeypatch.setattr(preflight, "_check_page",
+                        lambda *a: pytest.fail("opened a page"))
+    path = write(tmp_path, "long.pdf", sectioned_pdf(11))
+    with pytest.raises(PdfRejectedError, match="has 11 pages; at most 10"):
+        preflight_pdf(path, LIMITS)
+
+
 def test_exactly_the_page_limit_passes(tmp_path):
     path = write(tmp_path, "ten.pdf", sectioned_pdf(10))
     assert preflight_pdf(path, LIMITS).page_count == 10

@@ -11,18 +11,21 @@ The file at pdf_path holds one command:
     hold <MiB>         allocate and keep <MiB>, then wait to be killed
     keep <MiB>         allocate and keep <MiB>, then succeed
     hang               never reply
+    spawn              start a grandchild, write its pid to $FAKE_SPAWN_LOG, never reply
     exit <code>        exit with <code> part way through
     sigkill            kill itself with SIGKILL, as the OOM killer would
     reject <message>   fail preflight
     raise <message>    raise an ordinary error
 
 Warming up appends the child's pid to $FAKE_WARMUP_LOG, if set, after
-sleeping $FAKE_WARMUP_SECONDS. As with Docling, a child not warmed up does it
-in its first range.
+sleeping $FAKE_WARMUP_SECONDS. $FAKE_WARMUP_FAIL makes it fail instead:
+"hold <MiB>", "sigkill" or "raise <message>", as above. As with Docling, a
+child not warmed up does it in its first range.
 """
 
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -81,6 +84,11 @@ def handle(request, reply):
         reply({"event": "done", "chars": 4})
     elif command == "hang":
         time.sleep(3600)
+    elif command == "spawn":
+        grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
+        with open(os.environ["FAKE_SPAWN_LOG"], "w") as fh:
+            fh.write(str(grandchild.pid))
+        time.sleep(3600)
     elif command == "exit":
         os._exit(int(arg))
     elif command == "sigkill":
@@ -95,6 +103,14 @@ def warmup():
     global _warm
     _warm = True
     time.sleep(float(os.environ.get("FAKE_WARMUP_SECONDS", "0")))
+    fail, _, arg = os.environ.get("FAKE_WARMUP_FAIL", "").partition(" ")
+    if fail == "hold":
+        _allocate(int(arg))
+        time.sleep(3600)
+    elif fail == "sigkill":
+        os.kill(os.getpid(), signal.SIGKILL)
+    elif fail == "raise":
+        raise RuntimeError(arg)
     log = os.environ.get("FAKE_WARMUP_LOG")
     if log:
         with open(log, "a") as fh:
