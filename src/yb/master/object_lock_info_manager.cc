@@ -2547,6 +2547,8 @@ bool UpdateTServer<Req, Resp>::SkipRequestIfLeaseExpired() {
   } else {
     return false;
   }
+  // Do not count this attempt against the retry cap and backoff delay calculation.
+  --attempt_;
   // SendRequest runs on a reactor thread for retries. Completing the task can run AfterRpcs, which
   // writes to the sys catalog, and failing it checks the leader status in CheckForDone. So finish
   // as if an RPC returned: RpcCallback moves the rest to the callback pool, where HandleResponse

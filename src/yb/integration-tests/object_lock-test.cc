@@ -66,6 +66,7 @@ DECLARE_bool(TEST_skip_marking_ysql_leases_lost);
 DECLARE_int32(heartbeat_max_failures_before_backoff);
 DECLARE_int32(retrying_ts_rpc_max_delay_ms);
 DECLARE_int32(retrying_rpc_max_jitter_ms);
+DECLARE_int32(unresponsive_ts_rpc_retry_limit);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 DECLARE_uint64(ysql_lease_refresher_interval_ms);
 DECLARE_double(TEST_tserver_ysql_lease_refresh_failure_prob);
@@ -1183,6 +1184,8 @@ TEST_F(ObjectLockTest, AcquireSkipsDeadTServerSoonAfterLeaseLoss) {
   const auto kLeaseTTL = MonoDelta::FromSeconds(18);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ysql_operation_lease_ttl_ms) =
       kLeaseTTL.ToMilliseconds();
+  // Lower retry limit, so that we also check behavior when retry limit would otherwise be hit.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_unresponsive_ts_rpc_retry_limit) = 13;
 
   const auto dead_ts_uuid = TSUuid(0);
   auto* object_lock_info_manager =
