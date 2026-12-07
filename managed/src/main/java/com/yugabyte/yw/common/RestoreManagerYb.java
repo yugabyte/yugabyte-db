@@ -51,7 +51,7 @@ public class RestoreManagerYb extends DevopsBase {
   public ShellResponse runCommand(RestoreBackupParams restoreBackupParams) {
     Universe universe = Universe.getOrBadRequest(restoreBackupParams.getUniverseUUID());
     Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
-    Region region = Region.get(primaryCluster.getFirstRegionUUID());
+    Region region = Region.getOrBadRequest(Util.getFirstRegionUUID(primaryCluster));
     UserIntent userIntent = primaryCluster.userIntent;
     Provider provider = Provider.get(region.getProvider().getUuid());
 

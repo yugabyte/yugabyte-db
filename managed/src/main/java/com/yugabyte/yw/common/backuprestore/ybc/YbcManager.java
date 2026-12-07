@@ -901,7 +901,7 @@ public class YbcManager {
     Architecture arch = universe.getUniverseDetails().arch;
     String ybServerPackage =
         nodeManager.getYbServerPackageName(
-            ybSoftwareVersion, getFirstRegion(universe, Objects.requireNonNull(nodeCluster)), arch);
+            ybSoftwareVersion, getFirstRegion(Objects.requireNonNull(nodeCluster)), arch);
     return Util.getYbcPackageDetailsFromYbServerPackage(ybServerPackage);
   }
 
@@ -940,8 +940,7 @@ public class YbcManager {
     } else {
       ybcServerPackage =
           releaseMetadata.getFilePath(
-              getFirstRegion(
-                  universe, Objects.requireNonNull(universe.getCluster(node.placementUuid))));
+              getFirstRegion(Objects.requireNonNull(universe.getCluster(node.placementUuid))));
     }
     if (StringUtils.isBlank(ybcServerPackage)) {
       throw new RuntimeException("Ybc package cannot be empty.");
@@ -1126,11 +1125,8 @@ public class YbcManager {
         .getFirst();
   }
 
-  private Region getFirstRegion(Universe universe, Cluster cluster) {
-    Customer customer = Customer.get(universe.getCustomerId());
-    UUID providerUuid = UUID.fromString(cluster.userIntent.provider);
-    UUID regionUuid = cluster.getFirstRegionUUID();
-    return Region.getOrBadRequest(customer.getUuid(), providerUuid, regionUuid);
+  private Region getFirstRegion(Cluster cluster) {
+    return Region.getOrBadRequest(Util.getFirstRegionUUID(cluster));
   }
 
   @VisibleForTesting

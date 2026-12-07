@@ -949,12 +949,6 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return Collections.emptySet();
     }
 
-    /** First region in placement order; throws NoSuchElementException if there is no placement. */
-    @JsonIgnore
-    public UUID getFirstRegionUUID() {
-      return getAllRegionUUIDs().iterator().next();
-    }
-
     @JsonIgnore
     public PlacementInfo getOverallPlacement() {
       if (!CollectionUtils.isEmpty(partitions)) {
