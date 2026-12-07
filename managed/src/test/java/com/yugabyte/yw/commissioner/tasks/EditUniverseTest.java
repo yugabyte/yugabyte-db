@@ -1220,6 +1220,84 @@ public class EditUniverseTest extends UniverseModifyBaseTest {
     }
   }
 
+  // The request carries the unchanged primary too, as the UI and V2 send it.
+  private UniverseDefinitionTaskParams prepareReadReplicaFullMove(Universe universe) {
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.enableComprehensivePrechecks.getKey(), "false");
+    factory.forUniverse(universe).setValue("yb.checks.node_disk_size.target_usage_percentage", "0");
+    factory.globalRuntimeConf().setValue("yb.task.enable_edit_auto_rollback", "false");
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.nodePrefix = universe.getUniverseDetails().nodePrefix;
+    taskParams.nodeDetailsSet = universe.getUniverseDetails().nodeDetailsSet;
+    taskParams.clusters = universe.getUniverseDetails().clusters;
+    taskParams.creatingUser = defaultUser;
+    Cluster readReplica = taskParams.getReadOnlyClusters().get(0);
+    UniverseDefinitionTaskParams.UserIntent newUserIntent = readReplica.userIntent.clone();
+    TestUtils.existingProviderInitializer(newUserIntent).setInstanceType("c10.large");
+    readReplica.userIntent = newUserIntent;
+    PlacementInfoUtil.updateUniverseDefinition(
+        taskParams, defaultCustomer.getId(), readReplica.uuid, EDIT);
+    assertTrue(
+        taskParams.getNodesInCluster(taskParams.getPrimaryCluster().uuid).stream()
+            .allMatch(n -> n.state == NodeState.Live));
+    assertTrue(
+        taskParams.getNodesInCluster(readReplica.uuid).stream()
+            .anyMatch(n -> n.state == NodeState.ToBeAdded));
+    updateIPs(taskParams);
+    return taskParams;
+  }
+
+  @Test
+  public void testReadReplicaFullMoveMarksRollbackUnsafeAfterCreatingVms() {
+    Universe universe = createUniverseForProviderWithReadReplica("rr-full-move", defaultProvider);
+    UniverseDefinitionTaskParams taskParams = prepareReadReplicaFullMove(universe);
+    factory
+        .forUniverse(universe)
+        .setValue(UniverseConfKeys.clusterMembershipCheckEnabled.getKey(), "false");
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    List<TaskType> subTasks = subTaskTypes(taskInfo);
+    assertTrue(
+        subTasks.toString(),
+        subTasks.lastIndexOf(TaskType.AnsibleCreateServer)
+            < subTasks.indexOf(TaskType.MarkRollbackUnsafe));
+    assertEquals(
+        subTasks.toString(),
+        1,
+        subTasks.stream().filter(t -> t == TaskType.UpdatePlacementInfo).count());
+  }
+
+  @Test
+  public void testReadReplicaFullMoveStaysRollbackSafeWhenVmCreateFails() {
+    Universe universe = createUniverseForProviderWithReadReplica("rr-full-move", defaultProvider);
+    UniverseDefinitionTaskParams taskParams = prepareReadReplicaFullMove(universe);
+    doAnswer(
+            invocation -> {
+              ShellResponse response = new ShellResponse();
+              if (NodeManager.NodeCommandType.Create.equals(invocation.getArgument(0))) {
+                response.code = 100;
+                response.message = "Insufficient capacity";
+              } else {
+                response.message = "";
+              }
+              return response;
+            })
+        .when(mockNodeManager)
+        .nodeCommand(any(), any());
+    TaskInfo taskInfo = submitTask(taskParams);
+    assertEquals(Failure, taskInfo.getTaskState());
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(
+                t ->
+                    t.getTaskType() == TaskType.MarkRollbackUnsafe && t.getTaskState() == Success));
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
+  }
+
   @Test
   public void testStateTransitionDeltaCapturedOnFailedShrink() {
     doAnswer(

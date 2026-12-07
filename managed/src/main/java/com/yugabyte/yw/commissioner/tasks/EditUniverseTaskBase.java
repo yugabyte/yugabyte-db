@@ -13,6 +13,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ChangeMasterConfig;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CheckServiceLiveness;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ConfirmEditRollbackMembership;
+import com.yugabyte.yw.commissioner.tasks.subtasks.UpdatePlacementInfo.ModifyUniverseConfig;
 import com.yugabyte.yw.common.DnsManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil.SelectMastersResult;
@@ -52,6 +53,7 @@ import java.util.stream.Stream;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.yb.CommonNet.PlacementInfoPB;
 
 @Slf4j
 public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
@@ -401,9 +403,26 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     }
     // Placement change remains a checkpoint for edits with no tserver add/remove (idempotent).
-    createMarkRollbackUnsafeTaskOnce();
-    createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
-        .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+    // A cluster this edit leaves alone hands it to the next cluster: the push carries every
+    // cluster's new placement, so the primary of a read replica edit would otherwise end the
+    // rollback-safe window before the read replica creates its VMs. The managed load balancer
+    // counts as a change whenever it is on, because freeze has already saved its new settings.
+    boolean deferToNextCluster =
+        !cluster.uuid.equals(clusters.get(clusters.size() - 1).uuid)
+            && nodesToProvision.isEmpty()
+            && nodesToBeRemoved.isEmpty()
+            && newMasters.isEmpty()
+            && removeMasters.isEmpty()
+            && newTservers.isEmpty()
+            && tserversToBeRemoved.isEmpty()
+            && !ManagedLoadBalancerUtil.isEnabled(existingCluster)
+            && !ManagedLoadBalancerUtil.isEnabled(cluster)
+            && isPushedPlacementSame(existingCluster, cluster);
+    if (!deferToNextCluster) {
+      createMarkRollbackUnsafeTaskOnce();
+      createPlacementInfoTask(null /* additional blacklist */, taskParams().clusters)
+          .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+    }
 
     if (cluster.isGeoPartitioned() && cluster.userIntent.enableYSQL) {
       boolean autoTablespaceUpdate =
@@ -427,6 +446,10 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
             toMove.add(partition);
           }
         }
+      }
+      if (!newPartitions.isEmpty() || !toMove.isEmpty()) {
+        // A tablespace change can come without a placement change, which defers the checkpoint.
+        createMarkRollbackUnsafeTaskOnce();
       }
       if (!newPartitions.isEmpty()) {
         createTablespacesTasks(newPartitions, false);
@@ -535,6 +558,38 @@ public abstract class EditUniverseTaskBase extends UniverseDefinitionTaskBase {
     if (!tserversToBeRemoved.isEmpty()) {
       createClearTserverBlacklistTasks(universe, tserversToBeRemoved);
     }
+  }
+
+  /**
+   * Whether UpdatePlacementInfo would push the same placement for this cluster before and after the
+   * edit: its replicas per zone and replication factor, and for the primary the leader zones.
+   */
+  private static boolean isPushedPlacementSame(Cluster before, Cluster after) {
+    PlacementInfoPB.Builder beforePB = PlacementInfoPB.newBuilder();
+    PlacementInfoPB.Builder afterPB = PlacementInfoPB.newBuilder();
+    ModifyUniverseConfig.generatePlacementInfoPB(beforePB, before);
+    ModifyUniverseConfig.generatePlacementInfoPB(afterPB, after);
+    if (!beforePB.build().equals(afterPB.build())) {
+      return false;
+    }
+    return after.clusterType != ClusterType.PRIMARY
+        || leaderZones(before).equals(leaderZones(after));
+  }
+
+  // UpdatePlacementInfo takes the leader ranks from placementInfo and the affinitized zones from
+  // the overall placement.
+  private static List<Map<UUID, List<Object>>> leaderZones(Cluster cluster) {
+    return Stream.of(cluster.placementInfo, cluster.getOverallPlacement())
+        .map(
+            placement ->
+                placement
+                    .azStream()
+                    .collect(
+                        Collectors.toMap(
+                            az -> az.uuid,
+                            az -> List.<Object>of(az.isAffinitized, az.leaderPreference),
+                            (a, b) -> a)))
+        .collect(Collectors.toList());
   }
 
   protected void updateGFlagsForTservers(Cluster cluster, Universe universe) {
