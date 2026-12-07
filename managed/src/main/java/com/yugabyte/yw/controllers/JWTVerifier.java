@@ -54,7 +54,9 @@ public class JWTVerifier {
   // The parser checks exp only when it is present. Node agents issue 10-minute tokens with these
   // claims (node-agent util.GenerateJWT). exp - iat is capped by
   // yb.node_agent.server.max_token_lifetime, not yb.node_agent.client.token_lifetime, which sets
-  // the lifetime of the tokens YBA sends to node agents.
+  // the lifetime of the tokens YBA sends to node agents. exp - now is capped too, because iat comes
+  // from the token and the parser does not check it: a future iat would otherwise keep a token
+  // usable past the cap.
   private void validateClaims(Claims claims) {
     Date issuedAt = claims.getIssuedAt();
     Date expiration = claims.getExpiration();
@@ -62,6 +64,7 @@ public class JWTVerifier {
     if (issuedAt == null
         || expiration == null
         || expiration.getTime() - issuedAt.getTime() > maxLifetime.toMillis()
+        || expiration.getTime() - System.currentTimeMillis() > maxLifetime.toMillis()
         || !NodeAgentClient.YBA_TOKEN_ISSUER.equals(claims.getIssuer())) {
       log.error("Token claims are missing or invalid");
       throw new PlatformServiceException(Status.UNAUTHORIZED, "Invalid token");

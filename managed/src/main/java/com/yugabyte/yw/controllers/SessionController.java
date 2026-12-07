@@ -678,7 +678,7 @@ public class SessionController extends AbstractPlatformController {
       }
       return registerCustomer(data, customerCount == 0, generateApiToken, request);
     } finally {
-      // checkAllowed can also set the customer and node agent token claims.
+      // checkAllowed can set the user and the node agent token claims.
       RequestContext.clean(TokenAuthenticator.AUTH_KEYS);
     }
   }
