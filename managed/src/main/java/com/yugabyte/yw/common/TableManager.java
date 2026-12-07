@@ -83,7 +83,7 @@ public class TableManager extends DevopsBase {
     Universe universe = Universe.getOrBadRequest(taskParams.getUniverseUUID());
     Architecture arch = universe.getUniverseDetails().arch;
     Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
-    Region region = Region.get(primaryCluster.getFirstRegionUUID());
+    Region region = Region.getOrBadRequest(Util.getFirstRegionUUID(primaryCluster));
     UserIntent userIntent = primaryCluster.userIntent;
     Provider provider = Provider.get(region.getProvider().getUuid());
     String accessKeyCode = userIntent.getAccessKeyCodeForProvider(provider.getUuid());

@@ -949,12 +949,6 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
       return Collections.emptySet();
     }
 
-    /** First region in placement order; throws NoSuchElementException if there is no placement. */
-    @JsonIgnore
-    public UUID getFirstRegionUUID() {
-      return getAllRegionUUIDs().iterator().next();
-    }
-
     @JsonIgnore
     public PlacementInfo getOverallPlacement() {
       if (!CollectionUtils.isEmpty(partitions)) {
@@ -1400,7 +1394,7 @@ public class UniverseDefinitionTaskParams extends UniverseTaskParams {
 
     @Data
     public static class K8SNodeResourceSpec {
-      // Memory in GiB
+      // Memory in GiBe
       public Double memoryGib = 4.0;
       // CPU in core count
       public Double cpuCoreCount = 2.0;
