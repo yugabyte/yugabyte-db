@@ -8,7 +8,10 @@ allOf:
         description: Hierarchical node specification for this provider. Matches ProviderSpecification.nodesSpecs.
         $ref: "./ProviderRootNodesSpec.yaml"
       networking_spec:
+        description: 'Deprecated, use networking_spec of ClusterSpec instead.'
         $ref: "./ClusterNetworkingSpec.yaml"
+        x-yba-api-since: 2.33.0.0
+        x-yba-api-visibility: deprecated
       instance_tags:
         description: 'A map of strings representing a set of Tags and Values to apply on nodes in the aws/gcp/azu cloud. See https://docs.yugabyte.com/preview/yugabyte-platform/manage-deployments/instance-tags/.'
         type: object
