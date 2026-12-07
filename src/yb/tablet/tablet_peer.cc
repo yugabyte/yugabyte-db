@@ -441,7 +441,10 @@ void TabletPeer::BecomeReplica() {
 }
 
 void TabletPeer::ChangeConfigReplicated(const RaftConfigPB& config) {
-  tablet_->mvcc_manager()->SetLeaderOnlyMode(config.peers_size() == 1);
+  // A replica remote bootstrapped before its ADD_SERVER committed gets the leader's single-peer
+  // config without itself; it is a follower, so it must not hand out Now as safe time.
+  tablet_->mvcc_manager()->SetLeaderOnlyMode(
+      config.peers_size() == 1 && config.peers(0).permanent_uuid() == permanent_uuid());
 }
 
 uint64_t TabletPeer::NumSSTFiles() {

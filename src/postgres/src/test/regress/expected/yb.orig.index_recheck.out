@@ -21,9 +21,9 @@ INSERT INTO t_multiple_binds SELECT i, j FROM generate_series(1, 10) i, generate
 SET yb_enable_advanced_index_cond_fold = off;
 -- These two can send all conditions because the conditions are on seperate keys. No recheck required.
 :explain_analyze /*+ IndexScan(t t_multiple_binds_pkey) */ SELECT * FROM t_multiple_binds t WHERE a IN (1,2) and b <= 5;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=10 loops=1)
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=10.00 loops=1)
    Index Cond: ((a = ANY ('{1,2}'::integer[])) AND (b <= 5))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -31,9 +31,9 @@ SET yb_enable_advanced_index_cond_fold = off;
 (5 rows)
 
 :explain_analyze /*+ IndexScan(t t_a_b_idx) */ SELECT * FROM t_multiple_binds t WHERE a IN (1,2) and b <= 5;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- Index Scan using t_a_b_idx on t_multiple_binds t (actual rows=10 loops=1)
+                                  QUERY PLAN                                  
+------------------------------------------------------------------------------
+ Index Scan using t_a_b_idx on t_multiple_binds t (actual rows=10.00 loops=1)
    Index Cond: ((a = ANY ('{1,2}'::integer[])) AND (b <= 5))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -45,9 +45,9 @@ SET yb_enable_advanced_index_cond_fold = off;
 
 -- These can only bind one condition to the key, so recheck is required.
 :explain_analyze /*+ IndexScan(t t_multiple_binds_pkey) */ SELECT * FROM t_multiple_binds t WHERE a <= 7 AND a = 8;
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
- Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=0 loops=1)
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=0.00 loops=1)
    Index Cond: ((a <= 7) AND (a = 8))
    Rows Removed by Index Recheck: 10
    Storage Table Read Requests: 1
@@ -56,9 +56,9 @@ SET yb_enable_advanced_index_cond_fold = off;
 (6 rows)
 
 :explain_analyze /*+ IndexScan(t t_multiple_binds_pkey) */ SELECT * FROM t_multiple_binds t WHERE b <= 7 AND b = 8;
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
- Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=0 loops=1)
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=0.00 loops=1)
    Index Cond: ((b <= 7) AND (b = 8))
    Rows Removed by Index Recheck: 10
    Storage Table Read Requests: 1
@@ -67,9 +67,9 @@ SET yb_enable_advanced_index_cond_fold = off;
 (6 rows)
 
 :explain_analyze /*+ IndexScan(t t_a_b_idx) */ SELECT * FROM t_multiple_binds t WHERE a <= 7 AND a = 8;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
- Index Scan using t_a_b_idx on t_multiple_binds t (actual rows=0 loops=1)
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Index Scan using t_a_b_idx on t_multiple_binds t (actual rows=0.00 loops=1)
    Index Cond: ((a <= 7) AND (a = 8))
    Rows Removed by Index Recheck: 10
    Storage Table Read Requests: 1
@@ -81,9 +81,9 @@ SET yb_enable_advanced_index_cond_fold = off;
 (9 rows)
 
 :explain_analyze /*+ IndexScan(t t_a_b_idx) */ SELECT * FROM t_multiple_binds t WHERE b <= 7 AND b = 8;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
- Index Scan using t_a_b_idx on t_multiple_binds t (actual rows=0 loops=1)
+                                 QUERY PLAN                                  
+-----------------------------------------------------------------------------
+ Index Scan using t_a_b_idx on t_multiple_binds t (actual rows=0.00 loops=1)
    Index Cond: ((b <= 7) AND (b = 8))
    Rows Removed by Index Recheck: 10
    Storage Table Read Requests: 1
@@ -98,9 +98,9 @@ RESET yb_enable_advanced_index_cond_fold;
 -- Inequality bounds fold into the IN array, reducing rows fetched from DocDB.
 -- lower bound: IN (1..5) prunes to (3,4,5)
 :explain_analyze /*+ IndexScan(t t_multiple_binds_pkey) */ SELECT * FROM t_multiple_binds t WHERE a IN (1,2,3,4,5) AND a >= 3;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=30 loops=1)
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=30.00 loops=1)
    Index Cond: ((a = ANY ('{1,2,3,4,5}'::integer[])) AND (a >= 3))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -109,9 +109,9 @@ RESET yb_enable_advanced_index_cond_fold;
 
 -- both bounds: IN (1..5) prunes to (3,4)
 :explain_analyze /*+ IndexScan(t t_multiple_binds_pkey) */ SELECT * FROM t_multiple_binds t WHERE a IN (1,2,3,4,5) AND a >= 3 AND a < 5;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
- Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=20 loops=1)
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=20.00 loops=1)
    Index Cond: ((a = ANY ('{1,2,3,4,5}'::integer[])) AND (a >= 3) AND (a < 5))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -120,17 +120,17 @@ RESET yb_enable_advanced_index_cond_fold;
 
 -- all elements pruned, 0 rows
 :explain_analyze /*+ IndexScan(t t_multiple_binds_pkey) */ SELECT * FROM t_multiple_binds t WHERE a IN (1,2,3) AND a > 5;
-                                      QUERY PLAN                                      
---------------------------------------------------------------------------------------
- Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=0 loops=1)
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Index Scan using t_multiple_binds_pkey on t_multiple_binds t (actual rows=0.00 loops=1)
    Index Cond: ((a = ANY ('{1,2,3}'::integer[])) AND (a > 5))
 (2 rows)
 
 -- Index Only Scan + IN + inequality
 :explain_analyze /*+ IndexOnlyScan(t t_a_b_idx) */ SELECT a, b FROM t_multiple_binds t WHERE a IN (1,2,3,4,5) AND a >= 3;
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Index Only Scan using t_a_b_idx on t_multiple_binds t (actual rows=30 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Index Only Scan using t_a_b_idx on t_multiple_binds t (actual rows=30.00 loops=1)
    Index Cond: ((a = ANY ('{1,2,3,4,5}'::integer[])) AND (a >= 3))
    Heap Fetches: 0
    Storage Index Read Requests: 1
@@ -149,9 +149,9 @@ CREATE INDEX t_hash_range ON t_incomplete_binds(h1, r2 ASC);
 CREATE INDEX t_range_range ON t_incomplete_binds(r1 ASC, r2 ASC);
 -- full bindings (no recheck required)
 :explain_analyze SELECT * FROM t_incomplete_binds WHERE h1 = 1 AND h2 = 5;
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
- Index Scan using t_hash_hash on t_incomplete_binds (actual rows=1 loops=1)
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Index Scan using t_hash_hash on t_incomplete_binds (actual rows=1.00 loops=1)
    Index Cond: ((h1 = 1) AND (h2 = 5))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -162,9 +162,9 @@ CREATE INDEX t_range_range ON t_incomplete_binds(r1 ASC, r2 ASC);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_incomplete_binds WHERE h1 = 1 AND r2 < 5;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Index Scan using t_hash_range on t_incomplete_binds (actual rows=4 loops=1)
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Index Scan using t_hash_range on t_incomplete_binds (actual rows=4.00 loops=1)
    Index Cond: ((h1 = 1) AND (r2 < 5))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -175,9 +175,9 @@ CREATE INDEX t_range_range ON t_incomplete_binds(r1 ASC, r2 ASC);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_incomplete_binds WHERE r1 < 1 AND r2 < 5;
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Index Scan using t_range_range on t_incomplete_binds (actual rows=0 loops=1)
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_range_range on t_incomplete_binds (actual rows=0.00 loops=1)
    Index Cond: ((r1 < 1) AND (r2 < 5))
    Storage Index Read Requests: 1
    Storage Index Read Ops: 1
@@ -185,9 +185,9 @@ CREATE INDEX t_range_range ON t_incomplete_binds(r1 ASC, r2 ASC);
 
 -- partial bindings (recheck required)
 :explain_analyze /*+ IndexScan(t t_hash_hash) */ SELECT * FROM t_incomplete_binds t WHERE h2 = 5;
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- Index Scan using t_hash_hash on t_incomplete_binds t (actual rows=10 loops=1)
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Index Scan using t_hash_hash on t_incomplete_binds t (actual rows=10.00 loops=1)
    Index Cond: (h2 = 5)
    Rows Removed by Index Recheck: 90
    Storage Table Read Requests: 3
@@ -199,9 +199,9 @@ CREATE INDEX t_range_range ON t_incomplete_binds(r1 ASC, r2 ASC);
 (9 rows)
 
 :explain_analyze /*+ IndexScan(t t_hash_range) */ SELECT * FROM t_incomplete_binds t WHERE r2 < 5;
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
- Index Scan using t_hash_range on t_incomplete_binds t (actual rows=40 loops=1)
+                                    QUERY PLAN                                     
+-----------------------------------------------------------------------------------
+ Index Scan using t_hash_range on t_incomplete_binds t (actual rows=40.00 loops=1)
    Index Cond: (r2 < 5)
    Rows Removed by Index Recheck: 60
    Storage Table Read Requests: 3
@@ -213,9 +213,9 @@ CREATE INDEX t_range_range ON t_incomplete_binds(r1 ASC, r2 ASC);
 (9 rows)
 
 :explain_analyze /*+ IndexScan(t t_range_range) */ SELECT * FROM t_incomplete_binds t WHERE r2 < 5;
-                                   QUERY PLAN                                    
----------------------------------------------------------------------------------
- Index Scan using t_range_range on t_incomplete_binds t (actual rows=40 loops=1)
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Index Scan using t_range_range on t_incomplete_binds t (actual rows=40.00 loops=1)
    Index Cond: (r2 < 5)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -228,23 +228,23 @@ CREATE INDEX t_range_range ON t_incomplete_binds(r1 ASC, r2 ASC);
 -- an out-of-range equality means no row can match, so nothing is read, whether
 -- or not the hash columns are all bound
 :explain_analyze /*+ IndexScan(t t_hash_hash) */ SELECT * FROM t_incomplete_binds t WHERE h1 = 1 AND h2 = 2147483648;
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Index Scan using t_hash_hash on t_incomplete_binds t (actual rows=0 loops=1)
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_hash_hash on t_incomplete_binds t (actual rows=0.00 loops=1)
    Index Cond: ((h1 = 1) AND (h2 = '2147483648'::bigint))
 (2 rows)
 
 :explain_analyze /*+ IndexScan(t t_hash_hash) */ SELECT * FROM t_incomplete_binds t WHERE h2 = 2147483648;
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
- Index Scan using t_hash_hash on t_incomplete_binds t (actual rows=0 loops=1)
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Index Scan using t_hash_hash on t_incomplete_binds t (actual rows=0.00 loops=1)
    Index Cond: (h2 = '2147483648'::bigint)
 (2 rows)
 
 :explain_analyze /*+ IndexScan(t t_hash_range) */ SELECT * FROM t_incomplete_binds t WHERE r2 = 2147483648;
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- Index Scan using t_hash_range on t_incomplete_binds t (actual rows=0 loops=1)
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Index Scan using t_hash_range on t_incomplete_binds t (actual rows=0.00 loops=1)
    Index Cond: (r2 = '2147483648'::bigint)
 (2 rows)
 
@@ -264,9 +264,9 @@ INSERT INTO t_int VALUES (-32768, -2147483648, -9223372036854775808);
 INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 -- these are each within range, so no recheck is required
 :explain_analyze SELECT * FROM t_int WHERE i2 = 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=1 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
    Index Cond: (i2 = 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -277,9 +277,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i2 > 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=2 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=2.00 loops=1)
    Index Cond: (i2 > 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 2
@@ -290,9 +290,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i2 < 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=1 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
    Index Cond: (i2 < 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -303,9 +303,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i4 = 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=1 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
    Index Cond: (i4 = 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -316,9 +316,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i4 > 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=2 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=2.00 loops=1)
    Index Cond: (i4 > 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 2
@@ -329,9 +329,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i4 < 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=1 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=1.00 loops=1)
    Index Cond: (i4 < 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -342,9 +342,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i8 = 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i8 on t_int (actual rows=1 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
    Index Cond: (i8 = 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -355,9 +355,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i8 > 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i8 on t_int (actual rows=2 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=2.00 loops=1)
    Index Cond: (i8 > 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 2
@@ -368,9 +368,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i8 < 1;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i8 on t_int (actual rows=1 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i8 on t_int (actual rows=1.00 loops=1)
    Index Cond: (i8 < 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -381,9 +381,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE s = 1;
-                          QUERY PLAN                          
---------------------------------------------------------------
- Index Scan using t_int_pkey on t_int (actual rows=1 loops=1)
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Index Scan using t_int_pkey on t_int (actual rows=1.00 loops=1)
    Index Cond: (s = 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -392,30 +392,30 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 
 -- these equalities are out of range, so no row can match and nothing is read
 :explain_analyze SELECT * FROM t_int WHERE i2 = 32768;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=0 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i2 = 32768)
 (2 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i2 = -32769;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=0 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i2 = '-32769'::integer)
 (2 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i4 = 2147483648;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=0 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i4 = '2147483648'::bigint)
 (2 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE s = 2147483648;
-                          QUERY PLAN                          
---------------------------------------------------------------
- Index Scan using t_int_pkey on t_int (actual rows=0 loops=1)
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Index Scan using t_int_pkey on t_int (actual rows=0.00 loops=1)
    Index Cond: (s = '2147483648'::bigint)
 (2 rows)
 
@@ -424,19 +424,20 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 :explain_analyze SELECT * FROM t_int WHERE i8 = 9223372036854775809;
                              QUERY PLAN                             
 --------------------------------------------------------------------
- Seq Scan on t_int (actual rows=0 loops=1)
+ Seq Scan on t_int (actual rows=0.00 loops=1)
+   Disabled: true
    Storage Filter: ((i8)::numeric = '9223372036854775809'::numeric)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 4
-(5 rows)
+(6 rows)
 
 -- these inequalities are out of range, so their key is not bound and recheck is
 -- required
 :explain_analyze SELECT * FROM t_int WHERE i2 < 32768;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=4 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=4.00 loops=1)
    Index Cond: (i2 < 32768)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -447,9 +448,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i2 > 32768;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=0 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i2 > 32768)
    Rows Removed by Index Recheck: 4
    Storage Table Read Requests: 1
@@ -461,9 +462,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (9 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i4 > 2147483648;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=0 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i4 > '2147483648'::bigint)
    Rows Removed by Index Recheck: 4
    Storage Table Read Requests: 1
@@ -475,9 +476,9 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 (9 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i4 < 2147483648;
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=4 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i4 on t_int (actual rows=4.00 loops=1)
    Index Cond: (i4 < '2147483648'::bigint)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -492,29 +493,31 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 :explain_analyze SELECT * FROM t_int WHERE i8 > 9223372036854775809;
                              QUERY PLAN                             
 --------------------------------------------------------------------
- Seq Scan on t_int (actual rows=0 loops=1)
+ Seq Scan on t_int (actual rows=0.00 loops=1)
+   Disabled: true
    Storage Filter: ((i8)::numeric > '9223372036854775809'::numeric)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 4
-(5 rows)
+(6 rows)
 
 :explain_analyze SELECT * FROM t_int WHERE i8 < 9223372036854775809;
                              QUERY PLAN                             
 --------------------------------------------------------------------
- Seq Scan on t_int (actual rows=4 loops=1)
+ Seq Scan on t_int (actual rows=4.00 loops=1)
+   Disabled: true
    Storage Filter: ((i8)::numeric < '9223372036854775809'::numeric)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 4
-(5 rows)
+(6 rows)
 
 -- the out-of-range element is dropped from the IN list, so no recheck is
 -- required
 :explain_analyze SELECT * FROM t_int WHERE i2 IN (1, 2, 32767, 32768);
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=3 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=3.00 loops=1)
    Index Cond: (i2 = ANY ('{1,2,32767,32768}'::integer[]))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -527,7 +530,7 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 :explain_analyze SELECT * FROM t_int WHERE i4 IN (1, 2, 2147483647, 2147483648);
                              QUERY PLAN                             
 --------------------------------------------------------------------
- Index Scan using t_int_i4 on t_int (actual rows=3 loops=1)
+ Index Scan using t_int_i4 on t_int (actual rows=3.00 loops=1)
    Index Cond: (i4 = ANY ('{1,2,2147483647,2147483648}'::bigint[]))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -540,7 +543,7 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 :explain_analyze SELECT * FROM t_int WHERE s IN (1, 2, 2147483647, 2147483648);
                             QUERY PLAN                             
 -------------------------------------------------------------------
- Index Scan using t_int_pkey on t_int (actual rows=2 loops=1)
+ Index Scan using t_int_pkey on t_int (actual rows=2.00 loops=1)
    Index Cond: (s = ANY ('{1,2,2147483647,2147483648}'::bigint[]))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -552,20 +555,21 @@ INSERT INTO t_int VALUES ( 32767,  2147483647,  9223372036854775807);
 :explain_analyze SELECT * FROM t_int WHERE i8 IN (1, 2, 9223372036854775807, 9223372036854775808);
                                               QUERY PLAN                                              
 ------------------------------------------------------------------------------------------------------
- Seq Scan on t_int (actual rows=2 loops=1)
+ Seq Scan on t_int (actual rows=2.00 loops=1)
+   Disabled: true
    Storage Filter: ((i8)::numeric = ANY ('{1,2,9223372036854775807,9223372036854775808}'::numeric[]))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
    Storage Table Rows Scanned: 4
-(5 rows)
+(6 rows)
 
 -- in-range and out-of-range equality as a parameter of a generic plan
 SET plan_cache_mode = force_generic_plan;
 PREPARE t_int_i2_eq(int4) AS SELECT * FROM t_int WHERE i2 = $1;
 :explain_analyze EXECUTE t_int_i2_eq(1);
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=1 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=1.00 loops=1)
    Index Cond: (i2 = $1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -576,9 +580,9 @@ PREPARE t_int_i2_eq(int4) AS SELECT * FROM t_int WHERE i2 = $1;
 (8 rows)
 
 :explain_analyze EXECUTE t_int_i2_eq(32768);
-                         QUERY PLAN                         
-------------------------------------------------------------
- Index Scan using t_int_i2 on t_int (actual rows=0 loops=1)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using t_int_i2 on t_int (actual rows=0.00 loops=1)
    Index Cond: (i2 = $1)
 (2 rows)
 
@@ -587,10 +591,10 @@ RESET plan_cache_mode;
 -- aggregate pushdown, which a constant out-of-range equality allows since the
 -- scan reads nothing
 :explain_analyze SELECT count(*) FROM t_int WHERE i4 = 2147483648;
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Index Only Scan using t_int_i4 on t_int (actual rows=0 loops=1)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Only Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
          Index Cond: (i4 = '2147483648'::bigint)
          Heap Fetches: 0
          Partial Aggregate: true
@@ -603,10 +607,10 @@ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
 (1 row)
 
 :explain_analyze /*+ IndexScan(t_int t_int_i4) */ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
-                            QUERY PLAN                            
-------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Index Scan using t_int_i4 on t_int (actual rows=0 loops=1)
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
          Index Cond: (i4 = '2147483648'::bigint)
          Partial Aggregate: true
 (4 rows)
@@ -618,10 +622,10 @@ SELECT count(*) FROM t_int WHERE i4 = 2147483648;
 (1 row)
 
 :explain_analyze SELECT count(*) FROM t_int WHERE s = 2147483648;
-                             QUERY PLAN                             
---------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Index Scan using t_int_pkey on t_int (actual rows=0 loops=1)
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_pkey on t_int (actual rows=0.00 loops=1)
          Index Cond: (s = '2147483648'::bigint)
          Partial Aggregate: true
 (4 rows)
@@ -635,13 +639,13 @@ SELECT count(*) FROM t_int WHERE s = 2147483648;
 -- aggregate pushdown with a subquery value, which is not yet known when the
 -- executor decides whether to push the aggregate down
 :explain_analyze SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
-                              QUERY PLAN                               
------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   InitPlan 1 (returns $0)
-     ->  Result *RESULT* (actual rows=1 loops=1)
-   ->  Index Only Scan using t_int_i4 on t_int (actual rows=0 loops=1)
-         Index Cond: (i4 = $0)
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   InitPlan expr_1
+     ->  Result *RESULT* (actual rows=1.00 loops=1)
+   ->  Index Only Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
+         Index Cond: (i4 = (InitPlan expr_1).col1)
          Heap Fetches: 0
          Partial Aggregate: true
 (7 rows)
@@ -653,13 +657,13 @@ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
 (1 row)
 
 :explain_analyze /*+ IndexScan(t_int t_int_i4) */ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
-                            QUERY PLAN                            
-------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   InitPlan 1 (returns $0)
-     ->  Result *RESULT* (actual rows=1 loops=1)
-   ->  Index Scan using t_int_i4 on t_int (actual rows=0 loops=1)
-         Index Cond: (i4 = $0)
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   InitPlan expr_1
+     ->  Result *RESULT* (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_i4 on t_int (actual rows=0.00 loops=1)
+         Index Cond: (i4 = (InitPlan expr_1).col1)
          Partial Aggregate: true
 (6 rows)
 
@@ -670,13 +674,13 @@ SELECT count(*) FROM t_int WHERE i4 = (SELECT 2147483648::int8);
 (1 row)
 
 :explain_analyze SELECT count(*) FROM t_int WHERE s = (SELECT 2147483648::int8);
-                             QUERY PLAN                             
---------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   InitPlan 1 (returns $0)
-     ->  Result *RESULT* (actual rows=1 loops=1)
-   ->  Index Scan using t_int_pkey on t_int (actual rows=0 loops=1)
-         Index Cond: (s = $0)
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   InitPlan expr_1
+     ->  Result *RESULT* (actual rows=1.00 loops=1)
+   ->  Index Scan using t_int_pkey on t_int (actual rows=0.00 loops=1)
+         Index Cond: (s = (InitPlan expr_1).col1)
          Partial Aggregate: true
 (6 rows)
 
@@ -708,9 +712,9 @@ INSERT INTO t_float VALUES (1.234567890123456,    1.234567890123456);
 INSERT INTO t_float VALUES (1.2345678901234567,   1.2345678901234567);
 INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 :explain_analyze SELECT * FROM t_float WHERE f4 = 1.23456789;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Index Scan using t_float_f4 on t_float (actual rows=0 loops=1)
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
    Index Cond: (f4 = '1.23456789'::double precision)
    Rows Removed by Index Recheck: 16
    Storage Table Read Requests: 1
@@ -722,9 +726,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (9 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f4 < 1.23456789;
-                           QUERY PLAN                            
------------------------------------------------------------------
- Index Scan using t_float_f4 on t_float (actual rows=16 loops=1)
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using t_float_f4 on t_float (actual rows=16.00 loops=1)
    Index Cond: (f4 < '1.23456789'::double precision)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -735,9 +739,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f4 > 1.23456789;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Index Scan using t_float_f4 on t_float (actual rows=0 loops=1)
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
    Index Cond: (f4 > '1.23456789'::double precision)
    Rows Removed by Index Recheck: 16
    Storage Table Read Requests: 1
@@ -749,9 +753,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (9 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f4 = 1.2345678901234567;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Index Scan using t_float_f4 on t_float (actual rows=0 loops=1)
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
    Index Cond: (f4 = '1.2345678901234567'::double precision)
    Rows Removed by Index Recheck: 16
    Storage Table Read Requests: 1
@@ -763,9 +767,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (9 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f4 < 1.2345678901234567;
-                           QUERY PLAN                            
------------------------------------------------------------------
- Index Scan using t_float_f4 on t_float (actual rows=16 loops=1)
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using t_float_f4 on t_float (actual rows=16.00 loops=1)
    Index Cond: (f4 < '1.2345678901234567'::double precision)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -776,9 +780,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f4 > 1.2345678901234566;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Index Scan using t_float_f4 on t_float (actual rows=0 loops=1)
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_float_f4 on t_float (actual rows=0.00 loops=1)
    Index Cond: (f4 > '1.2345678901234567'::double precision)
    Rows Removed by Index Recheck: 16
    Storage Table Read Requests: 1
@@ -790,9 +794,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (9 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f8 = 1.2345678901234567;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Index Scan using t_float_f8 on t_float (actual rows=2 loops=1)
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_float_f8 on t_float (actual rows=2.00 loops=1)
    Index Cond: (f8 = '1.2345678901234567'::double precision)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -803,9 +807,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f8 < 1.2345678901234567;
-                           QUERY PLAN                            
------------------------------------------------------------------
- Index Scan using t_float_f8 on t_float (actual rows=14 loops=1)
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using t_float_f8 on t_float (actual rows=14.00 loops=1)
    Index Cond: (f8 < '1.2345678901234567'::double precision)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 3
@@ -816,9 +820,9 @@ INSERT INTO t_float VALUES (1.23456789012345678,  1.23456789012345678);
 (8 rows)
 
 :explain_analyze SELECT * FROM t_float WHERE f8 > 1.2345678901234566;
-                           QUERY PLAN                           
-----------------------------------------------------------------
- Index Scan using t_float_f8 on t_float (actual rows=0 loops=1)
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using t_float_f8 on t_float (actual rows=0.00 loops=1)
    Index Cond: (f8 > '1.2345678901234567'::double precision)
    Storage Index Read Requests: 1
    Storage Index Read Ops: 1
@@ -834,9 +838,9 @@ CREATE INDEX t_text_range ON t_text(v ASC);
 INSERT INTO t_name VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc'), ('bd');
 INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc'), ('bd');
 :explain_analyze SELECT * FROM t_name WHERE v >= 'b'::name;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Only Scan using t_name_range on t_name (actual rows=4 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using t_name_range on t_name (actual rows=4.00 loops=1)
    Index Cond: (v >= 'b'::name)
    Heap Fetches: 0
    Storage Index Read Requests: 1
@@ -845,9 +849,9 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
 (6 rows)
 
 :explain_analyze SELECT * FROM t_name WHERE v >= 'b'::text;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Only Scan using t_name_range on t_name (actual rows=4 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using t_name_range on t_name (actual rows=4.00 loops=1)
    Index Cond: (v >= 'b'::text)
    Rows Removed by Index Recheck: 4
    Heap Fetches: 0
@@ -857,9 +861,9 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
 (7 rows)
 
 :explain_analyze SELECT * FROM t_name WHERE v LIKE 'a%';
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Only Scan using t_name_range on t_name (actual rows=4 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using t_name_range on t_name (actual rows=4.00 loops=1)
    Index Cond: ((v >= 'a'::text) AND (v < 'b'::text))
    Storage Filter: (v ~~ 'a%'::text)
    Heap Fetches: 0
@@ -869,9 +873,9 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
 (7 rows)
 
 :explain_analyze SELECT * FROM t_text WHERE v >= 'b'::name;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Only Scan using t_text_range on t_text (actual rows=4 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using t_text_range on t_text (actual rows=4.00 loops=1)
    Storage Filter: (v >= 'b'::name)
    Heap Fetches: 0
    Storage Index Read Requests: 1
@@ -880,9 +884,9 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
 (6 rows)
 
 :explain_analyze SELECT * FROM t_text WHERE v >= 'b'::text;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Only Scan using t_text_range on t_text (actual rows=4 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using t_text_range on t_text (actual rows=4.00 loops=1)
    Index Cond: (v >= 'b'::text)
    Heap Fetches: 0
    Storage Index Read Requests: 1
@@ -891,9 +895,9 @@ INSERT INTO t_text VALUES ('aa'), ('ab'), ('ac'), ('ad'), ('ba'), ('bb'), ('bc')
 (6 rows)
 
 :explain_analyze SELECT * FROM t_text WHERE v LIKE 'a%';
-                              QUERY PLAN                              
-----------------------------------------------------------------------
- Index Only Scan using t_text_range on t_text (actual rows=4 loops=1)
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Index Only Scan using t_text_range on t_text (actual rows=4.00 loops=1)
    Index Cond: ((v >= 'a'::text) AND (v < 'b'::text))
    Storage Filter: (v ~~ 'a%'::text)
    Heap Fetches: 0
@@ -913,9 +917,9 @@ CREATE INDEX ON t_domain_text(t ASC);
 INSERT INTO t_domain_int SELECT i, i FROM generate_series(1, 10) i;
 INSERT INTO t_domain_text SELECT i, i::text FROM generate_series(1, 10) i;
 :explain_analyze SELECT * FROM t_domain_int WHERE i = 1;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Index Scan using t_domain_int_i_idx on t_domain_int (actual rows=1 loops=1)
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Index Scan using t_domain_int_i_idx on t_domain_int (actual rows=1.00 loops=1)
    Index Cond: ((i)::integer = 1)
    Rows Removed by Index Recheck: 9
    Storage Table Read Requests: 1
@@ -927,9 +931,9 @@ INSERT INTO t_domain_text SELECT i, i::text FROM generate_series(1, 10) i;
 (9 rows)
 
 :explain_analyze SELECT * FROM t_domain_text WHERE t = '1';
-                                  QUERY PLAN                                   
--------------------------------------------------------------------------------
- Index Scan using t_domain_text_t_idx on t_domain_text (actual rows=1 loops=1)
+                                    QUERY PLAN                                    
+----------------------------------------------------------------------------------
+ Index Scan using t_domain_text_t_idx on t_domain_text (actual rows=1.00 loops=1)
    Index Cond: ((t)::text = '1'::text)
    Rows Removed by Index Recheck: 9
    Storage Table Read Requests: 1
@@ -950,9 +954,9 @@ CREATE INDEX ON test_multiple_rechecks (a ASC, b ASC, c ASC);
 INSERT INTO test_multiple_rechecks SELECT i, j, k FROM generate_series(1, 10) i, generate_series(1, 10) j, generate_series(1, 10) k;
 SET yb_test_skip_binding_scan_keys = true;
 :explain_analyze /*+ IndexScan(t) */ SELECT * FROM test_multiple_rechecks t WHERE ROW(a, b) < ROW(4, 4) AND c IN (1, 2, 3, 4, 5, 6) AND c < 4;
-                                               QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
- Index Scan using test_multiple_rechecks_a_b_c_idx on test_multiple_rechecks t (actual rows=99 loops=1)
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
+ Index Scan using test_multiple_rechecks_a_b_c_idx on test_multiple_rechecks t (actual rows=99.00 loops=1)
    Index Cond: ((ROW(a, b) < ROW(4, 4)) AND (c = ANY ('{1,2,3,4,5,6}'::integer[])) AND (c < 4))
    Rows Removed by Index Recheck: 901
    Storage Table Read Requests: 1
@@ -986,7 +990,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
                                                        QUERY PLAN                                                       
 ------------------------------------------------------------------------------------------------------------------------
- Index Scan using t_i2_pkey on t_i2 (actual rows=6 loops=1)
+ Index Scan using t_i2_pkey on t_i2 (actual rows=6.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k = ANY ('{5,6,7,8,9,10,11,12,13,14}'::bigint[])))
    Rows Removed by Index Recheck: 4
    Storage Table Read Requests: 1
@@ -997,7 +1001,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
                                                         QUERY PLAN                                                        
 --------------------------------------------------------------------------------------------------------------------------
- Index Scan using t_i2_pkey on t_i2 (actual rows=6 loops=1)
+ Index Scan using t_i2_pkey on t_i2 (actual rows=6.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k = ANY ('{5,6,7,8,9,10,11,12,13,14}'::smallint[])))
    Rows Removed by Index Recheck: 4
    Storage Table Read Requests: 1
@@ -1008,7 +1012,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
                                                        QUERY PLAN                                                       
 ------------------------------------------------------------------------------------------------------------------------
- Index Scan using t_i4_pkey on t_i4 (actual rows=6 loops=1)
+ Index Scan using t_i4_pkey on t_i4 (actual rows=6.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k = ANY ('{5,6,7,8,9,10,11,12,13,14}'::bigint[])))
    Rows Removed by Index Recheck: 4
    Storage Table Read Requests: 1
@@ -1019,7 +1023,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::smallint[]);
                                                         QUERY PLAN                                                        
 --------------------------------------------------------------------------------------------------------------------------
- Index Scan using t_i4_pkey on t_i4 (actual rows=6 loops=1)
+ Index Scan using t_i4_pkey on t_i4 (actual rows=6.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k = ANY ('{5,6,7,8,9,10,11,12,13,14}'::smallint[])))
    Rows Removed by Index Recheck: 4
    Storage Table Read Requests: 1
@@ -1030,7 +1034,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k = ANY(ARRAY[5,6,7,8,9,10,11,12,13,14]::bigint[]);
                                                       QUERY PLAN                                                       
 -----------------------------------------------------------------------------------------------------------------------
- Index Scan using t_i8_pkey on t_i8 (actual rows=6 loops=1)
+ Index Scan using t_i8_pkey on t_i8 (actual rows=6.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::bigint[])) AND (k = ANY ('{5,6,7,8,9,10,11,12,13,14}'::bigint[])))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1040,7 +1044,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
                                        QUERY PLAN                                        
 -----------------------------------------------------------------------------------------
- Index Scan using t_f4_pkey on t_f4 (actual rows=3 loops=1)
+ Index Scan using t_f4_pkey on t_f4 (actual rows=3.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5}'::real[])) AND (k = ANY ('{3,4,5,6,7}'::real[])))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1050,7 +1054,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::real[]);
                                              QUERY PLAN                                              
 -----------------------------------------------------------------------------------------------------
- Index Scan using t_f8_pkey on t_f8 (actual rows=3 loops=1)
+ Index Scan using t_f8_pkey on t_f8 (actual rows=3.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5}'::double precision[])) AND (k = ANY ('{3,4,5,6,7}'::real[])))
    Rows Removed by Index Recheck: 2
    Storage Table Read Requests: 1
@@ -1061,7 +1065,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_num WHERE k IN (1,2,3,4,5) AND k = ANY(ARRAY[3,4,5,6,7]::int[]);
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
- Index Scan using t_num_pkey on t_num (actual rows=3 loops=1)
+ Index Scan using t_num_pkey on t_num (actual rows=3.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5}'::numeric[])) AND (k = ANY ('{3,4,5,6,7}'::numeric[])))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1072,7 +1076,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
- Index Scan using t_i2_pkey on t_i2 (actual rows=4 loops=1)
+ Index Scan using t_i2_pkey on t_i2 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k >= 7))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1082,7 +1086,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
- Index Scan using t_i4_pkey on t_i4 (actual rows=4 loops=1)
+ Index Scan using t_i4_pkey on t_i4 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k >= 7))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1092,7 +1096,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                  QUERY PLAN                                  
 -----------------------------------------------------------------------------
- Index Scan using t_i8_pkey on t_i8 (actual rows=4 loops=1)
+ Index Scan using t_i8_pkey on t_i8 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::bigint[])) AND (k >= 7))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1102,7 +1106,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
- Index Scan using t_f4_pkey on t_f4 (actual rows=4 loops=1)
+ Index Scan using t_f4_pkey on t_f4 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::real[])) AND (k >= '7'::double precision))
    Rows Removed by Index Recheck: 6
    Storage Table Read Requests: 1
@@ -1113,7 +1117,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                                 QUERY PLAN                                                 
 -----------------------------------------------------------------------------------------------------------
- Index Scan using t_f8_pkey on t_f8 (actual rows=4 loops=1)
+ Index Scan using t_f8_pkey on t_f8 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::double precision[])) AND (k >= '7'::double precision))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1123,7 +1127,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_num WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7;
                                        QUERY PLAN                                        
 -----------------------------------------------------------------------------------------
- Index Scan using t_num_pkey on t_num (actual rows=4 loops=1)
+ Index Scan using t_num_pkey on t_num (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::numeric[])) AND (k >= '7'::numeric))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1133,7 +1137,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_txt WHERE k IN ('05','06','07','08','09','10','11') AND k >= '08';
                                      QUERY PLAN                                     
 ------------------------------------------------------------------------------------
- Index Scan using t_txt_pkey on t_txt (actual rows=4 loops=1)
+ Index Scan using t_txt_pkey on t_txt (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{05,06,07,08,09,10,11}'::text[])) AND (k >= '08'::text))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1143,7 +1147,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
- Index Scan using t_i2_pkey on t_i2 (actual rows=4 loops=1)
+ Index Scan using t_i2_pkey on t_i2 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k >= '7'::bigint))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1153,7 +1157,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i2 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
                           QUERY PLAN                           
 ---------------------------------------------------------------
- Index Scan using t_i2_pkey on t_i2 (actual rows=4 loops=1)
+ Index Scan using t_i2_pkey on t_i2 (actual rows=4.00 loops=1)
    Index Cond: (k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[]))
    Storage Filter: ((k)::double precision >= '7'::real)
    Storage Table Read Requests: 1
@@ -1164,7 +1168,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_i4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7::bigint;
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
- Index Scan using t_i4_pkey on t_i4 (actual rows=4 loops=1)
+ Index Scan using t_i4_pkey on t_i4 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::integer[])) AND (k >= '7'::bigint))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1174,7 +1178,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_f4 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::double precision;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
- Index Scan using t_f4_pkey on t_f4 (actual rows=4 loops=1)
+ Index Scan using t_f4_pkey on t_f4 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::real[])) AND (k >= '7'::double precision))
    Rows Removed by Index Recheck: 6
    Storage Table Read Requests: 1
@@ -1185,7 +1189,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_f4 WHERE k = ANY(ARRAY[1,2,3,4,5,6,7,8,9,10]::real[]) AND k >= 7.0::double precision;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
- Index Scan using t_f4_pkey on t_f4 (actual rows=4 loops=1)
+ Index Scan using t_f4_pkey on t_f4 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::real[])) AND (k >= '7'::double precision))
    Rows Removed by Index Recheck: 6
    Storage Table Read Requests: 1
@@ -1196,7 +1200,7 @@ INSERT INTO t_txt SELECT lpad(i::text, 2, '0'), i FROM generate_series(1, 20) i;
 :explain_analyze SELECT * FROM t_f8 WHERE k IN (1,2,3,4,5,6,7,8,9,10) AND k >= 7.0::real;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
- Index Scan using t_f8_pkey on t_f8 (actual rows=4 loops=1)
+ Index Scan using t_f8_pkey on t_f8 (actual rows=4.00 loops=1)
    Index Cond: ((k = ANY ('{1,2,3,4,5,6,7,8,9,10}'::double precision[])) AND (k >= '7'::real))
    Rows Removed by Index Recheck: 6
    Storage Table Read Requests: 1
@@ -1212,9 +1216,9 @@ CREATE TABLE t_nonequality_saop(g int, k int, PRIMARY KEY(g ASC, k ASC));
 INSERT INTO t_nonequality_saop SELECT g, k FROM generate_series(0, 1) g, generate_series(0, 9) k;
 -- Test non-equality SAOP with no other condition on its column
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k > ANY ('{2,5}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=7 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=7.00 loops=1)
    Index Cond: (g = 0)
    Storage Filter: (k > ANY ('{2,5}'::integer[]))
    Storage Table Read Requests: 1
@@ -1223,9 +1227,9 @@ INSERT INTO t_nonequality_saop SELECT g, k FROM generate_series(0, 1) g, generat
 (6 rows)
 
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k > ANY ('{NULL,5}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=4 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=4.00 loops=1)
    Index Cond: (g = 0)
    Storage Filter: (k > ANY ('{NULL,5}'::integer[]))
    Storage Table Read Requests: 1
@@ -1234,9 +1238,9 @@ INSERT INTO t_nonequality_saop SELECT g, k FROM generate_series(0, 1) g, generat
 (6 rows)
 
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k > ANY ('{}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=0 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=0.00 loops=1)
    Index Cond: (g = 0)
    Storage Filter: (k > ANY ('{}'::integer[]))
    Storage Table Read Requests: 1
@@ -1246,9 +1250,9 @@ INSERT INTO t_nonequality_saop SELECT g, k FROM generate_series(0, 1) g, generat
 
 -- Test Inequality + non-equality SAOP
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=7 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=7.00 loops=1)
    Index Cond: ((g = 0) AND (k >= 0))
    Storage Filter: (k > ANY ('{2,5}'::integer[]))
    Storage Table Read Requests: 1
@@ -1257,9 +1261,9 @@ INSERT INTO t_nonequality_saop SELECT g, k FROM generate_series(0, 1) g, generat
 (6 rows)
 
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=5 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=5.00 loops=1)
    Index Cond: ((g = 0) AND (k <= 9))
    Storage Filter: (k < ANY ('{2,5}'::integer[]))
    Storage Table Read Requests: 1
@@ -1268,10 +1272,10 @@ INSERT INTO t_nonequality_saop SELECT g, k FROM generate_series(0, 1) g, generat
 (6 rows)
 
 :explain_analyze SELECT count(*) FROM t_nonequality_saop WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-                                          QUERY PLAN                                          
-----------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=1 loops=1)
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=1.00 loops=1)
          Index Cond: ((g = 0) AND (k >= 0))
          Storage Filter: (k > ANY ('{2,5}'::integer[]))
          Storage Table Read Requests: 1
@@ -1282,13 +1286,13 @@ INSERT INTO t_nonequality_saop SELECT g, k FROM generate_series(0, 1) g, generat
 
 SET yb_enable_bitmapscan = true;
 :explain_analyze /*+ BitmapScan(t_nonequality_saop) */ SELECT * FROM t_nonequality_saop WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
- YB Bitmap Table Scan on t_nonequality_saop (actual rows=7 loops=1)
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ YB Bitmap Table Scan on t_nonequality_saop (actual rows=7.00 loops=1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 7
-   ->  Bitmap Index Scan on t_nonequality_saop_pkey (actual rows=7 loops=1)
+   ->  Bitmap Index Scan on t_nonequality_saop_pkey (actual rows=7.00 loops=1)
          Index Cond: ((g = 0) AND (k >= 0))
          Storage Index Filter: (k > ANY ('{2,5}'::integer[]))
          Storage Table Read Requests: 1
@@ -1299,9 +1303,9 @@ SET yb_enable_bitmapscan = true;
 RESET yb_enable_bitmapscan;
 -- Test Equality + non-equality SAOP
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k = 5 AND k > ANY ('{2,7}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=1 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=1.00 loops=1)
    Index Cond: ((g = 0) AND (k = 5))
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1310,9 +1314,9 @@ RESET yb_enable_bitmapscan;
 
 -- Test SAOP + non-equality SAOP
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k IN (1, 4, 8) AND k > ANY ('{2,5}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=2 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=2.00 loops=1)
    Index Cond: ((g = 0) AND (k = ANY ('{1,4,8}'::integer[])))
    Storage Filter: (k > ANY ('{2,5}'::integer[]))
    Storage Table Read Requests: 1
@@ -1324,10 +1328,10 @@ RESET yb_enable_bitmapscan;
 SET plan_cache_mode = force_generic_plan;
 PREPARE nonequality_saop_count(bigint[]) AS SELECT count(*) FROM t_nonequality_saop WHERE g = 0 AND k >= 0 AND k > ANY ($1);
 :explain_analyze EXECUTE nonequality_saop_count('{5,3000000000}');
-                                          QUERY PLAN                                          
-----------------------------------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=1 loops=1)
+                                           QUERY PLAN                                            
+-------------------------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=1.00 loops=1)
          Index Cond: ((g = 0) AND (k >= 0))
          Storage Filter: (k > ANY ($1))
          Storage Table Read Requests: 1
@@ -1346,9 +1350,9 @@ RESET plan_cache_mode;
 DEALLOCATE nonequality_saop_count;
 SET yb_enable_advanced_index_cond_fold = off;
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k >= 0 AND k > ANY ('{2,5}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=7 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=7.00 loops=1)
    Index Cond: ((g = 0) AND (k >= 0))
    Storage Filter: (k > ANY ('{2,5}'::integer[]))
    Storage Table Read Requests: 1
@@ -1357,9 +1361,9 @@ SET yb_enable_advanced_index_cond_fold = off;
 (6 rows)
 
 :explain_analyze SELECT * FROM t_nonequality_saop WHERE g = 0 AND k <= 9 AND k < ANY ('{2,5}');
-                                       QUERY PLAN                                       
-----------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=5 loops=1)
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_pkey on t_nonequality_saop (actual rows=5.00 loops=1)
    Index Cond: ((g = 0) AND (k <= 9))
    Storage Filter: (k < ANY ('{2,5}'::integer[]))
    Storage Table Read Requests: 1
@@ -1374,22 +1378,23 @@ CREATE TABLE t_nonequality_saop_hash_f4(h real, r int, PRIMARY KEY(h HASH, r ASC
 INSERT INTO t_nonequality_saop_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
 -- Test non-equality SAOP on a hash column
 :explain_analyze SELECT count(*) FROM t_nonequality_saop_hash WHERE h > ANY ('{8,9}');
-                            QUERY PLAN                             
--------------------------------------------------------------------
- Finalize Aggregate (actual rows=1 loops=1)
-   ->  Seq Scan on t_nonequality_saop_hash (actual rows=1 loops=1)
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Seq Scan on t_nonequality_saop_hash (actual rows=1.00 loops=1)
+         Disabled: true
          Storage Filter: (h > ANY ('{8,9}'::integer[]))
          Storage Table Read Requests: 1
          Storage Table Read Ops: 3
          Storage Table Rows Scanned: 100
          Partial Aggregate: true
-(7 rows)
+(8 rows)
 
 -- Test Equality + non-equality SAOP on a hash column
 :explain_analyze SELECT * FROM t_nonequality_saop_hash WHERE h = 6 AND h > ANY ('{5,2}');
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_hash_pkey on t_nonequality_saop_hash (actual rows=10 loops=1)
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_hash_pkey on t_nonequality_saop_hash (actual rows=10.00 loops=1)
    Index Cond: (h = 6)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1397,9 +1402,9 @@ INSERT INTO t_nonequality_saop_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
 (5 rows)
 
 :explain_analyze SELECT * FROM t_nonequality_saop_hash WHERE h = 6 AND h < ANY ('{7,9}');
-                                            QUERY PLAN                                             
----------------------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_hash_pkey on t_nonequality_saop_hash (actual rows=10 loops=1)
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_hash_pkey on t_nonequality_saop_hash (actual rows=10.00 loops=1)
    Index Cond: (h = 6)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
@@ -1408,9 +1413,9 @@ INSERT INTO t_nonequality_saop_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
 
 -- Test Equality + non-equality SAOP different types on a hash column (#37237)
 :explain_analyze SELECT * FROM t_nonequality_saop_hash_f4 WHERE h = 1.5::float8 AND h > ANY ('{1.0}'::real[]);
-                                               QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_hash_f4_pkey on t_nonequality_saop_hash_f4 (actual rows=1 loops=1)
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_hash_f4_pkey on t_nonequality_saop_hash_f4 (actual rows=1.00 loops=1)
    Index Cond: (h = '1.5'::double precision)
    Rows Removed by Index Recheck: 2
    Storage Table Read Requests: 1
@@ -1420,9 +1425,9 @@ INSERT INTO t_nonequality_saop_hash_f4 VALUES (0.5, 1), (1.5, 2), (2.5, 3);
 
 SET yb_enable_advanced_index_cond_fold = off;
 :explain_analyze SELECT * FROM t_nonequality_saop_hash_f4 WHERE h = 1.5::float8 AND h > ANY ('{1.0}'::real[]);
-                                               QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
- Index Scan using t_nonequality_saop_hash_f4_pkey on t_nonequality_saop_hash_f4 (actual rows=1 loops=1)
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
+ Index Scan using t_nonequality_saop_hash_f4_pkey on t_nonequality_saop_hash_f4 (actual rows=1.00 loops=1)
    Index Cond: (h = '1.5'::double precision)
    Rows Removed by Index Recheck: 2
    Storage Table Read Requests: 1

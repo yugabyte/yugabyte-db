@@ -1946,7 +1946,7 @@ TEST_P(PgYbReadTimeTest, PrecedesEnsureReadTime) {
   auto reader = ASSERT_RESULT(Connect());
   ASSERT_NO_FATALS(SetSessionIsolation(&reader));
   // Parallel queries use ENSURE_READ_TIME_IS_SET
-  ASSERT_OK(reader.Execute("SET force_parallel_mode = on"));
+  ASSERT_OK(reader.Execute("SET debug_parallel_query = on"));
   ASSERT_OK(reader.ExecuteFormat("SET yb_read_time TO $0", t1));
   ASSERT_EQ(ASSERT_RESULT(reader.FetchRow<PGUint64>("SELECT count(*) FROM t")), 6);
 }
@@ -2208,7 +2208,7 @@ TEST_P(PgCatalogReadTimeTest, PrecedesEnsureReadTime) {
   ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
   ASSERT_OK(conn.Execute("INSERT INTO t SELECT i, i FROM generate_series(1, 10) i"));
 
-  ASSERT_OK(conn.Execute("SET force_parallel_mode = on"));
+  ASSERT_OK(conn.Execute("SET debug_parallel_query = on"));
   ASSERT_OK(conn.Fetch("SELECT count(*) FROM pg_class"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 10);
 }
@@ -2328,7 +2328,7 @@ TEST_P(PgCrossTxnSnapshotTest, PrecedesEnsureReadTime) {
   ASSERT_OK(writer.Execute("INSERT INTO t SELECT i, i FROM generate_series(7, 10) i"));
 
   auto importer = ASSERT_RESULT(ConnectAtIsolation());
-  ASSERT_OK(importer.Execute("SET force_parallel_mode = on"));
+  ASSERT_OK(importer.Execute("SET debug_parallel_query = on"));
   ASSERT_OK(importer.Execute("BEGIN"));
   ASSERT_OK(ImportSnapshot(importer, snapshot_id));
 
@@ -2398,7 +2398,7 @@ TEST_P(PgFollowerReadTest, PrecedesEnsureReadTime) {
 
   ASSERT_OK(SwitchToFollowerReads(conn));
 
-  ASSERT_OK(conn.Execute("SET force_parallel_mode = on"));
+  ASSERT_OK(conn.Execute("SET debug_parallel_query = on"));
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 6);
 }
 
@@ -2444,7 +2444,7 @@ TEST_P(PgRestartReadTest, PrecedesEnsureReadTime) {
       "INSERT INTO t SELECT i, 0 FROM generate_series(1, $0) i", kSeedRows));
 
   auto reader = ASSERT_RESULT(Connect());
-  ASSERT_OK(reader.Execute("SET force_parallel_mode = on"));
+  ASSERT_OK(reader.Execute("SET debug_parallel_query = on"));
   ASSERT_OK(reader.Execute("SET yb_max_query_layer_retries = 60"));
 
   TestThreadHolder threads;
@@ -2481,7 +2481,7 @@ TEST_P(PgClampDeferReadTest, PrecedesEnsureReadTime) {
 
   for (const auto* mode : {"relaxed", "deferred"}) {
     ASSERT_OK(conn.ExecuteFormat("SET yb_read_after_commit_visibility = '$0'", mode));
-    ASSERT_OK(conn.Execute("SET force_parallel_mode = on"));
+    ASSERT_OK(conn.Execute("SET debug_parallel_query = on"));
     CheckReadTimeProvidedToDocdb([&conn] {
       ASSERT_OK(conn.Fetch("SELECT count(*) FROM t"));
     });

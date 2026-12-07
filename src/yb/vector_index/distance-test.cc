@@ -12,6 +12,8 @@
 //
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "yb/vector_index/distance.h"
@@ -55,6 +57,20 @@ TEST_F(DistanceTest, NormalizeZeroVector) {
   std::vector<float> vector(8);
   NormalizeVector(vector);
   ASSERT_EQ(vector, std::vector<float>(8));
+}
+
+// IsZeroVector must agree with SquaredLength(vector) == 0, which NormalizeVector uses to leave a
+// vector as is.
+TEST_F(DistanceTest, IsZeroVector) {
+  const auto kDenormMin = std::numeric_limits<float>::denorm_min();
+  for (const std::vector<float>& vector : std::vector<std::vector<float>>{
+           {0, 0}, {-0.0f, 0}, {0, 0, kDenormMin}, {0, -kDenormMin}, {0, 1}, {1, 0}}) {
+    ASSERT_EQ(IsZeroVector(vector), SquaredLength(vector) == 0) << AsString(vector);
+  }
+  ASSERT_TRUE(IsZeroVector(std::vector<float>{0, 0}));
+  ASSERT_FALSE(IsZeroVector(std::vector<float>{0, 0, kDenormMin}));
+  ASSERT_TRUE(IsZeroVector(std::vector<uint8_t>(4)));
+  ASSERT_FALSE(IsZeroVector(std::vector<uint8_t>{0, 0, 1}));
 }
 
 }  // namespace yb::vector_index
