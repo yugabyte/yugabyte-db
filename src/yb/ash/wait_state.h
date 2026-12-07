@@ -258,7 +258,6 @@ YB_DEFINE_TYPED_ENUM(FixedQueryId, uint8_t,
   ((kQueryIdForWalsender, 11))
   ((kQueryIdForXCluster, 12))
   ((kQueryIdForMinRunningHybridTime, 13))
-  ((kQueryIdForTransactionApply, 14))
 );
 
 YB_DEFINE_TYPED_ENUM(WaitStateType, uint8_t,
@@ -549,16 +548,6 @@ class WaitStateInfo {
 
   static const WaitStateInfoPtr& CurrentWaitState();
   static void SetCurrentWaitState(WaitStateInfoPtr);
-
-  /// Creates a wait state, if ASH is enabled, with a copy of source's metadata (if source is set).
-  /// For work that outlives source's owner and must not update source.
-  static WaitStateInfoPtr CreateWithMetadataOf(const WaitStateInfoPtr& source) {
-    auto result = CreateIfAshIsEnabled<WaitStateInfo>();
-    if (result && source) {
-      result->UpdateMetadata(source->metadata());
-    }
-    return result;
-  }
 
   void UpdateMetadata(const AshMetadata& meta) EXCLUDES(mutex_);
   void UpdateAuxInfo(const AshAuxInfo& aux) EXCLUDES(mutex_);
