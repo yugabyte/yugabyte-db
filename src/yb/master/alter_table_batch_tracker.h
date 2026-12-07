@@ -41,12 +41,19 @@ class AlterTableBatchTracker {
   // dispatcher will produce.
   AlterTableBatchTracker(
       int expected_count, UseAlterTableThrottler use_throttler,
-      std::unordered_set<TableId> tables_to_skip_cdc_state_update = {})
+      std::unordered_set<TableId> tables_to_skip_cdc_state_update = {},
+      UpdateExistingTabletRowOnly update_existing_tablet_row_only =
+          UpdateExistingTabletRowOnly::kFalse)
       : latch_(expected_count),
         use_throttler_(use_throttler),
-        tables_to_skip_cdc_state_update_(std::move(tables_to_skip_cdc_state_update)) {}
+        tables_to_skip_cdc_state_update_(std::move(tables_to_skip_cdc_state_update)),
+        update_existing_tablet_row_only_(update_existing_tablet_row_only) {}
 
   UseAlterTableThrottler use_throttler() const { return use_throttler_; }
+
+  UpdateExistingTabletRowOnly update_existing_tablet_row_only() const {
+    return update_existing_tablet_row_only_;
+  }
 
   // Whether the AlterTable reply for 'table_id' writes its tablets' cdc_state rows.
   bool UpdatesCdcState(const TableId& table_id) const {
@@ -125,6 +132,9 @@ class AlterTableBatchTracker {
   // Tables which do not indend to update their tablets' cdc_state entries during AlterTable reply
   // callback. Only the retention barriers are set for them.
   const std::unordered_set<TableId> tables_to_skip_cdc_state_update_;
+  // Whether the AlterTable reply only updates the tablet's existing cdc_state row. It doesn't
+  // write the row again if it was deleted, and it skips the per-table row of a colocated table.
+  const UpdateExistingTabletRowOnly update_existing_tablet_row_only_;
   std::atomic<bool> has_error_{false};
   mutable simple_spinlock error_lock_;
   Status first_error_ GUARDED_BY(error_lock_);

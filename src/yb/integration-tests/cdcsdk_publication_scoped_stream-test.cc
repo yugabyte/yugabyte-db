@@ -614,6 +614,57 @@ TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableTimedOut) {
       /* include_catalog_tables */ true);
 }
 
+// This tests the scenario where the AlterTable replies of an ALTER PUBLICATION ... ADD TABLE arrive
+// after PG gave up on the DDL and its rollback deleted the added table's cdc_state rows. The
+// replies must not write those rows again.
+TEST_F(CDCSDKYsqlTest, TestAlterPublicationAddTableLateAlterTableReply) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_rpc_timeout_sec) = 30 * kTimeMultiplier;
+  ASSERT_OK(SetUpWithParams(1 /* replication_factor */, 1 /* num_masters */, false));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+  const std::unordered_set<TabletId> slot_rows = {kCDCSDKSlotEntryTabletId};
+
+  // Hold test1's AlterTable replies until the rollback has deleted test1's cdc_state rows.
+  const auto test1_tablets = ListTabletIdsForTable(test_cluster(), table1.table_id());
+  std::atomic<bool> hold_replies{true};
+  SyncPoint::GetInstance()->SetCallBack("AsyncAlterTable::CDCSDKCreateStream", [&](void* arg) {
+    if (!test1_tablets.contains(*static_cast<TabletId*>(arg))) {
+      return;
+    }
+    while (hold_replies) {
+      SleepFor(MonoDelta::FromMilliseconds(100));
+    }
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto release_replies = ScopeExit([&]() {
+    hold_replies = false;
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_NOK(conn.Execute("ALTER PUBLICATION pub1 ADD TABLE test1"));
+  CheckTabletsInCDCStateTable(
+      slot_rows, test_client(), stream_id, {}, "The rollback did not delete test1's cdc_state rows",
+      /* include_catalog_tables */ true);
+
+  hold_replies = false;
+  auto table1_info =
+      test_cluster()->mini_master()->catalog_manager_impl().GetTableInfo(table1.table_id());
+  ASSERT_OK(WaitFor(
+      [&]() { return !table1_info->HasTasks(server::MonitoredTaskType::kAlterTable); },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "test1's AlterTable replies did not finish"));
+  CheckTabletsInCDCStateTable(
+      slot_rows, test_client(), stream_id, {},
+      "A late AlterTable reply wrote test1's cdc_state rows again",
+      /* include_catalog_tables */ true);
+}
+
 // With the tserver's commit report off, only the master's poll of the transaction can resolve the
 // DDL: it must find the commit, keep the added table and unlock the publication. A failing catalog
 // check must not end the poll: it is retried until it succeeds.

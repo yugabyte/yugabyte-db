@@ -1627,7 +1627,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const xrepl::StreamId& cdc_sdk_stream_id,
       const yb::OpIdPB& safe_opid,
       const yb::HybridTime& proposed_snapshot_time,
-      bool require_history_cutoff) override;
+      bool require_history_cutoff,
+      UpdateExistingTabletRowOnly update_existing_tablet_row_only) override;
 
   Status PopulateCDCStateTableOnNewTableCreation(
     const scoped_refptr<TableInfo>& table,
@@ -3420,7 +3421,9 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
       const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
       bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {});
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update = {},
+      UpdateExistingTabletRowOnly update_existing_tablet_row_only =
+          UpdateExistingTabletRowOnly::kFalse);
 
   // Sets up 'table_ids' for a publication bound stream: writes their placeholder cdc_state rows,
   // sets their retention barriers, checks that the barriers were applied, and adds the tables to
@@ -3543,7 +3546,8 @@ class CatalogManager : public CatalogManagerIf, public SnapshotCoordinatorContex
       const xrepl::StreamId& stream_id,
       bool has_consistent_snapshot_option, bool require_history_cutoff,
       CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update);
+      const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+      UpdateExistingTabletRowOnly update_existing_tablet_row_only);
 
   Status SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
       const TableInfoPtr& table, const xrepl::StreamId& stream_id);

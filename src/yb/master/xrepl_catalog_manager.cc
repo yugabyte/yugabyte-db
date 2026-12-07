@@ -125,13 +125,11 @@ DEFINE_test_flag(bool, cdcsdk_skip_updating_cdc_state_entries_on_table_removal, 
 
 DEFINE_test_flag(bool, cdcsdk_add_indexes_to_stream, false, "Allows addition of index to a stream");
 
-DEFINE_test_flag(
-    int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
+DEFINE_test_flag(int32, cdcsdk_publication_ddl_delay_before_awaiting_commit_ms, 0,
     "Delay a publication DDL's master RPC after it sets up the added tables, just before it "
     "answers OK.");
 
-DEFINE_RUNTIME_uint32(
-    cdcsdk_publication_dropped_tables_cleanup_interval_secs, 60,
+DEFINE_RUNTIME_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs, 60,
     "How often the master checks whether tables dropped from a publication can be cleaned up from "
     "the replication slots bound to it. A later cleanup only keeps the old changes of such tables "
     "a little longer.");
@@ -1927,7 +1925,8 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
     std::vector<scoped_refptr<TableInfo>>* current_batch, rpc::RpcContext* rpc,
     const LeaderEpoch& epoch, const xrepl::StreamId& stream_id, bool has_consistent_snapshot_option,
     bool require_history_cutoff, CoarseTimePoint deadline, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update) {
+    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+    UpdateExistingTabletRowOnly update_existing_tablet_row_only) {
   if (current_batch->empty()) {
     return Status::OK();
   }
@@ -1952,7 +1951,8 @@ Status CatalogManager::FlushCDCSDKRetentionBarrierBatch(
   }
 
   auto tracker = std::make_shared<AlterTableBatchTracker>(
-      total_tablets, use_throttler, tables_to_skip_cdc_state_update);
+      total_tablets, use_throttler, tables_to_skip_cdc_state_update,
+      update_existing_tablet_row_only);
 
   for (const auto& table : *current_batch) {
     AlterTableRequestPB alter_table_req;
@@ -1996,7 +1996,8 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     rpc::RpcContext* rpc, const LeaderEpoch& epoch, const std::vector<TableId>& table_ids,
     const xrepl::StreamId& stream_id, const bool has_consistent_snapshot_option,
     const bool require_history_cutoff, UseAlterTableThrottler use_throttler,
-    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update) {
+    const std::unordered_set<TableId>& tables_to_skip_cdc_state_update,
+    UpdateExistingTabletRowOnly update_existing_tablet_row_only) {
   VLOG_WITH_FUNC(4) << "Setting All retention barriers for stream: " << stream_id;
 
   // Dispatch the per-table AlterTable() calls in batches. After each batch we wait for all of
@@ -2031,7 +2032,8 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
     if (static_cast<int32_t>(current_batch.size()) >= batch_size) {
       RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
           &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option,
-          require_history_cutoff, deadline, use_throttler, tables_to_skip_cdc_state_update));
+          require_history_cutoff, deadline, use_throttler, tables_to_skip_cdc_state_update,
+          update_existing_tablet_row_only));
     }
   }
   RETURN_NOT_OK(TEST_CDCSDKFailCreateStreamRequestIfNeeded(
@@ -2039,7 +2041,7 @@ Status CatalogManager::SetAllCDCSDKRetentionBarriers(
   // Final partial batch (also handles the single_batch_mode case where nothing flushed yet).
   RETURN_NOT_OK(FlushCDCSDKRetentionBarrierBatch(
       &current_batch, rpc, epoch, stream_id, has_consistent_snapshot_option, require_history_cutoff,
-      deadline, use_throttler, tables_to_skip_cdc_state_update));
+      deadline, use_throttler, tables_to_skip_cdc_state_update, update_existing_tablet_row_only));
 
   return Status::OK();
 }
@@ -2106,7 +2108,7 @@ Status CatalogManager::SetAllInitialCDCSDKRetentionBarriersOnCatalogTable(
         PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
             table, sys_catalog_->tablet_id(), stream_id, safe_op_id,
             master_->clock()->Now() /* proposed_snapshot_time */,
-            true /* require_history_cutoff */),
+            true /* require_history_cutoff */, UpdateExistingTabletRowOnly::kFalse),
         "Failed to populate the CDC state table entry for the sys catalog tablet. Will fail stream "
         "creation for the stream: " + stream_id.ToString());
   });
@@ -2123,7 +2125,8 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
     const xrepl::StreamId& cdc_sdk_stream_id,
     const yb::OpIdPB& snapshot_safe_opid,
     const yb::HybridTime& proposed_snapshot_time,
-    bool require_history_cutoff) {
+    bool require_history_cutoff,
+    UpdateExistingTabletRowOnly update_existing_tablet_row_only) {
 
   TEST_SYNC_POINT("PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails::Start");
 
@@ -2133,7 +2136,8 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
                       << ", snapshot safe opid: " << snapshot_safe_opid.term()
                       << " and " << snapshot_safe_opid.index()
                       << ", proposed snapshot time: " << proposed_snapshot_time.ToUint64()
-                      << ", require history cutoff: " << require_history_cutoff;
+                      << ", require history cutoff: " << require_history_cutoff
+                      << ", update existing tablet row only: " << update_existing_tablet_row_only;
 
   std::vector<cdc::CDCStateTableEntry> entries;
 
@@ -2147,8 +2151,9 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
   entry.last_replication_time = proposed_snapshot_time.GetPhysicalValueMicros();
   entries.push_back(std::move(entry));
 
-  // add the colocated table snapshot row if it is a colocated table
-  if (table->colocated()) {
+  // add the colocated table snapshot row if it is a colocated table. Tables added by ALTER
+  // PUBLICATION ... ADD TABLE take no snapshot, so they don't need it.
+  if (table->colocated() && !update_existing_tablet_row_only) {
     cdc::CDCStateTableEntry col_entry(tablet_id, cdc_sdk_stream_id, table->id());
     col_entry.checkpoint = OpId::FromPB(snapshot_safe_opid);
     col_entry.cdc_sdk_safe_time = proposed_snapshot_time.ToUint64();
@@ -2163,6 +2168,12 @@ Status CatalogManager::PopulateCDCStateTableWithCDCSDKSnapshotSafeOpIdDetails(
   RETURN_NOT_OK(TEST_CDCSDKFailCreateStreamRequestIfNeeded(
       "CreateCDCSDKStream::kWhileStoringConsistentSnapshotDetails"));
 
+  // A failed ALTER PUBLICATION ... ADD TABLE can be rolled back before this reply arrives, for
+  // example when its RPC stopped waiting at the deadline. The rollback deleted the row. Writing it
+  // again would leave a row for a table the stream doesn't have.
+  if (update_existing_tablet_row_only) {
+    return cdc_state_table_->UpdateEntries(entries);
+  }
   return cdc_state_table_->UpsertEntries(entries);
 }
 
@@ -2480,7 +2491,8 @@ Status CatalogManager::SetupTablesAdditionInPublication(
       barrier_table_ids.end(), tables_skipping_cdc_state.begin(), tables_skipping_cdc_state.end());
   RETURN_NOT_OK(SetAllCDCSDKRetentionBarriers(
       rpc, epoch, barrier_table_ids, stream_id, /*has_consistent_snapshot_option=*/true,
-      require_history_cutoff, use_throttler, tables_skipping_cdc_state));
+      require_history_cutoff, use_throttler, tables_skipping_cdc_state,
+      UpdateExistingTabletRowOnly::kTrue));
 
   // Every tablet must now have a cdc_state row with a valid checkpoint: the AlterTable callback
   // wrote it, or the stream already had it. Fetch only those rows rather than scanning cdc_state.
