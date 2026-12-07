@@ -18,6 +18,7 @@ import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeUniverseContext;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.forms.CertsRotateParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -28,6 +29,7 @@ import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.TaskInfo.State;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +39,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -44,11 +47,14 @@ import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import play.libs.Json;
 
 public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
 
   private static final String OLD_CA = "old root CA\n";
   private static final String NEW_CA = "new root CA\n";
+  // Where YBA puts certs_for_cdc_dir on the peer's VM provider.
+  private static final String PEER_CERTS_DIR = "/home/yugabyte/yugabyte-tls-producer";
 
   private UUID oldRootCA;
   private UUID newRootCA;
@@ -127,8 +133,7 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
               details.updateInProgress = false;
               details.getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = true;
               details.rootCA = peerRootCA;
-              details.xClusterInfo.sourceRootCertDirPath =
-                  hasCertsDir ? "/home/yugabyte/yugabyte-tls-producer" : null;
+              details.xClusterInfo.sourceRootCertDirPath = hasCertsDir ? PEER_CERTS_DIR : null;
               u.setUniverseDetails(details);
             });
     peer.updateConfig(
@@ -252,6 +257,29 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
     TaskInfo taskInfo = waitForTask(retry.getTaskUUID());
     assertEquals(taskInfo.getErrorMessage(), State.Success, taskInfo.getTaskState());
     return taskInfo;
+  }
+
+  private void updatePeer(Consumer<UniverseDefinitionTaskParams> update) {
+    Universe.saveDetails(
+        peer.getUniverseUUID(),
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          update.accept(details);
+          u.setUniverseDetails(details);
+        });
+  }
+
+  private void assertRotationFailsBeforeAnyChange(String expectedError) {
+    TaskInfo taskInfo = rotateRootCA();
+
+    assertEquals(State.Failure, taskInfo.getTaskState());
+    assertTrue(taskInfo.getErrorMessage(), taskInfo.getErrorMessage().contains(expectedError));
+    assertTrue(positionsOf(taskInfo.getUuid(), TaskType.FreezeUniverse).isEmpty());
+    UniverseDefinitionTaskParams details = universe().getUniverseDetails();
+    assertEquals(oldRootCA, details.rootCA);
+    assertFalse(details.updateInProgress);
+    assertEquals(null, details.placementModificationTaskUuid);
+    assertTrue(uploadedToPeer.isEmpty());
   }
 
   private Universe universe() {
@@ -469,11 +497,58 @@ public class CertsRotateKubernetesUpgradeTest extends KubernetesUpgradeTaskTest 
     createPeer(false /* hasCertsDir */, true /* hotReloadable */);
     XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), peer.getUniverseUUID());
 
-    TaskInfo taskInfo = rotateRootCA();
+    assertRotationFailsBeforeAnyChange("Set certs_for_cdc_dir to " + PEER_CERTS_DIR);
+  }
 
-    assertEquals(State.Failure, taskInfo.getTaskState());
-    assertTrue(positionsOf(taskInfo.getUuid(), TaskType.UniverseUpdateRootCert).isEmpty());
-    assertEquals(oldRootCA, universe().getUniverseDetails().rootCA);
+  // Locking the peer would fail only after this universe is frozen.
+  @Test
+  public void testRootCARotationFailsBeforeAnyChangeWhenXClusterPeerIsLocked() {
+    enableTls(true /* clientToNode */);
+    createPeer(true /* hasCertsDir */, true /* hotReloadable */);
+    XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), peer.getUniverseUUID());
+    updatePeer(details -> details.updateInProgress = true);
+
+    assertRotationFailsBeforeAnyChange("is being updated by another task");
+  }
+
+  @Test
+  public void testRootCARotationFailsBeforeAnyChangeWhenXClusterPeerAwaitsRetry() {
+    enableTls(true /* clientToNode */);
+    createPeer(true /* hasCertsDir */, true /* hotReloadable */);
+    XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), peer.getUniverseUUID());
+    // The peer's own root CA rotation failed.
+    TaskInfo failedTask = new TaskInfo(TaskType.CertsRotateKubernetesUpgrade, null);
+    failedTask.setTaskParams(
+        Json.newObject().put("universeUUID", peer.getUniverseUUID().toString()));
+    failedTask.setOwner("");
+    failedTask.setYbaVersion(Util.getYbaVersion());
+    failedTask.setTaskState(State.Failure);
+    failedTask.save();
+    updatePeer(details -> details.placementModificationTaskUuid = failedTask.getUuid());
+
+    assertRotationFailsBeforeAnyChange("a previous task CertsRotateKubernetesUpgrade failed");
+  }
+
+  @Test
+  public void testRootCARotationFailsBeforeAnyChangeWhenXClusterPeerIsPaused() {
+    enableTls(true /* clientToNode */);
+    createPeer(true /* hasCertsDir */, true /* hotReloadable */);
+    XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), peer.getUniverseUUID());
+    updatePeer(details -> details.universePaused = true);
+
+    assertRotationFailsBeforeAnyChange("is paused");
+  }
+
+  @Test
+  public void testRootCARotationFailsBeforeAnyChangeWhenXClusterPeerHasNodeDown() {
+    enableTls(true /* clientToNode */);
+    createPeer(true /* hasCertsDir */, true /* hotReloadable */);
+    XClusterConfig.create("repl", defaultUniverse.getUniverseUUID(), peer.getUniverseUUID());
+    String stoppedNode = peer.getNodes().iterator().next().nodeName;
+    Universe.saveDetails(
+        peer.getUniverseUUID(), u -> u.getNode(stoppedNode).state = NodeDetails.NodeState.Stopped);
+
+    assertRotationFailsBeforeAnyChange(stoppedNode + " (Stopped)");
   }
 
   @Test

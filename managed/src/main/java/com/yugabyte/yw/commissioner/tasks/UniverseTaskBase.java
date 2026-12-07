@@ -7750,21 +7750,77 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
   }
 
   /**
-   * Fails if a universe from {@link #getXClusterPeersHoldingRootCert} has no certs_for_cdc_dir to
-   * take this universe's new root CA, as the rotation would then stop their replication.
+   * Fails if a universe from {@link #getXClusterPeersHoldingRootCert} cannot take this universe's
+   * new root CA: the rotation locks it and copies the CA to all its nodes. Call it before this
+   * universe is frozen, so that a peer that is busy or down fails the rotation before any change,
+   * not midway, where this universe then accepts only a retry.
    */
-  protected static void checkXClusterPeersCanTakeRootCert(Universe universe) {
+  protected void checkXClusterPeersCanTakeRootCert(Universe universe) {
+    TaskType taskType = getTaskExecutor().getTaskType(getClass());
     for (UUID peerUuid : getXClusterPeersHoldingRootCert(universe).keySet()) {
-      Optional<Universe> peer = Universe.maybeGet(peerUuid);
-      if (peer.isPresent() && peer.get().getUniverseDetails().getSourceRootCertDirPath() == null) {
-        throw new PlatformServiceException(
-            BAD_REQUEST,
+      Optional<Universe> maybePeer = Universe.maybeGet(peerUuid);
+      if (!maybePeer.isPresent()) {
+        continue;
+      }
+      Universe peer = maybePeer.get();
+      UniverseDefinitionTaskParams peerDetails = peer.getUniverseDetails();
+      String gflag = XClusterConfigTaskBase.XCLUSTER_ROOT_CERTS_DIR_GFLAG;
+      if (peerDetails.getSourceRootCertDirPath() == null) {
+        UserIntent peerIntent = peerDetails.getPrimaryCluster().userIntent;
+        String certsDir;
+        try {
+          certsDir = XClusterConfigTaskBase.getProducerCertsDir(peerIntent);
+        } catch (IllegalArgumentException e) {
+          // Its providers have different home directories.
+          certsDir = "a directory that exists on all its nodes";
+        }
+        throw xClusterPeerCannotTakeRootCert(
+            peer,
             String.format(
-                "Universe %s replicates with this universe over xCluster but has no %s to take"
-                    + " the new root CA, so rotating it would stop that replication.",
-                peer.get().getName(), XClusterConfigTaskBase.XCLUSTER_ROOT_CERTS_DIR_GFLAG));
+                "has no %s gflag to take the new root CA, so rotating it would stop that"
+                    + " replication. Set %s to %s on universe %s first.",
+                gflag, gflag, certsDir, peer.getName()));
+      }
+      if (peerDetails.universePaused) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer, "is paused. The rotation copies the new root CA to it, so resume it first.");
+      }
+      if (peerDetails.updateInProgress) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer,
+            "is being updated by another task. The rotation copies the new root CA to it, so wait"
+                + " for that task to finish first.");
+      }
+      // The same check as locking the peer, which this task does without freezing it.
+      try {
+        validateAllowedTasksOnFailure(peer, taskType);
+      } catch (RuntimeException e) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer, "cannot be locked to take the new root CA. " + e.getMessage());
+      }
+      List<String> nonLiveNodes =
+          peer.getNodes().stream()
+              .filter(node -> node.state != NodeState.Live)
+              .map(node -> node.nodeName + " (" + node.state + ")")
+              .collect(Collectors.toList());
+      if (!nonLiveNodes.isEmpty()) {
+        throw xClusterPeerCannotTakeRootCert(
+            peer,
+            String.format(
+                "has nodes that are not Live: %s. The rotation copies the new root CA to all its"
+                    + " nodes, so bring them back first.",
+                String.join(", ", nonLiveNodes)));
       }
     }
+  }
+
+  private static PlatformServiceException xClusterPeerCannotTakeRootCert(
+      Universe peer, String reason) {
+    return new PlatformServiceException(
+        BAD_REQUEST,
+        String.format(
+            "Universe %s replicates with this universe over xCluster and %s",
+            peer.getName(), reason));
   }
 
   /**
