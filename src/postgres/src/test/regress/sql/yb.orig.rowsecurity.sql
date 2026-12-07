@@ -169,6 +169,37 @@ EXPLAIN (COSTS OFF) SELECT * FROM rls_pushdown_lvl WHERE w = 1 AND 10 / v > 0;
 SELECT * FROM rls_pushdown_lvl WHERE w = 1 AND 10 / v > 0;
 RESET ROLE;
 DROP TABLE rls_pushdown_lvl;
+-- With the cost model on, the seq scan cost follows the same split: the user
+-- clause stays behind the policy, so every row is fetched
+CREATE FUNCTION rls_pushdown_est(q text) RETURNS float8
+    LANGUAGE plpgsql AS $$
+DECLARE
+    j json;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, DIST, DEBUG, FORMAT JSON) ' || q INTO j;
+    RETURN (j->0->'Plan'->>'Estimated Table Roundtrips')::float8;
+END $$;
+CREATE TABLE rls_pushdown_cost (k int PRIMARY KEY, owner text, v int);
+INSERT INTO rls_pushdown_cost
+    SELECT i, 'rls_pushdown_user', i FROM generate_series(1, 5000) i;
+ANALYZE rls_pushdown_cost;
+ALTER TABLE rls_pushdown_cost ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON rls_pushdown_cost TO rls_pushdown_user;
+CREATE POLICY p ON rls_pushdown_cost FOR SELECT
+    USING (rls_pushdown_is_owner(owner));
+SET yb_enable_cbo = on;
+SET yb_explain_hide_non_deterministic_fields = off;
+SET ROLE rls_pushdown_user;
+SELECT rls_pushdown_est('SELECT * FROM rls_pushdown_cost WHERE 10 / v > 0') =
+    rls_pushdown_est('SELECT * FROM rls_pushdown_cost') AS full_scan_cost;
+RESET ROLE;
+-- The superuser bypasses the policy, so the clause is pushed and filters rows
+SELECT rls_pushdown_est('SELECT * FROM rls_pushdown_cost WHERE 10 / v > 0') <
+    rls_pushdown_est('SELECT * FROM rls_pushdown_cost') AS pushed_cost;
+RESET yb_explain_hide_non_deterministic_fields;
+RESET yb_enable_cbo;
+DROP TABLE rls_pushdown_cost;
+DROP FUNCTION rls_pushdown_est(text);
 DROP FUNCTION rls_pushdown_is_pos(int);
 DROP FUNCTION rls_pushdown_is_owner(text);
 DROP ROLE rls_pushdown_user;

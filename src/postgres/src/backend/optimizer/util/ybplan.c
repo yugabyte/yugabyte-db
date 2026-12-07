@@ -377,8 +377,9 @@ typedef enum YbPushdownGroup
  *	  Distribute the clauses of a RestrictInfo list, as the actual clauses or
  *	  as the RestrictInfos ('actual_clauses'),
  * 	  between three groups:
- *	  - local_quals - conditions not eligible for pushdown. They are evaluated
- *	  on the Postgres side on the rows fetched from DocDB;
+ *	  - local_quals - conditions not eligible for pushdown, and pushable
+ *	  conditions held back by the security_level rule below. They are
+ *	  evaluated on the Postgres side on the rows fetched from DocDB;
  *	  - rel_remote_quals - conditions to pushdown with the request to the main
  *	  scanned relation. In the case of sequential scan or index only scan
  *	  the DocDB table or DocDB index respectively is the main (and only)
@@ -392,6 +393,12 @@ typedef enum YbPushdownGroup
  *	  point to valid lists. The output parameters idx_remote_quals and
  *	  idx_colrefs may be NULL if the indexinfo is NULL.
  *    - relid is the OID of the relation being scanned.
+ *
+ * A clause goes to the earliest group that can evaluate it, except that a
+ * non-leakproof clause moves to the last later group holding a clause of lower
+ * security_level, such as a row-level security policy qual that cannot be
+ * pushed down. So a pushable clause can land in local_quals, and a clause the
+ * index covers can land in rel_remote_quals.
  *
  * Note - If you are modifying this function, consider changing
  * function yb_extract_pushdown_clauses_from_index_predicate as well.
