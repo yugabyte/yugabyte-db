@@ -17,11 +17,15 @@ import static org.yb.AssertionWrappers.*;
 
 import com.google.gson.JsonObject;
 import com.yugabyte.PGConnection;
+import com.yugabyte.PGProperty;
 import com.yugabyte.replication.PGReplicationConnection;
 import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.yb.YBTestRunner;
@@ -35,6 +39,8 @@ public class TestReplicationConn extends BaseYsqlConnMgr {
   private static final int YSQ_MAX_CONNECTIONS = 14;
   private static final int MAX_REPLICATION_SLOTS = 50;
   private static final int MAX_WAL_SENDERS = 50;
+  private static final String PHYSICAL_REP_ROLE = "physical_rep_role";
+  private static final String PHYSICAL_REP_PASSWORD = "physical_rep_password";
 
   private static Map<String, String> createTserverFlags(
       boolean isInit, boolean enable_auth_backend) {
@@ -96,6 +102,65 @@ public class TestReplicationConn extends BaseYsqlConnMgr {
     restartClusterWithFlags(createMasterFlags(), tserverFlags);
     runReplicationConnTest(false);
   };
+
+  /*
+   * YugabyteDB does not support physical replication, so the connection manager rejects a
+   * replication=true client before authentication, whether or not the pool of its user and
+   * database exists. The regular clients of that pool keep working.
+   */
+  @Test
+  public void testPhysicalReplicationConnRejected() throws Exception {
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .withUser("yugabyte")
+             .withPassword("yugabyte")
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE ROLE " + PHYSICAL_REP_ROLE + " WITH LOGIN REPLICATION PASSWORD '"
+          + PHYSICAL_REP_PASSWORD + "'");
+    }
+
+    // The role has no pool yet, so the replication client would be the first client of it.
+    assertPhysicalReplicationConnRejected();
+
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .withUser(PHYSICAL_REP_ROLE)
+             .withPassword(PHYSICAL_REP_PASSWORD)
+             .connect();
+         Statement stmt = conn.createStatement()) {
+      assertOneRow(stmt);
+
+      // The pool of the role exists now.
+      assertPhysicalReplicationConnRejected();
+      assertOneRow(stmt);
+    }
+  }
+
+  private void assertPhysicalReplicationConnRejected() throws Exception {
+    Properties props = new Properties();
+    PGProperty.ASSUME_MIN_SERVER_VERSION.set(props, "110200");
+    PGProperty.REPLICATION.set(props, "true");
+    PGProperty.PREFER_QUERY_MODE.set(props, "simple");
+    try (Connection conn = getConnectionBuilder()
+             .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+             .withUser(PHYSICAL_REP_ROLE)
+             .withPassword(PHYSICAL_REP_PASSWORD)
+             .connect(props)) {
+      fail("Physical replication connection should have been rejected");
+    } catch (SQLException e) {
+      assertEquals("Unexpected error: " + e.getMessage(), "0A000", e.getSQLState());
+      assertTrue("Unexpected error: " + e.getMessage(),
+          e.getMessage().contains("physical replication is not supported"));
+    }
+  }
+
+  private static void assertOneRow(Statement stmt) throws Exception {
+    try (ResultSet rs = stmt.executeQuery("SELECT 1")) {
+      assertTrue(rs.next());
+      assertEquals(1, rs.getInt(1));
+    }
+  }
 
   private void runReplicationConnTest(boolean isAuthBackend) throws Exception {
     createRole();
