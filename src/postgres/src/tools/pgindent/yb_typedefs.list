@@ -213,6 +213,7 @@ YbRelationAttrsProcessingState
 YbRemovedAclKind
 YbResetBatchFn_t
 YbRowBounds
+YbRteSortKey
 YbRunWithPrefetcherContext
 YbSample
 YbSampleData

@@ -339,3 +339,29 @@ DROP FUNCTION qpm_sql_function_bytes(TEXT);
 DROP FUNCTION qpm_hintable_fn(INT);
 DROP FUNCTION qpm_unhintable_fn(INT);
 DROP TABLE qpm_fn_t;
+
+--
+-- A cached plan keeps one plan id across executions.  Same-named tables in
+-- two schemas make the plan id compare schema names.
+--
+CREATE SCHEMA qpm_s1;
+CREATE SCHEMA qpm_s2;
+CREATE TABLE qpm_s1.t (k INT PRIMARY KEY, v INT);
+CREATE TABLE qpm_s2.t (k INT PRIMARY KEY, v INT);
+SET plan_cache_mode = force_generic_plan;
+PREPARE qpm_s(INT) AS
+    SELECT count(*) FROM qpm_s1.t a JOIN qpm_s2.t b USING (k) WHERE a.v = $1;
+EXECUTE qpm_s(1);
+EXECUTE qpm_s(2);
+EXECUTE qpm_s(3);
+
+SELECT pgss.calls AS pgss_calls, qpm.calls AS qpm_calls
+FROM pg_stat_statements pgss
+JOIN yb_pg_stat_plans qpm USING (queryid)
+WHERE pgss.query LIKE '%qpm_s1.t a JOIN qpm_s2.t b%'
+/* __YB_STAT_PLANS_SKIP */;
+
+DEALLOCATE qpm_s;
+RESET plan_cache_mode;
+DROP SCHEMA qpm_s1 CASCADE;
+DROP SCHEMA qpm_s2 CASCADE;

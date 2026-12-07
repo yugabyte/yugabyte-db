@@ -266,6 +266,14 @@ static bool group_by_has_partkey(RelOptInfo *input_rel,
 static int	common_prefix_cmp(const void *a, const void *b);
 
 /* YB declarations */
+typedef struct YbRteSortKey
+{
+	RangeTblEntry *rte;
+	char	   *relName;
+	char	   *schemaName;
+	char	   *aliasName;
+} YbRteSortKey;
+
 static void ybAppendHintNameDisplayText(char *name, StringInfoData *buf);
 static char *ybGenerateHintStringBlock(PlannedStmt *plannedStmt, Plan *plan,
 									   int *maxBlockScanCnt);
@@ -9504,13 +9512,16 @@ ybPlanIdWalker(YbJumbleState *jstate, Plan *plan, bool isRoot)
 }
 
 /*
- * Compare range table entries for sorting.
+ * Compare range table entries for sorting. The list elements are
+ * YbRteSortKey.
  */
 static int
 ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 {
-	RangeTblEntry *rte1 = (RangeTblEntry *) lfirst(lc1);
-	RangeTblEntry *rte2 = (RangeTblEntry *) lfirst(lc2);
+	YbRteSortKey *key1 = (YbRteSortKey *) lfirst(lc1);
+	YbRteSortKey *key2 = (YbRteSortKey *) lfirst(lc2);
+	RangeTblEntry *rte1 = key1->rte;
+	RangeTblEntry *rte2 = key2->rte;
 
 	int cmp = 0;
 
@@ -9525,34 +9536,21 @@ ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 				 */
 				if (rte1->relkind == RELKIND_RELATION && rte2->relkind == RELKIND_RELATION)
 				{
-					/*
-					 * We expect the ybScannedObjectName fields to be non-NULL in most
-					 * cases. However, makeNode(RangeTblEntry) is called is many
-					 * places and there are no guarantees the field is set by all the
-					 * callers.
-					 */
-					char *relName1 = ybGetRteRelName(rte1);
-					char *relName2 = ybGetRteRelName(rte2);
-
-					if (relName1 != NULL && relName2 != NULL)
-						cmp = strcmp(relName1, relName2);
+					if (key1->relName != NULL && key2->relName != NULL)
+						cmp = strcmp(key1->relName, key2->relName);
 
 					if (cmp == 0)
 					{
-						char *schemaName1 = ybGetRteSchemaName(rte1);
-						char *schemaName2 = ybGetRteSchemaName(rte2);
-
-						if (schemaName1 != NULL && schemaName2 != NULL)
-							cmp = strcmp(schemaName1, schemaName2);
+						if (key1->schemaName != NULL && key2->schemaName != NULL)
+							cmp = strcmp(key1->schemaName, key2->schemaName);
 
 						if (cmp == 0)
 						{
-							if (rte1->eref != NULL && rte1->eref->aliasname != NULL &&
-								rte2->eref != NULL && rte2->eref->aliasname != NULL)
+							if (key1->aliasName != NULL && key2->aliasName != NULL)
 								/*
 								 * Compare the expanded reference names.
 								 */
-								cmp = strcmp(rte1->eref->aliasname, rte2->eref->aliasname);
+								cmp = strcmp(key1->aliasName, key2->aliasName);
 							else if (rte1->alias != NULL &&
 									rte1->alias->aliasname != NULL &&
 									rte2->alias != NULL &&
@@ -9578,12 +9576,11 @@ ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 					cmp = 1;
 				else if (rte1->relkind != rte2->relkind)
 					cmp = (rte1->relkind < rte2->relkind);
-				else if (rte1->eref != NULL && rte1->eref->aliasname != NULL &&
-						rte2->eref != NULL && rte2->eref->aliasname != NULL)
+				else if (key1->aliasName != NULL && key2->aliasName != NULL)
 					/*
 					 * Compare the expanded reference names.
 					 */
-					cmp = strcmp(rte1->eref->aliasname, rte2->eref->aliasname);
+					cmp = strcmp(key1->aliasName, key2->aliasName);
 				else if (rte1->alias != NULL && rte1->alias->aliasname != NULL &&
 						rte2->alias != NULL && rte2->alias->aliasname != NULL)
 					/*
@@ -9618,12 +9615,11 @@ ybCmpRangeTblEntry(const ListCell *lc1, const ListCell *lc2)
 		else if (rte1->rtekind != rte2->rtekind)
 			/* Different RTE types so pick one. */
 			cmp = rte1->rtekind - rte2->rtekind;
-		else if (rte1->eref != NULL && rte1->eref->aliasname != NULL &&
-				rte2->eref != NULL && rte2->eref->aliasname != NULL)
+		else if (key1->aliasName != NULL && key2->aliasName != NULL)
 			/*
 			 * Compare the expanded reference names.
 			 */
-			cmp = strcmp(rte1->eref->aliasname, rte2->eref->aliasname);
+			cmp = strcmp(key1->aliasName, key2->aliasName);
 		else if (rte1->alias != NULL && rte1->alias->aliasname != NULL &&
 				rte2->alias != NULL && rte2->alias->aliasname != NULL)
 			/*
@@ -9701,14 +9697,11 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 
 	jstate->ybUseNames = true;
 
-	/*
-	 * Sort the range table list.
-	 */
-	List *sortedRtable = list_copy(plannedStmt->rtable);
+	List *sortKeys = NIL;
+	List *sortedRtable = NIL;
 	bool duplPresent = false;
 
 	/* See if the list contains duplicate relations. */
-	List *saveAliasList = NIL;
 	foreach(lc, plannedStmt->rtable)
 	{
 		RangeTblEntry *rte1 = (RangeTblEntry *) lfirst(lc);
@@ -9733,38 +9726,42 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
 
 		if (duplPresent)
 			break;
-
-		/* Save the alias. */
-		saveAliasList = lappend(saveAliasList, rte1->eref->aliasname);
 	}
 
-	if (!duplPresent)
+	/*
+	 * Sort the range table list. The names are looked up once here rather
+	 * than cached on the entries, since the executor must not modify the plan.
+	 */
+	foreach(lc, plannedStmt->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+		YbRteSortKey *key = (YbRteSortKey *) palloc(sizeof(YbRteSortKey));
+
+		key->rte = rte;
+		key->relName = ybGetRteRelName(rte);
+		key->schemaName = ybGetRteSchemaName(rte);
+
 		/*
-		 * Put the actual relation name on the range table entry.
+		 * Sort by the actual relation name if there are no duplicates.
 		 * We do this so if a query is aliased differently and
 		 * there are no duplicates, but gets the same plan,
 		 * then we get the same plan id. This is because the FROM lists
 		 * will sort the same using actual names.
 		 */
-		foreach(lc, plannedStmt->rtable)
-		{
-			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+		if (!duplPresent)
+			key->aliasName = key->relName;
+		else
+			key->aliasName = rte->eref != NULL ? rte->eref->aliasname : NULL;
 
-			rte->eref->aliasname = ybGetRteRelName(rte);
-		}
+		sortKeys = lappend(sortKeys, key);
+	}
 
-	list_sort(sortedRtable, ybCmpRangeTblEntry);
+	list_sort(sortKeys, ybCmpRangeTblEntry);
 
-	if (!duplPresent)
-		forboth(lc, plannedStmt->rtable, lc2, saveAliasList)
-		{
-			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
-			char *alias = (char *) lfirst(lc2);
+	foreach(lc, sortKeys)
+		sortedRtable = lappend(sortedRtable, ((YbRteSortKey *) lfirst(lc))->rte);
 
-			rte->eref->aliasname = alias;
-		}
-
-	list_free(saveAliasList);
+	list_free_deep(sortKeys);
 
 	/*
 	 * Build the map from RT indexes to sorted RT indexes and store
@@ -9817,42 +9814,29 @@ ybCalculatePlanId(PlannedStmt *plannedStmt)
  }
 
 /*
- * Get the relation name of a range table entry, caching it on the entry.
- *
- * The cached copy is allocated in the entry's own memory context: callers can
- * run in a shorter-lived context than the entry, e.g. a portal executing a
- * cached plan.
+ * Get the relation name of a range table entry: rte->ybScannedObjectName if
+ * set, else a fresh lookup in CurrentMemoryContext. Never writes to rte, so
+ * it is safe to call on a plan in the executor.
  */
 char *
 ybGetRteRelName(RangeTblEntry *rte)
 {
-	if (rte->ybScannedObjectName == NULL && OidIsValid(rte->relid))
-	{
-		MemoryContext oldContext;
+	if (rte->ybScannedObjectName != NULL)
+		return rte->ybScannedObjectName;
 
-		oldContext = MemoryContextSwitchTo(GetMemoryChunkContext(rte));
-		rte->ybScannedObjectName = get_rel_name(rte->relid);
-		MemoryContextSwitchTo(oldContext);
-	}
-
-	return rte->ybScannedObjectName;
+	return OidIsValid(rte->relid) ? get_rel_name(rte->relid) : NULL;
 }
 
 /*
- * Get the schema name of a range table entry's relation, caching it on the
- * entry the same way as ybGetRteRelName.
+ * Get the schema name of a range table entry's relation, the same way as
+ * ybGetRteRelName.
  */
 char *
 ybGetRteSchemaName(RangeTblEntry *rte)
 {
-	if (rte->ybSchemaName == NULL && OidIsValid(rte->relid))
-	{
-		MemoryContext oldContext;
+	if (rte->ybSchemaName != NULL)
+		return rte->ybSchemaName;
 
-		oldContext = MemoryContextSwitchTo(GetMemoryChunkContext(rte));
-		rte->ybSchemaName = get_namespace_name(get_rel_namespace(rte->relid));
-		MemoryContextSwitchTo(oldContext);
-	}
-
-	return rte->ybSchemaName;
+	return OidIsValid(rte->relid) ?
+		get_namespace_name(get_rel_namespace(rte->relid)) : NULL;
 }
