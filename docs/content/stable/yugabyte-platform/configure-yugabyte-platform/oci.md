@@ -158,7 +158,7 @@ The image also decides how a later [Linux upgrade](../../manage-deployments/upgr
 - An Oracle platform image, such as Oracle Linux, or a custom image built from one, is upgraded in place. The instance, private IP address, and node name stay the same.
 - An OCI Marketplace image, or a custom image built from one, is upgraded by replacing the nodes. The new nodes have new private IP addresses and names.
 
-<!-- QUESTION: YBA-managed images are AlmaLinux OS 9 from the Partner Image Catalog. Are those Marketplace images (node replacement) or platform images (in-place)? That is the path a default OCI universe takes. -->
+<!-- QUESTION: Are YBA-managed AlmaLinux OS 9 Partner Image Catalog images Marketplace images (node replacement) or platform images (in-place)? That choice is the path a default OCI universe takes. -->
 
 To edit custom Linux versions, remove Linux versions, and set a version as the default to use when creating universes, click **...** for the version you want to modify. Add a new Linux version when the image changes. Don't edit a Linux version that a universe is already using.
 

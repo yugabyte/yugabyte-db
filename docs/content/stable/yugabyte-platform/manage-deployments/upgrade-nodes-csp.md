@@ -43,7 +43,7 @@ Upgrades are performed via a rolling update, where one node in the universe is t
 - Perform upgrades during low traffic periods to reduce the impact of rolling updates.
 - Avoid performing upgrades during scheduled backups.
 
-On OCI, YugabyteDB Anywhere either replaces the boot volume on each existing node or replaces the nodes. See [Upgrade an OCI universe](#upgrade-an-oci-universe).
+The following applies starting in v2026.2.0.0. On OCI, YugabyteDB Anywhere either replaces the boot volume on each existing node or replaces the nodes. See [Upgrade an OCI universe](#upgrade-an-oci-universe).
 
 ## Prerequisites
 
@@ -53,7 +53,7 @@ If your universe uses a custom Linux version and you want to upgrade to a new cu
 
 Before patching or upgrading the operating system, verify that the Linux version image that you intend to use can successfully run on a standalone virtual machine (VM) with the same instance type as the nodes you are patching. You can do this by creating a new VM with the same instance type as your universe and using the selected Linux version for the boot disk and verifying that the VM boots successfully.
 
-For an OCI universe, the target Linux version also has to meet the following requirements:
+Starting in v2026.2.0.0, for an OCI universe, the target Linux version also has to meet the following requirements:
 
 - On first boot, the image must authorize the SSH public key that OCI places in the instance metadata. Images from OCI already do this. After an in-place upgrade, YugabyteDB Anywhere reconnects to the node using the universe's existing SSH key.
 - For a node replacement onto an OCI Marketplace image, the [OCI compartment](../../configure-yugabyte-platform/oci/#cloud-info) where YugabyteDB Anywhere creates the universe's instances is subscribed to that exact image version. Accept the image terms in the OCI Console. A subscription to an earlier version of the same listing doesn't cover the target version, and YugabyteDB Anywhere doesn't accept the terms for you.
@@ -74,7 +74,7 @@ To apply an operating system patch or upgrade, do the following:
 
 1. Select the target version.
 
-    <!-- QUESTION: This page used to say you can pick a different Linux version for a read replica. The dialog has one Target Version, and on OCI that version is applied to every cluster, including read replicas. Confirm the per-replica control is gone for AWS, GCP, and Azure as well, and that one target is correct when the primary and the read replica currently use different versions. -->
+    <!-- QUESTION: The procedure used to let you pick a different Linux version for a read replica. The dialog has one Target Version, and on OCI that version is applied to every cluster, including read replicas. Confirm the per-replica control is gone for AWS, GCP, and Azure as well, and that one target is correct when the primary and the read replica currently use different versions. -->
 
 1. Set **Rolling Restart Delay Between Servers (secs)**.
 
@@ -90,9 +90,9 @@ When finished, you can confirm all nodes in the universe are running correctly i
 
 ## Upgrade an OCI universe
 
-OCI Linux upgrades are performed using the following methods, depending on the current image and the target image, in every region where the universe has nodes.
+The following applies starting in v2026.2.0.0. OCI Linux upgrades are performed using the following methods, depending on the current image and the target image, in every region where the universe has nodes.
 
-<!-- QUESTION: The source note lists a 2026.1.4 backport as TBA. This draft mentions only v2026.2.0.0. -->
+<!-- QUESTION: The source note lists a 2026.1.4 backport as TBA. These sections are qualified as starting in v2026.2.0.0. Confirm that a 2026.1 backport should not be documented yet. -->
 
 ### Run an in-place upgrade
 
@@ -120,7 +120,7 @@ You can't change the operating system family in place (for example, from AlmaLin
 
 If a replacement fails, OCI returns that instance to its previous boot volume. The old boot volumes are kept until the upgrade completes, so the node can be recovered. Retrying the task skips nodes that already finished, and doesn't replace a boot volume that OCI has already replaced.
 
-<!-- QUESTION: The API flag forceVMImageUpgrade re-images a node that is already on the target image. Left off this page. Say if support wants it documented. -->
+<!-- QUESTION: The API flag forceVMImageUpgrade re-images a node that is already on the target image. It is not documented. Say if support wants it documented. -->
 
 ### Replace the nodes
 
@@ -128,7 +128,7 @@ Node replacement is used when the current image or the target image is an OCI Ma
 
 YugabyteDB Anywhere creates a new instance from the target image for each node, moves the data onto it, and removes the old node. The new nodes have new private IP addresses and names. The task is an Edit Universe task. **Rolling Restart Delay** and **Run Pre-check Only** aren't available for node replacement.
 
-<!-- QUESTION: YBA-managed images are AlmaLinux OS 9 from the OCI Partner Image Catalog. Are those Marketplace images? If they are, a default OCI universe always takes the node-replacement path, and that should be the first sentence here and on the OCI provider page. -->
+<!-- QUESTION: Are YBA-managed AlmaLinux OS 9 Partner Image Catalog images Marketplace images? If they are, a default OCI universe always takes the node-replacement path, and that should be the first sentence of this section and of the OCI provider page. -->
 
 Before a node replacement, update anything that uses a node IP address or node name, such as client connection settings, load balancers, firewall rules, and monitoring.
 
@@ -160,6 +160,6 @@ If you attempt to perform an upgrade using a Linux version that doesn't include 
 
     If the provider credentials can't read the image, or OCI couldn't be reached due to a temporary issue, you can try **Upgrade Linux Version** again.
 
-    If a base image was deleted, OCI can't answer, and any later attempt will fail. Add a new Linux version from an image OCI can still describe, or set the universe runtime configuration `yb.oci.allow_boot_volume_replace_for_marketplace_based_images` to `true` only when you already know this image supports an in-place upgrade. That setting skips this check. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
+    If a base image was deleted, OCI can't answer, and any later attempt will fail. Add a new Linux version from an image OCI can still describe. Set the universe runtime configuration `yb.oci.allow_boot_volume_replace_for_marketplace_based_images` to `true` only when the saved record of that image is wrong or missing. That setting skips this check. Refer to [Manage runtime configuration settings](../../administer-yugabyte-platform/manage-runtime-config/).
 
-<!-- QUESTION: The dialog says to set this when you have verified the images are eligible for an in-place upgrade. The runtime-flag description says to use it only when the Marketplace classification is wrong or missing. This draft follows the flag description. Which wording should the published page use? -->
+<!-- QUESTION: The page now matches the runtime-flag description: set the flag only when the saved record of that image is wrong or missing. The Upgrade Linux Version dialog still says to set it when you have verified the images are eligible for an in-place upgrade. Confirm the page should keep the flag description. -->
