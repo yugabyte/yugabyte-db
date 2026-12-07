@@ -446,8 +446,8 @@ PgRequestSequencer::PgRequestSequencer(CoarseDuration wait_duration, LogPrefix l
     : impl_(new Impl(wait_duration, log_prefix)) {}
 
 PgRequestSequencer::~PgRequestSequencer() {
-  // Dropping a parked executor would destroy its RPC context without a response, and the
-  // unanswered call keeps the connection busy, so the reactor never stops.
+  // Dropping a parked executor would destroy its RPC context without a response. That is
+  // DFATAL, and in release builds the unanswered call keeps the reactor from stopping.
   impl_->Shutdown();
 }
 
