@@ -672,10 +672,14 @@ public class UniverseCRUDHandler {
               customer.getUuid(),
               Util.getSingleProviderUUID(taskParams.getPrimaryCluster()),
               defaultRegionUUID);
-
-      if (!taskParams.getPrimaryCluster().getAllRegionUUIDs().contains(defaultRegionUUID)) {
+      if (!CollectionUtils.isEmpty(intent.regionList)) {
+        if (!intent.regionList.contains(defaultRegionUUID)) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Default region " + defaultRegion + " not in user region list.");
+        }
+      } else if (!taskParams.getPrimaryCluster().getAllRegionUUIDs().contains(defaultRegionUUID)) {
         throw new PlatformServiceException(
-            BAD_REQUEST, "Default region " + defaultRegion + " not in user region list.");
+            BAD_REQUEST, "Default region " + defaultRegion + " not in the cluster placement.");
       }
 
       if (op == OpType.CREATE || op == OpType.UPDATE) {
