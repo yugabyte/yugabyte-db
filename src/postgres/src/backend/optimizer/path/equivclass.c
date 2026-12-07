@@ -34,11 +34,8 @@
 #include "utils/lsyscache.h"
 
 /* YB includes */
-#include "access/nbtree.h"
 #include "access/yb_scan_plan.h"
-#include "catalog/pg_am.h"
 #include "catalog/pg_opfamily.h"
-#include "commands/defrem.h"
 #include "parser/parse_coerce.h"
 
 
@@ -4183,68 +4180,27 @@ ec_search_derived_clause_for_ems(PlannerInfo *root, EquivalenceClass *ec,
  *	  True if a clause "var = expr" lets expr stand in for var inside an index
  *	  generation expression.
  *
- * opfamilies are the btree/lsm families of the equality operator that binds
- * var to expr.  The caller substitutes yb_expr_as_var_type(expr, var).
- *
- * expr must be binary-coercible to var's type, or the generation expression
- * reads its datum as the wrong type (a float8 const where a float4 var sat).
- * The one exception is an integer of another width, which
- * yb_expr_as_var_type converts; a constant too wide for var's type is
- * rejected instead, since it equals no row.  expr must also be
- * indistinguishable from every stored value it equals, or the generation
- * expression can observe what the equality ignores: numeric display scale,
- * float -0, a nondeterministic collation.  The btree equalimage support
- * function certifies that for the equality of one opfamily, so the binding
- * equality must belong to the family whose equalimage is checked; a coarser
- * user-defined equality (say, on absolute value) would otherwise pass.  bpchar
- * is excluded even though its equalimage returns true: for example, 'a' and
- * 'a  ' compare equal, but octet_length() returns 1 for one and 3 for the
- * other.
+ * The caller substitutes yb_expr_as_var_type(expr, var).  expr must be
+ * binary-coercible to var's type, or the generation expression reads its
+ * datum as the wrong type (a float8 const where a float4 var sat).  The one
+ * exception is an integer of another width, which yb_expr_as_var_type
+ * converts; a constant too wide for var's type is rejected instead, since it
+ * equals no row.
  */
 bool
-yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
-							  List *opfamilies)
+yb_safe_to_substitute_for_var(Expr *expr, Var *var)
 {
 	Oid			exprtype = exprType((Node *) expr);
-	Oid			opclass;
-	Oid			opfamily;
-	Oid			opcintype;
-	Oid			equalimageproc;
 
-	if (!IsBinaryCoercible(exprtype, var->vartype))
-	{
-		if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
-			return false;
-		if (IsA(expr, Const) && !((Const *) expr)->constisnull &&
-			YbIsValueOutOfRange(var->vartype, exprtype,
-								((Const *) expr)->constvalue))
-			return false;
-	}
+	if (IsBinaryCoercible(exprtype, var->vartype))
+		return true;
 
-	if (var->vartype == BPCHAROID)
+	if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
 		return false;
 
-	/*
-	 * Same check as upstream eager aggregation (create_grouping_expr_infos),
-	 * but resolved through the default btree opclass instead of the typcache:
-	 * under YB the typcache gives the lsm family, which has no equalimage.
-	 */
-	opclass = GetDefaultOpClass(var->vartype, BTREE_AM_OID);
-	if (!OidIsValid(opclass))
-		return false;
-
-	opfamily = get_opclass_family(opclass);
-	if (!list_member_oid(opfamilies, opfamily))
-		return false;
-
-	opcintype = get_opclass_input_type(opclass);
-	equalimageproc = get_opfamily_proc(opfamily, opcintype, opcintype,
-									   BTEQUALIMAGE_PROC);
-	if (!OidIsValid(equalimageproc))
-		return false;
-
-	return DatumGetBool(OidFunctionCall1Coll(equalimageproc, collation,
-											 ObjectIdGetDatum(opcintype)));
+	return !(IsA(expr, Const) && !((Const *) expr)->constisnull &&
+			 YbIsValueOutOfRange(var->vartype, exprtype,
+								 ((Const *) expr)->constvalue));
 }
 
 /*
@@ -4291,9 +4247,7 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			{
 				if (IsA(em->em_expr, Var) &&
 					((Var *) em->em_expr)->varno == target_rti &&
-					yb_safe_to_substitute_for_var(em->em_expr, var,
-												  ec->ec_collation,
-												  ec->ec_opfamilies))
+					yb_safe_to_substitute_for_var(em->em_expr, var))
 				{
 					if (var_member)
 						return em;
@@ -4303,9 +4257,7 @@ yb_find_ec_member_for_var(PlannerInfo *root, Var *var, Index rti, Index target_r
 			else
 			{
 				if (em->em_is_const &&
-					yb_safe_to_substitute_for_var(em->em_expr, var,
-												  ec->ec_collation,
-												  ec->ec_opfamilies))
+					yb_safe_to_substitute_for_var(em->em_expr, var))
 				{
 					if (var_member)
 						return em;

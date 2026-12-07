@@ -5615,25 +5615,21 @@ yb_find_eq_const_for_var_in_clauses(Var *var, List *clauses)
 		/*
 		 * The Const is substituted in place of the Var, so it must be
 		 * non-null (a Var = NULL binding does not pin the column to a value)
-		 * and must be indistinguishable from the column's datum --- see
+		 * and must have the column's type --- see
 		 * yb_safe_to_substitute_for_var.
 		 */
 		if (IsA(leftop, Var) && IsA(rightop, Const) &&
 			((Var *) leftop)->varno == var->varno &&
 			((Var *) leftop)->varattno == var->varattno &&
 			!((Const *) rightop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) rightop, var,
-										  opexpr->inputcollid,
-										  get_mergejoin_opfamilies(opexpr->opno)))
+			yb_safe_to_substitute_for_var((Expr *) rightop, var))
 			return (Expr *) rightop;
 
 		if (IsA(rightop, Var) && IsA(leftop, Const) &&
 			((Var *) rightop)->varno == var->varno &&
 			((Var *) rightop)->varattno == var->varattno &&
 			!((Const *) leftop)->constisnull &&
-			yb_safe_to_substitute_for_var((Expr *) leftop, var,
-										  opexpr->inputcollid,
-										  get_mergejoin_opfamilies(opexpr->opno)))
+			yb_safe_to_substitute_for_var((Expr *) leftop, var))
 			return (Expr *) leftop;
 	}
 	return NULL;
