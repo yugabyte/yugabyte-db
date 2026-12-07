@@ -4411,7 +4411,7 @@ yb_substitute_ec_members_mutator(Node *node, void *context)
 																	 ctx->target_rti);
 
 			if (ec_member != NULL)
-				return (Node *) ec_member->em_expr;
+				return (Node *) yb_expr_as_var_type(ec_member->em_expr, var);
 
 			/* can't substitute this Var - mark as failed */
 			ctx->failed = true;
@@ -4625,9 +4625,12 @@ yb_try_derive_equal_from_ec(PlannerInfo *root, Index rti, Index target_rti,
 		 * Skip the derivation if yb_safely_fold_substituted reports the
 		 * substituted side is unsafe (fold errored or folded to NULL
 		 * Const).  Otherwise, when the folded result still contains a Var
-		 * (typical join derivation), we can't determine nullness at plan
-		 * time, so restrict to allowlisted shapes guaranteed non-NULL on
-		 * non-NULL inputs.
+		 * or Param (typical join derivation), we can't determine nullness at
+		 * plan time, so restrict to allowlisted shapes guaranteed non-NULL on
+		 * non-NULL inputs.  The one substituted input that can be NULL for a
+		 * non-NULL value is the narrowing guard of yb_expr_as_var_type, for
+		 * a value outside the column's range; the original equality matches
+		 * no row for that value, so the derived condition cannot lose one.
 		 */
 		Node	   *folded = yb_safely_fold_substituted(root, substituted);
 

@@ -35,6 +35,7 @@
 
 /* YB includes */
 #include "access/nbtree.h"
+#include "access/yb_scan_plan.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_opfamily.h"
 #include "commands/defrem.h"
@@ -3808,6 +3809,97 @@ get_common_eclass_indexes(PlannerInfo *root, Relids relids1, Relids relids2)
 	return bms_int_members(rel1ecs, rel2ecs);
 }
 
+static bool
+yb_is_integer_type(Oid typid)
+{
+	return typid == INT2OID || typid == INT4OID || typid == INT8OID;
+}
+
+static Const *
+yb_make_integer_const(Oid typid, int64 value)
+{
+	if (typid == INT8OID)
+		return makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
+						 Int64GetDatum(value), false, FLOAT8PASSBYVAL);
+	Assert(typid == INT4OID);
+	return makeConst(INT4OID, -1, InvalidOid, sizeof(int32),
+					 Int32GetDatum((int32) value), false, true);
+}
+
+/*
+ * yb_expr_as_var_type
+ *	  Return expr, which yb_safe_to_substitute_for_var accepted for var, as a
+ *	  value of var's type.
+ *
+ * A binary-coercible expr is returned as is.  An integer of another width is
+ * cast to var's type, the value the cross-type integer equality compares
+ * against: the generation expression must see the stored value, and
+ * yb_hash_code, for one, hashes 5::int4 and 5::int8 differently.  Widening
+ * never fails.  Narrowing fails for a value outside var's range, which equals
+ * no row: a constant was range-checked already, and anything else becomes
+ *
+ *	  CASE WHEN expr BETWEEN <var type min> AND <var type max>
+ *		   THEN expr::<var type> END
+ *
+ * whose NULL is harmless, because the original equality stays in the plan and
+ * matches no row for such a value.
+ */
+Expr *
+yb_expr_as_var_type(Expr *expr, Var *var)
+{
+	Oid			exprtype = exprType((Node *) expr);
+	Node	   *cast;
+	int64		min;
+	int64		max;
+	Expr	   *ge;
+	Expr	   *le;
+	CaseWhen   *when;
+	CaseExpr   *caseexpr;
+
+	if (IsBinaryCoercible(exprtype, var->vartype))
+		return expr;
+
+	Assert(yb_is_integer_type(exprtype) && yb_is_integer_type(var->vartype));
+	cast = coerce_to_target_type(NULL, (Node *) copyObject(expr), exprtype,
+								 var->vartype, -1, COERCION_EXPLICIT,
+								 COERCE_IMPLICIT_CAST, -1);
+	Assert(cast != NULL);
+
+	if (IsA(expr, Const) || !YbShouldRecheckEquality(var->vartype, exprtype))
+		return (Expr *) cast;
+
+	min = var->vartype == INT2OID ? SHRT_MIN : INT_MIN;
+	max = var->vartype == INT2OID ? SHRT_MAX : INT_MAX;
+	ge = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
+										   exprtype,
+										   BTGreaterEqualStrategyNumber),
+					   BOOLOID, false, (Expr *) copyObject(expr),
+					   (Expr *) yb_make_integer_const(exprtype, min),
+					   InvalidOid, InvalidOid);
+	le = make_opclause(get_opfamily_member(INTEGER_BTREE_FAM_OID, exprtype,
+										   exprtype,
+										   BTLessEqualStrategyNumber),
+					   BOOLOID, false, (Expr *) copyObject(expr),
+					   (Expr *) yb_make_integer_const(exprtype, max),
+					   InvalidOid, InvalidOid);
+	set_opfuncid((OpExpr *) ge);
+	set_opfuncid((OpExpr *) le);
+
+	when = makeNode(CaseWhen);
+	when->expr = make_andclause(list_make2(ge, le));
+	when->result = (Expr *) cast;
+	when->location = -1;
+
+	caseexpr = makeNode(CaseExpr);
+	caseexpr->casetype = var->vartype;
+	caseexpr->casecollid = InvalidOid;
+	caseexpr->arg = NULL;
+	caseexpr->args = list_make1(when);
+	caseexpr->defresult = (Expr *) makeNullConst(var->vartype, -1, InvalidOid);
+	caseexpr->location = -1;
+	return (Expr *) caseexpr;
+}
+
 /*
  * ec_build_derives_hash
  *	  Construct the auxiliary hash table for derived clause lookups.
@@ -4092,10 +4184,13 @@ ec_search_derived_clause_for_ems(PlannerInfo *root, EquivalenceClass *ec,
  *	  generation expression.
  *
  * opfamilies are the btree/lsm families of the equality operator that binds
- * var to expr.
+ * var to expr.  The caller substitutes yb_expr_as_var_type(expr, var).
  *
- * expr must have var's type, or the generation expression reads its datum as
- * the wrong type (a float8 const where a float4 var sat).  It must also be
+ * expr must be binary-coercible to var's type, or the generation expression
+ * reads its datum as the wrong type (a float8 const where a float4 var sat).
+ * The one exception is an integer of another width, which
+ * yb_expr_as_var_type converts; a constant too wide for var's type is
+ * rejected instead, since it equals no row.  expr must also be
  * indistinguishable from every stored value it equals, or the generation
  * expression can observe what the equality ignores: numeric display scale,
  * float -0, a nondeterministic collation.  The btree equalimage support
@@ -4110,13 +4205,21 @@ bool
 yb_safe_to_substitute_for_var(Expr *expr, Var *var, Oid collation,
 							  List *opfamilies)
 {
+	Oid			exprtype = exprType((Node *) expr);
 	Oid			opclass;
 	Oid			opfamily;
 	Oid			opcintype;
 	Oid			equalimageproc;
 
-	if (!IsBinaryCoercible(exprType((Node *) expr), var->vartype))
-		return false;
+	if (!IsBinaryCoercible(exprtype, var->vartype))
+	{
+		if (!yb_is_integer_type(exprtype) || !yb_is_integer_type(var->vartype))
+			return false;
+		if (IsA(expr, Const) && !((Const *) expr)->constisnull &&
+			YbIsValueOutOfRange(var->vartype, exprtype,
+								((Const *) expr)->constvalue))
+			return false;
+	}
 
 	if (var->vartype == BPCHAROID)
 		return false;

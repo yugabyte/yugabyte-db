@@ -266,11 +266,10 @@ DROP TABLE transitive;
 -- index applies.
 
 -- Type guard.  The bucket hashes c, an int.  "c = 5::bigint" uses the
--- cross-type int4/int8 "=" -- a real equality, but bigint is not
--- binary-coercible to int, so substituting the bigint constant into a hash of
--- an int would feed a differently-typed value and compute the wrong bucket.
--- So this arm must NOT derive the bucket; the same-type arm "c = 6" still does.
--- Both rows (5 and 6) are returned.
+-- cross-type int4/int8 "=", and yb_hash_code hashes 5::int4 and 5::int8
+-- differently, so the bigint constant is converted to int before it is
+-- substituted and the arm derives the bucket of 5.  Both rows (5 and 6) are
+-- returned.
 CREATE TABLE guard_type_gen (
     c int,
     bucket_id int GENERATED ALWAYS AS (yb_hash_code(c) % 5) STORED,
@@ -286,6 +285,52 @@ CREATE INDEX NONCONCURRENTLY ON guard_type_expr ((yb_hash_code(c) % 5) ASC, c AS
 \set query ':P :hint SELECT c FROM :R WHERE c = 6 OR c = 5::bigint ORDER BY c;'
 \i :run_query
 DROP TABLE guard_type_gen, guard_type_expr;
+
+-- An integer of another width is converted to the column's type before it is
+-- substituted.  Widening always fits.  A narrowing constant that does not fit
+-- equals no row and derives nothing.  A narrowing parameter or join value that
+-- does not fit is guarded to NULL, and the original equality matches no row.
+CREATE TABLE int_b8 (c bigint);
+CREATE INDEX NONCONCURRENTLY int_b8_idx ON int_b8 ((yb_hash_code(c) % 5) ASC, c ASC);
+CREATE TABLE int_i4 (c int);
+CREATE INDEX NONCONCURRENTLY int_i4_idx ON int_i4 ((yb_hash_code(c) % 5) ASC, c ASC);
+INSERT INTO int_b8 VALUES (5), (6), (7);
+INSERT INTO int_i4 VALUES (5), (6), (7);
+ANALYZE int_b8, int_i4;
+-- Widening: an int constant, and an int parameter in a generic plan
+\set query ':P /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = 5;'
+\i :run_query
+SET plan_cache_mode = force_generic_plan;
+PREPARE int_widen(int) AS
+    /*+ IndexScan(int_b8 int_b8_idx) */ SELECT c FROM int_b8 WHERE c = $1;
+\set query ':P EXECUTE int_widen(5);'
+\i :run_query
+-- Narrowing constant: one that fits, one that does not
+\set query ':P /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 5::bigint;'
+\i :run_query
+\set query ':P /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = 4294967301::bigint;'
+\i :run_query
+-- Narrowing parameter in a generic plan: a value that fits, one that does not
+PREPARE int_narrow(bigint) AS
+    /*+ IndexScan(int_i4 int_i4_idx) */ SELECT c FROM int_i4 WHERE c = $1;
+\set query ':P EXECUTE int_narrow(5);'
+\i :run_query
+\set query ':P EXECUTE int_narrow(4294967301);'
+\i :run_query
+DEALLOCATE int_widen;
+DEALLOCATE int_narrow;
+RESET plan_cache_mode;
+-- Joins: an int column to the bigint bucket key, a bigint column to the int one
+CREATE TABLE int_ref (id int PRIMARY KEY, r4 int, r8 bigint);
+INSERT INTO int_ref VALUES (1, 5, 5), (2, 7, 4294967301);
+ANALYZE int_ref;
+\set hint '/*+ Leading((int_ref int_b8)) NestLoop(int_ref int_b8) IndexScan(int_b8 int_b8_idx) */'
+\set query ':P :hint SELECT int_ref.id, int_b8.c FROM int_ref JOIN int_b8 ON int_b8.c = int_ref.r4 ORDER BY int_ref.id;'
+\i :run_query
+\set hint '/*+ Leading((int_ref int_i4)) NestLoop(int_ref int_i4) IndexScan(int_i4 int_i4_idx) */'
+\set query ':P :hint SELECT int_ref.id, int_i4.c FROM int_ref JOIN int_i4 ON int_i4.c = int_ref.r8 ORDER BY int_ref.id;'
+\i :run_query
+DROP TABLE int_b8, int_i4, int_ref;
 
 -- Positive control.  Here c is varchar and one arm compares it to a text
 -- constant.  text is binary-coercible to varchar (same representation), so

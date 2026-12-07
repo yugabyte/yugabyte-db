@@ -5665,7 +5665,7 @@ yb_substitute_consts_mutator(Node *node, void *context)
 				yb_find_eq_const_for_var_in_clauses(var, ctx->clauses);
 
 			if (constval)
-				return (Node *) copyObject(constval);
+				return (Node *) yb_expr_as_var_type(copyObject(constval), var);
 
 			ctx->failed = true;
 			return NULL;
