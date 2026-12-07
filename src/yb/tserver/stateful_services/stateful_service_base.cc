@@ -31,6 +31,7 @@
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/logging.h"
 #include "yb/util/string_case.h"
+#include "yb/util/threadlocal.h"
 #include "yb/util/unique_lock.h"
 
 using namespace std::chrono_literals;

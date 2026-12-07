@@ -56,6 +56,7 @@
 #include "yb/dockv/pg_row.h"
 #include "yb/dockv/primitive_value_util.h"
 #include "yb/dockv/reader_projection.h"
+#include "yb/dockv/value_packing_v2.h"
 
 #include "yb/gutil/macros.h"
 
@@ -125,9 +126,6 @@ DEFINE_RUNTIME_bool(ysql_mark_update_packed_row, false,
     "Whether to mark packed rows created from UPDATE operations with a flag. "
     "This allows CDC to differentiate between INSERT and UPDATE packed rows."
     "Default is false.");
-
-DEFINE_RUNTIME_AUTO_bool(ysql_use_packed_row_v2, kExternal, false, true,
-    "Whether to use packed row V2 when row packing is enabled.");
 
 DEFINE_RUNTIME_AUTO_bool(ysql_skip_row_lock_for_update, kExternal, true, false,
     "By default DocDB operations for YSQL take row-level locks. If set to true, DocDB will instead "
@@ -1020,8 +1018,10 @@ class VectorIndexKeyProvider {
         continue;
       }
       auto vector_value = table_row.GetValueByIndex(indexed_column_index);
-      if (!vector_value) {
-        // A row with a NULL vector is not a search result.
+      // A row with a NULL or ineligible vector is not a search result, see
+      // DocVectorIndex::IsEligibleVector.
+      if (!vector_value ||
+          !VERIFY_RESULT(vector_index_.IsEligibleVector(vector_value->binary_value()))) {
         continue;
       }
       auto encoded_value = dockv::EncodedDocVectorValue::FromSlice(vector_value->binary_value());
@@ -1326,6 +1326,12 @@ class PgsqlWriteOperation::RowPackContext {
   Result<bool> Add(ColumnId column_id, const Value& value) {
     return std::visit([column_id, &value](auto& packer) {
       return packer.AddValue(column_id, value);
+    }, packer_);
+  }
+
+  Result<bool> Add(ColumnId column_id, dockv::PackedValueV2 value) {
+    return std::visit([column_id, value](auto& packer) {
+      return packer.AddValue(column_id, value, /* tail_size= */ 0);
     }, packer_);
   }
 
@@ -1735,11 +1741,14 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
             DocPath(key), dockv::ValueControlFields(),
             ValueRef(packed_value), data.read_operation_data, request_.stmt_id()));
       } else {
-        SCHECK(packed_value.TryConsumeByte(dockv::ValueEntryTypeAsChar::kPackedRowV1),
-               InvalidArgument,
+        // pggate packs with V2 when ysql_use_packed_row_v2 was set at its start.
+        const auto version = dockv::GetPackedRowVersion(packed_value);
+        SCHECK(version, InvalidArgument,
                "Packed value in a wrong format: $0", packed_value.ToDebugHexString());
+        packed_value.RemovePrefix(1);
         const auto& packing = VERIFY_RESULT_REF(
             doc_read_context_->schema_packing_storage.GetPacking(&packed_value));
+        auto decoder = dockv::MakePackedRowDecoder(*version, packing, packed_value.data());
 
         std::optional<RowPackContext> pack_context;
         if (pack_row) {
@@ -1752,19 +1761,24 @@ Status PgsqlWriteOperation::ApplyInsert(const DocOperationApplyData& data, IsUps
               ValueRef(dockv::ValueEntryType::kNullLow),
               data.read_operation_data, request_.stmt_id()));
         }
-        for (size_t idx = 0; idx != packing.columns(); ++idx) {
-          auto value = dockv::PackedValueV1(packing.GetValue(idx, packed_value));
-          auto column_id = packing.column_packing_data(idx).id;
-          if (!pack_context || !VERIFY_RESULT(pack_context->Add(column_id, value))) {
-            if (value->empty()) {
-              static char null_column_type = dockv::ValueEntryTypeAsChar::kNullLow;
-              value = dockv::PackedValueV1(Slice(&null_column_type, sizeof(null_column_type)));
+        auto add_columns = [this, &data, &key, &packing, &pack_context](
+            auto& row_decoder) -> Status {
+          ValueBuffer buffer;
+          for (size_t idx = 0; idx != packing.columns(); ++idx) {
+            const auto& column_data = packing.column_packing_data(idx);
+            auto value = row_decoder.FetchValue(idx);
+            if (pack_context && VERIFY_RESULT(pack_context->Add(column_data.id, value))) {
+              continue;
             }
-            DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_id));
+            DocPath sub_path(key, KeyEntryValue::MakeColumnId(column_data.id));
+            const auto encoded_value = VERIFY_RESULT(
+                dockv::PackedToColumnValue(value, column_data.data_type, buffer));
             RETURN_NOT_OK(data.doc_write_batch->SetPrimitive(
-                sub_path, ValueRef(*value), data.read_operation_data, request_.stmt_id()));
+                sub_path, ValueRef(encoded_value), data.read_operation_data, request_.stmt_id()));
           }
-        }
+          return Status::OK();
+        };
+        RETURN_NOT_OK(std::visit(add_columns, decoder));
         if (pack_context) {
           RETURN_NOT_OK(pack_context->Complete(key));
         }

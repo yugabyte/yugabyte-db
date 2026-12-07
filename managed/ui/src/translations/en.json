@@ -527,6 +527,11 @@
             "description": "Universe does not meet database upgrade requirements.",
             "descriptionPg15": "Universe does not meet PG15 upgrade requirements."
           },
+          "linuxPrecheckPassed": {
+            "title": "Pre-check passed.",
+            "description": "Universe is ready for Linux version upgrade.",
+            "action": "Upgrade Linux Version"
+          },
           "precheckPassed": {
             "title": "Pre-check passed · <dateLabel>{{date}}</dateLabel>.",
             "descriptionPg15": "Universe is ready for PG15 upgrade.",
@@ -902,7 +907,8 @@
           "nodeDiagnostics": "Node Diagnostics Logs",
           "internalMetadata": "Internal Metadata",
           "performanceMetrics": "Performance Metrics",
-          "securityAudit": "Security & Audit"
+          "securityAudit": "Security & Audit",
+          "customCollection": "Custom Collection"
         },
         "component": {
           "applicationLogs": "YBA platform application logs",
@@ -923,7 +929,11 @@
           "tabletMeta": "Tablet superblock metadata",
           "prometheusMetrics": "Prometheus metrics",
           "perfAdvisor": "Perf advisor metrics",
-          "pgAuditLogs": "PG audit logs"
+          "pgAuditLogs": "PG audit logs",
+          "customScripts": "Custom Scripts",
+          "ysqlDiagnosticQueries": "YSQL Diagnostic Queries",
+          "ycqlDiagnosticQueries": "YCQL Diagnostic Queries",
+          "ybAdminCommands": "yb-admin Commands"
         },
         "sensitiveTooltip": {
           "coreFiles": "Process core dumps are memory dumps and cannot be redacted. They may contain application data, credentials, or other sensitive information that was present in memory when the dump was created.\n\nUse customize bundle if you want to exclude core dumps.",
@@ -3136,12 +3146,46 @@
         "submitLabel": "Upgrade",
         "restartAfterInSecond": "Rolling Restart Delay Between Servers (secs)",
         "successMsg": "Success. Click <0>here</0> for task details",
+        "upgradeInitiatedMsg": "Linux version upgrade initiated",
         "sameVersionErrMsg": "Universe is already using the imageBundle \"{{image_name}}\". Performing OS patching using it will result in no operation.",
         "verifyImageText": "It is recommended to <b>verify that the selected image can boot successfully</b> on a standalone VM with the same instance type as the universe before initiating the upgrade.",
         "runPrecheckOnlyButton": "Run Pre-check Only",
         "marketplaceBasedWarning": "This upgrade replaces every node with a new instance, which gets a new IP and name, and moves the data onto it. If you have verified that the current and target images are eligible for an in-place upgrade, set the runtime configuration {{configKey}} to allow an in-place image upgrade instead.",
         "fullMoveInfoContent": "<b>Note!</b><br/><br/>A full move is <b>time-consuming</b>. YBA creates a new node from the target image for each existing node, moves the data onto the new nodes, and then removes the old ones. The new nodes get new IP addresses and names.<br/><br/>Throughout this entire process, no other Universe operations can take place, but your application will remain intact. It is advisable to <b>upgrade during off-peak hours.</b>",
-        "unknownMarketplaceFlagWarning": "Whether this image bundle is based on an OCI Marketplace image is unknown. An in-place upgrade will try to determine that and will fail if the image is Marketplace-based or if the lookup fails."
+        "unknownMarketplaceFlagWarning": "Whether this image bundle is based on an OCI Marketplace image is unknown. An in-place upgrade will try to determine that and will fail if the image is Marketplace-based or if the lookup fails.",
+        "continueWithout": "Continue without {{providers}}",
+        "and": "and",
+        "noTargetMicrocopy": "{{cloud}} has no target version selected and will not be upgraded.",
+        "noteLabel": "Note!",
+        "sameVersionRecommendation": "We recommend upgrading all universe nodes to the same Linux version. Different versions can complicate operations and troubleshooting.",
+        "viewPatchingGuide": "View patching guide",
+        "next": "Next",
+        "back": "Back",
+        "summary": "Summary",
+        "stepLinuxVersion": "Linux Version",
+        "stepUpgradePace": "Upgrade pace",
+        "beforeYouUpgradeIcon": "\ud83d\udc4b",
+        "beforeYouUpgradeTitle": "Before you upgrade ...",
+        "beforeYouUpgradeText": "Make sure that each selected image can boot on a standalone VM using the same instance type as its target nodes.",
+        "linuxVersionHeading": "Linux Version",
+        "linuxVersionQuestion": "What Linux version do you want to upgrade to?",
+        "selectTargetVersion": "Select a target version",
+        "manualUpgradeRequired": "Manual patching required",
+        "upgradePace": "Upgrade Pace",
+        "rollingUpgrade": "Rolling upgrade",
+        "maxNodesPerBatch": "Max nodes per batch:",
+        "waitBetweenBatches": "Wait between batches:",
+        "seconds": "seconds",
+        "temporaryRestrictions": "Temporary Restrictions",
+        "restrictionOperationsBlocked": "Some operations are blocked and will remain unavailable until the upgrade is completed.",
+        "restrictionSlowerPerformance": "Performance may be affected.",
+        "batch": "Batch",
+        "maxBatchSize": "Max size",
+        "maxBatchSizeValue": "{{count}} Node",
+        "waitTime": "Wait time",
+        "waitTimeValue": "{{seconds}}s",
+        "maxNodePerBatchTooltip": "Number of nodes upgraded in parallel.",
+        "waitBetweenBatchesTooltip": "Time YugabyteDB Anywhere waits after a batch rejoins the universe before starting the next batch."
       },
       "deleteModal": {
         "title": "Delete Linux Version",
