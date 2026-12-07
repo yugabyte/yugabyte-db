@@ -49,7 +49,7 @@ A consistently high `avg_wait_time_ns` metric for the `control_connection` pool 
 
 {{</note>}}
 
-## Unsupported authentication methods
+## Unsupported connection types
 
 - TCP IPv6 client connections. Connection Manager assumes all client connections use IPv4. If any IPv6 client connection tries to connect, Connection Manager will still authenticate against IPv4 in the host column of the HBA file.
 
