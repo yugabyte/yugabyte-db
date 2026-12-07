@@ -366,10 +366,12 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           ScopeType.GLOBAL,
           "Application Logs Regex Pattern",
           "Regex pattern used to filter application log files when creating support bundles."
-              + " Used when overridden, in a config file or through the runtime config API, when"
-              + " the application log rollover pattern has anything but the date fields yyyy, MM,"
-              + " dd, HH, mm and ss and separators, or when the application log file name prefix"
-              + " contains ' or %; otherwise it is built from the prefix and rollover pattern.",
+              + " Overriding this key or the other application logs pattern key, in a config file"
+              + " or through the runtime config API, makes both apply. Otherwise it is built from"
+              + " the application log file name prefix and rollover pattern, and this value is used"
+              + " only when the rollover pattern isn't yyyy, MM and dd with optional HH, mm and ss,"
+              + " each once, and separators other than ' and %, or when the prefix contains ' or"
+              + " %.",
           ConfDataType.RawStringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<String> supportBundleApplicationLogsSdfPattern =
@@ -378,11 +380,13 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           ScopeType.GLOBAL,
           "Application Logs SDF Pattern",
           "SimpleDateFormat pattern used to parse dates from application log file names when"
-              + " creating support bundles. Used when overridden, in a config file or through the"
-              + " runtime config API, when the application log rollover pattern has anything but"
-              + " the date fields yyyy, MM, dd, HH, mm and ss and separators, or when the"
-              + " application log file name prefix contains ' or %; otherwise it is built from the"
-              + " prefix and rollover pattern.",
+              + " creating support bundles."
+              + " Overriding this key or the other application logs pattern key, in a config file"
+              + " or through the runtime config API, makes both apply. Otherwise it is built from"
+              + " the application log file name prefix and rollover pattern, and this value is used"
+              + " only when the rollover pattern isn't yyyy, MM and dd with optional HH, mm and ss,"
+              + " each once, and separators other than ' and %, or when the prefix contains ' or"
+              + " %.",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> snapshotCreationMaxAttempts =

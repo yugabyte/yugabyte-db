@@ -89,21 +89,25 @@ public class ApplicationLogFileNamesTest extends FakeDBApplication {
 
   @Test
   public void testUnsupportedRolloverPatternUsesTheSupportBundleKeys() {
-    // yba_utils.sh can't convert "yy", so neither v1 nor v2 builds names from it.
-    ApplicationLogFileNames names =
-        ApplicationLogFileNames.fromConfig(conf("yb-platform-", "yy-MM-dd"));
+    String[] patterns = {
+      // Fields yba_utils.sh can't convert to strptime.
+      "yy-MM-dd",
+      "yyyy-MM-dd'T'HH",
+      "yyyy-MM-dd%HH",
+      "yyyy-MM-dddd",
+      "yyyy-MM-dd-dd",
+      // Archives spanning more than a day, or with no year.
+      "yyyy-MM",
+      "MM-dd"
+    };
+    for (String pattern : patterns) {
+      ApplicationLogFileNames names =
+          ApplicationLogFileNames.fromConfig(conf("yb-platform-", pattern));
 
-    assertEquals("yb-platform-application.log", names.getLiveLogName());
-    assertEquals(DEFAULT_REGEX, names.getArchiveRegex());
-    assertEquals(DEFAULT_SDF, names.getArchiveSdfPattern());
-  }
-
-  @Test
-  public void testRolloverPatternWithQuotedTextUsesTheSupportBundleKeys() {
-    ApplicationLogFileNames names = ApplicationLogFileNames.fromConfig(conf("", "yyyy-MM-dd'T'HH"));
-
-    assertEquals(DEFAULT_REGEX, names.getArchiveRegex());
-    assertEquals(DEFAULT_SDF, names.getArchiveSdfPattern());
+      assertEquals(pattern, "yb-platform-application.log", names.getLiveLogName());
+      assertEquals(pattern, DEFAULT_REGEX, names.getArchiveRegex());
+      assertEquals(pattern, DEFAULT_SDF, names.getArchiveSdfPattern());
+    }
   }
 
   @Test
@@ -140,6 +144,7 @@ public class ApplicationLogFileNamesTest extends FakeDBApplication {
         ApplicationLogFileNames.fromConfig(configFactory.globalRuntimeConf());
 
     assertEquals(overrideRegex, names.getArchiveRegex());
+    assertEquals(DEFAULT_SDF, names.getArchiveSdfPattern());
     assertEquals("application.log", names.getLiveLogName());
   }
 
@@ -153,7 +158,8 @@ public class ApplicationLogFileNamesTest extends FakeDBApplication {
 
     ApplicationLogFileNames names = ApplicationLogFileNames.fromConfig(conf);
 
+    // Overriding one key reads the other from config too, so the two stay a matching pair.
     assertEquals("'custom-log-'yyyyMMdd", names.getArchiveSdfPattern());
-    assertTrue(matches(names, "yb-platform-application-log-2026-08-19.0.gz"));
+    assertEquals(DEFAULT_REGEX, names.getArchiveRegex());
   }
 }

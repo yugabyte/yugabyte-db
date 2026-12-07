@@ -74,8 +74,8 @@ final class ScriptParamsFlags {
   }
 
   /**
-   * Log file names carry a date, not a time, so the window has to be compared at day granularity or
-   * a file whose name falls on the boundary day is dropped.
+   * Log file names may carry a date but no time, so the window is compared at day granularity;
+   * otherwise a file whose name falls on the boundary day is dropped.
    */
   static Date truncateToDay(Date date) {
     return DateUtils.truncate(date, Calendar.DAY_OF_MONTH);

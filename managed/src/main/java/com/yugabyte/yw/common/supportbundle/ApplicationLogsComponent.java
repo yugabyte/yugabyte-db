@@ -186,9 +186,9 @@ public class ApplicationLogsComponent implements SupportBundleComponent {
             .thenComparing((String logFile) -> logFileIndexes.get(logFile))
             .reversed());
 
-    // File names carry a date but no time, so compare against the day of startDate. Otherwise
-    // every archive of the start day counts as being before startDate and the boundary branch
-    // below would collapse that whole day into a single file.
+    // Compare against the day of startDate, so every archive of the start day is collected even
+    // when names carry no time. Otherwise those archives count as being before startDate and the
+    // boundary branch below would collapse that day into a single file.
     Date startDateDay = supportBundleUtil.getDateWithoutTime(startDate);
 
     // Filters the log files whether it is between startDate and endDate
