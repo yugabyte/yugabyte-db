@@ -40,6 +40,11 @@ YB_DEFINE_ENUM(SortingType,
 
 static const char* const kObsoleteShortPrimaryTableId = "sys.catalog.uuid";
 
+// The tablet id under which a tserver keeps its private copy of the master system catalog tablet.
+// It differs from master::kSysCatalogTabletId so that nothing on the tserver resolves a request
+// for master's tablet to the copy.
+static const char* const kLocalCatalogTabletId = "00000000000000000000000000000001";
+
 constexpr auto kPitrFeatureName = "PITR";
 constexpr auto kXClusterFailoverFeatureName = "xCluster failover";
 
