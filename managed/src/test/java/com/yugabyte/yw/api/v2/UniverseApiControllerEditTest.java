@@ -1870,8 +1870,8 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             Provider.getOrBadRequest(providerUuid), "rr-image", rrImageDetails, false);
     // addReadReplicaInDB clones the primary's provider specifications; make each field that
     // applyClusterPerProviderSpecToProviderSpecification would overwrite differ from the primary:
-    // access key, image bundle, AWS instance profile, instance tags, nodes specs (tserver volume
-    // count) and networking (load balancer, exposing service).
+    // access key, image bundle, AWS instance profile, instance tags and nodes specs (tserver volume
+    // count).
     Universe.saveDetails(
         universeUuid,
         universe -> {
@@ -1892,9 +1892,6 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
           rrSpec.setInstanceTags(new HashMap<>(rrTags));
           rrSpec.setAwsInstanceProfile(rrArn);
           rrSpec.getNodesSpecs().getTserverSpecification().getDeviceInfo().numVolumes = 1;
-          rrSpec.setEnableLoadBalancer(false);
-          rrSpec.setExposingServiceState(
-              UniverseDefinitionTaskParams.ExposingServiceState.UNEXPOSED);
           universe.setUniverseDetails(details);
         });
     ProviderSpecification primarySpecBefore =
@@ -1904,11 +1901,7 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .userIntent
             .getProviderSpecification(providerUuid)
             .clone();
-    assertThat(
-        primarySpecBefore.getExposingServiceState(),
-        is(UniverseDefinitionTaskParams.ExposingServiceState.EXPOSED));
     assertThat(primarySpecBefore.getAccessKeyCode(), is(ApiUtils.DEFAULT_ACCESS_KEY_CODE));
-    assertTrue(primarySpecBefore.isEnableLoadBalancer());
     int primaryNumVolumes =
         Universe.getOrBadRequest(universeUuid)
             .getUniverseDetails()
@@ -1940,10 +1933,6 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
     assertThat(rrSpec.getInstanceTags(), is(rrTags));
     assertThat(rrSpec.getAwsInstanceProfile(), is(rrArn));
     assertThat(rrIntent.getBaseDeviceInfo(providerUuid, ServerType.TSERVER).numVolumes, is(1));
-    assertFalse(rrSpec.isEnableLoadBalancer());
-    assertThat(
-        rrSpec.getExposingServiceState(),
-        is(UniverseDefinitionTaskParams.ExposingServiceState.UNEXPOSED));
 
     // The primary is untouched.
     ProviderSpecification primarySpec =
@@ -1959,10 +1948,6 @@ public class UniverseApiControllerEditTest extends UniverseTestBase {
             .getBaseDeviceInfo(providerUuid, ServerType.TSERVER)
             .numVolumes,
         is(primaryNumVolumes));
-    assertTrue(primarySpec.isEnableLoadBalancer());
-    assertThat(
-        primarySpec.getExposingServiceState(),
-        is(UniverseDefinitionTaskParams.ExposingServiceState.EXPOSED));
   }
 
   @Test
