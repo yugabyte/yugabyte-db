@@ -7310,6 +7310,71 @@ TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSysCatalogBarriersWithoutGRPC
                                   /* add_dummy_grpc_slot_entry */ false);
 }
 
+// A table created in a gRPC stream's database gets cdc_state rows for that stream with
+// cdc_sdk_safe_time 0 until the stream first reads it. CDCMasterBgTask must keep refreshing the sys
+// catalog barriers meanwhile, or they are released as stale and a logical replication slot in
+// another database fails on a later catalog transaction whose intents are gone.
+TEST_F(CDCSDKConsumptionConsistentChangesTest, TestSysCatalogBarriersAfterTableCreatedInGRPCDb) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_master_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_min_replicated_index_considered_stale_secs_master) = 10;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_retention_barrier_no_revision_interval_secs) = 0;
+
+  ASSERT_OK(SetUpWithParams(
+      1 /* rf */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  // A gRPC stream on its own database. Nothing consumes it.
+  const std::string grpc_ns_name = "grpc_ns";
+  ASSERT_OK(CreateDatabase(&test_cluster_, grpc_ns_name));
+  ASSERT_RESULT(CreateTable(&test_cluster_, grpc_ns_name, "grpc_table_1"));
+  auto grpc_stream_id = ASSERT_RESULT(CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption::NOEXPORT_SNAPSHOT, CDCCheckpointType::EXPLICIT, CDCRecordType::CHANGE,
+      grpc_ns_name));
+
+  // A logical replication slot on the test database. It polls the sys catalog tablet.
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot());
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName));
+  ASSERT_OK(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, true /* init_virtual_wal */));
+
+  auto grpc_table_2 = ASSERT_RESULT(CreateTable(&test_cluster_, grpc_ns_name, "grpc_table_2"));
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(test_client()->GetTablets(grpc_table_2, 0, &tablets, nullptr));
+  ASSERT_EQ(tablets.size(), 1);
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto entry = VERIFY_RESULT(cdc_state_table.TryFetchEntry(
+            {tablets[0].tablet_id(), grpc_stream_id},
+            CDCStateTableEntrySelector().IncludeCDCSDKSafeTime()));
+        return entry.has_value();
+      },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier),
+      "Timed out waiting for the new table to be added to the gRPC stream"));
+
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (2, 2)", kTableName));
+  ASSERT_OK(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, false /* init_virtual_wal */));
+
+  // Long enough for the stale barrier reset to release barriers that are not being refreshed.
+  SleepFor(
+      MonoDelta::FromSeconds(
+          3 * FLAGS_cdc_min_replicated_index_considered_stale_secs_master * kTimeMultiplier));
+  auto sys_catalog_peer =
+      ASSERT_RESULT(test_cluster_.mini_cluster_->GetLeaderMiniMaster())->tablet_peer();
+  ASSERT_LT(sys_catalog_peer->get_cdc_min_replicated_index(), OpId::Max().index);
+  ASSERT_LT(sys_catalog_peer->cdc_sdk_min_checkpoint_op_id(), OpId::Max());
+
+  // ANALYZE updates the catalog in a transaction that the slot reads from the sys catalog tablet.
+  ASSERT_OK(conn.ExecuteFormat("ANALYZE $0", kTableName));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (3, 3)", kTableName));
+  ASSERT_OK(GetAllPendingTxnsFromVirtualWAL(
+      stream_id, {table.table_id()}, 1 /* expected_dml_records */, false /* init_virtual_wal */));
+}
+
 // Test that retention barriers for the sys catalog tablet are propagated to all master peers
 // (including followers) and survive master leader failovers.
 TEST_F(CDCSDKConsumptionConsistentChangesTest, TestRetentionBarriersPropagateToFollowerMasters) {
