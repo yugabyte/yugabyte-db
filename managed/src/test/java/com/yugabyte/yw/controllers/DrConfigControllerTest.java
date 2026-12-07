@@ -39,6 +39,7 @@ import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.XClusterUtil;
 import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.common.dr.DrConfigHelper;
@@ -852,6 +853,119 @@ public class DrConfigControllerTest extends PlatformGuiceApplicationBaseTest {
     assertEquals(targetNamespace, namespaceConfig.getSourceNamespaceId());
     assertEquals(XClusterNamespaceConfig.Status.Validated, namespaceConfig.getStatus());
     assertTrue(failoverConfig.getTableDetails().isEmpty());
+  }
+
+  /**
+   * Creates a replicating db scoped DR config in automatic DDL mode that was set up with or without
+   * PITR snapshot schedules, and then sets the runtime config to the opposite, as if it was changed
+   * after the DR config was created.
+   */
+  private DrConfig createDrConfigAndFlipSkipSnapshotSchedules(
+      String sourceNamespace, boolean skipSnapshotSchedules) {
+    DrConfig drConfig =
+        DrConfig.create(
+            "test",
+            sourceUniverse.getUniverseUUID(),
+            targetUniverse.getUniverseUUID(),
+            new BootstrapBackupParams(),
+            new PitrParams(),
+            Set.of(sourceNamespace),
+            true /* isAutomaticDdlMode */,
+            skipSnapshotSchedules);
+    drConfig.setState(State.Replicating);
+    drConfig.getActiveXClusterConfig().setStatus(XClusterConfigStatusType.Running);
+    drConfig.update();
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(
+            UniverseConfKeys.skipXClusterSnapshotSchedules.getKey(),
+            String.valueOf(!skipSnapshotSchedules));
+    return drConfig;
+  }
+
+  private XClusterConfig switchoverAndGetNewXClusterConfig(boolean skipSnapshotSchedules)
+      throws Exception {
+    String sourceNamespace = "sourceNamespace";
+    DrConfig drConfig =
+        createDrConfigAndFlipSkipSnapshotSchedules(sourceNamespace, skipSnapshotSchedules);
+    UUID taskUUID = buildTaskInfo(null, TaskType.SwitchoverDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+    setupMockGetUniverseReplicationInfo(drConfig, sourceNamespace, "targetNamespace");
+    setupMockGetXClusterOutboundReplicationGroupInfo(drConfig, sourceNamespace);
+    ListTablesResponse mockListTablesResponse = mock(ListTablesResponse.class);
+    when(mockListTablesResponse.getTableInfoList()).thenReturn(Collections.emptyList());
+    when(mockYBClient.getTablesList(nullable(String.class), eq(false), nullable(String.class)))
+        .thenReturn(mockListTablesResponse);
+
+    DrConfigSwitchoverForm form = new DrConfigSwitchoverForm();
+    form.primaryUniverseUuid = sourceUniverse.getUniverseUUID();
+    form.drReplicaUniverseUuid = targetUniverse.getUniverseUUID();
+    assertOk(
+        doRequestWithAuthTokenAndBody(
+            "POST",
+            String.format(
+                "/api/customers/%s/dr_configs/%s/switchover",
+                defaultCustomer.getUuid(), drConfig.getUuid()),
+            authToken,
+            Json.toJson(form)));
+    drConfig.refresh();
+    return XClusterConfig.getOrBadRequest(drConfig.getFailoverXClusterConfig().getUuid());
+  }
+
+  private XClusterConfig failoverAndGetNewXClusterConfig(boolean skipSnapshotSchedules)
+      throws Exception {
+    String sourceNamespace = "sourceNamespace";
+    String targetNamespace = "targetNamespace";
+    DrConfig drConfig =
+        createDrConfigAndFlipSkipSnapshotSchedules(sourceNamespace, skipSnapshotSchedules);
+    UUID taskUUID = buildTaskInfo(null, TaskType.FailoverDrConfig);
+    when(mockCommissioner.submit(any(), any())).thenReturn(taskUUID);
+    setupMockGetUniverseReplicationInfo(drConfig, sourceNamespace, targetNamespace);
+
+    DrConfigFailoverForm form = new DrConfigFailoverForm();
+    form.primaryUniverseUuid = sourceUniverse.getUniverseUUID();
+    form.drReplicaUniverseUuid = targetUniverse.getUniverseUUID();
+    form.namespaceIdSafetimeEpochUsMap = Map.of(targetNamespace, 100L);
+    assertOk(
+        doRequestWithAuthTokenAndBody(
+            "POST",
+            String.format(
+                "/api/customers/%s/dr_configs/%s/failover",
+                defaultCustomer.getUuid(), drConfig.getUuid()),
+            authToken,
+            Json.toJson(form)));
+    drConfig.refresh();
+    return XClusterConfig.getOrBadRequest(drConfig.getFailoverXClusterConfig().getUuid());
+  }
+
+  // Swapping the roles must not change whether the DR config uses PITR snapshot schedules: the new
+  // xCluster config takes what is recorded on the one it replaces, not the current runtime config.
+  @Test
+  public void testDbScopedSwitchoverKeepsSkipSnapshotSchedules() throws Exception {
+    assertTrue(
+        switchoverAndGetNewXClusterConfig(true /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
+  }
+
+  @Test
+  public void testDbScopedSwitchoverKeepsSnapshotSchedules() throws Exception {
+    assertFalse(
+        switchoverAndGetNewXClusterConfig(false /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
+  }
+
+  @Test
+  public void testDbScopedFailoverKeepsSkipSnapshotSchedules() throws Exception {
+    assertTrue(
+        failoverAndGetNewXClusterConfig(true /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
+  }
+
+  @Test
+  public void testDbScopedFailoverKeepsSnapshotSchedules() throws Exception {
+    assertFalse(
+        failoverAndGetNewXClusterConfig(false /* skipSnapshotSchedules */)
+            .isSkipSnapshotSchedules());
   }
 
   @Test

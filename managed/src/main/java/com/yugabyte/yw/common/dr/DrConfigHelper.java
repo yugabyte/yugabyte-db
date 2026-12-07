@@ -722,8 +722,8 @@ public class DrConfigHelper {
             xClusterConfig.getSourceUniverseUUID(),
             xClusterConfig.getType(),
             xClusterConfig.isAutomaticDdlMode(),
-            shouldSkipSnapshotSchedules(
-                xClusterConfig.isAutomaticDdlMode(), xClusterConfig.getSourceUniverseUUID()));
+            // The roles are swapped, but it is the same DR config; it keeps its failover mode.
+            xClusterConfig.isSkipSnapshotSchedules());
     switchoverXClusterConfig.setSecondary(true);
     switchoverXClusterConfig.update();
 
@@ -914,8 +914,8 @@ public class DrConfigHelper {
             xClusterConfig.getSourceUniverseUUID(),
             xClusterConfig.getType(),
             xClusterConfig.isAutomaticDdlMode(),
-            shouldSkipSnapshotSchedules(
-                xClusterConfig.isAutomaticDdlMode(), xClusterConfig.getSourceUniverseUUID()));
+            // The roles are swapped, but it is the same DR config; it keeps its failover mode.
+            xClusterConfig.isSkipSnapshotSchedules());
 
     try {
       if (xClusterConfig.getType() != ConfigType.Db) {
@@ -1270,9 +1270,13 @@ public class DrConfigHelper {
   }
 
   /**
-   * Whether a new xCluster config must be set up without PITR snapshot schedules. It is decided
-   * here, once, and recorded on the xCluster config, so that a later change to the runtime config
-   * does not change how an existing xCluster config is retried, edited, or failed over.
+   * Whether replication to a universe that becomes a DR replica (on create or replace replica) must
+   * be set up without PITR snapshot schedules. It is decided here, once, and recorded on the
+   * xCluster config, so that a later change to the runtime config does not change how an existing
+   * xCluster config is retried, edited, or failed over. Do not call it for the xCluster config that
+   * a switchover or a failover creates in the opposite direction: that config must take what is
+   * recorded on the config it replaces, because swapping the roles must not change whether the DR
+   * config uses PITR snapshot schedules.
    */
   private boolean shouldSkipSnapshotSchedules(boolean automaticDdlMode, UUID targetUniverseUuid) {
     return automaticDdlMode
