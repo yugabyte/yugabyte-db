@@ -21,6 +21,7 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.StateTransitionDetails;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
@@ -36,20 +37,21 @@ import org.apache.commons.collections4.CollectionUtils;
  *
  * <p>K8s counterpart of {@link RollbackEditUniverse}. The K8s path is simpler than the VM one:
  * there are no cloud instance tags, capacity reservations, or shell-configured masters to reconcile
- * - pod removal is placement-driven. Unlike the VM edit, the K8s edit does not blacklist new
- * tservers before starting them, so in an existing AZ the load balancer can already have moved data
- * onto them within the safe window. The rollback therefore drains them (blacklist, wait for data
- * move, safe-to-delete check) before removing them, and clears their blacklist entries after, since
- * later edits reuse the pod names. Only the added pods the edit's {@code POD_INFO} recorded are
- * drained, since the blacklist needs their addresses. If the edit failed before that (for example
- * while waiting for a pod that stayed Pending), its new pods are removed without a drain, as before
- * this change. Like the edit's own removal path, the drain needs the cluster's surviving tservers
- * to be up, so the rollback first waits for them with the usual bounded timeout. If one is down,
- * the rollback fails there, before that cluster's tservers are blacklisted, and can be retried once
- * it is back. Clusters are rolled back one after the other, so a failure in the read replica comes
- * after the primary was already rolled back. If the rollback fails after the blacklist was set (for
- * example in the data move or the safe-to-delete check), the entries stay until a retry, which sets
- * and clears them again. This task is a placement modification task, so its failed run stays the
+ * - pod removal is placement-driven. Like the VM edit, the K8s edit blacklists the tservers it adds
+ * before starting them, so they get no data within the safe window. An edit run by an earlier YBA
+ * build did not, and in an existing AZ the load balancer may have moved data onto them. The
+ * rollback therefore still drains the added tservers (blacklist, wait for data move, safe-to-delete
+ * check) before removing them. Only the added pods the edit's {@code POD_INFO} recorded are
+ * drained. If the edit failed before that (for example while waiting for a pod that stayed
+ * Pending), its new pods are removed without a drain. After the removal, every tserver the edit
+ * adds comes off the blacklist, recorded or not, since later edits reuse the pod names. Like the
+ * edit's own removal path, the drain needs the cluster's surviving tservers to be up, so the
+ * rollback first waits for them with the usual bounded timeout. If one is down, the rollback fails
+ * there, before that cluster's tservers are blacklisted, and can be retried once it is back.
+ * Clusters are rolled back one after the other, so a failure in the read replica comes after the
+ * primary was already rolled back. If the rollback fails after the blacklist was set (for example
+ * in the data move or the safe-to-delete check), the entries stay until a retry, which sets and
+ * clears them again. This task is a placement modification task, so its failed run stays the
  * universe's {@code placementModificationTaskUuid} (unlock only clears it on success). Until a
  * retry succeeds, only that retry and the {@code SAFE_TO_RUN_IF_UNIVERSE_BROKEN} tasks can run, and
  * none of them create pods, so no later edit can reuse these pod names while the entries are set.
@@ -280,9 +282,29 @@ public class RollbackEditKubernetesUniverse extends KubernetesTaskBase {
         taskParams().useNewHelmNamingStyle,
         universe.isYbcEnabled());
 
-    if (!addedTservers.isEmpty()) {
-      // Clear the entries so a later edit can reuse these pod names.
-      createClearTserverBlacklistTasks(universe, addedTservers);
+    // Clear the entries so a later edit can reuse these pod names: the drain's, and the edit's for
+    // every tserver it adds, including pods POD_INFO did not record. Removing an address that is
+    // not on the blacklist does nothing.
+    Set<String> recordedTservers =
+        addedTservers.stream().map(n -> n.nodeName).collect(Collectors.toSet());
+    Set<NodeDetails> blacklistedTservers = new HashSet<>(addedTservers);
+    withPodAddresses(
+            universe,
+            targetCluster.uuid,
+            targetPI,
+            getPodsToAdd(
+                targetPlacement,
+                preEditPlacement,
+                ServerType.TSERVER,
+                isMultiAz,
+                isReadOnlyCluster),
+            isMultiAz,
+            isReadOnlyCluster)
+        .stream()
+        .filter(n -> !recordedTservers.contains(n.nodeName))
+        .forEach(blacklistedTservers::add);
+    if (!blacklistedTservers.isEmpty()) {
+      createClearTserverBlacklistTasks(universe, blacklistedTservers);
     }
 
     // Resync YBA's view of the surviving pods.

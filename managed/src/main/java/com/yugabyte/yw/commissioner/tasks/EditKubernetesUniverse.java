@@ -962,7 +962,37 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     }
 
     // Bring up new tservers.
+    Set<NodeDetails> newTservers =
+        tserversToAdd.isEmpty()
+            ? Collections.emptySet()
+            : withPodAddresses(
+                universe,
+                newCluster.uuid,
+                newPI,
+                Maps.filterKeys(tserversToAddAzMap, az -> !fullMoveTserverAZs.contains(az)),
+                isMultiAZ,
+                isReadOnlyCluster);
     if (!tserversToAdd.isEmpty()) {
+      // Blacklist the new tservers before they start, as the VM edit does, so no data moves onto
+      // them before the rollback checkpoint, and a rollback only has to remove their pods. On a
+      // retry, skip the ones an earlier attempt started: that attempt blacklisted them, and may
+      // have taken them off the blacklist after the checkpoint. The pods it added are in current,
+      // not in universe, whose nodes are the ones in the first attempt's params.
+      Set<String> liveTservers =
+          isFirstTry()
+              ? Collections.emptySet()
+              : getLiveTserverNodes(current).stream()
+                  .map(n -> n.nodeName)
+                  .collect(Collectors.toSet());
+      Set<NodeDetails> tserversToBlacklist =
+          newTservers.stream()
+              .filter(n -> !liveTservers.contains(n.nodeName))
+              .collect(Collectors.toSet());
+      if (!tserversToBlacklist.isEmpty()) {
+        createModifyBlackListTask(
+                tserversToBlacklist, null /* removeNodes */, false /* isLeaderBlacklist */)
+            .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      }
       startNewPods(
           universe.getName(),
           tserversToAdd,
@@ -999,6 +1029,11 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     // blacklisting of existing tservers (mirrors the VM EditUniverse checkpoint before
     // createPlacementInfoTask). New-pod scale-up above stays in the safe window.
     createMarkRollbackUnsafeTaskOnce();
+    if (!newTservers.isEmpty()) {
+      createModifyBlackListTask(
+              null /* addNodes */, newTservers /* removeNodes */, false /* isLeaderBlacklist */)
+          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+    }
     // Update the blacklist servers on master leader.
     createPlacementInfoTask(tserversToRemove, taskParams().clusters)
         .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);

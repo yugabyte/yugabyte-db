@@ -35,6 +35,8 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.MetricSourceState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -2001,6 +2003,74 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
     getRunnableTask().addSubTaskGroup(podsWait);
     getRunnableTask().addSubTaskGroup(pvcDeletes);
     getRunnableTask().addSubTaskGroup(tserverPvcDeletes);
+  }
+
+  /**
+   * The given tservers to add (named as {@link #getPodsToAdd} names them), each with the address
+   * and RPC port its pod will have, as POD_INFO records them. The server blacklist needs addresses,
+   * and these pods may not exist yet.
+   */
+  protected Set<NodeDetails> withPodAddresses(
+      Universe universe,
+      UUID clusterUuid,
+      PlacementInfo pi,
+      Map<UUID, Set<NodeDetails>> tserversToAddAzMap,
+      boolean isMultiAz,
+      boolean isReadOnlyCluster) {
+    Map<UUID, String> azToDomain = KubernetesUtil.getDomainPerAZ(pi);
+    int tserverRpcPort = universe.getUniverseDetails().communicationPorts.tserverRpcPort;
+    Set<NodeDetails> tservers = new HashSet<>();
+    tserversToAddAzMap.forEach(
+        (azUuid, pods) -> {
+          AvailabilityZone az = AvailabilityZone.getOrBadRequest(azUuid);
+          Map<String, String> azConfig = CloudInfoInterface.fetchEnvVars(az);
+          String podAddressTemplate =
+              KubernetesUtil.getK8sPropertyFromConfigOrDefault(
+                  null,
+                  CloudInfoInterface.fetchEnvVars(az.getRegion()),
+                  azConfig,
+                  "KUBE_POD_ADDRESS_TEMPLATE",
+                  Util.K8S_POD_FQDN_TEMPLATE);
+          String namespace =
+              KubernetesUtil.getKubernetesNamespace(
+                  isMultiAz,
+                  taskParams().nodePrefix,
+                  az.getCode(),
+                  azConfig,
+                  taskParams().useNewHelmNamingStyle,
+                  isReadOnlyCluster);
+          String helmFullName =
+              KubernetesUtil.getHelmFullNameWithSuffix(
+                  isMultiAz,
+                  taskParams().nodePrefix,
+                  universe.getName(),
+                  az.getCode(),
+                  taskParams().useNewHelmNamingStyle,
+                  isReadOnlyCluster);
+          for (NodeDetails pod : pods) {
+            // A node name is its pod's hostname without the helm full name, plus the AZ and read
+            // replica suffixes (see POD_INFO).
+            String hostname =
+                helmFullName
+                    + StringUtils.substringBefore(
+                        StringUtils.removeEnd(pod.nodeName, Universe.READONLY), "_");
+            NodeDetails tserver = new NodeDetails();
+            tserver.nodeName = pod.nodeName;
+            tserver.azUuid = azUuid;
+            tserver.placementUuid = clusterUuid;
+            tserver.tserverRpcPort = tserverRpcPort;
+            tserver.cloudInfo = new CloudSpecificInfo();
+            tserver.cloudInfo.private_ip =
+                KubernetesUtil.formatPodAddress(
+                    podAddressTemplate,
+                    hostname,
+                    helmFullName + "yb-tservers",
+                    namespace,
+                    azToDomain.get(azUuid));
+            tservers.add(tserver);
+          }
+        });
+    return tservers;
   }
 
   /*
