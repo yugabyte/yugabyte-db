@@ -2190,8 +2190,10 @@ class PgCloneTestConcurrentDdlDisabled : public PgCloneTest {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_concurrent_ddl) = false;
-    // A hung clone fails in one minute instead of ten.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_clone_pg_schema_rpc_timeout_ms) = 60 * 1000;
+    // A hung clone fails in one minute instead of ten. Sanitizer builds need longer: ysql_dump
+    // alone can take most of a minute there.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_clone_pg_schema_rpc_timeout_ms) =
+        60 * 1000 * kTimeMultiplier;
     PgCloneTest::SetUp();
   }
 };
