@@ -51,6 +51,9 @@ struct od_client {
 	uint64_t time_setup;
 	uint64_t time_last_active;
 
+	bool physical_rep;
+	bool logical_rep;
+
 	kiwi_be_startup_t startup;
 	/*
 	 * YB: All GUC settings sent in startup packet other than
@@ -164,6 +167,8 @@ static inline void od_client_init(od_client_t *client)
 	client->time_setup = 0;
 	client->notify_io = NULL;
 	client->ctl.op = OD_CLIENT_OP_NONE;
+	client->physical_rep = false;
+	client->logical_rep = false;
 #ifdef LDAP_FOUND
 	client->ldap_storage_username = NULL;
 	client->ldap_storage_username_len = 0;
