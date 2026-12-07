@@ -209,6 +209,11 @@ Status TestAdminClient::WaitForSnapshotComplete(
           if (check_deleted && s.IsNotFound()) {
             return true;
           }
+          // E.g. the leader briefly lost its lease; the next iteration finds the current leader.
+          if (resp.error().code() == master::MasterErrorPB::NOT_THE_LEADER) {
+            LOG(INFO) << "Retrying ListSnapshots: " << s;
+            return false;
+          }
           return s;
         }
         if (resp.snapshots_size() != 1) {
