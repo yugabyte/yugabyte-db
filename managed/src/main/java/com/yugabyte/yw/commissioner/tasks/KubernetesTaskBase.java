@@ -1286,8 +1286,9 @@ public abstract class KubernetesTaskBase extends UniverseDefinitionTaskBase {
   }
 
   /**
-   * For the releases that skipped helm's Ready wait, waits for what helm would have checked: every
-   * pod Ready and every LoadBalancer service addressed.
+   * For the releases that skipped helm's Ready wait, waits for what helm would have checked: the
+   * master and tserver StatefulSets reporting all replicas ready, and every LoadBalancer service
+   * addressed.
    */
   public void createWaitForSkippedHelmReadyWaitTask(
       String universeName, KubernetesPlacement placement, boolean isReadOnlyCluster) {
