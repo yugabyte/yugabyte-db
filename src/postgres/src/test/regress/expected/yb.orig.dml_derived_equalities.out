@@ -1920,7 +1920,7 @@ EXPLAIN (COSTS OFF) /*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i8_gen)
  Sort
    Sort Key: r.id
    ->  YB Batched Nested Loop Join
-         Join Filter: (t.c = r.r4)
+         Join Filter: (r.r4 = t.c)
          ->  Seq Scan on xint_ref r
          ->  Index Scan using xint_i8_gen on xint_i8 t
                Index Cond: (ROW(bk, c) = ANY (ARRAY[ROW((yb_hash_code((r.r4)::bigint) % 5), r.r4), ROW((yb_hash_code(($1)::bigint) % 5), $1), ROW((yb_hash_code(($2)::bigint) % 5), $2), ..., ROW((yb_hash_code(($1023)::bigint) % 5), $1023)]))
@@ -1959,7 +1959,7 @@ EXPLAIN (COSTS OFF) /*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i4_gen)
  Sort
    Sort Key: r.id
    ->  YB Batched Nested Loop Join
-         Join Filter: (t.c = r.r8)
+         Join Filter: (r.r8 = t.c)
          ->  Seq Scan on xint_ref r
          ->  Index Scan using xint_i4_gen on xint_i4 t
                Index Cond: (ROW(bk, c) = ANY (ARRAY[ROW((yb_hash_code(CASE WHEN ((r.r8 >= '-2147483648'::bigint) AND (r.r8 <= '2147483647'::bigint)) THEN (r.r8)::integer ELSE NULL::integer END) % 5), r.r8), ROW((yb_hash_code(CASE WHEN (($1 >= '-2147483648'::bigint) AND ($1 <= '2147483647'::bigint)) THEN ($1)::integer ELSE NULL::integer END) % 5), $1), ROW((yb_hash_code(CASE WHEN (($2 >= '-2147483648'::bigint) AND ($2 <= '2147483647'::bigint)) THEN ($2)::integer ELSE NULL::integer END) % 5), $2), ..., ROW((yb_hash_code(CASE WHEN (($1023 >= '-2147483648'::bigint) AND ($1023 <= '2147483647'::bigint)) THEN ($1023)::integer ELSE NULL::integer END) % 5), $1023)]))
@@ -1997,7 +1997,7 @@ EXPLAIN (COSTS OFF) /*+ Leading((r t)) YbBatchedNL(r t) IndexScan(t xint_i2_gen)
  Sort
    Sort Key: r.id
    ->  YB Batched Nested Loop Join
-         Join Filter: (t.c = r.r4)
+         Join Filter: (r.r4 = t.c)
          ->  Seq Scan on xint_ref r
          ->  Index Scan using xint_i2_gen on xint_i2 t
                Index Cond: (ROW(bk, c) = ANY (ARRAY[ROW((yb_hash_code(CASE WHEN ((r.r4 >= '-32768'::integer) AND (r.r4 <= 32767)) THEN (r.r4)::smallint ELSE NULL::smallint END) % 5), r.r4), ROW((yb_hash_code(CASE WHEN (($1 >= '-32768'::integer) AND ($1 <= 32767)) THEN ($1)::smallint ELSE NULL::smallint END) % 5), $1), ROW((yb_hash_code(CASE WHEN (($2 >= '-32768'::integer) AND ($2 <= 32767)) THEN ($2)::smallint ELSE NULL::smallint END) % 5), $2), ..., ROW((yb_hash_code(CASE WHEN (($1023 >= '-32768'::integer) AND ($1023 <= 32767)) THEN ($1023)::smallint ELSE NULL::smallint END) % 5), $1023)]))
