@@ -15,7 +15,6 @@
 #include <atomic>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -224,9 +223,6 @@ class PgSupervisor : public ProcessSupervisor {
 // String-type flags are single-quoted (with internal quotes escaped), unless already quoted.
 // Non-string-type flags are returned as-is.
 std::string FormatPgGFlagValue(const std::string& value, const std::string& type);
-
-// Returns the GLIBC_TUNABLES value `tunables` without its glibc.pthread.rseq setting.
-std::string RemoveGlibcRseqTunable(std::string_view tunables);
 
 }  // namespace pgwrapper
 }  // namespace yb

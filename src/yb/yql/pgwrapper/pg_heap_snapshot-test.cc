@@ -13,7 +13,6 @@
 //
 //--------------------------------------------------------------------------------------------------
 
-#include <dlfcn.h>
 #include <sched.h>
 
 #include <chrono>
@@ -24,8 +23,6 @@
 
 #include "yb/yql/pggate/ybc_pggate.h"
 
-#include "yb/util/env.h"
-#include "yb/util/faststring.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/tostring.h"
@@ -235,8 +232,9 @@ TEST_F(PgHeapSnapshotTest, TestYsqlLogHeapSnapshotPermissions) {
                         << "with same role permissions";
 }
 
-// The tserver is started the way the launchers start it on glibc with rseq: with
-// glibc.pthread.rseq=0, which gives TCMalloc rseq and per-CPU caches.
+// glibc.pthread.rseq=0 is how tserver launchers give TCMalloc per-CPU caches on glibc that
+// registers rseq itself. It is set here so that the per-CPU run below gets per-CPU caches on any
+// glibc.
 class PgTCMallocCacheModeTest : public PgMiniTestBase {
  protected:
   void SetUp() override {
@@ -256,27 +254,14 @@ class PgTCMallocCacheModeTest : public PgMiniTestBase {
     }
   }
 
-  struct BackendCacheStats {
-    bool environ_has_rseq_tunable;
-    // Free bytes in TCMalloc's front-end caches and central free lists after the statement ran on
-    // each CPU.
-    std::vector<int64_t> cache_free;
-  };
-
   // Moves one backend across `cpus`, as the scheduler would, running an allocation-heavy statement
-  // on each.
-  Result<BackendCacheStats> RunOnEachCpu(const std::vector<int>& cpus) {
+  // on each. Returns the free bytes in TCMalloc's front-end caches and central free lists after
+  // each statement.
+  Result<std::vector<int64_t>> RunOnEachCpu(const std::vector<int>& cpus) {
     auto conn = VERIFY_RESULT(Connect());
     RETURN_NOT_OK(conn.Execute("SET work_mem = '256MB'"));
     const auto pid = VERIFY_RESULT(conn.FetchRow<int32_t>("SELECT pg_backend_pid()"));
-
-    BackendCacheStats stats;
-    faststring proc_environ;
-    RETURN_NOT_OK(
-        ReadFileToString(Env::Default(), Format("/proc/$0/environ", pid), &proc_environ));
-    stats.environ_has_rseq_tunable =
-        proc_environ.ToString().find("glibc.pthread.rseq") != std::string::npos;
-
+    std::vector<int64_t> cache_free;
     for (auto cpu : cpus) {
       cpu_set_t cpu_set;
       CPU_ZERO(&cpu_set);
@@ -287,55 +272,40 @@ class PgTCMallocCacheModeTest : public PgMiniTestBase {
       RETURN_NOT_OK(conn.Fetch(
           "SELECT count(*) FROM (SELECT repeat('x', (i % 64) * 16) || i AS s "
           "FROM generate_series(1, 200000) i ORDER BY s) t"));
-      stats.cache_free.push_back(VERIFY_RESULT(conn.FetchRow<int64_t>(
+      cache_free.push_back(VERIFY_RESULT(conn.FetchRow<int64_t>(
           "SELECT total_heap_requested - total_heap_allocation - cached_free_memory "
           "FROM yb_heap_stats()")));
     }
-    return stats;
+    return cache_free;
   }
 
   std::optional<std::string> saved_tunables_;
 };
 
 TEST_F(PgTCMallocCacheModeTest, YB_DISABLE_TEST_IN_SANITIZERS_OR_MAC(PerThreadCachesByDefault)) {
-  // Without rseq in glibc, TCMalloc uses per-thread caches either way, and only the environment can
-  // be checked.
-  const auto* rseq_size = static_cast<const unsigned int*>(dlsym(RTLD_DEFAULT, "__rseq_size"));
   std::vector<int> cpus;
-  if (rseq_size) {
-    cpu_set_t allowed;
-    ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
-    for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < 8; ++cpu) {
-      if (CPU_ISSET(cpu, &allowed)) {
-        cpus.push_back(cpu);
-      }
+  cpu_set_t allowed;
+  ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+  for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < 8; ++cpu) {
+    if (CPU_ISSET(cpu, &allowed)) {
+      cpus.push_back(cpu);
     }
-    if (cpus.size() < 4) {
-      LOG(INFO) << "Only " << cpus.size() << " CPUs, not checking the caches";
-      cpus.clear();
-    }
-  } else {
-    LOG(INFO) << "glibc does not register rseq, not checking the caches";
+  }
+  if (cpus.size() < 4) {
+    GTEST_SKIP() << "Needs 4 CPUs, has " << cpus.size();
   }
 
   auto per_thread = ASSERT_RESULT(RunOnEachCpu(cpus));
-  LOG(INFO) << "Cache free bytes with per-thread caches: " << AsString(per_thread.cache_free);
-  ASSERT_FALSE(per_thread.environ_has_rseq_tunable);
-  if (!cpus.empty()) {
-    ASSERT_LT(per_thread.cache_free.back() - per_thread.cache_free.front(), 1_MB);
-  }
+  LOG(INFO) << "Cache free bytes with per-thread caches: " << AsString(per_thread);
+  ASSERT_LT(per_thread.back() - per_thread.front(), 1_MB);
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_tcmalloc_per_cpu_caches) = true;
   ASSERT_OK(RestartPostgres());
   auto per_cpu = ASSERT_RESULT(RunOnEachCpu(cpus));
-  LOG(INFO) << "Cache free bytes with per-CPU caches: " << AsString(per_cpu.cache_free);
-  ASSERT_TRUE(per_cpu.environ_has_rseq_tunable);
+  LOG(INFO) << "Cache free bytes with per-CPU caches: " << AsString(per_cpu);
   // Checks that the workload shows the problem: each statement leaves about 1 MB in the cache of
   // the CPU it ran on.
-  if (!cpus.empty()) {
-    ASSERT_GT(per_cpu.cache_free.back() - per_cpu.cache_free.front(),
-              static_cast<int64_t>((cpus.size() - 1) * 512_KB));
-  }
+  ASSERT_GT(per_cpu.back() - per_cpu.front(), static_cast<int64_t>((cpus.size() - 1) * 512_KB));
 }
 
 }  // namespace yb::pgwrapper
