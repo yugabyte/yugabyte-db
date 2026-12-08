@@ -108,7 +108,9 @@ public class InstanceTypeDiskLimitsUpdater {
               if (codes != null) {
                 Provider.maybeGet(providerUuid)
                     .ifPresent(
-                        p -> saveAwsLimits(p, InstanceType.getInstanceTypes(providerUuid, codes)));
+                        p ->
+                            saveAwsLimits(
+                                p, InstanceType.getInstanceTypes(providerUuid, codes), true));
               }
             });
     if (!queued) {
@@ -180,15 +182,17 @@ public class InstanceTypeDiskLimitsUpdater {
       return;
     }
     try {
+      boolean allowUnsupported =
+          confGetter.getConfForScope(provider, ProviderConfKeys.allowUnsupportedInstances);
       List<InstanceType> missing =
-          InstanceType.findByProvider(provider, confGetter).stream()
+          InstanceType.findByProvider(provider, confGetter, allowUnsupported).stream()
               .filter(InstanceTypeDiskLimitsUpdater::hasNoLimits)
               .collect(Collectors.toList());
       if (!missing.isEmpty()) {
         if (CloudType.gcp.toString().equals(provider.getCode())) {
           saveGcpLimits(missing);
         } else if (CloudType.aws.toString().equals(provider.getCode())) {
-          saveAwsLimits(provider, missing);
+          saveAwsLimits(provider, missing, false);
         } else if (CloudType.azu.toString().equals(provider.getCode())) {
           saveAzureLimits(provider, missing);
         }
@@ -218,7 +222,13 @@ public class InstanceTypeDiskLimitsUpdater {
     return current == null || current.getInstanceTypeDetails() == null ? null : current;
   }
 
-  private void saveAwsLimits(Provider provider, List<InstanceType> instanceTypes) {
+  /**
+   * @param skipResetRows true for types from a pricing refresh. Every completed refresh sets
+   *     tenancy on the types it stores, so a null tenancy means another refresh has reset the row
+   *     and not yet rewritten it. That refresh queues its own update.
+   */
+  private void saveAwsLimits(
+      Provider provider, List<InstanceType> instanceTypes, boolean skipResetRows) {
     Map<String, InstanceType> remaining = new HashMap<>();
     for (InstanceType instanceType : instanceTypes) {
       if (instanceType.getInstanceTypeDetails() != null) {
@@ -242,14 +252,16 @@ public class InstanceTypeDiskLimitsUpdater {
           continue;
         }
         InstanceType current = reload(instanceType);
-        if (current != null) {
-          AWSCloudImpl.DiskLimits diskLimits = entry.getValue();
-          BaselineDiskLimit baseline = new BaselineDiskLimit();
-          baseline.throughputMBps = diskLimits.getThroughputMBps();
-          baseline.iops = diskLimits.getIops();
-          current.getInstanceTypeDetails().baselineDiskLimits = Collections.singletonList(baseline);
-          current.save();
+        if (current == null
+            || (skipResetRows && current.getInstanceTypeDetails().tenancy == null)) {
+          continue;
         }
+        AWSCloudImpl.DiskLimits diskLimits = entry.getValue();
+        BaselineDiskLimit baseline = new BaselineDiskLimit();
+        baseline.throughputMBps = diskLimits.getThroughputMBps();
+        baseline.iops = diskLimits.getIops();
+        current.getInstanceTypeDetails().baselineDiskLimits = Collections.singletonList(baseline);
+        current.save();
       }
     }
   }

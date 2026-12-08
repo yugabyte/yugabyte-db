@@ -72,6 +72,12 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     return details;
   }
 
+  private static InstanceTypeDetails refreshedDetails() {
+    InstanceTypeDetails details = new InstanceTypeDetails();
+    details.tenancy = PublicCloudConstants.Tenancy.Shared;
+    return details;
+  }
+
   private static BaselineDiskLimit limits(
       StorageType storageType, Double throughputMBps, Integer iops) {
     BaselineDiskLimit limits = new BaselineDiskLimit();
@@ -363,7 +369,7 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
   @Test
   public void testUpdateAwsInBackground() throws Exception {
     Provider provider = awsProviderWithRegions("us-west-2");
-    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, details(null, null));
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, refreshedDetails());
     when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
         .thenReturn(ImmutableMap.of("c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000)));
 
@@ -373,6 +379,57 @@ public class InstanceTypeDiskLimitsUpdaterTest extends FakeDBApplication {
     assertEquals(
         Collections.singletonList(limits(null, 81.25, 4000)),
         load(provider, "c5.large").baselineDiskLimits);
+  }
+
+  @Test
+  public void testUpdateAwsSkipsRowsResetByRefresh() throws Exception {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "c5.large", 2, 4.0, refreshedDetails());
+    // Reset by a refresh that has not rewritten it yet.
+    InstanceType.upsert(provider.getUuid(), "m5.large", 2, 8.0, new InstanceTypeDetails());
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
+        .thenReturn(
+            ImmutableMap.of(
+                "c5.large", new AWSCloudImpl.DiskLimits(81.25, 4000),
+                "m5.large", new AWSCloudImpl.DiskLimits(81.25, 3600)));
+
+    updater.updateAwsInBackground(provider, ImmutableSet.of("c5.large", "m5.large"));
+    updater.awaitBackgroundUpdates();
+
+    assertEquals(
+        Collections.singletonList(limits(null, 81.25, 4000)),
+        load(provider, "c5.large").baselineDiskLimits);
+    InstanceTypeDetails reset = load(provider, "m5.large");
+    assertNull(reset.baselineDiskLimits);
+    assertNull(reset.tenancy);
+  }
+
+  @Test
+  public void testBackfillAwsIncludesUnsupportedPrefixWhenAllowed() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    mutableConfigFactory
+        .forProvider(provider)
+        .setValue(ProviderConfKeys.allowUnsupportedInstances.getKey(), "true");
+    InstanceType.upsert(provider.getUuid(), "x2iedn.xlarge", 4, 128.0, details(null, null));
+    when(mockAWSCloudImpl.getInstanceTypeDiskLimits(any(), eq("us-west-2"), any()))
+        .thenReturn(ImmutableMap.of("x2iedn.xlarge", new AWSCloudImpl.DiskLimits(150.0, 6000)));
+
+    updater.backfillMissing(provider);
+
+    assertEquals(
+        Collections.singletonList(limits(null, 150.0, 6000)),
+        load(provider, "x2iedn.xlarge").baselineDiskLimits);
+  }
+
+  @Test
+  public void testBackfillAwsSkipsUnsupportedPrefixByDefault() {
+    Provider provider = awsProviderWithRegions("us-west-2");
+    InstanceType.upsert(provider.getUuid(), "x2iedn.xlarge", 4, 128.0, details(null, null));
+
+    updater.backfillMissing(provider);
+
+    verify(mockAWSCloudImpl, never()).getInstanceTypeDiskLimits(any(), any(), any());
+    assertNull(load(provider, "x2iedn.xlarge").baselineDiskLimits);
   }
 
   @Test
