@@ -320,7 +320,6 @@ TRUNCATE typmod_idx_info;
 DROP TABLE guc_test;
 -- Only indexes that reference the altered column, including through INCLUDE, are checked.
 -- Reuse is turned off to show which.
--- Indexes with whole-row references cannot be built yet (#35808).
 CREATE TABLE dep_test (k int PRIMARY KEY, a varchar(10), b varchar(10));
 CREATE INDEX NONCONCURRENTLY idx_dep_expr_a ON dep_test (lower(a));
 CREATE INDEX NONCONCURRENTLY idx_dep_part_a ON dep_test (k) WHERE a <> '';
