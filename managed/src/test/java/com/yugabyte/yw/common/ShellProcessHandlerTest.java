@@ -10,11 +10,7 @@ import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertThrows;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Level;
@@ -25,12 +21,9 @@ import com.typesafe.config.Config;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -40,13 +33,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.SynchronousQueue;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import junit.framework.TestCase;
 import org.apache.commons.io.FileUtils;
@@ -69,8 +55,6 @@ public class ShellProcessHandlerTest extends TestCase {
   @Mock PlatformScheduler mockPlatformScheduler;
 
   @Mock RuntimeConfGetter runtimeConfGetter;
-
-  @Mock ShutdownHookHandler shutdownHookHandler;
 
   static String TMP_STORAGE_PATH = "/tmp/yugaware_tests/spht_certs";
   static final String COMMAND_OUTPUT_LOGS_DELETE = "yb.logs.cmdOutputDelete";
@@ -95,12 +79,7 @@ public class ShellProcessHandlerTest extends TestCase {
         .thenReturn(-1);
     ShellLogsManager shellLogsManager =
         new ShellLogsManager(mockPlatformScheduler, mockRuntimeConfigFactory, runtimeConfGetter);
-    shellProcessHandler =
-        new ShellProcessHandler(
-            mockConfig,
-            runtimeConfGetter,
-            shellLogsManager,
-            new PlatformExecutorFactory(mockConfig, shutdownHookHandler));
+    shellProcessHandler = new ShellProcessHandler(mockConfig, runtimeConfGetter, shellLogsManager);
   }
 
   @After
@@ -320,111 +299,43 @@ public class ShellProcessHandlerTest extends TestCase {
   }
 
   @Test
-  public void testFailedReadOfSensitiveOutputFailsTheCommand() throws Exception {
-    ExecutorService readers = Executors.newCachedThreadPool();
-    try {
-      long deadlineMs = System.currentTimeMillis() + 5000;
-      ShellProcessHandler.OutputCollector collector =
-          new ShellProcessHandler.OutputCollector(readers, failingAfterOneByte(), Long.MAX_VALUE);
-      IOException e =
-          assertThrows(
-              IOException.class, () -> collector.getReader("cmd", deadlineMs, false /*destroyed*/));
-      assertEquals("read failed", e.getCause().getMessage());
-
-      // Killing a process closes its streams, so then a failed read is expected and what was read
-      // is used.
-      ShellProcessHandler.OutputCollector killed =
-          new ShellProcessHandler.OutputCollector(readers, failingAfterOneByte(), Long.MAX_VALUE);
-      try (BufferedReader reader = killed.getReader("cmd", deadlineMs, true /*destroyed*/)) {
-        assertEquals("x", reader.readLine());
-      }
-    } finally {
-      readers.shutdownNow();
-    }
-  }
-
-  private static InputStream failingAfterOneByte() {
-    return new InputStream() {
-      private boolean sent;
-
-      @Override
-      public int read() throws IOException {
-        if (!sent) {
-          sent = true;
-          return 'x';
-        }
-        throw new IOException("read failed");
-      }
-    };
-  }
-
-  @Test
-  public void testOutputReadAfterTheDeadlineIsDiscarded() throws Exception {
-    ExecutorService readers = Executors.newCachedThreadPool();
-    PipedOutputStream writer = new PipedOutputStream();
-    try {
-      ShellProcessHandler.OutputCollector collector =
-          new ShellProcessHandler.OutputCollector(
-              readers, new PipedInputStream(writer), Long.MAX_VALUE);
-      writer.write("first\n".getBytes());
-      writer.flush();
-      // The pipe stays open, so this gives up at the deadline and returns what was read.
-      try (BufferedReader reader =
-          collector.getReader("cmd", System.currentTimeMillis() + 1000, false /*destroyed*/)) {
-        assertEquals("first", reader.readLine());
-      }
-      // The pipe is still drained, so this write doesn't block, but nothing more is kept.
-      writer.write(new byte[1024 * 1024]);
-      writer.flush();
-      assertEquals(0, collector.bufferedBytes());
-    } finally {
-      writer.close();
-      readers.shutdownNow();
-    }
-  }
-
-  @Test
-  public void testRejectedOutputReaderKillsTheProcess() throws Exception {
-    ThreadPoolExecutor shutDown =
-        new ThreadPoolExecutor(0, 1, 1, TimeUnit.SECONDS, new SynchronousQueue<>());
-    shutDown.shutdown();
-    PlatformExecutorFactory executorFactory = mock(PlatformExecutorFactory.class);
-    when(executorFactory.createExecutor(
-            anyString(),
-            anyInt(),
-            anyInt(),
-            any(Duration.class),
-            any(BlockingQueue.class),
-            any(ThreadFactory.class)))
-        .thenReturn(shutDown);
-    ShellProcessHandler handler =
-        new ShellProcessHandler(
-            mockConfig,
-            runtimeConfGetter,
-            new ShellLogsManager(
-                mockPlatformScheduler, mockRuntimeConfigFactory, runtimeConfGetter),
-            executorFactory);
-    Path pidFile = Paths.get(TMP_STORAGE_PATH, "rejected.pid");
-    String testCmd = String.format("echo -n $$ > %s; exec sleep 60", pidFile);
-
+  public void testSensitiveOutputOfManyMegabytesOnBothStreams() throws IOException {
+    // stderr fills its pipe before anything is written to stdout, and each stream is many times the
+    // size of a pipe, so the command only finishes if both pipes are read as they fill. fold writes
+    // in small pieces, so the pipe is often empty for a moment: waiting long after such a pass,
+    // such as a fixed 20 ms, leaves the writer blocked on a full pipe and takes over 5 s here.
+    String testCmd =
+        "head -c 8000000 /dev/zero | tr '\\0' e | fold -w 99 >&2;"
+            + " head -c 8000000 /dev/zero | tr '\\0' o | fold -w 99";
     long startMs = System.currentTimeMillis();
     ShellResponse response =
-        handler.run(
+        shellProcessHandler.run(
             List.of(createTestShellScript(testCmd)),
-            ShellProcessContext.builder().sensitiveOutput(true).build());
-    assertTrue(System.currentTimeMillis() - startMs < 10000);
-    assertNotEquals(0, response.code);
+            ShellProcessContext.builder().sensitiveOutput(true).timeoutSecs(60).build());
+    assertTrue(System.currentTimeMillis() - startMs < 3000);
+    assertEquals(0, response.code);
+    // 8000000 characters, and a newline after every 99 of them.
+    assertEquals(8000000 + 8000000 / 99, response.message.length());
+  }
 
-    // The kill can land before the script writes its pid, and then nothing was left running.
-    if (Files.exists(pidFile)) {
-      long pid = Long.parseLong(new String(Files.readAllBytes(pidFile)).trim());
-      for (int i = 0;
-          i < 50 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
-          i++) {
-        Thread.sleep(100);
-      }
-      assertFalse(ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false));
-    }
+  @Test
+  public void testFailedReadOfSensitiveOutputFailsTheCommand() {
+    InputStream failing =
+        new InputStream() {
+          @Override
+          public int available() {
+            return 1;
+          }
+
+          @Override
+          public int read() throws IOException {
+            throw new IOException("read failed");
+          }
+        };
+    ShellProcessHandler.OutputCollector collector =
+        new ShellProcessHandler.OutputCollector(failing, Long.MAX_VALUE);
+    IOException e = assertThrows(IOException.class, collector::readAvailable);
+    assertEquals("read failed", e.getMessage());
   }
 
   @Test
@@ -433,22 +344,16 @@ public class ShellProcessHandlerTest extends TestCase {
     // keeps the command's stdout and stderr open after the command exits.
     Path pidFile = Paths.get(TMP_STORAGE_PATH, "orphan.pid");
     String testCmd = String.format("echo output; (sleep 60 & echo -n $! > %s)", pidFile);
-    Duration readTimeout = ShellProcessHandler.OUTPUT_READ_TIMEOUT;
-    ShellProcessHandler.OUTPUT_READ_TIMEOUT = Duration.ofSeconds(3);
     try {
       long startMs = System.currentTimeMillis();
       ShellResponse response =
           shellProcessHandler.run(
               List.of(createTestShellScript(testCmd)),
               ShellProcessContext.builder().sensitiveOutput(true).build());
-      // One wait of OUTPUT_READ_TIMEOUT shared by stdout and stderr, not one each.
-      long durationMs = System.currentTimeMillis() - startMs;
-      assertTrue(durationMs >= 3000);
-      assertTrue(durationMs < 5500);
+      assertTrue(System.currentTimeMillis() - startMs < 2000);
       assertEquals(0, response.code);
       assertEquals("output", response.message);
     } finally {
-      ShellProcessHandler.OUTPUT_READ_TIMEOUT = readTimeout;
       if (Files.exists(pidFile)) {
         long pid = Long.parseLong(new String(Files.readAllBytes(pidFile)).trim());
         ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);

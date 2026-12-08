@@ -17,7 +17,6 @@ import static com.yugabyte.yw.common.ShellResponse.ERROR_CODE_SUCCESS;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
@@ -43,17 +42,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import javax.annotation.Nullable;
 import javax.inject.Singleton;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.MapUtils;
@@ -69,19 +61,16 @@ import play.libs.Json;
 public class ShellProcessHandler {
 
   private static final Duration DESTROY_GRACE_TIMEOUT = Duration.ofMinutes(5);
-  // How long, in total, to wait for the output that is kept in memory once the process has exited.
-  @VisibleForTesting static Duration OUTPUT_READ_TIMEOUT = Duration.ofSeconds(10);
+  // How long to wait before reading output kept in memory again when a pass found none. A process
+  // that fills a pipe (64 KB) waits until it is read, and one writing fast fills it in well under
+  // a millisecond, so the wait starts short after output was read and doubles while none comes.
+  private static final long MIN_OUTPUT_POLL_MS = 1;
+  private static final long MAX_OUTPUT_POLL_MS = 20;
 
   private final Config appConfig;
   private final RuntimeConfGetter confGetter;
   private final boolean cloudLoggingEnabled;
   private final ShellLogsManager shellLogsManager;
-  // Reads the output that is kept in memory, a thread per stream. It has no bound and no queue: a
-  // reader that had to wait for a thread would leave its process blocked on a full pipe. A read
-  // can't be interrupted, so a reader whose pipe is held open by a process that outlived the
-  // command keeps its thread until that process writes or exits. Once the command has exited, the
-  // JDK closes the pipe after that read returns, so a later write by that process fails.
-  private final ExecutorService outputReaders;
 
   static final Pattern PYTHON_ERROR_PAT =
       Pattern.compile("(<yb-python-error>)(.*?)(</yb-python-error>)", Pattern.DOTALL);
@@ -100,25 +89,11 @@ public class ShellProcessHandler {
 
   @Inject
   public ShellProcessHandler(
-      Config appConfig,
-      RuntimeConfGetter confGetter,
-      ShellLogsManager shellLogsManager,
-      PlatformExecutorFactory executorFactory) {
+      Config appConfig, RuntimeConfGetter confGetter, ShellLogsManager shellLogsManager) {
     this.appConfig = appConfig;
     this.confGetter = confGetter;
     this.cloudLoggingEnabled = appConfig.getBoolean("yb.cloud.enabled");
     this.shellLogsManager = shellLogsManager;
-    this.outputReaders =
-        executorFactory.createExecutor(
-            "shell_output_readers",
-            0 /* corePoolSize */,
-            Integer.MAX_VALUE /* maxPoolSize */,
-            Duration.ofMinutes(1) /* keepAliveTime */,
-            new SynchronousQueue<>(),
-            new ThreadFactoryBuilder()
-                .setNameFormat("shell-output-reader-%d")
-                .setDaemon(true)
-                .build());
   }
 
   public ShellResponse run(
@@ -263,28 +238,24 @@ public class ShellProcessHandler {
       // stdout has `data` so we wont limit that.
       OutputCollector outputCollector = null;
       OutputCollector errorCollector = null;
+      boolean timedOut;
       if (outputInMemory) {
-        try {
-          outputCollector =
-              new OutputCollector(outputReaders, process.getInputStream(), Long.MAX_VALUE);
-          errorCollector =
-              new OutputCollector(outputReaders, process.getErrorStream(), getMaxLogMsgSize());
-        } catch (RejectedExecutionException e) {
-          // The pool is shut down with YBA. As an IOException, the catch below kills the process.
-          throw new IOException("No thread to read the output of '" + description + "'", e);
-        }
+        outputCollector = new OutputCollector(process.getInputStream(), Long.MAX_VALUE);
+        errorCollector = new OutputCollector(process.getErrorStream(), getMaxLogMsgSize());
+        timedOut =
+            waitForProcessExit(process, description, outputCollector, errorCollector, endTimeMs);
+      } else {
+        timedOut =
+            waitForProcessExit(process, description, tempOutputFile, tempErrorFile, endTimeMs);
       }
-      boolean timedOut =
-          waitForProcessExit(process, description, tempOutputFile, tempErrorFile, endTimeMs);
-      long readDeadlineMs = System.currentTimeMillis() + OUTPUT_READ_TIMEOUT.toMillis();
       boolean logCmdOutput = context.isLogCmdOutput();
       try (BufferedReader outputStream =
               outputInMemory
-                  ? outputCollector.getReader(description, readDeadlineMs, timedOut)
+                  ? outputCollector.getReader()
                   : getLastNReader(tempOutputFile, Long.MAX_VALUE);
           BufferedReader errorStream =
               outputInMemory
-                  ? errorCollector.getReader(description, readDeadlineMs, timedOut)
+                  ? errorCollector.getReader()
                   : getLastNReader(tempErrorFile, getMaxLogMsgSize())) {
         if (logCmdOutput) {
           log.debug("Proc stdout for '{}' :", response.description);
@@ -459,18 +430,17 @@ public class ShellProcessHandler {
   }
 
   // Returns true if the process was aborted because it exceeded endTimeMs, false if it exited on
-  // its own. The files are null when the output is kept in memory: its "[app]" lines are not
-  // logged, as a line of it, such as query text, can contain "[app]".
+  // its own.
   private static boolean waitForProcessExit(
-      Process process,
-      String description,
-      @Nullable File outFile,
-      @Nullable File errFile,
-      long endTimeMs)
+      Process process, String description, File outFile, File errFile, long endTimeMs)
       throws IOException, InterruptedException {
     boolean timedOut = false;
-    try (BufferedReader outputStream = openReader(outFile);
-        BufferedReader errorStream = openReader(errFile)) {
+    try (FileInputStream outputInputStream = new FileInputStream(outFile);
+        InputStreamReader outputReader = new InputStreamReader(outputInputStream);
+        FileInputStream errInputStream = new FileInputStream(errFile);
+        InputStreamReader errReader = new InputStreamReader(errInputStream);
+        BufferedReader outputStream = new BufferedReader(outputReader);
+        BufferedReader errorStream = new BufferedReader(errReader)) {
       while (!waitFor(process, Duration.ofSeconds(1), Duration.ofMillis(500))) {
         // read a limited number of lines so that we don't
         // get stuck infinitely without getting to the time check
@@ -490,21 +460,48 @@ public class ShellProcessHandler {
     return timedOut;
   }
 
-  @Nullable
-  private static BufferedReader openReader(@Nullable File file) throws FileNotFoundException {
-    return file == null
-        ? null
-        : new BufferedReader(new InputStreamReader(new FileInputStream(file)));
+  // Same as above for output kept in memory, which is read as it is written so that the process
+  // doesn't block on a full pipe. Its "[app]" lines are not logged, as a line of it, such as query
+  // text, can contain "[app]".
+  private static boolean waitForProcessExit(
+      Process process,
+      String description,
+      OutputCollector outCollector,
+      OutputCollector errCollector,
+      long endTimeMs)
+      throws IOException, InterruptedException {
+    long pollMs = MIN_OUTPUT_POLL_MS;
+    while (true) {
+      boolean read = outCollector.readAvailable() | errCollector.readAvailable();
+      if (!process.isAlive()) {
+        // All the process wrote is in the pipes now, or in the copy of them the JDK keeps when it
+        // closes them, so reading what is available gets all of it. Nothing waits for the pipes to
+        // close: until the JDK closes them, a process that outlived the command can hold them open.
+        outCollector.readAvailable();
+        errCollector.readAvailable();
+        return false;
+      }
+      if (endTimeMs > 0 && System.currentTimeMillis() >= endTimeMs) {
+        log.warn("Aborting command {} forcibly because it took too long", description);
+        // This closes the pipes: what was not read by now is lost.
+        destroyForcibly(process, description);
+        return true;
+      }
+      if (read) {
+        pollMs = MIN_OUTPUT_POLL_MS;
+      } else {
+        process.waitFor(pollMs, TimeUnit.MILLISECONDS);
+        pollMs = Math.min(pollMs * 2, MAX_OUTPUT_POLL_MS);
+      }
+    }
   }
 
-  private static void tailStream(@Nullable BufferedReader br) throws IOException {
+  private static void tailStream(BufferedReader br) throws IOException {
     tailStream(br, 0 /*maxLines*/);
   }
 
-  private static void tailStream(@Nullable BufferedReader br, long maxLines) throws IOException {
-    if (br == null) {
-      return;
-    }
+  private static void tailStream(BufferedReader br, long maxLines) throws IOException {
+
     String line;
     long count = 0;
     // Note: technically, this readLine can pick up incomplete lines as we race
@@ -544,47 +541,42 @@ public class ShellProcessHandler {
   }
 
   /**
-   * Reads a process's stdout or stderr into memory on its own thread, so that the process never
-   * blocks on a full pipe. Keeps only the last maxBytes, as getLastNReader does for files.
+   * Collects a process's stdout or stderr in memory, keeping only the last maxBytes, as
+   * getLastNReader does for files. It reads only what the stream has available, so that a read
+   * never blocks.
    */
   @VisibleForTesting
   static class OutputCollector {
+    private final InputStream stream;
+    private final long maxBytes;
+    private final byte[] buffer = new byte[65536];
     // Kept as the chunks read, so that the output, which can be many MB, is never copied to grow
     // a buffer, and the start of it is dropped a chunk at a time.
     private final Deque<byte[]> chunks = new ArrayDeque<>();
-    private final long maxBytes;
-    private final Future<?> readDone;
     private long size;
     private long skippedBytes;
-    // Set once getReader has returned: what is read after that is discarded, so that it doesn't
-    // grow the buffer.
-    private boolean done;
 
-    OutputCollector(ExecutorService readers, InputStream stream, long maxBytes) {
+    OutputCollector(InputStream stream, long maxBytes) {
+      this.stream = stream;
       this.maxBytes = maxBytes;
-      this.readDone =
-          readers.submit(
-              () -> {
-                try (stream) {
-                  byte[] buffer = new byte[65536];
-                  int n;
-                  while ((n = stream.read(buffer)) != -1) {
-                    append(Arrays.copyOf(buffer, n));
-                  }
-                }
-                return null;
-              });
     }
 
-    @VisibleForTesting
-    synchronized long bufferedBytes() {
-      return size;
-    }
-
-    private synchronized void append(byte[] chunk) {
-      if (done) {
-        return;
+    /** Returns whether anything was read. */
+    boolean readAvailable() throws IOException {
+      boolean read = false;
+      int available;
+      while ((available = stream.available()) > 0) {
+        int n = stream.read(buffer, 0, Math.min(available, buffer.length));
+        if (n <= 0) {
+          break;
+        }
+        append(Arrays.copyOf(buffer, n));
+        read = true;
       }
+      return read;
+    }
+
+    private void append(byte[] chunk) {
       chunks.addLast(chunk);
       size += chunk.length;
       while (chunks.size() > 1 && size - chunks.getFirst().length >= maxBytes) {
@@ -594,45 +586,18 @@ public class ShellProcessHandler {
       }
     }
 
-    /**
-     * Called once the process has exited. A process that outlived the command and is no longer its
-     * descendant, such as one started in the background by a subshell that has exited, can still
-     * hold the stream open, so this waits only until deadlineMs, shared by stdout and stderr, and
-     * then returns what was read.
-     *
-     * @param destroyed the process was killed, which closes its streams, so a failed read is
-     *     expected and what was read is returned. Otherwise a failed read fails the command, as a
-     *     failed read of an output file does.
-     */
-    BufferedReader getReader(String description, long deadlineMs, boolean destroyed)
-        throws InterruptedException, IOException {
-      try {
-        readDone.get(Math.max(0, deadlineMs - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
-      } catch (TimeoutException e) {
-        log.warn(
-            "Output of '{}' was still open {} after the process exited, using what was read",
-            description,
-            OUTPUT_READ_TIMEOUT);
-      } catch (ExecutionException e) {
-        if (!destroyed) {
-          throw new IOException("Failed to read the output of '" + description + "'", e.getCause());
-        }
-        log.warn("Failed to read the output of killed '{}'", description, e.getCause());
+    /** Called once the process has exited and its output has been read. Closes the stream. */
+    BufferedReader getReader() throws IOException {
+      stream.close();
+      long skip = Math.max(0, size - maxBytes);
+      if (skippedBytes + skip > 0) {
+        log.warn("Skipped first {} bytes because max_msg_size= {}", skippedBytes + skip, maxBytes);
       }
       List<InputStream> streams = new ArrayList<>();
-      long skip;
-      synchronized (this) {
-        done = true;
-        chunks.forEach(chunk -> streams.add(new ByteArrayInputStream(chunk)));
-        skip = Math.max(0, size - maxBytes);
-        if (skippedBytes + skip > 0) {
-          log.warn(
-              "Skipped first {} bytes because max_msg_size= {}", skippedBytes + skip, maxBytes);
-        }
-        // The returned reader holds the chunks now.
-        chunks.clear();
-        size = 0;
-      }
+      chunks.forEach(chunk -> streams.add(new ByteArrayInputStream(chunk)));
+      // The returned reader holds the chunks now.
+      chunks.clear();
+      size = 0;
       InputStream in = new SequenceInputStream(Collections.enumeration(streams));
       in.skipNBytes(skip);
       return new BufferedReader(new InputStreamReader(in));
