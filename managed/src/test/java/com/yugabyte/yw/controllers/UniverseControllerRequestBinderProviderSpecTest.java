@@ -104,6 +104,13 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     assertRejected(request(twoProviders()), null);
   }
 
+  // Only a missing list leaves the stored specifications alone; an empty one is sent.
+  @Test
+  public void testRejectsEmptyProviderSpecifications() {
+    assertRejected(request(List.of()), storedUniverse(twoProviders()));
+    assertRejected(request(List.of()), null);
+  }
+
   @Test
   public void testRejectsProviderSpecificationsOnClusterStoredWithout() {
     assertRejected(request(twoProviders()), storedUniverse(null));
@@ -142,8 +149,8 @@ public class UniverseControllerRequestBinderProviderSpecTest {
         storedUniverse(twoProviders()));
   }
 
-  // v1 finds a cluster sent without a uuid by its type, so a read replica is matched against the
-  // stored read replica rather than the primary.
+  // A cluster sent without a uuid gets a random one on binding, so a read replica is matched by
+  // type against the stored read replica rather than the primary.
   @Test
   public void testAllowsReadReplicaWithoutUuidSendingItsStoredSpecifications() {
     List<ProviderSpecification> replicaSpecs = List.of(spec(PROVIDER_2, Map.of("rr", "1")));
@@ -157,9 +164,12 @@ public class UniverseControllerRequestBinderProviderSpecTest {
     when(universe.getUniverseDetails())
         .thenReturn(Json.fromJson(Json.toJson(details), UniverseDefinitionTaskParams.class));
 
-    UniverseDefinitionTaskParams request = newReadReplicaRequest(replicaSpecs);
-    request.clusters.get(0).uuid = null;
-    UniverseControllerRequestBinder.rejectProviderSpecificationChanges(request, universe);
+    ObjectNode requestJson = (ObjectNode) Json.toJson(newReadReplicaRequest(replicaSpecs));
+    ((ObjectNode) requestJson.get("clusters").get(0)).remove("uuid");
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    when(confGetter.getGlobalConf(eq(GlobalConfKeys.usek8sCustomResources))).thenReturn(false);
+    UniverseControllerRequestBinder.bindJsonToTaskParams(
+        requestJson, UniverseDefinitionTaskParams.class, p -> universe, confGetter);
   }
 
   @Test
