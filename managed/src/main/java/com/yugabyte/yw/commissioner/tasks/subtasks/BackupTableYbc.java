@@ -6,7 +6,6 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.google.api.client.util.Throwables;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.commissioner.YbcTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupNodeRetriever;
@@ -18,14 +17,12 @@ import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.forms.backuprestore.BackupPointInTimeRestoreWindow;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.helpers.TaskType;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.CancellationException;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -42,7 +39,6 @@ public class BackupTableYbc extends YbcTaskBase {
 
   private final YbcManager ybcManager;
   private YbcClient ybcClient;
-  private TaskExecutor taskExecutor;
   private String baseLogMessage = null;
   private BackupTableParams previousBackupParams = null;
 
@@ -51,11 +47,9 @@ public class BackupTableYbc extends YbcTaskBase {
       BaseTaskDependencies baseTaskDependencies,
       YbcClientService ybcService,
       YbcBackupUtil ybcBackupUtil,
-      YbcManager ybcManager,
-      TaskExecutor taskExecutor) {
+      YbcManager ybcManager) {
     super(baseTaskDependencies, ybcService, ybcBackupUtil);
     this.ybcManager = ybcManager;
-    this.taskExecutor = taskExecutor;
   }
 
   public static class Params extends BackupTableParams {
@@ -219,26 +213,10 @@ public class BackupTableYbc extends YbcTaskBase {
     } catch (Throwable e) {
       // Backup state is set to Stopped or Failed in the main task.
       boolean cancelled = isCancellation(e);
-      // A CreateBackup stopped by YBA shutdown resumes after restart and picks up the task.
-      boolean resumesAfterRestart =
-          cancelled
-              && taskExecutor.isShutdown()
-              && getRunnableTask().getTaskInfo().getTaskType().equals(TaskType.CreateBackup);
-      if (!resumesAfterRestart) {
-        boolean abortedOnYbc =
-            StringUtils.contains(e.getMessage(), "Task aborted on YB-Controller");
-        ybcManager.stopYbcTask(
-            taskParams().getUniverseUUID(),
-            taskParams().nodeIp,
-            taskParams().taskID,
-            !abortedOnYbc);
-      }
-      if (cancelled) {
-        CancellationException ce = new CancellationException(e.getMessage());
-        ce.initCause(e);
-        throw ce;
-      }
-      Throwables.propagate(e);
+      boolean abortedOnYbc = StringUtils.contains(e.getMessage(), "Task aborted on YB-Controller");
+      ybcManager.stopYbcTask(
+          taskParams().getUniverseUUID(), taskParams().nodeIp, taskParams().taskID, !abortedOnYbc);
+      rethrow(e, cancelled);
     } finally {
       try {
         ybcService.closeClient(ybcClient);

@@ -1766,10 +1766,11 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
       new ConfKeyInfo<>(
           "ybc.client_settings.cleanup_deadline_ms",
           ScopeType.GLOBAL,
-          "Wait( in milliseconds ) for YB-Controller to abort or delete a task",
+          "Wait( in milliseconds ) for YB-Controller to abort and delete a task",
           "Wait( in milliseconds ) for YB-Controller to abort and delete a task after its backup"
-              + " or restore subtask failed or was aborted. It bounds all of those RPCs together,"
-              + " and unlike deadline_ms, they are not retried",
+              + " or restore subtask failed or was aborted. It bounds the RPCs and the waits"
+              + " between delete attempts together. Unlike other YB-Controller RPCs, these are not"
+              + " retried when YB-Controller is unavailable",
           ConfDataType.IntegerType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Integer> ybcClientKeepAlivePingsMs =

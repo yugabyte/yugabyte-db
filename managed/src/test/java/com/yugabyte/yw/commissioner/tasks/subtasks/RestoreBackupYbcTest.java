@@ -7,18 +7,12 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.TaskExecutor;
-import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
@@ -50,7 +44,6 @@ public class RestoreBackupYbcTest extends FakeDBApplication {
   private static final String KEYSPACE = "foo";
   private static final String STORAGE_LOCATION = "s3://bucket/ybc_backup/ysql/foo";
 
-  private final TaskExecutor mockTaskExecutor = mock(TaskExecutor.class);
   private final YbcClient mockYbcClient = mock(YbcClient.class);
   private Universe universe;
   private RestoreBackupParams restoreParams;
@@ -79,17 +72,12 @@ public class RestoreBackupYbcTest extends FakeDBApplication {
     TaskInfo subTaskInfo = createTaskInfo(TaskType.RestoreBackupYbc, restoreTaskInfo.getUuid());
     Restore.create(restoreTaskInfo.getUuid(), restoreParams);
 
-    // The parent task's state comes from mockTaskExecutor, so a test can mark it as shutting down.
-    BaseTaskDependencies baseTaskDependencies =
-        spy(app.injector().instanceOf(BaseTaskDependencies.class));
-    doReturn(mockTaskExecutor).when(baseTaskDependencies).getTaskExecutor();
     task =
         new RestoreBackupYbc(
-            baseTaskDependencies,
+            app.injector().instanceOf(BaseTaskDependencies.class),
             mockYbcClientService,
             mock(YbcBackupUtil.class),
-            mockYbcManager,
-            mockTaskExecutor);
+            mockYbcManager);
     task.initialize(new RestoreBackupYbc.Params(restoreParams));
     task.setUserTaskUUID(restoreTaskInfo.getUuid());
     task.setTaskUUID(subTaskInfo.getUuid());
@@ -161,20 +149,5 @@ public class RestoreBackupYbcTest extends FakeDBApplication {
     assertFalse(e instanceof CancellationException);
     verify(mockYbcManager).stopYbcTask(universe.getUniverseUUID(), NODE_IP, YBC_TASK_ID, false);
     assertEquals(RestoreKeyspace.State.Failed, keyspaceState());
-  }
-
-  @Test
-  public void testInterruptedOnShutdownLeavesTaskForResume() {
-    when(mockTaskExecutor.isShutdown()).thenReturn(true);
-    RunnableTask mockRunnableTask = mock(RunnableTask.class);
-    when(mockTaskExecutor.getRunnableTask(any())).thenReturn(mockRunnableTask);
-    when(mockRunnableTask.getTaskInfo()).thenReturn(new TaskInfo(TaskType.RestoreBackup, null));
-    progressRpcInterrupted();
-
-    assertThrows(CancellationException.class, task::run);
-
-    assertTrue("interrupt flag is kept", Thread.interrupted());
-    verify(mockYbcManager, never()).stopYbcTask(any(), any(), any(), anyBoolean());
-    assertEquals(RestoreKeyspace.State.InProgress, keyspaceState());
   }
 }

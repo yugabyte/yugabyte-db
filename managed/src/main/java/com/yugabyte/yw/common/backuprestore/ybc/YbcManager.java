@@ -5,6 +5,7 @@ package com.yugabyte.yw.common.backuprestore.ybc;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.google.protobuf.Descriptors.FieldDescriptor;
@@ -49,8 +50,6 @@ import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.helpers.NodeDetails;
-import io.grpc.Context;
-import io.grpc.Deadline;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -68,9 +67,12 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -130,10 +132,10 @@ public class YbcManager {
   private static final long INITIAL_SLEEP_TIME_IN_MS = 1000L;
   private static final long INCREMENTAL_SLEEP_TIME_IN_MS = 2000L;
 
-  // Cancels the gRPC context that bounds a stopYbcTask cleanup when its deadline passes.
-  private static final ScheduledExecutorService CLEANUP_DEADLINE_TIMER =
-      Executors.newSingleThreadScheduledExecutor(
-          new ThreadFactoryBuilder().setNameFormat("ybc-cleanup-deadline").setDaemon(true).build());
+  // Runs stopYbcTask cleanups, on threads that no task interrupts.
+  private static final ExecutorService CLEANUP_EXECUTOR =
+      Executors.newCachedThreadPool(
+          new ThreadFactoryBuilder().setNameFormat("ybc-task-cleanup-%d").setDaemon(true).build());
 
   @Inject
   public YbcManager(
@@ -609,11 +611,12 @@ public class YbcManager {
    * Stops a YB-Controller task after its backup or restore subtask failed or was aborted: aborts it
    * if abort is set, then deletes it. Best effort: logs failures and never throws.
    *
-   * <p>The parent task interrupts a subtask still running when its abort time is reached, and gRPC
-   * cancels a call made on an interrupted thread before it reaches YB-Controller. So the RPCs run
-   * with the interrupt flag cleared, which is restored afterwards. The parent does not wait for an
-   * interrupted subtask, so it can finish and unlock the universe while this still runs. All the
-   * RPCs and retry waits together are therefore bounded by ybc.client_settings.cleanup_deadline_ms.
+   * <p>The parent task interrupts a subtask still running at its abort time, which can come before
+   * or during this cleanup, and gRPC cancels a call made on an interrupted thread. So the cleanup
+   * runs on its own thread, and the caller waits for it through interrupts and keeps its interrupt
+   * flag. The parent does not wait for an interrupted subtask and can finish and unlock the
+   * universe meanwhile, so the cleanup is interrupted once ybc.client_settings.cleanup_deadline_ms
+   * passes.
    */
   public void stopYbcTask(UUID universeUUID, String nodeIp, String taskID, boolean abort) {
     if (StringUtils.isBlank(taskID)) {
@@ -624,40 +627,42 @@ public class YbcManager {
       return;
     }
     LOG.info("{} task {} on YB-Controller {}.", abort ? "Aborting" : "Deleting", taskID, nodeIp);
+    // Cleared so that reading the deadline can't fail on an interrupted thread.
     boolean interrupted = Thread.interrupted();
-    Context.CancellableContext deadlineContext = null;
+    Future<?> cleanup = null;
     try {
-      Universe universe = Universe.getOrBadRequest(universeUUID);
-      int ybcPort = universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort;
-      // gRPC gives each call made in this context the earlier of its own and the context's
-      // deadline.
-      deadlineContext =
-          Context.current()
-              .withDeadlineAfter(
-                  confGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs),
-                  TimeUnit.MILLISECONDS,
-                  CLEANUP_DEADLINE_TIMER);
-      deadlineContext.run(
-          () -> {
-            YbcClient ybcClient = ybcClientService.getNewCleanupClient(nodeIp, ybcPort, universe);
-            try {
-              if (abort) {
-                abortYbcTask(taskID, ybcClient);
-              }
-              deleteYbcBackupTask(taskID, ybcClient);
-            } finally {
-              ybcClientService.closeClient(ybcClient);
-            }
-          });
+      int deadlineMs = confGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs);
+      cleanup =
+          CLEANUP_EXECUTOR.submit(() -> runYbcTaskCleanup(universeUUID, nodeIp, taskID, abort));
+      Uninterruptibles.getUninterruptibly(cleanup, deadlineMs, TimeUnit.MILLISECONDS);
+    } catch (TimeoutException e) {
+      cleanup.cancel(true);
+      LOG.error("Stopping task {} on YB-Controller {} timed out.", taskID, nodeIp);
+    } catch (ExecutionException e) {
+      LOG.error("Stopping task {} on YB-Controller {} failed.", taskID, nodeIp, e.getCause());
     } catch (Exception e) {
       LOG.error("Stopping task {} on YB-Controller {} failed.", taskID, nodeIp, e);
     } finally {
-      if (deadlineContext != null) {
-        deadlineContext.cancel(null);
-      }
       if (interrupted) {
         Thread.currentThread().interrupt();
       }
+    }
+  }
+
+  private void runYbcTaskCleanup(UUID universeUUID, String nodeIp, String taskID, boolean abort) {
+    Universe universe = Universe.getOrBadRequest(universeUUID);
+    YbcClient ybcClient =
+        ybcClientService.getNewCleanupClient(
+            nodeIp,
+            universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort,
+            universe);
+    try {
+      if (abort) {
+        abortYbcTask(taskID, ybcClient);
+      }
+      deleteYbcBackupTask(taskID, ybcClient);
+    } finally {
+      ybcClientService.closeClient(ybcClient);
     }
   }
 
@@ -705,17 +710,11 @@ public class YbcManager {
       BackupServiceTaskDeleteRequest taskDeleteRequest =
           BackupServiceTaskDeleteRequest.newBuilder().setTaskId(taskID).build();
       BackupServiceTaskDeleteResponse taskDeleteResponse = null;
-      // Set when stopYbcTask bounds the cleanup.
-      Deadline deadline = Context.current().getDeadline();
       int numRetries = 0;
       while (numRetries < MAX_SHORT_RETRIES) {
         taskDeleteResponse = ybcClient.backupServiceTaskDelete(taskDeleteRequest);
         if (taskDeleteResponse == null
             || !taskDeleteResponse.getStatus().getCode().equals(ControllerStatus.IN_PROGRESS)) {
-          break;
-        }
-        if (deadline != null
-            && deadline.timeRemaining(TimeUnit.MILLISECONDS) < WAIT_EACH_ATTEMPT_MS) {
           break;
         }
         Thread.sleep(WAIT_EACH_ATTEMPT_MS);

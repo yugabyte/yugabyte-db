@@ -4,9 +4,7 @@ package com.yugabyte.yw.common.backuprestore.ybc;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -20,6 +18,7 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -39,9 +38,6 @@ import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
-import io.grpc.Context;
-import io.grpc.Deadline;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -49,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -472,7 +469,7 @@ public class YbcManagerTest extends FakeDBApplication {
   }
 
   @Test
-  public void testStopYbcTaskRunsWithInterruptCleared() {
+  public void testStopYbcTaskFromInterruptedThread() {
     YbcClient mockYbcClient = mockCleanupClient();
     AtomicBoolean interruptedDuringAbort = new AtomicBoolean(true);
     when(mockYbcClient.backupServiceTaskAbort(any()))
@@ -524,49 +521,71 @@ public class YbcManagerTest extends FakeDBApplication {
   }
 
   @Test
-  public void testStopYbcTaskIsBoundedByOneDeadline() {
-    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(1000);
-    YbcClient mockYbcClient = mock(YbcClient.class);
-    when(mockYbcClientService.getNewCleanupClient(eq("127.0.0.1"), anyInt(), any()))
-        .thenReturn(mockYbcClient);
-    List<Deadline> rpcDeadlines = new ArrayList<>();
+  public void testStopYbcTaskSurvivesInterruptDuringCleanup() throws Exception {
+    YbcClient mockYbcClient = mockCleanupClient();
+    CountDownLatch abortSent = new CountDownLatch(1);
+    CountDownLatch callerInterrupted = new CountDownLatch(1);
+    AtomicBoolean abortInterrupted = new AtomicBoolean(true);
     when(mockYbcClient.backupServiceTaskAbort(any()))
         .thenAnswer(
             invocation -> {
-              rpcDeadlines.add(Context.current().getDeadline());
+              abortSent.countDown();
+              callerInterrupted.await(10, TimeUnit.SECONDS);
+              abortInterrupted.set(Thread.currentThread().isInterrupted());
               return BackupServiceTaskAbortResponse.newBuilder()
                   .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
                   .build();
             });
     when(mockYbcClient.backupServiceTaskResult(any()))
-        .thenAnswer(
-            invocation -> {
-              rpcDeadlines.add(Context.current().getDeadline());
-              return dsmResultResponse(ControllerStatus.IN_PROGRESS, "");
+        .thenReturn(dsmResultResponse(ControllerStatus.ABORT, ""));
+    AtomicBoolean interruptedAfter = new AtomicBoolean();
+    Thread subtask =
+        new Thread(
+            () -> {
+              stopYbcTask(true);
+              interruptedAfter.set(Thread.currentThread().isInterrupted());
             });
-    // The task never stops, so without the deadline the delete would be retried for 50s.
+
+    subtask.start();
+    assertTrue(abortSent.await(10, TimeUnit.SECONDS));
+    // The parent's interrupt at the abort time, while the abort RPC is in flight.
+    subtask.interrupt();
+    callerInterrupted.countDown();
+    subtask.join(10000);
+
+    assertFalse(subtask.isAlive());
+    assertFalse(abortInterrupted.get());
+    assertTrue(interruptedAfter.get());
+    verify(spyYbcManager, times(1)).deleteYbcBackupTask(eq(YBC_TASK_ID), eq(mockYbcClient));
+  }
+
+  @Test
+  public void testStopYbcTaskIsCutAtDeadline() {
+    when(mockConfGetter.getGlobalConf(GlobalConfKeys.ybcClientCleanupDeadlineMs)).thenReturn(1000);
+    YbcClient mockYbcClient = mock(YbcClient.class);
+    when(mockYbcClientService.getNewCleanupClient(eq("127.0.0.1"), anyInt(), any()))
+        .thenReturn(mockYbcClient);
+    when(mockYbcClient.backupServiceTaskAbort(any()))
+        .thenReturn(
+            BackupServiceTaskAbortResponse.newBuilder()
+                .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.OK))
+                .build());
+    when(mockYbcClient.backupServiceTaskResult(any()))
+        .thenReturn(dsmResultResponse(ControllerStatus.IN_PROGRESS, ""));
+    // The task never stops, so the delete would be retried every 5s for 50s.
     when(mockYbcClient.backupServiceTaskDelete(any()))
-        .thenAnswer(
-            invocation -> {
-              rpcDeadlines.add(Context.current().getDeadline());
-              return BackupServiceTaskDeleteResponse.newBuilder()
-                  .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.IN_PROGRESS))
-                  .build();
-            });
+        .thenReturn(
+            BackupServiceTaskDeleteResponse.newBuilder()
+                .setStatus(RpcControllerStatus.newBuilder().setCode(ControllerStatus.IN_PROGRESS))
+                .build());
 
     long startNanos = System.nanoTime();
     ybcManager.stopYbcTask(testUniverse.getUniverseUUID(), "127.0.0.1", YBC_TASK_ID, true);
     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
 
-    // Abort, its result, the delete's result check, and one delete: a retry wait would outlast
-    // the deadline.
-    assertEquals(4, rpcDeadlines.size());
-    Deadline deadline = rpcDeadlines.get(0);
-    assertNotNull(deadline);
-    rpcDeadlines.forEach(d -> assertSame(deadline, d));
-    assertTrue(deadline.timeRemaining(TimeUnit.MILLISECONDS) <= 1000);
-    // No 5s wait before a delete retry that could not finish in time.
-    assertTrue("took " + elapsedMs + "ms", elapsedMs < 5000);
-    verify(mockYbcClientService, times(1)).closeClient(mockYbcClient);
+    // Returned at the deadline, before the first retry, and the cleanup stopped there too.
+    assertTrue("took " + elapsedMs + "ms", elapsedMs >= 1000 && elapsedMs < 5000);
+    verify(mockYbcClientService, timeout(5000)).closeClient(mockYbcClient);
+    verify(mockYbcClient, times(1)).backupServiceTaskDelete(any());
   }
 }

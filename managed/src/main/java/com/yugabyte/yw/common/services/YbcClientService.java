@@ -97,8 +97,8 @@ public class YbcClientService {
 
   /**
    * As {@link #getNewClient(String, int, Universe)}, but each RPC gets a single attempt bounded by
-   * ybc.client_settings.cleanup_deadline_ms. For YbcManager.stopYbcTask, whose overall deadline
-   * would not cut the regular client's waits between retries.
+   * ybc.client_settings.cleanup_deadline_ms, rather than retries while YB-Controller is unavailable
+   * under a 20-minute deadline. For YbcManager.stopYbcTask, which gets that long in all.
    */
   public YbcClient getNewCleanupClient(String nodeIp, int ybcPort, Universe universe) {
     return getNewClient(nodeIp, ybcPort, universe, getCleanupDeadlineMs(), 1);

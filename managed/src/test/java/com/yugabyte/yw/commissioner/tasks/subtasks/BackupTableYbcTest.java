@@ -6,27 +6,19 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.TaskExecutor;
-import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupNodeRetriever;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.forms.BackupTableParams;
 import com.yugabyte.yw.models.Customer;
-import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import org.junit.After;
@@ -42,7 +34,6 @@ public class BackupTableYbcTest extends FakeDBApplication {
   private static final String NODE_IP = "127.0.0.1";
   private static final String YBC_TASK_ID = "ybc-task-id";
 
-  private final TaskExecutor mockTaskExecutor = mock(TaskExecutor.class);
   private final YbcClient mockYbcClient = mock(YbcClient.class);
   private Universe universe;
   private BackupTableYbc task;
@@ -64,17 +55,12 @@ public class BackupTableYbcTest extends FakeDBApplication {
     params.nodeIp = NODE_IP;
     params.taskID = YBC_TASK_ID;
 
-    // The parent task's state comes from mockTaskExecutor, so a test can mark it as shutting down.
-    BaseTaskDependencies baseTaskDependencies =
-        spy(app.injector().instanceOf(BaseTaskDependencies.class));
-    doReturn(mockTaskExecutor).when(baseTaskDependencies).getTaskExecutor();
     task =
         new BackupTableYbc(
-            baseTaskDependencies,
+            app.injector().instanceOf(BaseTaskDependencies.class),
             mockYbcClientService,
             mock(YbcBackupUtil.class),
-            mockYbcManager,
-            mockTaskExecutor);
+            mockYbcManager);
     task.initialize(params);
   }
 
@@ -132,19 +118,5 @@ public class BackupTableYbcTest extends FakeDBApplication {
     assertThrows(CancellationException.class, task::run);
 
     verify(mockYbcManager).stopYbcTask(universe.getUniverseUUID(), NODE_IP, YBC_TASK_ID, false);
-  }
-
-  @Test
-  public void testInterruptedOnShutdownLeavesTaskForResume() {
-    when(mockTaskExecutor.isShutdown()).thenReturn(true);
-    RunnableTask mockRunnableTask = mock(RunnableTask.class);
-    when(mockTaskExecutor.getRunnableTask(any())).thenReturn(mockRunnableTask);
-    when(mockRunnableTask.getTaskInfo()).thenReturn(new TaskInfo(TaskType.CreateBackup, null));
-    progressRpcInterrupted();
-
-    assertThrows(CancellationException.class, task::run);
-
-    assertTrue("interrupt flag is kept", Thread.interrupted());
-    verify(mockYbcManager, never()).stopYbcTask(any(), any(), any(), anyBoolean());
   }
 }
