@@ -25,7 +25,8 @@ release: package
 HOST_GO := GOOS=$(shell go env GOHOSTOS) GOARCH=$(shell go env GOHOSTARCH) go
 
 # The manifest is scanned from the CLI built from the same tree. -B rebuilds both CLIs every
-# time: make would keep an old binary with an old version.
+# time: make would keep an old binary with an old version, and serve refuses a version that
+# differs from the manifest.
 cli:
 	$(MAKE) -B -C ${CLI_DIR} yba GOOS=$(shell go env GOHOSTOS) GOARCH=$(shell go env GOHOSTARCH)
 ifneq (${OS_ARCH},${HOST_OS_ARCH})

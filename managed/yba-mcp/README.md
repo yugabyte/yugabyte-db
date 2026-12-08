@@ -53,7 +53,8 @@ It ships with the `yba` CLI of the same version. Phase 1 is read-only.
 
 - `--preview`: enable the CLI's preview commands (`YBA_FF_PREVIEW=true`).
 - `--target-file <path>`: target registry, default `~/.yba-mcp/targets.yaml`.
-- `--call-timeout <duration>`: per-call timeout, default 60s.
+- `--call-timeout <duration>`: per-call timeout, default 45s. It also counts the wait for a
+  free CLI slot, and stays below the 60s request timeout of common MCP clients.
 - `--max-result <bytes>`: max size of one tool result, default 40000, at least 8000. Keep it
   under the AI client's limit: Claude Code cuts a result at about 25k tokens.
 - `--cli-path <path>`: a `yba` binary other than the bundled one. It must be the same version.
@@ -79,11 +80,12 @@ A result never goes over `--max-result`, and JSON output stays valid JSON:
 
 - `fields` keeps only the given dot paths in each item, for example
   `["name", "universeDetails.clusters.userIntent.ybSoftwareVersion"]`. A path goes through
-  arrays. A note names each path that matched nothing.
+  arrays. A note names each path that matched nothing. A path under another requested path
+  is not checked, because the shorter path keeps the whole value.
 - An array that does not fit, or a read with `limit`, comes back as a page: `items`,
-  `returned`, `total`, `truncated` and `next_offset`. The model calls again with `offset` for
-  the next page. Later pages reuse the output of the first call for 60 seconds; a first page
-  always runs the CLI. With no such output, the CLI runs again and the page says so.
+  `returned`, `total`, `truncated`, `next_offset` and `output_id`. The model calls again with
+  `offset` and `output_id` for the next page. Later pages reuse that output for 60 seconds; a
+  first page always runs the CLI. With no such output, the CLI runs again and the page says so.
 - One object that does not fit comes back as an outline: its keys, with the type and size of
   each, so the model can pick `fields`.
 - Text that is not JSON is cut at a line end when it has one, with a marker.
