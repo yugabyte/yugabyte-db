@@ -10,9 +10,11 @@
 # or implied.  See the License for the specific language governing permissions and limitations
 # under the License.
 
-"""Tests for build-support/lint.py's _parse_perl_regex: the Perl/PCRE named-group syntax that
-arcanist accepts, (?<name>...), compiles under Python's re, and other constructs outside character
-classes are left as they are.
+"""Tests for how build-support/lint.py reads the script-and-regex regexes in .arclint.
+_parse_perl_regex compiles the Perl/PCRE named-group syntax that arcanist accepts, (?<name>...),
+under Python's re, and leaves other constructs outside character classes as they are.  It ends the
+pattern at the first unescaped delimiter, as arcanist does, and rejects a modifier it does not
+translate.  run_script_and_regex reports a match with no severity as an error, as arcanist does.
 
 Run with `python3 -m pytest src/lint/tests/`.
 """
@@ -87,6 +89,21 @@ def test_a_pcre_modifier_without_a_translation_raises():
 def test_supported_modifiers_set_their_flags():
     flags = lint._parse_perl_regex("/a/ims").flags
     assert flags & re.IGNORECASE and flags & re.MULTILINE and flags & re.DOTALL
+
+
+def test_whitespace_among_the_modifiers_is_skipped():
+    assert lint._parse_perl_regex("/a/ m\r\n").flags & re.MULTILINE
+
+
+@pytest.mark.parametrize("regex,output,severity", [
+    ("/^ERROR: (?P<message>.*)$/m", "ERROR: boom", "error"),
+    ("/^(?P<severity>warning): (?P<message>.*)$/m", "warning: meh", "warning"),
+])
+def test_a_match_with_no_severity_is_an_error(regex, output, severity):
+    linter = lint.Linter("t", {"script-and-regex.script": f"echo '{output}'; true",
+                               "script-and-regex.regex": regex})
+    [msg] = lint.run_script_and_regex(linter, ["f"])
+    assert msg.severity == severity
 
 
 def test_eslint_ui_regex_reads_eslint_stylish_output():
