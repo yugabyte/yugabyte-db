@@ -95,16 +95,17 @@ public class GetChangesRequest extends YRpc<GetChangesResponse> {
     this.maxIndexInSortWindow = maxIndexInSortWindow;
   }
 
-  boolean hasFromCheckpoint() {
+  boolean hasFromCdcSdkCheckpoint() {
     return term != 0 || index != 0;
   }
 
-  // Whether to retry a CHECKPOINT_TOO_OLD response. Only a request without a from-checkpoint gets
-  // one retry: the tserver may start at its oldest WAL op, and log GC racing that read gets the
-  // same code although a retry picks a newer start and succeeds. A second CHECKPOINT_TOO_OLD means
-  // the stream's stored checkpoint itself has been GC'd, which is permanent.
+  // Whether to retry a CHECKPOINT_TOO_OLD response. Only a request without from_cdc_sdk_checkpoint
+  // gets one retry: the tserver then starts at the stream's stored checkpoint, or at its oldest
+  // WAL op when that is 0.0, and log GC racing that read returns the same code although a retry
+  // succeeds. The client can't see the stored checkpoint, so a second CHECKPOINT_TOO_OLD is thrown
+  // whether that checkpoint was GC'd or the race repeated.
   boolean takeCheckpointTooOldRetry() {
-    if (hasFromCheckpoint() || retriedCheckpointTooOld) {
+    if (hasFromCdcSdkCheckpoint() || retriedCheckpointTooOld) {
       return false;
     }
     retriedCheckpointTooOld = true;
@@ -123,7 +124,7 @@ public class GetChangesRequest extends YRpc<GetChangesResponse> {
     }
 
     builder.setNeedSchemaInfo(this.needSchemaInfo);
-    if (hasFromCheckpoint()) {
+    if (hasFromCdcSdkCheckpoint()) {
       CdcService.CDCSDKCheckpointPB.Builder checkpointBuilder =
               CdcService.CDCSDKCheckpointPB.newBuilder();
       checkpointBuilder.setIndex(this.index).setTerm(this.term)
