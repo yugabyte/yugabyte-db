@@ -1,34 +1,94 @@
 # yba-mcp
 
-A local MCP server (stdio) that will let AI clients run `yba` CLI commands on YugabyteDB
-Anywhere. It ships with the `yba` CLI of the same version. Phase 1 is read-only.
+A local MCP server (stdio) that lets AI clients run `yba` CLI commands on YugabyteDB Anywhere.
+It ships with the `yba` CLI of the same version. Phase 1 is read-only.
 
-This module holds the parts that do not talk to the model yet: the command manifest scanned
-from the CLI, the reviewed class of each command, the target registry, and the CLI runner.
+## Set up
 
-## Targets
+1. Log in to each YBA with the bundled CLI once. This writes a CLI config file with the host
+   and an API token:
 
-Log in to each YBA with the bundled CLI once. This writes a CLI config file with the host and
-an API token. Then register the config file as a target. The model will see the target name,
-host and config file path, never the token:
+   ```sh
+   mkdir -p ~/.yba-cli/prod
+   ./yba auth --directory ~/.yba-cli/prod
+   ```
 
-```sh
-mkdir -p ~/.yba-cli/prod
-./yba auth --directory ~/.yba-cli/prod
-./yba-mcp targets add prod ~/.yba-cli/prod/.yba-cli.yaml
-chmod 600 ~/.yba-cli/prod/.yba-cli.yaml
-```
+2. Register the config file as a target. The model sees the target name, host and config file
+   path, never the token:
+
+   ```sh
+   ./yba-mcp targets add prod ~/.yba-cli/prod/.yba-cli.yaml
+   chmod 600 ~/.yba-cli/prod/.yba-cli.yaml
+   ```
+
+3. Add the server to the AI client. Claude Code:
+
+   ```sh
+   claude mcp add yba -- /path/to/yba-mcp serve
+   ```
+
+   Cursor and Claude Desktop:
+
+   ```json
+   {"mcpServers": {"yba": {"command": "/path/to/yba-mcp", "args": ["serve"]}}}
+   ```
+
+   VS Code (`.vscode/mcp.json`):
+
+   ```json
+   {"servers": {"yba": {"type": "stdio", "command": "/path/to/yba-mcp", "args": ["serve"]}}}
+   ```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `yba_list_targets` | Registered targets: name, host, config path. Never a token. |
+| `yba_search_commands` | Searches CLI commands. Each hit has a class: read, write, or denied. |
+| `yba_get_command_help` | Help text and allowed flags of one command. |
+| `yba_run_read` | Runs one read command with `-o json`. Takes `fields`, `offset` and `limit`. |
+| `yba_get_task` | Status of one task by UUID. |
+
+## Flags of `yba-mcp serve`
+
+- `--preview`: enable the CLI's preview commands (`YBA_FF_PREVIEW=true`).
+- `--target-file <path>`: target registry, default `~/.yba-mcp/targets.yaml`.
+- `--call-timeout <duration>`: per-call timeout, default 60s.
+- `--max-result <bytes>`: max size of one tool result, default 40000, at least 8000. Keep it
+  under the AI client's limit: Claude Code cuts a result at about 25k tokens.
+- `--cli-path <path>`: a `yba` binary other than the bundled one. It must be the same version.
 
 ## Safety
 
-- The runner runs the CLI with argv only (no shell), stdin from the null device, and every
-  `YBA_*` variable removed.
-- `internal/classes/classes.yaml` gives the reviewed class of every CLI command: read, write
-  or denied. A command with no class is denied. Commands that run code on DB nodes, print
-  secrets, or write files to the user's disk are denied.
-- A flag on a read that names a file or directory (`--path`, `--*-file`, `--*-dir` and
-  similar) fails `make test` unless it is in `ReviewedFileFlags` in
-  `internal/classes/classes.go`.
+- The server runs the CLI with argv only (no shell), stdin from the null device, and every
+  `YBA_*` variable removed. It adds `--config <target file> -o json` itself.
+- The model cannot set `--host`, `--apiToken`, `--config`, `--directory`, `--ca-cert`,
+  `--insecure`, `--output`, or `--force`.
+- `internal/classes/classes.yaml` gives the reviewed class of every CLI command. A command with
+  no class is denied. Commands that run code on DB nodes, print secrets, or write files to the
+  user's disk are denied.
+- A read refuses a flag that names a file or directory (`--path`, `--*-file`, `--*-dir` and
+  similar) unless it is in `ReviewedFileFlags` in `internal/classes/classes.go`.
+- The CLI output is read up to 32 MiB; more is an error that asks for filter flags.
+
+## Large output
+
+A result never goes over `--max-result`, and JSON output stays valid JSON:
+
+- `fields` keeps only the given dot paths in each item, for example
+  `["name", "universeDetails.clusters.userIntent.ybSoftwareVersion"]`. A path goes through
+  arrays. A note names each path that matched nothing.
+- An array that does not fit, or a read with `limit`, comes back as a page: `items`,
+  `returned`, `total`, `truncated` and `next_offset`. The model calls again with `offset` for
+  the next page. Later pages reuse the output of the first call for 60 seconds; a first page
+  always runs the CLI. With no such output, the CLI runs again and the page says so.
+- One object that does not fit comes back as an outline: its keys, with the type and size of
+  each, so the model can pick `fields`.
+- Text that is not JSON is cut at a line end when it has one, with a marker.
+- A search returns fewer hits when 50 do not fit.
+- Help text leaves out the root flags (`--host`, `--apiToken` and others), which the model
+  cannot set.
+- Data that the CLI returns (for example user emails in `user list`) goes to the AI provider.
 
 ## Build
 
