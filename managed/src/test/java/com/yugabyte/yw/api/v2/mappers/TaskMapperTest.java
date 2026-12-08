@@ -298,6 +298,28 @@ public class TaskMapperTest {
     assertEquals("DDL", out.getIncludedCategories().iterator().next().toString());
   }
 
+  @Test
+  public void toTask_unknownServerEnumValueKeepsFieldDefault() {
+    ObjectNode ysql =
+        Json.newObject()
+            .put("enabled", true)
+            .put("logStatement", "NOT_A_VALUE")
+            .put("logMinErrorStatement", "NOT_A_VALUE")
+            .put("logErrorVerbosity", "NOT_A_VALUE");
+
+    api.v2.models.YSQLQueryLogConfig out =
+        mapDetails(
+                Json.newObject()
+                    .set("queryLogConfig", Json.newObject().set("ysqlQueryLogConfig", ysql)))
+            .getQueryLogConfig()
+            .getYsqlQueryLogConfig();
+
+    // These fields are required in the v2 spec, so they keep the server default, not null.
+    assertEquals("NONE", out.getLogStatement().toString());
+    assertEquals("ERROR", out.getLogMinErrorStatement().toString());
+    assertEquals("DEFAULT", out.getLogErrorVerbosity().toString());
+  }
+
   private static TaskDetails mapDetails(ObjectNode details) {
     CustomerTaskFormData source = new CustomerTaskFormData();
     source.id = UUID.randomUUID();
