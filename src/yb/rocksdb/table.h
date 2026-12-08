@@ -159,10 +159,6 @@ struct BlockBasedTableOptions {
   // used to avoid too many index levels in case we have large keys.
   size_t min_keys_per_index_block = 64;
 
-  // For kMultiLevelBinarySearch: write IndexValue::cumulative_entry_count in upper-level index
-  // entries. Ignored unless index_block_restart_interval is 1.
-  bool write_cumulative_index_entry_counts = false;
-
   // Use delta encoding to compress keys in data blocks.
   // Iterator::PinData() requires this option to be disabled.
   //

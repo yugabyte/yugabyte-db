@@ -227,7 +227,7 @@ class MultiLevelIndexBuilder : public IndexBuilder {
  public:
   MultiLevelIndexBuilder(
       const Comparator* comparator, const BlockBasedTableOptions& table_opt,
-      const yb::MemTrackerPtr& mem_tracker);
+      const yb::MemTrackerPtr& mem_tracker, bool write_cumulative_index_entry_counts);
 
   void AddIndexEntry(
       std::string* last_key_in_current_block,
@@ -267,6 +267,10 @@ class MultiLevelIndexBuilder : public IndexBuilder {
 
   const BlockBasedTableOptions& table_opt_;
 
+  // The flag's value when the file's index builder was created, passed to every level, so a file
+  // has counts in all of its upper-level entries or in none.
+  const bool write_cumulative_index_entry_counts_;
+
   // Builder for an index block at the current level.
   std::unique_ptr<ShortenedIndexBuilder> current_level_index_block_builder_;
 
@@ -286,7 +290,7 @@ class MultiLevelIndexBuilder : public IndexBuilder {
   size_t current_level_size_ = 0;
 
   // Bottom-level SST index entries in the file through the last entry added at this level. Unused
-  // when write_cumulative_index_entry_counts is off.
+  // when rocksdb_write_cumulative_index_entry_counts is off.
   uint64_t cumulative_entry_count_ = 0;
 
   struct IndexBlockInfo {

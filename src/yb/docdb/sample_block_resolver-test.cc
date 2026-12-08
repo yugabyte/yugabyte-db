@@ -46,7 +46,7 @@
 #include "yb/util/test_macros.h"
 
 DECLARE_bool(analyze_sample_blocks_by_position);
-DECLARE_bool(db_write_cumulative_index_entry_counts);
+DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
 DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_int32(index_block_restart_interval);
 DECLARE_int64(db_block_size_bytes);
@@ -140,7 +140,7 @@ class SampleBlockResolverTest : public DocDBTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_size_bytes) = kBlockSize;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_index_block_size_bytes) = kIndexBlockSize;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_min_keys_per_index_block) = 2;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_analyze_sample_blocks_by_position) = true;
     // Every flush must stay its own SST file, so the files overlap.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
@@ -377,7 +377,7 @@ class SampleBlockResolverTest : public DocDBTestBase {
   }
 
   void WriteFilesWithoutCounts(int num_files) {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = false;
     ASSERT_OK(ReinitDBOptions(tablet_id()));
     ASSERT_NO_FATALS(WriteHashFiles(num_files));
   }
@@ -505,8 +505,8 @@ TEST_F(SampleBlockResolverTest, FallsBackWhenUnsupported) {
   status = InitResolver(cache_only_read_options);
   ASSERT_TRUE(status.IsNotSupported()) << status;
 
-  // Files without counts, next to files with them. A single-level index is read by position without
-  // counts, so these files need more than one index level.
+  // Files without counts, next to files with them. A single-level index needs no counts, so these
+  // files need more than one index level.
   ASSERT_NO_FATALS(WriteFilesWithoutCounts(2));
   ASSERT_NO_FATALS(CheckIndexLevels(4));
   status = InitResolver(rocksdb::ReadOptions());
@@ -514,7 +514,7 @@ TEST_F(SampleBlockResolverTest, FallsBackWhenUnsupported) {
 
   // Index blocks with restart interval above 1 get no counts, even with the flag on.
   ASSERT_OK(DestroyRocksDB());
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_write_cumulative_index_entry_counts) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_index_block_restart_interval) = 2;
   ASSERT_OK(ReinitDBOptions(tablet_id()));
   ASSERT_OK(OpenRocksDB());

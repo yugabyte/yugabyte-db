@@ -84,6 +84,7 @@ using namespace std::literals;
 
 DECLARE_double(cache_single_touch_ratio);
 DECLARE_bool(rocksdb_multi_level_index_range_cache_enabled);
+DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
 
 namespace rocksdb {
 
@@ -4148,13 +4149,15 @@ void BuildAndOpenTestTable(
         &key, ParsedInternalKey(yb::Format("key$0", kFirstKeySuffix + i), 1, kTypeValue));
     table->kvs[key] = std::string(kValueSize, 'a' + i % kNumValueChars);
   }
+  // The table builder reads the flag when it starts the file.
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_write_cumulative_index_entry_counts) = write_counts;
   BlockBasedTableOptions table_options;
   table_options.index_type = IndexType::kMultiLevelBinarySearch;
   table_options.block_size = kBlockSize;
   table_options.index_block_size = kBlockSize;
   table_options.min_keys_per_index_block = kMinKeysPerIndexBlock;
   table_options.index_block_restart_interval = index_block_restart_interval;
-  table_options.write_cumulative_index_entry_counts = write_counts;
   table->options.table_factory.reset(NewBlockBasedTableFactory(table_options));
   table->options.compression = kNoCompression;
   table->ioptions = std::make_unique<ImmutableCFOptions>(table->options);
@@ -4286,7 +4289,7 @@ void TestCumulativeEntryCounts(int num_keys, WriteCounts write_counts, SplitData
 
   std::unique_ptr<DataBlockAwareIndexInternalIterator> iter(
       table.reader->NewDataBlockAwareIndexIterator(ReadOptions()));
-  // Without counts, only a multi-level index can't be read by position: in a single-level index, a
+  // Without counts, only a multi-level index fails SeekToPosition(): in a single-level index, a
   // position is a restart index of its only block.
   if (num_levels > 1 && !write_counts) {
     const auto result = iter->SeekToPosition(0);
@@ -4388,7 +4391,8 @@ void TestCumulativeEntryCounts(int num_keys, WriteCounts write_counts, SplitData
 
 }  // namespace
 
-// A file with index_block_restart_interval > 1 gets no counts, so it can't be read by position.
+// A file with index_block_restart_interval > 1 gets no counts, so SeekToPosition() and PositionOf()
+// return NotSupported.
 TEST_F(GeneralTableTest, SeekToPositionRestartInterval) {
   constexpr int kRestartInterval = 2;
   // Any position inside the file.

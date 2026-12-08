@@ -61,7 +61,7 @@ using SampleBlock = std::pair<KeyBuffer, KeyBuffer>;
 // file, which gives the same sample blocks.
 //
 // Init() and Resolve() return NotSupported if an SST file has no cumulative entry counts in its
-// index (see db_write_cumulative_index_entry_counts), and the caller then walks the SST index.
+// index (see rocksdb_write_cumulative_index_entry_counts), and the caller then walks the SST index.
 //
 // Not thread-safe: every call moves the SST files' index iterators.
 class SampleBlockResolver {

@@ -42,9 +42,9 @@ Slice SampleBlockBound(Slice internal_key) {
   return TryExtractDocKey(rocksdb::ExtractUserKey(internal_key));
 }
 
-void MakeAtLeast(Slice bound, std::optional<KeyBuffer>* largest) {
-  if (!*largest || bound.compare((*largest)->AsSlice()) > 0) {
-    *largest = KeyBuffer(bound);
+void MakeAtLeast(Slice bound, std::optional<KeyBuffer>* value) {
+  if (!*value || bound.compare((*value)->AsSlice()) > 0) {
+    *value = KeyBuffer(bound);
   }
 }
 
@@ -69,7 +69,7 @@ Result<uint64_t> ItemsEnd(
 
 // Init() numbers a file's items from the data block count in its table properties, so the count
 // must match the index: a wrong one would misplace the skipped last entry without an error.
-// NotSupported if the file can't be read by position.
+// NotSupported if the file has no cumulative entry counts.
 Status CheckSeekableByPosition(
     rocksdb::DataBlockAwareIndexInternalIterator* iter, uint64_t num_data_blocks) {
   if (num_data_blocks == 0) {
@@ -133,7 +133,7 @@ Status SampleBlockResolver::Init() {
     File file;
     file.iter = iter;
 
-    // NotSupported if the file can't be read by position.
+    // NotSupported if the file has no cumulative entry counts.
     file.begin = VERIFY_RESULT(iter->PositionOf(lower_bound_internal_key));
     SCHECK_LE(
         file.begin, sst_file.num_data_blocks, Corruption,
@@ -245,8 +245,9 @@ std::optional<SampleBlock> SampleBlockResolver::MakeSampleBlock(
   SampleBlock block;
   block.first.Assign(lower ? lower->AsSlice() : bounds_.lower.AsSlice());
   block.second.Assign(upper);
-  // As in GetSampleBlocks(), an empty upper bound means the sample block runs to the end of the
-  // tablet, and a sample block whose bounds are equal is empty and dropped.
+  // An empty upper bound means the sample block runs to the end of the tablet, and a sample block
+  // whose bounds are equal is empty and dropped. Tablet bounds never fall inside a row, so the
+  // lower bound is never above the upper bound and == would be enough; >= is only a safety check.
   if (!block.second.empty() && block.first.AsSlice().compare(block.second.AsSlice()) >= 0) {
     return std::nullopt;
   }

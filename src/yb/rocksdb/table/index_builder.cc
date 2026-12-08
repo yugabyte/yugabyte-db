@@ -19,8 +19,14 @@
 #include "yb/rocksdb/table/block_based_table_factory.h"
 #include "yb/rocksdb/util/coding.h"
 
+#include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/mem_tracker.h"
+
+DEFINE_RUNTIME_bool(rocksdb_write_cumulative_index_entry_counts, false,
+    "Write cumulative counts of bottom-level SST index entries into the upper-level entries of "
+    "multi-level SST indexes, for analyze_sample_blocks_by_position.");
+TAG_FLAG(rocksdb_write_cumulative_index_entry_counts, hidden);
 
 namespace rocksdb {
 
@@ -46,7 +52,8 @@ IndexBuilder* IndexBuilder::CreateIndexBuilder(
           comparator, prefix_extractor, table_opt.index_block_restart_interval, mem_tracker);
     }
     case IndexType::kMultiLevelBinarySearch: {
-      return new MultiLevelIndexBuilder(comparator, table_opt, mem_tracker);
+      return new MultiLevelIndexBuilder(
+          comparator, table_opt, mem_tracker, FLAGS_rocksdb_write_cumulative_index_entry_counts);
     }
     default: {
       assert(!"Do not recognize the index type ");
@@ -142,9 +149,10 @@ void HashIndexBuilder::FlushPendingPrefix() {
 
 MultiLevelIndexBuilder::MultiLevelIndexBuilder(
     const Comparator* comparator, const BlockBasedTableOptions& table_opt,
-    const yb::MemTrackerPtr& mem_tracker)
+    const yb::MemTrackerPtr& mem_tracker, bool write_cumulative_index_entry_counts)
     : IndexBuilder(comparator),
       table_opt_(table_opt),
+      write_cumulative_index_entry_counts_(write_cumulative_index_entry_counts),
       consumption_(
           mem_tracker ? yb::ScopedTrackedConsumption(mem_tracker, 0)
                       : yb::ScopedTrackedConsumption()) {}
@@ -171,8 +179,8 @@ void MultiLevelIndexBuilder::AddIndexEntry(
   block_handle_encoding_.clear();
   index_value.EncodeTo(&block_handle_encoding_);
 
-  // Values pointing to index blocks carry a count when write_cumulative_index_entry_counts is on;
-  // values pointing to data blocks don't, and each is one bottom-level entry.
+  // Values pointing to index blocks carry a count when rocksdb_write_cumulative_index_entry_counts
+  // is on; values pointing to data blocks don't, and each is one bottom-level entry.
   const auto& count = index_value.cumulative_entry_count;
   cumulative_entry_count_ = count.has_value() ? *count : cumulative_entry_count_ + 1;
 
@@ -212,9 +220,9 @@ void MultiLevelIndexBuilder::AddToNextLevelIfReady(
     DCHECK_ONLY_NOTNULL(next_level_index_builder_.get());
     IndexValue index_value(block_handle);
     // Positions need one restart point per bottom-level entry, so a file with a larger interval
-    // gets no counts and is never read by position.
+    // gets no counts.
     // TODO(#40378): support index_block_restart_interval > 1.
-    if (table_opt_.write_cumulative_index_entry_counts &&
+    if (write_cumulative_index_entry_counts_ &&
         table_opt_.index_block_restart_interval == 1) {
       index_value.cumulative_entry_count = block_info->cumulative_entry_count;
     }
@@ -268,7 +276,8 @@ Result<bool> MultiLevelIndexBuilder::FlushNextBlock(
       // level, i.e. if we have next block at current level. Otherwise current level will be the top
       // level with single index block.
       next_level_index_builder_ = std::make_unique<MultiLevelIndexBuilder>(
-          comparator_, table_opt_, consumption_.mem_tracker());
+          comparator_, table_opt_, consumption_.mem_tracker(),
+          write_cumulative_index_entry_counts_);
     }
     if (next_level_index_builder_) {
       // Postpone adding index entry for just flushed block for next FlushNextBlock() call, since

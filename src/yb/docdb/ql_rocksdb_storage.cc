@@ -40,23 +40,24 @@
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 
-DECLARE_bool(db_write_cumulative_index_entry_counts);
+DECLARE_bool(rocksdb_write_cumulative_index_entry_counts);
 
 DEFINE_RUNTIME_PREVIEW_bool(analyze_sample_blocks_by_position, false,
     "Have ANALYZE pick sample blocks by position, using the counts that "
-    "db_write_cumulative_index_entry_counts writes into SST indexes. Requires that flag to be on. "
-    "A tablet walks the index instead if any of its SST files can't be read by position, such as "
-    "one written before the counts were on.");
+    "rocksdb_write_cumulative_index_entry_counts writes into SST indexes. Requires that flag to be "
+    "on. A tablet walks the index instead if any of its SST files has no cumulative entry counts, "
+    "such as one written before the counts were on.");
 
 namespace {
 
 bool ValidateAnalyzeSampleBlocksByPosition(const char* flag_name, bool value) {
-  // Depends on db_write_cumulative_index_entry_counts.
+  // Depends on rocksdb_write_cumulative_index_entry_counts.
   DELAY_FLAG_VALIDATION_ON_STARTUP(flag_name);
-  if (!value || FINAL_FLAG_VALUE(db_write_cumulative_index_entry_counts)) {
+  if (!value || FINAL_FLAG_VALUE(rocksdb_write_cumulative_index_entry_counts)) {
     return true;
   }
-  LOG_FLAG_VALIDATION_ERROR(flag_name, value) << "Requires db_write_cumulative_index_entry_counts";
+  LOG_FLAG_VALIDATION_ERROR(flag_name, value)
+      << "Requires rocksdb_write_cumulative_index_entry_counts";
   return false;
 }
 
