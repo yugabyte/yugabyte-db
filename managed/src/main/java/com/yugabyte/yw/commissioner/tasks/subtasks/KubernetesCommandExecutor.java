@@ -222,6 +222,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
 
   public static class Params extends UniverseTaskParams {
     public UUID providerUUID;
+    // False makes helm install and upgrade return without waiting for every pod to be Ready.
+    public boolean waitForReady = true;
     public String universeName;
     // universe details from user task params used to generate helm overrides
     public UniverseDefinitionTaskParams universeDetails;
@@ -448,6 +450,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case HELM_INSTALL:
         overridesFile = this.generateHelmOverride();
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Installing release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         kubernetesManagerFactory
             .getManager()
             .helmInstall(
@@ -457,7 +464,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().providerUUID,
                 taskParams().helmReleaseName,
                 taskParams().namespace,
-                overridesFile);
+                overridesFile,
+                null /* postRendererPath */,
+                taskParams().waitForReady);
         break;
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
@@ -465,6 +474,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // Only required for specific upgrade rollback task
         PgDataOwnershipPostRenderer.PostRenderer postRenderer =
             maybeCreatePgDataOwnershipPostRenderer(overridesFile);
+        if (!taskParams().waitForReady) {
+          log.info(
+              "Upgrading release {} without waiting for its pods to be Ready",
+              taskParams().helmReleaseName);
+        }
         try {
           kubernetesManagerFactory
               .getManager()
@@ -475,7 +489,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                   taskParams().helmReleaseName,
                   taskParams().namespace,
                   overridesFile,
-                  postRenderer != null ? postRenderer.getScriptPath() : null);
+                  postRenderer != null ? postRenderer.getScriptPath() : null,
+                  taskParams().waitForReady);
         } finally {
           if (postRenderer != null) {
             postRenderer.cleanup();

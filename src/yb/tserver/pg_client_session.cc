@@ -211,6 +211,7 @@ DECLARE_bool(ysql_yb_enable_ddl_atomicity_infra);
 DECLARE_bool(ysql_yb_allow_replication_slot_lsn_types);
 DECLARE_bool(ysql_yb_allow_replication_slot_ordering_modes);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
+DECLARE_bool(ysql_lease_reject_stale_ops);
 DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
@@ -3969,6 +3970,7 @@ class PgClientSession::Impl {
     VLOG(5) << "Perform request: " << data->req.ShortDebugString();
 
     RETURN_NOT_OK(ValidateRequestForXCluster(options, data));
+    RETURN_NOT_OK(CheckYsqlLease());
 
     MaybePauseReadWithPagingStateForTesting(data->req);
     MaybePauseWriteWithPackedRowsForTesting(data->req);
@@ -4288,6 +4290,7 @@ class PgClientSession::Impl {
     if (!txn) {
       txn = transaction_provider_.Take<kSessionKind>(deadline);
       txn->SetLogPrefixTag(kTxnLogPrefixTag, id_);
+      txn->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
       txn->InitPgSessionRequestVersion();
       // Set the start time (epoch microseconds, like pg_txn_start_us) before initializing the
       // transaction to allow start time to be propagated to txn coordinator.
@@ -4766,6 +4769,7 @@ class PgClientSession::Impl {
     auto& session = Session(kind);
     if (!session) {
       session = CreateSession(&client_, deadline, clock(), arena);
+      session->SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
     } else {
       session->SetDeadline(deadline);
       session->ResetArena(arena);
@@ -4965,6 +4969,12 @@ class PgClientSession::Impl {
       txn = transaction_provider_.Take<PgClientSessionKind::kPlain>(
           TransactionFullLocality::RegionLocal(), deadline);
       VLOG_WITH_PREFIX_AND_FUNC(1) << "Consuming re-usable kPlain txn " << txn->id();
+    }
+
+    // Checked while the transaction is still attached to the session, so that the abort PG sends
+    // after a refused commit cleans it up.
+    if (is_commit) {
+      RETURN_NOT_OK(CheckYsqlLease());
     }
 
     // If this transaction executed a DDL statement, then cleanup the ddl_txn_metadata_ post
@@ -5281,6 +5291,39 @@ class PgClientSession::Impl {
     if (auto origination_info = MakeOriginationInfo(origination_ht); origination_info.IsSet()) {
       txn.SetOriginationInfo(origination_info);
     }
+    txn.SetYsqlLeaseEpoch(YsqlLeaseEpochToStamp());
+  }
+
+  // The lease epoch this session stamps its work with, 0 for none.  Lease epoch floors, and so the
+  // checks on the stamp, only exist with object locking.
+  uint64_t YsqlLeaseEpochToStamp() const {
+    return IsObjectLockingEnabled() ? lease_epoch_ : 0;
+  }
+
+  // Refuses to send this session's work once the YSQL lease epoch the session was created under
+  // is no longer this TServer's live lease epoch.  Such a session is about to be killed, but that
+  // can lag; meanwhile master may have granted conflicting DDL locks, whose holders would not see
+  // this session's work.  The TServers serving the work check its stamp too (see
+  // YsqlLeaseStampPB), since the lease can be lost after this check passes.
+  Status CheckYsqlLease() const {
+    if (!FLAGS_ysql_lease_reject_stale_ops || !IsObjectLockingEnabled()) {
+      return Status::OK();
+    }
+    // Fails only when there is no YSQL lease at all: on master, and with the lease disabled.
+    auto lease_info = context_.tablet_server.GetYSQLLeaseInfo();
+    if (!lease_info.ok()) {
+      return Status::OK();
+    }
+    if (!lease_info->IsLiveNow() || lease_info->lease_epoch != lease_epoch_) {
+      return STATUS_EC_FORMAT(
+          IllegalState, TabletServerError(TabletServerErrorPB::INVALID_YSQL_LEASE),
+          "PG session was created under YSQL lease epoch $0, but this tablet server's YSQL "
+          "lease $1",
+          lease_epoch_,
+          lease_info->IsLiveNow() ? Format("epoch is now $0", lease_info->lease_epoch)
+                                  : std::string("is not live"));
+    }
+    return Status::OK();
   }
 
   template <class Req>

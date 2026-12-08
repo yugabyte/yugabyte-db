@@ -3079,6 +3079,51 @@ void od_frontend(void *arg)
 		return;
 	}
 
+	/*
+	 * YB: Parse repl options once, into the client, as upstream Odyssey does
+	 * in od_frontend_startup. The router builds the route id from these
+	 * fields, and the control connections copy them.
+	 */
+	if (client->startup.replication.value_len != 0) {
+		if (strcmp(client->startup.replication.value, "database") ==
+		    0) {
+			client->logical_rep = true;
+		} else if (!parse_bool(client->startup.replication.value,
+				       &client->physical_rep)) {
+			char peer[128];
+			od_getpeername(client->io.io, peer, sizeof(peer), 1, 1);
+			od_error(
+				&instance->logger, "startup", client, NULL,
+				"invalid value for parameter \"replication\" for client '%s'",
+				peer);
+			od_frontend_error(
+				client, KIWI_CONNECTION_FAILURE,
+				"invalid value for parameter \"replication\"");
+			od_frontend_close(client);
+			od_atomic_u32_dec(&router->clients_routing);
+			return;
+		}
+	}
+
+	/*
+	 * YB: YugabyteDB does not support physical replication, so reject a
+	 * replication=true client here, before authentication. Routing does not
+	 * tell physical replication pools apart from regular ones (see
+	 * od_route_id_compare), and authentication already routes a control
+	 * connection with the client's replication parameter. Letting the client
+	 * in would make the regular pool of its user and database start physical
+	 * walsender backends, which fail every regular client of that pool.
+	 */
+	if (client->physical_rep) {
+		od_error(&instance->logger, "startup", client, NULL,
+			 "rejecting physical replication connection");
+		od_frontend_error(client, KIWI_FEATURE_NOT_SUPPORTED,
+				  "physical replication is not supported");
+		od_frontend_close(client);
+		od_atomic_u32_dec(&router->clients_routing);
+		return;
+	}
+
 	/* Use client id as backend key for the client.
 	 *
 	 * This key will be used to identify a server by
@@ -3364,6 +3409,8 @@ int yb_execute_on_control_connection(od_client_t *client,
 			client->startup.replication.value,
 			client->startup.replication.value_len);
 	}
+	control_conn_client->physical_rep = client->physical_rep;
+	control_conn_client->logical_rep = client->logical_rep;
 
 	/* set control connection route user and database */
 #ifndef YB_GUC_SUPPORT_VIA_SHMEM
@@ -3526,6 +3573,8 @@ int yb_auth_via_auth_backend(od_client_t *client)
 			client->startup.replication.value,
 			client->startup.replication.value_len);
 	}
+	control_conn_client->physical_rep = client->physical_rep;
+	control_conn_client->logical_rep = client->logical_rep;
 
 	/*
 	 * Set control connection route user and database. The auth-backend is

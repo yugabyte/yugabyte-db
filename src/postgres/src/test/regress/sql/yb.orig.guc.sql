@@ -257,6 +257,19 @@ SET yb_extra_commands_to_retry = 'COPY FROM, ALTER TABLE';      -- ERROR
 RESET yb_extra_commands_to_retry;
 RESET yb_extra_commands_to_retry_in_proc;
 
+-- Test replacing and resetting yb_xcluster_consistency_level, which frees the
+-- extra data allocated by its check hook.
+SET yb_xcluster_consistency_level = 'database';
+SET yb_xcluster_consistency_level = 'tablet';
+SHOW yb_xcluster_consistency_level;
+RESET yb_xcluster_consistency_level;
+SHOW yb_xcluster_consistency_level;
+BEGIN;
+SET LOCAL yb_xcluster_consistency_level = 'tablet';
+SHOW yb_xcluster_consistency_level;
+COMMIT;
+SHOW yb_xcluster_consistency_level;
+
 -- cleanup
 RESET foo;
 RESET yb_enable_bitmapscan;
