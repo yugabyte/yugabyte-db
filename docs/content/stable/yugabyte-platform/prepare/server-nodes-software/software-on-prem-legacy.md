@@ -25,7 +25,7 @@ YugabyteDB Anywhere does not create the VMs for an on-premises provider. You cre
 
 Give YugabyteDB Anywhere SSH access when you want it to provision and manage the nodes. When you can't grant YugabyteDB Anywhere SSH permissions for the VMs, use the provisioning script.
 
-An on-premises provider configuration created by the script has the **Manually Provision Nodes** setting _on_. The script does not change a privileged provider: if **Manually Provision Nodes** is off, the script stops.
+An on-premises provider configuration created by the script has the **Manually Provision Nodes** setting _on_. In v2026.1.3.0 and later, the script does not change a privileged provider: if **Manually Provision Nodes** is off, the script stops.
 
 To prepare a node yourself, without using the script and without giving YugabyteDB Anywhere SSH access, follow [Prepare nodes yourself](../software-on-prem-manual/). Use that path when you have your own automation for managing your nodes. Otherwise, for a provider with no SSH access, use the provisioning script.
 

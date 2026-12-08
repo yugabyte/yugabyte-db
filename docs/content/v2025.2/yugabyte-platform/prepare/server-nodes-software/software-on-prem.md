@@ -19,7 +19,7 @@ Use these instructions when YugabyteDB Anywhere has no SSH access to the provide
 
 (This provisioning method was formerly called automatic provisioning with the node agent script.)
 
-On a provider with SSH keys and **Manually Provision Nodes** off, YugabyteDB Anywhere provisions the nodes itself. Run this script only on nodes that will be added to a non-privileged provider. On a privileged provider the script stops and leaves the provider unchanged. See [Automatic provisioning with privileged access](../software-on-prem-auto/).
+On a provider with SSH keys and **Manually Provision Nodes** off, YugabyteDB Anywhere provisions the nodes itself. Run this script only on nodes that will be added to a non-privileged provider. In v2025.2.8.0 and later, the script stops on a privileged provider and leaves it unchanged. See [Automatic provisioning with privileged access](../software-on-prem-auto/).
 {{< /note >}}
 
 When deploying universes using an on-premises provider, YugabyteDB Anywhere relies on you to manually create the VMs for the database nodes and provide these pre-created VMs to YugabyteDB Anywhere.
@@ -142,7 +142,7 @@ Set the following options so the script can create the [on-premises provider con
 | `node_name` | A name for the node. |
 | `node_external_fqdn` | The fully qualified domain name (FQDN) or IP address of the node, must be accessible from the YugabyteDB Anywhere server. |
 
-Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it with **Manually Provision Nodes** on. If the provider exists and that option is on, node agent adds the node. If the option is off, the script stops.
+Enter the following on-premises provider configuration details. If the provider does not exist, node agent creates it with **Manually Provision Nodes** on. If the provider exists and that option is on, node agent adds the node. In v2025.2.8.0 and later, if the option is off, the script stops.
 
 | Option | Value |
 | :--- | :--- |

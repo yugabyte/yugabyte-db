@@ -42,7 +42,7 @@ Before provisioning nodes, ensure YugabyteDB Anywhere is [installed](../../insta
 
     These steps prepare the node for use by YugabyteDB Anywhere. When YugabyteDB Anywhere is installed and running, the script also does the following:
 
-    - Creates the on-premises provider with **Manually Provision Nodes** on, or adds the node to an existing provider that already has that option on. (A provider with **Manually Provision Nodes** off is left unchanged, and the script stops.)
+    - Creates the on-premises provider with **Manually Provision Nodes** on, or adds the node to an existing provider that already has that option on. (In v2026.1.3.0 and later, a provider with **Manually Provision Nodes** off is left unchanged, and the script stops.)
     - Creates the instance type, when you are not reusing one.
     - Adds the node instance to the provider.
 
@@ -50,9 +50,11 @@ Before provisioning nodes, ensure YugabyteDB Anywhere is [installed](../../insta
 
 ### Create a provider manually
 
-If the script did not create the provider, create it in YugabyteDB Anywhere. Refer to [Manage the provider configuration](../on-premises-provider/). Turn **Manually Provision Nodes** on (under **Advanced**), and leave **SSH Key Pairs** empty.
+You should use the script to create providers and add the instances.
 
-If the script did not add the instance, add the VM yourself. Obtain the IP addresses from your system administrator. Refer to [Add nodes to the on-premises provider](../on-premises-nodes/).
+If you did not use the script to create the provider, you can still create it in YugabyteDB Anywhere. Refer to [Manage the provider configuration](../on-premises-provider/). Turn **Manually Provision Nodes** on (under **Advanced**), and leave **SSH Key Pairs** empty.
+
+If you did not use the script to add the instance, you can still add the VM yourself. Obtain the IP addresses from your system administrator. Refer to [Add nodes to the on-premises provider](../on-premises-nodes/).
 
 ## Privileged access
 

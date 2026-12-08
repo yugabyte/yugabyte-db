@@ -4,6 +4,8 @@ headerTitle: Manage on-premises provider nodes
 linkTitle: Manage nodes
 description: Manage the nodes in your on-premises provider free pool.
 headContent: Manage node instances in the free pool of nodes for your provider
+aliases:
+  - /v2025.2/yugabyte-platform/configure-yugabyte-platform/on-premises-script/
 menu:
   v2025.2_yugabyte-platform:
     identifier: on-premises-nodes

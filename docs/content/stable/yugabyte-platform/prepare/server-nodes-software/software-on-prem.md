@@ -19,7 +19,7 @@ Use these instructions when YugabyteDB Anywhere has no SSH access to the provide
 
 (This provisioning method was formerly called automatic provisioning with the node agent script.)
 
-On a provider with SSH keys and **Manually Provision Nodes** off, YugabyteDB Anywhere provisions the nodes itself. Run this script only on nodes that will be added to a non-privileged provider. On a privileged provider the script stops and leaves the provider unchanged. See [Automatic provisioning with privileged access](../software-on-prem-auto/).
+On a provider with SSH keys and **Manually Provision Nodes** off, YugabyteDB Anywhere provisions the nodes itself. Run this script only on nodes that will be added to a non-privileged provider. In v2026.1.3.0 and later, the script stops on a privileged provider and leaves it unchanged. See [Automatic provisioning with privileged access](../software-on-prem-auto/).
 {{< /note >}}
 
 You create the VMs. On each VM, run `node-agent-provision.sh` (also known as YNP, the YugabyteDB Node Provisioner) to prepare the node. The script can also create the on-premises provider and add the VM to the provider free pool.
@@ -180,7 +180,7 @@ sudo ./node-agent-provision.sh
 
 With no extra flag, this is a full provision: root modules and user modules. The script provisions the node, installs node agent, and runs preflight checks. For information on additional flags, see [Additional options](#additional-options).
 
-If the `yba` fields are set, the script creates the provider with **Manually Provision Nodes** on, or adds the node when that provider already exists with the option on. If the option is off, the script stops and leaves the provider unchanged.
+If the `yba` fields are set, the script creates the provider with **Manually Provision Nodes** on, or adds the node when that provider already exists with the option on. In v2026.1.3.0 and later, if the option is off, the script stops and leaves the provider unchanged.
 
 The script is idempotent. If a run stops partway through, run the same command again. The node agent directories and unit files stay in place and the re-run finishes the work. When the `yugabyte` user already exists, that user's home directory wins: the script replaces `ynp.yb_user_home` with it before the modules run. `--generate_config` writes the local user's home when the user exists, and the provider **YB Nodes Home Directory** when the user does not. Manual removal is for uninstalling YugabyteDB from a node you are taking out of service. See [Remove node agent](../../../administer-yugabyte-platform/uninstall-software/#delete-on-premises-database-server-nodes).
 
@@ -504,7 +504,7 @@ You can [review the file](https://github.com/yugabyte/yugabyte-db/blob/{{< yb-ve
 | `node_ip` | Required | IP address other nodes use to reach this node. Replace the sample `127.0.0.1`. |
 | `tmp_directory` | Default `/tmp` | Directory for temporary files during provisioning. Dry-run scripts are written in this directory. |
 | `node_agent_port` | Default `9070` | Node agent listen port. Must match the YugabyteDB Anywhere runtime configuration, and must be the same on every node. |
-| `node_exporter_port` | Default `9300` | Listen port for node exporter. When the script creates the provider, it registers this port. `--generate_config` copies the provider's node exporter port into this key. If the provider already exists and its port differs from this value, the script stops. |
+| `node_exporter_port` | Default `9300` | Listen port for node exporter. When the script creates the provider, it registers this port. `--generate_config` copies the provider's node exporter port into this key. In v2026.1.3.0 and later, if the provider already exists and its port differs from this value, the script stops. |
 | `is_configure_clockbound` | Default `false` | Set to `true` to install [ClockBound](https://github.com/aws/clock-bound) and point the provider at it, so universes created from the provider set [time_source](../../../../reference/configuration/yb-master/#time-source) to `clockbound`. ClockBound requires chrony. v2025.2.3.0 and later. |
 | `configure_cgroup` | Default `true` | When `true`, the script configures TServer cgroup isolation. When `false`, it skips cgroup tuning. |
 
@@ -532,7 +532,7 @@ Set these so the script can create the [on-premises provider](../../../configure
 | `instance_type.volume_size` | Required for a new instance type | Storage volume in GB. Replace the sample `<volume_in_gb>` with an integer, or delete the key when the instance type already exists. |
 | `instance_type.mount_points` | Required | Data mount points you created before running the script. For an existing instance type, the list must match the mount paths of that instance type in YugabyteDB Anywhere. |
 
-If the provider does not exist, the script creates it and turns **Manually Provision Nodes** on. If it exists with that option on, the script adds the node. If it exists with the option off, the script refuses the provider.
+If the provider does not exist, the script creates it and turns **Manually Provision Nodes** on. If it exists with that option on, the script adds the node. In v2026.1.3.0 and later, if it exists with the option off, the script stops before it changes the node or the provider, and reports `Provider <name> is configured for sudo provisioning, which is not supported`.
 
 #### `logging`
 

@@ -48,9 +48,11 @@ Before provisioning nodes, ensure YugabyteDB Anywhere is [installed](../../insta
 
 ### Create a provider manually
 
-If the script did not create the provider, create it in YugabyteDB Anywhere. Refer to [Manage the provider configuration](../on-premises-provider/). Turn **Manually Provision Nodes** on (under **Advanced**), and leave **SSH Key Pairs** empty.
+You should use the script to create providers and add the instances.
 
-If the script did not add the instance, add the VM yourself. Obtain the IP addresses from your system administrator. Refer to [Add nodes to the on-premises provider](../on-premises-nodes/).
+If you did not use the script to create the provider, you can still create it in YugabyteDB Anywhere. Refer to [Manage the provider configuration](../on-premises-provider/). Turn **Manually Provision Nodes** on (under **Advanced**), and leave **SSH Key Pairs** empty.
+
+If you did not use the script to add the instance, you can still add the VM yourself. Obtain the IP addresses from your system administrator. Refer to [Add nodes to the on-premises provider](../on-premises-nodes/).
 
 ## Privileged access
 

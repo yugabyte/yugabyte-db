@@ -92,28 +92,38 @@ Passwordless sudo is required for privileged access. Leave these fields empty wh
 
 ### Advanced
 
-DB Nodes have public internet access
-: Disable this option if you want the installation to run in an airgapped mode without expecting any internet access.
+#### DB Nodes have public internet access
 
-Manually Provision Nodes
-: Controls whether YugabyteDB Anywhere provisions the VMs.
-: Leave this off for [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/). You set [SSH Key Pairs](#ssh-key-pairs), and YugabyteDB Anywhere provisions each VM when you add it. This is the default.
-: Turn this on for [non-privileged access](../../prepare/server-nodes-software/software-on-prem/). Leave **SSH Key Pairs** empty. Prepare the node with `node-agent-provision.sh`, or [prepare it yourself](../../prepare/server-nodes-software/software-on-prem-manual/).
-: A provider created by `node-agent-provision.sh` has this option on. If the provider already exists and this option is off, the script leaves the provider unchanged, and stops.
+Disable this option if you want the installation to run in an airgapped mode without expecting any internet access.
 
-YB Nodes Home Directory
-: Optionally, use the **YB Nodes Home Directory** field to specify the home directory of the `yugabyte` user. The default value is `/home/yugabyte`.
+#### Manually Provision Nodes
 
-Install Node Exporter
-: Enable this option if you want the Prometheus Node Exporter installed. You can skip this step if you have Node Exporter already installed on the nodes. Ensure you have provided the correct port number for skipping the installation.
-: The **Node Exporter User** field allows you to override the default `prometheus` user. This is helpful when the user is pre-provisioned on nodes (when the user creation is disabled). If overridden, the installer checks whether or not the user exists and creates the user if it does not exist.
-: Use the **Node Exporter Port** field to specify the port number for the Prometheus Node Exporter. The default value is 9300.
+Controls whether YugabyteDB Anywhere provisions the VMs:
 
-NTP Setup
-: You can customize the Network Time Protocol server.
-: Select **Specify Custom NTP Server(s)** to provide your own NTP servers and allow the cluster nodes to connect to those NTP servers.
-: Select **Assume NTP server configured in machine image** to prevent YugabyteDB Anywhere from performing any NTP configuration on the cluster nodes. For data consistency, ensure that NTP is correctly configured on your machine image.
+- Leave this _off_ for [privileged access](../../prepare/server-nodes-software/software-on-prem-auto/). You set [SSH Key Pairs](#ssh-key-pairs), and YugabyteDB Anywhere provisions each VM when you add it. This is the default.
+- Turn this _on_ for [non-privileged access](../../prepare/server-nodes-software/software-on-prem/). Leave **SSH Key Pairs** empty. Prepare the node with `node-agent-provision.sh`, or [prepare it yourself](../../prepare/server-nodes-software/software-on-prem-manual/).
+
+A provider created by `node-agent-provision.sh` has this option on. In v2025.2.8.0 and later, if the provider already exists and this option is off, the script leaves the provider unchanged, and stops.
+
+#### YB Nodes Home Directory
+
+Optionally, use the **YB Nodes Home Directory** field to specify the home directory of the `yugabyte` user. The default value is `/home/yugabyte`.
+
+#### Install Node Exporter
+
+Enable this option if you want the Prometheus Node Exporter installed. You can skip this step if you have Node Exporter already installed on the nodes. Ensure you have provided the correct port number for skipping the installation.
+
+The **Node Exporter User** field allows you to override the default `prometheus` user. This is helpful when the user is pre-provisioned on nodes (when the user creation is disabled). If overridden, the installer checks whether or not the user exists and creates the user if it does not exist.
+
+Use the **Node Exporter Port** field to specify the port number for the Prometheus Node Exporter. The default value is 9300.
+
+#### NTP Setup
+
+You can customize the Network Time Protocol server:
+
+- Select **Specify Custom NTP Server(s)** to provide your own NTP servers and allow the cluster nodes to connect to those NTP servers.
+- Select **Assume NTP server configured in machine image** to prevent YugabyteDB Anywhere from performing any NTP configuration on the cluster nodes. For data consistency, ensure that NTP is correctly configured on your machine image.
 
 ## Next step
 
-- Stage 3: [Add nodes to the provider free pool](../on-premises-nodes/)
+- [Add nodes to the provider free pool](../on-premises-nodes/)

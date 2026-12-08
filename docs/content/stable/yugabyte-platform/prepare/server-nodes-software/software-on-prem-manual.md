@@ -19,7 +19,7 @@ YugabyteDB Anywhere has no SSH access to these nodes, the same access model as [
 
 (This provisioning method was formerly called legacy fully manual provisioning.)
 
-This provisioning method is deprecated, and automatic provisioning without privileged access is recommended for new on-premises providers where you cannot provide YugabyteDB Anywhere privileged access. For information on migrating existing manually provisioned providers and universes, see [Re-provision nodes of an existing universe](../software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises).
+Use this path only when you already automate node preparation. Otherwise, for a provider without SSH access, use automatic provisioning without privileged access. To move existing hand-prepared universes onto the script, see [Re-provision nodes of an existing universe](../software-on-prem/#re-provision-nodes-of-an-existing-universe-non-sudo-on-premises).
 
 You can upgrade YugabyteDB Anywhere without changing manually provisioned universes. Refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
 {{< /note >}}
