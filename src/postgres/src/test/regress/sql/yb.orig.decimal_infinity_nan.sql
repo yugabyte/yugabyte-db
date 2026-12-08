@@ -41,6 +41,12 @@ UPDATE dec_special_upd SET d = d + 1 WHERE k = 1;
 UPDATE dec_special_upd SET d = d * 'NaN'::numeric WHERE k = 2;
 SELECT k, d FROM dec_special_upd ORDER BY k;
 
+-- With the GUC off, as before AutoFlag promotion, the backend refuses specials.
+SET yb_enable_decimal_infinity_nan = off;
+INSERT INTO dec_special_upd VALUES (3, 'NaN'); -- error
+INSERT INTO dec_special_upd VALUES (4, '-Infinity'); -- error
+RESET yb_enable_decimal_infinity_nan;
+
 DROP TABLE dec_special_pk;
 DROP TABLE dec_special_idx;
 DROP TABLE dec_special_upd;

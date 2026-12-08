@@ -16,6 +16,7 @@
 #include "yb/common/ql_type.h"
 #include "yb/common/schema.h"
 
+#include "yb/dockv/decimal_special.h"
 #include "yb/dockv/doc_bson.h"
 #include "yb/dockv/doc_kv_util.h"
 #include "yb/dockv/pg_row.h"
@@ -309,15 +310,6 @@ UnsafeStatus DecodeDecimalColumn(
   constexpr auto kFinite =
       kSortOrder == SortOrder::kAscending ? KeyEntryType::kDecimal
                                          : KeyEntryType::kDecimalDescending;
-  constexpr auto kNegInf =
-      kSortOrder == SortOrder::kAscending ? KeyEntryType::kDecimalNegInfinity
-                                         : KeyEntryType::kDecimalNegInfinityDescending;
-  constexpr auto kPosInf =
-      kSortOrder == SortOrder::kAscending ? KeyEntryType::kDecimalPosInfinity
-                                         : KeyEntryType::kDecimalPosInfinityDescending;
-  constexpr auto kNaN =
-      kSortOrder == SortOrder::kAscending ? KeyEntryType::kDecimalNaN
-                                         : KeyEntryType::kDecimalNaNDescending;
 
   if (entry_type == kFinite) {
     DecimalDecoder<kSortOrder> decoder;
@@ -329,19 +321,16 @@ UnsafeStatus DecodeDecimalColumn(
     return CallNextDecoder<kMatchedId, kLastColumn>(input, end, row, index, chain);
   }
 
-  char sentinel = 0;
-  if (entry_type == kNegInf) {
-    sentinel = util::kDecimalNegInfinitySentinel;
-  } else if (entry_type == kPosInf) {
-    sentinel = util::kDecimalPosInfinitySentinel;
-  } else if (entry_type == kNaN) {
-    sentinel = util::kDecimalNaNSentinel;
-  } else if (entry_type == KeyEntryType::kNullLow || entry_type == KeyEntryType::kNullHigh) {
+  if (entry_type == KeyEntryType::kNullLow || entry_type == KeyEntryType::kNullHigh) {
     if (kMatchedId) {
       row->SetNull(index);
     }
     return CallNextDecoder<kMatchedId, kLastColumn>(input, end, row, index, chain);
-  } else {
+  }
+
+  // A special of the other sort order does not belong in this column either.
+  const char sentinel = DecimalSpecialSentinel(entry_type);
+  if (sentinel == 0 || DecimalSpecialKeyEntryType(sentinel, kSortOrder) != entry_type) {
     return STATUS_FORMAT(
         Corruption, "Wrong key entry type $0 for decimal column", entry_type).UnsafeRelease();
   }

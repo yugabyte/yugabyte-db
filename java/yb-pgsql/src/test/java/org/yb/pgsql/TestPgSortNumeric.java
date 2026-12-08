@@ -115,7 +115,8 @@ public class TestPgSortNumeric extends BasePgSortingOrderTest {
     { "NULL", "'nan'", "NaN", "'Inf'", "'-Inf'", "Infinity", "-Infinity",
       "4.9E-325", "-4.9E-325", "1.8E+308", "-1.8E+308" },
 
-    // DECIMAL - quoted NaN/Infinity are valid (see testValues); unquoted / Inf abbrev still invalid.
+    // DECIMAL - quoted NaN/Infinity are valid (see testValues). These fail because they are
+    // unquoted, which makes them identifiers.
     { "NULL", "NaN", "Infinity", "-Infinity",
       "Inf", "-Inf", "1.2E-16383", "-1.2E-16383", "1.2E+131072", "-1.2E+131072" },
 

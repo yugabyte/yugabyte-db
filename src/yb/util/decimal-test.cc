@@ -206,22 +206,22 @@ TEST_F(DecimalTest, TestDoubleConversions) {
 #endif
   EXPECT_EQ("4.9406564584124654418e-324", decimal.ToString());
 
-  EXPECT_OK(decimal.FromDouble(std::numeric_limits<double>::infinity()));
+  ASSERT_OK(decimal.FromDouble(std::numeric_limits<double>::infinity()));
   EXPECT_TRUE(decimal.IsPosInfinity());
   EXPECT_EQ("Infinity", decimal.ToString());
   EXPECT_EQ(std::string(1, kDecimalPosInfinitySentinel), decimal.EncodeToComparable());
 
-  EXPECT_OK(decimal.FromDouble(-std::numeric_limits<double>::infinity()));
+  ASSERT_OK(decimal.FromDouble(-std::numeric_limits<double>::infinity()));
   EXPECT_TRUE(decimal.IsNegInfinity());
   EXPECT_EQ("-Infinity", decimal.ToString());
   EXPECT_EQ(std::string(1, kDecimalNegInfinitySentinel), decimal.EncodeToComparable());
 
-  EXPECT_OK(decimal.FromDouble(std::numeric_limits<double>::signaling_NaN()));
+  ASSERT_OK(decimal.FromDouble(std::numeric_limits<double>::signaling_NaN()));
   EXPECT_TRUE(decimal.IsNaN());
   EXPECT_EQ("NaN", decimal.ToString());
   EXPECT_EQ(std::string(1, kDecimalNaNSentinel), decimal.EncodeToComparable());
 
-  EXPECT_OK(decimal.FromDouble(std::numeric_limits<double>::quiet_NaN()));
+  ASSERT_OK(decimal.FromDouble(std::numeric_limits<double>::quiet_NaN()));
   EXPECT_TRUE(decimal.IsNaN());
 }
 
@@ -248,21 +248,46 @@ TEST_F(DecimalTest, TestSpecialValues) {
 
   Decimal decoded;
   size_t nbytes = 0;
-  EXPECT_OK(decoded.DecodeFromComparable(nan.EncodeToComparable(), &nbytes));
-  EXPECT_EQ(1, nbytes);
+  ASSERT_OK(decoded.DecodeFromComparable(nan.EncodeToComparable(), &nbytes));
+  ASSERT_EQ(1, nbytes);
   EXPECT_TRUE(decoded.IsNaN());
 
-  EXPECT_OK(decoded.FromString("NaN"));
+  ASSERT_OK(decoded.FromString("NaN"));
   EXPECT_TRUE(decoded.IsNaN());
-  EXPECT_OK(decoded.FromString("-Infinity"));
+  ASSERT_OK(decoded.FromString("-Infinity"));
   EXPECT_TRUE(decoded.IsNegInfinity());
-  EXPECT_OK(decoded.FromString("+Infinity"));
+  ASSERT_OK(decoded.FromString("+Infinity"));
   EXPECT_TRUE(decoded.IsPosInfinity());
 
   // Cassandra BigDecimal cannot represent specials.
   bool is_out_of_range = false;
   EXPECT_TRUE(nan.EncodeToSerializedBigDecimal(&is_out_of_range).empty());
   EXPECT_TRUE(is_out_of_range);
+}
+
+// DocDB and YCQL SUM add through operator+, so specials must follow PostgreSQL's numeric_add.
+TEST_F(DecimalTest, TestSpecialAddition) {
+  const Decimal neg_inf = Decimal::NegInfinity();
+  const Decimal pos_inf = Decimal::PosInfinity();
+  const Decimal nan = Decimal::NaN();
+  const Decimal one("1");
+
+  EXPECT_TRUE((nan + one).IsNaN());
+  EXPECT_TRUE((one + nan).IsNaN());
+  EXPECT_TRUE((nan + pos_inf).IsNaN());
+  EXPECT_TRUE((neg_inf + nan).IsNaN());
+
+  EXPECT_TRUE((pos_inf + one).IsPosInfinity());
+  EXPECT_TRUE((one + pos_inf).IsPosInfinity());
+  EXPECT_TRUE((neg_inf + one).IsNegInfinity());
+  EXPECT_TRUE((one + neg_inf).IsNegInfinity());
+
+  EXPECT_TRUE((pos_inf + pos_inf).IsPosInfinity());
+  EXPECT_TRUE((neg_inf + neg_inf).IsNegInfinity());
+  EXPECT_TRUE((pos_inf + neg_inf).IsNaN());
+  EXPECT_TRUE((neg_inf + pos_inf).IsNaN());
+
+  EXPECT_EQ(Decimal("3"), one + Decimal("2"));
 }
 
 TEST_F(DecimalTest, TestComparableEncoding) {

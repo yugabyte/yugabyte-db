@@ -176,7 +176,8 @@ class Decimal {
   // but the (digits, varint, sign) constructor doesn't.
 
   // The input is expected to be of the form [+-]?[0-9]*('.'[0-9]*)?([eE][+-]?[0-9]+)?,
-  // or a special value token: NaN, Infinity, +Infinity, -Infinity (case-insensitive).
+  // or a special value token: NaN, Infinity, +Infinity, -Infinity, Inf, +Inf, -Inf
+  // (case-insensitive).
   // Whitespace is not allowed. Use this after removing whitespace.
   Status FromString(const Slice &slice);
 
@@ -202,8 +203,8 @@ class Decimal {
   Decimal operator+(const Decimal& other) const;
 
   // Encodes the decimal by using comparable encoding, as described above.
-  // Specials encode as a single-byte QLValue / hash sentinel (not a DocDB KeyEntryType
-  // prefix — callers that write DocDB keys must emit the matching KeyEntryType instead).
+  // Specials encode as a single-byte QLValue / hash sentinel, not a DocDB KeyEntryType
+  // prefix: callers that write DocDB keys must emit the matching KeyEntryType instead.
   std::string EncodeToComparable() const;
 
   // Decodes a Decimal from a given Slice. Sets num_decoded_bytes = number of bytes decoded.

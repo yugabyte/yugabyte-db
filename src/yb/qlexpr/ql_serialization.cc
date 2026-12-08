@@ -22,6 +22,7 @@
 
 #include "yb/util/date_time.h"
 #include "yb/util/decimal.h"
+#include "yb/util/logging.h"
 #include "yb/util/status_log.h"
 
 namespace yb::qlexpr {
@@ -60,10 +61,12 @@ void DoSerializeValue(
     case DataType::DECIMAL: {
       auto decimal = util::DecimalFromComparable(pb.decimal_value());
       if (decimal.IsSpecial()) {
-        // Cassandra BigDecimal has no NaN/Infinity encoding. Do not invent wire bytes;
-        // clients should CAST AS text/double. Same pattern as out-of-range finites below.
-        LOG(ERROR) << "Unable to encode special decimal " << decimal.ToString()
-                   << " into a BigDecimal serialized representation";
+        // Cassandra BigDecimal has no NaN/Infinity encoding, so a special written through YSQL
+        // goes out as an empty value, which drivers read as NULL. Clients that need it should
+        // CAST AS text or double. This is valid data, so warn at a limited rate.
+        YB_LOG_EVERY_N_SECS(WARNING, 60)
+            << "Sending special decimal " << decimal.ToString()
+            << " as an empty value: BigDecimal cannot represent it";
         CQLEncodeBytes(std::string(), buffer);
         return;
       }

@@ -12,7 +12,6 @@
 //
 #include "yb/util/decimal.h"
 
-#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <vector>
@@ -21,6 +20,7 @@
 
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/string_util.h"
 #include "yb/util/stol_utils.h"
 
 using std::string;
@@ -195,31 +195,6 @@ Result<VarInt> Decimal::ToVarInt() const {
 
   return VarInt::CreateFromString(string_val);
 }
-
-namespace {
-
-bool EqualsIgnoreCase(const Slice& slice, const char* literal) {
-  size_t len = strlen(literal);
-  if (slice.size() != len) {
-    return false;
-  }
-  for (size_t i = 0; i < len; ++i) {
-    char c = slice[i];
-    char e = literal[i];
-    if (c >= 'A' && c <= 'Z') {
-      c = static_cast<char>(c - 'A' + 'a');
-    }
-    if (e >= 'A' && e <= 'Z') {
-      e = static_cast<char>(e - 'A' + 'a');
-    }
-    if (c != e) {
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
 
 Status Decimal::FromString(const Slice &slice) {
   if (slice.empty()) {
@@ -656,9 +631,19 @@ Decimal DecimalFromComparable(const std::string& str) {
 // Canonicalize result
 
 Decimal Decimal::operator+(const Decimal& other) const {
-  // Arithmetic on specials is not used by DocDB storage paths; return NaN.
-  if (IsSpecial() || other.IsSpecial()) {
+  // DocDB and YCQL SUM add through here, so follow PostgreSQL's numeric_add for specials.
+  if (IsNaN() || other.IsNaN()) {
     return NaN();
+  }
+  if (IsSpecial() && other.IsSpecial()) {
+    // Two infinities: same sign gives that infinity, opposite signs give NaN.
+    return IsPosInfinity() == other.IsPosInfinity() ? *this : NaN();
+  }
+  if (IsSpecial()) {
+    return *this;
+  }
+  if (other.IsSpecial()) {
+    return other;
   }
   Decimal decimal(digits_, exponent_, is_positive_);
   Decimal other1(other.digits_, other.exponent_, other.is_positive_);

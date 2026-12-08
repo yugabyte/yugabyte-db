@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 
+#include "yb/dockv/decimal_special.h"
 #include "yb/dockv/doc_bson.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -48,9 +49,6 @@
 
 using std::string;
 using yb::util::IsComparableSpecialEncoding;
-using yb::util::kDecimalNaNSentinel;
-using yb::util::kDecimalNegInfinitySentinel;
-using yb::util::kDecimalPosInfinitySentinel;
 using yb::util::CompareUsingLessThan;
 using yb::util::kInt32SignBitFlipMask;
 using yb::util::AppendBigEndianUInt64;
@@ -106,22 +104,6 @@ namespace yb::dockv {
 namespace {
 
 using VectorEndian = LittleEndian;
-
-KeyEntryType DecimalSpecialKeyEntryType(char sentinel, SortOrder sort_order) {
-  const bool desc = sort_order == SortOrder::kDescending;
-  switch (sentinel) {
-    case kDecimalNegInfinitySentinel:
-      return desc ? KeyEntryType::kDecimalNegInfinityDescending
-                  : KeyEntryType::kDecimalNegInfinity;
-    case kDecimalPosInfinitySentinel:
-      return desc ? KeyEntryType::kDecimalPosInfinityDescending
-                  : KeyEntryType::kDecimalPosInfinity;
-    case kDecimalNaNSentinel:
-      return desc ? KeyEntryType::kDecimalNaNDescending : KeyEntryType::kDecimalNaN;
-    default:
-      LOG(FATAL) << "Unexpected decimal special sentinel: " << static_cast<int>(sentinel);
-  }
-}
 
 bool IsTrue(ValueEntryType type) {
   return type == ValueEntryType::kTrue;
@@ -3530,23 +3512,7 @@ int KeyEntryValue::CompareTo(const KeyEntryValue& other) const {
 void KeyEntryValue::ToQLValuePB(const std::shared_ptr<QLType>& ql_type, QLValuePB* ql_value) const {
   // DECIMAL specials are payload-less KeyEntryTypes; map them back to QLValue sentinels.
   if (ql_type->main() == DataType::DECIMAL) {
-    char sentinel = 0;
-    switch (type_) {
-      case KeyEntryType::kDecimalNaN: FALLTHROUGH_INTENDED;
-      case KeyEntryType::kDecimalNaNDescending:
-        sentinel = kDecimalNaNSentinel;
-        break;
-      case KeyEntryType::kDecimalPosInfinity: FALLTHROUGH_INTENDED;
-      case KeyEntryType::kDecimalPosInfinityDescending:
-        sentinel = kDecimalPosInfinitySentinel;
-        break;
-      case KeyEntryType::kDecimalNegInfinity: FALLTHROUGH_INTENDED;
-      case KeyEntryType::kDecimalNegInfinityDescending:
-        sentinel = kDecimalNegInfinitySentinel;
-        break;
-      default:
-        break;
-    }
+    const char sentinel = DecimalSpecialSentinel(type_);
     if (sentinel != 0) {
       ql_value->set_decimal_value(std::string(1, sentinel));
       return;
