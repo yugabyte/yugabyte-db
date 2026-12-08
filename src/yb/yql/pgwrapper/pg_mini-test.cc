@@ -1034,20 +1034,13 @@ TEST_F_EX(PgMiniTest, SerializableReadOnly, PgMiniTestFailOnConflict) {
   ASSERT_OK(write_conn.Execute("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE"));
   ASSERT_OK(read_conn.Execute("SET TRANSACTION READ WRITE"));
   ASSERT_OK(write_conn.Execute("UPDATE t SET i = i + 1"));
-  // The result of the following statement is probabilistic.  If it does not fail now, then it
-  // should fail during COMMIT.
+  // The read conflicts with the pending UPDATE, and fails since it came second.
   auto s = ResultToStatus(read_conn.Fetch("SELECT * FROM t"));
-  if (s.ok()) {
-    ASSERT_OK(read_conn.Execute("COMMIT"));
-    Status status = write_conn.Execute("COMMIT");
-    ASSERT_NOK(status);
-    ASSERT_TRUE(status.IsNetworkError()) << status;
-    ASSERT_EQ(PgsqlError(status), YBPgErrorCode::YB_PG_T_R_SERIALIZATION_FAILURE) << status;
-  } else {
-    ASSERT_TRUE(s.IsNetworkError()) << s;
-    ASSERT_TRUE(IsSerializeAccessError(s) || IsAbortError(s)) << s;
-    ASSERT_STR_CONTAINS(s.ToString(), "conflicts with same priority transaction");
-  }
+  ASSERT_NOK(s);
+  ASSERT_TRUE(s.IsNetworkError()) << s;
+  ASSERT_TRUE(IsSerializeAccessError(s)) << s;
+  ASSERT_OK(read_conn.Execute("ROLLBACK"));
+  ASSERT_OK(write_conn.Execute("COMMIT"));
 }
 
 void AssertAborted(const Status& status) {

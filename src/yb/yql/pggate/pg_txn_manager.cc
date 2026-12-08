@@ -38,6 +38,7 @@
 #include "yb/util/flags/flag_tags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
+#include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 #include "yb/util/status_format.h"
@@ -74,6 +75,73 @@ TAG_FLAG(ysql_yb_follower_reads_behavior_before_fixing_20482, advanced);
 
 DECLARE_bool(enable_object_locking_for_table_locks);
 DECLARE_bool(disable_global_object_locks);
+
+namespace {
+
+// Local copies that can be modified.
+uint64_t txn_priority_highpri_upper_bound = yb::kHighPriTxnUpperBound;
+uint64_t txn_priority_highpri_lower_bound = yb::kHighPriTxnLowerBound;
+
+uint64_t txn_priority_regular_upper_bound = yb::kRegularTxnUpperBound;
+uint64_t txn_priority_regular_lower_bound = yb::kRegularTxnLowerBound;
+
+// Converts double value in range 0..1 to uint64_t value in range [minValue, maxValue]
+uint64_t ConvertBound(long double value, uint64_t minValue, uint64_t maxValue) {
+  if (value <= 0.0) {
+    return minValue;
+  }
+
+  if (value >= 1.0) {
+    return maxValue;
+  }
+
+  return minValue + value * (maxValue - minValue);
+}
+
+uint64_t ConvertRegularPriorityTxnBound(double value) {
+  return ConvertBound(value, yb::kRegularTxnLowerBound, yb::kRegularTxnUpperBound);
+}
+
+uint64_t ConvertHighPriorityTxnBound(double value) {
+  return ConvertBound(value, yb::kHighPriTxnLowerBound, yb::kHighPriTxnUpperBound);
+}
+
+// Convert uint64_t value in range [minValue, maxValue] to double value in range 0..1
+double ToTxnPriority(uint64_t value, uint64_t minValue, uint64_t maxValue) {
+  if (value <= minValue) {
+    return 0.0;
+  }
+
+  if (value >= maxValue) {
+    return 1.0;
+  }
+
+  return static_cast<double>(value - minValue) / (maxValue - minValue);
+}
+
+} // namespace
+
+extern "C" {
+
+void YBCAssignTransactionPriorityLowerBound(double newval, void* extra) {
+  txn_priority_regular_lower_bound = ConvertRegularPriorityTxnBound(newval);
+  txn_priority_highpri_lower_bound = ConvertHighPriorityTxnBound(newval);
+  // YSQL layer checks (guc.c) should ensure this.
+  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
+  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
+  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_highpri_lower_bound);
+}
+
+void YBCAssignTransactionPriorityUpperBound(double newval, void* extra) {
+  txn_priority_regular_upper_bound = ConvertRegularPriorityTxnBound(newval);
+  txn_priority_highpri_upper_bound = ConvertHighPriorityTxnBound(newval);
+  // YSQL layer checks (guc.c) should ensure this.
+  DCHECK_LE(txn_priority_regular_lower_bound, txn_priority_regular_upper_bound);
+  DCHECK_LE(txn_priority_highpri_lower_bound, txn_priority_highpri_upper_bound);
+  DCHECK_LE(txn_priority_regular_upper_bound, txn_priority_highpri_lower_bound);
+}
+
+} // namespace
 
 namespace yb::pggate {
 namespace {
@@ -376,8 +444,27 @@ Status PgTxnManager::SetReadOnlyStmt(bool read_only_stmt) {
 }
 
 uint64_t PgTxnManager::NewPriority(YbcTxnPriorityRequirement txn_priority_requirement) {
-  return txn_priority_requirement == kLowestPriority
-      ? yb::kRegularTxnLowerBound : yb::kHighPriTxnUpperBound;
+  VLOG(1) << "txn_priority_requirement: " << txn_priority_requirement
+          << " txn_priority_highpri_lower_bound: " << txn_priority_highpri_lower_bound
+          << " txn_priority_highpri_upper_bound: " << txn_priority_highpri_upper_bound
+          << " txn_priority_regular_lower_bound: " << txn_priority_regular_lower_bound
+          << " txn_priority_regular_upper_bound: " << txn_priority_regular_upper_bound;
+  if (txn_priority_requirement == kHighestPriority) {
+    return yb::kHighPriTxnUpperBound;
+  }
+
+  if (txn_priority_requirement == kLowestPriority) {
+    // Ignores the priority bound GUCs on purpose: must stay below every other priority, including
+    // the regular range.
+    return yb::kRegularTxnLowerBound;
+  }
+
+  if (txn_priority_requirement == kHigherPriorityRange) {
+    return RandomUniformInt(txn_priority_highpri_lower_bound,
+                            txn_priority_highpri_upper_bound);
+  }
+  return RandomUniformInt(txn_priority_regular_lower_bound,
+                          txn_priority_regular_upper_bound);
 }
 
 Status PgTxnManager::CalculateIsolation(
@@ -983,11 +1070,29 @@ Status PgTxnManager::SetupPerformOptions(
 }
 
 double PgTxnManager::GetTransactionPriority() const {
-  return priority_ == yb::kHighPriTxnUpperBound ? 1.0 : 0.0;
+  if (!priority_.has_value()) {
+    return 0.0;
+  }
+
+  if (*priority_ <= yb::kRegularTxnUpperBound) {
+    return ToTxnPriority(*priority_,
+                         yb::kRegularTxnLowerBound,
+                         yb::kRegularTxnUpperBound);
+  }
+
+  return ToTxnPriority(*priority_,
+                       yb::kHighPriTxnLowerBound,
+                       yb::kHighPriTxnUpperBound);
 }
 
 YbcTxnPriorityRequirement PgTxnManager::GetTransactionPriorityType() const {
-  return priority_ == yb::kHighPriTxnUpperBound ? kHighestPriority : kLowestPriority;
+  if (!priority_.has_value() || (*priority_ <= yb::kRegularTxnUpperBound)) {
+    return kLowerPriorityRange;
+  }
+  if (*priority_ < yb::kHighPriTxnUpperBound) {
+    return kHigherPriorityRange;
+  }
+  return kHighestPriority;
 }
 
 void PgTxnManager::IncTxnSerialNo() {

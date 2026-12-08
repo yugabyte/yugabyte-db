@@ -3,12 +3,12 @@ Parsed test spec with 2 sessions
 starting permutation: s1_begin_rc s2_begin_rc s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
 step s2_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -18,12 +18,12 @@ k|v
 starting permutation: s1_begin_rc s2_begin_rr s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
 step s2_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -33,12 +33,12 @@ k|v
 starting permutation: s1_begin_rc s2_begin_sr s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
 step s2_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -48,12 +48,12 @@ k|v
 starting permutation: s1_begin_rr s2_begin_rc s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
 step s2_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -63,12 +63,12 @@ k|v
 starting permutation: s1_begin_rr s2_begin_rr s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
 step s2_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -78,12 +78,12 @@ k|v
 starting permutation: s1_begin_rr s2_begin_sr s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
 step s2_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -93,12 +93,12 @@ k|v
 starting permutation: s1_begin_sr s2_begin_rc s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
 step s2_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -108,12 +108,12 @@ k|v
 starting permutation: s1_begin_sr s2_begin_rr s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
 step s2_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -123,12 +123,12 @@ k|v
 starting permutation: s1_begin_sr s2_begin_sr s1_update s2_nowait s1_commit s2_rollback s1_select
 step s1_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
 step s2_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -138,18 +138,18 @@ k|v
 starting permutation: s1_begin_rr s2_begin_rc s1_lock s2_nowait s1_update s1_commit s2_rollback s1_select
 step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
 step s2_begin_rc: BEGIN ISOLATION LEVEL READ COMMITTED;
-step s1_lock: SELECT * FROM test WHERE k = 1 FOR SHARE;
+step s1_lock: SELECT * FROM nowait_t WHERE k = 1 FOR SHARE;
 k|v
 -+-
 1|1
 (1 row)
 
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -159,18 +159,18 @@ k|v
 starting permutation: s1_begin_rr s2_begin_rr s1_lock s2_nowait s1_update s1_commit s2_rollback s1_select
 step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
 step s2_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step s1_lock: SELECT * FROM test WHERE k = 1 FOR SHARE;
+step s1_lock: SELECT * FROM nowait_t WHERE k = 1 FOR SHARE;
 k|v
 -+-
 1|1
 (1 row)
 
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
@@ -180,47 +180,20 @@ k|v
 starting permutation: s1_begin_sr s2_begin_sr s1_lock s2_nowait s1_update s1_commit s2_rollback s1_select
 step s1_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
 step s2_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step s1_lock: SELECT * FROM test WHERE k = 1 FOR SHARE;
+step s1_lock: SELECT * FROM nowait_t WHERE k = 1 FOR SHARE;
 k|v
 -+-
 1|1
 (1 row)
 
-step s2_nowait: SELECT * FROM test WHERE k = 1 FOR UPDATE NOWAIT;
-ERROR:  could not obtain lock on row in relation "test"
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
+step s2_nowait: SELECT * FROM nowait_t WHERE k = 1 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "nowait_t"
+step s1_update: UPDATE nowait_t SET v = v + 1 WHERE k = 1;
 step s1_commit: COMMIT;
 step s2_rollback: ROLLBACK;
-step s1_select: SELECT * FROM test;
+step s1_select: SELECT * FROM nowait_t;
 k|v
 -+-
 1|2
 (1 row)
 
-
-starting permutation: s1_begin_rr s2_begin_sr s1_update_other s2_nowait_join s1_commit s2_rollback
-step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step s2_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step s1_update_other: UPDATE other SET v = v + 1 WHERE k = 1;
-step s2_nowait_join: 
-  SELECT * FROM test JOIN other USING (k) WHERE k = 1 FOR UPDATE OF test NOWAIT;
- <waiting ...>
-step s1_commit: COMMIT;
-step s2_nowait_join: <... completed>
-k|v|v
--+-+-
-1|1|2
-(1 row)
-
-step s2_rollback: ROLLBACK;
-
-starting permutation: s1_begin_rr s2_begin_sr s1_update s2_nowait_join s1_commit s2_rollback
-step s1_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step s2_begin_sr: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step s1_update: UPDATE test SET v = v + 1 WHERE k = 1;
-step s2_nowait_join: 
-  SELECT * FROM test JOIN other USING (k) WHERE k = 1 FOR UPDATE OF test NOWAIT;
-
-ERROR:  could not obtain lock on row in relation "test"
-step s1_commit: COMMIT;
-step s2_rollback: ROLLBACK;

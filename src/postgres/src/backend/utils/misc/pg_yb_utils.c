@@ -6654,6 +6654,9 @@ yb_fetch_current_transaction_priority(void)
 
 	if (txn_priority_type == kHighestPriority)
 		snprintf(buf, sizeof(buf), "Highest priority transaction");
+	else if (txn_priority_type == kHigherPriorityRange)
+		snprintf(buf, sizeof(buf),
+				 "%.9lf (High priority transaction)", txn_priority);
 	else
 		snprintf(buf, sizeof(buf),
 				 "%.9lf (Normal priority transaction)", txn_priority);

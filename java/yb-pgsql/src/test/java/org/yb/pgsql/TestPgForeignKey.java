@@ -257,48 +257,6 @@ public class TestPgForeignKey extends BasePgSQLTest {
     }
   }
 
-  private void testRowLock(int pgIsolationLevel) throws Exception {
-    try (Connection extraConnection = getConnectionBuilder().connect();
-         Statement stmt = connection.createStatement();
-         Statement extraStmt = extraConnection.createStatement()) {
-      connection.setTransactionIsolation(pgIsolationLevel);
-      extraConnection.setTransactionIsolation(pgIsolationLevel);
-      stmt.execute("CREATE TABLE parent(k INT PRIMARY KEY)");
-      stmt.execute(
-        "CREATE TABLE child(k INT PRIMARY KEY, v INT REFERENCES parent(k) ON DELETE SET NULL)");
-      stmt.execute("INSERT INTO parent VALUES (1)");
-      extraStmt.execute("BEGIN");
-      extraStmt.execute("SELECT * FROM parent WHERE k = 1 FOR UPDATE");
-
-      runInvalidQuery(stmt, "INSERT INTO child VALUES(1, 1)", false,
-        "could not serialize access due to concurrent update",
-        "current transaction is expired or aborted");
-      extraStmt.execute("ROLLBACK");
-      assertNoRows(stmt, "SELECT * FROM child");
-
-      stmt.execute("BEGIN");
-      stmt.execute("INSERT INTO child VALUES(1, 1)");
-      runInvalidQuery(extraStmt, "DELETE FROM parent WHERE k = 1", false,
-        "could not serialize access due to concurrent update");
-      stmt.execute("COMMIT");
-      assertOneRow(stmt, "SELECT * FROM child", 1, 1);
-    }
-  }
-
-  @Test
-  public void testRowLockSerializableIsolation() throws Exception {
-    testRowLock(Connection.TRANSACTION_SERIALIZABLE);
-    restartWithSkipPrefixLocks();
-    testRowLock(Connection.TRANSACTION_SERIALIZABLE);
-  }
-
-  @Test
-  public void testRowLockSnapshotIsolation() throws Exception {
-    testRowLock(Connection.TRANSACTION_REPEATABLE_READ);
-    restartWithSkipPrefixLocks();
-    testRowLock(Connection.TRANSACTION_REPEATABLE_READ);
-  }
-
   private void testInsertConcurrency(int pgIsolationLevel) throws Exception {
     try (Statement stmt = connection.createStatement();
          Connection extraConnection = getConnectionBuilder().connect();

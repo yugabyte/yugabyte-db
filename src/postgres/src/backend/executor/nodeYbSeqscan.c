@@ -132,14 +132,7 @@ YbSeqNext(YbSeqScanState *node)
 					erm->markType != ROW_MARK_COPY)
 				{
 					rowmark = erm->markType;
-
-					/*
-					 * The row mark goes on the scans of all relations in the
-					 * statement (#20704), but NOWAIT must not make the scan
-					 * of a relation it wasn't asked for fail instead of wait.
-					 */
-					if (erm->rti == plan->scan.scanrelid)
-						wait_policy = erm->waitPolicy;
+					wait_policy = erm->waitPolicy;
 				}
 			}
 		}

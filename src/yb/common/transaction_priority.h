@@ -22,6 +22,10 @@ namespace yb {
 // YSQL uses only kHighPriTxnUpperBound (all transactions) and kRegularTxnLowerBound (auto-analyze),
 // see PgTxnManager::GetTxnPriorityRequirement. Single-shard YSQL writes resolve conflicts with
 // priority kHighPriTxnLowerBound - 1.
+//
+// Priorities matter only under the Fail-on-Conflict concurrency control policy. For YSQL, yb-master
+// always uses it. yb-tservers use Wait-on-Conflict by default, and Fail-on-Conflict only for
+// NOWAIT.
 
 constexpr uint64_t kHighPriTxnUpperBound = std::numeric_limits<uint64_t>::max();
 constexpr uint64_t kHighPriTxnLowerBound = kHighPriTxnUpperBound -

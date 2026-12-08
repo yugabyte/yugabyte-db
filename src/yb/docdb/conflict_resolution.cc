@@ -1128,8 +1128,8 @@ class ConflictResolverContextBase : public ConflictResolverContext {
       // all its transactions have the same priority (see
       // PgTxnManager::GetTxnPriorityRequirement), so that
       //   1. a NOWAIT statement fails instead of aborting the transactions holding the lock, and
-      //   2. READ COMMITTED txns, which can handle a kConflict but not an abort, are never aborted
-      //      by another txn.
+      //   2. when wait queues are disabled, READ COMMITTED txns, which can handle a kConflict but
+      //      not an abort, are never aborted by another txn.
       if (our_priority <= their_priority) {
         return MakeConflictStatus(
             our_transaction_id, transaction.id,

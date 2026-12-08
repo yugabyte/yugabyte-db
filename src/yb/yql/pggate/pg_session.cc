@@ -1428,6 +1428,7 @@ Status PgSession::AcquireAdvisoryLock(
   // Populate the options even in case session level lock requests, as it would set relevant
   // state on pg_client_session necessary for retries on statement rollback.
   auto& options = *req.mutable_options();
+  // If isolation level is READ_COMMITTED, set priority of the transaction to kHighestPriority.
   RETURN_NOT_OK(pg_txn_manager_->CalculateIsolation(
     false /* read_only */,
     pg_txn_manager_->GetTxnPriorityRequirement()));

@@ -5669,7 +5669,8 @@
   boot_val => '0.0',
   min => '0.0',
   max => '1.0',
-  check_hook => 'check_yb_transaction_priority_bound',
+  check_hook => 'check_transaction_priority_lower_bound',
+  assign_hook => 'YBCAssignTransactionPriorityLowerBound',
 },
 
 { name => 'yb_transaction_priority_upper_bound', type => 'real', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
@@ -5678,7 +5679,8 @@
   boot_val => '1.0',
   min => '0.0',
   max => '1.0',
-  check_hook => 'check_yb_transaction_priority_bound',
+  check_hook => 'check_transaction_priority_upper_bound',
+  assign_hook => 'YBCAssignTransactionPriorityUpperBound',
 },
 
 { name => 'yb_update_max_cols_size_to_compare', type => 'int', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',

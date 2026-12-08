@@ -209,14 +209,16 @@ extern bool check_yb_silence_advisory_locks_not_supported_error(bool *newval,
 																GucSource source);
 extern bool check_default_replica_identity(char **newval, void **extra,
 										   GucSource source);
+extern bool check_transaction_priority_lower_bound(double *newval,
+												   void **extra, GucSource source);
+extern bool check_transaction_priority_upper_bound(double *newval,
+												   void **extra, GucSource source);
 extern bool check_yb_disable_pg_snapshot_mgmt_in_repeatable_read(bool *newval,
 																 void **extra, GucSource source);
 extern bool check_yb_dist_tracecontext(char **newval, void **extra,
 									   GucSource source);
 extern bool check_yb_enable_advisory_locks(bool *newval, void **extra,
 										   GucSource source);
-extern bool check_yb_transaction_priority_bound(double *newval, void **extra,
-												GucSource source);
 extern bool check_yb_explicit_row_locking_batch_size(int *newval,
 													 void **extra, GucSource source);
 extern const char *show_tcmalloc_sample_period(void);
@@ -285,5 +287,7 @@ extern const char *yb_fetch_effective_transaction_isolation_level(void);
  * YB_TODO(#32343): defined in pggate (pg_txn_manager.cc) behind extern "C";
  * should be PG-side assign_* wrappers reaching pggate via the normal interface.
  */
+extern void YBCAssignTransactionPriorityLowerBound(double newval, void *extra);
+extern void YBCAssignTransactionPriorityUpperBound(double newval, void *extra);
 
 #endif							/* GUC_HOOKS_H */

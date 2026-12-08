@@ -131,6 +131,8 @@ char	   *GUC_check_errhint_string;
 /* YB functions */
 extern YbcTxnPriorityRequirement YBCGetTransactionPriorityType();
 extern double YBCGetTransactionPriority();
+extern void YBCAssignTransactionPriorityLowerBound(double newval, void *extra);
+extern void YBCAssignTransactionPriorityUpperBound(double newval, void *extra);
 static bool call_oid_check_hook(const struct config_generic *conf, Oid *newval,
 								void **extra, GucSource source, int elevel);
 static void check_reserved_prefixes(const char *varName);
