@@ -33,6 +33,7 @@
 #include "yb/util/tostring.h"
 
 #include "yb/yql/cql/ql/util/statement_result.h"
+#include "yb/yql/pgwrapper/libpq_test_utils.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 
@@ -1080,6 +1081,215 @@ TEST_F(PgCronTest, LeaderChangeAfterRecreatingExtension) {
   const auto b_runid = std::get<0>(ASSERT_RESULT(GetRunningRun(new_job_id)));
 
   ASSERT_NO_FATALS(MoveLeaderAndCheckHandOver(long_query, b_runid, b_idx, a_idx));
+}
+
+constexpr auto kCronDbName = "crondb";
+
+// The current catalog version of the connection's database, as an SQL scalar subquery.
+constexpr auto kCurrentCatalogVersionSql =
+    "(SELECT current_version FROM pg_yb_catalog_version"
+    " WHERE db_oid = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+
+// A single node whose cron database does not exist at startup, for checking which pg_cron
+// backends the DDL wait for backends' catalog versions counts.
+class PgCronCatalogVersionTest : public MiniClusterTestWithClient<ExternalMiniCluster> {
+ public:
+  void SetUp() override {
+    YBMiniClusterTestBase<ExternalMiniCluster>::SetUp();
+    ExternalMiniClusterOptions opts;
+    opts.num_tablet_servers = 1;
+    opts.replication_factor = 1;
+    opts.num_masters = 1;
+    opts.enable_ysql = true;
+    for (auto* flags : {&opts.extra_master_flags, &opts.extra_tserver_flags}) {
+      flags->push_back("--enable_object_locking_for_table_locks=false");
+      flags->push_back("--ysql_yb_ddl_transaction_block_enabled=false");
+    }
+    opts.extra_master_flags.push_back("--enable_pg_cron=true");
+    opts.extra_master_flags.push_back("--ysql_yb_enable_listen_notify=false");
+    opts.extra_tserver_flags.push_back("--enable_pg_cron=true");
+    opts.extra_tserver_flags.push_back(Format("--ysql_cron_database_name=$0", kCronDbName));
+    opts.extra_tserver_flags.push_back("--pg_cron_leadership_refresh_sec=1");
+    opts.extra_tserver_flags.push_back(Format("--pg_cron_leader_lease_sec=$0", kInterval));
+    cluster_.reset(new ExternalMiniCluster(opts));
+    ASSERT_OK(cluster_->Start());
+  }
+
+  // Backends of conn's database that TabletServiceAdminImpl::WaitForYsqlBackendsCatalogVersion
+  // counts as behind the current catalog version, other than conn's own.
+  static Result<int64_t> CountLaggingBackends(
+      pgwrapper::PGConn& conn, const std::string& extra_filter) {
+    return conn.FetchRow<pgwrapper::PGUint64>(Format(
+        "SELECT count(*) FROM pg_stat_activity WHERE"
+        " backend_type != 'walsender' AND backend_type != 'yb-conn-mgr walsender'"
+        " AND backend_type != 'yb auto analyze backend'"
+        " AND backend_type != 'yb index backfill'"
+        " AND backend_type != 'yb matview refresh'"
+        " AND catalog_version < $0"
+        " AND datid = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        " AND pid != pg_backend_pid()$1",
+        kCurrentCatalogVersionSql, extra_filter));
+  }
+
+  static std::string DumpBackends(pgwrapper::PGConn& conn) {
+    auto result = conn.FetchAllAsString(
+        "SELECT pid, backend_type, datname, state, catalog_version, query FROM pg_stat_activity",
+        " | ", "\n");
+    return result.ok() ? *result : result.status().ToString();
+  }
+
+  // Runs a DDL that increments the catalog version of conn's database.
+  static Status IncrementCatalogVersion(pgwrapper::PGConn& conn) {
+    const auto before = VERIFY_RESULT(pgwrapper::GetCatalogVersion(&conn));
+    RETURN_NOT_OK(conn.ExecuteFormat("ALTER TABLE t ADD COLUMN c$0 INT", before));
+    const auto after = VERIFY_RESULT(pgwrapper::GetCatalogVersion(&conn));
+    SCHECK_GT(after, before, IllegalState, "DDL did not increment the catalog version");
+    LOG(INFO) << "Catalog version incremented from " << before << " to " << after;
+    return Status::OK();
+  }
+
+  // Creates the cron database, the pg_cron extension and table t in it, and returns a connection.
+  Result<pgwrapper::PGConn> SetUpCronDatabase() {
+    auto conn = VERIFY_RESULT(cluster_->ConnectToDB());
+    RETURN_NOT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kCronDbName));
+    auto cron_conn = VERIFY_RESULT(cluster_->ConnectToDB(kCronDbName));
+    RETURN_NOT_OK(cron_conn.Execute("CREATE EXTENSION pg_cron"));
+    RETURN_NOT_OK(cron_conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+    return cron_conn;
+  }
+
+  // Holds client connections in every pg_stat slot used so far, so that a process starting now
+  // gets a slot that no client has used.
+  Result<std::vector<pgwrapper::PGConn>> HoldUsedSlots() {
+    std::vector<pgwrapper::PGConn> conns;
+    for (int i = 0; i < 20; ++i) {
+      conns.push_back(VERIFY_RESULT(cluster_->ConnectToDB()));
+    }
+    return conns;
+  }
+
+  // Schedules a job running query and waits until a job worker runs it. Returns the job id and the
+  // worker's pid.
+  Result<std::pair<int64_t, int32_t>> StartJob(
+      pgwrapper::PGConn& cron_conn, const std::string& job_name, const std::string& query) {
+    const int64_t job_id = VERIFY_RESULT(cron_conn.FetchRow<pgwrapper::PGUint64>(
+        Format("SELECT cron.schedule('$0', '1 second', '$1')", job_name, query)));
+    const auto worker_query = Format(
+        "SELECT pid FROM pg_stat_activity WHERE backend_type = 'pg_cron' AND query = '$0'",
+        query);
+    RETURN_NOT_OK(LoggedWaitFor(
+        [&]() -> Result<bool> {
+          return VERIFY_RESULT(cron_conn.FetchRows<int32_t>(worker_query)).size() == 1;
+        },
+        kTimeout + 60s, "Wait for a job worker to run the job"));
+    const auto worker_pid = VERIFY_RESULT(cron_conn.FetchRow<int32_t>(worker_query));
+    // Later runs can still start until the leader next refreshes its job list.
+    SCHECK(VERIFY_RESULT(cron_conn.FetchRow<bool>(Format("SELECT cron.unschedule($0)", job_id))),
+           IllegalState, "Failed to unschedule job");
+    return std::make_pair(job_id, worker_pid);
+  }
+};
+
+// While the cron database is missing, the launcher fails to connect and restarts every second.
+// Clients that disconnect normally leave their pg_stat slots marked as holding a catalog snapshot.
+// The clients connect one at a time over several launcher restarts, so that every low slot is used
+// by a client even if a failing launcher attempt holds it briefly. Once the database is created,
+// the launcher connects in one of those slots. It holds no catalog snapshot while idle, so a DDL
+// in the cron database must not wait for it.
+TEST_F(PgCronCatalogVersionTest, LauncherInReusedSlotIsNotLagging) {
+  {
+    std::vector<pgwrapper::PGConn> conns;
+    for (int i = 0; i < 10; ++i) {
+      conns.push_back(ASSERT_RESULT(cluster_->ConnectToDB()));
+      ASSERT_OK(conns.back().Fetch("SELECT 1"));
+      SleepFor(300ms);
+    }
+  }
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+  ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kCronDbName));
+
+  auto cron_conn = ASSERT_RESULT(cluster_->ConnectToDB(kCronDbName));
+  ASSERT_OK(LoggedWaitFor(
+      [&cron_conn]() -> Result<bool> {
+        return VERIFY_RESULT(cron_conn.FetchRow<pgwrapper::PGUint64>(
+                   "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_cron launcher'"
+                   " AND datname = current_database()")) == 1;
+      },
+      kTimeout, "Wait for the launcher to connect to the cron database"));
+  LOG(INFO) << "Backends:\n" << DumpBackends(cron_conn);
+
+  ASSERT_OK(cron_conn.Execute("CREATE TABLE t (k INT PRIMARY KEY)"));
+  ASSERT_OK(IncrementCatalogVersion(cron_conn));
+
+  const auto s = LoggedWaitFor(
+      [&cron_conn]() -> Result<bool> {
+        return VERIFY_RESULT(CountLaggingBackends(cron_conn, "")) == 0;
+      },
+      30s * kTimeMultiplier, "Wait for no backend to lag behind the catalog version");
+  LOG(INFO) << "Backends:\n" << DumpBackends(cron_conn);
+  ASSERT_OK(s);
+}
+
+// A job worker holds the catalog snapshot it started the job with, so a DDL must wait for the job
+// to finish. The worker connects in a slot that no client has used.
+TEST_F(PgCronCatalogVersionTest, JobWorkerTransactionIsLagging) {
+  auto cron_conn = ASSERT_RESULT(SetUpCronDatabase());
+  auto slot_holders = ASSERT_RESULT(HoldUsedSlots());
+
+  const auto [job_id, worker_pid] =
+      ASSERT_RESULT(StartJob(cron_conn, "sleeper", "SELECT pg_sleep(20)"));
+  ASSERT_OK(IncrementCatalogVersion(cron_conn));
+  LOG(INFO) << "Backends:\n" << DumpBackends(cron_conn);
+  ASSERT_EQ(ASSERT_RESULT(CountLaggingBackends(cron_conn, Format(" AND pid = $0", worker_pid))), 1);
+
+  ASSERT_OK(LoggedWaitFor(
+      [&cron_conn]() -> Result<bool> {
+        return VERIFY_RESULT(CountLaggingBackends(cron_conn, "")) == 0;
+      },
+      kTimeout, "Wait for the job to finish"));
+}
+
+// A job that calls a procedure which commits runs several transactions in one job, as a client runs
+// them in one message. The worker must be counted for the whole job, with no gap at the commits.
+TEST_F(PgCronCatalogVersionTest, JobWorkerProcedureIsLaggingAcrossCommits) {
+  auto cron_conn = ASSERT_RESULT(SetUpCronDatabase());
+  ASSERT_OK(cron_conn.Execute(
+      "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN "
+      "FOR i IN 1..10 LOOP COMMIT; PERFORM pg_sleep(1); END LOOP; END $$"));
+  auto slot_holders = ASSERT_RESULT(HoldUsedSlots());
+
+  const auto [job_id, worker_pid] = ASSERT_RESULT(StartJob(cron_conn, "committer", "CALL p()"));
+  ASSERT_OK(IncrementCatalogVersion(cron_conn));
+
+  // At the end of the job the worker clears has_version before it writes the idle state, so a
+  // sample that is not lagging must be followed by the worker turning idle or exiting.
+  const auto sample_query = Format(
+      "SELECT coalesce(state, ''), coalesce(catalog_version < $0, false)"
+      " FROM pg_stat_activity WHERE pid = $1",
+      kCurrentCatalogVersionSql, worker_pid);
+  auto job_done = [&cron_conn, &sample_query]() -> Result<bool> {
+    const auto rows = VERIFY_RESULT((cron_conn.FetchRows<std::string, bool>(sample_query)));
+    return rows.empty() || std::get<0>(rows.front()) == "idle";
+  };
+  int samples = 0;
+  const auto deadline = CoarseMonoClock::Now() + kTimeout;
+  for (;;) {
+    const auto rows = ASSERT_RESULT((cron_conn.FetchRows<std::string, bool>(sample_query)));
+    if (rows.empty() || std::get<0>(rows.front()) == "idle") {
+      break;
+    }
+    if (!std::get<1>(rows.front())) {
+      const auto s = WaitFor(job_done, 5s * kTimeMultiplier, "Wait for the job worker to finish");
+      ASSERT_OK(s) << "Job worker " << worker_pid << " not lagging in sample " << samples
+                   << ", backends:\n" << DumpBackends(cron_conn);
+      break;
+    }
+    ++samples;
+    ASSERT_LT(CoarseMonoClock::Now(), deadline) << "Job worker " << worker_pid << " did not exit";
+    SleepFor(100ms);
+  }
+  LOG(INFO) << "Job worker " << worker_pid << " was lagging in all " << samples << " samples";
+  ASSERT_GT(samples, 20);
 }
 
 }  // namespace yb

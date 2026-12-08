@@ -98,9 +98,6 @@ static Oid GetRoleOidIfCanLogin(char *username);
 static entry * ParseSchedule(char *scheduleText);
 static bool TryParseInterval(char *scheduleText, uint32 *secondsInterval);
 
-/* YB declarations */
-static void YbEnsureFreshCatalog(void);
-
 
 /* SQL-callable functions */
 PG_FUNCTION_INFO_V1(cron_schedule);
@@ -1606,7 +1603,7 @@ TryParseInterval(char *scheduleText, uint32 *secondsInterval)
  * version where AcceptInvalidationMessages does not, as PostgresMain does
  * before each statement.
  */
-static void
+void
 YbEnsureFreshCatalog(void)
 {
 	if (!IsYugaByteEnabled())

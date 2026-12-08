@@ -2225,11 +2225,7 @@ CronBackgroundWorker(Datum main_arg)
 
 	/* Prepare to execute the query. */
 	/* YB Note: Always read the latest entries in the catalog */
-	if (IsYugaByteEnabled())
-	{
-		YbInvalidateCatalogSnapshot();
-		YbUpdateCatalogCacheVersion(YbGetMasterCatalogVersion());
-	}
+	YbEnsureFreshCatalog();
 	SetCurrentStatementStartTimestamp();
 	debug_query_string = command;
 	pgstat_report_activity(STATE_RUNNING, command);
