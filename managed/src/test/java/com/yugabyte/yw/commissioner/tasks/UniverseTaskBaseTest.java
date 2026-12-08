@@ -815,6 +815,11 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
   }
 
   private UUID createLockedUniverse() {
+    return createLockedUniverse(true);
+  }
+
+  private UUID createLockedUniverse(boolean lockedByThisTask) {
+    UUID userTaskUUID = UUID.randomUUID();
     Customer customer = ModelFactory.testCustomer();
     UUID universeUUID =
         ModelFactory.createUniverse("unlock-retry", customer.getId()).getUniverseUUID();
@@ -823,13 +828,13 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
         u -> {
           UniverseDefinitionTaskParams details = u.getUniverseDetails();
           details.updateInProgress = true;
-          details.lockingTaskUUID = UUID.randomUUID();
+          details.lockingTaskUUID = lockedByThisTask ? userTaskUUID : UUID.randomUUID();
           u.setUniverseDetails(details);
         });
     UniverseTaskParams params = new UniverseTaskParams();
     params.setUniverseUUID(universeUUID);
     universeTaskBase.setTaskParams(params);
-    universeTaskBase.setUserTaskUUID(UUID.randomUUID());
+    universeTaskBase.setUserTaskUUID(userTaskUUID);
     universeTaskBase
         .getOrCreateExecutionContext()
         .lockUniverse(universeUUID, UniverseUpdaterConfig.builder().freezeUniverse(false).build());
@@ -876,6 +881,19 @@ public class UniverseTaskBaseTest extends FakeDBApplication {
     }
     assertTrue(Universe.getOrBadRequest(universeUUID).getUniverseDetails().updateInProgress);
     assertTrue(universeTaskBase.getOrCreateExecutionContext().isUniverseLocked(universeUUID));
+  }
+
+  @Test
+  public void testUnlockRefusesLockOfAnotherTaskWithoutRetry() {
+    UUID universeUUID = createLockedUniverse(false);
+    try (MockedStatic<Universe> universeMock = mockStatic(Universe.class, CALLS_REAL_METHODS)) {
+      RuntimeException e =
+          assertThrows(
+              RuntimeException.class, () -> universeTaskBase.unlockUniverseForUpdate(universeUUID));
+      assertTrue(e.getMessage(), e.getMessage().contains("is locked by a different task"));
+      universeMock.verify(() -> Universe.saveDetails(eq(universeUUID), any(), eq(false)), times(1));
+    }
+    assertTrue(Universe.getOrBadRequest(universeUUID).getUniverseDetails().updateInProgress);
   }
 
   private class TestUniverseTaskBase extends UniverseTaskBase {

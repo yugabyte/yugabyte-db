@@ -91,6 +91,11 @@ public class StaleUniverseLockSweeper {
               && Objects.equals(details.lockingTaskUUID, lockingTaskUUID)) {
             details.updateInProgress = false;
             details.lockingTaskUUID = null;
+            // As the unlock of a failed task does, keep the ownership UUIDs so the task can be
+            // retried or rolled back.
+            if (Objects.equals(details.updatingTaskUUID, lockingTaskUUID)) {
+              details.updatingTask = null;
+            }
             universe.setUniverseDetails(details);
             log.warn(
                 "Released the lock on universe {} left by finished task {}",

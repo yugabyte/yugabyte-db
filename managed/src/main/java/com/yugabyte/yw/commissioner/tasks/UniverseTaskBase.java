@@ -1192,6 +1192,15 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
           log.error(msg);
           throw new RuntimeException(msg);
         }
+        if (universeDetails.lockingTaskUUID != null
+            && !universeDetails.lockingTaskUUID.equals(getUserTaskUUID())) {
+          String msg =
+              String.format(
+                  "Universe %s is locked by a different task %s",
+                  universe.getUniverseUUID(), universeDetails.lockingTaskUUID);
+          log.error(msg);
+          throw new RuntimeException(msg);
+        }
         TaskType owner = getTaskExecutor().getTaskType(UniverseTaskBase.this.getClass());
         universeDetails.updateInProgress = false;
         universeDetails.lockingTaskUUID = null;
@@ -1735,18 +1744,29 @@ public abstract class UniverseTaskBase extends AbstractTaskBase {
 
   // A failed release leaves the universe locked after the task ends, so a transient error (a
   // database error, or the random source failing while the universe is loaded) is retried until
-  // yb.task.universe_unlock_retry_timeout. The sleep is not abort-aware because the unlock also
-  // runs while a task is being aborted.
+  // yb.task.universe_unlock_retry_timeout. A refusal from the updater itself is not retried. The
+  // sleep is not abort-aware because the unlock also runs while a task is being aborted.
   private Universe saveUnlockWithRetry(UUID universeUUID, UniverseUpdater updater) {
     long deadlineMs =
         System.currentTimeMillis()
             + confGetter.getGlobalConf(GlobalConfKeys.universeUnlockRetryTimeout).toMillis();
+    AtomicBoolean refused = new AtomicBoolean();
     int attempt = 0;
     while (true) {
       try {
-        return Universe.saveDetails(universeUUID, updater, false);
+        return Universe.saveDetails(
+            universeUUID,
+            universe -> {
+              try {
+                updater.run(universe);
+              } catch (RuntimeException e) {
+                refused.set(true);
+                throw e;
+              }
+            },
+            false);
       } catch (RuntimeException e) {
-        if (System.currentTimeMillis() >= deadlineMs) {
+        if (refused.get() || System.currentTimeMillis() >= deadlineMs) {
           throw e;
         }
         long delayMs = Util.getExponentialBackoffDelayMs(1000, 15000, attempt++);

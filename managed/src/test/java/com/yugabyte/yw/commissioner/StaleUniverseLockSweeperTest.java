@@ -86,6 +86,26 @@ public class StaleUniverseLockSweeperTest extends FakeDBApplication {
   }
 
   @Test
+  public void testKeepsOwnershipOfFrozenTask() {
+    UUID taskUUID = createTask(TaskInfo.State.Failure);
+    lock(taskUUID);
+    Universe.saveDetails(
+        universeUUID,
+        u -> {
+          UniverseDefinitionTaskParams details = u.getUniverseDetails();
+          details.updatingTask = TaskType.EditUniverse;
+          details.updatingTaskUUID = taskUUID;
+          details.placementModificationTaskUuid = taskUUID;
+          u.setUniverseDetails(details);
+        });
+    sweeper.sweep();
+    assertFalse(details().updateInProgress);
+    assertNull(details().updatingTask);
+    assertEquals(taskUUID, details().updatingTaskUUID);
+    assertEquals(taskUUID, details().placementModificationTaskUuid);
+  }
+
+  @Test
   public void testReleasesLockOfDeletedTask() {
     lock(UUID.randomUUID());
     sweeper.sweep();
