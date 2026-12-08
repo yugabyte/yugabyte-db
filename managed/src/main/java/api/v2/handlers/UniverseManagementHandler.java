@@ -141,6 +141,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -421,6 +422,9 @@ public class UniverseManagementHandler extends ApiControllerUtils {
                 || (storedCluster != null
                     && storedCluster.userIntent.providerSpecifications != null
                     && storedCluster.userIntent.providerSpecifications.size() > 1);
+        if (usesProviderSpecs) {
+          applyClusterInstanceTagsToProviderSpecs(clusterEditSpec, storedCluster);
+        }
         checkNoSingleProviderFields(
             usesProviderSpecs,
             clusterEditSpec.getNodeSpec(),
@@ -820,8 +824,59 @@ public class UniverseManagementHandler extends ApiControllerUtils {
     }
   }
 
-  // The instance tags of each provider of the cluster once providerSpecs applies to storedCluster
-  // (null when the specs replace the stored ones): a provider spec without tags keeps the stored.
+  // A cluster edit that sets instance_tags only at the cluster level sets them on every provider of
+  // the cluster that can have tags.
+  private static void applyClusterInstanceTagsToProviderSpecs(
+      ClusterEditSpec clusterEditSpec, @Nullable Cluster storedCluster) {
+    Map<String, String> instanceTags = clusterEditSpec.getInstanceTags();
+    List<ClusterPerProviderSpec> providerSpecs =
+        clusterEditSpec.getProviderSpecs() == null
+            ? new ArrayList<>()
+            : new ArrayList<>(clusterEditSpec.getProviderSpecs());
+    if (instanceTags == null
+        || providerSpecs.stream()
+            .anyMatch(spec -> spec != null && spec.getInstanceTags() != null)) {
+      return;
+    }
+    Set<UUID> providers = new LinkedHashSet<>();
+    for (ClusterPerProviderSpec spec : providerSpecs) {
+      if (spec != null && spec.getProvider() != null) {
+        providers.add(spec.getProvider());
+      }
+    }
+    if (storedCluster != null) {
+      UserIntent intent = storedCluster.userIntent;
+      if (!CollectionUtils.isEmpty(intent.providerSpecifications)) {
+        for (ProviderSpecification spec : intent.providerSpecifications) {
+          if (providers.add(spec.getProviderUUID())) {
+            providerSpecs.add(new ClusterPerProviderSpec().provider(spec.getProviderUUID()));
+          }
+        }
+      } else if (!StringUtils.isBlank(intent.provider)) {
+        UUID provider = UUID.fromString(intent.provider);
+        if (providers.add(provider)) {
+          providerSpecs.add(new ClusterPerProviderSpec().provider(provider));
+        }
+      }
+    }
+    for (ClusterPerProviderSpec spec : providerSpecs) {
+      if (spec != null && spec.getProvider() != null && canHaveInstanceTags(spec.getProvider())) {
+        spec.setInstanceTags(new LinkedHashMap<>(instanceTags));
+      }
+    }
+    clusterEditSpec.setProviderSpecs(providerSpecs);
+  }
+
+  // An unknown provider counts as able to have tags; validateProviderSpecs rejects it.
+  private static boolean canHaveInstanceTags(UUID providerUuid) {
+    return Provider.maybeGet(providerUuid)
+        .map(p -> Provider.InstanceTagsEnabledProviders.contains(p.getCloudCode()))
+        .orElse(true);
+  }
+
+  // The instance tags of each provider of the cluster that can have tags, once providerSpecs
+  // applies to storedCluster (null when the specs replace the stored ones): a provider spec
+  // without tags keeps the stored.
   private static Collection<Map<String, String>> providerInstanceTags(
       @Nullable Cluster storedCluster, @Nullable List<ClusterPerProviderSpec> providerSpecs) {
     Map<UUID, Map<String, String>> tagsByProvider = new HashMap<>();
@@ -847,6 +902,7 @@ public class UniverseManagementHandler extends ApiControllerUtils {
         }
       }
     }
+    tagsByProvider.keySet().removeIf(provider -> !canHaveInstanceTags(provider));
     return tagsByProvider.values();
   }
 

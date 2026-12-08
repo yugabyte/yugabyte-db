@@ -14,6 +14,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -45,7 +46,6 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.CollectionUtils;
 import play.libs.Json;
 import play.mvc.Http;
 
@@ -101,8 +101,7 @@ public class UniverseControllerRequestBinder {
    * request may send a cluster's providerSpecifications only as they are stored, which is what a
    * client sends back after reading a universe with several providers. A cluster that is not stored
    * yet, such as a read replica a client builds from a copy of the primary's userIntent, may send
-   * the primary's. {@link #bindFormDataToUpgradeTaskParams} does not check this: it deep-merges the
-   * request's clusters, providerSpecifications included, over the stored ones.
+   * the primary's. An empty list counts as sent; only a missing one leaves the stored ones alone.
    */
   static void rejectProviderSpecificationChanges(
       UniverseDefinitionTaskParams taskParams, @Nullable Universe universe) {
@@ -110,36 +109,45 @@ public class UniverseControllerRequestBinder {
       return;
     }
     for (UniverseDefinitionTaskParams.Cluster cluster : taskParams.clusters) {
-      if (cluster.userIntent == null
-          || CollectionUtils.isEmpty(cluster.userIntent.providerSpecifications)) {
+      if (cluster.userIntent == null || cluster.userIntent.providerSpecifications == null) {
         continue;
       }
-      // Compared as JSON: ProviderSpecification's equals skips the fields it inherits.
-      JsonNode requested = Json.toJson(cluster.userIntent.providerSpecifications);
-      boolean matchesStored =
-          universe != null
-              && storedClustersToMatch(cluster, universe.getUniverseDetails()).stream()
-                  .anyMatch(
-                      stored ->
-                          requested.equals(Json.toJson(stored.userIntent.providerSpecifications)));
-      if (!matchesStored) {
-        throw new PlatformServiceException(
-            BAD_REQUEST,
-            "providerSpecifications can only be created or changed through the v2 API");
-      }
+      rejectProviderSpecificationChange(
+          cluster.userIntent.providerSpecifications,
+          universe == null
+              ? List.of()
+              : storedClustersToMatch(cluster, universe.getUniverseDetails()));
     }
   }
 
-  // The stored clusters a request cluster may match. A cluster without a uuid is found by type, as
-  // mergeWithUniverse does; one that is not stored yet may be a copy of the primary.
+  private static void rejectProviderSpecificationChange(
+      List<UniverseDefinitionTaskParams.ProviderSpecification> requestedSpecs,
+      List<UniverseDefinitionTaskParams.Cluster> storedClusters) {
+    // Compared as JSON: ProviderSpecification's equals skips the fields it inherits.
+    JsonNode requested = Json.toJson(requestedSpecs);
+    boolean matchesStored =
+        storedClusters.stream()
+            .anyMatch(
+                stored -> requested.equals(Json.toJson(stored.userIntent.providerSpecifications)));
+    if (!matchesStored) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "providerSpecifications can only be created or changed through the v2 API");
+    }
+  }
+
+  // The stored clusters a request cluster may match. Binding gives a cluster sent without a uuid a
+  // random one (Cluster.uuid's initializer), so a uuid that is not stored means either that or a
+  // new cluster: both are matched by type, and a new one may be a copy of the primary.
   private static List<UniverseDefinitionTaskParams.Cluster> storedClustersToMatch(
       UniverseDefinitionTaskParams.Cluster cluster, UniverseDefinitionTaskParams details) {
+    UniverseDefinitionTaskParams.Cluster stored =
+        cluster.uuid == null ? null : details.getClusterByUuid(cluster.uuid);
+    if (stored != null) {
+      return List.of(stored);
+    }
     UniverseDefinitionTaskParams.Cluster primary = details.getPrimaryCluster();
     List<UniverseDefinitionTaskParams.Cluster> candidates = new ArrayList<>();
-    if (cluster.uuid != null) {
-      UniverseDefinitionTaskParams.Cluster stored = details.getClusterByUuid(cluster.uuid);
-      candidates.add(stored != null ? stored : primary);
-    } else if (cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY) {
+    if (cluster.clusterType == UniverseDefinitionTaskParams.ClusterType.PRIMARY) {
       candidates.add(primary);
     } else {
       candidates.addAll(details.getReadOnlyClusters());
@@ -392,6 +400,19 @@ public class UniverseControllerRequestBinder {
                         universe.getUniverseUUID(), clusterType.asText()));
               }
               currentCluster = universe.getUniverseDetails().getReadOnlyClusters().get(0);
+            }
+          }
+          // The deep merge replaces the stored providerSpecifications with the request's.
+          if (userIntent != null) {
+            JsonNode providerSpecsJson = userIntent.get("providerSpecifications");
+            if (providerSpecsJson != null && !providerSpecsJson.isNull()) {
+              rejectProviderSpecificationChange(
+                  Json.mapper()
+                      .convertValue(
+                          providerSpecsJson,
+                          new TypeReference<
+                              List<UniverseDefinitionTaskParams.ProviderSpecification>>() {}),
+                  List.of(currentCluster));
             }
           }
           if (multicloud) {
