@@ -373,12 +373,10 @@ def run_script_and_regex(linter: Linter, files: list[str]) -> list[Message]:
         for m in matches:
             gd = m.groupdict()
             line = gd.get("line")
-            # As arcanist does, report a match with no severity as an error.
-            severity = gd.get("severity") or "error"
             msgs.append(Message(
                 path,
                 int(line) if line and line.isdigit() else None,
-                severity,
+                gd.get("severity", "error"),  # arcanist's default, too
                 gd.get("name", linter.name),
                 gd.get("message", output.strip()),
                 linter.name,
