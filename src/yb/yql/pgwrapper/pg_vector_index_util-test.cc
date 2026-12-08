@@ -1572,7 +1572,8 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadSnapshotRestore) {
   // the update below.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = true;
   auto snapshot_id = ASSERT_RESULT(snapshot_util.StartSnapshot(db_name));
-  // Closer to the query vector than any row, so the vector left in the index comes first.
+  // Above the snapshot hybrid time, so the restore rolls it back, while its vector stays in the
+  // vector index storage of the snapshot.
   ASSERT_OK(conn.Execute("UPDATE test SET embedding = '[0.5, 1, 1.5]' WHERE id = 1"));
   ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_issuing_tserver_snapshot_requests) = false;
@@ -1581,6 +1582,8 @@ TEST_F(PgVectorIndexUtilTest, StoredPayloadSnapshotRestore) {
 
   ASSERT_OK(RestartCluster());
   conn = ASSERT_RESULT(Connect());
+  ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>(Format(
+      "SELECT embedding = '$0' FROM test WHERE id = 1", AsString(Vector(1))))));
   ASSERT_EQ(ASSERT_RESULT(NearestIds(conn, kNumRows)), "[1, 2, 3, 4, 5]");
 
   for (const auto& index : ListVectorIndexes(cluster_.get())) {
