@@ -359,6 +359,7 @@ endif()
 
 set(YB_TEST_LINK_LIBS yb_test_util gutil gmock gtest
     ${YB_MIN_TEST_LIBS})
+ADD_YB_TEST(absl_mutex-test)
 ADD_YB_TEST(atomic-test)
 ADD_YB_TEST(background_task-test)
 ADD_YB_TEST(backoff_waiter-test)
