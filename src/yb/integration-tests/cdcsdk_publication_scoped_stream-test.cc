@@ -38,6 +38,7 @@ DECLARE_bool(TEST_cdcsdk_enable_publication_scoped_replication_slots);
 DECLARE_bool(TEST_cdcsdk_fail_publication_ddl_catalog_check);
 DECLARE_int32(TEST_cdcsdk_publication_ddl_delay_before_awaiting_commit_ms);
 DECLARE_uint32(cdcsdk_publication_dropped_tables_cleanup_interval_secs);
+DECLARE_uint32(cdcsdk_slot_active_time_update_interval_secs);
 DECLARE_bool(report_ysql_ddl_txn_status_to_master);
 DECLARE_int32(ysql_transaction_bg_task_wait_ms);
 
@@ -1008,6 +1009,68 @@ TEST_F(CDCSDKYsqlTest, TestCleanupOfPublicationDroppedTables) {
   VerifyTablesInStreamMetadata(
       stream_id, {table1.table_id(), table2.table_id(), table3.table_id()},
       "test2 is not set up again", std::nullopt, /* include_catalog_tables */ true);
+}
+
+// When a table is dropped from a publication, a bound slot stops reading it but keeps it, in case
+// the table is added back. This test checks that, while the slot is still read:
+// - the table doesn't expire after cdc_intent_retention_ms or after the not-of-interest timeout
+// - the slot can read the table again
+TEST_F(CDCSDKYsqlTest, TestUnreadTableOfBoundSlotIsKeptWhileSlotIsRead) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdcsdk_enable_publication_scoped_replication_slots) = true;
+  const auto retention = MonoDelta::FromSeconds(15 * kTimeMultiplier);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_intent_retention_ms) = retention.ToMilliseconds();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_tablet_not_of_interest_timeout_secs) =
+      5 * kTimeMultiplier;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_slot_active_time_update_interval_secs) = 1;
+  ToggleDDLMode(/* use_legacy = */ false);
+  ASSERT_OK(SetUpWithParams(
+      1 /* replication_factor */, 1 /* num_masters */, false /* colocated */,
+      true /* cdc_populate_safepoint_record */));
+
+  auto table1 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test1"));
+  auto table2 = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, "test2"));
+
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+  ASSERT_OK(conn.Execute("CREATE PUBLICATION pub1 FOR TABLE test1, test2"));
+  auto stream_id = ASSERT_RESULT(CreateConsistentSnapshotStreamWithReplicationSlot(
+      "rs1", CDCSDKSnapshotOption::EXPORT_SNAPSHOT, false /* verify_snapshot_name */,
+      test_namespace_name, "pgoutput", "pub1"));
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("INSERT INTO test2 VALUES (1, 1), (2, 2)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  // Read only test1, as if test2 was dropped from the publication. Do it for longer than both
+  // timeouts. test2 must stay in the slot.
+  ASSERT_OK(InitVirtualWAL(stream_id, {table1.table_id()}));
+  const auto deadline = CoarseMonoClock::Now() + retention * 2;
+  for (int key = 1; CoarseMonoClock::Now() < deadline; ++key) {
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO test1 VALUES ($0, $0)", key));
+    ASSERT_RESULT(GetConsistentChangesFromCDC(stream_id));
+    SleepFor(MonoDelta::FromMilliseconds(500));
+  }
+  VerifyTablesInStreamMetadata(
+      stream_id, {table1.table_id(), table2.table_id()},
+      "test2 expired from the slot while the slot was read", std::nullopt,
+      /* include_catalog_tables */ true);
+
+  // Read test2 again, as if it was added back to the publication. Its changes must arrive.
+  ASSERT_OK(DestroyVirtualWAL());
+  ASSERT_OK(InitVirtualWAL(stream_id, {table1.table_id(), table2.table_id()}));
+  int test2_inserts = 0;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+        for (const auto& record : resp.cdc_sdk_proto_records()) {
+          if (record.row_message().op() == RowMessage::INSERT &&
+              record.row_message().table() == "test2") {
+            ++test2_inserts;
+          }
+        }
+        return test2_inserts == 2;
+      },
+      MonoDelta::FromSeconds(60 * kTimeMultiplier), "Waiting for test2's rows"));
 }
 
 // A slot bound to a publication cannot be created while a DDL on that publication is in flight: it

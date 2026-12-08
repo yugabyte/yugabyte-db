@@ -173,6 +173,11 @@ class StreamMetadata {
     DCHECK(loaded_);
     return implicit_conversion_barrier_ht_;
   }
+  bool IsCdcsdkYsqlPublicationsBoundStream() const {
+    std::lock_guard l_table(mutex_);
+    DCHECK(loaded_);
+    return cdcsdk_ysql_publications_bound_stream_;
+  }
 
   // Returns true if this is a logical replication stream.
   bool IsLogicalReplicationStream() const EXCLUDES(mutex_);
@@ -227,6 +232,8 @@ class StreamMetadata {
   bool paused_for_upgrade_ GUARDED_BY(mutex_) = false;
   bool unusable_with_transactional_ddl_ GUARDED_BY(mutex_) = false;
   std::optional<HybridTime> implicit_conversion_barrier_ht_ GUARDED_BY(mutex_);
+  // See SysCDCStreamEntryPB.cdcsdk_ysql_publications_bound_stream.
+  bool cdcsdk_ysql_publications_bound_stream_ GUARDED_BY(mutex_) = false;
   // xCluster: if we are a sequences_data stream, then this holds the OID of the DB we are supposed
   // to be getting sequences for.
   std::optional<uint32_t> db_oid_to_get_sequences_for_ GUARDED_BY(mutex_);
