@@ -182,7 +182,7 @@ Result<long double> Decimal::ToDouble() const {
 
 Result<VarInt> Decimal::ToVarInt() const {
   if (IsSpecial()) {
-    return STATUS_SUBSTITUTE(InvalidArgument,
+    return STATUS_FORMAT(InvalidArgument,
         "Cannot convert special Decimal into integer: $0", ToString());
   }
   string string_val;
