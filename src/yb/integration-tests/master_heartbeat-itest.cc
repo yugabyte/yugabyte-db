@@ -1379,6 +1379,27 @@ TEST_F(HeartbeatLeaderInfoTest, LeaseResetWhenLeadershipMoves) {
   ASSERT_EQ(led_->GetReplicaLocations()->at(new_leader).role, PeerRole::LEADER);
 }
 
+// A tablet report that changes only the role does not rebuild the replica map. The lease state
+// of a replica that stops being the leader is reset on that path too.
+TEST_F(HeartbeatLeaderInfoTest, LeaseResetWhenLeaderStepsDown) {
+  master::TSHeartbeatRequestPB req;
+  AddLeaderInfo(
+      &req, led_->id(), consensus::LeaderLeaseStatus::HAS_LEASE, NowMicros() + kMinuteMicros);
+  ASSERT_OK(SendHeartbeat(&req));
+  ASSERT_TRUE(Lease(led_).initialized);
+
+  // The next term, with no leader yet.
+  auto cstate = led_->LockForRead()->pb.committed_consensus_state();
+  cstate.clear_leader_uuid();
+  cstate.set_current_term(cstate.current_term() + 1);
+  master::TSHeartbeatRequestPB report_req;
+  AddTabletReport(&report_req, led_, cstate);
+  ASSERT_OK(SendHeartbeat(&report_req));
+
+  ASSERT_EQ(Replica(led_).role, PeerRole::FOLLOWER);
+  ASSERT_EQ(Lease(led_), master::TabletLeaderLeaseInfo{});
+}
+
 // Live tservers: leader_info travels in real heartbeats and the master's lease state follows a
 // real leadership move. Five tservers at RF3, so no tserver hosts every tablet.
 class HeartbeatLeaderInfoLiveTest : public MasterHeartbeatITest {
