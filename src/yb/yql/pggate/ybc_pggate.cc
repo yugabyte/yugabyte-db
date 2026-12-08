@@ -111,6 +111,7 @@ DEFINE_RUNTIME_PG_FLAG(bool, yb_user_ddls_preempt_auto_analyze, true,
     "yb_enable_invalidation_messages is enabled.");
 
 DECLARE_bool(TEST_ash_debug_aux);
+DECLARE_bool(TEST_ysql_start_signal_accepting_thread);
 
 /* Constants for replication slot LSN types */
 const std::string YBC_LSN_TYPE_SEQUENCE = "SEQUENCE";
@@ -526,13 +527,28 @@ YbcStatus YBCInitPgGate(
     YbcPgTypeEntities type_entities, const YbcPgCallbacks *pg_callbacks,
     const YbcPgInitPostgresInfo *init_postgres_info, YbcPgAshConfig *ash_config,
     YbcPgExecStatsState *session_stats, bool is_binary_upgrade) {
-  return ToYBCStatus(WithMaskedYsqlSignals(
+  auto status = WithMaskedYsqlSignals(
       [&type_entities, pg_callbacks, init_postgres_info, ash_config, session_stats,
        is_binary_upgrade] {
         return InitPgGateImpl(
             type_entities, *pg_callbacks, *ash_config, *init_postgres_info, *session_stats,
             is_binary_upgrade);
-  }));
+  });
+  if (status.ok() && FLAGS_TEST_ysql_start_signal_accepting_thread) {
+    // Started outside WithMaskedYsqlSignals, so it inherits the main thread's mask.
+    static ThreadPtr signal_accepting_thread;
+    auto thread = Thread::Make("test", "yb_sig_test", [] {
+      for (;;) {
+        pause();
+      }
+    });
+    if (thread.ok()) {
+      signal_accepting_thread = std::move(*thread);
+    } else {
+      status = thread.status();
+    }
+  }
+  return ToYBCStatus(std::move(status));
 }
 
 void YBCSetupPgBackendCgroup(YbcPgOid dboid) {

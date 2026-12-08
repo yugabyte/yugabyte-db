@@ -55,6 +55,11 @@
 #include "miscadmin.h"
 #endif
 
+/* YB includes */
+#if defined(__linux__) && !defined(FRONTEND)
+#include <sys/syscall.h>
+#endif
+
 #ifdef PG_SIGNAL_COUNT			/* Windows */
 #define PG_NSIG (PG_SIGNAL_COUNT)
 #elif defined(NSIG)
@@ -78,6 +83,12 @@ StaticAssertDecl(SIGTERM < PG_NSIG, "SIGTERM >= PG_NSIG");
 StaticAssertDecl(SIGALRM < PG_NSIG, "SIGALRM >= PG_NSIG");
 
 static volatile pqsigfunc pqsignal_handlers[PG_NSIG];
+
+/* YB declarations */
+#if defined(__linux__) && defined(USE_SIGINFO) && !defined(FRONTEND)
+#define YB_FORWARD_SIGNALS_TO_MAIN_THREAD
+static bool yb_forward_signal_to_main_thread(int signo, siginfo_t *info);
+#endif
 
 /*
  * Except when called with SIG_IGN or SIG_DFL, pqsignal() sets up this function
@@ -119,6 +130,14 @@ wrapper_handler(int postgres_signal_arg)
 		raise(postgres_signal_arg);
 		return;
 	}
+
+#ifdef YB_FORWARD_SIGNALS_TO_MAIN_THREAD
+	if (unlikely(yb_forward_signal_to_main_thread(postgres_signal_arg, info)))
+	{
+		errno = save_errno;
+		return;
+	}
+#endif
 #endif
 
 #ifdef HAVE_SA_SIGINFO
@@ -218,3 +237,47 @@ pqsignal(int signo, pqsigfunc func)
 		Assert(false);			/* probably indicates coding error */
 #endif
 }
+
+#ifdef YB_FORWARD_SIGNALS_TO_MAIN_THREAD
+/*
+ * Postgres signal handlers assume they run on the main thread, but a YB
+ * backend has other threads too: pggate's, and ones that libraries start on
+ * demand, such as boost::asio's resolver thread and libcurl's.  A
+ * process-directed signal goes to any thread that does not block it, and a
+ * handler running elsewhere breaks; die(), for one, calls
+ * YBCInterruptPgGate(), which aborts the process off the main thread.  So
+ * re-send the signal to the main thread, whose TID is MyProcPid, and skip the
+ * handler here.  If the main thread blocks the signal, it stays pending there
+ * until unblocked, as if it had been delivered there in the first place.
+ *
+ * The forwarded signal carries SI_QUEUE so that it keeps the original sender's
+ * PID and UID, which die() reports: the kernel refuses a kill()-style si_code
+ * sent from another thread.  Hardware faults are not forwarded, since
+ * returning would re-run the faulting instruction.
+ *
+ * Returns true if the signal was forwarded and the handler must not run here.
+ */
+static bool
+yb_forward_signal_to_main_thread(int signo, siginfo_t *info)
+{
+	siginfo_t	forwarded;
+
+	if (likely(syscall(SYS_gettid) == MyProcPid))
+		return false;
+
+	if (info->si_code > 0 &&
+		(signo == SIGFPE || signo == SIGSEGV || signo == SIGBUS ||
+		 signo == SIGILL))
+		return false;
+
+	memset(&forwarded, 0, sizeof(forwarded));
+	forwarded.si_signo = signo;
+	forwarded.si_code = SI_QUEUE;
+	forwarded.si_pid = info->si_pid;
+	forwarded.si_uid = info->si_uid;
+	if (syscall(SYS_rt_tgsigqueueinfo, MyProcPid, MyProcPid, signo,
+				&forwarded) == 0)
+		return true;
+	return syscall(SYS_tgkill, MyProcPid, MyProcPid, signo) == 0;
+}
+#endif
