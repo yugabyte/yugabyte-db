@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.forms;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.common.YbaApi.YbaApiVisibility;
 import io.swagger.annotations.ApiModel;
@@ -49,6 +50,12 @@ public class AdditionalServicesStateData {
 
   @ApiModelProperty private boolean earlyoomEnabled;
 
+  // Jackson sets this through setEarlyoomEnabled only when a request includes earlyoomEnabled. A
+  // request that omits it deserializes earlyoomEnabled as false, which is not a user opt-out.
+  @JsonIgnore
+  @ApiModelProperty(hidden = true)
+  private transient boolean earlyoomEnabledSet;
+
   // Set by YBA, never taken from a request. Tells a user opt-out apart from a universe created
   // while enable_earlyoom_by_default was off: both store earlyoomEnabled = false, but only the
   // latter may get earlyoom on OS upgrade.
@@ -60,6 +67,11 @@ public class AdditionalServicesStateData {
 
   @ApiModelProperty("Configuration per provider")
   private Map<UUID, PerProviderState> perProviderConfig;
+
+  public void setEarlyoomEnabled(boolean earlyoomEnabled) {
+    this.earlyoomEnabled = earlyoomEnabled;
+    this.earlyoomEnabledSet = true;
+  }
 
   /**
    * Parse earlyoom config from command line args used for configuration.

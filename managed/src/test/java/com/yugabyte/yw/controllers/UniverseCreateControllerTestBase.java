@@ -441,6 +441,15 @@ public abstract class UniverseCreateControllerTestBase extends UniverseControlle
   }
 
   @Test
+  public void testUniverseCreateWithClientEarlyoomEnabledOmitted() {
+    ObjectNode services = Json.newObject();
+    services.set("earlyoomConfig", Json.newObject().put("availMemoryTermPercent", 10));
+    AdditionalServicesStateData data = createUniverseWithEarlyoomState(services);
+    assertFalse(data.isEarlyoomEnabled());
+    assertFalse(data.isEarlyoomDisabledByUser());
+  }
+
+  @Test
   public void testUniverseCreateWithDefaultEarlyoomOn() {
     stubEarlyoomByDefault(true);
     AdditionalServicesStateData data = createUniverseWithEarlyoomState(null);
