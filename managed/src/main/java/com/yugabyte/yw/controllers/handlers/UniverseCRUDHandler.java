@@ -121,6 +121,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -3373,28 +3374,59 @@ public class UniverseCRUDHandler {
   }
 
   /**
-   * TLS changes go through the TLS toggle task, which updates every cluster and the certificates
-   * together. An edit applies them only to the nodes it adds or rolls; on Kubernetes it also
-   * deletes the TLS Secrets that the master pods it doesn't roll still mount.
+   * TLS settings and CAs change through the TLS toggle and certificate rotation tasks, which update
+   * every cluster and the certificates together. An edit applies the TLS flags only to the nodes it
+   * adds or rolls (on Kubernetes it also deletes the TLS Secrets that the master pods it doesn't
+   * roll still mount), and saves the request's CA fields as the universe's.
    */
   private static void checkEncryptionInTransitUnchanged(
       Universe universe, UniverseDefinitionTaskParams taskParams) {
+    UniverseDefinitionTaskParams stored = universe.getUniverseDetails();
+    Set<String> changes = new LinkedHashSet<>();
     for (Cluster newCluster : taskParams.clusters) {
       UserIntent curIntent = universe.getCluster(newCluster.uuid).userIntent;
       UserIntent newIntent = newCluster.userIntent;
-      if (curIntent.enableNodeToNodeEncrypt != newIntent.enableNodeToNodeEncrypt
-          || curIntent.enableClientToNodeEncrypt != newIntent.enableClientToNodeEncrypt) {
-        throw new PlatformServiceException(
-            BAD_REQUEST,
-            String.format(
-                "Cannot change encryption in transit through EditUniverse (node-to-node from %s"
-                    + " to %s, client-to-node from %s to %s). Use the TLS toggle (upgrade/tls)"
-                    + " API instead.",
-                curIntent.enableNodeToNodeEncrypt,
-                newIntent.enableNodeToNodeEncrypt,
-                curIntent.enableClientToNodeEncrypt,
-                newIntent.enableClientToNodeEncrypt));
-      }
+      addIfChanged(
+          changes,
+          "enableNodeToNodeEncrypt",
+          curIntent.enableNodeToNodeEncrypt,
+          newIntent.enableNodeToNodeEncrypt);
+      addIfChanged(
+          changes,
+          "enableClientToNodeEncrypt",
+          curIntent.enableClientToNodeEncrypt,
+          newIntent.enableClientToNodeEncrypt);
+    }
+    addIfChanged(
+        changes,
+        "rootAndClientRootCASame",
+        stored.rootAndClientRootCASame,
+        taskParams.rootAndClientRootCASame);
+    // A CA left out of the request is kept: submitEditUniverse puts back the stored rootCA, and
+    // the stored clientRootCA is put back below.
+    if (taskParams.rootCA != null) {
+      addIfChanged(changes, "rootCA", stored.rootCA, taskParams.rootCA);
+    }
+    if (taskParams.getClientRootCA() != null) {
+      addIfChanged(changes, "clientRootCA", stored.getClientRootCA(), taskParams.getClientRootCA());
+    }
+    if (!changes.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Cannot change encryption in transit through EditUniverse (%s). Use the TLS toggle"
+                  + " (upgrade/tls) or certificate rotation (upgrade/certs) API instead.",
+              String.join(", ", changes)));
+    }
+    if (taskParams.getRawClientRootCA() == null) {
+      taskParams.setClientRootCA(stored.getRawClientRootCA());
+    }
+  }
+
+  private static void addIfChanged(
+      Set<String> changes, String field, Object current, Object requested) {
+    if (!Objects.equals(current, requested)) {
+      changes.add(String.format("%s from %s to %s", field, current, requested));
     }
   }
 
