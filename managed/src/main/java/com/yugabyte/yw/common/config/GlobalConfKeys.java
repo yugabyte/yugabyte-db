@@ -614,9 +614,10 @@ public class GlobalConfKeys extends RuntimeConfigKeysModule {
           "yb.logs.shell.keep_sensitive_output_in_memory",
           ScopeType.GLOBAL,
           "Keep Sensitive Shell Output In Memory",
-          "Read the output of shell commands that is not logged, such as that of the slow query"
-              + " commands, into memory instead of writing it to output files in the tmp folder."
-              + " When off, that output is written to the files, and is still not logged.",
+          "Read the output of the slow query YSQL commands, run while"
+              + " yb.query_stats.slow_queries.disable_command_logging is on, into memory instead"
+              + " of writing it to output files in the tmp folder. When off, it is written to"
+              + " those files, as the output of other commands is.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> kmsRefreshInterval =

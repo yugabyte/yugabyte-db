@@ -31,8 +31,10 @@ public class ShellProcessContext {
   @Builder.Default boolean useDefaultUser = true;
   // Whether to log stdout&stderr to application.log or not.
   boolean logCmdOutput;
-  // The output holds data such as users' query text: it is kept in memory instead of in output
-  // files, and none of it is logged, whatever logCmdOutput is.
+  // The output holds data such as users' query text. ShellProcessHandler logs none of it, whatever
+  // logCmdOutput is, and keeps it in memory instead of in output files unless
+  // yb.logs.shell.keep_sensitive_output_in_memory is off. When the command fails, the response's
+  // message still holds the output, so a caller that logs a failed response logs it.
   boolean sensitiveOutput;
   // Executed command is logged with trace level, in case it's set to true. Otherwise info.
   boolean traceLogging;

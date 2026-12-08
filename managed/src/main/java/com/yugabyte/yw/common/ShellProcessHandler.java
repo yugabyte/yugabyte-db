@@ -186,8 +186,8 @@ public class ShellProcessHandler {
     response.description = description;
 
     // Sensitive output is kept in memory, so that no shell_process file holds it, unless that is
-    // turned off. Either way none of it is logged: a line of it, such as query text, can contain
-    // "[app]".
+    // turned off. Either way this handler logs none of it: a line of it, such as query text, can
+    // contain "[app]".
     boolean sensitiveOutput = context.isSensitiveOutput();
     boolean outputInMemory =
         sensitiveOutput
@@ -488,11 +488,7 @@ public class ShellProcessHandler {
       }
       if (endTimeMs > 0 && System.currentTimeMillis() >= endTimeMs) {
         log.warn("Aborting command {} forcibly because it took too long", description);
-        // Process.destroyForcibly would also close the pipes. Killing through the process handle
-        // leaves them open, so that what the process wrote before it was killed is still read.
-        process.descendants().forEach(ProcessHandle::destroyForcibly);
-        process.toHandle().destroyForcibly();
-        process.waitFor(DESTROY_GRACE_TIMEOUT.getSeconds(), TimeUnit.SECONDS);
+        destroyForcibly(process, description, true /* keepPipes */);
         readRest(outCollector, errCollector);
         return true;
       }
@@ -547,10 +543,21 @@ public class ShellProcessHandler {
   }
 
   private static void destroyForcibly(Process process, String description) {
+    destroyForcibly(process, description, false /* keepPipes */);
+  }
+
+  // keepPipes kills the process through its handle, which leaves its stdout and stderr pipes open
+  // so that what it wrote before it was killed can still be read; Process.destroyForcibly closes
+  // them.
+  private static void destroyForcibly(Process process, String description, boolean keepPipes) {
     // Kill the descendants (e.g. the grep/awk/zcat stages of a shell pipeline) before the
     // parent.
     process.descendants().forEach(ProcessHandle::destroyForcibly);
-    process.destroyForcibly();
+    if (keepPipes) {
+      process.toHandle().destroyForcibly();
+    } else {
+      process.destroyForcibly();
+    }
     try {
       process.waitFor(DESTROY_GRACE_TIMEOUT.getSeconds(), TimeUnit.SECONDS);
       log.info("Process was succesfully forcibly terminated '{}'", description);

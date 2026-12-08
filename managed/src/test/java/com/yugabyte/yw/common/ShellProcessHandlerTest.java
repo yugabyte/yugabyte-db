@@ -169,6 +169,18 @@ public class ShellProcessHandlerTest extends TestCase {
 
   @Test
   public void testTimeoutKillsForkedChildren() throws IOException, InterruptedException {
+    assertTimeoutKillsForkedChildren(ShellProcessContext.builder().logCmdOutput(true));
+  }
+
+  @Test
+  public void testTimeoutOfSensitiveOutputKillsForkedChildren()
+      throws IOException, InterruptedException {
+    assertTimeoutKillsForkedChildren(ShellProcessContext.builder().sensitiveOutput(true));
+  }
+
+  private void assertTimeoutKillsForkedChildren(
+      ShellProcessContext.ShellProcessContextBuilder context)
+      throws IOException, InterruptedException {
     // The timeout path relies on destroyForcibly() reaping the whole tree: a child that outlives
     // the aborted parent keeps holding its resources - for YNP provisioning that is an ssh client
     // keeping the remote session open. Pin that, since nothing covered it before.
@@ -177,9 +189,7 @@ public class ShellProcessHandlerTest extends TestCase {
     List<String> command = new ArrayList<>();
     command.add(createTestShellScript(testCmd));
 
-    ShellResponse response =
-        shellProcessHandler.run(
-            command, ShellProcessContext.builder().logCmdOutput(true).timeoutSecs(2).build());
+    ShellResponse response = shellProcessHandler.run(command, context.timeoutSecs(2).build());
     assertNotEquals(0, response.code);
 
     long childPid = Long.parseLong(new String(Files.readAllBytes(pidFile)).trim());
