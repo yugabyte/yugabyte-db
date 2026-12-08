@@ -37,7 +37,10 @@ Global Flags:
 `
 
 func TestParseHelp(t *testing.T) {
-	h, bad := parseHelp(helpFixture)
+	h, bad, err := parseHelp(helpFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(bad) != 0 {
 		t.Fatalf("bad lines: %v", bad)
 	}
@@ -110,10 +113,17 @@ func TestInheritedFlags(t *testing.T) {
 // fakeCLI writes a shell script that answers the scanner like a CLI with one leaf,
 // "describe", that has a required --version flag. The call that matches the shell pattern
 // fail exits 1.
-func fakeCLI(t *testing.T, fail string) string {
+// fakeCLI emulates cobra. The call that matches fail exits 1. With ownHost, describe declares
+// its own --host, which shadows the root --host.
+func fakeCLI(t *testing.T, fail string, ownHost bool) string {
 	t.Helper()
+	own := ""
+	if ownHost {
+		own = `  printf '      --host string      Own host.\n'
+`
+	}
 	script := `#!/bin/sh
-case "$*" in ` + fail + `) exit 1 ;; esac
+case "$*" in ` + fail + `) echo "Error: boom from the CLI" >&2; exit 1 ;; esac
 case "$*" in
 "--version") echo "yba version: 1.0" ;;
 "__complete ") printf 'describe\tDescribe\n:4\n' ;;
@@ -122,7 +132,8 @@ case "$*" in
 "__complete describe ") printf ':4\n' ;;
 "describe --help")
   printf 'Usage:\n  yba describe [flags]\n\nFlags:\n'
-  printf '  -v, --version string   [Required] The version.\n\n'
+  printf '  -v, --version string   [Required] The version.\n'
+` + own + `  printf '\n'
   printf 'Global Flags:\n      --host string     Host.\n' ;;
 "__complete describe --") printf -- '--version\t[Required] The version.\n:4\n' ;;
 *) printf -- '--help\thelp\n--host\tHost.\n:4\n' ;;
@@ -136,7 +147,7 @@ esac
 }
 
 func TestScanKeepsLeafVersionFlag(t *testing.T) {
-	m, err := Scan(fakeCLI(t, "no-such-call"), false)
+	m, err := Scan(fakeCLI(t, "no-such-call", false), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,9 +170,36 @@ func TestScanFailsWhenCLIRunFails(t *testing.T) {
 		`"describe --help"`:                 "describe: --help failed",
 		`"__complete describe --version="*`: "describe: __complete -- with required flags",
 	} {
-		if _, err := Scan(fakeCLI(t, fail), false); err == nil ||
-			!strings.Contains(err.Error(), want) {
+		if _, err := Scan(fakeCLI(t, fail, false), false); err == nil ||
+			!strings.Contains(err.Error(), want) ||
+			!strings.Contains(err.Error(), "boom from the CLI") {
 			t.Errorf("%s: err = %v; want %q", fail, err, want)
 		}
+	}
+}
+
+// A leaf flag that shadows a root flag is the leaf's own flag, so it stays in the manifest.
+func TestScanKeepsLeafFlagThatShadowsRootFlag(t *testing.T) {
+	m, err := Scan(fakeCLI(t, "no-such-call", true), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewIndex(m).Resolve([]string{"describe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range c.Flags {
+		names = append(names, f.Name)
+	}
+	if strings.Join(names, ",") != "host,version" {
+		t.Errorf("describe flags: %v; want host,version", names)
+	}
+}
+
+func TestParseHelpReportsScannerError(t *testing.T) {
+	long := "Flags:\n  --x string  " + strings.Repeat("a", 2<<20) + "\n"
+	if _, _, err := parseHelp(long); err == nil {
+		t.Error("a help line over the buffer did not return an error")
 	}
 }

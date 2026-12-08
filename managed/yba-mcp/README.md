@@ -21,14 +21,16 @@ chmod 600 ~/.yba-cli/prod/.yba-cli.yaml
 
 ## Safety
 
-- The runner runs the CLI with argv only (no shell), stdin from the null device, and every
-  `YBA_*` variable removed.
+- The runner runs the CLI with argv only (no shell) and stdin from the null device. The CLI
+  gets only an allowlist of variables (HOME, PATH, locale, proxy and CA settings), so cloud
+  credentials and `YBA_*` variables in the environment never reach it.
 - `internal/classes/classes.yaml` gives the reviewed class of every CLI command: read, write
   or denied. A command with no class is denied. Commands that run code on DB nodes, print
   secrets, or write files to the user's disk are denied.
-- A flag on a read that names a file or directory (`--path`, `--*-file`, `--*-dir` and
+- A leaf flag on a read that names a file or directory (`--path`, `--*-file`, `--*-dir` and
   similar) fails `make test` unless it is in `ReviewedFileFlags` in
-  `internal/classes/classes.go`.
+  `internal/classes/classes.go`. The root flags (`--config`, `--directory`, `--ca-cert`, ...)
+  are in `ReservedFlags`: only the server sets them.
 
 ## Build
 
