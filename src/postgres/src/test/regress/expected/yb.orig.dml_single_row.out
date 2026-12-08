@@ -3675,16 +3675,18 @@ CREATE TRIGGER sr_stmt_trig_after_noop AFTER UPDATE ON sr_stmt_trig
 CALL check_fast_path_txn('EXECUTE sr_stmt_trig_upd', false);
 DEALLOCATE sr_stmt_trig_upd;
 DROP TRIGGER sr_stmt_trig_after_noop ON sr_stmt_trig;
--- Other statement triggers, such as BEFORE UPDATE or AFTER INSERT, keep the
--- fast path.
+-- A BEFORE STATEMENT UPDATE trigger keeps the UPDATE off the fast path too.
 CREATE TRIGGER sr_stmt_trig_before BEFORE UPDATE ON sr_stmt_trig
   FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_noop();
+CALL check_fast_path_txn('UPDATE sr_stmt_trig SET v = 4 WHERE k = 1', false);
+DROP TRIGGER sr_stmt_trig_before ON sr_stmt_trig;
+-- Statement triggers for other events, such as AFTER INSERT, keep the fast
+-- path.
 CREATE TRIGGER sr_stmt_trig_insert AFTER INSERT ON sr_stmt_trig
   FOR EACH STATEMENT EXECUTE FUNCTION sr_stmt_trig_noop();
-CALL check_fast_path_txn('UPDATE sr_stmt_trig SET v = 4 WHERE k = 1', true);
--- A write by a BEFORE STATEMENT trigger starts a distributed transaction, and
--- the update's write then runs in it instead of on the fast path, so both
--- commit or roll back together, also when the update fails after its write.
+CALL check_fast_path_txn('UPDATE sr_stmt_trig SET v = 5 WHERE k = 1', true);
+-- A BEFORE STATEMENT trigger's write and the update's write commit or roll
+-- back together, also when the update fails after its write.
 CREATE TABLE sr_stmt_trig_log (op text);
 CREATE FUNCTION sr_stmt_trig_insert_log() RETURNS trigger LANGUAGE plpgsql AS
   $$ BEGIN INSERT INTO sr_stmt_trig_log VALUES (TG_OP); RETURN NULL; END $$;
