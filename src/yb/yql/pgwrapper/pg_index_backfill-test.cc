@@ -2541,6 +2541,57 @@ TEST_P(PgIndexBackfillFastDefaultClientTimeout, LowerDefaultClientTimeout) {
   ASSERT_OK(conn_->ExecuteFormat("CREATE INDEX ON $0 (i)", kTableName));
 }
 
+// While waiting on a backfill, the tserver gives each master RPC the admin timeout rather than the
+// whole backfill deadline (#31559) and resends it when it times out.
+class PgIndexBackfillShortAdminTimeout : public PgIndexBackfillBlockDoBackfill {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgIndexBackfillBlockDoBackfill::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.push_back(
+        Format("--yb_client_admin_operation_timeout_sec=$0", kAdminTimeout.ToSeconds()));
+  }
+
+ protected:
+  // The master pause must outlast this but stay below master_ysql_operation_lease_ttl_ms (10s).
+  const MonoDelta kAdminTimeout = RegularBuildVsSanitizers(2s, 4s);
+};
+
+INSTANTIATE_TEST_CASE_P(, PgIndexBackfillShortAdminTimeout, ::testing::Bool());
+
+// A master that stops answering for longer than the admin timeout must not fail CREATE INDEX.
+TEST_P(PgIndexBackfillShortAdminTimeout, MasterPausedDuringBackfill) {
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (generate_series(1, 10))", kTableName));
+
+  auto backfill_unblocker_guard = ScopeExit([this] {
+    WARN_NOT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"), "unblock masters");
+  });
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this] {
+    auto create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    ASSERT_OK(create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i ASC)", kIndexName, kTableName));
+  });
+
+  // The backfill job saves its read time after master accepted the BackfillIndex request, so the
+  // tserver is now polling for progress while TEST_block_do_backfill holds the backfill.
+  ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
+
+  std::vector<ExternalDaemon*> tablet_servers;
+  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+    tablet_servers.push_back(cluster_->tablet_server(i));
+  }
+  LogWaiter resend_waiter(tablet_servers, "Resending master RPC for backfill of");
+  auto* master = cluster_->GetLeaderMaster();
+  ASSERT_OK(master->Pause());
+  SleepFor(kAdminTimeout + 2s);
+  ASSERT_OK(master->Resume());
+  ASSERT_OK(resend_waiter.WaitFor(30s * kTimeMultiplier));
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
+  thread_holder.JoinAll();
+  ASSERT_OK(CheckIndexConsistency(kIndexName));
+}
+
 // Three masters, for failover tests.  The 30 second BackfillIndex client timeout bounds how long
 // a failover test can hang inside CREATE INDEX when the backfill fails to resume: the call then
 // returns an error and the test fails, instead of waiting out the default 60 minute timeout and
