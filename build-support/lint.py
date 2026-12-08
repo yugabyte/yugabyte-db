@@ -326,7 +326,6 @@ def run_golint(linter: Linter, files: list[str]) -> list[Message]:
 # too; no configured regex has one.
 _PERL_NAMED_GROUP = re.compile(r"(?<!\\)((?:\\\\)*)\(\?<([A-Za-z_]\w*)>")
 
-
 _PERL_FLAGS = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL}
 
 
