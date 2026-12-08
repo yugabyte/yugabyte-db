@@ -4113,7 +4113,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 			{
 				WithCheckOption *wco = lfirst_node(WithCheckOption, lc2);
 
-				/* RLS checks run before the write. */
 				if (wco->kind == WCO_VIEW_CHECK)
 					pull_varattnos_min_attr(wco->qual, rt_index, &fetch_attrs,
 											attr_offset + 1);
