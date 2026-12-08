@@ -43,6 +43,7 @@ func testManifest() *manifest.Manifest {
 		leaf("ha describe"),
 		{Path: []string{"task"}},
 		leaf("task list", "uuid:string"),
+		leaf("task describe", "uuid:string"),
 		leaf("auth"),
 	}}
 }
@@ -180,13 +181,13 @@ func TestGetTask(t *testing.T) {
 	}
 	u := "0e5c3b4e-1111-2222-3333-444455556666"
 	out, isErr := call(t, cs, "yba_get_task", map[string]any{"task_uuid": strings.ToUpper(u)})
-	if isErr || !strings.HasPrefix(out, "task list --uuid="+u+" --config ") {
+	if isErr || !strings.HasPrefix(out, "task describe --uuid="+u+" --config ") {
 		t.Errorf("task: %q", out)
 	}
-	// For an unknown UUID the CLI prints an empty task with exit 0.
-	cs = session(t, `echo '[{"id":"","title":""}]'`)
+	// For an unknown UUID the CLI exits 1 with its own error, which the result keeps.
+	cs = session(t, `echo "No task with UUID $3 found (404)" >&2; exit 1`)
 	out, isErr = call(t, cs, "yba_get_task", map[string]any{"task_uuid": u})
-	if !isErr || !strings.Contains(out, "not in the newest tasks") {
+	if !isErr || !strings.Contains(out, "No task with UUID") {
 		t.Errorf("missing task: %q %t", out, isErr)
 	}
 }
@@ -481,5 +482,47 @@ func TestErrorKeepsCLIErrorLine(t *testing.T) {
 	out, isErr := call(t, cs, "yba_run_read", map[string]any{"command": []any{"universe", "list"}})
 	if !isErr || !strings.Contains(out, "404 Not Found") {
 		t.Errorf("error result: %t\n%s", isErr, out)
+	}
+}
+
+// A timeout tells the model to pass filter flags, the usual way to make a read faster.
+func TestTimeoutHasFilterHint(t *testing.T) {
+	cli := filepath.Join(t.TempDir(), "yba")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := runner.New(cli, false, 200*time.Millisecond, 1<<20, 1)
+	s := New("test", testManifest(), nil, targets.Registry{}, r, t.TempDir(), 2000)
+	_, res := s.exec(context.Background(), targets.Target{Name: "local"}, []string{"backup",
+		"list"})
+	if res == nil || !strings.Contains(resultText(res), "timed out") ||
+		!strings.Contains(resultText(res), "pass filter flags") ||
+		strings.Contains(resultText(res), "CLI slot") {
+		t.Errorf("timeout result: %+v", res)
+	}
+}
+
+func resultText(res *mcp.CallToolResult) string {
+	var sb strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			sb.WriteString(tc.Text)
+		}
+	}
+	return sb.String()
+}
+
+// A large task result can be cut down with fields, and a CLI warning on a run that worked
+// reaches the model as a note.
+func TestGetTaskFieldsAndWarning(t *testing.T) {
+	cs := session(t, `echo 'Could not get the failed subtasks: 500' >&2; `+
+		`printf '{"status":"Failure","percent":40,"title":"Create u1","failedSubTasks":["`+
+		`'; head -c 5000 /dev/zero | tr '\0' x; echo '"]}'`)
+	u := "0e5c3b4e-1111-2222-3333-444455556666"
+	out, isErr := call(t, cs, "yba_get_task", map[string]any{"task_uuid": u,
+		"fields": []any{"status", "percent"}})
+	if isErr || !strings.Contains(out, `"Failure"`) || strings.Contains(out, "xxxx") ||
+		!strings.Contains(out, "the CLI warned: Could not get the failed subtasks") {
+		t.Errorf("task:\n%s", out)
 	}
 }

@@ -78,7 +78,7 @@ func serveCmd(args []string) {
 	reg := fs.String("target-file", targets.DefaultPath, "target registry file")
 	preview := fs.Bool("preview", false, "allow preview commands (YBA_FF_PREVIEW=true)")
 	// Below the 60s request timeout of common MCP clients, so the model gets this server's
-	// error with its hint, not a generic client timeout.
+	// timeout error, with its filter-flag hint, not a generic client timeout.
 	timeout := fs.Duration("call-timeout", 45*time.Second, "per-call timeout")
 	maxResult := fs.Int("max-result", 40000, "max size of one tool result, in bytes, "+
 		"at least 8000; keep it under the AI client's limit")
