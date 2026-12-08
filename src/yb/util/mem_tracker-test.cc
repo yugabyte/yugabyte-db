@@ -55,6 +55,10 @@
 #include "yb/util/tcmalloc_impl_util.h"
 #include "yb/util/tcmalloc_util.h"
 
+#if YB_GOOGLE_TCMALLOC
+#include <tcmalloc/internal/parameter_accessors.h>
+#endif
+
 DECLARE_bool(mem_tracker_include_pageheap_free_in_root_consumption);
 DECLARE_double(mem_tracker_external_consumption_accuracy_percentage);
 DECLARE_int32(memory_limit_soft_percentage);
@@ -521,6 +525,12 @@ TEST(MemTrackerTest, TcMallocBackgroundRelease) {
   ASSERT_OK(SET_FLAG(tcmalloc_skip_subrelease_long_interval_secs, 20));
   ASSERT_EQ(tcmalloc::MallocExtension::GetSkipSubreleaseShortInterval(), absl::Seconds(5));
   ASSERT_EQ(tcmalloc::MallocExtension::GetSkipSubreleaseLongInterval(), absl::Seconds(20));
+
+  if (&TCMalloc_Internal_GetHugeRegionDemandBasedRelease != nullptr) {
+    ASSERT_TRUE(TCMalloc_Internal_GetHugeRegionDemandBasedRelease());
+    ASSERT_OK(SET_FLAG(tcmalloc_background_release_rate_bytes_per_sec, int64_t{0}));
+    ASSERT_FALSE(TCMalloc_Internal_GetHugeRegionDemandBasedRelease());
+  }
 }
 
 TEST(MemTrackerTest, TcMallocBackgroundReleaseAboveSoftLimit) {

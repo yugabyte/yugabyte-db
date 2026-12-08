@@ -94,10 +94,12 @@ TAG_FLAG(tcmalloc_background_thread, advanced);
 DEFINE_RUNTIME_int64(tcmalloc_background_release_rate_bytes_per_sec, 16_MB,
     "Rate at which the TCMalloc background thread releases free page heap memory to the OS. "
     "While the thread runs and this is positive, free memory is released in a burst only when "
-    "the TCMalloc heap, free pages included, is above the root soft memory limit. Set to 0 to "
+    "the TCMalloc heap, free pages included, is above the root soft memory limit, and only as "
+    "much as puts the heap back under it. Set to 0 to "
     "release it in bursts instead, from the thread that frees memory or serves a webserver "
     "request, and to restore TCMalloc's default release of free pages on partially released "
-    "hugepages; the thread keeps reclaiming idle per-CPU and transfer caches. A burst holds the "
+    "hugepages and of HugeRegion hugepages; the thread keeps reclaiming idle per-CPU and transfer "
+    "caches. A burst holds the "
     "TCMalloc page heap lock for ~150 ms per GB released, which blocks every thread that "
     "allocates from the page heap.");
 TAG_FLAG(tcmalloc_background_release_rate_bytes_per_sec, advanced);
@@ -366,6 +368,7 @@ void SetTCMallocSamplingPeriod(int64_t sample_period_bytes) {
 namespace {
 
 YB_STRONGLY_TYPED_BOOL(ReleasePartialAllocPages);
+YB_STRONGLY_TYPED_BOOL(HugeRegionDemandBasedRelease);
 
 std::atomic<bool> background_thread_running{false};
 
@@ -387,13 +390,27 @@ void SetReleasePartialAllocPages(ReleasePartialAllocPages enabled) {
 #endif
 }
 
+// Without demand-based release (Google TCMalloc's default), every release request also releases
+// 10% of the free hugepages in HugeRegions, with the page heap lock held, however few bytes it
+// asks for. With it, HugeRegions release only what the request still needs after the huge page
+// cache, subject to the skip-subrelease intervals.
+void SetHugeRegionDemandBasedRelease(HugeRegionDemandBasedRelease enabled) {
+#if YB_GOOGLE_TCMALLOC
+  if (&TCMalloc_Internal_SetHugeRegionDemandBasedRelease != nullptr) {
+    TCMalloc_Internal_SetHugeRegionDemandBasedRelease(enabled.get());
+  }
+#endif
+}
+
 void UpdateBackgroundReleaseRate() {
   if (background_thread_running.load(std::memory_order_acquire)) {
     const auto rate = FLAGS_tcmalloc_background_release_rate_bytes_per_sec;
     SetBackgroundReleaseRate(rate);
-    // Releasing extra pages from partially released hugepages makes a background pass much
-    // larger than the rate. Without background release, keep TCMalloc's default.
+    // Releasing extra pages from partially released hugepages, or a fixed fraction of the free
+    // hugepages in HugeRegions, makes a background pass much larger than the rate. Without
+    // background release, keep TCMalloc's defaults.
     SetReleasePartialAllocPages(ReleasePartialAllocPages(rate <= 0));
+    SetHugeRegionDemandBasedRelease(HugeRegionDemandBasedRelease(rate > 0));
   }
 }
 
