@@ -19,8 +19,8 @@ import (
 
 const stderrCap = 4 * 1024
 
-// Runner runs the CLI with argv only (no shell), a clean environment, stdin from the null
-// device, a timeout, and capped output.
+// Runner runs the CLI with argv only (no shell), an allowlisted environment (see
+// manifest.CleanEnv), stdin from the null device, a timeout, and capped output.
 type Runner struct {
 	CLI       string
 	Preview   bool
@@ -47,15 +47,18 @@ type Result struct {
 // Run runs the CLI. home sets HOME for the child when not empty. An error means the
 // process did not run to an exit code (start failure, timeout, cancel).
 func (r *Runner) Run(ctx context.Context, home string, args []string) (Result, error) {
-	select {
-	case r.sem <- struct{}{}:
-	case <-ctx.Done():
-		return Result{}, ctx.Err()
-	}
-	defer func() { <-r.sem }()
-
+	// The timeout also covers the wait for a free slot.
 	runCtx, cancel := context.WithTimeout(ctx, r.Timeout)
 	defer cancel()
+	select {
+	case r.sem <- struct{}{}:
+	case <-runCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		return Result{}, fmt.Errorf("timed out after %s waiting for a free CLI slot", r.Timeout)
+	}
+	defer func() { <-r.sem }()
 	cmd := manifest.CLICommand(runCtx, r.CLI, home, r.Preview, args...)
 	cmd.Stdin = nil // the null device: a prompt fails at once
 	cmd.WaitDelay = 2 * time.Second

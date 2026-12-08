@@ -39,18 +39,25 @@ type fileDoc struct {
 	Targets map[string]string `yaml:"targets"`
 }
 
-// ExpandHome replaces a leading "~/" with the home directory.
-func ExpandHome(p string) string {
-	if strings.HasPrefix(p, "~/") {
-		if h, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(h, p[2:])
-		}
+// ExpandHome replaces a leading "~/" with the home directory. It fails when the home
+// directory is unknown, so a "~" path never resolves against the working directory.
+func ExpandHome(p string) (string, error) {
+	if !strings.HasPrefix(p, "~/") {
+		return p, nil
 	}
-	return p
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("expand %s: %w", p, err)
+	}
+	return filepath.Join(h, p[2:]), nil
 }
 
 func (r Registry) read() (map[string]string, error) {
-	b, err := os.ReadFile(ExpandHome(r.Path))
+	p, err := ExpandHome(r.Path)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]string{}, nil
 	}
@@ -66,7 +73,9 @@ func (r Registry) read() (map[string]string, error) {
 		if !nameRE.MatchString(n) {
 			return nil, fmt.Errorf("target registry %s: bad target name %q", r.Path, n)
 		}
-		out[n] = ExpandHome(cfg)
+		if out[n], err = ExpandHome(cfg); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -130,7 +139,11 @@ func (r Registry) Add(name, cfg string) error {
 	if !nameRE.MatchString(name) {
 		return fmt.Errorf("bad target name %q: use a-z, 0-9 and -, at most 32 characters", name)
 	}
-	abs, err := filepath.Abs(ExpandHome(cfg))
+	cfg, err := ExpandHome(cfg)
+	if err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(cfg)
 	if err != nil {
 		return err
 	}
@@ -159,7 +172,10 @@ func (r Registry) Remove(name string) error {
 }
 
 func (r Registry) write(ts map[string]string) error {
-	p := ExpandHome(r.Path)
+	p, err := ExpandHome(r.Path)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}

@@ -8,6 +8,7 @@ package manifest
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -49,19 +50,27 @@ type Manifest struct {
 	Issues      []string  `json:"issues,omitempty"`
 }
 
-// CleanEnv returns the parent env minus every YBA_* var, plus extra vars.
+// keptEnv lists the parent variables the CLI gets. Every other variable is dropped, so cloud
+// credentials (AWS_*, GOOGLE_*, AZURE_*, OCI_*, VAULT_*) and YBA_* never reach the CLI.
+var keptEnv = []string{"HOME=", "USER=", "PATH=", "TMPDIR=", "TZ=", "LANG=", "LC_",
+	"HTTP_PROXY=", "HTTPS_PROXY=", "NO_PROXY=", "http_proxy=", "https_proxy=", "no_proxy=",
+	"SSL_CERT_FILE=", "SSL_CERT_DIR="}
+
+// CleanEnv returns the kept parent variables plus extra vars.
 func CleanEnv(extra ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "YBA_") {
-			continue
+		for _, k := range keptEnv {
+			if strings.HasPrefix(kv, k) {
+				env = append(env, kv)
+				break
+			}
 		}
-		env = append(env, kv)
 	}
 	return append(env, extra...)
 }
 
-// CLICommand builds a CLI call with the clean env. A non-empty home is the HOME of the call.
+// CLICommand builds a CLI call with the CleanEnv env. A non-empty home is the HOME of the call.
 func CLICommand(ctx context.Context, cli, home string, preview bool,
 	args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, cli, args...)
@@ -110,6 +119,15 @@ func (s *scanner) run(args ...string) (string, error) {
 	cmd := CLICommand(ctx, s.cli, s.home, s.preview, args...)
 	cmd.Dir = s.home
 	out, err := cmd.Output()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+		// Keep the CLI's own error, which it prints last.
+		tail := strings.TrimSpace(string(ee.Stderr))
+		if len(tail) > 500 {
+			tail = "..." + strings.ToValidUTF8(tail[len(tail)-500:], "")
+		}
+		err = fmt.Errorf("%w: %s", err, tail)
+	}
 	return string(out), err
 }
 
@@ -157,8 +175,8 @@ func parseFlagLine(line string) (Flag, bool) {
 	return f, true
 }
 
-// parseHelp parses "yba <path> --help" output.
-func parseHelp(out string) (helpInfo, []string) {
+// parseHelp parses "yba <path> --help" output. An error means the parse stopped early.
+func parseHelp(out string) (helpInfo, []string, error) {
 	var h helpInfo
 	var bad []string
 	section := ""
@@ -213,7 +231,7 @@ func parseHelp(out string) (helpInfo, []string) {
 			}
 		}
 	}
-	return h, bad
+	return h, bad, sc.Err()
 }
 
 func dummyValue(typ string) string {
@@ -257,7 +275,10 @@ func (s *scanner) visit(path []string, short string, wg *sync.WaitGroup) {
 	if err != nil {
 		s.fail("%s: --help failed: %v", p, err)
 	}
-	help, bad := parseHelp(hout)
+	help, bad, err := parseHelp(hout)
+	if err != nil {
+		s.fail("%s: --help parse stopped: %v", p, err)
+	}
 	for _, b := range bad {
 		s.issue("%s: unparsed help flag line: %q", p, strings.TrimSpace(b))
 	}
@@ -315,8 +336,9 @@ func (s *scanner) visit(path []string, short string, wg *sync.WaitGroup) {
 }
 
 // leafFlags lists the flags of a leaf through __complete and adds types from --help. It keeps
-// the flags that a parent group passes down (for example --name on "provider aws describe"),
-// and drops the flags of the root command.
+// the leaf's own flags and the flags that a parent group passes down (for example --name on
+// "provider aws describe"). It drops the root command's flags, but keeps a leaf flag that
+// shadows one (for example the own --output of "universe describe").
 func (s *scanner) leafFlags(path []string, help helpInfo) []Flag {
 	p := Key(path)
 	s.mu.Lock()
@@ -326,8 +348,11 @@ func (s *scanner) leafFlags(path []string, help helpInfo) []Flag {
 	}
 	s.mu.Unlock()
 	byName := map[string]Flag{}
-	for _, f := range append(append([]Flag{}, help.local...), help.global...) {
-		if !globals[f.Name] {
+	for _, f := range help.local {
+		byName[f.Name] = f
+	}
+	for _, f := range help.global {
+		if _, own := byName[f.Name]; !own && !globals[f.Name] {
 			byName[f.Name] = f
 		}
 	}

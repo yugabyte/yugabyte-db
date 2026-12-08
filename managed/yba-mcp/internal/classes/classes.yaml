@@ -326,14 +326,14 @@ commands:
   telemetry-provider splunk describe: read
   telemetry-provider splunk list: read
   telemetry-provider types: read
-  universe attach: write
+  universe attach: denied  # reads a local file (--path)
   universe create: write
   universe create-read-replica: write
   universe delete: write
   universe delete-metadata: write
   universe delete-read-replica: write
   universe describe: read
-  universe detach: write
+  universe detach: denied  # writes a file at a model path
   universe edit cluster primary: write
   universe edit cluster read-replica: write
   universe edit cluster smart-resize: write
