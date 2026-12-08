@@ -19,7 +19,6 @@ import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
@@ -195,28 +194,16 @@ public class ShellLogsManager {
     return getLogsRetentionHours() != null || getMaxCustomDirSizeBytes() != null;
   }
 
-  /**
-   * @param sensitiveOutput the output holds data such as users' query text, so the files are
-   *     created readable only by the owner.
-   */
-  public Pair<File, File> createFilesForProcess(UUID processUUID, boolean sensitiveOutput)
-      throws IOException {
-    Pair<File, File> result =
-        Pair.of(createLogsFile(false, sensitiveOutput), createLogsFile(true, sensitiveOutput));
+  public Pair<File, File> createFilesForProcess(UUID processUUID) throws IOException {
+    Pair<File, File> result = Pair.of(createLogsFile(false), createLogsFile(true));
     currentProcesses.put(processUUID, result);
     return result;
   }
 
-  /**
-   * @param sensitiveOutput the output holds data such as users' query text, so the files are
-   *     deleted even when a retention policy would keep them. Setting yb.logs.cmdOutputDelete to
-   *     false still keeps them.
-   */
-  public void onProcessStop(UUID processUUID, boolean sensitiveOutput) {
+  public void onProcessStop(UUID processUUID) {
     Pair<File, File> pair = currentProcesses.remove(processUUID);
     if (pair != null) {
-      if (config.getBoolean(COMMAND_OUTPUT_LOGS_DELETE_KEY)
-          && (sensitiveOutput || !isRetainLogs())) {
+      if (config.getBoolean(COMMAND_OUTPUT_LOGS_DELETE_KEY) && !isRetainLogs()) {
         if (pair.getLeft().exists()) {
           pair.getLeft().delete();
         }
@@ -227,7 +214,7 @@ public class ShellLogsManager {
     }
   }
 
-  protected File createLogsFile(boolean stderr, boolean ownerOnly) throws IOException {
+  protected File createLogsFile(boolean stderr) throws IOException {
     String prefix = stderr ? STDERR_PREFIX : STDOUT_PREFIX;
     File parentDir = null;
     if (customLogsDir != null) {
@@ -241,10 +228,6 @@ public class ShellLogsManager {
       parentDir.mkdirs();
     }
 
-    if (ownerOnly) {
-      // Unlike File.createTempFile, Files.createTempFile makes the file readable only by its owner.
-      return Files.createTempFile(parentDir.toPath(), prefix, "tmp").toFile();
-    }
     return File.createTempFile(prefix, "tmp", parentDir);
   }
 }

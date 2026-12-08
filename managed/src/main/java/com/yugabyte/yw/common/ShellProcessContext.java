@@ -31,8 +31,8 @@ public class ShellProcessContext {
   @Builder.Default boolean useDefaultUser = true;
   // Whether to log stdout&stderr to application.log or not.
   boolean logCmdOutput;
-  // The output holds data such as users' query text: its files are readable only by the owner and
-  // deleted when the command stops, and its "[app]" lines are not logged.
+  // The output holds data such as users' query text: it is kept in memory instead of in output
+  // files, and its "[app]" lines are not logged.
   boolean sensitiveOutput;
   // Executed command is logged with trace level, in case it's set to true. Otherwise info.
   boolean traceLogging;

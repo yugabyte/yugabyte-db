@@ -236,7 +236,7 @@ public class ShellProcessHandlerTest extends TestCase {
   }
 
   @Test
-  public void testSensitiveOutputLeavesNoOutputFiles() {
+  public void testSensitiveOutputLeavesNoOutputFiles() throws IOException {
     File logsDir = new File(TMP_STORAGE_PATH, "shell_logs");
     when(runtimeConfGetter.getGlobalConf(eq(GlobalConfKeys.ybTmpDirectoryPath)))
         .thenReturn(logsDir.getAbsolutePath());
@@ -253,9 +253,73 @@ public class ShellProcessHandlerTest extends TestCase {
         List.of("echo", "not logged"), ShellProcessContext.builder().logCmdOutput(false).build());
     assertEquals(4, logsDir.list().length);
 
-    shellProcessHandler.run(
-        List.of("echo", "sensitive"), ShellProcessContext.builder().sensitiveOutput(true).build());
+    // The command counts the files while it runs: none is created for it.
+    ShellResponse response =
+        shellProcessHandler.run(
+            List.of(createTestShellScript("ls -A " + logsDir + " | wc -l")),
+            ShellProcessContext.builder().sensitiveOutput(true).build());
+    assertEquals(0, response.code);
+    assertEquals("4", response.message);
     assertEquals(4, logsDir.list().length);
+  }
+
+  @Test
+  public void testSensitiveOutputKeepsOnlyTheEndOfLongStderr() throws IOException {
+    // 3000 lines of 5 bytes on each stream; max_msg_size is 2000 bytes, and applies to stderr only.
+    String testCmd = "for i in $(seq 1000 3999); do echo $i; >&2 echo $i; done";
+    ShellProcessContext sensitive = ShellProcessContext.builder().sensitiveOutput(true).build();
+
+    ShellResponse response =
+        shellProcessHandler.run(List.of(createTestShellScript(testCmd + "; exit 0")), sensitive);
+    assertEquals(0, response.code);
+    assertEquals(3000, response.message.lines().count());
+
+    response =
+        shellProcessHandler.run(List.of(createTestShellScript(testCmd + "; exit 1")), sensitive);
+    assertEquals(1, response.code);
+    assertTrue(response.message.length() <= 2000);
+    assertTrue(response.message.endsWith("3998\n3999"));
+  }
+
+  @Test
+  public void testSensitiveOutputOfTimedOutCommand() throws IOException {
+    String testCmd = "echo output; >&2 echo error; sleep 20";
+    long startMs = System.currentTimeMillis();
+    ShellResponse response =
+        shellProcessHandler.run(
+            List.of(createTestShellScript(testCmd)),
+            ShellProcessContext.builder().sensitiveOutput(true).timeoutSecs(3).build());
+    assertTrue(System.currentTimeMillis() - startMs < 8000);
+    assertNotEquals(0, response.code);
+    assertThat(
+        response.message,
+        allOf(containsString("timed out after 3 seconds"), containsString("error")));
+  }
+
+  @Test
+  public void testSensitiveOutputDoesNotWaitForAProcessHoldingItOpen() throws IOException {
+    // The subshell exits at once, so the sleep is no longer a descendant of the command, and it
+    // keeps the command's stdout and stderr open after the command exits.
+    Path pidFile = Paths.get(TMP_STORAGE_PATH, "orphan.pid");
+    String testCmd = String.format("echo output; (sleep 60 & echo -n $! > %s)", pidFile);
+    Duration readTimeout = ShellProcessHandler.OUTPUT_READ_TIMEOUT;
+    ShellProcessHandler.OUTPUT_READ_TIMEOUT = Duration.ofSeconds(1);
+    try {
+      long startMs = System.currentTimeMillis();
+      ShellResponse response =
+          shellProcessHandler.run(
+              List.of(createTestShellScript(testCmd)),
+              ShellProcessContext.builder().sensitiveOutput(true).build());
+      assertTrue(System.currentTimeMillis() - startMs < 10000);
+      assertEquals(0, response.code);
+      assertEquals("output", response.message);
+    } finally {
+      ShellProcessHandler.OUTPUT_READ_TIMEOUT = readTimeout;
+      if (Files.exists(pidFile)) {
+        long pid = Long.parseLong(new String(Files.readAllBytes(pidFile)).trim());
+        ProcessHandle.of(pid).ifPresent(ProcessHandle::destroyForcibly);
+      }
+    }
   }
 
   @Test
