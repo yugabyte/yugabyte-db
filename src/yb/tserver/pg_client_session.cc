@@ -1924,10 +1924,10 @@ class BackfillIndexRequest : public std::enable_shared_from_this<BackfillIndexRe
 
   Status DoRun(const std::optional<TransactionMetadata>& txn_metadata) {
     txn_metadata_ = txn_metadata;
-    return StartBackfill();
+    return StartBackfill(Status::OK());
   }
 
-  Status StartBackfill(const Status& status = Status::OK()) {
+  Status StartBackfill(const Status& status) {
     RETURN_NOT_OK(status);
     VERIFY_RESULT(client_.Get())->BackfillIndexAsync(
         index_id_, txn_metadata_, VERIFY_RESULT(GetMasterRpcDeadline()),
@@ -1945,8 +1945,9 @@ class BackfillIndexRequest : public std::enable_shared_from_this<BackfillIndexRe
     return ScheduleWithBackoff(&Self::CheckBackfillProgress);
   }
 
+  // Once the client deadline has passed, the RPC's own status is the one to report.
   bool ShouldResend(const Status& status) const {
-    if (!status.IsTimedOut()) {
+    if (!status.IsTimedOut() || waiter_.ExpiredNow()) {
       return false;
     }
     LOG(WARNING) << "Resending master RPC for backfill of " << index_id_ << ": " << status;
@@ -1964,7 +1965,7 @@ class BackfillIndexRequest : public std::enable_shared_from_this<BackfillIndexRe
     return std::invoke(method, this, Status::OK());
   }
 
-  Status CheckBackfillProgress(const Status& status = Status::OK()) {
+  Status CheckBackfillProgress(const Status& status) {
     RETURN_NOT_OK(status);
     VERIFY_RESULT(client_.Get())->IsBackfillIndexInProgressAsync(
         table_id_, index_id_, VERIFY_RESULT(GetMasterRpcDeadline()),

@@ -461,12 +461,12 @@ bool PgIndexBackfillTest::HasClientTimedOut(const Status& s) {
     return false;
   }
 
-  // The client timeout is set using the same backfill_index_client_rpc_timeout_ms for
-  // postgres-tserver RPC and tserver-master RPC.  Since they are the same value, it _may_ be
-  // possible for either timeout message to show up, so accept either, even though the
-  // postgres-tserver timeout is far more likely to show up.
+  // backfill_index_client_rpc_timeout_ms sets the deadline of both the postgres-tserver RPC and
+  // the tserver's wait on the backfill, so either may report the timeout, even though the
+  // postgres-tserver one is far more likely.
   //
-  // The first is postgres-tserver; the second is tserver-master.
+  // The first is postgres-tserver, or the last tserver-master RPC; the second is the tserver's
+  // wait.
   const std::string msg = s.message().ToBuffer();
   return msg.find("timed out after") != std::string::npos ||
          msg.find("Timed out waiting for Backfill Index") != std::string::npos;
@@ -2552,21 +2552,33 @@ class PgIndexBackfillShortAdminTimeout : public PgIndexBackfillBlockDoBackfill {
   }
 
  protected:
-  // The master pause must outlast this but stay below master_ysql_operation_lease_ttl_ms (10s).
+  std::vector<ExternalDaemon*> TabletServers() const {
+    std::vector<ExternalDaemon*> tablet_servers;
+    for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
+      tablet_servers.push_back(cluster_->tablet_server(i));
+    }
+    return tablet_servers;
+  }
+
+  static constexpr auto kResendMessage = "Resending master RPC for backfill of";
+
   const MonoDelta kAdminTimeout = RegularBuildVsSanitizers(2s, 4s);
 };
 
 INSTANTIATE_TEST_CASE_P(, PgIndexBackfillShortAdminTimeout, ::testing::Bool());
 
-// A master that stops answering for longer than the admin timeout must not fail CREATE INDEX.
+// A master that stops answering progress checks for longer than the admin timeout must not fail
+// CREATE INDEX.
 TEST_P(PgIndexBackfillShortAdminTimeout, MasterPausedDuringBackfill) {
   ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int)", kTableName));
   ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (generate_series(1, 10))", kTableName));
 
+  TestThreadHolder thread_holder;
+  // Runs before the holder joins the create thread, so an assertion that fires while the backfill
+  // is blocked fails the test instead of hanging it.
   auto backfill_unblocker_guard = ScopeExit([this] {
     WARN_NOT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"), "unblock masters");
   });
-  TestThreadHolder thread_holder;
   thread_holder.AddThreadFunctor([this] {
     auto create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
     ASSERT_OK(create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i ASC)", kIndexName, kTableName));
@@ -2576,17 +2588,63 @@ TEST_P(PgIndexBackfillShortAdminTimeout, MasterPausedDuringBackfill) {
   // tserver is now polling for progress while TEST_block_do_backfill holds the backfill.
   ASSERT_OK(WaitForBackfillSafeTime(kYBTableName));
 
-  std::vector<ExternalDaemon*> tablet_servers;
-  for (size_t i = 0; i < cluster_->num_tablet_servers(); ++i) {
-    tablet_servers.push_back(cluster_->tablet_server(i));
-  }
-  LogWaiter resend_waiter(tablet_servers, "Resending master RPC for backfill of");
+  LogWaiter resend_waiter(TabletServers(), kResendMessage);
   auto* master = cluster_->GetLeaderMaster();
   ASSERT_OK(master->Pause());
-  SleepFor(kAdminTimeout + 2s);
-  ASSERT_OK(master->Resume());
-  ASSERT_OK(resend_waiter.WaitFor(30s * kTimeMultiplier));
+  {
+    ScopedResumeExternalDaemon resume(master);
+    // The next poll goes out within kDefaultMaxRetryWait (2s) of the pause and times out
+    // kAdminTimeout later.  The bound stays under master_ysql_operation_lease_ttl_ms (10s).
+    ASSERT_OK(resend_waiter.WaitFor(kAdminTimeout + 4s));
+  }
+  ASSERT_STR_CONTAINS(resend_waiter.matched_log_line(), "GetTableSchemaRpc");
 
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
+  thread_holder.JoinAll();
+  ASSERT_OK(CheckIndexConsistency(kIndexName));
+}
+
+// A BackfillIndex request that times out is resent, and master answers the resent request with
+// success because the first one already moved the index to DO_BACKFILL.
+TEST_P(PgIndexBackfillShortAdminTimeout, BackfillRequestTimesOut) {
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (i int)", kTableName));
+  ASSERT_OK(conn_->ExecuteFormat("INSERT INTO $0 VALUES (generate_series(1, 10))", kTableName));
+
+  // Hold postgres before the BackfillIndex request so the slowdown set below catches only the
+  // request's alter and not the one that adds the index.
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "backfill"));
+
+  TestThreadHolder thread_holder;
+  // Runs before the holder joins the create thread, so an assertion that fires while the thread
+  // is blocked fails the test instead of hanging it.
+  auto unblock = ScopeExit([this] {
+    WARN_NOT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"), "unblock master");
+    WARN_NOT_OK(
+        cluster_->SetFlagOnMasters("TEST_slowdown_alter_table_rpcs_ms", "0"), "unblock alter");
+    WARN_NOT_OK(
+        cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"), "unblock pg");
+  });
+  {
+    // A daemon has one log listener, so this waiter must be gone before the next one is made.
+    LogWaiter blocked_waiter(TabletServers(), "blocking concurrent index backfill");
+    thread_holder.AddThreadFunctor([this] {
+      auto create_conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+      ASSERT_OK(
+          create_conn.ExecuteFormat("CREATE INDEX $0 ON $1 (i ASC)", kIndexName, kTableName));
+    });
+    ASSERT_OK(blocked_waiter.WaitFor(60s * kTimeMultiplier));
+  }
+
+  // Master's BackfillIndex sleeps on this after persisting DO_BACKFILL and before responding, so
+  // the first request times out and the resent one finds the index already at DO_BACKFILL.
+  ASSERT_OK(cluster_->SetFlagOnMasters(
+      "TEST_slowdown_alter_table_rpcs_ms", AsString((kAdminTimeout * 3).ToMilliseconds())));
+  LogWaiter resend_waiter(TabletServers(), kResendMessage);
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"));
+  ASSERT_OK(resend_waiter.WaitFor(60s * kTimeMultiplier));
+  ASSERT_STR_CONTAINS(resend_waiter.matched_log_line(), "BackfillIndexRpc");
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_slowdown_alter_table_rpcs_ms", "0"));
   ASSERT_OK(cluster_->SetFlagOnMasters("TEST_block_do_backfill", "false"));
   thread_holder.JoinAll();
   ASSERT_OK(CheckIndexConsistency(kIndexName));
